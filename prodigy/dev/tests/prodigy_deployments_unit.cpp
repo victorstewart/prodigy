@@ -4518,6 +4518,112 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
   }
 }
 
+// A machine hosting a dedicated and a shared deployment keeps every in-place
+// step of either: both move the machine's CPU commitments, and both pools'
+// availability is recomputed from those commitments, so a shared step cannot
+// hand back the cores a dedicated step took.
+static void testMixedCPUModesStepOnOneMachine(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  Rack rack;
+  rack.uuid = 0x19706000;
+  Machine machine;
+  ScopedSocketPair sockets;
+  const bool ready = sockets.create(suite, "mixed_cpu_vertical_socket") &&
+      seedSchedulableMachine(brain, rack, machine, rack.uuid + 0x100, 0x0a000c01, "mixed-cpu-vertical"_ctv, sockets);
+  machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = 16;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+
+  ApplicationDeployment dedicated {};
+  seedCommonPlan(dedicated, false);
+  dedicated.plan.config.applicationID = 998;
+  dedicated.state = DeploymentState::running;
+  ApplicationDeployment shared {};
+  seedCommonPlan(shared, false);
+  shared.plan.config.cpuMode = ApplicationCPUMode::shared;
+  shared.plan.config.sharedCPUMillis = 1'500;
+  shared.state = DeploymentState::running;
+
+  ContainerView *members[2] = {};
+  ApplicationDeployment *owners[2] = {&dedicated, &shared};
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    ApplicationDeployment& owner = *owners[index];
+    brain.deployments.insert_or_assign(owner.plan.config.deploymentID(), &owner);
+    ContainerView *member = new ContainerView();
+    member->uuid = rack.uuid + 0x200 + index;
+    member->deploymentID = owner.plan.config.deploymentID();
+    member->applicationID = owner.plan.config.applicationID;
+    member->machine = &machine;
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    owner.containers.insert(member);
+    brain.containers.insert_or_assign(member->uuid, member);
+    machine.upsertContainerIndexEntry(owner.plan.config.deploymentID(), member);
+    members[index] = member;
+  }
+  machine.isolatedLogicalCoresCommitted = 0;
+  machine.sharedCPUMillisCommitted = 0;
+  prodigyAdjustMachineCPUCommitment(&machine, dedicated.plan.config, 1);
+  prodigyAdjustMachineCPUCommitment(&machine, shared.plan.config, 1);
+  const uint16_t permille = prodigyActiveSharedCPUOvercommitPermille();
+  auto expectedAvailableCores = [&](uint32_t isolated, uint32_t sharedMillis) -> int32_t {
+    return int32_t(int64_t(machine.ownedLogicalCores) - int64_t(isolated) -
+                   int64_t(prodigyRoundUpDivideU64(sharedMillis, permille)));
+  };
+
+  TimeoutPacket autoscalePacket = {};
+  autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    owners[index]->plan.verticalScalers.push_back(sharedCPUScaler(Scaler::Direction::upscale, 0.50, 1));
+    brain.metrics.record(owners[index]->plan.config.deploymentID(), members[index]->uuid,
+                         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), 0.99);
+  }
+
+  dedicated.dispatchTimeout(&autoscalePacket);
+  suite.expect(ready && dedicated.plan.config.nLogicalCores == 3 && machine.isolatedLogicalCoresCommitted == 3 &&
+                   machine.sharedCPUMillisCommitted == 1'500 &&
+                   machine.nLogicalCores_available == expectedAvailableCores(3, 1'500),
+               "mixed_cpu_dedicated_step_commits_its_cores");
+
+  shared.dispatchTimeout(&autoscalePacket);
+  suite.expect(shared.plan.config.nLogicalCores == 3 && shared.plan.config.sharedCPUMillis == 2'500 &&
+                   machine.isolatedLogicalCoresCommitted == 3 && machine.sharedCPUMillisCommitted == 2'500 &&
+                   machine.nLogicalCores_available == expectedAvailableCores(3, 2'500) &&
+                   machine.sharedCPUMillis_available ==
+                       int32_t((int64_t(machine.ownedLogicalCores) - 3) * permille - 2'500),
+               "mixed_cpu_shared_step_keeps_the_dedicated_step_cores");
+
+  // Both step back down; the machine returns to its starting commitments.
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    owners[index]->plan.verticalScalers.clear();
+    owners[index]->plan.verticalScalers.push_back(sharedCPUScaler(Scaler::Direction::downscale, 1.0, 1));
+  }
+  shared.dispatchTimeout(&autoscalePacket);
+  dedicated.dispatchTimeout(&autoscalePacket);
+  suite.expect(dedicated.plan.config.nLogicalCores == 2 && shared.plan.config.sharedCPUMillis == 1'500 &&
+                   machine.isolatedLogicalCoresCommitted == 2 && machine.sharedCPUMillisCommitted == 1'500 &&
+                   machine.nLogicalCores_available == expectedAvailableCores(2, 1'500),
+               "mixed_cpu_steps_down_return_both_commitments");
+
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    owners[index]->containers.erase(members[index]);
+    machine.removeContainerIndexEntry(members[index]->deploymentID, members[index]);
+    brain.containers.erase(members[index]->uuid);
+    brain.deployments.erase(owners[index]->plan.config.deploymentID());
+    delete members[index];
+  }
+  brain.machines.erase(&machine);
+  brain.racks.erase(rack.uuid);
+  thisBrain = savedBrain;
+}
+
 static void testPendingCreateMarkerGenerationOwnership(TestSuite& suite)
 {
   TemporaryDirectory containersRoot;
@@ -7541,6 +7647,7 @@ int main(void)
   if (std::getenv("PRODIGY_TEST_SHARED_CPU_VERTICAL_ONLY") != nullptr)
   {
     testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
+    testMixedCPUModesStepOnOneMachine(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY") != nullptr)
@@ -12978,6 +13085,7 @@ int main(void)
   testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
   testAllSubscriberFollowsEveryAllMastersMember(suite);
   testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
+  testMixedCPUModesStepOnOneMachine(suite);
   testStatefulShardHandoffGraceSafety(suite);
   {
     ScopedFreshRing ring;

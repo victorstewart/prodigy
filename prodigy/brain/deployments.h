@@ -7449,17 +7449,12 @@ private:
                 continue;
               }
 
-              if (sharedCPUs)
-              {
-                // Move the machine's shared commitment from the old budget to
-                // the new one; availability is recomputed from commitments.
-                prodigyAdjustMachineCPUCommitment(machine, plan.config, -int64_t(count));
-                prodigyAdjustMachineCPUCommitment(machine, nextConfig, int64_t(count));
-              }
-              else
-              {
-                machine->nLogicalCores_available -= int32_t(int64_t(deltaCores) * int64_t(count));
-              }
+              // Move the machine's CPU commitment, isolated cores or shared
+              // millicores, from the old config to the new one. Both pools'
+              // availability is recomputed from the commitments, so a machine
+              // hosting both modes keeps every step of either.
+              prodigyAdjustMachineCPUCommitment(machine, plan.config, -int64_t(count));
+              prodigyAdjustMachineCPUCommitment(machine, nextConfig, int64_t(count));
               machine->memoryMB_available -= int32_t(int64_t(deltaMemoryMB) * int64_t(count));
               machine->storageMB_available -= int32_t(int64_t(deltaStorageMB) * int64_t(count));
             }
