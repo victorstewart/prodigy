@@ -140,6 +140,11 @@
 #define PRODIGY_BRAIN_PEER_HANDSHAKE_TIMEOUT_MS 1000u
 #endif
 
+// This watchdog is also the stateful-member outage bound. While a machine is
+// only missing (SSH remediation, then a hard reboot or this watchdog), its
+// stateful members are held in place with their UUID and local storage and
+// restart there if it returns. Only when this bound expires (hardwareFailure,
+// then durable retirement) are they replaced elsewhere by seeding.
 #ifndef PRODIGY_BRAIN_HARD_REBOOT_WATCHDOG_MS
 #define PRODIGY_BRAIN_HARD_REBOOT_WATCHDOG_MS 30'000u
 #endif

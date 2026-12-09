@@ -29615,6 +29615,89 @@ static void testNeuronHandlerKillContainerCancelsPendingRestart(TestSuite& suite
   thisNeuron = previousNeuron;
 }
 
+// faultTestCluster kill: an externally SIGKILLed stateful member is restarted
+// in place by its Neuron. The same Container object (same UUID, same storage
+// subvolume and payload paths) is retained, the Brain is told it is
+// restarting, and the restart timer resumes that exact container.
+static void testNeuronRestartsSigkilledStatefulContainerInPlace(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(true);
+  neuron.observeRestartDispatch = true;
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  Container *container = new Container();
+  container->plan = ContainerPlan{};
+  container->plan.uuid = uint128_t(0x5105);
+  container->plan.config.applicationID = 62'013;
+  container->plan.config.versionID = 3;
+  container->plan.config.type = ApplicationType::stateful;
+  container->plan.lifetime = ApplicationLifetime::base;
+  container->plan.state = ContainerState::healthy;
+  container->plan.restartOnFailure = true;
+  container->name.assign("unit-sigkill-inplace"_ctv);
+  container->storageRootPath.assign("/containers/storage/unit-sigkill-inplace"_ctv);
+  container->storagePayloadPath.assign("/containers/storage/unit-sigkill-inplace/payload"_ctv);
+  container->pid = 0x7fff0001;
+  container->killedOnPurpose = false;
+  container->waitidPending = true;
+  container->infop.si_pid = container->pid;
+  container->infop.si_code = CLD_KILLED;
+  container->infop.si_status = SIGKILL;
+  neuron.containers.insert_or_assign(container->plan.uuid, container);
+
+  neuron.waitContainerForTest(container);
+
+  uint32_t restartingReports = 0;
+  uint32_t terminalReports = 0;
+  forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+    if (NeuronTopic(frame->topic) != NeuronTopic::containerFailed) return;
+    uint8_t *args = frame->args;
+    uint128_t uuid = 0;
+    Message::extractArg<ArgumentNature::fixed>(args, uuid);
+    if (uuid != uint128_t(0x5105)) return;
+    int64_t failureTimeMs = 0;
+    int signal = 0;
+    String report = {};
+    bool restart = false;
+    Message::extractArg<ArgumentNature::fixed>(args, failureTimeMs);
+    Message::extractArg<ArgumentNature::fixed>(args, signal);
+    Message::extractToStringView(args, report);
+    Message::extractArg<ArgumentNature::fixed>(args, restart);
+    if (signal == SIGKILL) (restart ? restartingReports : terminalReports) += 1;
+  });
+  auto retained = neuron.containers.find(uint128_t(0x5105));
+  suite.expect(retained != neuron.containers.end() && retained->second == container &&
+                   container->plan.uuid == uint128_t(0x5105) && container->pendingDestroy == false,
+               "neuron_sigkilled_stateful_container_is_retained_with_same_uuid");
+  suite.expect(container->storageRootPath.equal("/containers/storage/unit-sigkill-inplace"_ctv) &&
+                   container->storagePayloadPath.equal("/containers/storage/unit-sigkill-inplace/payload"_ctv),
+               "neuron_sigkilled_stateful_container_keeps_its_storage_subvolume");
+  suite.expect(restartingReports == 1 && terminalReports == 0,
+               "neuron_sigkilled_stateful_container_reports_restarting_failure_to_brain");
+  suite.expect(container->restartTimer != nullptr && container->restartFailureStreak == 1,
+               "neuron_sigkilled_stateful_container_arms_in_place_restart");
+
+  TimeoutPacket *timer = container->restartTimer;
+  for (uint32_t attempt = 0; attempt < 400 && neuron.restartDispatches == 0; ++attempt)
+  {
+    scopedRing.runFor(10);
+  }
+  suite.expect(neuron.restartDispatches == 1 && timer != nullptr && container->restartTimer == nullptr &&
+                   neuron.containers.find(uint128_t(0x5105)) != neuron.containers.end() &&
+                   neuron.containers.find(uint128_t(0x5105))->second == container,
+               "neuron_sigkilled_stateful_container_restart_resumes_the_same_container");
+
+  neuron.containers.erase(uint128_t(0x5105));
+  if (container->restartTimer == nullptr) delete container;
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+}
+
 static void testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -40571,16 +40654,64 @@ static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
   // The lost machine's Neuron window exhausts after its SSH budget is spent.
   brain.handleMachineStateChange(&lostMachine, MachineState::missing);
 
-  ContainerView *replacement = nullptr;
-  for (ContainerView *candidate : deployment.containers)
-  {
-    if (candidate != nullptr && candidate->uuid != lostUUID && candidate->machine == &spareMachine &&
-        candidate->isStateful && candidate->shardGroup == 0)
+  auto findReplacement = [&]() -> ContainerView * {
+    for (ContainerView *candidate : deployment.containers)
     {
-      replacement = candidate;
-      break;
+      if (candidate != nullptr && candidate->uuid != lostUUID && candidate->machine == &spareMachine &&
+          candidate->isStateful && candidate->shardGroup == 0)
+      {
+        return candidate;
+      }
     }
+    return nullptr;
+  };
+  // Missing is not failed: the member keeps its UUID, its machine (and so its
+  // local storage) and its slot, as a restarting member, and nothing is
+  // scheduled elsewhere until the failure bound is declared.
+  ContainerView *held = nullptr;
+  if (auto heldIt = brain.containers.find(lostUUID); heldIt != brain.containers.end()) held = heldIt->second;
+  uint32_t spinFramesWhileMissing = 0;
+  for (Machine& machine : machines) spinFramesWhileMissing += countQueuedSpinContainers(machine.neuron);
+  suite.expect(held != nullptr && held == members[memberCount - 1] && held->machine == &lostMachine &&
+                   held->state == ContainerState::crashedRestarting && held->runtimeReady == false &&
+                   deployment.containers.contains(held) && lostMachine.containersByDeploymentID.contains(held->deploymentID),
+               "missing_machine_holds_stateful_member_in_place_with_same_uuid");
+  suite.expect(findReplacement() == nullptr && spinFramesWhileMissing == 0 &&
+                   deployment.nDeployedBase == memberCount && deployment.nHealthyBase == memberCount - 1 &&
+                   deployment.countPerMachine.getIf(&lostMachine) == 1 &&
+                   deployment.countPerMachine.getIf(&spareMachine) == 0,
+               "missing_machine_schedules_no_stateful_replacement_before_failure_bound");
+  // If the machine returns inside the bound, the state upload replays that
+  // exact member (same UUID, same machine fragment) for its Neuron to
+  // cold-restart on its retained storage.
+  {
+    Vector<String> replay = {};
+    String replayFailure = {};
+    NeuronContainerBootstrap replayed = {};
+    const bool collected = brain.collectNeuronStateUploadBootstraps(&lostMachine, replay, &replayFailure);
+    suite.expect(collected && replay.size() == 1 && BitseryEngine::deserializeSafe(replay[0], replayed) &&
+                     replayed.plan.uuid == lostUUID && replayed.plan.restartOnFailure &&
+                     replayed.plan.state == ContainerState::crashedRestarting,
+                 "returning_machine_state_upload_replays_held_stateful_member");
   }
+
+  // The lost machine then escalates to the declared failure bound.
+  if (lostMachine.softWatchdog != nullptr)
+  {
+    brain.dispatchTimeout(lostMachine.softWatchdog);
+  }
+  if (lostMachine.hardRebootWatchdog != nullptr)
+  {
+    brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
+  }
+  suite.expect(lostMachine.state == MachineState::hardwareFailure || lostMachine.state == MachineState::decommissioning,
+               "lost_stateful_member_machine_escalates_to_hardware_failure");
+  // The durable machine-retirement owner then drains the failed machine
+  // (reapRetiringMachines -> evacuateFailedMachineContainers); that replaces
+  // the held member.
+  brain.evacuateFailedMachineContainers(&lostMachine);
+
+  ContainerView *replacement = findReplacement();
   const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
   suite.expect(deployment.state != DeploymentState::failed,
                "lost_stateful_member_cross_machine_replacement_keeps_deployment_running");
@@ -40598,19 +40729,6 @@ static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
   suite.expect(plannedSeeding, "lost_stateful_member_replacement_plans_seeding_strategy");
   suite.expect(deployment.nDeployedBase == memberCount && deployment.countPerMachine.getIf(&spareMachine) == 1,
                "lost_stateful_member_replacement_restores_target_count");
-
-  // The lost machine then escalates to hardware failure; that terminal
-  // transition keeps the seeded replacement and the running deployment.
-  if (lostMachine.softWatchdog != nullptr)
-  {
-    brain.dispatchTimeout(lostMachine.softWatchdog);
-  }
-  if (lostMachine.hardRebootWatchdog != nullptr)
-  {
-    brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
-  }
-  suite.expect(lostMachine.state == MachineState::hardwareFailure || lostMachine.state == MachineState::decommissioning,
-               "lost_stateful_member_machine_escalates_to_hardware_failure");
   suite.expect(deployment.state != DeploymentState::failed && replacement != nullptr &&
                    deployment.containers.contains(replacement) && replacement->machine == &spareMachine &&
                    deployment.nDeployedBase == memberCount,
@@ -48209,6 +48327,7 @@ int main(void)
   {
     testNeuronHandlerKillContainerStopsContainerAndEchoesBrain(suite);
     testNeuronHandlerKillContainerCancelsPendingRestart(suite);
+    testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
@@ -48954,6 +49073,7 @@ int main(void)
   testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(suite);
   testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(suite);
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
+  testNeuronRestartsSigkilledStatefulContainerInPlace(suite);
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);
   testBrainStatefulSourceCutHandler(suite);
   testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);

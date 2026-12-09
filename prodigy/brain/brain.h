@@ -32822,7 +32822,10 @@ public:
     }
   }
 
-  void evacuateFailedMachineContainers(Machine *machine)
+  // holdStatefulMembers is set only while a machine is merely missing: its
+  // stateful members are held in place to restart on their own storage, and
+  // only the declared failure (durable retirement) drains them.
+  void evacuateFailedMachineContainers(Machine *machine, bool holdStatefulMembers = false)
   {
     if (machine == nullptr)
     {
@@ -32843,6 +32846,16 @@ public:
     {
       if (auto it = deployments.find(deploymentID); it != deployments.end() && it->second)
       {
+        if (holdStatefulMembers && it->second->plan.isStateful)
+        {
+          bytell_hash_set<uint128_t> drainNow;
+          it->second->holdStatefulMembersThroughMachineOutage(machine, drainNow);
+          if (drainNow.empty() == false)
+          {
+            it->second->drainMachine(machine, true, false, &drainNow);
+          }
+          continue;
+        }
         it->second->drainMachine(machine, true);
       }
     }
@@ -36707,7 +36720,11 @@ public:
           }
           else
           {
-            evacuateFailedMachineContainers(machine);
+            // Missing is not failed. Stateless work moves now; stateful
+            // members keep their UUID and local storage on this machine
+            // until it returns (and restarts them in place) or the declared
+            // failure bound retires it and drains them.
+            evacuateFailedMachineContainers(machine, true);
           }
 
           // even if the machine responded to pings, our next action would be to try

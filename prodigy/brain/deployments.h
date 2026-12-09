@@ -10456,6 +10456,70 @@ public:
     }
   }
 
+  // A machine that has merely gone missing has not been declared failed. A
+  // stateful member there owns local storage, so it is held in place as a
+  // restarting member: it stops being healthy and its subscribers are told it
+  // is gone, but its UUID, placement and storage stay with that machine. When
+  // the machine returns, the Brain's state upload replays the member and the
+  // Neuron cold-restarts it on the same storage. Only the declared failure
+  // bound (hard-reboot watchdog -> hardwareFailure -> durable retirement)
+  // replaces it, through the ordinary failed-machine drain.
+  //
+  // Returns the UUIDs on this machine that are not held (not-yet-running or
+  // retiring members, or any member of a deployment being replaced); the
+  // caller drains those exactly as before.
+  void holdStatefulMembersThroughMachineOutage(Machine *machine, bytell_hash_set<uint128_t>& drainNow)
+  {
+    drainNow.clear();
+    if (machine == nullptr)
+    {
+      return;
+    }
+    auto binIt = machine->containersByDeploymentID.find(plan.config.deploymentID());
+    if (binIt == machine->containersByDeploymentID.end())
+    {
+      return;
+    }
+    Vector<ContainerView *> members;
+    for (ContainerView *container : binIt->second) members.push_back(container);
+    for (ContainerView *container : members)
+    {
+      if (container == nullptr) continue;
+      const bool holdable = plan.isStateful && isDecommissioning() == false &&
+          containers.contains(container) && container->deploymentID == plan.config.deploymentID() &&
+          (container->state == ContainerState::healthy || container->state == ContainerState::crashedRestarting);
+      if (holdable == false)
+      {
+        drainNow.insert(container->uuid);
+        continue;
+      }
+      if (container->state == ContainerState::healthy)
+      {
+        switch (container->lifetime)
+        {
+          case ApplicationLifetime::canary: if (nHealthyCanary > 0) nHealthyCanary -= 1; break;
+          case ApplicationLifetime::base: if (nHealthyBase > 0) nHealthyBase -= 1; break;
+          case ApplicationLifetime::surge: if (nHealthySurge > 0) nHealthySurge -= 1; break;
+        }
+      }
+      if (containerUsesStatefulWorkerTopologyUpgradeTarget(container))
+      {
+        rollbackStatefulWorkerTopologyUpgradeCutover();
+      }
+      basics_log("hold stateful member through machine outage deploymentID=%llu uuid=%llu machinePrivate4=%u state=%u\n",
+                 (unsigned long long)plan.config.deploymentID(),
+                 (unsigned long long)container->uuid,
+                 unsigned(machine->private4),
+                 unsigned(container->state));
+      container->state = ContainerState::crashedRestarting;
+      // Its subscribers learn the endpoint is gone; the same endpoint is
+      // reactivated when the member restarts healthy on its machine.
+      container->deactivateActivePeerSubscriptionsForRestart();
+      container->runtimeReady = false;
+      container->clearStatefulTopologyCutoverBarrier();
+    }
+  }
+
   // it will first check which deployments were running on that machine
   // there must be some that were not marked for destruction, otherwise this function would've never been called
   void drainMachine(Machine *machine, bool failed, bool scheduledHealthyWaitersOnly = false,
