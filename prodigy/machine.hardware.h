@@ -2688,6 +2688,22 @@ static inline void prodigyPopulateNicPciIdentity(const String& nicName, MachineN
   }
 }
 
+// A link is up when it is administratively up (IFF_UP) and the kernel
+// reports it running (carrier present, IFF_RUNNING). operstate alone reads
+// UNKNOWN for tun devices and many USB NICs that carry traffic.
+static inline bool prodigyNicLinkUpFromSysfs(const String& flagsText, const String& carrierText, const String& operstate)
+{
+  if (flagsText.size() > 0 && carrierText.size() > 0)
+  {
+    String owned = {};
+    owned.assign(flagsText);
+    const unsigned long flags = std::strtoul(owned.c_str(), nullptr, 16);
+    return (flags & IFF_UP) != 0 && carrierText.equal("1"_ctv);
+  }
+
+  return operstate.equal("up"_ctv) || operstate.equal("UP"_ctv);
+}
+
 static inline MachineNicHardwareProfile *prodigyFindNicByName(Vector<MachineNicHardwareProfile>& nics, const String& ifname)
 {
   for (MachineNicHardwareProfile& nic : nics)
@@ -2716,10 +2732,14 @@ static inline MachineNicHardwareProfile& prodigyFindOrAppendNicByName(Vector<Mac
   (void)prodigyReadTextFile(path, nic.mac);
   path.snprintf<"/sys/class/net/{}/operstate"_ctv>(ifname);
   String operstate = {};
-  if (prodigyReadTextFile(path, operstate))
-  {
-    nic.up = (operstate.equal("up"_ctv) || operstate.equal("UP"_ctv));
-  }
+  (void)prodigyReadTextFile(path, operstate);
+  path.snprintf<"/sys/class/net/{}/flags"_ctv>(ifname);
+  String flags = {};
+  (void)prodigyReadTextFile(path, flags);
+  path.snprintf<"/sys/class/net/{}/carrier"_ctv>(ifname);
+  String carrier = {};
+  (void)prodigyReadTextFile(path, carrier);
+  nic.up = prodigyNicLinkUpFromSysfs(flags, carrier, operstate);
 
   return nic;
 }
@@ -2811,7 +2831,8 @@ static inline bool prodigyCollectNicInventoryFromProcess(Vector<MachineNicHardwa
     String ifname = {};
     ifname.assign(ifa->ifa_name);
     MachineNicHardwareProfile& nic = prodigyFindOrAppendNicByName(nics, ifname);
-    nic.up = nic.up || ((ifa->ifa_flags & IFF_UP) != 0);
+    // getifaddrs reports dev_get_flags(): IFF_RUNNING carries the carrier.
+    nic.up = nic.up || ((ifa->ifa_flags & IFF_UP) != 0 && (ifa->ifa_flags & IFF_RUNNING) != 0);
 
     if (ifa->ifa_addr == nullptr)
     {
@@ -3239,8 +3260,26 @@ static inline bool prodigyPopulateNicsFromIpLinkJSON(Vector<MachineNicHardwarePr
     String ifname = {};
     String mac = {};
     String operstate = {};
+    bool haveFlags = false;
+    bool adminUp = false;
+    bool noCarrier = false;
 
     simdjson::dom::element value;
+    if (iface["flags"].get(value) == simdjson::SUCCESS && value.type() == simdjson::dom::element_type::ARRAY)
+    {
+      haveFlags = true;
+      for (simdjson::dom::element flag : value.get_array())
+      {
+        if (flag.type() != simdjson::dom::element_type::STRING)
+        {
+          continue;
+        }
+        std::string_view name = flag.get_string().value_unsafe();
+        adminUp = adminUp || name == "UP";
+        // iproute2 prints NO-CARRIER exactly when IFF_UP is set without IFF_RUNNING.
+        noCarrier = noCarrier || name == "NO-CARRIER";
+      }
+    }
     if (iface["ifname"].get(value) == simdjson::SUCCESS && value.type() == simdjson::dom::element_type::STRING)
     {
       ifname.assign(value.get_c_str());
@@ -3262,7 +3301,7 @@ static inline bool prodigyPopulateNicsFromIpLinkJSON(Vector<MachineNicHardwarePr
     MachineNicHardwareProfile& nic = nics.emplace_back();
     nic.name.assign(ifname);
     nic.mac.assign(mac);
-    nic.up = (operstate.equal("UP"_ctv) || operstate.equal("up"_ctv));
+    nic.up = haveFlags ? (adminUp && noCarrier == false) : (operstate.equal("UP"_ctv) || operstate.equal("up"_ctv));
   }
 
   return nics.empty() == false;

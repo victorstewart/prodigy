@@ -884,6 +884,32 @@ int main(void)
     suite.expect(nics[0].mac == "0a:11:22:33:44:55"_ctv, "populate_nics_from_ip_link_json_mac");
     suite.expect(nics[0].up, "populate_nics_from_ip_link_json_up");
 
+    {
+      // wizard's ip -j link: operstate UNKNOWN on a carrying tun and USB NIC,
+      // and an administratively up port without a cable.
+      Vector<MachineNicHardwareProfile> linkNics = {};
+      suite.expect(prodigyPopulateNicsFromIpLinkJSON(
+                       linkNics,
+                       "[{\"ifname\":\"enp173s0u6u3c2\",\"flags\":[\"BROADCAST\",\"MULTICAST\",\"UP\",\"LOWER_UP\"],\"operstate\":\"UNKNOWN\",\"address\":\"ae:41:c1:3c:28:b5\"},"
+                       "{\"ifname\":\"enp211s0f0np0\",\"flags\":[\"BROADCAST\",\"MULTICAST\",\"UP\",\"LOWER_UP\"],\"operstate\":\"UP\",\"address\":\"a0:ad:9f:d0:a9:8d\"},"
+                       "{\"ifname\":\"enp211s0f1np1\",\"flags\":[\"NO-CARRIER\",\"BROADCAST\",\"MULTICAST\",\"UP\"],\"operstate\":\"DOWN\",\"address\":\"a0:ad:9f:d0:a9:8e\"},"
+                       "{\"ifname\":\"eno9\",\"flags\":[\"BROADCAST\",\"MULTICAST\"],\"operstate\":\"DOWN\",\"address\":\"a0:ad:9f:d0:a9:8f\"},"
+                       "{\"ifname\":\"CloudflareWARP\",\"flags\":[\"POINTOPOINT\",\"MULTICAST\",\"NOARP\",\"UP\",\"LOWER_UP\"],\"operstate\":\"UNKNOWN\"}]"_ctv) &&
+                       linkNics.size() == 5,
+                   "ip_link_flags_parse");
+      suite.expect(linkNics.size() == 5 && linkNics[0].up, "ip_link_operstate_unknown_usb_nic_with_carrier_is_up");
+      suite.expect(linkNics.size() == 5 && linkNics[1].up, "ip_link_operstate_up_nic_is_up");
+      suite.expect(linkNics.size() == 5 && linkNics[2].up == false, "ip_link_admin_up_without_carrier_is_down");
+      suite.expect(linkNics.size() == 5 && linkNics[3].up == false, "ip_link_admin_down_is_down");
+      suite.expect(linkNics.size() == 5 && linkNics[4].up, "ip_link_operstate_unknown_tun_with_carrier_is_up");
+
+      // The same states through sysfs (flags hex, carrier), operstate only as a fallback.
+      suite.expect(prodigyNicLinkUpFromSysfs("0x1091"_ctv, "1"_ctv, "unknown"_ctv), "sysfs_operstate_unknown_tun_with_carrier_is_up");
+      suite.expect(prodigyNicLinkUpFromSysfs("0x1003"_ctv, "0"_ctv, "down"_ctv) == false, "sysfs_admin_up_without_carrier_is_down");
+      suite.expect(prodigyNicLinkUpFromSysfs("0x1002"_ctv, "1"_ctv, "down"_ctv) == false, "sysfs_admin_down_is_down");
+      suite.expect(prodigyNicLinkUpFromSysfs(""_ctv, ""_ctv, "up"_ctv), "sysfs_without_flags_falls_back_to_operstate");
+    }
+
     prodigyParseEthtoolOutput("Speed: 10000Mb/s\nDuplex: Full\n"_ctv, nics[0]);
     suite.expect(nics[0].linkSpeedMbps == 10'000, "parse_ethtool_speed");
     prodigyParseEthtoolDriverInfoOutput("driver: ena\nversion: 1.2.3\nbus-info: 0000:00:05.0\n"_ctv, nics[0]);
