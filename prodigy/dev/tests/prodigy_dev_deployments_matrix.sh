@@ -137,6 +137,9 @@ if [[ -n "${PINGPONG_FAIL_BIN}" ]]
 then
    PINGPONG_FAIL_BIN="$(readlink -f "${PINGPONG_FAIL_BIN}" 2>/dev/null || printf '%s' "${PINGPONG_FAIL_BIN}")"
 fi
+# The build's never-ready pingpong (prodigy_pingpong_container_unready) beside
+# the main binary: it runs, but never reports healthy.
+PINGPONG_UNREADY_BIN="$(dirname "${PINGPONG_BIN}")/prodigy_pingpong_container_unready"
 target_arch="$(prodigy_dev_detect_target_arch)"
 
 tmpdir="$(mktemp -d)"
@@ -640,11 +643,14 @@ then
    exit 0
 fi
 
-if [[ -n "${ONLY_CASE}" && "${ONLY_CASE}" != stateful_upgrade_in_place_same_containers ]]
+if [[ -n "${ONLY_CASE}" && "${ONLY_CASE}" != stateful_upgrade_in_place_same_containers &&
+      "${ONLY_CASE}" != stateful_upgrade_in_place_never_healthy_rolls_back ]]
 then
    echo "FAIL: unknown --only-case ${ONLY_CASE}"
    exit 2
 fi
+if [[ -z "${ONLY_CASE}" || "${ONLY_CASE}" == stateful_upgrade_in_place_same_containers ]]
+then
 inplace_v1="$(next_version_id)"
 inplace_v2="$(next_version_id)"
 inplace_relay="$(next_version_id)"
@@ -679,6 +685,50 @@ run_harness_case "stateful_upgrade_in_place_same_containers" 480 \
    --deploy-report-min-target=3 \
    --deploy-report-max-target-min=3
 rg '^(INPLACE_|MOTHERSHIP_DEPLOY|CASE_)' "${tmpdir}/stateful_upgrade_in_place_same_containers.harness.log" || true
+fi
+
+# stateful.allowUpdateInPlace version change whose new binary runs but never
+# reports healthy.  The first member updated misses its health deadline; the
+# rollout halts by name (the member and its container UUID) and that member
+# is rolled back inside its own container.  The deploy is rejected with that
+# reason, and the original deployment must end running with all three
+# members healthy; the harness removes the cluster on exit.
+if [[ -z "${ONLY_CASE}" || "${ONLY_CASE}" == stateful_upgrade_in_place_never_healthy_rolls_back ]]
+then
+   if [[ ! -x "${PINGPONG_UNREADY_BIN}" ]]
+   then
+      echo "FAIL: never-ready pingpong container binary is not executable: ${PINGPONG_UNREADY_BIN}"
+      exit 1
+   fi
+   unhealthy_v1="$(next_version_id)"
+   unhealthy_v2="$(next_version_id)"
+   unhealthy_plan_v1="${tmpdir}/inplace-unhealthy.v1.plan.json"
+   unhealthy_plan_v2="${tmpdir}/inplace-unhealthy.v2.plan.json"
+   unhealthy_blob_v1="${tmpdir}/inplace-unhealthy.v1.container.zst"
+   unhealthy_blob_v2="${tmpdir}/inplace-unhealthy.v2.container.zst"
+   write_inplace_stateful_plan "${unhealthy_plan_v1}"
+   write_inplace_stateful_plan "${unhealthy_plan_v2}"
+   build_blob_with_binary "${unhealthy_blob_v1}" "${stateful_app_id}" "${unhealthy_v1}" "${PINGPONG_BIN}" "ENV PINGPONG_SERVE_STATEFUL_CLIENTS=1"
+   build_blob_with_binary "${unhealthy_blob_v2}" "${stateful_app_id}" "${unhealthy_v2}" "${PINGPONG_UNREADY_BIN}" "ENV PINGPONG_SERVE_STATEFUL_CLIENTS=1"
+   run_harness_case "stateful_upgrade_in_place_never_healthy_rolls_back" 420 \
+      --deploy-plan-json="${unhealthy_plan_v1}" \
+      --deploy-container-zstd="${unhealthy_blob_v1}" \
+      --deploy-second-plan-json="${unhealthy_plan_v2}" \
+      --deploy-second-container-zstd="${unhealthy_blob_v2}" \
+      --deploy-second-start=25 \
+      --deploy-second-expect-accept=0 \
+      "--deploy-second-expect-text=stateful in-place update halted: member of shard group" \
+      --deploy-skip-probe=1 \
+      --deploy-report-application="${stateful_app}" \
+      --deploy-report-deployment=primary \
+      --deploy-report-state=DeploymentState::running \
+      --deploy-report-min-healthy=3 \
+      --deploy-report-final-healthy-min=3 \
+      --deploy-report-min-target=3 \
+      --deploy-report-max-target-min=3
+   rg '^(MOTHERSHIP_DEPLOY|CASE_)' "${tmpdir}/stateful_upgrade_in_place_never_healthy_rolls_back.harness.log" || true
+   rg -o 'stateful in-place update halted: [^"]*' "${tmpdir}"/*never_healthy* "${tmpdir}"/deploy-second.log 2>/dev/null | head -5 || true
+fi
 if [[ -n "${ONLY_CASE}" ]]
 then
    if [[ "${failed_cases}" -ne 0 ]]
