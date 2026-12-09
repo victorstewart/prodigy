@@ -358,6 +358,10 @@ protected:
   ProdigyWorkerBundleTransitionBinding refusedWorkerBundlePreparation;
   uint128_t acceptedWorkerBundleTransitionOperationID = 0;
   uint64_t validatedWorkerBundleTransitionIOGeneration = 0;
+  // A Brain machine's Neuron never execs itself. It holds the master's
+  // binding for its Brain's exec, on the control stream that delivered it.
+  ProdigyWorkerBundleTransitionBinding brainMachineBundleTransition;
+  uint64_t brainMachineBundleTransitionIOGeneration = 0;
 
   struct WorkerExecEndpointProof {
     Switchboard::RetainedWormholeEndpoint endpoint;
@@ -7429,6 +7433,62 @@ public:
                                             validatedWorkerBundleTransitionIOGeneration);
   }
 
+  // The Brain machine counterpart of workerBundleTransitionSourceCurrent. Its
+  // bundle is staged and verified by the local Brain, whose prepared install
+  // the seal binds; this Neuron proves the authority and the source archive.
+  virtual bool brainMachineBundleTransitionBindingCurrent(void) const
+  {
+    const auto& binding = brainMachineBundleTransition;
+    return isBrain && !binding.empty() && prodigyWorkerBundleTransitionBindingValid(binding) &&
+        ProdigyBinaryVersion >= ProdigyWorkerBundleTransitionBindingMinimumVersion &&
+        controlTransportCredentials.enabled && brain && !brain->commandsRejected &&
+        !brain->transportLifecycleCandidate && !Ring::socketIsClosing(brain) &&
+        transportPeerProjectionControlCurrent(brain, brainMachineBundleTransitionIOGeneration, binding.masterUUID) &&
+        controlPeerCurrentlyAuthorized(binding.masterUUID) &&
+        binding.clusterUUID == controlTransportCredentials.self.clusterUUID &&
+        installedBundleDigestReady && binding.sourceBundleSHA256 == installedBundleDigest;
+  }
+
+  void cancelBrainMachineBundleExecCarrier(const char *reason) override
+  {
+    const bool held = workerExecCarrierFD >= 0 || !brainMachineBundleTransition.empty();
+    workerExecCarrierFD = -1;
+    workerExecCarrierMemo.clear();
+    workerExecSourceExecutableSHA256.clear();
+    brainMachineBundleTransition = {};
+    brainMachineBundleTransitionIOGeneration = 0;
+    if (held) std::fprintf(stderr, "neuron Brain machine exec carrier dropped: %s\n", reason);
+  }
+
+  BundleExecCarrierSeal sealBrainMachineBundleExecCarrier(const ProdigyPreparedBundleInstall& install) override
+  {
+    if (!isBrain || brainMachineBundleTransition.empty()) return BundleExecCarrierSeal::unbound;
+    if (workerExecCarrierFD >= 0 && !workerExecCarrierMemo.empty()) return BundleExecCarrierSeal::sealed;
+    if (install.bundleDigest != brainMachineBundleTransition.targetBundleSHA256 ||
+        !prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv, workerExecSourceExecutableSHA256) ||
+        !captureWorkerExecSnapshot(workerExecCarrierMemo, &install) ||
+        (workerExecCarrierFD = ProdigyWorkerBundleExecCarrier::create(workerExecCarrierMemo)) < 0)
+    {
+      cancelBrainMachineBundleExecCarrier("cannot seal the bound Brain machine transition");
+      return BundleExecCarrierSeal::refused;
+    }
+    return BundleExecCarrierSeal::sealed;
+  }
+
+  bool brainMachineBundleExecCarrierStillMatches(const ProdigyPreparedBundleInstall& install) override
+  {
+    String current;
+    return workerExecCarrierFD >= 0 && !workerExecCarrierMemo.empty() &&
+        captureWorkerExecSnapshot(current, &install) && current == workerExecCarrierMemo;
+  }
+
+  int exposeBrainMachineBundleExecCarrier(void) override
+  {
+    if (workerExecCarrierFD < 0 || workerExecCarrierMemo.empty() ||
+        !ProdigyWorkerBundleExecCarrier::exposeForExec(workerExecCarrierFD)) return -1;
+    return workerExecCarrierFD;
+  }
+
   static bool readWorkerExecEndpointProcess(
       const Container& container, ProcessPeerIdentity& identity,
       uint64_t& cgroupDevice, uint64_t& cgroupInode)
@@ -7507,13 +7567,17 @@ public:
   bool captureWorkerExecSnapshot(String& encoded, const ProdigyPreparedBundleInstall *install)
   {
     encoded.clear();
-    if (!workerBundleTransitionBindingCurrent() || !install) return false;
+    if (!install || !(isBrain ? brainMachineBundleTransitionBindingCurrent() : workerBundleTransitionBindingCurrent()))
+      return false;
     WorkerExecSnapshot snapshot;
     snapshot.sourceExecutableSHA256 = workerExecSourceExecutableSHA256;
-    snapshot.binding = validatedWorkerBundleTransition;
+    snapshot.binding = isBrain ? brainMachineBundleTransition : validatedWorkerBundleTransition;
     snapshot.workerUUID = controlTransportCredentials.self.nodeUUID;
     if (!snapshot.workerUUID || snapshot.workerUUID != uuid) return false;
-    snapshot.targetExecutableSHA256 = brain->durableWorkerBundleStageExecutableSHA256;
+    // A Brain machine stages through its Brain, whose install verified the
+    // target executable against the approved contract.
+    snapshot.targetExecutableSHA256 = isBrain ? install->executableDigest
+                                              : brain->durableWorkerBundleStageExecutableSHA256;
     snapshot.pid = ::getpid();
     ProcessPeerIdentity worker;
     if (!ProcessPeerIdentity::captureFromProc(snapshot.pid, worker) ||

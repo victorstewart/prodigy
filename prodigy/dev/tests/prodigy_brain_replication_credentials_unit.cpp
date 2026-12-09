@@ -48193,6 +48193,138 @@ static void runNeuronWormholeChecksIfIsolated(TestSuite& suite)
   testNeuronWormholeRuntimeChecks(suite);
 }
 
+// Defect 2 (a): a Brain machine's exec seals the Neuron's bound carrier
+// before quiescence and passes it to the successor; a stale seal keeps the
+// incumbent and a carrier that cannot be sealed refuses the attempt.
+class ExecCarrierRecordingNeuron final : public NeuronBase {
+public:
+  BundleExecCarrierSeal seal = BundleExecCarrierSeal::unbound;
+  bool stillMatches = true;
+  int exposed = -1;
+  uint32_t sealCalls = 0, matchCalls = 0, exposeCalls = 0, cancelCalls = 0;
+  uint32_t *order = nullptr;
+  uint32_t sealOrder = 0;
+
+  void pushContainer(Container *) override {}
+  void popContainer(Container *) override {}
+  bool ensureHostNetworkingReady(String *) override { return false; }
+  void downloadContainer(CoroutineStack *, uint64_t) override {}
+
+  BundleExecCarrierSeal sealBrainMachineBundleExecCarrier(const ProdigyPreparedBundleInstall&) override
+  {
+    ++sealCalls;
+    if (order) sealOrder = ++*order;
+    return seal;
+  }
+  bool brainMachineBundleExecCarrierStillMatches(const ProdigyPreparedBundleInstall&) override
+  {
+    ++matchCalls;
+    return stillMatches;
+  }
+  int exposeBrainMachineBundleExecCarrier(void) override
+  {
+    ++exposeCalls;
+    return exposed;
+  }
+  void cancelBrainMachineBundleExecCarrier(const char *) override { ++cancelCalls; }
+};
+
+class BrainExecCarrierTestBrain final : public TestBrain {
+public:
+  uint32_t order = 0;
+  uint32_t quiesceOrder = 0;
+  uint32_t quiesceCalls = 0;
+
+  bool quiescePersistenceForBundleExec() override
+  {
+    ++quiesceCalls;
+    quiesceOrder = ++order;
+    return false;
+  }
+
+  void armPreparedExec(void)
+  {
+    bundlePersistenceReady = true;
+    bundleInstallReady = true;
+    bundleExecEnvironmentReady = true;
+    bundleExecInstall = std::make_shared<ProdigyPreparedBundleInstall>();
+  }
+
+  void driveExec(void)
+  {
+    Brain::transitionToNewBundle();
+  }
+};
+
+static void testBrainMachineExecSealsBoundCarrier(TestSuite& suite)
+{
+  ScopedFreshRing ring = {};
+  NeuronBase *previousNeuron = thisNeuron;
+  using Seal = NeuronBase::BundleExecCarrierSeal;
+
+  {
+    BrainExecCarrierTestBrain brain;
+    ExecCarrierRecordingNeuron local;
+    local.order = &brain.order;
+    thisNeuron = &local;
+    brain.armPreparedExec();
+    brain.driveExec();
+    suite.expect(local.sealCalls == 1 && brain.quiesceCalls == 1 && local.sealOrder < brain.quiesceOrder &&
+                     !brain.bundleExecCarrierSealed && brain.bundleExecInstall,
+                 "brain_exec_asks_the_local_neuron_for_a_carrier_before_quiescence");
+    brain.driveExec();
+    suite.expect(local.sealCalls == 1 && brain.quiesceCalls == 2,
+                 "brain_exec_checks_the_carrier_once_per_attempt");
+    bool publishTarget = false;
+    int carrierFD = 0;
+    brain.armBundleExecCarrier(publishTarget, carrierFD);
+    suite.expect(publishTarget && carrierFD == -1 && local.matchCalls == 0 && local.exposeCalls == 0,
+                 "brain_exec_without_a_binding_publishes_without_a_carrier");
+  }
+
+  {
+    BrainExecCarrierTestBrain brain;
+    ExecCarrierRecordingNeuron local;
+    local.seal = Seal::sealed;
+    local.exposed = 47;
+    thisNeuron = &local;
+    brain.armPreparedExec();
+    brain.driveExec();
+    suite.expect(local.sealCalls == 1 && brain.bundleExecCarrierSealed && brain.quiesceCalls == 1,
+                 "brain_exec_seals_the_bound_carrier_before_quiescence");
+    bool publishTarget = false;
+    int carrierFD = -1;
+    brain.armBundleExecCarrier(publishTarget, carrierFD);
+    suite.expect(publishTarget && carrierFD == 47 && local.matchCalls == 1 && local.exposeCalls == 1,
+                 "brain_exec_passes_a_still_matching_carrier_to_the_target");
+    local.stillMatches = false;
+    brain.armBundleExecCarrier(publishTarget, carrierFD);
+    suite.expect(!publishTarget && carrierFD == 47,
+                 "brain_exec_stale_carrier_resumes_the_incumbent_with_it");
+    local.stillMatches = true;
+    local.exposed = -1;
+    brain.armBundleExecCarrier(publishTarget, carrierFD);
+    suite.expect(!publishTarget && carrierFD == -1,
+                 "brain_exec_unpassable_carrier_keeps_the_incumbent");
+    brain.cancelPreparedBundleExecInstall("fixture cancellation");
+    suite.expect(local.cancelCalls == 1 && !brain.bundleExecCarrierSealed && !brain.bundleExecCarrierChecked,
+                 "brain_exec_cancellation_drops_the_sealed_carrier");
+  }
+
+  {
+    BrainExecCarrierTestBrain brain;
+    ExecCarrierRecordingNeuron local;
+    local.seal = Seal::refused;
+    thisNeuron = &local;
+    brain.armPreparedExec();
+    brain.driveExec();
+    suite.expect(local.sealCalls == 1 && brain.quiesceCalls == 0 && !brain.bundleExecInstall &&
+                     !brain.bundleInstallReady && local.cancelCalls == 0,
+                 "brain_exec_refused_carrier_cancels_the_attempt_before_quiescence");
+  }
+  thisNeuron = previousNeuron;
+}
+
 int main(void)
 {
   if (ContainerStoreTestRoot::install() == false || isolateReplicationUnitHostPaths() == false)
@@ -48797,6 +48929,12 @@ int main(void)
   {
     testDurableAuthorityReplayAcknowledgesReconnectedMasterPeer(suite);
     std::printf("AUTHORITY_DURABLE_REPLAY_RECONNECT_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "brain-machine-exec-carrier") == 0)
+  {
+    testBrainMachineExecSealsBoundCarrier(suite);
+    std::printf("BRAIN_MACHINE_EXEC_CARRIER_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "inherited-worker-resume") == 0)
@@ -49671,6 +49809,7 @@ int main(void)
   testBundleCheckpointCapturesOnlyAcknowledgedNeuronInventory(suite);
   testInheritedUpgradeRolloutResumesOnTarget(suite);
   testPromotedMasterCompletesInheritedWorkerTransition(suite);
+  testBrainMachineExecSealsBoundCarrier(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);

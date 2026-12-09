@@ -483,6 +483,36 @@ public:
   {
     return containers.empty();
   }
+
+  // A Brain machine's process execs from Brain::transitionToNewBundle with
+  // Brain's own prepared install. When this machine's Neuron holds a current
+  // master-issued transition binding, it seals the same exec carrier a worker
+  // passes, so the successor inherits the live wormhole endpoints. Without a
+  // binding the exec proceeds as before; a binding that cannot be sealed
+  // refuses this exec attempt.
+  enum class BundleExecCarrierSeal : uint8_t { unbound, sealed, refused };
+
+  virtual BundleExecCarrierSeal sealBrainMachineBundleExecCarrier(const class ProdigyPreparedBundleInstall&)
+  {
+    return BundleExecCarrierSeal::unbound;
+  }
+
+  // After quiescence: whether the sealed endpoints and authority still match.
+  // A mismatch resumes the incumbent, which inherits the carrier as source.
+  virtual bool brainMachineBundleExecCarrierStillMatches(const class ProdigyPreparedBundleInstall&)
+  {
+    return false;
+  }
+
+  // Marks the sealed carrier inheritable and names it for the successor.
+  // Returns the descriptor the final exec must keep open, or -1.
+  virtual int exposeBrainMachineBundleExecCarrier(void)
+  {
+    return -1;
+  }
+
+  // Drops a sealed carrier whose exec attempt was cancelled.
+  virtual void cancelBrainMachineBundleExecCarrier(const char *) {}
 };
 
 inline NeuronBase *thisNeuron = nullptr;

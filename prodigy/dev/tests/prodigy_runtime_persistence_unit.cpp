@@ -192,6 +192,27 @@ public:
   {
     return brain && brain->commandsRejected;
   }
+
+  void holdBrainMachineBindingForTest(const ProdigyWorkerBundleTransitionBinding& binding, uint64_t generation)
+  {
+    brainMachineBundleTransition = binding;
+    brainMachineBundleTransitionIOGeneration = generation;
+  }
+
+  const ProdigyWorkerBundleTransitionBinding& brainMachineBindingForTest() const
+  {
+    return brainMachineBundleTransition;
+  }
+
+  bool brainMachineBindingCurrentForTest() const
+  {
+    return brainMachineBundleTransitionBindingCurrent();
+  }
+
+  bool workerExecCarrierHeldForTest() const
+  {
+    return workerExecCarrierFD >= 0 || !workerExecCarrierMemo.empty();
+  }
 };
 
 static void reserveProjectionTransport(ProdigyTransportTLSStream& stream)
@@ -3171,6 +3192,95 @@ static void testPersistentMachineFragmentRegistry(TestSuite& suite)
 // unanswered, so the worker is stranded. The successor may re-bind exactly
 // that carrier to itself under a newer authority generation; anything else is
 // refused by name and leaves the inherited binding in place.
+// Defect 2 (a): a Brain machine's Neuron seals its Brain's exec only under a
+// binding from the currently authenticated master on the exact source.
+static void testBrainMachineExecCarrierAuthority(TestSuite& suite)
+{
+  constexpr uint128_t neuronUUID = uint128_t(0x71a1);
+  constexpr uint128_t masterUUID = uint128_t(0x71a2);
+  PersistenceRing ring = {};
+  const ProdigyTransportCredentialBootstrap credentials = projectionCredentialBootstrap(neuronUUID, masterUUID, 10);
+
+  ProdigyWorkerBundleTransitionBinding binding = {};
+  binding.operationID = uint128_t(0x5e1a10e0);
+  binding.sourceBundleSHA256.assign("1111111111111111111111111111111111111111111111111111111111111111"_ctv);
+  binding.targetBundleSHA256.assign("2222222222222222222222222222222222222222222222222222222222222222"_ctv);
+  binding.clusterUUID = credentials.self.clusterUUID;
+  binding.masterUUID = masterUUID;
+  binding.masterBootNs = 1000;
+  binding.authorityGeneration = 9;
+  suite.expect(prodigyWorkerBundleTransitionBindingValid(binding), "brain_machine_carrier_fixture_binding_valid");
+
+  std::vector<std::unique_ptr<NeuronBrainControlStream>> streams;
+  auto withBrainMachine = [&](const char *name, auto&& body) {
+    ProjectionReceiptTestNeuron neuron = {};
+    NeuronBrainControlStream& stream = *streams.emplace_back(std::make_unique<NeuronBrainControlStream>());
+    ProdigyTransportTLSStream remote = {};
+    reserveProjectionTransport(stream);
+    reserveProjectionTransport(remote);
+    const bool authenticated = beginProjectionBrainControlTransport(neuron, stream, remote, credentials);
+    suite.expect(authenticated, name);
+    if (!authenticated) return;
+    stream.connected = true;
+    stream.tlsPeerVerified = true;
+    stream.tlsPeerUUID = masterUUID;
+    stream.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    stream.isFixedFile = false;
+    stream.pendingSend = true;
+    neuron.brain = &stream;
+    neuron.isBrain = true;
+    neuron.inheritWorkerExecCarrierForTest(binding, binding.sourceBundleSHA256);
+    neuron.dropWorkerExecCarrierForTest();
+    neuron.holdBrainMachineBindingForTest(binding, stream.ioGeneration);
+    body(neuron, stream);
+    neuron.brain = nullptr;
+    if (!Ring::socketIsClosing(&stream)) ::close(stream.fd);
+  };
+  using Seal = NeuronBase::BundleExecCarrierSeal;
+
+  withBrainMachine("brain_machine_carrier_current_authenticates", [&](auto& neuron, auto& stream) {
+    suite.expect(neuron.brainMachineBindingCurrentForTest(), "brain_machine_binding_current_from_its_master");
+    stream.tlsPeerUUID = neuronUUID;
+    suite.expect(!neuron.brainMachineBindingCurrentForTest(), "brain_machine_binding_requires_its_master_as_peer");
+    stream.tlsPeerUUID = masterUUID;
+    neuron.isBrain = false;
+    ProdigyPreparedBundleInstall install;
+    install.bundleDigest = binding.targetBundleSHA256;
+    suite.expect(!neuron.brainMachineBindingCurrentForTest() &&
+                     neuron.sealBrainMachineBundleExecCarrier(install) == Seal::unbound,
+                 "worker_neuron_never_seals_a_brain_machine_carrier");
+    neuron.isBrain = true;
+  });
+  withBrainMachine("brain_machine_carrier_source_authenticates", [&](auto& neuron, auto&) {
+    neuron.inheritWorkerExecCarrierForTest(binding, binding.targetBundleSHA256);
+    neuron.dropWorkerExecCarrierForTest();
+    suite.expect(!neuron.brainMachineBindingCurrentForTest(), "brain_machine_binding_requires_the_installed_source");
+  });
+  withBrainMachine("brain_machine_carrier_unbound_authenticates", [&](auto& neuron, auto&) {
+    neuron.holdBrainMachineBindingForTest({}, 0);
+    ProdigyPreparedBundleInstall install;
+    install.bundleDigest = binding.targetBundleSHA256;
+    suite.expect(neuron.sealBrainMachineBundleExecCarrier(install) == Seal::unbound && !neuron.workerExecCarrierHeldForTest(),
+                 "brain_machine_without_a_binding_execs_without_a_carrier");
+  });
+  withBrainMachine("brain_machine_carrier_wrong_target_authenticates", [&](auto& neuron, auto&) {
+    ProdigyPreparedBundleInstall install;
+    install.bundleDigest = binding.sourceBundleSHA256;
+    suite.expect(neuron.sealBrainMachineBundleExecCarrier(install) == Seal::refused &&
+                     neuron.brainMachineBindingForTest().empty() && !neuron.workerExecCarrierHeldForTest(),
+                 "brain_machine_refuses_a_carrier_for_another_prepared_target");
+  });
+  withBrainMachine("brain_machine_carrier_unprovable_install_authenticates", [&](auto& neuron, auto&) {
+    // An install that was never prepared cannot prove its predecessor.
+    ProdigyPreparedBundleInstall install;
+    install.bundleDigest = binding.targetBundleSHA256;
+    suite.expect(neuron.sealBrainMachineBundleExecCarrier(install) == Seal::refused &&
+                     neuron.brainMachineBindingForTest().empty() && !neuron.workerExecCarrierHeldForTest(),
+                 "brain_machine_refuses_a_carrier_without_a_provable_predecessor");
+  });
+  for (auto& stream : streams) (void)stream.release();
+}
+
 static void testPromotedMasterRebindsInheritedWorkerCarrier(TestSuite& suite)
 {
   constexpr uint128_t neuronUUID = uint128_t(0x7191);
@@ -3347,6 +3457,13 @@ int main(void)
                    runtimePersistenceUnitGlobalStateRoot.state,
                "runtime_global_state_store_stays_in_test_root");
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
+      std::strcmp(only, "brain-machine-exec-carrier") == 0)
+  {
+    testBrainMachineExecCarrierAuthority(suite);
+    std::printf("BRAIN_MACHINE_EXEC_CARRIER_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? 0 : 1;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "worker-carrier-rebind") == 0)
   {
     testPromotedMasterRebindsInheritedWorkerCarrier(suite);
@@ -3467,6 +3584,7 @@ int main(void)
   testNeuronTransportCredentialPeerProjectionDurabilityAndStreamFence(suite);
   testNeuronStatefulReseedRelayRequiresAuthenticatedAEGISMaster(suite);
   testPromotedMasterRebindsInheritedWorkerCarrier(suite);
+  testBrainMachineExecCarrierAuthority(suite);
   testNeuronTransportCredentialLifecycleProjectionDurabilityAndCandidateFence(suite);
   testPersistentMachineFragmentRegistry(suite);
   testBundleExecPersistsResetRuntimeCoordinator(suite);

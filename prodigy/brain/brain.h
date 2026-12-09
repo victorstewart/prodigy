@@ -36917,15 +36917,58 @@ public:
   bool bundleInstallPreparing = false;
   bool bundleInstallReady = false;
   bool bundleExecEnvironmentReady = false;
+  bool bundleExecCarrierChecked = false;
+  bool bundleExecCarrierSealed = false;
   std::shared_ptr<ProdigyPreparedBundleInstall> bundleExecInstall;
 
   void cancelPreparedBundleExecInstall(const char *reason)
   {
+    if (bundleExecCarrierSealed && thisNeuron) thisNeuron->cancelBrainMachineBundleExecCarrier(reason);
     bundleExecInstall.reset();
     bundleInstallPreparing = false;
     bundleInstallReady = false;
     bundleExecEnvironmentReady = false;
+    bundleExecCarrierChecked = false;
+    bundleExecCarrierSealed = false;
     basics_log("transitionToNewBundle preparation cancelled: %s\n", reason);
+  }
+
+  // Before quiescence, while this process can still refuse the exec: when
+  // this machine's Neuron holds a current master-issued transition binding,
+  // seal the carrier its successor inherits the live wormhole endpoints from.
+  // Returns false when a held binding cannot be sealed; the attempt is then
+  // cancelled and the incumbent keeps serving.
+  bool sealBundleExecCarrier(void)
+  {
+    if (bundleExecCarrierChecked) return true;
+    using Seal = NeuronBase::BundleExecCarrierSeal;
+    const Seal seal = thisNeuron && bundleExecInstall
+        ? thisNeuron->sealBrainMachineBundleExecCarrier(*bundleExecInstall) : Seal::unbound;
+    if (seal == Seal::refused) return false;
+    bundleExecCarrierChecked = true;
+    bundleExecCarrierSealed = seal == Seal::sealed;
+    return true;
+  }
+
+  // After quiescence. A carrier whose authority or endpoints changed since
+  // the seal resumes the unpublished incumbent, which inherits it as source.
+  // A carrier that cannot be passed also keeps the incumbent.
+  void armBundleExecCarrier(bool& publishTarget, int& carrierFD)
+  {
+    publishTarget = true;
+    carrierFD = -1;
+    if (!bundleExecCarrierSealed || !thisNeuron || !bundleExecInstall) return;
+    if (!thisNeuron->brainMachineBundleExecCarrierStillMatches(*bundleExecInstall))
+    {
+      basics_log("transitionToNewBundle carrier authority or endpoints changed; resuming the incumbent\n");
+      publishTarget = false;
+    }
+    carrierFD = thisNeuron->exposeBrainMachineBundleExecCarrier();
+    if (carrierFD < 0)
+    {
+      basics_log("transitionToNewBundle cannot pass the exec carrier; resuming the incumbent\n");
+      publishTarget = false;
+    }
   }
 
   void prepareBundleExecInstall(void)
@@ -37044,6 +37087,11 @@ public:
       }
       bundleExecEnvironmentReady = true;
     }
+    if (!sealBundleExecCarrier())
+    {
+      cancelPreparedBundleExecInstall("cannot seal the bound exec carrier");
+      return;
+    }
     if (!quiescePersistenceForBundleExec())
     {
       queueBundleExecRetry();
@@ -37056,6 +37104,9 @@ public:
       queueBundleExecRetry();
       return;
     }
+    bool publishTarget = true;
+    int carrierFD = -1;
+    armBundleExecCarrier(publishTarget, carrierFD);
 
     String failure = {};
     const String installRoot = bundleExecInstall->sourceRoot;
@@ -37066,8 +37117,12 @@ public:
     Vector<char *> argv = {};
     const bool haveArguments = buildLaunchArgumentsForExec(binaryPathText, argv);
 
-    bool publishSucceeded = prodigyPublishPreparedBundleInstall(*bundleExecInstall, &failure);
-    if (!publishSucceeded)
+    bool publishSucceeded = publishTarget && prodigyPublishPreparedBundleInstall(*bundleExecInstall, &failure);
+    if (!publishTarget)
+    {
+      (void)prodigyDiscardPreparedBundleInstall(*bundleExecInstall, nullptr);
+    }
+    else if (!publishSucceeded)
     {
       if (bundleExecInstall->published &&
           !prodigyRestorePreparedBundleInstall(*bundleExecInstall, &failure))
@@ -37090,7 +37145,7 @@ public:
     for (int fd = 3; fd < maxFD; ++fd)
     {
       if (fd != bundleExecInstall->sourceRootFD &&
-          fd != bundleExecInstall->stageRootFD) close(fd);
+          fd != bundleExecInstall->stageRootFD && fd != carrierFD) close(fd);
     }
 
     if (haveArguments) execv(binaryPathText.c_str(), argv.data());
