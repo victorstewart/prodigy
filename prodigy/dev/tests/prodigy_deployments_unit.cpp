@@ -318,7 +318,7 @@ public:
     (void)deployment;
     progressCount += 1;
     lastProgressMessage = message;
-    progressLog.emplace_back(message.c_str(), message.size());
+    progressLog.emplace_back(reinterpret_cast<const char *>(message.data()), message.size());
   }
 
   void spinApplicationFailed(ApplicationDeployment *deployment, const String& message) override
