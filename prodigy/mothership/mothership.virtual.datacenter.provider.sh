@@ -686,6 +686,41 @@ provider_process()
    esac
 }
 
+# Names the provider that holds the public test boundary, for a provider that
+# could not acquire it.  The owner record is advisory: it never releases the
+# boundary.  A provider killed before its cleanup leaves host routes and NAT
+# rules behind with the lock, so a stale owner is reported, never reclaimed.
+vdc_boundary_owner_summary()
+{
+   [[ "$#" -eq 1 ]] || return 2
+   local lock="$1" owner_runtime="" owner_workspace="" owner_pid="" line=""
+   if [[ ! -f "${lock}/owner" || -L "${lock}/owner" ]]
+   then
+      printf 'owner unrecorded'
+      return 0
+   fi
+   while IFS= read -r line
+   do
+      case "${line}" in
+         runtimeIdentity=*) owner_runtime="${line#runtimeIdentity=}" ;;
+         workspace=*) owner_workspace="${line#workspace=}" ;;
+      esac
+   done < <(head -c 4096 -- "${lock}/owner")
+   if ! [[ "${owner_runtime}" =~ ^[1-9][0-9]*$ && "${owner_workspace}" == /* ]]
+   then
+      printf 'owner record unreadable'
+      return 0
+   fi
+   [[ ! -r "${owner_workspace}/virtual-datacenter.pid" ]] || owner_pid="$(head -c 32 -- "${owner_workspace}/virtual-datacenter.pid")"
+   if provider_process "${owner_pid}" "${owner_workspace}"
+   then
+      printf 'owner runtime=%s workspace=%s provider=%s running' "${owner_runtime}" "${owner_workspace}" "${owner_pid}"
+   else
+      printf 'stale owner runtime=%s workspace=%s: its provider is not running and its boundary needs out-of-band cleanup' \
+         "${owner_runtime}" "${owner_workspace}"
+   fi
+}
+
 runtime_identity_for_workspace()
 {
    local workspace="$1" actual_pid="$2" identity_path="${workspace}/virtual-datacenter.identity" identity=""
@@ -2859,7 +2894,7 @@ cleanup()
    rm -f "${ready_path}" "${seed_runtime_path}" "${runtime_path}" >/dev/null 2>&1 || true
    rm -f -- "${control_socket_path}" >/dev/null 2>&1 || true
    rmdir -- "${control_socket_path%/*}" >/dev/null 2>&1 || true
-   if vdc_owned_resources_absent && { [[ "${boundary_owned}" == 0 ]] || rmdir -- "${boundary_lock}"; }
+   if vdc_owned_resources_absent && { [[ "${boundary_owned}" == 0 ]] || { rm -f -- "${boundary_lock}/owner" && rmdir -- "${boundary_lock}"; }; }
    then
       atomic_write "${cleanup_receipt_path}" "$(vdc_cleanup_receipt_text "${runtime_identity}")\n" || exit 1
    else
@@ -2890,8 +2925,12 @@ then
 if [[ "${fake_boundary}" == 1 ]]; then
    # A second provider shares the host's synthetic prefixes. Reject it before
    # creating a VDC. Only the provider that acquired the boundary can clean it.
-   mkdir -- "${boundary_lock}" || { echo "public test boundary is already owned or unavailable" >&2; failed 1 "$LINENO"; }
+   mkdir -- "${boundary_lock}" || {
+      echo "public test boundary is already owned or unavailable ($(vdc_boundary_owner_summary "${boundary_lock}"))" >&2
+      failed 1 "$LINENO"
+   }
    boundary_owned=1
+   printf 'runtimeIdentity=%s\nworkspace=%s\n' "${runtime_identity}" "${workspace}" > "${boundary_lock}/owner"
 fi
 mkdir -p "${workspace}/boot" "${workspace}/transport-tls" "${filesystem_root}"
 install -d -m 0700 "${control_socket_path%/*}"
