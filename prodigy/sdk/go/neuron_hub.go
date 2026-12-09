@@ -153,6 +153,22 @@ type ResourceDelta struct {
 	GraceSeconds uint32
 }
 
+// StatefulMemberRetirement reports that another member of this container's
+// stateful application is permanently retired: its identity never returns.
+// Restarts, in-place updates and transient disconnects never produce one. A
+// non-zero replacement names the member that took its place; that member's
+// pairings were delivered first.
+type StatefulMemberRetirement struct {
+	Sequence                 uint64
+	ApplicationID            uint16
+	DeploymentID             uint64
+	ContainerUUID            U128
+	Address                  U128
+	ShardGroup               uint32
+	ReplacementContainerUUID U128
+	ReplacementAddress       U128
+}
+
 type MetricPair struct {
 	Key   uint64
 	Value uint64
@@ -205,6 +221,10 @@ const (
 	ContainerTopicRuntimeReady
 )
 
+// Topics 15-36 are not SDK topics (30-36 are Prodigy-internal); HandleFrame
+// rejects them as unsupported.
+const ContainerTopicStatefulMemberRetired ContainerTopic = 37
+
 type Dispatch interface {
 	EndOfDynamicArgs(hub *NeuronHub)
 	BeginShutdown(hub *NeuronHub)
@@ -214,6 +234,16 @@ type Dispatch interface {
 	CredentialsRefresh(hub *NeuronHub, delta CredentialDelta)
 	WormholesRefresh(hub *NeuronHub, payload []byte)
 	MessageFromProdigy(hub *NeuronHub, payload []byte)
+	// StatefulMemberRetired reports that another member of this container's
+	// stateful application is permanently retired; its identity never
+	// returns. Restarts, in-place updates and transient disconnects never
+	// produce one. A non-zero replacement names the member that took its
+	// place; its pairings were delivered first. Return true once durably
+	// applied to auto-acknowledge (HandleFrame then returns the ack among its
+	// outbound frames); return false to acknowledge later with
+	// NeuronHub.AcknowledgeStatefulMemberRetired. Until acknowledged Prodigy
+	// redelivers to each new process incarnation, so apply idempotently.
+	StatefulMemberRetired(hub *NeuronHub, retirement StatefulMemberRetirement) bool
 }
 
 type DispatchBase struct{}
@@ -226,6 +256,9 @@ func (DispatchBase) ResourceDelta(*NeuronHub, ResourceDelta)               {}
 func (DispatchBase) CredentialsRefresh(*NeuronHub, CredentialDelta)        {}
 func (DispatchBase) WormholesRefresh(*NeuronHub, []byte)                   {}
 func (DispatchBase) MessageFromProdigy(*NeuronHub, []byte)                 {}
+
+// StatefulMemberRetired defaults to not acknowledging the retirement.
+func (DispatchBase) StatefulMemberRetired(*NeuronHub, StatefulMemberRetirement) bool { return false }
 
 type NeuronHub struct {
 	FD                        int
@@ -486,6 +519,22 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 	case ContainerTopicWormholesRefresh:
 		hub.Dispatch.WormholesRefresh(hub, cloneBytes(frame.Payload))
 		return outbound, nil
+	case ContainerTopicStatefulMemberRetired:
+		retirement, err := DecodeStatefulMemberRetirementPayload(frame.Payload)
+		if err != nil {
+			return nil, err
+		}
+		if hub.Dispatch.StatefulMemberRetired(hub, retirement) {
+			payload, err := BuildStatefulMemberRetiredAckPayload(retirement)
+			if err != nil {
+				return nil, err
+			}
+			outbound = append(outbound, MessageFrame{
+				Topic:   ContainerTopicStatefulMemberRetired,
+				Payload: payload,
+			})
+		}
+		return outbound, nil
 	default:
 		return nil, fmt.Errorf("prodigy: unsupported topic %d", frame.Topic)
 	}
@@ -537,6 +586,17 @@ func (hub *NeuronHub) AcknowledgeCredentialsRefreshPayload(payload []byte) error
 
 func (hub *NeuronHub) CredentialsRefreshAck() error {
 	return hub.AcknowledgeCredentialsRefresh()
+}
+
+// AcknowledgeStatefulMemberRetired acknowledges a retirement the application
+// has durably applied. Needed only when Dispatch.StatefulMemberRetired
+// returned false.
+func (hub *NeuronHub) AcknowledgeStatefulMemberRetired(retirement StatefulMemberRetirement) error {
+	payload, err := BuildStatefulMemberRetiredAckPayload(retirement)
+	if err != nil {
+		return err
+	}
+	return hub.sendFrame(ContainerTopicStatefulMemberRetired, payload)
 }
 
 func (hub *NeuronHub) sendEmpty(topic ContainerTopic) error {
@@ -776,6 +836,71 @@ func decodeResourceDeltaPayload(payload []byte) (ResourceDelta, error) {
 		return ResourceDelta{}, errors.New("prodigy: trailing bytes in resource delta")
 	}
 	return delta, nil
+}
+
+const (
+	statefulMemberRetirementVersion     = 1
+	statefulMemberRetirementNoticeBytes = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16
+	statefulMemberRetirementAckBytes    = 1 + 8 + 16
+)
+
+// DecodeStatefulMemberRetirementPayload decodes version(1) sequence(8)
+// applicationID(2) deploymentID(8) containerUUID(16) address(16)
+// shardGroup(4) replacementContainerUUID(16) replacementAddress(16).
+func DecodeStatefulMemberRetirementPayload(payload []byte) (StatefulMemberRetirement, error) {
+	if len(payload) != statefulMemberRetirementNoticeBytes {
+		return StatefulMemberRetirement{}, fmt.Errorf("prodigy: stateful member retirement payload length %d", len(payload))
+	}
+	if payload[0] != statefulMemberRetirementVersion {
+		return StatefulMemberRetirement{}, fmt.Errorf("prodigy: unsupported stateful member retirement version %d", payload[0])
+	}
+
+	retirement := StatefulMemberRetirement{
+		Sequence:      binary.LittleEndian.Uint64(payload[1:9]),
+		ApplicationID: binary.LittleEndian.Uint16(payload[9:11]),
+		DeploymentID:  binary.LittleEndian.Uint64(payload[11:19]),
+		ShardGroup:    binary.LittleEndian.Uint32(payload[51:55]),
+	}
+	copy(retirement.ContainerUUID[:], payload[19:35])
+	copy(retirement.Address[:], payload[35:51])
+	copy(retirement.ReplacementContainerUUID[:], payload[55:71])
+	copy(retirement.ReplacementAddress[:], payload[71:87])
+
+	var zero U128
+	if retirement.Sequence == 0 ||
+		retirement.Sequence == ^uint64(0) ||
+		retirement.ApplicationID == 0 ||
+		uint16(retirement.DeploymentID>>48) != retirement.ApplicationID ||
+		retirement.ContainerUUID == zero ||
+		retirement.ReplacementContainerUUID == retirement.ContainerUUID ||
+		(retirement.ReplacementContainerUUID == zero && retirement.ReplacementAddress != zero) {
+		return StatefulMemberRetirement{}, errors.New("prodigy: invalid stateful member retirement")
+	}
+
+	return retirement, nil
+}
+
+// BuildStatefulMemberRetiredAckPayload builds version(1) sequence(8)
+// retiredContainerUUID(16).
+func BuildStatefulMemberRetiredAckPayload(retirement StatefulMemberRetirement) ([]byte, error) {
+	var zero U128
+	if retirement.Sequence == 0 || retirement.Sequence == ^uint64(0) || retirement.ContainerUUID == zero {
+		return nil, errors.New("prodigy: invalid stateful member retirement acknowledgement")
+	}
+
+	payload := make([]byte, statefulMemberRetirementAckBytes)
+	payload[0] = statefulMemberRetirementVersion
+	binary.LittleEndian.PutUint64(payload[1:9], retirement.Sequence)
+	copy(payload[9:], retirement.ContainerUUID[:])
+	return payload, nil
+}
+
+func BuildStatefulMemberRetiredAckFrame(retirement StatefulMemberRetirement) ([]byte, error) {
+	payload, err := BuildStatefulMemberRetiredAckPayload(retirement)
+	if err != nil {
+		return nil, err
+	}
+	return BuildMessageFrame(ContainerTopicStatefulMemberRetired, payload), nil
 }
 
 func decodeAdvertisementPairingPayload(payload []byte) (AdvertisementPairing, error) {

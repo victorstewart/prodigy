@@ -10392,6 +10392,150 @@ static inline bool prodigyLocalTopologySiblingReplayMarkersValid(const Vector<Pr
   return true;
 }
 
+// A stateful member's permanent retirement. Brain records it once, when it
+// destroys a launched member whose UUID will never return, and
+// delivers it to every other member of the same application until each has
+// acknowledged it. The record is master authority state: it is persisted and
+// replicated before delivery, so a promoted master neither drops nor
+// re-mints it. A member present while the record is outstanding is a
+// recipient; one destroyed before acknowledging stops being one.
+constexpr static uint32_t prodigyStatefulMemberRetirementMaximumRecords = 4096;
+constexpr static uint32_t prodigyStatefulMemberRetirementMaximumAcknowledgements = 4096;
+
+class ProdigyStatefulMemberRetirement {
+public:
+  uint64_t sequence = 0;
+  // The master authority generation that first carried this record. Brain
+  // delivers it only once that generation is durable on a Brain quorum.
+  uint64_t recordedGeneration = 0;
+  uint16_t applicationID = 0;
+  uint64_t deploymentID = 0;
+  uint128_t containerUUID = 0;
+  uint128_t address = 0;
+  uint32_t shardGroup = 0;
+  // Zero when the member was removed without a successor. Otherwise
+  // delivery waits until this successor's pairings have been sent.
+  uint128_t replacementContainerUUID = 0;
+  uint128_t replacementAddress = 0;
+  // Sorted, unique recipient container UUIDs that acknowledged the notice.
+  Vector<uint128_t> acknowledgedBy;
+
+  bool operator==(const ProdigyStatefulMemberRetirement& other) const
+  {
+    return sequence == other.sequence && recordedGeneration == other.recordedGeneration &&
+        applicationID == other.applicationID && deploymentID == other.deploymentID &&
+        containerUUID == other.containerUUID && address == other.address && shardGroup == other.shardGroup &&
+        replacementContainerUUID == other.replacementContainerUUID && replacementAddress == other.replacementAddress &&
+        acknowledgedBy == other.acknowledgedBy;
+  }
+  bool operator!=(const ProdigyStatefulMemberRetirement& other) const { return !(*this == other); }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyStatefulMemberRetirement& record)
+{
+  serializer.value8b(record.sequence); serializer.value8b(record.recordedGeneration);
+  serializer.value2b(record.applicationID); serializer.value8b(record.deploymentID);
+  serializer.value16b(record.containerUUID); serializer.value16b(record.address);
+  serializer.value4b(record.shardGroup);
+  serializer.value16b(record.replacementContainerUUID); serializer.value16b(record.replacementAddress);
+  serializer.container(record.acknowledgedBy, prodigyStatefulMemberRetirementMaximumAcknowledgements,
+      [](auto& nested, uint128_t& uuid) { nested.value16b(uuid); });
+}
+
+static inline bool prodigyStatefulMemberRetirementValid(const ProdigyStatefulMemberRetirement& record)
+{
+  if (record.sequence == 0 || record.sequence == UINT64_MAX || record.recordedGeneration == 0 ||
+      record.applicationID == 0 || uint16_t(record.deploymentID >> 48) != record.applicationID ||
+      record.containerUUID == 0 || record.replacementContainerUUID == record.containerUUID ||
+      (record.replacementContainerUUID == 0 && record.replacementAddress != 0) ||
+      record.acknowledgedBy.size() > prodigyStatefulMemberRetirementMaximumAcknowledgements) return false;
+  for (uint32_t index = 0; index < record.acknowledgedBy.size(); ++index)
+  {
+    const uint128_t uuid = record.acknowledgedBy[index];
+    if (uuid == 0 || uuid == record.containerUUID || (index && record.acknowledgedBy[index - 1] >= uuid)) return false;
+  }
+  return true;
+}
+
+// Records are canonical by strictly increasing sequence, every sequence was
+// minted below the durable next sequence, and one member retires once.
+static inline bool prodigyStatefulMemberRetirementsValid(const Vector<ProdigyStatefulMemberRetirement>& records,
+                                                         uint64_t nextSequence)
+{
+  if (records.size() > prodigyStatefulMemberRetirementMaximumRecords || nextSequence == 0) return false;
+  for (uint32_t index = 0; index < records.size(); ++index)
+  {
+    const auto& record = records[index];
+    if (!prodigyStatefulMemberRetirementValid(record) || record.sequence >= nextSequence ||
+        (index && records[index - 1].sequence >= record.sequence)) return false;
+    for (uint32_t earlier = 0; earlier < index; ++earlier)
+      if (records[earlier].containerUUID == record.containerUUID) return false;
+  }
+  return true;
+}
+
+// The notice Neuron forwards to a surviving member, and that member's
+// acknowledgement. Both are fixed little-endian layouts (ProdigyWire) so
+// every SDK decodes them without a serializer.
+constexpr static uint8_t prodigyStatefulMemberRetirementNoticeVersion = 1;
+constexpr static uint32_t prodigyStatefulMemberRetirementNoticeBytes = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16;
+constexpr static uint32_t prodigyStatefulMemberRetirementAckBytes = 1 + 8 + 16;
+
+class ProdigyStatefulMemberRetirementNotice {
+public:
+  uint8_t version = prodigyStatefulMemberRetirementNoticeVersion;
+  uint64_t sequence = 0;
+  uint16_t applicationID = 0;
+  uint64_t deploymentID = 0;
+  uint128_t containerUUID = 0;
+  uint128_t address = 0;
+  uint32_t shardGroup = 0;
+  uint128_t replacementContainerUUID = 0;
+  uint128_t replacementAddress = 0;
+
+  bool operator==(const ProdigyStatefulMemberRetirementNotice&) const = default;
+};
+
+class ProdigyStatefulMemberRetirementAck {
+public:
+  uint8_t version = prodigyStatefulMemberRetirementNoticeVersion;
+  uint64_t sequence = 0;
+  uint128_t containerUUID = 0;
+
+  bool operator==(const ProdigyStatefulMemberRetirementAck&) const = default;
+};
+
+static inline bool prodigyStatefulMemberRetirementNoticeValid(const ProdigyStatefulMemberRetirementNotice& notice)
+{
+  return notice.version == prodigyStatefulMemberRetirementNoticeVersion && notice.sequence != 0 &&
+      notice.sequence != UINT64_MAX && notice.applicationID != 0 &&
+      uint16_t(notice.deploymentID >> 48) == notice.applicationID && notice.containerUUID != 0 &&
+      notice.replacementContainerUUID != notice.containerUUID &&
+      (notice.replacementContainerUUID != 0 || notice.replacementAddress == 0);
+}
+
+static inline bool prodigyStatefulMemberRetirementAckValid(const ProdigyStatefulMemberRetirementAck& ack)
+{
+  return ack.version == prodigyStatefulMemberRetirementNoticeVersion && ack.sequence != 0 &&
+      ack.sequence != UINT64_MAX && ack.containerUUID != 0;
+}
+
+static inline ProdigyStatefulMemberRetirementNotice prodigyStatefulMemberRetirementNoticeFor(
+    const ProdigyStatefulMemberRetirement& record)
+{
+  ProdigyStatefulMemberRetirementNotice notice = {};
+  notice.sequence = record.sequence;
+  notice.applicationID = record.applicationID;
+  notice.deploymentID = record.deploymentID;
+  notice.containerUUID = record.containerUUID;
+  notice.address = record.address;
+  notice.shardGroup = record.shardGroup;
+  notice.replacementContainerUUID = record.replacementContainerUUID;
+  notice.replacementAddress = record.replacementAddress;
+  return notice;
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -10447,6 +10591,10 @@ public:
   // Public enrollment ledger; its one authority root is in the snapshot sidecar.
   Vector<ProdigyTransportCredentialEnrollment> transportCredentialEnrollments;
   Vector<ProdigyTransportCredentialEnrollmentOperation> transportCredentialEnrollmentOperations;
+  // Version-31 tail: durable permanent-retirement notices for stateful
+  // members and the next cluster-wide notice sequence.
+  uint64_t nextStatefulMemberRetirementSequence = 1;
+  Vector<ProdigyStatefulMemberRetirement> statefulMemberRetirements;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -10457,6 +10605,8 @@ public:
         prodigyDeploymentPlacementPoliciesEqual(deploymentPlacementPolicies, other.deploymentPlacementPolicies) == false ||
         machineFragmentAssignments != other.machineFragmentAssignments ||
         statelessAutoscaleStates.size() != other.statelessAutoscaleStates.size() ||
+        nextStatefulMemberRetirementSequence != other.nextStatefulMemberRetirementSequence ||
+        statefulMemberRetirements != other.statefulMemberRetirements ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -11671,14 +11821,20 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // stays v30.
   //
   // Version 32 is cumulative through v31 and appends the stateless autoscale
-  // states (autoscaled base/surge targets and surge-promotion clocks) as the
-  // final slot. A writer emits v32 only when that slot is non-empty, so a
-  // record without stateless autoscale state keeps its v30/v31 bytes. A
-  // pre-v32 binary cannot read v32 and fails closed.
-  constexpr uint64_t explicitVersion = 32;
+  // states (autoscaled base/surge targets and surge-promotion clocks). A
+  // writer emits v32 only when that slot is non-empty, so a record without
+  // stateless autoscale state keeps its v30/v31 bytes. A pre-v32 binary
+  // cannot read v32 and fails closed.
+  //
+  // Version 33 is cumulative through v32 and appends the stateful member
+  // retirement tail: the next notice sequence and the outstanding notices.
+  // A writer emits it only when that tail is not empty, so a record without
+  // retirements keeps its earlier bytes. A pre-v33 binary fails closed on it.
+  constexpr uint64_t explicitVersion = 33;
   constexpr uint64_t singleClusterVersion = 30;
   constexpr uint64_t statefulInPlaceUpdateVersion = 31;
   constexpr uint64_t statelessAutoscaleVersion = 32;
+  constexpr uint64_t statefulMemberRetirementVersion = 33;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -11713,6 +11869,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasWorkerBundleCommitProof = false;
   bool hasStatelessAutoscaleStates = false;
   bool hasStatefulInPlaceUpdates = false;
+  bool hasStatefulMemberRetirements = false;
 
   // Slot presence for every explicit version >= 8 (and the reader's view of
   // every explicit version). Retired multi-cluster slots exist only before v30.
@@ -11749,6 +11906,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasWorkerBundleCommitProof = layoutVersion >= 29;
     hasStatefulInPlaceUpdates = layoutVersion >= statefulInPlaceUpdateVersion;
     hasStatelessAutoscaleStates = layoutVersion >= statelessAutoscaleVersion;
+    hasStatefulMemberRetirements = layoutVersion >= statefulMemberRetirementVersion;
   };
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -11773,6 +11931,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     const bool workerBundleTransitionPresent =
         !state.updateSelf.workerBundleTransition.empty() || !state.updateSelf.bootstrapCheckpointSHA256.empty() ||
         !state.updateSelf.workerRetirementAuthorizedMachineUUIDs.empty();
+    const bool statefulMemberRetirementTailPresent =
+        !state.statefulMemberRetirements.empty() || state.nextStatefulMemberRetirementSequence != 1;
     const bool needsVersionEightTail =
         state.updateSelfFollowerConcurrency != 0 ||
         !state.transportCredentialEnrollments.empty() || !state.transportCredentialEnrollmentOperations.empty() ||
@@ -11784,6 +11944,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (statefulMemberRetirementTailPresent)
+    {
+      version = statefulMemberRetirementVersion;
       applyVersionLayout(version);
     }
     else if (!state.statelessAutoscaleStates.empty())
@@ -12164,6 +12329,23 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     state.statelessAutoscaleStates.clear();
+  }
+  if (hasStatefulMemberRetirements)
+  {
+    serializer.value8b(state.nextStatefulMemberRetirementSequence);
+    serializer.container(state.statefulMemberRetirements, prodigyStatefulMemberRetirementMaximumRecords,
+        [](auto& nested, ProdigyStatefulMemberRetirement& record) { nested.object(record); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if (!prodigyStatefulMemberRetirementsValid(state.statefulMemberRetirements, state.nextStatefulMemberRetirementSequence))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.nextStatefulMemberRetirementSequence = 1;
+    state.statefulMemberRetirements.clear();
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {

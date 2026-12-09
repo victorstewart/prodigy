@@ -3,7 +3,7 @@
    "wireSeries": "WIRE_V1",
    "wireProtocolVersion": 1,
    "fixtureManifestVersion": 1,
-   "fixtureCorpusVersion": 1,
+   "fixtureCorpusVersion": 2,
    "containerParametersMagic": "PRDPAR01",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",

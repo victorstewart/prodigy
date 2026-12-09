@@ -276,6 +276,7 @@ Topic values:
 - `10`: `statistics`
 - `11`: `resourceDeltaAck`
 - `12`: `credentialsRefresh`
+- `37`: `statefulMemberRetired` (topics `30` through `36` are Prodigy-internal and SDK parsing rejects them)
 
 Inbound semantics for the shared frame handler:
 
@@ -334,6 +335,12 @@ Inbound semantics for the shared frame handler:
   - ack behavior: if the SDK offers auto-ack policy, it may queue an empty outbound `credentialsRefresh` frame after a successful non-resumption callback; Prodigy uses this ACK to mark non-resumption TLS identity generations fresh for that container
   - typed ack behavior: `CredentialApplyAck` reports `TlsIdentity` generation success or rejection and may also include per-wormhole resumption results
   - resumption ack behavior: legacy resumption-only ACKs may still carry `TlsResumptionApplyAck` with only per-wormhole resumption results
+- `statefulMemberRetired`
+  - inbound payload: packed retirement notice (87 bytes); any notice failing the [`WIRE.md`](./WIRE.md#validation-requirements) rules is a protocol error and never reaches the application
+  - meaning: another member of this container's stateful application is permanently retired; its identity never returns. Restarts, in-place updates and transient disconnects never produce one. A non-zero replacement names the member that took its place; its pairings were delivered first
+  - handler behavior: decode and notify the stateful-member-retired callback, which returns whether the retirement is durably applied
+  - ack behavior: when the callback returns true the handler emits the 25-byte `statefulMemberRetired` acknowledgement among its automatic responses; when it returns false (or no callback is installed) nothing is emitted and the application acknowledges later through the SDK's explicit ack helper
+  - redelivery: until acknowledged, Prodigy redelivers the notice to each new process incarnation, so applications must apply it idempotently
 
 ## Control Payloads
 
@@ -401,6 +408,37 @@ Field order:
 - opaque payload
 - SDKs should not impose a second schema on it
 
+### `statefulMemberRetired`
+
+Neuron -> container field order:
+
+1. `version: u8` (currently `1`)
+2. `sequence: u64`
+3. `application_id: u16`
+4. `deployment_id: u64`
+5. `container_uuid: u128`
+6. `address: u128`
+7. `shard_group: u32`
+8. `replacement_container_uuid: u128`
+9. `replacement_address: u128`
+
+Container -> neuron acknowledgement field order:
+
+1. `version: u8` (currently `1`)
+2. `sequence: u64`
+3. `container_uuid: u128` (the retired member's UUID from the notice)
+
+SDK surface:
+
+| Language | Record | Callback | Decode | Ack payload / frame | Explicit ack |
+| --- | --- | --- | --- | --- | --- |
+| C | `prodigy_stateful_member_retirement` | `callbacks.stateful_member_retired` (returns `uint8_t`) | `prodigy_decode_stateful_member_retirement_payload` | `prodigy_build_stateful_member_retired_ack_payload` / `_frame` | `prodigy_neuron_hub_acknowledge_stateful_member_retired` |
+| C++ | `StatefulMemberRetirement` | `Dispatch::statefulMemberRetired` | `decodeStatefulMemberRetirementPayload` | `buildStatefulMemberRetiredAckPayload` | `NeuronHub::queueStatefulMemberRetiredAck` |
+| Rust | `StatefulMemberRetirement` | `Dispatch::stateful_member_retired` | `decode_stateful_member_retirement_payload` | `build_stateful_member_retired_ack_payload` / `_frame` | `NeuronHub::queue_stateful_member_retired_ack`, `acknowledge_stateful_member_retired` |
+| Go | `StatefulMemberRetirement` | `Dispatch.StatefulMemberRetired` | `DecodeStatefulMemberRetirementPayload` | `BuildStatefulMemberRetiredAckPayload` / `Frame` | `NeuronHub.AcknowledgeStatefulMemberRetired` |
+| Python | `StatefulMemberRetirement` | `NeuronHubDispatch.stateful_member_retired` | `decode_stateful_member_retirement_payload` | `build_stateful_member_retired_ack_payload` / `_frame` | `NeuronHub.acknowledge_stateful_member_retired` |
+| TypeScript | `StatefulMemberRetirement` | `NeuronHubDispatch.statefulMemberRetired` | `decodeStatefulMemberRetirementPayload` | `buildStatefulMemberRetiredAckPayload` / `Frame` | `NeuronHub.acknowledgeStatefulMemberRetired` |
+
 ## Implementation Recipe
 
 This is the intended order for a clean-room SDK implementation.
@@ -418,10 +456,12 @@ This is the intended order for a clean-room SDK implementation.
    - `statistics`
    - `resourceDeltaAck`
    - empty `credentialsRefresh` ack
+   - `statefulMemberRetired` ack
 7. Seed local pairing state from startup pairings before processing live pairing updates.
 8. Treat automatic responses as a separate output stream from the parser:
    - `ping` echo
    - optional auto-queued acks
+   - `statefulMemberRetired` acks for retirements the callback reported as applied
 9. Add examples that show:
    - borrowed transport integration
    - startup-seeded pairings
@@ -533,7 +573,7 @@ An SDK implementation is conformant when it can:
 - handle all current control topics with the semantics in this file
 - maintain cached `datacenter_unique_tag` state from bootstrap and live updates
 - publish `healthy`, `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, typed `CredentialApplyAck` frames, and legacy typed resumption ACK frames when needed
-- decode packed pairing, resource, and credential payloads
+- decode packed pairing, resource, credential, and `statefulMemberRetired` payloads, and acknowledge retirements automatically or explicitly
 - reject removed compatibility payloads in the in-tree contract
 - if it implements Aegis support, match the pairing-hash, TFO, frame, and encrypt/decrypt rules above
 - pass the shared fixture corpus and the mesh example smoke path for that language

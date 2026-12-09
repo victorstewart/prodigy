@@ -276,6 +276,138 @@ function testFrameSizeLimit(parameters: sdk.ContainerParameters): void
    assert.deepEqual(frames[0]?.payload, Buffer.from("hello", "ascii"))
 }
 
+function u128LE(value: bigint): Buffer
+{
+   const bytes = Buffer.alloc(16)
+   bytes.writeBigUInt64LE(value & 0xffffffffffffffffn, 0)
+   bytes.writeBigUInt64LE(value >> 64n, 8)
+   return bytes
+}
+
+function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
+{
+   const payload = fixtureBytes("payload.stateful_member_retired.notice.bin")
+   const noticeFrame = fixtureBytes("frame.stateful_member_retired.notice.bin")
+   const ackPayload = fixtureBytes("payload.stateful_member_retired_ack.notice.bin")
+   const ackFrame = fixtureBytes("frame.stateful_member_retired_ack.notice.bin")
+
+   const retirement = sdk.decodeStatefulMemberRetirementPayload(payload)
+   assert.equal(retirement.sequence, 7n)
+   assert.equal(retirement.applicationId, 0x1234)
+   assert.equal(retirement.deploymentId, (0x1234n << 48n) | 9n)
+   assert.deepEqual(Buffer.from(retirement.containerUuid.bytes), u128LE((0xaan << 64n) | 0x11n))
+   assert.deepEqual(Buffer.from(retirement.address.bytes), u128LE((0xfd00n << 112n) | 0x22n))
+   assert.equal(retirement.shardGroup, 3)
+   assert.deepEqual(Buffer.from(retirement.replacementContainerUuid.bytes), u128LE((0xbbn << 64n) | 0x33n))
+   assert.deepEqual(Buffer.from(retirement.replacementAddress.bytes), u128LE((0xfd00n << 112n) | 0x44n))
+   assert.deepEqual(sdk.buildStatefulMemberRetiredAckPayload(retirement), ackPayload)
+   assert.deepEqual(sdk.buildStatefulMemberRetiredAckFrame(retirement), ackFrame)
+
+   const parsedNotice = sdk.parseMessageFrame(noticeFrame)
+   assert.equal(parsedNotice.topic, sdk.ContainerTopic.StatefulMemberRetired)
+   assert.equal(sdk.ContainerTopic.StatefulMemberRetired, 37)
+   assert.deepEqual(parsedNotice.payload, payload)
+
+   // Topic 30 is Prodigy-internal and stays rejected; 37 parses.
+   const topic30 = Buffer.from(sdk.buildMessageFrame(sdk.ContainerTopic.Ping))
+   topic30.writeUInt16LE(30, 4)
+   assert.throws(() => sdk.parseMessageFrame(topic30), sdk.ProtocolError)
+   assert.throws(() => new sdk.FrameDecoder().feed(topic30), sdk.ProtocolError)
+
+   // Rejections: wrong length, wrong version, deployment application mismatch,
+   // zero sequence, zero container, replacement equal to retired, and a
+   // replacement address without a replacement container.
+   const mutated = (mutate: (bytes: Buffer) => void): Buffer => {
+      const bytes = Buffer.from(payload)
+      mutate(bytes)
+      return bytes
+   }
+   const rejects: Buffer[] = [
+      payload.subarray(0, payload.length - 1),
+      Buffer.concat([payload, Buffer.from([0])]),
+      mutated((bytes) => { bytes[0] = 2 }),
+      mutated((bytes) => { bytes.writeUInt16LE(0x1235, 17) }),
+      mutated((bytes) => { bytes.writeBigUInt64LE(0n, 1) }),
+      mutated((bytes) => { bytes.writeBigUInt64LE(0xffffffffffffffffn, 1) }),
+      mutated((bytes) => { bytes.fill(0, 19, 35) }),
+      mutated((bytes) => { bytes.copy(bytes, 55, 19, 35) }),
+      mutated((bytes) => { bytes.fill(0, 55, 71) }),
+   ]
+   for (const bad of rejects)
+   {
+      assert.throws(() => sdk.decodeStatefulMemberRetirementPayload(bad), sdk.ProtocolError)
+   }
+   // A retirement without a replacement is valid.
+   const noReplacement = sdk.decodeStatefulMemberRetirementPayload(mutated((bytes) => { bytes.fill(0, 55, 87) }))
+   assert.equal(noReplacement.replacementContainerUuid.bytes.every((byte) => byte === 0), true)
+   assert.throws(() => sdk.buildStatefulMemberRetiredAckPayload({ ...retirement, sequence: 0n }), RangeError)
+   assert.throws(() => sdk.buildStatefulMemberRetiredAckPayload({ ...retirement, containerUuid: new sdk.U128(new Uint8Array(16)) }), RangeError)
+
+   class RetirementDispatch extends sdk.NeuronHubDispatch
+   {
+      applied: sdk.StatefulMemberRetirement[] = []
+      private readonly acknowledge: boolean
+
+      constructor(acknowledge: boolean)
+      {
+         super()
+         this.acknowledge = acknowledge
+      }
+
+      override statefulMemberRetired(_hub: sdk.NeuronHub, value: sdk.StatefulMemberRetirement): boolean
+      {
+         this.applied.push(value)
+         return this.acknowledge
+      }
+   }
+
+   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-retirement-"))
+   try
+   {
+      const nullFD = fs.openSync("/dev/null", "r")
+      try
+      {
+         // Returning true auto-emits the acknowledgement.
+         const autoDispatch = new RetirementDispatch(true)
+         const autoHub = sdk.NeuronHub.borrowedTransport(autoDispatch, parameters, nullFD)
+         const autoOutbound = autoHub.handleFrame(parsedNotice)
+         assert.equal(autoOutbound.length, 1)
+         assert.deepEqual(sdk.buildMessageFrame(autoOutbound[0]!.topic, autoOutbound[0]!.payload), ackFrame)
+         assert.deepEqual(autoDispatch.applied, [retirement])
+
+         // Malformed notices are protocol errors before dispatch.
+         assert.throws(() => autoHub.handleFrame({ topic: sdk.ContainerTopic.StatefulMemberRetired, payload: rejects[2]! }), sdk.ProtocolError)
+         assert.equal(autoDispatch.applied.length, 1)
+      }
+      finally
+      {
+         fs.closeSync(nullFD)
+      }
+
+      // Returning false emits nothing; the explicit acknowledgement writes the ack frame.
+      const ackPath = path.join(directory, "ack")
+      const ackFD = fs.openSync(ackPath, "w")
+      try
+      {
+         const manualDispatch = new RetirementDispatch(false)
+         const manualHub = sdk.NeuronHub.borrowedTransport(manualDispatch, parameters, ackFD)
+         assert.deepEqual(manualHub.handleFrame(parsedNotice), [])
+         assert.deepEqual(manualDispatch.applied, [retirement])
+         assert.deepEqual(new sdk.DefaultDispatch().statefulMemberRetired(manualHub, retirement), false)
+         manualHub.acknowledgeStatefulMemberRetired(manualDispatch.applied[0]!)
+      }
+      finally
+      {
+         fs.closeSync(ackFD)
+      }
+      assert.deepEqual(fs.readFileSync(ackPath), ackFrame)
+   }
+   finally
+   {
+      fs.rmSync(directory, { recursive: true, force: true })
+   }
+}
+
 async function main(): Promise<void>
 {
    const bundle = sdk.decodeCredentialBundle(fixtureBytes("startup.credential_bundle.full.bin"))
@@ -341,6 +473,7 @@ async function main(): Promise<void>
    assert.equal(decoded.length, 1)
    testCollectionLimits()
    testFrameSizeLimit(parameters)
+   testStatefulMemberRetired(parameters)
    class Dispatch extends sdk.NeuronHubDispatch
    {
       wormholesPayloads: Buffer[] = []

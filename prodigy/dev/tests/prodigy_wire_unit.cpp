@@ -1279,6 +1279,112 @@ static void testContainerInPlaceRootsOnBtrfs(TestSuite& suite, const char *fixtu
                "inplace_btrfs_root_keeps_its_identity_across_a_rename");
 }
 
+static ProdigyStatefulMemberRetirementNotice statefulMemberRetirementNoticeFixture(void)
+{
+  ProdigyStatefulMemberRetirementNotice notice = {};
+  notice.sequence = 7;
+  notice.applicationID = 0x1234;
+  notice.deploymentID = (uint64_t(0x1234) << 48) | 9;
+  notice.containerUUID = (uint128_t(0xAA) << 64) | 0x11;
+  notice.address = (uint128_t(0xFD00) << 112) | 0x22;
+  notice.shardGroup = 3;
+  notice.replacementContainerUUID = (uint128_t(0xBB) << 64) | 0x33;
+  notice.replacementAddress = (uint128_t(0xFD00) << 112) | 0x44;
+  return notice;
+}
+
+// The retirement notice and ack are fixed little-endian layouts. Every
+// direction's ingress accepts exactly the layout and rejects anything else.
+static void testStatefulMemberRetirementWire(TestSuite& suite)
+{
+  using namespace ProdigyIngressValidation;
+  static_assert(uint16_t(NeuronTopic::statefulMemberRetired) == 82);
+  static_assert(uint16_t(ContainerTopic::statefulMemberRetired) == 37);
+  static_assert(prodigyStatefulMemberRetirementNoticeBytes == 87);
+  static_assert(prodigyStatefulMemberRetirementAckBytes == 25);
+
+  const ProdigyStatefulMemberRetirementNotice notice = statefulMemberRetirementNoticeFixture();
+  String payload;
+  suite.expect(ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, notice) &&
+               payload.size() == 87, "member_retirement_notice_serializes_fixed_layout");
+  const uint8_t *bytes = reinterpret_cast<const uint8_t *>(payload.data());
+  uint64_t sequence = 0;
+  memcpy(&sequence, bytes + 1, 8);
+  suite.expect(bytes[0] == 1 && sequence == 7 && bytes[9] == 0x34 && bytes[10] == 0x12,
+               "member_retirement_notice_is_little_endian_version_sequence_application");
+  ProdigyStatefulMemberRetirementNotice decoded = {};
+  suite.expect(ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(bytes, payload.size(), decoded) &&
+               decoded == notice, "member_retirement_notice_round_trips");
+  suite.expect(!ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(bytes, payload.size() - 1, decoded),
+               "member_retirement_notice_rejects_short_payload");
+  // Every SDK decodes the shared fixture built from these same values.
+  String digest;
+  suite.expect(prodigyComputeSHA256Hex(payload, digest) &&
+                   digest.equals("e68ecb014bf169464a1126878e69ff7719a542acfe42b6d222b53fb99bb6999d"_ctv),
+               "member_retirement_notice_matches_sdk_fixture_bytes");
+
+  ProdigyStatefulMemberRetirementNotice invalid = notice;
+  invalid.deploymentID = (uint64_t(0x4321) << 48) | 9;
+  suite.expect(!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, invalid),
+               "member_retirement_notice_binds_deployment_to_application");
+  invalid = notice;
+  invalid.replacementContainerUUID = notice.containerUUID;
+  suite.expect(!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, invalid),
+               "member_retirement_notice_rejects_self_replacement");
+  invalid = notice;
+  invalid.replacementContainerUUID = 0;
+  suite.expect(!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, invalid),
+               "member_retirement_notice_rejects_replacement_address_without_member");
+
+  ProdigyStatefulMemberRetirementAck ack = {};
+  ack.sequence = 7;
+  ack.containerUUID = notice.containerUUID;
+  String ackPayload;
+  ProdigyStatefulMemberRetirementAck decodedAck = {};
+  suite.expect(ProdigyWire::serializeStatefulMemberRetirementAckPayload(ackPayload, ack) && ackPayload.size() == 25 &&
+               ProdigyWire::deserializeStatefulMemberRetirementAckPayload(
+                   reinterpret_cast<const uint8_t *>(ackPayload.data()), ackPayload.size(), decodedAck) &&
+               decodedAck == ack, "member_retirement_ack_round_trips");
+  suite.expect(prodigyComputeSHA256Hex(ackPayload, digest) &&
+                   digest.equals("0f970a26ccb3a9ab33dd6286e775f07e82f523e3cbde416c533621fe79d64941"_ctv),
+               "member_retirement_ack_matches_sdk_fixture_bytes");
+
+  ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, notice);
+  String frame;
+  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(5), payload);
+  auto *message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+               "member_retirement_brain_to_neuron_frame_accepted");
+  frame.clear();
+  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(0), payload);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+               "member_retirement_brain_to_neuron_requires_recipient");
+  frame.clear();
+  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(5), ackPayload);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+               "member_retirement_neuron_to_brain_ack_accepted");
+  frame.clear();
+  Message::construct(frame, NeuronTopic::statefulMemberRetired, uint128_t(5), payload);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(!validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+               "member_retirement_neuron_to_brain_rejects_oversized_payload");
+
+  frame.clear();
+  suite.expect(ProdigyWire::constructPackedFrame(frame, ContainerTopic::statefulMemberRetired, payload), "notice_frame");
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateContainerPayloadForHub(message->topic, message->args, message->terminal()) &&
+               !validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()),
+               "member_retirement_notice_only_flows_neuron_to_container");
+  frame.clear();
+  suite.expect(ProdigyWire::constructPackedFrame(frame, ContainerTopic::statefulMemberRetired, ackPayload), "ack_frame");
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+               !validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+               "member_retirement_ack_only_flows_container_to_neuron");
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite;
@@ -1287,6 +1393,7 @@ int main(int argc, char **argv)
     testContainerInPlaceRootsOnBtrfs(suite, argv[1]);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  testStatefulMemberRetirementWire(suite);
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);

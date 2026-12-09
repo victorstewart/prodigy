@@ -1817,6 +1817,12 @@ if (PROJECT_ENABLE_TESTS)
    set_tests_properties(prodigy_source_regression_contract PROPERTIES TIMEOUT 60)
 
    add_test(
+      NAME prodigy_stateful_member_identity_contract
+      COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_stateful_member_identity_contract.py
+   )
+   set_tests_properties(prodigy_stateful_member_identity_contract PROPERTIES TIMEOUT 30)
+
+   add_test(
       NAME prodigy_dev_serial_upgrade_runtime_qualification_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_serial_upgrade_runtime_qualification_unit.sh
               ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_serial_upgrade_runtime_qualification.sh

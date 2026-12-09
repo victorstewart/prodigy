@@ -865,6 +865,12 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
       }
     case NeuronTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case NeuronTopic::statefulMemberRetired:
+      {
+        uint128_t recipientUUID = 0;
+        return extractFixed(cursor, terminal, recipientUUID) && recipientUUID != 0 &&
+            consumeVariableBounded(cursor, terminal, prodigyStatefulMemberRetirementAckBytes) && cursor == terminal;
+      }
     case NeuronTopic::statefulStoreReceipt:
     case NeuronTopic::statefulStoreProofRecovery:
     case NeuronTopic::nametagSourceBaseline:
@@ -1218,6 +1224,12 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         uint128_t containerUUID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
             consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
+      }
+    case NeuronTopic::statefulMemberRetired:
+      {
+        uint128_t recipientUUID = 0;
+        return extractFixed(cursor, terminal, recipientUUID) && recipientUUID != 0 &&
+            consumeVariableBounded(cursor, terminal, prodigyStatefulMemberRetirementNoticeBytes) && cursor == terminal;
       }
     // Retired cross-cluster stateful data authority and three-site Nametag
     // qualification. The slots stay reserved; every payload is rejected.
@@ -1599,6 +1611,11 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
   {
     case ContainerTopic::statefulStoreReseed:
       return consumeVariableBounded(cursor, terminal, 128) && cursor == terminal;
+    case ContainerTopic::statefulMemberRetired:
+      {
+        ProdigyStatefulMemberRetirementAck ack = {};
+        return ProdigyWire::deserializeStatefulMemberRetirementAckPayload(args, uint64_t(terminal - args), ack);
+      }
     // Retired cross-cluster stateful data authority and three-site Nametag
     // qualification. The slots stay reserved; every payload is rejected.
     case ContainerTopic::reserved19:
@@ -1721,6 +1738,11 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
     case ContainerTopic::app6GracefulDrain:
       return terminal - cursor == 2 && cursor[0] == 1 && (cursor[1] == 2 || cursor[1] == 3);
+    case ContainerTopic::statefulMemberRetired:
+      {
+        ProdigyStatefulMemberRetirementNotice notice = {};
+        return ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(args, uint64_t(terminal - args), notice);
+      }
     case ContainerTopic::none:
     case ContainerTopic::ping:
     case ContainerTopic::pong:

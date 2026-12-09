@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 from pathlib import Path
 import socket
@@ -309,6 +310,118 @@ def test_frame_size_limit() -> None:
       writer.close()
 
 
+def _u128_le(value: int) -> bytes:
+   return value.to_bytes(16, "little")
+
+
+def test_stateful_member_retired(params: prodigy.ContainerParameters) -> None:
+   payload = fixture_bytes("payload.stateful_member_retired.notice.bin")
+   notice_frame = fixture_bytes("frame.stateful_member_retired.notice.bin")
+   ack_payload = fixture_bytes("payload.stateful_member_retired_ack.notice.bin")
+   ack_frame = fixture_bytes("frame.stateful_member_retired_ack.notice.bin")
+
+   retirement = prodigy.decode_stateful_member_retirement_payload(payload)
+   assert retirement == prodigy.StatefulMemberRetirement(
+      sequence=7,
+      application_id=0x1234,
+      deployment_id=(0x1234 << 48) | 9,
+      container_uuid=prodigy.U128(_u128_le((0xAA << 64) | 0x11)),
+      address=prodigy.U128(_u128_le((0xFD00 << 112) | 0x22)),
+      shard_group=3,
+      replacement_container_uuid=prodigy.U128(_u128_le((0xBB << 64) | 0x33)),
+      replacement_address=prodigy.U128(_u128_le((0xFD00 << 112) | 0x44)),
+   )
+   assert prodigy.build_stateful_member_retired_ack_payload(retirement) == ack_payload
+   assert prodigy.build_stateful_member_retired_ack_frame(retirement) == ack_frame
+
+   notice = prodigy.parse_message_frame(notice_frame)
+   assert notice.topic == prodigy.ContainerTopic.STATEFUL_MEMBER_RETIRED == 37
+   assert notice.payload == payload
+
+   # Topic 30 is Prodigy-internal and stays rejected; 37 parses.
+   topic30 = bytearray(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+   topic30[4:6] = (30).to_bytes(2, "little")
+   _expect_protocol_error(prodigy.parse_message_frame, bytes(topic30), "topic 30")
+   _expect_protocol_error(prodigy.FrameDecoder().feed, bytes(topic30), "decoder topic 30")
+
+   def mutated(offset: int, value: bytes) -> bytes:
+      out = bytearray(payload)
+      out[offset : offset + len(value)] = value
+      return bytes(out)
+
+   wrong_version = mutated(0, b"\x02")
+   rejects = {
+      "short": payload[:-1],
+      "long": payload + b"\x00",
+      "version": wrong_version,
+      "deployment application": mutated(17, (0x1235).to_bytes(2, "little")),
+      "zero sequence": mutated(1, bytes(8)),
+      "max sequence": mutated(1, b"\xff" * 8),
+      "zero container": mutated(19, bytes(16)),
+      "replacement equals retired": mutated(55, payload[19:35]),
+      "address without replacement": mutated(55, bytes(16)),
+   }
+   for label, bad in rejects.items():
+      _expect_protocol_error(prodigy.decode_stateful_member_retirement_payload, bad, label)
+   no_replacement = prodigy.decode_stateful_member_retirement_payload(mutated(55, bytes(32)))
+   assert no_replacement.replacement_container_uuid.bytes == bytes(16)
+   for invalid in (
+      dataclasses.replace(retirement, sequence=0),
+      dataclasses.replace(retirement, container_uuid=prodigy.U128(bytes(16))),
+   ):
+      try:
+         prodigy.build_stateful_member_retired_ack_payload(invalid)
+      except ValueError:
+         pass
+      else:
+         raise AssertionError("ack build accepted an invalid retirement")
+
+   class Dispatch(prodigy.NeuronHubDispatch):
+      def __init__(self, acknowledge: bool) -> None:
+         self.acknowledge = acknowledge
+         self.applied: list[prodigy.StatefulMemberRetirement] = []
+
+      def begin_shutdown(self, hub: prodigy.NeuronHub) -> None:
+         del hub
+
+      def stateful_member_retired(self, hub: prodigy.NeuronHub, value: prodigy.StatefulMemberRetirement) -> bool:
+         del hub
+         self.applied.append(value)
+         return self.acknowledge
+
+   # Returning True auto-emits the acknowledgement.
+   null_fd = os.open(os.devnull, os.O_RDONLY)
+   try:
+      auto = Dispatch(True)
+      hub = prodigy.NeuronHub.borrowed_transport(auto, params, fd=null_fd)
+      outbound = hub.handle_frame(notice)
+      assert [prodigy.build_message_frame(frame.topic, frame.payload) for frame in outbound] == [ack_frame]
+      assert auto.applied == [retirement]
+      _expect_protocol_error(
+         lambda data: hub.handle_frame(prodigy.MessageFrame(prodigy.ContainerTopic.STATEFUL_MEMBER_RETIRED, data)),
+         wrong_version,
+         "hub wrong version",
+      )
+      assert auto.applied == [retirement]
+   finally:
+      os.close(null_fd)
+
+   # Returning False emits nothing; the explicit acknowledgement sends the ack frame.
+   left, right = socket.socketpair()
+   try:
+      manual = Dispatch(False)
+      hub = prodigy.NeuronHub.borrowed_transport(manual, params, fd=left.fileno())
+      assert hub.handle_frame(notice) == []
+      assert manual.applied == [retirement]
+      assert prodigy.DefaultDispatch().stateful_member_retired(hub, retirement) is False
+      hub.acknowledge_stateful_member_retired(manual.applied[0])
+      right.settimeout(1.0)
+      assert right.recv(len(ack_frame) + 16) == ack_frame
+   finally:
+      left.close()
+      right.close()
+
+
 def test_aegis_vectors() -> None:
    session = prodigy.AegisSession.from_subscription(demo_subscription_pairing())
    assert session.pairing_hash().to_bytes(8, "little") == fixture_bytes("aegis.hash.demo.bin")
@@ -373,6 +486,7 @@ def main() -> None:
    test_frame_helpers(params)
    test_collection_limits()
    test_frame_size_limit()
+   test_stateful_member_retired(params)
    test_aegis_vectors()
    asyncio.run(test_reactor(params))
    print("python prodigy-sdk tests passed")

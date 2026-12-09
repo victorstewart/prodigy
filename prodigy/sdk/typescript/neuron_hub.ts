@@ -140,6 +140,22 @@ export interface ResourceDelta
    graceSeconds: number
 }
 
+// Another member of this container's stateful application is permanently
+// retired: its identity never returns. Restarts, in-place updates and transient
+// disconnects never produce one. A non-zero replacement names the member that
+// took its place; that member's pairings were delivered first.
+export interface StatefulMemberRetirement
+{
+   sequence: bigint
+   applicationId: number
+   deploymentId: bigint
+   containerUuid: U128
+   address: U128
+   shardGroup: number
+   replacementContainerUuid: U128
+   replacementAddress: U128
+}
+
 export interface MetricPair
 {
    key: bigint
@@ -348,7 +364,9 @@ export const ContainerTopic =
    ResourceDeltaAck: 11,
    CredentialsRefresh: 12,
    WormholesRefresh: 13,
-   RuntimeReady: 14
+   RuntimeReady: 14,
+   // 15-36 are not SDK topics (30-36 are Prodigy-internal); parsing rejects them.
+   StatefulMemberRetired: 37
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -378,6 +396,7 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.CredentialsRefresh:
       case ContainerTopic.WormholesRefresh:
       case ContainerTopic.RuntimeReady:
+      case ContainerTopic.StatefulMemberRetired:
       {
          return value
       }
@@ -986,6 +1005,81 @@ export function buildCredentialsRefreshAckFrame(payload: Uint8Array = Buffer.all
    return buildMessageFrame(ContainerTopic.CredentialsRefresh, payload)
 }
 
+const STATEFUL_MEMBER_RETIREMENT_VERSION = 1
+const STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16
+const U64_MAX = 0xffffffffffffffffn
+
+function isZeroU128(value: U128): boolean
+{
+   return value.bytes.every((byte) => byte === 0)
+}
+
+function sameU128(left: U128, right: U128): boolean
+{
+   return Buffer.from(left.bytes).equals(Buffer.from(right.bytes))
+}
+
+// version(1) sequence(8) applicationID(2) deploymentID(8) containerUUID(16)
+// address(16) shardGroup(4) replacementContainerUUID(16) replacementAddress(16)
+export function decodeStatefulMemberRetirementPayload(payload: Uint8Array): StatefulMemberRetirement
+{
+   if (payload.length !== STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES)
+   {
+      throw new ProtocolError("stateful member retirement has invalid length")
+   }
+
+   const reader = new Reader(payload)
+   if (reader.u8() !== STATEFUL_MEMBER_RETIREMENT_VERSION)
+   {
+      throw new ProtocolError("unsupported stateful member retirement version")
+   }
+
+   const retirement: StatefulMemberRetirement = {
+      sequence: reader.u64(),
+      applicationId: reader.u16(),
+      deploymentId: reader.u64(),
+      containerUuid: reader.u128(),
+      address: reader.u128(),
+      shardGroup: reader.u32(),
+      replacementContainerUuid: reader.u128(),
+      replacementAddress: reader.u128()
+   }
+
+   if (!reader.done()
+      || retirement.sequence === 0n
+      || retirement.sequence === U64_MAX
+      || retirement.applicationId === 0
+      || Number(retirement.deploymentId >> 48n) !== retirement.applicationId
+      || isZeroU128(retirement.containerUuid)
+      || sameU128(retirement.replacementContainerUuid, retirement.containerUuid)
+      || (isZeroU128(retirement.replacementContainerUuid) && !isZeroU128(retirement.replacementAddress)))
+   {
+      throw new ProtocolError("invalid stateful member retirement")
+   }
+
+   return retirement
+}
+
+// version(1) sequence(8) retiredContainerUUID(16)
+export function buildStatefulMemberRetiredAckPayload(retirement: StatefulMemberRetirement): Buffer
+{
+   if (retirement.sequence === 0n || retirement.sequence === U64_MAX || isZeroU128(retirement.containerUuid))
+   {
+      throw new RangeError("invalid stateful member retirement acknowledgement")
+   }
+
+   const writer = new Writer()
+   writer.u8(STATEFUL_MEMBER_RETIREMENT_VERSION)
+   writer.u64(retirement.sequence)
+   writer.raw(retirement.containerUuid.bytes)
+   return writer.finish()
+}
+
+export function buildStatefulMemberRetiredAckFrame(retirement: StatefulMemberRetirement): Buffer
+{
+   return buildMessageFrame(ContainerTopic.StatefulMemberRetired, buildStatefulMemberRetiredAckPayload(retirement))
+}
+
 export function aegisFrameBytesForPlaintext(plaintextBytes: number): number
 {
    return (AEGIS_HEADER_BYTES + plaintextBytes + AEGIS_TAG_BYTES + (AEGIS_ALIGNMENT - 1)) & ~(AEGIS_ALIGNMENT - 1)
@@ -1279,6 +1373,19 @@ export class NeuronHubDispatch
    messageFromProdigy(_hub: NeuronHub, _payload: Buffer): void
    {
    }
+
+   // Another member of this container's stateful application is permanently
+   // retired; its identity never returns. Restarts, in-place updates and
+   // transient disconnects never produce one. A non-zero replacement names the
+   // member that took its place; its pairings were delivered first. Return
+   // true once durably applied to auto-acknowledge (handleFrame then returns
+   // the ack among its outbound frames); return false to acknowledge later
+   // with NeuronHub.acknowledgeStatefulMemberRetired. Until acknowledged
+   // Prodigy redelivers to each new process incarnation, so apply idempotently.
+   statefulMemberRetired(_hub: NeuronHub, _retirement: StatefulMemberRetirement): boolean
+   {
+      return false
+   }
 }
 
 export class DefaultDispatch extends NeuronHubDispatch
@@ -1404,6 +1511,13 @@ export class NeuronHub
       this.sendEncoded(buildCredentialsRefreshAckFrame(payload))
    }
 
+   // Acknowledges a retirement the application has durably applied. Needed
+   // only when NeuronHubDispatch.statefulMemberRetired returned false.
+   acknowledgeStatefulMemberRetired(retirement: StatefulMemberRetirement): void
+   {
+      this.sendEncoded(buildStatefulMemberRetiredAckFrame(retirement))
+   }
+
    handleFrame(frame: MessageFrame): MessageFrame[]
    {
       const outbound: MessageFrame[] = []
@@ -1477,6 +1591,18 @@ export class NeuronHub
          case ContainerTopic.WormholesRefresh:
          {
             this.dispatch.wormholesRefresh(this, Buffer.from(frame.payload))
+            break
+         }
+         case ContainerTopic.StatefulMemberRetired:
+         {
+            const retirement = decodeStatefulMemberRetirementPayload(frame.payload)
+            if (this.dispatch.statefulMemberRetired(this, retirement))
+            {
+               outbound.push({
+                  topic: ContainerTopic.StatefulMemberRetired,
+                  payload: buildStatefulMemberRetiredAckPayload(retirement)
+               })
+            }
             break
          }
          default:
@@ -1684,6 +1810,11 @@ class NodeNeuronDispatch extends NeuronHubDispatch
    override messageFromProdigy(hub: NeuronHub, payload: Buffer): void
    {
       this.inner.messageFromProdigy(hub, payload)
+   }
+
+   override statefulMemberRetired(hub: NeuronHub, retirement: StatefulMemberRetirement): boolean
+   {
+      return this.inner.statefulMemberRetired(hub, retirement)
    }
 }
 

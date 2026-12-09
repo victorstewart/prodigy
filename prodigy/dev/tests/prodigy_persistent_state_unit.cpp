@@ -1183,6 +1183,127 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
   };
   suite.expect(encodedVersion(retainedRearmBytes) == 30,
                "master_authority_runtime_state_writes_single_cluster_v30");
+  {
+    // v33 is cumulative through v32 and appends the stateful member
+    // retirement tail, only when it holds a notice or a consumed sequence.
+    // A state without retirements keeps the exact bytes of the lowest version
+    // that holds it. The prior record here is a real v32: an in-flight
+    // in-place update and a non-empty stateless autoscale tail.
+    ProdigyMasterAuthorityRuntimeState prior = retainedRearmState;
+    ProdigyStatefulInPlaceUpdateOperation inPlace = {};
+    inPlace.successorDeploymentID = 0x3302; inPlace.predecessorDeploymentID = 0x3301;
+    inPlace.containerUUID = 0x33A0; inPlace.machineUUID = 0x33B0; inPlace.issuedAtMs = 33'000;
+    prodigyUpsertStatefulInPlaceUpdateOperation(prior.statefulInPlaceUpdates, inPlace);
+    ProdigyStatelessAutoscaleState autoscale = {};
+    autoscale.deploymentID = 0x7a5c000000000001ULL; autoscale.applicationID = 0x7a5c;
+    autoscale.targetBase = 4; autoscale.targetSurge = 2;
+    autoscale.observationStartMs = 1'000'000; autoscale.downscaleSinceMs = 1'003'600;
+    autoscale.surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {1'000'000, 3});
+    autoscale.surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {1'003'600, 2});
+    prior.statelessAutoscaleStates.push_back(autoscale);
+    String priorBytes = {};
+    BitseryEngine::serialize(priorBytes, prior);
+    ProdigyMasterAuthorityRuntimeState retirements = prior;
+    ProdigyStatefulMemberRetirement record = {};
+    record.sequence = 4; record.recordedGeneration = 3; record.applicationID = 0x2BCD;
+    record.deploymentID = (uint64_t(0x2BCD) << 48) | 2; record.containerUUID = 0x31A1;
+    record.address = uint128_t(0xFD00) << 112; record.shardGroup = 1;
+    record.replacementContainerUUID = 0x31A2; record.replacementAddress = (uint128_t(0xFD00) << 112) | 2;
+    record.acknowledgedBy = {uint128_t(0x31B1), uint128_t(0x31B2)};
+    retirements.nextStatefulMemberRetirementSequence = 5;
+    retirements.statefulMemberRetirements.push_back(record);
+    String bytes = {};
+    BitseryEngine::serialize(bytes, retirements);
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    suite.expect(encodedVersion(bytes) == 33 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == retirements,
+                 "master_authority_runtime_state_v33_roundtrips_member_retirements");
+
+    // v33 = the v32 record (version field aside) + nextSequence(8) +
+    // count(1) + one 127-byte record.
+    constexpr size_t versionEnd = 2 * sizeof(uint64_t);
+    constexpr size_t recordBytes = 8 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16 + 1 + 2 * 16;
+    const size_t tailAt = priorBytes.size();
+    auto u64At = [&](const String& text, size_t offset) {
+      uint64_t value = 0;
+      memcpy(&value, text.data() + offset, sizeof(value));
+      return value;
+    };
+    const bool exactLayout = encodedVersion(priorBytes) == 32 &&
+        bytes.size() == tailAt + 8 + 1 + recordBytes &&
+        memcmp(bytes.data(), priorBytes.data(), sizeof(uint64_t)) == 0 &&
+        memcmp(bytes.data() + versionEnd, priorBytes.data() + versionEnd, priorBytes.size() - versionEnd) == 0 &&
+        u64At(bytes, tailAt) == 5 && uint8_t(bytes[tailAt + 8]) == 1 && u64At(bytes, tailAt + 9) == 4 &&
+        memcmp(bytes.data() + bytes.size() - 32, &record.acknowledgedBy[0], 16) == 0;
+    suite.expect(exactLayout && decoded.statelessAutoscaleStates.size() == 1 &&
+                     decoded.statelessAutoscaleStates[0].surgeSamples.size() == 2 &&
+                     decoded.statefulInPlaceUpdates.size() == 1,
+                 "master_authority_runtime_state_v33_is_the_v32_record_plus_the_retirement_tail");
+
+    // Absent retirements, the writer emits the earlier bytes exactly: v32
+    // with autoscale state, else v31 with an in-place update, else v30.
+    ProdigyMasterAuthorityRuntimeState withoutRetirements = decoded;
+    withoutRetirements.statefulMemberRetirements.clear();
+    withoutRetirements.nextStatefulMemberRetirementSequence = 1;
+    String withoutBytes = {}, v31Bytes = {}, v30Bytes = {};
+    BitseryEngine::serialize(withoutBytes, withoutRetirements);
+    ProdigyMasterAuthorityRuntimeState v31State = withoutRetirements;
+    v31State.statelessAutoscaleStates.clear();
+    BitseryEngine::serialize(v31Bytes, v31State);
+    ProdigyMasterAuthorityRuntimeState v30State = v31State;
+    v30State.statefulInPlaceUpdates.clear();
+    BitseryEngine::serialize(v30Bytes, v30State);
+    suite.expect(withoutBytes.equals(priorBytes) && encodedVersion(v31Bytes) == 31 &&
+                     v30Bytes.equals(retainedRearmBytes),
+                 "master_authority_runtime_state_without_member_retirements_keeps_earlier_bytes");
+    // A consumed sequence alone still needs the tail so it is never reused.
+    ProdigyMasterAuthorityRuntimeState consumed = v30State;
+    consumed.nextStatefulMemberRetirementSequence = 5;
+    String consumedBytes = {};
+    BitseryEngine::serialize(consumedBytes, consumed);
+    decoded = {};
+    // Its autoscale and in-place slots are then the canonical empty ones.
+    suite.expect(encodedVersion(consumedBytes) == 33 && BitseryEngine::deserializeSafe(consumedBytes, decoded) &&
+                     decoded.nextStatefulMemberRetirementSequence == 5 && decoded == consumed,
+                 "master_authority_runtime_state_v33_keeps_a_consumed_retirement_sequence");
+    decoded = {};
+    suite.expect(BitseryEngine::deserializeSafe(retainedRearmBytes, decoded) &&
+                     decoded.nextStatefulMemberRetirementSequence == 1 && decoded.statefulMemberRetirements.empty(),
+                 "master_authority_runtime_state_v30_decodes_without_member_retirements");
+
+    // The retirement tail exists only at v33: a v33 record relabelled v32
+    // leaves the tail unread and fails closed.
+    String claimsV32 = bytes;
+    const uint64_t v32 = 32;
+    memcpy(reinterpret_cast<uint8_t *>(claimsV32.data()) + sizeof(uint64_t), &v32, sizeof(v32));
+    ProdigyMasterAuthorityRuntimeState refused = {};
+    suite.expect(!BitseryEngine::deserializeSafe(claimsV32, refused),
+                 "master_authority_runtime_state_v33_tail_is_read_only_at_v33");
+
+    auto rejects = [&](ProdigyMasterAuthorityRuntimeState invalid) {
+      String invalidBytes = {};
+      BitseryEngine::serialize(invalidBytes, invalid);
+      ProdigyMasterAuthorityRuntimeState rejected = {};
+      return encodedVersion(invalidBytes) == 33 && !BitseryEngine::deserializeSafe(invalidBytes, rejected);
+    };
+    auto invalid = retirements;
+    invalid.statefulMemberRetirements[0].acknowledgedBy = {uint128_t(0x31B2), uint128_t(0x31B1)};
+    bool rejected = rejects(invalid);
+    invalid = retirements; invalid.nextStatefulMemberRetirementSequence = 4;
+    rejected = rejected && rejects(invalid);
+    invalid = retirements; invalid.statefulMemberRetirements.push_back(record);
+    invalid.statefulMemberRetirements[1].sequence = 6; invalid.nextStatefulMemberRetirementSequence = 7;
+    rejected = rejected && rejects(invalid);
+    invalid = retirements; invalid.statefulMemberRetirements[0].deploymentID = (uint64_t(0x2BCE) << 48) | 2;
+    rejected = rejected && rejects(invalid);
+    invalid = retirements; invalid.statefulMemberRetirements[0].acknowledgedBy = {record.containerUUID};
+    rejected = rejected && rejects(invalid);
+    suite.expect(rejected, "master_authority_runtime_state_v33_rejects_noncanonical_member_retirements");
+    String truncated = bytes;
+    truncated.resize(truncated.size() - 1);
+    decoded = {};
+    suite.expect(!BitseryEngine::deserializeSafe(truncated, decoded),
+                 "master_authority_runtime_state_v33_rejects_truncated_member_retirements");
+  }
 
   // Versions 23 and 24 were retired database-repair tails.  Their old
   // framing remains readable only when each bounded tail is canonically empty.

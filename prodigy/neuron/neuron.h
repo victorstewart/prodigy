@@ -4997,6 +4997,68 @@ public:
         transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID);
   }
 
+  // Brain tells one local stateful member that another member of its
+  // application is permanently retired. Neuron delivers a notice once per
+  // container incarnation and stream, and only after the member's startup
+  // pairings reached it, so a replacement's pairing always precedes the
+  // notice. A dropped notice is not acknowledged; Brain resends it. Returns
+  // nullptr once the notice was delivered or its recorded acknowledgement
+  // re-sent, otherwise the reason it was held.
+  const char *relayStatefulMemberRetirement(Container *container, const ProdigyStatefulMemberRetirementNotice& notice,
+                                            const String& payload)
+  {
+    if (!container->plan.isStateful || container->plan.config.applicationID != notice.applicationID ||
+        container->plan.uuid == notice.containerUUID) return "not-a-recipient";
+    if (container->pendingDestroy || container->pid <= 0 || !streamIsActive(container) ||
+        !container->plan.runtimeReady || hasPendingStartupPairings(container->plan.uuid)) return "recipient-not-ready";
+    if (container->statefulRetirementIncarnationPid != container->pid)
+    {
+      container->statefulRetirementIncarnationPid = container->pid;
+      container->statefulRetirementNotices.clear();
+    }
+    auto seen = container->statefulRetirementNotices.find(notice.sequence);
+    if (seen != container->statefulRetirementNotices.end())
+    {
+      if (seen->second.retiredContainerUUID != notice.containerUUID) return "sequence-conflict";
+      if (seen->second.acknowledged)
+      {
+        ProdigyStatefulMemberRetirementAck ack = {};
+        ack.sequence = notice.sequence;
+        ack.containerUUID = notice.containerUUID;
+        return forwardStatefulMemberRetirementAck(container, ack) ? nullptr : "no-active-brain";
+      }
+      if (seen->second.streamGeneration == container->ioGeneration) return "awaiting-acknowledgement";
+    }
+    if (!ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::statefulMemberRetired, payload))
+      return "frame-failed";
+    container->statefulRetirementNotices.insert_or_assign(notice.sequence,
+        Container::StatefulRetirementNotice{notice.containerUUID, container->ioGeneration, false});
+    Ring::queueSend(container);
+    return nullptr;
+  }
+
+  bool forwardStatefulMemberRetirementAck(Container *container, const ProdigyStatefulMemberRetirementAck& ack)
+  {
+    String payload;
+    if (!brain || !ProdigyWire::serializeStatefulMemberRetirementAckPayload(payload, ack)) return false;
+    Message::construct(brain->wBuffer, NeuronTopic::statefulMemberRetired, container->plan.uuid, payload);
+    if (!streamIsActive(brain)) return false;
+    Ring::queueSend(brain);
+    return true;
+  }
+
+  // A member acknowledges a notice this incarnation received. Anything else
+  // is ignored: Brain only ever learns of notices Neuron delivered.
+  const char *relayStatefulMemberRetirementAck(Container *container, const ProdigyStatefulMemberRetirementAck& ack)
+  {
+    if (container->statefulRetirementIncarnationPid != container->pid) return "unknown-incarnation";
+    auto seen = container->statefulRetirementNotices.find(ack.sequence);
+    if (seen == container->statefulRetirementNotices.end() ||
+        seen->second.retiredContainerUUID != ack.containerUUID) return "unknown-notice";
+    seen->second.acknowledged = true;
+    return forwardStatefulMemberRetirementAck(container, ack) ? nullptr : "no-active-brain";
+  }
+
   // A quarantined local member reports that it needs a reseed. Neuron relays
   // the report only over the current AEGIS-authenticated master stream and
   // stamps its own enrolled cluster. Returns nullptr once the report is queued
@@ -6233,6 +6295,13 @@ public:
             }
           }
 
+          break;
+        }
+      case ContainerTopic::statefulMemberRetired:
+        {
+          ProdigyStatefulMemberRetirementAck ack = {};
+          if (ProdigyWire::deserializeStatefulMemberRetirementAckPayload(args, uint64_t(terminal - args), ack))
+            (void)relayStatefulMemberRetirementAck(container, ack);
           break;
         }
       case ContainerTopic::app6GracefulDrain:
@@ -8717,6 +8786,20 @@ public:
               request.authority.nShardGroups != live->second->plan.nShardGroups) break;
           Message::construct(live->second->wBuffer, ContainerTopic::statefulStoreProofRecovery, encoded);
           Ring::queueSend(live->second);
+          break;
+        }
+      case NeuronTopic::statefulMemberRetired:
+        {
+          // recipientUUID(16) notice(variable)
+          uint128_t uuid = 0; String encoded = {};
+          Message::extractArg<ArgumentNature::fixed>(args, uuid);
+          Message::extractToStringView(args, encoded);
+          ProdigyStatefulMemberRetirementNotice notice = {};
+          auto live = containers.find(uuid);
+          if (args != terminal || live == containers.end() || !live->second ||
+              !ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(
+                  reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size(), notice)) break;
+          (void)relayStatefulMemberRetirement(live->second, notice, encoded);
           break;
         }
       case NeuronTopic::statefulStoreSeedAuthority:

@@ -924,6 +924,20 @@ public:
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
+  // The master records a stateful member's permanent retirement when its
+  // view is finally destroyed, and delivers outstanding notices to a member
+  // once it is runtime ready.
+  virtual void recordStatefulMemberRetirement(ContainerView *) {}
+  // A member with a same-container update in flight keeps its UUID through
+  // it; no destruction during that update is reported as a retirement.
+  bool statefulInPlaceUpdateOwnsMember(uint128_t containerUUID, bool receiptPending) const
+  {
+    if (receiptPending) return true;
+    for (const ProdigyStatefulInPlaceUpdateOperation& operation : statefulInPlaceUpdateRuntimeState)
+      if (operation.containerUUID == containerUUID) return true;
+    return false;
+  }
+  virtual void deliverStatefulMemberRetirementsTo(ContainerView *) {}
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
   virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
   virtual StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(

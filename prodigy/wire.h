@@ -1562,4 +1562,58 @@ static bool readContainerParametersFromProcessArgs(int argc, char *argv[], Conta
 
   return false;
 }
+
+// Fixed little-endian layouts shared by Neuron and every SDK:
+// notice: version(1) sequence(8) applicationID(2) deploymentID(8)
+//         containerUUID(16) address(16) shardGroup(4)
+//         replacementContainerUUID(16) replacementAddress(16)
+// ack:    version(1) sequence(8) containerUUID(16)
+static bool serializeStatefulMemberRetirementNoticePayload(String& output, const ProdigyStatefulMemberRetirementNotice& notice)
+{
+  output.clear();
+  if (!prodigyStatefulMemberRetirementNoticeValid(notice)) return false;
+  Writer writer(output);
+  writer.u8(notice.version);
+  writer.u64(notice.sequence);
+  writer.u16(notice.applicationID);
+  writer.u64(notice.deploymentID);
+  writer.u128(notice.containerUUID);
+  writer.u128(notice.address);
+  writer.u32(notice.shardGroup);
+  writer.u128(notice.replacementContainerUUID);
+  writer.u128(notice.replacementAddress);
+  return output.size() == prodigyStatefulMemberRetirementNoticeBytes;
+}
+
+static bool deserializeStatefulMemberRetirementNoticePayload(const uint8_t *input, uint64_t inputSize,
+                                                             ProdigyStatefulMemberRetirementNotice& notice)
+{
+  Reader reader(input, inputSize);
+  return inputSize == prodigyStatefulMemberRetirementNoticeBytes &&
+         reader.u8(notice.version) && reader.u64(notice.sequence) && reader.u16(notice.applicationID) &&
+         reader.u64(notice.deploymentID) && reader.u128(notice.containerUUID) && reader.u128(notice.address) &&
+         reader.u32(notice.shardGroup) && reader.u128(notice.replacementContainerUUID) &&
+         reader.u128(notice.replacementAddress) && reader.done() &&
+         prodigyStatefulMemberRetirementNoticeValid(notice);
+}
+
+static bool serializeStatefulMemberRetirementAckPayload(String& output, const ProdigyStatefulMemberRetirementAck& ack)
+{
+  output.clear();
+  if (!prodigyStatefulMemberRetirementAckValid(ack)) return false;
+  Writer writer(output);
+  writer.u8(ack.version);
+  writer.u64(ack.sequence);
+  writer.u128(ack.containerUUID);
+  return output.size() == prodigyStatefulMemberRetirementAckBytes;
+}
+
+static bool deserializeStatefulMemberRetirementAckPayload(const uint8_t *input, uint64_t inputSize,
+                                                          ProdigyStatefulMemberRetirementAck& ack)
+{
+  Reader reader(input, inputSize);
+  return inputSize == prodigyStatefulMemberRetirementAckBytes &&
+         reader.u8(ack.version) && reader.u64(ack.sequence) && reader.u128(ack.containerUUID) &&
+         reader.done() && prodigyStatefulMemberRetirementAckValid(ack);
+}
 } // namespace ProdigyWire

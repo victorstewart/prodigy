@@ -497,10 +497,103 @@ static void testFrameSizeLimit(TestSuite& suite)
       "valid frame stream decodes");
 }
 
+class RetirementDispatch : public ProdigySDK::Dispatch {
+public:
+
+  bool acknowledge = false;
+  int count = 0;
+  ProdigySDK::StatefulMemberRetirement last;
+
+  bool statefulMemberRetired(ProdigySDK::NeuronHub& hub, const ProdigySDK::StatefulMemberRetirement& retirement) override
+  {
+    (void)hub;
+    count += 1;
+    last = retirement;
+    return acknowledge;
+  }
+};
+
+static ProdigySDK::U128 u128LE(std::uint64_t low, std::uint64_t high)
+{
+  ProdigySDK::U128 value {};
+  for (int index = 0; index < 8; ++index)
+  {
+    value[index] = std::uint8_t(low >> (8 * index));
+    value[8 + index] = std::uint8_t(high >> (8 * index));
+  }
+  return value;
+}
+
+// The retirement notice is delivered to the dispatch exactly as Prodigy
+// encodes it; a true return auto-acknowledges, a false return leaves the
+// acknowledgement to the application.
+static void testStatefulMemberRetired(TestSuite& suite)
+{
+  const ProdigySDK::Bytes payload = readFixture("payload.stateful_member_retired.notice.bin");
+  ProdigySDK::StatefulMemberRetirement decoded;
+  suite.expect(ProdigySDK::decodeStatefulMemberRetirementPayload(payload, decoded) == ProdigySDK::Result::ok &&
+                   decoded.sequence == 7 && decoded.applicationID == 0x1234 &&
+                   decoded.deploymentID == ((std::uint64_t(0x1234) << 48) | 9) &&
+                   decoded.containerUUID == u128LE(0x11, 0xAA) && decoded.address == u128LE(0x22, 0xFD00ull << 48) &&
+                   decoded.shardGroup == 3 && decoded.replacementContainerUUID == u128LE(0x33, 0xBB) &&
+                   decoded.replacementAddress == u128LE(0x44, 0xFD00ull << 48),
+               "stateful member retired fixture decodes");
+
+  const ProdigySDK::MessageFrame frame = parseFixtureFrame("frame.stateful_member_retired.notice.bin");
+  const ProdigySDK::Bytes ackFrame = readFixture("frame.stateful_member_retired_ack.notice.bin");
+  suite.expect(frame.topic == ProdigySDK::ContainerTopic::statefulMemberRetired, "stateful member retired topic 37 parses");
+
+  RetirementDispatch deferred;
+  ProdigySDK::NeuronHub deferredHub(&deferred, ProdigySDK::ContainerParameters {});
+  std::vector<ProdigySDK::MessageFrame> automatic;
+  std::vector<ProdigySDK::Bytes> drained;
+  suite.expect(deferredHub.handleFrame(frame, automatic) == ProdigySDK::Result::ok && deferred.count == 1 &&
+                   deferred.last.sequence == 7 && automatic.empty(),
+               "stateful member retired false return does not acknowledge");
+  suite.expect(deferredHub.queueStatefulMemberRetiredAck(deferred.last) == ProdigySDK::Result::ok &&
+                   deferredHub.drainQueuedResponseBytes(drained) == ProdigySDK::Result::ok && drained.size() == 1 &&
+                   equalBytes(drained[0], ackFrame),
+               "stateful member retired explicit ack matches fixture");
+
+  RetirementDispatch immediate;
+  immediate.acknowledge = true;
+  ProdigySDK::NeuronHub immediateHub(&immediate, ProdigySDK::ContainerParameters {});
+  automatic.clear();
+  drained.clear();
+  suite.expect(immediateHub.handleFrame(frame, automatic) == ProdigySDK::Result::ok && immediate.count == 1 &&
+                   automatic.size() == 1 && ProdigySDK::encodeMessageFrames(automatic, drained) == ProdigySDK::Result::ok &&
+                   drained.size() == 1 && equalBytes(drained[0], ackFrame),
+               "stateful member retired true return auto-acknowledges");
+
+  ProdigySDK::Bytes truncated = payload;
+  truncated.pop_back();
+  ProdigySDK::Bytes wrongVersion = payload;
+  wrongVersion[0] = 2;
+  ProdigySDK::Bytes otherApplication = payload;
+  otherApplication[9] ^= 1; // applicationID no longer matches the deployment
+  ProdigySDK::StatefulMemberRetirement rejected;
+  suite.expect(ProdigySDK::decodeStatefulMemberRetirementPayload(truncated, rejected) == ProdigySDK::Result::protocol &&
+                   ProdigySDK::decodeStatefulMemberRetirementPayload(wrongVersion, rejected) == ProdigySDK::Result::protocol &&
+                   ProdigySDK::decodeStatefulMemberRetirementPayload(otherApplication, rejected) == ProdigySDK::Result::protocol,
+               "stateful member retired rejects malformed notices");
+  ProdigySDK::MessageFrame malformed {ProdigySDK::ContainerTopic::statefulMemberRetired, truncated};
+  automatic.clear();
+  suite.expect(immediateHub.handleFrame(malformed, automatic) == ProdigySDK::Result::protocol && automatic.empty() &&
+                   immediate.count == 1,
+               "stateful member retired malformed frame never reaches dispatch");
+
+  ProdigySDK::Bytes internalTopic;
+  ProdigySDK::MessageFrame parsed;
+  suite.expect(ProdigySDK::buildMessageFrame(internalTopic, ProdigySDK::ContainerTopic(30), payload) == ProdigySDK::Result::ok &&
+                   ProdigySDK::parseMessageFrame(internalTopic, parsed) == ProdigySDK::Result::protocol,
+               "prodigy internal topics stay rejected");
+}
+
 int main(void)
 {
   TestSuite suite;
 
+  testStatefulMemberRetired(suite);
   testCollectionLimits(suite);
   testFrameSizeLimit(suite);
 

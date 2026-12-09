@@ -151,6 +151,33 @@ public:
     return true;
   }
 
+  // Every final stateful destruction the deployment reports, and the
+  // retirement it would carry: the concrete Brain records one notice for
+  // each entry whose retired flag is set.
+  struct StatefulRetirementObservation {
+    uint128_t uuid = 0;
+    uint128_t replacementUUID = 0;
+    bool retired = false;
+  };
+  Vector<StatefulRetirementObservation> statefulRetirements;
+  void recordStatefulMemberRetirement(ContainerView *container) override
+  {
+    statefulRetirements.push_back({container->uuid, container->statefulRetirementReplacementUUID,
+                                   container->statefulRetirementApplies()});
+  }
+  uint32_t statefulRetirementsOf(uint128_t uuid) const
+  {
+    uint32_t count = 0;
+    for (const auto& observed : statefulRetirements) count += observed.uuid == uuid && observed.retired;
+    return count;
+  }
+  uint32_t retiredStatefulMembers(void) const
+  {
+    uint32_t count = 0;
+    for (const auto& observed : statefulRetirements) count += observed.retired;
+    return count;
+  }
+
   bool deferPersistenceBackpressureContinuation(std::function<void()> continuation) override
   {
     if (!holdRuntimePersistence || deferredPersistenceContinuation) return false;
@@ -2103,6 +2130,11 @@ static void testConfirmedAbsentRecoveredContainerReleasesStatefulRack(TestSuite&
   suite.expect(deployment.racksByShardGroup[0].contains(&rack) == false &&
                    deployment.replicaCountForShardGroupOnRack(0, &rack) == 0,
                "confirmed_absent_recovered_container_releases_last_stateful_rack");
+  // A complete inventory proved both members gone: each identity retires
+  // once, with no successor to order behind.
+  suite.expect(brain.statefulRetirementsOf(firstUUID) == 1 && brain.statefulRetirementsOf(secondUUID) == 1 &&
+                   brain.statefulRetirements.size() == 2 && brain.statefulRetirements[0].replacementUUID == 0,
+               "stateful_retirement_once_per_confirmed_absent_recovered_member");
 
   thisBrain = savedBrain;
 }
@@ -4133,10 +4165,37 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
     return hosted;
   };
 
+  // Growth retires no member.
+  suite.expect(brain.statefulRetirements.empty(), "stateful_retirement_none_for_shard_group_growth");
+  auto membersOn = [&](Machine *machine) -> Vector<uint128_t> {
+    Vector<uint128_t> uuids;
+    for (ContainerView *container : deployment.containers)
+      if (container && container->machine == machine) uuids.push_back(container->uuid);
+    return uuids;
+  };
+  // Each named member is retired exactly once, naming the live successor
+  // that replaced it, and nothing else retired.
+  auto retiredOnceWithSuccessor = [&](const Vector<uint128_t>& uuids, uint32_t expectedTotal) -> bool {
+    if (uuids.empty() || brain.retiredStatefulMembers() != expectedTotal) return false;
+    for (uint128_t uuid : uuids)
+    {
+      if (brain.statefulRetirementsOf(uuid) != 1) return false;
+      for (const auto& observed : brain.statefulRetirements)
+      {
+        if (observed.uuid != uuid) continue;
+        auto successor = brain.containers.find(observed.replacementUUID);
+        if (observed.replacementUUID == 0 || successor == brain.containers.end() ||
+            successor->second->uuid == uuid) return false;
+      }
+    }
+    return true;
+  };
+
   // The machine hosting the most members is lost: each of its members'
   // pairings is revoked before any replacement exists.
   Machine *lost = busiestMachine();
   const auto lostMembers = hostedOn(lost);
+  const Vector<uint128_t> lostUUIDs = membersOn(lost);
   bool lostRevoked = false;
   if (lost && !lostMembers.empty())
   {
@@ -4147,6 +4206,8 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
     settle();
   }
   suite.expect(lostRevoked, "all_probe_machine_loss_revokes_each_lost_member_pairing");
+  suite.expect(retiredOnceWithSuccessor(lostUUIDs, uint32_t(lostUUIDs.size())),
+               "stateful_retirement_once_per_member_lost_with_its_machine_naming_the_replacement");
   suite.expect(deployment.state != DeploymentState::failed && brain.failureCount == 0 &&
                    deployment.containers.size() == 9 && hostedOn(lost).empty() && unhealthyMembers(deployment).empty() &&
                    probePairedWithEveryMember(*brain.mesh, deployment, probe, 9, 3),
@@ -4157,6 +4218,7 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
   // probe never reaches fewer than every member.
   Machine *drained = busiestMachine();
   const auto drainedMembers = hostedOn(drained);
+  const Vector<uint128_t> drainedUUIDs = membersOn(drained);
   const uint32_t revocationsBeforeMove = probe.revocations;
   fewestReachable = probe.live.size();
   bool movedRevoked = false;
@@ -4169,6 +4231,8 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
     for (const auto& key : drainedMembers) movedRevoked = movedRevoked && !probe.live.contains(key);
   }
   suite.expect(movedRevoked && hostedOn(drained).empty(), "all_probe_constructive_move_revokes_each_retired_predecessor");
+  suite.expect(retiredOnceWithSuccessor(drainedUUIDs, uint32_t(lostUUIDs.size() + drainedUUIDs.size())),
+               "stateful_retirement_once_per_moved_member_after_it_is_gone_naming_its_successor");
   suite.expect(!drainedMembers.empty() && fewestReachable == 9,
                "all_probe_constructive_move_pairs_each_successor_before_its_predecessor_retires");
   suite.expect(deployment.state != DeploymentState::failed && brain.failureCount == 0 &&
@@ -6495,6 +6559,14 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
   suite.expect(sameMembers && successor->state == DeploymentState::running && fixture.brain.failureCount == 0 &&
                    successor->previous == nullptr && successor->nHealthy() == 3,
                "routine_inplace_completes_with_the_same_three_containers");
+  // Every member kept its UUID: an in-place rollout retires no one.
+  suite.expect(fixture.brain.statefulRetirements.empty(), "stateful_retirement_never_for_an_in_place_rollout");
+  // Once healthy and ready, an updated member is ordinary again: a later
+  // removal is a retirement.
+  bool settled = true;
+  for (uint32_t index = 0; index < 3; ++index)
+    settled = settled && !identities[index].view->statefulInPlaceUpdateOpen && identities[index].view->statefulRetirementApplies();
+  suite.expect(settled, "stateful_retirement_applies_again_once_an_in_place_update_settles");
   fixture.source = nullptr;
 }
 
@@ -6571,6 +6643,7 @@ static void testRoutineStatefulInPlaceDeadMemberHalts(TestSuite& suite)
   if (!fixture.ready) return;
   successor->deploy();
   ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+  const uint128_t memberUUID = member ? member->uuid : 0;
   if (member) successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
   if (member) ProdigyDeploymentTargetTestAccess::destroyPlannedContainer(*successor, member);
   suite.expect(member != nullptr && successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
@@ -6578,6 +6651,11 @@ static void testRoutineStatefulInPlaceDeadMemberHalts(TestSuite& suite)
                        "stateful version change halted: a successor member failed before becoming healthy, so no further member is taken down"_ctv) &&
                    fixture.livePredecessors() == 2 && successor->toSchedule.empty(),
                "routine_inplace_dead_member_halts_before_taking_another_member_down");
+  // The member died while its in-place update was in flight: the update owns
+  // its identity, so its destruction is never reported as a retirement.
+  suite.expect(member != nullptr && fixture.brain.statefulRetirements.size() == 1 &&
+                   fixture.brain.statefulRetirements[0].uuid == memberUUID && fixture.brain.retiredStatefulMembers() == 0,
+               "stateful_retirement_never_for_an_in_place_update");
   fixture.source = nullptr;
 }
 
@@ -6880,6 +6958,7 @@ static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite&
   bool everyRoundHeld = true;
   bool everyRoundSeeded = true;
   bool healthyFloorHeld = true;
+  bool everyRoundRetiredOnce = true;
   for (uint32_t round = 0; round < 3; ++round)
   {
     launched[round] = fixture.launchedSuccessor(round > 0 ? launched[round - 1] : nullptr,
@@ -6910,8 +6989,17 @@ static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite&
         fixture.livePredecessors() == 2 - round;
     healthyFloorHeld = healthyFloorHeld && fixture.healthyMembers() >= 3;
     retired[round] = held;
+    const uint128_t heldUUID = held->uuid;
     fixture.acknowledgeRetired(held);
+    bool namesSuccessor = false;
+    for (const auto& observed : fixture.brain.statefulRetirements)
+      namesSuccessor = namesSuccessor || (observed.uuid == heldUUID && observed.retired &&
+                                          observed.replacementUUID == launched[round]->uuid);
+    everyRoundRetiredOnce = everyRoundRetiredOnce && namesSuccessor &&
+        fixture.brain.statefulRetirementsOf(heldUUID) == 1 && fixture.brain.retiredStatefulMembers() == round + 1;
   }
+  suite.expect(everyRoundRetiredOnce,
+               "stateful_retirement_once_per_replaced_member_naming_its_constructive_successor");
   suite.expect(everyRoundSeeded, "routine_constructive_successor_seeds_from_every_surviving_peer");
   suite.expect(everyRoundHeld, "routine_constructive_retires_each_member_only_after_its_successor_is_healthy_and_ready");
   suite.expect(healthyFloorHeld, "routine_constructive_never_drops_below_three_healthy_members");
@@ -15329,6 +15417,7 @@ int main(void)
     deployment.nHealthyBase = 6;
     const String report = "target failed after cutover"_ctv;
     deployment.containerFailed(&targetA, 1234, 9, report, true);
+    suite.expect(brain.statefulRetirements.empty(), "stateful_retirement_never_for_a_restarted_member");
 
     uint32_t sourceClientAdvertisements = 0;
     for (ContainerView *source : sources)

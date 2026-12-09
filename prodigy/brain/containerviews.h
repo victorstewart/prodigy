@@ -29,6 +29,36 @@ public:
   uint64_t statefulReseedAuthorityEpoch = 0;
   uint32_t statefulReseedCrashCount = 0;
 
+  // Stateful member retirement. A member destroyed before it ever launched
+  // retires nothing; a known successor orders the notice after its pairings.
+  bool statefulRetirementNeverLaunched = false;
+  uint128_t statefulRetirementReplacementUUID = 0;
+  // From adoption for a same-container update until the member is healthy
+  // and runtime ready again (or the update is refused): the update owns the
+  // member's identity, so no destruction in that window is a retirement.
+  bool statefulInPlaceUpdateOpen = false;
+  // Brain-local delivery bookkeeping for notices this member has not yet
+  // acknowledged: sequence -> {Neuron stream incarnation, last send}.
+  struct StatefulRetirementSend {
+    uint64_t ioGeneration = 0;
+    int64_t sentAtMs = 0;
+  };
+  bytell_hash_map<uint64_t, StatefulRetirementSend> statefulRetirementSends;
+
+  // A destroyed stateful member's UUID never returns, so its identity is
+  // permanently retired unless it never launched or was inside an in-place
+  // update.
+  bool statefulRetirementApplies(void) const
+  {
+    return isStateful && applicationID != 0 && !statefulRetirementNeverLaunched && !statefulInPlaceUpdateOpen;
+  }
+
+  void noteStatefulInPlaceUpdateSettled(void)
+  {
+    if (statefulInPlaceUpdateOpen && !inPlaceUpdateReceiptPending && state == ContainerState::healthy && runtimeReady)
+      statefulInPlaceUpdateOpen = false;
+  }
+
   DeploymentWork *plannedWork = nullptr;
   uint64_t destructionWaiterDeploymentID = 0;
   bool suppressStartupPairingNotifications = false;

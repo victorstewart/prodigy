@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/eventfd.h>
 
 class TestSuite {
 public:
@@ -160,6 +161,12 @@ public:
   void testConnectHandler(void *socket, int result)
   {
     connectHandler(socket, result);
+  }
+
+  void testHoldStartupPairing(uint128_t container, bool held)
+  {
+    if (held) pendingAdvertisementPairings[container].push_back(String("pairing"_ctv));
+    else pendingAdvertisementPairings.erase(container);
   }
 
   bool testRetireContainerControlBeforeRestart(Container *container)
@@ -1000,6 +1007,259 @@ static void testReleaseUnpublishedContainerSocketClosesDescriptor(TestSuite& sui
   }
 }
 
+static uint32_t countFrames(String& buffer, uint16_t topic, String *lastPayload = nullptr)
+{
+  uint32_t count = 0;
+  uint8_t *cursor = buffer.data();
+  uint8_t *terminal = cursor + buffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    if (message->topic == topic)
+    {
+      ++count;
+      if (lastPayload) lastPayload->assign(reinterpret_cast<const char *>(message->args), uint64_t(message->terminal() - message->args));
+    }
+    cursor += message->size;
+  }
+  buffer.clear();
+  return count;
+}
+
+// The in-tree container hub decodes a retirement notice, hands it to the
+// application and acknowledges it only when the application returns true;
+// otherwise the application acknowledges it later. A malformed notice never
+// reaches the application.
+class RetirementHubDispatch final : public NeuronHubDispatch {
+public:
+
+  bool acknowledge = false;
+  Vector<ProdigyStatefulMemberRetirementNotice> notices;
+
+  void beginShutdown(void) override
+  {}
+
+  bool statefulMemberRetired(const ProdigyStatefulMemberRetirementNotice& notice) override
+  {
+    notices.push_back(notice);
+    return acknowledge;
+  }
+};
+
+static void testNeuronHubStatefulMemberRetired(TestSuite& suite)
+{
+  int listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  struct sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  char path[] = "/tmp/prodigy-neuron-hub-retired-XXXXXX";
+  int pathFD = ::mkstemp(path);
+  if (pathFD >= 0)
+  {
+    ::close(pathFD);
+    ::unlink(path);
+  }
+  strncpy(address.sun_path, path, sizeof(address.sun_path) - 1);
+  const bool listenerReady = listener >= 0 &&
+      ::bind(listener, reinterpret_cast<struct sockaddr *>(&address), sizeof(address)) == 0 &&
+      ::listen(listener, 4) == 0;
+  suite.expect(listenerReady, "neuron_hub_retired_creates_listener");
+  if (!listenerReady)
+  {
+    if (listener >= 0) ::close(listener);
+    ::unlink(path);
+    return;
+  }
+  String listenerText = {};
+  listenerText.assignItoa(listener);
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", listenerText.c_str(), 1);
+
+  RetirementHubDispatch dispatch = {};
+  NeuronHub hub(&dispatch);
+  hub.neuron.wBuffer.clear();
+
+  ProdigyStatefulMemberRetirementNotice notice = {};
+  notice.sequence = 7;
+  notice.applicationID = 0x2BCD;
+  notice.deploymentID = (uint64_t(0x2BCD) << 48) | 3;
+  notice.containerUUID = uint128_t(0x9801);
+  notice.address = (uint128_t(0xFD00) << 112) | 1;
+  notice.shardGroup = 2;
+  notice.replacementContainerUUID = uint128_t(0x9802);
+  notice.replacementAddress = (uint128_t(0xFD00) << 112) | 2;
+  String payload = {};
+  suite.expect(ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, notice), "neuron_hub_retired_fixture");
+  ProdigyStatefulMemberRetirementAck ack = {};
+  ack.sequence = notice.sequence;
+  ack.containerUUID = notice.containerUUID;
+  String ackPayload = {}, expectedAckFrame = {};
+  ProdigyWire::serializeStatefulMemberRetirementAckPayload(ackPayload, ack);
+  ProdigyWire::constructPackedFrame(expectedAckFrame, ContainerTopic::statefulMemberRetired, ackPayload);
+  auto deliver = [&](const String& body) {
+    String frame = {};
+    ProdigyWire::constructPackedFrame(frame, ContainerTopic::statefulMemberRetired, body);
+    hub.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  };
+  auto sent = [&]() {
+    String bytes = {};
+    bytes.assign(reinterpret_cast<const char *>(hub.neuron.wBuffer.data()), hub.neuron.wBuffer.size());
+    hub.neuron.wBuffer.clear();
+    return bytes;
+  };
+
+  dispatch.acknowledge = true;
+  deliver(payload);
+  String acked = sent();
+  suite.expect(dispatch.notices.size() == 1 && dispatch.notices[0] == notice,
+               "neuron_hub_retired_decodes_the_notice_for_the_application");
+  suite.expect(acked.equals(expectedAckFrame), "neuron_hub_retired_acknowledges_when_the_application_applied_it");
+
+  dispatch.acknowledge = false;
+  deliver(payload);
+  String deferred = sent();
+  suite.expect(dispatch.notices.size() == 2 && deferred.size() == 0,
+               "neuron_hub_retired_does_not_acknowledge_before_the_application_applied_it");
+  suite.expect(hub.acknowledgeStatefulMemberRetirement(dispatch.notices[1]) && sent().equals(expectedAckFrame),
+               "neuron_hub_retired_explicit_acknowledgement_matches_the_automatic_one");
+
+  dispatch.acknowledge = true;
+  String truncated = payload;
+  truncated.resize(truncated.size() - 1);
+  deliver(truncated);
+  ProdigyStatefulMemberRetirementNotice reversed = notice;
+  reversed.replacementContainerUUID = notice.containerUUID;
+  String invalid = {};
+  ProdigyWire::serializeStatefulMemberRetirementNoticePayload(invalid, reversed);
+  if (invalid.size() == 0)
+  {
+    invalid.assign(payload);
+    // Replacement UUID (offset 55) names the retired member itself.
+    memcpy(reinterpret_cast<uint8_t *>(invalid.data()) + 55, reinterpret_cast<const uint8_t *>(payload.data()) + 19, 16);
+  }
+  deliver(invalid);
+  suite.expect(dispatch.notices.size() == 2 && sent().size() == 0, "neuron_hub_retired_never_delivers_a_malformed_notice");
+
+  ::unsetenv("PRODIGY_NEURON_LISTENER_FD");
+  ::unlink(path);
+  ::close(listener);
+}
+
+// Neuron delivers a retirement notice to a local member once per process
+// incarnation, only after that member's startup pairings, and relays the
+// member's acknowledgement. A resent notice the member already acknowledged
+// is answered from that record without a second delivery; a restarted
+// process receives it again.
+static void testNeuronStatefulMemberRetirementRelay(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  // Heap streams: earlier tests in this ring leave closed stack addresses in
+  // Ring's closing set, which would make a reused stack address look closed.
+  auto ownedBrain = std::make_unique<NeuronBrainControlStream>();
+  NeuronBrainControlStream& brain = *ownedBrain;
+  brain.isFixedFile = false;
+  brain.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  brain.connected = true;
+  brain.pendingSend = true;
+  runtime.brain = &brain;
+
+  auto ownedMember = std::make_unique<Container>();
+  Container& member = *ownedMember;
+  member.isFixedFile = false;
+  member.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  member.pendingSend = true;
+  member.pid = 4301;
+  member.plan.uuid = uint128_t(0x9701);
+  member.plan.config.applicationID = 0x2BCD;
+  member.plan.config.versionID = 1;
+  member.plan.isStateful = true;
+  member.plan.runtimeReady = true;
+  runtime.containers.insert_or_assign(member.plan.uuid, &member);
+
+  ProdigyStatefulMemberRetirementNotice notice = {};
+  notice.sequence = 11;
+  notice.applicationID = 0x2BCD;
+  notice.deploymentID = (uint64_t(0x2BCD) << 48) | 1;
+  notice.containerUUID = uint128_t(0x9702);
+  notice.address = uint128_t(0xFD00) << 112;
+  String payload = {};
+  suite.expect(ProdigyWire::serializeStatefulMemberRetirementNoticePayload(payload, notice), "neuron_retirement_fixture");
+  auto fromBrain = [&](uint128_t recipient) {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::statefulMemberRetired, recipient, payload);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    if (ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()))
+      runtime.neuronHandler(message);
+  };
+  auto ackFromMember = [&](uint128_t retired) {
+    ProdigyStatefulMemberRetirementAck ack = {};
+    ack.sequence = notice.sequence;
+    ack.containerUUID = retired;
+    String ackPayload = {}, frame = {};
+    ProdigyWire::serializeStatefulMemberRetirementAckPayload(ackPayload, ack);
+    ProdigyWire::constructPackedFrame(frame, ContainerTopic::statefulMemberRetired, ackPayload);
+    runtime.containerHandler(&member, reinterpret_cast<Message *>(frame.data()));
+  };
+  const uint16_t containerTopic = uint16_t(ContainerTopic::statefulMemberRetired);
+  const uint16_t brainTopic = uint16_t(NeuronTopic::statefulMemberRetired);
+
+  // Startup pairings not yet delivered: hold, so a replacement's pairing
+  // always reaches the member before the retirement.
+  runtime.testHoldStartupPairing(member.plan.uuid, true);
+  fromBrain(member.plan.uuid);
+  suite.expect(countFrames(member.wBuffer, containerTopic) == 0 && countFrames(brain.wBuffer, brainTopic) == 0,
+               "neuron_retirement_waits_for_startup_pairings");
+  runtime.testHoldStartupPairing(member.plan.uuid, false);
+
+  String delivered = {};
+  fromBrain(member.plan.uuid);
+  ProdigyStatefulMemberRetirementNotice decoded = {};
+  suite.expect(countFrames(member.wBuffer, containerTopic, &delivered) == 1 &&
+                   ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(
+                       reinterpret_cast<const uint8_t *>(delivered.data()), delivered.size(), decoded) &&
+                   decoded == notice,
+               "neuron_retirement_delivers_the_notice_to_the_member");
+  fromBrain(member.plan.uuid);
+  suite.expect(countFrames(member.wBuffer, containerTopic) == 0 && countFrames(brain.wBuffer, brainTopic) == 0,
+               "neuron_retirement_does_not_redeliver_an_unacknowledged_notice_on_the_same_stream");
+
+  ackFromMember(uint128_t(0x9799));
+  suite.expect(countFrames(brain.wBuffer, brainTopic) == 0, "neuron_retirement_ignores_ack_for_another_member");
+  String relayed = {};
+  ackFromMember(notice.containerUUID);
+  suite.expect(countFrames(brain.wBuffer, brainTopic, &relayed) == 1, "neuron_retirement_relays_member_ack_to_brain");
+
+  // A new master resends: the recorded acknowledgement answers it.
+  fromBrain(member.plan.uuid);
+  suite.expect(countFrames(member.wBuffer, containerTopic) == 0 && countFrames(brain.wBuffer, brainTopic) == 1,
+               "neuron_retirement_answers_resend_from_record_without_redelivery");
+
+  // A restarted process has not applied it: deliver again.
+  member.pid = 4302;
+  fromBrain(member.plan.uuid);
+  suite.expect(countFrames(member.wBuffer, containerTopic) == 1 && countFrames(brain.wBuffer, brainTopic) == 0,
+               "neuron_retirement_redelivers_to_a_new_process_incarnation");
+
+  // Only members of the retired member's application receive it.
+  member.plan.config.applicationID = 0x2BCE;
+  member.pid = 4303;
+  fromBrain(member.plan.uuid);
+  suite.expect(countFrames(member.wBuffer, containerTopic) == 0, "neuron_retirement_refuses_another_applications_member");
+  member.plan.config.applicationID = 0x2BCD;
+  member.plan.isStateful = false;
+  fromBrain(member.plan.uuid);
+  suite.expect(countFrames(member.wBuffer, containerTopic) == 0, "neuron_retirement_refuses_a_stateless_container");
+  member.plan.isStateful = true;
+  member.pendingDestroy = true;
+  fromBrain(member.plan.uuid);
+  suite.expect(countFrames(member.wBuffer, containerTopic) == 0, "neuron_retirement_refuses_a_member_being_destroyed");
+  member.pendingDestroy = false;
+
+  runtime.containers.erase(member.plan.uuid);
+  runtime.brain = nullptr;
+  ::close(member.fd); member.fd = -1;
+  ::close(brain.fd); brain.fd = -1;
+}
+
 int main(void)
 {
   TestSuite suite = {};
@@ -1021,6 +1281,8 @@ int main(void)
     testNeuronRetiredBrainCloseDoesNotDeleteReplacement(suite);
     testNeuronActiveBrainCloseRetainsPendingStreamUntilRecvDrain(suite);
     testContainerRestartWaitsForControlRetirement(suite);
+    testNeuronStatefulMemberRetirementRelay(suite);
+    testNeuronHubStatefulMemberRetired(suite);
   }
   testNeuronHubAcceptedReconnectReplaysLatchedReadiness(suite);
 

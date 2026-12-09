@@ -437,7 +437,12 @@ enum class NeuronTopic : uint16_t {
   // Brain -> Neuron: replace the binary of an existing stateful member in
   // its own container.  Neuron -> Brain: the exact outcome, sent before any
   // health report from the restarted process.  prodigy/container.inplace.update.h
-  updateContainerInPlace = 81
+  updateContainerInPlace = 81,
+  // Brain -> Neuron: recipientUUID(16) notice(variable) tells one local
+  // stateful member that another member of its application is permanently
+  // retired. Neuron -> Brain: recipientUUID(16) ack(variable) relays that
+  // member's acknowledgement.
+  statefulMemberRetired = 82
 };
 
 enum class ContainerTopic : uint16_t {
@@ -487,7 +492,11 @@ enum class ContainerTopic : uint16_t {
   statefulLocalTopologyHandoff = 35,
   // App6 -> authenticated local Neuron capability/drain receipt.  The
   // payload is the exact two-byte { version=1, phase } contract.
-  app6GracefulDrain = 36
+  app6GracefulDrain = 36,
+  // Neuron -> container: the fixed retirement notice of another member of the
+  // container's stateful application. Container -> Neuron: the fixed
+  // acknowledgement of one notice.
+  statefulMemberRetired = 37
 };
 
 enum class PulseTopic : uint16_t {

@@ -296,6 +296,24 @@ Payload: raw `CredentialDelta` blob encoded with `PRDDEL01`
 
 No extra length prefix is needed inside the frame because frame size already bounds the payload.
 
+#### `statefulMemberRetired`
+
+Topic value: `37`. Topics `30` through `36` are Prodigy-internal; SDK frame parsing must keep rejecting them.
+
+Payload:
+
+1. `version: u8` (currently `1`)
+2. `sequence: u64`
+3. `application_id: u16`
+4. `deployment_id: u64`
+5. `container_uuid: u128` (the retired member)
+6. `address: u128`
+7. `shard_group: u32`
+8. `replacement_container_uuid: u128` (zero when nothing replaced the member)
+9. `replacement_address: u128`
+
+Packed payload length: 87 bytes
+
 ### Container -> Neuron
 
 #### `ping`
@@ -329,6 +347,18 @@ Payload: empty, raw `CredentialApplyAck` encoded with `PRDCAC01`, or raw legacy 
 
 Empty payload is accepted only as a success ACK for a non-resumption credential refresh. `CredentialApplyAck` reports TLS identity apply success or rejection. A typed resumption result is required when acknowledging TLS resumption snapshots or deltas, because resumption readiness depends on `wormhole_name`, generation, and success/failure.
 
+#### `statefulMemberRetired`
+
+Acknowledgement of a `statefulMemberRetired` notice.
+
+Payload:
+
+1. `version: u8` (currently `1`)
+2. `sequence: u64` (copied from the notice)
+3. `container_uuid: u128` (the retired member's UUID, copied from the notice)
+
+Packed payload length: 25 bytes
+
 ## Validation Requirements
 
 These checks should be enforced even in high-performance implementations.
@@ -340,6 +370,13 @@ These checks should be enforced even in high-performance implementations.
   encode) must be rejected before buffering or allocating
 - `datacenterUniqueTag` payload length must be exactly 1 byte
 - `resourceDeltaAck` payload length must be exactly 1 byte
+- `statefulMemberRetired` notices must be exactly 87 bytes with `version == 1`, `sequence` neither `0`
+  nor `2^64 - 1`, non-zero `application_id`, `deployment_id >> 48 == application_id`, non-zero
+  `container_uuid`, `replacement_container_uuid != container_uuid`, and a zero
+  `replacement_address` whenever `replacement_container_uuid` is zero; any other notice is a
+  protocol error
+- `statefulMemberRetired` acknowledgements are exactly 25 bytes; builders reject a `sequence` of `0`
+  or `2^64 - 1` and a zero `container_uuid`
 - `statistics` payload length must be a multiple of 16 bytes
 - `credentialsRefresh` payload is either:
   - from neuron to container: a full `PRDDEL01` blob

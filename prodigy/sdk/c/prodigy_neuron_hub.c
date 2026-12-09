@@ -1801,7 +1801,8 @@ static void prodigy_write_u16_le(uint8_t *buffer, uint16_t value)
 
 static int prodigy_valid_topic(uint16_t topic)
 {
-  return topic <= (uint16_t)PRODIGY_CONTAINER_TOPIC_RUNTIME_READY;
+  return topic <= (uint16_t)PRODIGY_CONTAINER_TOPIC_RUNTIME_READY ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED;
 }
 
 prodigy_result prodigy_build_message_frame(
@@ -1965,6 +1966,148 @@ prodigy_result prodigy_build_credentials_refresh_ack_payload_frame(
       payload,
       payload_size,
       frame);
+}
+
+#define PRODIGY_STATEFUL_MEMBER_RETIREMENT_VERSION 1u
+#define PRODIGY_STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES (1u + 8u + 2u + 8u + 16u + 16u + 4u + 16u + 16u)
+#define PRODIGY_STATEFUL_MEMBER_RETIREMENT_ACK_BYTES (1u + 8u + 16u)
+
+static int prodigy_u128_is_zero(const prodigy_u128 *value)
+{
+  size_t index = 0;
+  for (index = 0; index < sizeof(value->bytes); ++index)
+  {
+    if (value->bytes[index] != 0u)
+    {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int prodigy_u128_equal(const prodigy_u128 *left, const prodigy_u128 *right)
+{
+  return memcmp(left->bytes, right->bytes, sizeof(left->bytes)) == 0;
+}
+
+prodigy_result prodigy_decode_stateful_member_retirement_payload(
+    const uint8_t *payload,
+    size_t payload_size,
+    prodigy_stateful_member_retirement *retirement)
+{
+  prodigy_reader reader;
+  prodigy_stateful_member_retirement decoded;
+  uint8_t version = 0;
+
+  if (retirement == NULL || (payload == NULL && payload_size > 0u))
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  if (payload_size != PRODIGY_STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  memset(&decoded, 0, sizeof(decoded));
+  prodigy_reader_init(&reader, payload, payload_size);
+  if (prodigy_read_u8(&reader, &version) != PRODIGY_RESULT_OK ||
+      version != PRODIGY_STATEFUL_MEMBER_RETIREMENT_VERSION ||
+      prodigy_read_u64(&reader, &decoded.sequence) != PRODIGY_RESULT_OK ||
+      prodigy_read_u16(&reader, &decoded.application_id) != PRODIGY_RESULT_OK ||
+      prodigy_read_u64(&reader, &decoded.deployment_id) != PRODIGY_RESULT_OK ||
+      prodigy_read_u128(&reader, &decoded.container_uuid) != PRODIGY_RESULT_OK ||
+      prodigy_read_u128(&reader, &decoded.address) != PRODIGY_RESULT_OK ||
+      prodigy_read_u32(&reader, &decoded.shard_group) != PRODIGY_RESULT_OK ||
+      prodigy_read_u128(&reader, &decoded.replacement_container_uuid) != PRODIGY_RESULT_OK ||
+      prodigy_read_u128(&reader, &decoded.replacement_address) != PRODIGY_RESULT_OK ||
+      prodigy_reader_remaining(&reader) != 0u)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  if (decoded.sequence == 0u ||
+      decoded.sequence == UINT64_MAX ||
+      decoded.application_id == 0u ||
+      (uint16_t)(decoded.deployment_id >> 48) != decoded.application_id ||
+      prodigy_u128_is_zero(&decoded.container_uuid) ||
+      prodigy_u128_equal(&decoded.replacement_container_uuid, &decoded.container_uuid) ||
+      (prodigy_u128_is_zero(&decoded.replacement_container_uuid) &&
+       !prodigy_u128_is_zero(&decoded.replacement_address)))
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  *retirement = decoded;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_build_stateful_member_retired_ack_payload(
+    const prodigy_stateful_member_retirement *retirement,
+    prodigy_bytes *payload)
+{
+  uint8_t *encoded = NULL;
+
+  if (payload == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  payload->data = NULL;
+  payload->size = 0;
+
+  if (retirement == NULL ||
+      retirement->sequence == 0u ||
+      retirement->sequence == UINT64_MAX ||
+      prodigy_u128_is_zero(&retirement->container_uuid))
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  encoded = (uint8_t *)malloc(PRODIGY_STATEFUL_MEMBER_RETIREMENT_ACK_BYTES);
+  if (encoded == NULL)
+  {
+    return PRODIGY_RESULT_MEMORY;
+  }
+
+  encoded[0] = (uint8_t)PRODIGY_STATEFUL_MEMBER_RETIREMENT_VERSION;
+  prodigy_write_u64_le(encoded + 1, retirement->sequence);
+  memcpy(encoded + 9, retirement->container_uuid.bytes, sizeof(retirement->container_uuid.bytes));
+
+  payload->data = encoded;
+  payload->size = PRODIGY_STATEFUL_MEMBER_RETIREMENT_ACK_BYTES;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_build_stateful_member_retired_ack_frame(
+    const prodigy_stateful_member_retirement *retirement,
+    prodigy_bytes *frame)
+{
+  prodigy_bytes payload;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (frame == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  frame->data = NULL;
+  frame->size = 0;
+  memset(&payload, 0, sizeof(payload));
+
+  result = prodigy_build_stateful_member_retired_ack_payload(retirement, &payload);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  result = prodigy_build_message_frame(
+      PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED,
+      payload.data,
+      payload.size,
+      frame);
+  prodigy_bytes_free(&payload);
+  return result;
 }
 
 prodigy_result prodigy_parse_message_frame(
@@ -2405,6 +2548,28 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
         }
         return PRODIGY_RESULT_OK;
       }
+    case PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED:
+      {
+        prodigy_stateful_member_retirement retirement;
+        memset(&retirement, 0, sizeof(retirement));
+        result = prodigy_decode_stateful_member_retirement_payload(payload, payload_size, &retirement);
+        if (result != PRODIGY_RESULT_OK)
+        {
+          return PRODIGY_RESULT_PROTOCOL;
+        }
+        if (hub->callbacks.stateful_member_retired != NULL &&
+            hub->callbacks.stateful_member_retired(hub->context, hub, &retirement) != 0u &&
+            automatic_response != NULL)
+        {
+          result = prodigy_build_stateful_member_retired_ack_payload(&retirement, &automatic_response->payload);
+          if (result != PRODIGY_RESULT_OK)
+          {
+            return result;
+          }
+          automatic_response->topic = PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED;
+        }
+        return PRODIGY_RESULT_OK;
+      }
     default:
       {
         return PRODIGY_RESULT_PROTOCOL;
@@ -2728,6 +2893,30 @@ prodigy_result prodigy_neuron_hub_acknowledge_credentials_refresh_payload(
 
   memset(&frame, 0, sizeof(frame));
   result = prodigy_build_credentials_refresh_ack_payload_frame(payload, payload_size, &frame);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
+  prodigy_bytes_free(&frame);
+  return result;
+}
+
+prodigy_result prodigy_neuron_hub_acknowledge_stateful_member_retired(
+    prodigy_neuron_hub *hub,
+    const prodigy_stateful_member_retirement *retirement)
+{
+  prodigy_bytes frame;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (hub == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  memset(&frame, 0, sizeof(frame));
+  result = prodigy_build_stateful_member_retired_ack_frame(retirement, &frame);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;

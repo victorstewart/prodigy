@@ -528,6 +528,7 @@ inline void Brain::acknowledgeMasterAuthorityTransition(
   reconcilePendingElasticAddressReleases();
   replayUnacknowledgedDeploymentsToRegisteredBrain(peer);
   reapRetiringMachines();
+  driveStatefulMemberRetirements();
   maybeTransitionFollowersForUpdateSelf();
   maybeRelinquishMasterForUpdateSelf();
   if (updateSelfWorkerAwaitingAuthorityAck && updateSelfWorkerAuthorityAckWaitEpoch == masterAuthorityEpoch &&

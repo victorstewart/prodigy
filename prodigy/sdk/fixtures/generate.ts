@@ -6,11 +6,13 @@ import { fileURLToPath } from "node:url"
 
 import {
    buildMessageFrame,
+   buildStatefulMemberRetiredAckPayload,
    ContainerTopic,
    decodeContainerParameters,
    decodeCredentialBundle,
    decodeCredentialDelta,
    decodeMetricPairs,
+   decodeStatefulMemberRetirementPayload,
    parseMessageFrame
 } from "../typescript/neuron_hub.ts"
 
@@ -386,6 +388,29 @@ function encodeSubscriptionPairingPayload(): Buffer
    return writer.finish()
 }
 
+function u128LE(value: bigint): Uint8Array
+{
+   const bytes = Buffer.alloc(16)
+   bytes.writeBigUInt64LE(value & 0xffffffffffffffffn, 0)
+   bytes.writeBigUInt64LE(value >> 64n, 8)
+   return bytes
+}
+
+function encodeStatefulMemberRetirementPayload(): Buffer
+{
+   const writer = new Writer()
+   writer.u8(1)
+   writer.u64(7n)
+   writer.u16(0x1234)
+   writer.u64((0x1234n << 48n) | 9n)
+   writeU128(writer, u128LE((0xaan << 64n) | 0x11n))
+   writeU128(writer, u128LE((0xfd00n << 112n) | 0x22n))
+   writer.u32(3)
+   writeU128(writer, u128LE((0xbbn << 64n) | 0x33n))
+   writeU128(writer, u128LE((0xfd00n << 112n) | 0x44n))
+   return writer.finish()
+}
+
 function encodeStatisticsPayload(): Buffer
 {
    const writer = new Writer()
@@ -499,6 +524,9 @@ function main(): void
    const statisticsPayload = encodeStatisticsPayload()
    const resourceDeltaAckPayload = Buffer.from([1])
    const messagePayload = Buffer.from("hello-prodigy", "utf8")
+   const statefulMemberRetirementPayload = encodeStatefulMemberRetirementPayload()
+   const statefulMemberRetirement = decodeStatefulMemberRetirementPayload(statefulMemberRetirementPayload)
+   const statefulMemberRetiredAckPayload = buildStatefulMemberRetiredAckPayload(statefulMemberRetirement)
 
    const frames = [
       {
@@ -584,6 +612,20 @@ function main(): void
          kind: "frame" as const,
          name: "frame.credentials_refresh_ack.empty",
          topic: "credentialsRefresh"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.StatefulMemberRetired, statefulMemberRetirementPayload),
+         description: "Stateful member retirement notice frame with a replacement",
+         kind: "frame" as const,
+         name: "frame.stateful_member_retired.notice",
+         topic: "statefulMemberRetired"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.StatefulMemberRetired, statefulMemberRetiredAckPayload),
+         description: "Stateful member retirement ack frame for the notice fixture",
+         kind: "frame" as const,
+         name: "frame.stateful_member_retired_ack.notice",
+         topic: "statefulMemberRetired"
       }
    ]
 
@@ -596,6 +638,8 @@ function main(): void
    writeFixture(entries, "payload.datacenter_unique_tag.23", "payload", "Single-byte datacenter tag payload", datacenterUniqueTagPayload, "datacenterUniqueTag")
    writeFixture(entries, "payload.statistics.demo", "payload", "Packed metric pairs payload", statisticsPayload, "statistics")
    writeFixture(entries, "payload.resource_delta_ack.accepted", "payload", "Single-byte accepted ack payload", resourceDeltaAckPayload, "resourceDeltaAck")
+   writeFixture(entries, "payload.stateful_member_retired.notice", "payload", "Packed stateful member retirement notice payload", statefulMemberRetirementPayload, "statefulMemberRetired")
+   writeFixture(entries, "payload.stateful_member_retired_ack.notice", "payload", "Packed stateful member retirement ack payload for the notice fixture", statefulMemberRetiredAckPayload, "statefulMemberRetired")
    writeFixture(entries, "payload.credentials_refresh.full", "payload", "Credential refresh payload using CredentialDelta bytes", credentialDeltaBytes, "credentialsRefresh")
 
    for (const frame of frames)
@@ -625,6 +669,13 @@ function main(): void
       { key: 1n, value: 2n },
       { key: 3n, value: 4n }
    ])
+
+   assert.equal(statefulMemberRetirementPayload.length, 87)
+   assert.equal(statefulMemberRetiredAckPayload.length, 25)
+   assert.equal(statefulMemberRetirement.sequence, 7n)
+   assert.equal(statefulMemberRetirement.applicationId, 0x1234)
+   assert.equal(statefulMemberRetirement.deploymentId, (0x1234n << 48n) | 9n)
+   assert.equal(statefulMemberRetirement.shardGroup, 3)
 
    for (const frame of frames)
    {

@@ -2,7 +2,7 @@
    "manifestVersion": 1,
    "wireSeries": "WIRE_V1",
    "wireProtocolVersion": 1,
-   "fixtureCorpusVersion": 1,
+   "fixtureCorpusVersion": 2,
    "containerParametersMagic": "PRDPAR01",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
@@ -95,6 +95,24 @@
          "topic": "resourceDelta"
       },
       {
+         "description": "Stateful member retirement ack frame for the notice fixture",
+         "file": "frame.stateful_member_retired_ack.notice.bin",
+         "kind": "frame",
+         "name": "frame.stateful_member_retired_ack.notice",
+         "sha256": "5c7766fb79c77d1f2dc8af61e2074d73eb7e9a5030808cd114d189cb187632ca",
+         "size": 48,
+         "topic": "statefulMemberRetired"
+      },
+      {
+         "description": "Stateful member retirement notice frame with a replacement",
+         "file": "frame.stateful_member_retired.notice.bin",
+         "kind": "frame",
+         "name": "frame.stateful_member_retired.notice",
+         "sha256": "fc23e4ef19249ff405aab5e131a4f9e62764c222333c09f269efa8cfd05da3a5",
+         "size": 96,
+         "topic": "statefulMemberRetired"
+      },
+      {
          "description": "Statistics frame",
          "file": "frame.statistics.demo.bin",
          "kind": "frame",
@@ -165,6 +183,24 @@
          "sha256": "b84e6a59adddc0278c200d65bcf8ea4aeb1d41ab56e8c8a47a288d9b01884d52",
          "size": 15,
          "topic": "resourceDelta"
+      },
+      {
+         "description": "Packed stateful member retirement ack payload for the notice fixture",
+         "file": "payload.stateful_member_retired_ack.notice.bin",
+         "kind": "payload",
+         "name": "payload.stateful_member_retired_ack.notice",
+         "sha256": "0f970a26ccb3a9ab33dd6286e775f07e82f523e3cbde416c533621fe79d64941",
+         "size": 25,
+         "topic": "statefulMemberRetired"
+      },
+      {
+         "description": "Packed stateful member retirement notice payload",
+         "file": "payload.stateful_member_retired.notice.bin",
+         "kind": "payload",
+         "name": "payload.stateful_member_retired.notice",
+         "sha256": "e68ecb014bf169464a1126878e69ff7719a542acfe42b6d222b53fb99bb6999d",
+         "size": 87,
+         "topic": "statefulMemberRetired"
       },
       {
          "description": "Packed metric pairs payload",

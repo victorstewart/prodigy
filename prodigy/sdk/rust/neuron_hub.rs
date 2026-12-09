@@ -514,6 +514,103 @@ impl ResourceDelta
    }
 }
 
+/// Another member of this container's stateful application is permanently
+/// retired: its identity never returns. Restarts, in-place updates and
+/// transient disconnects never produce one. A non-zero replacement names the
+/// member that took its place; that member's pairings were delivered first.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StatefulMemberRetirement
+{
+   pub sequence: u64,
+   pub application_id: u16,
+   pub deployment_id: u64,
+   pub container_uuid: U128,
+   pub address: U128,
+   pub shard_group: u32,
+   pub replacement_container_uuid: U128,
+   pub replacement_address: U128,
+}
+
+const STATEFUL_MEMBER_RETIREMENT_VERSION: u8 = 1;
+const STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES: usize = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16;
+const STATEFUL_MEMBER_RETIREMENT_ACK_BYTES: usize = 1 + 8 + 16;
+
+/// Decodes a stateful member retirement notice: version(1) sequence(8)
+/// applicationID(2) deploymentID(8) containerUUID(16) address(16)
+/// shardGroup(4) replacementContainerUUID(16) replacementAddress(16).
+pub fn decode_stateful_member_retirement_payload(bytes: &[u8]) -> io::Result<StatefulMemberRetirement>
+{
+   if bytes.len() != STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES
+   {
+      return Err(invalid_data("stateful member retirement has invalid length"));
+   }
+
+   let mut reader = Reader::new(bytes);
+   if reader.u8()? != STATEFUL_MEMBER_RETIREMENT_VERSION
+   {
+      return Err(invalid_data("unsupported stateful member retirement version"));
+   }
+
+   let retirement = StatefulMemberRetirement {
+      sequence: reader.u64()?,
+      application_id: reader.u16()?,
+      deployment_id: reader.u64()?,
+      container_uuid: U128::decode(&mut reader)?,
+      address: U128::decode(&mut reader)?,
+      shard_group: reader.u32()?,
+      replacement_container_uuid: U128::decode(&mut reader)?,
+      replacement_address: U128::decode(&mut reader)?,
+   };
+   reader.finish()?;
+
+   let zero = U128::default();
+   if retirement.sequence == 0
+      || retirement.sequence == u64::MAX
+      || retirement.application_id == 0
+      || (retirement.deployment_id >> 48) as u16 != retirement.application_id
+      || retirement.container_uuid == zero
+      || retirement.replacement_container_uuid == retirement.container_uuid
+      || (retirement.replacement_container_uuid == zero && retirement.replacement_address != zero)
+   {
+      return Err(invalid_data("invalid stateful member retirement"));
+   }
+
+   Ok(retirement)
+}
+
+/// Builds the acknowledgement payload: version(1) sequence(8)
+/// retiredContainerUUID(16).
+pub fn build_stateful_member_retired_ack_payload(
+   retirement: &StatefulMemberRetirement,
+) -> io::Result<Vec<u8>>
+{
+   if retirement.sequence == 0
+      || retirement.sequence == u64::MAX
+      || retirement.container_uuid == U128::default()
+   {
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidInput,
+         "invalid stateful member retirement acknowledgement",
+      ));
+   }
+
+   let mut payload = Vec::with_capacity(STATEFUL_MEMBER_RETIREMENT_ACK_BYTES);
+   payload.push(STATEFUL_MEMBER_RETIREMENT_VERSION);
+   payload.extend_from_slice(&retirement.sequence.to_le_bytes());
+   payload.extend_from_slice(&retirement.container_uuid.bytes);
+   Ok(payload)
+}
+
+pub fn build_stateful_member_retired_ack_frame(
+   retirement: &StatefulMemberRetirement,
+) -> io::Result<Vec<u8>>
+{
+   build_message_frame(
+      ContainerTopic::StatefulMemberRetired,
+      &build_stateful_member_retired_ack_payload(retirement)?,
+   )
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MetricPair
 {
@@ -796,6 +893,9 @@ pub enum ContainerTopic
    StatefulStoreSeedAuthority = 23,
    NametagSourceBaselineReceipt = 26,
    NametagSourceBaselineCommand = 27,
+   // 28-36 are not SDK topics (30-36 are Prodigy-internal); from_u16 rejects
+   // them as unknown.
+   StatefulMemberRetired = 37,
 }
 
 impl ContainerTopic
@@ -824,6 +924,7 @@ impl ContainerTopic
          23 => Ok(Self::StatefulStoreSeedAuthority),
          26 => Ok(Self::NametagSourceBaselineReceipt),
          27 => Ok(Self::NametagSourceBaselineCommand),
+         37 => Ok(Self::StatefulMemberRetired),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -875,6 +976,24 @@ pub trait Dispatch: Sized
    fn wormholes_refresh(&mut self, _hub: &mut NeuronHub<Self>, _payload: &[u8]) {}
 
    fn message_from_prodigy(&mut self, _hub: &mut NeuronHub<Self>, _payload: &[u8]) {}
+
+   /// Another member of this container's stateful application is permanently
+   /// retired; its identity never returns. Restarts, in-place updates and
+   /// transient disconnects never produce one. A non-zero replacement names
+   /// the member that took its place; its pairings were delivered first.
+   /// Return true once durably applied to auto-acknowledge; return false to
+   /// acknowledge later with `NeuronHub::queue_stateful_member_retired_ack`
+   /// or `NeuronHub::acknowledge_stateful_member_retired`. Until acknowledged
+   /// Prodigy redelivers to each new process incarnation, so apply
+   /// idempotently.
+   fn stateful_member_retired(
+      &mut self,
+      _hub: &mut NeuronHub<Self>,
+      _retirement: StatefulMemberRetirement,
+   ) -> bool
+   {
+      false
+   }
 }
 
 impl Dispatch for DefaultDispatch
@@ -1057,6 +1176,18 @@ impl<D: Dispatch> NeuronHub<D> {
       self.send_empty(ContainerTopic::CredentialsRefresh)
    }
 
+   /// Sends the acknowledgement for a retirement the application has durably
+   /// applied. Needed only when `Dispatch::stateful_member_retired` returned
+   /// false.
+   pub fn acknowledge_stateful_member_retired(
+      &mut self,
+      retirement: &StatefulMemberRetirement,
+   ) -> io::Result<()>
+   {
+      let payload = build_stateful_member_retired_ack_payload(retirement)?;
+      self.send_frame(ContainerTopic::StatefulMemberRetired, &payload)
+   }
+
    pub fn queue_ready(&mut self)
    {
       self.queue_empty(ContainerTopic::Healthy);
@@ -1086,6 +1217,22 @@ impl<D: Dispatch> NeuronHub<D> {
    pub fn queue_credentials_refresh_ack(&mut self)
    {
       self.queue_empty(ContainerTopic::CredentialsRefresh);
+   }
+
+   /// Queues the acknowledgement for a retirement the application has durably
+   /// applied. Needed only when `Dispatch::stateful_member_retired` returned
+   /// false.
+   pub fn queue_stateful_member_retired_ack(
+      &mut self,
+      retirement: &StatefulMemberRetirement,
+   ) -> io::Result<()>
+   {
+      let payload = build_stateful_member_retired_ack_payload(retirement)?;
+      self.queue_message_frame(MessageFrame {
+         topic: ContainerTopic::StatefulMemberRetired,
+         payload,
+      });
+      Ok(())
    }
 
    pub fn queue_message_frame(&mut self, frame: MessageFrame)
@@ -1166,6 +1313,13 @@ impl<D: Dispatch> NeuronHub<D> {
          }
          ContainerTopic::WormholesRefresh => {
             self.with_dispatch(|dispatch, hub| dispatch.wormholes_refresh(hub, &frame.payload));
+         }
+         ContainerTopic::StatefulMemberRetired => {
+            let retirement = decode_stateful_member_retirement_payload(&frame.payload)?;
+            if self.with_dispatch(|dispatch, hub| dispatch.stateful_member_retired(hub, retirement))
+            {
+               self.queue_stateful_member_retired_ack(&retirement)?;
+            }
          }
       }
 
@@ -1726,6 +1880,14 @@ mod tests {
    const FIXTURE_RESOURCE_DELTA_ACK_FRAME: &[u8] =
       include_bytes!("../fixtures/frame.resource_delta_ack.accepted.bin");
    const FIXTURE_STATISTICS_FRAME: &[u8] = include_bytes!("../fixtures/frame.statistics.demo.bin");
+   const FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD: &[u8] =
+      include_bytes!("../fixtures/payload.stateful_member_retired.notice.bin");
+   const FIXTURE_STATEFUL_MEMBER_RETIRED_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.stateful_member_retired.notice.bin");
+   const FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_PAYLOAD: &[u8] =
+      include_bytes!("../fixtures/payload.stateful_member_retired_ack.notice.bin");
+   const FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_FRAME: &[u8] =
+      include_bytes!("../fixtures/frame.stateful_member_retired_ack.notice.bin");
 
    struct NoopDispatch;
 
@@ -1760,6 +1922,152 @@ mod tests {
       {
          self.wormholes_refreshes.borrow_mut().push(payload.to_vec());
       }
+   }
+
+   struct RetirementDispatch
+   {
+      acknowledge: bool,
+      applied: Rc<RefCell<Vec<StatefulMemberRetirement>>>,
+   }
+
+   impl Dispatch for RetirementDispatch
+   {
+      fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Self>) {}
+
+      fn stateful_member_retired(
+         &mut self,
+         _hub: &mut NeuronHub<Self>,
+         retirement: StatefulMemberRetirement,
+      ) -> bool
+      {
+         self.applied.borrow_mut().push(retirement);
+         self.acknowledge
+      }
+   }
+
+   fn u128_le(value: u128) -> U128
+   {
+      U128 {
+         bytes: value.to_le_bytes(),
+      }
+   }
+
+   #[test]
+   fn stateful_member_retired_fixture_decodes_and_acks()
+   {
+      let retirement =
+         decode_stateful_member_retirement_payload(FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD).unwrap();
+      assert_eq!(
+         retirement,
+         StatefulMemberRetirement {
+            sequence: 7,
+            application_id: 0x1234,
+            deployment_id: (0x1234u64 << 48) | 9,
+            container_uuid: u128_le((0xAAu128 << 64) | 0x11),
+            address: u128_le((0xFD00u128 << 112) | 0x22),
+            shard_group: 3,
+            replacement_container_uuid: u128_le((0xBBu128 << 64) | 0x33),
+            replacement_address: u128_le((0xFD00u128 << 112) | 0x44),
+         }
+      );
+      assert_eq!(
+         build_stateful_member_retired_ack_payload(&retirement).unwrap(),
+         FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_PAYLOAD
+      );
+      assert_eq!(
+         build_stateful_member_retired_ack_frame(&retirement).unwrap(),
+         FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_FRAME
+      );
+
+      let notice = parse_message_frame(FIXTURE_STATEFUL_MEMBER_RETIRED_FRAME).unwrap();
+      assert_eq!(notice.topic, ContainerTopic::StatefulMemberRetired);
+      assert_eq!(ContainerTopic::StatefulMemberRetired as u16, 37);
+      assert_eq!(notice.payload, FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD);
+
+      // Topic 30 is Prodigy-internal and stays rejected; 37 parses.
+      let mut topic30 = build_message_frame(ContainerTopic::Ping, &[]).unwrap();
+      topic30[4..6].copy_from_slice(&30u16.to_le_bytes());
+      assert!(parse_message_frame(&topic30).is_err());
+      assert!(FrameDecoder::default().feed(&topic30).is_err());
+
+      let mutated = |offset: usize, value: &[u8]| -> Vec<u8> {
+         let mut bytes = FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD.to_vec();
+         bytes[offset..offset + value.len()].copy_from_slice(value);
+         bytes
+      };
+      let mut long = FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD.to_vec();
+      long.push(0);
+      let rejects = [
+         FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD[..86].to_vec(),
+         long,
+         mutated(0, &[2]),
+         mutated(17, &0x1235u16.to_le_bytes()),
+         mutated(1, &[0; 8]),
+         mutated(1, &[0xff; 8]),
+         mutated(19, &[0; 16]),
+         mutated(55, &FIXTURE_STATEFUL_MEMBER_RETIRED_PAYLOAD[19..35]),
+         mutated(55, &[0; 16]),
+      ];
+      for bad in &rejects
+      {
+         assert!(decode_stateful_member_retirement_payload(bad).is_err());
+      }
+      let no_replacement = decode_stateful_member_retirement_payload(&mutated(55, &[0; 32])).unwrap();
+      assert_eq!(no_replacement.replacement_container_uuid, U128::default());
+
+      let mut invalid = retirement;
+      invalid.sequence = 0;
+      assert_eq!(
+         build_stateful_member_retired_ack_payload(&invalid).unwrap_err().kind(),
+         io::ErrorKind::InvalidInput
+      );
+      invalid = retirement;
+      invalid.container_uuid = U128::default();
+      assert!(build_stateful_member_retired_ack_payload(&invalid).is_err());
+
+      // Returning true auto-emits the acknowledgement.
+      let applied = Rc::new(RefCell::new(Vec::new()));
+      let parameters = ContainerParameters::decode(FIXTURE_CONTAINER_PARAMETERS).unwrap();
+      let mut hub = NeuronHub::new_borrowed_transport(
+         parameters.clone(),
+         RetirementDispatch {
+            acknowledge: true,
+            applied: applied.clone(),
+         },
+      )
+      .unwrap();
+      assert_eq!(
+         hub.handle_decoded_frame(&notice).unwrap(),
+         vec![FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_FRAME.to_vec()]
+      );
+      assert_eq!(*applied.borrow(), vec![retirement]);
+      assert!(hub
+         .handle_decoded_frame(&MessageFrame {
+            topic: ContainerTopic::StatefulMemberRetired,
+            payload: rejects[2].clone(),
+         })
+         .is_err());
+      assert_eq!(applied.borrow().len(), 1);
+
+      // Returning false emits nothing; the explicit acknowledgement queues it.
+      let applied = Rc::new(RefCell::new(Vec::new()));
+      let mut hub = NeuronHub::new_borrowed_transport(
+         parameters,
+         RetirementDispatch {
+            acknowledge: false,
+            applied: applied.clone(),
+         },
+      )
+      .unwrap();
+      assert!(hub.handle_decoded_frame(&notice).unwrap().is_empty());
+      assert_eq!(*applied.borrow(), vec![retirement]);
+      hub.queue_stateful_member_retired_ack(&applied.borrow()[0]).unwrap();
+      assert_eq!(
+         hub.drain_outbound_bytes().unwrap(),
+         vec![FIXTURE_STATEFUL_MEMBER_RETIRED_ACK_FRAME.to_vec()]
+      );
+      assert!(hub.queue_stateful_member_retired_ack(&invalid).is_err());
+      assert!(hub.drain_outbound().is_empty());
    }
 
    #[test]

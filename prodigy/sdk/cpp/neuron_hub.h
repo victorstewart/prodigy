@@ -228,6 +228,21 @@ struct MetricPair {
   std::uint64_t value = 0;
 };
 
+// Another member of this container's stateful application is permanently
+// retired: its identity never returns. Restarts, in-place updates and
+// transient disconnects never produce one. A non-zero replacement names the
+// member that took its place; that member's pairings were delivered first.
+struct StatefulMemberRetirement {
+  std::uint64_t sequence = 0;
+  std::uint16_t applicationID = 0;
+  std::uint64_t deploymentID = 0;
+  U128 containerUUID {};
+  U128 address {};
+  std::uint32_t shardGroup = 0;
+  U128 replacementContainerUUID {};
+  U128 replacementAddress {};
+};
+
 struct ControlPolicy {
   std::optional<bool> resourceDeltaAck;
   bool credentialsRefreshAck = false;
@@ -289,6 +304,8 @@ enum class ContainerTopic : std::uint16_t {
   statefulStoreSourceCut = 27,
   statefulStoreProofRecovery = 28,
   reserved29 = 29,
+  // 30-36 are Prodigy-internal topics no SDK container receives.
+  statefulMemberRetired = 37,
 };
 
 struct MessageFrame {
@@ -349,6 +366,18 @@ public:
   {
     (void)hub;
     (void)payload;
+  }
+
+  // Return true once the retirement is durably applied: the hub then queues
+  // the acknowledgement. Return false to acknowledge later with
+  // NeuronHub::queueStatefulMemberRetiredAck. Until acknowledged, Prodigy
+  // redelivers the notice to each new process incarnation; a notice may
+  // therefore arrive more than once and must be applied idempotently.
+  virtual bool statefulMemberRetired(NeuronHub& hub, const StatefulMemberRetirement& retirement)
+  {
+    (void)hub;
+    (void)retirement;
+    return false;
   }
 };
 
@@ -1065,9 +1094,44 @@ static inline bool decodeResourceDeltaPayload(Reader& reader, ResourceDelta& del
          reader.done();
 }
 
+constexpr static std::uint8_t statefulMemberRetirementVersion = 1;
+constexpr static std::size_t statefulMemberRetirementNoticeBytes = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16;
+constexpr static std::size_t statefulMemberRetirementAckBytes = 1 + 8 + 16;
+
+static inline bool zeroU128(const U128& value)
+{
+  for (std::uint8_t byte : value)
+  {
+    if (byte != 0) return false;
+  }
+  return true;
+}
+
+static inline bool decodeStatefulMemberRetirementPayload(Reader& reader, StatefulMemberRetirement& retirement)
+{
+  std::uint8_t version = 0;
+  return reader.u8(version) && version == statefulMemberRetirementVersion &&
+         reader.u64(retirement.sequence) &&
+         reader.u16(retirement.applicationID) &&
+         reader.u64(retirement.deploymentID) &&
+         reader.u128(retirement.containerUUID) &&
+         reader.u128(retirement.address) &&
+         reader.u32(retirement.shardGroup) &&
+         reader.u128(retirement.replacementContainerUUID) &&
+         reader.u128(retirement.replacementAddress) &&
+         reader.done() &&
+         retirement.sequence != 0 && retirement.sequence != UINT64_MAX &&
+         retirement.applicationID != 0 &&
+         static_cast<std::uint16_t>(retirement.deploymentID >> 48) == retirement.applicationID &&
+         zeroU128(retirement.containerUUID) == false &&
+         retirement.replacementContainerUUID != retirement.containerUUID &&
+         (zeroU128(retirement.replacementContainerUUID) == false || zeroU128(retirement.replacementAddress));
+}
+
 static inline bool validTopic(std::uint16_t rawTopic)
 {
-  return rawTopic <= static_cast<std::uint16_t>(ContainerTopic::statefulStoreProofRecovery);
+  return rawTopic <= static_cast<std::uint16_t>(ContainerTopic::statefulStoreProofRecovery) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulMemberRetired);
 }
 } // namespace Detail
 
@@ -1394,6 +1458,41 @@ inline Result decodeSubscriptionPairingPayload(const std::uint8_t *payload, std:
 inline Result decodeSubscriptionPairingPayload(const Bytes& payload, SubscriptionPairing& pairing)
 {
   return decodeSubscriptionPairingPayload(payload.data(), payload.size(), pairing);
+}
+
+inline Result decodeStatefulMemberRetirementPayload(const std::uint8_t *payload, std::size_t payloadSize,
+                                                    StatefulMemberRetirement& retirement)
+{
+  if (payload == nullptr && payloadSize > 0)
+  {
+    return Result::argument;
+  }
+
+  Detail::Reader reader(payload, payloadSize);
+  return payloadSize == Detail::statefulMemberRetirementNoticeBytes &&
+                 Detail::decodeStatefulMemberRetirementPayload(reader, retirement)
+             ? Result::ok
+             : Result::protocol;
+}
+
+inline Result decodeStatefulMemberRetirementPayload(const Bytes& payload, StatefulMemberRetirement& retirement)
+{
+  return decodeStatefulMemberRetirementPayload(payload.data(), payload.size(), retirement);
+}
+
+// version(1) sequence(8) retiredContainerUUID(16)
+inline Result buildStatefulMemberRetiredAckPayload(Bytes& output, const StatefulMemberRetirement& retirement)
+{
+  if (retirement.sequence == 0 || retirement.sequence == UINT64_MAX || Detail::zeroU128(retirement.containerUUID))
+  {
+    return Result::argument;
+  }
+
+  output.clear();
+  Detail::appendU8(output, Detail::statefulMemberRetirementVersion);
+  Detail::appendU64LE(output, retirement.sequence);
+  output.insert(output.end(), retirement.containerUUID.begin(), retirement.containerUUID.end());
+  return Result::ok;
 }
 
 inline Result decodeResourceDeltaPayload(const std::uint8_t *payload, std::size_t payloadSize, ResourceDelta& delta)
@@ -1906,6 +2005,21 @@ public:
     return Result::ok;
   }
 
+  // Acknowledges a retirement the application has durably applied. Needed
+  // only when Dispatch::statefulMemberRetired returned false.
+  Result queueStatefulMemberRetiredAck(const StatefulMemberRetirement& retirement)
+  {
+    Bytes payload;
+    Result result = buildStatefulMemberRetiredAckPayload(payload, retirement);
+    if (result != Result::ok)
+    {
+      return result;
+    }
+
+    queuedResponses.push_back(MessageFrame {ContainerTopic::statefulMemberRetired, std::move(payload)});
+    return Result::ok;
+  }
+
   Result drainQueuedResponseBytes(std::vector<Bytes>& output)
   {
     std::vector<MessageFrame> frames;
@@ -2058,6 +2172,28 @@ public:
           if (dispatch != nullptr)
           {
             dispatch->wormholesRefreshRaw(*this, frame.payload);
+          }
+
+          return Result::ok;
+        }
+      case ContainerTopic::statefulMemberRetired:
+        {
+          StatefulMemberRetirement retirement;
+          Result result = decodeStatefulMemberRetirementPayload(frame.payload, retirement);
+          if (result != Result::ok)
+          {
+            return result;
+          }
+
+          if (dispatch != nullptr && dispatch->statefulMemberRetired(*this, retirement))
+          {
+            Bytes payload;
+            result = buildStatefulMemberRetiredAckPayload(payload, retirement);
+            if (result != Result::ok)
+            {
+              return result;
+            }
+            automaticResponses.push_back(MessageFrame {ContainerTopic::statefulMemberRetired, std::move(payload)});
           }
 
           return Result::ok;

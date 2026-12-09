@@ -111,6 +111,23 @@ class ResourceDelta:
 
 
 @dataclass(frozen=True)
+class StatefulMemberRetirement:
+   """Another member of this container's stateful application is permanently
+   retired: its identity never returns. Restarts, in-place updates and transient
+   disconnects never produce one. A non-zero replacement names the member that
+   took its place; that member's pairings were delivered first."""
+
+   sequence: int
+   application_id: int
+   deployment_id: int
+   container_uuid: U128
+   address: U128
+   shard_group: int
+   replacement_container_uuid: U128
+   replacement_address: U128
+
+
+@dataclass(frozen=True)
 class MetricPair:
    key: int
    value: int
@@ -309,6 +326,8 @@ class ContainerTopic(IntEnum):
    CREDENTIALS_REFRESH = 12
    WORMHOLES_REFRESH = 13
    RUNTIME_READY = 14
+   # 15-36 are not SDK topics (30-36 are Prodigy-internal); parsing rejects them.
+   STATEFUL_MEMBER_RETIRED = 37
 
 
 _CONTAINER_PARAMETERS_MAGIC = b"PRDPAR01"
@@ -703,6 +722,65 @@ def build_credentials_refresh_ack_frame(payload: bytes = b"") -> bytes:
    return build_message_frame(ContainerTopic.CREDENTIALS_REFRESH, payload)
 
 
+_STATEFUL_MEMBER_RETIREMENT_VERSION = 1
+_STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES = 1 + 8 + 2 + 8 + 16 + 16 + 4 + 16 + 16
+_U64_MAX = 0xFFFFFFFFFFFFFFFF
+_ZERO_U128 = bytes(16)
+
+
+def decode_stateful_member_retirement_payload(payload: bytes) -> StatefulMemberRetirement:
+   """Decodes version(1) sequence(8) applicationID(2) deploymentID(8)
+   containerUUID(16) address(16) shardGroup(4) replacementContainerUUID(16)
+   replacementAddress(16)."""
+   if len(payload) != _STATEFUL_MEMBER_RETIREMENT_NOTICE_BYTES:
+      raise ProtocolError("stateful member retirement has invalid length")
+   reader = _Reader(payload)
+   if reader.u8() != _STATEFUL_MEMBER_RETIREMENT_VERSION:
+      raise ProtocolError("unsupported stateful member retirement version")
+   retirement = StatefulMemberRetirement(
+      sequence=reader.u64(),
+      application_id=reader.u16(),
+      deployment_id=reader.u64(),
+      container_uuid=reader.u128(),
+      address=reader.u128(),
+      shard_group=reader.u32(),
+      replacement_container_uuid=reader.u128(),
+      replacement_address=reader.u128(),
+   )
+   if (
+      not reader.done()
+      or retirement.sequence in (0, _U64_MAX)
+      or retirement.application_id == 0
+      or (retirement.deployment_id >> 48) != retirement.application_id
+      or retirement.container_uuid.bytes == _ZERO_U128
+      or retirement.replacement_container_uuid == retirement.container_uuid
+      or (
+         retirement.replacement_container_uuid.bytes == _ZERO_U128
+         and retirement.replacement_address.bytes != _ZERO_U128
+      )
+   ):
+      raise ProtocolError("invalid stateful member retirement")
+   return retirement
+
+
+def build_stateful_member_retired_ack_payload(retirement: StatefulMemberRetirement) -> bytes:
+   """Builds version(1) sequence(8) retiredContainerUUID(16)."""
+   if retirement.sequence in (0, _U64_MAX) or retirement.container_uuid.bytes == _ZERO_U128:
+      raise ValueError("invalid stateful member retirement acknowledgement")
+   writer = _Writer()
+   writer.u8(_STATEFUL_MEMBER_RETIREMENT_VERSION)
+   writer.u64(retirement.sequence)
+   writer.raw(retirement.container_uuid.bytes)
+   return writer.finish()
+
+
+def build_stateful_member_retired_ack_frame(retirement: StatefulMemberRetirement) -> bytes:
+   return build_message_frame(
+      ContainerTopic.STATEFUL_MEMBER_RETIRED,
+      build_stateful_member_retired_ack_payload(retirement),
+   )
+
+
 def aegis_frame_bytes_for_plaintext(plaintext_bytes: int) -> int:
    return (AEGIS_HEADER_BYTES + plaintext_bytes + AEGIS_TAG_BYTES + (AEGIS_ALIGNMENT - 1)) & ~(AEGIS_ALIGNMENT - 1)
 
@@ -853,6 +931,18 @@ class NeuronHubDispatch(abc.ABC):
    def message_from_prodigy(self, hub: "NeuronHub", payload: bytes) -> None:
       del hub, payload
 
+   def stateful_member_retired(self, hub: "NeuronHub", retirement: StatefulMemberRetirement) -> bool:
+      """Another member of this container's stateful application is permanently
+      retired; its identity never returns. Restarts, in-place updates and
+      transient disconnects never produce one. A non-zero replacement names the
+      member that took its place; its pairings were delivered first. Return True
+      once durably applied to auto-acknowledge (handle_frame then returns the
+      ack among its outbound frames); return False to acknowledge later with
+      NeuronHub.acknowledge_stateful_member_retired. Until acknowledged Prodigy
+      redelivers to each new process incarnation, so apply idempotently."""
+      del hub, retirement
+      return False
+
 
 class DefaultDispatch(NeuronHubDispatch):
    def begin_shutdown(self, hub: "NeuronHub") -> None:
@@ -959,6 +1049,14 @@ class NeuronHub:
    def acknowledge_credentials_refresh(self, payload: bytes = b"") -> None:
       self._send(ContainerTopic.CREDENTIALS_REFRESH, payload)
 
+   def acknowledge_stateful_member_retired(self, retirement: StatefulMemberRetirement) -> None:
+      """Acknowledges a retirement the application has durably applied. Needed
+      only when NeuronHubDispatch.stateful_member_retired returned False."""
+      self._send(
+         ContainerTopic.STATEFUL_MEMBER_RETIRED,
+         build_stateful_member_retired_ack_payload(retirement),
+      )
+
    def handle_frame(self, frame: MessageFrame) -> list[MessageFrame]:
       topic = frame.topic
       payload = frame.payload
@@ -1018,6 +1116,15 @@ class NeuronHub:
             self.dispatch.credentials_refresh(self, decode_credential_delta(payload))
       elif topic == ContainerTopic.WORMHOLES_REFRESH:
          self.dispatch.wormholes_refresh(self, bytes(payload))
+      elif topic == ContainerTopic.STATEFUL_MEMBER_RETIRED:
+         retirement = decode_stateful_member_retirement_payload(payload)
+         if self.dispatch.stateful_member_retired(self, retirement):
+            outbound.append(
+               MessageFrame(
+                  ContainerTopic.STATEFUL_MEMBER_RETIRED,
+                  build_stateful_member_retired_ack_payload(retirement),
+               )
+            )
       elif topic in (ContainerTopic.PONG, ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.STATISTICS, ContainerTopic.RESOURCE_DELTA_ACK):
          pass
       else:
@@ -1128,6 +1235,9 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
 
    def message_from_prodigy(self, hub: NeuronHub, payload: bytes) -> None:
       self._inner.message_from_prodigy(hub, payload)
+
+   def stateful_member_retired(self, hub: NeuronHub, retirement: StatefulMemberRetirement) -> bool:
+      return self._inner.stateful_member_retired(hub, retirement)
 
 
 class AsyncioNeuron:

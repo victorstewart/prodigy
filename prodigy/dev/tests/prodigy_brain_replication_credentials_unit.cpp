@@ -29280,6 +29280,335 @@ static void testBrainStatefulReseedQuarantineFollowsMemberRestart(TestSuite& sui
   thisNeuron = previousNeuron; thisBrain = previousBrain;
 }
 
+struct DeliveredRetirement {
+  uint128_t recipient = 0;
+  ProdigyStatefulMemberRetirementNotice notice = {};
+};
+
+static Vector<DeliveredRetirement> deliveredRetirements(Machine& machine)
+{
+  Vector<DeliveredRetirement> delivered;
+  uint8_t *cursor = machine.neuron.wBuffer.data();
+  uint8_t *terminal = cursor + machine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    if (NeuronTopic(message->topic) == NeuronTopic::statefulMemberRetired &&
+        ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()))
+    {
+      uint8_t *args = message->args;
+      DeliveredRetirement entry = {};
+      String payload = {};
+      Message::extractArg<ArgumentNature::fixed>(args, entry.recipient);
+      Message::extractToStringView(args, payload);
+      if (ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(
+              reinterpret_cast<const uint8_t *>(payload.data()), payload.size(), entry.notice))
+        delivered.push_back(entry);
+    }
+    cursor += message->size;
+  }
+  machine.neuron.wBuffer.clear();
+  return delivered;
+}
+
+static bool deliveredExactly(const Vector<DeliveredRetirement>& delivered, std::initializer_list<uint128_t> recipients,
+                             uint128_t retired, uint64_t sequence)
+{
+  if (delivered.size() != recipients.size()) return false;
+  for (uint128_t recipient : recipients)
+  {
+    uint32_t matches = 0;
+    for (const auto& entry : delivered)
+      matches += entry.recipient == recipient && entry.notice.containerUUID == retired && entry.notice.sequence == sequence;
+    if (matches != 1) return false;
+  }
+  return true;
+}
+
+// A stateful member's permanent retirement is recorded once in durable,
+// replicated master authority state, delivered to every other live member of
+// its application only after a Brain quorum holds it and after its
+// replacement's pairings, resent until acknowledged, and garbage collected
+// once every recipient acknowledged. A promoted master holding the replicated
+// record neither drops it nor re-mints it, and never re-delivers to a member
+// that already acknowledged.
+static void testBrainStatefulMemberRetirementDurableDelivery(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  BrainBase *previousBrain = thisBrain; thisBrain = &brain;
+  NeuronBase *previousNeuron = thisNeuron;
+  Neuron self = {}; self.uuid = 0x9601; thisNeuron = &self;
+  brain.weAreMaster = true; brain.nBrains = 1; brain.brainConfig.clusterUUID = 0x9602;
+  brain.masterAuthorityEpoch = 2;
+
+  Rack rack = {}; rack.uuid = 62'061;
+  Machine machines[2] = {};
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    Machine& machine = machines[index];
+    machine.uuid = 0x9603 + index; machine.state = MachineState::healthy; machine.rack = &rack;
+    machine.neuron.machine = &machine; machine.neuron.connected = true;
+    machine.neuron.isFixedFile = true; machine.neuron.fslot = 31 + int(index); machine.neuron.ioGeneration = 3;
+    machine.neuron.pendingSend = true; // keep every queued frame in the outbox for inspection
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  }
+
+  constexpr uint16_t app = 0x2BCD;
+  constexpr uint16_t otherApp = 0x2BCE;
+  ContainerView retiredX = {}, survivorA = {}, survivorB = {}, foreign = {}, retiredY = {}, replacement = {};
+  auto seat = [&](ContainerView& view, uint128_t uuid, uint16_t applicationID, Machine& machine) {
+    view.uuid = uuid; view.deploymentID = (uint64_t(applicationID) << 48) | 1;
+    view.applicationID = applicationID; view.machine = &machine; view.meshAddress = uuid + 0x1000;
+    view.state = ContainerState::healthy; view.runtimeReady = true; view.isStateful = true; view.shardGroup = 0;
+    brain.containers.insert_or_assign(uuid, &view);
+  };
+  seat(retiredX, 0x9610, app, machines[0]);
+  seat(survivorA, 0x9611, app, machines[0]);
+  seat(survivorB, 0x9612, app, machines[1]);
+  seat(foreign, 0x9613, otherApp, machines[0]);
+  seat(retiredY, 0x9614, app, machines[1]);
+  auto destroyed = [&](ContainerView& view) {
+    brain.containers.erase(view.uuid);
+    view.state = ContainerState::destroyed;
+  };
+  auto delivered = [&]() {
+    Vector<DeliveredRetirement> all = deliveredRetirements(machines[0]);
+    for (const auto& entry : deliveredRetirements(machines[1])) all.push_back(entry);
+    return all;
+  };
+  auto& records = brain.masterAuthorityRuntimeState.statefulMemberRetirements;
+
+  // A transient Neuron loss and reconnect destroys nothing and retires no one.
+  brain.handleMachineStateChange(&machines[1], MachineState::missing);
+  machines[1].state = MachineState::healthy;
+  ++machines[1].neuron.ioGeneration;
+  brain.driveStatefulMemberRetirements();
+  suite.expect(records.empty() && delivered().empty() && brain.containers.contains(survivorB.uuid),
+               "member_retirement_never_for_a_transient_neuron_loss");
+
+  // Never-launched members and members with an in-place update in flight
+  // retire nothing.
+  ContainerView planned = {};
+  seat(planned, 0x9615, app, machines[0]);
+  planned.statefulRetirementNeverLaunched = true;
+  destroyed(planned);
+  brain.recordStatefulMemberRetirement(&planned);
+  ContainerView inPlace = {};
+  seat(inPlace, 0x9616, app, machines[0]);
+  ProdigyStatefulInPlaceUpdateOperation inFlight = {};
+  inFlight.predecessorDeploymentID = inPlace.deploymentID;
+  inFlight.successorDeploymentID = inPlace.deploymentID + 1;
+  inFlight.containerUUID = inPlace.uuid;
+  inFlight.machineUUID = machines[0].uuid;
+  brain.statefulInPlaceUpdateRuntimeState.push_back(inFlight);
+  destroyed(inPlace);
+  brain.recordStatefulMemberRetirement(&inPlace);
+  ContainerView receiptPending = {};
+  seat(receiptPending, 0x9617, app, machines[0]);
+  receiptPending.inPlaceUpdateReceiptPending = true;
+  destroyed(receiptPending);
+  brain.recordStatefulMemberRetirement(&receiptPending);
+  ContainerView updateOpen = {};
+  seat(updateOpen, 0x9618, app, machines[0]);
+  updateOpen.statefulInPlaceUpdateOpen = true;
+  destroyed(updateOpen);
+  brain.recordStatefulMemberRetirement(&updateOpen);
+  brain.statefulInPlaceUpdateRuntimeState.clear();
+  suite.expect(records.empty() && delivered().empty(), "member_retirement_never_for_unlaunched_or_in_place_members");
+
+  // Recording: durable before delivery.
+  brain.holdRuntimePersistence = true;
+  destroyed(retiredX);
+  brain.recordStatefulMemberRetirement(&retiredX);
+  suite.expect(records.size() == 1 && records[0].sequence == 1 && records[0].containerUUID == retiredX.uuid &&
+                   records[0].address == retiredX.pairingAddress() && records[0].applicationID == app &&
+                   records[0].replacementContainerUUID == 0 &&
+                   brain.masterAuthorityRuntimeState.nextStatefulMemberRetirementSequence == 2,
+               "member_retirement_records_one_notice_for_the_destroyed_member");
+  suite.expect(delivered().empty(), "member_retirement_waits_for_local_durability");
+  brain.holdRuntimePersistence = false;
+  brain.finishRuntimePersistence(true);
+  suite.expect(deliveredExactly(delivered(), {survivorA.uuid, survivorB.uuid, retiredY.uuid}, retiredX.uuid, 1) &&
+                   brain.lastPersistedMasterAuthorityState.statefulMemberRetirements.size() == 1,
+               "member_retirement_delivers_once_durable_to_every_other_member_of_the_application_only");
+
+  brain.recordStatefulMemberRetirement(&retiredX);
+  suite.expect(records.size() == 1 && brain.masterAuthorityRuntimeState.nextStatefulMemberRetirementSequence == 2,
+               "member_retirement_records_each_member_once");
+
+  // Quorum: with three Brains and no peer acknowledgement nothing is sent.
+  brain.nBrains = 3;
+  ++machines[0].neuron.ioGeneration; ++machines[1].neuron.ioGeneration;
+  brain.driveStatefulMemberRetirements();
+  suite.expect(delivered().empty(), "member_retirement_waits_for_a_durable_brain_quorum");
+  brain.nBrains = 1;
+
+  brain.driveStatefulMemberRetirements();
+  suite.expect(deliveredExactly(delivered(), {survivorA.uuid, survivorB.uuid, retiredY.uuid}, retiredX.uuid, 1),
+               "member_retirement_resends_unacknowledged_notices_over_a_new_neuron_stream");
+  brain.driveStatefulMemberRetirements();
+  suite.expect(delivered().empty(), "member_retirement_throttles_resends_on_the_same_stream");
+
+  auto acknowledge = [&](Machine& from, uint128_t recipient, uint64_t sequence, uint128_t retired) {
+    ProdigyStatefulMemberRetirementAck ack = {};
+    ack.sequence = sequence; ack.containerUUID = retired;
+    String payload, frame;
+    if (!ProdigyWire::serializeStatefulMemberRetirementAckPayload(payload, ack)) return;
+    Message *message = buildNeuronMessage(frame, NeuronTopic::statefulMemberRetired, recipient, payload);
+    if (ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()))
+      brain.neuronHandler(&from.neuron, message);
+  };
+  acknowledge(machines[1], survivorA.uuid, 1, retiredX.uuid); // forged: survivorA lives on machine 0
+  acknowledge(machines[0], survivorA.uuid, 1, retiredY.uuid); // names another member
+  acknowledge(machines[0], foreign.uuid, 1, retiredX.uuid);   // not a recipient
+  suite.expect(records.size() == 1 && records[0].acknowledgedBy.empty(),
+               "member_retirement_ignores_forged_mismatched_and_foreign_acknowledgements");
+  acknowledge(machines[0], survivorA.uuid, 1, retiredX.uuid);
+  acknowledge(machines[0], survivorA.uuid, 1, retiredX.uuid);
+  suite.expect(records.size() == 1 && records[0].acknowledgedBy.size() == 1 &&
+                   records[0].acknowledgedBy[0] == survivorA.uuid &&
+                   brain.lastPersistedMasterAuthorityState.statefulMemberRetirements.size() == 1 &&
+                   brain.lastPersistedMasterAuthorityState.statefulMemberRetirements[0].acknowledgedBy.size() == 1,
+               "member_retirement_persists_each_acknowledgement_once");
+
+  // Failover: the promoted master starts from the replicated bytes.
+  String replicated = {};
+  ProdigyMasterAuthorityRuntimeState promotedState = {};
+  suite.expect(BitseryEngine::serialize(replicated, brain.masterAuthorityRuntimeState) &&
+                   BitseryEngine::deserializeSafe(replicated, promotedState) &&
+                   promotedState.statefulMemberRetirements == records &&
+                   promotedState.nextStatefulMemberRetirementSequence == 2,
+               "member_retirement_replicates_records_and_sequence");
+  StreamingTestBrain promoted = {};
+  promoted.iaas = &iaas;
+  thisBrain = &promoted;
+  promoted.weAreMaster = true; promoted.nBrains = 1; promoted.brainConfig.clusterUUID = brain.brainConfig.clusterUUID;
+  promoted.masterAuthorityEpoch = 3;
+  promoted.masterAuthorityRuntimeState = promotedState;
+  promoted.durableMasterAuthorityRuntimeStateGeneration = promotedState.generation;
+  promoted.masterAuthorityRuntimeStateDurable = true;
+  for (Machine& machine : machines)
+  {
+    promoted.machines.insert(&machine);
+    promoted.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  }
+  for (ContainerView *view : {&survivorA, &survivorB, &foreign, &retiredY})
+  {
+    view->statefulRetirementSends.clear();
+    promoted.containers.insert_or_assign(view->uuid, view);
+  }
+  // Recovering inventory: the recipient set is unknown, so nothing is
+  // collected even though one recipient's view has not been uploaded yet.
+  promoted.containers.erase(retiredY.uuid);
+  promoted.recoveringPersistedNeuronInventory = true;
+  promoted.driveStatefulMemberRetirements();
+  suite.expect(promoted.masterAuthorityRuntimeState.statefulMemberRetirements.size() == 1 &&
+                   deliveredExactly(delivered(), {survivorB.uuid}, retiredX.uuid, 1),
+               "member_retirement_promoted_master_redelivers_only_to_unacknowledged_members");
+  promoted.containers.insert_or_assign(retiredY.uuid, &retiredY);
+  promoted.recoveringPersistedNeuronInventory = false;
+  promoted.deliverStatefulMemberRetirementsTo(&retiredY);
+  suite.expect(deliveredExactly(delivered(), {retiredY.uuid}, retiredX.uuid, 1) &&
+                   promoted.masterAuthorityRuntimeState.statefulMemberRetirements.size() == 1 &&
+                   promoted.masterAuthorityRuntimeState.nextStatefulMemberRetirementSequence == 2,
+               "member_retirement_promoted_master_neither_drops_nor_remints");
+
+  // A replacement orders the notice behind its own pairings.
+  seat(replacement, 0x9620, app, machines[0]);
+  promoted.containers.insert_or_assign(replacement.uuid, &replacement);
+  ContainerView retiredZ = {};
+  seat(retiredZ, 0x9621, app, machines[1]);
+  promoted.containers.insert_or_assign(retiredZ.uuid, &retiredZ);
+  replacement.state = ContainerState::scheduled; replacement.runtimeReady = false;
+  retiredY.statefulRetirementReplacementUUID = replacement.uuid;
+  promoted.containers.erase(retiredY.uuid);
+  retiredY.state = ContainerState::destroyed;
+  promoted.recordStatefulMemberRetirement(&retiredY);
+  // A later retirement with nothing to wait for still queues behind it.
+  promoted.containers.erase(retiredZ.uuid);
+  retiredZ.state = ContainerState::destroyed;
+  promoted.recordStatefulMemberRetirement(&retiredZ);
+  auto& promotedRecords = promoted.masterAuthorityRuntimeState.statefulMemberRetirements;
+  Vector<DeliveredRetirement> beforeReady = delivered();
+  bool onlyXResent = true;
+  for (const auto& entry : beforeReady) onlyXResent = onlyXResent && entry.notice.containerUUID == retiredX.uuid;
+  suite.expect(promotedRecords.size() == 3 && promotedRecords[1].sequence == 2 &&
+                   promotedRecords[1].replacementContainerUUID == replacement.uuid &&
+                   promotedRecords[1].replacementAddress == replacement.pairingAddress() && onlyXResent,
+               "member_retirement_with_a_replacement_waits_for_its_pairings_and_holds_later_notices");
+  replacement.state = ContainerState::healthy; replacement.runtimeReady = true;
+  ++machines[0].neuron.ioGeneration; ++machines[1].neuron.ioGeneration;
+  promoted.driveStatefulMemberRetirements();
+  Vector<DeliveredRetirement> afterReady = delivered();
+  Vector<DeliveredRetirement> yNotices, zNotices;
+  bool inOrder = true;
+  for (uint32_t index = 0; index < afterReady.size(); ++index)
+  {
+    const auto& entry = afterReady[index];
+    if (entry.notice.containerUUID == retiredY.uuid) yNotices.push_back(entry);
+    if (entry.notice.containerUUID != retiredZ.uuid) continue;
+    zNotices.push_back(entry);
+    bool yBefore = false;
+    for (uint32_t earlier = 0; earlier < index; ++earlier)
+      yBefore = yBefore || (afterReady[earlier].recipient == entry.recipient &&
+                            afterReady[earlier].notice.containerUUID == retiredY.uuid);
+    inOrder = inOrder && yBefore;
+  }
+  suite.expect(deliveredExactly(yNotices, {survivorA.uuid, survivorB.uuid, replacement.uuid}, retiredY.uuid, 2) &&
+                   yNotices[0].notice.replacementContainerUUID == replacement.uuid,
+               "member_retirement_delivers_after_the_replacement_is_ready");
+  suite.expect(deliveredExactly(zNotices, {survivorA.uuid, survivorB.uuid, replacement.uuid}, retiredZ.uuid, 3) && inOrder,
+               "member_retirement_delivers_in_sequence_order_per_member");
+
+  // Every remaining recipient acknowledges both notices; then both records
+  // are collected and the collection is persisted.
+  thisBrain = &promoted;
+  auto acknowledgePromoted = [&](Machine& from, uint128_t recipient, uint64_t sequence, uint128_t retired) {
+    ProdigyStatefulMemberRetirementAck ack = {};
+    ack.sequence = sequence; ack.containerUUID = retired;
+    String payload, frame;
+    ProdigyWire::serializeStatefulMemberRetirementAckPayload(payload, ack);
+    promoted.neuronHandler(&from.neuron, buildNeuronMessage(frame, NeuronTopic::statefulMemberRetired, recipient, payload));
+  };
+  acknowledgePromoted(machines[1], survivorB.uuid, 1, retiredX.uuid);
+  acknowledgePromoted(machines[0], replacement.uuid, 1, retiredX.uuid);
+  suite.expect(promotedRecords.size() == 2 && promotedRecords[0].containerUUID == retiredY.uuid,
+               "member_retirement_collects_a_record_once_every_current_member_acknowledged");
+  acknowledgePromoted(machines[0], survivorA.uuid, 2, retiredY.uuid);
+  acknowledgePromoted(machines[1], survivorB.uuid, 2, retiredY.uuid);
+  suite.expect(promotedRecords.size() == 2 && promotedRecords[0].acknowledgedBy.size() == 2,
+               "member_retirement_keeps_a_notice_a_current_member_has_not_acknowledged");
+  acknowledgePromoted(machines[0], replacement.uuid, 2, retiredY.uuid);
+  acknowledgePromoted(machines[0], survivorA.uuid, 3, retiredZ.uuid);
+  acknowledgePromoted(machines[1], survivorB.uuid, 3, retiredZ.uuid);
+  acknowledgePromoted(machines[0], replacement.uuid, 3, retiredZ.uuid);
+  suite.expect(promotedRecords.empty() && promoted.lastPersistedMasterAuthorityState.statefulMemberRetirements.empty() &&
+                   promoted.masterAuthorityRuntimeState.nextStatefulMemberRetirementSequence == 4,
+               "member_retirement_collects_records_every_member_acknowledged");
+
+  // The last member retires with no survivor: nothing to tell anyone.
+  for (ContainerView *view : {&survivorA, &survivorB, &replacement}) promoted.containers.erase(view->uuid);
+  survivorA.state = ContainerState::destroyed;
+  promoted.recordStatefulMemberRetirement(&survivorA);
+  suite.expect(promotedRecords.empty(), "member_retirement_skips_a_member_with_no_surviving_peer");
+
+  promoted.containers.clear();
+  brain.containers.clear();
+  for (Machine& machine : machines)
+  {
+    promoted.machinesByUUID.erase(machine.uuid);
+    promoted.machines.erase(&machine);
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+  }
+  thisNeuron = previousNeuron; thisBrain = previousBrain;
+}
+
 static void testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -46851,6 +47180,7 @@ int main(void)
   {
     testBrainStatefulSourceCutHandler(suite);
     testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);
+    testBrainStatefulMemberRetirementDurableDelivery(suite);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -47155,6 +47485,7 @@ int main(void)
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);
   testBrainStatefulSourceCutHandler(suite);
   testBrainStatefulReseedQuarantineFollowsMemberRestart(suite);
+  testBrainStatefulMemberRetirementDurableDelivery(suite);
   testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(suite);
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);
   testBrainReplicatedContainerRuntimeStateRestoresTakeoverView(suite);

@@ -31,6 +31,9 @@ typedef struct callback_state {
   size_t last_credentials_refresh_size;
   size_t last_message_size;
   size_t last_wormholes_refresh_size;
+  int stateful_member_retired_count;
+  uint8_t stateful_member_retired_acknowledge;
+  prodigy_stateful_member_retirement last_stateful_member_retirement;
 } callback_state;
 
 static void fail_message(const char *message)
@@ -288,6 +291,18 @@ static void wormholes_refresh(
   state->last_wormholes_refresh_size = payload_size;
 }
 
+static uint8_t stateful_member_retired(
+    void *context,
+    prodigy_neuron_hub *hub,
+    const prodigy_stateful_member_retirement *retirement)
+{
+  callback_state *state = (callback_state *)context;
+  (void)hub;
+  state->stateful_member_retired_count += 1;
+  state->last_stateful_member_retirement = *retirement;
+  return state->stateful_member_retired_acknowledge;
+}
+
 static void write_all(int fd, const uint8_t *bytes, size_t size)
 {
   size_t offset = 0;
@@ -344,6 +359,217 @@ static void read_and_expect_topic(int fd, uint16_t expected_topic, uint8_t expec
   {
     expect_true(payload_size == 0, "unexpected payload");
   }
+}
+
+static void expect_u128_le(const prodigy_u128 *value, uint64_t high, uint64_t low, const char *message)
+{
+  size_t index = 0;
+  for (index = 0; index < 8u; ++index)
+  {
+    expect_true(value->bytes[index] == (uint8_t)(low >> (8u * index)), message);
+    expect_true(value->bytes[8u + index] == (uint8_t)(high >> (8u * index)), message);
+  }
+}
+
+static void test_stateful_member_retired(prodigy_neuron_hub *hub, callback_state *state, int peer_fd)
+{
+  size_t payload_size = 0;
+  size_t notice_frame_size = 0;
+  size_t ack_payload_size = 0;
+  size_t ack_frame_size = 0;
+  uint8_t *payload = read_fixture_named("payload.stateful_member_retired.notice.bin", &payload_size);
+  uint8_t *notice_frame = read_fixture_named("frame.stateful_member_retired.notice.bin", &notice_frame_size);
+  uint8_t *ack_payload = read_fixture_named("payload.stateful_member_retired_ack.notice.bin", &ack_payload_size);
+  uint8_t *ack_frame = read_fixture_named("frame.stateful_member_retired_ack.notice.bin", &ack_frame_size);
+  prodigy_stateful_member_retirement retirement;
+  prodigy_stateful_member_retirement invalid;
+  prodigy_message_frame notice;
+  prodigy_message_frame mutated_frame;
+  prodigy_message_frame automatic_response;
+  prodigy_message_frame decoded;
+  prodigy_frame_decoder decoder;
+  prodigy_bytes built;
+  uint8_t mutated[128];
+  uint8_t received[64];
+  size_t index = 0;
+
+  memset(&retirement, 0, sizeof(retirement));
+  memset(&notice, 0, sizeof(notice));
+  memset(&mutated_frame, 0, sizeof(mutated_frame));
+  memset(&automatic_response, 0, sizeof(automatic_response));
+  memset(&decoded, 0, sizeof(decoded));
+  memset(&built, 0, sizeof(built));
+  expect_true(payload_size == 87u, "unexpected retirement notice fixture size");
+  expect_true(ack_payload_size == 25u, "unexpected retirement ack fixture size");
+  expect_true(ack_frame_size <= sizeof(received), "retirement ack fixture too large");
+
+  expect_true(
+      prodigy_decode_stateful_member_retirement_payload(payload, payload_size, &retirement) == PRODIGY_RESULT_OK,
+      "decode retirement notice fixture failed");
+  expect_true(retirement.sequence == 7u, "unexpected retirement sequence");
+  expect_true(retirement.application_id == 0x1234u, "unexpected retirement application");
+  expect_true(retirement.deployment_id == ((UINT64_C(0x1234) << 48) | 9u), "unexpected retirement deployment");
+  expect_u128_le(&retirement.container_uuid, 0xAAu, 0x11u, "unexpected retired container");
+  expect_u128_le(&retirement.address, UINT64_C(0xFD00) << 48, 0x22u, "unexpected retired address");
+  expect_true(retirement.shard_group == 3u, "unexpected retirement shard group");
+  expect_u128_le(&retirement.replacement_container_uuid, 0xBBu, 0x33u, "unexpected replacement container");
+  expect_u128_le(&retirement.replacement_address, UINT64_C(0xFD00) << 48, 0x44u, "unexpected replacement address");
+
+  expect_true(
+      prodigy_build_stateful_member_retired_ack_payload(&retirement, &built) == PRODIGY_RESULT_OK,
+      "build retirement ack payload failed");
+  expect_bytes_equal(built.data, built.size, ack_payload, ack_payload_size, "retirement ack payload fixture mismatch");
+  prodigy_bytes_free(&built);
+  expect_true(
+      prodigy_build_stateful_member_retired_ack_frame(&retirement, &built) == PRODIGY_RESULT_OK,
+      "build retirement ack frame failed");
+  expect_bytes_equal(built.data, built.size, ack_frame, ack_frame_size, "retirement ack frame fixture mismatch");
+  prodigy_bytes_free(&built);
+
+  invalid = retirement;
+  invalid.sequence = 0u;
+  expect_true(
+      prodigy_build_stateful_member_retired_ack_payload(&invalid, &built) == PRODIGY_RESULT_ARGUMENT,
+      "retirement ack accepted zero sequence");
+  invalid = retirement;
+  memset(&invalid.container_uuid, 0, sizeof(invalid.container_uuid));
+  expect_true(
+      prodigy_build_stateful_member_retired_ack_payload(&invalid, &built) == PRODIGY_RESULT_ARGUMENT,
+      "retirement ack accepted zero container");
+
+  expect_true(
+      prodigy_parse_message_frame(notice_frame, notice_frame_size, &notice) == PRODIGY_RESULT_OK,
+      "parse retirement notice frame failed");
+  expect_true(notice.topic == PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED, "unexpected retirement notice topic");
+  expect_true(PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED == 37, "retirement topic is not 37");
+  expect_bytes_equal(notice.payload.data, notice.payload.size, payload, payload_size, "retirement notice payload mismatch");
+
+  /* Topic 30 is Prodigy-internal and stays rejected; 37 parses. */
+  memcpy(mutated, notice_frame, notice_frame_size);
+  mutated[4] = 30u;
+  mutated[5] = 0u;
+  expect_true(
+      prodigy_parse_message_frame(mutated, notice_frame_size, &decoded) == PRODIGY_RESULT_PROTOCOL,
+      "parse accepted topic 30");
+  prodigy_frame_decoder_init(&decoder);
+  expect_true(
+      prodigy_frame_decoder_feed(&decoder, mutated, notice_frame_size) != PRODIGY_RESULT_OK ||
+          prodigy_frame_decoder_next(&decoder, &decoded) == PRODIGY_RESULT_PROTOCOL,
+      "decoder accepted topic 30");
+  prodigy_frame_decoder_free(&decoder);
+
+  /* Malformed notices: wrong length, wrong version, deployment application
+   * mismatch, zero or maximal sequence, zero container, replacement equal to
+   * the retired member, and a replacement address without a container. */
+  expect_true(
+      prodigy_decode_stateful_member_retirement_payload(payload, payload_size - 1u, &invalid) == PRODIGY_RESULT_PROTOCOL,
+      "short retirement notice accepted");
+  memcpy(mutated, payload, payload_size);
+  mutated[payload_size] = 0u;
+  expect_true(
+      prodigy_decode_stateful_member_retirement_payload(mutated, payload_size + 1u, &invalid) == PRODIGY_RESULT_PROTOCOL,
+      "long retirement notice accepted");
+  for (index = 0; index < 7u; ++index)
+  {
+    memcpy(mutated, payload, payload_size);
+    switch (index)
+    {
+      case 0:
+        mutated[0] = 2u;
+        break;
+      case 1:
+        mutated[17] = 0x35u;
+        break;
+      case 2:
+        memset(mutated + 1, 0, 8u);
+        break;
+      case 3:
+        memset(mutated + 1, 0xff, 8u);
+        break;
+      case 4:
+        memset(mutated + 19, 0, 16u);
+        break;
+      case 5:
+        memcpy(mutated + 55, payload + 19, 16u);
+        break;
+      default:
+        memset(mutated + 55, 0, 16u);
+        break;
+    }
+    expect_true(
+        prodigy_decode_stateful_member_retirement_payload(mutated, payload_size, &invalid) == PRODIGY_RESULT_PROTOCOL,
+        "invalid retirement notice accepted");
+  }
+  memcpy(mutated, payload, payload_size);
+  memset(mutated + 55, 0, 32u);
+  expect_true(
+      prodigy_decode_stateful_member_retirement_payload(mutated, payload_size, &invalid) == PRODIGY_RESULT_OK,
+      "retirement without replacement rejected");
+
+  /* Returning nonzero auto-emits the acknowledgement. */
+  state->stateful_member_retired_count = 0;
+  state->stateful_member_retired_acknowledge = 1u;
+  expect_true(
+      prodigy_neuron_hub_handle_message_frame(hub, &notice, &automatic_response) == PRODIGY_RESULT_OK,
+      "handle retirement notice failed");
+  expect_true(state->stateful_member_retired_count == 1, "retirement callback missing");
+  expect_true(memcmp(&state->last_stateful_member_retirement, &retirement, sizeof(retirement)) == 0, "unexpected dispatched retirement");
+  expect_true(automatic_response.topic == PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED, "retirement ack not auto-emitted");
+  expect_true(
+      prodigy_build_message_frame(
+          automatic_response.topic,
+          automatic_response.payload.data,
+          automatic_response.payload.size,
+          &built) == PRODIGY_RESULT_OK,
+      "encode automatic retirement ack failed");
+  expect_bytes_equal(built.data, built.size, ack_frame, ack_frame_size, "automatic retirement ack fixture mismatch");
+  prodigy_bytes_free(&built);
+  prodigy_message_frame_free(&automatic_response);
+
+  write_all(peer_fd, notice_frame, notice_frame_size);
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "retirement run_once failed");
+  read_all(peer_fd, received, ack_frame_size);
+  expect_bytes_equal(received, ack_frame_size, ack_frame, ack_frame_size, "run_once retirement ack fixture mismatch");
+  expect_true(state->stateful_member_retired_count == 2, "run_once retirement callback missing");
+
+  memcpy(mutated, payload, payload_size);
+  mutated[0] = 2u;
+  mutated_frame.topic = PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED;
+  mutated_frame.payload.data = mutated;
+  mutated_frame.payload.size = payload_size;
+  expect_true(
+      prodigy_neuron_hub_handle_message_frame(hub, &mutated_frame, &automatic_response) == PRODIGY_RESULT_PROTOCOL,
+      "hub accepted wrong-version retirement notice");
+  expect_true(automatic_response.topic == PRODIGY_CONTAINER_TOPIC_NONE, "malformed retirement produced a response");
+  expect_true(state->stateful_member_retired_count == 2, "malformed retirement reached the callback");
+
+  /* Returning zero emits nothing; the explicit acknowledgement sends it. */
+  state->stateful_member_retired_acknowledge = 0u;
+  expect_true(
+      prodigy_neuron_hub_handle_message_frame(hub, &notice, &automatic_response) == PRODIGY_RESULT_OK,
+      "handle unacknowledged retirement notice failed");
+  expect_true(state->stateful_member_retired_count == 3, "unacknowledged retirement callback missing");
+  expect_true(automatic_response.topic == PRODIGY_CONTAINER_TOPIC_NONE, "unacknowledged retirement auto-emitted an ack");
+  expect_true(automatic_response.payload.size == 0u, "unacknowledged retirement produced a payload");
+  expect_true(
+      prodigy_neuron_hub_acknowledge_stateful_member_retired(hub, &state->last_stateful_member_retirement) == PRODIGY_RESULT_OK,
+      "explicit retirement ack failed");
+  read_all(peer_fd, received, ack_frame_size);
+  expect_bytes_equal(received, ack_frame_size, ack_frame, ack_frame_size, "explicit retirement ack fixture mismatch");
+  expect_true(
+      prodigy_neuron_hub_acknowledge_stateful_member_retired(hub, &invalid) == PRODIGY_RESULT_OK,
+      "explicit ack of a no-replacement retirement failed");
+  read_all(peer_fd, received, ack_frame_size);
+  invalid.sequence = 0u;
+  expect_true(
+      prodigy_neuron_hub_acknowledge_stateful_member_retired(hub, &invalid) == PRODIGY_RESULT_ARGUMENT,
+      "explicit ack accepted zero sequence");
+
+  prodigy_message_frame_free(&notice);
+  free(payload);
+  free(notice_frame);
+  free(ack_payload);
+  free(ack_frame);
 }
 
 typedef struct limit_buffer {
@@ -948,6 +1174,7 @@ int main(void)
   callbacks.credentials_refresh = credentials_refresh;
   callbacks.message_from_prodigy = message_from_prodigy;
   callbacks.wormholes_refresh = wormholes_refresh;
+  callbacks.stateful_member_retired = stateful_member_retired;
 
   options.abi_version = PRODIGY_NEURON_HUB_ABI_VERSION;
   options.argc = 1;
@@ -1176,6 +1403,8 @@ int main(void)
       prodigy_neuron_hub_acknowledge_credentials_refresh_payload(hub, resumption_ack_payload.bytes, resumption_ack_payload.size) == PRODIGY_RESULT_OK,
       "credentials refresh payload ack failed");
   read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH, (uint8_t)'P', 1);
+
+  test_stateful_member_retired(hub, &state, sockets[1]);
 
   frame.size = 0;
   append_frame(&frame, PRODIGY_CONTAINER_TOPIC_STOP, NULL, 0);

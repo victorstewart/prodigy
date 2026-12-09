@@ -17,7 +17,7 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "1.0.0"
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V1"
 #define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 1u
-#define PRODIGY_NEURON_HUB_ABI_VERSION 5u
+#define PRODIGY_NEURON_HUB_ABI_VERSION 6u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
  * rejected before its body is buffered, and a collection count is rejected
@@ -58,7 +58,10 @@ typedef enum prodigy_container_topic {
   PRODIGY_CONTAINER_TOPIC_RESOURCE_DELTA_ACK = 11,
   PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH = 12,
   PRODIGY_CONTAINER_TOPIC_WORMHOLES_REFRESH = 13,
-  PRODIGY_CONTAINER_TOPIC_RUNTIME_READY = 14
+  PRODIGY_CONTAINER_TOPIC_RUNTIME_READY = 14,
+  /* 15-36 are not SDK topics (30-36 are Prodigy-internal); frame parsing
+   * rejects them. */
+  PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED = 37
 } prodigy_container_topic;
 
 typedef struct prodigy_neuron_hub prodigy_neuron_hub;
@@ -145,6 +148,21 @@ typedef struct prodigy_resource_delta {
   uint8_t is_downscale;
   uint32_t grace_seconds;
 } prodigy_resource_delta;
+
+/* Another member of this container's stateful application is permanently
+ * retired: its identity never returns. Restarts, in-place updates and transient
+ * disconnects never produce one. A non-zero replacement names the member that
+ * took its place; that member's pairings were delivered first. */
+typedef struct prodigy_stateful_member_retirement {
+  uint64_t sequence;
+  uint16_t application_id;
+  uint64_t deployment_id;
+  prodigy_u128 container_uuid;
+  prodigy_u128 address;
+  uint32_t shard_group;
+  prodigy_u128 replacement_container_uuid;
+  prodigy_u128 replacement_address;
+} prodigy_stateful_member_retirement;
 
 typedef struct prodigy_metric_pair {
   uint64_t key;
@@ -258,6 +276,19 @@ typedef struct prodigy_neuron_hub_callbacks {
       prodigy_neuron_hub *hub,
       const uint8_t *payload,
       size_t payload_size);
+  /* Another member of this container's stateful application is permanently
+   * retired; its identity never returns. Restarts, in-place updates and
+   * transient disconnects never produce one. A non-zero replacement names the
+   * member that took its place; its pairings were delivered first. Return
+   * nonzero once durably applied to auto-acknowledge (the hub then returns the
+   * ack as the automatic response); return zero to acknowledge later with
+   * prodigy_neuron_hub_acknowledge_stateful_member_retired. Until acknowledged
+   * Prodigy redelivers to each new process incarnation, so apply
+   * idempotently. */
+  uint8_t (*stateful_member_retired)(
+      void *context,
+      prodigy_neuron_hub *hub,
+      const prodigy_stateful_member_retirement *retirement);
 } prodigy_neuron_hub_callbacks;
 
 typedef struct prodigy_neuron_hub_options {
@@ -359,6 +390,24 @@ prodigy_result prodigy_build_credentials_refresh_ack_payload_frame(
     size_t payload_size,
     prodigy_bytes *frame);
 
+/* Decodes version(1) sequence(8) applicationID(2) deploymentID(8)
+ * containerUUID(16) address(16) shardGroup(4) replacementContainerUUID(16)
+ * replacementAddress(16); any malformed or invalid notice is
+ * PRODIGY_RESULT_PROTOCOL. */
+prodigy_result prodigy_decode_stateful_member_retirement_payload(
+    const uint8_t *payload,
+    size_t payload_size,
+    prodigy_stateful_member_retirement *retirement);
+
+/* Builds version(1) sequence(8) retiredContainerUUID(16). */
+prodigy_result prodigy_build_stateful_member_retired_ack_payload(
+    const prodigy_stateful_member_retirement *retirement,
+    prodigy_bytes *payload);
+
+prodigy_result prodigy_build_stateful_member_retired_ack_frame(
+    const prodigy_stateful_member_retirement *retirement,
+    prodigy_bytes *frame);
+
 prodigy_result prodigy_decode_container_parameters(
     const uint8_t *data,
     size_t size,
@@ -419,6 +468,12 @@ prodigy_result prodigy_neuron_hub_acknowledge_credentials_refresh_payload(
     prodigy_neuron_hub *hub,
     const uint8_t *payload,
     size_t payload_size);
+
+/* Acknowledges a retirement the application has durably applied. Needed only
+ * when the stateful_member_retired callback returned zero. */
+prodigy_result prodigy_neuron_hub_acknowledge_stateful_member_retired(
+    prodigy_neuron_hub *hub,
+    const prodigy_stateful_member_retirement *retirement);
 
 #ifdef __cplusplus
 }

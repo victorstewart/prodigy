@@ -24,6 +24,10 @@ public:
   virtual void credentialsRefresh(const CredentialDelta& delta) {}
   virtual void wormholesRefresh(const Vector<Wormhole>& wormholes) {}
   virtual bool nametagSourceBaseline(const ProdigyNametagSourceBaselineEnvelope&) { return false; }
+  // Another member of this application is permanently retired. Return true
+  // once it is durably applied and the hub acknowledges it; otherwise call
+  // NeuronHub::acknowledgeStatefulMemberRetirement later.
+  virtual bool statefulMemberRetired(const ProdigyStatefulMemberRetirementNotice&) { return false; }
   virtual void messageFromProdigy(Message *message) {}
 };
 
@@ -685,6 +689,16 @@ public:
         queuePackedFrame(ContainerTopic::nametagSourceBaseline, encoded);
   }
 
+  bool acknowledgeStatefulMemberRetirement(const ProdigyStatefulMemberRetirementNotice& notice)
+  {
+    ProdigyStatefulMemberRetirementAck ack = {};
+    ack.sequence = notice.sequence;
+    ack.containerUUID = notice.containerUUID;
+    String payload = {};
+    return ProdigyWire::serializeStatefulMemberRetirementAckPayload(payload, ack) &&
+        queuePackedFrame(ContainerTopic::statefulMemberRetired, payload);
+  }
+
   void neuronHandler(Message *message)
   {
     uint8_t *args = message->args;
@@ -877,6 +891,14 @@ public:
                envelope.direction == ProdigyNametagSourceBaselineDirection::query) &&
               envelope.command.probeDeploymentID == parameters.deploymentID)
             (void)target->nametagSourceBaseline(envelope);
+          break;
+        }
+      case ContainerTopic::statefulMemberRetired:
+        {
+          ProdigyStatefulMemberRetirementNotice notice = {};
+          if (ProdigyWire::deserializeStatefulMemberRetirementNoticePayload(args, uint64_t(terminal - args), notice) &&
+              target->statefulMemberRetired(notice))
+            (void)acknowledgeStatefulMemberRetirement(notice);
           break;
         }
       case ContainerTopic::wormholesRefresh:

@@ -3650,6 +3650,7 @@ private:
                   std::move(assignedGPUMemoryMBs),
                   std::move(assignedGPUDevices));
               ContainerView *successor = replacementWork->getBase()->container;
+              container->statefulRetirementReplacementUUID = successor ? successor->uuid : 0;
               if (prepareSameMachineStatefulWhiteholeTransfer(container, successor, true) == false)
               {
                 // A resolved binding is admission material.  Do not silently
@@ -10931,6 +10932,7 @@ public:
     // Publish the acknowledged health before callbacks can resume a scheduler
     // and evaluate the complete healthy target.
     container->state = ContainerState::healthy;
+    container->noteStatefulInPlaceUpdateSettled();
     prodigyTraceContainerStage("brain-healthy", container->deploymentID, container->uuid);
     switch (container->lifetime)
     {
@@ -11044,6 +11046,8 @@ public:
 
     commitStatefulWorkerTopologyUpgradeCutover();
     resumeHotRetainedSourceRetirement(container);
+    container->noteStatefulInPlaceUpdateSettled();
+    if (container->isStateful) thisBrain->deliverStatefulMemberRetirementsTo(container);
     // A routine constructive predecessor waits for its successor's readiness,
     // not only its health; health alone does not fire this wait again.
     if (routineStatefulReadyWaiter != 0 && container->uuid == routineStatefulReadyWaiter)
@@ -11097,6 +11101,12 @@ public:
 
   void destructContainer(ContainerView *container, bool cancelWork = true, bool deferWaitersUntilDestroyed = false)
   {
+    // A planner-only view never joined the mesh, so it retires no identity.
+    if (container->state == ContainerState::none || container->state == ContainerState::planned)
+    {
+      container->statefulRetirementNeverLaunched = true;
+    }
+
     if (cancelWork && container->plannedWork)
     {
       cancelDeploymentWork(container->plannedWork);
@@ -11211,6 +11221,12 @@ public:
 
     container->state = ContainerState::destroyed;
     handleContainerStateChange(container, false);
+    // The member's own pairing withdrawals are queued above; its permanent
+    // retirement, if this is one, follows them.
+    if (container->isStateful && thisBrain != nullptr)
+    {
+      thisBrain->recordStatefulMemberRetirement(container);
+    }
     completeStatefulWorkerTopologyUpgradeIfReady();
 
     // Recovery temporarily retains raw MeshNode pointers while it joins pairing
@@ -11438,6 +11454,12 @@ public:
     }
 
     container->state = ContainerState::destroyed;
+    // A complete inventory proved the process gone; the deficit scheduler
+    // builds a new member, so this identity never returns.
+    if (container->isStateful && !thisBrain->statefulInPlaceUpdateOwnsMember(container->uuid, container->inPlaceUpdateReceiptPending))
+    {
+      thisBrain->recordStatefulMemberRetirement(container);
+    }
     delete container;
     return true;
   }
@@ -12113,6 +12135,13 @@ public:
                 basics_log("Hot retained successor fragment no longer matches its durable reservation\n");
                 return;
               }
+              // The retained successor takes over its source's storage under
+              // a new UUID: the source's retirement names it.
+              if (auto source = thisBrain->containers.find(hotMember.sourceContainerUUID);
+                  source != thisBrain->containers.end() && source->second != nullptr && source->second != container)
+              {
+                source->second->statefulRetirementReplacementUUID = container->uuid;
+              }
             }
             else container->fragment = machine->getContainerFragment(thisBrain->containerFragmentReservations(machine->uuid));
             if (container->fragment == 0)
@@ -12164,6 +12193,9 @@ public:
               // Mesh excludes only this same-host predecessor until the
               // replacement receipt either retires or releases it.
               replacingContainer->destructionWaiterDeploymentID = plan.config.deploymentID();
+              // Retained-storage recovery: the predecessor's UUID never
+              // returns, and its retirement names this container.
+              replacingContainer->statefulRetirementReplacementUUID = container->uuid;
             }
 
             if constexpr (std::is_same_v<T, StatefulWork>)
@@ -12268,6 +12300,13 @@ public:
               // from its peers rather than starting empty.
               StatefulWork *linked = work.next ? std::get_if<StatefulWork>(work.next) : nullptr;
               if (work.lifecycle == LifecycleOp::construct && linked != nullptr &&
+                  linked->lifecycle == LifecycleOp::destruct && linked->oldContainer != nullptr)
+              {
+                // The predecessor's eventual retirement notice follows this
+                // successor's pairings.
+                linked->oldContainer->statefulRetirementReplacementUUID = container->uuid;
+              }
+              if (work.lifecycle == LifecycleOp::construct && linked != nullptr &&
                   linked->lifecycle == LifecycleOp::destruct && linked->oldContainer != nullptr &&
                   work.data != DataStrategy::genesis && work.data != DataStrategy::none &&
                   routineStatefulVersionChange())
@@ -12295,6 +12334,20 @@ public:
             }
 
             ApplicationDeployment *destructionOwner = containerDeploymentOwner(container);
+
+            // A destruction scheduled ahead of its replacement links forward
+            // to that still-queued construction. (A constructive pair links
+            // back instead; its successor was recorded when it launched, and
+            // that executed work may already be recycled.)
+            if (DeploymentWork *linked = work.next; linked != nullptr)
+            {
+              WorkBase *linkedWork = linked->getBase();
+              if (linkedWork != nullptr && linkedWork->lifecycle == LifecycleOp::construct &&
+                  linkedWork->container != nullptr && linkedWork->container != container)
+              {
+                container->statefulRetirementReplacementUUID = linkedWork->container->uuid;
+              }
+            }
 
             container->destructionWaiterDeploymentID = plan.config.deploymentID();
             if (container->applicationID == 6 && destructionOwner->plan.config.type == ApplicationType::stateless &&
@@ -12887,6 +12940,7 @@ public:
     // This deployment's planned reservation now belongs to the member.
     work.inPlaceReservationHeld = false;
     container->inPlaceUpdateReceiptPending = true;
+    container->statefulInPlaceUpdateOpen = true;
     inPlaceUpdatedMembers.insert(container->uuid);
     inPlaceAdoptions.insert_or_assign(container->uuid, std::move(record));
     if (inPlaceRecoveredFirstMember == container->uuid) inPlaceRecoveredFirstMember = 0;
@@ -12950,6 +13004,8 @@ public:
     inPlaceAdoptions.erase(found);
     inPlaceUpdatedMembers.erase(container->uuid);
     container->inPlaceUpdateReceiptPending = false;
+    // Refused: the old binary keeps serving in the same container.
+    container->statefulInPlaceUpdateOpen = false;
     waitingOnContainers.erase(container);
     clearPersistedInPlaceUpdate(container->uuid);
 
@@ -13319,6 +13375,7 @@ public:
       {
         // Applied: the next member waits until it is healthy and ready.
         member->inPlaceUpdateReceiptPending = false;
+        member->statefulInPlaceUpdateOpen = true;
         inPlaceUpdatedMembers.insert(member->uuid);
         clearPersistedInPlaceUpdate(member->uuid);
         continue;
@@ -14694,6 +14751,8 @@ public:
     const uint128_t staleUUID = stale->uuid;
     Machine *machine = stale->machine;
     stale->destructionWaiterDeploymentID = plan.config.deploymentID();
+    // The verified reseeded member permanently replaces the quarantined one.
+    stale->statefulRetirementReplacementUUID = replacement->uuid;
     // The ordinary destruction path decrements the healthy cohort from this
     // transitional state before it waits for Neuron's kill acknowledgement.
     if (stale->state == ContainerState::healthy) stale->state = ContainerState::aboutToDestroy;

@@ -1560,6 +1560,17 @@ public:
   bool app6GracefulDrainObserved = false;
   bool pendingDrainedReplacementAck = false;
   uint64_t pendingDrainedReplacementSuccessorID = 0;
+  // Stateful member retirement notices relayed to this process incarnation
+  // (pid), by sequence. A notice is delivered once per incarnation and
+  // container stream; Brain's resends of an acknowledged notice are answered
+  // with the recorded acknowledgement instead of a second delivery.
+  struct StatefulRetirementNotice {
+    uint128_t retiredContainerUUID = 0;
+    uint64_t streamGeneration = 0;
+    bool acknowledged = false;
+  };
+  pid_t statefulRetirementIncarnationPid = -1;
+  bytell_hash_map<uint64_t, StatefulRetirementNotice> statefulRetirementNotices;
   bool pendingDestroy = false;
   bool restartAfterClose = false;
   TimeoutPacket *restartTimer = nullptr;

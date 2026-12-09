@@ -9756,6 +9756,182 @@ public:
     return target;
   }
 
+  // Stateful member retirement notices. A record becomes deliverable once a
+  // quorum of Brains holds it durably and the named replacement, if any, is
+  // healthy and runtime ready (its pairings precede the notice on every
+  // recipient's Neuron stream). Brain resends an unacknowledged notice at
+  // most every five seconds per recipient, and at once on a new Neuron
+  // stream; Neuron suppresses duplicates within one container incarnation.
+  static constexpr int64_t statefulMemberRetirementResendMs = 5'000;
+
+  static bool statefulMemberRetirementRecipient(const ContainerView *member, uint16_t applicationID,
+                                                uint128_t retiredUUID)
+  {
+    return member != nullptr && member->isStateful && member->applicationID == applicationID &&
+        member->uuid != retiredUUID && !member->statefulRetirementNeverLaunched &&
+        member->state != ContainerState::destroying && member->state != ContainerState::destroyed;
+  }
+
+  bool statefulMemberRetirementDurableOnQuorum(uint64_t generation) const
+  {
+    if (durableMasterAuthorityRuntimeStateGeneration < generation) return false;
+    if (nBrains <= 1) return true;
+    const uint32_t required = uint32_t(nBrains / 2) + 1;
+    const uint128_t localUUID = selfBrainUUID();
+    if (localUUID == 0) return false;
+    uint32_t durable = 1;
+    bytell_hash_set<uint128_t> counted {localUUID};
+    for (BrainView *peer : brains)
+    {
+      if (peer == nullptr || peer->quarantined || !peer->registrationFresh || peer->uuid == 0 ||
+          peer->boottimens == 0 || !peerSocketActive(peer)) continue;
+      auto tracking = masterAuthorityReplicationByPeer.find(peer);
+      if (tracking != masterAuthorityReplicationByPeer.end() && tracking->second.matchesPeer(peer) &&
+          tracking->second.acknowledgedGeneration >= generation && counted.insert(peer->uuid).second &&
+          ++durable >= required) return true;
+    }
+    return durable >= required;
+  }
+
+  bool statefulMemberRetirementDeliverable(const ProdigyStatefulMemberRetirement& record) const
+  {
+    if (!statefulMemberRetirementDurableOnQuorum(record.recordedGeneration)) return false;
+    if (record.replacementContainerUUID == 0) return true;
+    auto replacement = containers.find(record.replacementContainerUUID);
+    // A replacement that no longer exists orders nothing.
+    return replacement == containers.end() || replacement->second == nullptr ||
+        (replacement->second->state == ContainerState::healthy && replacement->second->runtimeReady);
+  }
+
+  void sendStatefulMemberRetirement(ContainerView *member, const ProdigyStatefulMemberRetirement& record, int64_t nowMs)
+  {
+    if (!member->runtimeReady || member->state != ContainerState::healthy || !member->canProxySendToNeuron() ||
+        statefulReseedPredecessorExcluded(member)) return;
+    NeuronView *neuron = &member->machine->neuron;
+    auto& send = member->statefulRetirementSends[record.sequence];
+    if (send.sentAtMs != 0 && send.ioGeneration == neuron->ioGeneration &&
+        nowMs - send.sentAtMs < statefulMemberRetirementResendMs) return;
+    String payload;
+    if (!ProdigyWire::serializeStatefulMemberRetirementNoticePayload(
+            payload, prodigyStatefulMemberRetirementNoticeFor(record))) return;
+    send.ioGeneration = neuron->ioGeneration;
+    send.sentAtMs = nowMs;
+    Message::construct(neuron->wBuffer, NeuronTopic::statefulMemberRetired, member->uuid, payload);
+    Ring::queueSend(neuron);
+  }
+
+  // Sends every outstanding deliverable notice to its pending recipients, in
+  // sequence order per recipient: a notice still waiting for durability or
+  // its replacement holds every later notice for the same recipient. Drops
+  // records every current recipient acknowledged; never during
+  // persisted-inventory recovery, when the recipient set is not yet known.
+  void driveStatefulMemberRetirements(ContainerView *onlyRecipient = nullptr)
+  {
+    if (!weAreMaster) return;
+    auto& records = masterAuthorityRuntimeState.statefulMemberRetirements;
+    const int64_t nowMs = Time::msSinceBoot();
+    bool changed = false;
+    bytell_hash_set<ContainerView *> heldRecipients;
+    for (uint32_t index = 0; index < records.size();)
+    {
+      const ProdigyStatefulMemberRetirement& record = records[index];
+      const bool deliverable = statefulMemberRetirementDeliverable(record);
+      bool pending = false;
+      for (const auto& [uuid, member] : containers)
+      {
+        if (!statefulMemberRetirementRecipient(member, record.applicationID, record.containerUUID) ||
+            std::binary_search(record.acknowledgedBy.begin(), record.acknowledgedBy.end(), uuid)) continue;
+        pending = true;
+        if (!deliverable) heldRecipients.insert(member);
+        else if (!heldRecipients.contains(member) && (onlyRecipient == nullptr || onlyRecipient == member))
+          sendStatefulMemberRetirement(member, record, nowMs);
+      }
+      if (!pending && !recoveringPersistedNeuronInventory)
+      {
+        records.erase(records.begin() + index);
+        changed = true;
+        continue;
+      }
+      ++index;
+    }
+    if (changed) noteMasterAuthorityRuntimeStateChanged();
+  }
+
+  void deliverStatefulMemberRetirementsTo(ContainerView *member) override
+  {
+    if (member != nullptr) driveStatefulMemberRetirements(member);
+  }
+
+  // Records X's permanent retirement once, when the master finally destroys a
+  // launched stateful member. Not a retirement: a member that never launched,
+  // one an in-place successor continues, or one whose identity a hot-retained
+  // successor already holds. Restarts never destroy the view.
+  void recordStatefulMemberRetirement(ContainerView *container) override
+  {
+    if (!weAreMaster || container == nullptr || !container->statefulRetirementApplies() ||
+        statefulInPlaceUpdateOwnsMember(container->uuid, container->inPlaceUpdateReceiptPending)) return;
+    if (auto holder = containers.find(container->uuid);
+        holder != containers.end() && holder->second != nullptr && holder->second != container) return;
+    auto& records = masterAuthorityRuntimeState.statefulMemberRetirements;
+    for (const auto& record : records)
+      if (record.containerUUID == container->uuid) return;
+    bool survivor = recoveringPersistedNeuronInventory;
+    for (const auto& [uuid, member] : containers)
+    {
+      if (survivor) break;
+      survivor = statefulMemberRetirementRecipient(member, container->applicationID, container->uuid);
+    }
+    if (!survivor) return;
+    uint64_t& nextSequence = masterAuthorityRuntimeState.nextStatefulMemberRetirementSequence;
+    if (nextSequence == 0 || nextSequence == UINT64_MAX ||
+        masterAuthorityRuntimeState.generation == UINT64_MAX) return;
+    if (records.size() >= prodigyStatefulMemberRetirementMaximumRecords)
+    {
+      std::fprintf(stderr, "brain statefulMemberRetirement evicted unacknowledged sequence=%llu\n",
+                   (unsigned long long)records[0].sequence);
+      records.erase(records.begin());
+    }
+    ProdigyStatefulMemberRetirement record = {};
+    record.sequence = nextSequence++;
+    record.recordedGeneration = masterAuthorityRuntimeState.generation + 1;
+    record.applicationID = container->applicationID;
+    record.deploymentID = container->deploymentID;
+    record.containerUUID = container->uuid;
+    record.address = container->pairingAddress();
+    record.shardGroup = container->shardGroup;
+    if (auto replacement = containers.find(container->statefulRetirementReplacementUUID);
+        container->statefulRetirementReplacementUUID != 0 && replacement != containers.end() &&
+        replacement->second != nullptr && replacement->second != container)
+    {
+      record.replacementContainerUUID = replacement->second->uuid;
+      record.replacementAddress = replacement->second->pairingAddress();
+    }
+    records.push_back(std::move(record));
+    noteMasterAuthorityRuntimeStateChanged(true, true, [this](bool) { driveStatefulMemberRetirements(); });
+  }
+
+  void acknowledgeStatefulMemberRetirement(Machine *machine, uint128_t recipientUUID,
+                                           const ProdigyStatefulMemberRetirementAck& ack)
+  {
+    if (!weAreMaster) return;
+    auto member = containers.find(recipientUUID);
+    if (member == containers.end() || member->second == nullptr || member->second->machine != machine) return;
+    auto& records = masterAuthorityRuntimeState.statefulMemberRetirements;
+    for (auto& record : records)
+    {
+      if (record.sequence != ack.sequence) continue;
+      if (record.containerUUID != ack.containerUUID ||
+          !statefulMemberRetirementRecipient(member->second, record.applicationID, record.containerUUID)) return;
+      auto position = std::lower_bound(record.acknowledgedBy.begin(), record.acknowledgedBy.end(), recipientUUID);
+      if (position != record.acknowledgedBy.end() && *position == recipientUUID) return;
+      record.acknowledgedBy.insert(position, recipientUUID);
+      member->second->statefulRetirementSends.erase(record.sequence);
+      noteMasterAuthorityRuntimeStateChanged();
+      driveStatefulMemberRetirements(member->second);
+      return;
+    }
+  }
+
   // Why a resolved stale target holds no current authenticated quarantine.
   // nullptr means the quarantine is current.
   const char *statefulReseedQuarantineFailure(const ContainerView *target) const
@@ -22558,6 +22734,9 @@ public:
     // after the old authority loses its stream. It is independent of whether
     // peer heartbeats themselves are configured.
     fenceUpdateSelfPersistenceWaitForAuthorityLoss();
+    // Retirement notices resend on this clock whether or not peer
+    // heartbeats are configured.
+    driveStatefulMemberRetirements();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       return;
@@ -56001,6 +56180,20 @@ public:
                 (unsigned long long)neuron->ioGeneration, (unsigned long long)masterAuthorityEpoch, unsigned(target->nCrashes));
             std::fflush(stderr);
           }
+          break;
+        }
+      case NeuronTopic::statefulMemberRetired:
+        {
+          // recipientUUID(16) ack(variable): a local member acknowledged a
+          // retirement notice after applying it.
+          uint128_t recipientUUID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, recipientUUID);
+          String encoded; Message::extractToStringView(args, encoded);
+          ProdigyStatefulMemberRetirementAck ack = {};
+          if (args != terminal || !neuron || !neuron->machine || &neuron->machine->neuron != neuron ||
+              !ProdigyWire::deserializeStatefulMemberRetirementAckPayload(
+                  reinterpret_cast<const uint8_t *>(encoded.data()), encoded.size(), ack)) break;
+          acknowledgeStatefulMemberRetirement(neuron->machine, recipientUUID, ack);
           break;
         }
       case NeuronTopic::containerFailed:
