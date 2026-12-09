@@ -59,7 +59,10 @@ Wormhole's public contract is enforced only after its route is authenticated:
 the ingress portal bounds remote delivery to `1448` L3 bytes, and the exact
 authenticated reply route applies the same bound before it leaves the
 container. This prevents a public path from inheriting a private jumbo budget
-without shrinking unrelated private traffic.
+without shrinking unrelated private traffic. A reply addressed to a cluster
+container (a private client that dialed the routable address) travels the
+private overlay instead, so it keeps the `interContainerMTU` budget that the
+container's mesh route presents to its kernel.
 
 A container with a Wormhole also installs an `RTAX_MTU=1448` metric on its
 IPv4 and IPv6 default routes. The more-specific private container `/88` route

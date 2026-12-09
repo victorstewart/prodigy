@@ -120,12 +120,34 @@ int ct_egress(struct __sk_buff *skb)
   // Wormhole replies have a narrower route-specific contract: they may leave
   // the private jumbo path only after exact flow authentication, and must fit
   // the same 1448-byte inner budget used for remote public ingress.
+  //
+  // The budget follows the path the reply actually takes, as the container's
+  // kernel routes do. A reply to a cluster container address (a private
+  // client that dialed the routable address) is carried by the private
+  // overlay, and the container's more-specific container-network route
+  // presents the interContainerMTU checked above. Holding it to 1448 would
+  // silently drop every reply the kernel correctly sized for that route.
+  // Every other destination leaves on the public path, where the container's
+  // 1448-byte default-route metric and this cap agree.
   l3Offset = (__u32)((const __u8 *)l3_data - (const __u8 *)data);
   l3Length = ((__u32)skb->len > l3Offset) ? ((__u32)skb->len - l3Offset) : 0u;
   if (wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_PUBLIC &&
       l3Length > WORMHOLE_PUBLIC_INGRESS_L3_MTU)
   {
-    return NETKIT_DROP;
+    bool privateOverlayReply = false;
+    if (protocol == BE_ETH_P_IPV6 && interContainerMTU != 0)
+    {
+      struct ipv6hdr *ip6h = (struct ipv6hdr *)l3_data;
+      if ((void *)(ip6h + 1) > data_end)
+      {
+        return NETKIT_DROP;
+      }
+      privateOverlayReply = switchboardContainerNetworkPrefixMatchesIPv6(ip6h->daddr.s6_addr);
+    }
+    if (privateOverlayReply == false)
+    {
+      return NETKIT_DROP;
+    }
   }
 
   // A reply is authenticated against the selected server's exact public
