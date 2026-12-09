@@ -14690,7 +14690,7 @@ public:
           parameters.credentialBundle = container->plan.credentialBundle;
         }
 
-        if (parameters.hasCredentialBundle || container->plan.wormholes.empty() == false || container->plan.config.applicationID == 6)
+        if (parameters.hasCredentialBundle || container->plan.wormholes.empty() == false)
         {
           basics_log(
               "startContainer params appID=%u uuid=%llu hasCredentialBundle=%u tlsIdentities=%u apiCredentials=%u wormholes=%u whiteholes=%u\n",

@@ -347,6 +347,35 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
         rejected = re.findall(r'case ContainerTopic::statefulLocalTopologyHandoff:\s*return false;', validation)
         self.assertEqual(len(rejected), 2, "container topic 35 must be rejected by both container validators")
 
+    APP6_KEY = re.compile(r'applicationID(?:\(\))?\s*==\s*6\b')
+    NAMETAG_TOKENS = re.compile(r'PULSEPAQ|PULSE_BATTERY|pulseBatteryPassMetricKey|0x50554C5345504151|/root/nametag')
+
+    def test_no_application_six_or_nametag_host_keys(self):
+        self.assertFalse((ROOT / "prodigy/vault.test.cpp").exists(), "vault.test.cpp wrote into a Nametag checkout")
+        findings = self.retired_token_findings(self.NAMETAG_TOKENS)
+        # The stateless App6 graceful drain is the only remaining application-6
+        # key; the generic drain removes it. Nothing else may key on app 6.
+        for directory in SCANNED_DIRECTORIES:
+            for path in sorted((ROOT / directory).rglob("*")):
+                text_path = "/" + str(path.relative_to(ROOT))
+                if path.suffix not in (".h", ".cpp") or any(part in text_path for part in EXCLUDED_PARTS):
+                    continue
+                lines = path.read_text(errors="replace").splitlines()
+                for index, line in enumerate(lines):
+                    if not self.APP6_KEY.search(line):
+                        continue
+                    window = "\n".join(lines[max(0, index - 3):index + 4])
+                    if "ApplicationType::stateless" not in window:
+                        findings.append(f"{path.relative_to(ROOT)}:{index + 1}: {line.strip()}")
+        self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_member_storage_fault_is_not_cold_only(self):
+        mothership = (ROOT / "prodigy/mothership/mothership.cpp").read_text()
+        begin = mothership.index("void runFaultTestClusterMemberStorage")
+        body = mothership[begin:mothership.index("\n  }\n", begin)]
+        for token in ("MeshRegistry::", "DeploymentIdentityStoreKind", "allMasters", "Cold"):
+            self.assertNotIn(token, body)
+
     def test_retirement_journal_reader_stops_before_hot_layouts(self):
         version = (ROOT / "prodigy/container.retirement.version.h").read_text()
         match = re.search(r'prodigyContainerRetirementJournalReaderVersion\s*=\s*(\d+)\s*;', version)

@@ -478,7 +478,7 @@ static void assertEmptyMachineColdCanonicalRuntimeRecovery(void)
   request.plans = approved;
   request.machines = machines;
   ColdCanonicalSource coldSource = {};
-  coldSource.sourceStatePath = "/root/nametag/.run/fixture/state.copy10"_ctv;
+  coldSource.sourceStatePath = "/var/lib/recovery/fixture/state.copy10"_ctv;
   coldSource.sourceSnapshotSHA256 = MothershipTidesMigration::text(std::string(64, 'e'));
   for (const BrainReplicatedContainerRuntimeState& cold : coldStates)
     coldSource.requestedContainerUUIDs.push_back(cold.plan.uuid);

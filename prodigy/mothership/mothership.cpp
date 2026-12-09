@@ -17643,9 +17643,9 @@ REMOTE_RUNTIME
       exit(EXIT_FAILURE);
     };
     if ((action != "capture"_ctv && action != "restore"_ctv) ||
-        !mothershipParseUnsignedArgument(argv[3], UINT64_MAX, deploymentID) ||
-        (deploymentID >> 48) != MeshRegistry::Cold::applicationID || !parseUUID(argv[4], memberUUID) || !parseUUID(argv[5], operationUUID))
-      reject("invalid Cold member fault identity");
+        !mothershipParseUnsignedArgument(argv[3], UINT64_MAX, deploymentID) || deploymentID == 0 ||
+        !parseUUID(argv[4], memberUUID) || !parseUUID(argv[5], operationUUID))
+      reject("invalid stateful member fault identity");
     if (!loadClusterForScopedMutation("faultTestClusterMemberStorage", identity, cluster, failure) ||
         cluster.deploymentMode != MothershipClusterDeploymentMode::test || cluster.test.storageDeviceCount != 0 ||
         !mothershipParseUnsignedArgument(argv[2], cluster.test.initialMachineCount(), machineIndex) || machineIndex == 0)
@@ -17659,17 +17659,16 @@ REMOTE_RUNTIME
       reject("provider index does not identify one admitted machine");
 
     DeploymentIdentityReport view;
-    if (!readDeploymentIdentity(cluster, deploymentID, view, failure) || !view.isStateful ||
-        view.applicationID != MeshRegistry::Cold::applicationID)
-      reject("Cold deployment identity is unavailable");
+    if (!readDeploymentIdentity(cluster, deploymentID, view, failure) || !view.isStateful)
+      reject("stateful deployment identity is unavailable");
     const auto member = std::find_if(view.statefulRuntimeCohort.begin(), view.statefulRuntimeCohort.end(),
         [&](const DeploymentIdentityStatefulMember& candidate) {
           return candidate.containerUUID == memberUUID && candidate.machineUUID == machine->uuid &&
-              candidate.clusterUUID == cluster.clusterUUID && candidate.storeKind == DeploymentIdentityStoreKind::kv &&
-              candidate.allMasters && candidate.clientServing && candidate.shardGroup < view.nShardGroups;
+              candidate.clusterUUID == cluster.clusterUUID && candidate.clientServing &&
+              candidate.shardGroup < view.nShardGroups;
         });
     if (member == view.statefulRuntimeCohort.end())
-      reject("target UUID is not a live Cold member on the admitted VDC machine");
+      reject("target UUID is not a live stateful member on the admitted VDC machine");
 
     String indexText, memberText, operationText;
     indexText.assignItoa(machineIndex);

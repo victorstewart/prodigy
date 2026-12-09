@@ -14230,7 +14230,7 @@ public:
   bool buildTlsBundleForContainer(const DeploymentPlan& deploymentPlan, const ContainerView& container, CredentialBundle& bundle, uint64_t& bundleGeneration)
   {
     (void)container;
-    const bool trace = deploymentPlan.hasTlsIssuancePolicy || deploymentPlan.hasApiCredentialPolicy || deploymentPlan.config.applicationID == 6;
+    const bool trace = deploymentPlan.hasTlsIssuancePolicy || deploymentPlan.hasApiCredentialPolicy;
 
     if (trace)
     {

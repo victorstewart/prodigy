@@ -666,7 +666,6 @@ protected:
   bytell_hash_map<uint128_t, TaskAttemptJournalRecord> taskAttemptJournal;
   constexpr static uint32_t pendingPairingLimitPerContainer = 128;
   constexpr static uint32_t pendingCredentialRefreshLimitPerContainer = 128;
-  constexpr static uint64_t pulseBatteryPassMetricKey = 0x50554C5345504151ULL; // "PULSEPAQ"
   uint32_t brainControlKeepaliveSeconds = 15;
   TimeoutPacket metricsTick;
   bool metricsTickQueued = false;
@@ -6772,14 +6771,6 @@ public:
 
             Message::extractArg<ArgumentNature::fixed>(args, metricKey);
             Message::extractArg<ArgumentNature::fixed>(args, metricValue);
-
-            if (metricKey == pulseBatteryPassMetricKey)
-            {
-              basics_log("PULSE_BATTERY_PASS_METRIC deploymentID=%llu uuid=%llu value=%llu\n",
-                         (unsigned long long)container->plan.config.deploymentID(),
-                         (unsigned long long)container->plan.uuid,
-                         (unsigned long long)metricValue);
-            }
 
             Message::append(brain->wBuffer, metricKey);
             Message::append(brain->wBuffer, metricValue);

@@ -768,9 +768,8 @@ inline Manifest parseManifest(const std::string& path,const Plan& p) {
     simdjson::dom::element cold;
     require(doc["coldCanonicalSource"].get(cold)==simdjson::SUCCESS,"cold canonical source is missing");
     m.coldCanonicalSource.statePath=field(cold,"sourceStatePath"); pathCheck(m.coldCanonicalSource.statePath);
-    require(m.coldCanonicalSource.statePath.ends_with("/state.copy10") &&
-                m.coldCanonicalSource.statePath.starts_with("/root/nametag/.run/"),
-            "cold canonical source path is not a task-owned stopped state copy");
+    require(m.coldCanonicalSource.statePath.ends_with("/state.copy10"),
+            "cold canonical source path is not a stopped state copy");
     m.coldCanonicalSource.aggregateSHA256=text(field(cold,"sourceStateAggregateSHA256"));
     require(prodigyIsSHA256HexDigest(m.coldCanonicalSource.aggregateSHA256),"cold canonical source aggregate digest is invalid");
     simdjson::dom::array requested;
