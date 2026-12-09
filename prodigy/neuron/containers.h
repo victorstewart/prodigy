@@ -60,6 +60,7 @@
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <prodigy/neuron/container.inplace.root.h>
+#include <prodigy/neuron/container.whitehole.addresses.h>
 #include <switchboard/overlay.route.h>
 #include <switchboard/kernel/structs.h>
 #include <switchboard/whitehole.route.h>
@@ -3071,6 +3072,13 @@ public:
       if (failureReport) failureReport->snprintf<"failed to restore public default-route mtu for container {itoa}"_ctv>(plan.uuid);
       co_return false;
     }
+    // A retained namespace may predate deprecated whitehole addresses; replace
+    // them in place so an unbound socket keeps the container source.
+    if (installContainerWhiteholeIPv6Addresses(netdevs.peer, plan.whiteholes) == false)
+    {
+      if (failureReport) failureReport->snprintf<"failed to restore deprecated ipv6 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
+      co_return false;
+    }
     co_return finishNetworkRestore(failureReport);
   }
 
@@ -3207,17 +3215,29 @@ public:
       }
     }
 
+    // IPv4 has no deprecated state; an IPv4 whitehole is an ordinary /32.
     for (const Whitehole& whitehole : plan.whiteholes)
     {
-      if (whitehole.hasAddress == false || whitehole.address.isNull())
+      if (whitehole.hasAddress == false || whitehole.address.isNull() || whitehole.address.is6)
       {
         continue;
       }
 
       IPPrefix whiteholeAddress = {};
       whiteholeAddress.network = whitehole.address;
-      whiteholeAddress.cidr = whitehole.address.is6 ? 128 : 32;
+      whiteholeAddress.cidr = 32;
       peer.addIP(whiteholeAddress);
+    }
+
+    if (installContainerWhiteholeIPv6Addresses(peer, plan.whiteholes) == false)
+    {
+      if (failureReport)
+      {
+        failureReport->snprintf<"failed to install deprecated ipv6 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
+      }
+      ::close(peernetnsfd);
+      ::close(hostnetnsfd);
+      return false;
     }
 
     for (const Wormhole& wormhole : plan.wormholes)
