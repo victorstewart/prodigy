@@ -564,7 +564,17 @@ int main(int argc, char **argv)
 
   IPAddress source = {};
   uint16_t sourcePort = 0;
+  // A plain add starts tentative wherever the netns runs duplicate address
+  // detection, and a tentative address is never a source; an established
+  // legacy container has long since finished DAD, so wait it out here.
   KernelAddressState legacyState = readIPv6AddressState(peer.ifidx, hostPublicAddress);
+  for (int waitedMs = 0; legacyState.present && (legacyState.flags & IFA_F_TENTATIVE) != 0 && waitedMs < 10'000; waitedMs += 50)
+  {
+    usleep(50'000);
+    legacyState = readIPv6AddressState(peer.ifidx, hostPublicAddress);
+  }
+  suite.expect(legacyState.present && (legacyState.flags & (IFA_F_TENTATIVE | IFA_F_DADFAILED)) == 0,
+               "whitehole_source_legacy_address_finished_dad");
   suite.expect(legacyState.present && (legacyState.flags & IFA_F_DEPRECATED) == 0,
                "whitehole_source_legacy_address_is_preferred");
   suite.expect(connectedUDPSource(nullptr, 0, publicDestination, 443, source, sourcePort) &&
