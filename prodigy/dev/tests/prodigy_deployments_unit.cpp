@@ -1663,6 +1663,10 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     Ring::queueCancelTimeout(&deployment.shardTimer);
   }
+  static void cancelAutoscaleTimeout(ApplicationDeployment& deployment)
+  {
+    Ring::queueCancelTimeout(&deployment.autoscaleTimer);
+  }
   static const Vector<ScalerState>& lastScalerStates(const ApplicationDeployment& deployment)
   {
     return deployment.lastScalerStates;
@@ -2406,7 +2410,7 @@ static void testFreshStatefulFloor(TestSuite& suite)
     if (mode == 0) retained.state = DeploymentState::running;
     if (mode == 1) retained.materializedStatefulRecoveryOwnsTransition = true;
     if (mode == 2) retained.hasRetainedStorageRecoverySource = true;
-    if (mode == 3) retained.deferredStatefulTargetShardGroups = 2;
+    if (mode == 3) retained.deferredStatefulTargetLogicalCores = 4;
     ProdigyDeploymentTargetTestAccess::calculate(retained);
     suite.expect(retained.nShardGroups == 1 && retained.nTargetBase == 3, "recovery_state_does_not_invent_floor_topology");
   }
@@ -2525,9 +2529,9 @@ static void testStatefulHorizontalScalerGrowsWholeGroups(TestSuite& suite)
 }
 
 // The mesh service encoding expresses at most maxStatefulShardGroups groups.
-// Every owner that queues, restores, dispatches, or derives another group
-// refuses to pass that ceiling and leaves the deployment at its current
-// groups instead of clamping or wrapping the target.
+// Every owner that restores, dispatches, or derives another group refuses to
+// pass that ceiling and leaves the deployment at its current groups instead
+// of clamping or wrapping the target.
 static void testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(TestSuite& suite)
 {
   TestBrain brain;
@@ -2535,41 +2539,7 @@ static void testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(TestSuite& suit
   thisBrain = &brain;
   const DeploymentPlan plan = nametagDatabaseRecoveryPlan(MeshRegistry::Hot::clients, false);
 
-  ApplicationDeployment below = {};
-  below.plan = plan;
-  below.nShardGroups = maxStatefulShardGroups - 1u;
-  const bool queuedLast = below.requestDeferredStatefulShardGrowth();
-  const bool queuedPast = below.requestDeferredStatefulShardGrowth();
-  suite.expect(queuedLast && !queuedPast && below.deferredStatefulTargetShardGroups == maxStatefulShardGroups &&
-                   brain.deferredStatefulScaleIntentRuntimeState.size() == 1 &&
-                   brain.deferredStatefulScaleIntentRuntimeState[0].targetShardGroups == maxStatefulShardGroups,
-               "stateful_deferred_growth_queues_the_last_encodable_group_and_refuses_the_next");
-  below.clearDeferredStatefulScaleIntent();
-  brain.deferredStatefulScaleIntentRuntimeState.clear();
-
-  ApplicationDeployment atCeiling = {};
-  atCeiling.plan = plan;
-  atCeiling.nShardGroups = maxStatefulShardGroups;
-  atCeiling.recomputeStatefulBaseTargetFromShardGroups();
-  const bool queuedOne = atCeiling.requestDeferredStatefulShardGrowth();
-  const bool queuedMany = atCeiling.requestDeferredStatefulShardGrowth(5);
-  suite.expect(!queuedOne && !queuedMany && atCeiling.deferredStatefulTargetShardGroups == 0 &&
-                   !atCeiling.statefulDeferredScaleIntentPending() &&
-                   brain.deferredStatefulScaleIntentRuntimeState.empty() &&
-                   atCeiling.nShardGroups == maxStatefulShardGroups &&
-                   atCeiling.nTargetBase == maxStatefulHorizontalInstances,
-               "stateful_deferred_growth_at_the_ceiling_is_refused_and_keeps_current_groups");
-
-  // A target already recorded past the ceiling never constructs group 1022.
-  atCeiling.deferredStatefulTargetShardGroups = maxStatefulShardGroups + 1u;
-  const bool dispatched = atCeiling.dispatchDeferredStatefulScaleIntent();
-  suite.expect(!dispatched && atCeiling.nShardGroups == maxStatefulShardGroups && atCeiling.toSchedule.empty() &&
-                   !atCeiling.deployingNewShardGroup && !atCeiling.statefulDeferredScaleIntentPending(),
-               "stateful_deferred_growth_dispatch_refuses_a_group_past_the_ceiling");
-  atCeiling.toSchedule.clear();
-  atCeiling.deployingNewShardGroup = false;
-  brain.deferredStatefulScaleIntentRuntimeState.clear();
-
+  // A shard group count persisted past the ceiling is never applied.
   ProdigyDeferredStatefulScaleIntent intent = {};
   intent.deploymentID = plan.config.deploymentID();
   intent.applicationID = plan.config.applicationID;
@@ -2583,8 +2553,9 @@ static void testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(TestSuite& suit
   restored.plan = plan;
   restored.nShardGroups = maxStatefulShardGroups - 1u;
   const bool restoredPast = restored.restorePersistedDeferredStatefulScaleIntent();
-  suite.expect(!restoredPast && restored.deferredStatefulTargetShardGroups == 0 &&
-                   restored.nShardGroups == maxStatefulShardGroups - 1u,
+  const bool dispatched = restored.dispatchDeferredStatefulScaleIntent();
+  suite.expect(!restoredPast && !dispatched && restored.nShardGroups == maxStatefulShardGroups - 1u &&
+                   restored.toSchedule.empty() && brain.deferredStatefulScaleIntentRuntimeState.empty(),
                "stateful_deferred_growth_refuses_a_persisted_target_past_the_ceiling");
   brain.deferredStatefulScaleIntentRuntimeState.clear();
 
@@ -2665,19 +2636,21 @@ static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite
     suite.expect(fresh.nShardGroups == 1 && fresh.nTargetBase == 3u,
         "stateful_store_genesis_builds_one_group_of_three");
 
-    fresh.requestDeferredStatefulShardGrowth();
     fresh.requestDeferredStatefulTopologyTarget(4, 768, 96);
     suite.expect(brain.deferredStatefulScaleIntentRuntimeState.size() == 1 &&
-        brain.deferredStatefulScaleIntentRuntimeState[0].targetShardGroups == (sharded ? 2u : 1u) &&
+        brain.deferredStatefulScaleIntentRuntimeState[0].targetShardGroups == 1u &&
         brain.deferredStatefulScaleIntentRuntimeState[0].targetLogicalCores == 4 &&
         brain.deferredStatefulScaleIntentRuntimeState[0].targetMemoryMB == 768 &&
         brain.deferredStatefulScaleIntentRuntimeState[0].targetStorageMB == 96,
-        sharded ? "sharded_store_persists_whole_group_growth_and_a_resize"
+        sharded ? "sharded_store_persists_a_resize_but_never_a_group_count"
                 : "never_shard_store_persists_a_resize_but_never_another_group");
     brain.deferredStatefulScaleIntentRuntimeState.clear();
     fresh.clearDeferredStatefulScaleIntent();
     brain.deferredStatefulScaleIntentRuntimeState.clear();
 
+    // A group count persisted by an older Brain is a decision made against a
+    // past metric window. It is dropped, never applied, even once every
+    // member is healthy.
     ProdigyDeferredStatefulScaleIntent intent = {};
     intent.deploymentID = plan.config.deploymentID(); intent.applicationID = app;
     intent.targetShardGroups = 2;
@@ -2686,29 +2659,21 @@ static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite
     intent.targetStorageMB = plan.config.storageMB;
     intent.updatedAtMs = 1;
     brain.deferredStatefulScaleIntentRuntimeState.push_back(intent);
-    if (sharded) {
-      // A restored grow step waits until every member of group 0 is healthy.
+    {
       const bool restored = fresh.restorePersistedDeferredStatefulScaleIntent();
-      const bool heldWhileUnhealthy = !fresh.dispatchDeferredStatefulScaleIntent() && fresh.nShardGroups == 1 &&
-          fresh.deferredStatefulTargetShardGroups == 2;
       ContainerView groupZero[3] = {};
       for (auto& member : groupZero) {
         member.isStateful = true; member.shardGroup = 0; member.lifetime = ApplicationLifetime::base;
         member.state = ContainerState::healthy;
         fresh.containersByShardGroup.insert(0, &member);
       }
-      suite.expect(restored && heldWhileUnhealthy &&
-          fresh.deferredStatefulTargetShardGroups == 2 && fresh.dispatchDeferredStatefulScaleIntent() &&
-          fresh.nShardGroups == 2 && fresh.nTargetBase == 6 && fresh.deployingNewShardGroup &&
-          !fresh.statefulWorkerTopologyUpgradePending &&
-          fresh.plan.config.nLogicalCores == plan.config.nLogicalCores &&
-          brain.statefulWorkerTopologyUpgradeRuntimeState.empty(),
-          "sharded_store_restores_and_dispatches_one_whole_group");
+      suite.expect(!restored && !fresh.dispatchDeferredStatefulScaleIntent() &&
+          !fresh.statefulDeferredScaleIntentPending() && fresh.nShardGroups == 1 && fresh.nTargetBase == 3 &&
+          !fresh.deployingNewShardGroup && fresh.toSchedule.empty() &&
+          brain.deferredStatefulScaleIntentRuntimeState.empty(),
+          sharded ? "sharded_store_drops_a_persisted_group_count"
+                  : "never_shard_store_refuses_persisted_shard_growth");
       for (auto& member : groupZero) fresh.containersByShardGroup.eraseEntry(0, &member);
-    } else {
-      suite.expect(!fresh.restorePersistedDeferredStatefulScaleIntent() &&
-          !fresh.statefulDeferredScaleIntentPending() && fresh.nShardGroups == 1 && fresh.toSchedule.empty(),
-          "never_shard_store_refuses_persisted_shard_growth");
     }
     fresh.toSchedule.clear(); fresh.deployingNewShardGroup = false;
     brain.deferredStatefulScaleIntentRuntimeState.clear();
@@ -2719,15 +2684,14 @@ static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite
   ApplicationDeployment generic = {};
   seedCommonPlan(generic, true);
   generic.nShardGroups = 1;
-  generic.requestDeferredStatefulShardGrowth();
   generic.requestDeferredStatefulTopologyTarget(4, 768, 96);
   ApplicationDeployment restoredGeneric = {};
   restoredGeneric.plan = generic.plan; restoredGeneric.nShardGroups = 1;
   suite.expect(restoredGeneric.restorePersistedDeferredStatefulScaleIntent() &&
-      restoredGeneric.deferredStatefulTargetShardGroups == 2 &&
       restoredGeneric.dispatchDeferredStatefulScaleIntent() &&
-      restoredGeneric.statefulWorkerTopologyUpgradePendingForAnyShardGroup(),
-      "generic_stateful_database_control_restores_growth_and_arms_resize");
+      restoredGeneric.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+      restoredGeneric.nShardGroups == 1,
+      "generic_stateful_database_control_restores_and_arms_resize");
   restoredGeneric.clearStatefulWorkerTopologyUpgradeOperation();
   restoredGeneric.clearDeferredStatefulScaleIntent();
   thisBrain = savedBrain;
@@ -4290,26 +4254,28 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
       return false;
     };
 
-    // An existing member that is not healthy holds growth, and the step
-    // stays pending until that member turns healthy.
+    // An existing member that is not healthy holds growth. Nothing is
+    // stored: the next tick after the member turns healthy decides again.
     existing[2].state = ContainerState::crashedRestarting;
     deployment.dispatchTimeout(&autoscalePacket);
     suite.expect(ready && deployment.nShardGroups == 1 && deployment.nTargetBase == 3 &&
-                     deployment.waitingOnContainers.empty() && deployment.deferredStatefulTargetShardGroups == 2 &&
+                     deployment.waitingOnContainers.empty() && brain.deferredStatefulScaleIntentRuntimeState.empty() &&
                      heldReported("shard group 0 has 2 of 3 members healthy") &&
                      stringContains(brain.lastProgressMessage, "growth held"),
                  "stateful_horizontal_autoscale_holds_growth_while_an_existing_member_is_unhealthy");
     deployment.containerIsHealthy(&existing[2]);
-    suite.expect(deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && deployment.deployingNewShardGroup &&
+    const bool notOnHealth = deployment.nShardGroups == 1 && !deployment.deployingNewShardGroup;
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(notOnHealth && deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && deployment.deployingNewShardGroup &&
                      deployment.waitingOnContainers.size() + deployment.toSchedule.size() == 3,
-                 "stateful_horizontal_autoscale_admits_the_held_step_once_every_member_is_healthy");
+                 "stateful_horizontal_autoscale_admits_on_the_next_tick_once_every_member_is_healthy");
 
     // Growth requested twice more while group 1 is unhealthy yields no group.
     deployment.dispatchTimeout(&autoscalePacket);
     deployment.dispatchTimeout(&autoscalePacket);
     suite.expect(deployment.nShardGroups == 2 && deployment.nTargetBase == 6 &&
                      deployment.waitingOnContainers.size() + deployment.toSchedule.size() == 3 &&
-                     deployment.deferredStatefulTargetShardGroups == 3 &&
+                     brain.deferredStatefulScaleIntentRuntimeState.empty() &&
                      heldReported("shard group 1 is taking over its shard with 0 of 3 members healthy"),
                  "stateful_horizontal_autoscale_adds_one_group_while_the_new_group_is_unhealthy");
 
@@ -4323,9 +4289,11 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
     TimeoutPacket handoffPacket = {}; handoffPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
     deployment.dispatchTimeout(&handoffPacket);
-    suite.expect(deployment.nShardGroups == 3 && deployment.nTargetBase == 9 && deployment.deployingNewShardGroup &&
+    const bool notOnHandoff = deployment.nShardGroups == 2 && !deployment.deployingNewShardGroup;
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(notOnHandoff && deployment.nShardGroups == 3 && deployment.nTargetBase == 9 && deployment.deployingNewShardGroup &&
                      deployment.statefulShardGrowthHeldSinceMs == 0,
-                 "stateful_horizontal_autoscale_admits_the_next_group_after_the_new_group_is_healthy");
+                 "stateful_horizontal_autoscale_admits_the_next_group_on_the_tick_after_the_handoff");
 
     ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
     Vector<ContainerView *> created;
@@ -4627,6 +4595,326 @@ static void testMixedCPUModesStepOnOneMachine(TestSuite& suite)
   }
   brain.machines.erase(&machine);
   brain.racks.erase(rack.uuid);
+  thisBrain = savedBrain;
+}
+
+// The stateful growth invariant: nTargetBase is exactly the members of
+// nShardGroups groups, there is no surge target, and no persisted record
+// carries a shard group count other than the live one.
+static bool statefulGrowthInvariantHolds(const TestBrain& brain, const ApplicationDeployment& deployment,
+                                         uint32_t expectedGroups)
+{
+  bool recordStoresGroups = false;
+  for (const auto& intent : brain.deferredStatefulScaleIntentRuntimeState)
+    if (intent.deploymentID == deployment.plan.config.deploymentID() && intent.targetShardGroups != deployment.nShardGroups)
+      recordStoresGroups = true;
+  return deployment.nShardGroups == expectedGroups &&
+      deployment.nTargetBase == deployment.nShardGroups * statefulShardGroupReplicaCount &&
+      deployment.nTargetSurge == 0 && !recordStoresGroups;
+}
+
+// A held grow step is never stored and applied later. When the hold clears,
+// the scaler decides again against the metric window of that moment: a
+// metric that fell below the threshold during the hold grows nothing, and
+// one that is still above grows exactly one group. nTargetBase follows
+// nShardGroups on every path: repeated held fires, a stateful surge scaler, a
+// direction flip while held, the last member turning healthy and the handoff.
+static void testStatefulShardGrowthFollowsTheCurrentMetric(TestSuite& suite)
+{
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack racks[3]; Machine machines[3]; ScopedSocketPair sockets[3];
+    bool ready = true;
+    for (uint32_t index = 0; index < 3; ++index) {
+      racks[index].uuid = 0x19606000 + index;
+      ready = ready && sockets[index].create(suite, "stateful_growth_invariant_socket") &&
+          seedSchedulableMachine(brain, racks[index], machines[index], 0x19606100 + index,
+              0x0a000801 + index, "stateful-growth-invariant"_ctv, sockets[index]);
+      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    }
+    ApplicationDeployment deployment = {};
+    seedCommonPlan(deployment, true);
+    deployment.plan.config.type = ApplicationType::stateful;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.applicationID = 997;
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 997);
+    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.state = DeploymentState::running;
+    deployment.nShardGroups = 1; deployment.recomputeStatefulBaseTargetFromShardGroups();
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    ContainerView existing[3];
+    for (uint32_t index = 0; index < 3; ++index) {
+      existing[index].uuid = 0x19606200 + index; existing[index].deploymentID = deployment.plan.config.deploymentID();
+      existing[index].applicationID = deployment.plan.config.applicationID; existing[index].machine = &machines[index];
+      existing[index].isStateful = true; existing[index].shardGroup = 0; existing[index].lifetime = ApplicationLifetime::base;
+      existing[index].state = ContainerState::healthy; existing[index].runtimeReady = true;
+      existing[index].explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
+      deployment.containers.insert(&existing[index]); deployment.containersByShardGroup.insert(0, &existing[index]);
+      deployment.countPerMachine[&machines[index]] += 1; deployment.countPerRack[&racks[index]] += 1;
+      deployment.racksByShardGroup[0].insert(&racks[index]); brain.containers.insert_or_assign(existing[index].uuid, &existing[index]);
+      machines[index].upsertContainerIndexEntry(deployment.plan.config.deploymentID(), &existing[index]);
+    }
+    // The median of every sample in the window decides; pressure() moves it.
+    HorizontalScaler base = {}; base.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+    base.percentile = 50.; base.lookbackSeconds = 60; base.threshold = .5;
+    base.direction = Scaler::Direction::upscale; base.lifetime = ApplicationLifetime::base;
+    HorizontalScaler surge = base; surge.lifetime = ApplicationLifetime::surge;
+    HorizontalScaler down = base; down.threshold = .99; down.direction = Scaler::Direction::downscale;
+    deployment.plan.horizontalScalers.push_back(base);
+    deployment.plan.horizontalScalers.push_back(surge);
+    uint128_t sampleSource = 0x19606300;
+    auto pressure = [&](double value, uint32_t samples) {
+      for (uint32_t sample = 0; sample < samples; ++sample)
+        brain.metrics.record(deployment.plan.config.deploymentID(), sampleSource++,
+            ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), value);
+    };
+    pressure(.95, 1);
+    TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    TimeoutPacket handoffPacket = {}; handoffPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+    auto groupMembers = [&](uint32_t group) {
+      Vector<ContainerView *> members;
+      for (auto *container : deployment.containers)
+        if (container->shardGroup == group) members.push_back(container);
+      return members;
+    };
+
+    // Repeated fires while a member is unhealthy hold, store nothing, and a
+    // surge scaler on a stateful store targets no container.
+    existing[2].state = ContainerState::crashedRestarting;
+    deployment.dispatchTimeout(&autoscalePacket);
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(ready && statefulGrowthInvariantHolds(brain, deployment, 1) && deployment.statefulShardGrowthHeldSinceMs != 0,
+                 "stateful_growth_repeated_held_fires_and_surge_store_nothing");
+
+    // A scaler that flips to downscale while held grows and shrinks nothing,
+    // and ends the hold.
+    deployment.plan.horizontalScalers.clear();
+    deployment.plan.horizontalScalers.push_back(down);
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(statefulGrowthInvariantHolds(brain, deployment, 1) && deployment.statefulShardGrowthHeldSinceMs == 0,
+                 "stateful_growth_direction_flip_while_held");
+    deployment.plan.horizontalScalers.clear();
+    deployment.plan.horizontalScalers.push_back(base);
+    deployment.plan.horizontalScalers.push_back(surge);
+    deployment.dispatchTimeout(&autoscalePacket);
+
+    // The metric falls below the threshold during the hold. Neither the hold
+    // clearing nor the next tick grows the store.
+    pressure(.1, 2);
+    deployment.containerIsHealthy(&existing[2]);
+    const bool noGrowthOnClear = statefulGrowthInvariantHolds(brain, deployment, 1) && !deployment.deployingNewShardGroup;
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(noGrowthOnClear && statefulGrowthInvariantHolds(brain, deployment, 1) && !deployment.deployingNewShardGroup,
+                 "stateful_growth_metric_falls_during_hold_grows_nothing");
+
+    // Still above the threshold when the tick decides: exactly one group.
+    pressure(.95, 4);
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(statefulGrowthInvariantHolds(brain, deployment, 2) && deployment.deployingNewShardGroup &&
+                     groupMembers(1).size() == 3,
+                 "stateful_growth_metric_still_above_grows_exactly_one_group");
+
+    // Held behind the new group's handoff. The handoff itself applies
+    // nothing; a metric that fell meanwhile grows nothing on the next tick.
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(statefulGrowthInvariantHolds(brain, deployment, 2), "stateful_growth_held_behind_the_handoff");
+    for (auto *container : groupMembers(1)) deployment.containerIsHealthy(container);
+    ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
+    deployment.dispatchTimeout(&handoffPacket);
+    const bool noGrowthOnHandoff = statefulGrowthInvariantHolds(brain, deployment, 2) && !deployment.deployingNewShardGroup;
+    pressure(.1, 8);
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(noGrowthOnHandoff && statefulGrowthInvariantHolds(brain, deployment, 2) && !deployment.deployingNewShardGroup,
+                 "stateful_growth_handoff_applies_nothing_and_a_fallen_metric_grows_nothing");
+
+    pressure(.95, 12);
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(statefulGrowthInvariantHolds(brain, deployment, 3) && deployment.deployingNewShardGroup,
+                 "stateful_growth_after_the_handoff_grows_exactly_one_group_when_still_above");
+
+    // A version being replaced never grows, however high the metric: its
+    // successor already copied the group count.
+    for (auto *container : groupMembers(2)) deployment.containerIsHealthy(container);
+    ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
+    deployment.dispatchTimeout(&handoffPacket);
+    ApplicationDeployment successor = {};
+    successor.plan = deployment.plan;
+    successor.plan.config.versionID += 1;
+    successor.state = DeploymentState::waitingToDeploy;
+    deployment.next = &successor;
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(statefulGrowthInvariantHolds(brain, deployment, 3) && !deployment.deployingNewShardGroup,
+                 "stateful_growth_replaced_version_never_grows");
+    deployment.next = nullptr;
+    ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
+    ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(deployment);
+
+    Vector<ContainerView *> created;
+    for (auto *container : deployment.containers)
+      if (container != &existing[0] && container != &existing[1] && container != &existing[2])
+        created.push_back(container);
+    for (auto *container : created)
+    {
+      deployment.waitingOnContainers.erase(container);
+      deployment.containers.erase(container);
+      while (deployment.containersByShardGroup.eraseEntry(container->shardGroup, container)) {}
+      if (container->machine) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+      delete container;
+    }
+    deployment.toSchedule.clear();
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      deployment.containers.erase(&existing[index]);
+      while (deployment.containersByShardGroup.eraseEntry(existing[index].shardGroup, &existing[index])) {}
+      machines[index].removeContainerIndexEntry(existing[index].deploymentID, &existing[index]);
+      brain.containers.erase(existing[index].uuid);
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    thisBrain = savedBrain;
+}
+
+// A master that held a grow step persisted it (older Brains stored it as a
+// shard group count). A promoted master drops that count, and decides again
+// against its current metric window: below the threshold it grows nothing,
+// still above it grows exactly one group.
+static void testStatefulFailoverWhileHeldDecidesAgain(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.retirementActivation = true;
+  for (const bool stillAbove : {false, true})
+  {
+    DeploymentPlan plan = nametagDatabaseRecoveryPlan(MeshRegistry::Hot::clients, false);
+    plan.config.versionID = stillAbove ? 72 : 71;
+    HorizontalScaler scaler = {}; scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+    scaler.percentile = 50.; scaler.lookbackSeconds = 60; scaler.threshold = .5;
+    scaler.direction = Scaler::Direction::upscale; scaler.lifetime = ApplicationLifetime::base;
+    plan.horizontalScalers.push_back(scaler);
+
+    ProdigyDeferredStatefulScaleIntent intent = {};
+    intent.deploymentID = plan.config.deploymentID();
+    intent.applicationID = plan.config.applicationID;
+    intent.targetShardGroups = 2;
+    intent.updatedAtMs = 1;
+    brain.deferredStatefulScaleIntentRuntimeState.clear();
+    brain.deferredStatefulScaleIntentRuntimeState.push_back(intent);
+
+    // Promotion restores the record before inventory recovers the groups.
+    ApplicationDeployment promoted = {};
+    promoted.plan = plan;
+    const bool restored = promoted.restorePersistedDeferredStatefulScaleIntent();
+    // The count is dropped at restore, not left for a later dispatch.
+    const bool droppedAtRestore = brain.deferredStatefulScaleIntentRuntimeState.empty();
+    promoted.state = DeploymentState::running;
+    promoted.nShardGroups = 1;
+    promoted.recomputeStatefulBaseTargetFromShardGroups();
+    ContainerView groupZero[3] = {};
+    for (auto& member : groupZero) {
+      member.isStateful = true; member.shardGroup = 0; member.lifetime = ApplicationLifetime::base;
+      member.state = ContainerState::healthy;
+      promoted.containersByShardGroup.insert(0, &member);
+    }
+    const bool dispatched = promoted.dispatchDeferredStatefulScaleIntent();
+    const bool droppedOnPromotion = !restored && droppedAtRestore && !dispatched && statefulGrowthInvariantHolds(brain, promoted, 1) &&
+        brain.deferredStatefulScaleIntentRuntimeState.empty();
+    brain.metrics.record(plan.config.deploymentID(), uint128_t(0x19608000),
+        ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), stillAbove ? .95 : .1);
+    TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    promoted.dispatchTimeout(&autoscalePacket);
+    suite.expect(droppedOnPromotion && statefulGrowthInvariantHolds(brain, promoted, stillAbove ? 2u : 1u) &&
+                     promoted.deployingNewShardGroup == stillAbove,
+                 stillAbove ? "stateful_failover_while_held_grows_one_group_when_still_above"
+                            : "stateful_failover_while_held_grows_nothing_when_below");
+    ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(promoted);
+    for (auto& member : groupZero) promoted.containersByShardGroup.eraseEntry(0, &member);
+    promoted.toSchedule.clear();
+  }
+  brain.deferredStatefulScaleIntentRuntimeState.clear();
+  thisBrain = savedBrain;
+}
+
+// A replaced version never arms a deferred resize: its successor owns the
+// next plan.
+static void testStatefulReplacedVersionAppliesNoDeferredIntent(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.retirementActivation = true;
+  ApplicationDeployment replaced = {};
+  seedCommonPlan(replaced, true);
+  replaced.nShardGroups = 1;
+  replaced.recomputeStatefulBaseTargetFromShardGroups();
+  replaced.requestDeferredStatefulTopologyTarget(4, 768, 96);
+  ApplicationDeployment successor = {};
+  successor.plan = replaced.plan;
+  successor.plan.config.versionID += 1;
+  successor.state = DeploymentState::deploying;
+  replaced.next = &successor;
+  const bool dispatched = replaced.dispatchDeferredStatefulScaleIntent();
+  suite.expect(!dispatched && !replaced.statefulWorkerTopologyUpgradePendingForAnyShardGroup() &&
+                   replaced.statefulDeferredScaleIntentPending(),
+               "stateful_replaced_version_applies_no_deferred_intent");
+  replaced.next = nullptr;
+  replaced.clearStatefulWorkerTopologyUpgradeOperation();
+  replaced.clearDeferredStatefulScaleIntent();
+  brain.deferredStatefulScaleIntentRuntimeState.clear();
+  thisBrain = savedBrain;
+}
+
+// A successor that replaces a version holding a deferred resize drops that
+// record with the predecessor, so no deferred intent outlives its deployment.
+static void testStatefulSuccessorDropsThePredecessorsDeferredIntent(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+
+  auto *previous = new ApplicationDeployment();
+  seedCommonPlan(*previous, true);
+  previous->plan.config.versionID = 81;
+  previous->state = DeploymentState::decommissioning;
+  previous->nShardGroups = 1;
+  previous->recomputeStatefulBaseTargetFromShardGroups();
+  previous->requestDeferredStatefulTopologyTarget(4, 768, 96);
+  const uint64_t previousID = previous->plan.config.deploymentID();
+
+  ApplicationDeployment successor = {};
+  successor.plan = previous->plan;
+  successor.plan.config.versionID = 82;
+  successor.state = DeploymentState::deploying;
+  successor.nShardGroups = 1;
+  successor.recomputeStatefulBaseTargetFromShardGroups();
+  successor.previous = previous;
+  previous->next = &successor;
+
+  auto recordFor = [&](uint64_t deploymentID) {
+    for (const auto& intent : brain.deferredStatefulScaleIntentRuntimeState)
+      if (intent.deploymentID == deploymentID) return true;
+    return false;
+  };
+  const bool heldBefore = recordFor(previousID);
+  const bool completed = ProdigyDeploymentTargetTestAccess::complete(successor);
+  suite.expect(heldBefore && completed && successor.previous == nullptr && !recordFor(previousID) &&
+                   successor.nShardGroups == 1 && successor.nTargetBase == 3 &&
+                   !recordFor(successor.plan.config.deploymentID()),
+               "stateful_successor_drops_the_predecessors_deferred_intent");
+  if (successor.previous)
+  {
+    previous->next = nullptr;
+    delete previous;
+    successor.previous = nullptr;
+  }
+  ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(successor);
+  brain.deferredStatefulScaleIntentRuntimeState.clear();
   thisBrain = savedBrain;
 }
 
@@ -8294,6 +8582,10 @@ int main(void)
     testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
     testAllSubscriberFollowsEveryAllMastersMember(suite);
     testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
+    testStatefulShardGrowthFollowsTheCurrentMetric(suite);
+    testStatefulFailoverWhileHeldDecidesAgain(suite);
+    testStatefulReplacedVersionAppliesNoDeferredIntent(suite);
+    testStatefulSuccessorDropsThePredecessorsDeferredIntent(suite);
     testStatefulShardHandoffGraceSafety(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -13735,6 +14027,10 @@ int main(void)
   testStatefulHorizontalAutoscaleDispatch(suite);
   testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
   testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
+  testStatefulShardGrowthFollowsTheCurrentMetric(suite);
+  testStatefulFailoverWhileHeldDecidesAgain(suite);
+  testStatefulReplacedVersionAppliesNoDeferredIntent(suite);
+  testStatefulSuccessorDropsThePredecessorsDeferredIntent(suite);
   testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
   testAllSubscriberFollowsEveryAllMastersMember(suite);
   testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
@@ -13789,19 +14085,20 @@ int main(void)
     autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
     deployment.dispatchTimeout(&autoscalePacket);
 
-    suite.expect(deployment.deferredStatefulTargetShardGroups == 2, "stateful_autoscale_shard_growth_during_topology_upgrade_defers_target_group_count");
+    // The upgrade holds growth; nothing is stored, so clearing the upgrade
+    // leaves no group count behind for a later dispatch to apply.
     suite.expect(deployment.nShardGroups == 1, "stateful_autoscale_shard_growth_during_topology_upgrade_keeps_live_group_count");
     suite.expect(deployment.nTargetBase == 3, "stateful_autoscale_shard_growth_during_topology_upgrade_keeps_live_target_base");
-    suite.expect(
-        brain.deferredStatefulScaleIntentRuntimeState.size() == 1 && brain.deferredStatefulScaleIntentRuntimeState[0].targetShardGroups == 2,
-        "stateful_autoscale_shard_growth_during_topology_upgrade_persists_deferred_growth_intent");
+    suite.expect(brain.deferredStatefulScaleIntentRuntimeState.empty(),
+        "stateful_autoscale_shard_growth_during_topology_upgrade_stores_no_group_count");
 
     deployment.clearStatefulWorkerTopologyUpgradeOperation();
     ProdigyDeferredStatefulScaleIntent deferredIntent = {};
     bool capturedIntent = deployment.captureDeferredStatefulScaleIntent(deferredIntent);
-    suite.expect(capturedIntent, "stateful_autoscale_shard_growth_during_topology_upgrade_keeps_deferred_growth_after_unlock");
-    suite.expect(deferredIntent.targetShardGroups == 2, "stateful_autoscale_shard_growth_during_topology_upgrade_preserves_target_group_count_after_unlock");
+    suite.expect(!capturedIntent && !deployment.dispatchDeferredStatefulScaleIntent() && deployment.nShardGroups == 1,
+                 "stateful_autoscale_shard_growth_during_topology_upgrade_applies_nothing_after_unlock");
     suite.expect(brain.statefulWorkerTopologyUpgradeRuntimeState.empty(), "stateful_autoscale_shard_growth_during_topology_upgrade_clears_topology_runtime_state_after_unlock");
+    ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(deployment);
 
     thisBrain = savedBrain;
   }
@@ -13994,16 +14291,17 @@ int main(void)
     suite.expect(deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup(), "stateful_deferred_scale_intent_restore_arms_topology_upgrade_first");
     suite.expect(deployment.nShardGroups == 1, "stateful_deferred_scale_intent_restore_defers_shard_growth_until_after_topology_upgrade");
 
+    // Once the resize lands nothing is pending: the restored record's group
+    // count was a past growth decision and is never applied.
     deployment.clearStatefulWorkerTopologyUpgradeOperation();
     deployment.plan.config.nLogicalCores = 4;
     deployment.plan.config.memoryMB = 768;
     deployment.plan.config.storageMB = 96;
     ProdigyDeferredStatefulScaleIntent restoredIntent = {};
     bool capturedIntent = deployment.captureDeferredStatefulScaleIntent(restoredIntent);
-    suite.expect(capturedIntent, "stateful_deferred_scale_intent_restore_keeps_pending_growth_after_topology_completion");
-    suite.expect(restoredIntent.targetShardGroups == 3, "stateful_deferred_scale_intent_restore_preserves_target_group_count_after_topology_completion");
-    suite.expect(restoredIntent.targetLogicalCores == 4, "stateful_deferred_scale_intent_restore_preserves_target_cores_after_topology_completion");
-    suite.expect(brain.deferredStatefulScaleIntentRuntimeState.size() == 1, "stateful_deferred_scale_intent_restore_keeps_persisted_intent_after_topology_completion");
+    suite.expect(!capturedIntent && !deployment.dispatchDeferredStatefulScaleIntent() && deployment.nShardGroups == 1,
+                 "stateful_deferred_scale_intent_restore_applies_no_group_count_after_topology_completion");
+    suite.expect(brain.deferredStatefulScaleIntentRuntimeState.empty(), "stateful_deferred_scale_intent_restore_drops_persisted_intent_after_topology_completion");
 
     thisBrain = savedBrain;
   }

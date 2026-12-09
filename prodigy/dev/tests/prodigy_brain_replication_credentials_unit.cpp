@@ -29803,12 +29803,12 @@ static void testBrainReplicatedAllMastersRuntimePreservesFixedPlanFloor(TestSuit
                "allmasters_replay_does_not_invent_a_floor_for_an_unbounded_sharded_plan");
 
   brain.recoveringPersistedNeuronInventory = true;
-  deployment.deferredStatefulTargetShardGroups = 4;
+  deployment.deferredStatefulTargetLogicalCores = uint16_t(deployment.plan.config.nLogicalCores + 1);
   state = {};
   suite.expect(brain.captureReplicatedContainerRuntimeState(&retained, state) &&
                    state.plan.nShardGroups == 0,
                "allmasters_replay_does_not_substitute_floor_during_deferred_transition");
-  deployment.deferredStatefulTargetShardGroups = 0;
+  deployment.deferredStatefulTargetLogicalCores = 0;
   deployment.plan.stateful.neverShard = true;
   deployment.plan.horizontalScalers.clear();
   retained.shardGroup = 0;

@@ -4054,6 +4054,10 @@ private:
       bool sameDeploymentID = (previous->plan.config.deploymentID() == plan.config.deploymentID());
       if (sameDeploymentID == false)
       {
+        // A deferred resize held by the replaced version is not carried
+        // over: the successor's own plan and scalers decide. Drop the record
+        // so no persisted intent outlives its deployment.
+        previous->clearDeferredStatefulScaleIntent();
         thisBrain->releaseRoutableResourceLeasesForDeployment(previous->plan.config.deploymentID());
         thisBrain->queueBrainReplication(BrainTopic::cullDeployment, previous->plan.config.deploymentID());
         ContainerStore::destroy(previous->plan.config.deploymentID());
@@ -4391,7 +4395,7 @@ public:
         nShardGroups != 0 || previous != nullptr || next != nullptr ||
         statefulWorkerTopologyUpgradePending ||
         statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::none ||
-        deferredStatefulTargetShardGroups != 0 || materializedStatefulRecoveryOwnsTransition ||
+        statefulDeferredScaleIntentPending() || materializedStatefulRecoveryOwnsTransition ||
         hasRetainedStorageRecoverySource)
     {
       return 0;
@@ -4500,6 +4504,10 @@ public:
     }
   }
 
+  // Only a vertical resize is ever deferred. Horizontal growth is never
+  // stored: a held grow step is decided again by the scaler on the tick
+  // after its hold clears, so no stored target outlives the decision that
+  // produced it.
   bool statefulDeferredScaleIntentPending(void) const
   {
     if (plan.isStateful == false)
@@ -4507,21 +4515,11 @@ public:
       return false;
     }
 
-    if (deferredStatefulTargetShardGroups > nShardGroups)
-    {
-      return true;
-    }
-
     return (deferredStatefulTargetLogicalCores > 0 && (deferredStatefulTargetLogicalCores != plan.config.nLogicalCores || deferredStatefulTargetMemoryMB != plan.config.memoryMB || deferredStatefulTargetStorageMB != plan.config.storageMB));
   }
 
   void seedStatefulDeferredScaleIntentFromCurrentState(void)
   {
-    if (deferredStatefulTargetShardGroups < nShardGroups)
-    {
-      deferredStatefulTargetShardGroups = nShardGroups;
-    }
-
     if (deferredStatefulTargetLogicalCores == 0)
     {
       deferredStatefulTargetLogicalCores = plan.config.nLogicalCores;
@@ -4536,27 +4534,6 @@ public:
     {
       deferredStatefulTargetStorageMB = plan.config.storageMB;
     }
-  }
-
-  bool requestDeferredStatefulShardGrowth(uint32_t additionalShardGroups = 1)
-  {
-    if (plan.isStateful == false || additionalShardGroups == 0 || statefulHorizontalGrowthRefused())
-    {
-      return false;
-    }
-
-    const uint64_t queuedShardGroups = std::max(deferredStatefulTargetShardGroups, nShardGroups);
-    const uint64_t nextTargetShardGroups = queuedShardGroups + uint64_t(additionalShardGroups);
-    if (!statefulShardGroupGrowthAdmissible(nextTargetShardGroups, "deferredGrowth"))
-    {
-      return false;
-    }
-
-    seedStatefulDeferredScaleIntentFromCurrentState();
-    deferredStatefulTargetShardGroups = uint32_t(nextTargetShardGroups);
-    statefulDeferredScaleIntentUpdatedAtMs = Time::now<TimeResolution::ms>();
-    persistDeferredStatefulScaleIntent();
-    return true;
   }
 
   void requestDeferredStatefulTopologyTarget(uint16_t targetLogicalCores,
@@ -5623,9 +5600,8 @@ public:
 
     intent.deploymentID = plan.config.deploymentID();
     intent.applicationID = plan.config.applicationID;
-    intent.targetShardGroups = (deferredStatefulTargetShardGroups > nShardGroups)
-                                   ? deferredStatefulTargetShardGroups
-                                   : nShardGroups;
+    // The record carries no horizontal target: shard growth is never stored.
+    intent.targetShardGroups = nShardGroups;
     intent.targetLogicalCores = (deferredStatefulTargetLogicalCores > 0)
                                     ? deferredStatefulTargetLogicalCores
                                     : plan.config.nLogicalCores;
@@ -5645,19 +5621,9 @@ public:
     {
       return false;
     }
-    // A neverShard store cannot restore a persisted request for another group.
-    if (statefulHorizontalGrowthRefused() && intent.targetShardGroups > 1)
-    {
-      return false;
-    }
-    if (!statefulShardGroupGrowthAdmissible(intent.targetShardGroups, "restoreDeferredGrowth"))
-    {
-      return false;
-    }
-
-    deferredStatefulTargetShardGroups = (intent.targetShardGroups > nShardGroups)
-                                            ? intent.targetShardGroups
-                                            : nShardGroups;
+    // A shard group count recorded by an older Brain is a growth decision
+    // made against a metric window that has since passed. It is never
+    // applied: only a scaler that fires again grows the store.
     deferredStatefulTargetLogicalCores = (intent.targetLogicalCores > 0)
                                              ? intent.targetLogicalCores
                                              : plan.config.nLogicalCores;
@@ -5686,6 +5652,9 @@ public:
       }
     }
 
+    // A record that carried only a shard group count holds nothing to
+    // restore; drop it rather than let it outlive its decision.
+    persistDeferredStatefulScaleIntent();
     return false;
   }
 
@@ -5729,7 +5698,6 @@ public:
 
   void clearDeferredStatefulScaleIntent(void)
   {
-    deferredStatefulTargetShardGroups = 0;
     deferredStatefulTargetLogicalCores = 0;
     deferredStatefulTargetMemoryMB = 0;
     deferredStatefulTargetStorageMB = 0;
@@ -5740,6 +5708,12 @@ public:
   bool dispatchDeferredStatefulScaleIntent(void)
   {
     if (plan.isStateful == false || deployingNewShardGroup || statefulWorkerTopologyUpgradePendingForAnyShardGroup() || waitingOnContainers.empty() == false || toSchedule.empty() == false)
+    {
+      return false;
+    }
+    // A version being replaced never grows: its successor already copied the
+    // group count, so a group admitted here would exist in one version only.
+    if (statefulScaleIntentOwnedBySuccessor())
     {
       return false;
     }
@@ -5764,39 +5738,35 @@ public:
       return true;
     }
 
-    if (deferredStatefulTargetShardGroups > nShardGroups)
-    {
-      if (!statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "dispatchDeferredGrowth"))
-      {
-        clearDeferredStatefulScaleIntent();
-        return false;
-      }
-
-      // The pending step stays queued until every existing member is healthy.
-      if (!statefulShardGroupGrowthReady())
-      {
-        return false;
-      }
-
-      deployingNewShardGroup = true;
-      statefulShardGrowthHeldSinceMs = 0;
-
-      Vector<uint32_t> shardGroups;
-      shardGroups.insert(shardGroups.end(), statefulShardGroupReplicaCount, nShardGroups);
-
-      nShardGroups += 1;
-      recomputeStatefulBaseTargetFromShardGroups();
-      persistDeferredStatefulScaleIntent();
-      spinStateful(nullptr, shardGroups);
-      if (toSchedule.size() > 0)
-      {
-        schedule(nullptr);
-      }
-      return true;
-    }
-
     clearDeferredStatefulScaleIntent();
     return false;
+  }
+
+  bool statefulScaleIntentOwnedBySuccessor(void) const
+  {
+    return next != nullptr || state == DeploymentState::decommissioning;
+  }
+
+  // The only way a stateful deployment gains a shard group: an autoscale
+  // tick whose scaler fires against the current metric window, at a moment
+  // growth is ready. Exactly one group, and nTargetBase stays the sum of
+  // every group's members.
+  void admitNextStatefulShardGroup(void)
+  {
+    deployingNewShardGroup = true;
+    statefulShardGrowthHeldSinceMs = 0;
+
+    Vector<uint32_t> shardGroups;
+    shardGroups.insert(shardGroups.end(), statefulShardGroupReplicaCount, nShardGroups);
+
+    nShardGroups += 1;
+    recomputeStatefulBaseTargetFromShardGroups();
+    autoscaleTrace("autoscale shardGrowthAdmitted deploymentID=%llu shardGroups=%u base=%u\n",
+                   (unsigned long long)plan.config.deploymentID(),
+                   unsigned(nShardGroups),
+                   unsigned(nTargetBase));
+    spinStateful(nullptr, shardGroups);
+    if (!toSchedule.empty()) schedule(nullptr);
   }
 
   void clearStatefulWorkerTopologyUpgradeOperation(void)
@@ -7131,8 +7101,10 @@ private:
       {
         baseDown = false;
         // A neverShard store never adds a shard group; it scales vertically.
-        if (statefulHorizontalGrowthRefused()) baseUp = surgeUp = false;
-        surgeDown = false;
+        if (statefulHorizontalGrowthRefused()) baseUp = false;
+        // Every stateful member is a base member of a shard group: a surge
+        // target would count containers no group will ever hold.
+        surgeUp = surgeDown = false;
       }
 
       if (plan.isStateful == false)
@@ -7151,6 +7123,10 @@ private:
         baseUp = false;
       }
 
+      // A scaler that no longer fires ends any hold: nothing was stored, and
+      // a later fire starts a new one.
+      if (plan.isStateful && !baseUp) statefulShardGrowthHeldSinceMs = 0;
+
       if (baseUp || baseDown || surgeUp || surgeDown)
       {
         uint32_t beforeBase = nTargetBase;
@@ -7161,16 +7137,19 @@ private:
 
         if (baseUp)
         {
+          // A stateful base step is one whole shard group, admitted and spun
+          // here; nTargetBase follows nShardGroups and is never stepped on
+          // its own.
           String heldReason;
-          if (plan.isStateful && !statefulShardGroupGrowthReady(&heldReason))
+          if (statefulShardGroupGrowthReady(&heldReason))
           {
-            // One group at a time: hold this step pending until the prior
-            // group's handoff finishes and every member is healthy.
-            holdStatefulShardGroupGrowth(heldReason, queryTimeMs);
+            admitNextStatefulShardGroup();
           }
           else
           {
-            nTargetBase += baseStep;
+            // One group at a time: hold this step until the prior group's
+            // handoff finishes and every member is healthy.
+            holdStatefulShardGroupGrowth(heldReason, queryTimeMs);
           }
 
           // reserve up implies surge down, if the application uses surge, since a surge instance would've been spun up earlier
@@ -7204,48 +7183,6 @@ private:
           else if (!baseUp && !baseDown && !surgeUp)
           {
             co_return;
-          }
-        }
-
-        const bool baseChanged = (nTargetBase != beforeBase);
-        const bool surgeChanged = (nTargetSurge != beforeSurge);
-        const bool effectiveTargetChanged = (baseChanged || surgeChanged);
-
-        if (effectiveTargetChanged)
-        {
-          if (plan.isStateful)
-          {
-            if (nTargetBase > beforeBase)
-            {
-              if (statefulWorkerTopologyUpgradePendingForAnyShardGroup())
-              {
-                autoscaleTrace("autoscale shardGrowthBlockedByTopologyUpgrade deploymentID=%llu shardGroups=%u lockedGroups=%u targetWorkers=%u\n",
-                               (unsigned long long)plan.config.deploymentID(),
-                               unsigned(nShardGroups),
-                               unsigned(statefulWorkerTopologyLockedShardGroups.size()),
-                               unsigned(statefulWorkerTopologyUpgradeTargetWorkerCount));
-              }
-              else if (!statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscaleConstruct"))
-              {
-                recomputeStatefulBaseTargetFromShardGroups();
-              }
-              else
-              {
-                // flip this flag here that we're deploying a new shard group so that we wait for all those containers to be healthy
-                deployingNewShardGroup = true;
-                statefulShardGrowthHeldSinceMs = 0;
-
-                Vector<uint32_t> shardGroups;
-                // Each shard group has three replicas; enqueue all three immediately.
-                shardGroups.insert(shardGroups.end(), statefulShardGroupReplicaCount, nShardGroups);
-
-                nShardGroups += 1;
-                recomputeStatefulBaseTargetFromShardGroups();
-
-                spinStateful(nullptr, shardGroups);
-                if (!toSchedule.empty()) schedule(nullptr);
-              }
-            }
           }
         }
 
@@ -10333,7 +10270,6 @@ public:
   uint32_t statefulWorkerTopologyUpgradeTargetStorageMB = 0;
   int64_t statefulWorkerTopologyUpgradePhaseChangedAtMs = 0;
   bytell_hash_set<uint32_t> statefulWorkerTopologyLockedShardGroups;
-  uint32_t deferredStatefulTargetShardGroups = 0;
   uint16_t deferredStatefulTargetLogicalCores = 0;
   uint32_t deferredStatefulTargetMemoryMB = 0;
   uint32_t deferredStatefulTargetStorageMB = 0;
@@ -10445,11 +10381,11 @@ public:
     return true;
   }
 
-  // Keep exactly one grow step pending while growth is held. Repeated scaler
-  // fires on the same pressure must not queue more groups.
+  // Report a fired grow step that growth is not ready to admit. Nothing is
+  // stored: once the hold clears, the next tick admits one group only if the
+  // scaler still fires against the metric window of that moment.
   void holdStatefulShardGroupGrowth(String& reason, int64_t nowMs)
   {
-    if (deferredStatefulTargetShardGroups <= nShardGroups) requestDeferredStatefulShardGrowth(1);
     if (statefulShardGrowthHeldSinceMs == 0) statefulShardGrowthHeldSinceMs = nowMs;
     const int64_t heldSeconds = (nowMs - statefulShardGrowthHeldSinceMs) / 1000;
     String name;
@@ -10458,10 +10394,9 @@ public:
     String message;
     message.snprintf<"shard group {itoa} growth held for {itoa}s: {}"_ctv>(nShardGroups, uint64_t(heldSeconds), reason);
     thisBrain->pushSpinApplicationProgressToMothership(this, message);
-    autoscaleTrace("autoscale shardGrowthHeld deploymentID=%llu shardGroups=%u pendingTarget=%u heldSeconds=%lld reason=%s\n",
+    autoscaleTrace("autoscale shardGrowthHeld deploymentID=%llu shardGroups=%u heldSeconds=%lld reason=%s\n",
                    (unsigned long long)plan.config.deploymentID(),
                    unsigned(nShardGroups),
-                   unsigned(deferredStatefulTargetShardGroups),
                    (long long)heldSeconds,
                    reason.c_str());
   }
@@ -11079,12 +11014,6 @@ public:
       shardTimer.dispatcher = this;
       shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
       Ring::queueTimeout(&shardTimer);
-    }
-    // A held grow step waits on every existing member; recheck it as each
-    // member turns healthy, since no waiter or handoff may fire again.
-    if (plan.isStateful && deferredStatefulTargetShardGroups > nShardGroups && statefulShardGroupGrowthReady())
-    {
-      dispatchDeferredStatefulScaleIntent();
     }
     resumeHotRetainedSourceRetirement(container);
   }
