@@ -3968,6 +3968,22 @@ static inline uint32_t applicationRequestedCPUMillis(const ApplicationConfig& co
   return config.nLogicalCores * prodigyCPUUnitsPerCore;
 }
 
+// A vertical CPU step moves a shared-CPU application's core count and, when
+// it requests an explicit millicore budget, moves that budget by the same
+// number of cores' worth. The budget is what placement charges against the
+// machine's shared pool and what the slice's cpu.max quota enforces, so the
+// two stay in step with the core count the application is told it has.
+static inline void applicationApplyCPUCoreTarget(ApplicationConfig& config, uint32_t targetCores)
+{
+  if (applicationUsesSharedCPUs(config) && config.sharedCPUMillis > 0 && targetCores != config.nLogicalCores)
+  {
+    const int64_t millis = int64_t(config.sharedCPUMillis) +
+        (int64_t(targetCores) - int64_t(config.nLogicalCores)) * int64_t(prodigyCPUUnitsPerCore);
+    config.sharedCPUMillis = millis < 1 ? 1u : (millis > int64_t(UINT32_MAX) ? UINT32_MAX : uint32_t(millis));
+  }
+  config.nLogicalCores = targetCores;
+}
+
 static inline uint32_t applicationSharedCPUCoreHint(const ApplicationConfig& config)
 {
   if (applicationUsesSharedCPUs(config))

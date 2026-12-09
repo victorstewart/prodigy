@@ -7236,11 +7236,16 @@ private:
         }
       }
 
-      if (applicationUsesSharedCPUs(plan.config))
+      // A stateless shared CPU application steps cores in place. The
+      // container stays unpinned in the shared pool: the step moves its core
+      // count, its millicore placement budget and its slice's cpu.max quota
+      // together (see applicationApplyCPUCoreTarget), and admission is the
+      // machine's shared pool rather than its free isolated cores.
+      const bool sharedCPUs = applicationUsesSharedCPUs(plan.config);
+      if (sharedCPUs && plan.isStateful)
       {
-        // Shared CPU mode keeps containers in the shared scheduler pool and
-        // currently treats CPU as a placement budget, not an in-place
-        // dedicated-core resizable resource.
+        // A stateful core change on shared CPUs is not stepped here; CPU
+        // stays a placement budget for it.
         cpuDiff = 0;
       }
 
@@ -7323,7 +7328,7 @@ private:
         uint32_t oldTotalStorageMB = plan.config.totalStorageMB();
 
         auto nextConfig = plan.config;
-        nextConfig.nLogicalCores = nextCores;
+        applicationApplyCPUCoreTarget(nextConfig, nextCores);
         nextConfig.memoryMB = nextMemoryMB;
         nextConfig.storageMB = nextStorageMB;
 
@@ -7333,6 +7338,8 @@ private:
         int32_t deltaCores = int32_t(nextCores) - int32_t(oldCores);
         int32_t deltaMemoryMB = int32_t(nextTotalMemoryMB) - int32_t(oldTotalMemoryMB);
         int32_t deltaStorageMB = int32_t(nextTotalStorageMB) - int32_t(oldTotalStorageMB);
+        const int64_t deltaSharedCPUMillis = int64_t(applicationRequestedCPUMillis(nextConfig)) -
+            int64_t(applicationRequestedCPUMillis(plan.config));
         uint32_t oldWorkerCount = prodigyStatefulWorkerCountForLogicalCores(oldCores);
         uint32_t nextWorkerCount = prodigyStatefulWorkerCountForLogicalCores(nextCores);
 
@@ -7397,11 +7404,15 @@ private:
               continue;
             }
 
-            int64_t requiredCores = (deltaCores > 0) ? (int64_t(deltaCores) * int64_t(count)) : 0;
+            int64_t requiredCores = (!sharedCPUs && deltaCores > 0) ? (int64_t(deltaCores) * int64_t(count)) : 0;
+            int64_t requiredSharedCPUMillis = (sharedCPUs && deltaSharedCPUMillis > 0) ? (deltaSharedCPUMillis * int64_t(count)) : 0;
             int64_t requiredMemoryMB = (deltaMemoryMB > 0) ? (int64_t(deltaMemoryMB) * int64_t(count)) : 0;
             int64_t requiredStorageMB = (deltaStorageMB > 0) ? (int64_t(deltaStorageMB) * int64_t(count)) : 0;
 
-            if (requiredCores > machine->nLogicalCores_available || requiredMemoryMB > machine->memoryMB_available || requiredStorageMB > machine->storageMB_available)
+            // A shared step that does not fit its machine's shared pool is
+            // refused whole, as a dedicated step that does not fit is.
+            if (requiredCores > machine->nLogicalCores_available || requiredSharedCPUMillis > machine->sharedCPUMillis_available ||
+                requiredMemoryMB > machine->memoryMB_available || requiredStorageMB > machine->storageMB_available)
             {
               hasHeadroom = false;
               break;
@@ -7438,7 +7449,17 @@ private:
                 continue;
               }
 
-              machine->nLogicalCores_available -= int32_t(int64_t(deltaCores) * int64_t(count));
+              if (sharedCPUs)
+              {
+                // Move the machine's shared commitment from the old budget to
+                // the new one; availability is recomputed from commitments.
+                prodigyAdjustMachineCPUCommitment(machine, plan.config, -int64_t(count));
+                prodigyAdjustMachineCPUCommitment(machine, nextConfig, int64_t(count));
+              }
+              else
+              {
+                machine->nLogicalCores_available -= int32_t(int64_t(deltaCores) * int64_t(count));
+              }
               machine->memoryMB_available -= int32_t(int64_t(deltaMemoryMB) * int64_t(count));
               machine->storageMB_available -= int32_t(int64_t(deltaStorageMB) * int64_t(count));
             }
@@ -7489,10 +7510,11 @@ private:
               thisBrain->persistLocalRuntimeStateAsync();
             }
 
-            autoscaleTrace("autoscale verticalInPlace deploymentID=%llu cores=%u->%u memMB=%u->%u storMB=%u->%u containers=%u\n",
+            autoscaleTrace("autoscale verticalInPlace deploymentID=%llu cores=%u->%u sharedMillis=%lld memMB=%u->%u storMB=%u->%u containers=%u\n",
                            (unsigned long long)plan.config.deploymentID(),
                            unsigned(oldCores),
                            unsigned(nextCores),
+                           (long long)(sharedCPUs ? int64_t(applicationRequestedCPUMillis(plan.config)) : -1),
                            unsigned(oldMemoryMB),
                            unsigned(nextMemoryMB),
                            unsigned(oldStorageMB),

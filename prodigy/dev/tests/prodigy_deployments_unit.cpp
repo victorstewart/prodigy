@@ -4349,6 +4349,175 @@ static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite
     thisBrain = savedBrain;
 }
 
+// Each adjustContainerResources command a machine's Neuron was sent: the
+// container, its target cores and whether the step is a downscale.
+struct SharedCPUResourceCommand {
+  uint128_t uuid = 0;
+  uint16_t cores = 0;
+  bool isDownscale = false;
+};
+
+static Vector<SharedCPUResourceCommand> sharedCPUResourceCommands(Machine& machine)
+{
+  Vector<SharedCPUResourceCommand> commands;
+  uint8_t *cursor = machine.neuron.wBuffer.data();
+  uint8_t *terminal = cursor + machine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    if (NeuronTopic(message->topic) == NeuronTopic::adjustContainerResources)
+    {
+      uint8_t *args = message->args;
+      SharedCPUResourceCommand command;
+      uint32_t memoryMB = 0, storageMB = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, command.uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, command.cores);
+      Message::extractArg<ArgumentNature::fixed>(args, memoryMB);
+      Message::extractArg<ArgumentNature::fixed>(args, storageMB);
+      Message::extractArg<ArgumentNature::fixed>(args, command.isDownscale);
+      commands.push_back(command);
+    }
+    cursor += message->size;
+  }
+  return commands;
+}
+
+static VerticalScaler sharedCPUScaler(Scaler::Direction direction, double threshold, uint32_t increment)
+{
+  VerticalScaler scaler = {};
+  scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+  scaler.percentile = 95.0;
+  scaler.lookbackSeconds = 60;
+  scaler.threshold = threshold;
+  scaler.direction = direction;
+  scaler.resource = ScalingDimension::cpu;
+  scaler.increment = increment;
+  return scaler;
+}
+
+// A stateless shared-CPU deployment steps cores in place: the core count, the
+// millicore budget charged to the machine's shared pool and the Neuron's
+// cpu.max rewrite all move by whole cores, up and back down. A step its
+// machine's shared pool cannot hold is refused whole. A stateful shared-CPU
+// deployment keeps today's behaviour: its core count does not step, and the
+// step is neither armed as a topology upgrade nor deferred as a target.
+static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
+{
+  for (const int variant : {0, 1, 2})
+  {
+    const bool exhausted = (variant == 1);
+    const bool stateful = (variant == 2);
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack rack;
+    rack.uuid = 0x19700000 + uint32_t(variant) * 0x1000;
+    Machine machine;
+    ScopedSocketPair sockets;
+    const bool ready = sockets.create(suite, "shared_cpu_vertical_socket") &&
+        seedSchedulableMachine(brain, rack, machine, rack.uuid + 0x100, 0x0a000a01, "shared-cpu-vertical"_ctv, sockets);
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+
+    ApplicationDeployment deployment {};
+    seedCommonPlan(deployment, stateful);
+    deployment.plan.config.cpuMode = ApplicationCPUMode::shared;
+    deployment.plan.config.sharedCPUMillis = 1'500;
+    deployment.state = DeploymentState::running;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+    ContainerView *members[2] = {};
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      ContainerView *member = new ContainerView();
+      member->uuid = rack.uuid + 0x200 + index;
+      member->deploymentID = deployment.plan.config.deploymentID();
+      member->applicationID = deployment.plan.config.applicationID;
+      member->machine = &machine;
+      member->lifetime = ApplicationLifetime::base;
+      member->state = ContainerState::healthy;
+      deployment.containers.insert(member);
+      brain.containers.insert_or_assign(member->uuid, member);
+      machine.upsertContainerIndexEntry(deployment.plan.config.deploymentID(), member);
+      members[index] = member;
+    }
+    machine.isolatedLogicalCoresCommitted = 0;
+    machine.sharedCPUMillisCommitted = 0;
+    prodigyAdjustMachineCPUCommitment(&machine, deployment.plan.config, 2);
+    if (exhausted)
+    {
+      // One core more for each of the two members needs 2000 millicores.
+      machine.sharedCPUMillisCommitted += uint32_t(machine.sharedCPUMillis_available - 1'999);
+      prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
+    }
+    const uint32_t committedBefore = machine.sharedCPUMillisCommitted;
+    const int32_t availableBefore = machine.sharedCPUMillis_available;
+
+    deployment.plan.verticalScalers.push_back(sharedCPUScaler(Scaler::Direction::upscale, 0.50, 1));
+    brain.metrics.record(deployment.plan.config.deploymentID(), members[0]->uuid,
+                         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), 0.99);
+    TimeoutPacket autoscalePacket = {};
+    autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    deployment.dispatchTimeout(&autoscalePacket);
+    Vector<SharedCPUResourceCommand> commands = sharedCPUResourceCommands(machine);
+
+    if (stateful)
+    {
+      suite.expect(ready && deployment.plan.config.nLogicalCores == 2 && deployment.plan.config.sharedCPUMillis == 1'500 &&
+                       machine.sharedCPUMillisCommitted == committedBefore && machine.sharedCPUMillis_available == availableBefore &&
+                       commands.empty() && members[0]->runtime_nLogicalCores == 0 &&
+                       !deployment.statefulWorkerTopologyUpgradePending &&
+                       deployment.deferredStatefulTargetLogicalCores != 3,
+                   "shared_cpu_stateful_core_change_keeps_todays_path");
+    }
+    else if (exhausted)
+    {
+      suite.expect(ready && deployment.plan.config.nLogicalCores == 2 && deployment.plan.config.sharedCPUMillis == 1'500 &&
+                       machine.sharedCPUMillisCommitted == committedBefore && machine.sharedCPUMillis_available == 1'999 &&
+                       commands.empty() && members[0]->runtime_nLogicalCores == 0,
+                   "shared_cpu_stateless_step_is_refused_when_the_shared_pool_is_exhausted");
+    }
+    else
+    {
+      bool upCommands = commands.size() == 2;
+      for (const SharedCPUResourceCommand& command : commands) upCommands &= command.cores == 3 && !command.isDownscale;
+      suite.expect(ready && deployment.plan.config.nLogicalCores == 3 && deployment.plan.config.sharedCPUMillis == 2'500 &&
+                       machine.sharedCPUMillisCommitted == committedBefore + 2'000 &&
+                       machine.sharedCPUMillis_available == availableBefore - 2'000 &&
+                       members[0]->runtime_nLogicalCores == 3 && members[1]->runtime_nLogicalCores == 3 &&
+                       prodigySharedCPUQuotaString(applicationRequestedCPUMillis(deployment.plan.config)) == "2500000 1000000",
+                   "shared_cpu_stateless_step_up_moves_cores_and_the_shared_budget");
+      suite.expect(upCommands, "shared_cpu_stateless_step_up_tells_each_neuron_the_new_cores");
+
+      machine.neuron.wBuffer.clear();
+      deployment.plan.verticalScalers.clear();
+      deployment.plan.verticalScalers.push_back(sharedCPUScaler(Scaler::Direction::downscale, 1.0, 1));
+      deployment.dispatchTimeout(&autoscalePacket);
+      commands = sharedCPUResourceCommands(machine);
+      bool downCommands = commands.size() == 2;
+      for (const SharedCPUResourceCommand& command : commands) downCommands &= command.cores == 2 && command.isDownscale;
+      suite.expect(deployment.plan.config.nLogicalCores == 2 && deployment.plan.config.sharedCPUMillis == 1'500 &&
+                       machine.sharedCPUMillisCommitted == committedBefore &&
+                       machine.sharedCPUMillis_available == availableBefore && downCommands &&
+                       prodigySharedCPUQuotaString(applicationRequestedCPUMillis(deployment.plan.config)) == "1500000 1000000",
+                   "shared_cpu_stateless_step_down_returns_cores_and_the_shared_budget");
+    }
+
+    for (ContainerView *member : members)
+    {
+      deployment.containers.erase(member);
+      machine.removeContainerIndexEntry(member->deploymentID, member);
+      brain.containers.erase(member->uuid);
+      delete member;
+    }
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    brain.machines.erase(&machine);
+    brain.racks.erase(rack.uuid);
+    thisBrain = savedBrain;
+  }
+}
+
 static void testPendingCreateMarkerGenerationOwnership(TestSuite& suite)
 {
   TemporaryDirectory containersRoot;
@@ -7367,6 +7536,11 @@ int main(void)
     testAllSubscriberFollowsEveryAllMastersMember(suite);
     testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
     testStatefulShardHandoffGraceSafety(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (std::getenv("PRODIGY_TEST_SHARED_CPU_VERTICAL_ONLY") != nullptr)
+  {
+    testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (std::getenv("PRODIGY_TEST_FIXED_CONTAINER_UUID_ONLY") != nullptr)
@@ -12803,6 +12977,7 @@ int main(void)
   testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
   testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
   testAllSubscriberFollowsEveryAllMastersMember(suite);
+  testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
   testStatefulShardHandoffGraceSafety(suite);
   {
     ScopedFreshRing ring;

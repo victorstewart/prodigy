@@ -56,6 +56,7 @@
 
 #include <prodigy/neuron/container.btrfs.grow.h>
 #include <prodigy/neuron/container.memory.limit.h>
+#include <prodigy/neuron/container.cpu.quota.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <prodigy/neuron/container.inplace.root.h>
@@ -335,8 +336,6 @@ static inline bool prodigyTestClusterOvercommitsCPUs()
          overcommit && overcommit[0] == '1' && overcommit[1] == '\0';
 }
 
-constexpr static uint64_t prodigySharedCPUQuotaPeriodUS = 1'000'000;
-
 static inline bool prodigySharedCPUQuotaText(const ApplicationConfig& config, String& value)
 {
   if (applicationUsesSharedCPUs(config) == false)
@@ -350,7 +349,7 @@ static inline bool prodigySharedCPUQuotaText(const ApplicationConfig& config, St
     return false;
   }
 
-  value.snprintf<"{itoa} {itoa}"_ctv>(requestedMillis * 1'000, prodigySharedCPUQuotaPeriodUS);
+  value.assign(prodigySharedCPUQuotaString(requestedMillis));
   return true;
 }
 
@@ -11738,6 +11737,10 @@ public:
 
     if (applicationUsesSharedCPUs(container->plan.config))
     {
+      // A shared container is not pinned, so a core step only moves its
+      // slice's cpu.max quota; it keeps running on the whole container CPU
+      // set. The quota comes from the same core-to-millicore rule the brain
+      // charged against the machine's shared pool.
       int sliceFD = -1;
       if (openContainerSliceFD(container, sliceFD) == false)
       {
@@ -11748,14 +11751,12 @@ public:
         return false;
       }
 
-      String cpuset;
-      uint16_t reservedCores = prodigyContainerReservedCoreCount(thisNeuron->lcoreCount);
-      uint16_t firstContainerCore = (reservedCores < thisNeuron->lcoreCount) ? reservedCores : (thisNeuron->lcoreCount - 1);
-      cpuset.snprintf<"{itoa}-{itoa}"_ctv>(firstContainerCore, uint16_t(thisNeuron->lcoreCount - 1));
-      const bool written = Filesystem::openWriteAtClose(sliceFD, "cpuset.cpus"_ctv, cpuset) == int(cpuset.size());
+      ApplicationConfig target = container->plan.config;
+      applicationApplyCPUCoreTarget(target, targetCores);
+      const char *quotaFailure = prodigyApplySharedCPUQuotaAt(sliceFD, applicationRequestedCPUMillis(target));
       close(sliceFD);
-      if (written == false && failureReport) failureReport->assign("failed to set container CPU affinity"_ctv);
-      return written;
+      if (quotaFailure != nullptr && failureReport) failureReport->assign(quotaFailure);
+      return quotaFailure == nullptr;
     }
 
     uint16_t lowCore = container->lcores[0];
@@ -11887,7 +11888,7 @@ public:
       return false;
     }
 
-    container->plan.config.nLogicalCores = targetCores;
+    applicationApplyCPUCoreTarget(container->plan.config, targetCores);
     container->plan.config.memoryMB = targetMemoryMB;
     container->plan.config.storageMB = targetStorageMB;
     return true;

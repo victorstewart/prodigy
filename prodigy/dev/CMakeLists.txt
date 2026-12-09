@@ -2305,6 +2305,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_executable(prodigy_container_memory_limit_unit tests/prodigy_container_memory_limit_unit.cpp)
    target_include_directories(prodigy_container_memory_limit_unit PRIVATE "${PRODIGY_ROOT}")
    add_test(NAME prodigy_container_memory_limit_unit COMMAND prodigy_container_memory_limit_unit)
+   add_executable(prodigy_container_cpu_quota_unit tests/prodigy_container_cpu_quota_unit.cpp)
+   target_include_directories(prodigy_container_cpu_quota_unit PRIVATE "${PRODIGY_ROOT}")
+   add_test(NAME prodigy_container_cpu_quota_unit COMMAND prodigy_container_cpu_quota_unit)
    add_test(NAME prodigy_storage_telemetry
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=storage-telemetry $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    set_tests_properties(
