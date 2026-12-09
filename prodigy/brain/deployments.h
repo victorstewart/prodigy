@@ -10333,6 +10333,12 @@ public:
   // Why the rollout is waiting rather than taking the next member down;
   // empty when it is not held.  Reported, never persisted.
   String inPlaceRolloutHold;
+  // Stateful members waiting for a machine free of their shard group's live
+  // members: which group blocks, how many such machines the wait needs, and
+  // the reason as reported. Announced once per blocked episode.
+  uint32_t separationBlockedShardGroup = UINT32_MAX;
+  uint32_t separationMachinesNeeded = 0;
+  String separationRolloutHold;
   bool inPlaceRolloutHeldForNeuronVersions = false;
   // Bounds every wait for a Neuron outcome; see inPlaceUpdateOutcomeDeadlineExpired.
   TimeoutPacket inPlaceUpdateOutcomeTimer;
@@ -12910,6 +12916,63 @@ public:
     return reason;
   }
 
+  // After a placement pass: `unplaced` are the members it could not place on
+  // a known machine, `placedFromClaims` those it placed on claimed machines,
+  // and `refusedBySeparation` the groups some machine refused only because it
+  // already hosts a live member of that group. Members stay waiting; this
+  // only reports the wait, and logs and announces it once per blocked group.
+  void noteShardGroupSeparationHold(const Vector<uint32_t>& unplaced, const Vector<uint32_t>& placedFromClaims,
+                                    const Vector<uint32_t>& refusedBySeparation)
+  {
+    Vector<uint32_t> remaining = unplaced;
+    for (uint32_t shardGroup : placedFromClaims)
+    {
+      if (auto it = std::find(remaining.begin(), remaining.end(), shardGroup); it != remaining.end())
+      {
+        remaining.erase(it);
+      }
+    }
+
+    uint32_t blockedShardGroup = UINT32_MAX;
+    uint32_t machinesNeeded = 0;
+    for (uint32_t shardGroup : remaining)
+    {
+      if (std::find(refusedBySeparation.begin(), refusedBySeparation.end(), shardGroup) == refusedBySeparation.end())
+      {
+        continue;
+      }
+
+      // One machine takes at most one member of a group.
+      uint32_t members = uint32_t(std::count(remaining.begin(), remaining.end(), shardGroup));
+      if (members > machinesNeeded)
+      {
+        machinesNeeded = members;
+        blockedShardGroup = shardGroup;
+      }
+    }
+
+    if (blockedShardGroup == UINT32_MAX)
+    {
+      separationBlockedShardGroup = UINT32_MAX;
+      separationMachinesNeeded = 0;
+      separationRolloutHold.clear();
+      return;
+    }
+
+    const bool announce = separationBlockedShardGroup != blockedShardGroup;
+    separationBlockedShardGroup = blockedShardGroup;
+    separationMachinesNeeded = machinesNeeded;
+    separationRolloutHold.clear();
+    separationRolloutHold.snprintf<"blocked: no machine without a member of shard group {itoa}; {itoa} more machines free of it needed"_ctv>(
+        blockedShardGroup, machinesNeeded);
+    if (announce)
+    {
+      std::fprintf(stderr, "Prodigy deployment %llu: %s\n",
+                   static_cast<unsigned long long>(plan.config.deploymentID()), separationRolloutHold.c_str());
+      thisBrain->pushSpinApplicationProgressToMothership(this, separationRolloutHold);
+    }
+  }
+
   void failRoutineStatefulVersionChange(String reason)
   {
     if (state == DeploymentState::failed) return;
@@ -14642,6 +14705,8 @@ public:
 
       if (plan.isStateful)
       {
+        Vector<uint32_t> placedFromClaims = {};
+        Vector<uint32_t> refusedBySeparation = {};
         auto machines = gatherMachinesForScheduling(coro, scheduleSurgeOnReserved, deltasByMachine, allowCompaction, allowNewMachines, [=, this](MachineTicket *ticket) -> void {
           ticket->shardGroups = shardsForCreation;
           buildPlacementTopologyEpochs(ticket->placementTopologyEpochs, shardsForCreation);
@@ -14704,8 +14769,8 @@ public:
             {
               uint32_t shardGroup = *it;
               ContainerView *paired = destroyFirstPredecessorOnMachine(machine, shardGroup);
-              if (canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack) &&
-                  machineHostsLiveShardGroupMember(machine, shardGroup, paired) == false)
+              const bool rackAdmits = canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack);
+              if (rackAdmits && machineHostsLiveShardGroupMember(machine, shardGroup, paired) == false)
               {
                 ApplicationConfig schedulingConfig = statefulConstructionConfigForShardGroup(shardGroup);
                 if (nFitOnMachine(this, machine, 1, deltasByMachine[machine], &schedulingConfig) > 0)
@@ -14740,6 +14805,11 @@ public:
               }
               else
               {
+                if (rackAdmits &&
+                    std::find(refusedBySeparation.begin(), refusedBySeparation.end(), shardGroup) == refusedBySeparation.end())
+                {
+                  refusedBySeparation.push_back(shardGroup);
+                }
                 it++;
                 continue;
               }
@@ -14755,6 +14825,7 @@ public:
             for (uint32_t index = 0; index < ticket->shardGroups.size(); ++index)
             {
               uint32_t shardGroup = ticket->shardGroups[index];
+              placedFromClaims.push_back(shardGroup);
               uint32_t topologyEpoch = placementTopologyEpochForIndex(ticket, index);
               ApplicationConfig schedulingConfig = statefulPlacementConfig(topologyEpoch);
               nDeployedBase += 1;
@@ -14769,6 +14840,11 @@ public:
               scheduleConstructionDestruction(cwork, dwork);
             }
           }
+        }
+
+        if (onlyMeasure == false)
+        {
+          noteShardGroupSeparationHold(shardsForCreation, placedFromClaims, refusedBySeparation);
         }
       }
       else
@@ -15872,6 +15948,13 @@ public:
     report.nHealthySurge = nHealthySurge;
     report.nCrashes = nCrashes;
     report.rolloutHold = inPlaceRolloutHold;
+    if (separationBlockedShardGroup != UINT32_MAX)
+    {
+      if (report.rolloutHold.size() > 0) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(separationRolloutHold);
+      report.separationBlockedShardGroup = separationBlockedShardGroup;
+      report.separationMachinesNeeded = separationMachinesNeeded;
+    }
     reportRecoveryPendingInventory(report);
 
     if (failureReports.size() <= maxFailureReports)

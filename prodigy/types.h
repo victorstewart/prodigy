@@ -5400,6 +5400,11 @@ public:
   // Why a pending rollout is not taking its next step, naming what it waits
   // for; empty when it is not held.
   String rolloutHold;
+  // Set while stateful members wait because every candidate machine already
+  // hosts a live member of their shard group: the group, and how many more
+  // machines free of it the wait needs. UINT32_MAX and 0 when not blocked.
+  uint32_t separationBlockedShardGroup = UINT32_MAX;
+  uint32_t separationMachinesNeeded = 0;
 
   void stringify(String& string, uint8_t nTabs) const
   {
@@ -5505,6 +5510,11 @@ public:
       string.snprintf_tab_add<"rolloutHold: {}\n"_ctv>(nTabs, rolloutHold);
     }
 
+    if (separationBlockedShardGroup != UINT32_MAX)
+    {
+      string.snprintf_tab_add<"separationBlocked: shardGroup={itoa} machinesNeeded={itoa}\n"_ctv>(nTabs, separationBlockedShardGroup, separationMachinesNeeded);
+    }
+
     for (const FailureReport& report : failureReports)
     {
       report.stringify(string, nTabs);
@@ -5556,6 +5566,8 @@ static void serialize(S&& serializer, DeploymentStatusReport& report)
   serializer.object(report.lastScalerStates);
   serializer.object(report.containerRuntimes);
   serializer.text1b(report.rolloutHold, 4096);
+  serializer.value4b(report.separationBlockedShardGroup);
+  serializer.value4b(report.separationMachinesNeeded);
 }
 
 class ApplicationStatusReport {

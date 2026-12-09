@@ -28,6 +28,7 @@
 #include <sched.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <type_traits>
 #include <utility>
 #include <unistd.h>
@@ -132,6 +133,14 @@ public:
 
   Mesh meshStorage = {};
   uint32_t progressCount = 0;
+  std::vector<std::string> progressLog;
+
+  uint32_t progressContaining(const char *needle) const
+  {
+    uint32_t found = 0;
+    for (const std::string& message : progressLog) found += message.find(needle) != std::string::npos ? 1 : 0;
+    return found;
+  }
   uint32_t failureCount = 0;
   uint32_t finCount = 0;
   uint32_t requestMachinesCount = 0;
@@ -309,6 +318,7 @@ public:
     (void)deployment;
     progressCount += 1;
     lastProgressMessage = message;
+    progressLog.emplace_back(message.c_str(), message.size());
   }
 
   void spinApplicationFailed(ApplicationDeployment *deployment, const String& message) override
@@ -9064,6 +9074,138 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
   }
 }
 
+// Captures this process's stderr, the release error log, for one scope.
+struct ScopedStderrCapture {
+  int saved = -1;
+  int fd = -1;
+
+  ScopedStderrCapture(void)
+  {
+    std::fflush(stderr);
+    fd = memfd_create("shard-separation-stderr", 0);
+    saved = dup(STDERR_FILENO);
+    if (fd >= 0 && saved >= 0) dup2(fd, STDERR_FILENO);
+  }
+
+  // Test results print to stderr; let them through between captured steps.
+  void pause(void)
+  {
+    std::fflush(stderr);
+    if (saved >= 0) dup2(saved, STDERR_FILENO);
+  }
+
+  void resume(void)
+  {
+    std::fflush(stderr);
+    if (fd >= 0) dup2(fd, STDERR_FILENO);
+  }
+
+  uint32_t count(const char *needle) const
+  {
+    std::fflush(stderr);
+    std::string text;
+    char buffer[4096];
+    off_t offset = 0;
+    for (ssize_t n; fd >= 0 && (n = pread(fd, buffer, sizeof(buffer), offset)) > 0; offset += n) text.append(buffer, size_t(n));
+    uint32_t found = 0;
+    for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++found;
+    return found;
+  }
+
+  ~ScopedStderrCapture()
+  {
+    std::fflush(stderr);
+    if (saved >= 0)
+    {
+      dup2(saved, STDERR_FILENO);
+      close(saved);
+    }
+    if (fd >= 0) close(fd);
+  }
+};
+
+// A constructive update with one spare machine and no provider capacity
+// waits; the wait is reported, not silent. The report names the blocked group
+// and the machines it needs, and the release error log says so once however
+// many scheduling passes find the same wait.
+static void testShardGroupSeparationReportsBlockedUpdate(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, true, 1);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "shard_separation_blocked_fixture_ready");
+  if (!fixture.ready) return;
+
+  constexpr const char *reason = "no machine without a member of shard group 0";
+  ScopedStderrCapture log;
+  successor->deploy();
+  MachineTicket *ticket = fixture.brain.lastMachineTicket;
+  if (ticket != nullptr)
+  {
+    ticket->nMore = 0;
+    ticket->nNow = 0;
+    ticket->machineNow = nullptr;
+    if (ticket->awaitingMachine && ticket->coro != nullptr) ticket->coro->co_consume();
+  }
+
+  DeploymentStatusReport report = successor->generateReport();
+  String text = {};
+  report.stringify(text, 0);
+  log.pause();
+  suite.expect(report.separationBlockedShardGroup == 0 && report.separationMachinesNeeded == 2 &&
+                   routineStatefulTextContains(report.rolloutHold, reason) &&
+                   routineStatefulTextContains(text, "separationBlocked: shardGroup=0 machinesNeeded=2") &&
+                   fixture.brain.progressContaining(reason) == 1 &&
+                   successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0,
+               "shard_separation_blocked_update_reports_group_and_machines_needed");
+  DeploymentStatusReport decoded = {};
+  String wire = {};
+  BitseryEngine::serialize(wire, report);
+  suite.expect(BitseryEngine::deserializeSafe(wire, decoded) && decoded.separationBlockedShardGroup == 0 &&
+                   decoded.separationMachinesNeeded == 2 && decoded.rolloutHold.equal(report.rolloutHold),
+               "shard_separation_blocked_report_survives_the_wire");
+  log.resume();
+
+  // More scheduling passes over the same wait do not log or announce again.
+  for (uint32_t pass = 0; pass < 3; ++pass) successor->architect(nullptr, false, false, false);
+  log.pause();
+  suite.expect(log.count(reason) == 1 && fixture.brain.progressContaining(reason) == 1 &&
+                   successor->generateReport().separationMachinesNeeded == 2,
+               "shard_separation_blocked_update_logs_once_across_passes");
+  log.resume();
+
+  // Each retired predecessor frees a machine; the wait shrinks, still logged
+  // once, and clears when the last member is placed.
+  bool shrank = true;
+  ContainerView *launched[3] = {};
+  for (uint32_t round = 0; round < 3; ++round)
+  {
+    launched[round] = fixture.launchedSuccessor(round > 0 ? launched[round - 1] : nullptr,
+                                                round > 1 ? launched[round - 2] : nullptr);
+    ContainerView *held = fixture.heldRetirement();
+    if (launched[round] == nullptr || held == nullptr)
+    {
+      shrank = false;
+      break;
+    }
+    successor->containerIsHealthy(launched[round]);
+    successor->containerIsRuntimeReady(launched[round]);
+    fixture.acknowledgeRetired(held);
+    if (round == 0)
+    {
+      DeploymentStatusReport afterOne = successor->generateReport();
+      shrank = afterOne.separationBlockedShardGroup == 0 && afterOne.separationMachinesNeeded == 1;
+    }
+  }
+  report = successor->generateReport();
+  log.pause();
+  suite.expect(shrank && log.count(reason) == 1 && fixture.brain.progressContaining(reason) == 1 &&
+                   report.separationBlockedShardGroup == UINT32_MAX && report.separationMachinesNeeded == 0 && routineStatefulTextContains(report.rolloutHold, reason) == false &&
+                   successor->state == DeploymentState::running,
+               "shard_separation_blocked_update_clears_once_every_member_is_placed");
+  fixture.source = nullptr;
+}
+
 // Destroy-first ordering is the only exception: a successor may take the
 // machine of the one predecessor it is paired with, whose retirement runs
 // before the successor starts. A non-routine lineage (an operator-cancelled
@@ -9145,6 +9287,7 @@ static void testShardGroupMachineSeparation(TestSuite& suite)
   testShardGroupSeparationInPlaceWithRelocation(suite);
   testShardGroupSeparationLossDuringRollingUpdate(suite);
   testShardGroupSeparationGreenBootstrap(suite);
+  testShardGroupSeparationReportsBlockedUpdate(suite);
   testShardGroupSeparationDestroyFirstPairing(suite);
 }
 
