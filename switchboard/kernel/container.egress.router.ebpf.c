@@ -45,6 +45,41 @@ int ct_link_ingress(struct __sk_buff *skb)
   return bpf_redirect(egress->ifindex, 0);
 }
 
+// A wormhole this cluster serves from a container on another machine. Same-site
+// delivery encapsulates the unchanged packet, with the wormhole provenance
+// header, straight to the serving machine's underlay address. Host routing
+// cannot carry it: the address's prefix owner would be an extra forwarding hop.
+__attribute__((__always_inline__)) static inline int containerEncapRemoteWormhole(struct __sk_buff *skb,
+                                                                                  struct ethhdr *eth,
+                                                                                  void *data_end,
+                                                                                  const struct container_id *containerID,
+                                                                                  bool isIPv6)
+{
+  __u32 machineFragment = switchboardMakeOverlayMachineIdentity(containerID->value[0], ((__u32)containerID->value[1] << 16) |
+                          ((__u32)containerID->value[2] << 8) |
+                          (__u32)containerID->value[3]);
+  struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteByFragment(machineFragment);
+  if (skb->len <= sizeof(struct ethhdr) || skb->len - sizeof(struct ethhdr) > 0xffffu)
+  {
+    return NETKIT_DROP;
+  }
+  // This branch bypasses normal outbound routing, which learns the reverse
+  // whitehole flow before forwarding. Preserve that reply authorization
+  // before encapsulation changes the packet headers.
+  int learned = isIPv6 ? switchboardMaybeLearnWhiteholeIPv6(eth, data_end)
+                       : switchboardMaybeLearnWhiteholeIPv4(eth, data_end);
+  if (route == NULL || learned != TC_ACT_OK)
+  {
+    return NETKIT_DROP;
+  }
+  __u16 innerBytes = (__u16)(skb->len - sizeof(struct ethhdr));
+  if (switchboardEncapWormholeSKB(skb, innerBytes, isIPv6 ? IPPROTO_IPV6 : IPPROTO_IPIP, route, containerID) == false)
+  {
+    return NETKIT_DROP;
+  }
+  return NETKIT_PASS;
+}
+
 // This program is attached as BPF_NETKIT_PEER using the host-side primary
 // ifindex. Upstream netkit resolves that attach type to the peer endpoint, and
 // netkit_xmit() runs the program attached to the transmitting endpoint. That
@@ -274,25 +309,25 @@ int ct_egress(struct __sk_buff *skb)
     if (protocol == BE_ETH_P_IP)
     {
       struct iphdr *iph = (struct iphdr *)l3_data;
+      // A bound whitehole tuple may dial any public destination, including a
+      // wormhole this cluster serves. Such a flow must still reach portal
+      // resolution below, which encapsulates it straight to the serving
+      // machine instead of handing it to host routing.
       if (switchboard_unfragmented_ipv4(iph, data_end) == false ||
           containerWhiteholePublicEgressIPv4(iph, data_end) == false)
       {
         return NETKIT_DROP;
       }
-      goto forward_to_host;
     }
-    if (protocol == BE_ETH_P_IPV6)
+    else if (protocol == BE_ETH_P_IPV6)
     {
       struct ipv6hdr *ip6h = (struct ipv6hdr *)l3_data;
       if ((void *)(ip6h + 1) > data_end)
       {
         return NETKIT_DROP;
       }
-      // A bound whitehole tuple may dial any public destination, including a
-      // wormhole this cluster serves. Such a flow must still reach portal
-      // resolution below, which encapsulates it straight to the serving
-      // machine. Skipping it would hand the packet to the hosted-ingress
-      // route of the address's prefix owner, which never forwards transit TCP.
+      // The same holds for IPv6. Skipping portal resolution would hand the
+      // packet to the hosted-ingress route of the address's prefix owner.
       if (containerWhiteholePublicEgressIPv6(ip6h, data_end) == false &&
           containerDeclaredInternalEgressIPv6(ip6h, data_end) == false)
       {
@@ -368,10 +403,15 @@ int ct_egress(struct __sk_buff *skb)
           skb->mark = SWITCHBOARD_WORMHOLE_SKB_MARK;
           return redirectContainerFragment(containerID.value[4], false) ? NETKIT_REDIRECT : NETKIT_DROP;
         }
+
+        return containerEncapRemoteWormhole(skb, eth, data_end, &containerID, false);
       }
     }
 
-    if (wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE && containerRequiresPublic4() == false)
+    // An unrestricted container may send IPv4 only when it declared an IPv4
+    // need. A declaredOnly flow was already authorized by its exact whitehole.
+    if (wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE && networkMode == CONTAINER_NETWORK_UNRESTRICTED &&
+        containerRequiresPublic4() == false)
     {
       return NETKIT_DROP;
     }
@@ -458,31 +498,7 @@ int ct_egress(struct __sk_buff *skb)
         return redirectContainerFragment(containerID.value[4], false) ? NETKIT_REDIRECT : NETKIT_DROP;
       }
 
-      __u32 machineFragment = switchboardMakeOverlayMachineIdentity(containerID.value[0], ((__u32)containerID.value[1] << 16) |
-                              ((__u32)containerID.value[2] << 8) |
-                              (__u32)containerID.value[3]);
-      struct switchboard_overlay_machine_route *route = lookupOverlayMachineRouteByFragment(machineFragment);
-      if (skb->len <= sizeof(struct ethhdr) || skb->len - sizeof(struct ethhdr) > 0xffffu)
-      {
-        return NETKIT_DROP;
-      }
-      // This branch bypasses normal outbound routing, which learns the reverse
-      // whitehole flow before forwarding. Preserve that reply authorization
-      // before encapsulation changes the packet headers.
-      if (route == NULL || switchboardMaybeLearnWhiteholeIPv6(eth, data_end) != TC_ACT_OK)
-      {
-        return NETKIT_DROP;
-      }
-      __u16 innerBytes = (__u16)(skb->len - sizeof(struct ethhdr));
-      if (switchboardEncapWormholeSKB(skb,
-                                                       innerBytes,
-                                                       IPPROTO_IPV6,
-                                                       route,
-                                                       &containerID) == false)
-      {
-        return NETKIT_DROP;
-      }
-      return NETKIT_PASS;
+      return containerEncapRemoteWormhole(skb, eth, data_end, &containerID, true);
     }
   }
 

@@ -4517,6 +4517,360 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
   closeAll();
 }
 
+// A container on one machine dials a routable IPv4 wormhole that a container
+// on another machine of the same site serves. IPv4 has no container address,
+// so the client sends from an exact IPv4 whitehole tuple. Same-site delivery
+// must encapsulate the request, with the wormhole provenance header, in IPv6
+// straight to the serving machine, exactly as IPv6 does; host routing would
+// hand it to the public path or a prefix owner instead.
+static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t proto, uint8_t clientMode)
+{
+  char label[160] = {};
+  std::snprintf(label, sizeof(label), "switchboard_remote_wormhole_ipv4_%s_whitehole_client_%s",
+                clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? "declared" : "unrestricted",
+                proto == IPPROTO_TCP ? "tcp" : "udp");
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+
+  auto objectPath = [](String& path, const char *name) -> void {
+    path.assign(PRODIGY_TEST_BINARY_DIR);
+    path.append("/"_ctv);
+    path.append(name);
+  };
+  String hostPath = {}, ingressPath = {}, egressPath = {};
+  objectPath(hostPath, "host.ingress.router.ebpf.o");
+  objectPath(ingressPath, "container.ingress.router.ebpf.o");
+  objectPath(egressPath, "container.egress.router.ebpf.o");
+
+  BPFProgram serverHost = {};
+  expectNamed(serverHost.load(hostPath, "host_ingress"_ctv), "loads_server_host_ingress");
+  if (serverHost.prog_fd < 0)
+  {
+    return;
+  }
+  uint32_t testIfindex = uint32_t(::getpid()) ^ (proto == IPPROTO_TCP ? 0x50525644u : 0x50525645u) ^
+                         (clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? 0x00000200u : 0u);
+  String establishedPinPath = {};
+  String pendingPinPath = {};
+  switchboardWormholeFlowPinPath(establishedPinPath, testIfindex);
+  switchboardWormholePendingFlowPinPath(pendingPinPath, testIfindex);
+  (void)unlink(establishedPinPath.c_str());
+  (void)unlink(pendingPinPath.c_str());
+  expectNamed(switchboardPinWormholeFlowMaps(&serverHost, testIfindex), "pins_server_flow_maps");
+  bool serverIngressReused = false;
+  bool serverEgressReused = false;
+  BPFProgram serverIngress = {};
+  BPFProgram serverEgress = {};
+  bool serverIngressLoaded = serverIngress.load(ingressPath, "ct_ingress"_ctv,
+      [&](struct bpf_object *obj, Vector<int>& innerMapFDs) -> void {
+        serverIngressReused = switchboardReusePinnedWormholeFlowMaps(obj, testIfindex, innerMapFDs);
+      });
+  bool serverEgressLoaded = serverEgress.load(egressPath, "ct_egress"_ctv,
+      [&](struct bpf_object *obj, Vector<int>& innerMapFDs) -> void {
+        serverEgressReused = switchboardReusePinnedWormholeFlowMaps(obj, testIfindex, innerMapFDs);
+      });
+  expectNamed(serverIngressLoaded && serverIngressReused && serverEgressLoaded && serverEgressReused,
+              "loads_server_container_hooks_with_shared_flow_maps");
+
+  BPFProgram clientHost = {};
+  BPFProgram clientIngress = {};
+  BPFProgram clientEgress = {};
+  uint32_t clientIfindexPin = testIfindex ^ 0x00ff0000u;
+  String clientReplyPinPath = {};
+  switchboardWhiteholeReplyFlowPinPath(clientReplyPinPath, clientIfindexPin);
+  (void)unlink(clientReplyPinPath.c_str());
+  bool clientHostLoaded = clientHost.load(hostPath, "host_ingress"_ctv);
+  bool clientReplyPinned = clientHostLoaded && switchboardPinWhiteholeReplyFlowMap(&clientHost, clientIfindexPin);
+  bool clientReplyReused = false;
+  bool clientEgressLoaded = clientEgress.load(egressPath, "ct_egress"_ctv,
+      [&](struct bpf_object *obj, Vector<int>& innerMapFDs) -> void {
+        clientReplyReused = switchboardReusePinnedWhiteholeReplyFlowMap(obj, clientIfindexPin, innerMapFDs);
+      });
+  expectNamed(clientHostLoaded && clientReplyPinned &&
+                  clientIngress.load(ingressPath, "ct_ingress"_ctv) &&
+                  clientEgressLoaded && clientReplyReused,
+              "loads_client_machine_hooks");
+  auto closeAll = [&]() -> void {
+    (void)unlink(establishedPinPath.c_str());
+    (void)unlink(pendingPinPath.c_str());
+    (void)unlink(clientReplyPinPath.c_str());
+    serverHost.close();
+    serverIngress.close();
+    serverEgress.close();
+    clientHost.close();
+    clientIngress.close();
+    clientEgress.close();
+  };
+  if (serverIngress.prog_fd < 0 || serverEgress.prog_fd < 0 ||
+      clientHost.prog_fd < 0 || clientIngress.prog_fd < 0 || clientEgress.prog_fd < 0)
+  {
+    closeAll();
+    return;
+  }
+
+  const uint8_t server[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
+  const uint8_t client[5] = {0x01, 0x52, 0xdf, 0x39, 0x22};
+  local_container_subnet6 serverSubnet = {};
+  serverSubnet.dpfx = server[0];
+  std::memcpy(serverSubnet.mpfx, server + 1, sizeof(serverSubnet.mpfx));
+  local_container_subnet6 clientSubnet = {};
+  clientSubnet.dpfx = client[0];
+  std::memcpy(clientSubnet.mpfx, client + 1, sizeof(clientSubnet.mpfx));
+  for (BPFProgram *program : {&serverHost, &serverIngress, &serverEgress})
+  {
+    program->setArrayElement("lc_subnet"_ctv, 0, serverSubnet);
+  }
+  for (BPFProgram *program : {&clientHost, &clientIngress, &clientEgress})
+  {
+    program->setArrayElement("lc_subnet"_ctv, 0, clientSubnet);
+  }
+
+  // Public addresses: a whitehole tuple may dial only a public destination.
+  const struct in_addr routable = parseIPv4Address("23.144.200.49");
+  const struct in_addr clientSource = parseIPv4Address("45.32.7.20");
+  const struct in_addr otherPublic = parseIPv4Address("93.184.216.34");
+  uint8_t serverUnderlay[16] = {};
+  uint8_t clientUnderlay[16] = {};
+  parseIPv6Bytes("fd00:10::1", serverUnderlay);
+  parseIPv6Bytes("fd00:10::4", clientUnderlay);
+
+  container_network_policy serverPolicy = {};
+  serverPolicy.mode = CONTAINER_NETWORK_UNRESTRICTED;
+  serverPolicy.containerFragment = server[4];
+  serverPolicy.interContainerMTU = 9000;
+  serverPolicy.requiresPublic4 = 1;
+  container_network_policy clientPolicy = serverPolicy;
+  clientPolicy.containerFragment = client[4];
+  clientPolicy.mode = clientMode;
+  serverIngress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
+  serverEgress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
+  clientIngress.setArrayElement("ct_net_policy"_ctv, 0, clientPolicy);
+  clientEgress.setArrayElement("ct_net_policy"_ctv, 0, clientPolicy);
+
+  switchboard_overlay_config overlayConfig = {};
+  overlayConfig.container_network_enabled = 1;
+  mac sourceMAC = {{0x02, 0x42, 0xac, 0x11, 0x00, 0x0a}};
+  mac gatewayMAC = {{0x02, 0x42, 0xac, 0x11, 0x00, 0x01}};
+  uint32_t nicIfindex = 77;
+  uint32_t serverIfindex = 97;
+  uint32_t clientIfindex = 98;
+  for (BPFProgram *program : {&serverEgress, &clientEgress})
+  {
+    program->setArrayElement("ovl_config"_ctv, 0, overlayConfig);
+    program->setArrayElement("mac_map"_ctv, 0, sourceMAC);
+    program->setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
+    program->setArrayElement("ct_dev_map"_ctv, 0, nicIfindex);
+  }
+  serverHost.setArrayElement("ct_dev_map"_ctv, server[4], serverIfindex);
+  clientHost.setArrayElement("ct_dev_map"_ctv, client[4], clientIfindex);
+
+  auto machineIdentity = [](const uint8_t container[5]) -> uint32_t {
+    return switchboardMakeOverlayMachineIdentity(container[0],
+        (uint32_t(container[1]) << 16) | (uint32_t(container[2]) << 8) | uint32_t(container[3]));
+  };
+  switchboard_overlay_machine_route toServer = {};
+  toServer.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  toServer.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
+  std::memcpy(toServer.source6, clientUnderlay, sizeof(toServer.source6));
+  std::memcpy(toServer.next_hop6, serverUnderlay, sizeof(toServer.next_hop6));
+  expectNamed(updateProgramMapElement(clientEgress, "ovl_mach_full"_ctv,
+                                      switchboardMakeOverlayMachineRouteKey(machineIdentity(server)), toServer) &&
+                  installOverlayIngressPeerIPv6(serverHost, clientUnderlay, serverUnderlay),
+              "installs_same_site_machine_route_and_peer");
+
+  // The wormhole's portal: routable 23.144.200.49:443 selects the server's 8443.
+  portal_definition portal = {};
+  portal.addr4 = routable.s_addr;
+  portal.port = htons(443);
+  portal.proto = proto;
+  portal_meta meta = {};
+  meta.slot = proto == IPPROTO_TCP ? 63u : 62u;
+  switchboard_wormhole_target_key target = {};
+  target.slot = meta.slot;
+  std::memcpy(target.container, server, sizeof(target.container));
+  __be16 targetPort = htons(8443);
+  for (BPFProgram *program : {&clientEgress, &serverHost})
+  {
+    expectNamed(updateProgramMapElement(*program, "ext_portals"_ctv, portal, meta) &&
+                    installSingleContainerPortalRing(*program, meta.slot, server) &&
+                    updateProgramMapElement(*program, "wh_targets"_ctv, target, targetPort),
+                "installs_portal_selection");
+  }
+  for (BPFProgram *program : {&serverHost, &serverIngress, &serverEgress})
+  {
+    expectNamed(installWormholeExposure(*program, portal, false, server, targetPort, meta.slot + 1u),
+                "installs_server_exposure");
+  }
+
+  const uint16_t clientPort = 49'152;
+  portal_definition clientWhitehole = {};
+  clientWhitehole.addr4 = clientSource.s_addr;
+  clientWhitehole.port = htons(clientPort);
+  clientWhitehole.proto = proto;
+  switchboard_whitehole_binding clientWhiteholeBinding = {};
+  clientWhiteholeBinding.container.hasID = true;
+  std::memcpy(clientWhiteholeBinding.container.value, client, sizeof(client));
+  clientWhiteholeBinding.nonce = 0x5158;
+  expectNamed(updateProgramMapElement(clientEgress, "whiteholes"_ctv, clientWhitehole, clientWhiteholeBinding) &&
+                  updateProgramMapElement(clientHost, "whiteholes"_ctv, clientWhitehole, clientWhiteholeBinding),
+              "installs_client_whitehole_binding");
+
+  auto run = [](BPFProgram& program, const std::vector<uint8_t>& frame, uint32_t markIn,
+                std::vector<uint8_t>& output, uint32_t *markOut) -> uint32_t {
+    output.resize(frame.size() + 128u);
+    struct __sk_buff contextIn = {};
+    struct __sk_buff contextOut = {};
+    contextIn.mark = markIn;
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+                .data_in = frame.data(),
+                .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(frame.size()),
+                .data_size_out = static_cast<__u32>(output.size()),
+                .ctx_in = &contextIn,
+                .ctx_size_in = sizeof(contextIn),
+                .ctx_out = &contextOut,
+                .ctx_size_out = sizeof(contextOut),
+                .repeat = 1, );
+    if (bpf_prog_test_run_opts(program.prog_fd, &opts) != 0)
+    {
+      return UINT32_MAX;
+    }
+    output.resize(opts.data_size_out);
+    if (markOut != nullptr)
+    {
+      *markOut = contextOut.mark;
+    }
+    return opts.retval;
+  };
+  auto inner4At = [](const std::vector<uint8_t>& frame, size_t offset) -> const struct iphdr * {
+    return frame.size() >= offset + sizeof(struct iphdr) + sizeof(struct udphdr)
+               ? reinterpret_cast<const struct iphdr *>(frame.data() + offset)
+               : nullptr;
+  };
+  auto ports = [](const struct iphdr *iph, uint16_t& source, uint16_t& destination) -> void {
+    const __be16 *l4 = reinterpret_cast<const __be16 *>(iph + 1);
+    source = ntohs(l4[0]);
+    destination = ntohs(l4[1]);
+  };
+  auto setTCP = [](std::vector<uint8_t>& frame, bool syn, bool ack, uint32_t seq, uint32_t ackSeq) -> void {
+    struct iphdr *iph = reinterpret_cast<struct iphdr *>(frame.data() + sizeof(struct ethhdr));
+    struct tcphdr *tcp = reinterpret_cast<struct tcphdr *>(iph + 1);
+    tcp->syn = syn;
+    tcp->ack = ack;
+    tcp->seq = htonl(seq);
+    tcp->ack_seq = htonl(ackSeq);
+  };
+
+  std::vector<uint8_t> clientOutput = {}, serverHostOutput = {}, serverOutput = {}, clientHostOutput = {}, delivered = {};
+  uint32_t mark = 0;
+  const size_t provenanceOffset = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+  const size_t innerOffset = provenanceOffset + sizeof(struct switchboard_wormhole_overlay_header);
+
+  auto exchange = [&](const char *phase, bool syn, bool ack, uint32_t seq, uint32_t ackSeq,
+                      bool replySyn, uint32_t replySeq, uint32_t replyAck) -> void {
+    char name[160] = {};
+    auto step = [&](const char *suffix) -> const char * {
+      std::snprintf(name, sizeof(name), "%s_%s", phase, suffix);
+      return name;
+    };
+
+    std::vector<uint8_t> request = makeIPv4L4EthernetFrame(clientSource, routable, proto, clientPort, 443);
+    if (proto == IPPROTO_TCP)
+    {
+      setTCP(request, syn, ack, seq, ackSeq);
+    }
+    expectNamed(run(clientEgress, request, 0, clientOutput, nullptr) == NETKIT_PASS,
+                step("client_egress_forwards_request"));
+    const struct ethhdr *requestEth = clientOutput.size() >= sizeof(struct ethhdr)
+                                          ? reinterpret_cast<const struct ethhdr *>(clientOutput.data())
+                                          : nullptr;
+    const struct ipv6hdr *requestOuter = clientOutput.size() >= provenanceOffset
+                                             ? reinterpret_cast<const struct ipv6hdr *>(clientOutput.data() + sizeof(struct ethhdr))
+                                             : nullptr;
+    expectNamed(requestEth != nullptr && requestEth->h_proto == htons(ETH_P_IPV6) &&
+                    requestOuter != nullptr && requestOuter->nexthdr == IPPROTO_GRE &&
+                    std::memcmp(requestOuter->saddr.s6_addr, clientUnderlay, 16) == 0 &&
+                    std::memcmp(requestOuter->daddr.s6_addr, serverUnderlay, 16) == 0,
+                step("request_is_ipv6_gre_to_server_underlay"));
+    const struct switchboard_wormhole_overlay_header *provenance =
+        clientOutput.size() >= innerOffset
+            ? reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(clientOutput.data() + provenanceOffset)
+            : nullptr;
+    expectNamed(provenance != nullptr && switchboardWormholeOverlayHeaderValid(provenance) &&
+                    provenance->protocol == htons(ETH_P_IP) &&
+                    std::memcmp(provenance->container, server, sizeof(server)) == 0,
+                step("request_carries_ipv4_provenance_for_selected_server"));
+    const struct iphdr *requestInner = inner4At(clientOutput, innerOffset);
+    expectNamed(requestInner != nullptr && requestInner->saddr == clientSource.s_addr &&
+                    requestInner->daddr == routable.s_addr && requestInner->protocol == proto,
+                step("request_preserves_inner_ipv4_tuple"));
+
+    expectNamed(run(serverHost, clientOutput, 0, serverHostOutput, &mark) == TC_ACT_REDIRECT &&
+                    mark == SWITCHBOARD_WORMHOLE_SKB_MARK,
+                step("server_host_redirects_request_to_server"));
+    const struct iphdr *atServer = inner4At(serverHostOutput, sizeof(struct ethhdr));
+    uint16_t sourcePort = 0, destinationPort = 0;
+    if (atServer != nullptr)
+    {
+      ports(atServer, sourcePort, destinationPort);
+    }
+    expectNamed(atServer != nullptr && atServer->saddr == clientSource.s_addr && atServer->daddr == routable.s_addr &&
+                    sourcePort == clientPort && destinationPort == 8443,
+                step("request_reaches_server_tuple"));
+    expectNamed(run(serverIngress, serverHostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, delivered, nullptr) == NETKIT_PASS,
+                step("server_ingress_admits_request"));
+
+    std::vector<uint8_t> reply = makeIPv4L4EthernetFrame(routable, clientSource, proto, 8443, clientPort);
+    if (proto == IPPROTO_TCP)
+    {
+      setTCP(reply, replySyn, true, replySeq, replyAck);
+    }
+    expectNamed(run(serverEgress, reply, 0, serverOutput, nullptr) == NETKIT_PASS,
+                step("server_egress_forwards_reply"));
+    const struct iphdr *replyOut = inner4At(serverOutput, sizeof(struct ethhdr));
+    if (replyOut != nullptr)
+    {
+      ports(replyOut, sourcePort, destinationPort);
+    }
+    expectNamed(replyOut != nullptr && replyOut->saddr == routable.s_addr && replyOut->daddr == clientSource.s_addr &&
+                    sourcePort == 443 && destinationPort == clientPort,
+                step("reply_restores_routable_source_tuple"));
+
+    expectNamed(run(clientHost, serverOutput, 0, clientHostOutput, nullptr) == TC_ACT_REDIRECT,
+                step("client_host_redirects_reply_to_client"));
+    expectNamed(run(clientIngress, clientHostOutput, 0, delivered, nullptr) == NETKIT_PASS,
+                step("client_ingress_admits_reply"));
+  };
+
+  if (proto == IPPROTO_TCP)
+  {
+    exchange("handshake", true, false, 100, 0, true, 700, 101);
+    exchange("established", false, true, 101, 701, false, 701, 101);
+  }
+  else
+  {
+    exchange("first", false, false, 0, 0, false, 0, 0);
+    exchange("second", false, false, 0, 0, false, 0, 0);
+  }
+
+  // The same whitehole tuple dialing a public destination that is no cluster
+  // wormhole still leaves unencapsulated through host routing.
+  std::vector<uint8_t> publicRequest = makeIPv4L4EthernetFrame(clientSource, otherPublic, proto, clientPort, 443);
+  const uint32_t publicAction = run(clientEgress, publicRequest, 0, clientOutput, nullptr);
+  const struct iphdr *publicOut = inner4At(clientOutput, sizeof(struct ethhdr));
+  expectNamed(publicAction == NETKIT_PASS && publicOut != nullptr && publicOut->daddr == otherPublic.s_addr,
+              "non_wormhole_destination_leaves_through_host_routing");
+  // An unbound source port has no eligible mapping, wormhole or not.
+  std::vector<uint8_t> unboundRequest = makeIPv4L4EthernetFrame(clientSource, routable, proto, 57'601, 443);
+  expectNamed(run(clientEgress, unboundRequest, 0, clientOutput, nullptr) == NETKIT_DROP,
+              "client_egress_drops_unbound_whitehole_source");
+
+  closeAll();
+}
+
 static void exerciseWormholeTCPPromotionMapFull(TestSuite& suite)
 {
   String objectPath = {};
@@ -5220,6 +5574,10 @@ int main(int argc, char **argv)
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true);
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, true);
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, true);
+    exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_UNRESTRICTED);
+    exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_UNRESTRICTED);
+    exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DECLARED_ONLY);
+    exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DECLARED_ONLY);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -5692,6 +6050,10 @@ int main(int argc, char **argv)
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true);
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, true);
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, true);
+  exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_UNRESTRICTED);
+  exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_UNRESTRICTED);
+  exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DECLARED_ONLY);
+  exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DECLARED_ONLY);
   exerciseContainerIngressHasNoGatewayBypass(suite);
   exerciseWormholeTCPPromotionMapFull(suite);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_UDP);
