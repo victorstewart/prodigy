@@ -4491,11 +4491,11 @@ public:
   uint64_t seedingPrefix = 0;
   uint64_t shardingPrefix = 0;
 
-  bool allowUpdateInPlace; // for some versions we might not allow this so that we can change data formats etc
+  bool allowUpdateInPlace = false; // for some versions we might not allow this so that we can change data formats etc
 
   // if we autoscaled the resources when (neverShard == true) then we'd have to include logic about what to do when the instances don't fit on any machine type
   // and then also when a new application version was submitted we'd have to choose the larger of the two
-  bool neverShard;
+  bool neverShard = false;
 
   StatefulWriterMode writerMode = StatefulWriterMode::localSingleWriter;
 };
@@ -5168,7 +5168,7 @@ static void serialize(S&& serializer, ProdigyDeferredStatefulScaleIntent& intent
 class StatelessDeploymentPlan {
 public:
 
-  uint32_t nBase;
+  uint32_t nBase = 0;
 
   // assume 5 racks each with 1 machine, and a concentration limit of 35% (to give some wiggle room... allowing stateless application to only deploy 3 instances.. yet this would subject them to movability?? they'd only be movable to other reserved machines though...)
 
@@ -5205,10 +5205,10 @@ public:
   // if there is only 1 machine per rack, the maxPerMachineRatio is always breached before maxPerRackRatio
   // if there are 2 machines per rack, then maxPerRackRatio imposes the bound
   // as we scale, we'll drastically lower these ratios to single digits
-  float maxPerRackRatio;
-  float maxPerMachineRatio; // relative to rack %
+  float maxPerRackRatio = 0.0f;
+  float maxPerMachineRatio = 0.0f; // relative to rack %
 
-  bool moveableDuringCompaction;
+  bool moveableDuringCompaction = false;
 };
 
 template <typename S>
@@ -11883,19 +11883,19 @@ public:
 
   ApplicationConfig config;
 
-  uint32_t minimumSubscriberCapacity; // UINT32_MAX for something like application server which load balancers subscribe to them then push traffic to, where capacity does not depend on stress because only a handful of load balancers
+  uint32_t minimumSubscriberCapacity = 0; // UINT32_MAX for something like application server which load balancers subscribe to them then push traffic to, where capacity does not depend on stress because only a handful of load balancers
 
   // applications only use one or the other, not both. if both were given only the horizontal would be followed
   Vector<HorizontalScaler> horizontalScalers;
   Vector<VerticalScaler> verticalScalers; // implies stateful.neverShard
 
-  bool isStateful; // we can't use unions of objects so this is easiest. and even if we subclassed, we'd still have to check the type then cast.. so this is ths same process and cleaner
+  bool isStateful = false; // we can't use unions of objects so this is easiest. and even if we subclassed, we'd still have to check the type then cast.. so this is ths same process and cleaner
   StatefulDeploymentPlan stateful;
   StatelessDeploymentPlan stateless;
 
   // Global canary requirements for all deployments
-  uint32_t canaryCount;
-  uint32_t canariesMustLiveForMinutes;
+  uint32_t canaryCount = 0;
+  uint32_t canariesMustLiveForMinutes = 0;
 
   Vector<Wormhole> wormholes; // these allow access to the application via the Internet
   Vector<WormholePublicTLSConfig> publicTLS;
@@ -11908,10 +11908,10 @@ public:
   Vector<Subscription> subscriptions;
   Vector<Advertisement> advertisements; // these do not include the base stateful services
 
-  bool moveConstructively; // whether true or false, we'll always first attempt updates in place... also used when we're moving or compacting
+  bool moveConstructively = false; // whether true or false, we'll always first attempt updates in place... also used when we're moving or compacting
 
   // custom data injectors
-  bool requiresDatacenterUniqueTag;
+  bool requiresDatacenterUniqueTag = false;
 
   // optional credential policies (validated by brain against registered state)
   bool hasTlsIssuancePolicy = false;
