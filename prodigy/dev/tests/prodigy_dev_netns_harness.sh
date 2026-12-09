@@ -816,6 +816,7 @@ application_name_for_plan()
 resolved_plan=
 resolved_application=
 resolved_application_id=
+deploy_assigned_version=
 prepare_plan()
 {
    local plan="$1"
@@ -934,6 +935,7 @@ deploy_one()
       fail "deployment ${label} was accepted without Mothership reporting its assigned version"
    fi
    printf -v "deploy_assigned_version_${label}" '%s' "${assigned_version}"
+   deploy_assigned_version="${assigned_version}"
    echo "MOTHERSHIP_DEPLOY label=${label} accepted=${expect_accept} application=${resolved_application} version=${assigned_version}"
 }
 
@@ -1095,7 +1097,9 @@ fi
 # Same-container update observation, read-only through Mothership: the
 # application report names its container UUIDs, and each pingpong member logs
 # its cgroup, storage identity and start time (pingpong-identity) when it
-# starts.  Clients probe every serving member throughout the rollout.
+# starts.  Stateful deployments cannot declare wormholes, so no external
+# client can reach a member; serving continuity is sampled from the healthy
+# (advertised) member count Mothership reports throughout the rollout.
 in_place_report_uuids()
 {
    sed -n -E 's/.*containerRuntime: .* uuid=([0-9]+).*/\1/p' "$1" | sort -u
@@ -1118,27 +1122,22 @@ in_place_field()
 
 in_place_probe_loop()
 {
-   local stop="$1" out="$2" address successes
+   local stop="$1" out="$2" sample="${2}.report" healthy
    while [[ ! -e "${stop}" ]]
    do
-      successes=0
-      for address in "${in_place_probe_addresses[@]}"
-      do
-         if timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${address}" "${deploy_ping_port}" \
-            "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1
-         then
-            successes=$((successes + 1))
-         fi
-      done
-      echo "$(date +%s%N) ${successes}" >>"${out}"
+      if application_report "${resolved_application}" "${sample}"
+      then
+         healthy="$(sed -n -E 's/^[[:space:]]*nHealthy: ([0-9]+)$/\1/p' "${sample}" | head -n 1)"
+         [[ -z "${healthy}" ]] || echo "$(date +%s%N) ${healthy}" >>"${out}"
+      fi
       sleep 0.2
    done
 }
 
 in_place_capture_before()
 {
-   local attempt index address members
-   [[ "${deploy_ping_port}" -gt 0 && -n "${resolved_application}" ]] || fail "in-place observation needs a ping port and a deployed application"
+   local attempt members
+   [[ -n "${resolved_application}" ]] || fail "in-place observation needs a deployed application"
    for attempt in $(seq 1 60)
    do
       if application_report "${resolved_application}" "${tmpdir}/inplace-before-report.log" &&
@@ -1147,25 +1146,16 @@ in_place_capture_before()
          in_place_report_uuids "${tmpdir}/inplace-before-report.log" >"${tmpdir}/inplace-before-uuids"
          in_place_identities "${tmpdir}/inplace-before-logs.log" >"${tmpdir}/inplace-before-identities"
          members="$(wc -l <"${tmpdir}/inplace-before-uuids")"
-         [[ "${members}" -ge 2 && "$(wc -l <"${tmpdir}/inplace-before-identities")" == "${members}" ]] && break
+         [[ "${members}" -ge 2 && "$(wc -l <"${tmpdir}/inplace-before-identities")" == "${members}" ]] &&
+            rg -q "^[[:space:]]*nHealthy: ${members}\$" "${tmpdir}/inplace-before-report.log" && break
       fi
       sleep 1
    done
    [[ "${members:-0}" -ge 2 && "$(wc -l <"${tmpdir}/inplace-before-identities")" == "${members}" ]] ||
       fail "in-place observation could not read every member's identity before the update"
-   in_place_probe_addresses=()
-   for index in $(seq 1 "${machines}")
-   do
-      address="10.0.0.$((9 + index))"
-      if timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${address}" "${deploy_ping_port}" \
-         "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1
-      then
-         in_place_probe_addresses+=("${address}")
-      fi
-   done
-   [[ "${#in_place_probe_addresses[@]}" == "${members}" ]] ||
-      fail "in-place observation reached ${#in_place_probe_addresses[@]} serving members, expected ${members}"
-   echo "INPLACE_BEFORE members=${members} probeAddresses=${in_place_probe_addresses[*]}"
+   rg -q "^[[:space:]]*nHealthy: ${members}\$" "${tmpdir}/inplace-before-report.log" ||
+      fail "in-place observation: not every member was healthy before the update"
+   echo "INPLACE_BEFORE members=${members} version=${deploy_assigned_version}"
    sed 's/^/INPLACE_BEFORE_IDENTITY /' "${tmpdir}/inplace-before-identities"
    rm -f "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log"
    in_place_probe_loop "${tmpdir}/inplace-probe.stop" "${tmpdir}/inplace-probe.log" &
@@ -1175,7 +1165,8 @@ in_place_capture_before()
 in_place_assert_after()
 {
    local version attempt container before after key restarted members rounds minimum
-   version="$(jq -r '.config.versionID' "${deploy_second_plan_json}")"
+   version="${deploy_assigned_version}"
+   [[ "${version}" =~ ^[0-9]+$ ]] || fail "in-place observation: Mothership did not report the update's assigned version"
    members="$(wc -l <"${tmpdir}/inplace-before-uuids")"
    for attempt in $(seq 1 300)
    do
@@ -1223,12 +1214,12 @@ in_place_assert_after()
    rounds="$(wc -l <"${tmpdir}/inplace-probe.log")"
    minimum="$(awk 'NR == 1 || $2 < minimum { minimum = $2 } END { print minimum + 0 }' "${tmpdir}/inplace-probe.log")"
    echo "INPLACE_PROBE rounds=${rounds} minimumServing=${minimum} members=${members}"
-   [[ "${rounds}" -ge 5 ]] || fail "in-place observation: too few client probe rounds (${rounds})"
+   [[ "${rounds}" -ge 5 ]] || fail "in-place observation: too few serving samples (${rounds})"
    [[ "${minimum}" -ge $((members - 1)) && "${minimum}" -ge 1 ]] ||
-      fail "in-place observation: a client probe round found only ${minimum} of ${members} members serving"
+      fail "in-place observation: a sample found only ${minimum} of ${members} members serving"
    [[ "$(tail -n 1 "${tmpdir}/inplace-probe.log" | awk '{ print $2 }')" == "${members}" ]] ||
       fail "in-place observation: not every member served after the update"
-   echo "INPLACE_ASSERT no_client_visible_gap rounds=${rounds} minimumServing=${minimum}"
+   echo "INPLACE_ASSERT at_most_one_member_out rounds=${rounds} minimumServing=${minimum}"
 }
 
 if [[ -n "${deploy_second_plan_json}" || -n "${deploy_second_container_zstd}" ]]

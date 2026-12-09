@@ -383,8 +383,8 @@ run_harness_case()
 # stateful.allowUpdateInPlace version change: every member is updated inside
 # its own container.  The harness asserts, read-only through Mothership, the
 # same container UUIDs, cgroups and storage before and after, a restarted
-# process in each, and that clients always reach all but at most the one
-# member being updated.
+# process in each, and that at most the one member being updated is ever out
+# of service.
 if [[ -n "${ONLY_CASE}" && "${ONLY_CASE}" != stateful_upgrade_in_place_same_containers ]]
 then
    echo "FAIL: unknown --only-case ${ONLY_CASE}"
@@ -396,10 +396,10 @@ inplace_plan_v1="${tmpdir}/inplace.v1.plan.json"
 inplace_plan_v2="${tmpdir}/inplace.v2.plan.json"
 inplace_blob_v1="${tmpdir}/inplace.v1.container.zst"
 inplace_blob_v2="${tmpdir}/inplace.v2.container.zst"
-write_stateful_plan "${inplace_plan_v1}" "${stateful_app_id}" "${inplace_v1}" 1 256 64 0 1 true true
-write_stateful_plan "${inplace_plan_v2}" "${stateful_app_id}" "${inplace_v2}" 1 256 64 0 1 true true
+write_stateful_plan "${inplace_plan_v1}" "${stateful_app_id}" 1 256 64 0 1 true
+write_stateful_plan "${inplace_plan_v2}" "${stateful_app_id}" 1 256 64 0 1 true
 build_blob_with_binary "${inplace_blob_v1}" "${stateful_app_id}" "${inplace_v1}" "${PINGPONG_BIN}"
-build_blob_with_binary "${inplace_blob_v2}" "${stateful_app_id}" "${inplace_v2}" "${PINGPONG_BIN}"
+build_blob_with_binary "${inplace_blob_v2}" "${stateful_app_id}" "${inplace_v2}" "${PINGPONG_ALT_BIN}"
 run_harness_case "stateful_upgrade_in_place_same_containers" 300 \
    --deploy-plan-json="${inplace_plan_v1}" \
    --deploy-container-zstd="${inplace_blob_v1}" \
@@ -407,10 +407,7 @@ run_harness_case "stateful_upgrade_in_place_same_containers" 300 \
    --deploy-second-container-zstd="${inplace_blob_v2}" \
    --deploy-second-start=25 \
    --deploy-second-expect-in-place=1 \
-   --deploy-ping-port=19090 \
-   --deploy-ping-payload=ping \
-   --deploy-ping-expect=pong \
-   --deploy-ping-all=1 \
+   --deploy-skip-probe=1 \
    --deploy-report-application="${stateful_app}" \
    --deploy-report-min-healthy=3 \
    --deploy-report-final-healthy-min=3 \
