@@ -321,6 +321,7 @@ write_stateful_plan()
    local canary_count="$6"
    local canary_minutes="$7"
    local allow_update="$8"
+   local all_masters="${9:-false}"
 
    cat > "${out_plan}" <<EOF
 {
@@ -348,7 +349,7 @@ write_stateful_plan()
   "stateful": {
     "allowUpdateInPlace": ${allow_update},
     "neverShard": false,
-    "allMasters": false
+    "allMasters": ${all_masters}
   },
   "moveConstructively": true,
   "requiresDatacenterUniqueTag": false
@@ -584,6 +585,52 @@ run_task_run_once_case()
 if [[ "${ONLY_CASE}" == task_run_once_fresh_machine ]]
 then
    run_task_run_once_case
+   if [[ "${failed_cases}" -ne 0 ]]
+   then
+      echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
+      exit 1
+   fi
+   echo "PASS: deployments matrix case ${ONLY_CASE} succeeded (mode=${MODE})"
+   exit 0
+fi
+
+# The machine holding the Brain master and an all-masters stateful member is
+# lost for good. A promoted master must report the full replicated deployment,
+# never an empty one, declare the unreachable machine failed in bounded time
+# without a provider identity, finish inventory recovery, and replace the lost
+# member until three are healthy again.
+run_stateful_master_machine_loss_case()
+{
+   local version plan blob
+   version="$(next_version_id)"
+   plan="${tmpdir}/stateful_master_machine_loss.plan.json"
+   blob="${tmpdir}/stateful_master_machine_loss.container.zst"
+   write_stateful_plan "${plan}" "${stateful_app_id}" 1 256 64 0 1 false true
+   build_blob_with_binary "${blob}" "${stateful_app_id}" "${version}" "${PINGPONG_BIN}"
+   run_harness_case "stateful_master_machine_loss" 420 \
+      --machines=5 \
+      --fault-mode=crash \
+      --fault-targets=master-deployed \
+      --fault-start=2 \
+      --fault-duration=0 \
+      --post-fault-window=12 \
+      --expect-master-change=1 \
+      --deploy-plan-json="${plan}" \
+      --deploy-container-zstd="${blob}" \
+      --deploy-skip-probe=1 \
+      --deploy-report-application="${stateful_app}" \
+      --deploy-report-attempts=900 \
+      --deploy-report-after-permanent-fault=1 \
+      --deploy-report-min-healthy=3 \
+      --deploy-report-final-healthy-min=3 \
+      --deploy-report-min-target=3 \
+      --deploy-report-max-target-min=3
+}
+
+if [[ "${ONLY_CASE}" == stateful_master_machine_loss ]]
+then
+   run_stateful_master_machine_loss_case
+   rg '^(FAULT_|APPLICATION_|DEPLOY_PLACEMENT|CASE_)' "${tmpdir}/stateful_master_machine_loss.harness.log" || true
    if [[ "${failed_cases}" -ne 0 ]]
    then
       echo "FAIL: deployments matrix case ${ONLY_CASE} failed"
@@ -1050,6 +1097,9 @@ run_harness_case "stateless_machine_lifecycle_host_crash" 100 \
    --deploy-report-final-healthy-min=1 \
    --deploy-report-min-target=3 \
    --deploy-report-max-target-min=3
+
+   # Case 14b: the master's machine, holding a stateful member, is lost for good.
+   run_stateful_master_machine_loss_case
 
    # Case 15: cluster add-machine pressure path (scale-up request exceeds current cluster capacity).
    case15_v1="$(next_version_id)"
