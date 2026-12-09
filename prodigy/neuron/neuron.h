@@ -7619,6 +7619,49 @@ public:
         installedBundleDigestReady && binding.sourceBundleSHA256 == installedBundleDigest;
   }
 
+  // Store-only receipt of a master-issued binding on a Brain machine. The
+  // master sends this machine's Brain its exec only after this receipt, so
+  // the seal cannot race the binding across the two streams. A carrier that
+  // is sealed or still inherited keeps its own binding until it retires.
+  void receiveBrainMachineBundleTransition(ProdigyWorkerBundleTransitionBinding offered)
+  {
+    // The same binding again re-acknowledges what is held: the master
+    // re-issues on every resend of its Brain's exec, and the exec may have
+    // sealed or already inherited it.
+    const auto *inherited = inheritedWorkerBundleResetBinding();
+    if ((inherited && *inherited == offered && workerBundleResetCarrierCurrent(offered)) ||
+        (workerExecCarrierFD >= 0 && brainMachineBundleTransition == offered &&
+         brainMachineBundleTransitionBindingCurrent()))
+    {
+      (void)queueWorkerBundleResetReceipt(offered);
+      return;
+    }
+    const char *refusal = nullptr;
+    if (inheritedWorkerExecSnapshot) refusal = "an inherited exec carrier has not retired";
+    else if (workerExecCarrierFD >= 0) refusal = "an exec carrier is already sealed";
+    else if (!brain) refusal = "no control stream";
+    if (refusal == nullptr)
+    {
+      auto previous = std::move(brainMachineBundleTransition);
+      const uint64_t previousGeneration = brainMachineBundleTransitionIOGeneration;
+      brainMachineBundleTransition = offered;
+      brainMachineBundleTransitionIOGeneration = brain->ioGeneration;
+      if (!brainMachineBundleTransitionBindingCurrent())
+      {
+        brainMachineBundleTransition = std::move(previous);
+        brainMachineBundleTransitionIOGeneration = previousGeneration;
+        refusal = "not current for this machine's source bundle and master";
+      }
+    }
+    if (refusal)
+    {
+      std::fprintf(stderr, "neuron refused Brain machine bundle transition operation=%s: %s\n",
+                   String::toHex(offered.operationID).c_str(), refusal);
+      return;
+    }
+    (void)queueWorkerBundleResetReceipt(brainMachineBundleTransition);
+  }
+
   void cancelBrainMachineBundleExecCarrier(const char *reason) override
   {
     const bool held = workerExecCarrierFD >= 0 || !brainMachineBundleTransition.empty();
@@ -9541,6 +9584,15 @@ public:
           if (workerTransitionMarker == ProdigyIngressValidation::rebindWorkerBundleResetCarrier)
           {
             receiveWorkerBundleCarrierRebind(workerBinding);
+            break;
+          }
+          // A Brain machine's bundle arrives over the Brain peer stream and
+          // its exec is the local Brain's. Its Neuron only stores the
+          // binding that exec's carrier is sealed under; it never runs the
+          // worker preparation or exec itself.
+          if (isBrain && workerTransitionMarker == ProdigyIngressValidation::boundWorkerBundleTransition)
+          {
+            receiveBrainMachineBundleTransition(std::move(workerBinding));
             break;
           }
           // Drain and recovery ownership survive a revoked command and a

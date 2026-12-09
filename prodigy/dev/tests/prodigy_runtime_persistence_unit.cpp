@@ -3225,6 +3225,73 @@ static void testBrainMachineExecCarrierAuthority(TestSuite& suite)
                      neuron.brainMachineBindingForTest().empty() && !neuron.workerExecCarrierHeldForTest(),
                  "brain_machine_refuses_a_carrier_without_a_provable_predecessor");
   });
+
+  // The master-issued binding (marker 2) on a Brain machine: store-only.
+  auto deliver = [](ProjectionReceiptTestNeuron& neuron, auto... args) {
+    String frame = {};
+    Message::construct(frame, args...);
+    neuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  };
+  auto encode = [](const ProdigyWorkerBundleTransitionBinding& value) {
+    auto wire = value;
+    String encoded = {};
+    (void)BitseryEngine::serialize(encoded, wire);
+    return encoded;
+  };
+  auto storeReceipts = [&](NeuronBrainControlStream& stream, uint32_t& others) {
+    uint32_t stored = 0;
+    others = 0;
+    for (uint64_t offset = 0; offset + sizeof(Message) <= stream.wBuffer.size();)
+    {
+      auto *message = reinterpret_cast<Message *>(stream.wBuffer.data() + offset);
+      if (message->size < sizeof(Message)) break;
+      ProdigyIngressValidation::WorkerBundleResetReceipt receipt = {};
+      if (message->topic == uint16_t(NeuronTopic::transitionToNewBundle) &&
+          ProdigyIngressValidation::decodeWorkerBundleResetReceipt(message->args, message->terminal(), receipt) &&
+          receipt.marker == ProdigyIngressValidation::solicitWorkerBundleResetReceipt && receipt.binding == binding)
+        stored += 1;
+      else
+        others += 1;
+      offset += message->size;
+    }
+    return stored;
+  };
+  withBrainMachine("brain_machine_binding_receipt_authenticates", [&](auto& neuron, auto& stream) {
+    neuron.holdBrainMachineBindingForTest({}, 0);
+    uint32_t others = 0;
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::boundWorkerBundleTransition,
+            encode(binding));
+    suite.expect(neuron.brainMachineBindingForTest() == binding && neuron.brainMachineBindingCurrentForTest() &&
+                     !neuron.workerExecCarrierHeldForTest() && !neuron.brainCommandsRejectedForTest() &&
+                     storeReceipts(stream, others) == 1 && others == 0,
+                 "brain_machine_neuron_stores_the_binding_and_acknowledges_only_that");
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::boundWorkerBundleTransition,
+            encode(binding));
+    suite.expect(neuron.brainMachineBindingForTest() == binding && storeReceipts(stream, others) == 2 && others == 0,
+                 "brain_machine_neuron_reacknowledges_the_binding_it_holds");
+  });
+  withBrainMachine("brain_machine_binding_foreign_master_authenticates", [&](auto& neuron, auto& stream) {
+    neuron.holdBrainMachineBindingForTest({}, 0);
+    auto foreign = binding;
+    foreign.masterUUID = neuronUUID;
+    uint32_t others = 0;
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::boundWorkerBundleTransition,
+            encode(foreign));
+    suite.expect(neuron.brainMachineBindingForTest().empty() && storeReceipts(stream, others) == 0 && others == 0,
+                 "brain_machine_neuron_refuses_a_binding_not_from_its_master");
+  });
+  withBrainMachine("brain_machine_binding_inherited_authenticates", [&](auto& neuron, auto& stream) {
+    neuron.holdBrainMachineBindingForTest({}, 0);
+    auto older = binding;
+    older.operationID = uint128_t(0x5e1a10df);
+    neuron.inheritWorkerExecCarrierForTest(older, binding.sourceBundleSHA256);
+    uint32_t others = 0;
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::boundWorkerBundleTransition,
+            encode(binding));
+    suite.expect(neuron.brainMachineBindingForTest().empty() && storeReceipts(stream, others) == 0 && others == 0 &&
+                     neuron.inheritedWorkerCarrierBindingForTest() && *neuron.inheritedWorkerCarrierBindingForTest() == older,
+                 "brain_machine_neuron_keeps_an_unretired_carrier_binding");
+  });
   for (auto& stream : streams) (void)stream.release();
 }
 

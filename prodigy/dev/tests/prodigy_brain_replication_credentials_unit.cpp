@@ -1554,6 +1554,16 @@ public:
     return !inheritedWorkerExecSnapshot;
   }
 
+  const ProdigyWorkerBundleTransitionBinding& brainMachineBindingForTest() const
+  {
+    return brainMachineBundleTransition;
+  }
+
+  bool workerExecCarrierHeldForTest() const
+  {
+    return workerExecCarrierFD >= 0 || !workerExecCarrierMemo.empty();
+  }
+
   bool beginAcceptedBrainTransportForTest(NeuronBrainControlStream *stream)
   {
     return beginAcceptedBrainTransportTLS(stream);
@@ -40324,6 +40334,312 @@ static void testPromotedMasterCompletesInheritedWorkerTransition(TestSuite& suit
   thisBrain = previousBrain;
 }
 
+// A follower Brain machine's exec carrier: the coordinator issues the follower
+// its own binding, sends its Brain the exec only after the follower's Neuron
+// stored that binding, and then owns the carrier's whole lifecycle on the
+// successor: solicitation, bound reset, fresh inventory and retirement. An
+// older Neuron's refusal, or no receipt at all, leaves the follower unbound.
+static void testFollowerBrainMachineCarrierLifecycle(TestSuite& suite)
+{
+  constexpr uint128_t clusterUUID = uint128_t(0x7c01);
+  constexpr uint128_t masterUUID = uint128_t(0x7d10);
+  constexpr uint128_t followerUUID = uint128_t(0x7d12);
+  constexpr uint128_t operationID = uint128_t(0x5e1a10f0);
+  ScopedFreshRing ring = {};
+  ScopedSocketPair sockets = {};
+  if (!sockets.create(suite, "follower_carrier_creates_follower_socket")) return;
+
+  struct CommittingBrain final : TestBrain {
+    mutable ProdigyPersistentMasterAuthorityPackage committed;
+    const ProdigyPersistentMasterAuthorityPackage *committedWorkerTransitionPackage() const override
+    {
+      committed.runtimeState = masterAuthorityRuntimeState;
+      return &committed;
+    }
+  } brain;
+  TestNeuron local = {};
+  BrainBase *previousBrain = thisBrain;
+  NeuronBase *previousNeuron = thisNeuron;
+  thisBrain = &brain;
+  thisNeuron = &local;
+  local.uuid = masterUUID;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.nBrains = 2;
+  brain.brainConfig.clusterUUID = clusterUUID;
+  brain.brainConfig.datacenterFragment = 1;
+  brain.boottimens = 2000;
+  brain.masterAuthorityEpoch = 7;
+  brain.masterAuthorityRuntimeState.generation = 11;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 11;
+  brain.masterAuthorityRuntimeStateDurable = true;
+
+  const String source = "1111111111111111111111111111111111111111111111111111111111111111"_ctv;
+  const String target = "2222222222222222222222222222222222222222222222222222222222222222"_ctv;
+  // The coordinator runs the source until its own exec, last.
+  local.setInstalledBundleDigestForTest(source);
+  brain.updateSelfRolloutOperationID = operationID;
+  brain.updateSelfRolloutSourceBundleSHA256 = source;
+  brain.updateSelfWorkerExpectedBundleSHA256 = target;
+
+  Machine follower = {};
+  follower.uuid = followerUUID;
+  follower.fragment = 18;
+  follower.state = MachineState::healthy;
+  follower.runtimeReady = true;
+  follower.neuron.machine = &follower;
+  follower.neuron.isFixedFile = true;
+  follower.neuron.fslot = sockets.adoptLeftIntoFixedFileSlot();
+  follower.neuron.connected = follower.neuron.fslot >= 0;
+  auto onGeneration = [&](uint64_t generation, const String& installed) {
+    follower.neuron.ioGeneration = generation;
+    follower.neuron.bootstrapRegistrationGeneration = generation;
+    follower.neuron.verifiedInstalledBundleSHA256 = installed;
+    follower.neuron.verifiedInstalledBundleIOGeneration = generation;
+    follower.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  };
+  onGeneration(3, source);
+  ProdigyTransportTLSStream followerPeerStream = {};
+  reserveTransportStream(follower.neuron);
+  reserveTransportStream(followerPeerStream);
+  std::array<uint8_t, 32> psk = {};
+  psk.fill(43);
+  suite.require(follower.neuron.beginTransportAEGIS(true, psk.data(), "follower-carrier"_ctv, masterUUID, followerUUID) &&
+                    followerPeerStream.beginTransportAEGIS(false, psk.data(), "follower-carrier"_ctv, followerUUID, masterUUID) &&
+                    completeTransportHandshake(follower.neuron, followerPeerStream),
+                "follower_carrier_authenticates_master_side_stream");
+  follower.neuron.pendingSend = true;
+  brain.machines.insert(&follower);
+  brain.machinesByUUID.insert_or_assign(follower.uuid, &follower);
+
+  BrainView followerBrain = {};
+  followerBrain.uuid = followerUUID;
+  followerBrain.boottimens = 1500;
+  followerBrain.connected = true;
+  followerBrain.isFixedFile = true;
+  followerBrain.fslot = 62;
+  followerBrain.ioGeneration = 2;
+  followerBrain.transportEpoch = 3;
+  followerBrain.registrationFresh = true;
+  followerBrain.machine = &follower;
+  brain.brains.insert(&followerBrain);
+
+  // The follower machine's real Neuron, on the source.
+  TestNeuron followerNeuron = {};
+  followerNeuron.uuid = followerUUID;
+  followerNeuron.isBrain = true;
+  NeuronBrainControlStream *control = nullptr;
+  auto connectFollowerNeuron = [&](const char *name) {
+    control = new NeuronBrainControlStream(); // a closed stream's address must never be reused
+    ProdigyTransportTLSStream remote = {};
+    reserveTransportStream(*control);
+    reserveTransportStream(remote);
+    suite.require(beginInheritedWorkerControlStream(followerNeuron, *control, remote, followerUUID, masterUUID, clusterUUID),
+                  name);
+    control->connected = true;
+    control->tlsPeerVerified = true;
+    control->tlsPeerUUID = masterUUID;
+    control->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    control->isFixedFile = false;
+    control->pendingSend = true;
+    followerNeuron.brain = control;
+  };
+  connectFollowerNeuron("follower_carrier_authenticates_follower_side_stream");
+  followerNeuron.setInstalledBundleDigestForTest(source);
+
+  auto deliverToFollower = [&] {
+    uint32_t delivered = 0;
+    String pending = follower.neuron.wBuffer;
+    follower.neuron.wBuffer.clear();
+    forEachMessageInBuffer(pending, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::transitionToNewBundle) return;
+      String frame = {};
+      frame.append(reinterpret_cast<uint8_t *>(message), message->size);
+      followerNeuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+      delivered += 1;
+    });
+    return delivered;
+  };
+  uint32_t refusals = 0;
+  auto returnReceipts = [&] {
+    uint32_t returned = 0;
+    String pending = control->wBuffer;
+    control->wBuffer.clear();
+    forEachMessageInBuffer(pending, [&](Message *message) {
+      if (NeuronTopic(message->topic) == NeuronTopic::updateBundle) refusals += 1;
+      if (NeuronTopic(message->topic) != NeuronTopic::transitionToNewBundle) return;
+      ProdigyIngressValidation::WorkerBundleResetReceipt receipt = {};
+      if (!ProdigyIngressValidation::decodeWorkerBundleResetReceipt(message->args, message->terminal(), receipt)) return;
+      brain.receiveWorkerBundleResetReceipt(&follower.neuron, receipt);
+      returned += 1;
+    });
+    return returned;
+  };
+  auto transitionMarkers = [&] {
+    std::vector<uint8_t> markers;
+    forEachMessageInBuffer(follower.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::transitionToNewBundle || message->args == message->terminal()) return;
+      markers.push_back(*message->args);
+    });
+    return markers;
+  };
+  using CarrierPhase = Brain::BrainMachineBundleCarrier::Phase;
+  auto phase = [&] {
+    const auto it = brain.brainMachineBundleCarriers.find(followerUUID);
+    return it == brain.brainMachineBundleCarriers.end() ? std::optional<CarrierPhase>() : it->second.phase;
+  };
+
+  // 1. The Brain transition waits for the follower's own binding.
+  suite.expect(!brain.brainMachineCarrierReadyForTransition(&followerBrain) &&
+                   transitionMarkers() == std::vector<uint8_t>{ProdigyIngressValidation::boundWorkerBundleTransition} &&
+                   phase() == CarrierPhase::issuing,
+               "follower_exec_waits_for_its_binding");
+  const ProdigyWorkerBundleTransitionBinding issued = brain.brainMachineBundleCarriers[followerUUID].binding;
+  suite.expect(issued.operationID == operationID && issued.sourceBundleSHA256 == source &&
+                   issued.targetBundleSHA256 == target && issued.clusterUUID == clusterUUID &&
+                   issued.masterUUID == masterUUID && issued.masterBootNs == brain.boottimens &&
+                   issued.authorityGeneration == 11 && brain.updateSelfWorkerBundleTransition.empty() &&
+                   brain.updateSelfWorkerMachineUUIDs.empty() && brain.updateSelfWorkerTransitionIssuedMachineUUIDs.empty(),
+               "follower_binding_is_its_own_not_the_worker_phase");
+  {
+    String before = follower.neuron.wBuffer;
+    suite.expect(!brain.brainMachineCarrierReadyForTransition(&followerBrain) && follower.neuron.wBuffer == before,
+                 "follower_binding_is_issued_once_per_control_generation");
+  }
+
+  // 2. The follower's Neuron only stores it, and says so.
+  suite.expect(deliverToFollower() == 1 && followerNeuron.brainMachineBindingForTest() == issued &&
+                   !followerNeuron.brainCommandsRejectedForTest() && !followerNeuron.workerExecCarrierHeldForTest(),
+               "follower_neuron_stores_the_binding_without_a_worker_exec");
+  suite.expect(returnReceipts() == 1 && refusals == 0 && phase() == CarrierPhase::stored &&
+                   brain.brainMachineCarrierReadyForTransition(&followerBrain),
+               "follower_exec_proceeds_after_the_store_receipt");
+
+  // 3. The successor: a new process, a new control generation, the carrier
+  // its predecessor sealed under the binding.
+  onGeneration(4, target);
+  connectFollowerNeuron("follower_carrier_authenticates_successor_stream");
+  followerNeuron.inheritWorkerExecCarrierForTest(issued, target);
+  brain.updateSelfFollowerRebootedPeerKeys.insert(brain.updateSelfPeerTrackingKey(&followerBrain));
+  suite.expect(brain.brainMachineCarrierOutstanding(&follower) &&
+                   !brain.updateSelfFollowerHasRecovered(&followerBrain, "authority"_ctv),
+               "follower_with_an_unretired_carrier_has_not_recovered");
+  String proof = {};
+  bool applied = false, suppressed = false;
+  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&follower, proof, applied, suppressed) &&
+                   !applied && !suppressed &&
+                   transitionMarkers() == std::vector<uint8_t>{ProdigyIngressValidation::solicitWorkerBundleResetReceipt},
+               "follower_reset_is_solicited_never_suppressed");
+  suite.expect(deliverToFollower() == 1 && returnReceipts() == 1 &&
+                   follower.neuron.workerBundleResetReadyOperation == operationID,
+               "follower_neuron_answers_for_its_carrier");
+
+  // 4. The bound retaining reset on a fresh inventory of this generation.
+  auto& inventory = brain.containerRetirementInventoryByMachine[follower.uuid];
+  inventory.authorityEpoch = brain.masterAuthorityEpoch;
+  inventory.ioGeneration = follower.neuron.ioGeneration;
+  follower.runtimeReady = true;
+  follower.stateUploadRequestPending = false;
+  follower.stateUploadAcceptedRequestSequence = follower.stateUploadPendingRequestSequence;
+  follower.neuron.wBuffer.clear();
+  proof.clear();
+  const bool resetReady = brain.prepareWorkerBundleSwitchboardReset(&follower, proof, applied, suppressed);
+  suite.expect(resetReady && !proof.empty() && follower.neuron.workerBundleResetPending && !suppressed,
+               "follower_reset_is_bound_to_its_binding");
+  if (resetReady)
+  {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::resetSwitchboardState, proof);
+    followerNeuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  }
+  suite.expect(returnReceipts() == 1 && follower.neuron.workerBundleResetAppliedOperation == operationID &&
+                   !follower.neuron.workerBundleResetRejected && !followerNeuron.brainCommandsRejectedForTest(),
+               "follower_neuron_applies_its_bound_reset");
+
+  // 5. A fresh inventory after the reset, then retirement (marker 5).
+  follower.switchboardStateSyncPending = false;
+  follower.runtimeReady = true;
+  follower.stateUploadRequestPending = false;
+  follower.stateUploadAcceptedRequestSequence = follower.stateUploadPendingRequestSequence;
+  suite.expect(follower.stateUploadAcceptedRequestSequence > follower.neuron.workerBundleRetirementInventoryAfterSequence,
+               "follower_reset_requests_a_post_reset_inventory");
+  {
+    auto& postReset = brain.containerRetirementInventoryByMachine[follower.uuid];
+    postReset.authorityEpoch = brain.masterAuthorityEpoch;
+    postReset.ioGeneration = follower.neuron.ioGeneration;
+  }
+  follower.neuron.wBuffer.clear();
+  brain.noteWorkerStateUpload(&follower.neuron);
+  suite.expect(follower.neuron.workerBundleRetirementFreshInventoryAccepted, "follower_post_reset_inventory_is_accepted");
+  suite.expect(brain.brainMachineCarrierRetirementReady(&follower), "follower_carrier_retirement_is_ready");
+  suite.expect(follower.neuron.workerBundleRetirementPending &&
+                   transitionMarkers() == std::vector<uint8_t>{ProdigyIngressValidation::retireWorkerBundleResetCarrier},
+               "follower_master_sends_the_carrier_retirement");
+  suite.expect(deliverToFollower() == 1 && followerNeuron.workerExecCarrierRetiredForTest(),
+               "follower_neuron_retires_its_carrier");
+  suite.expect(returnReceipts() == 1 && follower.neuron.workerBundleRetiredOperation == operationID &&
+                   !phase().has_value() && !brain.brainMachineCarrierOutstanding(&follower),
+               "follower_carrier_retires_on_the_master");
+
+  // 6. An older Neuron refuses the binding as a worker preparation: the
+  // follower execs unbound, and its refusal is not a worker failure.
+  brain.brainMachineBundleCarriers.clear();
+  onGeneration(5, source);
+  follower.neuron.wBuffer.clear();
+  suite.expect(!brain.brainMachineCarrierReadyForTransition(&followerBrain) && phase() == CarrierPhase::issuing,
+               "older_follower_is_issued_a_binding");
+  const String refusal = ProdigyIngressValidation::workerBundlePreparationRefusal(operationID);
+  suite.expect(brain.noteBrainMachineCarrierRefusal(&follower.neuron, false, target, refusal) &&
+                   phase() == CarrierPhase::unbound && brain.updateSelfWorkerFailure.empty() &&
+                   brain.brainMachineCarrierReadyForTransition(&followerBrain) &&
+                   !brain.brainMachineCarrierOutstanding(&follower),
+               "older_follower_refusal_leaves_it_unbound");
+
+  // 7. No receipt at all: the wait is bounded.
+  brain.brainMachineBundleCarriers.clear();
+  onGeneration(6, source);
+  suite.expect(!brain.brainMachineCarrierReadyForTransition(&followerBrain), "silent_follower_is_issued_a_binding");
+  brain.brainMachineBundleCarriers[followerUUID].deadlineMs = Time::now<TimeResolution::ms>() - 1;
+  brain.expireBrainMachineCarrierDeadlines();
+  suite.expect(phase() == CarrierPhase::unbound && brain.brainMachineCarrierReadyForTransition(&followerBrain),
+               "silent_follower_execs_unbound_after_the_bounded_wait");
+  // A late store receipt still binds it: its Brain may seal with the exec sent.
+  ProdigyIngressValidation::WorkerBundleResetReceipt late = {};
+  late.marker = ProdigyIngressValidation::solicitWorkerBundleResetReceipt;
+  late.binding = brain.brainMachineBundleCarriers[followerUUID].binding;
+  brain.receiveWorkerBundleResetReceipt(&follower.neuron, late);
+  suite.expect(phase() == CarrierPhase::stored, "late_store_receipt_binds_the_follower");
+
+  // 8. A successor that answers no solicitation holds no carrier for this
+  // master; only its own control generation's solicitation can expire.
+  onGeneration(7, target);
+  follower.neuron.workerBundleResetAppliedOperation = 0;
+  follower.neuron.workerBundleRetiredOperation = 0;
+  follower.neuron.workerBundleResetPending = false;
+  follower.neuron.workerBundleResetSolicitedOperation = 0;
+  follower.neuron.workerBundleResetReadyOperation = 0;
+  follower.neuron.wBuffer.clear();
+  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&follower, proof, applied, suppressed) &&
+                   follower.neuron.workerBundleResetSolicitedOperation == operationID,
+               "late_bound_successor_is_solicited");
+  brain.brainMachineBundleCarriers[followerUUID].solicitationDeadlineMs = Time::now<TimeResolution::ms>() - 1;
+  brain.updateSelfFollowerRebootedPeerKeys.clear();
+  brain.expireBrainMachineCarrierDeadlines();
+  suite.expect(phase() == CarrierPhase::stored, "pre_exec_solicitation_never_expires_the_carrier");
+  brain.updateSelfFollowerRebootedPeerKeys.insert(brain.updateSelfPeerTrackingKey(&followerBrain));
+  brain.expireBrainMachineCarrierDeadlines();
+  suite.expect(phase() == CarrierPhase::unbound && !brain.brainMachineCarrierOutstanding(&follower),
+               "unanswered_successor_solicitation_leaves_the_follower_unbound");
+
+  followerNeuron.brain = nullptr;
+  brain.brains.erase(&followerBrain);
+  brain.containerRetirementInventoryByMachine.erase(follower.uuid);
+  brain.machinesByUUID.erase(follower.uuid);
+  brain.machines.erase(&follower);
+  thisNeuron = previousNeuron;
+  thisBrain = previousBrain;
+}
+
 static void testFormerMasterCoordinatorYieldsToNewerMatchingAuthority(TestSuite& suite)
 {
   TestBrain formerMaster = {};
@@ -49183,6 +49499,12 @@ int main(void)
     std::printf("BRAIN_MACHINE_EXEC_CARRIER_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "brain-machine-carrier-lifecycle") == 0)
+  {
+    testFollowerBrainMachineCarrierLifecycle(suite);
+    std::printf("BRAIN_MACHINE_CARRIER_LIFECYCLE_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "inherited-worker-resume") == 0)
   {
     testPromotedMasterCompletesInheritedWorkerTransition(suite);
@@ -50043,6 +50365,7 @@ int main(void)
   testBundleCheckpointCapturesOnlyAcknowledgedNeuronInventory(suite);
   testInheritedUpgradeRolloutResumesOnTarget(suite);
   testPromotedMasterCompletesInheritedWorkerTransition(suite);
+  testFollowerBrainMachineCarrierLifecycle(suite);
   testBrainMachineExecSealsBoundCarrier(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
