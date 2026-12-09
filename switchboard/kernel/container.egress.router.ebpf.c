@@ -288,11 +288,13 @@ int ct_egress(struct __sk_buff *skb)
       {
         return NETKIT_DROP;
       }
-      if (containerWhiteholePublicEgressIPv6(ip6h, data_end))
-      {
-        goto forward_to_host;
-      }
-      if (containerDeclaredInternalEgressIPv6(ip6h, data_end) == false)
+      // A bound whitehole tuple may dial any public destination, including a
+      // wormhole this cluster serves. Such a flow must still reach portal
+      // resolution below, which encapsulates it straight to the serving
+      // machine. Skipping it would hand the packet to the hosted-ingress
+      // route of the address's prefix owner, which never forwards transit TCP.
+      if (containerWhiteholePublicEgressIPv6(ip6h, data_end) == false &&
+          containerDeclaredInternalEgressIPv6(ip6h, data_end) == false)
       {
         return NETKIT_DROP;
       }
