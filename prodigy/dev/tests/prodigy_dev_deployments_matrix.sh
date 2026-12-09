@@ -356,20 +356,28 @@ write_stateful_plan()
 EOF
 }
 
+# PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES (comma-separated case names) limits a
+# focused run to those cases. Every case consults this before it counts,
+# checks prerequisites or reports anything.
+matrix_case_selected()
+{
+   local case_name="$1"
+   if [[ -n "${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES:-}" &&
+         ",${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES}," != *",${case_name},"* ]]
+   then
+      echo "CASE_SKIP ${case_name}"
+      return 1
+   fi
+   return 0
+}
+
 run_harness_case()
 {
    local case_name="$1"
    local duration_s="$2"
    shift 2
 
-   # PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES (comma-separated case names)
-   # limits a focused run to those cases.
-   if [[ -n "${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES:-}" &&
-         ",${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES}," != *",${case_name},"* ]]
-   then
-      echo "CASE_SKIP ${case_name}"
-      return 0
-   fi
+   matrix_case_selected "${case_name}" || return 0
 
    total_cases=$((total_cases + 1))
 
@@ -547,6 +555,7 @@ EOF
 
 run_task_run_once_case()
 {
+   matrix_case_selected task_run_once_fresh_machine || return 0
    if [[ ! -x "${TASK_PROBE_BIN}" ]]
    then
       failed_cases=$((failed_cases + 1))
