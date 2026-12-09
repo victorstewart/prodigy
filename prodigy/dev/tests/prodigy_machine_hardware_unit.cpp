@@ -2,6 +2,7 @@
 #include <services/debug.h>
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/types.h>
+#include <prodigy/neuron/container.storage.layout.h>
 
 #include <cstring>
 #include <cstdio>
@@ -1167,6 +1168,49 @@ int main(void)
                  "collect_nic_subnets_ipv4_selected_source_matches_default_route_authority");
     suite.expect(routeAuthority(routeGet6, true) == hasSelectedSource(true),
                  "collect_nic_subnets_ipv6_selected_source_matches_default_route_authority");
+  }
+
+  {
+    // wizard's layout: each boot disk carries an ESP and two md members, and
+    // two data disks hold one md array under LUKS and LVM.
+    const String lsblk =
+        "{\"blockdevices\":["
+        "{\"name\":\"nvme0n1\",\"type\":\"disk\",\"size\":2000398934016,\"mountpoints\":[null],\"children\":["
+        "{\"name\":\"nvme0n1p1\",\"type\":\"part\",\"mountpoints\":[\"/boot/efi\"]},"
+        "{\"name\":\"nvme0n1p2\",\"type\":\"part\",\"mountpoints\":[null],\"children\":[{\"name\":\"md127\",\"type\":\"raid1\",\"mountpoints\":[\"/boot\"]}]},"
+        "{\"name\":\"nvme0n1p3\",\"type\":\"part\",\"mountpoints\":[null],\"children\":[{\"name\":\"md126\",\"type\":\"raid5\",\"mountpoints\":[\"/\"]}]}]},"
+        "{\"name\":\"nvme1n1\",\"type\":\"disk\",\"size\":2000398934016,\"mountpoints\":[null],\"children\":["
+        "{\"name\":\"nvme1n1p1\",\"type\":\"part\",\"mountpoints\":[null]},"
+        "{\"name\":\"nvme1n1p2\",\"type\":\"part\",\"mountpoints\":[null],\"children\":[{\"name\":\"md127\",\"type\":\"raid1\",\"mountpoints\":[\"/boot\"]}]},"
+        "{\"name\":\"nvme1n1p3\",\"type\":\"part\",\"mountpoints\":[null],\"children\":[{\"name\":\"md126\",\"type\":\"raid5\",\"mountpoints\":[\"/\"]}]}]},"
+        "{\"name\":\"nvme2n1\",\"type\":\"disk\",\"size\":4000787030016,\"mountpoints\":[null],\"children\":["
+        "{\"name\":\"md125\",\"type\":\"raid1\",\"mountpoints\":[null],\"children\":[{\"name\":\"data_crypt\",\"type\":\"crypt\",\"mountpoints\":[null],\"children\":["
+        "{\"name\":\"vg-data\",\"type\":\"lvm\",\"mountpoints\":[\"/srv/data\"]}]}]}]},"
+        "{\"name\":\"nvme3n1\",\"type\":\"disk\",\"size\":4000787030016,\"mountpoints\":[null],\"children\":["
+        "{\"name\":\"md125\",\"type\":\"raid1\",\"mountpoints\":[null],\"children\":[{\"name\":\"data_crypt\",\"type\":\"crypt\",\"mountpoints\":[null],\"children\":["
+        "{\"name\":\"vg-data\",\"type\":\"lvm\",\"mountpoints\":[\"/srv/data\"]}]}]}]},"
+        "{\"name\":\"nvme4n1\",\"type\":\"disk\",\"size\":4000787030016,\"mountpoints\":[null]}"
+        "]}"_ctv;
+    Vector<ProdigyLsblkRow> rows = {};
+    suite.expect(prodigyParseLsblkJSON(lsblk, rows), "parse_stacked_lsblk_json");
+    Vector<MachineDiskHardwareProfile> disks = {};
+    for (const ProdigyLsblkRow& row : rows)
+    {
+      if (row.type == "disk"_ctv)
+      {
+        disks.emplace_back().name = row.name;
+      }
+    }
+    prodigyAssignDiskMountPathsFromLsblkRows(rows, disks);
+    suite.expect(disks.size() == 5, "stacked_lsblk_disk_count");
+    suite.expect(disks.size() == 5 && disks[0].mountPath == "/boot/efi"_ctv, "stacked_lsblk_direct_partition_mount");
+    suite.expect(disks.size() == 5 && disks[1].mountPath == "/boot"_ctv, "stacked_lsblk_md_member_mount");
+    suite.expect(disks.size() == 5 && disks[2].mountPath == "/srv/data"_ctv && disks[3].mountPath == "/srv/data"_ctv,
+                 "stacked_lsblk_lvm_on_crypt_on_md_mount_reaches_every_member");
+    suite.expect(disks.size() == 5 && disks[4].mountPath.empty(), "stacked_lsblk_unmounted_disk_has_no_mount");
+    Vector<String> storageMounts = {};
+    prodigyCollectUniqueContainerStorageMountPaths(disks, storageMounts);
+    suite.expect(storageMounts.size() == 1 && storageMounts[0] == "/srv/data"_ctv, "stacked_lsblk_data_volume_offers_container_storage");
   }
 
   {

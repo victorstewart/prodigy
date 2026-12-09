@@ -2147,6 +2147,56 @@ static inline void prodigyBuildDiskInventoryLsblkCommand(String& command)
   prodigyAppendMachineHardwareShellSingleQuoted(command, "lsblk -J -e7 -b --output NAME,KNAME,PATH,TYPE,SIZE,MODEL,SERIAL,WWN,ROTA,TRAN,LOG-SEC,PHY-SEC,MOUNTPOINTS"_ctv);
 }
 
+// A mounted filesystem can sit several holders above its disks: a partition,
+// then an md array, LVM volume, or dm-crypt mapping. lsblk repeats a shared
+// holder under each member, so follow every parent of every row with a
+// mount and give each disk underneath the first mount found in lsblk order.
+static inline void prodigyAssignDiskMountPathsFromLsblkRows(const Vector<ProdigyLsblkRow>& rows, Vector<MachineDiskHardwareProfile>& disks)
+{
+  for (const ProdigyLsblkRow& mounted : rows)
+  {
+    if (mounted.mountPath.size() == 0)
+    {
+      continue;
+    }
+
+    Vector<String> pending = {};
+    Vector<String> visited = {};
+    pending.push_back(mounted.name);
+    while (pending.empty() == false)
+    {
+      String name = pending.back();
+      pending.pop_back();
+      bool seen = false;
+      for (const String& done : visited)
+      {
+        seen = seen || done.equals(name);
+      }
+      if (seen)
+      {
+        continue;
+      }
+      visited.push_back(name);
+
+      for (MachineDiskHardwareProfile& disk : disks)
+      {
+        if (disk.name.equals(name) && disk.mountPath.size() == 0)
+        {
+          disk.mountPath.assign(mounted.mountPath);
+        }
+      }
+
+      for (const ProdigyLsblkRow& row : rows)
+      {
+        if (row.name.equals(name) && row.parentName.size() > 0)
+        {
+          pending.push_back(row.parentName);
+        }
+      }
+    }
+  }
+}
+
 static inline bool prodigyCollectDiskInventory(
     Vector<MachineDiskHardwareProfile>& disks,
     Vector<MachineToolCapture>& captures,
@@ -2202,25 +2252,7 @@ static inline bool prodigyCollectDiskInventory(
     disks.push_back(std::move(disk));
   }
 
-  for (const ProdigyLsblkRow& row : rows)
-  {
-    if (row.mountPath.size() == 0)
-    {
-      continue;
-    }
-
-    for (MachineDiskHardwareProfile& disk : disks)
-    {
-      if (disk.name.equals(row.name) || (row.parentName.size() > 0 && disk.name.equals(row.parentName)))
-      {
-        if (disk.mountPath.size() == 0)
-        {
-          disk.mountPath.assign(row.mountPath);
-        }
-      }
-    }
-  }
-
+  prodigyAssignDiskMountPathsFromLsblkRows(rows, disks);
   return disks.size() > 0;
 }
 
