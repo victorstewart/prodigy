@@ -12066,6 +12066,10 @@ public:
 
     LifecycleOp last = LifecycleOp::none;
     bool credentialLaunchFailed = false;
+    // The successor paired with the last destruction, and that destruction's
+    // machine (destroy-first ordering).
+    DeploymentWork *destroyFirstSuccessor = nullptr;
+    Machine *destroyFirstMachine = nullptr;
 
     auto executeWork = [&]<typename T>(T& work) -> void {
       // Coroutine continuations resume after schedule's entry checks.
@@ -12602,6 +12606,16 @@ public:
               break;
             }
           case LifecycleOp::destruct:
+            {
+              // Destroy-first pairing: a successor that takes its paired
+              // predecessor's machine starts only once that predecessor is
+              // destroyed, so the machine never runs both.
+              // The executed destruction's work is already released, so
+              // its pairing was recorded before it ran.
+              waitForConfirmation = workAnon == destroyFirstSuccessor && work->container != nullptr &&
+                  work->container->machine == destroyFirstMachine;
+              break;
+            }
           case LifecycleOp::none:
             {
               break;
@@ -12679,6 +12693,8 @@ public:
           if (work->lifecycle == LifecycleOp::destruct && work->oldContainer != nullptr)
           {
             routineStatefulRetirementSuccessors.erase(work->oldContainer->uuid);
+            destroyFirstSuccessor = work->next;
+            destroyFirstMachine = work->oldContainer->machine;
           }
           executeWork(*work);
         }

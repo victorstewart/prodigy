@@ -8687,7 +8687,7 @@ static void testStatelessAutoscale(TestSuite& suite)
 // below owns one placement path; machineHostsLiveShardGroupMember is the rule.
 static bool shardGroupMachinesSeparated(const Machine *machines, uint32_t nMachines,
                                         std::initializer_list<const ApplicationDeployment *> versions,
-                                        uint32_t shardGroup = 0)
+                                        uint32_t shardGroup = 0, bool countPlanned = true)
 {
   for (uint32_t index = 0; index < nMachines; ++index)
   {
@@ -8697,7 +8697,8 @@ static bool shardGroupMachinesSeparated(const Machine *machines, uint32_t nMachi
       if (version == nullptr) continue;
       for (const ContainerView *container : version->containers)
         if (container && container->machine == &machines[index] && container->shardGroup == shardGroup &&
-            container->state != ContainerState::destroyed) ++live;
+            container->state != ContainerState::destroyed &&
+            (countPlanned || container->state != ContainerState::planned)) ++live;
     }
     if (live > 1) return false;
   }
@@ -9063,6 +9064,80 @@ static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
   }
 }
 
+// Destroy-first ordering is the only exception: a successor may take the
+// machine of the one predecessor it is paired with, whose retirement runs
+// before the successor starts. A non-routine lineage (an operator-cancelled
+// predecessor) is what still reaches destroy-first stateful relocation.
+static void testShardGroupSeparationDestroyFirstPairing(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, false);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "shard_separation_destroy_first_fixture_ready");
+  if (!fixture.ready) return;
+  fixture.source->operatorCancellationOwnsTransition = true;
+
+  successor->deploy();
+  uint32_t placed = 0;
+  uint32_t paired = 0;
+  bool ownMachineOnly = true;
+  for (ContainerView *container : successor->containers)
+  {
+    if (container == nullptr) continue;
+    ++placed;
+    ContainerView *predecessorHere = nullptr;
+    for (ContainerView *member : fixture.members)
+      if (member != nullptr && member->machine == container->machine) predecessorHere = member;
+    ownMachineOnly = ownMachineOnly && predecessorHere != nullptr;
+    StatefulWork *construct = container->plannedWork ? std::get_if<StatefulWork>(container->plannedWork) : nullptr;
+    StatefulWork *destruct = (construct && construct->prev) ? std::get_if<StatefulWork>(construct->prev) : nullptr;
+    if (destruct && destruct->lifecycle == LifecycleOp::destruct && destruct->oldContainer == predecessorHere &&
+        destruct->next == container->plannedWork)
+    {
+      ++paired;
+    }
+    else if (predecessorHere != nullptr && predecessorHere->state == ContainerState::destroying &&
+             container->state == ContainerState::planned)
+    {
+      ++paired; // its retirement already started; the successor waits for it
+    }
+  }
+  suite.expect(placed == 3 && paired == 3 && ownMachineOnly,
+               "shard_separation_destroy_first_takes_only_its_paired_predecessors_machine");
+
+  // Walk the rollout: a successor starts only after its paired predecessor
+  // is gone, so no machine ever runs two members of the group.
+  bool orderly = true;
+  for (uint32_t round = 0; round < 3 && orderly; ++round)
+  {
+    ContainerView *retiring = fixture.destroyingPredecessor();
+    if (retiring == nullptr)
+    {
+      orderly = false;
+      break;
+    }
+    Machine *machine = retiring->machine;
+    for (ContainerView *container : successor->containers)
+      if (container && container->machine == machine && container->state != ContainerState::planned) orderly = false;
+    fixture.acknowledgeRetired(retiring);
+    ContainerView *started = nullptr;
+    for (ContainerView *container : successor->containers)
+      if (container && container->machine == machine && container->state == ContainerState::scheduled) started = container;
+    // A paired successor's reservation waits on its predecessor's machine;
+    // never two running members there.
+    orderly = orderly && started != nullptr &&
+        shardGroupMachinesSeparated(fixture.machines, fixture.nMachines, {fixture.sourceLive() ? fixture.source : nullptr, successor},
+                                    0, false);
+    if (started)
+    {
+      successor->containerIsHealthy(started);
+      successor->containerIsRuntimeReady(started);
+    }
+  }
+  suite.expect(orderly, "shard_separation_destroy_first_retires_each_predecessor_before_its_successor_starts");
+  fixture.source = nullptr;
+}
+
 static void testShardGroupMachineSeparation(TestSuite& suite)
 {
   testShardGroupSeparationHelperCountsEveryLiveMember(suite);
@@ -9070,6 +9145,7 @@ static void testShardGroupMachineSeparation(TestSuite& suite)
   testShardGroupSeparationInPlaceWithRelocation(suite);
   testShardGroupSeparationLossDuringRollingUpdate(suite);
   testShardGroupSeparationGreenBootstrap(suite);
+  testShardGroupSeparationDestroyFirstPairing(suite);
 }
 
 int main(void)
