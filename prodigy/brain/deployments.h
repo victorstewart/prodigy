@@ -5652,7 +5652,14 @@ public:
         return false;
       }
 
+      // The pending step stays queued until every existing member is healthy.
+      if (!statefulShardGroupGrowthReady())
+      {
+        return false;
+      }
+
       deployingNewShardGroup = true;
+      statefulShardGrowthHeldSinceMs = 0;
 
       Vector<uint32_t> shardGroups;
       shardGroups.insert(shardGroups.end(), statefulShardGroupReplicaCount, nShardGroups);
@@ -7026,9 +7033,12 @@ private:
 
         if (baseUp)
         {
-          if (plan.isStateful && statefulWorkerTopologyUpgradePendingForAnyShardGroup())
+          String heldReason;
+          if (plan.isStateful && !statefulShardGroupGrowthReady(&heldReason))
           {
-            requestDeferredStatefulShardGrowth(1);
+            // One group at a time: hold this step pending until the prior
+            // group's handoff finishes and every member is healthy.
+            holdStatefulShardGroupGrowth(heldReason, queryTimeMs);
           }
           else
           {
@@ -7103,6 +7113,7 @@ private:
               {
                 // flip this flag here that we're deploying a new shard group so that we wait for all those containers to be healthy
                 deployingNewShardGroup = true;
+                statefulShardGrowthHeldSinceMs = 0;
 
                 Vector<uint32_t> shardGroups;
                 // Each shard group has three replicas; enqueue all three immediately.
@@ -9509,6 +9520,8 @@ public:
   bytell_hash_subset<uint32_t, Rack *> racksByShardGroup;
 
   bool deployingNewShardGroup = false;
+  // When the current held stateful grow step was first held; 0 when none is held.
+  int64_t statefulShardGrowthHeldSinceMs = 0;
 
   // end of stateful
 
@@ -9541,16 +9554,81 @@ public:
     dispatchDeferredStatefulScaleIntent();
   }
 
+  // Health here is the acknowledged ContainerState::healthy that nHealthy
+  // counts and that gates serving pairings.
+  bool shardGroupIsHealthy(uint32_t group, uint32_t *healthy = nullptr, uint32_t *required = nullptr)
+  {
+    const uint32_t want = desiredReplicaCountForShardGroup(group);
+    const auto& members = containersByShardGroup[group];
+    const uint32_t have = uint32_t(std::count_if(members.begin(), members.end(), [](const ContainerView *member) {
+      return member && member->state == ContainerState::healthy;
+    }));
+    if (healthy) *healthy = have;
+    if (required) *required = want;
+    return want && members.size() >= want && have == members.size();
+  }
+
   bool newestShardGroupIsHealthy()
   {
     if (!nShardGroups) return false;
-    const auto group = nShardGroups - 1;
-    const auto required = desiredReplicaCountForShardGroup(group);
-    const auto& members = containersByShardGroup[group];
-    if (!required || members.size() < required) return false;
-    return std::all_of(members.begin(), members.end(), [](const ContainerView *member) {
-      return member && member->state == ContainerState::healthy;
-    });
+    return shardGroupIsHealthy(nShardGroups - 1);
+  }
+
+  // Stateful horizontal growth adds one shard group at a time: the next group
+  // is admitted only once the previous one has finished its handoff and every
+  // member of every existing group is healthy. reason names what holds it.
+  bool statefulShardGroupGrowthReady(String *reason = nullptr)
+  {
+    if (deployingNewShardGroup)
+    {
+      if (reason)
+      {
+        const uint32_t newest = nShardGroups ? nShardGroups - 1 : 0u;
+        uint32_t healthy = 0, required = 0;
+        (void)shardGroupIsHealthy(newest, &healthy, &required);
+        reason->snprintf<"shard group {itoa} is taking over its shard with {itoa} of {itoa} members healthy"_ctv>(newest, healthy, required);
+      }
+      return false;
+    }
+    if (statefulWorkerTopologyUpgradePendingForAnyShardGroup())
+    {
+      if (reason) reason->assign("a worker topology upgrade is in progress"_ctv);
+      return false;
+    }
+    if (!waitingOnContainers.empty() || !toSchedule.empty())
+    {
+      if (reason) reason->snprintf<"{itoa} containers are still being scheduled"_ctv>(uint32_t(waitingOnContainers.size() + toSchedule.size()));
+      return false;
+    }
+    for (uint32_t group = 0; group < nShardGroups; ++group)
+    {
+      uint32_t healthy = 0, required = 0;
+      if (shardGroupIsHealthy(group, &healthy, &required)) continue;
+      if (reason) reason->snprintf<"shard group {itoa} has {itoa} of {itoa} members healthy"_ctv>(group, healthy, required);
+      return false;
+    }
+    return true;
+  }
+
+  // Keep exactly one grow step pending while growth is held. Repeated scaler
+  // fires on the same pressure must not queue more groups.
+  void holdStatefulShardGroupGrowth(String& reason, int64_t nowMs)
+  {
+    if (deferredStatefulTargetShardGroups <= nShardGroups) requestDeferredStatefulShardGrowth(1);
+    if (statefulShardGrowthHeldSinceMs == 0) statefulShardGrowthHeldSinceMs = nowMs;
+    const int64_t heldSeconds = (nowMs - statefulShardGrowthHeldSinceMs) / 1000;
+    String name;
+    name.snprintf<"stateful.shardGrowthHeld: {}"_ctv>(reason);
+    lastScalerStates.emplace_back(name, double(heldSeconds), nowMs);
+    String message;
+    message.snprintf<"shard group {itoa} growth held for {itoa}s: {}"_ctv>(nShardGroups, uint64_t(heldSeconds), reason);
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    autoscaleTrace("autoscale shardGrowthHeld deploymentID=%llu shardGroups=%u pendingTarget=%u heldSeconds=%lld reason=%s\n",
+                   (unsigned long long)plan.config.deploymentID(),
+                   unsigned(nShardGroups),
+                   unsigned(deferredStatefulTargetShardGroups),
+                   (long long)heldSeconds,
+                   reason.c_str());
   }
 
   void dispatchTimeout(TimeoutPacket *packet)
@@ -10153,6 +10231,12 @@ public:
       shardTimer.dispatcher = this;
       shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
       Ring::queueTimeout(&shardTimer);
+    }
+    // A held grow step waits on every existing member; recheck it as each
+    // member turns healthy, since no waiter or handoff may fire again.
+    if (plan.isStateful && deferredStatefulTargetShardGroups > nShardGroups && statefulShardGroupGrowthReady())
+    {
+      dispatchDeferredStatefulScaleIntent();
     }
     resumeHotRetainedSourceRetirement(container);
   }

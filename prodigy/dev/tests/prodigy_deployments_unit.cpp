@@ -1654,6 +1654,10 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     Ring::queueCancelTimeout(&deployment.shardTimer);
   }
+  static const Vector<ScalerState>& lastScalerStates(const ApplicationDeployment& deployment)
+  {
+    return deployment.lastScalerStates;
+  }
   static ContainerView *constructFixed(ApplicationDeployment& deployment, Machine *machine, uint128_t uuid)
   {
     return deployment.constructOnMachine(machine, ApplicationLifetime::base, {}, {}, uuid);
@@ -2669,13 +2673,24 @@ static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite
     intent.updatedAtMs = 1;
     brain.deferredStatefulScaleIntentRuntimeState.push_back(intent);
     if (sharded) {
-      suite.expect(fresh.restorePersistedDeferredStatefulScaleIntent() &&
+      // A restored grow step waits until every member of group 0 is healthy.
+      const bool restored = fresh.restorePersistedDeferredStatefulScaleIntent();
+      const bool heldWhileUnhealthy = !fresh.dispatchDeferredStatefulScaleIntent() && fresh.nShardGroups == 1 &&
+          fresh.deferredStatefulTargetShardGroups == 2;
+      ContainerView groupZero[3] = {};
+      for (auto& member : groupZero) {
+        member.isStateful = true; member.shardGroup = 0; member.lifetime = ApplicationLifetime::base;
+        member.state = ContainerState::healthy;
+        fresh.containersByShardGroup.insert(0, &member);
+      }
+      suite.expect(restored && heldWhileUnhealthy &&
           fresh.deferredStatefulTargetShardGroups == 2 && fresh.dispatchDeferredStatefulScaleIntent() &&
           fresh.nShardGroups == 2 && fresh.nTargetBase == 6 && fresh.deployingNewShardGroup &&
           !fresh.statefulWorkerTopologyUpgradePending &&
           fresh.plan.config.nLogicalCores == plan.config.nLogicalCores &&
           brain.statefulWorkerTopologyUpgradeRuntimeState.empty(),
           "sharded_store_restores_and_dispatches_one_whole_group");
+      for (auto& member : groupZero) fresh.containersByShardGroup.eraseEntry(0, &member);
     } else {
       suite.expect(!fresh.restorePersistedDeferredStatefulScaleIntent() &&
           !fresh.statefulDeferredScaleIntentPending() && fresh.nShardGroups == 1 && fresh.toSchedule.empty(),
@@ -4205,6 +4220,125 @@ static void testAllSubscriberFollowsEveryAllMastersMember(TestSuite& suite)
   }
   brain.deployments.erase(deployment.plan.config.deploymentID());
   thisBrain = savedBrain;
+}
+
+// A stateful horizontal scaler grows one shard group at a time. A grow step
+// waits until no prior group is still taking over its shard and every member
+// of every existing group is healthy; repeated fires on the same pressure keep
+// exactly one step pending, and that step is admitted once the wait clears.
+static void testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(TestSuite& suite)
+{
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack racks[3]; Machine machines[3]; ScopedSocketPair sockets[3];
+    bool ready = true;
+    for (uint32_t index = 0; index < 3; ++index) {
+      racks[index].uuid = 0x19605000 + index;
+      ready = ready && sockets[index].create(suite, "stateful_horizontal_one_group_socket") &&
+          seedSchedulableMachine(brain, racks[index], machines[index], 0x19605100 + index,
+              0x0a000701 + index, "stateful-horizontal-one-group"_ctv, sockets[index]);
+      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    }
+    ApplicationDeployment deployment = {};
+    seedCommonPlan(deployment, true);
+    deployment.plan.config.type = ApplicationType::stateful;
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.plan.config.applicationID = 996;
+    prodigyDeriveStatefulServicePrefixes(deployment.plan.stateful, 996);
+    deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+    deployment.state = DeploymentState::running;
+    deployment.nShardGroups = 1; deployment.recomputeStatefulBaseTargetFromShardGroups();
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    ContainerView existing[3];
+    for (uint32_t index = 0; index < 3; ++index) {
+      existing[index].uuid = 0x19605200 + index; existing[index].deploymentID = deployment.plan.config.deploymentID();
+      existing[index].applicationID = deployment.plan.config.applicationID; existing[index].machine = &machines[index];
+      existing[index].isStateful = true; existing[index].shardGroup = 0; existing[index].lifetime = ApplicationLifetime::base;
+      existing[index].state = ContainerState::healthy; existing[index].runtimeReady = true;
+      existing[index].explicitStatefulMeshRoles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0);
+      deployment.containers.insert(&existing[index]); deployment.containersByShardGroup.insert(0, &existing[index]);
+      deployment.countPerMachine[&machines[index]] += 1; deployment.countPerRack[&racks[index]] += 1;
+      deployment.racksByShardGroup[0].insert(&racks[index]); brain.containers.insert_or_assign(existing[index].uuid, &existing[index]);
+      machines[index].upsertContainerIndexEntry(deployment.plan.config.deploymentID(), &existing[index]);
+    }
+    HorizontalScaler scaler = {}; scaler.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+    scaler.percentile = 95.; scaler.lookbackSeconds = 60; scaler.threshold = .5;
+    scaler.direction = Scaler::Direction::upscale; scaler.lifetime = ApplicationLifetime::base;
+    deployment.plan.horizontalScalers.push_back(scaler);
+    brain.metrics.record(deployment.plan.config.deploymentID(), 0x19605300,
+        ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
+    TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    auto heldReported = [&](const char *needle) -> bool {
+      for (const ScalerState& scalerState : ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment))
+        if (stringContains(scalerState.name, "stateful.shardGrowthHeld") && stringContains(scalerState.name, needle)) return true;
+      return false;
+    };
+
+    // An existing member that is not healthy holds growth, and the step
+    // stays pending until that member turns healthy.
+    existing[2].state = ContainerState::crashedRestarting;
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(ready && deployment.nShardGroups == 1 && deployment.nTargetBase == 3 &&
+                     deployment.waitingOnContainers.empty() && deployment.deferredStatefulTargetShardGroups == 2 &&
+                     heldReported("shard group 0 has 2 of 3 members healthy") &&
+                     stringContains(brain.lastProgressMessage, "growth held"),
+                 "stateful_horizontal_autoscale_holds_growth_while_an_existing_member_is_unhealthy");
+    deployment.containerIsHealthy(&existing[2]);
+    suite.expect(deployment.nShardGroups == 2 && deployment.nTargetBase == 6 && deployment.deployingNewShardGroup &&
+                     deployment.waitingOnContainers.size() + deployment.toSchedule.size() == 3,
+                 "stateful_horizontal_autoscale_admits_the_held_step_once_every_member_is_healthy");
+
+    // Growth requested twice more while group 1 is unhealthy yields no group.
+    deployment.dispatchTimeout(&autoscalePacket);
+    deployment.dispatchTimeout(&autoscalePacket);
+    suite.expect(deployment.nShardGroups == 2 && deployment.nTargetBase == 6 &&
+                     deployment.waitingOnContainers.size() + deployment.toSchedule.size() == 3 &&
+                     deployment.deferredStatefulTargetShardGroups == 3 &&
+                     heldReported("shard group 1 is taking over its shard with 0 of 3 members healthy"),
+                 "stateful_horizontal_autoscale_adds_one_group_while_the_new_group_is_unhealthy");
+
+    Vector<ContainerView *> groupOne;
+    for (auto *container : deployment.containers)
+      if (container->shardGroup == 1) groupOne.push_back(container);
+    suite.expect(groupOne.size() == 3, "stateful_horizontal_autoscale_one_group_constructed_three_members");
+    for (auto *container : groupOne) deployment.containerIsHealthy(container);
+    suite.expect(deployment.nShardGroups == 2 && deployment.deployingNewShardGroup,
+                 "stateful_horizontal_autoscale_waits_for_the_new_group_handoff");
+    ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
+    TimeoutPacket handoffPacket = {}; handoffPacket.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+    deployment.dispatchTimeout(&handoffPacket);
+    suite.expect(deployment.nShardGroups == 3 && deployment.nTargetBase == 9 && deployment.deployingNewShardGroup &&
+                     deployment.statefulShardGrowthHeldSinceMs == 0,
+                 "stateful_horizontal_autoscale_admits_the_next_group_after_the_new_group_is_healthy");
+
+    ProdigyDeploymentTargetTestAccess::cancelShardHandoffTimeout(deployment);
+    Vector<ContainerView *> created;
+    for (auto *container : deployment.containers)
+      if (container != &existing[0] && container != &existing[1] && container != &existing[2])
+        created.push_back(container);
+    for (auto *container : created)
+    {
+      deployment.waitingOnContainers.erase(container);
+      deployment.containers.erase(container);
+      while (deployment.containersByShardGroup.eraseEntry(container->shardGroup, container)) {}
+      if (container->machine) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+      delete container;
+    }
+    deployment.toSchedule.clear();
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      deployment.containers.erase(&existing[index]);
+      while (deployment.containersByShardGroup.eraseEntry(existing[index].shardGroup, &existing[index])) {}
+      machines[index].removeContainerIndexEntry(existing[index].deploymentID, &existing[index]);
+      brain.containers.erase(existing[index].uuid);
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    thisBrain = savedBrain;
 }
 
 static void testPendingCreateMarkerGenerationOwnership(TestSuite& suite)
@@ -6741,6 +6875,7 @@ int main(void)
     testStatefulHorizontalAutoscaleDispatch(suite);
     testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
     testAllSubscriberFollowsEveryAllMastersMember(suite);
+    testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
     testStatefulShardHandoffGraceSafety(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -12175,6 +12310,7 @@ int main(void)
   testFixedContainerUUIDCollisionFailsClosed(suite);
   testStatefulHorizontalAutoscaleDispatch(suite);
   testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
+  testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
   testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
   testAllSubscriberFollowsEveryAllMastersMember(suite);
   testStatefulShardHandoffGraceSafety(suite);
