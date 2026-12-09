@@ -137,9 +137,11 @@ if [[ -n "${PINGPONG_FAIL_BIN}" ]]
 then
    PINGPONG_FAIL_BIN="$(readlink -f "${PINGPONG_FAIL_BIN}" 2>/dev/null || printf '%s' "${PINGPONG_FAIL_BIN}")"
 fi
-# The build's never-ready pingpong (prodigy_pingpong_container_unready) beside
-# the main binary: it runs, but never reports healthy.
-PINGPONG_UNREADY_BIN="$(dirname "${PINGPONG_BIN}")/prodigy_pingpong_container_unready"
+# The build's never-healthy pingpong beside the main binary: it runs under
+# the member's own container identity but never reports healthy.  (The
+# isolation probe prodigy_pingpong_container_unready exits unless it runs as
+# uid 65534, so as an in-place member it crash-loops instead.)
+PINGPONG_UNREADY_BIN="$(dirname "${PINGPONG_BIN}")/prodigy_pingpong_container_never_healthy"
 target_arch="$(prodigy_dev_detect_target_arch)"
 
 tmpdir="$(mktemp -d)"

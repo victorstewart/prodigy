@@ -625,6 +625,8 @@ add_executable(prodigy_task_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/ta
 add_executable(prodigy_pingpong_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_isolation ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_unready ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
+# Runs under any container identity and never reports healthy or runtime ready.
+add_executable(prodigy_pingpong_container_never_healthy ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_alt ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_noport ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_crash ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
@@ -642,6 +644,7 @@ set(
    prodigy_pingpong_container
    prodigy_pingpong_container_isolation
    prodigy_pingpong_container_unready
+   prodigy_pingpong_container_never_healthy
    prodigy_pingpong_container_alt
    prodigy_pingpong_container_noport
    prodigy_pingpong_container_crash
@@ -1069,6 +1072,7 @@ target_compile_definitions(prodigy_mothership_unix_connect_unit PUBLIC PRODIGY_T
 target_compile_definitions(prodigy_pingpong_container PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_pingpong_container_isolation PUBLIC PRODIGY_DEBUG=1 PRODIGY_PINGPONG_REQUIRE_RUNTIME_ISOLATION=1)
 target_compile_definitions(prodigy_pingpong_container_unready PUBLIC PRODIGY_DEBUG=1 PRODIGY_PINGPONG_REQUIRE_RUNTIME_ISOLATION=1 PRODIGY_PINGPONG_SUPPRESS_READY=1 PRODIGY_PINGPONG_IGNORE_SHUTDOWN=1)
+target_compile_definitions(prodigy_pingpong_container_never_healthy PUBLIC PRODIGY_DEBUG=1 PRODIGY_PINGPONG_SUPPRESS_READY=1)
 target_compile_definitions(prodigy_pingpong_container_alt PUBLIC PRODIGY_DEBUG=1 PRODIGY_PINGPONG_DEFAULT_PORT=19091)
 target_compile_definitions(prodigy_pingpong_container_noport PUBLIC PRODIGY_DEBUG=1 PRODIGY_PINGPONG_DISABLE_SERVER=1)
 target_compile_definitions(prodigy_pingpong_container_crash PUBLIC PRODIGY_DEBUG=1 PRODIGY_PINGPONG_CRASH_ON_START=1)
@@ -1114,6 +1118,7 @@ target_compile_options(prodigy_task_probe_container PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_isolation PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_unready PUBLIC -O2)
+target_compile_options(prodigy_pingpong_container_never_healthy PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_alt PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_noport PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_crash PUBLIC -O2)
