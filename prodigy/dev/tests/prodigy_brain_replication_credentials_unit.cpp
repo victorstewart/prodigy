@@ -2066,6 +2066,35 @@ public:
     return generateLocalContainerID(fragment);
   }
 
+  bool localIngressAdmissionWithheldForTest(uint32_t containerID) const
+  {
+    return localIngressAdmissionWithheld(containerID);
+  }
+
+  Switchboard::IngressAdmission localIngressAdmissionForTest(uint32_t containerID) const
+  {
+    return localIngressAdmission(containerID);
+  }
+
+  void setIngressAdmissionRecordRootForTest(const String& root)
+  {
+    // The default root is a read-only compile-time view; replace it with an
+    // owned copy rather than writing into it.
+    String owned = {};
+    owned.assign(root);
+    ingressAdmissionRecordRoot = std::move(owned);
+  }
+
+  void restoreLocalIngressAdmissionForTest(Container *container)
+  {
+    restoreLocalIngressAdmission(container);
+  }
+
+  static bool processStartTimeForTest(pid_t pid, uint64_t& startTime)
+  {
+    return processStartTime(pid, startTime);
+  }
+
   void openLocalWhiteholesForTest(uint32_t containerID, const Vector<Whitehole>& whiteholes)
   {
     openLocalWhiteholes(containerID, whiteholes);
@@ -29581,6 +29610,251 @@ static void testContainerHealthyWaitsForTCPListeners(TestSuite& suite)
   if (refusingSocket >= 0) close(refusingSocket);
 }
 
+// This machine's Switchboard admits new public flows to one of its own
+// containers only once Neuron accepts it healthy. Its wormholes are installed
+// at launch for their egress bindings; admission is withheld until healthy and
+// withdrawn when the process fails or is stopped. (The ring consequence of
+// the verdict is covered by prodigy_switchboard_ring_publication_unit.)
+static void testLocalIngressAdmissionFollowsHealth(TestSuite& suite)
+{
+  const pid_t child = fork();
+  if (child == 0)
+  {
+    for (;;) pause();
+  }
+  int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t length = sizeof(address);
+  const bool bound = listener >= 0 && bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+      getsockname(listener, reinterpret_cast<sockaddr *>(&address), &length) == 0;
+  const uint16_t port = bound ? ntohs(address.sin_port) : 0;
+  const int pidfd = child > 0 ? int(syscall(SYS_pidfd_open, child, 0)) : -1;
+  char recordRootTemplate[] = "/tmp/prodigy-ingress-admission.XXXXXX";
+  const char *recordRoot = mkdtemp(recordRootTemplate);
+  suite.expect(child > 0 && port && pidfd >= 0 && recordRoot != nullptr, "local_ingress_admission_fixture_ready");
+  String recordPath = {};
+  auto readRecord = [&]() -> String {
+    String record = {};
+    Filesystem::openReadAtClose(-1, recordPath, record, 64);
+    return record;
+  };
+  auto writeRecord = [&](uint64_t pid, uint64_t startTime) {
+    String body = {};
+    body.snprintf<"{itoa} {itoa}\n"_ctv>(pid, startTime);
+    const int fd = open(recordPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0)
+    {
+      (void)!write(fd, body.data(), body.size());
+      close(fd);
+    }
+  };
+
+  {
+    ScopedAsyncMothershipRing scopedRing = {};
+    TestNeuron neuron = {};
+    neuron.seedBrainStreamForTest(true);
+    RingDispatcher::installMultiplexee(&neuron, &neuron);
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = &neuron;
+
+    String recordRootPath = {};
+    if (recordRoot) recordRootPath.assign(recordRoot);
+    neuron.setIngressAdmissionRecordRootForTest(recordRootPath);
+    Container *container = makeDrainedReplacementContainerForTest(neuron, uint128_t(0x5208), 0, child);
+    neuron.containers.erase(container->plan.uuid);
+    if (recordRoot)
+    {
+      String uuidText = {};
+      uuidText.assignItoa(container->plan.uuid);
+      recordPath.assign(recordRootPath);
+      recordPath.append("/"_ctv);
+      recordPath.append(uuidText);
+    }
+    container->replacementTCPDrainPublished = false;
+    container->plan.state = ContainerState::scheduled;
+    container->plan.restartOnFailure = false;
+    container->name.assign("unit-local-ingress-admission"_ctv);
+    container->pidfd = pidfd;
+    container->waitidPending = true;
+    Wormhole wormhole = {};
+    wormhole.layer4 = IPPROTO_TCP;
+    wormhole.externalPort = port;
+    wormhole.containerPort = port;
+    wormhole.deliveryAddress.v4 = htonl(INADDR_LOOPBACK);
+    wormhole.deliveryAddress.is6 = false;
+    container->plan.wormholes.push_back(wormhole);
+    const uint32_t containerID = neuron.generateLocalContainerIDForTest(container->plan.fragment);
+
+    suite.expect(neuron.localIngressAdmissionForTest(containerID) == Switchboard::IngressAdmission::undecided,
+                 "local_ingress_untracked_local_endpoint_is_undecided");
+    neuron.pushContainerForTest(container);
+    suite.expect(neuron.refreshContainerSwitchboardWormholesCallsForTest == 1 &&
+                     neuron.lastRefreshedContainerUUIDForTest == container->plan.uuid,
+                 "local_ingress_launch_installs_the_wormholes_for_their_egress_bindings");
+    suite.expect(neuron.localIngressAdmissionWithheldForTest(containerID) && container->ingressAdmittedPid != child,
+                 "local_ingress_no_admission_before_healthy");
+    neuron.ensureSwitchboardForTest();
+    Switchboard *board = neuron.switchboardForTest();
+    suite.expect(board != nullptr && board->ingressAdmission &&
+                     board->ingressAdmission(containerID) == Switchboard::IngressAdmission::withhold,
+                 "local_ingress_switchboard_consults_the_neuron_verdict");
+
+    String buffer = {};
+    neuron.containerHandler(container, buildContainerMessage(buffer, ContainerTopic::healthy));
+    suite.expect(neuron.localIngressAdmissionWithheldForTest(containerID),
+                 "local_ingress_no_admission_while_the_declared_port_refuses");
+    (void)listen(listener, 4);
+    scopedRing.runFor(prodigyContainerTCPListenerProbeIntervalMs * 3);
+    suite.expect(container->plan.state == ContainerState::healthy && container->ingressAdmittedPid == child &&
+                     !neuron.localIngressAdmissionWithheldForTest(containerID) &&
+                     board != nullptr && board->ingressAdmission(containerID) == Switchboard::IngressAdmission::admit,
+                 "local_ingress_admitted_once_healthy");
+
+    // The admission is recorded against this exact incarnation, so a
+    // restarted Neuron re-admits the retained process without a new report.
+    uint64_t childStart = 0;
+    String expectedRecord = {};
+    if (TestNeuron::processStartTimeForTest(child, childStart))
+      expectedRecord.snprintf<"{itoa} {itoa}\n"_ctv>(uint64_t(child), childStart);
+    suite.expect(childStart != 0 && readRecord().equals(expectedRecord),
+                 "local_ingress_admission_is_recorded_for_this_incarnation");
+    container->ingressAdmittedPid = -1;
+    neuron.restoreLocalIngressAdmissionForTest(container);
+    suite.expect(container->ingressAdmittedPid == child,
+                 "local_ingress_restore_readmits_the_incarnation_that_reported_healthy");
+
+    // A healthy plan.state that predates a restart must not admit the process
+    // at once: the record names another incarnation (same pid reused, or a
+    // different pid), or there is no record at all. Its SDK healthy report is
+    // one-shot and will not come again, so it is re-qualified by its declared
+    // TCP port instead. While that port refuses it stays withheld.
+    close(listener);
+    listener = -1;
+    writeRecord(uint64_t(child), childStart + 1);
+    container->ingressAdmittedPid = -1;
+    neuron.restoreLocalIngressAdmissionForTest(container);
+    suite.expect(container->plan.state == ContainerState::healthy && container->ingressAdmittedPid == -1 &&
+                     neuron.localIngressAdmissionWithheldForTest(containerID) && readRecord().size() == 0 &&
+                     container->ingressRequalifyPid == child,
+                 "local_ingress_restore_withholds_a_reused_pid_until_its_declared_port_accepts");
+    writeRecord(uint64_t(child) + 1, childStart);
+    neuron.restoreLocalIngressAdmissionForTest(container);
+    suite.expect(container->ingressAdmittedPid == -1 && neuron.localIngressAdmissionWithheldForTest(containerID) &&
+                     container->ingressRequalifyPid == child,
+                 "local_ingress_restore_withholds_another_incarnation_until_its_declared_port_accepts");
+    neuron.restoreLocalIngressAdmissionForTest(container);
+    suite.expect(container->ingressAdmittedPid == -1 && neuron.localIngressAdmissionWithheldForTest(containerID) &&
+                     container->ingressRequalifyPid == child,
+                 "local_ingress_restore_withholds_without_an_admission_record_until_its_declared_port_accepts");
+    scopedRing.runFor(prodigyContainerTCPListenerProbeIntervalMs * 3);
+    suite.expect(container->ingressAdmittedPid == -1 && neuron.localIngressAdmissionWithheldForTest(containerID) &&
+                     container->ingressRequalifyPid == child && container->tcpListenerFailureReport.size() == 0,
+                 "local_ingress_restored_process_stays_withheld_and_running_while_its_declared_port_refuses");
+    // The port accepts again: the restored process is admitted without any
+    // new healthy report, and its admission is recorded for this incarnation.
+    listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    {
+      int reuse = 1;
+      sockaddr_in relisten = {};
+      relisten.sin_family = AF_INET;
+      relisten.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      relisten.sin_port = htons(port);
+      suite.expect(listener >= 0 && setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0 &&
+                       bind(listener, reinterpret_cast<sockaddr *>(&relisten), sizeof(relisten)) == 0 &&
+                       listen(listener, 4) == 0,
+                   "local_ingress_requalify_fixture_listens_again");
+    }
+    scopedRing.runFor(prodigyContainerTCPListenerProbeIntervalMs * 3);
+    suite.expect(container->ingressAdmittedPid == child && !neuron.localIngressAdmissionWithheldForTest(containerID) &&
+                     container->ingressRequalifyPid == -1 && readRecord().equals(expectedRecord),
+                 "local_ingress_restored_process_is_requalified_once_its_declared_port_accepts");
+    // A healthy process with no declared TCP port has no listener proof to
+    // repeat; restored without a record, its healthy state stands.
+    {
+      Vector<Wormhole> declared = container->plan.wormholes;
+      container->plan.wormholes.clear();
+      (void)unlink(recordPath.c_str());
+      container->ingressAdmittedPid = -1;
+      neuron.restoreLocalIngressAdmissionForTest(container);
+      suite.expect(container->ingressAdmittedPid == child && container->ingressRequalifyPid == -1 &&
+                       readRecord().equals(expectedRecord),
+                   "local_ingress_restore_admits_a_healthy_process_with_no_tcp_port_to_prove");
+      container->plan.wormholes = declared;
+    }
+    // Nothing listens from here on, so no later probe can be satisfied by an
+    // unrelated process sharing this network namespace.
+    close(listener);
+    listener = -1;
+    suite.expect(!neuron.localIngressAdmissionWithheldForTest(containerID ^ 0x00010000u),
+                 "local_ingress_never_withholds_another_machines_endpoint");
+
+    kill(child, SIGKILL);
+    siginfo_t reaped = {};
+    (void)waitid(P_PID, id_t(child), &reaped, WEXITED);
+    container->infop = reaped;
+    // Destruction has its own tests and must not touch this host: mark it
+    // begun so the waitid owner only records the exit.
+    container->pendingDestroy = true;
+    neuron.waitContainerForTest(container);
+    container->pendingDestroy = false;
+    suite.expect(container->ingressAdmittedPid == -1 && neuron.localIngressAdmissionWithheldForTest(containerID) &&
+                     readRecord().size() == 0,
+                 "local_ingress_withdrawn_when_the_process_fails");
+    container->pid = child + 1;
+    container->plan.state = ContainerState::healthy;
+    suite.expect(neuron.localIngressAdmissionWithheldForTest(containerID),
+                 "local_ingress_a_restarted_process_waits_for_its_own_healthy");
+    writeRecord(uint64_t(child), childStart);
+    neuron.restoreLocalIngressAdmissionForTest(container);
+    suite.expect(container->ingressAdmittedPid == -1 && neuron.localIngressAdmissionWithheldForTest(containerID),
+                 "local_ingress_restore_withholds_a_restarted_process_from_a_stale_healthy_state");
+    container->pendingDestroy = true;
+    suite.expect(neuron.localIngressAdmissionForTest(containerID) == Switchboard::IngressAdmission::withhold,
+                 "local_ingress_a_container_being_destroyed_is_withheld");
+    container->pendingDestroy = false;
+    neuron.containers.erase(container->plan.uuid);
+    suite.expect(neuron.localIngressAdmissionForTest(containerID) == Switchboard::IngressAdmission::undecided,
+                 "local_ingress_an_untracked_owner_leaves_its_ring_entry_undecided");
+    container->cgroup = -1;
+    container->pidfd = -1;
+    delete container;
+
+    // A healthy container that is stopped takes no new flows.
+    Container *stopping = makeDrainedReplacementContainerForTest(neuron, uint128_t(0x5209), 0, 4244);
+    stopping->replacementTCPDrainPublished = false;
+    stopping->plan.state = ContainerState::scheduled;
+    stopping->plan.fragment = 0x22;
+    const uint32_t stoppingID = neuron.generateLocalContainerIDForTest(stopping->plan.fragment);
+    neuron.containerHandler(stopping, buildContainerMessage(buffer, ContainerTopic::healthy));
+    suite.expect(!neuron.localIngressAdmissionWithheldForTest(stoppingID), "local_ingress_admits_a_healthy_container");
+    neuron.neuronHandler(buildNeuronMessage(buffer, NeuronTopic::killContainer, stopping->plan.uuid));
+    suite.expect(stopping->ingressAdmittedPid == -1 && neuron.localIngressAdmissionWithheldForTest(stoppingID),
+                 "local_ingress_withdrawn_when_the_container_is_stopped");
+    stopping->disableKillSwitch();
+    scopedRing.runFor(10);
+    neuron.containers.erase(stopping->plan.uuid);
+    delete stopping;
+
+    RingDispatcher::eraseMultiplexee(&neuron);
+    thisNeuron = previousNeuron;
+  }
+  if (child > 0)
+  {
+    kill(child, SIGKILL);
+    siginfo_t reaped = {};
+    (void)waitid(P_PID, id_t(child), &reaped, WEXITED | WNOHANG);
+  }
+  if (pidfd >= 0) close(pidfd);
+  if (listener >= 0) close(listener);
+  if (recordRoot)
+  {
+    if (recordPath.size()) (void)unlink(recordPath.c_str());
+    (void)rmdir(recordRoot);
+  }
+}
+
 static void testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -48984,6 +49258,7 @@ int main(void)
     testReplacementTCPRetirementSuccessor(suite);
     testReplacementTCPDrainBoundsRouterWithdrawal(suite);
     testContainerHealthyWaitsForTCPListeners(suite);
+    testLocalIngressAdmissionFollowsHealth(suite);
     std::printf("GRACEFUL_DRAIN_RESULT failed_assertions=%d\n", int(suite.failed));
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -49737,6 +50012,7 @@ int main(void)
   testNeuronDrainStopsEveryStatelessApplicationWithinBound(suite);
   testNeuronDrainRetiresContainerBetweenRestarts(suite);
   testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(suite);
+  testLocalIngressAdmissionFollowsHealth(suite);
   testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(suite);
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
   testNeuronRestartsSigkilledStatefulContainerInPlace(suite);

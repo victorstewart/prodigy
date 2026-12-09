@@ -596,7 +596,44 @@ public:
   // The receipt is serialized by Neuron in its fsync'd runtime journal.  bpffs
   // holds only the predecessor/successor program pins named by operationID.
   using PrimaryBalancerHandoffReceipt = ProdigyPrimaryBalancerHandoffReceipt;
+
+  // Neuron's verdict on one of its own containers. `withhold` while that
+  // container has not proven healthy (or has failed or stopped since). Its
+  // endpoints keep their target and egress bindings, so it can reach its
+  // dependencies from launch and established flows keep their owner, but
+  // they stay out of the new-flow rings. A ring with no eligible endpoint
+  // drops new flows. `undecided` means Neuron does not track the owner yet
+  // (for example before a restore push): the endpoint keeps the membership
+  // it had in the last ring generated for its portal, so a ring rebuilt in
+  // that window neither drops an admitted entry nor admits a new one.
+  enum class IngressAdmission : uint8_t { admit, withhold, undecided };
+  std::function<IngressAdmission(uint32_t containerID)> ingressAdmission;
+
+  // Re-evaluate one container's ring eligibility after Neuron changed its
+  // verdict. Rings are republished through the ordinary reconciliation.
+  void refreshIngressAdmission(uint32_t containerID)
+  {
+    auto existing = wormholesByContainer.find(containerID);
+    if (existing == wormholesByContainer.end()) return;
+    Vector<SwitchboardPortal *> affected = {};
+    for (const auto *wormhole : existing->second)
+      if (wormhole && wormhole->portal && std::find(affected.begin(), affected.end(), wormhole->portal) == affected.end())
+        affected.push_back(wormhole->portal);
+    for (auto *portal : affected) (void)generateRingForPortal(portal);
+  }
 private:
+
+  bool wormholeAdmitsNewFlows(const switchboard_runtime::Wormhole *wormhole) const
+  {
+    if (wormhole == nullptr || wormhole->draining) return false;
+    const IngressAdmission verdict = ingressAdmission ? ingressAdmission(wormhole->containerID) : IngressAdmission::admit;
+    if (verdict != IngressAdmission::undecided) return verdict == IngressAdmission::admit;
+    const auto ring = portalRings.find(wormhole->portal);
+    if (ring == portalRings.end()) return false;
+    for (const auto& endpoint : ring->second.endpoints)
+      if (endpoint.num == wormhole->containerID) return true;
+    return false;
+  }
 
   EthDevice& eth;
   BPFProgram *bpf_router = nullptr;
@@ -2929,8 +2966,9 @@ private:
       // hash() is the machine-independent Maglev identity. Owner and routing
       // changes that keep that identity are tracked by the fingerprint.
       // Draining backends keep serving established flows but leave the ring
-      // so new TCP SYNs no longer select them.
-      if (wormhole == nullptr || wormhole->draining) continue;
+      // so new TCP SYNs no longer select them. A local container that has not
+      // proven healthy stays out the same way.
+      if (!wormholeAdmitsNewFlows(wormhole)) continue;
       endpoints.push_back({wormhole->containerID, wormhole->weight ? wormhole->weight : 1, wormhole->hash()});
       stateFingerprints.push_back(wormhole->ringStateFingerprint());
     }
@@ -3299,7 +3337,8 @@ public:
       if (!endpoint || endpoint->proto != IPPROTO_TCP) continue;
       auto *portal = endpoint->portal;
       if (!portal || std::none_of(portal->wormholes.begin(), portal->wormholes.end(), [&](const auto *candidate) {
-          return candidate && candidate->containerID != containerID && candidate->proto == IPPROTO_TCP && !candidate->draining;
+          return candidate && candidate->containerID != containerID && candidate->proto == IPPROTO_TCP &&
+              wormholeAdmitsNewFlows(candidate);
         }))
       {
         completion(false);

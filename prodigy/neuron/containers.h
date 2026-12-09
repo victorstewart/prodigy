@@ -1585,6 +1585,14 @@ public:
   // Set when the proof expired: the process is killed and its exit is a
   // non-restartable failure carrying this report.
   String tcpListenerFailureReport;
+  // The process incarnation (pid) this machine's Switchboard admits new
+  // public flows to. Set once that process is accepted healthy (or a restored
+  // live process already was); cleared when it fails or stops. Any other
+  // incarnation keeps only its egress bindings.
+  pid_t ingressAdmittedPid = -1;
+  // A restored healthy process without a matching admission record, waiting
+  // to be re-qualified by its declared TCP ports accepting again.
+  pid_t ingressRequalifyPid = -1;
   int64_t lastRestartFailureMs = 0;
   uint32_t restartFailureStreak = 0;
   bool waitidPending = false;

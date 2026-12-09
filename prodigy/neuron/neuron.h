@@ -218,6 +218,12 @@ protected:
   NeuronIaaS *iaas;
   std::unique_ptr<NeuronBGPRuntime> bgp;
   std::unique_ptr<Switchboard> switchboard;
+  // Neuron-private records of which process incarnation each local container
+  // had accepted healthy, one file per container UUID holding "pid starttime".
+  // They live on /run, outside any container's runtime directory, so a
+  // restarted Neuron can re-admit a retained process that already proved
+  // itself, while a restarted one waits for its own healthy report.
+  String ingressAdmissionRecordRoot = "/run/prodigy/ingress-admission"_ctv;
   std::unique_ptr<EthDevice> additionalIngressEth;
   std::unique_ptr<EthDevice> privateOverlayEth;
   bool privateOverlayHostRoutingReady = false;
@@ -3872,6 +3878,9 @@ protected:
       // first optional ingress asks for Switchboard. Seed it on creation so
       // boundary-router setup does not observe the default empty subnet.
       switchboard->setLocalContainerSubnet(lcsubnet6);
+      switchboard->ingressAdmission = [this](uint32_t containerID) {
+        return localIngressAdmission(containerID);
+      };
     }
 
     switchboard->setHostIngressRouter(tcx_ingress_program);
@@ -3888,6 +3897,198 @@ protected:
     containerID |= uint32_t(lcsubnet6.mpfx[0]) << 16;
     containerID |= uint32_t(fragment) << 24;
     return containerID;
+  }
+
+  // This machine's Switchboard admits new public flows to one of its own
+  // containers only while that container's current process has been accepted
+  // healthy. Its wormholes are installed at launch for their egress bindings;
+  // admission follows health. A container being destroyed is never admitted.
+  // A local endpoint whose owner this Neuron does not track (yet) is left
+  // undecided, so it keeps its current ring membership until the owner's
+  // push decides. Endpoints of other machines' containers are admitted by the
+  // Brain's publication, which follows their health.
+  Switchboard::IngressAdmission localIngressAdmission(uint32_t containerID) const
+  {
+    if (containerID == 0 || generateLocalContainerID(uint8_t(containerID >> 24)) != containerID)
+      return Switchboard::IngressAdmission::admit;
+    bool stopping = false;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || generateLocalContainerID(container->plan.fragment) != containerID) continue;
+      if (container->pendingDestroy) { stopping = true; continue; }
+      if (container->exposesNeuronSocket() == false) return Switchboard::IngressAdmission::admit;
+      return (container->pid > 0 && container->ingressAdmittedPid == container->pid) ?
+          Switchboard::IngressAdmission::admit : Switchboard::IngressAdmission::withhold;
+    }
+    return stopping ? Switchboard::IngressAdmission::withhold : Switchboard::IngressAdmission::undecided;
+  }
+
+  bool localIngressAdmissionWithheld(uint32_t containerID) const
+  {
+    return localIngressAdmission(containerID) != Switchboard::IngressAdmission::admit;
+  }
+
+  void refreshLocalIngressAdmission(Container *container)
+  {
+    if (switchboard && container) switchboard->refreshIngressAdmission(generateLocalContainerID(container->plan.fragment));
+  }
+
+  bool ingressAdmissionRecordPath(const Container *container, String& path) const
+  {
+    if (container == nullptr || container->plan.uuid == 0 || ingressAdmissionRecordRoot.size() == 0) return false;
+    String name = {};
+    name.assignItoa(container->plan.uuid);
+    path.assign(ingressAdmissionRecordRoot);
+    path.append("/"_ctv);
+    path.append(name);
+    return true;
+  }
+
+  // The boot-relative start time distinguishes this incarnation from any
+  // later process that reuses its pid.
+  static bool processStartTime(pid_t pid, uint64_t& startTime)
+  {
+    startTime = 0;
+    if (pid <= 0) return false;
+    String proc = {}, stat = {};
+    proc.snprintf<"/proc/{itoa}/stat"_ctv>(uint64_t(pid));
+    Filesystem::openReadAtClose(-1, proc, stat, 4096);
+    if (stat.empty()) return false;
+    const char *closing = strrchr(stat.c_str(), ')');
+    if (closing == nullptr || closing[1] != ' ') return false;
+    const char *cursor = closing + 2;
+    for (uint32_t field = 3; field < 22; ++field)
+    {
+      cursor = strchr(cursor, ' ');
+      if (cursor == nullptr) return false;
+      ++cursor;
+    }
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long start = strtoull(cursor, &end, 10);
+    if (errno || end == cursor || start == 0) return false;
+    startTime = uint64_t(start);
+    return true;
+  }
+
+  void clearIngressAdmissionRecord(const Container *container)
+  {
+    String path = {};
+    if (ingressAdmissionRecordPath(container, path)) (void)::unlink(path.c_str());
+  }
+
+  void persistIngressAdmissionRecord(const Container *container)
+  {
+    String path = {};
+    uint64_t startTime = 0;
+    if (!ingressAdmissionRecordPath(container, path)) return;
+    if (!processStartTime(container->pid, startTime))
+    {
+      clearIngressAdmissionRecord(container);
+      return;
+    }
+    (void)::mkdir(ingressAdmissionRecordRoot.c_str(), 0700);
+    String temporary = path;
+    temporary.append(".tmp"_ctv);
+    String body = {};
+    body.snprintf<"{itoa} {itoa}\n"_ctv>(uint64_t(container->pid), startTime);
+    const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    bool written = false;
+    if (fd >= 0)
+    {
+      written = ::write(fd, body.data(), body.size()) == ssize_t(body.size());
+      written = (::close(fd) == 0) && written;
+    }
+    if (!written || ::rename(temporary.c_str(), path.c_str()) != 0)
+    {
+      (void)::unlink(temporary.c_str());
+      clearIngressAdmissionRecord(container);
+      basics_log("neuron ingress admission record write failed uuid=%llu errno=%d\n",
+                 (unsigned long long)container->plan.uuid, errno);
+    }
+  }
+
+  // A restored container is admitted at once only when the process this
+  // Neuron now adopts is the exact incarnation that was accepted healthy
+  // before. A healthy plan.state alone is not enough: it can predate a
+  // restart. Any other healthy process is re-qualified instead
+  // (requalifyRestoredIngress).
+  void restoreLocalIngressAdmission(Container *container)
+  {
+    if (container == nullptr) return;
+    container->ingressAdmittedPid = -1;
+    container->ingressRequalifyPid = -1;
+    String path = {}, record = {};
+    if (ingressAdmissionRecordPath(container, path)) Filesystem::openReadAtClose(-1, path, record, 64);
+    uint64_t startTime = 0;
+    unsigned long long recordedPid = 0, recordedStart = 0;
+    if (container->plan.state == ContainerState::healthy && container->pid > 0 && record.size() > 0 &&
+        std::sscanf(record.c_str(), "%llu %llu", &recordedPid, &recordedStart) == 2 &&
+        recordedPid == (unsigned long long)container->pid && processStartTime(container->pid, startTime) &&
+        recordedStart == startTime)
+    {
+      container->ingressAdmittedPid = container->pid;
+      return;
+    }
+    if (record.size() > 0) clearIngressAdmissionRecord(container);
+    if (container->plan.state == ContainerState::healthy && container->pid > 0) requalifyRestoredIngress(container);
+  }
+
+  // A restored healthy process whose admission record is missing (lost, or
+  // written by no earlier Neuron) or names another incarnation cannot wait
+  // for its SDK: the healthy report is one-shot, so a live, serving process
+  // would be withheld forever. It is re-qualified by the same TCP listener
+  // proof a fresh healthy report must pass: it is admitted once each of its
+  // declared TCP container ports accepts again, and stays withheld until then.
+  // It is not failed when that takes long: its lifecycle follows its own
+  // exits, and a withheld container drops no established flow. A container
+  // without a declared TCP port has no proof to repeat; its healthy state
+  // stands.
+  void requalifyRestoredIngress(Container *container)
+  {
+    container->ingressRequalifyPid = -1;
+    if (container->pendingDestroy || container->killedOnPurpose || container->pid <= 0 ||
+        container->ingressAdmittedPid == container->pid) return;
+    uint16_t port = 0;
+    if (!ContainerManager::containerDeclaresTCPListener(container) ||
+        ContainerManager::probeContainerTCPListeners(container, port) == ContainerManager::TCPListenerProbe::accepting)
+    {
+      container->tcpListenersProvenPid = container->pid;
+      basics_log("neuron restored container re-qualified for ingress uuid=%llu deploymentID=%llu\n",
+                 (unsigned long long)container->plan.uuid, (unsigned long long)container->plan.config.deploymentID());
+      admitLocalIngress(container);
+      return;
+    }
+    container->ingressRequalifyPid = container->pid;
+    if (container->tcpListenerProbeTimer == nullptr)
+    {
+      TimeoutPacket *timer = new TimeoutPacket();
+      timer->identifier = container->plan.uuid;
+      timer->flags = uint64_t(NeuronTimeoutFlags::probeContainerTCPListeners);
+      timer->originator = this;
+      timer->setTimeoutMs(prodigyContainerTCPListenerProbeIntervalMs);
+      container->tcpListenerProbeTimer = timer;
+      Ring::queueTimeout(timer);
+    }
+  }
+
+  void admitLocalIngress(Container *container)
+  {
+    if (container == nullptr || container->pid <= 0 || container->ingressAdmittedPid == container->pid) return;
+    container->ingressRequalifyPid = -1;
+    container->ingressAdmittedPid = container->pid;
+    persistIngressAdmissionRecord(container);
+    refreshLocalIngressAdmission(container);
+  }
+
+  void withdrawLocalIngress(Container *container)
+  {
+    if (container != nullptr) container->ingressRequalifyPid = -1;
+    if (container == nullptr || container->ingressAdmittedPid < 0) return;
+    container->ingressAdmittedPid = -1;
+    clearIngressAdmissionRecord(container);
+    refreshLocalIngressAdmission(container);
   }
 
   Container *findTrackedContainerByLocalID(uint32_t containerID) const
@@ -5974,6 +6175,9 @@ public:
       resumeAfterShutdown = container->resumeAfterShutdown;
       destroyAfterWait = (killedOnPurpose || container->plan.restartOnFailure == false || nonRestartableStartupFailure);
     }
+    // An exited process serves nothing new. A restart is admitted again only
+    // once its new process is accepted healthy.
+    withdrawLocalIngress(container);
 
     // Preserve the exact waitid result for a pending Hot handoff before the
     // normal destroyed-container path releases its lifecycle owner.
@@ -6309,6 +6513,9 @@ public:
     if (container->plan.state != ContainerState::healthy)
       prodigyTraceContainerStage("neuron-healthy", container->plan.config.deploymentID(), container->plan.uuid);
     container->plan.state = ContainerState::healthy;
+    // Only now may this machine's Switchboard route new public flows to it;
+    // its egress bindings have been installed since launch.
+    admitLocalIngress(container);
     basics_log("neuron containerHealthy uuid=%llu deploymentID=%llu appID=%u\n",
                (unsigned long long)container->plan.uuid,
                (unsigned long long)container->plan.config.deploymentID(),
@@ -8343,7 +8550,9 @@ protected:
     container->assignNeuronListenerPath();
     if (container->neuronListenerPath.size() == 0) { const String report = "restored container has no neuron listener path"_ctv; reportContainerFailed(container->plan.uuid, 0, 0, report, false); ContainerManager::destroyContainer(container); return false; }
     container->setSocketPath(container->neuronListenerPath.c_str());
-    // `pushContainer` remains the sole publication owner.
+    // Only the exact incarnation that was accepted healthy keeps its ingress
+    // admission. `pushContainer` remains the sole publication owner.
+    restoreLocalIngressAdmission(container);
     pushContainer(container); noteTaskAttemptRunning(container->plan); noteContainerLaunched(containerUUID); queueRestoredStateUploadContainerWaitid(container);
     if (container->exposesNeuronSocket()) Ring::queueConnect(container);
     operation.settled = true;
@@ -9455,6 +9664,7 @@ public:
                 continue;
               }
               container->setSocketPath(container->neuronListenerPath.c_str());
+              restoreLocalIngressAdmission(container);
               pushContainer(container);
               noteTaskAttemptRunning(container->plan);
               noteContainerLaunched(container->plan.uuid);
@@ -10107,6 +10317,9 @@ public:
             }
             else
             {
+              // A stopping container takes no new public flows; established
+              // flows keep their owner until it exits.
+              withdrawLocalIngress(container);
               container->stop();
             }
           }
@@ -11627,6 +11840,13 @@ public:
           {
             Container *container = it->second;
             container->tcpListenerProbeTimer = nullptr;
+            // A restored process re-qualifying for ingress (the same timer
+            // serves both proofs; each re-arms it while it still waits).
+            if (container->ingressRequalifyPid > 0)
+            {
+              if (container->ingressRequalifyPid == container->pid) requalifyRestoredIngress(container);
+              else container->ingressRequalifyPid = -1;
+            }
             // Only the process that reported healthy, while it still runs
             // under its ordinary lifecycle, continues its proof.
             if (container->pendingDestroy == false && container->killedOnPurpose == false && container->pid > 0 &&
@@ -11711,9 +11931,14 @@ public:
     if (container->plan.wormholes.empty() == false)
     {
       // Wormhole egress bindings depend on the live container map so the
-      // local peer egress program can be discovered on the real host.
+      // local peer egress program can be discovered on the real host. Only
+      // the bindings are live at launch: new public flows reach this process
+      // once it is accepted healthy (localIngressAdmission).
       refreshContainerSwitchboardWormholes(container);
     }
+    // The same endpoints may already be installed from an earlier publication
+    // whose revision this one matches; re-evaluate their ring eligibility.
+    refreshLocalIngressAdmission(container);
 
     Ring::installFDIntoFixedFileSlot(container);
     if (container->isFixedFile == false || container->fslot < 0)
@@ -11732,6 +11957,9 @@ public:
   {
     retireInheritedEndpointProcess(container->plan.uuid);
     containers.erase(container->plan.uuid);
+    // Its endpoints may outlive it until the Brain closes them; an untracked
+    // local endpoint admits no new flows.
+    refreshLocalIngressAdmission(container);
     forgetContainerProcessIDs(container);
     pendingAdvertisementPairings.erase(container->plan.uuid);
     pendingSubscriptionPairings.erase(container->plan.uuid);

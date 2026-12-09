@@ -996,6 +996,12 @@ public:
     return board.generateRingForPortal(portal);
   }
 
+  static size_t ringEndpointCount(Switchboard& board, SwitchboardPortal *portal)
+  {
+    auto it = board.portalRings.find(portal);
+    return it == board.portalRings.end() ? size_t(-1) : it->second.endpoints.size();
+  }
+
   static uint64_t ringGeneration(Switchboard& board, SwitchboardPortal *portal)
   {
     auto it = board.portalRings.find(portal);
@@ -1914,6 +1920,92 @@ static void runIPv6EgressBindingPublication(TestSuite& suite)
                "switchboard_ipv6_egress_binding_reconciles_exact_binding_to_active_egress_owner");
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
                "switchboard_ipv6_egress_binding_drains_before_teardown");
+  SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
+}
+
+// Neuron withholds new-flow admission from its own container until that
+// container is accepted healthy, and again once it fails or stops. The
+// endpoint's egress binding is published throughout; only ring membership
+// follows the verdict, and a ring with no eligible endpoint selects nothing.
+static void runLocalIngressAdmissionFollowsNeuronVerdict(TestSuite& suite)
+{
+  TestRing ring = {};
+  BPFProgram router = {}, ingress = {};
+  EthDevice eth = {};
+  Switchboard board(eth);
+  SwitchboardRingTestAccess::installPrograms(board, router, ingress);
+  fakeKernel.reset();
+
+  constexpr uint32_t containerID = 0x03000093u;
+  using Verdict = Switchboard::IngressAdmission;
+  Verdict verdict = Verdict::withhold;
+  board.ingressAdmission = [&](uint32_t id) { return id == containerID ? verdict : Verdict::admit; };
+  auto *portal = SwitchboardRingTestAccess::addPortal(board, containerID);
+  switchboard_wormhole_egress_key key = {};
+  switchboard_wormhole_egress_binding binding = {};
+  const bool expectedEgress = SwitchboardRingTestAccess::egressKey(
+      board, containerID, uint16_t(8000 + (containerID & 0xFF)), IPPROTO_TCP, key) &&
+      switchboardBuildWormholeEgressBinding(portal->address, portal->port, IPPROTO_TCP, 1, binding);
+
+  auto settle = [&](const char *name) -> std::vector<FakeBPFKernel::Publication> {
+    bool receipt = false, receiptValue = false;
+    board.whenRingsReady(572, [&](bool ready) { receipt = true; receiptValue = ready; });
+    SwitchboardRingTestAccess::syncPeerRuntime(board, router);
+    SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
+    suite.expect(ring.runUntil([&] { return receipt; }) && receiptValue, name);
+    return fakeKernel.published();
+  };
+  auto ringSelects = [](const std::vector<FakeBPFKernel::Publication>& published, bool expected) {
+    if (published.empty()) return false;
+    for (const auto& publication : published)
+      if (!FakeBPFKernel::innerMapComplete(publication) || publication.firstEntry.hasID != expected ||
+          (expected && !FakeBPFKernel::firstEntryEquals(publication, 0x03))) return false;
+    return true;
+  };
+
+  suite.expect(SwitchboardRingTestAccess::generate(board, portal), "switchboard_withheld_endpoint_admits_portal_ring");
+  auto published = settle("switchboard_withheld_endpoint_ring_settles");
+  suite.expect(SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 0 && ringSelects(published, false),
+               "switchboard_withheld_endpoint_is_absent_from_the_new_flow_ring");
+  suite.expect(expectedEgress && fakeKernel.routingValueEquals(ingressEgressMapFD, key, binding),
+               "switchboard_withheld_endpoint_keeps_its_egress_binding_from_launch");
+
+  verdict = Verdict::admit;
+  fakeKernel.clearPublications();
+  board.refreshIngressAdmission(containerID);
+  published = settle("switchboard_admitted_endpoint_ring_settles");
+  suite.expect(SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 1 && ringSelects(published, true),
+               "switchboard_admitted_endpoint_enters_the_new_flow_ring");
+
+  // An owner Neuron does not track yet (before its restore push) is
+  // undecided: a ring rebuilt in that window keeps its admitted entry.
+  verdict = Verdict::undecided;
+  board.refreshIngressAdmission(containerID);
+  suite.expect(SwitchboardRingTestAccess::generate(board, portal),
+               "switchboard_undecided_admitted_endpoint_ring_regenerates");
+  (void)settle("switchboard_undecided_admitted_endpoint_ring_settles");
+  suite.expect(SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 1,
+               "switchboard_undecided_endpoint_keeps_its_admitted_ring_entry");
+
+  verdict = Verdict::withhold;
+  fakeKernel.clearPublications();
+  board.refreshIngressAdmission(containerID);
+  published = settle("switchboard_withdrawn_endpoint_ring_settles");
+  suite.expect(SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 0 && ringSelects(published, false) &&
+                   fakeKernel.routingValueEquals(ingressEgressMapFD, key, binding),
+               "switchboard_withdrawn_endpoint_leaves_the_ring_and_keeps_its_egress_binding");
+
+  // ...and never admits an endpoint that was not admitted before.
+  verdict = Verdict::undecided;
+  board.refreshIngressAdmission(containerID);
+  suite.expect(SwitchboardRingTestAccess::generate(board, portal),
+               "switchboard_undecided_withheld_endpoint_ring_regenerates");
+  (void)settle("switchboard_undecided_withheld_endpoint_ring_settles");
+  suite.expect(SwitchboardRingTestAccess::ringEndpointCount(board, portal) == 0,
+               "switchboard_undecided_endpoint_is_not_admitted_without_a_verdict");
+
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "switchboard_withheld_endpoint_drains_before_teardown");
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 }
 
@@ -2952,6 +3044,7 @@ int main()
   runNonQuicBalancerOptionalEgressMaps(suite);
   runIPv4SharedOwnerPublication(suite);
   runIPv6EgressBindingPublication(suite);
+  runLocalIngressAdmissionFollowsNeuronVerdict(suite);
   runPortalIdentityIgnoresPadding(suite);
   runPortalMetadataPublication(suite);
   runNonQuicRoutingFanoutRequestDeferral(suite);
