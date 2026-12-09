@@ -753,6 +753,51 @@ static inline bool prodigyWormholeRuntimeTargetMachine(const Machine *machine)
          machine->state != MachineState::decommissioning;
 }
 
+// A replacement drain stops its source only once no live router can admit a
+// new flow to it. Brain classifies each machine it publishes routes to:
+enum class ReplacementTCPRouterStep : uint8_t
+{
+  // Withdrawal confirmed on the router's current control stream.
+  withdrawn,
+  // No longer a routing target: failed or decommissioning machines are fenced
+  // (hard-rebooted or drained) by Brain's machine liveness logic first.
+  gone,
+  // Dead or partitioned: Brain cannot reach it. Its liveness logic (soft
+  // watchdog, hard reboot, hardware failure) either brings it back on a fresh
+  // control stream or declares it gone, so wait for that verdict.
+  awaitEviction,
+  // Live, with the withdrawal still in flight or in its bounded retries.
+  awaitReceipt,
+  // Live, and its current control stream has not carried the withdrawal.
+  republish,
+  // Live but still unconfirmed at the bound. Renew its control stream: a new
+  // stream starts with a Switchboard reset that closes the source's routes
+  // (a draining source is never retained across one) before the replay of the
+  // withdrawal, so the router confirms, rejects into a closed state, or drops
+  // out to the liveness logic above.
+  renewStream
+};
+
+struct ReplacementTCPRouterObservation
+{
+  bool target = false;
+  bool streamActive = false;
+  bool confirmedOnStream = false;
+  bool publicationOutstanding = false;
+  bool renewedThisStream = false;
+  bool boundExpired = false;
+};
+
+static inline ReplacementTCPRouterStep prodigyReplacementTCPRouterStep(const ReplacementTCPRouterObservation& router)
+{
+  if (!router.target) return ReplacementTCPRouterStep::gone;
+  if (!router.streamActive) return ReplacementTCPRouterStep::awaitEviction;
+  if (router.confirmedOnStream) return ReplacementTCPRouterStep::withdrawn;
+  if (router.boundExpired && !router.renewedThisStream) return ReplacementTCPRouterStep::renewStream;
+  if (router.publicationOutstanding) return ReplacementTCPRouterStep::awaitReceipt;
+  return ReplacementTCPRouterStep::republish;
+}
+
 static inline bool prodigyQueueSwitchboardWormholeOperation(Machine *machine,
                                                             ContainerView *container,
                                                             const SwitchboardWormholeOperation& operation)
@@ -1101,6 +1146,8 @@ inline void BrainBase::sendNeuronOpenSwitchboardWormholes(ContainerView *contain
     if (!sameRevision)
     {
       container->replacementTCPRouterAcks.clear();
+      container->replacementTCPRouterRenewals.clear();
+      container->replacementTCPDrainStartedAtMs = 0;
       container->replacementTCPStopGeneration = 0;
       container->replacementTCPStopSent = false;
     }
@@ -1968,6 +2015,11 @@ public:
   constexpr static int64_t certificateLifecycleMaxJitterMs = 15 * 60 * 1000;
   constexpr static int64_t credentialDeltaAckTimeoutMs = 5 * 60 * 1000;
   constexpr static uint64_t wormholeRuntimeAckTimeoutMs = 30'000;
+  // How long a live router may leave a replacement drain's withdrawal
+  // unconfirmed before Brain renews its control stream. One full
+  // acknowledgement window plus its bounded retries; a healthy router
+  // confirms within milliseconds.
+  constexpr static int64_t replacementTCPRouterWithdrawalTimeoutMs = 2 * int64_t(wormholeRuntimeAckTimeoutMs);
   constexpr static int64_t publicTlsCertbotTimeoutMs = 60 * 60 * 1000;
   constexpr static int64_t publicTlsACMEAccountContactTimeoutMs = 10 * 60 * 1000;
   constexpr static int64_t publicTlsACMEAccountContactBaseRetryDelayMs = 60 * 1000;
@@ -14597,6 +14649,8 @@ public:
     container->runtime_storageMB = state.runtimeStorageMB;
     container->replacementTCPDrain = replicatedDesired.replacementTCPDrain;
     container->replacementTCPRouterAcks.clear();
+    container->replacementTCPRouterRenewals.clear();
+    container->replacementTCPDrainStartedAtMs = 0;
     container->replacementTCPStopSent = false;
     if (replicatedDesired.replacementTCPDrain)
     {
@@ -55022,30 +55076,76 @@ public:
     return sawTCP;
   }
 
+  // Close a router's control stream so its Neuron reconnects on a fresh one.
+  virtual void renewNeuronControlStream(Machine *machine)
+  {
+    if (machine) queueCloseIfActive(&machine->neuron);
+  }
+
   void driveReplacementTCPRetirement(ContainerView *source)
   {
     if (!isActiveMaster() || recoveringPersistedNeuronInventory ||
         !containerRetirementAuthorityAcknowledged() || !replacementTCPHasSuccessor(source) ||
-        !neuronControlStreamActive(source->machine) || !source->wormholeRuntimePendingMachines.empty() ||
-        !source->wormholeRuntimeFailedMachines.empty() || !source->wormholeRuntimeFailure.empty()) return;
-    bool sawOwner = false;
+        !neuronControlStreamActive(source->machine)) return;
+    const int64_t now = Time::msSinceBoot();
+    if (source->replacementTCPDrainStartedAtMs == 0) source->replacementTCPDrainStartedAtMs = now;
+    bool sawOwner = false, waiting = false, republish = false;
     for (Machine *machine : machines)
     {
-      if (!prodigyWormholeRuntimeTargetMachine(machine)) continue;
-      if (!neuronControlStreamActive(machine)) return;
-      auto ack = source->replacementTCPRouterAcks.find(machine->fragment);
-      if (ack == source->replacementTCPRouterAcks.end() || ack->second != machine->neuron.ioGeneration)
+      ReplacementTCPRouterObservation router = {};
+      router.target = prodigyWormholeRuntimeTargetMachine(machine);
+      router.streamActive = router.target && neuronControlStreamActive(machine);
+      const uint64_t generation = router.target ? machine->neuron.ioGeneration : 0;
+      if (router.target)
       {
-        // New router, control-stream reconnect, or promoted Brain. Reuse the
-        // revision-bound publication barrier before issuing a fresh stop.
-        source->replacementTCPStopSent = false;
-        sendNeuronOpenSwitchboardWormholes(source, source->wormholes);
-        return;
+        const auto ack = source->replacementTCPRouterAcks.find(machine->fragment);
+        router.confirmedOnStream = ack != source->replacementTCPRouterAcks.end() && ack->second == generation;
+        router.publicationOutstanding = source->wormholeRuntimePendingMachines.contains(machine->fragment) ||
+                                        source->wormholeRuntimeFailedMachines.contains(machine->fragment);
+        int64_t since = source->replacementTCPDrainStartedAtMs;
+        const auto renewal = source->replacementTCPRouterRenewals.find(machine->fragment);
+        if (renewal != source->replacementTCPRouterRenewals.end())
+        {
+          router.renewedThisStream = renewal->second.generation == generation;
+          since = std::max(since, renewal->second.atMs);
+        }
+        router.boundExpired = now - since >= replacementTCPRouterWithdrawalTimeoutMs;
       }
-      sawOwner |= machine == source->machine;
+      switch (prodigyReplacementTCPRouterStep(router))
+      {
+        case ReplacementTCPRouterStep::gone:
+          break;
+        case ReplacementTCPRouterStep::withdrawn:
+          sawOwner |= machine == source->machine;
+          break;
+        case ReplacementTCPRouterStep::awaitEviction:
+        case ReplacementTCPRouterStep::awaitReceipt:
+          waiting = true;
+          break;
+        case ReplacementTCPRouterStep::republish:
+          waiting = republish = true;
+          break;
+        case ReplacementTCPRouterStep::renewStream:
+          waiting = true;
+          source->replacementTCPRouterRenewals.insert_or_assign(machine->fragment,
+              ContainerView::ReplacementTCPRouterRenewal{generation, now});
+          basics_log("brain replacement TCP drain router withdrawal timed out containerUUID=%llu deploymentID=%llu "
+                     "routerFragment=%u ioGeneration=%llu: renewing its control stream\n",
+                     (unsigned long long)source->uuid, (unsigned long long)source->deploymentID,
+                     machine->fragment, (unsigned long long)generation);
+          renewNeuronControlStream(machine);
+          break;
+      }
     }
-    if (!sawOwner) return;
-    const int64_t now = Time::msSinceBoot();
+    if (republish && source->wormholeRuntimePendingMachines.empty() && source->wormholeRuntimeFailedMachines.empty())
+    {
+      // New router, control-stream reconnect, or promoted Brain. Reuse the
+      // revision-bound publication barrier before issuing a fresh stop.
+      source->replacementTCPStopSent = false;
+      sendNeuronOpenSwitchboardWormholes(source, source->wormholes);
+      return;
+    }
+    if (waiting || !sawOwner) return;
     const uint64_t generation = source->machine->neuron.ioGeneration;
     if (source->replacementTCPStopSent && source->replacementTCPStopGeneration == generation &&
         now - source->replacementTCPStopSentAtMs < 5000) return;
@@ -56296,7 +56396,15 @@ public:
             container->wormholeRuntimePendingMachines.erase(machineFragment);
             if (container->replacementTCPDrain)
             {
-              if (operation.status == SwitchboardWormholeOperationStatus::applied)
+              // A rejection on a stream that replaced one Brain renewed for
+              // this drain also withdraws: that stream began with a reset
+              // that closed the source's routes, and the rejected replay
+              // rolled back to that closed state.
+              const auto renewal = container->replacementTCPRouterRenewals.find(machineFragment);
+              if (operation.status == SwitchboardWormholeOperationStatus::applied ||
+                  (operation.status == SwitchboardWormholeOperationStatus::rejected &&
+                   renewal != container->replacementTCPRouterRenewals.end() &&
+                   renewal->second.generation != neuron->ioGeneration))
                 container->replacementTCPRouterAcks.insert_or_assign(machineFragment, neuron->ioGeneration);
               else
                 container->replacementTCPRouterAcks.erase(machineFragment);

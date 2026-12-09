@@ -90,6 +90,15 @@ public:
   // Restored from the revision-bound desired bytes, never from a terminal ACK.
   uint64_t replacementTCPDrain = 0;
   bytell_hash_map<uint32_t, uint64_t> replacementTCPRouterAcks;
+  // Brain-local: when this Brain first drove the drain, and which router
+  // control streams it renewed after the withdrawal bound, and when.
+  struct ReplacementTCPRouterRenewal
+  {
+    uint64_t generation = 0;
+    int64_t atMs = 0;
+  };
+  int64_t replacementTCPDrainStartedAtMs = 0;
+  bytell_hash_map<uint32_t, ReplacementTCPRouterRenewal> replacementTCPRouterRenewals;
   uint64_t replacementTCPStopGeneration = 0;
   int64_t replacementTCPStopSentAtMs = 0;
   bool replacementTCPStopSent = false;

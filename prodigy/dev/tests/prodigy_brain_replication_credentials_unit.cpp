@@ -194,6 +194,15 @@ public:
     }
   }
 
+  bool captureNeuronControlRenewals = false;
+  Vector<uint32_t> renewedNeuronControlFragments = {};
+
+  void renewNeuronControlStream(Machine *machine) override
+  {
+    if (!captureNeuronControlRenewals) return Brain::renewNeuronControlStream(machine);
+    if (machine) renewedNeuronControlFragments.push_back(machine->fragment);
+  }
+
   void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, const String& message) override
   {
     (void)deployment;
@@ -47589,6 +47598,7 @@ int main(void)
     testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(suite);
     testReplacementTCPDrainAppliesToEveryApplication(suite);
     testReplacementTCPRetirementSuccessor(suite);
+    testReplacementTCPDrainBoundsRouterWithdrawal(suite);
     std::printf("GRACEFUL_DRAIN_RESULT failed_assertions=%d\n", int(suite.failed));
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }

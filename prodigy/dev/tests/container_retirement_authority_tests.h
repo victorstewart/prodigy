@@ -643,3 +643,170 @@ static void testReplacementTCPRetirementSuccessor(TestSuite& suite)
   owner.next = successor.previous = nullptr;
   machine.neuron.fslot = -1;
 }
+
+static bool replacementTCPStopQueuedForTest(Machine& machine, uint128_t sourceUUID)
+{
+  bool found = false;
+  forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+    if (NeuronTopic(queued->topic) != NeuronTopic::stopDrainedReplacement) return;
+    uint8_t *args = queued->args;
+    uint128_t uuid = 0;
+    Message::extractArg<ArgumentNature::fixed>(args, uuid);
+    found = found || uuid == sourceUUID;
+  });
+  return found;
+}
+
+// A router that never confirms a drain's withdrawal must not hold the rollout
+// forever, and no live router may still admit new flows to the source when it
+// is stopped.
+static void testReplacementTCPDrainBoundsRouterWithdrawal(TestSuite& suite)
+{
+  TransportCredentialCohortTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.ignited = true;
+  brain.nBrains = 1;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.brainConfig.datacenterFragment = 1;
+  brain.captureNeuronControlRenewals = true;
+  TestNeuron self = {};
+  self.uuid = uint128_t(0x5A10);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &self;
+  ClusterMachine selfMember = {};
+  selfMember.uuid = self.uuid;
+  selfMember.isBrain = true;
+  brain.authoritativeTopology.machines.push_back(selfMember);
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+  suite.require(brain.isActiveMaster() && brain.containerRetirementAuthorityAcknowledged(),
+                "drain_router_bound_fixture_has_current_authority");
+
+  ScopedFreshRing ring = {};
+  Machine owner = {}, router = {};
+  owner.uuid = uint128_t(0x5A11);
+  owner.fragment = 0x5A1u;
+  router.uuid = uint128_t(0x5A12);
+  router.fragment = 0x5A2u;
+  uint16_t slot = 40;
+  for (Machine *machine : {&owner, &router})
+  {
+    machine->state = MachineState::healthy;
+    machine->runtimeReady = true;
+    machine->neuron.machine = machine;
+    machine->neuron.connected = true;
+    machine->neuron.isFixedFile = true;
+    machine->neuron.fslot = slot++;
+    // Keep frames in wBuffer; the fake fixed-file slots never see I/O.
+    machine->neuron.pendingSend = true;
+    brain.machines.insert(machine);
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+  }
+  owner.neuron.ioGeneration = 11;
+  router.neuron.ioGeneration = 21;
+
+  ApplicationDeployment retiring = {}, successor = {};
+  retiring.plan = replacementTCPRetirementPlan(replacementTCPDrainApplicationID, 1);
+  successor.plan = replacementTCPRetirementPlan(replacementTCPDrainApplicationID, 2);
+  retiring.plan.wormholes[0].externalAddress = IPAddress("198.18.0.2", false);
+  successor.plan.wormholes = retiring.plan.wormholes;
+  retiring.state = DeploymentState::decommissioning;
+  retiring.next = &successor;
+  successor.previous = &retiring;
+  ContainerView source = {}, member = {};
+  source.uuid = uint128_t(0x5A21);
+  member.uuid = uint128_t(0x5A22);
+  source.machine = member.machine = &owner;
+  source.fragment = 7;
+  member.fragment = 8;
+  source.applicationID = member.applicationID = replacementTCPDrainApplicationID;
+  source.deploymentID = retiring.plan.config.deploymentID();
+  member.deploymentID = successor.plan.config.deploymentID();
+  source.state = member.state = ContainerState::healthy;
+  member.runtimeReady = true;
+  source.replacementTCPDrain = source.destructionWaiterDeploymentID = member.deploymentID;
+  source.wormholes = member.wormholes = retiring.plan.wormholes;
+  source.wormholeRuntimeRevision.assign("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"_ctv);
+  retiring.containers.insert(&source);
+  successor.containers.insert(&member);
+  brain.deployments.emplace(source.deploymentID, &retiring);
+  brain.deployments.emplace(member.deploymentID, &successor);
+  brain.containers.insert_or_assign(source.uuid, &source);
+  brain.containers.insert_or_assign(member.uuid, &member);
+  suite.require(brain.replacementTCPHasSuccessor(&source), "drain_router_bound_fixture_has_a_covering_successor");
+
+  const auto deliverReceipt = [&](SwitchboardWormholeOperationStatus status) {
+    source.wormholeRuntimePendingMachines.insert(router.fragment);
+    source.wormholeRuntimeFailedMachines.erase(router.fragment);
+    source.wormholeRuntimePendingIOGenerations.insert_or_assign(router.fragment, router.neuron.ioGeneration);
+    String inbound = {};
+    brain.neuronHandler(&router.neuron, buildNeuronSwitchboardWormholeAcknowledgement(
+        inbound, source.generateContainerID(), source.wormholeRuntimeRevision, status, router.neuron.ioGeneration));
+  };
+  const auto resetStop = [&] {
+    owner.neuron.wBuffer.clear();
+    source.replacementTCPStopSent = false;
+  };
+
+  // The owner withdrew; the live router rejected the withdrawal on its
+  // current stream, which leaves its earlier, admitting state in place.
+  source.replacementTCPRouterAcks.insert_or_assign(owner.fragment, owner.neuron.ioGeneration);
+  source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - 1'000;
+  deliverReceipt(SwitchboardWormholeOperationStatus::rejected);
+  suite.expect(!source.replacementTCPRouterAcks.contains(router.fragment) &&
+                   source.wormholeRuntimeFailedMachines.contains(router.fragment),
+               "drain_does_not_count_a_rejection_on_an_unrenewed_stream_as_withdrawn");
+  brain.driveReplacementTCPRetirement(&source);
+  suite.expect(!replacementTCPStopQueuedForTest(owner, source.uuid) && brain.renewedNeuronControlFragments.empty(),
+               "drain_holds_source_while_a_live_router_has_not_withdrawn");
+
+  // At the bound Brain renews that router's control stream, once per stream.
+  source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - Brain::replacementTCPRouterWithdrawalTimeoutMs - 1;
+  brain.driveReplacementTCPRetirement(&source);
+  brain.driveReplacementTCPRetirement(&source);
+  suite.expect(brain.renewedNeuronControlFragments.size() == 1 &&
+                   brain.renewedNeuronControlFragments[0] == router.fragment,
+               "drain_renews_a_live_router_still_unconfirmed_at_the_bound_once");
+  suite.expect(!replacementTCPStopQueuedForTest(owner, source.uuid),
+               "drain_does_not_stop_source_when_it_renews_a_router");
+
+  // The router's fresh stream began with a reset that closed the source's
+  // routes; its rejected replay therefore leaves nothing admitting.
+  router.neuron.ioGeneration = 22;
+  deliverReceipt(SwitchboardWormholeOperationStatus::rejected);
+  suite.expect(source.replacementTCPRouterAcks.contains(router.fragment) &&
+                   source.replacementTCPRouterAcks[router.fragment] == 22,
+               "drain_counts_a_rejection_on_a_renewed_stream_as_withdrawn");
+  brain.driveReplacementTCPRetirement(&source);
+  suite.expect(replacementTCPStopQueuedForTest(owner, source.uuid),
+               "drain_stops_source_once_every_live_router_has_withdrawn");
+
+  // Dead or partitioned: never stop past an unreachable router, however late,
+  // until Brain's liveness logic declares it gone.
+  resetStop();
+  source.replacementTCPRouterAcks.erase(router.fragment);
+  router.neuron.connected = false;
+  source.replacementTCPDrainStartedAtMs = Time::msSinceBoot() - 10 * Brain::replacementTCPRouterWithdrawalTimeoutMs;
+  brain.driveReplacementTCPRetirement(&source);
+  suite.expect(!replacementTCPStopQueuedForTest(owner, source.uuid) && brain.renewedNeuronControlFragments.size() == 1,
+               "drain_waits_for_the_liveness_verdict_on_an_unreachable_router");
+  router.state = MachineState::hardwareFailure;
+  brain.driveReplacementTCPRetirement(&source);
+  suite.expect(replacementTCPStopQueuedForTest(owner, source.uuid),
+               "drain_proceeds_once_an_unreachable_router_is_evicted");
+
+  brain.deployments.clear();
+  brain.containers.clear();
+  brain.machines.clear();
+  brain.machinesByUUID.clear();
+  retiring.containers.clear();
+  successor.containers.clear();
+  retiring.next = successor.previous = nullptr;
+  owner.neuron.fslot = router.neuron.fslot = -1;
+  owner.neuron.connected = router.neuron.connected = false;
+  thisBrain = previousBrain;
+  thisNeuron = previousNeuron;
+}
