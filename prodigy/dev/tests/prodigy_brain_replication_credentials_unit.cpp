@@ -12298,6 +12298,22 @@ static void testSwitchboardStateSyncReplaysWhiteholes(TestSuite& suite)
   suite.expect(baselineSawReset && baselineSawRuntimeEnvironment && !baselineSawContainerRoute,
                "switchboard_baseline_sync_defers_container_routes_until_inventory_acceptance");
   workerMachine.neuron.wBuffer.clear();
+  // An inventory refresh on the same stream replays without a second reset,
+  // which would close live wormholes until the replay reopened them.
+  brain.sendNeuronSwitchboardStateSync(&workerMachine);
+  uint32_t sameStreamResets = 0;
+  bool sameStreamSawWhiteholes = false;
+  forEachMessageInBuffer(workerMachine.neuron.wBuffer, [&](Message *queued) {
+    sameStreamResets += NeuronTopic(queued->topic) == NeuronTopic::resetSwitchboardState;
+    sameStreamSawWhiteholes = sameStreamSawWhiteholes ||
+        NeuronTopic(queued->topic) == NeuronTopic::openSwitchboardWhiteholes;
+  });
+  suite.expect(sameStreamResets == 0 && sameStreamSawWhiteholes,
+               "switchboard_state_sync_on_a_reset_stream_replays_without_another_reset");
+
+  // A new control stream starts from an unknown Neuron state and resets again.
+  workerMachine.neuron.wBuffer.clear();
+  workerMachine.neuron.ioGeneration += 1;
   brain.sendNeuronSwitchboardStateSync(&workerMachine);
 
   bool workerSawOpenWhiteholes = false;

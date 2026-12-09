@@ -930,13 +930,21 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
     if (!snapshot.owners.empty() && snapshot.owners.size() <= SwitchboardLocalWormholeSnapshot::maximumOwners &&
         !BitseryEngine::serialize(localWormholeProof, snapshot)) localWormholeProof.clear();
   }
-  if (!workerResetApplied)
+  // A reset closes the Neuron's wormholes and detaches its boundary router
+  // until the replay below reopens them. Only a stream's first sync needs it:
+  // afterwards this ordered stream carried every change, so an inventory
+  // refresh or configuration replay is idempotent and keeps traffic flowing.
+  const bool baselineEstablished = machine->switchboardBaselineEstablished &&
+      machine->switchboardBaselineIOGeneration == machine->neuron.ioGeneration;
+  if (!workerResetApplied && !baselineEstablished)
   {
     if (localWormholeProof.empty())
       Message::appendEcho(machine->neuron.wBuffer, static_cast<uint16_t>(NeuronTopic::resetSwitchboardState));
     else
       Message::construct(machine->neuron.wBuffer, NeuronTopic::resetSwitchboardState, localWormholeProof);
   }
+  machine->switchboardBaselineEstablished = true;
+  machine->switchboardBaselineIOGeneration = machine->neuron.ioGeneration;
 
   String serializedEnvironment;
   BitseryEngine::serialize(serializedEnvironment, brainConfig.runtimeEnvironment);
@@ -23212,6 +23220,8 @@ public:
         machine->switchboardStateSyncPending = false;
         machine->switchboardStateSyncReplayContainerRoutes = false;
         machine->switchboardStateSyncIOGeneration = 0;
+        machine->switchboardBaselineEstablished = false;
+        machine->switchboardBaselineIOGeneration = 0;
         // A transport close says nothing about a scheduled process: the
         // spinContainer frame may have reached Neuron and the process may be
         // live. Do not treat the machine as schedulable until its replacement

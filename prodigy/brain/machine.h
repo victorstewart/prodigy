@@ -469,6 +469,11 @@ public:
   bool switchboardStateSyncPending = false;
   bool switchboardStateSyncReplayContainerRoutes = false;
   uint64_t switchboardStateSyncIOGeneration = 0;
+  // The first state sync on a control stream resets the Neuron's Switchboard
+  // to this master's authority (or an authorized retaining equivalent). Later
+  // syncs on that stream replay idempotently and never reset again.
+  bool switchboardBaselineEstablished = false;
+  uint64_t switchboardBaselineIOGeneration = 0;
   bytell_hash_set<uint32_t> usedContainerFragments;
 
   bool containerFragmentAvailable(uint8_t fragment, const std::bitset<256>& reserved = {}) const
