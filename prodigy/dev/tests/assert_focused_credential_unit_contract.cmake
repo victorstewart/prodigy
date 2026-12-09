@@ -40,22 +40,22 @@ endif()
 file(READ "${PRODIGY_ROOT}/depos.project.cmake" _prodigy_depos_project)
 file(SHA256 "${PRODIGY_ROOT}/.depos.cmake" _prodigy_depos_interface_sha256)
 if (NOT _prodigy_depos_interface_sha256 STREQUAL
-   "a0809260842cd2b7cdc7390134f814c8ec75208fe43a13eb8b7a08ca9f35a3f8")
-   message(FATAL_ERROR "Prodigy's Depos interface must match the published 0.5.7 helper byte-for-byte.")
+   "311946a0ddf81ddcacd795201450cc9c5356f81e42698cb9d880685432444e06")
+   message(FATAL_ERROR "Prodigy's Depos interface must match the published 0.5.8 helper byte-for-byte.")
 endif()
 if (NOT _prodigy_depos_project MATCHES
-   "set\\(DEPOS_BOOTSTRAP_VERSION \"0\\.5\\.7\" CACHE STRING \"Pinned depos version used by prodigy\" FORCE\\)")
-   message(FATAL_ERROR "Prodigy must pin Depos bootstrap 0.5.7.")
+   "set\\(DEPOS_BOOTSTRAP_VERSION \"0\\.5\\.8\" CACHE STRING \"Pinned depos version used by prodigy\" FORCE\\)")
+   message(FATAL_ERROR "Prodigy must pin Depos bootstrap 0.5.8.")
 endif()
 
 file(READ "${PRODIGY_ROOT}/tools/build-evaluation.sh" _prodigy_build_evaluation)
 if (NOT _prodigy_build_evaluation MATCHES
-   "raw.githubusercontent.com/victorstewart/depos/v0\\.5\\.7/.depos.cmake")
-   message(FATAL_ERROR "build-evaluation must bootstrap Depos 0.5.7.")
+   "raw.githubusercontent.com/victorstewart/depos/v0\\.5\\.8/.depos.cmake")
+   message(FATAL_ERROR "build-evaluation must bootstrap Depos 0.5.8.")
 endif()
 if (NOT _prodigy_build_evaluation MATCHES
-   "a0809260842cd2b7cdc7390134f814c8ec75208fe43a13eb8b7a08ca9f35a3f8")
-   message(FATAL_ERROR "build-evaluation must verify the Depos 0.5.7 helper checksum.")
+   "311946a0ddf81ddcacd795201450cc9c5356f81e42698cb9d880685432444e06")
+   message(FATAL_ERROR "build-evaluation must verify the Depos 0.5.8 helper checksum.")
 endif()
 string(FIND "${_prodigy_build_evaluation}"
    [[sha256sum "${depos_interface}"]] _prodigy_existing_depos_checksum_index)

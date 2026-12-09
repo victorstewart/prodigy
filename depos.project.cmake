@@ -1,10 +1,12 @@
 # Copyright 2026 Victor Stewart
 # SPDX-License-Identifier: Apache-2.0
 
-# Depos 0.5.7 supplies the SOURCE_VARIANT parser required by the pinned Rust
+# Depos 0.5.8 supplies the SOURCE_VARIANT parser required by the pinned Rust
 # toolchain DepoFile, partitions bootstrap runtimes by host OS/architecture,
-# and propagates imported object artifacts through dependency interfaces.
-set(DEPOS_BOOTSTRAP_VERSION "0.5.7" CACHE STRING "Pinned depos version used by prodigy" FORCE)
+# propagates imported object artifacts through dependency interfaces, locks
+# shared depos roots per package, and identifies the materialization engine by
+# its bytes so identical bootstraps in different build trees share one store.
+set(DEPOS_BOOTSTRAP_VERSION "0.5.8" CACHE STRING "Pinned depos version used by prodigy" FORCE)
 
 # Basics pins its own copies of these network/crypto packages. Prodigy's
 # DepoFiles are the single source of truth for their versions, so security
