@@ -8899,11 +8899,61 @@ static void testShardGroupSeparationInPlaceWithRelocation(TestSuite& suite)
   fixture.source = nullptr;
 }
 
+// Gap 3: a successor member is lost mid-update. Every ready machine holds a
+// live predecessor, so its replacement waits for its own host to recover.
+static void testShardGroupSeparationLossDuringRollingUpdate(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, 1);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "shard_separation_loss_fixture_ready");
+  if (!fixture.ready) return;
+
+  successor->state = DeploymentState::deploying;
+  successor->nShardGroups = 1;
+  successor->nTargetBase = 3;
+  successor->nDeployedBase = 1;
+  successor->nHealthyBase = 1;
+  ContainerView *lost = new ContainerView();
+  lost->uuid = uint128_t(0x19870201);
+  lost->deploymentID = successor->plan.config.deploymentID();
+  lost->applicationID = successor->plan.config.applicationID;
+  lost->isStateful = true;
+  lost->lifetime = ApplicationLifetime::base;
+  lost->shardGroup = 0;
+  lost->fragment = 30;
+  lost->machine = &fixture.machines[3];
+  lost->state = ContainerState::healthy;
+  lost->runtimeReady = true;
+  fixture.machines[3].usedContainerFragments.insert(lost->fragment);
+  fixture.machines[3].upsertContainerIndexEntry(lost->deploymentID, lost);
+  prodigyDebitMachineScalarResources(&fixture.machines[3], successor->plan.config, 1);
+  successor->containers.insert(lost);
+  successor->containersByShardGroup.insert(0, lost);
+  successor->countPerMachine[&fixture.machines[3]] = 1;
+  successor->countPerRack[&fixture.racks[3]] = 1;
+  successor->racksByShardGroup[0].insert(&fixture.racks[3]);
+  fixture.brain.containers.insert_or_assign(lost->uuid, lost);
+  const uint128_t lostUUID = lost->uuid;
+
+  fixture.machines[3].state = MachineState::missing;
+  successor->drainMachine(&fixture.machines[3], true);
+
+  ContainerView *replacement = nullptr;
+  for (ContainerView *container : successor->containers)
+    if (container != nullptr && container->uuid != lostUUID) replacement = container;
+  suite.expect(replacement != nullptr && replacement->machine == &fixture.machines[3] &&
+                   shardGroupMachinesSeparated(fixture.machines, fixture.nMachines, {fixture.source, successor}),
+               "shard_separation_lost_successor_member_never_joins_a_live_predecessor");
+  fixture.source = nullptr;
+}
+
 static void testShardGroupMachineSeparation(TestSuite& suite)
 {
   testShardGroupSeparationHelperCountsEveryLiveMember(suite);
   testShardGroupSeparationConstructiveUpdate(suite);
   testShardGroupSeparationInPlaceWithRelocation(suite);
+  testShardGroupSeparationLossDuringRollingUpdate(suite);
 }
 
 int main(void)

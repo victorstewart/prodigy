@@ -3841,7 +3841,10 @@ private:
               continue;
             }
 
-            if (canPlaceReplicaForShardGroupOnRack(container->shardGroup, machine->rack))
+            // A confirmed-dead member no longer runs; its own replacement may
+            // take its host. A live member's replacement runs beside it first.
+            if (canPlaceReplicaForShardGroupOnRack(container->shardGroup, machine->rack) &&
+                machineHostsLiveShardGroupMember(machine, container->shardGroup, containersAreDead ? container : nullptr) == false)
             {
               ApplicationConfig schedulingConfig = resourceConfigForContainer(container);
               if (nFitOnMachine(this, machine, 1, MachineResourcesDelta {}, &schedulingConfig) > 0)
@@ -3915,7 +3918,8 @@ private:
       for (auto it = containersToRedeploy.begin(); it != containersToRedeploy.end();)
       {
         ContainerView *container = *it;
-        if (!canRecoverOnOriginalHost(container))
+        if (!canRecoverOnOriginalHost(container) ||
+            machineHostsLiveShardGroupMember(container->machine, container->shardGroup, container))
         {
           ++it;
           continue;
