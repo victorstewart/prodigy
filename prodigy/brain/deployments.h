@@ -7165,14 +7165,6 @@ private:
           }
         }
 
-        // Scalers have no bounds: a stateless base never shrinks below the
-        // plan's nBase, and growth continues until placement runs out of
-        // machines and asks for more.
-        if (plan.isStateful == false && nTargetBase < plan.stateless.nBase)
-        {
-          nTargetBase = plan.stateless.nBase;
-        }
-
         const bool baseChanged = (nTargetBase != beforeBase);
         const bool surgeChanged = (nTargetSurge != beforeSurge);
         const bool effectiveTargetChanged = (baseChanged || surgeChanged);
@@ -7212,10 +7204,6 @@ private:
                 if (!toSchedule.empty()) schedule(nullptr);
               }
             }
-          }
-          else
-          {
-            spinStateless(nullptr); // we don't need to wait on this
           }
         }
 
