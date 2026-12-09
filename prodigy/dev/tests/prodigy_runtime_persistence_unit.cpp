@@ -1890,6 +1890,94 @@ static void testBundleExecPersistsResetRuntimeCoordinator(TestSuite& suite)
   havePersistedBrainSnapshot = false;
 }
 
+// A former master prepares its exec with two ordered writes. Another local
+// mutation can still be pending when the runtime snapshot completes; the
+// writer then refuses the final local-state write synchronously. That is
+// transient capacity, not a failed exec preparation.
+static void testBundleExecRetriesLocalStateBackpressure(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "runtime_exec_local_backpressure_worker_starts");
+  if (!io) return;
+
+  std::atomic<bool> releaseCompeting = false;
+  std::atomic<uint32_t> localWrites = 0;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io,
+      [&](auto& backing, auto& request) {
+        if (request.writeSnapshot)
+        {
+          request.result.snapshotDurable = backing.saveBrainSnapshot(request.snapshot, &request.result.failure);
+          request.result.durable = request.result.snapshotDurable;
+          if (request.result.snapshotDurable)
+            request.result.bootStateDurable = backing.saveBootState(request.bootState, &request.result.failure);
+          return;
+        }
+        if (!request.writeLocalState) return;
+        // Hold the competing mutation until the exec has met its refusal.
+        if (localWrites.fetch_add(1) == 0)
+          while (!releaseCompeting.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        request.result.durable = backing.saveLocalBrainState(request.localState, &request.result.failure);
+      });
+  persistentLocalBrainState = {};
+  persistentLocalBrainState.uuid = 0xA5530001ULL;
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+  ProdigyHostControlNetwork network;
+  bool prepareCalled = false, prepareDurable = false, competingDurable = false, competingCalled = false;
+  bool sawDeferral = false, retried = false;
+  String prepareFailure = {};
+  {
+    ProdigyBrain brain(network, writer);
+    brain.brainConfig.clusterUUID = 0xA5530002ULL;
+    brain.prepareForBundleExecAsync([&](bool durable, String failure) {
+      prepareCalled = true;
+      prepareDurable = durable;
+      prepareFailure = std::move(failure);
+    });
+    const bool competingAdmitted = writer->submitLocalBrainMutation(persistentLocalBrainState,
+        [](auto&, String&) { return true; },
+        [&](auto&& result) { competingCalled = true; competingDurable = result.durable; });
+    suite.expect(competingAdmitted && !prepareCalled, "runtime_exec_local_backpressure_fixture_holds_competing_mutation");
+    ring.tickAction = [&] {
+      if (!sawDeferral && !brain.deferredPersistenceBackpressureContinuations.empty())
+      {
+        sawDeferral = true;
+        releaseCompeting = true;
+      }
+      // Release the gate on any outcome so the writer drains before teardown.
+      if (prepareCalled) releaseCompeting = true;
+      if (sawDeferral && competingCalled && !retried)
+      {
+        retried = true;
+        brain.retryDeferredPersistenceBackpressureContinuations();
+      }
+      if (prepareCalled && competingCalled) { Ring::exit = true; return; }
+      ring.armTick(1);
+    };
+    ring.armTick(1);
+    ring.armDeadline(3000);
+    Ring::start();
+    releaseCompeting = true;
+    suite.expect(!ring.timedOut && sawDeferral && retried && competingDurable && prepareCalled && prepareDurable &&
+                     prepareFailure.empty() && localWrites == 2 && writer->drainForExec(),
+                 "runtime_exec_local_state_backpressure_retries_instead_of_failing_exec");
+  }
+  writer.reset();
+  io->stop();
+  ring.drainStoppedIO();
+  io.reset();
+  (void)network.shutdown();
+  store.close();
+  persistentLocalBrainState = {};
+  persistentBootState = {};
+  persistedBrainSnapshot = {};
+  havePersistedBrainSnapshot = false;
+}
+
 static void testAuthenticatedStateUploadInventoryDiagnostics(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -3060,6 +3148,7 @@ int main(void)
       std::strcmp(only, "bundle-exec-runtime-snapshot") == 0)
   {
     testBundleExecPersistsResetRuntimeCoordinator(suite);
+    testBundleExecRetriesLocalStateBackpressure(suite);
     std::printf("BUNDLE_EXEC_RUNTIME_SNAPSHOT_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -3171,5 +3260,6 @@ int main(void)
   testNeuronTransportCredentialLifecycleProjectionDurabilityAndCandidateFence(suite);
   testPersistentMachineFragmentRegistry(suite);
   testBundleExecPersistsResetRuntimeCoordinator(suite);
+  testBundleExecRetriesLocalStateBackpressure(suite);
   return suite.failed == 0 ? 0 : 1;
 }

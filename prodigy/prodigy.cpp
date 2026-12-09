@@ -1661,6 +1661,60 @@ public:
     return true;
   }
 
+  // The final exec persistence is two ordered writes. The writer refuses one
+  // synchronously while another local mutation or a full job queue holds its
+  // capacity; nothing reached storage, so retry the same write once capacity
+  // returns (bounded, as for the bundle-exec recovery checkpoint). An admitted
+  // write that fails, or any other refusal, stays terminal.
+  bool deferBundleExecPersistence(uint32_t deferral, std::function<void()> retry)
+  {
+    if (deferral > maximumUpdateSelfPersistenceBackpressureDeferrals) return false;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    return deferPersistenceBackpressureContinuation([lifetime, retry = std::move(retry)] {
+      if (!lifetime.expired()) retry();
+    });
+  }
+
+  void persistBundleExecRuntimeSnapshot(std::shared_ptr<ExecPersistenceState> state,
+                                        std::function<void(bool, String)> finish, uint32_t deferrals)
+  {
+    persistLocalRuntimeStateWithResultAsync([this, state, finish, next = deferrals + 1](RuntimePersistenceResult result) mutable {
+      if (result == RuntimePersistenceResult::durable)
+      {
+        persistBundleExecLocalState(state, finish, 0);
+        return;
+      }
+      if (result == RuntimePersistenceResult::backpressured &&
+          deferBundleExecPersistence(next, [this, state, finish, next] {
+            persistBundleExecRuntimeSnapshot(state, finish, next);
+          })) return;
+      state->failure.assign("final runtime snapshot persistence failed"_ctv);
+      finish(false, state->failure);
+    });
+  }
+
+  void persistBundleExecLocalState(std::shared_ptr<ExecPersistenceState> state,
+                                   std::function<void(bool, String)> finish, uint32_t deferrals)
+  {
+    const ProdigyArtifactIO::Admission admission = persistentWriter
+        ? persistentWriter->submitLocalBrainMutationWithAdmission(persistentLocalBrainState,
+              [](auto&, String&) { return true; },
+              [state, finish](auto&& result) mutable {
+                state->durable = result.durable;
+                state->failure = result.failure;
+                finish(state->durable, state->failure);
+              })
+        : ProdigyArtifactIO::Admission::submissionRejected;
+    if (admission == ProdigyArtifactIO::Admission::admitted) return;
+    if ((admission == ProdigyArtifactIO::Admission::jobCapacity ||
+         admission == ProdigyArtifactIO::Admission::byteCapacity) &&
+        deferBundleExecPersistence(deferrals + 1, [this, state, finish, next = deferrals + 1] {
+          persistBundleExecLocalState(state, finish, next);
+        })) return;
+    state->failure.assign("final local state persistence admission rejected"_ctv);
+    finish(false, state->failure);
+  }
+
   void prepareForBundleExecAsync(std::function<void(bool, String)> completion) override
   {
     auto callback = std::make_shared<std::function<void(bool, String)>>(std::move(completion));
@@ -1685,31 +1739,11 @@ public:
         finish(false, execPersistence->failure);
         return;
       }
-      auto state = execPersistence;
       // The update-self continuation may have reset its phase immediately
       // before asking us to exec. Snapshot that live coordinator first: the
       // local-state mutation below only drains its own projection and cannot
       // substitute for a fresh Brain runtime receipt.
-      persistLocalRuntimeStateAsync([this, state, finish](bool snapshotDurable) mutable {
-        if (!snapshotDurable)
-        {
-          state->failure.assign("final runtime snapshot persistence failed"_ctv);
-          finish(false, state->failure);
-          return;
-        }
-        const bool admitted = persistentWriter->submitLocalBrainMutation(persistentLocalBrainState,
-            [](auto&, String&) { return true; },
-            [state, finish](auto&& result) mutable {
-              state->durable = result.durable;
-              state->failure = result.failure;
-              finish(state->durable, state->failure);
-            });
-        if (!admitted)
-        {
-          state->failure.assign("final local state persistence admission rejected"_ctv);
-          finish(false, state->failure);
-        }
-      });
+      persistBundleExecRuntimeSnapshot(execPersistence, finish, 0);
     };
 
     if (bundleExecExpectedSHA256.empty())
