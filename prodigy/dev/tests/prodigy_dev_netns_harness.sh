@@ -1273,7 +1273,7 @@ relay_probe()
 # member to answer and one requiring all but at most one.
 in_place_probe_loop()
 {
-   local stop="$1" out="$2" members="$3" sample="${2}.report" healthy any most
+   local stop="$1" out="$2" members="$3" sample="${2}.report" healthy any most all
    while [[ ! -e "${stop}" ]]
    do
       healthy=
@@ -1284,9 +1284,11 @@ in_place_probe_loop()
       fi
       any=0
       most=0
+      all=0
       relay_probe "contains:reach>=1" && any=1
       relay_probe "contains:reach>=$((members - 1))" && most=1
-      echo "$(date +%s%N) ${healthy:-none} ${any} ${most}" >>"${out}"
+      relay_probe "contains:reach>=${members}" && all=1
+      echo "$(date +%s%N) ${healthy:-none} ${any} ${most} ${all}" >>"${out}"
       sleep 0.2
    done
 }
@@ -1367,8 +1369,14 @@ in_place_assert_after()
       fi
       sleep 1
    done
-   # Let clients observe the completed rollout for a few more rounds.
-   sleep 3
+   # The rollout is complete.  Clients keep observing it: every member must
+   # stay reachable through the relay for the whole hold, so a loss that
+   # starts only after the last member was updated is caught too.
+   local completedNs hold
+   completedNs="$(date +%s%N)"
+   hold="${PRODIGY_DEV_INPLACE_HOLD_SECONDS:-60}"
+   [[ "${hold}" =~ ^[0-9]+$ ]] || fail "in-place observation: invalid PRODIGY_DEV_INPLACE_HOLD_SECONDS"
+   sleep "${hold}"
    touch "${tmpdir}/inplace-probe.stop"
    wait "${in_place_probe_pid}" 2>/dev/null || true
    [[ "${restarted}" == "${members}" ]] || fail "in-place observation: only ${restarted}/${members} members restarted in their containers"
@@ -1402,6 +1410,17 @@ in_place_assert_after()
    [[ "${mostFailures}" == 0 ]] ||
       fail "in-place observation: ${mostFailures} client probe rounds reached fewer than $((members - 1)) of ${members} members"
    echo "INPLACE_ASSERT at_most_one_member_unreachable rounds=${rounds}"
+   # Allow the last member's own reactivation to reach the relay, then require
+   # every member in every round until the hold ends.
+   local settleNs holdRounds holdFailures
+   settleNs=$((completedNs + 5000000000))
+   holdRounds="$(awk -v from="${settleNs}" '$1 >= from' "${tmpdir}/inplace-probe.log" | wc -l)"
+   holdFailures="$(awk -v from="${settleNs}" '$1 >= from && $5 != 1' "${tmpdir}/inplace-probe.log" | wc -l)"
+   echo "INPLACE_HOLD seconds=${hold} rounds=${holdRounds} relayAllFailures=${holdFailures}"
+   [[ "${hold}" -lt 10 || "${holdRounds}" -ge 5 ]] || fail "in-place observation: too few post-rollout probe rounds (${holdRounds})"
+   [[ "${holdFailures}" == 0 ]] ||
+      fail "in-place observation: ${holdFailures} of ${holdRounds} client probe rounds after the rollout reached fewer than all ${members} members"
+   echo "INPLACE_ASSERT every_member_reachable_after_rollout seconds=${hold} rounds=${holdRounds}"
    local successorDeployment
    successorDeployment="$(( (in_place_application_id << 48) | version ))"
    relay_probe "$(in_place_members_expected "${successorDeployment}")" ||

@@ -660,7 +660,7 @@ write_inplace_relay_plan "${inplace_plan_relay}"
 build_blob_with_binary "${inplace_blob_v1}" "${stateful_app_id}" "${inplace_v1}" "${PINGPONG_BIN}" "ENV PINGPONG_SERVE_STATEFUL_CLIENTS=1"
 build_blob_with_binary "${inplace_blob_v2}" "${stateful_app_id}" "${inplace_v2}" "${PINGPONG_ALT_BIN}" "ENV PINGPONG_SERVE_STATEFUL_CLIENTS=1"
 build_blob_with_binary "${inplace_blob_relay}" "${secondary_app_id}" "${inplace_relay}" "${PINGPONG_BIN}" "ENV PINGPONG_RELAY=1"
-run_harness_case "stateful_upgrade_in_place_same_containers" 360 \
+run_harness_case "stateful_upgrade_in_place_same_containers" 480 \
    --deploy-plan-json="${inplace_plan_v1}" \
    --deploy-container-zstd="${inplace_blob_v1}" \
    --deploy-relay-plan-json="${inplace_plan_relay}" \
