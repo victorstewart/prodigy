@@ -3799,7 +3799,8 @@ private:
         {
           for (auto it = spinContainerForGroups.begin(); it != spinContainerForGroups.end();)
           {
-            if (uint32_t shardGroup = *it; canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack))
+            if (uint32_t shardGroup = *it; canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack) &&
+                machineHostsLiveShardGroupMember(machine, shardGroup) == false)
             {
               ApplicationConfig schedulingConfig = statefulConstructionConfigForShardGroup(shardGroup);
               if (nFitOnMachine(this, machine, 1, MachineResourcesDelta {}, &schedulingConfig) > 0)
@@ -9038,7 +9039,10 @@ public:
       uint32_t index = 0;
       for (auto it = ticket->shardGroups.begin(); it != ticket->shardGroups.end();)
       {
-        if (uint32_t shardGroup = *it; canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack))
+        // The claim under construction counts: one new machine never takes
+        // two members of a group, even where the rack rule admits two.
+        if (uint32_t shardGroup = *it; canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack) &&
+            machineHostsLiveShardGroupMember(machine, shardGroup, nullptr, &claim) == false)
         {
           uint32_t topologyEpoch = (index < ticket->placementTopologyEpochs.size()) ? ticket->placementTopologyEpochs[index] : 0;
           ApplicationConfig schedulingConfig = statefulPlacementConfig(topologyEpoch);

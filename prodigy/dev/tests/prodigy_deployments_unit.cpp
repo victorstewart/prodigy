@@ -8948,12 +8948,119 @@ static void testShardGroupSeparationLossDuringRollingUpdate(TestSuite& suite)
   fixture.source = nullptr;
 }
 
+// Gap 5: worker-topology green bootstrap admits two members per rack. Blues
+// hold M0..M2; one spare M3 in its own rack takes exactly one green.
+static void testShardGroupSeparationGreenBootstrap(TestSuite& suite)
+{
+  {
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
+    Rack racks[4] = {};
+    Machine machines[4] = {};
+    ScopedSocketPair sockets[4] = {};
+    bool ready = true;
+    for (uint32_t index = 0; index < 4; ++index)
+    {
+      racks[index].uuid = 19'991'100 + index;
+      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+      ready = sockets[index].create(suite, "shard_separation_green_socket") &&
+          seedSchedulableMachine(brain, racks[index], machines[index], uint128_t(0x19991101 + index),
+                                 0x0a0001a0 + index, "shard-separation-green"_ctv, sockets[index]) && ready;
+    }
+    ApplicationDeployment deployment {};
+    seedCommonPlan(deployment, true);
+    deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+    deployment.state = DeploymentState::running;
+    deployment.nShardGroups = 1;
+    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    ContainerView blues[3] = {};
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      blues[index].uuid = uint128_t(0x19991201 + index);
+      blues[index].deploymentID = deployment.plan.config.deploymentID();
+      blues[index].applicationID = deployment.plan.config.applicationID;
+      blues[index].isStateful = true;
+      blues[index].shardGroup = 0;
+      blues[index].lifetime = ApplicationLifetime::base;
+      blues[index].state = ContainerState::healthy;
+      blues[index].machine = &machines[index];
+      deployment.containers.insert(&blues[index]);
+      deployment.containersByShardGroup.insert(0, &blues[index]);
+      deployment.countPerMachine[&machines[index]] = 1;
+      deployment.countPerRack[&racks[index]] = 1;
+      deployment.racksByShardGroup[0].insert(&racks[index]);
+      brain.containers.insert_or_assign(blues[index].uuid, &blues[index]);
+      machines[index].upsertContainerIndexEntry(blues[index].deploymentID, &blues[index]);
+    }
+    const bool locked = deployment.maxReplicasPerRackForShardGroup(0) == 2;
+
+    brain.servingRecoveryReady = true;
+    deployment.startStatefulWorkerTopologyUpgradeTargets();
+    uint32_t placed = 0;
+    bool onSpare = true;
+    Vector<ContainerView *> created = {};
+    for (ContainerView *container : deployment.containers)
+    {
+      if (container == &blues[0] || container == &blues[1] || container == &blues[2]) continue;
+      ++placed;
+      created.push_back(container);
+      onSpare = onSpare && container->machine == &machines[3];
+    }
+    suite.expect(ready && locked && placed == 1 && onSpare &&
+                     shardGroupMachinesSeparated(machines, 4, {&deployment}),
+                 "shard_separation_green_bootstrap_takes_one_member_per_free_machine");
+
+    // Leak the planned work and views: only the indexes the stack objects
+    // share with the brain must be released before they go out of scope.
+    (void)created;
+    deployment.toSchedule.clear();
+    brain.deployments.clear();
+    brain.containers.clear();
+    for (uint32_t index = 0; index < 4; ++index)
+    {
+      machines[index].containersByDeploymentID.clear();
+      racks[index].machines.erase(&machines[index]);
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+    }
+    thisBrain = savedBrain;
+  }
+
+  {
+    // The claim path: one new machine in a two-per-rack group takes one member.
+    ApplicationDeployment deployment {};
+    seedCommonPlan(deployment, true);
+    deployment.nShardGroups = 1;
+    deployment.armStatefulWorkerTopologyUpgrade(2, 4, 4, 512, 64);
+    Rack rack {};
+    rack.uuid = 19'991'300;
+    Machine machine {};
+    machine.slug = "shard-separation-claim"_ctv;
+    machine.rack = &rack;
+    machine.nLogicalCores_available = 32;
+    machine.memoryMB_available = 32'768;
+    machine.storageMB_available = 32'768;
+    MachineTicket ticket {};
+    ticket.deployment = &deployment;
+    for (uint32_t count = 0; count < 3; ++count) ticket.shardGroups.push_back(0);
+    const uint32_t fit = deployment.nFitOnMachineClaim(&ticket, &machine, 3);
+    suite.expect(deployment.maxReplicasPerRackForShardGroup(0) == 2 && fit == 1 && ticket.shardGroups.size() == 2,
+                 "shard_separation_claim_takes_one_member_of_a_group_per_new_machine");
+    machine.claims.clear();
+  }
+}
+
 static void testShardGroupMachineSeparation(TestSuite& suite)
 {
   testShardGroupSeparationHelperCountsEveryLiveMember(suite);
   testShardGroupSeparationConstructiveUpdate(suite);
   testShardGroupSeparationInPlaceWithRelocation(suite);
   testShardGroupSeparationLossDuringRollingUpdate(suite);
+  testShardGroupSeparationGreenBootstrap(suite);
 }
 
 int main(void)
