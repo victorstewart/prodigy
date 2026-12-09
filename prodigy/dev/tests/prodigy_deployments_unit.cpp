@@ -13275,8 +13275,8 @@ int main(void)
     plan.config.minInternetDownloadMbps = 500;
     plan.config.minInternetUploadMbps = 250;
     plan.config.maxInternetLatencyMs = 20;
-    plan.config.maxPids = 5;
     plan.config.isolatedChildMemoryMB = 64;
+    plan.config.isolatedChildCgroups = 4;
     plan.stateful.clientPrefix = 101;
     plan.stateful.siblingPrefix = 102;
     plan.stateful.cousinPrefix = 103;
@@ -13322,7 +13322,7 @@ int main(void)
     suite.expect(roundtrip.config.minInternetDownloadMbps == 500, "deployment_plan_roundtrip_preserves_min_internet_download");
     suite.expect(roundtrip.config.minInternetUploadMbps == 250, "deployment_plan_roundtrip_preserves_min_internet_upload");
     suite.expect(roundtrip.config.maxInternetLatencyMs == 20, "deployment_plan_roundtrip_preserves_max_internet_latency");
-    suite.expect(roundtrip.config.maxPids == 5, "deployment_plan_roundtrip_preserves_max_pids");
+    suite.expect(roundtrip.config.isolatedChildCgroups == 4, "deployment_plan_roundtrip_preserves_isolated_child_cgroups");
     suite.expect(roundtrip.config.isolatedChildMemoryMB == 64,
                  "deployment_plan_roundtrip_preserves_isolated_child_memory");
     suite.expect(roundtrip.config.containerBlobSHA256.equals(plan.config.containerBlobSHA256), "deployment_plan_roundtrip_preserves_container_blob_sha256");
@@ -17021,46 +17021,85 @@ int main(void)
   }
 
   {
+    // Plans never set a pid limit: every container cgroup gets the same one.
+    suite.expect(prodigyContainerRuntimeLimits.maxPids == 4096, "container_pids_max_is_fixed_at_4096");
+    constexpr auto hasMaxPids = []<typename Config>(const Config *) { return requires(Config config) { config.maxPids; }; };
+    suite.expect(!hasMaxPids(static_cast<const ApplicationConfig *>(nullptr)),
+                 "application_config_carries_isolated_child_cgroups_not_max_pids");
     ApplicationConfig config {};
-    suite.expect(config.maxPids == prodigyContainerRuntimeLimits.maxPids,
-                 "application_config_max_pids_preserves_existing_default");
-    String json = {};
-    json.assign("{\"maxPids\":5}"_ctv);
-    json.need(simdjson::SIMDJSON_PADDING);
-    simdjson::dom::parser parser;
-    simdjson::dom::element document;
-    bool parsed = false;
-    if (parser.parse(json.data(), json.size()).get(document) == simdjson::SUCCESS)
-    {
-      for (auto field : document.get_object())
-      {
-        String failure = {};
-        parsed = mothershipParseApplicationMaxPids(
-            field.value, config, "config"_ctv, &failure);
-        suite.expect(failure.empty(), "mothership_parse_max_pids_no_failure");
-      }
-    }
-    suite.expect(parsed && config.maxPids == 5,
-                 "mothership_parse_max_pids_accepts_explicit_limit");
+    suite.expect(config.isolatedChildCgroups == 0 && config.isolatedChildMemoryMB == 0 &&
+                     prodigyApplicationIsolatedChildCgroupsValid(config),
+                 "application_config_defaults_to_no_isolated_children");
+  }
 
-    String invalid = {};
-    invalid.assign("{\"maxPids\":0}"_ctv);
-    invalid.need(simdjson::SIMDJSON_PADDING);
-    if (parser.parse(invalid.data(), invalid.size()).get(document) == simdjson::SUCCESS)
+  // isolatedChildCgroups is exactly the number of isolated children: 1..max
+  // with isolatedChildMemoryMB, else 0. Mothership and Brain admission share
+  // the rule.
+  {
+    struct Case {
+      uint32_t memoryMB;
+      uint32_t cgroups;
+      bool valid;
+      const char *name;
+    };
+    const uint32_t maxChildren = prodigyContainerRuntimeLimits.maxIsolatedChildCgroups;
+    for (const Case& c : {
+             Case {0, 0, true, "isolated_child_cgroups_zero_without_memory_is_valid"},
+             Case {64, 1, true, "isolated_child_cgroups_one_with_memory_is_valid"},
+             Case {64, maxChildren, true, "isolated_child_cgroups_max_with_memory_is_valid"},
+             Case {64, 0, false, "isolated_child_cgroups_zero_with_memory_is_rejected"},
+             Case {64, maxChildren + 1, false, "isolated_child_cgroups_over_max_is_rejected"},
+             Case {0, 1, false, "isolated_child_cgroups_without_memory_is_rejected"},
+         })
     {
-      for (auto field : document.get_object())
-      {
-        String failure = {};
-        suite.expect(mothershipParseApplicationMaxPids(
-                         field.value, config, "config"_ctv, &failure) == false,
-                     "mothership_parse_max_pids_rejects_zero");
-      }
+      ApplicationConfig config {};
+      config.architecture = MachineCpuArchitecture::x86_64;
+      config.isolatedChildMemoryMB = c.memoryMB;
+      config.isolatedChildCgroups = c.cgroups;
+      String failure;
+      const bool mothershipAccepts = mothershipValidateApplicationRuntimeRequirements(config, "config"_ctv, &failure);
+      DeploymentPlan plan {};
+      plan.config = config;
+      String admission;
+      const bool brainAccepts = prodigyValidateDeploymentPlanAdmission(plan, admission);
+      suite.expect(prodigyApplicationIsolatedChildCgroupsValid(config) == c.valid &&
+                       mothershipAccepts == c.valid && brainAccepts == c.valid &&
+                       (c.valid || (failure.size() > 0 && admission.size() > 0)),
+                   c.name);
     }
   }
 
+  {
+    simdjson::dom::parser parser;
+    simdjson::dom::element document;
+    auto parseCgroups = [&](const char *text, ApplicationConfig& config, String& failure) -> bool {
+      String json(text);
+      json.need(simdjson::SIMDJSON_PADDING);
+      if (parser.parse(json.data(), json.size()).get(document) != simdjson::SUCCESS) return false;
+      bool parsed = false;
+      for (auto field : document.get_object())
+      {
+        parsed = mothershipParseApplicationIsolatedChildCgroups(field.value, config, "config"_ctv, &failure);
+      }
+      return parsed;
+    };
+    ApplicationConfig config {};
+    String failure;
+    suite.expect(parseCgroups("{\"isolatedChildCgroups\":3}", config, failure) && failure.empty() &&
+                     config.isolatedChildCgroups == 3,
+                 "mothership_parse_isolated_child_cgroups_accepts_count");
+    ApplicationConfig over {};
+    suite.expect(parseCgroups("{\"isolatedChildCgroups\":65}", over, failure) == false && failure.size() > 0 &&
+                     over.isolatedChildCgroups == 0,
+                 "mothership_parse_isolated_child_cgroups_rejects_over_max");
+    ApplicationConfig negative {};
+    suite.expect(parseCgroups("{\"isolatedChildCgroups\":-1}", negative, failure) == false,
+                 "mothership_parse_isolated_child_cgroups_rejects_negative");
+  }
+
   for (const char *text : {
-           "{\"isolatedChildMemoryMB\":64,\"maxPids\":5}",
-           "{\"maxPids\":5,\"isolatedChildMemoryMB\":64}"})
+           "{\"isolatedChildMemoryMB\":64,\"isolatedChildCgroups\":4}",
+           "{\"isolatedChildCgroups\":4,\"isolatedChildMemoryMB\":64}"})
   {
     ApplicationConfig config {};
     config.architecture = MachineCpuArchitecture::aarch64;
@@ -17076,8 +17115,8 @@ int main(void)
         String key;
         key.setInvariant(field.key.data(), field.key.size());
         String failure;
-        parsed = key.equal("maxPids"_ctv)
-                     ? mothershipParseApplicationMaxPids(
+        parsed = key.equal("isolatedChildCgroups"_ctv)
+                     ? mothershipParseApplicationIsolatedChildCgroups(
                            field.value, config, "config"_ctv, &failure)
                      : mothershipParseApplicationIsolatedChildMemoryMB(
                            field.value, config, "config"_ctv, &failure);
@@ -17091,7 +17130,7 @@ int main(void)
     suite.expect(parsed &&
                      mothershipValidateApplicationRuntimeRequirements(
                          config, "config"_ctv, &failure) &&
-                     config.maxPids == 5 && config.isolatedChildMemoryMB == 64,
+                     config.isolatedChildCgroups == 4 && config.isolatedChildMemoryMB == 64,
                  "isolated_child_config_is_field_order_independent");
   }
 

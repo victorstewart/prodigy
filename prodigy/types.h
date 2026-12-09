@@ -2569,7 +2569,7 @@ static void serialize(S&& serializer, ProdigyMachineReservedResources& resources
 class ProdigyContainerRuntimeLimits {
 public:
 
-  uint32_t maxPids = 4096;
+  uint32_t maxPids = 4096; // every container cgroup's pids.max; plans never set it
   uint32_t maxIsolatedChildMemoryMB = 1024;
   uint32_t maxIsolatedChildCgroups = 64;
   uint64_t maxCompressedBlobBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -3647,8 +3647,10 @@ public:
   }
 
   uint32_t nLogicalCores = 0;
-  uint32_t maxPids = prodigyContainerRuntimeLimits.maxPids;
   uint32_t isolatedChildMemoryMB = 0;
+  // Exactly this many isolated child cgroups exist beside the main process:
+  // between 1 and maxIsolatedChildCgroups with isolatedChildMemoryMB, else 0.
+  uint32_t isolatedChildCgroups = 0;
   ApplicationCPUMode cpuMode = ApplicationCPUMode::isolated;
   uint32_t sharedCPUMillis = 0;
   uint32_t msTilHealthy = 0; // a started process reports healthy within this, or its Neuron reports it failing health
@@ -3661,6 +3663,13 @@ public:
   uint32_t minInternetUploadMbps = 0;
   uint32_t maxInternetLatencyMs = 0;
 };
+
+static inline bool prodigyApplicationIsolatedChildCgroupsValid(const ApplicationConfig& config)
+{
+  if (config.isolatedChildMemoryMB == 0) return config.isolatedChildCgroups == 0;
+  return config.isolatedChildCgroups >= 1 &&
+         config.isolatedChildCgroups <= prodigyContainerRuntimeLimits.maxIsolatedChildCgroups;
+}
 
 static inline bool applicationUsesSharedCPUs(const ApplicationConfig& config)
 {
@@ -3756,8 +3765,8 @@ static void serialize(S&& serializer, ApplicationConfig& config)
   serializer.value4b(config.storageMB);
   serializer.value4b(config.memoryMB);
   serializer.value4b(config.nLogicalCores);
-  serializer.value4b(config.maxPids);
   serializer.value4b(config.isolatedChildMemoryMB);
+  serializer.value4b(config.isolatedChildCgroups);
   serializer.value1b(config.cpuMode);
   serializer.value4b(config.sharedCPUMillis);
   serializer.value4b(config.msTilHealthy);

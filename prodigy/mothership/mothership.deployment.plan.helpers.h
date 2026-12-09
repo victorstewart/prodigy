@@ -714,15 +714,13 @@ static inline bool mothershipValidateApplicationRuntimeRequirements(
     return false;
   }
 
-  if (config.isolatedChildMemoryMB != 0 &&
-      (config.maxPids < 2 ||
-       config.maxPids - 1 > prodigyContainerRuntimeLimits.maxIsolatedChildCgroups))
+  if (prodigyApplicationIsolatedChildCgroupsValid(config) == false)
   {
     if (failure)
     {
-      failure->snprintf<"{}.isolatedChildMemoryMB requires maxPids between 2 and {itoa}"_ctv>(
+      failure->snprintf<"{}.isolatedChildCgroups must be between 1 and {itoa} with isolatedChildMemoryMB, else 0"_ctv>(
           contextPrefix,
-          prodigyContainerRuntimeLimits.maxIsolatedChildCgroups + 1);
+          prodigyContainerRuntimeLimits.maxIsolatedChildCgroups);
     }
     return false;
   }
@@ -1176,33 +1174,6 @@ static inline bool mothershipParseApplicationCPURequest(
   return true;
 }
 
-static inline bool mothershipParseApplicationMaxPids(
-    const simdjson::dom::element& value,
-    ApplicationConfig& config,
-    const String& context,
-    String *failure = nullptr)
-{
-  uint32_t parsed = 0;
-  if (mothershipParseJSONUInt32(value, parsed, false) == false ||
-      parsed > prodigyContainerRuntimeLimits.maxPids)
-  {
-    if (failure)
-    {
-      failure->snprintf<"{}.maxPids must be between 1 and {itoa}"_ctv>(
-          context,
-          prodigyContainerRuntimeLimits.maxPids);
-    }
-    return false;
-  }
-
-  config.maxPids = parsed;
-  if (failure)
-  {
-    failure->clear();
-  }
-  return true;
-}
-
 static inline bool mothershipParseApplicationIsolatedChildMemoryMB(
     const simdjson::dom::element& value,
     ApplicationConfig& config,
@@ -1215,13 +1186,39 @@ static inline bool mothershipParseApplicationIsolatedChildMemoryMB(
   {
     if (failure)
     {
-      failure->snprintf<"{}.isolatedChildMemoryMB must be 0 or between 1 and {itoa} with maxPids >= 2"_ctv>(
+      failure->snprintf<"{}.isolatedChildMemoryMB must be 0 or between 1 and {itoa}"_ctv>(
           context,
           prodigyContainerRuntimeLimits.maxIsolatedChildMemoryMB);
     }
     return false;
   }
   config.isolatedChildMemoryMB = parsed;
+  if (failure)
+  {
+    failure->clear();
+  }
+  return true;
+}
+
+static inline bool mothershipParseApplicationIsolatedChildCgroups(
+    const simdjson::dom::element& value,
+    ApplicationConfig& config,
+    const String& context,
+    String *failure = nullptr)
+{
+  uint32_t parsed = 0;
+  if (mothershipParseJSONUInt32(value, parsed, true) == false ||
+      parsed > prodigyContainerRuntimeLimits.maxIsolatedChildCgroups)
+  {
+    if (failure)
+    {
+      failure->snprintf<"{}.isolatedChildCgroups must be 0 or between 1 and {itoa}"_ctv>(
+          context,
+          prodigyContainerRuntimeLimits.maxIsolatedChildCgroups);
+    }
+    return false;
+  }
+  config.isolatedChildCgroups = parsed;
   if (failure)
   {
     failure->clear();

@@ -11,7 +11,6 @@
     "memoryMB": 768,
     "isolateCPUs": false,
     "nLogicalCores": 0.25,
-    "maxPids": 4096,
     "isolatedChildMemoryMB": 0,
     "msTilHealthy": 30000,
     "sTilHealthcheck": 20,

@@ -79,6 +79,11 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
     failure.assign("invalid plan: stateful mesh roles must identify distinct services"_ctv);
     return false;
   }
+  if (prodigyApplicationIsolatedChildCgroupsValid(plan.config) == false)
+  {
+    failure.assign("invalid plan: isolatedChildCgroups must be between 1 and maxIsolatedChildCgroups with isolatedChildMemoryMB, else 0"_ctv);
+    return false;
+  }
   if (prodigyValidateTaskDeploymentPlan(plan, failure) == false) return false;
   if (prodigyValidateApplicationContainerPrivileges(plan, failure) == false) return false;
   if (plan.isStateful && plan.canaryCount > 0)

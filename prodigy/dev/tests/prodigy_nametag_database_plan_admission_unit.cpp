@@ -333,6 +333,33 @@ int main(void)
       suite.expect(rejects(versioned), "config_version_id_is_rejected");
     }
 
+    // Prodigy fixes every container's pids.max; a plan never names it.
+    std::string pids = truth;
+    replaceOnce(pids, "\"config\": {", "\"config\": {\n    \"maxPids\": 4096,");
+    suite.expect(pids != truth && rejects(pids), "config_max_pids_is_rejected");
+
+    // isolatedChildCgroups is 1..max with isolatedChildMemoryMB, else 0.
+    auto isolated = [&](const char *memoryMB, const char *cgroups) {
+      std::string json = truth;
+      std::string fields = std::string("\"isolatedChildMemoryMB\": ") + memoryMB + ",";
+      if (cgroups) fields += std::string("\n    \"isolatedChildCgroups\": ") + cgroups + ",";
+      replaceOnce(json, "\"isolatedChildMemoryMB\": 0,", fields);
+      return json;
+    };
+    suite.expect(rejects(isolated("64", nullptr)), "isolated_child_memory_without_cgroups_is_rejected");
+    suite.expect(rejects(isolated("64", "0")), "isolated_child_memory_with_zero_cgroups_is_rejected");
+    suite.expect(rejects(isolated("64", "65")), "isolated_child_cgroups_over_max_is_rejected");
+    suite.expect(rejects(isolated("0", "1")), "isolated_child_cgroups_without_memory_is_rejected");
+    {
+      DeploymentPlan plan = {};
+      String failure = {};
+      String admission = {};
+      const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", isolated("64", "2").c_str(), plan, failure);
+      suite.expect(parsed && plan.config.isolatedChildMemoryMB == 64 && plan.config.isolatedChildCgroups == 2 &&
+                       prodigyValidateDeploymentPlanAdmission(plan, admission),
+                   "isolated_child_cgroups_with_memory_is_admitted");
+    }
+
     // Every stateful application is durable: the memory-only flag is gone.
     for (const char *value : {"true", "false"})
     {

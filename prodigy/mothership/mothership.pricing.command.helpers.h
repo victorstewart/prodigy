@@ -366,17 +366,17 @@ static inline bool mothershipParsePricingPlanningApplicationConfigJSON(
         return false;
       }
     }
-    else if (key.equal("maxPids"_ctv))
+    else if (key.equal("isolatedChildMemoryMB"_ctv))
     {
-      if (mothershipParseApplicationMaxPids(
+      if (mothershipParseApplicationIsolatedChildMemoryMB(
               field.value, config, "applications[].config"_ctv, failure) == false)
       {
         return false;
       }
     }
-    else if (key.equal("isolatedChildMemoryMB"_ctv))
+    else if (key.equal("isolatedChildCgroups"_ctv))
     {
-      if (mothershipParseApplicationIsolatedChildMemoryMB(
+      if (mothershipParseApplicationIsolatedChildCgroups(
               field.value, config, "applications[].config"_ctv, failure) == false)
       {
         return false;

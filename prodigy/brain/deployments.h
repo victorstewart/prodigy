@@ -13097,7 +13097,8 @@ public:
         applicationUsesSharedCPUs(plan.config) != applicationUsesSharedCPUs(current) ||
         plan.config.nLogicalCores != current.nLogicalCores ||
         applicationRequestedCPUMillis(plan.config) != applicationRequestedCPUMillis(current) ||
-        plan.config.isolatedChildMemoryMB != current.isolatedChildMemoryMB)
+        plan.config.isolatedChildMemoryMB != current.isolatedChildMemoryMB ||
+        plan.config.isolatedChildCgroups != current.isolatedChildCgroups)
     {
       return false;
     }

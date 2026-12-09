@@ -582,6 +582,43 @@ int main(void)
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
     String json = {};
+    suite.expect(parseJSON("{\"architecture\":\"x86_64\",\"nLogicalCores\":2,\"memoryGB\":2,\"maxPids\":4096}", json, doc, parser), "pricing_application_config_rejects_max_pids_json");
+
+    ApplicationConfig config = {};
+    String failure = {};
+    suite.expect(mothershipParsePricingPlanningApplicationConfigJSON(doc, config, &failure) == false, "pricing_application_config_rejects_max_pids");
+    suite.expect(failure.equals("applications[].config.maxPids is not recognized"_ctv), "pricing_application_config_rejects_max_pids_as_unknown");
+  }
+
+  {
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    String json = {};
+    suite.expect(parseJSON("{\"architecture\":\"x86_64\",\"nLogicalCores\":2,\"memoryGB\":2,\"isolatedChildMemoryMB\":64,\"isolatedChildCgroups\":2}", json, doc, parser), "pricing_application_config_isolated_child_cgroups_json");
+
+    ApplicationConfig config = {};
+    String failure = {};
+    suite.expect(mothershipParsePricingPlanningApplicationConfigJSON(doc, config, &failure) &&
+                     config.isolatedChildCgroups == 2 && config.isolatedChildMemoryMB == 64,
+                 "pricing_application_config_accepts_isolated_child_cgroups");
+  }
+
+  {
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    String json = {};
+    suite.expect(parseJSON("{\"architecture\":\"x86_64\",\"nLogicalCores\":2,\"memoryGB\":2,\"isolatedChildMemoryMB\":64}", json, doc, parser), "pricing_application_config_isolated_child_memory_without_cgroups_json");
+
+    ApplicationConfig config = {};
+    String failure = {};
+    suite.expect(mothershipParsePricingPlanningApplicationConfigJSON(doc, config, &failure) == false,
+                 "pricing_application_config_rejects_isolated_child_memory_without_cgroups");
+  }
+
+  {
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    String json = {};
     suite.expect(parseJSON("{\"architecture\":\"x86_64\",\"nLogicalCores\":2,\"memoryGB\":2,\"machineResourceCriteria\":{\"minInternetDownloadMbps\":500}}", json, doc, parser), "pricing_application_config_rejects_internet_criteria_json");
 
     ApplicationConfig config = {};

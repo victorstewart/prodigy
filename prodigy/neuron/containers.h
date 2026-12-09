@@ -10651,10 +10651,9 @@ public:
   {
     String path;
     prodigyContainerCgroupSlicePath(container->name, path);
-    for (uint32_t index = 0;
-         index + 1 < container->plan.config.maxPids &&
-         container->plan.config.isolatedChildMemoryMB != 0;
-         index += 1)
+    const uint32_t isolatedChildren = std::min(container->plan.config.isolatedChildCgroups,
+                                               prodigyContainerRuntimeLimits.maxIsolatedChildCgroups);
+    for (uint32_t index = 0; index < isolatedChildren; index += 1)
     {
       String child;
       child.snprintf<"{}/isolated.{itoa}"_ctv>(path, index);
@@ -10814,10 +10813,7 @@ public:
     {
       failureReport->clear();
     }
-    if (container->plan.config.isolatedChildMemoryMB != 0 &&
-        (container->plan.config.maxPids < 2 ||
-         container->plan.config.maxPids - 1 >
-             prodigyContainerRuntimeLimits.maxIsolatedChildCgroups))
+    if (prodigyApplicationIsolatedChildCgroupsValid(container->plan.config) == false)
     {
       if (failureReport)
       {
@@ -10854,9 +10850,7 @@ public:
       }
     }
 
-    const uint32_t isolatedChildren = container->plan.config.isolatedChildMemoryMB == 0
-        ? 0
-        : container->plan.config.maxPids - 1;
+    const uint32_t isolatedChildren = container->plan.config.isolatedChildCgroups;
     auto requireCgroupSetting = [&](StringType auto&& name, StringType auto&& value) -> bool {
       const int written = Filesystem::openWriteAtClose(middirfd, name, value);
       if (prodigyCgroupWriteComplete(written, value.size()))
@@ -10938,9 +10932,9 @@ public:
       }
     }
 
-    String maxPids_string;
-    maxPids_string.assignItoa(container->plan.config.maxPids);
-    if (requireCgroupSetting("pids.max"_ctv, maxPids_string) == false)
+    String pidsMax;
+    pidsMax.assignItoa(prodigyContainerRuntimeLimits.maxPids);
+    if (requireCgroupSetting("pids.max"_ctv, pidsMax) == false)
     {
       Filesystem::close(middirfd);
       return -1;
@@ -13868,13 +13862,13 @@ public:
   static bool ensureIsolatedChildCgroupDescriptors(Container *container, String *failureReport)
   {
     const auto& config = container->plan.config;
-    if (config.isolatedChildMemoryMB == 0) return container->isolatedChildCgroups.empty();
-    if (config.maxPids < 2 || config.maxPids - 1 > prodigyContainerRuntimeLimits.maxIsolatedChildCgroups)
+    if (prodigyApplicationIsolatedChildCgroupsValid(config) == false)
     {
       if (failureReport) failureReport->assign("invalid isolated-child cgroup bounds"_ctv);
       return false;
     }
-    const uint32_t expected = config.maxPids - 1;
+    if (config.isolatedChildCgroups == 0) return container->isolatedChildCgroups.empty();
+    const uint32_t expected = config.isolatedChildCgroups;
     if (container->isolatedChildCgroups.size() == expected) return true;
     if (!container->isolatedChildCgroups.empty())
     {

@@ -5,7 +5,8 @@ foreach(REQUIRED IN ITEMS
    "static int create_cgroupv2(Container *container, String *failureReport = nullptr)"
    "requireCgroupSetting(\"cgroup.max.descendants\"_ctv, cgroupBound)"
    "requireCgroupSetting(\"cgroup.max.depth\"_ctv, \"1\"_ctv)"
-   "requireCgroupSetting(\"pids.max\"_ctv, maxPids_string)"
+   "pidsMax.assignItoa(prodigyContainerRuntimeLimits.maxPids);"
+   "requireCgroupSetting(\"pids.max\"_ctv, pidsMax)"
    "requireCgroupSetting(\"cpu.max\"_ctv, cpuMax)"
    "container->cgroup = create_cgroupv2(container, &cgroupFailure)")
    string(FIND "${CONTAINERS}" "${REQUIRED}" POSITION)

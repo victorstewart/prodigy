@@ -241,8 +241,9 @@ static inline bool prodigyContainerInPlaceUpdateAdmissible(const ContainerPlan& 
   if (requested.config.nLogicalCores != running.config.nLogicalCores ||
       applicationRequestedCPUMillis(requested.config) != applicationRequestedCPUMillis(running.config))
     return refuse("in-place update would change the container's CPU reservation");
-  if (requested.config.isolatedChildMemoryMB != running.config.isolatedChildMemoryMB)
-    return refuse("in-place update would change the container's isolated child memory");
+  if (requested.config.isolatedChildMemoryMB != running.config.isolatedChildMemoryMB ||
+      requested.config.isolatedChildCgroups != running.config.isolatedChildCgroups)
+    return refuse("in-place update would change the container's isolated child cgroups");
   if ((requested.config.storageMB == 0) != (running.config.storageMB == 0) ||
       requested.config.storageMB < running.config.storageMB)
     return refuse("in-place update would remove or shrink the member's storage");

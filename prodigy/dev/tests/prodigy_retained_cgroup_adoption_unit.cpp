@@ -213,9 +213,11 @@ static void testRetainedIsolatedChildDescriptors()
   Container owner;
   owner.cgroup = open(leaf.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
   assert(owner.cgroup >= 0);
-  owner.plan.config.maxPids = 3;
+  owner.plan.config.isolatedChildCgroups = 2;
   owner.plan.config.isolatedChildMemoryMB = 192;
   String failure;
+  // A third sibling on disk is not the plan's: exactly isolatedChildCgroups open.
+  std::filesystem::create_directory(slice / "isolated.2");
   assert(!ContainerManager::ensureIsolatedChildCgroupDescriptors(&owner, &failure));
   assert(owner.isolatedChildCgroups.empty());
   std::filesystem::create_directory_symlink(leaf, slice / "isolated.1");
@@ -233,6 +235,28 @@ static void testRetainedIsolatedChildDescriptors()
                                        slice / ("isolated." + std::to_string(i))));
     close(fd);
   }
+
+  // An inconsistent plan never opens a descriptor: 0 with memory, more than
+  // the bound, or any without memory.
+  for (const auto& [memoryMB, cgroups] : {std::pair<uint32_t, uint32_t> {192, 0},
+                                          {192, prodigyContainerRuntimeLimits.maxIsolatedChildCgroups + 1},
+                                          {0, 1}})
+  {
+    Container invalid;
+    invalid.cgroup = owner.cgroup;
+    invalid.plan.config.isolatedChildMemoryMB = memoryMB;
+    invalid.plan.config.isolatedChildCgroups = cgroups;
+    failure.clear();
+    assert(!ContainerManager::ensureIsolatedChildCgroupDescriptors(&invalid, &failure));
+    assert(invalid.isolatedChildCgroups.empty() && failure.size() > 0);
+    invalid.cgroup = -1;
+  }
+  Container none;
+  none.cgroup = owner.cgroup;
+  assert(ContainerManager::ensureIsolatedChildCgroupDescriptors(&none, &failure));
+  assert(none.isolatedChildCgroups.empty());
+  none.cgroup = -1;
+
   close(owner.cgroup);
   std::filesystem::remove_all(root.c_str());
 }

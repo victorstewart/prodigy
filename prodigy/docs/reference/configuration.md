@@ -16,6 +16,8 @@ Mothership derives every numeric identity in a plan:
 
 Scalers have no plan bounds. `horizontalScalers[]` and `verticalScalers[]` entries must not contain `minValue` or `maxValue`; Mothership rejects either. Scaling grows while the scalers ask for it, until cluster resources run out. A stateless application never drops below `stateless.nBase`, and a vertical scaler never drops below the plan's own `config` resources. A stateful application starts with one shard group, or keeps its existing count, and grows one group at a time; a plan cannot pin it to a fixed number of groups. A plan may populate `horizontalScalers` or `verticalScalers`, not both; the other may be omitted or stated as `[]`.
 
+Prodigy sets every container cgroup's `pids.max` to 4096. `config.maxPids` is removed, and Mothership rejects it as an unknown field. `config.isolatedChildMemoryMB` gives each isolated child cgroup its memory limit. `config.isolatedChildCgroups` is how many such children Neuron creates beside the main process. Set it between 1 and 64 when `isolatedChildMemoryMB` is positive, and leave it at 0 (or omit it) otherwise. Mothership and Brain admission reject any other combination.
+
 `canariesMustLiveForMinutes` must be positive when `canaryCount` is positive. With no canaries it has no effect: omit it, state `0` (the default), or state any positive value.
 
 Runtime paths, TCP Fast Open, capacity reservation, Btrfs quotas, OS-update policy, and tunnel-provider mode are documented in [Runtime](../runtime.md). Provider fields belong in the [cloud runbooks](../run-clusters/cloud.md), not generic cluster templates.

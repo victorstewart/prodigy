@@ -22927,10 +22927,10 @@ LOCAL_RUNTIME
       return false;
                 }
               }
-              else if (subkey.equal("maxPids"_ctv))
+              else if (subkey.equal("isolatedChildMemoryMB"_ctv))
               {
                 String failure = {};
-                if (mothershipParseApplicationMaxPids(
+                if (mothershipParseApplicationIsolatedChildMemoryMB(
                         subfield.value, plan.config, "config"_ctv, &failure) == false)
                 {
                   basics_log("%s\n", failure.c_str());
@@ -22938,10 +22938,10 @@ LOCAL_RUNTIME
       return false;
                 }
               }
-              else if (subkey.equal("isolatedChildMemoryMB"_ctv))
+              else if (subkey.equal("isolatedChildCgroups"_ctv))
               {
                 String failure = {};
-                if (mothershipParseApplicationIsolatedChildMemoryMB(
+                if (mothershipParseApplicationIsolatedChildCgroups(
                         subfield.value, plan.config, "config"_ctv, &failure) == false)
                 {
                   basics_log("%s\n", failure.c_str());

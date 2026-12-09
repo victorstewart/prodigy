@@ -36006,7 +36006,7 @@ static void testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(Test
   StatefulAutoscaleMetricsFixture fixture(62'103, false);
   fixture.deployment.plan.horizontalScalers.push_back(statefulCpuGrowthScaler());
   fixture.deployment.plan.config.isolatedChildMemoryMB = 32;
-  fixture.deployment.plan.config.maxPids = 2;
+  fixture.deployment.plan.config.isolatedChildCgroups = 1;
 
   ContainerSliceCgroupForTest cgroup(1);
   suite.expect(cgroup.valid(), "stateful_horizontal_cpu_growth_creates_slice_layout");
