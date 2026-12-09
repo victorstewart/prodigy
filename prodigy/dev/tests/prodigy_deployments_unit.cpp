@@ -6899,6 +6899,113 @@ static void testRoutineStatefulInPlaceOutcomeDeadline(TestSuite& suite)
   fixture.source = nullptr;
 }
 
+// Ends Ring::start once `done` holds, or after `maximumMs` at the latest.
+class RingRunUntil final : public TimeoutDispatcher {
+public:
+
+  TimeoutPacket packet = {};
+  std::function<bool()> done;
+  int64_t deadlineMs = 0;
+
+  RingRunUntil(std::function<bool()> condition, int64_t maximumMs)
+      : done(std::move(condition)), deadlineMs(Time::now<TimeResolution::ms>() + maximumMs)
+  {
+    arm();
+  }
+
+  void arm(void)
+  {
+    packet.clear();
+    packet.setTimeoutMs(10);
+    packet.dispatcher = this;
+    Ring::queueTimeout(&packet);
+  }
+
+  void dispatchTimeout(TimeoutPacket *completedPacket) override
+  {
+    if (completedPacket != &packet) return;
+    if (done() || Time::now<TimeResolution::ms>() >= deadlineMs) Ring::exit = true;
+    else arm();
+  }
+};
+
+// The in-place deadlines are real ring timers.  Neither may depend on a test
+// calling its expiry: armed by `applied` (health) or by the command (outcome),
+// each must fire from the ring, and the outcome deadline must fire a second
+// time after it asked the Neuron again.  A member whose new binary never
+// becomes healthy (it crash-loops, so no Neuron health report ever comes)
+// is otherwise never halted and the rollout waits forever.
+static void testRoutineStatefulInPlaceDeadlinesFireOnTheRing(TestSuite& suite)
+{
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    ApplicationDeployment *successor = fixture.successor;
+    suite.expect(fixture.ready, "routine_inplace_ring_health_fixture_ready");
+    if (fixture.ready)
+    {
+      ApplicationDeployment::inPlaceHealthDeadlineOverrideMs = 50;
+      successor->deploy();
+      ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+      if (member != nullptr)
+      {
+        const uint128_t uuid = member->uuid;
+        successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+        successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+        // The new binary crash-loops: each failure is restarted, never healthy.
+        successor->containerFailed(member, Time::now<TimeResolution::ms>(), 0, "exited with code 1"_ctv, true);
+        RingRunUntil until([&]() { return successor->state == DeploymentState::failed; }, 3000);
+        Ring::start();
+        Ring::exit = false;
+        auto adoption = successor->inPlaceAdoptions.find(uuid);
+        suite.expect(successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                         routineStatefulTextContains(fixture.brain.lastFailureMessage, "stateful in-place update halted: member of shard group") &&
+                         routineStatefulTextContains(fixture.brain.lastFailureMessage, "did not become healthy") &&
+                         adoption != successor->inPlaceAdoptions.end() &&
+                         adoption->second.phase == ApplicationDeployment::InPlaceAdoption::Phase::rollingBack,
+                     "routine_inplace_health_deadline_fires_from_the_ring_for_a_crash_looping_member");
+      }
+      else
+      {
+        suite.expect(false, "routine_inplace_ring_health_adopts_a_member");
+      }
+      ApplicationDeployment::inPlaceHealthDeadlineOverrideMs = 0;
+      fixture.source = nullptr;
+    }
+  }
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    ApplicationDeployment *successor = fixture.successor;
+    suite.expect(fixture.ready, "routine_inplace_ring_outcome_fixture_ready");
+    if (fixture.ready)
+    {
+      const uint64_t successorID = successor->plan.config.deploymentID();
+      ApplicationDeployment::inPlaceUpdateOutcomeDeadlineOverrideMs = 50;
+      successor->deploy();
+      ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+      RingRunUntil until([&]() { return successor->state == DeploymentState::failed; }, 3000);
+      Ring::start();
+      Ring::exit = false;
+      suite.expect(member != nullptr && successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                       routineStatefulTextContains(fixture.brain.lastFailureMessage, "reported no outcome") &&
+                       routineStatefulInPlaceCommands(fixture, successorID) == 2,
+                   "routine_inplace_outcome_deadline_fires_again_from_the_ring_after_asking_again");
+      ApplicationDeployment::inPlaceUpdateOutcomeDeadlineOverrideMs = 0;
+      fixture.source = nullptr;
+    }
+  }
+  Ring::interfacer = nullptr;
+  Ring::lifecycler = nullptr;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+}
+
 
 // moveConstructively, all-masters, with Nametag's flags (in place is allowed
 // but impossible: the resized successor outgrows its predecessors' full
@@ -8307,6 +8414,7 @@ int main(void)
     testRoutineStatefulInPlaceReconnectReconciles(suite);
     testRoutineStatefulInPlaceFailoverReconciles(suite);
     testRoutineStatefulInPlaceOutcomeDeadline(suite);
+    testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
     testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
     testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
     testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
@@ -20139,6 +20247,7 @@ int main(void)
   testRoutineStatefulInPlaceReconnectReconciles(suite);
   testRoutineStatefulInPlaceFailoverReconciles(suite);
   testRoutineStatefulInPlaceOutcomeDeadline(suite);
+  testRoutineStatefulInPlaceDeadlinesFireOnTheRing(suite);
   testRoutineStatefulConstructiveAllMastersSeedsThenRetires(suite);
   testRoutineStatefulConstructiveSingleWriterHandsOffClient(suite);
   testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);

@@ -10407,11 +10407,14 @@ public:
         }
       case DeploymentTimeoutFlags::inPlaceUpdateOutcomeDeadline:
         {
+          // Expired: no longer queued, so the next deadline queues it again.
+          inPlaceUpdateOutcomeTimer.clear();
           inPlaceUpdateOutcomeDeadlineExpired();
           break;
         }
       case DeploymentTimeoutFlags::inPlaceHealthDeadline:
         {
+          inPlaceHealthTimer.clear();
           inPlaceHealthDeadlineExpired();
           break;
         }
@@ -13279,10 +13282,14 @@ public:
     for (const auto& [uuid, rollback] : inPlaceRollbacks) soonest = std::min(soonest, rollback.healthDueMs);
     if (soonest == INT64_MAX) return;
     const int64_t delayMs = std::max<int64_t>(1, soonest - Time::now<TimeResolution::ms>());
+    // A live timespec means the timer is queued (its expiry clears it), so
+    // read that before setting the new delay: an update of a timer that is
+    // not queued is a no-op, and the deadline would never fire.
+    const bool queued = inPlaceHealthTimer.isLive();
     inPlaceHealthTimer.setTimeoutMs(uint64_t(delayMs));
     inPlaceHealthTimer.dispatcher = this;
     inPlaceHealthTimer.flags = uint64_t(DeploymentTimeoutFlags::inPlaceHealthDeadline);
-    if (inPlaceHealthTimer.isLive()) Ring::queueUpdateTimeout(&inPlaceHealthTimer);
+    if (queued) Ring::queueUpdateTimeout(&inPlaceHealthTimer);
     else Ring::queueTimeout(&inPlaceHealthTimer);
   }
 
