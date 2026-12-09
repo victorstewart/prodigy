@@ -3681,6 +3681,10 @@ int main(void)
     ApplicationDeployment secondSuccessor = {};
     first.plan = makeDeploymentPlan(6092, 1);
     second.plan = makeDeploymentPlan(6093, 1);
+    // Running deployments: a state-none deployment with members is one a
+    // promoted master has not resumed, which evacuation deliberately skips.
+    first.state = DeploymentState::running;
+    second.state = DeploymentState::running;
     firstSuccessor.state = DeploymentState::deploying;
     secondSuccessor.state = DeploymentState::deploying;
     first.next = &firstSuccessor;
