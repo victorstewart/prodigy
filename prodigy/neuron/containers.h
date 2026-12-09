@@ -15887,12 +15887,25 @@ public:
     return path;
   }
 
-  static bool containerArtifactRootInode(const String& path, uint64_t& inode)
+  // What names one artifact root across a rename: a received container root
+  // is a Btrfs subvolume, whose root inode is always 256, so a subvolume is
+  // named by its subvolume ID (kept across rename and reboot); any other
+  // directory by its inode.
+  static bool containerArtifactRootIdentity(const String& path, uint64_t& identity)
   {
     String copy = path;
     struct stat status = {};
     if (::lstat(copy.c_str(), &status) != 0 || S_ISDIR(status.st_mode) == false) return false;
-    inode = uint64_t(status.st_ino);
+    identity = uint64_t(status.st_ino);
+    constexpr uint64_t btrfsSubvolumeRootInode = 256; // BTRFS_FIRST_FREE_OBJECTID
+    if (uint64_t(status.st_ino) == btrfsSubvolumeRootInode)
+    {
+      int root = open(copy.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (root < 0) return false;
+      const uint64_t subvolume = ProdigyStorageOwnership::subvolumeID(root);
+      close(root);
+      if (subvolume != 0) identity = subvolume;
+    }
     return true;
   }
 
@@ -15964,10 +15977,10 @@ public:
       if (haveJournal || pathExists(containerInPlaceJournalPath(uuid))) deleteContainerInPlaceJournal(uuid);
       return;
     }
-    uint64_t liveInode = 0;
-    (void)containerArtifactRootInode(livePath, liveInode);
+    uint64_t liveRoot = 0;
+    (void)containerArtifactRootIdentity(livePath, liveRoot);
     ContainerInPlaceStagingResolution resolution = prodigyResolveContainerInPlaceStaging(
-        haveJournal ? &journal : nullptr, liveInode, expectedDeploymentID, processRunning);
+        haveJournal ? &journal : nullptr, liveRoot, expectedDeploymentID, processRunning);
     String failure = {};
     if (resolution == ContainerInPlaceStagingResolution::exchangeThenRetireStaging &&
         exchangeContainerArtifactRoots(stagingPath, livePath, failure) == false)
@@ -16214,8 +16227,8 @@ public:
       ContainerInPlaceArtifactJournal journal = {};
       journal.liveDeploymentID = container->plan.config.deploymentID();
       journal.stagedDeploymentID = requestedDeploymentID;
-      if (containerArtifactRootInode(livePath, journal.liveInode) == false ||
-          containerArtifactRootInode(stagingPath, journal.stagedInode) == false ||
+      if (containerArtifactRootIdentity(livePath, journal.liveRoot) == false ||
+          containerArtifactRootIdentity(stagingPath, journal.stagedRoot) == false ||
           writeContainerInPlaceJournal(uuid, journal, failure) == false)
       {
         String ignored = {};

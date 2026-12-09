@@ -1156,13 +1156,13 @@ static void testContainerInPlaceUpdateIdempotenceAndCrashJournal(TestSuite& suit
   ContainerInPlaceArtifactJournal journal = {};
   journal.liveDeploymentID = 11;
   journal.stagedDeploymentID = 12;
-  journal.liveInode = 101;
-  journal.stagedInode = 202;
+  journal.liveRoot = 101;
+  journal.stagedRoot = 202;
   String encoded = {};
   journal.encode(encoded);
   ContainerInPlaceArtifactJournal decoded = {};
   suite.expect(decoded.decode(encoded) && decoded.liveDeploymentID == 11 && decoded.stagedDeploymentID == 12 &&
-                   decoded.liveInode == 101 && decoded.stagedInode == 202,
+                   decoded.liveRoot == 101 && decoded.stagedRoot == 202,
                "inplace_journal_round_trips");
   String truncated = {};
   truncated.assign(encoded.data(), encoded.size() - 1);

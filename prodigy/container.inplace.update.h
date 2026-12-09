@@ -103,26 +103,27 @@ static inline ContainerInPlaceUpdateCommandDisposition prodigyContainerInPlaceUp
 
 // Crash-safe record of the two artifact roots of one update, written beside
 // them (`/containers/{uuid}.inplace.journal`) once the staged artifact exists
-// and before anything is exchanged.  A directory keeps its inode across
-// rename, so after a crash the live root's inode says which artifact it holds
+// and before anything is exchanged.  Each root is named by an identity it
+// keeps across rename (its Btrfs subvolume ID, or a plain directory's inode),
+// so after a crash the live root's identity says which artifact it holds
 // whether or not the exchange happened.
 class ContainerInPlaceArtifactJournal {
 public:
   uint64_t liveDeploymentID = 0;   // the artifact at /containers/{uuid} when staged
   uint64_t stagedDeploymentID = 0; // the artifact at /containers/{uuid}.inplace when staged
-  uint64_t liveInode = 0;
-  uint64_t stagedInode = 0;
+  uint64_t liveRoot = 0;   // identity of the root at /containers/{uuid} when staged
+  uint64_t stagedRoot = 0; // identity of the root at /containers/{uuid}.inplace when staged
 
   bool valid(void) const
   {
     return liveDeploymentID != 0 && stagedDeploymentID != 0 && liveDeploymentID != stagedDeploymentID &&
-        liveInode != 0 && stagedInode != 0 && liveInode != stagedInode;
+        liveRoot != 0 && stagedRoot != 0 && liveRoot != stagedRoot;
   }
 
   void encode(String& out) const
   {
     out.snprintf<"inplace-journal-v1 {itoa} {itoa} {itoa} {itoa}\n"_ctv>(
-        liveDeploymentID, stagedDeploymentID, liveInode, stagedInode);
+        liveDeploymentID, stagedDeploymentID, liveRoot, stagedRoot);
   }
 
   bool decode(const String& text)
@@ -137,8 +138,8 @@ public:
     }
     liveDeploymentID = values[0];
     stagedDeploymentID = values[1];
-    liveInode = values[2];
-    stagedInode = values[3];
+    liveRoot = values[2];
+    stagedRoot = values[3];
     return valid();
   }
 };
@@ -153,18 +154,18 @@ enum class ContainerInPlaceStagingResolution : uint8_t {
 // deployment the container's plan expects.  Without a journal the staged
 // root's content is unknown, so only the live root is kept.
 static inline ContainerInPlaceStagingResolution prodigyResolveContainerInPlaceStaging(
-    const ContainerInPlaceArtifactJournal *journal, uint64_t liveInodeNow, uint64_t expectedDeploymentID,
+    const ContainerInPlaceArtifactJournal *journal, uint64_t liveRootNow, uint64_t expectedDeploymentID,
     bool processRunning)
 {
   if (journal == nullptr || journal->valid() == false) return ContainerInPlaceStagingResolution::retireStaging;
   uint64_t liveNow = 0;
   uint64_t stagedNow = 0;
-  if (liveInodeNow == journal->liveInode)
+  if (liveRootNow == journal->liveRoot)
   {
     liveNow = journal->liveDeploymentID;
     stagedNow = journal->stagedDeploymentID;
   }
-  else if (liveInodeNow == journal->stagedInode)
+  else if (liveRootNow == journal->stagedRoot)
   {
     liveNow = journal->stagedDeploymentID;
     stagedNow = journal->liveDeploymentID;
