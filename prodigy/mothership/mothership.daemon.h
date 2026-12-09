@@ -37,8 +37,9 @@
 //     commands it already has, admit no new one, then exit) and starts a fresh
 //     daemon once the old one has released the lock.
 //   * The daemon exits after PRODIGY_MOTHERSHIP_DAEMON_IDLE_SECONDS (300) with
-//     no connected command, never while its registry records a live test
-//     cluster, and at once (when idle) if its state directory disappears.
+//     no connected command, never while its registry records a test cluster
+//     whose provider is still running (a record alone does not hold it), and
+//     at once (when idle) if its state directory disappears.
 //     `mothership stop` drains it; SIGTERM interrupts its connected commands
 //     as Ctrl-C would, then exits.  Exit stops accepting, removes the socket,
 //     releases the lock, then closes the stores.  A client that connects during
@@ -814,8 +815,9 @@ struct Hooks {
   // Opens the default control stores once at start (through the installed
   // local backend), so preparation and any store rewrite run then.
   std::function<void(const std::string& stateDirectory)> warm;
-  // True while the registry records something the daemon must outlive (a live
-  // test cluster).  Called only when otherwise idle.
+  // True while the registry records something the daemon must outlive (a test
+  // cluster whose provider is still running).  Called only when otherwise
+  // idle.
   std::function<bool(const std::string& stateDirectory)> ownsLiveResources;
 };
 

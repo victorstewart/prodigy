@@ -122,6 +122,21 @@ pid_t spawnProgram(const std::string& program, const std::vector<std::string>& a
   return ::posix_spawn(&child, program.c_str(), nullptr, nullptr, argv.data(), environ) == 0 ? child : -1;
 }
 
+// A stand-in for the virtual-datacenter provider of one workspace: this binary
+// re-executed with the provider's argv shape (`bash /proc/self/fd/N --serve
+// <workspace>`), so its /proc cmdline is what the daemon checks.  It publishes
+// its PID where the provider does and then waits to be killed.
+pid_t spawnFakeProvider(const std::string& workspace)
+{
+  std::filesystem::create_directories(workspace);
+  std::string bash = "bash", fd = "/proc/self/fd/3", serve = "--serve", root = workspace;
+  char *argv[] = {bash.data(), fd.data(), serve.data(), root.data(), nullptr};
+  pid_t child = -1;
+  if (::posix_spawn(&child, self, nullptr, nullptr, argv, environ) != 0) return -1;
+  std::ofstream(workspace + "/virtual-datacenter.pid") << child << "\n";
+  return child;
+}
+
 int waitStatus(pid_t child)
 {
   int status = 0;
@@ -489,6 +504,9 @@ void testDisconnectReleasesSection(TestSuite& suite, const std::string& base)
 void testIdleExit(TestSuite& suite, const std::string& base)
 {
   Case c(base, "idle");
+  // Test clusters' provider workspaces live under this case, by cluster name.
+  const std::string workspaces = c.root + "/workspaces";
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_UNIT_WORKSPACES", workspaces.c_str(), 1);
   ::setenv("PRODIGY_MOTHERSHIP_DAEMON_IDLE_SECONDS", "1", 1);
   suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts the idle-test daemon");
   const pid_t first = c.daemonPid();
@@ -507,15 +525,66 @@ void testIdleExit(TestSuite& suite, const std::string& base)
   suite.expect(exitedZero(waitStatus(holder)), "the long command completed");
   suite.expect(waitFor(8'000, [&] { return !alive(second); }), "the daemon idles out once the command has finished");
 
-  // A registered test cluster owns live provider resources.
-  suite.expect(exitedZero(waitStatus(spawn({"client-create-test-cluster", c.state, "idle-owner"})))
-               , "a test cluster record is registered");
+  // A test cluster record alone runs nothing (its provider never started, or
+  // exited and left the record for removeCluster): it must not hold the
+  // daemon, or every such record leaks one for good.
+  suite.expect(exitedZero(waitStatus(spawn({"client-create-test-cluster", c.state, "idle-record"}))),
+               "a test cluster record without a provider is registered");
   const pid_t third = c.daemonPid();
+  suite.expect(waitFor(12'000, [&] { return !alive(third); }) && occurrences(c.log(), "reason=idle") == 3,
+               "the daemon idles out while its only test cluster runs no provider");
+
+  // A test cluster whose provider runs keeps it up.
+  const pid_t provider = spawnFakeProvider(workspaces + "/idle-owner");
+  suite.expect(provider > 0, "a stand-in provider runs for the second test cluster");
+  suite.expect(exitedZero(waitStatus(spawn({"client-create-test-cluster", c.state, "idle-owner"}))),
+               "a test cluster with a running provider is registered");
+  const pid_t fourth = c.daemonPid();
   ::usleep(3'500'000);
-  suite.expect(alive(third), "the daemon does not idle out while a test cluster is registered");
-  suite.expect(exitedZero(waitStatus(spawn({"client-remove-cluster", c.state, "idle-owner"}))), "the test cluster is removed");
-  suite.expect(waitFor(12'000, [&] { return !alive(third); }), "the daemon idles out once no test cluster remains");
+  suite.expect(alive(fourth), "the daemon does not idle out while a registered test cluster's provider runs");
+
+  // A PID that names some other process is not this workspace's provider.
+  std::ofstream(workspaces + "/idle-owner/virtual-datacenter.pid") << ::getpid() << "\n";
+  suite.expect(waitFor(12'000, [&] { return !alive(fourth); }),
+               "the daemon idles out once the published PID is no longer the workspace's provider");
+  std::ofstream(workspaces + "/idle-owner/virtual-datacenter.pid") << provider << "\n";
+
+  // And the provider's exit releases it, though the record remains.
+  suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts a daemon beside the running provider");
+  const pid_t fifth = c.daemonPid();
+  ::usleep(3'500'000);
+  suite.expect(alive(fifth), "the restarted daemon again outlives the running provider");
+  ::kill(provider, SIGKILL);
+  (void)waitStatus(provider);
+  suite.expect(waitFor(12'000, [&] { return !alive(fifth); }),
+               "the daemon idles out once the provider has exited, though its record remains");
   c.stop();
+  ::unsetenv("PRODIGY_MOTHERSHIP_DAEMON_UNIT_WORKSPACES");
+}
+
+// Deleting a state directory ends its daemon at once, even one that a running
+// test cluster provider would otherwise hold past its idle timeout.
+void testStateDirectoryRemoved(TestSuite& suite, const std::string& base)
+{
+  Case c(base, "state-removed");
+  const std::string workspaces = c.root + "/workspaces";
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_UNIT_WORKSPACES", workspaces.c_str(), 1);
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_IDLE_SECONDS", "1", 1);
+  const pid_t provider = spawnFakeProvider(workspaces + "/state-owner");
+  suite.expect(exitedZero(waitStatus(spawn({"client-create-test-cluster", c.state, "state-owner"}))),
+               "a test cluster with a running provider is registered");
+  const pid_t daemon = c.daemonPid();
+  ::usleep(2'500'000);
+  suite.expect(alive(daemon), "the running provider holds the daemon past its idle timeout");
+  std::error_code ignored;
+  std::filesystem::remove_all(c.state, ignored);
+  suite.expect(waitFor(3'000, [&] { return !alive(daemon); }) &&
+                   c.log().find("reason=state directory removed") != std::string::npos,
+               "the daemon exits once its state directory is deleted");
+  ::kill(provider, SIGKILL);
+  (void)waitStatus(provider);
+  c.stop();
+  ::unsetenv("PRODIGY_MOTHERSHIP_DAEMON_UNIT_WORKSPACES");
 }
 
 void testShutdownRace(TestSuite& suite, const std::string& base)
@@ -705,7 +774,21 @@ void testFreshStoreDirectory(TestSuite& suite, const std::string& base)
 int main(int argc, char **argv)
 {
   if (argc >= 2 && std::strcmp(argv[1], MothershipDaemon::daemonFlag) == 0)
-    return MothershipDaemon::daemonMain(argc, argv, mothershipDaemonHooks());
+  {
+    // The production hooks, except that a case may place its test clusters'
+    // provider workspaces in its own directory, by cluster name (Mothership
+    // derives them under the root-owned /var/lib/prodigy-test-clusters).
+    const char *workspaces = std::getenv("PRODIGY_MOTHERSHIP_DAEMON_UNIT_WORKSPACES");
+    if (workspaces == nullptr || workspaces[0] == '\0') return MothershipDaemon::daemonMain(argc, argv, mothershipDaemonHooks());
+    const std::string root = workspaces;
+    return MothershipDaemon::daemonMain(argc, argv, mothershipDaemonHooks([root](const MothershipProdigyCluster& cluster) {
+      return root + "/" + std::string(reinterpret_cast<const char *>(cluster.name.data()), cluster.name.size());
+    }));
+  }
+  if (argc == 4 && std::strcmp(argv[2], "--serve") == 0)
+  {
+    for (;;) ::pause();
+  }
   if (argc == 3 && std::strcmp(argv[1], "client-read") == 0) return clientRead(argv[2]);
   if (argc == 4 && std::strcmp(argv[1], "client-churn") == 0) return clientChurn(argv[2], argv[3]);
   if (argc == 5 && std::strcmp(argv[1], "client-hold") == 0) return clientHold(argv[2], argv[3], argv[4]);
@@ -741,6 +824,7 @@ int main(int argc, char **argv)
   run("terminate", testTerminateCancelsCommands);
   run("shutdown-race", testShutdownRace);
   run("idle", testIdleExit);
+  run("state-removed", testStateDirectoryRemoved);
 
   std::error_code ignored;
   std::filesystem::remove_all(base, ignored);
