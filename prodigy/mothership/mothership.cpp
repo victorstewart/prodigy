@@ -9992,10 +9992,17 @@ enum class MothershipDeployWait : uint8_t {
   outcome
 };
 
-// argv holds the deploy arguments after the command name.
-static bool mothershipParseDeployWait(int argc, char *argv[], MothershipDeployWait& wait)
+// --wait never waits without bound: with no seconds given it waits this long
+// for the outcome, and --wait=<seconds> names its own bound.
+constexpr uint32_t mothershipDeployWaitDefaultSeconds = 1800;
+constexpr uint32_t mothershipDeployWaitMaxSeconds = 86'400;
+
+// argv holds the deploy arguments after the command name.  waitSeconds is
+// --wait's bound, and 0 for every other form.
+static bool mothershipParseDeployWait(int argc, char *argv[], MothershipDeployWait& wait, uint32_t& waitSeconds)
 {
   wait = MothershipDeployWait::targetDefault;
+  waitSeconds = 0;
   if (argc == 3) return true;
   if (argc != 4 || argv == nullptr || argv[3] == nullptr) return false;
   if (std::strcmp(argv[3], "--submit-only") == 0)
@@ -10006,9 +10013,126 @@ static bool mothershipParseDeployWait(int argc, char *argv[], MothershipDeployWa
   if (std::strcmp(argv[3], "--wait") == 0)
   {
     wait = MothershipDeployWait::outcome;
+    waitSeconds = mothershipDeployWaitDefaultSeconds;
+    return true;
+  }
+  if (std::strncmp(argv[3], "--wait=", 7) == 0)
+  {
+    const char *digits = argv[3] + 7;
+    if (*digits == '\0') return false;
+    uint64_t seconds = 0;
+    for (const char *cursor = digits; *cursor != '\0'; ++cursor)
+    {
+      if (*cursor < '0' || *cursor > '9') return false;
+      seconds = seconds * 10 + uint64_t(*cursor - '0');
+      if (seconds > mothershipDeployWaitMaxSeconds) return false;
+    }
+    if (seconds == 0) return false;
+    wait = MothershipDeployWait::outcome;
+    waitSeconds = uint32_t(seconds);
     return true;
   }
   return false;
+}
+
+enum class MothershipDeployOutcome : uint8_t {
+  finished,
+  rejected,
+  streamEnded,
+  timedOut
+};
+
+// Reads the spinApplication frames that follow the Brain's acceptance of
+// `deploymentID` until its terminal frame.  With waitMs > 0 the wait is
+// bounded from the call: past it the deployment fails with a named reason
+// and the last progress the Brain reported.  A stream that ends or breaks
+// before the terminal frame fails by name too.  waitMs == 0 keeps the
+// unbounded wait of a target's default.
+static MothershipDeployOutcome mothershipAwaitDeploymentOutcome(MothershipSocket& socket, uint64_t deploymentID,
+                                                                int64_t waitMs, bool emitCLIOutput, String& failure)
+{
+  failure.clear();
+  const int64_t deadlineMs = Time::now<TimeResolution::ms>() + waitMs;
+  String lastProgress = {};
+  auto timedOut = [&]() -> MothershipDeployOutcome {
+    failure.snprintf<"deploy --wait: deployment {itoa} reached no outcome within {itoa} s of its acceptance; last progress: {}"_ctv>(
+        deploymentID, uint64_t(waitMs / 1000), lastProgress.size() > 0 ? lastProgress : String("none"_ctv));
+    return MothershipDeployOutcome::timedOut;
+  };
+  for (;;)
+  {
+    if (waitMs > 0)
+    {
+      const int64_t remainingMs = deadlineMs - Time::now<TimeResolution::ms>();
+      if (remainingMs <= 0) return timedOut();
+      socket.setRemoteIOTimeoutMs(int(std::min<int64_t>(remainingMs, INT_MAX)));
+    }
+    Message *response = socket.recvExpectedTopic(MothershipTopic::spinApplication);
+    if (response == nullptr || MothershipTopic(response->topic) != MothershipTopic::spinApplication)
+    {
+      if (waitMs > 0 && Time::now<TimeResolution::ms>() >= deadlineMs) return timedOut();
+      const String& detail = socket.ioFailureDetail();
+      failure.snprintf<"the Brain's deployment stream ended before deployment {itoa} reached an outcome: {}"_ctv>(
+          deploymentID, detail.size() > 0 ? detail : String("terminal spinApplication response missing or unexpected"_ctv));
+      return MothershipDeployOutcome::streamEnded;
+    }
+    uint8_t *args = response->args;
+    uint8_t responseCode = 0;
+    if (Message::extractArg<ArgumentNature::fixed>(args, responseCode) == false)
+    {
+      failure.assign("terminal spinApplication response is truncated"_ctv);
+      return MothershipDeployOutcome::streamEnded;
+    }
+    String responseMessage = {};
+    if (args != response->terminal()) Message::extractToStringView(args, responseMessage);
+    if (args != response->terminal())
+    {
+      failure.assign("terminal spinApplication response is malformed"_ctv);
+      return MothershipDeployOutcome::streamEnded;
+    }
+    switch (SpinApplicationResponseCode(responseCode))
+    {
+      case SpinApplicationResponseCode::progress:
+        lastProgress.assign(responseMessage);
+        if (emitCLIOutput && responseMessage.size() > 0)
+        {
+          String owned = {}; owned.assign(responseMessage); owned.addNullTerminator();
+          basics_log("%s\n", owned.c_str());
+        }
+        continue;
+      case SpinApplicationResponseCode::finished:
+        if (emitCLIOutput && responseMessage.size() > 0)
+        {
+          TaskExecutionRecord record = {};
+          if (BitseryEngine::deserializeSafe(responseMessage, record))
+            basics_log("taskReport found=1 deploymentID=%llu policy=%s state=%s attempt=%u started=%u succeeded=%u failed=%u lost=%u cancelled=%u completedAtMs=%lld expiresAtMs=%lld resultBytes=%u%s\n",
+                       (unsigned long long)record.executionID, prodigyTaskExecutionPolicyName(record.policy),
+                       prodigyTaskExecutionStateName(record.state), unsigned(record.currentAttemptNumber),
+                       unsigned(record.attemptsStarted), unsigned(record.attemptsSucceeded), unsigned(record.attemptsFailed),
+                       unsigned(record.attemptsLost), unsigned(record.attemptsCancelled), (long long)record.completedAtMs,
+                       (long long)record.expiresAtMs, unsigned(record.hasFinalAttempt ? record.finalAttempt.termination.result.size() : 0u),
+                       prodigyTaskExecutionReportOutcome(record).c_str());
+        }
+        return MothershipDeployOutcome::finished;
+      case SpinApplicationResponseCode::failed:
+      case SpinApplicationResponseCode::invalidPlan:
+        if (emitCLIOutput)
+        {
+          basics_log(SpinApplicationResponseCode(responseCode) == SpinApplicationResponseCode::failed ? "SpinApplicationResponseCode::failed\n" : "SpinApplicationResponseCode::invalidPlan\n");
+          if (responseMessage.size() > 0)
+          {
+            String owned = {}; owned.assign(responseMessage); owned.addNullTerminator(); basics_log("%s\n", owned.c_str());
+          }
+        }
+        failure = responseMessage;
+        if (failure.empty()) failure.assign("spinApplication rejected deployment"_ctv);
+        return MothershipDeployOutcome::rejected;
+      case SpinApplicationResponseCode::okay:
+      default:
+        failure.snprintf<"unexpected terminal spinApplication frame {itoa}"_ctv>(unsigned(responseCode));
+        return MothershipDeployOutcome::streamEnded;
+    }
+  }
 }
 
 static bool mothershipDeployReturnsAfterInitialSpinOkay(bool targetReturnsAfterInitialSpinOkay, MothershipDeployWait wait)
@@ -22193,7 +22317,8 @@ LOCAL_RUNTIME
                                    const String& containerPath,
                                    bool returnAfterInitialSpinOkay,
                                    bool emitCLIOutput,
-                                   DeploymentDispatchResult& result)
+                                   DeploymentDispatchResult& result,
+                                   int64_t outcomeWaitMs = 0)
   {
     const bool debugDeploy = (std::getenv("PRODIGY_MOTHERSHIP_DEBUG_DEPLOY") != nullptr);
     auto debugLog = [debugDeploy](const char *stage) -> void {
@@ -22339,72 +22464,20 @@ LOCAL_RUNTIME
       return true;
     }
 
-    for (;;)
+    switch (mothershipAwaitDeploymentOutcome(socket, plan.config.deploymentID(), outcomeWaitMs, emitCLIOutput, result.failure))
     {
-      response = socket.recvExpectedTopic(MothershipTopic::spinApplication);
-      if (response == nullptr || MothershipTopic(response->topic) != MothershipTopic::spinApplication)
-      {
-        result.failure.assign("terminal spinApplication response missing or unexpected"_ctv);
+      case MothershipDeployOutcome::finished:
+        result.state = DeploymentDispatchState::finished;
+        socket.close();
+        return true;
+      case MothershipDeployOutcome::rejected:
+        result.state = DeploymentDispatchState::rejected;
         return false;
-      }
-      args = response->args;
-      if (Message::extractArg<ArgumentNature::fixed>(args, responseCode) == false)
-      {
-        result.failure.assign("terminal spinApplication response is truncated"_ctv);
+      case MothershipDeployOutcome::streamEnded:
+      case MothershipDeployOutcome::timedOut:
         return false;
-      }
-      responseMessage.clear();
-      if (args != response->terminal()) Message::extractToStringView(args, responseMessage);
-      if (args != response->terminal())
-      {
-        result.failure.assign("terminal spinApplication response is malformed"_ctv);
-        return false;
-      }
-      switch (SpinApplicationResponseCode(responseCode))
-      {
-        case SpinApplicationResponseCode::progress:
-          if (emitCLIOutput && responseMessage.size() > 0)
-          {
-            String owned = {}; owned.assign(responseMessage); owned.addNullTerminator();
-            basics_log("%s\n", owned.c_str());
-          }
-          continue;
-        case SpinApplicationResponseCode::finished:
-          if (emitCLIOutput && responseMessage.size() > 0)
-          {
-            TaskExecutionRecord record = {};
-            if (BitseryEngine::deserializeSafe(responseMessage, record))
-              basics_log("taskReport found=1 deploymentID=%llu policy=%s state=%s attempt=%u started=%u succeeded=%u failed=%u lost=%u cancelled=%u completedAtMs=%lld expiresAtMs=%lld resultBytes=%u%s\n",
-                         (unsigned long long)record.executionID, prodigyTaskExecutionPolicyName(record.policy),
-                         prodigyTaskExecutionStateName(record.state), unsigned(record.currentAttemptNumber),
-                         unsigned(record.attemptsStarted), unsigned(record.attemptsSucceeded), unsigned(record.attemptsFailed),
-                         unsigned(record.attemptsLost), unsigned(record.attemptsCancelled), (long long)record.completedAtMs,
-                         (long long)record.expiresAtMs, unsigned(record.hasFinalAttempt ? record.finalAttempt.termination.result.size() : 0u),
-                         prodigyTaskExecutionReportOutcome(record).c_str());
-          }
-          result.state = DeploymentDispatchState::finished;
-          socket.close();
-          return true;
-        case SpinApplicationResponseCode::failed:
-        case SpinApplicationResponseCode::invalidPlan:
-          if (emitCLIOutput)
-          {
-            basics_log(SpinApplicationResponseCode(responseCode) == SpinApplicationResponseCode::failed ? "SpinApplicationResponseCode::failed\n" : "SpinApplicationResponseCode::invalidPlan\n");
-            if (responseMessage.size() > 0)
-            {
-              String owned = {}; owned.assign(responseMessage); owned.addNullTerminator(); basics_log("%s\n", owned.c_str());
-            }
-          }
-          result.state = DeploymentDispatchState::rejected;
-          result.failure = responseMessage;
-          if (result.failure.empty()) result.failure.assign("spinApplication rejected deployment"_ctv);
-          return false;
-        case SpinApplicationResponseCode::okay:
-        default:
-          result.failure.snprintf<"unexpected terminal spinApplication frame {itoa}"_ctv>(unsigned(responseCode));
-          return false;
-      }
     }
+    return false;
   }
 
   bool reserveDeploymentApplicationID(const String& applicationName, uint16_t& applicationID, String& failure)
@@ -25201,9 +25274,10 @@ LOCAL_RUNTIME
   void runDeploy(int argc, char *argv[])
   {
     MothershipDeployWait wait = MothershipDeployWait::targetDefault;
-    if (mothershipParseDeployWait(argc, argv, wait) == false)
+    uint32_t waitSeconds = 0;
+    if (mothershipParseDeployWait(argc, argv, wait, waitSeconds) == false)
     {
-      basics_log("usage: deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait]\n");
+      basics_log("usage: deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait[=seconds]]\n");
       exit(EXIT_FAILURE);
     }
 
@@ -25224,7 +25298,8 @@ LOCAL_RUNTIME
     returnAfterInitialSpinOkay = mothershipDeployReturnsAfterInitialSpinOkay(returnAfterInitialSpinOkay, wait);
 
     DeploymentDispatchResult dispatch = {};
-    if (dispatchValidatedDeployment(plan, containerPath, returnAfterInitialSpinOkay, true, dispatch) == false)
+    if (dispatchValidatedDeployment(plan, containerPath, returnAfterInitialSpinOkay, true, dispatch,
+                                    int64_t(waitSeconds) * 1000) == false)
     {
       // The ID was reserved for exactly this artifact and plan, so Brain
       // holding it means this release is already admitted.
@@ -33133,8 +33208,9 @@ int main(int argc, char *argv[])
     message.append("\tfetches bounded current stdout/stderr and 24-hour retained failure logs through the master Brain and Neurons\n");
     message.append("credentialExpiryNotifications [target: clusterName|clusterUUID]\n");
     message.append("\tlists retained API credential expiry metadata and acknowledges unacknowledged notices\n");
-    message.append("deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait]\n");
+    message.append("deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait[=seconds]]\n");
     message.append("\t--submit-only returns after the initial accepted spin response; readiness remains unverified\n");
+    message.append("\t--wait waits for the deployment's outcome, at most the given seconds (default 1800), and fails by name past that\n");
     message.append("\tdeploys an application on the cluster\n");
     message.append("compareDeploymentPlan [target: local|clusterName|clusterUUID] [json|-|@path] [accepted Bitsery plan path]\n");
     message.append("\tread-only: validates JSON with the deployment parser and compares its normalized Bitsery plan to an accepted plan after masking version and artifact identity\n");

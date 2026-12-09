@@ -992,32 +992,116 @@ int main(void)
     // `deploy --wait` waits for the terminal spinApplication frame even on
     // a test cluster, so a deployment the Brain fails after accepting it
     // fails the command; the target default and --submit-only are unchanged.
+    // The wait is always bounded: 1800 s by default, or --wait=<seconds>.
     char target[] = "harness";
     char plan[] = "@plan.json";
     char blob[] = "app.zst";
     char waitFlag[] = "--wait";
+    char waitBounded[] = "--wait=300";
+    char waitZero[] = "--wait=0";
+    char waitEmpty[] = "--wait=";
+    char waitText[] = "--wait=5m";
+    char waitHuge[] = "--wait=86401";
     char submitOnlyFlag[] = "--submit-only";
     char unknownFlag[] = "--follow";
     char *plain[] = {target, plan, blob, nullptr};
     char *waiting[] = {target, plan, blob, waitFlag, nullptr};
+    char *bounded[] = {target, plan, blob, waitBounded, nullptr};
+    char *zero[] = {target, plan, blob, waitZero, nullptr};
+    char *empty[] = {target, plan, blob, waitEmpty, nullptr};
+    char *text[] = {target, plan, blob, waitText, nullptr};
+    char *huge[] = {target, plan, blob, waitHuge, nullptr};
     char *submitOnly[] = {target, plan, blob, submitOnlyFlag, nullptr};
     char *unknown[] = {target, plan, blob, unknownFlag, nullptr};
     char *both[] = {target, plan, blob, submitOnlyFlag, waitFlag, nullptr};
     MothershipDeployWait wait = MothershipDeployWait::submitOnly;
-    suite.expect(mothershipParseDeployWait(3, plain, wait) && wait == MothershipDeployWait::targetDefault &&
-                     mothershipDeployReturnsAfterInitialSpinOkay(true, wait) &&
+    uint32_t waitSeconds = 7;
+    suite.expect(mothershipParseDeployWait(3, plain, wait, waitSeconds) && wait == MothershipDeployWait::targetDefault &&
+                     waitSeconds == 0 && mothershipDeployReturnsAfterInitialSpinOkay(true, wait) &&
                      mothershipDeployReturnsAfterInitialSpinOkay(false, wait) == false,
                  "deploy_without_a_flag_keeps_the_target_default");
-    suite.expect(mothershipParseDeployWait(4, waiting, wait) && wait == MothershipDeployWait::outcome &&
+    suite.expect(mothershipParseDeployWait(4, waiting, wait, waitSeconds) && wait == MothershipDeployWait::outcome &&
                      mothershipDeployReturnsAfterInitialSpinOkay(true, wait) == false &&
                      mothershipDeployReturnsAfterInitialSpinOkay(false, wait) == false,
                  "deploy_wait_waits_for_the_outcome_on_a_test_cluster");
-    suite.expect(mothershipParseDeployWait(4, submitOnly, wait) && wait == MothershipDeployWait::submitOnly &&
+    suite.expect(mothershipParseDeployWait(4, waiting, wait, waitSeconds) && waitSeconds == mothershipDeployWaitDefaultSeconds &&
+                     mothershipParseDeployWait(4, bounded, wait, waitSeconds) && wait == MothershipDeployWait::outcome &&
+                     waitSeconds == 300,
+                 "deploy_wait_always_has_a_bound");
+    suite.expect(mothershipParseDeployWait(4, zero, wait, waitSeconds) == false &&
+                     mothershipParseDeployWait(4, empty, wait, waitSeconds) == false &&
+                     mothershipParseDeployWait(4, text, wait, waitSeconds) == false &&
+                     mothershipParseDeployWait(4, huge, wait, waitSeconds) == false,
+                 "deploy_wait_rejects_an_unbounded_or_malformed_bound");
+    suite.expect(mothershipParseDeployWait(4, submitOnly, wait, waitSeconds) && wait == MothershipDeployWait::submitOnly &&
                      mothershipDeployReturnsAfterInitialSpinOkay(false, wait),
                  "deploy_submit_only_returns_on_acceptance");
-    suite.expect(mothershipParseDeployWait(4, unknown, wait) == false &&
-                     mothershipParseDeployWait(5, both, wait) == false,
+    suite.expect(mothershipParseDeployWait(4, unknown, wait, waitSeconds) == false &&
+                     mothershipParseDeployWait(5, both, wait, waitSeconds) == false,
                  "deploy_rejects_an_unknown_or_second_wait_flag");
+
+    // The outcome wait itself, against a Brain stream that sends one
+    // progress frame and then (a) nothing, (b) the halt, (c) closes.  The
+    // silent Brain closes its end after 5 s, so an unbounded wait ends as a
+    // stream failure rather than hanging this test.
+    constexpr uint64_t deploymentID = 11540474045136898ULL;
+    auto spinFrame = [](SpinApplicationResponseCode code, const String& message) -> String {
+      String frame = {};
+      Message::construct(frame, MothershipTopic::spinApplication, uint8_t(code), message);
+      return frame;
+    };
+    const String progressText = "architected instances onto machines. now beginning to schedule."_ctv;
+    const String haltText =
+        "stateful in-place update halted: member of shard group 0 (container 1): did not report healthy"_ctv;
+    enum class BrainEnd : uint8_t { silent, halt, close };
+    auto runOutcome = [&](BrainEnd end, int64_t waitMs, String& failure, int64_t& elapsedMs) -> MothershipDeployOutcome {
+      int pair[2] = {-1, -1};
+      if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+      {
+        failure.assign("socketpair failed"_ctv);
+        return MothershipDeployOutcome::streamEnded;
+      }
+      std::thread brain([&, brainFD = pair[1]]() {
+        String ignored = {};
+        (void)sendAll(brainFD, spinFrame(SpinApplicationResponseCode::progress, progressText), ignored);
+        if (end == BrainEnd::halt)
+        {
+          (void)sendAll(brainFD, spinFrame(SpinApplicationResponseCode::failed, haltText), ignored);
+        }
+        if (end == BrainEnd::silent)
+        {
+          pollfd descriptor = {brainFD, POLLIN, 0};
+          (void)::poll(&descriptor, 1, 5000);
+        }
+        ::close(brainFD);
+      });
+      MothershipDeployOutcome outcome = MothershipDeployOutcome::finished;
+      {
+        MothershipSocket socket = {};
+        socket.unitTestAdoptLocalTransportFD(pair[0]);
+        const int64_t startMs = Time::now<TimeResolution::ms>();
+        outcome = mothershipAwaitDeploymentOutcome(socket, deploymentID, waitMs, false, failure);
+        elapsedMs = Time::now<TimeResolution::ms>() - startMs;
+      }
+      brain.join();
+      return outcome;
+    };
+    String failure = {};
+    int64_t elapsedMs = 0;
+    MothershipDeployOutcome outcome = runOutcome(BrainEnd::silent, 1000, failure, elapsedMs);
+    suite.expect(outcome == MothershipDeployOutcome::timedOut && elapsedMs >= 900 && elapsedMs < 4000 &&
+                     failure.equal("deploy --wait: deployment 11540474045136898 reached no outcome within 1 s of its acceptance; "
+                                   "last progress: architected instances onto machines. now beginning to schedule."_ctv),
+                 "deploy_wait_is_bounded_and_fails_by_name");
+    outcome = runOutcome(BrainEnd::halt, 30'000, failure, elapsedMs);
+    suite.expect(outcome == MothershipDeployOutcome::rejected && failure.equal(haltText) && elapsedMs < 4000,
+                 "deploy_wait_reports_the_brains_halt_reason");
+    outcome = runOutcome(BrainEnd::close, 30'000, failure, elapsedMs);
+    suite.expect(outcome == MothershipDeployOutcome::streamEnded && elapsedMs < 4000 &&
+                     failure.size() > 0 &&
+                     std::string(reinterpret_cast<const char *>(failure.data()), size_t(failure.size()))
+                             .rfind("the Brain's deployment stream ended before deployment 11540474045136898 reached an outcome: ", 0) == 0,
+                 "deploy_wait_names_a_stream_that_ends_first");
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
       only != nullptr && std::strcmp(only, "deploy-wait") == 0)

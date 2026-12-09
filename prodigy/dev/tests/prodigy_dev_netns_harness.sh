@@ -1006,10 +1006,12 @@ deploy_one()
    # A test-cluster deploy returns once the Brain accepts the plan.  A deploy
    # expected to be refused waits for its outcome, so a refusal the Brain
    # reaches after accepting the plan (a halted in-place update) is seen.
+   # The wait is bounded well inside the case's duration, so a refusal that
+   # never comes fails by name instead of hanging the case.
    local wait_args=()
    if [[ "${expect_accept}" == 0 ]]
    then
-      wait_args=(--wait)
+      wait_args=(--wait=300)
    fi
    "${mothership_bin}" deploy "${cluster_name}" "${payload}" "${blob}" "${wait_args[@]}" >"${output}" 2>&1 || status=$?
    if [[ "${expect_accept}" == 1 && "${status}" -ne 0 ]]
