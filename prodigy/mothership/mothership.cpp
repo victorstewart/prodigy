@@ -14307,7 +14307,7 @@ private:
     if (response == nullptr) { failure = socket.ioFailureDetail(); socket.close(); if (failure.empty()) failure.assign("upgrade rollout report unavailable (controller does not support typed rollout receipts)"_ctv); return false; }
     uint8_t *args = response->args; String serialized = {}; Message::extractToStringView(args, serialized);
     const bool valid = args == response->terminal() && BitseryEngine::deserializeSafe(serialized, report) &&
-        (report.version == 1 || report.version == ProdigyUpgradeRolloutReport::currentVersion);
+        prodigyUpgradeRolloutReportVersionSupported(report.version);
     socket.close();
     if (!valid) { failure.assign("upgrade rollout report is invalid or unsupported"_ctv); return false; }
     return true;
@@ -14348,19 +14348,21 @@ private:
     if (journaled && masterReached)
     {
       const int64_t observedAtMs = upgradeQualificationRealtimeMs();
-      String coordinatorText = {};
+      String coordinatorText = {}, resumedFromText = {};
       coordinatorText.assignItoh(report.coordinatorUUID);
+      resumedFromText.assignItoh(report.resumedFromCoordinatorUUID);
       for (const ProdigyUpgradeRolloutReceipt& receipt : report.receipts)
       {
         String member = {}, machine = {}, record = {};
         member.assignItoh(receipt.brainUUID);
         machine.assignItoh(receipt.machineUUID);
-        record.snprintf<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs={itoa} expectedFollowers={itoa} expectedWorkers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration={itoa} bundle={}"_ctv>(
+        record.snprintf<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs={itoa} expectedFollowers={itoa} expectedWorkers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration={itoa} bundle={} resumedFrom={} resumedFromBootNs={itoa}"_ctv>(
             uint64_t(observedAtMs), coordinatorText, uint64_t(report.coordinatorBootNs), uint64_t(report.expectedFollowers),
             uint64_t(report.expectedWorkers),
             report.targetBundleSHA256.empty() ? String("-"_ctv) : report.targetBundleSHA256,
             receipt.sequence, uint64_t(receipt.kind), member, machine, uint64_t(receipt.memberBootNs),
-            receipt.authorityGeneration, receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256);
+            receipt.authorityGeneration, receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256,
+            resumedFromText, uint64_t(report.resumedFromCoordinatorBootNs));
         appendUpgradeQualificationJournal(journalCluster, "rollout", record);
       }
       // Completion evidence: whether every Brain is runtime-ready on one
@@ -14416,8 +14418,11 @@ private:
     String coordinator = {}, cluster = {};
     coordinator.assignItoh(report.coordinatorUUID);
     cluster.assignItoh(report.clusterUUID);
-    basics_log("upgradeRolloutReport success=1 clusterUUID=%s master=%u coordinator=%s coordinatorBootNs=%lld phase=%u expectedFollowers=%u target=%s receipts=%u valid=%u complete=%u failure=%s validation=%s\n",
+    String resumedFrom = {};
+    resumedFrom.assignItoh(report.resumedFromCoordinatorUUID);
+    basics_log("upgradeRolloutReport success=1 clusterUUID=%s master=%u coordinator=%s coordinatorBootNs=%lld resumedFrom=%s resumedFromBootNs=%lld phase=%u expectedFollowers=%u target=%s receipts=%u valid=%u complete=%u failure=%s validation=%s\n",
                cluster.c_str(), unsigned(report.master), coordinator.c_str(), (long long)report.coordinatorBootNs,
+               resumedFrom.c_str(), (long long)report.resumedFromCoordinatorBootNs,
                unsigned(report.phase), unsigned(report.expectedFollowers),
                report.targetBundleSHA256.empty() ? "-" : report.targetBundleSHA256.c_str(),
                unsigned(report.receipts.size()), unsigned(valid), unsigned(complete),

@@ -486,6 +486,18 @@ static inline ProdigyUpgradeQualificationVerdict prodigyEvaluateUpgradeQualifica
       return fail("rollout receipt observation journal is inconsistent");
     if (incarnation.report.targetBundleSHA256 != input.targetBundleSHA256)
       return fail("rollout coordinator targeted a different bundle");
+    // A resumed incarnation must continue one this journal observed earlier.
+    if (incarnation.report.resumed())
+    {
+      bool anchored = false;
+      for (const ProdigyUpgradeQualificationIncarnation& prior : input.incarnations)
+      {
+        if (&prior == &incarnation) break;
+        anchored = anchored || (prior.report.coordinatorUUID == incarnation.report.resumedFromCoordinatorUUID &&
+                                prior.report.coordinatorBootNs == incarnation.report.resumedFromCoordinatorBootNs);
+      }
+      if (!anchored) return fail("resumed rollout coordinator names no earlier observed incarnation");
+    }
     String reason = {};
     if (!prodigyValidateSerialRolloutReceipts(incarnation.report, false, &reason))
     {
@@ -852,8 +864,9 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
   for (const String& line : lines)
   {
     uint64_t observedAtMs = 0, coordinatorBootNs = 0, expectedFollowers = 0, expectedWorkers = 0, sequence = 0, kind = 0,
-             memberBootNs = 0, authorityGeneration = 0;
-    uint128_t coordinator = 0, member = 0, machine = 0;
+             memberBootNs = 0, authorityGeneration = 0, resumedFromBootNs = 0;
+    uint128_t coordinator = 0, member = 0, machine = 0, resumedFrom = 0;
+    String resumedFromText = {};
     String target = {}, bundle = {}, machineText = {};
     if (!prodigyUpgradeQualificationJournalRecord(line, "receipt") ||
         !prodigyUpgradeQualificationJournalUnsigned(line, "observedAtMs", observedAtMs) ||
@@ -874,6 +887,16 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
     // A member whose machine was not yet bound reports 0x0; it stays 0.
     if (!machineText.equal("0x0"_ctv) && !prodigyUpgradeQualificationJournalHex128(line, "machine", machine))
       return fail("rollout journal contains a malformed machine identity");
+    // Older journals carry no resume fields; a present field must be whole.
+    String resumedFromBootText = {};
+    const bool hasResumedFrom = prodigyUpgradeQualificationJournalField(line, "resumedFrom", resumedFromText);
+    const bool hasResumedFromBoot = prodigyUpgradeQualificationJournalField(line, "resumedFromBootNs", resumedFromBootText);
+    if (hasResumedFrom != hasResumedFromBoot ||
+        (hasResumedFrom &&
+         ((!resumedFromText.equal("0x0"_ctv) && !prodigyUpgradeQualificationJournalHex128(line, "resumedFrom", resumedFrom)) ||
+          !prodigyUpgradeQualificationJournalUnsigned(line, "resumedFromBootNs", resumedFromBootNs) ||
+          resumedFromBootNs > uint64_t(INT64_MAX))))
+      return fail("rollout journal contains a malformed resumed coordinator identity");
     if (int64_t(observedAtMs) < input.updateDispatchedAtMs) continue;
     ProdigyUpgradeQualificationIncarnation *incarnation = nullptr;
     for (ProdigyUpgradeQualificationIncarnation& candidate : input.incarnations)
@@ -890,7 +913,14 @@ static inline bool prodigyBuildUpgradeQualificationInput(const ProdigyUpgradeQua
       incarnation->report.version = ProdigyUpgradeRolloutReport::currentVersion;
       incarnation->report.expectedFollowers = uint32_t(std::min<uint64_t>(expectedFollowers, UINT32_MAX));
       incarnation->report.expectedWorkers = uint32_t(std::min<uint64_t>(expectedWorkers, UINT32_MAX));
+      incarnation->report.resumedFromCoordinatorUUID = resumedFrom;
+      incarnation->report.resumedFromCoordinatorBootNs = int64_t(resumedFromBootNs);
       if (!target.equal("-"_ctv)) incarnation->report.targetBundleSHA256 = target;
+    }
+    else if (incarnation->report.resumedFromCoordinatorUUID != resumedFrom ||
+             incarnation->report.resumedFromCoordinatorBootNs != int64_t(resumedFromBootNs))
+    {
+      return fail("one rollout coordinator incarnation reported two resumed predecessors");
     }
     else if (!(target.equal("-"_ctv) ? incarnation->report.targetBundleSHA256.empty()
                                      : incarnation->report.targetBundleSHA256 == target))

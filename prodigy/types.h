@@ -7676,10 +7676,11 @@ static void serialize(S&& serializer, ProdigyPrimaryBalancerHandoffJournalRecord
 // One coordinator incarnation's receipt log. Sequences are strictly increasing
 // within (coordinatorUUID, coordinatorBootNs); a restarted or replacement
 // coordinator starts a new incarnation and never reuses an earlier log.
-// Version 2 adds worker receipts and the expected worker count.
+// Version 2 adds worker receipts and the expected worker count. Version 3
+// names the incarnation a resumed coordinator took the rollout over from.
 class ProdigyUpgradeRolloutReport {
 public:
-  static constexpr uint32_t currentVersion = 2;
+  static constexpr uint32_t currentVersion = 3;
   uint32_t version = currentVersion;
   uint128_t clusterUUID = 0;
   uint128_t coordinatorUUID = 0;
@@ -7691,7 +7692,21 @@ public:
   String failure = {};
   Vector<ProdigyUpgradeRolloutReceipt> receipts = {};
   uint32_t expectedWorkers = 0;
+  // Nonzero only for a Brain promoted after the coordinator failed that
+  // resumed its rollout on the target bundle: the failed coordinator
+  // incarnation. Such a coordinator never relinquishes. Its
+  // masterTransferIssued receipt names itself and its verified running
+  // target digest: the authority stays on a target-running master.
+  uint128_t resumedFromCoordinatorUUID = 0;
+  int64_t resumedFromCoordinatorBootNs = 0;
+
+  bool resumed(void) const { return resumedFromCoordinatorUUID != 0; }
 };
+
+static inline bool prodigyUpgradeRolloutReportVersionSupported(uint32_t version)
+{
+  return version >= 1 && version <= ProdigyUpgradeRolloutReport::currentVersion;
+}
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyUpgradeRolloutReport& report)
@@ -7707,6 +7722,11 @@ static void serialize(S&& serializer, ProdigyUpgradeRolloutReport& report)
   serializer.text1b(report.failure, 4096);
   serializer.container(report.receipts, 4096);
   if (report.version >= 2) serializer.value4b(report.expectedWorkers);
+  if (report.version >= 3)
+  {
+    serializer.value16b(report.resumedFromCoordinatorUUID);
+    serializer.value8b(report.resumedFromCoordinatorBootNs);
+  }
 }
 
 static inline void prodigyStripMachineHardwareCapturesForClusterReport(MachineHardwareProfile& hardware)

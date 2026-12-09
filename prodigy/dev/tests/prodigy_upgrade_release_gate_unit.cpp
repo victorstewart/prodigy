@@ -641,6 +641,9 @@ struct JournalScenario {
   // workloads again.
   bool workloadsRecoverLate = false;
   bool completionWorkloadsHealthy = true;
+  // Nonempty: these coordinator incarnations, in order, replace the single
+  // serial report.
+  Vector<ProdigyUpgradeRolloutReport> incarnations = {};
 };
 
 static bool workerReceiptKind(uint8_t kind)
@@ -665,7 +668,8 @@ static const char *publicEndpoint(uint32_t index)
 static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario& scenario, String *buildFailure = nullptr)
 {
   // Machine 1 = masterUUID, 2 = followerA, 3 = followerB, 4 = workerA, 5 = workerB.
-  const ProdigyUpgradeRolloutReport report = serialReport(targetDigest, targetDigest, scenario.reportWorkers);
+  Vector<ProdigyUpgradeRolloutReport> reports = scenario.incarnations;
+  if (reports.empty()) reports.push_back(serialReport(targetDigest, targetDigest, scenario.reportWorkers));
   ProdigyUpgradeQualificationJournals journals = {};
   journals.update.snprintf<"update operationID=0x1234 targetBundleSHA256={} sourceBundleSHA256={} atMs=10000\n"_ctv>(
       String(targetDigest), String(sourceDigest));
@@ -674,9 +678,11 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
   // Receipts are observed one per 500ms from 10200ms; repeated polls repeat
   // every receipt seen so far.
   int64_t transferAt = 0;
-  for (size_t poll = 0; poll < report.receipts.size(); ++poll)
+  size_t observed = 0;
+  for (const ProdigyUpgradeRolloutReport& report : reports)
+  for (size_t poll = 0; poll < report.receipts.size(); ++poll, ++observed)
   {
-    const int64_t observedAt = 10200 + int64_t(poll) * 500;
+    const int64_t observedAt = 10200 + int64_t(observed) * 500;
     uint64_t followers = 2;
     if (scenario.followerCountAfterWorkers && workerReceiptKind(report.receipts[poll].kind)) followers = 0;
     if (scenario.changedFollowerCount != 0 && poll + 1 == report.receipts.size()) followers = scenario.changedFollowerCount;
@@ -686,9 +692,17 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
       String member = {}, coordinator = {};
       member.assignItoh(receipt.brainUUID);
       coordinator.assignItoh(report.coordinatorUUID);
-      journals.rollout.snprintf_add<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs=1 expectedFollowers={itoa} expectedWorkers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration=7 bundle={}\n"_ctv>(
-          uint64_t(observedAt), coordinator, followers, uint64_t(report.expectedWorkers), String(targetDigest), receipt.sequence, uint64_t(receipt.kind), member, member,
+      journals.rollout.snprintf_add<"receipt observedAtMs={itoa} coordinator={} coordinatorBootNs={itoa} expectedFollowers={itoa} expectedWorkers={itoa} target={} sequence={itoa} kind={itoa} member={} machine={} memberBootNs={itoa} authorityGeneration=7 bundle={}"_ctv>(
+          uint64_t(observedAt), coordinator, uint64_t(report.coordinatorBootNs), followers, uint64_t(report.expectedWorkers), String(targetDigest), receipt.sequence, uint64_t(receipt.kind), member, member,
           uint64_t(receipt.memberBootNs), receipt.bundleSHA256.empty() ? String("-"_ctv) : receipt.bundleSHA256);
+      if (report.resumed())
+      {
+        String resumedFrom = {};
+        resumedFrom.assignItoh(report.resumedFromCoordinatorUUID);
+        journals.rollout.snprintf_add<" resumedFrom={} resumedFromBootNs={itoa}"_ctv>(
+            resumedFrom, uint64_t(report.resumedFromCoordinatorBootNs));
+      }
+      journals.rollout.append("\n"_ctv);
     }
     if (report.receipts[poll].kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued)) transferAt = observedAt;
   }
@@ -816,6 +830,149 @@ static ProdigyUpgradeQualificationVerdict evaluateScenario(const JournalScenario
   return prodigyEvaluateUpgradeQualification(input);
 }
 
+// controller-crash as it happens: the coordinator (masterUUID) crashes after
+// followerA is ready and followerB's transition was issued. followerA, already
+// on the target, is promoted and resumes: followerB registers on the target,
+// the restarted former coordinator is staged and moved, and the resumed
+// coordinator records its own transfer with its verified target digest.
+static Vector<ProdigyUpgradeRolloutReport> resumedCrashIncarnations(void)
+{
+  using Kind = ProdigyUpgradeRolloutReceiptKind;
+  ProdigyUpgradeRolloutReport first = serialReport();
+  Vector<ProdigyUpgradeRolloutReceipt> kept = {};
+  for (const ProdigyUpgradeRolloutReceipt& receipt : first.receipts)
+  {
+    if (receipt.brainUUID == followerB && receipt.kind != uint8_t(Kind::bundleStaged) &&
+        receipt.kind != uint8_t(Kind::followerTransitionIssued)) continue;
+    if (receipt.kind == uint8_t(Kind::masterTransferIssued)) continue;
+    kept.push_back(receipt);
+  }
+  first.receipts = kept;
+
+  ProdigyUpgradeRolloutReceiptLog log = {};
+  int64_t now = 5000;
+  log.record(Kind::registration, followerB, followerB, 3, ++now, 9, String());
+  log.record(Kind::installedBundleDigestVerified, followerB, followerB, 3, ++now, 9, text(targetDigest));
+  log.record(Kind::stateUploaded, followerB, followerB, 3, ++now, 9, String());
+  log.record(Kind::authorityAcknowledged, followerB, followerB, 3, ++now, 9, String());
+  log.record(Kind::followerReady, followerB, followerB, 3, ++now, 9, String());
+  log.record(Kind::bundleStaged, masterUUID, masterUUID, 4, ++now, 9, String());
+  log.record(Kind::bundleStaged, followerA, followerA, 9, ++now, 9, text(targetDigest));
+  recordFollower(log, masterUUID, targetDigest, now);
+  log.record(Kind::masterTransferIssued, followerA, followerA, 9, ++now, 9, text(targetDigest));
+  ProdigyUpgradeRolloutReport second = {};
+  second.clusterUUID = 0x99;
+  second.coordinatorUUID = followerA;
+  second.coordinatorBootNs = 9;
+  second.master = true;
+  second.expectedFollowers = 2;
+  second.expectedWorkers = 2;
+  second.targetBundleSHA256 = text(targetDigest);
+  second.resumedFromCoordinatorUUID = masterUUID;
+  second.resumedFromCoordinatorBootNs = 1;
+  second.receipts = log.receipts;
+  Vector<ProdigyUpgradeRolloutReport> reports = {};
+  reports.push_back(first);
+  reports.push_back(second);
+  return reports;
+}
+
+static void testResumedCoordinatorReceipts(void)
+{
+  using Kind = ProdigyUpgradeRolloutReceiptKind;
+  const Vector<ProdigyUpgradeRolloutReport> reports = resumedCrashIncarnations();
+  String failure = {};
+  expect(prodigyValidateSerialRolloutReceipts(reports[0], false, &failure) &&
+             prodigyValidateSerialRolloutReceipts(reports[1], false, &failure),
+         "resumed rollout: the failed and the resumed coordinator logs both obey the serial contract");
+
+  auto rejected = [&](ProdigyUpgradeRolloutReport report, const char *reason) {
+    String why = {};
+    return !prodigyValidateSerialRolloutReceipts(report, false, &why) && why.equal(reason, std::strlen(reason));
+  };
+  auto transfer = [](ProdigyUpgradeRolloutReport& report) -> ProdigyUpgradeRolloutReceipt& {
+    for (ProdigyUpgradeRolloutReceipt& receipt : report.receipts)
+      if (receipt.kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued)) return receipt;
+    return report.receipts.back();
+  };
+  ProdigyUpgradeRolloutReport other = reports[1];
+  transfer(other).brainUUID = followerB;
+  expect(rejected(other, "master transfer names a member other than the coordinator incarnation"),
+         "resumed rollout: a transfer naming another Brain is refused");
+  ProdigyUpgradeRolloutReport staleBoot = reports[1];
+  transfer(staleBoot).memberBootNs = 1;
+  expect(rejected(staleBoot, "master transfer names a member other than the coordinator incarnation"),
+         "resumed rollout: a transfer naming another boot of the coordinator is refused");
+  ProdigyUpgradeRolloutReport undigested = reports[1];
+  transfer(undigested).bundleSHA256.clear();
+  expect(rejected(undigested, "resumed master transfer lacks the coordinator's verified target digest"),
+         "resumed rollout: a transfer without the verified target digest is refused");
+  ProdigyUpgradeRolloutReport wrongDigest = reports[1];
+  transfer(wrongDigest).bundleSHA256 = text(otherDigest);
+  expect(rejected(wrongDigest, "resumed master transfer lacks the coordinator's verified target digest"),
+         "resumed rollout: a transfer naming another digest is refused");
+  ProdigyUpgradeRolloutReport unready = reports[1];
+  for (size_t index = 0; index < unready.receipts.size(); ++index)
+    if (unready.receipts[index].kind == uint8_t(Kind::followerReady) && unready.receipts[index].brainUUID == masterUUID)
+    {
+      unready.receipts.erase(unready.receipts.begin() + index);
+      break;
+    }
+  expect(!prodigyValidateSerialRolloutReceipts(unready, false, &failure),
+         "resumed rollout: a transfer before the moved former coordinator is ready is refused");
+  ProdigyUpgradeRolloutReport unregistered = reports[1];
+  for (size_t index = 0; index < unregistered.receipts.size(); ++index)
+    if (unregistered.receipts[index].kind == uint8_t(Kind::followerReady) &&
+        unregistered.receipts[index].brainUUID == followerB)
+    {
+      unregistered.receipts.erase(unregistered.receipts.begin() + index);
+      break;
+    }
+  expect(rejected(unregistered, "resumed master transfer issued before every registered Brain was ready"),
+         "resumed rollout: a transfer before an inherited target Brain is ready is refused");
+  ProdigyUpgradeRolloutReport untouched = reports[1];
+  Vector<ProdigyUpgradeRolloutReceipt> withoutFormer = {};
+  for (const ProdigyUpgradeRolloutReceipt& receipt : untouched.receipts)
+    if (receipt.brainUUID != masterUUID) withoutFormer.push_back(receipt);
+  untouched.receipts = withoutFormer;
+  expect(rejected(untouched, "resumed master transfer issued before the failed coordinator was ready on the target"),
+         "resumed rollout: a transfer that never moved the failed coordinator is refused");
+  ProdigyUpgradeRolloutReport self = reports[1];
+  self.resumedFromCoordinatorUUID = self.coordinatorUUID;
+  self.resumedFromCoordinatorBootNs = self.coordinatorBootNs;
+  expect(rejected(self, "resumed rollout report does not name a different failed coordinator incarnation"),
+         "resumed rollout: an incarnation cannot resume from itself");
+  ProdigyUpgradeRolloutReport oldVersion = reports[1];
+  oldVersion.version = 2;
+  expect(!prodigyValidateSerialRolloutReceipts(oldVersion, false, &failure),
+         "resumed rollout: a version 2 report cannot claim a resume");
+  ProdigyUpgradeRolloutReport normal = serialReport();
+  transfer(normal).brainUUID = followerA;
+  expect(rejected(normal, "master transfer names a member other than the coordinator incarnation"),
+         "an ordinary transfer receipt must name the coordinator itself");
+  ProdigyUpgradeRolloutReport digested = serialReport();
+  transfer(digested).bundleSHA256 = text(targetDigest);
+  expect(rejected(digested, "relinquishing master transfer claims a resumed coordinator's digest"),
+         "a relinquishing transfer cannot pass itself off as a resumed one");
+
+  // The report round-trips its resumed predecessor at version 3 only.
+  String bytes = {};
+  ProdigyUpgradeRolloutReport encoded = reports[1];
+  BitseryEngine::serialize(bytes, encoded);
+  ProdigyUpgradeRolloutReport decoded = {};
+  expect(BitseryEngine::deserializeSafe(bytes, decoded) && decoded.version == 3 &&
+             decoded.resumedFromCoordinatorUUID == masterUUID && decoded.resumedFromCoordinatorBootNs == 1,
+         "rollout report version 3 carries the resumed coordinator identity");
+  ProdigyUpgradeRolloutReport v2 = serialReport();
+  v2.version = 2;
+  bytes.clear();
+  BitseryEngine::serialize(bytes, v2);
+  decoded = {};
+  expect(BitseryEngine::deserializeSafe(bytes, decoded) && decoded.version == 2 && !decoded.resumed() &&
+             prodigyUpgradeRolloutReportVersionSupported(2) && !prodigyUpgradeRolloutReportVersionSupported(4),
+         "a version 2 rollout report from a source-version master stays readable");
+}
+
 static int64_t firstFollowerReadyObservedAt(void)
 {
   const ProdigyUpgradeRolloutReport report = serialReport();
@@ -900,6 +1057,33 @@ static void testEvaluator(void)
   crash.faultStart = firstFollowerReadyObservedAt() + 100;
   crash.faultEnd = crash.faultStart + 2000;
   expect(evaluateScenario(crash).pass, "controller crash of the coordinator interrupting clients only during the crash passes");
+
+  // The real controller-crash: a promoted target follower resumes the rollout.
+  JournalScenario resumed = crash;
+  resumed.incarnations = resumedCrashIncarnations();
+  String resumedFailure = {};
+  verdict = evaluateScenario(resumed, &resumedFailure);
+  if (!verdict.pass)
+    std::fprintf(stderr, "resumed controller-crash fixture failure: %s %s\n", resumedFailure.c_str(), verdict.failure.c_str());
+  expect(verdict.pass && verdict.followerTransitions == 3,
+         "controller crash resumed on the target by a promoted follower passes");
+  JournalScenario unanchored = resumed;
+  unanchored.incarnations[1].resumedFromCoordinatorUUID = followerB;
+  verdict = evaluateScenario(unanchored);
+  expect(!verdict.pass && verdict.failure == "resumed rollout coordinator names no earlier observed incarnation"_ctv,
+         "a resumed coordinator must continue an incarnation Mothership observed");
+  JournalScenario unanchoredBoot = resumed;
+  unanchoredBoot.incarnations[1].resumedFromCoordinatorBootNs = 2;
+  expect(!evaluateScenario(unanchoredBoot).pass, "a resumed coordinator must name the failed incarnation's exact boot");
+  JournalScenario borrowedTransfer = resumed;
+  for (ProdigyUpgradeRolloutReceipt& receipt : borrowedTransfer.incarnations[1].receipts)
+    if (receipt.kind == uint8_t(ProdigyUpgradeRolloutReceiptKind::masterTransferIssued)) receipt.brainUUID = masterUUID;
+  expect(!evaluateScenario(borrowedTransfer).pass, "a resumed transfer claiming the failed coordinator's handoff fails");
+  JournalScenario unresumedSecond = resumed;
+  unresumedSecond.incarnations[1].resumedFromCoordinatorUUID = 0;
+  unresumedSecond.incarnations[1].resumedFromCoordinatorBootNs = 0;
+  expect(!evaluateScenario(unresumedSecond).pass,
+         "a promoted Brain that never relinquished cannot claim the transfer without declaring its resume");
 
   JournalScenario crashFollower = crash;
   crashFollower.faultIndex = 3;
@@ -1066,6 +1250,7 @@ int main(void)
 {
   testReceiptLog();
   testSerialValidator();
+  testResumedCoordinatorReceipts();
   testWorkloadOwners();
   testContainerStorageEnforcement();
   testMixedVersionAdmissionObservation();

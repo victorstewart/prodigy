@@ -103,6 +103,13 @@ static inline const ProdigyUpgradeRolloutReceipt *prodigyFindRolloutReceipt(
 // `requireComplete` additionally demands that every expected follower reached
 // followerReady, every expected worker uploaded its state and the master
 // transfer was issued.
+//
+// The master transfer always names the coordinator incarnation itself. A
+// resumed incarnation (report.resumed()) took the rollout over from a failed
+// coordinator and never relinquishes; its transfer receipt additionally
+// carries the target digest it verified it is running, and it follows the
+// ready receipt of every Brain it registered in its own log, including the
+// failed coordinator it resumed from.
 static inline bool prodigyValidateSerialRolloutReceipts(
     const ProdigyUpgradeRolloutReport& report,
     bool requireComplete,
@@ -113,9 +120,16 @@ static inline bool prodigyValidateSerialRolloutReceipts(
     return false;
   };
   if (failure) failure->clear();
-  if ((report.version != 1 && report.version != ProdigyUpgradeRolloutReport::currentVersion) || report.clusterUUID == 0 || report.coordinatorUUID == 0 ||
+  if (!prodigyUpgradeRolloutReportVersionSupported(report.version) || report.clusterUUID == 0 || report.coordinatorUUID == 0 ||
       report.coordinatorBootNs <= 0 || report.targetBundleSHA256.size() != 64)
     return fail("rollout report lacks a coordinator incarnation or target digest");
+  if (report.resumed() &&
+      (report.version < 3 || report.resumedFromCoordinatorBootNs <= 0 ||
+       (report.resumedFromCoordinatorUUID == report.coordinatorUUID &&
+        report.resumedFromCoordinatorBootNs == report.coordinatorBootNs)))
+    return fail("resumed rollout report does not name a different failed coordinator incarnation");
+  if (!report.resumed() && report.resumedFromCoordinatorBootNs != 0)
+    return fail("rollout report names a resumed boot without a resumed coordinator");
 
   uint64_t previousSequence = 0;
   Vector<uint128_t> followers = {}, workers = {};
@@ -199,6 +213,29 @@ static inline bool prodigyValidateSerialRolloutReceipts(
           break;
         }
       case ProdigyUpgradeRolloutReceiptKind::masterTransferIssued:
+        if (receipt.brainUUID != report.coordinatorUUID || receipt.memberBootNs != report.coordinatorBootNs)
+          return fail("master transfer names a member other than the coordinator incarnation");
+        if (report.resumed())
+        {
+          if (receipt.bundleSHA256 != report.targetBundleSHA256)
+            return fail("resumed master transfer lacks the coordinator's verified target digest");
+          for (const ProdigyUpgradeRolloutReceipt& prior : report.receipts)
+          {
+            if (prior.sequence >= receipt.sequence) break;
+            if (prior.kind != uint8_t(ProdigyUpgradeRolloutReceiptKind::registration)) continue;
+            if (!precedes(ProdigyUpgradeRolloutReceiptKind::followerReady, prior.brainUUID, receipt.sequence))
+              return fail("resumed master transfer issued before every registered Brain was ready");
+          }
+          if (report.resumedFromCoordinatorUUID != report.coordinatorUUID &&
+              !precedes(ProdigyUpgradeRolloutReceiptKind::followerReady, report.resumedFromCoordinatorUUID, receipt.sequence))
+            return fail("resumed master transfer issued before the failed coordinator was ready on the target");
+        }
+        else if (!receipt.bundleSHA256.empty())
+        {
+          // Only a resumed coordinator keeps the authority; a relinquishing
+          // one hands it to a follower that proved its own digest.
+          return fail("relinquishing master transfer claims a resumed coordinator's digest");
+        }
         if (inFlight != 0) return fail("master transfer issued while a follower is still transitioning");
         if (workerInFlight != 0) return fail("master transfer issued while a worker is still transitioning");
         for (uint128_t worker : workers)
