@@ -275,7 +275,7 @@ do
       PINGPONG_METRIC_NAME="${emit_metric_name}" \
       PRODIGY_DEV_DEPLOY_PING_ATTEMPTS="${deploy_ping_attempts}" \
       PRODIGY_DEV_DEPLOY_SKIP_FINAL_PING=1 \
-      timeout --preserve-status -k 3s "${harness_attempt_timeout_s}"s \
+      timeout --preserve-status "${harness_attempt_timeout_s}"s \
       "${HARNESS}" \
       "${harness_args[@]}"
    then

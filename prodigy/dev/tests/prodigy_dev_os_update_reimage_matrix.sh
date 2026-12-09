@@ -95,7 +95,7 @@ run_os_update_harness()
    local target_version="$2"
    local command="$3"
    shift 3
-   timeout --preserve-status -k 8s "${PRODIGY_DEV_OS_UPDATE_CASE_TIMEOUT_SECONDS:-260}s" \
+   timeout --preserve-status "${PRODIGY_DEV_OS_UPDATE_CASE_TIMEOUT_SECONDS:-260}s" \
    env \
       PRODIGY_DEV_ALLOW_BPF_ATTACH="${PRODIGY_DEV_ALLOW_BPF_ATTACH:-0}" \
       PRODIGY_DEV_CONFIGURE_TARGET_OS_ID="${target_os_id}" \

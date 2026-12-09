@@ -282,7 +282,7 @@ run_case()
    echo "=== AUTOSCALE_CASE ${case_name} ==="
    for attempt in $(seq 1 "${max_attempts}")
    do
-      if timeout --preserve-status -k 8s "${case_timeout_seconds}s" "${HARNESS}" "${PRODIGY_BIN}" "$@"
+      if timeout --preserve-status "${case_timeout_seconds}s" "${HARNESS}" "${PRODIGY_BIN}" "$@"
       then
          echo "AUTOSCALE_CASE_PASS ${case_name}"
          return

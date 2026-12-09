@@ -226,10 +226,11 @@ run_case()
       # The native store must complete both cutovers before the five-minute hold.
       case_timeout=900
    fi
+   # TERM only: the harness traps must finish removeCluster (no kill-after).
    if PRODIGY_AUTOSCALE_TRACE=1 \
       PRODIGY_STATEFUL_TOPOLOGY_ROLLBACK_WINDOW_SECONDS=0 \
       PRODIGY_DEV_REQUIRE_BRAIN_LOG_ATTEMPTS=240 \
-      timeout --preserve-status -k 8s "${PRODIGY_DEV_STATEFUL_TOPOLOGY_CASE_TIMEOUT_SECONDS:-${case_timeout}}s" \
+      timeout --preserve-status "${PRODIGY_DEV_STATEFUL_TOPOLOGY_CASE_TIMEOUT_SECONDS:-${case_timeout}}s" \
       "${HARNESS}" "${PRODIGY_BIN}" "$@" "${native_harness_options[@]}"
    then
       echo "STATEFUL_TOPOLOGY_CASE_PASS ${case_name}"

@@ -456,6 +456,7 @@ then
 fi
 
 tmpdir="$(mktemp -d "${repo_root}/.run/prodigy-dev-harness.XXXXXX")"
+owned_mothership_state=0
 if [[ "${attach_existing_cluster}" == 1 ]]
 then
    workspace_root="${existing_workspace_root}"
@@ -469,7 +470,12 @@ else
    workspace_root=
    provider_manifest=
    cluster_name="harness-$$-${RANDOM}"
-   export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-${tmpdir}/mothership.tidesdb}"
+   if [[ -z "${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-}" ]]
+   then
+      # This run owns its Mothership state, and with it the daemon serving it.
+      export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${tmpdir}/mothership.tidesdb"
+      owned_mothership_state=1
+   fi
    create_log="${tmpdir}/create.log"
 fi
 cluster_created=0
@@ -555,6 +561,20 @@ cleanup()
       [[ -n "${cleanup_failure}" ]] || echo "MOTHERSHIP_REMOVE_CLUSTER success name=${cluster_name}"
       if [[ -n "${cleanup_failure}" ]]
       then
+         preserve_tmp=1
+         preserve_observation_logs
+      fi
+   fi
+   if [[ "${owned_mothership_state}" == 1 ]]
+   then
+      # The daemon serving this run's own state has nothing left to serve once
+      # removal has run.  Stop it on every exit path: a preserved tmpdir keeps
+      # the state, and with it the daemon, alive otherwise.
+      local stop_status=0
+      "${mothership_bin}" stop >"${tmpdir}/mothership-stop.log" 2>&1 || stop_status="$?"
+      if [[ "${stop_status}" -ne 0 ]] || ! rg -q '^stop success=1( |$)' "${tmpdir}/mothership-stop.log"
+      then
+         [[ -n "${cleanup_failure}" ]] || cleanup_failure="mothership stop exited with status ${stop_status}"
          preserve_tmp=1
          preserve_observation_logs
       fi

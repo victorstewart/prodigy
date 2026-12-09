@@ -152,10 +152,19 @@ MANIFEST
    removeCluster)
       case "${MOCK_REMOVE}" in
          success) echo 'removeCluster success=1 removed=1' ;;
+         slow-success)
+            sleep 3
+            echo removeCluster-done >> "${MOCK_EVENTS}"
+            echo 'removeCluster success=1 removed=1'
+            ;;
          missing-receipt) echo 'removeCluster success=10 removed=1' ;;
          command-failure) echo 'removeCluster success=0 failure=mocked' >&2; exit 42 ;;
          *) exit 64 ;;
       esac
+      ;;
+   stop)
+      [[ "${PRODIGY_MOTHERSHIP_TIDESDB_PATH:-}" == */.run/prodigy-dev-harness.*/mothership.tidesdb ]] || exit 65
+      echo 'stop success=1 running=0'
       ;;
    *) exit 64 ;;
 esac
@@ -178,6 +187,7 @@ run_case()
    local removal="$3"
    local signal_mode="${4:-0}"
    local keep_tmp="${5:-0}"
+   local shared_state="${6:-}"
    local workspace_counter_file="${work_root}/workspace-counter"
    local workspace_counter=1
    [[ -r "${workspace_counter_file}" ]] && workspace_counter="$(( $(<"${workspace_counter_file}") + 1 ))"
@@ -197,6 +207,7 @@ run_case()
       "PRODIGY_DEV_KEEP_TMP=${keep_tmp}"
       "PATH=${mock_bin}:${PATH}"
    )
+   [[ -z "${shared_state}" ]] || environment+=("PRODIGY_MOTHERSHIP_TIDESDB_PATH=${shared_state}")
    [[ "${keep_tmp}" == 0 || "${keep_tmp}" == 1 ]] || fail "${name}: invalid keep-tmp fixture value"
    [[ "${signal_mode}" == 0 || "${signal_mode}" == 1 ]] || fail "${name}: invalid signal fixture value"
    set +e
@@ -232,6 +243,10 @@ expect_case()
       fail "${name}: missing '${expected_text}'"
    }
    [[ -s "${tmpdir}/remove.log" ]] || fail "${name}: removal receipt was not retained"
+   [[ "$(tail -n 1 "${work_root}/${name}.events")" == stop ]] || {
+      cat "${work_root}/${name}.events" >&2
+      fail "${name}: the harness did not stop its own Mothership daemon after removal"
+   }
 }
 
 # A missing or stale sibling bundle is refused before Mothership is asked to
@@ -267,6 +282,16 @@ expect_case command_failure 1 'removeCluster exited with status 42' normal comma
 expect_case missing_receipt 1 'removeCluster did not report exact success receipt' normal missing-receipt 0 0
 expect_case original_failure 1 'cluster has no single reported master' original-failure command-failure 0 0
 expect_case original_signal 143 'removeCluster exited with status 42' signal command-failure 1 0
+
+# A caller that supplies the Mothership state owns its daemon: the harness
+# removes its cluster but leaves that daemon serving the caller.
+shared_state="${work_root}/shared-mothership-state"
+mkdir -p "${shared_state}"
+shared_result="$(run_case shared_state normal success 0 1 "${shared_state}")"
+IFS=$'\t' read -r shared_status shared_tmpdir shared_output <<< "${shared_result}"
+[[ "${shared_status}" == 0 ]] || { cat "${shared_output}" >&2; fail "shared_state: expected status 0, got ${shared_status}"; }
+grep -Fxq removeCluster "${work_root}/shared_state.events" || fail "shared_state: the cluster was not removed"
+! grep -Fxq stop "${work_root}/shared_state.events" || fail "shared_state: the harness stopped a daemon it does not own"
 
 expect_partial_create_case()
 {
@@ -357,7 +382,7 @@ grep -Fq 'internal deadline of 3s expired' "${hung_output}" || {
    cat "${hung_output}" >&2
    fail "hung_create: the runner did not report its deadline"
 }
-[[ "$(tr '\n' ' ' < "${hung_events}")" == "createCluster hung-create removeCluster " ]] || {
+[[ "$(tr '\n' ' ' < "${hung_events}")" == "createCluster hung-create removeCluster stop " ]] || {
    cat "${hung_events}" >&2
    fail "hung_create: the harness traps did not follow the blocked createCluster with removeCluster"
 }
@@ -367,5 +392,56 @@ grep -Fq 'internal deadline of 3s expired' "${hung_output}" || {
 ! grep -q '^matrix continued' "${hung_output}" || fail "hung_create: the matrix kept running past the deadline"
 hung_tmpdir="$(sed -n 's/^DEBUG: preserved tmpdir //p' "${hung_output}" | tail -n 1)"
 [[ -n "${hung_tmpdir}" && -s "${hung_tmpdir}/remove.log" ]] || fail "hung_create: removal receipt was not retained"
+
+# A per-case timeout around the harness may only TERM it.  GNU timeout signals
+# its whole process group, so a kill-after SIGKILLs the harness traps and the
+# removeCluster they run part way: the provider is stopped, but its workspace,
+# its registry record and the run's Mothership daemon all leak.  CTest's
+# TIMEOUT, under prodigy_dev_test_deadline.sh, stays the only hard backstop.
+# Under such a plain timeout a slow removal still completes.
+slow_events="${work_root}/slow_remove.events"
+slow_output="${work_root}/slow_remove.output"
+: > "${slow_events}"
+set +e
+env "MOCK_EVENTS=${slow_events}" \
+   "MOCK_WORKSPACE=${fixture_workspace_base}/prodigy-vdc-0xbeef" \
+   "MOCK_SCENARIO=hung-create" \
+   "MOCK_REMOVE=slow-success" \
+   "MOCK_PROVIDER_PID=${work_root}/slow_remove.provider.pid" \
+   "MOCK_CREATE_PID=${work_root}/slow_remove.create.pid" \
+   "PRODIGY_DEV_KEEP_TMP=0" \
+   "PATH=${mock_bin}:${PATH}" \
+   timeout --preserve-status 2s "${subject}" "${fixture_repo}/build/prodigy" \
+   --require-brain-log-substring=fixture-ready > "${slow_output}" 2>&1
+slow_status="$?"
+set -e
+slow_provider_pid="$(cat "${work_root}/slow_remove.provider.pid" 2>/dev/null || true)"
+[[ ! "${slow_provider_pid}" =~ ^[0-9]+$ ]] || kill "${slow_provider_pid}" 2>/dev/null || true
+[[ "$(tr '\n' ' ' < "${slow_events}")" == "createCluster hung-create removeCluster removeCluster-done stop " ]] || {
+   cat "${slow_events}" "${slow_output}" >&2
+   fail "slow_remove: a timed-out harness did not finish its removal and stop its daemon (status ${slow_status})"
+}
+tests_dir="$(cd "$(dirname "${source_harness}")" && pwd -P)"
+python3 - "${tests_dir}" <<'KILL_AFTER_CONTRACT' || fail "a timeout around the harness carries a kill-after"
+import pathlib, re, sys
+failures = []
+for script in sorted(pathlib.Path(sys.argv[1]).glob("prodigy_dev_*.sh")):
+    logical, start = "", 0
+    for number, line in enumerate(script.read_text().splitlines(), 1):
+        if not logical:
+            start = number
+        logical += line
+        if line.rstrip().endswith("\\"):
+            logical = logical.rstrip()[:-1] + " "
+            continue
+        words = logical.split()
+        if "timeout" in words and re.search(r'HARNESS|netns_harness', logical) and (
+                re.search(r'(^|\s)(-k\s*\S+|--kill-after(=|\s)\S+|-s\s*(KILL|9)\b|--signal(=|\s)(KILL|9)\b)', logical)):
+            failures.append(f"{script.name}:{start}: {logical.strip()}")
+        logical = ""
+for failure in failures:
+    print(f"FAIL: kill-after timeout around the harness: {failure}", file=sys.stderr)
+sys.exit(1 if failures else 0)
+KILL_AFTER_CONTRACT
 
 echo 'PASS: netns harness cleanup receipts preserve primary status and evidence'
