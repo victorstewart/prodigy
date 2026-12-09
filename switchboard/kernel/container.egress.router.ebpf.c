@@ -277,20 +277,21 @@ int ct_egress(struct __sk_buff *skb)
       {
         return NETKIT_DROP;
       }
-      goto forward_to_host;
+      goto resolve_portal;
     }
     if (protocol == BE_ETH_P_IPV6)
     {
       struct ipv6hdr *ip6h = (struct ipv6hdr *)l3_data;
       struct switchboard_l4_ports l4 = {};
-      if ((void *)(ip6h + 1) > data_end || ip6h->nexthdr != IPPROTO_UDP ||
+      if ((void *)(ip6h + 1) > data_end ||
+          (ip6h->nexthdr != IPPROTO_TCP && ip6h->nexthdr != IPPROTO_UDP) ||
           switchboard_parse_l4_ports((void *)(ip6h + 1), data_end, ip6h->nexthdr,
                                     l3Offset + sizeof(struct ipv6hdr), &l4) == false ||
           containerEgressAllow6(ip6h->daddr.s6_addr, ip6h->nexthdr, l4.dest) == false)
       {
         return NETKIT_DROP;
       }
-      goto forward_to_host;
+      goto resolve_portal;
     }
     return NETKIT_DROP;
   }
@@ -340,6 +341,10 @@ int ct_egress(struct __sk_buff *skb)
     }
   }
 
+  // An allowlisted destination may be a wormhole this cluster serves. It
+  // resolves its portal like any other authorized flow, so same-site delivery
+  // reaches the serving container instead of leaving through host routing.
+resolve_portal:
   if (protocol == BE_ETH_P_IP)
   {
     struct iphdr *iph = (struct iphdr *)l3_data;
@@ -409,7 +414,7 @@ int ct_egress(struct __sk_buff *skb)
     }
 
     // An unrestricted container may send IPv4 only when it declared an IPv4
-    // need. A declaredOnly flow was already authorized by its exact whitehole.
+    // need. A declaredOnly or allowlisted flow was already authorized exactly.
     if (wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE && networkMode == CONTAINER_NETWORK_UNRESTRICTED &&
         containerRequiresPublic4() == false)
     {

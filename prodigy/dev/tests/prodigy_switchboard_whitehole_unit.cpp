@@ -4009,13 +4009,17 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
 // address whose single-machine host prefix a third machine c owns, while the
 // serving container runs on machine a. Same-site delivery must encapsulate
 // straight to a; c's hosted-ingress route must never carry the request.
+// allowlistClient runs the whitehole client under the system container's
+// destinationAllowlist policy with the wormhole's tuple allowlisted.
 static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t proto, bool whiteholeClient,
-                                                  bool declaredBehindPrefixOwner = false)
+                                                  bool declaredBehindPrefixOwner = false,
+                                                  bool allowlistClient = false)
 {
   char label[160] = {};
   std::snprintf(label, sizeof(label), "switchboard_remote_wormhole_%s_client_%s",
                 declaredBehindPrefixOwner ? "declared_whitehole_behind_prefix_owner"
-                                          : (whiteholeClient ? "whitehole" : "private"),
+                                          : (allowlistClient ? "allowlisted_whitehole"
+                                                             : (whiteholeClient ? "whitehole" : "private")),
                 proto == IPPROTO_TCP ? "tcp" : "udp");
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -4042,7 +4046,7 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
     return;
   }
   uint32_t testIfindex = uint32_t(::getpid()) ^ (proto == IPPROTO_TCP ? 0x50525654u : 0x50525655u) ^
-                         (declaredBehindPrefixOwner ? 0x00000100u : 0u);
+                         (declaredBehindPrefixOwner ? 0x00000100u : 0u) ^ (allowlistClient ? 0x00000400u : 0u);
   String establishedPinPath = {};
   String pendingPinPath = {};
   switchboardWormholeFlowPinPath(establishedPinPath, testIfindex);
@@ -4150,6 +4154,21 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
   if (declaredBehindPrefixOwner)
   {
     clientPolicy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
+  }
+  if (allowlistClient)
+  {
+    // The system container may dial only the wormhole's exact tuple, and
+    // accepts replies only from it.
+    clientPolicy.mode = CONTAINER_NETWORK_DESTINATION_ALLOWLIST;
+    container_egress_allow6_key allow = {};
+    std::memcpy(allow.addr, routable, sizeof(allow.addr));
+    allow.proto = proto;
+    allow.port = htons(443);
+    const __u8 egressAllowed = 1;
+    const __u8 exactPeer = 1;
+    expectNamed(updateProgramMapElement(clientEgress, "ct_egr_allow6"_ctv, allow, egressAllowed) &&
+                    updateProgramMapElement(clientIngress, "ct_ing_allow6"_ctv, allow, exactPeer),
+                "installs_allowlisted_wormhole_tuple");
   }
   serverIngress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
   serverEgress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
@@ -4527,7 +4546,9 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
 {
   char label[160] = {};
   std::snprintf(label, sizeof(label), "switchboard_remote_wormhole_ipv4_%s_whitehole_client_%s",
-                clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? "declared" : "unrestricted",
+                clientMode == CONTAINER_NETWORK_DECLARED_ONLY
+                    ? "declared"
+                    : (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST ? "allowlisted" : "unrestricted"),
                 proto == IPPROTO_TCP ? "tcp" : "udp");
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -4552,7 +4573,8 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
     return;
   }
   uint32_t testIfindex = uint32_t(::getpid()) ^ (proto == IPPROTO_TCP ? 0x50525644u : 0x50525645u) ^
-                         (clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? 0x00000200u : 0u);
+                         (clientMode == CONTAINER_NETWORK_DECLARED_ONLY ? 0x00000200u : 0u) ^
+                         (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST ? 0x00000800u : 0u);
   String establishedPinPath = {};
   String pendingPinPath = {};
   switchboardWormholeFlowPinPath(establishedPinPath, testIfindex);
@@ -4645,6 +4667,19 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
   container_network_policy clientPolicy = serverPolicy;
   clientPolicy.containerFragment = client[4];
   clientPolicy.mode = clientMode;
+  if (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST)
+  {
+    // The system container may dial only the wormhole's exact tuple, and
+    // accepts replies only from it.
+    const __u8 allowed = 1;
+    container_egress_allow_key allowWormhole = {};
+    allowWormhole.addr = routable.s_addr;
+    allowWormhole.proto = proto;
+    allowWormhole.port = htons(443);
+    expectNamed(updateProgramMapElement(clientEgress, "ct_egress_allow"_ctv, allowWormhole, allowed) &&
+                    updateProgramMapElement(clientIngress, "ct_ing_allow"_ctv, allowWormhole, allowed),
+                "installs_allowlisted_tuples");
+  }
   serverIngress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
   serverEgress.setArrayElement("ct_net_policy"_ctv, 0, serverPolicy);
   clientIngress.setArrayElement("ct_net_policy"_ctv, 0, clientPolicy);
@@ -4857,16 +4892,31 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
   }
 
   // The same whitehole tuple dialing a public destination that is no cluster
-  // wormhole still leaves unencapsulated through host routing.
+  // wormhole still leaves unencapsulated through host routing, unless the
+  // allowlist refuses it.
   std::vector<uint8_t> publicRequest = makeIPv4L4EthernetFrame(clientSource, otherPublic, proto, clientPort, 443);
   const uint32_t publicAction = run(clientEgress, publicRequest, 0, clientOutput, nullptr);
   const struct iphdr *publicOut = inner4At(clientOutput, sizeof(struct ethhdr));
-  expectNamed(publicAction == NETKIT_PASS && publicOut != nullptr && publicOut->daddr == otherPublic.s_addr,
-              "non_wormhole_destination_leaves_through_host_routing");
+  if (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST)
+  {
+    expectNamed(publicAction == NETKIT_DROP, "allowlist_drops_unlisted_public_destination");
+  }
+  else
+  {
+    expectNamed(publicAction == NETKIT_PASS && publicOut != nullptr && publicOut->daddr == otherPublic.s_addr,
+                "non_wormhole_destination_leaves_through_host_routing");
+  }
   // An unbound source port has no eligible mapping, wormhole or not.
   std::vector<uint8_t> unboundRequest = makeIPv4L4EthernetFrame(clientSource, routable, proto, 57'601, 443);
   expectNamed(run(clientEgress, unboundRequest, 0, clientOutput, nullptr) == NETKIT_DROP,
               "client_egress_drops_unbound_whitehole_source");
+  if (clientMode == CONTAINER_NETWORK_DESTINATION_ALLOWLIST)
+  {
+    // The allowlist still refuses every other destination port.
+    std::vector<uint8_t> otherPort = makeIPv4L4EthernetFrame(clientSource, routable, proto, clientPort, 444);
+    expectNamed(run(clientEgress, otherPort, 0, clientOutput, nullptr) == NETKIT_DROP,
+                "allowlist_drops_unlisted_wormhole_port");
+  }
 
   closeAll();
 }
@@ -5578,6 +5628,10 @@ int main(int argc, char **argv)
     exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_UNRESTRICTED);
     exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DECLARED_ONLY);
     exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DECLARED_ONLY);
+    exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
+    exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, true);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -6054,6 +6108,10 @@ int main(int argc, char **argv)
   exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_UNRESTRICTED);
   exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DECLARED_ONLY);
   exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DECLARED_ONLY);
+  exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_UDP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
+  exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
+  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, true);
+  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
   exerciseContainerIngressHasNoGatewayBypass(suite);
   exerciseWormholeTCPPromotionMapFull(suite);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_UDP);
