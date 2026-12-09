@@ -8000,9 +8000,74 @@ static void testStatelessSurgePromotionAndDemotion(TestSuite& suite)
                "stateless_demotion_never_drops_below_plan_floor");
 }
 
+// Overwrites the stack below the caller, as unrelated event-loop work would
+// between a scheduler's suspension and the machine's arrival.
+static __attribute__((noinline)) void scribbleStackBelowCaller(void)
+{
+  volatile uint8_t bytes[64 * 1024];
+  for (uint32_t index = 0; index < sizeof(bytes); ++index) bytes[index] = uint8_t(0xA5);
+  (void)bytes[0];
+}
+
+// Item 4: canaries that need a new machine. deployCanaries suspends inside
+// spinStateless while the machine is requested and resumes on the arrived
+// machine; the redeploy list spinStateless references must outlive that
+// suspension. Runs in a child so a use-after-free fails this check instead
+// of taking down the suite.
+static void testStatelessCanariesWaitForNewMachine(TestSuite& suite)
+{
+  std::fflush(stdout);
+  std::fflush(stderr);
+  pid_t child = fork();
+  suite.expect(child >= 0, "stateless_canary_machine_child_forked");
+  if (child == 0)
+  {
+    TestSuite local = {};
+    {
+      StatelessAutoscaleHarness h(local, 31'006);
+      h.addMachine(MachineLifetime::owned, 0); // nothing fits anywhere
+      h.deployment.state = DeploymentState::none;
+      h.deployment.plan.canaryCount = 1;
+      h.deployment.plan.canariesMustLiveForMinutes = 5;
+      local.expect(h.ready, "stateless_canary_machine_fixture_ready");
+
+      h.deployment.deploy();
+      MachineTicket *ticket = h.brain.lastMachineTicket;
+      local.expect(h.deployment.state == DeploymentState::canaries && h.brain.requestMachinesCount == 1 && ticket != nullptr &&
+                       h.brain.lastRequestedLifetime == ApplicationLifetime::canary && h.brain.lastRequestedMachines == 1 &&
+                       h.deployment.containers.empty(),
+                   "stateless_canary_requests_a_machine_when_nothing_fits");
+
+      scribbleStackBelowCaller();
+
+      Machine *arrived = h.addMachine(MachineLifetime::owned, 2);
+      if (ticket != nullptr && arrived != nullptr && h.ready)
+      {
+        // What Brain::resumeMachineClaimsIfSchedulingReady does for a claim.
+        ticket->nNow = 1;
+        ticket->machineNow = arrived;
+        ticket->coro->co_consume();
+      }
+      local.expect(h.liveOn(arrived, ApplicationLifetime::canary) == 1 && h.deployment.nDeployedCanary == 1 &&
+                       countQueuedNeuronTopic(*arrived, NeuronTopic::spinContainer) == 1,
+                   "stateless_canary_launches_on_the_new_machine");
+      std::fflush(stdout);
+      _exit(local.failed == 0 ? 0 : 1);
+    }
+  }
+  if (child > 0)
+  {
+    int status = 0;
+    const bool reaped = (waitpid(child, &status, 0) == child);
+    suite.expect(reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                 "stateless_canary_machine_request_survives_suspension");
+  }
+}
+
 static void testStatelessAutoscale(TestSuite& suite)
 {
   testStatelessAutoscaleDownscaleRetiresSurplus(suite);
+  testStatelessCanariesWaitForNewMachine(suite);
   testStatelessSurplusDrainDoesNotWrapIntoSurge(suite);
   testStatelessAutoscaleUpscaleRequestsMachines(suite);
   testStatelessAutoscaleStateSurvivesFailover(suite);

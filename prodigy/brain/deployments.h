@@ -3472,11 +3472,6 @@ private:
     }
   }
 
-  void spinStateless(CoroutineStack *coro)
-  {
-    Vector<ContainerView *> containersToRedeploy;
-    spinStateless(coro, containersToRedeploy, false);
-  }
 
   // spinContainerForGroups is ONLY when we're adding new shard groups... as of now.. thus DataStrategy::sharding
   void spinStateful(CoroutineStack *coro, Vector<uint32_t>& spinContainerForGroups, Vector<ContainerView *>& containersToRedeploy, bool containersAreDead)
@@ -4852,8 +4847,11 @@ private:
 
     // start canaries and once they run succesfully for some period of time and none fail, we can continue
 
+    // spinStateless keeps a reference to this list across a machine request's
+    // suspension, so it lives in this coroutine's frame.
+    Vector<ContainerView *> noRedeploys;
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          spinStateless(coro);
+          spinStateless(coro, noRedeploys, false);
         }))
     {
 
@@ -8085,8 +8083,7 @@ public:
     statelessAutoscaleSpinOutstanding = true;
     StatelessAutoscaleSpinStack *coro = new StatelessAutoscaleSpinStack();
     // spinStateless keeps a reference to this list across its suspensions, so
-    // it lives in this coroutine's frame (the one-argument spinStateless
-    // wrapper's local would dangle once a machine request suspends it).
+    // it lives in this coroutine's frame.
     Vector<ContainerView *> noRedeploys;
 
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
