@@ -14541,7 +14541,7 @@ public:
       protectedDesired.wormholes = replicatedDesired.wormholes;
       if (replicatedDesired.replacementTCPDrain)
       {
-        if (plan.isStateful || plan.config.applicationID != 6 || replicatedDesired.replacementSourceUUID != plan.uuid)
+        if (plan.isStateful || replicatedDesired.replacementSourceUUID != plan.uuid)
         {
           if (created) delete container;
           return ReplicatedContainerRuntimeStateApplyResult::rejected;
@@ -54987,10 +54987,9 @@ public:
 
   // Each TCP portal must already have a healthy successor with applied routing.
   // The source remains an addressable target until its process exits.
-  bool replacementTCPHasSuccessor(ContainerView *source)
+  bool replacementTCPHasSuccessor(ContainerView *source) override
   {
-    if (!source || !source->machine || !source->replacementTCPDrain ||
-        source->isStateful || source->applicationID != 6) return false;
+    if (!source || !source->machine || !source->replacementTCPDrain || source->isStateful) return false;
     auto owner = deployments.find(source->deploymentID);
     auto next = deployments.find(source->replacementTCPDrain);
     auto waiter = deployments.find(source->destructionWaiterDeploymentID);

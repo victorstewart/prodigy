@@ -1625,6 +1625,20 @@ static bool prodigyTakeAssignedGPUsForScheduling(
 }
 
 class ApplicationDeployment : public TimeoutDispatcher {
+public:
+
+  // Whether retiring this container drains its TCP flows first. The answer
+  // depends only on the container's shape, never on which application it is:
+  // a stateless container with a TCP wormhole that a successor deployment is
+  // replacing.
+  static bool statelessReplacementDrainsTCP(const ApplicationDeployment& owner, const ContainerView& container)
+  {
+    return owner.plan.config.type == ApplicationType::stateless && owner.next != nullptr &&
+           owner.state == DeploymentState::decommissioning &&
+           std::any_of(container.wormholes.begin(), container.wormholes.end(),
+               [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP; });
+  }
+
 private:
 
   friend struct ProdigyDeploymentTargetTestAccess;
@@ -12351,16 +12365,25 @@ public:
             }
 
             container->destructionWaiterDeploymentID = plan.config.deploymentID();
-            if (container->applicationID == 6 && destructionOwner->plan.config.type == ApplicationType::stateless &&
-                destructionOwner->next && destructionOwner->state == DeploymentState::decommissioning &&
-                std::any_of(container->wormholes.begin(), container->wormholes.end(),
-                    [](const Wormhole& w) { return w.layer4 == IPPROTO_TCP; }))
+            bool drainTCP = false;
+            if (statelessReplacementDrainsTCP(*destructionOwner, *container))
             {
-              // Keep placement, pairings, ports and the exact process alive until
-              // every router has withdrawn new admissions and the owner exits.
+              // Drain only behind a successor that already serves every TCP
+              // endpoint (an application may never report runtime readiness,
+              // or a new version may drop a port); otherwise waiting for one
+              // could hold the rollout indefinitely, so stop it as usual.
+              container->replacementTCPDrain = destructionOwner->next->plan.config.deploymentID();
+              drainTCP = thisBrain->replacementTCPHasSuccessor(container);
+              if (drainTCP == false) container->replacementTCPDrain = 0;
+            }
+            if (drainTCP)
+            {
+              // Every application drains the same way. Keep placement,
+              // pairings, ports and the exact process alive until every router
+              // has withdrawn new admissions; Neuron then stops it and kills it
+              // if it has not exited within prodigyStatelessStopTimeoutSeconds.
               waitingOnContainers.insert_or_assign(container, ContainerState::destroyed);
               container->plannedWork = nullptr;
-              container->replacementTCPDrain = destructionOwner->next->plan.config.deploymentID();
               thisBrain->sendNeuronOpenSwitchboardWormholes(container, container->wormholes);
             }
             else

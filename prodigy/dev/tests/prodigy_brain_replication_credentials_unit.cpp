@@ -31,6 +31,7 @@
 #include <net/if.h>
 #include <linux/ethtool.h>
 #include <linux/sockios.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -29018,6 +29019,306 @@ static void testNeuronHandlerKillContainerStopsContainerAndEchoesBrain(TestSuite
   delete container;
 }
 
+// Graceful TCP drain. Every stateless application whose TCP wormholes are
+// being withdrawn behind a successor drains the same way: once routers stop
+// admitting new flows, Neuron sends the ordinary stop and kills the container
+// if it has not exited within prodigyStatelessStopTimeoutSeconds. 62'714 is an
+// arbitrary non-Nametag application.
+static constexpr uint16_t drainTestApplicationID = 62'714;
+
+static Container *makeDrainedReplacementContainerForTest(TestNeuron& neuron, uint128_t uuid, uint64_t successorID, pid_t pid)
+{
+  Container *container = new Container();
+  container->plan = ContainerPlan{};
+  container->plan.uuid = uuid;
+  container->plan.config.applicationID = drainTestApplicationID;
+  container->plan.config.versionID = 1;
+  container->plan.config.type = ApplicationType::stateless;
+  container->plan.config.cpuMode = ApplicationCPUMode::shared;
+  container->plan.config.nLogicalCores = 1;
+  container->plan.config.sharedCPUMillis = 1'000;
+  // Declared longer than the bound: the bound still wins for stateless.
+  container->plan.config.sTilKillable = 30;
+  container->plan.fragment = 0x21;
+  container->plan.lifetime = ApplicationLifetime::base;
+  container->plan.state = ContainerState::healthy;
+  container->pid = pid;
+  container->replacementTCPDrainPublished = true;
+  container->replacementTCPSuccessorDeploymentID = successorID;
+  container->replacementTCPWaiterDeploymentID = successorID;
+  neuron.containers.insert_or_assign(uuid, container);
+  return container;
+}
+
+static Message *buildStopDrainedReplacementForTest(TestNeuron& neuron, String& buffer, const Container *container, uint64_t successorID)
+{
+  return buildNeuronMessage(buffer, NeuronTopic::stopDrainedReplacement, container->plan.uuid,
+                            container->plan.config.deploymentID(),
+                            neuron.generateLocalContainerIDForTest(container->plan.fragment), successorID);
+}
+
+struct DrainFramesForTest {
+  uint32_t stops = 0;
+  uint32_t retiredDrainFrames = 0;
+};
+
+static DrainFramesForTest drainFramesForTest(Container *container)
+{
+  DrainFramesForTest frames = {};
+  forEachMessageInBuffer(container->wBuffer, [&](Message *frame) {
+    if (ContainerTopic(frame->topic) == ContainerTopic::stop) frames.stops += 1;
+    if (ContainerTopic(frame->topic) == ContainerTopic::reserved36) frames.retiredDrainFrames += 1;
+  });
+  return frames;
+}
+
+// Counts the exact positive receipt Brain accepts before it retires the source.
+static uint32_t drainedReplacementReceiptsForTest(TestNeuron& neuron, uint128_t expectedUUID, uint64_t expectedDeploymentID,
+                                                  uint32_t containerID, uint64_t successorID)
+{
+  uint32_t receipts = 0;
+  forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+    if (NeuronTopic(frame->topic) != NeuronTopic::stopDrainedReplacement) return;
+    uint8_t *args = frame->args;
+    uint128_t uuid = 0;
+    uint64_t deploymentID = 0, successor = 0;
+    uint32_t id = 0;
+    uint8_t applied = 0;
+    Message::extractArg<ArgumentNature::fixed>(args, uuid);
+    Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
+    Message::extractArg<ArgumentNature::fixed>(args, id);
+    Message::extractArg<ArgumentNature::fixed>(args, successor);
+    Message::extractArg<ArgumentNature::fixed>(args, applied);
+    if (args == frame->terminal() && uuid == expectedUUID && deploymentID == expectedDeploymentID &&
+        id == containerID && successor == successorID && applied == 1) receipts += 1;
+  });
+  return receipts;
+}
+
+static void testStatelessStopTimeoutIsBounded(TestSuite& suite)
+{
+  ContainerPlan plan = {};
+  plan.config.type = ApplicationType::stateless;
+  plan.config.sTilKillable = 30;
+  suite.expect(prodigyStatelessStopTimeoutSeconds == 15 && plan.stopTimeoutSeconds() == 15,
+               "stateless_stop_timeout_caps_a_longer_declared_deadline_at_15s");
+  plan.config.sTilKillable = 120'000;
+  suite.expect(plan.stopTimeoutSeconds() == 15, "stateless_stop_timeout_caps_the_largest_admitted_deadline");
+  plan.config.sTilKillable = 0;
+  suite.expect(plan.stopTimeoutSeconds() == 15, "stateless_stop_timeout_uses_the_bound_when_unset");
+  plan.config.sTilKillable = 5;
+  suite.expect(plan.stopTimeoutSeconds() == 5, "stateless_stop_timeout_keeps_a_shorter_declared_deadline");
+  plan.config.type = ApplicationType::stateful;
+  plan.isStateful = true;
+  plan.config.sTilKillable = 30;
+  suite.expect(plan.stopTimeoutSeconds() == 30, "stateful_stop_timeout_keeps_its_declared_deadline");
+}
+
+static void testNeuronDrainStopsEveryStatelessApplicationWithinBound(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(false);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  const uint64_t successorID = (uint64_t(drainTestApplicationID) << 48) | 2;
+  Container *container = makeDrainedReplacementContainerForTest(neuron, uint128_t(0x5201), successorID, 4243);
+
+  String buffer = {};
+  neuron.neuronHandler(buildStopDrainedReplacementForTest(neuron, buffer, container, successorID));
+  TimeoutPacket *firstKillSwitch = container->killSwitch;
+  String duplicate = {};
+  neuron.neuronHandler(buildStopDrainedReplacementForTest(neuron, duplicate, container, successorID));
+  const DrainFramesForTest frames = drainFramesForTest(container);
+
+  suite.expect(frames.stops == 1 && frames.retiredDrainFrames == 0,
+               "neuron_drain_sends_one_ordinary_stop_to_a_non_nametag_application");
+  suite.expect(container->replacementTCPStopIssued && container->killedOnPurpose,
+               "neuron_drain_marks_the_stop_issued");
+  suite.expect(firstKillSwitch != nullptr && container->killSwitch == firstKillSwitch &&
+                   firstKillSwitch->timeoutMs() == int64_t(prodigyStatelessStopTimeoutSeconds) * 1000,
+               "neuron_drain_arms_one_15s_kill_switch_and_a_duplicate_keeps_its_deadline");
+
+  container->disableKillSwitch();
+  scopedRing.runFor(10);
+  neuron.containers.erase(container->plan.uuid);
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+  delete container;
+}
+
+// Between restart attempts there is no process to drain; the drain must still
+// end in the receipt rather than wait for the application.
+static void testNeuronDrainRetiresContainerBetweenRestarts(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(true);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  const uint64_t successorID = (uint64_t(drainTestApplicationID) << 48) | 3;
+  Container *container = makeDrainedReplacementContainerForTest(neuron, uint128_t(0x5202), successorID, -1);
+  // A name no host path uses: destruction finds nothing to remove.
+  container->name.snprintf<"unit-drain-pending-restart-{itoa}"_ctv>(uint64_t(getpid()));
+  container->restartTimer = new TimeoutPacket();
+  container->restartTimer->identifier = container->plan.uuid;
+  container->restartTimer->flags = uint64_t(NeuronTimeoutFlags::restartContainer);
+  container->restartTimer->originator = &neuron;
+  container->restartTimer->setTimeoutMs(30'000);
+  Ring::queueTimeout(container->restartTimer);
+  const uint128_t uuid = container->plan.uuid;
+  const uint64_t deploymentID = container->plan.config.deploymentID();
+  const uint32_t containerID = neuron.generateLocalContainerIDForTest(container->plan.fragment);
+
+  String buffer = {};
+  neuron.neuronHandler(buildStopDrainedReplacementForTest(neuron, buffer, container, successorID));
+  suite.expect(neuron.containers.contains(uuid) == false,
+               "neuron_drain_between_restarts_retires_the_container");
+  suite.expect(drainedReplacementReceiptsForTest(neuron, uuid, deploymentID, containerID, successorID) == 1,
+               "neuron_drain_between_restarts_answers_with_the_exact_receipt");
+  for (uint32_t attempt = 0; attempt < 200 && neuron.cancelledRestartTimeoutsForTest == 0; ++attempt)
+  {
+    scopedRing.runFor(10);
+  }
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+}
+
+// The rogue case: a real process that ignores the stop, keeps serving its
+// existing connection and never exits is killed at the 15 s bound, its cgroup
+// tree is killed with it, and Neuron emits the receipt that lets Brain retire
+// the source and continue the rollout.
+static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuite& suite)
+{
+  int connection[2] = {-1, -1};
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, connection) != 0)
+  {
+    suite.expect(false, "neuron_drain_rogue_fixture_creates_connection");
+    return;
+  }
+  const pid_t rogue = fork();
+  if (rogue == 0)
+  {
+    // Ignores the stop and keeps echoing on its existing connection forever.
+    signal(SIGTERM, SIG_IGN);
+    close(connection[0]);
+    for (;;)
+    {
+      char byte = 0;
+      const ssize_t received = read(connection[1], &byte, 1);
+      if (received == 1) (void)!write(connection[1], &byte, 1);
+      else if (received == 0) pause();
+    }
+  }
+  close(connection[1]);
+  suite.expect(rogue > 0, "neuron_drain_rogue_fixture_forks");
+  if (rogue <= 0)
+  {
+    close(connection[0]);
+    return;
+  }
+  const int pidfd = int(syscall(SYS_pidfd_open, rogue, 0));
+  char cgroupRoot[] = "/tmp/prodigy-drain-cgroup.XXXXXX";
+  const bool cgroupCreated = mkdtemp(cgroupRoot) != nullptr;
+  const int cgroupFD = cgroupCreated ? open(cgroupRoot, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+  suite.expect(pidfd >= 0 && cgroupFD >= 0, "neuron_drain_rogue_fixture_opens_pidfd_and_cgroup");
+
+  auto serves = [&]() -> bool {
+    const char probe = 'p';
+    char echoed = 0;
+    struct timeval wait = {1, 0};
+    (void)setsockopt(connection[0], SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof(wait));
+    return write(connection[0], &probe, 1) == 1 && read(connection[0], &echoed, 1) == 1 && echoed == probe;
+  };
+  auto exited = [&](siginfo_t& info) -> bool {
+    std::memset(&info, 0, sizeof(info));
+    return waitid(P_PID, id_t(rogue), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == rogue;
+  };
+
+  {
+    ScopedAsyncMothershipRing scopedRing = {};
+    TestNeuron neuron = {};
+    neuron.seedBrainStreamForTest(true);
+    RingDispatcher::installMultiplexee(&neuron, &neuron);
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = &neuron;
+
+    const uint64_t successorID = (uint64_t(drainTestApplicationID) << 48) | 4;
+    Container *container = makeDrainedReplacementContainerForTest(neuron, uint128_t(0x5203), successorID, rogue);
+    container->pidfd = pidfd;
+    container->cgroup = cgroupFD;
+    container->waitidPending = true;
+    const uint32_t containerID = neuron.generateLocalContainerIDForTest(container->plan.fragment);
+
+    String buffer = {};
+    const int64_t stoppedAtMs = Time::now<TimeResolution::ms>();
+    neuron.neuronHandler(buildStopDrainedReplacementForTest(neuron, buffer, container, successorID));
+    suite.expect(drainFramesForTest(container).stops == 1, "neuron_drain_rogue_receives_the_stop");
+
+    siginfo_t info = {};
+    scopedRing.runFor(14'000);
+    suite.expect(!exited(info) && serves(),
+                 "neuron_drain_rogue_keeps_serving_its_existing_connection_inside_the_bound");
+
+    // Observe the kill as it lands: the ring runs in short slices so the
+    // exit is seen within tens of milliseconds of the deadline.
+    int64_t killedAtMs = 0;
+    for (uint32_t attempt = 0; attempt < 400 && killedAtMs == 0; ++attempt)
+    {
+      if (exited(info)) killedAtMs = Time::now<TimeResolution::ms>();
+      else scopedRing.runFor(10);
+    }
+    const int64_t elapsedMs = killedAtMs - stoppedAtMs;
+    std::printf("GRACEFUL_DRAIN_ROGUE_KILLED_AFTER_MS=%lld\n", (long long)elapsedMs);
+    suite.expect(killedAtMs != 0 && info.si_code == CLD_KILLED && info.si_status == SIGKILL,
+                 "neuron_drain_rogue_is_sigkilled_when_the_bound_expires");
+    suite.expect(killedAtMs != 0 && elapsedMs >= 14'000 && elapsedMs <= 17'000,
+                 "neuron_drain_rogue_is_killed_at_about_15s");
+
+    String cgroupKill = {};
+    if (cgroupFD >= 0) Filesystem::openReadAtClose(cgroupFD, "cgroup.kill"_ctv, cgroupKill);
+    suite.expect(cgroupKill.equal("1"_ctv), "neuron_drain_rogue_kill_also_kills_its_whole_cgroup_tree");
+
+    if (killedAtMs == 0)
+    {
+      // Never leave the fixture running, whatever the outcome.
+      kill(rogue, SIGKILL);
+    }
+    siginfo_t reaped = {};
+    (void)waitid(P_PID, id_t(rogue), &reaped, WEXITED);
+    container->infop = reaped;
+    // Destruction itself (network, storage, cgroup removal) has its own tests
+    // and must not touch this host: mark it begun so the waitid owner only
+    // records the exit.
+    container->pendingDestroy = true;
+    neuron.waitContainerForTest(container);
+    suite.expect(drainedReplacementReceiptsForTest(neuron, container->plan.uuid, container->plan.config.deploymentID(),
+                                                   containerID, successorID) == 1,
+                 "neuron_drain_rogue_exit_emits_the_receipt_that_releases_the_rollout");
+    errno = 0;
+    suite.expect(kill(rogue, 0) != 0 && errno == ESRCH, "neuron_drain_rogue_leaves_no_process_behind");
+
+    neuron.containers.erase(container->plan.uuid);
+    RingDispatcher::eraseMultiplexee(&neuron);
+    thisNeuron = previousNeuron;
+    container->cgroup = -1;
+    delete container;
+  }
+  close(connection[0]);
+  if (cgroupFD >= 0) close(cgroupFD);
+  if (cgroupCreated)
+  {
+    String killFile = {};
+    killFile.snprintf<"{}/cgroup.kill"_ctv>(String(cgroupRoot));
+    (void)unlink(killFile.c_str());
+    (void)rmdir(cgroupRoot);
+  }
+}
+
 static void testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -46856,6 +47157,7 @@ int main(void)
     testContainerRetirementDurability(suite);
     testContainerRetirementPreKill(suite);
     testReplacementTCPRetirementDesiredContract(suite);
+    testReplacementTCPDrainAppliesToEveryApplication(suite);
     testReplacementTCPRetirementSuccessor(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -47276,6 +47578,18 @@ int main(void)
     testUpdateSelfPersistenceBackpressureDefersOnlyCapacityMisses(suite);
     testAsyncMachineRetirementJournalDurability(suite);
     std::printf("ORDINARY_UPGRADE_AUTHORITY_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && strcmp(only, "graceful-drain") == 0)
+  {
+    testStatelessStopTimeoutIsBounded(suite);
+    testNeuronDrainStopsEveryStatelessApplicationWithinBound(suite);
+    testNeuronDrainRetiresContainerBetweenRestarts(suite);
+    testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(suite);
+    testReplacementTCPDrainAppliesToEveryApplication(suite);
+    testReplacementTCPRetirementSuccessor(suite);
+    std::printf("GRACEFUL_DRAIN_RESULT failed_assertions=%d\n", int(suite.failed));
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
@@ -48022,6 +48336,10 @@ int main(void)
   testNeuronSpinContainerRejectReportsFailure(suite);
   testNeuronStateUploadSkipsExistingLiveContainer(suite);
   testNeuronHandlerKillContainerStopsContainerAndEchoesBrain(suite);
+  testStatelessStopTimeoutIsBounded(suite);
+  testNeuronDrainStopsEveryStatelessApplicationWithinBound(suite);
+  testNeuronDrainRetiresContainerBetweenRestarts(suite);
+  testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(suite);
   testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(suite);
   testNeuronHandlerKillContainerCancelsPendingRestart(suite);
   testBrainNeuronHandlerMarksContainerHealthyOnceAndClearsWaiters(suite);

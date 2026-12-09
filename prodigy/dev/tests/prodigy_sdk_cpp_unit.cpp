@@ -903,6 +903,25 @@ int main(void)
           dispatch.shutdownCount == 1,
       "hub stop dispatch");
 
+  // The drain signal is the ordinary stop. An application that overrides no
+  // callback (the SDK default) handles it safely: the hub records shutdown and
+  // answers nothing, and Prodigy kills a process that does not exit within
+  // the 15 s stateless stop bound. The retired App6-only topic 36 is not a
+  // drain signal and fails closed.
+  {
+    ProdigySDK::Dispatch defaults;
+    ProdigySDK::NeuronHub defaultHub(&defaults, parameters);
+    std::vector<ProdigySDK::MessageFrame> defaultResponses;
+    suite.expect(
+        defaultHub.handleFrame(parseFixtureFrame("frame.stop.empty.bin"), defaultResponses) == ProdigySDK::Result::ok &&
+            defaultHub.shutdownRequested() && defaultResponses.empty(),
+        "hub default dispatch handles the drain stop safely");
+    ProdigySDK::MessageFrame retiredDrain {ProdigySDK::ContainerTopic(36), ProdigySDK::Bytes {1, 2}};
+    suite.expect(
+        defaultHub.handleFrame(retiredDrain, defaultResponses) == ProdigySDK::Result::protocol && defaultResponses.empty(),
+        "hub rejects the retired app6 graceful drain topic");
+  }
+
   ProdigySDK::Bytes noneFrameBytes;
   suite.expect(
       ProdigySDK::buildMessageFrame(noneFrameBytes, ProdigySDK::ContainerTopic::none, nullptr, 0) == ProdigySDK::Result::ok,

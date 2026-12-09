@@ -497,9 +497,11 @@ enum class ContainerTopic : uint16_t {
   reserved33,
   statefulStoreReseed,
   statefulLocalTopologyHandoff = 35,
-  // App6 -> authenticated local Neuron capability/drain receipt.  The
-  // payload is the exact two-byte { version=1, phase } contract.
-  app6GracefulDrain = 36,
+  // 36 carried the retired App6-only graceful-drain capability and receipt.
+  // Every application now drains on the ordinary stop topic, bounded by
+  // prodigyStatelessStopTimeoutSeconds. The slot stays reserved (never reuse
+  // or renumber); ingress rejects it.
+  reserved36 = 36,
   // Neuron -> container: the fixed retirement notice of another member of the
   // container's stateful application. Container -> Neuron: the fixed
   // acknowledgement of one notice.

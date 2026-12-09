@@ -11502,6 +11502,16 @@ static void serialize(S&& serializer, AssignedGPUDevice& gpu)
   serializer.value4b(gpu.memoryMB);
 }
 
+// No stateless container outlives a stop by more than this. The stop topic is
+// also the drain signal for a stateless container whose TCP wormholes are
+// being withdrawn behind a successor: Neuron sends it only after every router
+// has stopped admitting new flows, so the bound starts when the application
+// can no longer receive new work. An application that keeps serving existing
+// connections and never exits is killed when it expires, together with every
+// process left in its cgroup, so it can neither hold a rollout nor linger.
+// A shorter declared sTilKillable still applies; an unset one uses the bound.
+constexpr static uint32_t prodigyStatelessStopTimeoutSeconds = 15;
+
 class ContainerPlan {
 public:
 
@@ -11765,7 +11775,14 @@ public:
   }
   uint32_t stopTimeoutSeconds(void) const
   {
-    return isSystemContainer() ? 30 : config.sTilKillable;
+    if (isSystemContainer()) return 30;
+    if (config.type == ApplicationType::stateless && isStateful == false)
+    {
+      return (config.sTilKillable == 0 || config.sTilKillable > prodigyStatelessStopTimeoutSeconds)
+          ? prodigyStatelessStopTimeoutSeconds
+          : config.sTilKillable;
+    }
+    return config.sTilKillable;
   }
 };
 

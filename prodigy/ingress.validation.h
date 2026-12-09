@@ -1647,6 +1647,8 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::reserved21:
     // Retired global single-writer control.
     case ContainerTopic::reserved33:
+    // Retired App6-only graceful-drain capability and receipt.
+    case ContainerTopic::reserved36:
       return false;
     case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulLocalTopologyHandoff:
@@ -1664,13 +1666,6 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::runtimeReady:
       {
         return (cursor == terminal);
-      }
-    case ContainerTopic::app6GracefulDrain:
-      {
-        uint8_t version = 0;
-        uint8_t phase = 0;
-        return extractFixed(cursor, terminal, version) && version == 1 &&
-               extractFixed(cursor, terminal, phase) && (phase == 1 || phase == 2) && cursor == terminal;
       }
     case ContainerTopic::statistics:
       {
@@ -1738,6 +1733,8 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::reserved21:
     // Retired global single-writer control.
     case ContainerTopic::reserved33:
+    // Retired App6-only graceful-drain capability and receipt.
+    case ContainerTopic::reserved36:
       return false;
     case ContainerTopic::statefulStoreSourceCut:
     case ContainerTopic::statefulLocalTopologyHandoff:
@@ -1748,8 +1745,6 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::statefulStoreProofRecovery:
     case ContainerTopic::nametagSourceBaseline:
       return consumeVariableBounded(cursor, terminal, ProdigyStatefulControlEnvelopeMaximumBytes) && cursor == terminal;
-    case ContainerTopic::app6GracefulDrain:
-      return terminal - cursor == 2 && cursor[0] == 1 && (cursor[1] == 2 || cursor[1] == 3);
     case ContainerTopic::statefulMemberRetired:
       {
         ProdigyStatefulMemberRetirementNotice notice = {};

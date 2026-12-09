@@ -5802,8 +5802,8 @@ public:
 
   void queueDrainedReplacementAck(Container *container)
   {
-    if (container == nullptr || !container->pendingDrainedReplacementAck ||
-        !container->app6GracefulDrainObserved)
+    if (container == nullptr || !container->replacementTCPDrainPublished ||
+        container->replacementTCPSuccessorDeploymentID == 0)
     {
       return;
     }
@@ -5811,7 +5811,7 @@ public:
     const uint32_t containerID = generateLocalContainerID(container->plan.fragment);
     const DrainedReplacementReceipt receipt = {
         container->plan.uuid, container->plan.config.deploymentID(), containerID,
-        container->pendingDrainedReplacementSuccessorID};
+        container->replacementTCPSuccessorDeploymentID};
     const bool known = std::any_of(drainedReplacementReceipts.begin(), drainedReplacementReceipts.end(),
         [&](const DrainedReplacementReceipt& current) {
           return current.containerUUID == receipt.containerUUID && current.deploymentID == receipt.deploymentID &&
@@ -5940,12 +5940,12 @@ public:
                            int(restart),
                            int(nonRestartableStartupFailure));
 
-    // The replacement receipt is deliberately later than the routing ACK and
-    // later than App6's own drained receipt: only the observed process exit
-    // permits Brain to withdraw the old target.  A lost Brain connection
-    // retains the exact receipt on the live Container for replay.
-    if (killedOnPurpose && container->replacementTCPStopIssued &&
-        container->pendingDrainedReplacementAck && container->app6GracefulDrainObserved)
+    // The replacement receipt is deliberately later than the routing ACK:
+    // only the observed process exit (on its own after the drain stop, at the
+    // kill deadline, or a crash that will not restart) permits Brain to
+    // withdraw the old target. A lost Brain connection retains the exact
+    // receipt for replay.
+    if (destroyAfterWait && container->replacementTCPDrainPublished)
     {
       queueDrainedReplacementAck(container);
     }
@@ -6328,11 +6328,6 @@ public:
           if (!container->plan.runtimeReady)
             prodigyTraceContainerStage("neuron-runtime-ready", container->plan.config.deploymentID(), container->plan.uuid);
           container->plan.runtimeReady = true;
-          // A new/reconnected App6 session must positively re-advertise its
-          // graceful-stop capability.  Do not carry a receipt across a
-          // runtime session boundary.
-          container->app6GracefulDrainCapable = false;
-          container->app6GracefulDrainObserved = false;
 
           bool controllingBrainActive = (brain != nullptr && streamIsActive(brain));
           if (thisBrain != nullptr && (thisBrain->canControlNeurons() || controllingBrainActive == false))
@@ -6356,36 +6351,6 @@ public:
           ProdigyStatefulMemberRetirementAck ack = {};
           if (ProdigyWire::deserializeStatefulMemberRetirementAckPayload(args, uint64_t(terminal - args), ack))
             (void)relayStatefulMemberRetirementAck(container, ack);
-          break;
-        }
-      case ContainerTopic::app6GracefulDrain:
-        {
-          uint8_t version = 0;
-          uint8_t phase = 0;
-          Message::extractArg<ArgumentNature::fixed>(args, version);
-          Message::extractArg<ArgumentNature::fixed>(args, phase);
-          if (args != terminal || version != 1 || container->plan.config.applicationID != 6 ||
-              container->pendingDestroy || container->pid <= 0)
-          {
-            break;
-          }
-
-          if (phase == 1)
-          {
-            // A capability is meaningful only for the live authenticated
-            // App6 control stream associated with this Container object.
-            container->app6GracefulDrainCapable = true;
-          }
-          else if (phase == 2 && container->replacementTCPStopIssued)
-          {
-            // The process remains the sole authority for exiting.  This is an
-            // observation, not an acknowledgement that permits a forced kill.
-            container->app6GracefulDrainObserved = true;
-            // Local write completion cannot order the App6 exit against our
-            // waitid callback. Allow exit only once we consumed its receipt.
-            Message::construct(container->wBuffer, ContainerTopic::app6GracefulDrain, uint8_t(1), uint8_t(3));
-            Ring::queueSend(container);
-          }
           break;
         }
       case ContainerTopic::taskResult:
@@ -9743,23 +9708,39 @@ public:
             break;
           }
           Container *container = current->second;
-          if (args != terminal || container->pendingDestroy || container->pid <= 0 || !streamIsActive(container) ||
+          // Whatever the application does, this must end in a receipt: the
+          // drain never waits on the application's own cooperation.
+          if (args != terminal || container->pendingDestroy ||
               container->plan.config.type != ApplicationType::stateless ||
-              container->plan.config.applicationID != 6 ||
               container->plan.config.deploymentID() != deploymentID ||
               generateLocalContainerID(container->plan.fragment) != containerID ||
               !container->replacementTCPDrainPublished ||
               container->replacementTCPSuccessorDeploymentID != successorID ||
-              !container->app6GracefulDrainCapable || !retireContainerLaunch(containerUUID))
+              !retireContainerLaunch(containerUUID))
           {
             break;
           }
 
-          // The durable all-router drain has converged and this exact App6
-          // session advertised capability.  A duplicate command only retains
-          // the pending exact receipt; it never creates a forced-stop timer.
-          container->pendingDrainedReplacementAck = true;
-          container->pendingDrainedReplacementSuccessorID = successorID;
+          if (container->restartTimer != nullptr || container->pid <= 0)
+          {
+            // Between restart attempts there is no process to drain. Retire
+            // it now, as killContainer does, and answer with the receipt.
+            if (container->restartTimer != nullptr)
+            {
+              Ring::queueCancelTimeout(container->restartTimer);
+              container->restartTimer = nullptr;
+            }
+            container->killedOnPurpose = true;
+            container->replacementTCPStopIssued = true;
+            queueDrainedReplacementAck(container);
+            ContainerManager::destroyContainer(container);
+            break;
+          }
+
+          // Every router has withdrawn new admissions. Stop it: the stop is
+          // the drain signal and its kill switch bounds the drain at
+          // prodigyStatelessStopTimeoutSeconds. A duplicate keeps the
+          // original deadline.
           container->stopDrainedReplacement();
           break;
         }
@@ -9991,8 +9972,7 @@ public:
               const bool retiring = desired.protocolVersion == 2;
               valid = valid && (!retiring ||
                   (container->plan.uuid == desired.replacementSourceUUID &&
-                   container->plan.config.type == ApplicationType::stateless &&
-                   container->plan.config.applicationID == 6));
+                   container->plan.config.type == ApplicationType::stateless));
               // Once this incarnation has been removed from new-flow rings,
               // an unmarked refresh must not silently re-admit it.
               valid = valid && (retiring || !container->replacementTCPDrainPublished);
@@ -11333,7 +11313,11 @@ public:
             // restarts the process) never signals the next process.
             Container *container = it->second;
             container->killSwitch = nullptr;
+            // The stop deadline expired. Kill the main process and every
+            // other process in its cgroup tree; destroy then verifies the
+            // tree is empty and removes it.
             ContainerManager::signalLiveContainerProcess(container, SIGKILL);
+            ContainerManager::killContainer(container);
           }
 
           delete packet;

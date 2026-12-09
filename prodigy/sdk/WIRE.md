@@ -239,6 +239,15 @@ Payload: empty
 
 Payload: empty
 
+`stop` is the only shutdown and drain signal; no application opts in to
+draining. For a stateless container whose TCP wormholes are being replaced by
+a successor deployment, Neuron sends `stop` only after every router has
+stopped admitting new flows to it, so the application can finish its existing
+connections and exit. A stateless container that has not exited 15 seconds
+after `stop` (or sooner, if its `sTilKillable` is shorter) is killed with
+every process in its cgroup. Topic `36`, which carried a retired App6-only
+graceful-drain capability and receipt, is reserved; both directions reject it.
+
 #### `resourceDelta`
 
 Payload:

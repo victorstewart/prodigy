@@ -1549,17 +1549,14 @@ public:
   uint32_t executionHostID = 0;
   bool killedOnPurpose = false;
   bool pendingKillAckToBrain = false;
-  // Replacement-only retirement is a separate lifecycle from killContainer:
-  // it never arms the forced-stop timer.  Both observations are bound to the
-  // current container object and are therefore discarded on relaunch.
+  // Replacement retirement of a stateless TCP owner: once every router has
+  // withdrawn new admissions, the ordinary stop topic and its bounded kill
+  // switch drain it. Bound to the current container object and therefore
+  // discarded on relaunch.
   uint64_t replacementTCPSuccessorDeploymentID = 0;
   uint64_t replacementTCPWaiterDeploymentID = 0;
   bool replacementTCPDrainPublished = false;
   bool replacementTCPStopIssued = false;
-  bool app6GracefulDrainCapable = false;
-  bool app6GracefulDrainObserved = false;
-  bool pendingDrainedReplacementAck = false;
-  uint64_t pendingDrainedReplacementSuccessorID = 0;
   // Stateful member retirement notices relayed to this process incarnation
   // (pid), by sequence. A notice is delivered once per incarnation and
   // container stream; Brain's resends of an acknowledged notice are answered
@@ -2683,12 +2680,11 @@ public:
       return;
     }
 
-    // A capable App6 has promised to exit only after its accepted TCP work is
-    // quiescent.  Do not turn that promise into the ordinary forced-stop path.
-    Message::construct(wBuffer, ContainerTopic::app6GracefulDrain, uint8_t(1), uint8_t(2));
-    Ring::queueSend(this);
-    killedOnPurpose = true;
+    // Every router has withdrawn new admissions, so the ordinary stop is the
+    // drain signal: the application finishes its existing connections and
+    // exits. The same kill switch bounds an application that never exits.
     replacementTCPStopIssued = true;
+    stop();
   }
 
   void disableKillSwitch(void)
@@ -11249,6 +11245,31 @@ public:
            (rmdir(path.c_str()) == 0 || errno == ENOENT);
   }
 
+  // A process can outlive the container's main process in its cgroup tree.
+  // Kill the whole tree, wait (bounded) for the kernel to report it empty, and
+  // only then report whether the tree is gone.
+  static bool reapContainerCgroupTree(const Container *container)
+  {
+    if (removeContainerCgroupTree(container) || container->name.size() == 0) return true;
+    String path;
+    prodigyContainerCgroupSlicePath(container->name, path);
+    const int slice = Filesystem::openDirectoryAt(-1, path);
+    if (slice < 0) return errno == ENOENT;
+    (void)Filesystem::openWriteAtClose(slice, "cgroup.kill"_ctv, "1"_ctv);
+    for (uint32_t attempt = 0; attempt < 1'000; attempt += 1)
+    {
+      String events = {};
+      Filesystem::openReadAtClose(slice, "cgroup.events"_ctv, events);
+      if (std::string_view(events.c_str(), events.size()).find("populated 0\n") != std::string_view::npos) break;
+      usleep(1'000);
+    }
+    Filesystem::close(slice);
+    if (removeContainerCgroupTree(container)) return true;
+    std::fprintf(stderr, "neuron container cgroup tree still populated after cgroup.kill uuid=%llu path=%s\n",
+                 (unsigned long long)container->plan.uuid, path.c_str());
+    return false;
+  }
+
   static int create_cgroupv2(Container *container, String *failureReport = nullptr)
   {
     if (failureReport)
@@ -16401,6 +16422,8 @@ public:
   }
 
 
+  // Kill every process in the container's cgroup tree, not only its main
+  // process: a child that escaped the main process's exit must not linger.
   static void killContainer(Container *container)
   {
     if (container->plan.config.isolatedChildMemoryMB != 0)
@@ -16731,6 +16754,8 @@ public:
       return;
     }
 
+    // A destroy that began before waitid could not remove a live tree.
+    (void)reapContainerCgroupTree(container);
     finalizeContainerDestroy(container);
   }
 
@@ -16987,8 +17012,10 @@ public:
 
     releaseContainerFiles(container, cause);
 
-    // destroy cgroup tree
-    (void)removeContainerCgroupTree(container);
+    // Destroy the cgroup tree. Once the main process is reaped nothing may
+    // remain in it; a live main process is still owned by its waitid.
+    if (container->waitidPending == false) (void)reapContainerCgroupTree(container);
+    else (void)removeContainerCgroupTree(container);
 
     if (waitingForCloseEvent || container->waitidPending)
     {

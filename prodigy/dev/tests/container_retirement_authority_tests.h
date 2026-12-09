@@ -554,13 +554,54 @@ static void testReplacementTCPRetirementDesiredContract(TestSuite& suite)
                "replacement_tcp_v2_desired_rejects_empty_tcp_coverage_before_source_stop");
 }
 
+// Every application drains the same way: the decision reads only the
+// container's shape. 62'714 is an arbitrary non-Nametag application.
+static constexpr uint16_t replacementTCPDrainApplicationID = 62'714;
+
+static void testReplacementTCPDrainAppliesToEveryApplication(TestSuite& suite)
+{
+  ApplicationDeployment owner = {}, successor = {};
+  owner.plan = replacementTCPRetirementPlan(replacementTCPDrainApplicationID, 1);
+  successor.plan = replacementTCPRetirementPlan(replacementTCPDrainApplicationID, 2);
+  owner.state = DeploymentState::decommissioning;
+  owner.next = &successor;
+  successor.previous = &owner;
+  ContainerView source = {};
+  source.applicationID = replacementTCPDrainApplicationID;
+  source.wormholes = owner.plan.wormholes;
+  suite.expect(ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+               "tcp_drain_applies_to_a_non_nametag_stateless_replacement");
+  for (uint16_t applicationID : {uint16_t(6), uint16_t(7), uint16_t(41'001)})
+  {
+    source.applicationID = applicationID;
+    owner.plan.config.applicationID = applicationID;
+    suite.expect(ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+                 "tcp_drain_decision_is_independent_of_application_id");
+  }
+  source.wormholes[0].layer4 = IPPROTO_UDP;
+  suite.expect(!ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+               "tcp_drain_skips_a_container_without_a_tcp_wormhole");
+  source.wormholes.clear();
+  suite.expect(!ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+               "tcp_drain_skips_a_container_without_wormholes");
+  source.wormholes = owner.plan.wormholes;
+  owner.next = nullptr;
+  suite.expect(!ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+               "tcp_drain_requires_a_successor_deployment");
+  owner.next = &successor;
+  owner.plan.config.type = ApplicationType::stateful;
+  suite.expect(!ApplicationDeployment::statelessReplacementDrainsTCP(owner, source),
+               "tcp_drain_never_applies_to_stateful_members");
+  owner.next = successor.previous = nullptr;
+}
+
 static void testReplacementTCPRetirementSuccessor(TestSuite& suite)
 {
   ScopedAsyncMothershipRing ring = {};
   StreamingTestBrain brain = {};
   ApplicationDeployment owner = {}, successor = {};
-  owner.plan = replacementTCPRetirementPlan(6, 1);
-  successor.plan = replacementTCPRetirementPlan(6, 2);
+  owner.plan = replacementTCPRetirementPlan(replacementTCPDrainApplicationID, 1);
+  successor.plan = replacementTCPRetirementPlan(replacementTCPDrainApplicationID, 2);
   owner.state = DeploymentState::decommissioning;
   owner.next = &successor;
   successor.previous = &owner;
@@ -571,7 +612,7 @@ static void testReplacementTCPRetirementSuccessor(TestSuite& suite)
   machine.neuron.fslot = 2;
   ContainerView source = {}, member = {};
   source.machine = member.machine = &machine;
-  source.applicationID = member.applicationID = 6;
+  source.applicationID = member.applicationID = replacementTCPDrainApplicationID;
   source.deploymentID = owner.plan.config.deploymentID();
   member.deploymentID = successor.plan.config.deploymentID();
   source.replacementTCPDrain = source.destructionWaiterDeploymentID = member.deploymentID;

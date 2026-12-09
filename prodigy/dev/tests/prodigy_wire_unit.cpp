@@ -2479,6 +2479,7 @@ int main(int argc, char **argv)
     static_assert(uint16_t(MothershipTopic::reserved41) == 41 && uint16_t(MothershipTopic::reserved72) == 72);
     static_assert(uint16_t(NeuronTopic::reserved40) == 40 && uint16_t(NeuronTopic::reserved76) == 76);
     static_assert(uint16_t(ContainerTopic::reserved16) == 16 && uint16_t(ContainerTopic::reserved33) == 33);
+    static_assert(uint16_t(ContainerTopic::reserved36) == 36);
     {
       const String probe = "retired"_ctv;
       for (uint16_t value : {41, 42, 43, 44, 45, 46, 47, 48, 49, 52, 53, 55, 56, 57, 58, 59, 60, 61, 63, 67, 70, 71, 72}) {
@@ -2498,7 +2499,7 @@ int main(int argc, char **argv)
             !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
             "neuron_reserved_topics_are_rejected_in_both_directions");
       }
-      for (uint16_t value : {16, 17, 18, 19, 20, 21, 24, 25, 29, 30, 31, 32, 33}) {
+      for (uint16_t value : {16, 17, 18, 19, 20, 21, 24, 25, 29, 30, 31, 32, 33, 36}) {
         frame.clear(); Message::construct(frame, ContainerTopic(value), probe);
         message = reinterpret_cast<Message *>(frame.data());
         suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
@@ -2644,6 +2645,20 @@ int main(int argc, char **argv)
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
                    "retired_global_single_writer_control_brain_to_neuron_rejected");
+      // Hard cutover: the retired App6-only graceful-drain capability and
+      // receipts are rejected in both directions with their exact old
+      // payloads. The ordinary empty stop is the drain signal for every app.
+      for (uint8_t phase : {uint8_t(1), uint8_t(2), uint8_t(3)}) {
+        frame.clear(); Message::construct(frame, ContainerTopic::reserved36, uint8_t(1), phase);
+        message = reinterpret_cast<Message *>(frame.data());
+        suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+                     !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+                     "retired_app6_graceful_drain_rejected_in_both_directions");
+      }
+      frame.clear(); Message::construct(frame, ContainerTopic::stop);
+      message = reinterpret_cast<Message *>(frame.data());
+      suite.expect(ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+                   "drain_stop_is_the_ordinary_empty_stop_frame");
       frame.clear(); Message::construct(frame, ContainerTopic::reserved33, retiredControl);
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(!ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&

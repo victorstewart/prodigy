@@ -1803,6 +1803,13 @@ public:
   bool neuronSwitchboardStateSyncBlocked(const Machine *machine) const;
   void driveDeferredNeuronSwitchboardStateSync(Machine *machine);
   void sendNeuronOpenSwitchboardWormholes(ContainerView *container, const Vector<Wormhole>& wormholes);
+  // Whether a healthy successor already serves every TCP endpoint of a
+  // retiring stateless source with applied routing, so its flows can drain.
+  virtual bool replacementTCPHasSuccessor(ContainerView *source)
+  {
+    (void)source;
+    return false;
+  }
   void sendNeuronRefreshContainerWormholes(ContainerView *container, const Vector<Wormhole>& wormholes);
   void sendNeuronCloseSwitchboardWormholesToContainer(ContainerView *container);
   void appendNeuronOpenSwitchboardWhiteholes(Machine *machine, uint32_t containerID, const Vector<Whitehole>& whiteholes);
