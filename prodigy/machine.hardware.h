@@ -2508,6 +2508,8 @@ public:
   String ifname;
   bool is6 = false;
   IPAddress gateway;
+  IPAddress preferredSource;
+  uint64_t metric = 0;
 };
 
 class ProdigyPciDescription {
@@ -2835,6 +2837,7 @@ static inline void prodigyCollectNicDefaultRouteGateways(const String& routeOutp
         String ifname = {};
         String dst = {};
         String gatewayText = {};
+        String preferredSourceText = {};
 
         simdjson::dom::element value;
         if (route["dev"].get(value) == simdjson::SUCCESS && value.type() == simdjson::dom::element_type::STRING)
@@ -2849,6 +2852,10 @@ static inline void prodigyCollectNicDefaultRouteGateways(const String& routeOutp
         {
           gatewayText.assign(value.get_c_str());
         }
+        if (route["prefsrc"].get(value) == simdjson::SUCCESS && value.type() == simdjson::dom::element_type::STRING)
+        {
+          preferredSourceText.assign(value.get_c_str());
+        }
 
         if (ifname.size() == 0 || (dst.equal("default"_ctv) == false && dst.equal("::/0"_ctv) == false))
         {
@@ -2862,6 +2869,12 @@ static inline void prodigyCollectNicDefaultRouteGateways(const String& routeOutp
         {
           continue;
         }
+        if (preferredSourceText.size() > 0 &&
+            (prodigyParseIPAddressLiteral(preferredSourceText, mapping.preferredSource) == false || mapping.preferredSource.is6 != mapping.is6))
+        {
+          mapping.preferredSource = {};
+        }
+        (void)route["metric"].get_uint64().get(mapping.metric);
         gateways.push_back(std::move(mapping));
       }
     }
@@ -3109,6 +3122,70 @@ static inline bool prodigyApplyNicDefaultRouteSource(
   return false;
 }
 
+// Policy routing can send the probe destination to an interface that has no
+// default route, as a VPN does with its own table of half-default routes. The
+// lowest-metric default route still names the uplink, and its preferred source
+// (or the subnet that holds its gateway) is the address egress leaves from.
+// A link-local IPv6 gateway does not identify a source; leave that unknown.
+static inline bool prodigyApplyNicDefaultRoutePreferredSource(
+    Vector<MachineNicHardwareProfile>& nics,
+    const Vector<ProdigyNicGatewayMapping>& defaultGateways,
+    bool is6)
+{
+  const ProdigyNicGatewayMapping *selected = nullptr;
+  MachineNicSubnetHardwareProfile *selectedSubnet = nullptr;
+  for (const ProdigyNicGatewayMapping& mapping : defaultGateways)
+  {
+    if (mapping.is6 != is6 || (selected != nullptr && mapping.metric >= selected->metric))
+    {
+      continue;
+    }
+
+    MachineNicHardwareProfile *nic = prodigyFindNicByName(nics, mapping.ifname);
+    if (nic == nullptr)
+    {
+      continue;
+    }
+
+    for (MachineNicSubnetHardwareProfile& subnet : nic->subnets)
+    {
+      if (subnet.address.is6 != is6)
+      {
+        continue;
+      }
+
+      bool matches = false;
+      if (mapping.preferredSource.isNull() == false)
+      {
+        matches = subnet.address.equals(mapping.preferredSource);
+      }
+      else if (mapping.gateway.isNull() == false &&
+               (is6 == false || subnet.address.v6[0] != 0xfe || (subnet.address.v6[1] & 0xc0) != 0x80))
+      {
+        IPPrefix gatewayPrefix = {};
+        prodigyComputePrefixNetwork(mapping.gateway, subnet.subnet.cidr, gatewayPrefix);
+        matches = gatewayPrefix.equals(subnet.subnet);
+      }
+
+      if (matches)
+      {
+        selected = &mapping;
+        selectedSubnet = &subnet;
+        break;
+      }
+    }
+  }
+
+  if (selectedSubnet == nullptr)
+  {
+    return false;
+  }
+
+  selectedSubnet->gateway = selected->gateway;
+  selectedSubnet->internetReachable = true;
+  return true;
+}
+
 static inline bool prodigyPopulateNicsFromIpLinkJSON(Vector<MachineNicHardwareProfile>& nics, const String& output)
 {
   nics.clear();
@@ -3278,10 +3355,12 @@ static inline bool prodigyCollectNicSubnets(Vector<MachineNicHardwareProfile>& n
     prodigyAppendCommandPrefix(routeGetCommand, 4);
     prodigyAppendMachineHardwareShellSingleQuoted(routeGetCommand, inner);
     String routeGetOutput = {};
-    if (prodigyRunRecordedLocalCommand("ip"_ctv, phase, routeGetCommand, captures, routeGetOutput))
+    if (prodigyRunRecordedLocalCommand("ip"_ctv, phase, routeGetCommand, captures, routeGetOutput) &&
+        prodigyApplyNicDefaultRouteSource(nics, defaultGateways, routeGetOutput, is6))
     {
-      (void)prodigyApplyNicDefaultRouteSource(nics, defaultGateways, routeGetOutput, is6);
+      return;
     }
+    (void)prodigyApplyNicDefaultRoutePreferredSource(nics, defaultGateways, is6);
   };
   collectDefaultRouteSource(false, "1.1.1.1"_ctv, "route-get-ipv4"_ctv);
   collectDefaultRouteSource(true, "2606:4700:4700::1111"_ctv, "route-get-ipv6"_ctv);

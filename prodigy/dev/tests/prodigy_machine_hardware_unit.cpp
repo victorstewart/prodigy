@@ -942,6 +942,61 @@ int main(void)
     suite.expect(nics[0].subnets[2].internetReachable == false, "apply_ipv6_default_route_excludes_container_overlay_source");
     suite.expect(nics[0].subnets[3].internetReachable == false, "apply_ipv6_default_route_excludes_link_local_source");
 
+    {
+      // wizard and nuc1: a VPN steers 1.1.1.1 through its own table to an
+      // interface without a default route. The uplink's default route and
+      // its preferred source still carry Internet egress.
+      Vector<MachineNicHardwareProfile> vpnNics = {};
+      suite.expect(prodigyPopulateNicsFromIpLinkJSON(vpnNics,
+                       "[{\"ifname\":\"enp211s0f0np0\",\"address\":\"a0:ad:9f:d0:a9:8d\",\"operstate\":\"UP\"},"
+                       "{\"ifname\":\"CloudflareWARP\",\"operstate\":\"UNKNOWN\"}]"_ctv),
+                   "populate_vpn_policy_nics");
+      suite.expect(prodigyPopulateNicSubnetsFromJSON(vpnNics,
+                       "[{\"ifname\":\"enp211s0f0np0\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"10.0.0.18\",\"prefixlen\":24},{\"family\":\"inet6\",\"local\":\"fe80::8b47:c710:cea3:73a3\",\"prefixlen\":64}]},"
+                       "{\"ifname\":\"CloudflareWARP\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"100.96.0.2\",\"prefixlen\":32},{\"family\":\"inet6\",\"local\":\"2606:4700:cf1:1000::2\",\"prefixlen\":128}]}]"_ctv),
+                   "populate_vpn_policy_subnets");
+      Vector<ProdigyNicGatewayMapping> vpnDefaults = {};
+      prodigyCollectNicDefaultRouteGateways(
+          "[{\"dst\":\"default\",\"gateway\":\"10.0.0.1\",\"dev\":\"enp211s0f0np0\",\"protocol\":\"dhcp\",\"prefsrc\":\"10.0.0.18\",\"metric\":20100,\"flags\":[]},"
+          "{\"dst\":\"0.0.0.0/1\",\"dev\":\"CloudflareWARP\",\"table\":\"65743\",\"flags\":[]}]"_ctv,
+          false, vpnDefaults);
+      suite.expect(prodigyApplyNicDefaultRouteSource(vpnNics, vpnDefaults,
+                       "[{\"dst\":\"1.1.1.1\",\"dev\":\"CloudflareWARP\",\"table\":\"65743\",\"prefsrc\":\"100.96.0.2\",\"flags\":[],\"uid\":0,\"cache\":[]}]"_ctv,
+                       false) == false,
+                   "vpn_policy_route_get_selects_no_default_route");
+      suite.expect(prodigyApplyNicDefaultRoutePreferredSource(vpnNics, vpnDefaults, false), "vpn_policy_default_route_source_fallback");
+      suite.expect(vpnNics[0].subnets[0].internetReachable && vpnNics[0].subnets[0].gateway.equals(IPAddress("10.0.0.1", false)),
+                   "vpn_policy_default_route_source_marks_uplink");
+      suite.expect(vpnNics[1].subnets[0].internetReachable == false && vpnNics[1].subnets[1].internetReachable == false,
+                   "vpn_policy_default_route_source_leaves_vpn_unmarked");
+      suite.expect(prodigyApplyNicDefaultRoutePreferredSource(vpnNics, vpnDefaults, true) == false &&
+                       vpnNics[0].subnets[1].internetReachable == false,
+                   "vpn_policy_default_route_source_needs_family_default_route");
+      MachineHardwareProfile vpnHardware = {};
+      vpnHardware.network.nics = vpnNics;
+      suite.expect(prodigyMachineHardwareHasInternetAccess(vpnHardware), "vpn_policy_default_route_grants_internet_access");
+
+      // Without prefsrc the gateway's subnet names the source. The lower
+      // metric wins, and a link-local IPv6 gateway names no source.
+      Vector<MachineNicHardwareProfile> pairNics = {};
+      (void)prodigyPopulateNicsFromIpLinkJSON(pairNics,
+          "[{\"ifname\":\"eth0\",\"operstate\":\"UP\"},{\"ifname\":\"eth1\",\"operstate\":\"UP\"}]"_ctv);
+      (void)prodigyPopulateNicSubnetsFromJSON(pairNics,
+          "[{\"ifname\":\"eth0\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"192.0.2.10\",\"prefixlen\":24},{\"family\":\"inet6\",\"local\":\"2001:db8::10\",\"prefixlen\":64}]},"
+          "{\"ifname\":\"eth1\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"198.51.100.10\",\"prefixlen\":24}]}]"_ctv);
+      Vector<ProdigyNicGatewayMapping> pairDefaults = {};
+      prodigyCollectNicDefaultRouteGateways(
+          "[{\"dst\":\"default\",\"gateway\":\"192.0.2.1\",\"dev\":\"eth0\",\"metric\":200},{\"dst\":\"default\",\"gateway\":\"198.51.100.1\",\"dev\":\"eth1\",\"metric\":100}]"_ctv,
+          false, pairDefaults);
+      prodigyCollectNicDefaultRouteGateways("[{\"dst\":\"default\",\"gateway\":\"fe80::1\",\"dev\":\"eth0\"}]"_ctv, true, pairDefaults);
+      suite.expect(prodigyApplyNicDefaultRoutePreferredSource(pairNics, pairDefaults, false) &&
+                       pairNics[1].subnets[0].internetReachable && pairNics[0].subnets[0].internetReachable == false,
+                   "default_route_source_fallback_prefers_lowest_metric_gateway_subnet");
+      suite.expect(prodigyApplyNicDefaultRoutePreferredSource(pairNics, pairDefaults, true) == false &&
+                       pairNics[0].subnets[1].internetReachable == false,
+                   "default_route_source_fallback_skips_link_local_ipv6_gateway");
+    }
+
     MachineNetworkHardwareProfile network = {};
     network.nics = nics;
     prodigyTagInternetReachableNicSubnets(network);
@@ -1093,20 +1148,25 @@ int main(void)
       }
       return false;
     };
-    if (routeGet4 && routeGet4->succeeded)
+    // Recompute the authority on fresh subnets: the kernel-selected source of
+    // a default route, else the default route's own source.
+    Vector<MachineNicHardwareProfile> authorityNics = liveNics;
+    for (MachineNicHardwareProfile& nic : authorityNics)
     {
-      const bool exactRouteAuthority = prodigyApplyNicDefaultRouteSource(
-          liveNics, liveDefaults, routeGet4->output, false);
-      suite.expect(exactRouteAuthority == hasSelectedSource(false),
-                   "collect_nic_subnets_ipv4_selected_source_matches_exact_route_authority");
+      for (MachineNicSubnetHardwareProfile& subnet : nic.subnets)
+      {
+        subnet.internetReachable = false;
+        subnet.gateway = {};
+      }
     }
-    if (routeGet6 && routeGet6->succeeded)
-    {
-      const bool exactRouteAuthority = prodigyApplyNicDefaultRouteSource(
-          liveNics, liveDefaults, routeGet6->output, true);
-      suite.expect(exactRouteAuthority == hasSelectedSource(true),
-                   "collect_nic_subnets_ipv6_selected_source_matches_exact_route_authority");
-    }
+    auto routeAuthority = [&](const MachineToolCapture *routeGet, bool is6) -> bool {
+      return (routeGet && routeGet->succeeded && prodigyApplyNicDefaultRouteSource(authorityNics, liveDefaults, routeGet->output, is6)) ||
+          prodigyApplyNicDefaultRoutePreferredSource(authorityNics, liveDefaults, is6);
+    };
+    suite.expect(routeAuthority(routeGet4, false) == hasSelectedSource(false),
+                 "collect_nic_subnets_ipv4_selected_source_matches_default_route_authority");
+    suite.expect(routeAuthority(routeGet6, true) == hasSelectedSource(true),
+                 "collect_nic_subnets_ipv6_selected_source_matches_default_route_authority");
   }
 
   {
