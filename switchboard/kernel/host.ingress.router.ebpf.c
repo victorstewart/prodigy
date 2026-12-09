@@ -1048,10 +1048,13 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_plain_local_
   return TC_ACT_SHOT;
 }
 
-// Ensure only the headers used by the early Whitehole-reply classifier are
-// linear. Reply packets may arrive with their L4 header in skb fragments; a
-// direct data/data_end parse would otherwise treat a live binding as absent and
-// let the packet fall through to the native host. Payload bytes are never pulled.
+// Ensure the headers used by the early Whitehole-reply classifier are linear.
+// Reply packets may arrive with their L4 header in skb fragments; a direct
+// data/data_end parse would otherwise treat a live binding as absent and let
+// the packet fall through to the native host. UDP also needs the QUIC routing
+// prefix: portal resolution reads the connection ID by direct packet access,
+// and a GRO or driver-paged datagram can hold it in fragments, which fails the
+// portal closed. Nothing past that bounded prefix is pulled.
 __attribute__((__always_inline__)) static inline bool ensure_whitehole_transport_headers_linear(struct __sk_buff *skb,
                                                                                                  __be16 wire_protocol,
                                                                                                  bool *whitehole_classifier_allowed)
@@ -1125,10 +1128,24 @@ __attribute__((__always_inline__)) static inline bool ensure_whitehole_transport
   }
 
   const __u32 transportBytes = switchboardPacketBudgetTransportHeaderBytes(protocol);
-  const __u32 requiredBytes = ethernetBytes + networkBytes + transportBytes;
+  __u32 requiredBytes = ethernetBytes + networkBytes + transportBytes;
   if (transportBytes == 0u)
   {
     return false;
+  }
+  if (protocol == IPPROTO_UDP)
+  {
+    // A shorter datagram is pulled whole; a truncated UDP header still has to
+    // fail the header pull below.
+    __u32 routingBytes = ethernetBytes + networkBytes + SWITCHBOARD_PORTAL_ROUTING_L4_BYTES;
+    if (routingBytes > skb->len)
+    {
+      routingBytes = skb->len;
+    }
+    if (routingBytes > requiredBytes)
+    {
+      requiredBytes = routingBytes;
+    }
   }
   if (data + requiredBytes <= data_end)
   {

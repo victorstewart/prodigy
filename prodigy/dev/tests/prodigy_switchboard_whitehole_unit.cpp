@@ -2122,6 +2122,221 @@ static void exerciseHostIngressRemotePortalGROSegments(TestSuite& suite)
   (void)bpf_prog_detach_opts(ingressProgram.prog_fd, int(hostIfindex), BPF_TCX_INGRESS, nullptr);
 }
 
+static constexpr uint8_t whiteholeVirtioNetGSOUDPL4 = 5;
+
+// A UDP GRO super-packet of public QUIC reaches host ingress with only its
+// headers in the linear head: the QUIC connection ID sits in page fragments.
+// Host ingress must still read the CID, select the remote server, and send
+// every datagram on as a wormhole tunnel. The packet socket's virtio-net
+// header asks for exactly the Ethernet, IPv4 and UDP headers to be linear,
+// and the train is larger than a page, so the kernel builds a paged skb.
+static void exerciseHostIngressRemoteQuicPortalPagedDatagrams(TestSuite& suite)
+{
+  const char *isolated = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_ISOLATED");
+  if (isolated == nullptr || std::strcmp(isolated, "1") != 0)
+  {
+    std::printf("SKIP: remote QUIC portal paged-datagram coverage needs the isolated whitehole wrapper\n");
+    return;
+  }
+
+  const unsigned senderIfindex = if_nametoindex("pwhgso0");
+  const unsigned hostIfindex = if_nametoindex("pwhgso1");
+  if (!suite.require(senderIfindex != 0 && hostIfindex != 0, "switchboard_host_ingress_paged_quic_links_exist"))
+  {
+    return;
+  }
+
+  String ingressObjectPath = {};
+  ingressObjectPath.assign(PRODIGY_TEST_BINARY_DIR);
+  ingressObjectPath.append("/host.ingress.router.dev.ebpf.o"_ctv);
+  BPFProgram ingressProgram = {};
+  if (!suite.require(ingressProgram.load(ingressObjectPath, "host_ingress"_ctv) && ingressProgram.prog_fd >= 0,
+                     "switchboard_host_ingress_paged_quic_loads_program"))
+  {
+    return;
+  }
+
+  local_container_subnet6 localSubnet = {};
+  localSubnet.dpfx = 0x01;
+  localSubnet.mpfx[0] = 0x52;
+  localSubnet.mpfx[1] = 0xdf;
+  localSubnet.mpfx[2] = 0x39;
+  ingressProgram.setArrayElement("lc_subnet"_ctv, 0, localSubnet);
+
+  uint8_t remoteContainerID[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
+  const uint32_t remoteMachineFragment = switchboardMakeOverlayMachineIdentity(1, 0x0016255bu);
+  portal_meta meta = {};
+  meta.slot = 23u;
+  meta.flags = F_QUIC_PORTAL;
+  bool installed = installSingleContainerPortalRing(ingressProgram, meta.slot, remoteContainerID);
+  const uint16_t externalPort = 443;
+  struct in_addr external4 = parseIPv4Address("198.18.7.1");
+  struct in_addr client4 = parseIPv4Address("203.0.113.99");
+  portal_definition portal = {};
+  portal.port = htons(externalPort);
+  portal.proto = IPPROTO_UDP;
+  portal.addr4 = external4.s_addr;
+  switchboard_overlay_hosted_ingress_route4 hosted = {};
+  hosted.machine_fragment = remoteMachineFragment;
+  switchboard_overlay_prefix4_key hostedKey = switchboardMakeOverlayPrefix4Key(makePrefix("198.18.7.1/32"));
+  installed = updateProgramMapElement(ingressProgram, "ovl_host4"_ctv, hostedKey, hosted) && installed;
+  installed = updateProgramMapElement(ingressProgram, "ext_portals"_ctv, portal, meta) && installed;
+  switchboard_wormhole_target_key targetKey = {};
+  targetKey.slot = meta.slot;
+  std::memcpy(targetKey.container, remoteContainerID, sizeof(targetKey.container));
+  __be16 targetPort = htons(18'443);
+  installed = updateProgramMapElement(ingressProgram, "wh_targets"_ctv, targetKey, targetPort) && installed;
+  switchboard_overlay_machine_route route = {};
+  route.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  route.use_gateway_mac = 1;
+  parseIPv6Bytes("fd00:10::a", route.source6);
+  parseIPv6Bytes("fd00:10::b", route.next_hop6);
+  switchboard_overlay_machine_route_key routeKey = switchboardMakeOverlayMachineRouteKey(remoteMachineFragment);
+  installed = updateProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, routeKey, route) && installed;
+
+  // The server's connection ID, encrypted under this portal's key.
+  const uint8_t key[16] = {
+      0x5a, 0x6b, 0x7c, 0x8d, 0x9e, 0xaf, 0xb0, 0xc1,
+      0xd2, 0xe3, 0xf4, 0x05, 0x16, 0x27, 0x38, 0x49};
+  ProdigyQuicCidEncryptor encryptor = {};
+  struct sockaddr_in cidDestination = {};
+  cidDestination.sin_family = AF_INET;
+  cidDestination.sin_addr = external4;
+  cidDestination.sin_port = htons(externalPort);
+  uint32_t nonceCursor = 3;
+  ProdigyQuicCID cid = {};
+  if (encryptor.setKey(key))
+  {
+    cid = prodigyGenerateQuicCID(encryptor, remoteContainerID, &nonceCursor,
+                                 reinterpret_cast<const struct sockaddr *>(&cidDestination), 0);
+  }
+  struct
+  {
+    uint32_t rk[44];
+  } aesState = {};
+  const uint32_t decryptIndex = quicCidPortalDecryptMapIndex(meta.slot, 0);
+  installed = cid.id_len == QUIC_CID_LEN && prodigyBuildQuicCidDecryptRoundKeys(key, aesState.rk) &&
+              updateProgramMapElement(ingressProgram, "quic_cid_dec"_ctv, decryptIndex, aesState) && installed;
+  if (!suite.require(installed, "switchboard_host_ingress_paged_quic_installs_remote_quic_portal"))
+  {
+    return;
+  }
+
+  if (!suite.require(bpf_prog_attach_opts(ingressProgram.prog_fd, int(hostIfindex), BPF_TCX_INGRESS, nullptr) == 0,
+                     "switchboard_host_ingress_paged_quic_attaches_tcx_ingress"))
+  {
+    return;
+  }
+
+  int sender = socket(AF_PACKET, SOCK_RAW, 0);
+  int capture = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
+  int vnet = 1;
+  struct sockaddr_ll senderAddress = {};
+  senderAddress.sll_family = AF_PACKET;
+  senderAddress.sll_ifindex = int(senderIfindex);
+  senderAddress.sll_protocol = htons(ETH_P_ALL);
+  bool sockets = sender >= 0 && capture >= 0 &&
+                 setsockopt(sender, SOL_PACKET, PACKET_VNET_HDR, &vnet, sizeof(vnet)) == 0 &&
+                 bind(capture, reinterpret_cast<struct sockaddr *>(&senderAddress), sizeof(senderAddress)) == 0;
+  uint8_t hostMAC[ETH_ALEN] = {};
+  struct ifreq request = {};
+  std::snprintf(request.ifr_name, sizeof(request.ifr_name), "%s", "pwhgso1");
+  sockets = sockets && ioctl(capture, SIOCGIFHWADDR, &request) == 0;
+  std::memcpy(hostMAC, request.ifr_hwaddr.sa_data, sizeof(hostMAC));
+
+  // Fifteen 1268-byte datagrams (18600 payload bytes): larger than a 4 or 16 KiB
+  // page, so everything past the virtio-net hdr_len is paged.
+  const uint16_t datagramPayload = 1'240;
+  const uint32_t datagramCount = 15;
+  const size_t headerBytes = sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr);
+  const size_t payloadBytes = size_t(datagramPayload) * datagramCount;
+  std::vector<uint8_t> packet(sizeof(WhiteholeVirtioNetHeader) + headerBytes + payloadBytes, 0);
+  WhiteholeVirtioNetHeader *gso = reinterpret_cast<WhiteholeVirtioNetHeader *>(packet.data());
+  gso->flags = whiteholeVirtioNetNeedsChecksum;
+  gso->gso_type = whiteholeVirtioNetGSOUDPL4;
+  gso->hdr_len = uint16_t(headerBytes);
+  gso->gso_size = datagramPayload;
+  gso->csum_start = uint16_t(sizeof(struct ethhdr) + sizeof(struct iphdr));
+  gso->csum_offset = uint16_t(offsetof(struct udphdr, check));
+  uint8_t *frame = packet.data() + sizeof(WhiteholeVirtioNetHeader);
+  struct ethhdr *eth = reinterpret_cast<struct ethhdr *>(frame);
+  std::memcpy(eth->h_dest, hostMAC, sizeof(hostMAC));
+  eth->h_source[0] = 0x02;
+  eth->h_source[5] = 0x98;
+  eth->h_proto = htons(ETH_P_IP);
+  struct iphdr *ip4 = reinterpret_cast<struct iphdr *>(eth + 1);
+  ip4->version = 4;
+  ip4->ihl = 5;
+  ip4->ttl = 64;
+  ip4->protocol = IPPROTO_UDP;
+  ip4->tot_len = htons(uint16_t(headerBytes - sizeof(struct ethhdr) + payloadBytes));
+  ip4->saddr = client4.s_addr;
+  ip4->daddr = external4.s_addr;
+  struct udphdr *udp = reinterpret_cast<struct udphdr *>(ip4 + 1);
+  udp->source = htons(49'400);
+  udp->dest = htons(externalPort);
+  udp->len = htons(uint16_t(sizeof(struct udphdr) + payloadBytes));
+  for (size_t index = 0; index < payloadBytes; ++index)
+  {
+    frame[headerBytes + index] = uint8_t(index * 3u);
+  }
+  for (uint32_t datagram = 0; datagram < datagramCount; ++datagram)
+  {
+    uint8_t *quic = frame + headerBytes + size_t(datagram) * datagramPayload;
+    quic[0] = 0x40; // QUIC v1 short header, fixed bit set
+    std::memcpy(quic + 1, cid.id, QUIC_CID_LEN);
+  }
+
+  uint32_t tunnels = 0;
+  uint32_t others = 0;
+  if (suite.require(sockets, "switchboard_host_ingress_paged_quic_opens_packet_sockets") &&
+      suite.require(sendto(sender, packet.data(), packet.size(), 0, reinterpret_cast<struct sockaddr *>(&senderAddress),
+                           sizeof(senderAddress)) == ssize_t(packet.size()),
+                    "switchboard_host_ingress_paged_quic_sends_gro_super_packet"))
+  {
+    std::vector<uint8_t> buffer(65'536);
+    for (;;)
+    {
+      struct pollfd ready = {.fd = capture, .events = POLLIN, .revents = 0};
+      if (poll(&ready, 1, 300) <= 0)
+      {
+        break;
+      }
+      struct sockaddr_ll from = {};
+      socklen_t fromLength = sizeof(from);
+      ssize_t received = recvfrom(capture, buffer.data(), buffer.size(), 0, reinterpret_cast<struct sockaddr *>(&from), &fromLength);
+      if (received <= 0 || from.sll_pkttype == PACKET_OUTGOING)
+      {
+        continue;
+      }
+      const struct ethhdr *outEth = reinterpret_cast<const struct ethhdr *>(buffer.data());
+      const struct ipv6hdr *outer = reinterpret_cast<const struct ipv6hdr *>(outEth + 1);
+      const auto *provenance = reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(outer + 1);
+      const struct iphdr *inner = reinterpret_cast<const struct iphdr *>(provenance + 1);
+      const struct udphdr *innerUDP = reinterpret_cast<const struct udphdr *>(inner + 1);
+      const size_t minimum = sizeof(*outEth) + sizeof(*outer) + sizeof(*provenance) + sizeof(*inner) + sizeof(*innerUDP) + 1u + QUIC_CID_LEN;
+      if (size_t(received) >= minimum && outEth->h_proto == htons(ETH_P_IPV6) && outer->nexthdr == IPPROTO_GRE &&
+          switchboardWormholeOverlayHeaderValid(provenance) && inner->protocol == IPPROTO_UDP &&
+          inner->daddr == external4.s_addr &&
+          ntohs(inner->tot_len) == sizeof(struct iphdr) + sizeof(struct udphdr) + datagramPayload &&
+          std::memcmp(reinterpret_cast<const uint8_t *>(innerUDP + 1) + 1, cid.id, QUIC_CID_LEN) == 0)
+      {
+        tunnels += 1;
+      }
+      else
+      {
+        others += 1;
+      }
+    }
+  }
+  suite.expect(tunnels == datagramCount && others == 0,
+               "switchboard_host_ingress_paged_quic_routes_every_datagram_to_remote_server");
+
+  if (sender >= 0) close(sender);
+  if (capture >= 0) close(capture);
+  (void)bpf_prog_detach_opts(ingressProgram.prog_fd, int(hostIfindex), BPF_TCX_INGRESS, nullptr);
+}
+
 static void exerciseBalancerRemotePortalRoutesWithOverlay(TestSuite& suite)
 {
   const char *label = "switchboard_balancer_remote_ipv4_tcp_portal_overlay";
@@ -4962,6 +5177,15 @@ int main(int argc, char **argv)
     return suite.failed == 0 ? 0 : 1;
   }
 
+  if (argc == 2 && std::strcmp(argv[1], "--host-ingress-paged-quic-only") == 0)
+  {
+    TestSuite suite = {};
+    libbpf_set_print(switchboardWhiteholeLibbpfDiagnostics);
+    exerciseHostIngressRemotePortalGROSegments(suite);
+    exerciseHostIngressRemoteQuicPortalPagedDatagrams(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
   if (argc == 2 && std::strcmp(argv[1], "--host-router-load-only") == 0)
   {
     return runHostRouterEgressLoadOnly();
@@ -5400,6 +5624,7 @@ int main(int argc, char **argv)
   exerciseHostIngressRemotePortalRoute(suite, true, IPPROTO_UDP, false);
   exerciseHostIngressRemotePortalRoute(suite, true, IPPROTO_TCP, true);
   exerciseHostIngressRemotePortalGROSegments(suite);
+  exerciseHostIngressRemoteQuicPortalPagedDatagrams(suite);
   exerciseBalancerOwnedRoutableMissPassesToKernel(suite);
   exerciseBalancerLocalIPv6PortalPassesUnchangedToHostIngress(suite);
   exerciseBalancerRemotePortalRoutesWithOverlay(suite);
