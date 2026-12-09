@@ -40695,21 +40695,51 @@ static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
                  "returning_machine_state_upload_replays_held_stateful_member");
   }
 
-  // The lost machine then escalates to the declared failure bound.
+  // The machine never returns. It escalates to the declared failure bound:
+  // without a cloud hard reboot, the documented hard-reboot watchdog.
   if (lostMachine.softWatchdog != nullptr)
   {
     brain.dispatchTimeout(lostMachine.softWatchdog);
   }
+  uint64_t armedBoundMs = 0;
+  if (lostMachine.hardRebootWatchdog != nullptr)
+  {
+    armedBoundMs = uint64_t(lostMachine.hardRebootWatchdog->timeout.tv_sec) * 1000 +
+                   uint64_t(lostMachine.hardRebootWatchdog->timeout.tv_nsec) / 1'000'000;
+  }
+  suite.expect(armedBoundMs == prodigyBrainHardRebootWatchdogMs && findReplacement() == nullptr &&
+                   brain.containers.contains(lostUUID),
+               "held_stateful_member_waits_for_documented_hard_reboot_watchdog_bound");
   if (lostMachine.hardRebootWatchdog != nullptr)
   {
     brain.dispatchTimeout(lostMachine.hardRebootWatchdog);
   }
   suite.expect(lostMachine.state == MachineState::hardwareFailure || lostMachine.state == MachineState::decommissioning,
                "lost_stateful_member_machine_escalates_to_hardware_failure");
-  // The durable machine-retirement owner then drains the failed machine
-  // (reapRetiringMachines -> evacuateFailedMachineContainers); that replaces
-  // the held member.
-  brain.evacuateFailedMachineContainers(&lostMachine);
+  // Only the durable machine-retirement owner replaces the held member: the
+  // failure journals a machine retirement, and once that record is durable
+  // reapRetiringMachines drains the machine (evacuateFailedMachineContainers,
+  // whose only other caller is the missing-machine hold). Advance whatever
+  // persistence receipts the retirement still awaits.
+  bool retirementSignaled = brain.retiringMachinesByNeuron.contains(&lostMachine.neuron) &&
+      brain.retiredMachineIdentities.empty() == false;
+  for (uint32_t receipts = 0; receipts < 12 && findReplacement() == nullptr; ++receipts)
+  {
+    if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+    else brain.finishRuntimePersistence(true);
+    retirementSignaled = retirementSignaled ||
+        (brain.retiringMachinesByNeuron.contains(&lostMachine.neuron) && brain.retiredMachineIdentities.empty() == false);
+  }
+  uint32_t replacements = 0;
+  for (ContainerView *candidate : deployment.containers)
+  {
+    if (candidate == nullptr) continue;
+    bool original = false;
+    for (ContainerView *member : members) original = original || candidate == member;
+    if (original == false) replacements += 1;
+  }
+  suite.expect(retirementSignaled && replacements == 1,
+               "never_returning_machine_retirement_replaces_held_member_exactly_once");
 
   ContainerView *replacement = findReplacement();
   const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, applicationID, 0);
