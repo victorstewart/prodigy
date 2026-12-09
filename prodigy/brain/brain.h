@@ -30912,6 +30912,33 @@ public:
     return selectedConfig != nullptr;
   }
 
+  // A request the provider cannot satisfy: cancel the unavailable machines on
+  // the ticket and, when nothing else is outstanding, wake the scheduler that
+  // is waiting on it so the placement finishes short and can be retried.
+  // Callers return immediately afterwards: the scheduler may delete the ticket.
+  void failMachineTicket(MachineTicket *ticket, uint32_t nUnavailable, const char *reason)
+  {
+    if (ticket == nullptr)
+    {
+      return;
+    }
+
+    ticket->nMore -= std::min(ticket->nMore, nUnavailable);
+    basics_log("requestMachines ticket-failed reason=%s deploymentID=%llu lifetime=%u unavailable=%u outstanding=%u waiting=%d\n",
+               reason ? reason : "unknown",
+               (unsigned long long)(ticket->deployment ? ticket->deployment->plan.config.deploymentID() : 0ull),
+               unsigned(ticket->lifetime),
+               unsigned(nUnavailable),
+               unsigned(ticket->nMore),
+               int(ticket->awaitingMachine));
+    if (ticket->nMore == 0 && ticket->awaitingMachine && ticket->coro != nullptr)
+    {
+      ticket->nNow = 0;
+      ticket->machineNow = nullptr;
+      ticket->coro->co_consume();
+    }
+  }
+
   void requestMachines(MachineTicket *ticket, ApplicationDeployment *deployment, ApplicationLifetime lifetime, uint32_t nMore) override
   {
     ticket->deployment = deployment;
@@ -30919,6 +30946,15 @@ public:
     const ApplicationConfig config = deployment->plan.config;
     const uint64_t requestEpoch = masterAuthorityEpoch;
     const std::weak_ptr<uint8_t> lifetimeToken = persistenceLifetime;
+    // Machines the provider cannot supply are cancelled on the ticket so the
+    // waiting scheduler resumes and the caller can retry later. Only while
+    // this Brain still owns the requesting deployment.
+    auto failUnprovisioned = [&](const char *reason) -> void {
+      if (lifetimeToken.expired()) return;
+      auto current = deployments.find(config.deploymentID());
+      if (masterAuthorityEpoch != requestEpoch || current == deployments.end() || current->second != deployment) return;
+      failMachineTicket(ticket, nMore, reason);
+    };
 
   retry: // there will be new MachineState::deploying machines now
 
@@ -30974,6 +31010,7 @@ public:
                    (unsigned long long)config.deploymentID(),
                    unsigned(lifetime),
                    unsigned(nMore));
+        failMachineTicket(ticket, nMore, "provider-lacks-durable-provisioning-retry-identity");
         co_return;
       }
 
@@ -31017,6 +31054,7 @@ public:
                      (unsigned long long)pendingOperation->operationID,
                      int(pendingOperation->machineSchema.size()),
                      reinterpret_cast<const char *>(pendingOperation->machineSchema.data()));
+          failMachineTicket(ticket, nMore, "pending-operation-machine-config-missing");
           co_return;
         }
         slug.assign(pendingOperation->machineSchema);
@@ -31029,6 +31067,7 @@ public:
         basics_log("requestMachines failure reason=no-matching-machine-config applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
                    unsigned(config.applicationID), (unsigned long long)config.deploymentID(),
                    unsigned(lifetime), unsigned(nMore));
+        failMachineTicket(ticket, nMore, "no-matching-machine-config");
         co_return;
       }
 
@@ -31065,10 +31104,15 @@ public:
                      unsigned(config.applicationID),
                      (unsigned long long)config.deploymentID(),
                      unsigned(lifetime), unsigned(nMoreMachines));
+          failUnprovisioned("provisioning-operation-persist-failed");
           co_return;
         }
         auto currentConfig = brainConfig.configBySlug.find(slug);
-        if (currentConfig == brainConfig.configBySlug.end()) co_return;
+        if (currentConfig == brainConfig.configBySlug.end())
+        {
+          failUnprovisioned("machine-config-removed");
+          co_return;
+        }
         machineConfig = &currentConfig->second;
       }
 
@@ -31093,6 +31137,8 @@ public:
 
       if (iaas->provisioningOperationSettled() == false)
       {
+        // An ambiguous launch stays journaled; the next request reconciles it.
+        failUnprovisioned("provisioning-operation-unsettled");
         co_return;
       }
       const bool settled = co_await ProdigyHostCompletion<bool>([this, provisioningOperationID](auto completion) {
@@ -31109,10 +31155,17 @@ public:
                    (unsigned long long)config.deploymentID(),
                    unsigned(lifetime),
                    (unsigned long long)provisioningOperationID);
+        failUnprovisioned("provisioning-operation-settlement-persist-failed");
         co_return;
       }
       if (machines.size() <= machineCountBeforeProvisioning)
       {
+        basics_log("requestMachines failure reason=provider-supplied-no-machines applicationID=%u deploymentID=%llu lifetime=%u requested=%u error=%.*s\n",
+                   unsigned(config.applicationID),
+                   (unsigned long long)config.deploymentID(),
+                   unsigned(lifetime), unsigned(nMoreMachines),
+                   int(error.size()), reinterpret_cast<const char *>(error.data()));
+        failUnprovisioned("provider-supplied-no-machines");
         co_return;
       }
       goto retry;

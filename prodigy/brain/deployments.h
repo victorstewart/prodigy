@@ -1443,6 +1443,11 @@ public:
 
   Machine *machineNow = nullptr; // we set this and wake the coro
   uint32_t nNow = 0; // schedule n stateless onto machineNow
+  // Set while the requesting scheduler is suspended waiting for a machine.
+  // A provider failure that leaves nothing outstanding wakes it with no
+  // machine (Brain::failMachineTicket); otherwise the scheduler sees
+  // nMore == 0 before suspending and stops asking.
+  bool awaitingMachine = false;
 };
 
 static bool prodigyReservePlanningGPUsForInstance(
@@ -2963,17 +2968,30 @@ private:
         ticket = requestMoreMachines(coro, ApplicationLifetime::surge, nTargetSurge - nDeployedSurge, ticketSpecializer);
         cleanupGuard.ticket = ticket;
 
-        do
+        // The Brain lowers nMore for machines its provider cannot supply, so
+        // a failed request ends this wait instead of parking it forever.
+        while (ticket->nMore > 0)
         {
+          ticket->awaitingMachine = true;
           nSuspended += 1;
-          co_await coro->suspend(); // we'll be woken once a new machine comes healthy
+          co_await coro->suspend(); // we'll be woken once a new machine comes healthy, or the request fails
           nSuspended -= 1;
+          ticket->awaitingMachine = false;
 
-          ticket->nMore -= ticket->nNow;
+          // A failure wake-up carries no machine; nMore already excludes the
+          // unavailable ones. Yield either way: the stack resumed this
+          // generator, and only a yield hands control back to the scheduler
+          // (which skips a null machine) without finishing under its feet.
+          Machine *arrived = (ticket->nNow > 0) ? ticket->machineNow : nullptr;
+          if (arrived != nullptr)
+          {
+            ticket->nMore -= std::min(ticket->nMore, ticket->nNow);
+          }
 
-          co_yield std::make_pair(ticket->machineNow, ticket);
-
-        } while (ticket->nMore > 0);
+          co_yield std::make_pair(arrived, ticket);
+          ticket->machineNow = nullptr;
+          ticket->nNow = 0;
+        }
 
         delete ticket;
         cleanupGuard.ticket = nullptr;
@@ -2988,17 +3006,30 @@ private:
         ticket = requestMoreMachines(coro, ApplicationLifetime::canary, nTargetCanary - nDeployedCanary, ticketSpecializer);
         cleanupGuard.ticket = ticket;
 
-        do
+        // The Brain lowers nMore for machines its provider cannot supply, so
+        // a failed request ends this wait instead of parking it forever.
+        while (ticket->nMore > 0)
         {
+          ticket->awaitingMachine = true;
           nSuspended += 1;
-          co_await coro->suspend(); // we'll be woken once a new machine comes healthy
+          co_await coro->suspend(); // we'll be woken once a new machine comes healthy, or the request fails
           nSuspended -= 1;
+          ticket->awaitingMachine = false;
 
-          ticket->nMore -= ticket->nNow;
+          // A failure wake-up carries no machine; nMore already excludes the
+          // unavailable ones. Yield either way: the stack resumed this
+          // generator, and only a yield hands control back to the scheduler
+          // (which skips a null machine) without finishing under its feet.
+          Machine *arrived = (ticket->nNow > 0) ? ticket->machineNow : nullptr;
+          if (arrived != nullptr)
+          {
+            ticket->nMore -= std::min(ticket->nMore, ticket->nNow);
+          }
 
-          co_yield std::make_pair(ticket->machineNow, ticket);
-
-        } while (ticket->nMore > 0);
+          co_yield std::make_pair(arrived, ticket);
+          ticket->machineNow = nullptr;
+          ticket->nNow = 0;
+        }
 
         delete ticket;
         cleanupGuard.ticket = nullptr;
@@ -3013,17 +3044,30 @@ private:
         ticket = requestMoreMachines(coro, ApplicationLifetime::base, nTargetBase - nDeployedBase, ticketSpecializer);
         cleanupGuard.ticket = ticket;
 
-        do
+        // The Brain lowers nMore for machines its provider cannot supply, so
+        // a failed request ends this wait instead of parking it forever.
+        while (ticket->nMore > 0)
         {
+          ticket->awaitingMachine = true;
           nSuspended += 1;
-          co_await coro->suspend(); // we'll be woken once a new machine comes healthy
+          co_await coro->suspend(); // we'll be woken once a new machine comes healthy, or the request fails
           nSuspended -= 1;
+          ticket->awaitingMachine = false;
 
-          ticket->nMore -= ticket->nNow;
+          // A failure wake-up carries no machine; nMore already excludes the
+          // unavailable ones. Yield either way: the stack resumed this
+          // generator, and only a yield hands control back to the scheduler
+          // (which skips a null machine) without finishing under its feet.
+          Machine *arrived = (ticket->nNow > 0) ? ticket->machineNow : nullptr;
+          if (arrived != nullptr)
+          {
+            ticket->nMore -= std::min(ticket->nMore, ticket->nNow);
+          }
 
-          co_yield std::make_pair(ticket->machineNow, ticket);
-
-        } while (ticket->nMore > 0);
+          co_yield std::make_pair(arrived, ticket);
+          ticket->machineNow = nullptr;
+          ticket->nNow = 0;
+        }
 
         delete ticket;
         cleanupGuard.ticket = nullptr;
@@ -8071,8 +8115,14 @@ public:
     }
   };
 
+  // Ticks whose placement ended short because machines were unavailable
+  // (nothing fit and the provider could not supply more). The next tick
+  // retries.
+  uint32_t statelessAutoscalePlacementShortfalls = 0;
+
   // Places the shortfall. With a coroutine stack, spinStateless may request
-  // machines when nothing fits; it resumes as each requested machine comes up.
+  // machines when nothing fits; it resumes as each requested machine comes up,
+  // or when the Brain reports that the provider cannot supply them.
   void spinStatelessForAutoscale(void)
   {
     if (statelessAutoscaleSpinOutstanding)
@@ -8101,6 +8151,18 @@ public:
 
     coro->finish();
     statelessAutoscaleSpinOutstanding = false;
+
+    if (const uint32_t unplaced = nUnplaced(); unplaced > 0)
+    {
+      statelessAutoscalePlacementShortfalls += 1;
+      basics_log("autoscale stateless placement short deploymentID=%llu appID=%u unplaced=%u base=%u/%u surge=%u/%u shortfalls=%u reason=machines-unavailable retry=next-tick\n",
+                 (unsigned long long)plan.config.deploymentID(),
+                 unsigned(plan.config.applicationID),
+                 unsigned(unplaced),
+                 unsigned(nDeployedBase), unsigned(nTargetBase),
+                 unsigned(nDeployedSurge), unsigned(nTargetSurge),
+                 unsigned(statelessAutoscalePlacementShortfalls));
+    }
 
     if (toSchedule.empty() == false)
     {

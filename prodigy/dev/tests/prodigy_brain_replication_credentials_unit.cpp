@@ -34127,6 +34127,164 @@ static void testStatelessQueueWaitAutoscaleEndToEndThroughBrain(TestSuite& suite
   thisBrain = previousBrain;
 }
 
+// Item 5: when the provider cannot supply the machine an autoscale step asked
+// for, the Brain resumes the waiting ticket with a failure. The scheduler
+// unwinds, the deployment reports the short placement, and the next tick
+// asks again instead of staying parked behind a ticket that never resolves.
+static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  AutoProvisionBrainIaaS iaas = {};
+  iaas.suspendSpinWithFailure = true;
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.clusterUUID = 0x62202001;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  MachineConfig machineConfig = {};
+  machineConfig.slug.assign("stateless-failover-spot"_ctv);
+  machineConfig.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+  machineConfig.nLogicalCores = 4;
+  machineConfig.nMemoryMB = 8192;
+  machineConfig.nStorageMB = 8192;
+  brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
+
+  Rack rack = {};
+  rack.uuid = 62'202;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  Machine durable = {};
+  durable.uuid = uint128_t(0x62202000);
+  durable.private4 = 0x0A0000D0;
+  durable.fragment = 0x12A0;
+  durable.rack = &rack;
+  durable.rackUUID = rack.uuid;
+  durable.state = MachineState::healthy;
+  durable.lifetime = MachineLifetime::owned;
+  durable.hardware.inventoryComplete = true;
+  durable.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+  durable.hardware.cpu.logicalCores = 1;
+  durable.hardware.memory.totalMB = 8192;
+  durable.ownedLogicalCores = durable.totalLogicalCores = durable.nLogicalCores_available = 1;
+  durable.ownedMemoryMB = durable.totalMemoryMB = durable.memoryMB_available = 8192;
+  durable.ownedStorageMB = durable.totalStorageMB = durable.storageMB_available = 8192;
+  durable.neuron.machine = &durable;
+  durable.neuron.isFixedFile = true;
+  durable.neuron.fslot = 70;
+  durable.neuron.connected = true;
+  durable.runtimeReady = true;
+  durable.reportedFragment = durable.fragment;
+  durable.reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
+  rack.machines.insert(&durable);
+  brain.machines.insert(&durable);
+  brain.machinesByUUID.insert_or_assign(durable.uuid, &durable);
+  brain.neurons.insert(&durable.neuron);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'202, 1);
+  deployment.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
+  deployment.plan.stateless.nBase = 1;
+  deployment.plan.stateless.maxPerMachineRatio = 1.0f;
+  deployment.plan.stateless.maxPerRackRatio = 1.0f;
+  deployment.plan.canaryCount = 0;
+  HorizontalScaler up = {};
+  up.name.assign(ProdigyMetrics::runtimeIngressQueueWaitCompositeName);
+  up.percentile = 99.0;
+  up.lookbackSeconds = 60;
+  up.threshold = 5000.0;
+  up.direction = Scaler::Direction::upscale;
+  up.lifetime = ApplicationLifetime::surge;
+  deployment.plan.horizontalScalers.push_back(up);
+  deployment.state = DeploymentState::running;
+  deployment.nTargetBase = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  ContainerView *base = new ContainerView();
+  base->uuid = uint128_t(0x62202100);
+  base->deploymentID = deployment.plan.config.deploymentID();
+  base->applicationID = deployment.plan.config.applicationID;
+  base->machine = &durable;
+  base->lifetime = ApplicationLifetime::base;
+  base->state = ContainerState::healthy;
+  base->runtimeReady = true;
+  deployment.containers.insert(base);
+  deployment.countPerMachine[&durable] += 1;
+  deployment.countPerRack[&rack] += 1;
+  deployment.nDeployedBase = 1;
+  deployment.nHealthyBase = 1;
+  brain.containers.insert_or_assign(base->uuid, base);
+  durable.upsertContainerIndexEntry(base->deploymentID, base);
+  prodigyDebitMachineScalarResources(&durable, deployment.plan.config, 1);
+
+  // ~16ms p99 queue wait from the Neuron, then an autoscale tick.
+  auto highLoadTick = [&](void) -> void {
+    brain.metrics.clear();
+    String metricName = {};
+    metricName.assign("runtime.ingress.queue_wait_us.fine.bucket.14"_ctv);
+    String buffer = {};
+    Message *frame = buildNeuronMessage(buffer, NeuronTopic::containerStatistics,
+                                        deployment.plan.config.deploymentID(), base->uuid,
+                                        int64_t(Time::now<TimeResolution::ms>()),
+                                        ProdigyMetrics::metricKeyForName(metricName), uint64_t(100));
+    brain.neuronHandler(&durable.neuron, frame);
+    TimeoutPacket autoscale = {};
+    autoscale.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    deployment.dispatchTimeout(&autoscale);
+  };
+
+  // Nothing fits and no machine is coming up: the Brain asks the provider,
+  // whose launch is in flight.
+  highLoadTick();
+  suite.expect(deployment.nTargetSurge == 1 && iaas.spinCalls == 1 && iaas.suspendedSpinStack != nullptr &&
+                   deployment.statelessAutoscaleSpinOutstanding && deployment.nSuspended > 0,
+               "stateless_provider_failure_upscale_waits_on_provider");
+
+  // The provider fails. The ticket resumes with no machine and the spin ends.
+  iaas.finishSuspendedSpinFailure();
+  suite.expect(deployment.statelessAutoscaleSpinOutstanding == false && deployment.nSuspended == 0 &&
+                   deployment.statelessAutoscalePlacementShortfalls == 1 && deployment.containers.size() == 1 &&
+                   deployment.toSchedule.empty() &&
+                   brain.masterAuthorityRuntimeState.pendingAutonomousProvisioningOperations.empty(),
+               "stateless_provider_failure_resumes_ticket_and_reports_shortfall");
+
+  // The next tick asks again. This time the provider answers at once with no
+  // machines; that failure resolves the ticket before the scheduler waits.
+  iaas.suspendSpinWithFailure = false;
+  highLoadTick();
+  suite.expect(iaas.spinCalls == 2 && deployment.statelessAutoscaleSpinOutstanding == false &&
+                   deployment.nSuspended == 0 && deployment.statelessAutoscalePlacementShortfalls == 2 &&
+                   deployment.containers.size() == 1,
+               "stateless_provider_failure_next_tick_retries");
+
+  Vector<ContainerView *> remaining = {};
+  for (ContainerView *container : deployment.containers) remaining.push_back(container);
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  for (ContainerView *container : remaining)
+  {
+    deployment.containers.erase(container);
+    if (container->machine) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+    brain.containers.erase(container->uuid);
+    if (brain.mesh)
+    {
+      brain.mesh->stopAllSubscriptions(container);
+      brain.mesh->stopAllAdvertisments(container);
+    }
+    delete container;
+  }
+  brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  brain.neurons.erase(&durable.neuron);
+  brain.machinesByUUID.erase(durable.uuid);
+  brain.machines.erase(&durable);
+  rack.machines.erase(&durable);
+  brain.racks.erase(rack.uuid);
+  thisBrain = previousBrain;
+}
+
 static void testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutover(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -45734,6 +45892,7 @@ int main(void)
   {
     TestSuite suite;
     testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
+    testStatelessAutoscaleProviderFailureResumesTicket(suite);
     std::printf("STATELESS_AUTOSCALE_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -45746,6 +45905,7 @@ int main(void)
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
     testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
     testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
+    testStatelessAutoscaleProviderFailureResumesTicket(suite);
     std::printf("NEURON_RUNTIME_METRICS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -47038,6 +47198,7 @@ int main(void)
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
   testStatefulHorizontalCpuScalerGrowsShardGroupFromNeuronSamples(suite);
   testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
+  testStatelessAutoscaleProviderFailureResumesTicket(suite);
   testBrainReplicatedMetricAppendCannotAuthorizeStatefulTopologyCutover(suite);
   testBrainNeuronHandlerHandlesRestartingContainerFailure(suite);
   testBrainNeuronHandlerRestartingStatefulMasterKeepsClientServiceSticky(suite);
