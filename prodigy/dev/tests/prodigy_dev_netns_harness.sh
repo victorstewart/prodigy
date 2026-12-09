@@ -1170,9 +1170,10 @@ relay_probe()
       relay "$1" 3000 0 >/dev/null 2>&1
 }
 
-# Each round: the healthy member count Mothership reports, then two client
-# probes through the relay on the public endpoint, one requiring any member
-# to answer and one requiring all but at most one.
+# Each round: the healthy member count Mothership reports (summed over the
+# predecessor and successor deployments while both are listed), then two
+# client probes through the relay on the public endpoint, one requiring any
+# member to answer and one requiring all but at most one.
 in_place_probe_loop()
 {
    local stop="$1" out="$2" members="$3" sample="${2}.report" healthy any most
@@ -1181,7 +1182,8 @@ in_place_probe_loop()
       healthy=
       if application_report "${in_place_application}" "${sample}"
       then
-         healthy="$(sed -n -E 's/^[[:space:]]*nHealthy: ([0-9]+)$/\1/p' "${sample}" | head -n 1)"
+         healthy="$(sed -n -E 's/^[[:space:]]*nHealthy: ([0-9]+)$/\1/p' "${sample}" |
+            awk '{ total += $1; seen = 1 } END { if (seen) print total }')"
       fi
       any=0
       most=0
