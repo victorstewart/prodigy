@@ -8800,9 +8800,110 @@ static void testShardGroupSeparationHelperCountsEveryLiveMember(TestSuite& suite
   thisBrain = savedBrain;
 }
 
+// Gap 1: A on M0, B on M1, C on M2 and one spare M3. A constructive successor
+// may only take M3 at first; each retired predecessor frees the next machine.
+static void testShardGroupSeparationConstructiveUpdate(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, true, 1);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "shard_separation_constructive_fixture_ready");
+  if (!fixture.ready) return;
+
+  successor->deploy();
+  uint32_t placed = 0;
+  bool onSpare = true;
+  for (ContainerView *container : successor->containers)
+  {
+    if (container == nullptr) continue;
+    ++placed;
+    onSpare = onSpare && container->machine == &fixture.machines[3];
+  }
+  suite.expect(placed == 1 && onSpare &&
+                   shardGroupMachinesSeparated(fixture.machines, fixture.nMachines, {fixture.source, successor}),
+               "shard_separation_constructive_successor_never_joins_a_live_predecessor");
+  // The other two members asked for new machines. The provider has none:
+  // the ticket fails as Brain::failMachineTicket fails it, and they wait.
+  MachineTicket *ticket = fixture.brain.lastMachineTicket;
+  suite.expect(ticket != nullptr && fixture.brain.lastRequestedMachines == 2,
+               "shard_separation_constructive_asks_for_a_machine_per_waiting_member");
+  if (ticket != nullptr)
+  {
+    ticket->nMore = 0;
+    ticket->nNow = 0;
+    ticket->machineNow = nullptr;
+    if (ticket->awaitingMachine && ticket->coro != nullptr) ticket->coro->co_consume();
+  }
+
+  bool separated = true;
+  bool rolled = true;
+  ContainerView *launched[3] = {};
+  for (uint32_t round = 0; round < 3; ++round)
+  {
+    launched[round] = fixture.launchedSuccessor(round > 0 ? launched[round - 1] : nullptr,
+                                                round > 1 ? launched[round - 2] : nullptr);
+    ContainerView *held = fixture.heldRetirement();
+    if (launched[round] == nullptr || held == nullptr)
+    {
+      rolled = false;
+      break;
+    }
+    successor->containerIsHealthy(launched[round]);
+    successor->containerIsRuntimeReady(launched[round]);
+    separated = separated && shardGroupMachinesSeparated(fixture.machines, fixture.nMachines,
+                                                         {fixture.sourceLive() ? fixture.source : nullptr, successor});
+    Machine *freed = held->machine;
+    fixture.acknowledgeRetired(held);
+    if (round < 2)
+    {
+      ContainerView *next = fixture.launchedSuccessor(launched[round], round > 0 ? launched[round - 1] : nullptr);
+      rolled = rolled && next != nullptr && next->machine == freed;
+    }
+    separated = separated && shardGroupMachinesSeparated(fixture.machines, fixture.nMachines,
+                                                         {fixture.sourceLive() ? fixture.source : nullptr, successor});
+  }
+  suite.expect(separated, "shard_separation_constructive_rollout_never_doubles_a_machine");
+  suite.expect(rolled && successor->state == DeploymentState::running && successor->previous == nullptr &&
+                   successor->nHealthy() == 3,
+               "shard_separation_constructive_rollout_waits_for_each_freed_machine_and_completes");
+  fixture.source = nullptr;
+}
+
+// Gap 2: two members update in place; the third cannot (its machine is full)
+// and must relocate. Neither in-place member's machine may take it.
+static void testShardGroupSeparationInPlaceWithRelocation(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "shard_separation_in_place_fixture_ready");
+  if (!fixture.ready) return;
+  successor->plan.config.memoryMB *= 2;
+  fixture.machines[2].memoryMB_available = 0;
+
+  successor->deploy();
+  uint32_t relocated = 0;
+  uint32_t inPlace = 0;
+  for (ContainerView *container : successor->containers)
+  {
+    if (container == nullptr) continue;
+    if (container == fixture.members[0] || container == fixture.members[1]) ++inPlace;
+    else if (container != fixture.members[2]) ++relocated;
+  }
+  for (DeploymentWork *meta : successor->toSchedule)
+    if (StatefulWork *work = meta ? std::get_if<StatefulWork>(meta) : nullptr;
+        work && work->lifecycle == LifecycleOp::updateInPlace) ++inPlace;
+  suite.expect(fixture.brain.failureCount == 0 && inPlace > 0 && relocated == 0 &&
+                   shardGroupMachinesSeparated(fixture.machines, fixture.nMachines, {fixture.source, successor}),
+               "shard_separation_relocated_member_never_joins_an_in_place_member");
+  fixture.source = nullptr;
+}
+
 static void testShardGroupMachineSeparation(TestSuite& suite)
 {
   testShardGroupSeparationHelperCountsEveryLiveMember(suite);
+  testShardGroupSeparationConstructiveUpdate(suite);
+  testShardGroupSeparationInPlaceWithRelocation(suite);
 }
 
 int main(void)

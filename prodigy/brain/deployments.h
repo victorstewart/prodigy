@@ -12703,6 +12703,17 @@ public:
       }
       for (ContainerView *container : unplanned) scheduleStatefulDestruction(container);
     }
+    // A successor that found no machine free of its group's live members
+    // waited. Each retired predecessor can free one; place the waiting
+    // successors on ready machines now. No progress leaves them waiting.
+    if (state == DeploymentState::deploying && plan.isStateful && previous && toSchedule.empty() &&
+        waitingOnContainers.empty() && nTarget() > 0 && nDeployed() < nTarget() &&
+        std::any_of(previous->containers.begin(), previous->containers.end(), [](const ContainerView *container) {
+          return container != nullptr && container->plannedWork == nullptr && !routineStatefulMemberRetiring(container);
+        }))
+    {
+      architect(nullptr, false, false, false);
+    }
     if (toSchedule.empty() == false)
     {
       last = LifecycleOp::none;
@@ -14524,7 +14535,35 @@ public:
       return nullptr;
     };
 
-    auto selectPlanStatefulDeletion = [&](uint32_t shardGroup) -> DeploymentWork * {
+    // Destroy-first ordering retires the paired predecessor before its
+    // successor starts. Only then may a successor take its own predecessor's
+    // machine: that predecessor is the one it is paired with, and nothing else
+    // of the group may live there.
+    auto destroyFirstPredecessorOnMachine = [&](Machine *machine, uint32_t shardGroup) -> ContainerView * {
+      if (plan.moveConstructively || previous == nullptr)
+      {
+        return nullptr;
+      }
+
+      for (ContainerView *container : containersToDestroy)
+      {
+        if (container != nullptr && container->machine == machine && container->shardGroup == shardGroup &&
+            previous->containers.contains(container))
+        {
+          return container;
+        }
+      }
+
+      return nullptr;
+    };
+
+    auto selectPlanStatefulDeletion = [&](uint32_t shardGroup, ContainerView *paired) -> DeploymentWork * {
+      if (paired != nullptr)
+      {
+        containersToDestroy.erase(paired);
+        return planDeletion(paired);
+      }
+
       // if no container still exists of that shard group, the loop will eventually terminate
       for (auto it = containersToDestroy.begin(); it != containersToDestroy.end(); it++)
       {
@@ -14614,7 +14653,10 @@ public:
           {
             for (auto it = shardsForCreation.begin(); it != shardsForCreation.end();)
             {
-              if (uint32_t shardGroup = *it; canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack))
+              uint32_t shardGroup = *it;
+              ContainerView *paired = destroyFirstPredecessorOnMachine(machine, shardGroup);
+              if (canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack) &&
+                  machineHostsLiveShardGroupMember(machine, shardGroup, paired) == false)
               {
                 ApplicationConfig schedulingConfig = statefulConstructionConfigForShardGroup(shardGroup);
                 if (nFitOnMachine(this, machine, 1, deltasByMachine[machine], &schedulingConfig) > 0)
@@ -14633,7 +14675,7 @@ public:
                   }
                   prodigyDebitMachineScalarResources(machine, schedulingConfig, 1);
 
-                  DeploymentWork *dwork = selectPlanStatefulDeletion(shardGroup);
+                  DeploymentWork *dwork = selectPlanStatefulDeletion(shardGroup, paired);
                   Vector<uint32_t> assignedGPUMemoryMBs = {};
                   Vector<AssignedGPUDevice> assignedGPUDevices = {};
                   bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, nullptr, &deltasByMachine[machine], schedulingConfig, assignedGPUMemoryMBs, assignedGPUDevices);
@@ -14668,7 +14710,7 @@ public:
               ApplicationConfig schedulingConfig = statefulPlacementConfig(topologyEpoch);
               nDeployedBase += 1;
 
-              DeploymentWork *dwork = selectPlanStatefulDeletion(shardGroup);
+              DeploymentWork *dwork = selectPlanStatefulDeletion(shardGroup, nullptr);
               Vector<uint32_t> assignedGPUMemoryMBs = {};
               Vector<AssignedGPUDevice> assignedGPUDevices = {};
               bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, ticket, nullptr, schedulingConfig, assignedGPUMemoryMBs, assignedGPUDevices);
