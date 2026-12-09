@@ -754,7 +754,7 @@ int main(int argc, char **argv)
   suite.expect(
       ContainerManager::startContainer(
           &missingCgroup, false, &missingCgroupFailure) == false &&
-          missingCgroupFailure == "container cgroup is unavailable"_ctv,
+          missingCgroupFailure == "startup failed before exec: cgroup container cgroup is unavailable (errno 9 EBADF)"_ctv,
       "container_start_rejects_missing_mandatory_cgroup");
 
   ApplicationConfig sharedCPUConfig {};

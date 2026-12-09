@@ -5061,7 +5061,9 @@ static void testRootfsHostMountTargets(TestSuite& suite)
     Container container {};
     container.artifactRootPath.assign(artifactRoot.path);
     container.userID = uint32_t(fixtureWritableUserID());
-    container.executionHostID = uint32_t(fixtureWritableUserID());
+    // Targets inside the idmapped rootfs belong to runAsID on disk.
+    container.plan.config.runAsID = uint16_t(fixtureWritableUserID());
+    container.executionHostID = container.userID + container.plan.config.runAsID;
 
     String failure = {};
     bool prepared = ContainerManager::debugPrepareContainerRootFSMountTargets(&container, &failure);

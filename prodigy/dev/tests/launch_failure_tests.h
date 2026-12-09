@@ -546,8 +546,524 @@ static void testBrainBoundsUnconfirmedContainerLaunch(TestSuite& suite)
   thisBrain = previousBrain;
 }
 
+// ---------------------------------------------------------------------------
+// Pre-exec failures name their step and errno all the way into Brain.
+
+// Starts a real child that fails one pre-exec step and reports it over the
+// startup failure channel exactly as startContainer's child does, then exits
+// 125. Returns the reaped siginfo; *channel is the Neuron's read end.
+template <typename Fail>
+static bool runFailingStartupChild(Fail&& fail, siginfo_t& info, int& readEnd)
+{
+  int channel[2] = {-1, -1};
+  readEnd = -1;
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, channel) != 0) return false;
+  const pid_t child = fork();
+  if (child < 0)
+  {
+    close(channel[0]);
+    close(channel[1]);
+    return false;
+  }
+  if (child == 0)
+  {
+    close(channel[0]);
+    fail(channel[1]);
+    _exit(containerStartupFailureExitCode);
+  }
+  close(channel[1]);
+  info = {};
+  if (waitid(P_PID, id_t(child), &info, WEXITED) != 0)
+  {
+    close(channel[0]);
+    return false;
+  }
+  readEnd = channel[0];
+  return true;
+}
+
+static void sendStartupFailure(int fd, ContainerStartupStep step, int error, const char *detail)
+{
+  containerStartupFailureSend(fd, step, error, detail, detail ? std::strlen(detail) : 0);
+}
+
+// The Neuron's waitid owner turns the child's exit into its Brain frames.
+static ObservedLaunchFrames observeStartupFailureExit(TestNeuron& neuron, const ContainerPlan& plan,
+                                                      const siginfo_t& info, int readEnd)
+{
+  Container *container = new Container();
+  container->plan = plan;
+  container->name.assign("unit-startup-failure"_ctv);
+  container->pid = info.si_pid;
+  container->infop = info;
+  container->waitidPending = true;
+  // Destruction (and failed-artifact retention) has its own tests and must
+  // not touch this host: mark it begun and already retained.
+  container->pendingDestroy = true;
+  container->failedArtifactsPreserved = true;
+  container->startupFailureFD = readEnd;
+  neuron.registerContainerForTest(container);
+  neuron.brainOutboundForTest().clear();
+  neuron.waitContainerForTest(container);
+  const bool channelClosed = container->startupFailureFD == -1;
+  neuron.unregisterContainerForTest(plan.uuid);
+  delete container;
+  ObservedLaunchFrames observed = observeLaunchFrames(neuron.brainOutboundForTest());
+  if (channelClosed == false) observed.containerFailed += 100; // fails every exact-count check
+  return observed;
+}
+
+// Brain's record of the reason: the task attempt's termination for a task,
+// the deployment's failure report for any other container.
+static String brainRecordedStartupFailure(TestSuite& suite, ApplicationType type, uint16_t applicationID,
+                                          uint128_t containerUUID, String& neuronFrames)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain;
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.holdRuntimePersistence = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+  Rack rack = {};
+  rack.uuid = applicationID;
+  Machine machine = {};
+  machine.uuid = uint128_t(applicationID) << 8;
+  machine.state = MachineState::healthy;
+  machine.rack = &rack;
+  machine.neuron.machine = &machine;
+  machine.neuron.ioGeneration = 5;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  String recorded = {};
+  ContainerView *view = new ContainerView();
+  view->uuid = containerUUID;
+  view->machine = &machine;
+  view->state = ContainerState::scheduled;
+  ApplicationDeployment *taskDeployment = nullptr;
+  ApplicationDeployment stateless = {};
+  if (type == ApplicationType::task)
+  {
+    taskDeployment = makeLaunchFailureTaskDeployment(brain, applicationID);
+    view->deploymentID = taskDeployment->plan.config.deploymentID();
+    view->taskAttemptNumber = 1;
+    brain.containers.insert_or_assign(view->uuid, view);
+  }
+  else
+  {
+    stateless.plan = makeDeploymentPlan(applicationID, 1);
+    stateless.plan.canaryCount = 0;
+    stateless.plan.stateless.nBase = 1;
+    stateless.state = DeploymentState::deploying;
+    stateless.nTargetBase = 1;
+    stateless.nDeployedBase = 1;
+    brain.deployments.insert_or_assign(stateless.plan.config.deploymentID(), &stateless);
+    brain.deploymentsByApp.insert_or_assign(stateless.plan.config.applicationID, &stateless);
+    view->deploymentID = stateless.plan.config.deploymentID();
+    view->applicationID = applicationID;
+    view->lifetime = ApplicationLifetime::base;
+    stateless.containers.insert(view);
+    stateless.countPerMachine[&machine] = 1;
+    stateless.countPerRack[&rack] = 1;
+    stateless.waitingOnContainers.insert_or_assign(view, ContainerState::healthy);
+    brain.containers.insert_or_assign(view->uuid, view);
+    machine.upsertContainerIndexEntry(view->deploymentID, view);
+  }
+
+  forEachMessageInBuffer(neuronFrames, [&](Message *message) {
+    const NeuronTopic topic = NeuronTopic(message->topic);
+    if (topic == NeuronTopic::containerFailed || topic == NeuronTopic::taskAttemptTerminal)
+    {
+      suite.expect(ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+                   "startup_failure_frame_passes_brain_ingress_validation");
+      brain.neuronHandler(&machine.neuron, message);
+    }
+  });
+
+  if (type == ApplicationType::task)
+  {
+    const TaskExecutionRecord& record = brain.masterAuthorityRuntimeState.taskExecutions.at(view->deploymentID);
+    if (record.state == TaskExecutionState::failed && record.hasFinalAttempt &&
+        record.finalAttempt.termination.kind == TaskTerminationKind::startupFailed)
+    {
+      recorded.assign(record.finalAttempt.termination.summary);
+      const String outcome = prodigyTaskExecutionReportOutcome(record);
+      String expected = {};
+      expected.snprintf<" termination=startupFailed reason=\"{}\""_ctv>(recorded);
+      suite.expect(launchFailureTextContains(outcome, expected.c_str()), "startup_failure_reason_is_in_task_report");
+    }
+    machine.neuron.ioGeneration += 1;
+    brain.finishRuntimePersistence(true);
+    brain.containers.erase(view->uuid);
+    brain.deployments.erase(view->deploymentID);
+    delete view;
+    delete taskDeployment;
+  }
+  else
+  {
+    if (stateless.failureReports.size() == 1)
+    {
+      recorded.assign(stateless.failureReports[0].report);
+    }
+    machine.neuron.ioGeneration += 1;
+    brain.finishRuntimePersistence(true);
+    if (brain.containers.contains(containerUUID))
+    {
+      brain.containers.erase(containerUUID);
+      delete view;
+    }
+    brain.deployments.erase(stateless.plan.config.deploymentID());
+    brain.deploymentsByApp.erase(stateless.plan.config.applicationID);
+  }
+  brain.machines.erase(&machine);
+  brain.machinesByUUID.erase(machine.uuid);
+  thisBrain = previousBrain;
+  return recorded;
+}
+
+static void testPreExecFailureStepReachesBrain(TestSuite& suite)
+{
+  ScopedTempDir temp = {};
+  if (!suite.require(temp.valid(), "startup_failure_temp_root_created")) return;
+  ScopedTaskAttemptJournalRoot scopedRoot((temp.path / "task-attempts").string());
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(false);
+  ScopedLaunchTestNeuron scopedNeuron(&neuron);
+
+  // A regular file where the rootfs's oldroot directory would go.
+  const std::filesystem::path blocker = temp.path / "rootfs-file";
+  {
+    std::ofstream file(blocker);
+    file << "not a directory";
+  }
+  const std::string blockedOldroot = (blocker / "oldroot").string();
+  const std::string missingProc = (temp.path / "missing-rootfs/proc").string();
+  const std::string missingExecutable = (temp.path / "missing-rootfs/root/application.probe").string();
+  const std::string longRootfsDetail =
+      "validate launch targets: launch metadata execute_path does not resolve beneath container rootfs "
+      "errno=13(Permission denied) path=/root/application.probe root=/containers/340282366920938463463374607431768211455/rootfs";
+
+  struct Step {
+    const char *name;
+    std::function<void(int)> fail;
+    std::string expected;
+  };
+  const std::vector<Step> steps = {
+      {"mkdir",
+       [&](int fd) {
+         const int result = ::mkdir(blockedOldroot.c_str(), S_IRWXU);
+         const int error = (result == 0) ? 0 : errno;
+         sendStartupFailure(fd, ContainerStartupStep::mkdir, error, "oldroot root=/containers/1/rootfs");
+       },
+       "startup failed before exec: mkdir oldroot root=/containers/1/rootfs (errno 20 ENOTDIR)"},
+      {"mount",
+       [&](int fd) {
+         // A mount onto a missing target fails before it changes anything.
+         const int result = ::mount(nullptr, missingProc.c_str(), "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr);
+         const int error = (result == 0) ? 0 : errno;
+         sendStartupFailure(fd, ContainerStartupStep::mount, error, "proc: -> /containers/1/rootfs/proc root=/containers/1/rootfs");
+       },
+       "startup failed before exec: mount proc: -> /containers/1/rootfs/proc root=/containers/1/rootfs (errno 2 ENOENT)"},
+      {"cgroup",
+       [&](int fd) {
+         const int result = ::open((temp.path / "missing-cgroup/cgroup.events").c_str(), O_RDONLY | O_CLOEXEC);
+         const int error = (result >= 0) ? 0 : errno;
+         sendStartupFailure(fd, ContainerStartupStep::cgroup, error, "move into container cgroup");
+       },
+       "startup failed before exec: cgroup move into container cgroup (errno 2 ENOENT)"},
+      {"exec",
+       [&](int fd) {
+         char *argv[] = {const_cast<char *>(missingExecutable.c_str()), nullptr};
+         ::execve(missingExecutable.c_str(), argv, environ);
+         const int error = errno;
+         sendStartupFailure(fd, ContainerStartupStep::exec, error, "/root/application.probe");
+       },
+       "startup failed before exec: exec /root/application.probe (errno 2 ENOENT)"},
+      // The live failure: its detail outruns the packet's text bound, which
+      // cuts the trailing root path and keeps the step, cause and errno.
+      {"rootfs",
+       [&](int fd) {
+         sendStartupFailure(fd, ContainerStartupStep::rootfs, EACCES, longRootfsDetail.c_str());
+       },
+       "startup failed before exec: rootfs " + longRootfsDetail.substr(0, prodigyContainerStartupFailureTextMaxBytes) +
+           " (errno 13 EACCES)"},
+  };
+
+  uint16_t applicationID = 62'360;
+  for (const Step& step : steps)
+  {
+    for (ApplicationType type : {ApplicationType::task, ApplicationType::stateless})
+    {
+      applicationID += 1;
+      const bool task = (type == ApplicationType::task);
+      const uint128_t uuid = uint128_t(applicationID);
+      const std::string label = std::string(step.name) + (task ? "_task" : "_container");
+      siginfo_t info = {};
+      int readEnd = -1;
+      if (!suite.require(runFailingStartupChild(step.fail, info, readEnd), testName("startup_failure_child_ran", label.c_str())))
+      {
+        continue;
+      }
+      suite.expect(info.si_code == CLD_EXITED && info.si_status == containerStartupFailureExitCode,
+                   testName("startup_failure_child_exits_125", label.c_str()));
+      const ContainerPlan plan = launchFailurePlan(type, applicationID, uuid);
+      ObservedLaunchFrames observed = observeStartupFailureExit(neuron, plan, info, readEnd);
+      const String neuronReason = task ? observed.termination.summary : observed.failedReport;
+      suite.expect(task ? (observed.taskTerminal == 1 && observed.containerFailed == 0 &&
+                           observed.termination.kind == TaskTerminationKind::startupFailed)
+                        : (observed.containerFailed == 1 && observed.taskTerminal == 0 && observed.failedRestarted == false),
+                   testName("startup_failure_neuron_reports_once_and_closes_channel", label.c_str()));
+      suite.expect(neuronReason.equal(String(step.expected.c_str())),
+                   testName("startup_failure_neuron_reason_names_step_and_errno", label.c_str()));
+      suite.expect(neuronReason.size() <= prodigyContainerStartupFailureReasonMaxBytes,
+                   testName("startup_failure_reason_keeps_report_bound", label.c_str()));
+      String frames = {};
+      frames.assign(neuron.brainOutboundForTest());
+      const String recorded = brainRecordedStartupFailure(suite, type, applicationID, uuid, frames);
+      suite.expect(recorded.equal(String(step.expected.c_str())),
+                   testName("startup_failure_brain_records_step_and_errno", label.c_str()));
+      if (recorded.equal(String(step.expected.c_str())) == false)
+      {
+        std::fprintf(stderr, "startup failure %s neuron=[%s] brain=[%s] expected=[%s]\n", label.c_str(),
+                     String(neuronReason).c_str(), String(recorded).c_str(), step.expected.c_str());
+      }
+    }
+  }
+
+  // A child that exits 125 without a valid packet is still named, never
+  // trusted: a malformed packet is refused whole.
+  {
+    siginfo_t info = {};
+    int readEnd = -1;
+    auto malformed = [](int fd) {
+      uint8_t frame[64] = {};
+      const uint64_t bytes = containerStartupFailureEncode(frame, ContainerStartupStep::mount, ENOENT, "proc", 4);
+      frame[4] = uint8_t(ContainerStartupStep::count); // unknown step
+      (void)send(fd, frame, bytes, MSG_DONTWAIT);
+    };
+    if (suite.require(runFailingStartupChild(malformed, info, readEnd), "startup_failure_malformed_child_ran"))
+    {
+      ObservedLaunchFrames observed = observeStartupFailureExit(
+          neuron, launchFailurePlan(ApplicationType::task, 62'399, uint128_t(0x62399)), info, readEnd);
+      suite.expect(observed.termination.summary.equal(
+                       "startup failed before exec: startup sync child sent an invalid startup failure report (errno 71 EPROTO)"_ctv),
+                   "startup_failure_malformed_packet_is_refused_and_named");
+    }
+  }
+
+  // Neuron-side steps name themselves the same way: the fixture Neuron does
+  // not own the machine root cgroup, a real cgroup refusal.
+  for (ApplicationType type : {ApplicationType::task, ApplicationType::stateless})
+  {
+    const bool task = (type == ApplicationType::task);
+    const uint16_t cgroupApplicationID = task ? 62'391 : 62'392;
+    neuron.brainOutboundForTest().clear();
+    ContainerManager::spinContainer(launchFailurePlan(type, cgroupApplicationID, uint128_t(cgroupApplicationID)), 0,
+                                    NeuronContainerMetricPolicy {});
+    String frames = {};
+    frames.assign(neuron.brainOutboundForTest());
+    const String recorded = brainRecordedStartupFailure(suite, type, cgroupApplicationID, uint128_t(cgroupApplicationID), frames);
+    suite.expect(recorded.equal(
+                     "startup failed before exec: cgroup root cgroup initialization requires the Prodigy daemon's Neuron (errno 1 EPERM)"_ctv),
+                 task ? "neuron_cgroup_step_brain_records_step_and_errno_task"
+                      : "neuron_cgroup_step_brain_records_step_and_errno_container");
+  }
+}
+
+// The Neuron builds the rootfs's idmapped tree for the child's namespace.
+// Through it, namespace root reads a root-owned 0700 /root and still cannot
+// resolve a path out of the rootfs. Only the Neuron can build that tree (the
+// child's own idmapped-mount attempt fails with EPERM), and there is no
+// fallback: without the tree the child refuses to mount its rootfs, and a
+// tree the Neuron cannot build fails the launch, both under step idmap.
+static void testIdmappedRootfsTreeReadsRootOwnedHome(TestSuite& suite)
+{
+#if defined(__linux__)
+  if (::geteuid() != 0)
+  {
+    std::printf("SKIP idmapped_rootfs_tree: requires root\n");
+    return;
+  }
+  ScopedTempDir temp = {};
+  if (!suite.require(temp.valid(), "idmapped_rootfs_temp_root_created")) return;
+  const std::filesystem::path artifact = temp.path / "artifact";
+  const std::filesystem::path rootfs = artifact / "rootfs";
+  std::error_code error;
+  std::filesystem::create_directories(rootfs / "root", error);
+  {
+    std::ofstream probe(rootfs / "root/application.probe");
+    probe << "#!/bin/sh\nexit 0\n";
+  }
+  std::filesystem::create_symlink("/etc/hostname", rootfs / "root/escape", error);
+  std::filesystem::create_symlink("../../../..", rootfs / "root/up", error);
+  // Like /containers (0711), the path to the rootfs is searchable but not
+  // listable by the container's unmapped namespace root.
+  bool fixture = ::chmod(temp.path.c_str(), 0711) == 0 && ::chmod(artifact.c_str(), 0711) == 0 &&
+                 ::chmod((rootfs / "root/application.probe").c_str(), 0755) == 0 &&
+                 ::chown((rootfs / "root/application.probe").c_str(), 0, 0) == 0 &&
+                 ::chown((rootfs / "root").c_str(), 0, 0) == 0 &&
+                 ::chmod((rootfs / "root").c_str(), 0700) == 0;
+  if (!suite.require(fixture, "idmapped_rootfs_fixture_root_owned_0700_home")) return;
+
+  auto runChild = [&](bool neuronTree, uint32_t& outcome) -> bool {
+    Container container = {};
+    container.plan = launchFailurePlan(ApplicationType::stateless, 62'371, uint128_t(0x62371));
+    container.plan.fragment = 7;
+    uint32_t userID = 0;
+    uint32_t executionHostID = 0;
+    if (prodigyDeriveContainerHostIDs(container.plan, userID, executionHostID) == false) return false;
+    container.userID = userID;
+    container.executionHostID = executionHostID;
+    container.artifactRootPath.assign(artifact.c_str());
+    container.rootfsPath.assign(rootfs.c_str());
+    container.executeCwd.assign("/root"_ctv);
+    // The rootfs directory as createContainer leaves it.
+    if (::chown(rootfs.c_str(), uid_t(userID), gid_t(userID)) != 0) return false;
+
+    int sync[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sync) != 0) return false;
+    const pid_t child = fork();
+    if (child < 0) return false;
+    if (child == 0)
+    {
+      close(sync[0]);
+      // The child's own namespaces: nothing below changes the host's mounts.
+      uint8_t ready = (::unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0) ? 1 : 0;
+      (void)write(sync[1], &ready, 1);
+      if (ready == 0) _exit(90);
+      uint8_t data = 0;
+      alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(sizeof(int))] = {};
+      iovec io = {&data, 1};
+      msghdr message = {};
+      message.msg_iov = &io;
+      message.msg_iovlen = 1;
+      message.msg_control = control;
+      message.msg_controllen = sizeof(control);
+      if (recvmsg(sync[1], &message, MSG_CMSG_CLOEXEC) != 1) _exit(91);
+      int tree = -1;
+      if (struct cmsghdr *header = CMSG_FIRSTHDR(&message); header != nullptr && header->cmsg_type == SCM_RIGHTS)
+      {
+        memcpy(&tree, CMSG_DATA(header), sizeof(int));
+      }
+      if (syscall(SYS_setresgid, 0, 0, 0) != 0 || syscall(SYS_setresuid, 0, 0, 0) != 0) _exit(92);
+      if (::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) _exit(93);
+      ContainerStartupStep step = ContainerStartupStep::none;
+      int stepErrno = 0;
+      String mountFailure = {};
+      String path = {};
+      path.assign(rootfs.c_str());
+      uint32_t result = 0;
+      if (ContainerManager::mountContainerRootfsInCurrentNamespace(path, tree, step, stepErrno, mountFailure))
+      {
+        result |= 1;
+      }
+      else if (tree >= 0)
+      {
+        std::fprintf(stderr, "idmapped rootfs child attach failed: %s errno=%d(%s)\n", mountFailure.c_str(), stepErrno,
+                     strerror(stepErrno));
+      }
+      else if (step == ContainerStartupStep::idmap && stepErrno == EBADF)
+      {
+        // Refused before any mount: report the named reason and stop.
+        String reason = {};
+        ContainerManager::formatContainerStartupFailure(reason, step, stepErrno, mountFailure);
+        std::fprintf(stderr, "idmapped rootfs child refusal: %s\n", reason.c_str());
+        _exit(int(result | 32 | (launchFailureTextContains(reason, "startup failed before exec: idmap no idmapped rootfs tree") &&
+                                         launchFailureTextContains(reason, "(errno 9 EBADF)") ? 64 : 0)));
+      }
+      String failure = {};
+      container.executePath.assign("/root/application.probe"_ctv);
+      if (ContainerManager::debugValidateContainerLaunchTargets(&container, &failure)) result |= 2;
+      else if (errno == EACCES) result |= 4;
+      container.executePath.assign("/root/escape"_ctv);
+      if (ContainerManager::debugValidateContainerLaunchTargets(&container, &failure) == false) result |= 8;
+      container.executePath.assign("/root/up/etc/hostname"_ctv);
+      if (ContainerManager::debugValidateContainerLaunchTargets(&container, &failure) == false) result |= 16;
+      _exit(int(result));
+    }
+    close(sync[1]);
+    uint8_t ready = 0;
+    bool ok = read(sync[0], &ready, 1) == 1 && ready == 1;
+    container.pid = child;
+    String failure = {};
+    int tree = -1;
+    ok = ok && ContainerManager::mapIDs(&container, &failure);
+    if (ok && neuronTree)
+    {
+      ok = ContainerManager::prepareIdmappedContainerRootfsForChild(&container, tree, &failure);
+    }
+    uint8_t go = 1;
+    iovec io = {&go, 1};
+    msghdr message = {};
+    message.msg_iov = &io;
+    message.msg_iovlen = 1;
+    alignas(struct cmsghdr) uint8_t control[CMSG_SPACE(sizeof(int))] = {};
+    if (tree >= 0)
+    {
+      message.msg_control = control;
+      message.msg_controllen = sizeof(control);
+      struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+      header->cmsg_level = SOL_SOCKET;
+      header->cmsg_type = SCM_RIGHTS;
+      header->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(header), &tree, sizeof(int));
+    }
+    (void)sendmsg(sync[0], &message, MSG_NOSIGNAL);
+    if (tree >= 0) close(tree);
+    close(sync[0]);
+    int status = 0;
+    (void)waitpid(child, &status, 0);
+    outcome = WIFEXITED(status) ? uint32_t(WEXITSTATUS(status)) : 0xFFu;
+    return ok;
+  };
+
+  uint32_t outcome = 0;
+  suite.expect(runChild(true, outcome), "idmapped_rootfs_neuron_builds_tree_for_child");
+  suite.expect((outcome & 1) != 0, "idmapped_rootfs_child_attaches_neuron_tree");
+  suite.expect((outcome & 2) != 0, "idmapped_rootfs_namespace_root_reads_root_owned_0700_home");
+  suite.expect((outcome & 8) != 0 && (outcome & 16) != 0, "idmapped_rootfs_still_refuses_escapes_beneath_rootfs");
+  if ((outcome & 2) == 0) std::fprintf(stderr, "idmapped rootfs outcome=0x%x\n", outcome);
+
+  // Without the Neuron's tree the child mounts nothing and fails closed with
+  // the named idmap step; no plain bind ever exposes the rootfs.
+  uint32_t refused = 0;
+  suite.expect(runChild(false, refused), "idmapped_rootfs_treeless_child_ran");
+  suite.expect((refused & 1) == 0 && (refused & 32) != 0, "idmapped_rootfs_child_without_tree_fails_closed");
+  suite.expect((refused & 64) != 0, "idmapped_rootfs_child_without_tree_names_idmap_step_and_errno");
+  if ((refused & 32) == 0) std::fprintf(stderr, "idmapped rootfs treeless outcome=0x%x\n", refused);
+
+  // A tree the Neuron cannot build (here: no such user namespace) fails the
+  // launch closed under step idmap with the syscall's errno.
+  {
+    Container container = {};
+    container.plan = launchFailurePlan(ApplicationType::stateless, 62'372, uint128_t(0x62372));
+    container.rootfsPath.assign(rootfs.c_str());
+    container.pid = 0x3fffffff;
+    int tree = -1;
+    String failure = {};
+    ContainerStartupStep step = ContainerStartupStep::none;
+    errno = 0;
+    const bool prepared = ContainerManager::prepareIdmappedContainerRootfsForChild(&container, tree, &failure, &step);
+    const int prepareErrno = errno;
+    ContainerManager::nameContainerStartupFailure(&failure, step, prepareErrno);
+    std::fprintf(stderr, "idmapped rootfs neuron failure: %s\n", failure.c_str());
+    suite.expect(prepared == false && tree < 0 && step == ContainerStartupStep::idmap && prepareErrno == ENOENT,
+                 "idmapped_rootfs_neuron_tree_failure_fails_closed");
+    String expected = {};
+    expected.snprintf<"startup failed before exec: idmap idmapped rootfs tree {} (errno 2 ENOENT)"_ctv>(container.rootfsPath);
+    suite.expect(failure.equal(expected), "idmapped_rootfs_neuron_tree_failure_names_idmap_step_and_errno");
+  }
+#else
+  (void)suite;
+#endif
+}
+
 static void runLaunchFailureTests(TestSuite& suite)
 {
+  testPreExecFailureStepReachesBrain(suite);
+  testIdmappedRootfsTreeReadsRootOwnedHome(suite);
   testTaskAttemptJournalCreatesMissingDirectoryTree(suite);
   testTaskAttemptJournalUncreatableIsNamedLaunchFailure(suite);
   testEveryContainerKindLaunchFailureReachesBrain(suite);

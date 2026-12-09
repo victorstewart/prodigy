@@ -55,6 +55,7 @@
 #include <prodigy/command.capture.h>
 
 #include <prodigy/neuron/container.btrfs.grow.h>
+#include <prodigy/neuron/startup.failure.h>
 #include <prodigy/neuron/container.memory.limit.h>
 #include <prodigy/neuron/container.cpu.quota.h>
 #include <prodigy/neuron/container.storage.layout.h>
@@ -1541,6 +1542,9 @@ public:
   NetkitPair netdevs;
   pid_t pid = -1;
   int pidfd = -1;
+  // Read end of this incarnation's startup failure channel (see
+  // startup.failure.h); the waitid owner reads and closes it.
+  int startupFailureFD = -1;
   uint64_t switchboardRuntimeIncarnation = 0;
   uint16_t lcores[256] = {};
   int cgroup = -1;
@@ -4543,17 +4547,54 @@ public:
   }
 
 
+public:
+
+  // A Neuron-side launch step has no 256-byte wire report to fit (that bound
+  // belongs to the exited process's crash report), but stays bounded.
+  constexpr static uint64_t launchFailureReasonMaxBytes = 1024;
+
+  static void formatContainerStartupFailure(String& reason, ContainerStartupStep step, int error, const String& detail,
+                                            uint64_t maxBytes = launchFailureReasonMaxBytes)
+  {
+    char buffer[launchFailureReasonMaxBytes + 1];
+    if (maxBytes > launchFailureReasonMaxBytes) maxBytes = launchFailureReasonMaxBytes;
+    const uint64_t length = containerStartupFailureFormat(
+        buffer, sizeof(buffer), step, error, reinterpret_cast<const char *>(detail.data()), detail.size(), maxBytes);
+    reason.clear();
+    reason.append(buffer, length);
+  }
+
+  static bool isContainerStartupFailureReason(const String& report)
+  {
+    constexpr char prefix[] = "startup failed before exec: ";
+    constexpr uint64_t prefixBytes = sizeof(prefix) - 1;
+    return report.size() >= prefixBytes && memcmp(report.data(), prefix, prefixBytes) == 0;
+  }
+
+  // Rewrites a step's failure text in place as the named reason. A reason a
+  // deeper step already named is kept.
+  static void nameContainerStartupFailure(String *failure, ContainerStartupStep step, int error)
+  {
+    if (failure == nullptr || isContainerStartupFailureReason(*failure)) return;
+    String detail = {};
+    detail.assign(*failure);
+    formatContainerStartupFailure(*failure, step, error, detail);
+  }
+
 private:
 
-  static void reportSpinContainerFailure(const ContainerPlan& plan, const String& report)
+  static void reportSpinContainerFailure(const ContainerPlan& plan, const String& failure,
+                                         ContainerStartupStep step = ContainerStartupStep::admission, int error = 0)
   {
+    String report = {};
+    report.assign(failure);
+    nameContainerStartupFailure(&report, step, error);
     String containerUUID = {};
     containerUUID.assignItoh(plan.uuid);
-    String failureText = {};
-    failureText.assign(report);
+    // Always compiled: this is the machine log's record of a launch failure.
     std::fprintf(stderr,
                  "neuron container launch failed uuid=%s systemKind=%u reason=%s\n",
-                 containerUUID.c_str(), unsigned(plan.system.kind), failureText.c_str());
+                 containerUUID.c_str(), unsigned(plan.system.kind), report.c_str());
     std::fflush(stderr);
     if (thisNeuron)
     {
@@ -4939,12 +4980,19 @@ private:
           containerExecutionResolveFlags);
     }
 
-    if (resolvedFD < 0 && failureReport)
+    if (resolvedFD < 0)
     {
-      failureReport->snprintf<"launch metadata {} does not resolve beneath container rootfs errno={itoa}({})"_ctv>(
-          fieldName,
-          errno,
-          String(strerror(errno)));
+      // The caller names the errno of this walk in its own report.
+      const int resolveErrno = errno;
+      if (failureReport)
+      {
+        failureReport->snprintf<"launch metadata {} does not resolve beneath container rootfs errno={itoa}({}) path={}"_ctv>(
+            fieldName,
+            resolveErrno,
+            String(strerror(resolveErrno)),
+            absolutePath);
+      }
+      errno = resolveErrno;
     }
 
     return resolvedFD >= 0;
@@ -4968,6 +5016,7 @@ private:
     }
 
     struct stat executeStat = {};
+    errno = 0;
     bool executeValid = (fstat(executeFD, &executeStat) == 0 && S_ISREG(executeStat.st_mode) != 0 && (executeStat.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0);
     int executeErrno = errno;
     close(executeFD);
@@ -4979,6 +5028,7 @@ private:
             executeErrno,
             String(strerror(executeErrno)));
       }
+      errno = (executeErrno != 0) ? executeErrno : EACCES;
       return false;
     }
 
@@ -4989,6 +5039,7 @@ private:
     }
 
     struct stat cwdStat = {};
+    errno = 0;
     bool cwdValid = (fstat(cwdFD, &cwdStat) == 0 && S_ISDIR(cwdStat.st_mode) != 0);
     int cwdErrno = errno;
     close(cwdFD);
@@ -5000,6 +5051,7 @@ private:
             cwdErrno,
             String(strerror(cwdErrno)));
       }
+      errno = (cwdErrno != 0) ? cwdErrno : ENOTDIR;
       return false;
     }
 
@@ -9264,8 +9316,11 @@ private:
 
   static bool prepareContainerRootFSMountTargets(Container *container, int rootfd, String *failureReport = nullptr)
   {
-    uid_t userID = container ? uid_t(container->executionHostID) : 0;
-    gid_t groupID = container ? gid_t(container->executionHostID) : 0;
+    // The rootfs is always mounted idmapped for the container's user
+    // namespace, so on-disk IDs inside it are namespace IDs: the targets
+    // belong to runAsID as the application sees it.
+    uid_t userID = container ? uid_t(container->plan.config.runAsID) : 0;
+    gid_t groupID = container ? gid_t(container->plan.config.runAsID) : 0;
 
     int devFD = -1;
     if (openContainerDirectoryTreeAt(rootfd, "dev"_ctv, true, S_IRWXU, devFD, failureReport) == false)
@@ -11160,6 +11215,7 @@ public:
       {
         failureReport->assign("root cgroup initialization requires a Neuron"_ctv);
       }
+      errno = EPERM;
       return false;
     }
     if (thisNeuron->ownsMachineRootCgroup() == false)
@@ -11168,6 +11224,7 @@ public:
       {
         failureReport->assign("root cgroup initialization requires the Prodigy daemon's Neuron"_ctv);
       }
+      errno = EPERM;
       return false;
     }
     if (seed_root_cgroupv2_subtree_controllers(failureReport) == false)
@@ -13288,6 +13345,7 @@ public:
         failure->assign(
             "host network namespace or requested capability is not approved"_ctv);
       }
+      nameContainerStartupFailure(failure, ContainerStartupStep::admission, EPERM);
       co_return false;
     }
     if (thisNeuron == nullptr ||
@@ -13297,10 +13355,12 @@ public:
       {
         failure->assign("container mesh identity is invalid"_ctv);
       }
+      nameContainerStartupFailure(failure, ContainerStartupStep::admission, EINVAL);
       co_return false;
     }
     if (ensureRootCgroupReady(failure) == false)
     {
+      nameContainerStartupFailure(failure, ContainerStartupStep::cgroup, errno);
       co_return false;
     }
     uint32_t userID = 0;
@@ -13310,6 +13370,7 @@ public:
       if (failure)
       {
         failure->assign("invalid container user namespace mapping"_ctv);
+        nameContainerStartupFailure(failure, ContainerStartupStep::idmap, EINVAL);
       }
       basics_log("createContainer rejected deploymentID=%llu appID=%u reason=invalid user namespace mapping\n",
                  (unsigned long long)plan.config.deploymentID(),
@@ -13331,6 +13392,7 @@ public:
         if (failure)
         {
           failure->snprintf<"insufficient isolated cores: requested={itoa} available={itoa}"_ctv>(uint64_t(plan.logicalCores()), uint64_t(thisNeuron->lcoreCount));
+          nameContainerStartupFailure(failure, ContainerStartupStep::admission, ENOSPC);
         }
         basics_log("createContainer rejected deploymentID=%llu appID=%u reason=insufficient isolated cores requested=%u lcoreCount=%u\n",
                    (unsigned long long)plan.config.deploymentID(),
@@ -13355,11 +13417,13 @@ public:
     container->cgroup = create_cgroupv2(container, &cgroupFailure);
     if (container->cgroup < 0)
     {
+      const int cgroupErrno = errno;
       if (failure)
       {
         failure->assign(cgroupFailure.size() > 0
                             ? cgroupFailure
                             : "container cgroup creation failed"_ctv);
+        nameContainerStartupFailure(failure, ContainerStartupStep::cgroup, cgroupErrno);
       }
       basics_log("createContainer rejected uuid=%llu reason=%s\n",
                  (unsigned long long)container->plan.uuid,
@@ -13373,6 +13437,7 @@ public:
     if (co_await materializeContainerArtifactAsync(
             container, compressedContainerPath, admissionGeneration, failure) == false)
     {
+      nameContainerStartupFailure(failure, ContainerStartupStep::artifactReceive, errno);
       cleanupContainerAfterFailedCreate(container);
       container = nullptr;
       co_return false;
@@ -13384,8 +13449,12 @@ public:
       String storageFailure;
       if (prepareContainerStorage(container, &storageFailure) == false)
       {
+        const int storageErrno = errno;
         if (failure)
+        {
           failure->assign(storageFailure.size() > 0 ? storageFailure : "container storage preparation failed"_ctv);
+          nameContainerStartupFailure(failure, ContainerStartupStep::storage, storageErrno);
+        }
         basics_log("createContainer storage prepare failed uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    storageFailure.size() ? storageFailure.c_str() : "unknown");
@@ -13598,30 +13667,176 @@ public:
     return false;
   }
 
-  static bool mountRootFSInCurrentNamespace(Container *container, bool isRestart, int idMapPID, String *failureReport = nullptr)
+  // The Neuron, privileged over the rootfs superblock, builds the rootfs's
+  // idmapped tree for the cloned child's user namespace. The child cannot:
+  // an idmapped mount needs CAP_SYS_ADMIN over the filesystem's superblock
+  // namespace, so its own attempt always fails with EPERM. Returns the
+  // detached tree (O_CLOEXEC), or -1 with failureErrno set.
+  static int openIdmappedContainerRootfsTree(String& rootfsPath, pid_t userNamespacePID, uint64_t attributes,
+                                             int& failureErrno)
+  {
+    failureErrno = 0;
+    if (rootfsPath.size() == 0 || userNamespacePID <= 0)
+    {
+      failureErrno = EINVAL;
+      return -1;
+    }
+    String userNamespacePath = {};
+    userNamespacePath.snprintf<"/proc/{itoa}/ns/user"_ctv>(int64_t(userNamespacePID));
+    const int userNamespaceFD = open(userNamespacePath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (userNamespaceFD < 0)
+    {
+      failureErrno = errno;
+      return -1;
+    }
+    const int tree = int(syscall(SYS_open_tree, -1, rootfsPath.c_str(), OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC | AT_RECURSIVE));
+    if (tree < 0)
+    {
+      failureErrno = errno;
+      close(userNamespaceFD);
+      return -1;
+    }
+    struct mount_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.attr_set = MOUNT_ATTR_IDMAP | attributes;
+    attr.userns_fd = uint64_t(userNamespaceFD);
+    const long result = syscall(SYS_mount_setattr, tree, "", AT_EMPTY_PATH | AT_RECURSIVE, &attr, sizeof(attr));
+    failureErrno = (result == 0) ? 0 : errno;
+    close(userNamespaceFD);
+    if (result != 0)
+    {
+      close(tree);
+      return -1;
+    }
+    return tree;
+  }
+
+  // Neuron side of the child's rootfs mount: the idmapped tree for the child's
+  // user namespace (container->pid), and the rootfs directory's on-disk owner
+  // to match. Production filesystems support idmapped mounts, so there is no
+  // other way to mount the rootfs: on failure treeFD is -1, failureStep names
+  // the step (idmap for the tree, rootfs for its ownership), errno is set and
+  // the launch must fail closed.
+  static bool prepareIdmappedContainerRootfsForChild(Container *container, int& treeFD, String *failureReport = nullptr,
+                                                     ContainerStartupStep *failureStep = nullptr)
+  {
+    treeFD = -1;
+    const uint64_t attributes = MOUNT_ATTR_NOSUID |
+        (container->plan.config.rootFilesystemReadOnly ? MOUNT_ATTR_RDONLY : 0);
+    int treeErrno = 0;
+    treeFD = openIdmappedContainerRootfsTree(container->rootfsPath, container->pid, attributes, treeErrno);
+    if (treeFD < 0)
+    {
+      std::fprintf(stderr, "neuron rootfs idmapped tree failed uuid=%llu path=%s errno=%d(%s)\n",
+                   (unsigned long long)container->plan.uuid, container->rootfsPath.c_str(), treeErrno, strerror(treeErrno));
+      std::fflush(stderr);
+      if (failureReport)
+      {
+        failureReport->snprintf<"idmapped rootfs tree {}"_ctv>(container->rootfsPath);
+      }
+      if (failureStep) *failureStep = ContainerStartupStep::idmap;
+      errno = treeErrno;
+      return false;
+    }
+    String ownershipFailure = {};
+    if (assignContainerRootfsDirectoryForMount(container, &ownershipFailure) == false)
+    {
+      const int ownershipErrno = errno;
+      if (failureReport)
+      {
+        failureReport->snprintf<"rootfs directory ownership for idmapped mount: {}"_ctv>(ownershipFailure);
+      }
+      if (failureStep) *failureStep = ContainerStartupStep::rootfs;
+      close(treeFD);
+      treeFD = -1;
+      errno = ownershipErrno;
+      return false;
+    }
+    return true;
+  }
+
+  // On-disk ownership of the rootfs directory itself follows the idmapped
+  // mount: on-disk root is namespace root, so the directory is owned by 0,
+  // and the Neuron makes oldroot because the child cannot write the
+  // underlying directory.
+  static bool assignContainerRootfsDirectoryForMount(Container *container, String *failureReport = nullptr)
+  {
+    int rootfd = -1;
+    if (openVerifiedContainerRootfs(container, rootfd, failureReport) == false)
+    {
+      return false;
+    }
+    bool ready = assignContainerRootfsOwnership(rootfd, uid_t(0), gid_t(0), failureReport);
+    if (ready)
+    {
+      int oldrootFD = -1;
+      ready = openContainerDirectoryTreeAt(rootfd, "oldroot"_ctv, true, S_IRWXU, oldrootFD, failureReport);
+      if (oldrootFD >= 0) close(oldrootFD);
+    }
+    const int savedErrno = errno;
+    close(rootfd);
+    errno = savedErrno;
+    return ready;
+  }
+
+  // Attaches the Neuron-built idmapped rootfs tree over the rootfs in the
+  // child's mount namespace. There is no fallback: without the tree (or when
+  // it cannot be attached) the child refuses to start.
+  static bool mountContainerRootfsInCurrentNamespace(String& path, int idmappedRootTreeFD,
+                                                     ContainerStartupStep& failureStep, int& failureErrno,
+                                                     String& failureReport)
+  {
+    failureStep = ContainerStartupStep::none;
+    failureErrno = 0;
+    failureReport.clear();
+    if (idmappedRootTreeFD < 0)
+    {
+      failureStep = ContainerStartupStep::idmap;
+      failureErrno = EBADF;
+      failureReport.snprintf<"no idmapped rootfs tree from the Neuron for {}"_ctv>(path);
+      return false;
+    }
+    if (syscall(SYS_move_mount, idmappedRootTreeFD, "", -1, path.c_str(), MOVE_MOUNT_F_EMPTY_PATH) != 0)
+    {
+      failureStep = ContainerStartupStep::mount;
+      failureErrno = errno;
+      failureReport.snprintf<"attach idmapped tree -> {}"_ctv>(path);
+      return false;
+    }
+    return true;
+  }
+
+  // idmappedRootTreeFD: the detached idmapped rootfs tree the Neuron built
+  // for this child (see openIdmappedContainerRootfsTree); required. On
+  // failure failureStep and failureErrno name the step and its errno.
+  static bool mountRootFSInCurrentNamespace(Container *container, bool isRestart, int idmappedRootTreeFD,
+                                            String *failureReport = nullptr,
+                                            ContainerStartupStep *failureStep = nullptr,
+                                            int *failureErrno = nullptr)
   {
     (void)isRestart;
     String path;
     String path2;
     String containerRoot;
-    bool useIDMapMounts = (idMapPID > 0);
-    const uint64_t rootMountAttributes = MOUNT_ATTR_NOSUID |
-                                         (container->plan.config.rootFilesystemReadOnly ? MOUNT_ATTR_RDONLY : 0);
     containerRoot.assign(container->rootfsPath);
 
     int containersAccess = access("/containers", F_OK);
     int containersAccessErrno = errno;
-    auto fail = [&](const char *stage, int err, const String *detail = nullptr) -> bool {
+    // The detail leads and the root path trails: a bounded reason keeps the
+    // cause, and the step and errno travel separately.
+    auto fail = [&](ContainerStartupStep step, const char *stage, int err, const String *detail = nullptr) -> bool {
+      if (failureStep) *failureStep = step;
+      if (failureErrno) *failureErrno = err;
       if (failureReport)
       {
-        String stageText = {};
-        stageText.assign(stage);
-        failureReport->snprintf<"{} errno={itoa}({}) root={}"_ctv>(stageText, err, String(strerror(err)), containerRoot);
+        failureReport->assign(stage);
         if (detail != nullptr && detail->size() > 0)
         {
-          failureReport->append(" reason="_ctv);
+          failureReport->append(": "_ctv);
           failureReport->append(*detail);
         }
+        failureReport->append(" root="_ctv);
+        failureReport->append(containerRoot);
       }
       return false;
     };
@@ -13644,56 +13859,40 @@ public:
                    (unsigned long long)container->plan.uuid,
                    rootfsFailure.c_str());
       }
-      return fail("open rootfs", openErrno, &rootfsFailure);
+      return fail(ContainerStartupStep::rootfs, "open rootfs", openErrno, &rootfsFailure);
     }
 
     int oldrootFD = -1;
     if (openContainerDirectoryTreeAt(rootfd, "oldroot"_ctv, true, S_IRWXU, oldrootFD) == false)
     {
+      const int oldrootErrno = errno;
       basics_log("mountRootFS failed to create oldroot uuid=%llu path=%s errno=%d(%s)\n",
                  (unsigned long long)container->plan.uuid,
                  containerRoot.c_str(),
                  errno,
                  strerror(errno));
       close(rootfd);
-      return fail("create oldroot", errno);
+      return fail(ContainerStartupStep::mkdir, "oldroot", oldrootErrno);
     }
     close(oldrootFD);
 
     // this mount has to be first otherwise the others screw up the id mapping
     path.assign(containerRoot);
-    if (mount2(path, path, MOUNT_ATTR_IDMAP | rootMountAttributes, idMapPID) != 0)
     {
-      int idmapErrno = errno;
-      if (idmapErrno == EPERM || idmapErrno == EOPNOTSUPP || idmapErrno == EINVAL)
+      ContainerStartupStep rootMountStep = ContainerStartupStep::none;
+      int rootMountErrno = 0;
+      String rootMountFailure = {};
+      if (mountContainerRootfsInCurrentNamespace(path, idmappedRootTreeFD, rootMountStep, rootMountErrno,
+                                                 rootMountFailure) == false)
       {
-        if (mount2(path, path, rootMountAttributes) != 0)
-        {
-          int fallbackErrno = errno;
-          String idmapFailure = {};
-          idmapFailure.snprintf<"idmapErrno={itoa}({})"_ctv>(idmapErrno, String(strerror(idmapErrno)));
-          basics_log("mountRootFS idmap fallback mount failed uuid=%llu path=%s idmapErrno=%d(%s) fallbackErrno=%d(%s)\n",
-                     (unsigned long long)container->plan.uuid,
-                     path.c_str(),
-                     idmapErrno,
-                     strerror(idmapErrno),
-                     fallbackErrno,
-                     strerror(fallbackErrno));
-          close(rootfd);
-          return fail("idmap fallback mount rootfs", fallbackErrno, &idmapFailure);
-        }
-
-        useIDMapMounts = false;
-      }
-      else
-      {
-        basics_log("mountRootFS idmap mount failed uuid=%llu path=%s errno=%d(%s)\n",
+        basics_log("mountRootFS root mount failed uuid=%llu path=%s errno=%d(%s) reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    path.c_str(),
-                   idmapErrno,
-                   strerror(idmapErrno));
+                   rootMountErrno,
+                   strerror(rootMountErrno),
+                   rootMountFailure.c_str());
         close(rootfd);
-        return fail("idmap mount rootfs", idmapErrno);
+        return fail(rootMountStep, "rootfs", rootMountErrno, &rootMountFailure);
       }
     }
 
@@ -13703,35 +13902,38 @@ public:
     String postMountRootfsFailure = {};
     if (openVerifiedContainerRootfs(container, rootfd, &postMountRootfsFailure) == false)
     {
+      const int reopenErrno = errno;
       basics_log("mountRootFS failed to reopen container root uuid=%llu path=%s errno=%d(%s) reason=%s\n",
                  (unsigned long long)container->plan.uuid,
                  containerRoot.c_str(),
                  errno,
                  strerror(errno),
                  postMountRootfsFailure.c_str());
-      return fail("reopen rootfs", errno, &postMountRootfsFailure);
+      return fail(ContainerStartupStep::rootfs, "reopen rootfs", reopenErrno, &postMountRootfsFailure);
     }
 
     String launchTargetFailure = {};
     if (validateContainerLaunchTargetsInRootfs(container, rootfd, &launchTargetFailure) == false)
     {
+      const int launchTargetErrno = (errno != 0) ? errno : EINVAL;
       basics_log("mountRootFS launch target validation failed uuid=%llu root=%s reason=%s\n",
                  (unsigned long long)container->plan.uuid,
                  containerRoot.c_str(),
                  launchTargetFailure.size() > 0 ? launchTargetFailure.c_str() : "unknown");
       close(rootfd);
-      return fail("validate launch targets", EINVAL, &launchTargetFailure);
+      return fail(ContainerStartupStep::rootfs, "validate launch targets", launchTargetErrno, &launchTargetFailure);
     }
 
     String systemMountFailure = {};
     if (materializeSystemContainerRootFSMounts(container, rootfd, containerRoot, &systemMountFailure) == false)
     {
+      const int systemMountErrno = (errno != 0) ? errno : EINVAL;
       basics_log("mountRootFS system container mounts failed uuid=%llu root=%s reason=%s\n",
                  (unsigned long long)container->plan.uuid,
                  containerRoot.c_str(),
                  systemMountFailure.c_str());
       close(rootfd);
-      return fail("system container mounts", EINVAL, &systemMountFailure);
+      return fail(ContainerStartupStep::mount, "system container mounts", systemMountErrno, &systemMountFailure);
     }
 
     close(rootfd);
@@ -13739,11 +13941,12 @@ public:
     String deviceMountFailure = {};
     if (bindMountHostDeviceIntoRootFS("/dev/null"_ctv, containerRoot, &deviceMountFailure) == false || bindMountHostDeviceIntoRootFS("/dev/zero"_ctv, containerRoot, &deviceMountFailure) == false || bindMountHostDeviceIntoRootFS("/dev/random"_ctv, containerRoot, &deviceMountFailure) == false || bindMountHostDeviceIntoRootFS("/dev/urandom"_ctv, containerRoot, &deviceMountFailure) == false)
     {
+      const int deviceMountErrno = errno;
       basics_log("mountRootFS host device mount failed uuid=%llu root=%s reason=%s\n",
                  (unsigned long long)container->plan.uuid,
                  containerRoot.c_str(),
                  deviceMountFailure.c_str());
-      return fail("mount host devices", errno, &deviceMountFailure);
+      return fail(ContainerStartupStep::mount, "host devices", deviceMountErrno, &deviceMountFailure);
     }
 
 
@@ -13761,8 +13964,10 @@ public:
       path2.assign(containerRoot);
       path2.append("/storage"_ctv);
       String storageMountFailure;
+      // Storage keeps host-ID ownership (executionHostID) on disk, so the
+      // child binds it plainly: the user namespace maps it to runAsID.
       if (mountRequiredContainerStorage(
-              path, path2, useIDMapMounts ? idMapPID : -1,
+              path, path2, -1,
               [](String& source, String& target, uint64_t attributes, int mappingPID) {
                 return mount2(source, target, attributes, mappingPID);
               },
@@ -13771,14 +13976,13 @@ public:
               }, &storageMountFailure) == false)
       {
         const int storageMountError = errno;
-        basics_log("mountRootFS storage mount failed uuid=%llu source=%s target=%s idmap=%d errno=%d(%s)\n",
+        basics_log("mountRootFS storage mount failed uuid=%llu source=%s target=%s errno=%d(%s)\n",
                    (unsigned long long)container->plan.uuid,
                    path.c_str(),
                    path2.c_str(),
-                   int(useIDMapMounts),
                    storageMountError,
                    strerror(storageMountError));
-        return fail("mount required storage", storageMountError, &storageMountFailure);
+        return fail(ContainerStartupStep::mount, "required storage", storageMountError, &storageMountFailure);
       }
     }
 
@@ -13786,33 +13990,28 @@ public:
     // Trust stores and other host service state must come from the artifact itself.
     path.assign(containerRoot);
     path.append("/etc/resolv.conf"_ctv);
-    if (useIDMapMounts)
-    {
-      mount2("/etc/resolv.conf"_ctv, path, MOUNT_ATTR_RDONLY | MOUNT_ATTR_IDMAP | MOUNT_ATTR_NOSUID, idMapPID);
-    }
-    else
-    {
-      mount2("/etc/resolv.conf"_ctv, path, MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID);
-    }
+    mount2("/etc/resolv.conf"_ctv, path, MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID);
 
     String gpuMountFailure = {};
     int gpuRootFD = -1;
     if (openVerifiedContainerRootfs(container, gpuRootFD, &gpuMountFailure) == false)
     {
+      const int gpuRootErrno = errno;
       basics_log("mountRootFS gpu rootfs validation failed uuid=%llu root=%s reason=%s\n",
                  (unsigned long long)container->plan.uuid,
                  containerRoot.c_str(),
                  gpuMountFailure.c_str());
-      return fail("validate gpu rootfs", errno, &gpuMountFailure);
+      return fail(ContainerStartupStep::rootfs, "validate gpu rootfs", gpuRootErrno, &gpuMountFailure);
     }
     if (mountAssignedGPUDevicesInCurrentNamespace(container, containerRoot, gpuRootFD, &gpuMountFailure) == false)
     {
+      const int gpuMountErrno = errno;
       close(gpuRootFD);
       basics_log("mountRootFS gpu device mount failed uuid=%llu root=%s reason=%s\n",
                  (unsigned long long)container->plan.uuid,
                  containerRoot.c_str(),
                  gpuMountFailure.c_str());
-      return fail("mount gpu devices", errno, &gpuMountFailure);
+      return fail(ContainerStartupStep::mount, "gpu devices", gpuMountErrno, &gpuMountFailure);
     }
     close(gpuRootFD);
 
@@ -13822,12 +14021,15 @@ public:
     path.append("/proc"_ctv);
     if (mount(NULL, path.c_str(), "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0)
     {
+      const int procErrno = errno;
       basics_log("mountRootFS mount /proc failed uuid=%llu path=%s errno=%d(%s)\n",
                  (unsigned long long)container->plan.uuid,
                  path.c_str(),
                  errno,
                  strerror(errno));
-      return fail("mount proc", errno);
+      String procTarget = {};
+      procTarget.snprintf<"-> {}"_ctv>(path);
+      return fail(ContainerStartupStep::mount, "proc", procErrno, &procTarget);
     }
 
     path.assign(containerRoot);
@@ -13835,13 +14037,14 @@ public:
     path2.append("/oldroot"_ctv);
     if (syscall(SYS_pivot_root, path.c_str(), path2.c_str()) != 0)
     {
+      const int pivotErrno = errno;
       basics_log("mountRootFS pivot_root failed uuid=%llu newroot=%s putold=%s errno=%d(%s)\n",
                  (unsigned long long)container->plan.uuid,
                  path.c_str(),
                  path2.c_str(),
                  errno,
                  strerror(errno));
-      return fail("pivot_root", errno);
+      return fail(ContainerStartupStep::mount, "pivot_root", pivotErrno);
     }
 
     umount2("/oldroot", MNT_DETACH);
@@ -14458,21 +14661,97 @@ public:
     return true;
   }
 
+  static void closeContainerStartupFailureChannel(Container *container)
+  {
+    if (container != nullptr && container->startupFailureFD >= 0)
+    {
+      close(container->startupFailureFD);
+      container->startupFailureFD = -1;
+    }
+  }
+
+  // The reason for a child that exited 125 before exec: its validated
+  // failure packet, else the crash report it may have left in its rootfs,
+  // else the bare step-less reason. Bounded for the crash report's wire bound.
+  static void containerStartupFailureReason(Container *container, String& reason)
+  {
+    reason.clear();
+    ContainerStartupFailure failure = {};
+    const ContainerStartupFailureReceive received =
+        containerStartupFailureReceive(container ? container->startupFailureFD : -1, failure);
+    if (received == ContainerStartupFailureReceive::received)
+    {
+      String detail = {};
+      detail.append(failure.text, failure.textBytes);
+      formatContainerStartupFailure(reason, failure.step, failure.error, detail, prodigyContainerStartupFailureReasonMaxBytes);
+      return;
+    }
+    if (received == ContainerStartupFailureReceive::invalid)
+    {
+      formatContainerStartupFailure(reason, ContainerStartupStep::startupSync, EPROTO,
+                                    "child sent an invalid startup failure report"_ctv,
+                                    prodigyContainerStartupFailureReasonMaxBytes);
+      return;
+    }
+    String crashReport = {};
+    if (container != nullptr && container->rootfsPath.size() > 0)
+    {
+      String path = {};
+      path.assign(container->rootfsPath);
+      path.append("/crashreport.txt"_ctv);
+      Filesystem::openReadAtClose(-1, path, crashReport);
+    }
+    if (crashReport.size() > 0 && isContainerStartupFailureReason(crashReport))
+    {
+      reason.assign(crashReport.substr(0, std::min<uint64_t>(crashReport.size(), prodigyContainerStartupFailureReasonMaxBytes), Copy::yes));
+      trimTrailingWhitespace(reason);
+      return;
+    }
+    formatContainerStartupFailure(reason, ContainerStartupStep::none, 0, crashReport, prodigyContainerStartupFailureReasonMaxBytes);
+  }
+
+  // Every Neuron-side step before the child execs names itself and its errno
+  // in failureReport (see startContainerProcess for the steps); the child's
+  // own steps arrive later over the startup failure channel.
   static bool startContainer(Container *container, bool isRestart = false, String *failureReport = nullptr)
   {
+    ContainerStartupStep step = ContainerStartupStep::admission;
+    String localFailure = {};
+    String *failure = failureReport ? failureReport : &localFailure;
+    errno = 0;
+    if (startContainerProcess(container, isRestart, failure, step))
+    {
+      return true;
+    }
+    const int stepErrno = errno;
+    closeContainerStartupFailureChannel(container);
+    if (failure->size() == 0)
+    {
+      failure->assign("container start failed"_ctv);
+    }
+    nameContainerStartupFailure(failure, step, stepErrno);
+    return false;
+  }
+
+  static bool startContainerProcess(Container *container, bool isRestart, String *failureReport, ContainerStartupStep& step)
+  {
+    step = ContainerStartupStep::admission;
     if (container == nullptr)
     {
       if (failureReport)
       {
         failureReport->assign("container is unavailable"_ctv);
       }
+      errno = EINVAL;
       return false;
     }
     if (hotSourceRestartFenced(container->plan))
     {
       if (failureReport) failureReport->assign("Hot source restart remains durably fenced"_ctv);
+      errno = EBUSY;
       return false;
     }
+    closeContainerStartupFailureChannel(container);
     container->networkCleanupComplete = false;
     container->networkCleanupPending = false;
     container->networkDeviceObserveOnly = false;
@@ -14485,19 +14764,23 @@ public:
         failureReport->assign(
             "host network namespace or requested capability is not approved"_ctv);
       }
+      errno = EPERM;
       return false;
     }
+    step = ContainerStartupStep::cgroup;
     if (container->cgroup < 0)
     {
       if (failureReport)
       {
         failureReport->assign("container cgroup is unavailable"_ctv);
       }
+      errno = EBADF;
       return false;
     }
     if (!ensureIsolatedChildCgroupDescriptors(container, failureReport)) return false;
     ensureSigchldIsWaitable();
 
+    step = ContainerStartupStep::mkdir;
     if (prepareContainerArtifactParent(failureReport) == false)
     {
       return false;
@@ -14515,11 +14798,13 @@ public:
       container->rootfsPath.append("/rootfs"_ctv);
     }
 
+    step = ContainerStartupStep::rootfs;
     if (container->executePath.size() == 0 || container->executeArchitecture == MachineCpuArchitecture::unknown)
     {
       String launchMetadataFailure = {};
       if (loadContainerLaunchMetadata(container, &launchMetadataFailure) == false)
       {
+        const int launchMetadataErrno = errno;
         if (failureReport)
         {
           failureReport->snprintf<"launch metadata load failed for container {itoa}: {}"_ctv>(
@@ -14527,10 +14812,12 @@ public:
               launchMetadataFailure);
         }
 
+        errno = launchMetadataErrno;
         return false;
       }
     }
 
+    step = ContainerStartupStep::identity;
     int parentSupplementaryGroupCount = getgroups(0, nullptr);
     if (parentSupplementaryGroupCount < 0)
     {
@@ -14550,6 +14837,7 @@ public:
             container->plan.uuid,
             uint64_t(uint32_t(parentSupplementaryGroupCount)));
       }
+      errno = EPERM;
       return false;
     }
 
@@ -14572,6 +14860,7 @@ public:
         }
       }
     } containerOutputLogCleanup {containerOutputLogFDs};
+    step = ContainerStartupStep::output;
     if (prepareContainerOutputLogs(container, containerOutputLogFDs[0], containerOutputLogFDs[1], failureReport) == false)
     {
       return false;
@@ -14599,6 +14888,7 @@ public:
     } neuronListenerCleanup;
     neuronListenerCleanup.container = container;
     neuronListenerCleanup.listenerFD = &neuronListenerFD;
+    step = ContainerStartupStep::descriptors;
     if (prepareContainerNeuronListener(container, neuronListenerFD, failureReport) == false)
     {
       return false;
@@ -14627,21 +14917,43 @@ public:
       return false;
     }
 
+    // The child's one failure packet (step, errno, bounded text) travels on
+    // this pair; exec closes the child's end (close-on-exec), so a started
+    // workload leaves it empty.
+    int startupFailureChannel[2] = {-1, -1};
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, startupFailureChannel) != 0)
+    {
+      const int channelErrno = errno;
+      if (failureReport)
+      {
+        failureReport->snprintf<"socketpair(startupFailure) failed for container {itoa}: {}"_ctv>(container->plan.uuid, String(strerror(channelErrno)));
+      }
+      closeNeuronSocketPair();
+      errno = channelErrno;
+      return false;
+    }
+    container->startupFailureFD = startupFailureChannel[0];
+
     int startupSync[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, startupSync) != 0)
     {
+      const int syncErrno = errno;
       if (failureReport)
       {
-        failureReport->snprintf<"socketpair(startupSync) failed for container {itoa}: {}"_ctv>(container->plan.uuid, String(strerror(errno)));
+        failureReport->snprintf<"socketpair(startupSync) failed for container {itoa}: {}"_ctv>(container->plan.uuid, String(strerror(syncErrno)));
       }
+      close(startupFailureChannel[1]);
       closeNeuronSocketPair();
+      errno = syncErrno;
       return false;
     }
 
+    step = ContainerStartupStep::securityPolicy;
     String seccompBuildFailure = {};
     scmp_filter_ctx containerSeccomp = buildContainerSyscallFilter(container, &seccompBuildFailure);
     if (containerSeccomp == nullptr)
     {
+      const int seccompErrno = (errno != 0) ? errno : EINVAL;
       if (failureReport)
       {
         if (seccompBuildFailure.size() > 0)
@@ -14656,7 +14968,9 @@ public:
 
       close(startupSync[0]);
       close(startupSync[1]);
+      close(startupFailureChannel[1]);
       closeNeuronSocketPair();
+      errno = seccompErrno;
       return false;
     }
 
@@ -14664,6 +14978,8 @@ public:
       uint8_t startSignal = 0;
       bool initialPairingsReady = false;
       pid_t idMapPID = -1;
+      // The Neuron attached the rootfs's idmapped tree (SCM_RIGHTS).
+      bool idmappedRootTree = false;
     };
 
     struct clone_args args;
@@ -14687,6 +15003,7 @@ public:
 
     if (container->cgroup >= 0)
     {
+      step = ContainerStartupStep::cgroup;
       int cgroupEvents = openat(container->cgroup, "cgroup.events", O_RDONLY | O_CLOEXEC);
       if (cgroupEvents < 0)
       {
@@ -14698,7 +15015,9 @@ public:
         }
         close(startupSync[0]);
         close(startupSync[1]);
+        close(startupFailureChannel[1]);
         closeNeuronSocketPair();
+        errno = cgroupErrno;
         return false;
       }
       close(cgroupEvents);
@@ -14710,40 +15029,57 @@ public:
       args.cgroup = 0;
     }
 
+    step = ContainerStartupStep::clone;
     container->pid = syscall(SYS_clone3, &args, sizeof(struct clone_args));
 
     if (container->pid < 0)
     {
+      const int cloneErrno = errno;
       seccomp_release(containerSeccomp);
       if (failureReport)
       {
-        failureReport->snprintf<"clone3 failed for container {itoa}: {}"_ctv>(container->plan.uuid, String(strerror(errno)));
+        failureReport->snprintf<"clone3 failed for container {itoa}: {}"_ctv>(container->plan.uuid, String(strerror(cloneErrno)));
       }
 
       close(startupSync[0]);
       close(startupSync[1]);
+      close(startupFailureChannel[1]);
       closeNeuronSocketPair();
+      errno = cloneErrno;
       return false;
     }
 
     if (container->pid == 0) // child
     {
       close(startupSync[1]);
+      close(startupFailureChannel[0]);
+      container->startupFailureFD = -1;
+      const int startupFailureFD = startupFailureChannel[1];
       if (socs[0] >= 0)
       {
         close(socs[0]);
       }
       bool insideContainerRoot = false;
-      auto failStartup = [&](const char *stage, const String *detail = nullptr) -> void {
-        String report = {};
-        report.assign(stage);
+      // Every pre-exec step that fails names itself and its errno to the
+      // Neuron over the startup failure channel, then exits 125.
+      auto failStartup = [&](ContainerStartupStep failedStep, int failedErrno, const char *stage, const String *detail = nullptr) -> void {
+        String text = {};
+        if (stage != nullptr)
+        {
+          text.assign(stage);
+        }
         if (detail != nullptr && detail->size() > 0)
         {
-          report.append(": "_ctv);
-          report.append(*detail);
+          if (text.size() > 0) text.append(": "_ctv);
+          text.append(*detail);
         }
-        // A failure before pivot_root may also prevent writing crashreport.txt.
-        // Preserve the stage through the already-open workload stderr log.
+        containerStartupFailureSend(startupFailureFD, failedStep, failedErrno,
+                                    reinterpret_cast<const char *>(text.data()), text.size());
+        String report = {};
+        formatContainerStartupFailure(report, failedStep, failedErrno, text);
+        // The workload stderr log keeps the named line with its full detail
+        // (the packet's text is bounded) even when the rootfs cannot take
+        // crashreport.txt.
         const int failureLogFD = containerOutputLogFDs[1] >= 0 ? containerOutputLogFDs[1] : STDERR_FILENO;
         (void)write(failureLogFD, report.data(), report.size());
         (void)write(failureLogFD, "\n", 1);
@@ -14764,124 +15100,169 @@ public:
       String privilegedFDCloseFailure = {};
       if (closeContainerChildPrivilegedFDs(container, &privilegedFDCloseFailure) == false)
       {
+        const int closeErrno = errno;
         basics_log("startContainer failed to close inherited privileged fds uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    privilegedFDCloseFailure.c_str());
-        failStartup("close privileged fds failed", &privilegedFDCloseFailure);
+        failStartup(ContainerStartupStep::descriptors, closeErrno, "close privileged fds", &privilegedFDCloseFailure);
       }
 
       const uint8_t groupsEmpty = 1;
       if (getgroups(0, nullptr) != 0 ||
           write(startupSync[0], &groupsEmpty, sizeof(groupsEmpty)) != ssize_t(sizeof(groupsEmpty)))
       {
+        const int groupsErrno = (errno != 0) ? errno : EPERM;
         String groupsFailure = {};
-        groupsFailure.snprintf<"failed to clear supplementary groups errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
-        failStartup("supplementary group handshake failed", &groupsFailure);
+        groupsFailure.snprintf<"failed to clear supplementary groups errno={itoa}({})"_ctv>(groupsErrno, String(strerror(groupsErrno)));
+        failStartup(ContainerStartupStep::identity, groupsErrno, "supplementary group handshake", &groupsFailure);
       }
 
       StartupSyncPayload startupPayload;
       iovec startupIO = {&startupPayload, sizeof(startupPayload)};
       msghdr startupMessage = {};
       startupMessage.msg_iov = &startupIO; startupMessage.msg_iovlen = 1;
-      // The startup sync carries no descriptors; any ancillary data truncates
-      // and fails closed below.
+      // The startup sync carries at most the rootfs's idmapped tree, and only
+      // when the payload says so; anything else fails closed below.
+      alignas(struct cmsghdr) uint8_t startupControl[CMSG_SPACE(sizeof(int))] = {};
+      startupMessage.msg_control = startupControl;
+      startupMessage.msg_controllen = sizeof(startupControl);
+      errno = 0;
       ssize_t startupRead = recvmsg(startupSync[0], &startupMessage, MSG_CMSG_CLOEXEC);
+      const int startupReadErrno = errno;
       close(startupSync[0]);
       bool childUsesUserNamespace = useUserNamespace;
+      int idmappedRootTreeFD = -1;
+      uint32_t startupDescriptorCount = 0;
+      bool startupControlValid = true;
+      if (startupRead > 0)
+      {
+        for (struct cmsghdr *control = CMSG_FIRSTHDR(&startupMessage); control != nullptr;
+             control = CMSG_NXTHDR(&startupMessage, control))
+        {
+          if (control->cmsg_level == SOL_SOCKET && control->cmsg_type == SCM_RIGHTS &&
+              control->cmsg_len == CMSG_LEN(sizeof(int)) && startupDescriptorCount == 0)
+          {
+            memcpy(&idmappedRootTreeFD, CMSG_DATA(control), sizeof(int));
+            startupDescriptorCount += 1;
+          }
+          else
+          {
+            startupControlValid = false;
+          }
+        }
+      }
 
       if (startupRead != ssize_t(sizeof(startupPayload)) || (startupMessage.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-          startupPayload.startSignal != 1 || (childUsesUserNamespace && startupPayload.idMapPID <= 0))
+          startupPayload.startSignal != 1 || (childUsesUserNamespace && startupPayload.idMapPID <= 0) ||
+          startupControlValid == false ||
+          startupDescriptorCount != (startupPayload.idmappedRootTree ? 1u : 0u) ||
+          (startupPayload.idmappedRootTree && childUsesUserNamespace == false))
       {
         String startupFailure = {};
-        startupFailure.snprintf<"read={itoa} signal={itoa} idMapPID={itoa} userns={itoa} flags={itoa}"_ctv>(
+        startupFailure.snprintf<"read={itoa} signal={itoa} idMapPID={itoa} userns={itoa} flags={itoa} fds={itoa} tree={itoa}"_ctv>(
             int64_t(startupRead),
             uint64_t(startupPayload.startSignal),
             int64_t(startupPayload.idMapPID),
             uint64_t(childUsesUserNamespace),
-            uint64_t(startupMessage.msg_flags));
-        failStartup("startup sync failed", &startupFailure);
+            uint64_t(startupMessage.msg_flags),
+            uint64_t(startupDescriptorCount),
+            uint64_t(startupPayload.idmappedRootTree));
+        failStartup(ContainerStartupStep::startupSync, (startupRead < 0 && startupReadErrno != 0) ? startupReadErrno : EPROTO,
+                    "startup sync", &startupFailure);
       }
 
       if (rawClonedChildSetresIDs(0, 0) == false)
       {
+        const int identityErrno = errno;
         String identityFailure = {};
-        identityFailure.snprintf<"failed to establish namespace root errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
-        failStartup("namespace root setup failed", &identityFailure);
+        identityFailure.snprintf<"failed to establish namespace root errno={itoa}({})"_ctv>(identityErrno, String(strerror(identityErrno)));
+        failStartup(ContainerStartupStep::identity, identityErrno, "namespace root", &identityFailure);
       }
 
 
       String noNewPrivsFailure = {};
       if (setContainerNoNewPrivileges(container, &noNewPrivsFailure) == false)
       {
+        const int noNewPrivsErrno = errno;
         basics_log("startContainer failed to set no_new_privs uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    noNewPrivsFailure.c_str());
-        failStartup("no_new_privs failed", &noNewPrivsFailure);
+        failStartup(ContainerStartupStep::securityPolicy, noNewPrivsErrno, "no_new_privs", &noNewPrivsFailure);
       }
 
       String mountRootFailure = {};
-      if (mountRootFSInCurrentNamespace(container, isRestart, startupPayload.idMapPID, &mountRootFailure) == false)
+      ContainerStartupStep mountRootStep = ContainerStartupStep::mount;
+      int mountRootErrno = 0;
+      if (mountRootFSInCurrentNamespace(container, isRestart, idmappedRootTreeFD,
+                                        &mountRootFailure, &mountRootStep, &mountRootErrno) == false)
       {
-        failStartup("mount rootfs failed", &mountRootFailure);
+        failStartup(mountRootStep, mountRootErrno, nullptr, &mountRootFailure);
+      }
+      if (idmappedRootTreeFD >= 0)
+      {
+        close(idmappedRootTreeFD);
+        idmappedRootTreeFD = -1;
       }
 
       insideContainerRoot = true;
 
       if (sethostname("x", 1) != 0)
       {
-        String hostnameFailure = {};
-        hostnameFailure.snprintf<"errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
+        const int hostnameErrno = errno;
         basics_log("startContainer sethostname failed uuid=%llu errno=%d(%s)\n",
                    (unsigned long long)container->plan.uuid,
                    errno,
                    strerror(errno));
-        failStartup("sethostname failed", &hostnameFailure);
+        failStartup(ContainerStartupStep::hostname, hostnameErrno, "sethostname");
       }
 
       if (setdomainname("x", 1) != 0)
       {
-        String domainFailure = {};
-        domainFailure.snprintf<"errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
+        const int domainErrno = errno;
         basics_log("startContainer setdomainname failed uuid=%llu errno=%d(%s)\n",
                    (unsigned long long)container->plan.uuid,
                    errno,
                    strerror(errno));
-        failStartup("setdomainname failed", &domainFailure);
+        failStartup(ContainerStartupStep::hostname, domainErrno, "setdomainname");
       }
 
       String fastOpenFailure = {};
       if (container->plan.useHostNetworkNamespace == false && enableContainerTCPFastOpen(container->plan.uuid, &fastOpenFailure) == false)
       {
+        const int fastOpenErrno = errno;
         basics_log("startContainer failed to enable tcp_fastopen uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    fastOpenFailure.c_str());
-        failStartup("tcp_fastopen failed", &fastOpenFailure);
+        failStartup(ContainerStartupStep::sysctl, fastOpenErrno, "tcp_fastopen", &fastOpenFailure);
       }
 
       String policyFailure = {};
       if (applyContainerPostMountExecutionSecurityPolicy(container, &policyFailure, containerSeccomp) == false)
       {
+        const int policyErrno = errno;
         basics_log("startContainer failed to apply post-mount security policy uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    policyFailure.c_str());
-        failStartup("post-mount security policy failed", &policyFailure);
+        failStartup(ContainerStartupStep::securityPolicy, policyErrno, "post-mount", &policyFailure);
       }
 
       if (chdir(container->executeCwd.c_str()) != 0)
       {
+        const int chdirErrno = errno;
         String chdirFailure = {};
-        chdirFailure.snprintf<"cwd={} errno={itoa}({})"_ctv>(container->executeCwd, errno, String(strerror(errno)));
+        chdirFailure.snprintf<"cwd={} errno={itoa}({})"_ctv>(container->executeCwd, chdirErrno, String(strerror(chdirErrno)));
         basics_log("startContainer chdir failed uuid=%llu cwd=%s errno=%d(%s)\n",
                    (unsigned long long)container->plan.uuid,
                    container->executeCwd.c_str(),
                    errno,
                    strerror(errno));
-        failStartup("chdir failed", &chdirFailure);
+        failStartup(ContainerStartupStep::chdir, chdirErrno, container->executeCwd.c_str());
       }
 
       if (prodigyClearInheritedContainerEnvironment() == false)
       {
-        failStartup("clear inherited environment failed");
+        const int environmentErrno = (errno != 0) ? errno : EINVAL;
+        failStartup(ContainerStartupStep::environment, environmentErrno, "clear inherited environment");
       }
 
       int execNeuronFD = exposeNeuronSocket ? socs[1] : -1;
@@ -14892,14 +15273,14 @@ public:
         basics_log("startContainer failed to move inherited neuron fd uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    execDescriptorFailure.c_str());
-        failStartup("move neuron fd failed", &execDescriptorFailure);
+        failStartup(ContainerStartupStep::descriptors, EBADF, "move neuron fd", &execDescriptorFailure);
       }
       if (exposeNeuronSocket && moveContainerExecDescriptorAboveMinimum(execNeuronListenerFD, &execDescriptorFailure) == false)
       {
         basics_log("startContainer failed to move inherited neuron listener fd uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    execDescriptorFailure.c_str());
-        failStartup("move neuron listener fd failed", &execDescriptorFailure);
+        failStartup(ContainerStartupStep::descriptors, EBADF, "move neuron listener fd", &execDescriptorFailure);
       }
 
       int execParamsFD = -1;
@@ -14910,7 +15291,7 @@ public:
         int execFD = inheritedFD;
         if (moveContainerExecDescriptorAboveMinimum(execFD, &execDescriptorFailure) == false)
         {
-          failStartup("move isolated child cgroup fd failed", &execDescriptorFailure);
+          failStartup(ContainerStartupStep::descriptors, EBADF, "move isolated child cgroup fd", &execDescriptorFailure);
         }
         execIsolatedChildCgroups.push_back(execFD);
       }
@@ -14920,9 +15301,8 @@ public:
         listenerFDText.assignItoa(uint64_t(execNeuronListenerFD));
         if (setenv("PRODIGY_NEURON_LISTENER_FD", listenerFDText.c_str(), 1) != 0)
         {
-          String listenerEnvironmentFailure = {};
-          listenerEnvironmentFailure.snprintf<"errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
-          failStartup("set neuron listener fd environment failed", &listenerEnvironmentFailure);
+          const int listenerEnvironmentErrno = errno;
+          failStartup(ContainerStartupStep::environment, listenerEnvironmentErrno, "PRODIGY_NEURON_LISTENER_FD");
         }
 
         ContainerParameters parameters;
@@ -15016,7 +15396,7 @@ public:
         }
         else if (ProdigyWire::serializeContainerParameters(serializedParameters, parameters) == false)
         {
-          failStartup("serialize compact container params failed");
+          failStartup(ContainerStartupStep::parameters, EINVAL, "serialize compact container params");
         }
 
         int pfd = Memfd::create("container.params"_ctv);
@@ -15032,7 +15412,7 @@ public:
             basics_log("startContainer failed to move inherited params fd uuid=%llu reason=%s\n",
                        (unsigned long long)container->plan.uuid,
                        execDescriptorFailure.c_str());
-            failStartup("move params fd failed", &execDescriptorFailure);
+            failStartup(ContainerStartupStep::descriptors, EBADF, "move params fd", &execDescriptorFailure);
           }
 
           String paramsFDText = {};
@@ -15058,7 +15438,7 @@ public:
         String host = {};
         if (prodigySystemEgressIPv4Text(container->plan.system.egress.address4, host) == false)
         {
-          failStartup("format system egress host failed");
+          failStartup(ContainerStartupStep::parameters, EINVAL, "format system egress host");
         }
         String port = {};
         port.assignItoa(container->plan.system.egress.port);
@@ -15089,7 +15469,7 @@ public:
 
         if (foundEquals == false || equalsIndex == 0)
         {
-          failStartup("invalid execute env");
+          failStartup(ContainerStartupStep::environment, EINVAL, "invalid execute env assignment");
         }
 
         String key = {};
@@ -15100,23 +15480,23 @@ public:
 
         if (setenv(key.c_str(), value.c_str(), 1) != 0)
         {
+          const int setenvErrno = errno;
           basics_log("startContainer setenv failed uuid=%llu key=%s errno=%d(%s)\n",
                      (unsigned long long)container->plan.uuid,
                      key.c_str(),
                      errno,
                      strerror(errno));
           String setenvFailure = {};
-          setenvFailure.snprintf<"key={} errno={itoa}({})"_ctv>(key, errno, String(strerror(errno)));
-          failStartup("setenv failed", &setenvFailure);
+          setenvFailure.snprintf<"setenv {}"_ctv>(key);
+          failStartup(ContainerStartupStep::environment, setenvErrno, nullptr, &setenvFailure);
         }
       }
 
       if (dup2(containerOutputLogFDs[0], STDOUT_FILENO) < 0 ||
           dup2(containerOutputLogFDs[1], STDERR_FILENO) < 0)
       {
-        String redirectFailure = {};
-        redirectFailure.snprintf<"errno={itoa}({})"_ctv>(errno, String(strerror(errno)));
-        failStartup("redirect container output failed", &redirectFailure);
+        const int redirectErrno = errno;
+        failStartup(ContainerStartupStep::output, redirectErrno, "redirect stdout/stderr");
       }
       close(containerOutputLogFDs[0]);
       close(containerOutputLogFDs[1]);
@@ -15128,6 +15508,10 @@ public:
       {
         execAdditionalPreservedFDs.push_back(execNeuronListenerFD);
       }
+      if (startupFailureFD >= 0)
+      {
+        execAdditionalPreservedFDs.push_back(startupFailureFD);
+      }
       if (closeAllContainerExecDescriptorsExcept(
               execNeuronFD,
               execParamsFD,
@@ -15137,7 +15521,7 @@ public:
         basics_log("startContainer failed to sanitize inherited exec fds uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    execDescriptorFailure.c_str());
-        failStartup("sanitize exec fds failed", &execDescriptorFailure);
+        failStartup(ContainerStartupStep::descriptors, EBADF, "sanitize exec fds", &execDescriptorFailure);
       }
 
       extern char **environ;
@@ -15186,13 +15570,14 @@ public:
                  usrLdAccessErrno);
 
       // when PID 1, process only receive receives signals it has set a mask for.... so this doesn't really matter for us?
-      failStartup("execve failed", &execFailureReport);
+      failStartup(ContainerStartupStep::exec, execErrno, container->executePath.c_str());
     }
     else // host, clone doesn't return until child calls exec
     {
       prodigyTraceContainerStage("neuron-process-cloned", container->plan.config.deploymentID(), container->plan.uuid);
       seccomp_release(containerSeccomp);
       close(startupSync[0]);
+      close(startupFailureChannel[1]);
       if (socs[1] >= 0)
       {
         close(socs[1]);
@@ -15202,9 +15587,12 @@ public:
         close(neuronListenerFD);
         neuronListenerFD = -1;
       }
+      step = ContainerStartupStep::identity;
       uint8_t groupsCleared = 0;
+      errno = 0;
       if (read(startupSync[1], &groupsCleared, sizeof(groupsCleared)) != ssize_t(sizeof(groupsCleared)) || groupsCleared != 1)
       {
+        const int groupsErrno = (errno != 0) ? errno : EPROTO;
         if (failureReport)
         {
           failureReport->snprintf<"supplementary group handshake failed for container {itoa}"_ctv>(container->plan.uuid);
@@ -15221,10 +15609,13 @@ public:
           close(container->pidfd);
           container->pidfd = -1;
         }
+        errno = groupsErrno;
         return false;
       }
+      step = ContainerStartupStep::idmap;
       if (useUserNamespace && mapIDs(container, failureReport) == false)
       {
+        const int mapErrno = errno;
         close(startupSync[1]);
         if (socs[0] >= 0)
         {
@@ -15240,7 +15631,40 @@ public:
           container->pidfd = -1;
         }
 
+        errno = mapErrno;
         return false;
+      }
+
+      // Build the rootfs's idmapped tree for the child's namespace (it cannot
+      // build one itself), and the rootfs directory's on-disk owner to match.
+      // There is no other way to mount the rootfs: failure fails the launch
+      // closed under the named step (idmap, or rootfs for the ownership).
+      int idmappedRootTreeFD = -1;
+      if (useUserNamespace)
+      {
+        String ownershipFailure = {};
+        if (prepareIdmappedContainerRootfsForChild(container, idmappedRootTreeFD, &ownershipFailure, &step) == false)
+        {
+          const int ownershipErrno = errno;
+          if (failureReport)
+          {
+            failureReport->assign(ownershipFailure);
+          }
+          close(startupSync[1]);
+          if (socs[0] >= 0)
+          {
+            close(socs[0]);
+          }
+          kill(container->pid, SIGKILL);
+          waitpid(container->pid, nullptr, 0);
+          if (container->pidfd > 0)
+          {
+            close(container->pidfd);
+            container->pidfd = -1;
+          }
+          errno = ownershipErrno;
+          return false;
+        }
       }
 
       prodigyTraceContainerStage("neuron-identity-prepared", container->plan.config.deploymentID(), container->plan.uuid);
@@ -15259,8 +15683,11 @@ public:
       }
       else if (container->plan.useHostNetworkNamespace == false)
       {
+        step = ContainerStartupStep::network;
         if (container->setupNetwork(failureReport) == false)
         {
+          const int networkErrno = errno;
+          if (idmappedRootTreeFD >= 0) close(idmappedRootTreeFD);
           close(startupSync[1]);
           if (socs[0] >= 0)
           {
@@ -15284,6 +15711,7 @@ public:
             container->pidfd = -1;
           }
 
+          errno = networkErrno;
           return false;
         }
       }
@@ -15343,11 +15771,29 @@ public:
       startupPayload.startSignal = 1;
       startupPayload.initialPairingsReady = initialPairingsReady;
       startupPayload.idMapPID = useUserNamespace ? container->pid : -1;
+      startupPayload.idmappedRootTree = (idmappedRootTreeFD >= 0);
       iovec startupIO = {&startupPayload, sizeof(startupPayload)};
       msghdr startupMessage = {}; startupMessage.msg_iov = &startupIO; startupMessage.msg_iovlen = 1;
+      alignas(struct cmsghdr) uint8_t startupControl[CMSG_SPACE(sizeof(int))] = {};
+      if (idmappedRootTreeFD >= 0)
+      {
+        startupMessage.msg_control = startupControl;
+        startupMessage.msg_controllen = sizeof(startupControl);
+        struct cmsghdr *control = CMSG_FIRSTHDR(&startupMessage);
+        control->cmsg_level = SOL_SOCKET;
+        control->cmsg_type = SCM_RIGHTS;
+        control->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(control), &idmappedRootTreeFD, sizeof(int));
+      }
+      step = ContainerStartupStep::startupSync;
       ssize_t startupWrite = sendmsg(startupSync[1], &startupMessage, MSG_NOSIGNAL);
       const int startupWriteErrno = errno;
       close(startupSync[1]);
+      if (idmappedRootTreeFD >= 0)
+      {
+        close(idmappedRootTreeFD);
+        idmappedRootTreeFD = -1;
+      }
       if (startupWrite != ssize_t(sizeof(startupPayload)))
       {
         if (failureReport)
@@ -15358,6 +15804,7 @@ public:
         kill(container->pid, SIGKILL);
         waitpid(container->pid, nullptr, 0);
         if (container->pidfd > 0) { close(container->pidfd); container->pidfd = -1; }
+        errno = startupWriteErrno;
         return false;
       }
 
@@ -15459,7 +15906,8 @@ public:
     String taskGateFailure = {};
     if (thisNeuron != nullptr && thisNeuron->prepareTaskAttemptLaunch(plan, skipLaunch, &taskGateFailure) == false)
     {
-      reportSpinContainerFailure(plan, taskGateFailure);
+      const int taskGateErrno = errno;
+      reportSpinContainerFailure(plan, taskGateFailure, ContainerStartupStep::mkdir, taskGateErrno);
       co_return;
     }
     if (skipLaunch)
@@ -15470,11 +15918,12 @@ public:
     String cgroupFailure = {};
     if (ensureRootCgroupReady(&cgroupFailure) == false)
     {
+      const int cgroupErrno = errno;
       if (cgroupFailure.size() == 0)
       {
         cgroupFailure.assign("root cgroup initialization failed"_ctv);
       }
-      reportSpinContainerFailure(plan, cgroupFailure);
+      reportSpinContainerFailure(plan, cgroupFailure, ContainerStartupStep::cgroup, cgroupErrno);
       co_return;
     }
 
@@ -15492,7 +15941,7 @@ public:
         {
           systemVerificationFailure.assign("system container artifact verification failed"_ctv);
         }
-        reportSpinContainerFailure(plan, systemVerificationFailure);
+        reportSpinContainerFailure(plan, systemVerificationFailure, ContainerStartupStep::artifactReceive, EINVAL);
         co_return;
       }
     }
@@ -15517,7 +15966,7 @@ public:
       int imageErrno = errno;
       String report = {};
       report.snprintf<"missing container image {} errno={itoa}({})"_ctv>(compressedContainerPath, uint64_t(imageErrno), String(strerror(imageErrno)));
-      reportSpinContainerFailure(plan, report);
+      reportSpinContainerFailure(plan, report, ContainerStartupStep::artifactReceive, imageErrno);
       co_return;
     }
 

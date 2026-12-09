@@ -3,6 +3,7 @@
 #include <prodigy/wire.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/container.inplace.root.h>
+#include <prodigy/neuron/startup.failure.h>
 #include <services/debug.h>
 
 #include <fcntl.h>
@@ -1061,6 +1062,69 @@ static void testContainerLaunchedWire(TestSuite& suite)
                "container_launched_wire_rejects_missing_identity_or_trailing_bytes");
 }
 
+// The cloned child's startup failure packet (step, errno, bounded text) is
+// refused whole unless every field is valid; the reason it becomes keeps the
+// container failure report's 256-byte bound and passes Brain's ingress.
+static void testContainerStartupFailureWire(TestSuite& suite)
+{
+  using namespace ProdigyIngressValidation;
+  uint8_t frame[prodigyContainerStartupFailureFrameMaxBytes + 8] = {};
+  ContainerStartupFailure decoded = {};
+  const char *text = "proc: -> /containers/1/rootfs/proc";
+  uint64_t bytes = containerStartupFailureEncode(frame, ContainerStartupStep::mount, EACCES, text, std::strlen(text));
+  suite.expect(containerStartupFailureDecode(frame, bytes, decoded) && decoded.step == ContainerStartupStep::mount &&
+                   decoded.error == EACCES && std::strcmp(decoded.text, text) == 0,
+               "startup_failure_packet_round_trips_step_errno_text");
+  char reason[prodigyContainerStartupFailureReasonMaxBytes + 1] = {};
+  containerStartupFailureFormat(reason, sizeof(reason), decoded);
+  suite.expect(std::strcmp(reason, "startup failed before exec: mount proc: -> /containers/1/rootfs/proc (errno 13 EACCES)") == 0,
+               "startup_failure_reason_names_step_detail_and_errno");
+
+  auto refused = [&](auto&& corrupt, uint64_t size) {
+    uint8_t copy[sizeof(frame)] = {};
+    memcpy(copy, frame, sizeof(frame));
+    corrupt(copy);
+    return containerStartupFailureDecode(copy, size, decoded) == false;
+  };
+  suite.expect(refused([](uint8_t *f) { f[0] ^= 1; }, bytes), "startup_failure_packet_refuses_bad_magic");
+  suite.expect(refused([](uint8_t *f) { f[4] = uint8_t(ContainerStartupStep::none); }, bytes) &&
+                   refused([](uint8_t *f) { f[4] = uint8_t(ContainerStartupStep::count); }, bytes),
+               "startup_failure_packet_refuses_unknown_step");
+  suite.expect(refused([](uint8_t *f) { f[5] = 1; }, bytes), "startup_failure_packet_refuses_reserved_bits");
+  suite.expect(refused([](uint8_t *f) { int32_t e = -1; memcpy(f + 8, &e, 4); }, bytes) &&
+                   refused([](uint8_t *f) { int32_t e = 4096; memcpy(f + 8, &e, 4); }, bytes),
+               "startup_failure_packet_refuses_errno_out_of_range");
+  suite.expect(refused([](uint8_t *f) { f[sizeof(ContainerStartupFailureFrameHeader)] = '\n'; }, bytes),
+               "startup_failure_packet_refuses_unprintable_text");
+  suite.expect(refused([](uint8_t *) {}, bytes - 1) && refused([](uint8_t *) {}, bytes + 1),
+               "startup_failure_packet_refuses_size_mismatch");
+  suite.expect(refused([](uint8_t *f) { uint16_t n = prodigyContainerStartupFailureTextMaxBytes + 1; memcpy(f + 6, &n, 2); },
+                       sizeof(ContainerStartupFailureFrameHeader) + prodigyContainerStartupFailureTextMaxBytes + 1),
+               "startup_failure_packet_refuses_text_over_bound");
+
+  // The sender cuts text at the bound and masks unprintable bytes.
+  char longText[400];
+  memset(longText, 'x', sizeof(longText));
+  longText[3] = '\n';
+  bytes = containerStartupFailureEncode(frame, ContainerStartupStep::exec, ENOENT, longText, sizeof(longText));
+  suite.expect(bytes == prodigyContainerStartupFailureFrameMaxBytes && containerStartupFailureDecode(frame, bytes, decoded) &&
+                   decoded.textBytes == prodigyContainerStartupFailureTextMaxBytes && decoded.text[3] == '.',
+               "startup_failure_sender_bounds_and_masks_text");
+  const uint64_t reasonBytes = containerStartupFailureFormat(reason, sizeof(reason), decoded);
+  suite.expect(reasonBytes <= prodigyContainerStartupFailureReasonMaxBytes &&
+                   std::strstr(reason, "startup failed before exec: exec xxx.") == reason &&
+                   std::strstr(reason, " (errno 2 ENOENT)") == reason + reasonBytes - std::strlen(" (errno 2 ENOENT)"),
+               "startup_failure_reason_keeps_step_and_errno_within_bound");
+
+  String report = {};
+  report.append(reason, reasonBytes);
+  String wire = {};
+  Message::construct(wire, NeuronTopic::containerFailed, uint128_t(7), int64_t(1), int(0), report, false);
+  auto *message = reinterpret_cast<Message *>(wire.data());
+  suite.expect(validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()),
+               "startup_failure_reason_passes_container_failed_ingress");
+}
+
 static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
 {
   using namespace ProdigyIngressValidation;
@@ -1431,6 +1495,7 @@ int main(int argc, char **argv)
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
   testContainerLaunchedWire(suite);
+  testContainerStartupFailureWire(suite);
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);

@@ -5938,6 +5938,15 @@ public:
     siginfo_t infop = container->infop;
     bool pidfdExitStatusUnknown = container->pidfdExitStatusUnknown;
     bool nonRestartableStartupFailure = (pidfdExitStatusUnknown == false && infop.si_code == CLD_EXITED && infop.si_status == containerStartupFailureExitCode);
+    // A child that exited 125 failed before exec: its startup failure packet
+    // names the step and errno. The channel belongs to this incarnation only.
+    const bool childStartupFailure = nonRestartableStartupFailure;
+    String startupFailureReason = {};
+    if (childStartupFailure)
+    {
+      ContainerManager::containerStartupFailureReason(container, startupFailureReason);
+    }
+    ContainerManager::closeContainerStartupFailureChannel(container);
     // A process that never accepted on a declared TCP port was killed for it;
     // restarting the same artifact would only repeat that.
     String listenerFailureReport = std::move(container->tcpListenerFailureReport);
@@ -5989,6 +5998,16 @@ public:
                  (unsigned long long)container->plan.config.deploymentID(),
                  unsigned(container->plan.lifetime));
     PRODIGY_DEBUG_FLUSH();
+
+    if (childStartupFailure)
+    {
+      // Always compiled: the machine log's record of a pre-exec failure.
+      String startupFailureUUID = {};
+      startupFailureUUID.assignItoh(containerUUID);
+      std::fprintf(stderr, "neuron container launch failed uuid=%s pid=%d reason=%s\n",
+                   startupFailureUUID.c_str(), int(infop.si_pid), startupFailureReason.c_str());
+      std::fflush(stderr);
+    }
 
     basics_log("neuron waitid uuid=%llu pid=%d code=%d status=%d killedOnPurpose=%d restart=%d startupFailure=%d\n",
                (unsigned long long)containerUUID,
@@ -6043,7 +6062,18 @@ public:
       {
         termination.kind = TaskTerminationKind::startupFailed;
         termination.exitCode = infop.si_status;
-        termination.summary.assign("startup failed before exec"_ctv);
+        if (childStartupFailure && startupFailureReason.size() > 0)
+        {
+          termination.summary.assign(startupFailureReason);
+        }
+        else if (listenerFailureReport.size() > 0)
+        {
+          termination.summary.assign(listenerFailureReport);
+        }
+        else
+        {
+          termination.summary.assign("startup failed before exec"_ctv);
+        }
       }
       else if (pidfdExitStatusUnknown)
       {
@@ -6179,7 +6209,12 @@ public:
             Filesystem::eraseFile(path);
           }
         }
-        if (crashReport.size() == 0 && infop.si_status == containerStartupFailureExitCode)
+        if (childStartupFailure && startupFailureReason.size() > 0)
+        {
+          // The named reason replaces the child's crash report copy of it.
+          crashReport.assign(startupFailureReason);
+        }
+        else if (crashReport.size() == 0 && infop.si_status == containerStartupFailureExitCode)
         {
           crashReport.assign("startup failed before exec"_ctv);
         }
@@ -6203,7 +6238,16 @@ public:
         stderrTail.assign(outputLogs.entries.front().standardError);
       }
 
-      crashReport = ContainerManager::boundedFailureReport(infop, terminalSignal, crashReport, stderrTail);
+      if (childStartupFailure && startupFailureReason.size() > 0)
+      {
+        // Already bounded to the report's 256 bytes; the step, detail and
+        // errno are the whole report (stderr holds the same line).
+        crashReport.assign(startupFailureReason);
+      }
+      else
+      {
+        crashReport = ContainerManager::boundedFailureReport(infop, terminalSignal, crashReport, stderrTail);
+      }
 
       uint64_t previewBytes = (crashReport.size() < 1024) ? crashReport.size() : 1024;
       String preview;
