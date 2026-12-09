@@ -5758,9 +5758,20 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
     return sent;
   };
 
+  // Reports count each of the three members once, by the deployment it
+  // belongs to, while the successor keeps its planning reservation for all.
+  auto countedOnce = [&]() -> bool {
+    const DeploymentStatusReport before = fixture.source->generateReport();
+    const DeploymentStatusReport after = successor->generateReport();
+    return before.nDeployed == fixture.source->containers.size() &&
+        after.nDeployed == successor->containers.size() && after.nDeployedBase == after.nDeployed &&
+        before.nDeployed + after.nDeployed == 3 && successor->nDeployed() == 3;
+  };
+
   successor->deploy();
   ContainerView *first = routineStatefulPendingInPlaceMember(successor);
   const int firstIndex = identityOf(first);
+  bool reportedOnce = countedOnce();
   suite.expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 &&
                    first != nullptr && firstIndex >= 0 && successor->containers.size() == 1 &&
                    fixture.livePredecessors() == 2 && fixture.destroyingPredecessor() == nullptr &&
@@ -5802,6 +5813,7 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
                    fixture.brain.mesh->isAdvertising(fixture.roles.seeding, first) == false &&
                    first->inPlaceUpdateReceiptPending && successor->toSchedule.size() == 2,
                "routine_inplace_withdraws_the_member_when_its_neuron_stops_the_process");
+  reportedOnce = reportedOnce && countedOnce();
 
   bool oneAtATime = true;
   bool identityKept = true;
@@ -5811,6 +5823,7 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
   for (uint32_t round = 0; round < 3 && current != nullptr; ++round)
   {
     successor->containerInPlaceUpdateReceipt(current, ContainerInPlaceUpdateResult::applied, String());
+    reportedOnce = reportedOnce && countedOnce();
     successor->containerIsHealthy(current);
     // Healthy is not enough: the member must also have caught up.
     readinessGated = readinessGated && successor->containers.size() == round + 1 &&
@@ -5827,6 +5840,7 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
         routineStatefulMemberKeptIdentity(identities[identityOf(current)], fixture.brain);
     current = next;
   }
+  suite.expect(reportedOnce, "routine_inplace_reports_count_each_member_once_across_both_deployments");
   suite.expect(readinessGated, "routine_inplace_waits_for_health_and_runtime_readiness_before_the_next_member");
   suite.expect(readvertised, "routine_inplace_readvertises_the_member_once_its_new_binary_is_healthy_and_ready");
   suite.expect(oneAtATime, "routine_inplace_updates_the_next_member_only_after_the_previous_is_ready");

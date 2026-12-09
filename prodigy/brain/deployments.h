@@ -8102,6 +8102,24 @@ public:
            lifetimeShortfall(nTargetSurge, nDeployedSurge);
   }
 
+  // A queued same-container update holds this deployment's base reservation
+  // for a member that still belongs to, and is reported by, the predecessor.
+  // The reservation keeps the planner from scheduling more; it is not a
+  // deployed container.
+  uint32_t inPlaceReservationsHeld(void)
+  {
+    uint32_t held = 0;
+    for (DeploymentWork *meta : toSchedule)
+    {
+      if (const StatefulWork *work = std::get_if<StatefulWork>(meta);
+          work && work->lifecycle == LifecycleOp::updateInPlace && work->inPlaceReservationHeld)
+      {
+        held += 1;
+      }
+    }
+    return std::min(held, nDeployedBase);
+  }
+
   uint32_t nDeployedCanary = 0;
   uint32_t nDeployedBase = 0;
   uint32_t nDeployedSurge = 0;
@@ -14962,8 +14980,10 @@ public:
     report.nTargetBase = nTargetBase;
     report.nTargetSurge = nTargetSurge;
 
-    report.nDeployed = nDeployed();
-    report.nDeployedBase = nDeployedBase;
+    // Each member is counted once, by the deployment it belongs to.
+    const uint32_t inPlaceHeld = inPlaceReservationsHeld();
+    report.nDeployed = nDeployed() - inPlaceHeld;
+    report.nDeployedBase = nDeployedBase - inPlaceHeld;
     report.nDeployedSurge = nDeployedSurge;
     report.nDeployedCanary = nDeployedCanary;
 
