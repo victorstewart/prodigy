@@ -12150,8 +12150,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         [](auto& nested, ProdigyStatelessAutoscaleState& autoscale) { nested.object(autoscale); });
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     {
-      // A v32 record exists only to carry this slot.
-      if (state.statelessAutoscaleStates.empty() ||
+      // A v32 record exists only to carry this slot. A later cumulative
+      // version carries it as an ordinary slot, empty when unused, as v32
+      // carries the v31 in-place tail.
+      if ((version == statelessAutoscaleVersion && state.statelessAutoscaleStates.empty()) ||
           !prodigyStatelessAutoscaleStatesValid(state.statelessAutoscaleStates))
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
