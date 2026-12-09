@@ -1026,6 +1026,91 @@ static bool seedSchedulableMachine(TestBrain& brain, Rack& rack, Machine& machin
   return machine.neuron.connected;
 }
 
+// Default-construct T over storage filled with 0xAB, so any member without an
+// initializer keeps a non-zero byte pattern instead of whatever the stack held.
+// The barriers stop the compiler from treating the fill as dead or the members
+// as undefined, so every check below reads the real bytes.
+template <typename T, typename Check>
+static void checkDefaultConstructedOverFilledStorage(Check&& check)
+{
+  alignas(T) unsigned char storage[sizeof(T)];
+  memset(storage, 0xAB, sizeof(storage));
+  asm volatile("" : : "r"(storage) : "memory");
+  T *object = new (storage) T;
+  asm volatile("" : : "r"(object) : "memory");
+  check(*object);
+  object->~T();
+}
+
+template <typename Scalar>
+static bool scalarBytesAreZero(const Scalar& value)
+{
+  unsigned char bytes[sizeof(Scalar)];
+  memcpy(bytes, &value, sizeof(Scalar));
+  for (unsigned char byte : bytes)
+  {
+    if (byte != 0)
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void testDeploymentPlanDefaultsAreZero(TestSuite& suite)
+{
+  // A plan assembled field by field must not inherit garbage. deploy() reads
+  // canaryCount before anything else: a non-zero byte there sends a stateless
+  // deployment down the canary path with no base target.
+  checkDefaultConstructedOverFilledStorage<StatelessDeploymentPlan>([&](const StatelessDeploymentPlan& plan) {
+    suite.expect(scalarBytesAreZero(plan.nBase), "plan_default_stateless_nBase_zero");
+    suite.expect(scalarBytesAreZero(plan.maxPerRackRatio), "plan_default_stateless_maxPerRackRatio_zero");
+    suite.expect(scalarBytesAreZero(plan.maxPerMachineRatio), "plan_default_stateless_maxPerMachineRatio_zero");
+    suite.expect(scalarBytesAreZero(plan.moveableDuringCompaction), "plan_default_stateless_moveableDuringCompaction_false");
+  });
+
+  checkDefaultConstructedOverFilledStorage<StatefulDeploymentPlan>([&](const StatefulDeploymentPlan& plan) {
+    suite.expect(scalarBytesAreZero(plan.clientPrefix) && scalarBytesAreZero(plan.siblingPrefix) &&
+                     scalarBytesAreZero(plan.cousinPrefix) && scalarBytesAreZero(plan.seedingPrefix) &&
+                     scalarBytesAreZero(plan.shardingPrefix),
+                 "plan_default_stateful_prefixes_zero");
+    suite.expect(scalarBytesAreZero(plan.allowUpdateInPlace), "plan_default_stateful_allowUpdateInPlace_false");
+    suite.expect(scalarBytesAreZero(plan.neverShard), "plan_default_stateful_neverShard_false");
+    suite.expect(plan.writerMode == StatefulWriterMode::localSingleWriter, "plan_default_stateful_writerMode_local_single_writer");
+  });
+
+  checkDefaultConstructedOverFilledStorage<DeploymentPlan>([&](const DeploymentPlan& plan) {
+    suite.expect(scalarBytesAreZero(plan.canaryCount), "plan_default_canaryCount_zero");
+    suite.expect(scalarBytesAreZero(plan.canariesMustLiveForMinutes), "plan_default_canariesMustLiveForMinutes_zero");
+    suite.expect(scalarBytesAreZero(plan.minimumSubscriberCapacity), "plan_default_minimumSubscriberCapacity_zero");
+    suite.expect(scalarBytesAreZero(plan.isStateful), "plan_default_isStateful_false");
+    suite.expect(scalarBytesAreZero(plan.moveConstructively), "plan_default_moveConstructively_false");
+    suite.expect(scalarBytesAreZero(plan.requiresDatacenterUniqueTag), "plan_default_requiresDatacenterUniqueTag_false");
+    suite.expect(scalarBytesAreZero(plan.useHostNetworkNamespace) && scalarBytesAreZero(plan.hasTlsIssuancePolicy) &&
+                     scalarBytesAreZero(plan.hasApiCredentialPolicy),
+                 "plan_default_flags_false");
+    suite.expect(scalarBytesAreZero(plan.stateless.nBase) && scalarBytesAreZero(plan.stateless.maxPerRackRatio) &&
+                     scalarBytesAreZero(plan.stateless.maxPerMachineRatio) &&
+                     scalarBytesAreZero(plan.stateless.moveableDuringCompaction),
+                 "plan_default_nested_stateless_zero");
+    suite.expect(scalarBytesAreZero(plan.stateful.allowUpdateInPlace) && scalarBytesAreZero(plan.stateful.neverShard),
+                 "plan_default_nested_stateful_false");
+
+    const ApplicationConfig& config = plan.config;
+    suite.expect(config.type == ApplicationType::stateless && scalarBytesAreZero(config.type), "plan_default_config_type_stateless");
+    suite.expect(scalarBytesAreZero(config.applicationID) && scalarBytesAreZero(config.versionID), "plan_default_config_ids_zero");
+    suite.expect(scalarBytesAreZero(config.filesystemMB) && scalarBytesAreZero(config.storageMB) &&
+                     scalarBytesAreZero(config.memoryMB) && scalarBytesAreZero(config.nLogicalCores),
+                 "plan_default_config_resources_zero");
+    suite.expect(scalarBytesAreZero(config.msTilHealthy) && scalarBytesAreZero(config.sTilHealthcheck) &&
+                     scalarBytesAreZero(config.sTilKillable),
+                 "plan_default_config_health_timers_zero");
+    suite.expect(scalarBytesAreZero(config.minInternetDownloadMbps) && scalarBytesAreZero(config.minInternetUploadMbps) &&
+                     scalarBytesAreZero(config.maxInternetLatencyMs),
+                 "plan_default_config_internet_thresholds_zero");
+  });
+}
+
 static void testRequiredStorageMount(TestSuite& suite)
 {
   // Exercise the production mount decision without invoking mount, namespaces,
@@ -7660,6 +7745,7 @@ int main(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   testStorageParentTraversal(suite);
+  testDeploymentPlanDefaultsAreZero(suite);
   testRequiredStorageMount(suite);
   if (getenv("PRODIGY_TEST_STORAGE_PARENT_ONLY") != nullptr)
   {

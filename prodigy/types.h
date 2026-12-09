@@ -3887,7 +3887,7 @@ static inline uint32_t prodigyRoundUpDivideU64(uint64_t numerator, uint64_t deno
 class ApplicationConfig : public ApplicationConfigBase {
 public:
 
-  ApplicationType type;
+  ApplicationType type = ApplicationType::stateless;
   TaskExecutionPolicy taskExecutionPolicy = TaskExecutionPolicy::runOnce;
 
   bytell_hash_set<int> capabilities;
@@ -3899,8 +3899,8 @@ public:
     return deploymentID >> 48;
   }
 
-  uint16_t applicationID;
-  uint64_t versionID; // this is only 48 bits max
+  uint16_t applicationID = 0;
+  uint64_t versionID = 0; // this is only 48 bits max
   MachineCpuArchitecture architecture = MachineCpuArchitecture::unknown;
   Vector<String> requiredIsaFeatures;
   String containerBlobSHA256;
@@ -3914,29 +3914,29 @@ public:
   // maximum storage space required including size of the initial filesystem
   // once quota-ing is enabled, a scan will initiate that takes 30-60 seconds to do (but maybe only when using clear which is 200+MB)
   // but eventaully it will come into sync
-  uint32_t filesystemMB;
-  uint32_t storageMB; // always mounted at /storage
+  uint32_t filesystemMB = 0;
+  uint32_t storageMB = 0; // always mounted at /storage
 
   uint32_t totalStorageMB(void) const
   {
     return filesystemMB + storageMB;
   }
 
-  uint32_t memoryMB; // standard container memory request
+  uint32_t memoryMB = 0; // standard container memory request
 
   uint32_t totalMemoryMB(void) const
   {
     return memoryMB;
   }
 
-  uint32_t nLogicalCores;
+  uint32_t nLogicalCores = 0;
   uint32_t maxPids = prodigyContainerRuntimeLimits.maxPids;
   uint32_t isolatedChildMemoryMB = 0;
   ApplicationCPUMode cpuMode = ApplicationCPUMode::isolated;
   uint32_t sharedCPUMillis = 0;
-  uint32_t msTilHealthy; // plus grace period
-  uint32_t sTilHealthcheck;
-  uint32_t sTilKillable; // upon being instructed to stop, if the container hasn't stopped by these many seconds kill it
+  uint32_t msTilHealthy = 0; // plus grace period
+  uint32_t sTilHealthcheck = 0;
+  uint32_t sTilKillable = 0; // upon being instructed to stop, if the container hasn't stopped by these many seconds kill it
   uint32_t minGPUs = 0;
   uint32_t gpuMemoryGB = 0;
   uint32_t nicSpeedGbps = 0;
