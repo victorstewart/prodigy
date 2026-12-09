@@ -5097,11 +5097,9 @@ private:
                                : StatefulTopologyServingMode::serve;
     topology.sourceEpoch = statefulWorkerTopologyUpgradeSourceEpoch;
     topology.targetEpoch = statefulWorkerTopologyUpgradeTargetEpoch;
-    topology.bridgeMode = statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()
-                              ? StatefulTopologyBridgeMode::none
-                              : ((statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
-                                     ? StatefulTopologyBridgeMode::targetToSource
-                                     : StatefulTopologyBridgeMode::sourceToTarget);
+    topology.bridgeMode = (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
+                              ? StatefulTopologyBridgeMode::targetToSource
+                              : StatefulTopologyBridgeMode::sourceToTarget;
     return topology;
   }
 
@@ -5117,11 +5115,9 @@ private:
                                : StatefulTopologyServingMode::catchupOnly;
     topology.sourceEpoch = statefulWorkerTopologyUpgradeSourceEpoch;
     topology.targetEpoch = statefulWorkerTopologyUpgradeTargetEpoch;
-    topology.bridgeMode = statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()
-                              ? StatefulTopologyBridgeMode::none
-                              : ((statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
-                                     ? StatefulTopologyBridgeMode::targetToSource
-                                     : StatefulTopologyBridgeMode::sourceToTarget);
+    topology.bridgeMode = (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining)
+                              ? StatefulTopologyBridgeMode::targetToSource
+                              : StatefulTopologyBridgeMode::sourceToTarget;
     return topology;
   }
 
@@ -5302,12 +5298,11 @@ public:
       armStatefulWorkerTopologyUpgradeRollbackTimer();
     }
     if (phaseChanged && authority.phase == StatefulWorkerTopologyUpgradePhase::blueDraining)
-      autoscaleTrace("autoscale topologyCutover deploymentID=%llu operationID=%llu authorityRevision=%llu sourceEpoch=%u targetEpoch=%u nativeSiblingReplay=%u\n",
+      autoscaleTrace("autoscale topologyCutover deploymentID=%llu operationID=%llu authorityRevision=%llu sourceEpoch=%u targetEpoch=%u\n",
                      (unsigned long long)authority.deploymentID,
                      (unsigned long long)authority.operationID,
                      (unsigned long long)authority.revision,
-                     unsigned(authority.sourceEpoch), unsigned(authority.targetEpoch), unsigned(thisBrain->useStatefulLocalTopologySiblingReplay(
-                         authority.deploymentID, authority.operationID, authority.sourceEpoch, authority.targetEpoch)));
+                     unsigned(authority.sourceEpoch), unsigned(authority.targetEpoch));
     return true;
   }
 
@@ -5381,7 +5376,7 @@ public:
   bool reconcileStatefulWorkerTopologySourceRetirement(ContainerView *container,
       uint64_t operationID, uint32_t sourceEpoch, uint32_t targetEpoch, bool killAcked)
   {
-    if (!killAcked && !statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()) return true;
+    if (!killAcked) return true;
     if (container == nullptr || container->machine == nullptr || !containers.contains(container) ||
         statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::blueDraining ||
         statefulWorkerTopologyUpgradeOperationID != operationID ||
@@ -5856,15 +5851,6 @@ private:
     return topology;
   }
 
-  bool statefulWorkerTopologyUpgradeUsesNativeSiblingReplay(void) const
-  {
-    return thisBrain != nullptr &&
-        thisBrain->useStatefulLocalTopologySiblingReplay(plan.config.deploymentID(),
-            statefulWorkerTopologyUpgradeOperationID,
-            statefulWorkerTopologyUpgradeSourceEpoch,
-            statefulWorkerTopologyUpgradeTargetEpoch);
-  }
-
   void updateVerticalAdjustmentForStatefulWorkerTopologyTarget(const ApplicationConfig& targetConfig)
   {
     if (verticalResourceBaseInitialized == false)
@@ -6047,11 +6033,6 @@ private:
       return;
     }
 
-    // Native activation has already fenced the source and established target
-    // authority. Its durable retirement owner can remove source routes while
-    // the ordinary scheduler is still waiting for the new siblings.
-    if (statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()) return;
-
     bool queued = false;
     for (ContainerView *container : containers)
     {
@@ -6087,17 +6068,6 @@ private:
     if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false || statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::greenBootstrap)
     {
       return false;
-    }
-
-    if (statefulWorkerTopologyUpgradeUsesNativeSiblingReplay()) {
-      // Each activated target acknowledged the durable native frontier after
-      // the source cohort fenced writes. The historical bridge metric has no
-      // publisher on an operation that never installed that service.
-      for (uint32_t group : statefulWorkerTopologyLockedShardGroups)
-        if (!thisBrain->localTopologyTargetCohortActivated(plan.config.deploymentID(),
-                statefulWorkerTopologyUpgradeOperationID, group, statefulWorkerTopologyUpgradeSourceEpoch,
-                statefulWorkerTopologyUpgradeTargetEpoch)) return false;
-      return !statefulWorkerTopologyLockedShardGroups.empty();
     }
 
     const uint32_t expectedTargets = uint32_t(statefulWorkerTopologyLockedShardGroups.size() * 3);

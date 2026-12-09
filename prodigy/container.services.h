@@ -190,18 +190,8 @@ static inline bool prodigyBuildContainerServiceDefinitions(
   // after ordinary readiness. Keep that direct source route available without
   // creating local legacy-seeding fan-out among bootstrap replicas.
   const bool allMastersBootstrap = prodigyStatefulTopologyIsAllMastersSeedBootstrap(context.topology);
-  // Native sibling replay marks the green target by removing the historical
-  // bridge route. That target must declare one exact local seed peer before it
-  // can materialize the authenticated source cut, regardless of worker count.
-  const bool nativeGreenExactSeed = (deployment.config.applicationID == 3 || deployment.config.applicationID == 4) &&
-      context.topology.servingMode == StatefulTopologyServingMode::catchupOnly &&
-      context.topology.bridgeMode == StatefulTopologyBridgeMode::none &&
-      context.topology.operationID != 0 && context.topology.sourceEpoch != 0 &&
-      context.topology.targetEpoch != 0 &&
-      context.topology.sourceEpoch != context.topology.targetEpoch &&
-      context.topology.topologyEpoch == context.topology.targetEpoch;
-  const bool seedingRequired = allMastersBootstrap || nativeGreenExactSeed;
-  const bool holdForExactSeedPair = localMemberBootstrap || nativeGreenExactSeed ||
+  const bool seedingRequired = allMastersBootstrap;
+  const bool holdForExactSeedPair = localMemberBootstrap ||
       (allMastersBootstrap && context.dataStrategy == DataStrategy::genesis);
   const SubscriptionNature seedingNature = holdForExactSeedPair ? SubscriptionNature::none : SubscriptionNature::all;
   if (seedingRequired)

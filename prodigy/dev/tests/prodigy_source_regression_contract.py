@@ -320,6 +320,33 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
         self.assertIn("case MothershipTopic::reserved54:", validation)
         self.assertEqual(validation.count("case NeuronTopic::reserved80:"), 2)
 
+    NATIVE_REPLAY_TOKENS = re.compile(
+        r'useStatefulLocalTopologySiblingReplay|UsesNativeSiblingReplay|nativeGreenExactSeed|nativeReplay\b|'
+        r'localTopologySiblingReplayMarkers|statefulLocalTopologyHandoffs|driveLocalTopologySeeds|'
+        r'StatefulLocalTopologyHandoff\(|LocalTopologyHandoffs\(|prodigyStatefulServingCompletesHandoff|'
+        r'ProdigyLocalTopologyHandoffCapability|localTopologyHandoffCapabilityAcknowledged|'
+        r'NeuronTopic::statefulLocalTopologyHandoff|prodigyStatefulLocalTopologySourceFenceAuthority|'
+        r'prodigyStatefulLocalTopologyTargetAuthority|PlanMayForwardRequest')
+
+    def test_native_sibling_replay_and_local_topology_handoff_stay_removed(self):
+        findings = self.retired_token_findings(self.NATIVE_REPLAY_TOKENS)
+        self.assertEqual(findings, [], "\n".join(findings))
+        for runtime in ("prodigy/brain", "prodigy/neuron"):
+            for path in sorted((ROOT / runtime).rglob("*.h")):
+                self.assertNotIn("stateful.local.topology.handoff.h", path.read_text(errors="replace"),
+                                 f"{path.relative_to(ROOT)} runs the retired local topology handoff")
+        # Native replay keyed on compiled application numbers.
+        for name in ("prodigy/container.services.h", "prodigy/stateful.serving.authority.h"):
+            text = (ROOT / name).read_text()
+            self.assertIsNone(re.search(r'applicationID\s*==\s*[34]\b', text), name)
+
+    def test_local_topology_handoff_topics_stay_rejected(self):
+        self.assertIn("reserved78 = 78,", (ROOT / "enums/datacenter.h").read_text())
+        validation = (ROOT / "prodigy/ingress.validation.h").read_text()
+        self.assertEqual(validation.count("case NeuronTopic::reserved78:"), 2)
+        rejected = re.findall(r'case ContainerTopic::statefulLocalTopologyHandoff:\s*return false;', validation)
+        self.assertEqual(len(rejected), 2, "container topic 35 must be rejected by both container validators")
+
     def test_retirement_journal_reader_stops_before_hot_layouts(self):
         version = (ROOT / "prodigy/container.retirement.version.h").read_text()
         match = re.search(r'prodigyContainerRetirementJournalReaderVersion\s*=\s*(\d+)\s*;', version)

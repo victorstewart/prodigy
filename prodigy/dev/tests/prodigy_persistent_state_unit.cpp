@@ -1503,7 +1503,8 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     // Each version below ends with the retired slot it introduced: v8
     // stateless admissions, v10 pair enrollments, v12 pair operations, v15
     // COUSIN permissions, v18 COUSIN routes, v20 MASQUE gateway authorities,
-    // v21 stateless retirements and v25 global single-writer projections.
+    // v21 stateless retirements, v25 global single-writer projections, v26
+    // local topology handoffs and v27 native sibling replay markers.
     auto rejectsLiveSlot = [&](uint64_t version, const char *reason) {
       String bytes = legacyLayoutBytes(plain, version);
       if (encodedVersion(bytes) != version || bytes.size() == 0 || bytes[bytes.size() - 1] != 0) return false;
@@ -1531,6 +1532,10 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                  "master_authority_runtime_state_rejects_live_retired_gateway_authority_slot");
     suite.expect(rejectsLiveSlot(25, prodigyMasterAuthorityRuntimeStateRetiredGlobalSingleWriterFailure),
                  "master_authority_runtime_state_rejects_live_retired_global_single_writer_slot");
+    suite.expect(rejectsLiveSlot(26, prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure),
+                 "master_authority_runtime_state_rejects_live_retired_local_topology_handoff_slot");
+    suite.expect(rejectsLiveSlot(27, prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure),
+                 "master_authority_runtime_state_rejects_live_retired_sibling_replay_marker_slot");
 
     // Main's v28 (worker bundle transition) and v29 (commit proof) layouts
     // still carry every retired slot. They decode when those slots are empty,

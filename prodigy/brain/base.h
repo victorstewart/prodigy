@@ -106,7 +106,6 @@ public:
   bool containerRetirementCapabilityAcknowledged = false;
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
-  bool localTopologyHandoffCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
@@ -202,7 +201,6 @@ public:
     containerRetirementCapabilityAcknowledged = false;
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
-    localTopologyHandoffCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
@@ -905,8 +903,6 @@ public:
   // one-way local replay only after the concrete authority owner has
   // durably selected that operation and every Brain can understand it.
   // The conservative default preserves the historical bridge-slot route.
-  virtual bool useStatefulLocalTopologySiblingReplay(uint64_t, uint64_t, uint32_t, uint32_t) const { return false; }
-  virtual bool localTopologyTargetCohortActivated(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) const { return false; }
   virtual bool containerAllocationJournal(ProdigyContainerRetirementJournal&) const { return true; }
 
   // An undecodable retirement journal reserves every fragment (fail closed).

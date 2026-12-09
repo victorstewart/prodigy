@@ -1521,46 +1521,26 @@ int main(int argc, char **argv)
   }
 
   {
+    // The local topology handoff left. Neuron topic 78 stays reserved and
+    // container topic 35 keeps its name while Nametag still names it; ingress
+    // rejects every payload on both.
+    static_assert(uint16_t(NeuronTopic::reserved78) == 78);
+    static_assert(uint16_t(ContainerTopic::statefulLocalTopologyHandoff) == 35);
+    String encoded;
+    encoded.assign("authority"_ctv);
     String frame;
-    static_assert(uint16_t(NeuronTopic::statefulLocalTopologyHandoff) == uint16_t(NeuronTopic::statefulStoreReseed) + 1);
-    static_assert(uint16_t(ContainerTopic::statefulLocalTopologyHandoff) == uint16_t(ContainerTopic::statefulStoreReseed) + 1);
-    using namespace ProdigyIngressValidation;
-
-    const auto brainWireAccepted = [&](uint128_t uuid, const String& payload) {
-      frame.clear();
-      Message::construct(frame, NeuronTopic::statefulLocalTopologyHandoff, uuid, payload);
-      auto *message = reinterpret_cast<Message *>(frame.data());
-      return validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
-             validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
-    };
-    const auto containerWireAccepted = [&](const String& payload) {
-      frame.clear();
-      Message::construct(frame, ContainerTopic::statefulLocalTopologyHandoff, payload);
-      auto *message = reinterpret_cast<Message *>(frame.data());
-      return validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
-             validateContainerPayloadForHub(message->topic, message->args, message->terminal());
-    };
-    String payload;
-    payload.assign("authority"_ctv);
-    suite.expect(brainWireAccepted(1, payload), "local_handoff_bidirectional_neuron_frame");
-    suite.expect(containerWireAccepted(payload), "local_handoff_bidirectional_container_frame");
-    suite.expect(!brainWireAccepted(0, payload), "local_handoff_neuron_requires_container_uuid");
-
+    Message::construct(frame, NeuronTopic::reserved78, uint128_t(1), encoded);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    const bool neuronRejected =
+        !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
     frame.clear();
-    Message::construct(frame, NeuronTopic::statefulLocalTopologyHandoff, uint128_t(1), payload, uint32_t(123));
-    auto *message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(!validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
-                 !validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
-                 "local_handoff_neuron_rejects_trailing_fields");
-    frame.clear();
-    Message::construct(frame, ContainerTopic::statefulLocalTopologyHandoff, payload, uint32_t(123));
+    Message::construct(frame, ContainerTopic::statefulLocalTopologyHandoff, encoded);
     message = reinterpret_cast<Message *>(frame.data());
-    suite.expect(!validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
-                 !validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
-                 "local_handoff_container_rejects_trailing_fields");
-    while (payload.size() < 4097) payload.append('a');
-    suite.expect(!brainWireAccepted(1, payload), "local_handoff_neuron_payload_bounded");
-    suite.expect(!containerWireAccepted(payload), "local_handoff_container_payload_bounded");
+    const bool containerRejected =
+        !ProdigyIngressValidation::validateContainerPayloadForNeuron(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateContainerPayloadForHub(message->topic, message->args, message->terminal());
+    suite.expect(neuronRejected && containerRejected, "retired_local_topology_handoff_topics_rejected");
   }
 
   {
@@ -1584,26 +1564,6 @@ int main(int argc, char **argv)
     suite.expect(mothershipRejected && neuronRejected, "retired_hot_retained_handoff_topics_rejected");
   }
 
-  {
-    ProdigyMasterAuthorityRuntimeState state = {};
-    state.generation = 3;
-    String preMarker = {}; BitseryEngine::serialize(preMarker, state);
-    ProdigyMasterAuthorityRuntimeState decoded = {};
-    String bytes = {};
-    ProdigyLocalTopologySiblingReplayMarker marker = {uint64_t(3) << 48 | 9, 701, 41, 42};
-    state.localTopologySiblingReplayMarkers.push_back(marker);
-    BitseryEngine::serialize(bytes, state);
-    suite.expect(BitseryEngine::deserializeSafe(bytes, decoded) &&
-                 decoded.localTopologySiblingReplayMarkers == state.localTopologySiblingReplayMarkers,
-                 "local_topology_sibling_replay_roundtrip");
-    state.localTopologySiblingReplayMarkers[0].targetEpoch = state.localTopologySiblingReplayMarkers[0].sourceEpoch;
-    bytes.clear(); BitseryEngine::serialize(bytes, state);
-    suite.expect(!BitseryEngine::deserializeSafe(bytes, decoded),
-                 "local_topology_sibling_replay_rejects_degenerate_epochs");
-    state.localTopologySiblingReplayMarkers.clear();
-    String withoutMarker = {}; BitseryEngine::serialize(withoutMarker, state);
-    suite.expect(withoutMarker == preMarker, "local_topology_sibling_replay_empty_sidecar_preserves_minimal_wire");
-  }
 
   {
     // Cross-cluster stateless admission and paired source retirement left;

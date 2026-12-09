@@ -43,7 +43,6 @@
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/container.inplace.update.h>
-#include <prodigy/stateful.local.topology.handoff.h>
 #include <prodigy/runtime.trace.h>
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/declared.network.policy.h>
@@ -1400,8 +1399,6 @@ public:
   };
 
   ContainerPlan plan;
-  StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffRequest;
-  uint64_t statefulLocalTopologyHandoffBrainGeneration = 0;
   uint64_t neuronScalingDimensionsMask = 0;
   uint32_t neuronMetricsCadenceMs = 0;
   TimeoutPacket *killSwitch = nullptr; // must be a pointer otherwise if they container gets destroyed the packet is also destroyed

@@ -6817,29 +6817,6 @@ public:
           Ring::queueSend(stream);
           break;
         }
-      case ContainerTopic::statefulLocalTopologyHandoff:
-        {
-          String encoded;
-          Message::extractToStringView(args, encoded);
-          StatefulLocalTopologyHandoffFrame reply;
-          NeuronBrainControlStream *stream = brain;
-          const auto& request = container->statefulLocalTopologyHandoffRequest;
-          if (args != terminal || !stream || container->pendingDestroy ||
-              !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
-              !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID) ||
-              container->statefulLocalTopologyHandoffBrainGeneration != stream->ioGeneration ||
-              !BitseryEngine::deserializeSafe(encoded, reply) || !reply.response ||
-              !prodigyStatefulLocalTopologyHandoffFrameValid(reply) ||
-              reply.containerUUID != container->plan.uuid || reply.machineUUID != this->uuid ||
-              reply.memberUUID != request.memberUUID || reply.role != request.role) break;
-          String expected, received;
-          auto requestAuthority = request.authority;
-          if (!BitseryEngine::serialize(expected, requestAuthority) ||
-              !BitseryEngine::serialize(received, reply.authority) || expected != received) break;
-          Message::construct(stream->wBuffer, NeuronTopic::statefulLocalTopologyHandoff, container->plan.uuid, encoded);
-          Ring::queueSend(stream);
-          break;
-        }
       case ContainerTopic::resourceDeltaAck:
         {
           bool accepted = false;
@@ -9048,35 +9025,6 @@ public:
               cut.shardGroup != live->second->plan.shardGroup || cut.nShardGroups != live->second->plan.nShardGroups) break;
           Message::construct(live->second->wBuffer, ContainerTopic::statefulStoreSourceCut, encoded);
           if (streamIsActive(live->second)) Ring::queueSend(live->second);
-          break;
-        }
-      case NeuronTopic::statefulLocalTopologyHandoff:
-        {
-          uint128_t containerUUID = 0;
-          String encoded;
-          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
-          Message::extractToStringView(args, encoded);
-          auto live = containers.find(containerUUID);
-          StatefulLocalTopologyHandoffFrame request;
-          NeuronBrainControlStream *stream = brain;
-          if (args != terminal || !stream ||
-              !controlPeerCurrentlyAuthorized(stream->tlsPeerUUID) ||
-              !transportPeerProjectionControlCurrent(stream, stream->ioGeneration, stream->tlsPeerUUID) ||
-              live == containers.end() || !live->second || live->second->pendingDestroy ||
-              !streamIsActive(live->second) ||
-              !BitseryEngine::deserializeSafe(encoded, request) || request.response ||
-              !prodigyStatefulLocalTopologyHandoffFrameValid(request) ||
-              request.containerUUID != containerUUID || request.machineUUID != this->uuid) break;
-          auto *container = live->second;
-          const auto& plan = container->plan;
-          const auto& authority = request.authority;
-          if (!plan.isStateful || !plan.runtimeReady || plan.config.deploymentID() != authority.deploymentID ||
-              plan.shardGroup != authority.shardGroup || plan.nShardGroups != authority.nShardGroups ||
-              !prodigyStatefulLocalTopologyHandoffPlanMayForwardRequest(plan.statefulTopology, authority, request.role)) break;
-          container->statefulLocalTopologyHandoffBrainGeneration = stream->ioGeneration;
-          container->statefulLocalTopologyHandoffRequest = std::move(request);
-          Message::construct(container->wBuffer, ContainerTopic::statefulLocalTopologyHandoff, encoded);
-          Ring::queueSend(container);
           break;
         }
       case NeuronTopic::statefulStoreProofRecovery:

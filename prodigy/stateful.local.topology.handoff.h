@@ -1,5 +1,7 @@
 #pragma once
 
+// Prodigy no longer runs the local topology handoff. Nametag still names
+// these definitions; they leave with the shared types.
 #include <algorithm>
 #include <prodigy/types.h>
 
@@ -22,27 +24,6 @@ static inline bool prodigyStatefulLocalTopologyHandoffPlanIsPriorTargetSource(
       topology.servingMode == StatefulTopologyServingMode::catchupOnly &&
       topology.bridgeMode == StatefulTopologyBridgeMode::none;
 }
-
-// HSE verifies the previous durable activation before accepting a new source fence.
-static inline bool prodigyStatefulLocalTopologyHandoffPlanMayForwardRequest(
-    const StatefulTopology& topology,
-    const StatefulLocalTopologyHandoffAuthority& authority,
-    StatefulLocalTopologyHandoffMemberRole role)
-{
-  const uint32_t expectedEpoch = role == StatefulLocalTopologyHandoffMemberRole::source
-      ? authority.sourceTopologyEpoch : authority.targetTopologyEpoch;
-  if (topology.topologyEpoch != expectedEpoch) return false;
-  if (topology.operationID == authority.operationUUID) return true;
-  return prodigyStatefulLocalTopologyHandoffPlanIsPriorTargetSource(topology, authority, role) ||
-      (role == StatefulLocalTopologyHandoffMemberRole::source &&
-      authority.phase == StatefulLocalTopologyHandoffPhase::sourceFenceRequested &&
-      topology.operationID == 0 &&
-      topology.sourceEpoch == expectedEpoch &&
-      topology.targetEpoch == expectedEpoch &&
-      topology.servingMode == StatefulTopologyServingMode::serve &&
-      topology.bridgeMode == StatefulTopologyBridgeMode::none);
-}
-
 
 static inline bool prodigyStatefulLocalTopologyHandoffCanAdvance(const StatefulLocalTopologyHandoffAuthority& previous, const StatefulLocalTopologyHandoffAuthority& next) {
   if (!prodigyStatefulLocalTopologyHandoffAuthorityValid(previous) || !prodigyStatefulLocalTopologyHandoffAuthorityValid(next) || next.previousAuthorityRevision != previous.authorityRevision || uint8_t(next.phase) != uint8_t(previous.phase) + 1) return false;
@@ -112,90 +93,4 @@ static inline bool prodigyStatefulLocalTopologyHandoffFrameValid(const StatefulL
         f.sourceFenceReceiptSHA256.empty() &&
         f.appliedFrontierSHA256 == f.authority.terminalFrontierSHA256 && f.targetStagingReceiptSHA256 == f.authority.targetStagingReceiptSHA256;
   return false;
-}
-
-static inline bool prodigyStatefulLocalTopologySourceFenceAuthority(
-    const StatefulLocalTopologyHandoffAuthority& requested,
-    Vector<StatefulLocalTopologyHandoffFrame> receipts,
-    StatefulLocalTopologyHandoffAuthority& fenced)
-{
-  fenced = {};
-  if (requested.phase != StatefulLocalTopologyHandoffPhase::sourceFenceRequested ||
-      requested.authorityRevision == UINT64_MAX || !prodigyStatefulLocalTopologyHandoffAuthorityValid(requested) ||
-      receipts.size() != prodigyStatefulLocalTopologyHandoffCohortSize) return false;
-
-  std::sort(receipts.begin(), receipts.end(), [](const auto& a, const auto& b) {
-    return a.containerUUID < b.containerUUID;
-  });
-  auto expectedAuthority = requested;
-  String authorityBytes;
-  if (!BitseryEngine::serialize(authorityBytes, expectedAuthority)) return false;
-  const auto& frontier = receipts.front().appliedFrontierSHA256;
-  String aggregate("prodigy.stateful.local-topology.source-fence-receipts.v1");
-  for (uint32_t index = 0; index < receipts.size(); ++index)
-  {
-    auto& receipt = receipts[index];
-    const auto& member = requested.members[index];
-    String observedAuthority, observedReceipt;
-    if (!receipt.response || !receipt.accepted || receipt.role != member.role ||
-        receipt.memberUUID != member.memberUUID || receipt.containerUUID != member.containerUUID ||
-        receipt.machineUUID != member.machineUUID || receipt.appliedFrontierSHA256 != frontier ||
-        !prodigyStatefulLocalTopologyHandoffFrameValid(receipt) ||
-        !BitseryEngine::serialize(observedAuthority, receipt.authority) || observedAuthority != authorityBytes ||
-        !BitseryEngine::serialize(observedReceipt, receipt)) return false;
-    aggregate.append(observedReceipt);
-  }
-
-  auto next = requested;
-  next.phase = StatefulLocalTopologyHandoffPhase::sourceFenced;
-  next.previousAuthorityRevision = requested.authorityRevision;
-  ++next.authorityRevision;
-  next.terminalFrontierSHA256 = frontier;
-  if (!prodigyComputeSHA256Hex(aggregate, next.sourceFenceReceiptSHA256) ||
-      !prodigyStatefulLocalTopologyHandoffCanAdvance(requested, next)) return false;
-  fenced = std::move(next);
-  return true;
-}
-
-// Bind each target attestation to its exact member and the durable frontier.
-static inline bool prodigyStatefulLocalTopologyTargetAuthority(
-    const StatefulLocalTopologyHandoffAuthority& current,
-    Vector<StatefulLocalTopologyHandoffFrame> receipts,
-    StatefulLocalTopologyHandoffAuthority& next)
-{
-  next = {};
-  const bool staging = current.phase == StatefulLocalTopologyHandoffPhase::sourceFenced;
-  if ((!staging && current.phase != StatefulLocalTopologyHandoffPhase::targetStaged) ||
-      current.authorityRevision == UINT64_MAX || !prodigyStatefulLocalTopologyHandoffAuthorityValid(current) ||
-      receipts.size() != prodigyStatefulLocalTopologyHandoffCohortSize) return false;
-  std::sort(receipts.begin(), receipts.end(), [](const auto& left, const auto& right) {
-    return left.containerUUID < right.containerUUID;
-  });
-  String seedProof("prodigy.stateful.local-topology.seed-receipts.v1");
-  String stageProof("prodigy.stateful.local-topology.stage-receipts.v1");
-  for (uint32_t index = 0; index < receipts.size(); ++index)
-  {
-    auto& receipt = receipts[index];
-    const auto& member = current.members[index + prodigyStatefulLocalTopologyHandoffCohortSize];
-    if (!receipt.response || !receipt.accepted || receipt.authority != current ||
-        receipt.role != member.role || receipt.memberUUID != member.memberUUID ||
-        receipt.containerUUID != member.containerUUID || receipt.machineUUID != member.machineUUID ||
-        !prodigyStatefulLocalTopologyHandoffFrameValid(receipt)) return false;
-    if (staging)
-    {
-      String encoded;
-      if (!BitseryEngine::serialize(encoded, receipt)) return false;
-      seedProof.append(receipt.seedReceiptSHA256);
-      stageProof.append(encoded);
-    }
-  }
-  auto successor = current;
-  successor.previousAuthorityRevision = current.authorityRevision;
-  ++successor.authorityRevision;
-  successor.phase = staging ? StatefulLocalTopologyHandoffPhase::targetStaged : StatefulLocalTopologyHandoffPhase::targetActivated;
-  if (staging && (!prodigyComputeSHA256Hex(seedProof, successor.seedReceiptSHA256) ||
-                  !prodigyComputeSHA256Hex(stageProof, successor.targetStagingReceiptSHA256))) return false;
-  if (!prodigyStatefulLocalTopologyHandoffCanAdvance(current, successor)) return false;
-  next = std::move(successor);
-  return true;
 }

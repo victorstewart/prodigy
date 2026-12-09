@@ -41,7 +41,6 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/container.retirement.h>
 #include <prodigy/stateful.serving.authority.h>
-#include <prodigy/stateful.local.topology.handoff.h>
 #include <prodigy/application.container.privileges.h>
 #include <prodigy/deployment.plan.admission.h>
 #include <prodigy/bundle.artifact.h>
@@ -8960,7 +8959,7 @@ public:
       transition.version = 5;
     }
     if (!prodigyValidateStatefulServingAuthorities(transition.runtimeState.statefulServingAuthorities,
-          transition.servingRuntimeStates, transition.runtimeState.generation, transition.runtimeState.localTopologySiblingReplayMarkers) ||
+          transition.servingRuntimeStates, transition.runtimeState.generation) ||
         !prodigyStatefulRetirementTombstonesWitnessed(transition.runtimeState)) return false;
     if (transportCredentialLifecycleOperationsPresent()) transition.version = 9;
     // Replication receipts bind the recovery witness. Elections compare only
@@ -9592,31 +9591,6 @@ public:
     return !recoveringPersistedNeuronInventory && pendingReplicatedContainerRuntimeStates.empty();
   }
 
-  bool useStatefulLocalTopologySiblingReplay(uint64_t deploymentID, uint64_t operationID,
-                                              uint32_t sourceEpoch, uint32_t targetEpoch) const override
-  {
-    // The serving authority is the durable operation marker. Do not infer
-    // this from an epoch pair: old operations used the same pair while their
-    // bridge slot carried traffic, and a restored/mixed Brain must retain
-    // that historical route.
-    if (!statefulServingRecoveryReady() ||
-        !operationID || !sourceEpoch || !targetEpoch || sourceEpoch == targetEpoch) return false;
-    const auto marker = std::find_if(masterAuthorityRuntimeState.localTopologySiblingReplayMarkers.begin(),
-        masterAuthorityRuntimeState.localTopologySiblingReplayMarkers.end(),
-        [=](const auto& value) { return value.deploymentID == deploymentID && value.operationID == operationID &&
-            value.sourceEpoch == sourceEpoch && value.targetEpoch == targetEpoch; });
-    if (marker == masterAuthorityRuntimeState.localTopologySiblingReplayMarkers.end()) return false;
-    const auto operation = std::find_if(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
-        masterAuthorityRuntimeState.statefulServingAuthorities.end(),
-        [&](const auto& authority) {
-          return authority.deploymentID == deploymentID && authority.operationID == operationID;
-        });
-    return operation == masterAuthorityRuntimeState.statefulServingAuthorities.end() ||
-        (operation->sourceEpoch == sourceEpoch && operation->targetEpoch == targetEpoch &&
-         (operation->phase == StatefulWorkerTopologyUpgradePhase::greenBootstrap ||
-          operation->phase == StatefulWorkerTopologyUpgradePhase::blueDraining));
-  }
-
   bool statefulServingPeersCapable(bool requiresDormantBridgeSlotNormalization = false) const
   {
     if (!statefulTopologyRetirementPeersCapable()) return false;
@@ -9630,19 +9604,6 @@ public:
           !peer->statefulServingAuthorityCapabilityAcknowledged ||
           (requiresDormantBridgeSlotNormalization && !peer->dormantBridgeSlotNormalizationCapabilityAcknowledged))
         return false;
-    }
-    return true;
-  }
-
-  bool localTopologySiblingReplayPeersCapable() const
-  {
-    if (!statefulServingPeersCapable()) return false;
-    ClusterTopology topology = {};
-    if (!loadAuthoritativeClusterTopology(topology)) return false;
-    for (const ClusterMachine& member : topology.machines) {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      const BrainView *peer = brainPeerForTopologyMember(member);
-      if (!peer || !peer->localTopologyHandoffCapabilityAcknowledged) return false;
     }
     return true;
   }
@@ -10224,7 +10185,7 @@ public:
     authority.replacementContainerUUID = Random::generateNumberWithNBits<128, uint128_t>();
     if (!authority.replacementContainerUUID || containers.contains(authority.replacementContainerUUID)) return;
     Vector<BrainReplicatedContainerRuntimeState> empty;
-    if (prodigyValidateStatefulServingAuthority(authority, empty, authority.revision, masterAuthorityRuntimeState.localTopologySiblingReplayMarkers))
+    if (prodigyValidateStatefulServingAuthority(authority, empty, authority.revision))
       (void)commitStatefulServingDecision(std::move(authority), std::move(empty));
   }
 
@@ -10338,279 +10299,6 @@ public:
     Ring::queueSend(&container->machine->neuron);
     return response;
   }
-
-  ContainerView *currentLocalTopologyHandoffMember(const StatefulLocalTopologyHandoffAuthority& authority,
-                                                        const StatefulLocalTopologyHandoffMember& member) const
-  {
-    const auto found = containers.find(member.containerUUID);
-    if (found == containers.end() || !found->second) return nullptr;
-    auto *container = found->second;
-    const bool source = member.role == StatefulLocalTopologyHandoffMemberRole::source;
-    if (!container->machine || container->machine->uuid != member.machineUUID ||
-        container->deploymentID != authority.deploymentID || container->shardGroup != authority.shardGroup ||
-        container->explicitStatefulTopology.topologyEpoch != member.topologyEpoch ||
-        (source ? (container->state != ContainerState::healthy || !container->runtimeReady)
-                : !statefulReseedBootstrapRuntimeReady(container)) ||
-        !neuronControlStreamActive(container->machine)) return nullptr;
-    return container;
-  }
-
-  bool localTopologyHandoffReceiptCurrent(const ContainerView& container,
-                                          const StatefulLocalTopologyHandoffAuthority& authority) const
-  {
-    const auto& reply = container.statefulLocalTopologyHandoffReceipt;
-    return container.machine &&
-        container.statefulLocalTopologyHandoffIOGeneration == container.machine->neuron.ioGeneration &&
-        container.statefulLocalTopologyHandoffAuthorityGeneration == masterAuthorityRuntimeState.generation &&
-        container.statefulLocalTopologyHandoffCrashCount == container.nCrashes &&
-        reply.response && reply.accepted && reply.authority == authority &&
-        prodigyStatefulLocalTopologyHandoffFrameValid(reply);
-  }
-
-  bool localTopologyHandoffActivationObserved(const StatefulLocalTopologyHandoffAuthority& authority) const
-  {
-    if (authority.phase != StatefulLocalTopologyHandoffPhase::targetActivated ||
-        !masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers()) return false;
-    for (const auto& member : authority.members)
-    {
-      if (member.role != StatefulLocalTopologyHandoffMemberRole::target) continue;
-      const auto *container = currentLocalTopologyHandoffMember(authority, member);
-      if (!container || !localTopologyHandoffReceiptCurrent(*container, authority)) return false;
-    }
-    return true;
-  }
-
-  bool localTopologyTargetCohortActivated(uint64_t deploymentID, uint64_t operationID, uint32_t group,
-                                          uint32_t sourceEpoch, uint32_t targetEpoch) const override
-  {
-    const auto& handoffs = masterAuthorityRuntimeState.statefulLocalTopologyHandoffs;
-    return std::any_of(handoffs.begin(), handoffs.end(), [&](const auto& handoff) {
-      return handoff.deploymentID == deploymentID && handoff.operationUUID == operationID &&
-          handoff.shardGroup == group && handoff.sourceTopologyEpoch == sourceEpoch &&
-          handoff.targetTopologyEpoch == targetEpoch && localTopologyHandoffActivationObserved(handoff);
-    });
-  }
-
-  void dispatchStatefulLocalTopologyHandoff(const StatefulLocalTopologyHandoffAuthority& authority,
-                                          const StatefulLocalTopologyHandoffMember& member, ContainerView& container)
-  {
-    StatefulLocalTopologyHandoffFrame request = {};
-    request.authority = authority; request.role = member.role;
-    request.memberUUID = member.memberUUID; request.containerUUID = member.containerUUID; request.machineUUID = member.machineUUID;
-    String encoded;
-    if (!prodigyStatefulLocalTopologyHandoffFrameValid(request) || !BitseryEngine::serialize(encoded, request)) return;
-    container.statefulLocalTopologyHandoffRequest = request;
-    container.statefulLocalTopologyHandoffReceipt = {};
-    container.statefulLocalTopologyHandoffIOGeneration = container.machine->neuron.ioGeneration;
-    container.statefulLocalTopologyHandoffAuthorityGeneration = masterAuthorityRuntimeState.generation;
-    container.statefulLocalTopologyHandoffCrashCount = container.nCrashes;
-    Message::construct(container.machine->neuron.wBuffer, NeuronTopic::statefulLocalTopologyHandoff, container.uuid, encoded);
-    Ring::queueSend(&container.machine->neuron);
-  }
-
-  bool localTopologySeedEvidenceCurrent(ContainerView& target, const ProdigyStatefulStoreReceipt& receipt)
-  {
-    if (!target.machine || !neuronControlStreamActive(target.machine) ||
-        !statefulReseedBootstrapRuntimeReady(&target) ||
-        receipt.protocolVersion != ProdigyStatefulStoreReceipt::localHandoffSeedVersion ||
-        receipt.localContainerUUID != target.uuid || receipt.localClusterUUID != brainConfig.clusterUUID ||
-        receipt.deploymentID != target.deploymentID || receipt.shardGroup != target.shardGroup ||
-        receipt.operationUUID != target.explicitStatefulTopology.operationID ||
-        receipt.retainUntilMilliseconds <= Time::now<TimeResolution::ms>() ||
-        target.explicitStatefulTopology.servingMode != StatefulTopologyServingMode::catchupOnly ||
-        target.explicitStatefulTopology.bridgeMode != StatefulTopologyBridgeMode::none ||
-        target.explicitStatefulTopology.topologyEpoch != target.explicitStatefulTopology.targetEpoch) return false;
-    const auto binding = std::find_if(statefulStoreSeedAuthorityCaches.begin(), statefulStoreSeedAuthorityCaches.end(),
-        [&](const auto& entry) { return entry.authority.targetContainerUUID == target.uuid; });
-    return binding != statefulStoreSeedAuthorityCaches.end() && binding->authorityEpoch == masterAuthorityEpoch &&
-        binding->neuronMachineUUID == target.machine->uuid && binding->neuronIOGeneration == target.machine->neuron.ioGeneration &&
-        prodigyStatefulStoreReceiptMatchesSourceCutAuthority(receipt, binding->authority, true) &&
-        localStatefulStoreReceiptPairingCurrent(binding->authority, receipt);
-  }
-
-
-  bool driveLocalTopologySeeds(const ProdigyStatefulServingAuthority& serving, uint32_t group)
-  {
-    auto owner = deployments.find(serving.deploymentID);
-    if (owner == deployments.end() || !owner->second || serving.phase != StatefulWorkerTopologyUpgradePhase::greenBootstrap || !serving.operationID || group >= owner->second->nShardGroups) return false;
-    const ProdigyStatefulServingAuthorityMember *donor = nullptr;
-    uint32_t sources = 0;
-    Vector<const ProdigyStatefulServingAuthorityMember *> targets;
-    for (const auto& member : serving.members) {
-      if (member.shardGroup != group) continue;
-      if (member.isSource) { ++sources; if (!donor || member.containerUUID < donor->containerUUID) donor = &member; }
-      else targets.push_back(&member);
-    }
-    if (!donor || sources != prodigyStatefulLocalTopologyHandoffCohortSize || targets.size() != prodigyStatefulLocalTopologyHandoffCohortSize) return false;
-    auto source = containers.find(donor->containerUUID);
-    if (source == containers.end() || !source->second || !source->second->machine || source->second->machine->uuid != donor->machineUUID ||
-        source->second->state != ContainerState::healthy || !source->second->runtimeReady ||
-        source->second->explicitStatefulTopology.operationID != serving.operationID ||
-        source->second->explicitStatefulTopology.topologyEpoch != serving.sourceEpoch) return false;
-    for (const auto *member : targets) {
-      auto live = containers.find(member->containerUUID);
-      if (live == containers.end() || !statefulReseedBootstrapRuntimeReady(live->second) ||
-          !live->second->machine || live->second->machine->uuid != member->machineUUID ||
-          !neuronControlStreamActive(live->second->machine)) return false;
-    }
-
-    ProdigyStatefulStoreSourceCut request = {};
-    request.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion;
-    request.operationUUID = serving.operationID; request.requestUUID = serving.operationID;
-    request.sourceClusterUUID = brainConfig.clusterUUID; request.sourceDeploymentID = serving.deploymentID;
-    request.sourceContainerUUID = donor->containerUUID; request.applicationID = serving.applicationID;
-    request.storeKind = (serving.applicationID == MeshRegistry::Hot::applicationID || serving.applicationID == MeshRegistry::Cold::applicationID) ? DeploymentIdentityStoreKind::kv : DeploymentIdentityStoreKind::graph;
-    request.shardGroup = group; request.nShardGroups = owner->second->nShardGroups;
-    request.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 300000;
-    auto prior = statefulSourceCuts.find(donor->containerUUID);
-    if (prior != statefulSourceCuts.end() && prior->second.challenge.operationUUID == request.operationUUID && prior->second.challenge.requestUUID == request.requestUUID) request = prior->second.challenge;
-    auto cut = statefulSourceCutOperation(request);
-    if (!cut.response || !cut.ready || cut.released || !prodigyStatefulStoreSourceCutValid(cut)) return false;
-    for (const auto *targetMember : targets) {
-      auto target = containers.find(targetMember->containerUUID);
-      if (target == containers.end() || !target->second ||
-          target->second->explicitStatefulTopology.operationID != serving.operationID ||
-          target->second->explicitStatefulTopology.topologyEpoch != serving.targetEpoch ||
-          target->second->explicitStatefulTopology.servingMode != StatefulTopologyServingMode::catchupOnly ||
-          target->second->explicitStatefulTopology.bridgeMode != StatefulTopologyBridgeMode::none) return false;
-      const auto cached = std::find_if(statefulStoreSeedAuthorityCaches.begin(), statefulStoreSeedAuthorityCaches.end(), [&](const auto& entry) { return entry.authority.targetContainerUUID == targetMember->containerUUID; });
-      if (cached != statefulStoreSeedAuthorityCaches.end() && target->second->machine &&
-          cached->authorityEpoch == masterAuthorityEpoch && cached->neuronMachineUUID == target->second->machine->uuid &&
-          cached->neuronIOGeneration == target->second->machine->neuron.ioGeneration &&
-          cached->qualificationCrashCount == target->second->nCrashes && cached->authority.operationUUID == serving.operationID && cached->authority.cutUUID == cut.cutUUID && cached->authority.retainUntilMilliseconds > Time::now<TimeResolution::ms>()) continue;
-      ProdigyStatefulStoreSeedAuthority authority = {};
-      authority.protocolVersion = ProdigyStatefulStoreSeedAuthority::donorPoolVersion;
-      authority.authorityGeneration = authority.seedGeneration = cut.cutGeneration;
-      authority.operationUUID = serving.operationID; authority.applicationID = serving.applicationID; authority.storeKind = request.storeKind;
-      authority.shardGroup = group; authority.nShardGroups = request.nShardGroups; authority.targetClusterUUID = brainConfig.clusterUUID;
-      authority.targetDeploymentID = serving.deploymentID; authority.targetContainerUUID = targetMember->containerUUID;
-      authority.sourceClusterUUID = brainConfig.clusterUUID; authority.sourceDeploymentID = serving.deploymentID; authority.sourceContainerUUID = donor->containerUUID;
-      authority.fixtureSHA256 = cut.manifestSHA256; authority.sourceContentWatermarkSHA256 = cut.contentSHA256; authority.sourceCatchupWatermarkSHA256 = cut.headsSHA256;
-      authority.sourceBaselineOperationUUID = serving.operationID; authority.sourceRequestUUID = cut.requestUUID; authority.sourceMemberRequestUUID = cut.memberRequestUUID;
-      authority.cutUUID = cut.cutUUID; authority.cutGeneration = cut.cutGeneration; authority.retainUntilMilliseconds = cut.retainUntilMilliseconds; authority.manifestSHA256 = cut.manifestSHA256;
-      ProdigyStatefulStoreSeedCandidateAuthorization candidate = {};
-      candidate.sourceClusterUUID = authority.sourceClusterUUID; candidate.sourceDeploymentID = authority.sourceDeploymentID; candidate.sourceContainerUUID = authority.sourceContainerUUID;
-      candidate.sourceRequestUUID = authority.sourceRequestUUID; candidate.sourceMemberRequestUUID = authority.sourceMemberRequestUUID; candidate.cutUUID = authority.cutUUID; candidate.cutGeneration = authority.cutGeneration;
-      ProdigyStatefulStoreSeedAuthority local = authority; local.protocolVersion = ProdigyStatefulStoreSeedAuthority::localSourceCutVersion; local.candidateAuthorizations.clear(); local.manifestSHA256.clear();
-      if (!establishLocalStatefulSeedPairing(local, candidate.pairingID)) return false;
-      authority.candidateAuthorizations.push_back(candidate);
-      if (!applyStatefulStoreSeedAuthority(authority)) return false;
-    }
-    return true;
-  }
-
-  bool admitStatefulLocalTopologyHandoff(const ProdigyStatefulServingAuthority& serving, uint32_t group)
-  {
-    auto owner = deployments.find(serving.deploymentID);
-    if (owner == deployments.end() || !owner->second || serving.phase != StatefulWorkerTopologyUpgradePhase::greenBootstrap ||
-        !serving.operationID || group >= owner->second->nShardGroups) return false;
-    auto& handoffs = masterAuthorityRuntimeState.statefulLocalTopologyHandoffs;
-    auto key = std::pair(serving.deploymentID, group);
-    auto insertAt = std::lower_bound(handoffs.begin(), handoffs.end(), key, [](const auto& row, const auto& scope) {
-      return std::pair(row.deploymentID, row.shardGroup) < scope;
-    });
-    if (insertAt != handoffs.end() && std::pair(insertAt->deploymentID, insertAt->shardGroup) == key) return false;
-
-    StatefulLocalTopologyHandoffAuthority handoff;
-    handoff.operationUUID = serving.operationID;
-    handoff.authorityRevision = 1;
-    handoff.deploymentID = serving.deploymentID;
-    handoff.shardGroup = group;
-    handoff.nShardGroups = owner->second->nShardGroups;
-    handoff.sourceTopologyEpoch = serving.sourceEpoch;
-    handoff.targetTopologyEpoch = serving.targetEpoch;
-    String frontier;
-    for (const auto& value : serving.members) {
-      if (value.shardGroup != group) continue;
-      StatefulLocalTopologyHandoffMember member;
-      member.role = value.isSource ? StatefulLocalTopologyHandoffMemberRole::source : StatefulLocalTopologyHandoffMemberRole::target;
-      member.memberUUID = member.containerUUID = value.containerUUID;
-      member.machineUUID = value.machineUUID;
-      member.topologyEpoch = value.isSource ? serving.sourceEpoch : serving.targetEpoch;
-      auto *live = currentLocalTopologyHandoffMember(handoff, member);
-      if (!live) return false;
-      if (!value.isSource) {
-        const auto& receipt = live->localTopologySeedReceipt;
-        if (value.advertiseClient || receipt.state != ProdigyStatefulStoreReceiptState::active ||
-            live->localTopologySeedMasterEpoch != masterAuthorityEpoch || live->localTopologySeedCrashCount != live->nCrashes ||
-            live->localTopologySeedIOGeneration != live->machine->neuron.ioGeneration ||
-            live->localTopologySeedTargetEpoch != serving.targetEpoch || !localTopologySeedEvidenceCurrent(*live, receipt) ||
-            !std::any_of(serving.members.begin(), serving.members.end(), [&](const auto& donor) {
-              return donor.isSource && donor.shardGroup == group && donor.containerUUID == receipt.seededFromContainerUUID;
-            })) return false;
-        if (!handoff.seedJobUUID) {
-          handoff.seedJobUUID = receipt.seedJobUUID;
-          handoff.seedManifestSHA256 = receipt.seedManifestSHA256;
-          frontier = receipt.terminalFrontierSHA256;
-        } else if (handoff.seedJobUUID != receipt.seedJobUUID || handoff.seedManifestSHA256 != receipt.seedManifestSHA256 ||
-                   frontier != receipt.terminalFrontierSHA256) return false;
-      }
-      handoff.members.push_back(member);
-    }
-    std::sort(handoff.members.begin(), handoff.members.end(), [](const auto& left, const auto& right) {
-      return std::pair(left.role, left.containerUUID) < std::pair(right.role, right.containerUUID);
-    });
-    if (!prodigyStatefulLocalTopologyHandoffAuthorityValid(handoff)) return false;
-    handoffs.insert(insertAt, std::move(handoff));
-    commitMasterAuthorityStateChangeAsync({});
-    return true;
-  }
-
-  void reconcileStatefulLocalTopologyHandoffs(void)
-  {
-    auto& authorities = masterAuthorityRuntimeState.statefulLocalTopologyHandoffs;
-    if (!weAreMaster || masterAuthorityPersistencePending ||
-        !statefulServingRecoveryReady() || !statefulServingPeersCapable() ||
-        !masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers()) return;
-    ClusterTopology topology;
-    if (!loadAuthoritativeClusterTopology(topology)) return;
-    for (const auto& machine : topology.machines)
-    {
-      if (!machine.isBrain || clusterMachineMatchesThisBrain(machine)) continue;
-      const auto *peer = brainPeerForTopologyMember(machine);
-      if (!peer || !peer->localTopologyHandoffCapabilityAcknowledged) return;
-    }
-    for (const auto& serving : masterAuthorityRuntimeState.statefulServingAuthorities) {
-      if (serving.phase != StatefulWorkerTopologyUpgradePhase::greenBootstrap) continue;
-      if (!useStatefulLocalTopologySiblingReplay(serving.deploymentID, serving.operationID, serving.sourceEpoch, serving.targetEpoch)) continue;
-      uint32_t previousGroup = UINT32_MAX;
-      for (const auto& member : serving.members) {
-        if (member.isSource || member.shardGroup == previousGroup) continue;
-        previousGroup = member.shardGroup;
-        (void)driveLocalTopologySeeds(serving, member.shardGroup);
-        if (admitStatefulLocalTopologyHandoff(serving, member.shardGroup)) return;
-      }
-    }
-    for (auto& authority : authorities)
-    {
-      if (!prodigyStatefulLocalTopologyHandoffAuthorityValid(authority)) continue;
-      const bool fencing = authority.phase == StatefulLocalTopologyHandoffPhase::sourceFenceRequested;
-      const uint32_t begin = fencing ? 0 : prodigyStatefulLocalTopologyHandoffCohortSize;
-      std::array<ContainerView *, prodigyStatefulLocalTopologyHandoffCohortSize> cohort = {};
-      for (uint32_t index = 0; index < cohort.size(); ++index)
-        cohort[index] = currentLocalTopologyHandoffMember(authority, authority.members[begin + index]);
-      if (std::any_of(cohort.begin(), cohort.end(), [](const auto *member) { return !member; })) continue;
-
-      Vector<StatefulLocalTopologyHandoffFrame> receipts;
-      for (uint32_t index = 0; index < cohort.size(); ++index)
-      {
-        auto& container = *cohort[index];
-        if (localTopologyHandoffReceiptCurrent(container, authority))
-          receipts.push_back(container.statefulLocalTopologyHandoffReceipt);
-        else
-          dispatchStatefulLocalTopologyHandoff(authority, authority.members[begin + index], container);
-      }
-      if (receipts.size() != cohort.size() || authority.phase == StatefulLocalTopologyHandoffPhase::targetActivated) continue;
-      StatefulLocalTopologyHandoffAuthority next;
-      const bool advanced = fencing ? prodigyStatefulLocalTopologySourceFenceAuthority(authority, std::move(receipts), next)
-                                    : prodigyStatefulLocalTopologyTargetAuthority(authority, std::move(receipts), next);
-      if (!advanced) continue;
-      authority = std::move(next);
-      commitMasterAuthorityStateChangeAsync({});
-      return;
-    }
-  }
-
 
   bool refreshStatefulServingMachineCapacity(const Vector<Machine *>& affected) override
   {
@@ -10744,7 +10432,7 @@ public:
       states.push_back(std::move(state));
     }
     if (states.size() != next.members.size() ||
-        !prodigyValidateStatefulServingAuthority(next, states, next.revision, masterAuthorityRuntimeState.localTopologySiblingReplayMarkers))
+        !prodigyValidateStatefulServingAuthority(next, states, next.revision))
       return StatefulServingResourceAdjustmentAdmission::rejected;
     // commitStatefulServingDecision retains the exact target package and its
     // existing async retry; return pending until its normal durable peer ACK.
@@ -10784,39 +10472,7 @@ public:
       if (!captureReplicatedContainerRuntimeState(container, state)) return false;
       states.push_back(std::move(state));
     }
-    bool insertedNativeSiblingMarker = false;
-    ProdigyLocalTopologySiblingReplayMarker nativeSiblingMarker = {};
-    if (phase == StatefulWorkerTopologyUpgradePhase::greenBootstrap &&
-        (deployment->plan.config.applicationID == 3 || deployment->plan.config.applicationID == 4) &&
-        deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters &&
-        localTopologySiblingReplayPeersCapable())
-    {
-      ProdigyLocalTopologySiblingReplayMarker marker = {deploymentID, deployment->statefulWorkerTopologyUpgradeOperationID,
-          deployment->statefulWorkerTopologyUpgradeSourceEpoch, deployment->statefulWorkerTopologyUpgradeTargetEpoch};
-      auto& markers = masterAuthorityRuntimeState.localTopologySiblingReplayMarkers;
-      auto at = std::lower_bound(markers.begin(), markers.end(), marker, [](const auto& left, const auto& right) {
-        return std::tie(left.deploymentID, left.operationID) < std::tie(right.deploymentID, right.operationID);
-      });
-      const bool recorded = at != markers.end() && at->deploymentID == marker.deploymentID && at->operationID == marker.operationID;
-      if (recorded && *at != marker) return false;
-      const auto& decisions = masterAuthorityRuntimeState.statefulServingAuthorities;
-      const bool alreadyAdmitted = std::any_of(decisions.begin(), decisions.end(), [&](const auto& authority) {
-        return authority.deploymentID == deploymentID && authority.operationID == marker.operationID;
-      });
-      // A historical operation without the sidecar keeps its original bridge
-      // even if the final old Brain was upgraded while its green cohort ran.
-      if (!recorded && !alreadyAdmitted) {
-        markers.insert(at, marker);
-        insertedNativeSiblingMarker = true;
-        nativeSiblingMarker = marker;
-      }
-    }
-    auto discardTentativeNativeSiblingMarker = [&]() {
-      if (!insertedNativeSiblingMarker) return;
-      auto& markers = masterAuthorityRuntimeState.localTopologySiblingReplayMarkers;
-      std::erase(markers, nativeSiblingMarker);
-    };
-    if (!deployment->projectStatefulServingPlans(phase, states)) { discardTentativeNativeSiblingMarker(); return false; }
+    if (!deployment->projectStatefulServingPlans(phase, states)) return false;
     ProdigyStatefulServingAuthority authority = {};
     authority.deploymentID = deploymentID;
     authority.applicationID = deployment->plan.config.applicationID;
@@ -10837,7 +10493,7 @@ public:
                         state.plan.statefulTopology.topologyEpoch == authority.sourceEpoch;
       member.advertiseClient = state.plan.advertisements.contains(state.plan.statefulMeshRoles.client);
       if (!member.isSource) authority.targetConfig = state.plan.config;
-      if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) { discardTentativeNativeSiblingMarker(); return false; }
+      if (!prodigyStatefulServingRuntimeDigest(state, member.planSHA256)) return false;
       authority.members.push_back(std::move(member));
     }
     std::sort(authority.members.begin(), authority.members.end(), [](const auto& lhs, const auto& rhs) {
@@ -10845,51 +10501,14 @@ public:
       if (lhs.isSource != rhs.isSource) return lhs.isSource < rhs.isSource;
       return lhs.containerUUID < rhs.containerUUID;
     });
-    if (!prodigyValidateStatefulServingAuthority(authority, states, authority.revision, masterAuthorityRuntimeState.localTopologySiblingReplayMarkers)) {
-      discardTentativeNativeSiblingMarker();
-      return false;
-    }
-    bool submitted = false;
-    const bool ready = commitStatefulServingDecision(std::move(authority), std::move(states), &submitted);
-    if (!submitted) discardTentativeNativeSiblingMarker();
-    return ready;
+    if (!prodigyValidateStatefulServingAuthority(authority, states, authority.revision)) return false;
+    return commitStatefulServingDecision(std::move(authority), std::move(states));
   }
 
   bool commitStatefulServingDecision(ProdigyStatefulServingAuthority authority,
-                                     Vector<BrainReplicatedContainerRuntimeState> states, bool *submitted = nullptr)
+                                     Vector<BrainReplicatedContainerRuntimeState> states)
   {
-    if (!prodigyValidateStatefulServingAuthority(authority, states, authority.revision, masterAuthorityRuntimeState.localTopologySiblingReplayMarkers)) return false;
-    auto& handoffs = masterAuthorityRuntimeState.statefulLocalTopologyHandoffs;
-    bool replacementMaterialized = !states.empty();
-    for (const auto& runtime : states)
-    {
-      const auto& plan = runtime.plan;
-      const auto handoff = std::find_if(handoffs.begin(), handoffs.end(), [&](const auto& value) {
-        return value.deploymentID == authority.deploymentID && value.shardGroup == plan.shardGroup;
-      });
-      if (handoff != handoffs.end() && (handoff->operationUUID != authority.operationID ||
-          handoff->sourceTopologyEpoch != authority.sourceEpoch || handoff->targetTopologyEpoch != authority.targetEpoch))
-        return false;
-      if (handoff == handoffs.end())
-      {
-        const bool native = useStatefulLocalTopologySiblingReplay(authority.deploymentID, authority.operationID,
-            authority.sourceEpoch, authority.targetEpoch);
-        const uint64_t client = plan.statefulMeshRoles.client;
-        if (native && client && plan.advertisements.contains(client) &&
-            plan.statefulTopology.topologyEpoch == authority.targetEpoch) return false;
-        replacementMaterialized = false;
-        continue;
-      }
-      const bool activated = plan.statefulTopology.topologyEpoch == handoff->targetTopologyEpoch &&
-          localTopologyHandoffActivationObserved(*handoff);
-      const bool sourceBeforeFence = handoff->phase == StatefulLocalTopologyHandoffPhase::sourceFenceRequested &&
-          plan.statefulTopology.topologyEpoch == handoff->sourceTopologyEpoch;
-      const uint64_t client = plan.statefulMeshRoles.client;
-      if (client && plan.advertisements.contains(client) && !activated && !sourceBeforeFence) return false;
-      replacementMaterialized &= activated;
-    }
-    if (replacementMaterialized && statefulServingPeersCapable(true) &&
-        !prodigyNormalizeSteadyStatefulBridgeSlots(authority, states, true, true, true)) return false;
+    if (!prodigyValidateStatefulServingAuthority(authority, states, authority.revision)) return false;
     auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
     const uint64_t deploymentID = authority.deploymentID;
     const bool memberRepair = authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
@@ -10901,14 +10520,6 @@ public:
       if (previous.deploymentID != deploymentID || previous.phase != StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) continue;
       if (!prodigyStatefulServingAuthoritySameScope(previous, authority) &&
           (!memberRepair || previous.allMastersSeedBootstrap.shardGroup == shardGroup)) return false;
-    }
-    // Release a completed shard handoff in the same durable package as its
-    // steady targets. Unacknowledged, unrelated and partially staged rows stay fenced.
-    if (replacementMaterialized && authority.phase == StatefulWorkerTopologyUpgradePhase::none) {
-      std::erase_if(handoffs, [&](const auto& row) { return prodigyStatefulServingCompletesHandoff(authority, row); });
-      std::erase(masterAuthorityRuntimeState.localTopologySiblingReplayMarkers,
-          ProdigyLocalTopologySiblingReplayMarker{authority.deploymentID, authority.operationID,
-              authority.sourceEpoch, authority.targetEpoch});
     }
     auto existing = std::find_if(authorities.begin(), authorities.end(),
         [&](const auto& value) { return prodigyStatefulServingAuthoritySameScope(value, authority); });
@@ -10928,7 +10539,6 @@ public:
         [](const auto& lhs, const auto& rhs) { return lhs.plan.uuid < rhs.plan.uuid; });
     // This existing owner persists the exact package and replicates its digest.
     // No live declaration or retirement changes before its durable peer ACKs.
-    if (submitted) *submitted = true;
     commitMasterAuthorityStateChangeAsync({});
     return false;
   }
@@ -10987,7 +10597,7 @@ public:
       for (const auto& saved : statefulServingRuntimeStates)
         if (saved.plan.config.deploymentID() == launchPlan.config.deploymentID() && saved.plan.shardGroup == launchPlan.shardGroup) states.push_back(saved);
       states.push_back(std::move(admitted));
-      if (!prodigyValidateStatefulServingAuthority(next, states, next.revision, masterAuthorityRuntimeState.localTopologySiblingReplayMarkers)) return StatefulServingLaunchAdmission::rejected;
+      if (!prodigyValidateStatefulServingAuthority(next, states, next.revision)) return StatefulServingLaunchAdmission::rejected;
       (void)commitStatefulServingDecision(std::move(next), std::move(states));
       return StatefulServingLaunchAdmission::pending;
     }
@@ -11008,10 +10618,7 @@ public:
         launchPlan.statefulTopology.topologyEpoch != current->targetEpoch ||
         launchPlan.statefulTopology.operationID != current->operationID ||
         launchPlan.statefulTopology.servingMode != StatefulTopologyServingMode::catchupOnly ||
-        launchPlan.statefulTopology.bridgeMode !=
-            (useStatefulLocalTopologySiblingReplay(current->deploymentID, current->operationID,
-                current->sourceEpoch, current->targetEpoch)
-                ? StatefulTopologyBridgeMode::none : StatefulTopologyBridgeMode::sourceToTarget) ||
+        launchPlan.statefulTopology.bridgeMode != StatefulTopologyBridgeMode::sourceToTarget ||
         launchPlan.advertisements.contains(launchPlan.statefulMeshRoles.client) ||
         prodigyStatefulServingApplicationConfigEqual(launchPlan.config, current->targetConfig) == false)
       return StatefulServingLaunchAdmission::rejected;
@@ -11066,7 +10673,7 @@ public:
     for (const auto& state : statefulServingRuntimeStates)
       if (state.plan.config.deploymentID() == authority.deploymentID) states.push_back(state);
     states.push_back(std::move(admitted));
-    if (!prodigyValidateStatefulServingAuthority(authority, states, authority.revision, masterAuthorityRuntimeState.localTopologySiblingReplayMarkers))
+    if (!prodigyValidateStatefulServingAuthority(authority, states, authority.revision))
       return StatefulServingLaunchAdmission::rejected;
     (void)commitStatefulServingDecision(std::move(authority), std::move(states));
     return StatefulServingLaunchAdmission::pending;
@@ -11104,8 +10711,7 @@ public:
     }
     const auto client = StatefulMeshRoles::forShardGroup(deployment->plan.stateful, authority.applicationID, shardGroup).client;
     if (!prodigyStatefulServingSelectClient(authority, states, shardGroup, selected->uuid, client,
-        selected->getRandomAdvertisementPort(),
-        masterAuthorityRuntimeState.localTopologySiblingReplayMarkers)) return false;
+        selected->getRandomAdvertisementPort())) return false;
     return commitStatefulServingDecision(std::move(authority), std::move(states));
   }
 
@@ -11790,7 +11396,7 @@ public:
             package.servingRuntimeStates,
             brainConfig.datacenterFragment)) return false;
     if (!prodigyValidateStatefulServingAuthorities(restoredRuntimeState.statefulServingAuthorities,
-          package.servingRuntimeStates, restoredRuntimeState.generation, restoredRuntimeState.localTopologySiblingReplayMarkers) ||
+          package.servingRuntimeStates, restoredRuntimeState.generation) ||
         !prodigyStatefulRetirementTombstonesWitnessed(restoredRuntimeState)) return false;
     ProdigyMachineRetirementJournal retirementJournal = {};
     if (decodeMachineRetirementJournal(restoredRuntimeState, retirementJournal) == false)
@@ -12488,7 +12094,7 @@ public:
             incoming.servingRuntimeStates,
             incoming.brainConfig.datacenterFragment) ||
         !prodigyValidateStatefulServingAuthorities(incoming.runtimeState.statefulServingAuthorities,
-              incoming.servingRuntimeStates, incoming.runtimeState.generation, incoming.runtimeState.localTopologySiblingReplayMarkers) ||
+              incoming.servingRuntimeStates, incoming.runtimeState.generation) ||
         !prodigyStatefulRetirementTombstonesWitnessed(incoming.runtimeState) ||
         validatePendingElasticAddressOperations(incoming.runtimeState, &incoming.brainConfig) == false ||
         elasticAddressSagaFencesRuntimeEnvironment(incoming.brainConfig.runtimeEnvironment) ||
@@ -21948,7 +21554,6 @@ public:
     // suppresses duplicate authority work without starving it behind this tick.
     retryPendingPeerMasterElectionPersistence();
     retryMasterAuthorityRuntimeStatePersistence();
-    reconcileStatefulLocalTopologyHandoffs();
     for (auto it = pendingReplacementTCPRetirements.begin(); it != pendingReplacementTCPRetirements.end();)
     {
       const auto live = containers.find(*it);
@@ -38411,22 +38016,9 @@ public:
     auto container = containers.find(receipt.localContainerUUID);
     if (container == containers.end() || !container->second || container->second->machine != neuron->machine ||
         container->second->deploymentID != receipt.deploymentID || !container->second->isStateful) return;
-    if (receipt.protocolVersion == ProdigyStatefulStoreReceipt::localHandoffSeedVersion) {
-      auto& target = *container->second;
-      if (receipt.state == ProdigyStatefulStoreReceiptState::withdrawn) {
-        auto withdrawn = target.localTopologySeedReceipt;
-        withdrawn.state = receipt.state;
-        withdrawn.siblingSessionHealthy = false;
-        if (withdrawn == receipt) target.localTopologySeedReceipt = {.protocolVersion = 0};
-      } else if (localTopologySeedEvidenceCurrent(target, receipt)) {
-        target.localTopologySeedReceipt = receipt;
-        target.localTopologySeedMasterEpoch = masterAuthorityEpoch;
-        target.localTopologySeedIOGeneration = neuron->ioGeneration;
-        target.localTopologySeedCrashCount = target.nCrashes;
-        target.localTopologySeedTargetEpoch = target.explicitStatefulTopology.topologyEpoch;
-      }
-      return;
-    }
+    // Local topology handoff seed receipts belonged to the retired native
+    // sibling replay; nothing consumes them.
+    if (receipt.protocolVersion == ProdigyStatefulStoreReceipt::localHandoffSeedVersion) return;
     const uint16_t applicationID = container->second->applicationID;
     const DeploymentIdentityStoreKind expected =
         (applicationID == MeshRegistry::Hot::applicationID || applicationID == MeshRegistry::Cold::applicationID)
@@ -42828,8 +42420,7 @@ public:
   static uint64_t prodigyBrainSupportedCapabilities(const BrainView *bv)
   {
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
-        ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
-        ProdigyLocalTopologyHandoffCapability;
+        ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
@@ -43515,7 +43106,6 @@ public:
           bv->containerRetirementCapabilityAcknowledged = false;
           bv->statefulServingAuthorityCapabilityAcknowledged = false;
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
-          bv->localTopologyHandoffCapabilityAcknowledged = false;
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
@@ -44254,7 +43844,6 @@ public:
               bv->version < ProdigyBrainUpgradeCapabilityProtocolMinimumVersion) break;
           uint64_t capabilities = 0;
           Message::extractArg<ArgumentNature::fixed>(args, capabilities);
-          bv->localTopologyHandoffCapabilityAcknowledged = false;
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
@@ -44268,8 +43857,6 @@ public:
             bv->statefulServingAuthorityCapabilityAcknowledged = (capabilities & uint64_t(4)) != 0;
             bv->dormantBridgeSlotNormalizationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyDormantBridgeSlotNormalizationCapability) != 0;
-            bv->localTopologyHandoffCapabilityAcknowledged =
-                bv->transportAEGISEnabled() && (capabilities & ProdigyLocalTopologyHandoffCapability) != 0;
             bv->memberSeedBootstrapCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyMemberSeedBootstrapCapability) != 0;
             bv->transportCredentialLifecycleCapabilityAcknowledged =
@@ -55971,31 +55558,6 @@ public:
           }
           else if (reply.action == ProdigyStatefulStoreSourceCutAction::release &&
                    (reply.released || !reply.failure.empty())) cache.releaseReceipt = std::move(reply);
-          break;
-        }
-      case NeuronTopic::statefulLocalTopologyHandoff:
-        {
-          uint128_t uuid = 0; String encoded;
-          Message::extractArg<ArgumentNature::fixed>(args, uuid);
-          Message::extractToStringView(args, encoded);
-          auto live = containers.find(uuid);
-          StatefulLocalTopologyHandoffFrame reply;
-          if (args != terminal || !weAreMaster || neuron == nullptr || neuron->machine == nullptr ||
-              &neuron->machine->neuron != neuron || !machines.contains(neuron->machine) ||
-              live == containers.end() || !live->second || live->second->machine != neuron->machine ||
-              !BitseryEngine::deserializeSafe(encoded, reply) || !reply.response || !reply.accepted ||
-              !prodigyStatefulLocalTopologyHandoffFrameValid(reply)) break;
-          auto *container = live->second;
-          String expected, received;
-          if (!BitseryEngine::serialize(expected, container->statefulLocalTopologyHandoffRequest.authority) ||
-              !BitseryEngine::serialize(received, reply.authority) || expected != received ||
-              reply.memberUUID != container->statefulLocalTopologyHandoffRequest.memberUUID ||
-              reply.containerUUID != uuid || reply.machineUUID != neuron->machine->uuid ||
-              reply.role != container->statefulLocalTopologyHandoffRequest.role ||
-              container->statefulLocalTopologyHandoffIOGeneration != neuron->ioGeneration ||
-              container->statefulLocalTopologyHandoffAuthorityGeneration != masterAuthorityRuntimeState.generation ||
-              container->statefulLocalTopologyHandoffCrashCount != container->nCrashes) break;
-          container->statefulLocalTopologyHandoffReceipt = std::move(reply);
           break;
         }
       case NeuronTopic::refreshContainerCredentials:

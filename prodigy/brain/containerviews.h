@@ -1,7 +1,6 @@
 #pragma once
 
 #include <prodigy/debug.h>
-#include <prodigy/stateful.local.topology.handoff.h>
 
 class DeploymentWork;
 
@@ -123,16 +122,6 @@ public:
   bool statefulTopologyCutoverReady = false;
   uint32_t statefulTopologyCutoverSourceEpoch = 0;
   uint32_t statefulTopologyCutoverTargetEpoch = 0;
-  // Per-Neuron incarnation only: the durable topology authority remains in
-  // Brain's serving owner. A reconnect/crash always requires a fresh reply.
-  StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffRequest;
-  StatefulLocalTopologyHandoffFrame statefulLocalTopologyHandoffReceipt;
-  ProdigyStatefulStoreReceipt localTopologySeedReceipt = {.protocolVersion = 0};
-  uint64_t localTopologySeedMasterEpoch = 0, localTopologySeedIOGeneration = 0;
-  uint32_t localTopologySeedCrashCount = 0, localTopologySeedTargetEpoch = 0;
-  uint64_t statefulLocalTopologyHandoffIOGeneration = 0;
-  uint64_t statefulLocalTopologyHandoffAuthorityGeneration = 0;
-  uint32_t statefulLocalTopologyHandoffCrashCount = 0;
 
   bool isStateful = false;
   uint32_t shardGroup = 0; // only for stateful

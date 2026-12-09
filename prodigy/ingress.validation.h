@@ -857,11 +857,12 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved71:
     // Retired global single-writer control.
     case NeuronTopic::reserved76:
+    // Retired local topology handoff.
+    case NeuronTopic::reserved78:
     // Retired Hot retained handoff member control.
     case NeuronTopic::reserved80:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
-    case NeuronTopic::statefulLocalTopologyHandoff:
       {
         uint128_t containerUUID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
@@ -1280,11 +1281,12 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved71:
     // Retired global single-writer control.
     case NeuronTopic::reserved76:
+    // Retired local topology handoff.
+    case NeuronTopic::reserved78:
     // Retired Hot retained handoff member control.
     case NeuronTopic::reserved80:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
-    case NeuronTopic::statefulLocalTopologyHandoff:
       {
         uint128_t containerUUID = 0;
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
@@ -1658,9 +1660,11 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
     case ContainerTopic::reserved33:
     // Retired App6-only graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
+    // Retired local topology handoff. The name stays until Nametag stops
+    // naming it; every payload is rejected.
+    case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
     case ContainerTopic::statefulStoreSourceCut:
-    case ContainerTopic::statefulLocalTopologyHandoff:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreReceipt:
     case ContainerTopic::statefulStoreProofRecovery:
@@ -1744,9 +1748,11 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
     case ContainerTopic::reserved33:
     // Retired App6-only graceful-drain capability and receipt.
     case ContainerTopic::reserved36:
+    // Retired local topology handoff. The name stays until Nametag stops
+    // naming it; every payload is rejected.
+    case ContainerTopic::statefulLocalTopologyHandoff:
       return false;
     case ContainerTopic::statefulStoreSourceCut:
-    case ContainerTopic::statefulLocalTopologyHandoff:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
     case ContainerTopic::statefulStoreSeedAuthority:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;

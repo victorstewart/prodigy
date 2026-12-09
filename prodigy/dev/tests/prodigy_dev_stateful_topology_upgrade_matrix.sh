@@ -95,7 +95,7 @@ if [[ -n "$native_cold" ]]; then
    topology_application=Cold
    topology_application_id=4 # production Cold: the native binary carries its admission contract
    topology_metric=kv.battery.shardPressure
-   native_harness_options+=(--internal-transport-profile=aegis-x25519-v1 --require-brain-log-substring="nativeSiblingReplay=1")
+   native_harness_options+=(--internal-transport-profile=aegis-x25519-v1)
 fi
 
 build_blob_with_binary()

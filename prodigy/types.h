@@ -4856,7 +4856,6 @@ static void serialize(S&& s, ProdigyAllMastersSeedBootstrap& v)
 
 static constexpr uint64_t ProdigyMemberSeedBootstrapCapability = uint64_t(1) << 21;
 static constexpr uint64_t ProdigyDormantBridgeSlotNormalizationCapability = uint64_t(1) << 22;
-static constexpr uint64_t ProdigyLocalTopologyHandoffCapability = uint64_t(1) << 23;
 
 class StatefulTopology {
 public:
@@ -10811,8 +10810,6 @@ public:
   Vector<ProdigyPendingElasticAddressRelease> pendingElasticAddressReleases;
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeOperations;
   Vector<ProdigyStatefulServingAuthority> statefulServingAuthorities;
-  Vector<StatefulLocalTopologyHandoffAuthority> statefulLocalTopologyHandoffs;
-  Vector<ProdigyLocalTopologySiblingReplayMarker> localTopologySiblingReplayMarkers;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntents;
   // Version-31 tail: in-flight same-container updates, canonical by member.
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdates;
@@ -10862,7 +10859,7 @@ public:
 
   bool operator==(const ProdigyMasterAuthorityRuntimeState& other) const
   {
-    if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || localTopologySiblingReplayMarkers.size() != other.localTopologySiblingReplayMarkers.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || materializedStatefulRecoveryOperations.size() != other.materializedStatefulRecoveryOperations.size() || materializedStatefulRecoveryRetries.size() != other.materializedStatefulRecoveryRetries.size() || retainedStatefulRearmProofs.size() != other.retainedStatefulRearmProofs.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
+    if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || materializedStatefulRecoveryOperations.size() != other.materializedStatefulRecoveryOperations.size() || materializedStatefulRecoveryRetries.size() != other.materializedStatefulRecoveryRetries.size() || retainedStatefulRearmProofs.size() != other.retainedStatefulRearmProofs.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
         prodigyDeploymentPlacementPoliciesEqual(deploymentPlacementPolicies, other.deploymentPlacementPolicies) == false ||
         machineFragmentAssignments != other.machineFragmentAssignments ||
         statelessAutoscaleStates.size() != other.statelessAutoscaleStates.size() ||
@@ -10943,8 +10940,6 @@ public:
       }
     }
 
-    if (statefulLocalTopologyHandoffs != other.statefulLocalTopologyHandoffs) return false;
-    if (localTopologySiblingReplayMarkers != other.localTopologySiblingReplayMarkers) return false;
     if (statefulInPlaceUpdates != other.statefulInPlaceUpdates) return false;
     for (uint32_t index = 0; index < statelessAutoscaleStates.size(); ++index)
     {
@@ -12058,6 +12053,9 @@ constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredGatewayAut
 constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredGlobalSingleWriterFailure =
     "persistent brain runtime state carries live global single-writer membership projections; "
     "this single-cluster Prodigy no longer supports them. Migrate that state off (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure =
+    "persistent brain runtime state carries a live local topology handoff or native sibling replay marker; "
+    "this Prodigy no longer runs them. Let the topology operation finish (or downgrade) before upgrading";
 
 // Package-only version-five framing keeps its optional container view inside the
 // final runtime-state field, so legacy package records retain their exact outer
@@ -12255,7 +12253,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         !state.transportCredentialEnrollments.empty() || !state.transportCredentialEnrollmentOperations.empty() ||
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
         !state.retainedStatefulRearmProofs.empty() ||
-        !state.statefulLocalTopologyHandoffs.empty() || !state.localTopologySiblingReplayMarkers.empty() ||
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
@@ -12551,36 +12548,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   if (!retiredEmptySlot(hasRetiredGlobalSingleWriterSlot,
                         prodigyMasterAuthorityRuntimeStateRetiredGlobalSingleWriterFailure)) return;
-  if (hasStatefulLocalTopologyHandoffs)
-  {
-    serializer.container(state.statefulLocalTopologyHandoffs, 4096);
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-    {
-      const auto& handoffs = state.statefulLocalTopologyHandoffs;
-      for (uint32_t index = 0; index < handoffs.size(); ++index)
-      {
-        const auto& current = handoffs[index];
-        if (!prodigyStatefulLocalTopologyHandoffAuthorityValid(current) ||
-            (index && std::pair(handoffs[index - 1].deploymentID, handoffs[index - 1].shardGroup) >=
-                      std::pair(current.deploymentID, current.shardGroup)))
-        {
-          serializer.adapter().error(bitsery::ReaderError::InvalidData);
-          return;
-        }
-      }
-    }
-  }
-  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-  {
-    state.statefulLocalTopologyHandoffs.clear();
-  }
-  if (hasLocalTopologySiblingReplayMarkers)
-  {
-    serializer.container(state.localTopologySiblingReplayMarkers, 4096);
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (!prodigyLocalTopologySiblingReplayMarkersValid(state.localTopologySiblingReplayMarkers)) { serializer.adapter().error(bitsery::ReaderError::InvalidData); return; }
-  }
-  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value) state.localTopologySiblingReplayMarkers.clear();
+  // Versions 26 and 27 added the retired local topology handoffs and native
+  // sibling replay markers. Writers emit the canonical empty container;
+  // readers accept only it.
+  if (!retiredEmptySlot(hasStatefulLocalTopologyHandoffs,
+                        prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure) ||
+      !retiredEmptySlot(hasLocalTopologySiblingReplayMarkers,
+                        prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure)) return;
   if (hasWorkerBundleTransition)
   {
     serializer.object(state.updateSelf.workerBundleTransition);

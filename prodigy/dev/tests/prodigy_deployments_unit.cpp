@@ -191,8 +191,6 @@ public:
   bool retirementSettled = false;
   bool servingPreparationApproved = true;
   bool servingRecoveryReady = true;
-  bool nativeSiblingReplay = false;
-  bool useStatefulLocalTopologySiblingReplay(uint64_t, uint64_t, uint32_t, uint32_t) const override { return nativeSiblingReplay; }
   uint32_t deferredIntentChanges = 0;
   void noteDeferredStatefulScaleIntentRuntimeStateChanged() override { ++deferredIntentChanges; }
   uint32_t statelessAutoscaleChanges = 0;
@@ -5725,7 +5723,7 @@ static void testAllMastersBootstrapSeedingSubscription(TestSuite& suite)
   verifyApplication.template operator()<5>();
 }
 
-static void testNativeGreenExactSeedSubscription(TestSuite& suite)
+static void testBridgeGreenSeedSubscription(TestSuite& suite)
 {
   DeploymentPlan plan = {};
   constexpr uint16_t applicationID = 4;
@@ -5749,7 +5747,7 @@ static void testNativeGreenExactSeedSubscription(TestSuite& suite)
     context.topology.servingMode = StatefulTopologyServingMode::catchupOnly;
     context.topology.sourceEpoch = 13;
     context.topology.targetEpoch = 17;
-    context.topology.bridgeMode = StatefulTopologyBridgeMode::none;
+    context.topology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
     auto verify = [&](uint32_t expected, SubscriptionNature nature, const char *name) {
       ProdigyContainerServiceDefinitions definitions = {};
       const bool built = prodigyBuildContainerServiceDefinitions(plan, context, definitions);
@@ -5763,9 +5761,6 @@ static void testNativeGreenExactSeedSubscription(TestSuite& suite)
                                           seeding->startAt == ContainerState::scheduled &&
                                           seeding->stopAt == ContainerState::destroying)), name);
     };
-    verify(1, SubscriptionNature::none,
-           "native_green_target_declares_one_exact_seed_subscription_for_each_worker_count");
-    context.topology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
     verify(1, SubscriptionNature::all,
            "historical_bridge_green_target_preserves_ordinary_seeding_subscription");
     context.dataStrategy = DataStrategy::genesis;
@@ -8302,7 +8297,7 @@ int main(void)
   if (selector == nullptr || std::strcmp(selector, "bootstrap-seeding-subscription") == 0)
   {
     testAllMastersBootstrapSeedingSubscription(suite);
-    testNativeGreenExactSeedSubscription(suite);
+    testBridgeGreenSeedSubscription(suite);
     testCousinAuthorizationIndependentOfShardGrowth(suite);
     testCurrentApp6PairingRecovery(suite);
     if (selector != nullptr) {
@@ -14188,28 +14183,6 @@ int main(void)
     suite.expect(topology.topologyEpoch == deployment.statefulWorkerTopologyUpgradeTargetEpoch, "stateful_worker_topology_upgrade_green_construction_sets_target_epoch");
     suite.expect(roles.topologyBridge != 0, "stateful_worker_topology_upgrade_green_construction_derives_bridge_role");
 
-    brain.nativeSiblingReplay = true;
-    DeploymentWork *nativeWork = deployment.planStatefulConstruction(&machine, uint32_t(0), DataStrategy::seeding);
-    StatefulWork *nativeStateful = std::get_if<StatefulWork>(nativeWork);
-    ContainerView *nativeContainer = nativeStateful ? nativeStateful->container : nullptr;
-    StatefulTopology nativeTopology = nativeContainer ? nativeContainer->effectiveStatefulTopology(deployment.plan) : StatefulTopology {};
-    suite.expect(nativeTopology.servingMode == StatefulTopologyServingMode::catchupOnly &&
-                 nativeTopology.bridgeMode == StatefulTopologyBridgeMode::none &&
-                 nativeTopology.operationID == deployment.statefulWorkerTopologyUpgradeOperationID &&
-                 nativeTopology.topologyEpoch == deployment.statefulWorkerTopologyUpgradeTargetEpoch &&
-                 nativeTopology.sourceEpoch == deployment.statefulWorkerTopologyUpgradeSourceEpoch,
-                 "stateful_worker_topology_upgrade_native_sibling_target_is_exact_and_bridge_free");
-    brain.nativeSiblingReplay = false;
-    if (nativeContainer)
-    {
-      deployment.cancelDeploymentWork(nativeContainer->plannedWork);
-      deployment.containers.erase(nativeContainer);
-      while (deployment.containersByShardGroup.eraseEntry(nativeContainer->shardGroup, nativeContainer)) {}
-      machine.removeContainerIndexEntry(nativeContainer->deploymentID, nativeContainer);
-      brain.containers.erase(nativeContainer->uuid);
-      delete nativeContainer;
-    }
-
     if (container)
     {
       deployment.cancelDeploymentWork(container->plannedWork);
@@ -15436,10 +15409,8 @@ int main(void)
     thisBrain = savedBrain;
   }
 
-  for (bool nativeSiblingReplay : {false, true})
   {
     TestBrain brain;
-    brain.nativeSiblingReplay = nativeSiblingReplay;
     BrainBase *savedBrain = thisBrain;
     thisBrain = &brain;
 
@@ -15500,36 +15471,6 @@ int main(void)
                  "stateful_worker_topology_upgrade_expired_window_waits_for_durable_preparation");
     brain.retirementPrepared = true;
     deployment.resumeStatefulTopologyRetirement();
-    if (nativeSiblingReplay)
-    {
-      suite.expect(source.state == ContainerState::healthy && source.plannedWork == nullptr,
-                   "native_topology_reconcile_owns_durable_source_retirement");
-      // An older controller could leave an admitted destructor behind green
-      // readiness. Reconcile that exact view without releasing green's waiter.
-      deployment.scheduleStatefulDestruction(&source);
-      deployment.waitingOnContainers.insert_or_assign(&target, ContainerState::healthy);
-      deployment.nDeployedBase = 2;
-      deployment.nHealthyBase = 2;
-      auto retireSource = [&](uint64_t id) {
-        return deployment.reconcileStatefulWorkerTopologySourceRetirement(
-            &source, id, operation.sourceEpoch, operation.targetEpoch, true);
-      };
-      suite.expect(!retireSource(operation.operationID + 1) && source.state == ContainerState::aboutToDestroy,
-                   "native_topology_retirement_rejects_foreign_operation");
-      suite.expect(retireSource(operation.operationID) && source.state == ContainerState::destroying &&
-                       !deployment.containers.contains(&source) && deployment.toSchedule.empty() &&
-                       deployment.waitingOnContainers.contains(&source) &&
-                       deployment.waitingOnContainers.find(&source)->second == ContainerState::destroyed &&
-                       deployment.waitingOnContainers.contains(&target) &&
-                       deployment.waitingOnContainers.find(&target)->second == ContainerState::healthy &&
-                       deployment.nDeployedBase == 1 && deployment.nHealthyBase == 1,
-                   "native_topology_retirement_detaches_exact_source_while_green_waits");
-      suite.expect(!retireSource(operation.operationID) && deployment.nDeployedBase == 1,
-                   "native_topology_retirement_retry_does_not_release_placement_twice");
-      deployment.waitingOnContainers.erase(&source);
-      deployment.waitingOnContainers.erase(&target);
-    }
-
     suite.expect(restored, "stateful_worker_topology_upgrade_restore_blue_draining_expired_window_recovers_operation");
     suite.expect(deployment.statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining, "stateful_worker_topology_upgrade_expired_window_does_not_roll_back");
     suite.expect(source.explicitStatefulTopology.servingMode == StatefulTopologyServingMode::drainOnly, "stateful_worker_topology_upgrade_expired_window_keeps_blue_drain_only");
