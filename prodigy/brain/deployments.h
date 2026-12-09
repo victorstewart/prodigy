@@ -16056,7 +16056,6 @@ inline void BrainBase::rebindMissingScheduledContainerMeshIdentitiesForReplay(
     {
       if (container == nullptr || container->state != ContainerState::scheduled ||
           container->fragment == 0 ||
-          container->fragment == prodigyMothershipTunnelProviderRuntimeFragment ||
           reportedMachineContainerUUIDs.contains(container->uuid))
       {
         continue;
