@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <string>
 
 int main()
 {
@@ -15,8 +17,8 @@ int main()
   auto set = [&](const char *name, const char *value) { std::ofstream(root / name) << value << '\n'; };
   auto get = [&](const char *name) {
     std::ifstream file(root / name);
-    std::string value;
-    file >> value;
+    std::string value((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (!value.empty() && value.back() == '\n') value.pop_back();
     return value;
   };
   unsigned failures = 0;
@@ -30,6 +32,7 @@ int main()
   set("memory.high", "268435456");
   set("memory.max", "268435456");
   set("memory.current", "201326592");
+  set("memory.stat", "anon 201326592\nfile 0\ninactive_file 0\nactive_file 0");
 
   expect(fd >= 0 && prodigyApplyContainerMemoryLimitAt(fd, 512) == nullptr &&
              get("memory.low") == "536870912" && get("memory.high") == "536870912" &&
@@ -37,6 +40,25 @@ int main()
          "growth updates the hard memory limit and reads it back");
   expect(prodigyApplyContainerMemoryLimitAt(fd, 128) != nullptr && get("memory.max") == "536870912",
          "shrink below current usage keeps the prior hard limit");
+
+  // 480 MiB charged, 400 MiB of it inactive page cache: the 80 MiB working set
+  // fits under 256 MiB, so the shrink proceeds and the kernel reclaims cache.
+  set("memory.current", "503316480");
+  set("memory.stat", "anon 83886080\nfile 419430400\ninactive_file 419430400\nactive_file 0");
+  expect(prodigyApplyContainerMemoryLimitAt(fd, 256) == nullptr && get("memory.max") == "268435456" &&
+             get("memory.high") == "268435456" && get("memory.low") == "268435456",
+         "shrink judges the working set, not reclaimable page cache");
+  // Hot (active) file pages stay in the working set and still refuse it.
+  set("memory.stat", "anon 83886080\nfile 419430400\ninactive_file 0\nactive_file 419430400");
+  expect(prodigyApplyContainerMemoryLimitAt(fd, 128) != nullptr && get("memory.max") == "268435456",
+         "shrink below the active working set keeps the prior hard limit");
+  std::filesystem::remove(root / "memory.stat");
+  expect(prodigyApplyContainerMemoryLimitAt(fd, 128) != nullptr && get("memory.max") == "268435456",
+         "shrink fails closed without memory.stat");
+  set("memory.current", "201326592");
+  set("memory.stat", "anon 201326592\nfile 0\ninactive_file 0\nactive_file 0");
+  expect(prodigyApplyContainerMemoryLimitAt(fd, 512) == nullptr && get("memory.max") == "536870912",
+         "growth restores the fixture limit");
 
   std::filesystem::remove(root / "memory.max");
   expect(prodigyApplyContainerMemoryLimitAt(fd, 768) != nullptr &&
@@ -65,6 +87,6 @@ int main()
 
   if (fd >= 0) close(fd);
   std::filesystem::remove_all(root);
-  if (failures == 0) std::puts("PASS: container memory limit growth, shrink refusal and missing control");
+  if (failures == 0) std::puts("PASS: container memory limit growth, working-set shrink refusal and missing control");
   return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

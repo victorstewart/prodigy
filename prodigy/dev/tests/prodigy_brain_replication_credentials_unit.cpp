@@ -2283,9 +2283,9 @@ public:
     return readContainerCpuUsageUsec(container, usageUsec);
   }
 
-  static bool readContainerMemoryCurrentBytesForTest(const Container *container, uint64_t& memoryCurrentBytes)
+  static bool readContainerMemoryWorkingSetBytesForTest(const Container *container, uint64_t& workingSetBytes)
   {
-    return readContainerMemoryCurrentBytes(container, memoryCurrentBytes);
+    return readContainerMemoryWorkingSetBytes(container, workingSetBytes);
   }
 
   static bool sampleContainerCpuUtilPctForTest(Container *container, ContainerMetricSampleState& sampleState, uint64_t sampleTimeNs, uint64_t& utilPct)
@@ -3276,6 +3276,15 @@ static bool writeTextFile(const std::filesystem::path& path, const std::string& 
 
   output.write(contents.data(), std::streamsize(contents.size()));
   return output.good();
+}
+
+// A cgroup v2 memory.stat. inactive_file_extra stands in for a longer field
+// that shares the key's prefix; a prefix-matching parser would read it.
+static std::string cgroupMemoryStatForTest(uint64_t anonBytes, uint64_t inactiveFileBytes)
+{
+  return "anon " + std::to_string(anonBytes) + "\nfile " + std::to_string(inactiveFileBytes) +
+         "\nkernel 0\nfile_mapped 4096\ninactive_anon 0\nactive_anon " + std::to_string(anonBytes) +
+         "\ninactive_file_extra 1\ninactive_file " + std::to_string(inactiveFileBytes) + "\nactive_file 0\n";
 }
 
 static std::string toStdString(const String& text)
@@ -24723,6 +24732,7 @@ static void testNeuronMetricSamplingHelpers(TestSuite& suite)
   suite.expect(std::filesystem::create_directories(storagePath), "neuron_metric_helpers_creates_storage_dir");
   suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 500000\n"), "neuron_metric_helpers_writes_cpu_stat");
   suite.expect(writeTextFile(slicePath / "memory.current", "262144\n"), "neuron_metric_helpers_writes_memory_current");
+  suite.expect(writeTextFile(slicePath / "memory.stat", cgroupMemoryStatForTest(262'144, 0)), "neuron_metric_helpers_writes_memory_stat");
   suite.expect(writeSizedFile(payloadFile, 524'288), "neuron_metric_helpers_writes_storage_payload");
 
   String missingPath = {};
@@ -24755,7 +24765,7 @@ static void testNeuronMetricSamplingHelpers(TestSuite& suite)
   container.storagePayloadPath.assign(storagePath.c_str());
 
   suite.expect(TestNeuron::readContainerCpuUsageUsecForTest(&container, value) && value == 500'000, "neuron_metric_helpers_reads_container_cpu_usage_usec");
-  suite.expect(TestNeuron::readContainerMemoryCurrentBytesForTest(&container, value) && value == 262'144, "neuron_metric_helpers_reads_container_memory_current");
+  suite.expect(TestNeuron::readContainerMemoryWorkingSetBytesForTest(&container, value) && value == 262'144, "neuron_metric_helpers_reads_container_memory_working_set");
 
   TestNeuron::ContainerMetricSampleState sampleState = {};
   uint64_t utilPct = 0;
@@ -24766,6 +24776,30 @@ static void testNeuronMetricSamplingHelpers(TestSuite& suite)
   suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 1000000\n"), "neuron_metric_helpers_rewrites_cpu_stat");
   suite.expect(TestNeuron::sampleContainerCpuUtilPctForTest(&container, sampleState, 2'000'000'000ULL, utilPct) && utilPct == 50, "neuron_metric_helpers_cpu_sampling_computes_util_pct");
   suite.expect(TestNeuron::sampleContainerMemoryUtilPctForTest(&container, utilPct) && utilPct == 25, "neuron_metric_helpers_memory_sampling_computes_util_pct");
+
+  // A cache-heavy container: 90% of its 1 MiB limit is charged, but 75% of
+  // the limit is inactive page cache the kernel reclaims first. Its working
+  // set is 15%, which is what the memory scaler must see.
+  suite.expect(writeTextFile(slicePath / "memory.current", "943718\n") &&
+                   writeTextFile(slicePath / "memory.stat", cgroupMemoryStatForTest(157'286, 786'432)),
+               "neuron_metric_helpers_writes_page_cache_heavy_memory");
+  suite.expect(TestNeuron::readContainerMemoryWorkingSetBytesForTest(&container, value) && value == 157'286,
+               "neuron_metric_helpers_working_set_excludes_inactive_page_cache");
+  suite.expect(TestNeuron::sampleContainerMemoryUtilPctForTest(&container, utilPct) && utilPct == 15,
+               "neuron_metric_helpers_page_cache_does_not_read_as_high_memory_utilisation");
+
+  // Hot file pages on the active list stay in the working set.
+  suite.expect(writeTextFile(slicePath / "memory.stat", cgroupMemoryStatForTest(943'718, 0)),
+               "neuron_metric_helpers_writes_active_file_memory");
+  suite.expect(TestNeuron::sampleContainerMemoryUtilPctForTest(&container, utilPct) && utilPct == 90,
+               "neuron_metric_helpers_active_file_counts_as_used_memory");
+
+  // Without memory.stat the page cache share is unknown: report no sample
+  // instead of the cache-inclusive charge.
+  std::filesystem::remove(slicePath / "memory.stat");
+  suite.expect(TestNeuron::readContainerMemoryWorkingSetBytesForTest(&container, value) == false &&
+                   TestNeuron::sampleContainerMemoryUtilPctForTest(&container, utilPct) == false,
+               "neuron_metric_helpers_missing_memory_stat_reports_no_memory_sample");
   ::close(cgroupFD);
 }
 
@@ -24783,6 +24817,7 @@ static void testNeuronCollectsContainerMetricsAndForwardsToBrain(TestSuite& suit
   suite.expect(std::filesystem::create_directories(cgroupPath), "neuron_collect_metrics_creates_cgroup_dir");
   suite.expect(writeTextFile(slicePath / "cpu.stat", "usage_usec 500000\n"), "neuron_collect_metrics_writes_initial_cpu_stat");
   suite.expect(writeTextFile(slicePath / "memory.current", "262144\n"), "neuron_collect_metrics_writes_memory_current");
+  suite.expect(writeTextFile(slicePath / "memory.stat", cgroupMemoryStatForTest(262'144, 0)), "neuron_collect_metrics_writes_memory_stat");
 
   int cgroupFD = ::open(cgroupPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   suite.expect(cgroupFD >= 0, "neuron_collect_metrics_opens_synthetic_cgroup");
@@ -33567,6 +33602,7 @@ public:
     return writeTextFile(slice / "cpu.stat", cpuStat(sliceUsageUsec)) &&
            writeTextFile(leaf / "cpu.stat", cpuStat(leafUsageUsec)) &&
            writeTextFile(slice / "memory.current", std::to_string(sliceMemoryBytes) + "\n") &&
+           writeTextFile(slice / "memory.stat", cgroupMemoryStatForTest(sliceMemoryBytes, 0)) &&
            (isolatedChildren == 0 || writeTextFile(leaf / "memory.current", std::to_string(leafMemoryBytes) + "\n"));
   }
 };

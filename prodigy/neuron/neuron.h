@@ -2844,7 +2844,13 @@ protected:
     return extractCpuUsageUsec(cpuStat, usageUsec);
   }
 
-  static bool readContainerMemoryCurrentBytes(const Container *container, uint64_t& memoryCurrentBytes)
+  // Memory utilisation is the working set, not the raw charge: memory.current
+  // includes inactive page cache the kernel reclaims before it would deny an
+  // allocation, so a cache-heavy container would otherwise read as full and
+  // drive the memory scaler to grow a container that is not short of memory.
+  // prodigyContainerMemoryWorkingSetBytes holds the definition; the in-place
+  // shrink check in container.memory.limit.h uses the same one.
+  static bool readContainerMemoryWorkingSetBytes(const Container *container, uint64_t& workingSetBytes)
   {
     if (container == nullptr || container->cgroup < 0)
     {
@@ -2852,13 +2858,18 @@ protected:
     }
 
     String memoryCurrent;
+    String memoryStat;
     Filesystem::openReadAtClose(container->cgroup, "../memory.current"_ctv, memoryCurrent);
-    if (memoryCurrent.size() == 0)
+    Filesystem::openReadAtClose(container->cgroup, "../memory.stat"_ctv, memoryStat);
+    if (memoryCurrent.size() == 0 || memoryStat.size() == 0)
     {
       return false;
     }
 
-    return parseUnsignedDecimal(memoryCurrent, memoryCurrentBytes);
+    return prodigyContainerMemoryWorkingSetBytes(
+        std::string_view(reinterpret_cast<const char *>(memoryCurrent.data()), memoryCurrent.size()),
+        std::string_view(reinterpret_cast<const char *>(memoryStat.data()), memoryStat.size()),
+        workingSetBytes);
   }
 
   static bool approximateDirectoryUsageBytes(const String& path, uint64_t& usageBytes,
@@ -2976,8 +2987,8 @@ protected:
 
   static bool sampleContainerMemoryUtilPct(const Container *container, uint64_t& utilPct)
   {
-    uint64_t memoryCurrentBytes = 0;
-    if (readContainerMemoryCurrentBytes(container, memoryCurrentBytes) == false)
+    uint64_t workingSetBytes = 0;
+    if (readContainerMemoryWorkingSetBytes(container, workingSetBytes) == false)
     {
       return false;
     }
@@ -2988,7 +2999,7 @@ protected:
       return false;
     }
 
-    double util = (double(memoryCurrentBytes) * 100.0) / double(memoryLimitBytes);
+    double util = (double(workingSetBytes) * 100.0) / double(memoryLimitBytes);
     if (util < 0.0)
     {
       util = 0.0;
