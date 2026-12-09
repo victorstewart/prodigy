@@ -23482,7 +23482,7 @@ LOCAL_RUNTIME
 
                 plan.config.msTilHealthy = uint32_t(value);
               }
-              else if (subkey.equal("sTilHealthcheck"_ctv)) // maximum 1 minute
+              else if (subkey.equal("sTilHealthcheck"_ctv)) // seconds, 1..60000 (about 16.7 hours)
               {
                 if (subfield.value.type() != simdjson::dom::element_type::INT64)
                 {
