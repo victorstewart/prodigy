@@ -1,5 +1,4 @@
 #include <prodigy/ingress.validation.h>
-#include <prodigy/hot.retained.control.h>
 #include <prodigy/wire.h>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/neuron/container.inplace.root.h>
@@ -1128,7 +1127,7 @@ static void testContainerStartupFailureWire(TestSuite& suite)
 static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
 {
   using namespace ProdigyIngressValidation;
-  static_assert(uint16_t(NeuronTopic::updateContainerInPlace) == uint16_t(NeuronTopic::hotRetainedHandoff) + 1);
+  static_assert(uint16_t(NeuronTopic::updateContainerInPlace) == uint16_t(NeuronTopic::reserved80) + 1);
   String frame;
   auto toNeuron = [&](uint128_t uuid, const String& bootstrap) {
     frame.clear();
@@ -1565,20 +1564,24 @@ int main(int argc, char **argv)
   }
 
   {
-    ProdigyHotRetainedSuccessorBootstrap bootstrap;
-    bootstrap.bootstrap.plan.uuid = uint128_t(0x42);
-    String bytes;
-    BitseryEngine::serialize(bytes, bootstrap);
-    ProdigyHotRetainedSuccessorBootstrap decoded;
-    (void)BitseryEngine::deserializeSafe(bytes, decoded);
-    suite.expect(decoded.bootstrap.plan.uuid == uint128_t(0x42),
-                 "hot_retained_bootstrap_reads_the_plan_for_the_supported_version");
-
-    bootstrap.protocolVersion += 1;
-    BitseryEngine::serialize(bytes, bootstrap);
-    decoded.bootstrap.plan.uuid = uint128_t(0x84);
-    suite.expect(!BitseryEngine::deserializeSafe(bytes, decoded) && decoded.bootstrap.plan.uuid == uint128_t(0x84),
-                 "hot_retained_bootstrap_rejects_other_versions_before_decoding_the_plan");
+    // The Hot retained handoff left; its positional Mothership and Neuron
+    // topics stay reserved and every payload is rejected.
+    static_assert(uint16_t(MothershipTopic::reserved54) == 54);
+    static_assert(uint16_t(NeuronTopic::reserved80) == 80);
+    String encoded;
+    encoded.assign("payload"_ctv);
+    String frame;
+    Message::construct(frame, MothershipTopic::reserved54, encoded);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    const bool mothershipRejected =
+        !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+    frame.clear();
+    Message::construct(frame, NeuronTopic::reserved80, encoded);
+    message = reinterpret_cast<Message *>(frame.data());
+    const bool neuronRejected =
+        !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal()) &&
+        !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    suite.expect(mothershipRejected && neuronRejected, "retired_hot_retained_handoff_topics_rejected");
   }
 
   {

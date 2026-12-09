@@ -18,7 +18,6 @@
 #include <prodigy/brain/rack.h>
 #include <prodigy/brain/machine.h>
 #include <prodigy/container.retirement.h>
-#include <prodigy/hot.retained.control.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/brain/metrics.h>
@@ -108,8 +107,6 @@ public:
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
   bool localTopologyHandoffCapabilityAcknowledged = false;
-  bool hotRetainedHandoffCapabilityAcknowledged = false;
-  bool hotRetainedCancellationCapabilityAcknowledged = false;
   bool memberSeedBootstrapCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
@@ -206,8 +203,6 @@ public:
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
     localTopologyHandoffCapabilityAcknowledged = false;
-    hotRetainedHandoffCapabilityAcknowledged = false;
-    hotRetainedCancellationCapabilityAcknowledged = false;
     memberSeedBootstrapCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
@@ -699,7 +694,6 @@ public:
   virtual void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFailed(ApplicationDeployment *deployment, const String& message) = 0;
   virtual void spinApplicationFin(ApplicationDeployment *deployment) = 0;
-  virtual bool prepareHotRetainedSuccessorCompletion(ApplicationDeployment *) { return true; }
   virtual void operatorCancellationContainersTerminated(ApplicationDeployment *deployment)
   {
     (void)deployment;
@@ -875,8 +869,8 @@ public:
     return canControlNeurons() ? 1 : 0;
   }
 
-  // A durable Hot retained handoff fence blocks every scheduler and ingress
-  // path from assigning a replacement UUID for its source deployment.
+  // A retirement journal that cannot be decoded blocks every scheduler and
+  // ingress path from assigning a replacement UUID.
   virtual bool deploymentLaunchFenced(uint64_t deploymentID) const
   {
     (void)deploymentID;
@@ -914,14 +908,12 @@ public:
   virtual bool useStatefulLocalTopologySiblingReplay(uint64_t, uint64_t, uint32_t, uint32_t) const { return false; }
   virtual bool localTopologyTargetCohortActivated(uint64_t, uint64_t, uint32_t, uint32_t, uint32_t) const { return false; }
   virtual bool containerAllocationJournal(ProdigyContainerRetirementJournal&) const { return true; }
-  virtual bool hotRetainedReleasesAcknowledged() const { return true; }
 
-  std::bitset<256> containerFragmentReservations(uint128_t machineUUID) const
+  // An undecodable retirement journal reserves every fragment (fail closed).
+  std::bitset<256> containerFragmentReservations(uint128_t) const
   {
     ProdigyContainerRetirementJournal journal;
-    if (containerAllocationJournal(journal)) return prodigyHotRetainedFragmentReservations(
-        journal, machineUUID, hotRetainedReleasesAcknowledged());
-    return ~std::bitset<256>();
+    return containerAllocationJournal(journal) ? std::bitset<256>() : ~std::bitset<256>();
   }
 
   uint128_t allocateContainerUUID(uint128_t fixedUUID, const Vector<uint128_t>& staged = {}) const
@@ -929,7 +921,7 @@ public:
     ProdigyContainerRetirementJournal journal;
     if (!containerAllocationJournal(journal)) return 0;
     const auto unavailable = [&](uint128_t uuid) {
-      return !uuid || containers.contains(uuid) || prodigyHotRetainedSuccessorUUIDReserved(journal, uuid) ||
+      return !uuid || containers.contains(uuid) ||
           (!fixedUUID && prodigyFindContainerRetirementIntentInValidatedJournal(journal, uuid)) ||
           std::find(staged.begin(), staged.end(), uuid) != staged.end();
     };
@@ -940,15 +932,6 @@ public:
     return uuid;
   }
 
-  uint128_t allocateHotRetainedSuccessorUUID(const DeploymentPlan& plan, uint128_t machineUUID,
-                                              uint128_t containerUUID, uint8_t fragment) const
-  {
-    ProdigyContainerRetirementJournal journal;
-    if (!containerUUID || containers.contains(containerUUID) || !containerAllocationJournal(journal) ||
-        prodigyFindContainerRetirementIntentInValidatedJournal(journal, containerUUID) ||
-        !prodigyHotRetainedSuccessorIdentityAllowed(journal, plan, machineUUID, containerUUID, fragment)) return 0;
-    return containerUUID;
-  }
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }

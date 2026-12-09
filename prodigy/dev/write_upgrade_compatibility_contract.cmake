@@ -74,7 +74,7 @@ function(_prodigy_upgrade_policy_sha256 value label)
 endfunction()
 
 file(READ "${CMAKE_CURRENT_LIST_DIR}/../container.retirement.version.h" _retirement_reader_definition)
-if (NOT _retirement_reader_definition MATCHES "inline constexpr uint8_t prodigyHotContainerRetirementJournalVersion = ([0-9]+);")
+if (NOT _retirement_reader_definition MATCHES "inline constexpr uint8_t prodigyContainerRetirementJournalReaderVersion = ([0-9]+);")
    message(FATAL_ERROR "missing container retirement journal reader version")
 endif()
 set(CONTAINER_RETIREMENT_READER_VERSION "${CMAKE_MATCH_1}")

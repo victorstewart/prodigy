@@ -230,6 +230,33 @@ static void testV1CompatibilityAndRetiredPairedFraming(TestSuite& suite)
                    !prodigyValidateContainerRetirementJournal(unknownFormat),
                "future_reader_capability_does_not_authorize_unknown_stored_format");
 
+  // Layouts six to eight carried the retired Hot retained handoff. They stay
+  // reserved: the reader version stops at five, a stored journal at one of
+  // them never decodes, and the upgrade gate refuses a target below it.
+  suite.expect(ProdigyContainerRetirementJournal::readerVersion ==
+                       ProdigyContainerRetirementJournal::retiredQualificationIntentVersion &&
+                   prodigyContainerRetirementJournalReaderVersion == 5,
+               "container_retirement_reader_stops_before_retired_hot_layouts");
+  for (uint8_t retiredHotVersion : {uint8_t(6), uint8_t(7), uint8_t(8)})
+  {
+    ProdigyContainerRetirementJournal retiredHot = makeJournal();
+    retiredHot.version = retiredHotVersion;
+    TaskExecutionRecord carrier = {};
+    ProdigyContainerRetirementJournal decoded = {};
+    String encoded = {};
+    BitseryEngine::serialize(encoded, retiredHot);
+    carrier.executionID = prodigyContainerRetirementJournalExecutionID;
+    carrier.versionID = prodigyContainerRetirementJournalVersionID;
+    carrier.policy = TaskExecutionPolicy::runOnce;
+    carrier.state = TaskExecutionState::cancelled;
+    carrier.fingerprint = encoded;
+    suite.expect(!prodigyContainerRetirementJournalVersionSupported(retiredHotVersion, UINT8_MAX) &&
+                     !prodigyValidateContainerRetirementJournal(retiredHot) &&
+                     !prodigyWriteContainerRetirementJournalCarrier(carrier, retiredHot, 1) &&
+                     !prodigyParseContainerRetirementJournalCarrier(carrier, decoded),
+                 "container_retirement_rejects_retired_hot_retained_layouts");
+  }
+
   for (ProdigyContainerRetirementKind kind : {ProdigyContainerRetirementKind::reserved2,
                                               ProdigyContainerRetirementKind::reserved3})
   {

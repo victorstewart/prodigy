@@ -3470,8 +3470,8 @@ static bool prodigyParsePersistentContainerRetirementDescriptor(
       carrier.fingerprint.size() > prodigyContainerRetirementJournalMaximumPayloadBytes ||
       BitseryEngine::deserializeSafe(carrier.fingerprint, journal) == false ||
       !prodigyContainerRetirementJournalVersionSupported(
-          journal.version, ProdigyContainerRetirementJournal::hotRetainedVersion) ||
-      (journal.intents.empty() && journal.hotRetainedHandoffs.empty()) ||
+          journal.version, ProdigyContainerRetirementJournal::readerVersion) ||
+      journal.intents.empty() ||
       journal.intents.size() > prodigyContainerRetirementJournalMaximumEntries)
   {
     return false;

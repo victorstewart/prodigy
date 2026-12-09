@@ -8,7 +8,6 @@
 #include <prodigy/dns.providers.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/neuron/containers.h>
-#include "hot.retained.fixture.h"
 
 #include <cstdlib>
 #include <cstdio>
@@ -1703,18 +1702,6 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     return deployment.constructOnMachine(machine, ApplicationLifetime::base, {}, {}, uuid);
   }
-  static ContainerView *constructRetained(
-      ApplicationDeployment& deployment, Machine *machine, uint128_t uuid, uint8_t fragment)
-  {
-    ContainerView *container = deployment.constructOnMachine(
-        machine, ApplicationLifetime::base, {}, {}, uuid, fragment);
-    if (container)
-    {
-      container->shardGroup = 0;
-      deployment.containersByShardGroup.insert(0, container);
-    }
-    return container;
-  }
   static void cancelScheduledWork(ApplicationDeployment& deployment)
   {
     while (!deployment.toSchedule.empty())
@@ -1732,10 +1719,6 @@ struct ProdigyDeploymentTargetTestAccess {
   static void reconcileLiveStatefulServices(ApplicationDeployment& deployment, ContainerView *container)
   {
     deployment.reconcileLiveStatefulTopologyServices(container);
-  }
-  static bool hotRetainedTransitionQualified(const ApplicationDeployment& deployment)
-  {
-    return deployment.hotRetainedSuccessorTransitionQualified();
   }
   static size_t deferredSpinCount(const ApplicationDeployment& deployment)
   {
@@ -6082,56 +6065,6 @@ static void testReceiveScratchRetry(TestSuite& suite)
       "receive_scratch_retry_unique_directories_exist");
 }
 
-static bool admitHotRetainedTestHandoff(
-    const DeploymentPlan& sourcePlan, const DeploymentPlan& successorPlan,
-    ProdigyHotRetainedHandoff& handoff, ProdigyContainerRetirementJournal& journal)
-{
-  handoff.sourceDeploymentID = sourcePlan.config.deploymentID();
-  handoff.sourceArtifactSHA256 = sourcePlan.config.containerBlobSHA256;
-  handoff.sourceArtifactBytes = sourcePlan.config.containerBlobBytes;
-  handoff.successorDeploymentID = successorPlan.config.deploymentID();
-  handoff.successorArtifactSHA256 = successorPlan.config.containerBlobSHA256;
-  handoff.successorArtifactBytes = successorPlan.config.containerBlobBytes;
-  DeploymentPlan normalizedSource = sourcePlan;
-  DeploymentPlan normalizedSuccessor = successorPlan;
-  String serializedSource = {};
-  String serializedSuccessor = {};
-  if (!BitseryEngine::serialize(serializedSource, normalizedSource) ||
-      !BitseryEngine::serialize(serializedSuccessor, normalizedSuccessor) ||
-      !prodigyComputeSHA256Hex(serializedSource, handoff.sourcePlanSHA256) ||
-      !prodigyComputeSHA256Hex(serializedSuccessor, handoff.successorPlanSHA256)) return false;
-
-  journal = {};
-  if (!prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::prepared, 100) ||
-      !prodigyUpsertHotRetainedHandoff(journal, handoff) ||
-      !prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::writerFenced, 101) ||
-      !prodigyUpsertHotRetainedHandoff(journal, handoff) ||
-      !prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::sourceStopped, 102) ||
-      !prodigyUpsertHotRetainedHandoff(journal, handoff)) return false;
-
-  String scope = {};
-  if (!prodigyComputeHotRetainedHandoffScopeSHA256(handoff, scope)) return false;
-  handoff.memberProofs.clear();
-  for (uint32_t index = 0; index < handoff.members.size(); ++index)
-  {
-    ProdigyHotRetainedHandoffMemberProof proof = {};
-    proof.sourceContainerUUID = handoff.members[index].sourceContainerUUID;
-    proof.sourceDataSHA256 = proof.successorDataSHA256 = hotRetainedDigest("planner-hot-data");
-    proof.sourceReplaySHA256 = proof.successorReplaySHA256 = hotRetainedDigest("planner-hot-replay");
-    proof.successorDevice = 500 + index;
-    proof.successorInode = 5'000 + index;
-    proof.successorUID = proof.successorGID = 1'000 + index;
-    if (!prodigyComputeHotRetainedHandoffMemberProofSHA256(scope, proof, proof.proofSHA256)) return false;
-    handoff.memberProofs.push_back(std::move(proof));
-  }
-  return prodigyHotRetainedHandoffSetPhase(
-             handoff, ProdigyHotRetainedHandoffPhase::readbacksVerified, 103) &&
-      prodigyUpsertHotRetainedHandoff(journal, handoff) &&
-      prodigyHotRetainedHandoffSetPhase(
-          handoff, ProdigyHotRetainedHandoffPhase::successorAdmitted, 104) &&
-      prodigyUpsertHotRetainedHandoff(journal, handoff);
-}
-
 // A three-member, one-shard stateful predecessor on three racks, with a
 // version successor linked to it, plus optional empty machines on their own
 // racks. Deployments and predecessor views live on the heap because the
@@ -7204,7 +7137,7 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   source.plan.config.applicationID = 3;
   source.plan.config.versionID = 1;
   source.plan.config.type = ApplicationType::stateful;
-  source.plan.config.containerBlobSHA256 = hotRetainedDigest("routine-hot-source-artifact");
+  source.plan.config.containerBlobSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
   source.plan.config.containerBlobBytes = 101;
   // Nametag's stores allow in-place updates. The policy follows that plan,
   // but never from a predecessor it has not observed healthy.
@@ -7231,7 +7164,7 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   ApplicationDeployment successor = {};
   successor.plan = source.plan;
   successor.plan.config.versionID = 2;
-  successor.plan.config.containerBlobSHA256 = hotRetainedDigest("routine-hot-successor-artifact");
+  successor.plan.config.containerBlobSHA256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
   successor.plan.config.containerBlobBytes = 102;
   successor.previous = &source;
   source.next = &successor;
@@ -7269,22 +7202,6 @@ static void testRoutineStatefulVersionChangePreservesPredecessor(TestSuite& suit
   suite.expect(!successor.routineStatefulVersionChange() && successor.routineStatefulVersionChangeRefusal().empty(),
                "qualified_stateful_topology_transition_remains_outside_routine_version_guard");
   successor.statefulWorkerTopologyUpgradePending = false;
-
-  auto handoff = hotRetainedFixture();
-  ProdigyContainerRetirementJournal hotJournal = {};
-  const bool admitted = admitHotRetainedTestHandoff(source.plan, successor.plan, handoff, hotJournal);
-  brain.allocationJournal = hotJournal;
-  successor.state = DeploymentState::deploying;
-  suite.expect(admitted && !successor.routineStatefulVersionChange(),
-               "exact_admitted_hot_retained_successor_bypasses_only_the_generic_routine_guard");
-  const uint32_t failuresBeforeHotArchitect = brain.failureCount;
-  successor.architect(nullptr, false, true, false);
-  suite.expect(successor.state != DeploymentState::failed && brain.failureCount == failuresBeforeHotArchitect,
-               "exact_admitted_hot_retained_successor_reaches_ordinary_architect_without_predecessor_mutation");
-  ++successor.plan.config.memoryMB;
-  suite.expect(successor.routineStatefulVersionChange() && successor.routineStatefulVersionChangeRefusal().size() > 0,
-               "changed_hot_retained_successor_plan_remains_blocked_by_routine_guard");
-  --successor.plan.config.memoryMB;
 
   brain.mesh->stopAllAdvertisments(&sourceContainer);
   source.containers.erase(&sourceContainer);
@@ -7536,183 +7453,6 @@ static void testContainerStorageQuotaFailsClosed(TestSuite& suite)
   }
 
   thisNeuron = savedNeuron;
-}
-
-static void testHotRetainedExactPlanner(TestSuite& suite)
-{
-  ScopedFreshRing ring;
-  TestBrain brain = {};
-  BrainBase *savedBrain = thisBrain;
-  thisBrain = &brain;
-  brain.brainConfig.architecture = nametagCurrentBuildMachineArchitecture();
-  brain.brainConfig.datacenterFragment = 1;
-
-  auto handoff = hotRetainedFixture();
-  brain.brainConfig.clusterUUID = handoff.clusterUUID;
-  Rack racks[3] = {};
-  Machine machines[3] = {};
-  ScopedSocketPair sockets[3] = {};
-  bool machinesReady = true;
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    racks[index].uuid = 19'853'100 + index;
-    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
-    machinesReady = sockets[index].create(suite, "hot_exact_planner_creates_control_socket") && machinesReady;
-    String slug = {};
-    slug.snprintf<"hot-exact-{itoa}"_ctv>(uint64_t(index));
-    if (machinesReady)
-      machinesReady = seedSchedulableMachine(
-          brain, racks[index], machines[index], handoff.members[index].machineUUID,
-          0x0a0000d0 + index, slug, sockets[index]) && machinesReady;
-    machines[index].fragment = 0x198530 + index;
-    machines[index].reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
-    machines[index].reportedFragment = machines[index].fragment;
-  }
-  suite.expect(machinesReady, "hot_exact_planner_arms_all_admitted_machine_streams");
-
-  ApplicationDeployment source = {};
-  seedCommonPlan(source, true);
-  source.plan.config.applicationID = 3;
-  source.plan.config.versionID = 1;
-  source.plan.config.type = ApplicationType::stateful;
-  source.plan.config.architecture = nametagCurrentBuildMachineArchitecture();
-  source.plan.config.containerBlobSHA256 = hotRetainedDigest("planner-source-artifact");
-  source.plan.config.containerBlobBytes = 1001;
-  source.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  source.plan.stateful.allowUpdateInPlace = true;
-  source.state = DeploymentState::running;
-  source.nShardGroups = 1;
-  source.nTargetBase = source.nDeployedBase = source.nHealthyBase = 3;
-
-  ApplicationDeployment successor = {};
-  successor.plan = source.plan;
-  successor.plan.config.versionID = 2;
-  successor.plan.config.memoryMB = source.plan.config.memoryMB * 2;
-  successor.plan.config.containerBlobSHA256 = hotRetainedDigest("planner-successor-artifact");
-  successor.plan.config.containerBlobBytes = 1002;
-  successor.plan.moveConstructively = false;
-  successor.plan.stateful.allowUpdateInPlace = true;
-  successor.previous = &source;
-  source.next = &successor;
-  successor.state = DeploymentState::deploying;
-  successor.nShardGroups = 1;
-  successor.nTargetBase = 3;
-
-  ContainerView sources[3] = {};
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    ContainerView& container = sources[index];
-    container.uuid = handoff.members[index].sourceContainerUUID;
-    container.deploymentID = source.plan.config.deploymentID();
-    container.applicationID = source.plan.config.applicationID;
-    container.isStateful = true;
-    container.lifetime = ApplicationLifetime::base;
-    container.shardGroup = 0;
-    container.fragment = uint8_t(10 + index);
-    container.machine = &machines[index];
-    container.state = ContainerState::healthy;
-    container.runtimeReady = true;
-    machines[index].usedContainerFragments.insert(container.fragment);
-    machines[index].upsertContainerIndexEntry(container.deploymentID, &container);
-    prodigyDebitMachineScalarResources(&machines[index], source.plan.config, 1);
-    source.containers.insert(&container);
-    source.containersByShardGroup.insert(0, &container);
-    source.countPerMachine[&machines[index]] = 1;
-    source.countPerRack[&racks[index]] = 1;
-    source.racksByShardGroup[0].insert(&racks[index]);
-    brain.containers.insert_or_assign(container.uuid, &container);
-  }
-
-  ProdigyContainerRetirementJournal journal = {};
-  const bool admitted = admitHotRetainedTestHandoff(source.plan, successor.plan, handoff, journal);
-  brain.allocationJournal = journal;
-  brain.deployments.insert_or_assign(source.plan.config.deploymentID(), &source);
-  brain.deployments.insert_or_assign(successor.plan.config.deploymentID(), &successor);
-  brain.deploymentsByApp.insert_or_assign(successor.plan.config.applicationID, &successor);
-  suite.expect(admitted && ProdigyDeploymentTargetTestAccess::hotRetainedTransitionQualified(successor),
-               "hot_exact_planner_binds_both_exact_plans_and_admitted_authority");
-
-  const uint32_t measured = successor.measure();
-  suite.expect(measured == 3 && successor.toSchedule.empty() &&
-                   std::none_of(handoff.members.begin(), handoff.members.end(), [&](const auto& member) {
-                     return brain.containers.contains(member.successorContainerUUID);
-                   }) &&
-                   std::all_of(std::begin(sources), std::end(sources), [](const auto& sourceContainer) {
-                     return sourceContainer.state == ContainerState::healthy && sourceContainer.plannedWork == nullptr;
-                   }),
-               "hot_exact_planner_measurement_is_side_effect_free_and_bounded_to_exact_cohort");
-
-  ContainerView *recovered = ProdigyDeploymentTargetTestAccess::constructRetained(
-      successor, &machines[0], handoff.members[0].successorContainerUUID,
-      handoff.members[0].successorFragment);
-  suite.expect(recovered != nullptr, "hot_exact_planner_materializes_exact_replay_reservation");
-  if (recovered)
-  {
-    prodigyDebitMachineScalarResources(&machines[0], successor.plan.config, 1);
-    successor.nDeployedBase = 1;
-    successor.countPerMachine[&machines[0]] = 1;
-    successor.countPerRack[&racks[0]] = 1;
-    successor.racksByShardGroup[0].insert(&racks[0]);
-  }
-
-  const int32_t thirdMemory = machines[2].memoryMB_available;
-  machines[2].memoryMB_available = 0;
-  successor.architect(nullptr, false, false, false);
-  suite.expect(successor.toSchedule.empty() && successor.containers.size() == 1 &&
-                   recovered && recovered->state == ContainerState::planned && recovered->plannedWork == nullptr &&
-                   std::all_of(std::begin(sources), std::end(sources), [](const auto& sourceContainer) {
-                     return sourceContainer.state == ContainerState::healthy && sourceContainer.plannedWork == nullptr;
-                   }) &&
-                   !brain.containers.contains(handoff.members[1].successorContainerUUID) &&
-                   !brain.containers.contains(handoff.members[2].successorContainerUUID),
-               "hot_exact_planner_infeasible_row_holds_entire_cohort_without_predecessor_mutation");
-
-  machines[2].memoryMB_available = thirdMemory;
-  successor.architect(nullptr, false, false, false);
-  bool exactQueue = successor.toSchedule.size() == 6 && successor.containers.size() == 3;
-  for (uint32_t index = 0; exactQueue && index < handoff.members.size(); ++index)
-  {
-    DeploymentWork *construct = successor.toSchedule[index * 2];
-    DeploymentWork *destruct = successor.toSchedule[index * 2 + 1];
-    StatefulWork *constructWork = std::get_if<StatefulWork>(construct);
-    StatefulWork *destructWork = std::get_if<StatefulWork>(destruct);
-    const auto targetIt = brain.containers.find(handoff.members[index].successorContainerUUID);
-    exactQueue = constructWork && destructWork &&
-        constructWork->lifecycle == LifecycleOp::construct && constructWork->data == DataStrategy::genesis &&
-        constructWork->container != nullptr && constructWork->container->uuid == handoff.members[index].successorContainerUUID &&
-        constructWork->container->machine == &machines[index] &&
-        constructWork->container->fragment == handoff.members[index].successorFragment &&
-        destructWork->lifecycle == LifecycleOp::destruct && destructWork->oldContainer == &sources[index] &&
-        constructWork->next == destruct && destructWork->prev == construct &&
-        targetIt != brain.containers.end() && targetIt->second == constructWork->container &&
-        sources[index].state == ContainerState::aboutToDestroy;
-  }
-  suite.expect(exactQueue && successor.nDeployedBase == 3,
-               "hot_exact_planner_replays_exact_uuid_machine_fragment_rows_construct_before_destroy");
-
-  Vector<ContainerView *> targets = {};
-  for (ContainerView *container : successor.containers) targets.push_back(container);
-  ProdigyDeploymentTargetTestAccess::cancelScheduledWork(successor);
-  for (ContainerView *container : targets)
-    ProdigyDeploymentTargetTestAccess::destroyPlannedContainer(successor, container);
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    sources[index].plannedWork = nullptr;
-    sources[index].state = ContainerState::healthy;
-    machines[index].removeContainerIndexEntry(sources[index].deploymentID, &sources[index]);
-    machines[index].relinquishContainerFragment(sources[index].fragment);
-    brain.containers.erase(sources[index].uuid);
-    source.containers.erase(&sources[index]);
-    racks[index].machines.erase(&machines[index]);
-    brain.machines.erase(&machines[index]);
-    brain.racks.erase(racks[index].uuid);
-  }
-  brain.deploymentsByApp.erase(successor.plan.config.applicationID);
-  brain.deployments.erase(source.plan.config.deploymentID());
-  brain.deployments.erase(successor.plan.config.deploymentID());
-  source.next = nullptr;
-  successor.previous = nullptr;
-  thisBrain = savedBrain;
 }
 
 static void testRoutedRegisteredWormholePlacement(TestSuite& suite)
@@ -8529,12 +8269,6 @@ int main(void)
     testAllSubscriberFollowsInPlaceUpdate(suite);
     testInplacePairingOrder(suite);
     dprintf(STDOUT_FILENO, "routine_stateful_rollout passed=%d failed=%d\n", suite.passed, suite.failed);
-    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
-  }
-  if (selector != nullptr && std::strcmp(selector, "hot-retained-planner") == 0)
-  {
-    testHotRetainedExactPlanner(suite);
-    dprintf(STDOUT_FILENO, "hot_retained_planner passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector != nullptr && std::strcmp(selector, "storage-parent-traversal") == 0)
@@ -20404,7 +20138,6 @@ int main(void)
   testRoutineStatefulInPlaceSingleWriterHandsOffClient(suite);
   testRoutineStatefulUnsafeReplacementsRefused(suite);
   testAllSubscriberFollowsInPlaceUpdate(suite);
-  testHotRetainedExactPlanner(suite);
 
   testPartialGreenRecoveryScheduling(suite);
   testInplacePairingOrder(suite);

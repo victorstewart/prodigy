@@ -85,11 +85,13 @@ enum class MothershipTopic : uint16_t {
   // framed so legacy controllers reject it rather than decoding shifted data.
   requestTransportCredentialLifecycle,
   pullTransportCredentialLifecycle,
-  // 52 and 53 carried the retired cross-cluster COUSIN route authority. The
-  // slots stay reserved (never reuse or renumber); Brain ingress rejects them.
+  // 52 and 53 carried the retired cross-cluster COUSIN route authority, and
+  // 54 the retired Hot retained handoff (and earlier the cross-cluster data
+  // authority). The slots stay reserved (never reuse or renumber); Brain
+  // ingress rejects them.
   reserved52,
   reserved53,
-  statefulDataAuthority,
+  reserved54,
   // 55-61 carried the retired cross-cluster MASQUE gateway authority, private
   // BGP secret and gateway readiness frames. The slots stay reserved (never
   // reuse or renumber); Brain ingress rejects them.
@@ -254,8 +256,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "reserved52";
     case MothershipTopic::reserved53:
       return "reserved53";
-    case MothershipTopic::statefulDataAuthority:
-      return "statefulDataAuthority";
+    case MothershipTopic::reserved54:
+      return "reserved54";
     case MothershipTopic::reserved55:
       return "reserved55";
     case MothershipTopic::reserved56:
@@ -439,7 +441,9 @@ enum class NeuronTopic : uint16_t {
   statefulStoreReseed,
   statefulLocalTopologyHandoff = 78,
   stopDrainedReplacement = 79,
-  hotRetainedHandoff = 80,
+  // 80 carried the retired Hot retained handoff member control. The slot stays
+  // reserved (never reuse or renumber); ingress rejects it.
+  reserved80 = 80,
   // Brain -> Neuron: replace the binary of an existing stateful member in
   // its own container.  Neuron -> Brain: the exact outcome, sent before any
   // health report from the restarted process.  prodigy/container.inplace.update.h

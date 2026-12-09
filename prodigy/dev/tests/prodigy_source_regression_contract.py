@@ -277,5 +277,55 @@ class BootStateArgumentContract(unittest.TestCase):
         self.assertIsNone(self.INLINE_BOOT_JSON.search('" --boot-json-path="_ctv'))
 
 
+class RetiredDatabaseMechanismContract(unittest.TestCase):
+    """Prodigy only creates pairings; the databases own all database logic.
+
+    The database-specific mechanisms removed from Prodigy must not return under
+    their old names, in any non-test source or as a header of their own.
+    """
+
+    RETIRED_SOURCE_FILES = (
+        "prodigy/hot.retained.control.h",
+        "prodigy/mothership/mothership.hot.retained.h",
+        "prodigy/neuron/hot.readback.exec.h",
+        "prodigy/neuron/hot.readback.receipt.h",
+    )
+    RETIRED_TOKENS = re.compile(
+        r'hot\.retained|hot\.readback|HotRetained|hotRetained|HotReadback|hotReadback|hotSourceRestartFenced')
+
+    def retired_token_findings(self, pattern):
+        findings = []
+        for directory in SCANNED_DIRECTORIES + ("enums",):
+            for path in sorted((ROOT / directory).rglob("*")):
+                text_path = "/" + str(path.relative_to(ROOT))
+                if path.suffix not in (".h", ".cpp", ".cmake", ".txt") or any(
+                        part in text_path for part in EXCLUDED_PARTS):
+                    continue
+                for line_number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                    if pattern.search(line):
+                        findings.append(f"{path.relative_to(ROOT)}:{line_number}: {line.strip()}")
+        return findings
+
+    def test_hot_retained_handoff_stays_removed(self):
+        present = [name for name in self.RETIRED_SOURCE_FILES if (ROOT / name).exists()]
+        self.assertEqual(present, [], "retired Hot retained handoff sources returned")
+        findings = self.retired_token_findings(self.RETIRED_TOKENS)
+        self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_hot_retained_handoff_topics_stay_reserved(self):
+        enums = (ROOT / "enums/datacenter.h").read_text()
+        self.assertIn("case MothershipTopic::reserved54:", enums)
+        self.assertIn("reserved80 = 80,", enums)
+        validation = (ROOT / "prodigy/ingress.validation.h").read_text()
+        self.assertIn("case MothershipTopic::reserved54:", validation)
+        self.assertEqual(validation.count("case NeuronTopic::reserved80:"), 2)
+
+    def test_retirement_journal_reader_stops_before_hot_layouts(self):
+        version = (ROOT / "prodigy/container.retirement.version.h").read_text()
+        match = re.search(r'prodigyContainerRetirementJournalReaderVersion\s*=\s*(\d+)\s*;', version)
+        self.assertIsNotNone(match)
+        self.assertLess(int(match.group(1)), 6, "journal layouts six to eight carried the retired Hot handoff")
+
+
 if __name__ == "__main__":
     unittest.main()

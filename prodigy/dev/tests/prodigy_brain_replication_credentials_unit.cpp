@@ -9,7 +9,6 @@
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 #include <prodigy/dev/tests/acme_lineage_fixture.h>
-#include <prodigy/dev/tests/hot.retained.fixture.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 
 #include <algorithm>
@@ -4576,28 +4575,23 @@ static bool prepareArtifactStageForTest(uint64_t deploymentID, const char *marke
   return ContainerStore::prepareAppArtifactAtPath(prepared, deploymentID, stagePath, blob, digest, blob.size(), &failure);
 }
 
-// Teardown removes the stage of every live Hot retained stage and peer
-// artifact store, as it does for spin preparations.
+// Teardown removes the stage of every live peer artifact store, as it does
+// for spin preparations.
 static void testOwnedArtifactStagesRetiredOnTeardown(TestSuite& suite)
 {
   ScopedTempDir store = {};
   if (suite.require(store.valid(), "owned_stage_retire_store_created") == false) return;
   StreamingTestBrain brain = {};
   ScopedContainerStoreRoot storeRoot(String(store.path.c_str()));
-  auto hot = std::make_shared<Brain::PendingHotRetainedArtifactStage>();
-  hot->expected.successorDeploymentID = (uint64_t(62'034) << 48) | 1;
   auto peer = std::make_shared<Brain::PeerArtifactStore>();
   seedDeployRequestPlan(peer->plan, 62'035);
-  suite.require(prepareArtifactStageForTest(hot->expected.successorDeploymentID, ".hot-retained.", hot->prepared) &&
-                    prepareArtifactStageForTest(peer->plan.config.deploymentID(), ".incoming.", peer->prepared),
+  suite.require(prepareArtifactStageForTest(peer->plan.config.deploymentID(), ".incoming.", peer->prepared),
                 "owned_stage_retire_prepares_stages");
-  brain.pendingHotRetainedArtifactStages.insert_or_assign(uint128_t(0x62034), hot);
   brain.livePeerArtifactStores.insert_or_assign(peer.get(), peer);
-  suite.expect(directoryEntryNames(store.path).size() == 2, "owned_stage_retire_stages_exist");
+  suite.expect(directoryEntryNames(store.path).size() == 1, "owned_stage_retire_stages_exist");
   brain.stopArtifactIO();
-  suite.expect(directoryEntryNames(store.path).empty(), "owned_hot_and_incoming_stages_retired_on_teardown");
+  suite.expect(directoryEntryNames(store.path).empty(), "owned_incoming_stage_retired_on_teardown");
   suite.expect(brain.livePeerArtifactStores.empty(), "owned_stage_retire_releases_peer_stores");
-  brain.pendingHotRetainedArtifactStages.clear();
 }
 
 // A peer artifact store registers itself when its preparation is submitted,
@@ -4637,7 +4631,8 @@ static void testPeerArtifactStageRetiredWhenArtifactWorkerStops(TestSuite& suite
 }
 
 // Startup removes only Brain's own stage patterns, and never a stage for a
-// deployment with a live operation of that kind.
+// deployment with a live operation of that kind. A Hot retained stage left by
+// an older host never has an owner.
 static void testArtifactStageSweepRemovesOnlyOrphans(TestSuite& suite)
 {
   ScopedTempDir store = {};
@@ -4653,7 +4648,7 @@ static void testArtifactStageSweepRemovesOnlyOrphans(TestSuite& suite)
   touch("103.zst.hot-retained.AbC123");      // orphan
   touch("200.zst.mothership-spin.XyZ789");   // a live spin preparation owns 200
   touch("201.zst.incoming.XyZ789");          // a live peer store owns 201
-  touch("202.zst.hot-retained.XyZ789");      // a live Hot stage owns 202
+  touch("202.zst.hot-retained.XyZ789");      // orphan: Hot stages are retired
   touch("200.zst.incoming.XyZ789");          // 200's owner is a spin, not a peer store
   touch("100.zst");                          // a final artifact
   touch("100.zst.containerstore.tmp.AbC123"); // another writer's temporary
@@ -4671,23 +4666,19 @@ static void testArtifactStageSweepRemovesOnlyOrphans(TestSuite& suite)
   peer->plan.config.versionID = 201;
   const uint64_t peerDeploymentID = peer->plan.config.deploymentID();
   brain.livePeerArtifactStores.insert_or_assign(peer.get(), peer);
-  auto hot = std::make_shared<Brain::PendingHotRetainedArtifactStage>();
-  hot->expected.successorDeploymentID = 202;
-  brain.pendingHotRetainedArtifactStages.insert_or_assign(uint128_t(202), hot);
 
   const uint32_t removed = brain.sweepOrphanedArtifactStages();
   std::set<std::string> expected = {
-      "200.zst.mothership-spin.XyZ789", "202.zst.hot-retained.XyZ789", "100.zst",
+      "200.zst.mothership-spin.XyZ789", "100.zst",
       "100.zst.containerstore.tmp.AbC123", "100.zst.mothership-spin.AB", "100.zst.mothership-spin.AbC12-",
       "0100.zst.mothership-spin.AbC123", "x100.zst.mothership-spin.AbC123", "100.mothership-spin.AbC123",
       "300.zst.mothership-spin.Dir123", "400.zst.incoming.Lnk123"};
   if (peerDeploymentID == 201) expected.insert("201.zst.incoming.XyZ789");
   suite.require(peerDeploymentID == 201, "artifact_stage_sweep_peer_fixture_owns_201");
-  suite.expect(removed == 5, "artifact_stage_sweep_removes_each_orphan");
+  suite.expect(removed == 6, "artifact_stage_sweep_removes_each_orphan");
   suite.expect(directoryEntryNames(store.path) == expected, "artifact_stage_sweep_keeps_owned_and_foreign_files");
   brain.pendingMothershipSpinArtifacts.clear();
   brain.livePeerArtifactStores.clear();
-  brain.pendingHotRetainedArtifactStages.clear();
 }
 
 static bool waitForStoreEntry(const std::filesystem::path& directory, const char *marker)
@@ -4709,8 +4700,8 @@ static bool pathIsWithin(const String& path, const std::filesystem::path& direct
 }
 
 // Every store path follows the process-wide root: a Mothership spin stage, a
-// peer's incoming stage, a Hot retained stage, the extraction lock, and the
-// receive scratch all land in the directory the root names.
+// peer's incoming stage, the orphaned-stage sweep, the extraction lock, and
+// the receive scratch all land in the directory the root names.
 static void testContainerStoreRootIsHonoured(TestSuite& suite)
 {
   ScopedTempDir scratch = {};
@@ -4781,16 +4772,10 @@ static void testContainerStoreRootIsHonoured(TestSuite& suite)
     brain.artifactIO.reset();
   }
 
-  // Hot retained: the stage the worker prepares, and the startup sweep that
-  // removes an orphaned one, both use the root.
+  // The startup sweep runs in the root. Nothing prepares a Hot retained
+  // stage any more, so one an older host left is an orphan there.
   {
     StreamingTestBrain brain = {};
-    auto hot = std::make_shared<Brain::PendingHotRetainedArtifactStage>();
-    hot->expected.successorDeploymentID = (uint64_t(62'043) << 48) | 1;
-    suite.expect(prepareArtifactStageForTest(hot->expected.successorDeploymentID, ".hot-retained.", hot->prepared) &&
-                     pathIsWithin(hot->prepared.stagePath, app),
-                 "store_root_hot_retained_stage_lands_in_root");
-    ContainerStore::discardPreparedAppArtifact(hot->prepared);
     Filesystem::openWriteAtClose(-1, String((app / "62043.zst.hot-retained.AbC123").c_str()), "stage"_ctv);
     suite.expect(brain.sweepOrphanedArtifactStages() == 1 && directoryEntryNames(app).empty(),
                  "store_root_sweep_removes_orphaned_hot_retained_stage_in_root");
@@ -48388,6 +48373,14 @@ static void testQualifiedLiveMasterConflictReconciliation(TestSuite& suite)
   thisNeuron = savedNeuron;
 }
 
+static String retainedWorkloadDigest(const char *label)
+{
+  String digest = {}, bytes = {};
+  bytes.assign(label);
+  (void)prodigyComputeSHA256Hex(bytes, digest);
+  return digest;
+}
+
 static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
 {
   ScopedRing ring = {};
@@ -48414,7 +48407,7 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
   brain.masterAuthorityEpoch = 19;
   brain.masterAuthorityRuntimeState.generation = 29;
 
-  const String bundle = hotRetainedDigest("retained-workload-bundle");
+  const String bundle = retainedWorkloadDigest("retained-workload-bundle");
   auto authenticateWorker = [&](Machine& machine, ProdigyTransportTLSStream& peer, uint128_t uuid, uint32_t fragment) {
     machine.uuid = uuid;
     machine.fragment = fragment;
@@ -48463,7 +48456,7 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
 
   ApplicationDeployment serving = {};
   serving.plan = makeDeploymentPlan(1, 0x301);
-  serving.plan.config.containerBlobSHA256 = hotRetainedDigest("retained-workload-serving");
+  serving.plan.config.containerBlobSHA256 = retainedWorkloadDigest("retained-workload-serving");
   serving.plan.config.containerBlobBytes = 31;
   serving.state = DeploymentState::running;
   serving.nTargetBase = 1;
@@ -48496,44 +48489,10 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
   brain.package.deploymentPlans.insert_or_assign(live.deploymentID, serving.plan);
   brain.package.containerRuntimeStates.push_back(runtime);
 
-  DeploymentPlan source = makeDeploymentPlan(3, 0x101);
-  source.isStateful = true;
-  source.config.type = ApplicationType::stateful;
-  source.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  source.config.containerBlobSHA256 = hotRetainedDigest("retained-workload-hot-source");
-  source.config.containerBlobBytes = 101;
-  brain.deploymentPlans.insert_or_assign(source.config.deploymentID(), source);
-  ProdigyHotRetainedHandoff handoff = hotRetainedFixture();
-  handoff.clusterUUID = brain.brainConfig.clusterUUID;
-  handoff.sourceDeploymentID = source.config.deploymentID();
-  handoff.sourceArtifactSHA256 = source.config.containerBlobSHA256;
-  handoff.sourceArtifactBytes = source.config.containerBlobBytes;
-  String serializedSource = {};
-  suite.require(BitseryEngine::serialize(serializedSource, source) &&
-                    prodigyComputeSHA256Hex(serializedSource, handoff.sourcePlanSHA256) &&
-                    prodigyHotRetainedHandoffSetPhase(handoff, ProdigyHotRetainedHandoffPhase::sourceStopped, 41),
-                "retained_workload_collector_seals_exact_stopped_source");
-
-  const auto install = [&](const ProdigyHotRetainedHandoff& candidate, bool cancelled) {
-    brain.masterAuthorityRuntimeState.taskExecutions.clear();
-    ProdigyContainerRetirementJournal journal = {};
-    journal.version = cancelled ? ProdigyContainerRetirementJournal::hotRetainedVersion :
-                                ProdigyContainerRetirementJournal::legacyHotRetainedVersion;
-    journal.hotRetainedHandoffs.push_back(candidate);
-    if (cancelled)
-    {
-      ProdigyHotRetainedCancellation cancellation = {};
-      suite.require(prodigyMakeHotRetainedCancellation(candidate, candidate.receipt.generation + 1, cancellation),
-                    "retained_workload_collector_seals_cancellation");
-      journal.hotRetainedCancellations.push_back(std::move(cancellation));
-    }
-    return prodigyStoreContainerRetirementJournalCarrier(
-        brain.masterAuthorityRuntimeState.taskExecutions, journal, 1);
-  };
   MothershipUpgradeAdmissionReport report = {};
   report.observationComplete = true;
   report.stagingCapacityComplete = true;
-  report.activeDeploymentCount = 2;
+  report.activeDeploymentCount = 1;
   report.masterApprovedBundleSHA256 = bundle;
   report.authorityGeneration = brain.masterAuthorityRuntimeState.generation;
   report.clusterUUID = brain.brainConfig.clusterUUID;
@@ -48557,55 +48516,23 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
   suite.expect(!brain.privateRetainedUpgradeScope(),
                "retained_workload_collector_rejects_authoritative_worker_missing_from_live_cohort");
   brain.authoritativeTopology.machines.pop_back();
-  suite.expect(prodigyHotRetainedHandoffValid(handoff), "retained_workload_collector_fixture_has_valid_stopped_handoff");
-  suite.expect(prodigyHotRetainedDiscoveryPlanMatches(serializedSource, handoff.sourceDeploymentID,
-                   handoff.sourcePlanSHA256, handoff.sourceArtifactSHA256, handoff.sourceArtifactBytes),
-               "retained_workload_collector_fixture_binds_exact_source_plan");
-  auto allMastersImportPlan = source;
-  allMastersImportPlan.stateful.writerMode = StatefulWriterMode::allMasters;
-  String allMastersImportBytes, allMastersImportSHA256;
-  suite.expect(BitseryEngine::serialize(allMastersImportBytes, allMastersImportPlan) &&
-                   prodigyComputeSHA256Hex(allMastersImportBytes, allMastersImportSHA256) &&
-                   !prodigyHotRetainedDiscoveryPlanMatches(allMastersImportBytes, handoff.sourceDeploymentID,
-                       allMastersImportSHA256, handoff.sourceArtifactSHA256, handoff.sourceArtifactBytes),
-               "hot_retained_storage_import_rejects_even_an_exact_all_masters_plan");
   suite.expect(brain.workerBundleControlCurrent(&worker, bundle),
                "retained_workload_collector_fixture_has_current_worker");
-  const bool installedJournal = install(handoff, false);
-  ProdigyContainerRetirementJournal installed = {};
-  suite.expect(installedJournal &&
-                   brain.decodeContainerRetirementJournal(brain.masterAuthorityRuntimeState, installed) &&
-                   installed.hotRetainedHandoffs.size() == 1,
-               "retained_workload_collector_installs_valid_stopped_journal");
   suite.expect(brain.collectPrivateRetainedUpgradeWorkloads(report, digest) &&
                    prodigyIsSHA256HexDigest(digest),
-               "retained_workload_collector_accepts_exact_stopped_hot_source");
+               "retained_workload_collector_accepts_exact_live_deployment");
   const String acceptedDigest = digest;
-
-  auto early = handoff;
-  suite.require(prodigyHotRetainedHandoffSetPhase(early, ProdigyHotRetainedHandoffPhase::prepared, 40),
-                "retained_workload_collector_seals_insufficient_phase");
+  report.activeDeploymentCount = 2;
   digest.clear();
-  suite.expect(install(early, false) && !brain.collectPrivateRetainedUpgradeWorkloads(report, digest),
-               "retained_workload_collector_rejects_insufficiently_advanced_journal");
-  digest.clear();
-  suite.expect(install(early, true) && !brain.collectPrivateRetainedUpgradeWorkloads(report, digest),
-               "retained_workload_collector_does_not_exclude_cancelled_hot_source");
-
-  auto wrong = handoff;
-  wrong.sourceArtifactBytes += 1;
-  suite.require(prodigyHotRetainedHandoffSetPhase(wrong, ProdigyHotRetainedHandoffPhase::sourceStopped, 42),
-                "retained_workload_collector_seals_wrong_source_identity");
-  digest.clear();
-  suite.expect(install(wrong, false) && !brain.collectPrivateRetainedUpgradeWorkloads(report, digest),
-               "retained_workload_collector_rejects_wrong_source_identity");
+  suite.expect(!brain.collectPrivateRetainedUpgradeWorkloads(report, digest),
+               "retained_workload_collector_rejects_unaccounted_active_deployment");
+  report.activeDeploymentCount = 1;
 
   String changedDigest = {};
   report.authorityGeneration += 1;
   brain.masterAuthorityRuntimeState.generation = report.authorityGeneration;
   brain.package.runtimeState.generation = report.authorityGeneration;
-  suite.expect(install(handoff, false) &&
-                   brain.collectPrivateRetainedUpgradeWorkloads(report, changedDigest) &&
+  suite.expect(brain.collectPrivateRetainedUpgradeWorkloads(report, changedDigest) &&
                    prodigyIsSHA256HexDigest(changedDigest) && acceptedDigest != changedDigest,
                "retained_workload_collector_binds_digest_to_authority_generation");
 
@@ -48645,7 +48572,7 @@ static void testPrivateRetainedWorkloadCollector(TestSuite& suite)
     ApplicationDeployment database = {};
     database.plan = makeDeploymentPlan(app, 0x301);
     database.plan.config.type = ApplicationType::stateful;
-    database.plan.config.containerBlobSHA256 = hotRetainedDigest("retained-workload-all-masters");
+    database.plan.config.containerBlobSHA256 = retainedWorkloadDigest("retained-workload-all-masters");
     database.plan.config.containerBlobBytes = 101;
     database.plan.isStateful = true;
     database.plan.stateful.writerMode = StatefulWriterMode::allMasters;

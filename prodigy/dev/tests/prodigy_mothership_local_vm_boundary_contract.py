@@ -321,7 +321,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertIn('"release-cold-reboot"', owner)
         self.assertIn("activateLocalRecoveryRuntime", owner)
         fault_begin = MOTHERSHIP.index("void runFaultLocalClusterMachine")
-        fault_end = MOTHERSHIP.index("bool exchangeHotRetainedHandoff", fault_begin)
+        fault_end = MOTHERSHIP.index("\n  }\n", fault_begin)
         self.assertNotIn("admitted-active-runtime", MOTHERSHIP[fault_begin:fault_end])
 
     def test_interrupted_install_and_activation_reconcile_durable_progress(self):

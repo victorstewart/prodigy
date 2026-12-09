@@ -22,7 +22,6 @@
 #include <prodigy/mothership/mothership.tunnel.auth.h>
 #include <prodigy/mothership/mothership.tunnel.policy.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
-#include <prodigy/mothership/mothership.hot.retained.h>
 #include <prodigy/mothership/mothership.nametag.all.masters.h>
 #include <prodigy/mothership/mothership.stateful.reseed.h>
 #include <prodigy/mothership/mothership.physical.fault.h>
@@ -963,9 +962,9 @@ private:
   // "production_pairs", "nametag_stateful_preparations",
   // "physical_transit_boundaries" and "physical_network_faults" belonged to the
   // retired cross-cluster production pair, Nametag stateful pair and its
-  // cluster-to-cluster network fault. They are no longer declared, read or
+  // cluster-to-cluster network fault, and "hot_retained_preparations" to the
+  // retired Hot retained handoff. They are no longer declared, read or
   // written. An existing registry keeps them as inert orphan families.
-  constexpr static auto hotRetainedPreparationsColumnFamily = "hot_retained_preparations"_ctv;
   // Holds the same-cluster stateful reseed records. Retired remote reseed
   // stage, initial-seed journal and all-masters keys inside it are inert.
   constexpr static auto nametagAllMastersColumnFamily = "nametag_all_masters"_ctv;
@@ -3616,7 +3615,6 @@ public:
         remoteRuntimeRecoveryHandoffsColumnFamily,
         publicIPv6FleetPoolColumnFamily,
         delegatedPublicIPv6OriginsColumnFamily,
-        hotRetainedPreparationsColumnFamily,
         nametagAllMastersColumnFamily,
         localVMBoundariesColumnFamily,
         localVMFaultsColumnFamily,
@@ -5071,71 +5069,6 @@ public:
     BitseryEngine::serialize(encoded, replacement);
     if (!db.write(remoteRuntimeRecoveryCohortsColumnFamily, key, encoded, failure)) return false;
     recorded = std::move(replacement); if (failure) failure->clear(); return true;
-  }
-
-  bool findHotRetainedPreparation(uint128_t operationUUID, const String& requestSHA256,
-                                 MothershipHotRetainedPreparationRecord& recorded, bool& found,
-                                 String *failure = nullptr)
-  {
-    recorded = {};
-    found = false;
-    String key, encoded, readFailure;
-    key.assignItoh(operationUUID);
-    if (!db.read(hotRetainedPreparationsColumnFamily, key, encoded, &readFailure)) {
-      if (readFailure.equal("record not found"_ctv)) {
-        if (failure) failure->clear();
-        return true;
-      }
-      if (failure) *failure = readFailure;
-      return false;
-    }
-    if (!BitseryEngine::deserializeSafe(encoded, recorded) || !mothershipHotRetainedPreparationRecordValid(recorded, true) ||
-        recorded.request.operationUUID != operationUUID || recorded.requestSHA256 != requestSHA256) {
-      recorded = {};
-      if (failure) failure->assign("Hot retained preparation conflicts with its durable request"_ctv);
-      return false;
-    }
-    // An earlier request-only row authorizes recovery of the exact input.
-    // Complete it only after observing the live predecessor through Brain.
-    found = recorded.protocolVersion == MothershipHotRetainedPreparationRecord::version;
-    if (failure) failure->clear();
-    return true;
-  }
-
-  bool persistHotRetainedPreparation(const MothershipHotRetainedPreparationRecord& proposed,
-                                     MothershipHotRetainedPreparationRecord& recorded, bool& resumed,
-                                     String *failure = nullptr)
-  {
-    recorded = {};
-    resumed = false;
-    if (!mothershipHotRetainedPreparationRecordValid(proposed)) {
-      if (failure) failure->assign("Hot retained discovery receipt is invalid"_ctv);
-      return false;
-    }
-    G6OperationLock lock;
-    if (!lockG6Operations(lock, failure)) return false;
-    bool found = false;
-    if (!findHotRetainedPreparation(proposed.request.operationUUID, proposed.requestSHA256, recorded, found, failure))
-      return false;
-    if (found) {
-      if (recorded.discoverySHA256 != proposed.discoverySHA256) {
-        recorded = {};
-        if (failure) failure->assign("Hot retained preparation already records a different discovery receipt"_ctv);
-        return false;
-      }
-      resumed = true;
-      return true;
-    }
-    String key, encoded;
-    key.assignItoh(proposed.request.operationUUID);
-    auto copy = proposed;
-    if (!BitseryEngine::serialize(encoded, copy)) {
-      if (failure) failure->assign("Hot retained discovery receipt cannot be serialized"_ctv);
-      return false;
-    }
-    if (!db.write(hotRetainedPreparationsColumnFamily, key, encoded, failure)) return false;
-    recorded = proposed;
-    if (failure) failure->clear(); return true;
   }
 
   // Each target owns its own record. The key is an owned string: a literal

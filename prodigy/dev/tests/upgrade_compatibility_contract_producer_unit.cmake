@@ -10,7 +10,7 @@ endif()
 # The producer must declare the retirement journal reader this source builds,
 # not a remembered constant, so read the expected version from its definition.
 file(READ "${PRODIGY_ROOT}/prodigy/container.retirement.version.h" RETIREMENT_READER_DEFINITION)
-if (NOT RETIREMENT_READER_DEFINITION MATCHES "inline constexpr uint8_t prodigyHotContainerRetirementJournalVersion = ([0-9]+);")
+if (NOT RETIREMENT_READER_DEFINITION MATCHES "inline constexpr uint8_t prodigyContainerRetirementJournalReaderVersion = ([0-9]+);")
    message(FATAL_ERROR "missing container retirement journal reader version")
 endif()
 set(EXPECTED_RETIREMENT_READER "${CMAKE_MATCH_1}")

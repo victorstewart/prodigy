@@ -6,7 +6,6 @@
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/container.services.h>
 #include <prodigy/container.inplace.update.h>
-#include <prodigy/hot.retained.control.h>
 #include <prodigy/retained.container.recovery.h>
 #include <prodigy/brain/timing.knobs.h>
 #include <algorithm>
@@ -4066,8 +4065,6 @@ private:
     }
   }
 
-  bool hotRetainedCompletionPending = false;
-
   bool setDeploymentRunning(void)
   {
     // A constructive stateful successor can be healthy while its predecessor
@@ -4091,14 +4088,6 @@ private:
         return false;
       }
     }
-    if (!thisBrain->prepareHotRetainedSuccessorCompletion(this))
-    {
-      hotRetainedCompletionPending = true;
-      thisBrain->pushSpinApplicationProgressToMothership(
-          this, "waiting for durable Hot retained successor reconciliation"_ctv);
-      return false;
-    }
-    hotRetainedCompletionPending = false;
     materializedStatefulRecoveryOwnsTransition = false;
     materializedStatefulRecoveryHealthFailed = false;
     state = DeploymentState::running;
@@ -5036,7 +5025,7 @@ private:
   ContainerView *constructOnMachine(Machine *machine, ApplicationLifetime lifetime,
                                     Vector<uint32_t> assignedGPUMemoryMBs = {},
                                     Vector<AssignedGPUDevice> assignedGPUDevices = {},
-                                    uint128_t fixedUUID = 0, uint8_t retainedFragment = 0)
+                                    uint128_t fixedUUID = 0)
   {
     // Fixed UUIDs are durable recovery/global-membership identities.  Unlike a
     // random collision, they cannot be adjusted: replacing a live view would
@@ -5044,16 +5033,8 @@ private:
     // deployment in release builds.  Callers must treat rejection as a
     // preflight failure and retain the existing owner.
     if (machine == nullptr || thisBrain == nullptr) return nullptr;
-    if (retainedFragment && !fixedUUID) return nullptr;
-    const bool retainedSuccessor = fixedUUID && retainedFragment;
-    const uint128_t uuid = retainedSuccessor
-        ? thisBrain->allocateHotRetainedSuccessorUUID(plan, machine->uuid, fixedUUID, retainedFragment)
-        : thisBrain->allocateContainerUUID(fixedUUID);
+    const uint128_t uuid = thisBrain->allocateContainerUUID(fixedUUID);
     if (!uuid) return nullptr;
-    if (retainedSuccessor) {
-      if (machine->usedContainerFragments.contains(retainedFragment)) return nullptr;
-      machine->usedContainerFragments.insert(retainedFragment);
-    }
     ContainerView *container = new ContainerView();
     container->createdAtMs = Time::now<TimeResolution::ms>();
     container->uuid = uuid;
@@ -5063,7 +5044,6 @@ private:
     container->lifetime = lifetime;
     container->machine = machine;
     container->isStateful = plan.isStateful;
-    if (retainedSuccessor) container->fragment = retainedFragment;
     if (plan.config.type == ApplicationType::task)
     {
       container->taskAttemptNumber = thisBrain->nextTaskAttemptNumber(plan);
@@ -5076,88 +5056,6 @@ private:
     containers.insert(container);
 
     return container;
-  }
-
-  bool hotRetainedSuccessorTransition(ProdigyHotRetainedHandoff& observed) const
-  {
-    observed = {};
-    if (thisBrain == nullptr || previous == nullptr) return false;
-    ProdigyContainerRetirementJournal journal = {};
-    if (!thisBrain->containerAllocationJournal(journal)) return false;
-    DeploymentPlan normalizedSource = previous->plan;
-    DeploymentPlan normalizedSuccessor = plan;
-    String serializedSource = {};
-    String serializedSuccessor = {};
-    if (!BitseryEngine::serialize(serializedSource, normalizedSource) ||
-        !BitseryEngine::serialize(serializedSuccessor, normalizedSuccessor)) return false;
-    bool matched = false;
-    for (const auto& candidate : journal.hotRetainedHandoffs)
-    {
-      if (candidate.successorDeploymentID != plan.config.deploymentID()) continue;
-      if (matched || candidate.sourceDeploymentID != previous->plan.config.deploymentID() ||
-          (candidate.receipt.phase != ProdigyHotRetainedHandoffPhase::successorAdmitted &&
-           candidate.receipt.phase != ProdigyHotRetainedHandoffPhase::terminal) ||
-          prodigyHotRetainedCancellationFor(journal, candidate.operationUUID) ||
-          !prodigyHotRetainedHandoffValid(candidate) ||
-          !prodigyHotRetainedDiscoveryPlanMatches(serializedSource, candidate.sourceDeploymentID,
-              candidate.sourcePlanSHA256, candidate.sourceArtifactSHA256, candidate.sourceArtifactBytes) ||
-          !prodigyHotRetainedDiscoveryPlanMatches(serializedSuccessor, candidate.successorDeploymentID,
-              candidate.successorPlanSHA256, candidate.successorArtifactSHA256,
-              candidate.successorArtifactBytes)) return false;
-      observed = candidate;
-      matched = true;
-    }
-    return matched;
-  }
-
-  // Hot retained reservation is a completed control-plane decision, not a
-  // second scheduler. The ordinary constructor may consume only the exact
-  // current machine/UUID/fragment row; every other construction remains on
-  // the normal placement path.
-  bool hotRetainedSuccessorForMachine(Machine *machine, ProdigyHotRetainedHandoff& handoff,
-                                      ProdigyHotRetainedHandoffMember& member,
-                                      bool requireUnmaterialized = true) const
-  {
-    handoff = {};
-    member = {};
-    if (machine == nullptr || !hotRetainedSuccessorTransition(handoff) ||
-        handoff.receipt.phase != ProdigyHotRetainedHandoffPhase::successorAdmitted) return false;
-    const auto candidate = std::find_if(handoff.members.begin(), handoff.members.end(), [&](const auto& row) {
-      return row.machineUUID == machine->uuid;
-    });
-    if (candidate == handoff.members.end() || !candidate->successorContainerUUID ||
-        !candidate->successorFragment || machine->usedContainerFragments.contains(candidate->successorFragment) ||
-        (requireUnmaterialized && thisBrain->containers.contains(candidate->successorContainerUUID))) return false;
-    member = *candidate;
-    return true;
-  }
-
-  bool hotRetainedSuccessorRequired(void) const
-  {
-    ProdigyHotRetainedHandoff handoff = {};
-    return hotRetainedSuccessorTransition(handoff) &&
-        handoff.receipt.phase == ProdigyHotRetainedHandoffPhase::successorAdmitted;
-  }
-
-  bool hotRetainedSuccessorTransitionQualified(void) const
-  {
-    ProdigyHotRetainedHandoff handoff = {};
-    return hotRetainedSuccessorTransition(handoff);
-  }
-
-  bool hotRetainedSuccessorIdentityForContainer(Machine *machine, uint128_t containerUUID,
-                                                ProdigyHotRetainedHandoff& handoff,
-                                                ProdigyHotRetainedHandoffMember& member) const
-  {
-    handoff = {};
-    member = {};
-    if (machine == nullptr || !containerUUID || !hotRetainedSuccessorTransition(handoff)) return false;
-    const auto candidate = std::find_if(handoff.members.begin(), handoff.members.end(), [&](const auto& row) {
-      return row.machineUUID == machine->uuid && row.successorContainerUUID == containerUUID;
-    });
-    if (candidate == handoff.members.end()) return false;
-    member = *candidate;
-    return true;
   }
 
   static uint64_t generateTopologyUpgradeOperationID(void)
@@ -6660,42 +6558,7 @@ private:
           }
           brain->replicateContainerRuntimeStateToFollowers(container);
           prodigyTraceContainerStage("brain-launch-dispatch", deferred.deploymentID, deferred.containerUUID);
-          ProdigyHotRetainedHandoff hotHandoff = {};
-          ProdigyHotRetainedHandoffMember hotMember = {};
-          const bool retainedIdentity = hotRetainedSuccessorIdentityForContainer(
-              deferred.machine, deferred.containerUUID, hotHandoff, hotMember);
-          const bool hotSuccessor = retainedIdentity &&
-              hotHandoff.receipt.phase == ProdigyHotRetainedHandoffPhase::successorAdmitted &&
-              prodigyHotRetainedHandoffValid(hotHandoff) &&
-              deferred.launchPlan.fragment == hotMember.successorFragment;
-          if (retainedIdentity && !hotSuccessor)
-          {
-            failDurableContainerSpinPersistence(brain, deferred, container,
-                "Hot retained successor reservation is no longer exactly admitted"_ctv);
-            return;
-          }
-          if (hotSuccessor)
-          {
-            NeuronContainerBootstrap ordinary = {};
-            if (!BitseryEngine::deserializeSafe(deferred.bootstrap, ordinary) || ordinary.plan.uuid != deferred.containerUUID)
-            {
-              failDurableContainerSpinPersistence(brain, deferred, container,
-                  "Hot retained successor bootstrap no longer matches its durable reservation"_ctv);
-              return;
-            }
-            ProdigyHotRetainedSuccessorBootstrap wrapped = {};
-            wrapped.bootstrap = std::move(ordinary);
-            wrapped.handoff = std::move(hotHandoff);
-            String encoded = {};
-            if (!BitseryEngine::serialize(encoded, wrapped))
-            {
-              failDurableContainerSpinPersistence(brain, deferred, container,
-                  "Hot retained successor bootstrap serialization failed"_ctv);
-              return;
-            }
-            queueSend(deferred.machine, NeuronTopic::spinContainer, uint128_t(0), encoded);
-          }
-          else if (deferred.retainedStorageRecoveryLaunch)
+          if (deferred.retainedStorageRecoveryLaunch)
           {
             queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID,
                       deferred.bootstrap, deferred.retainedSourceBootstrap);
@@ -7648,18 +7511,6 @@ private:
   }
 
 public:
-
-  bool hotRetainedCompletionAwaitingAuthority(void) const
-  {
-    return hotRetainedCompletionPending;
-  }
-
-  void resumeHotRetainedCompletion()
-  {
-    if (!hotRetainedCompletionPending || state == DeploymentState::failed ||
-        nDeployed() < nTarget() || nHealthy() < nTarget()) return;
-    if (setDeploymentRunning()) thisBrain->spinApplicationFin(this);
-  }
 
   ~ApplicationDeployment()
   {
@@ -8873,47 +8724,20 @@ public:
 
   DeploymentWork *planStatefulConstruction(Machine *machine, uint32_t shardGroup, DataStrategy dataStrategy, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
   {
-    ProdigyHotRetainedHandoff handoff = {};
-    ProdigyHotRetainedHandoffMember member = {};
-    const bool retainedSuccessor = hotRetainedSuccessorForMachine(machine, handoff, member);
-    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices),
-                                                   retainedSuccessor ? member.successorContainerUUID : 0,
-                                                   retainedSuccessor ? member.successorFragment : 0);
+    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
     if (container == nullptr) return nullptr;
     container->shardGroup = shardGroup;
-    if (retainedSuccessor) container->fragment = member.successorFragment;
 
     containersByShardGroup.insert(container->shardGroup, container);
 
     return planStatefulConstruction(machine, container, dataStrategy);
   }
 
-  DeploymentWork *planHotRetainedStatefulConstruction(
-      Machine *machine, uint32_t shardGroup, const ProdigyHotRetainedHandoffMember& member,
-      Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
-  {
-    if (machine == nullptr || member.machineUUID != machine->uuid || !member.successorContainerUUID ||
-        !member.successorFragment) return nullptr;
-    ContainerView *container = constructOnMachine(
-        machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs),
-        std::move(assignedGPUDevices), member.successorContainerUUID, member.successorFragment);
-    if (container == nullptr) return nullptr;
-    container->shardGroup = shardGroup;
-    containersByShardGroup.insert(container->shardGroup, container);
-    return planStatefulConstruction(machine, container, DataStrategy::genesis);
-  }
-
   DeploymentWork *planStatefulConstruction(Machine *machine, uint32_t shardGroup, uint32_t topologyEpoch, DataStrategy dataStrategy, Vector<uint32_t> assignedGPUMemoryMBs = {}, Vector<AssignedGPUDevice> assignedGPUDevices = {})
   {
-    ProdigyHotRetainedHandoff handoff = {};
-    ProdigyHotRetainedHandoffMember member = {};
-    const bool retainedSuccessor = hotRetainedSuccessorForMachine(machine, handoff, member);
-    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices),
-                                                   retainedSuccessor ? member.successorContainerUUID : 0,
-                                                   retainedSuccessor ? member.successorFragment : 0);
+    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
     if (container == nullptr) return nullptr;
     container->shardGroup = shardGroup;
-    if (retainedSuccessor) container->fragment = member.successorFragment;
     configureStatefulPlacement(container, topologyEpoch);
 
     containersByShardGroup.insert(container->shardGroup, container);
@@ -11160,7 +10984,6 @@ public:
       shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
       Ring::queueTimeout(&shardTimer);
     }
-    resumeHotRetainedSourceRetirement(container);
   }
 
   void containerIsRuntimeReady(ContainerView *container)
@@ -11188,7 +11011,6 @@ public:
     }
 
     commitStatefulWorkerTopologyUpgradeCutover();
-    resumeHotRetainedSourceRetirement(container);
     container->noteStatefulInPlaceUpdateSettled();
     if (container->isStateful) thisBrain->deliverStatefulMemberRetirementsTo(container);
     // A routine constructive predecessor waits for its successor's readiness,
@@ -12260,34 +12082,7 @@ public:
             container->state = ContainerState::scheduled;
             container->remainingSubscriberCapacity = plan.minimumSubscriberCapacity;
 
-            ProdigyHotRetainedHandoff hotHandoff = {};
-            ProdigyHotRetainedHandoffMember hotMember = {};
-            const bool retainedIdentity = hotRetainedSuccessorIdentityForContainer(
-                machine, container->uuid, hotHandoff, hotMember);
-            const bool hotSuccessor = retainedIdentity &&
-                hotHandoff.receipt.phase == ProdigyHotRetainedHandoffPhase::successorAdmitted &&
-                prodigyHotRetainedHandoffValid(hotHandoff);
-            if (retainedIdentity && !hotSuccessor)
-            {
-              basics_log("Hot retained successor reservation is no longer exactly admitted\n");
-              return;
-            }
-            if (hotSuccessor)
-            {
-              if (container->fragment != hotMember.successorFragment)
-              {
-                basics_log("Hot retained successor fragment no longer matches its durable reservation\n");
-                return;
-              }
-              // The retained successor takes over its source's storage under
-              // a new UUID: the source's retirement names it.
-              if (auto source = thisBrain->containers.find(hotMember.sourceContainerUUID);
-                  source != thisBrain->containers.end() && source->second != nullptr && source->second != container)
-              {
-                source->second->statefulRetirementReplacementUUID = container->uuid;
-              }
-            }
-            else container->fragment = machine->getContainerFragment(thisBrain->containerFragmentReservations(machine->uuid));
+            container->fragment = machine->getContainerFragment(thisBrain->containerFragmentReservations(machine->uuid));
             if (container->fragment == 0)
             {
               basics_log("container fragment allocation returned reserved fragment zero\n");
@@ -12798,8 +12593,8 @@ public:
   }
 
   // A routine stateful version change follows its plan.  Qualified retained
-  // storage recovery, an admitted Hot retained successor, a worker-topology
-  // upgrade and an operator cancellation own their own durable handoff
+  // storage recovery, a worker-topology upgrade and an operator
+  // cancellation own their own durable handoff
   // protocols and remain the preferred paths when they apply; they are not
   // routine and identify themselves below.  Every other same-application
   // version change of a live stateful predecessor is routine:
@@ -12829,7 +12624,6 @@ public:
         plan.config.applicationID == previous->plan.config.applicationID &&
         plan.config.versionID != previous->plan.config.versionID &&
         !materializedStatefulRecoveryOwnsTransition && !hasRetainedStorageRecoverySource &&
-        !hotRetainedSuccessorTransitionQualified() &&
         !statefulWorkerTopologyUpgradePending && !previous->statefulWorkerTopologyUpgradePending &&
         !operatorCancellationOwnsTransition && !previous->operatorCancellationOwnsTransition;
   }
@@ -13685,195 +13479,6 @@ public:
     return true;
   }
 
-  // An admitted Hot handoff already owns all three placement identities. This
-  // is deliberately a narrow replayable planner: it either consumes those
-  // exact rows or holds the transition for a later authenticated inventory.
-  // It never asks generic placement to invent a fourth identity.
-  bool architectHotRetainedSuccessor(bool onlyMeasure)
-  {
-    ProdigyHotRetainedHandoff handoff = {};
-    if (!hotRetainedSuccessorTransition(handoff) ||
-        handoff.receipt.phase != ProdigyHotRetainedHandoffPhase::successorAdmitted) return false;
-
-    auto hold = [&](const char *reason) -> bool {
-      basics_log("Hot retained successor planning held deploymentID=%llu reason=%s\n",
-                 (unsigned long long)plan.config.deploymentID(), reason ? reason : "unknown");
-      return true;
-    };
-
-    // This storage import restores a fixed three-member local-single-writer
-    // Hot cohort. Runtime rollover of serving all-masters cohorts does not
-    // stop or import their application stores through this planner.
-    // Whole-GPU ownership cannot be constructively transferred while the old
-    // ContainerView still owns the device, so reject such a plan until that is
-    // represented by the authority protocol rather than double-advertising it.
-    if (!plan.isStateful || plan.config.applicationID != 3 ||
-        plan.stateful.writerMode != StatefulWriterMode::localSingleWriter ||
-        nShardGroups != 1 || desiredReplicaCountForShardGroup(0) != handoff.members.size() ||
-        applicationRequiredWholeGPUs(plan.config) != 0)
-      return hold("storage import requires a fixed local-single-writer Hot cohort");
-
-    enum class Action : uint8_t {
-      none,
-      construct,
-      resumeConstruct,
-      retireSource
-    };
-    struct Placement {
-      ProdigyHotRetainedHandoffMember member = {};
-      Machine *machine = nullptr;
-      ContainerView *source = nullptr;
-      ContainerView *target = nullptr;
-      Action action = Action::none;
-    };
-
-    Vector<Placement> placements = {};
-    placements.reserve(handoff.members.size());
-    bytell_hash_set<ContainerView *> exactSources = {};
-    bytell_hash_set<ContainerView *> exactTargets = {};
-
-    for (const auto& member : handoff.members)
-    {
-      Placement placement = {};
-      placement.member = member;
-      auto machineIt = std::find_if(thisBrain->machines.begin(), thisBrain->machines.end(), [&](Machine *candidate) {
-        return candidate != nullptr && candidate->uuid == member.machineUUID;
-      });
-      if (machineIt == thisBrain->machines.end()) return hold("admitted machine is absent");
-      placement.machine = *machineIt;
-
-      auto sourceIt = std::find_if(previous->containers.begin(), previous->containers.end(), [&](ContainerView *candidate) {
-        return candidate != nullptr && candidate->uuid == member.sourceContainerUUID;
-      });
-      if (sourceIt != previous->containers.end())
-      {
-        placement.source = *sourceIt;
-        if (placement.source->deploymentID != handoff.sourceDeploymentID ||
-            placement.source->applicationID != plan.config.applicationID ||
-            !placement.source->isStateful || placement.source->machine != placement.machine ||
-            placement.source->shardGroup != 0 ||
-            placement.source->state == ContainerState::destroying ||
-            placement.source->state == ContainerState::destroyed)
-          return hold("source row no longer matches admitted identity");
-        auto globalSource = thisBrain->containers.find(member.sourceContainerUUID);
-        if (globalSource == thisBrain->containers.end() || globalSource->second != placement.source)
-          return hold("source row is absent from canonical inventory");
-        exactSources.insert(placement.source);
-      }
-
-      auto globalTarget = thisBrain->containers.find(member.successorContainerUUID);
-      if (globalTarget != thisBrain->containers.end())
-      {
-        placement.target = globalTarget->second;
-        if (placement.target == nullptr || !containers.contains(placement.target) ||
-            placement.target->deploymentID != handoff.successorDeploymentID ||
-            placement.target->applicationID != plan.config.applicationID ||
-            !placement.target->isStateful || placement.target->machine != placement.machine ||
-            placement.target->shardGroup != 0 || placement.target->fragment != member.successorFragment ||
-            !placement.machine->usedContainerFragments.contains(member.successorFragment) ||
-            placement.target->state == ContainerState::none ||
-            placement.target->state == ContainerState::aboutToDestroy ||
-            placement.target->state == ContainerState::destroying ||
-            placement.target->state == ContainerState::destroyed)
-          return hold("successor row no longer matches admitted identity");
-        exactTargets.insert(placement.target);
-      }
-
-      if (placement.source == nullptr && placement.target == nullptr)
-        return hold("neither side of an admitted row is materialized");
-
-      if (placement.source && placement.source->plannedWork)
-      {
-        // An active or restored linked operation remains the sole lifecycle
-        // owner. Replanning it would make two destructors race for the source.
-        placement.action = Action::none;
-      }
-      else if (placement.target == nullptr)
-      {
-        if (!prodigyMachineReadyForScheduling(placement.machine) ||
-            placement.machine->usedContainerFragments.contains(member.successorFragment))
-          return hold("admitted machine is not ready for exact construction");
-        MachineResourcesDelta credited = {};
-        prodigyApplyPlannedMachineScalarDelta(credited, previous->plan.config, -1);
-        prodigyAppendGPUMemoryMBs(credited.gpuMemoryMBs, placement.source->assignedGPUMemoryMBs);
-        prodigyAppendAssignedGPUDevices(credited.gpuDevices, placement.source->assignedGPUDevices);
-        if (nFitOnMachine(this, placement.machine, 1, credited) == 0)
-          return hold("exact successor does not fit with predecessor credit");
-        placement.action = Action::construct;
-      }
-      else if (placement.target->state == ContainerState::planned &&
-               placement.target->plannedWork == nullptr)
-      {
-        if (!prodigyMachineReadyForScheduling(placement.machine))
-          return hold("recovered planned successor machine is not ready");
-        placement.action = Action::resumeConstruct;
-      }
-      else if (placement.target->state == ContainerState::healthy && placement.target->runtimeReady &&
-               placement.source != nullptr)
-      {
-        if (!prodigyMachineReadyForScheduling(placement.machine))
-          return hold("healthy successor source machine is not ready for retirement");
-        placement.action = Action::retireSource;
-      }
-
-      placements.push_back(std::move(placement));
-    }
-
-    for (ContainerView *source : previous->containers)
-      if (source != nullptr && source->state != ContainerState::destroyed && !exactSources.contains(source))
-        return hold("predecessor contains an unadmitted container");
-    for (ContainerView *target : containers)
-      if (target != nullptr && target->state != ContainerState::destroyed && !exactTargets.contains(target))
-        return hold("successor contains an unadmitted container");
-
-    if (onlyMeasure)
-    {
-      for (const Placement& placement : placements)
-        if (placement.action == Action::construct) ++nDeployedBase;
-      return true;
-    }
-
-    for (Placement& placement : placements)
-    {
-      if (placement.action == Action::none) continue;
-      if (placement.action == Action::retireSource)
-      {
-        toSchedule.push_back(planStatefulDestruction(placement.source));
-        continue;
-      }
-
-      DeploymentWork *cwork = nullptr;
-      if (placement.action == Action::resumeConstruct)
-      {
-        cwork = planStatefulConstruction(placement.machine, placement.target, DataStrategy::genesis);
-      }
-      else
-      {
-        cwork = planHotRetainedStatefulConstruction(
-            placement.machine, 0, placement.member, {}, {});
-        if (cwork == nullptr) return hold("exact successor identity allocation failed");
-        placement.target = cwork->getBase()->container;
-        prodigyDebitMachineScalarResources(placement.machine, plan.config, 1);
-        ++nDeployedBase;
-        ++countPerMachine[placement.machine];
-        ++countPerRack[placement.machine->rack];
-        racksByShardGroup[0].insert(placement.machine->rack);
-      }
-
-      DeploymentWork *dwork = placement.source ? planStatefulDestruction(placement.source) : nullptr;
-      scheduleConstructionDestruction(cwork, dwork, true);
-    }
-    return true;
-  }
-
-  void resumeHotRetainedSourceRetirement(ContainerView *target)
-  {
-    if (target == nullptr || target->state != ContainerState::healthy || !target->runtimeReady ||
-        state != DeploymentState::deploying || schedulingStack.execution != nullptr ||
-        !toSchedule.empty()) return;
-    if (architectHotRetainedSuccessor(false) && !toSchedule.empty()) schedule(nullptr);
-  }
-
   // map over machines, including potential compactions
   // this calculates a deployment of an application over a cluster, including transitioning from the last version(s) to this most recent
   void architect(CoroutineStack *coro, bool onlyMeasure, bool allowCompactionForScheduling = true, bool allowNewMachinesForScheduling = true)
@@ -13903,11 +13508,6 @@ public:
                         unsigned(nHealthy()), unsigned(previous ? previous->containers.size() : 0));
 #endif
     }
-
-    // Once authority admits a retained Hot cohort, this exact planner owns the
-    // whole transition, including partial controller replay. Never fall through
-    // into generic update-in-place, placement, or predecessor selection.
-    if (architectHotRetainedSuccessor(onlyMeasure)) co_return;
 
     auto replacementFit = [&](ContainerView *container, const MachineResourcesDelta& existing, MachineResourcesDelta& credited) -> uint32_t {
       if (previous == nullptr || container == nullptr || container->machine == nullptr ||
@@ -14265,18 +13865,6 @@ public:
           if (prodigyMachineReadyForScheduling(machine) == false)
           {
             continue;
-          }
-          // An admitted retained successor has already committed all three
-          // target rows. Do not let generic placement consume a different
-          // machine while that exact durable handoff remains pending.
-          if (hotRetainedSuccessorRequired())
-          {
-            ProdigyHotRetainedHandoff handoff = {};
-            ProdigyHotRetainedHandoffMember member = {};
-            if (!hotRetainedSuccessorForMachine(machine, handoff, member))
-            {
-              continue;
-            }
           }
           if (machine->lifetime == MachineLifetime::spot)
           {

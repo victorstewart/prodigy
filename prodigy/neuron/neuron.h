@@ -50,7 +50,6 @@
 #include <prodigy/brain/timing.knobs.h>
 #include <prodigy/neuron/bgp.runtime.h>
 #include <prodigy/neuron/containers.h>
-#include <prodigy/hot.retained.control.h>
 #include <prodigy/neuron/primary.balancer.handoff.h>
 #include <prodigy/neuron/worker.bundle.exec.carrier.h>
 #include <prodigy/bundle.artifact.h>
@@ -6179,10 +6178,6 @@ public:
     // once its new process is accepted healthy.
     withdrawLocalIngress(container);
 
-    // Preserve the exact waitid result for a pending Hot handoff before the
-    // normal destroyed-container path releases its lifecycle owner.
-    recordHotRetainedStopExit(container, infop, killedOnPurpose);
-
     bool restart = (destroyAfterWait == false);
     if (restart)
     {
@@ -8421,12 +8416,6 @@ public:
     ContainerManager::spinContainer(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
   }
 
-  virtual void launchHotRetainedContainerFromBrain(ProdigyHotRetainedSuccessorBootstrap bootstrap)
-  {
-    ContainerManager::spinContainerWithHotHandoff(std::move(bootstrap.bootstrap.plan), 0,
-        bootstrap.bootstrap.metricPolicy, {}, std::move(bootstrap.handoff));
-  }
-
   // The production path is Container-owned; tests use this narrow Neuron
   // boundary to hold and settle a recovery completion without netns/BPF I/O.
   virtual ProdigyHostTask<bool> restoreStateUploadNetworkAsync(
@@ -8948,177 +8937,6 @@ protected:
 
 public:
 
-  bytell_hash_set<uint128_t> hotRetainedReadbacksPending;
-
-  // This is a short-lived local lifecycle receipt, not a second handoff
-  // authority. The durable handoff stays in Brain's retirement journal; this
-  // cache merely preserves waitid's exact exit observation after its ordinary
-  // Container owner has been destroyed and until the next authenticated
-  // retain-and-stop probe consumes it.
-  struct HotRetainedStopReceipt {
-    ProdigyHotRetainedHandoff handoff;
-    uint32_t memberIndex = UINT32_MAX;
-    pid_t pid = -1;
-    siginfo_t infop = {};
-  };
-  bytell_hash_map<uint128_t, HotRetainedStopReceipt> hotRetainedStopReceipts;
-
-  void recordHotRetainedStopExit(Container *container, const siginfo_t& infop, bool killedOnPurpose)
-  {
-    if (!container || !killedOnPurpose) return;
-    auto found = hotRetainedStopReceipts.find(container->plan.uuid);
-    if (found == hotRetainedStopReceipts.end() || found->second.memberIndex >= found->second.handoff.members.size()) return;
-    const auto& member = found->second.handoff.members[found->second.memberIndex];
-    if (!ContainerManager::hotSourceLifecycleExitObserved(container->pid, killedOnPurpose, false,
-        infop, member)) return;
-    String failure;
-    if (!ContainerManager::writeHotSourceStoppedReceipt(found->second.handoff, member, infop, &failure)) {
-      basics_log("Hot retained stop receipt persistence failed uuid=%llu reason=%s\n",
-          (unsigned long long)container->plan.uuid, failure.c_str());
-      return;
-    }
-    found->second.pid = container->pid;
-    found->second.infop = infop;
-  }
-
-  void replyHotRetainedMemberControl(ProdigyHotRetainedMemberControl& reply)
-  {
-    String encoded;
-    if (brain && BitseryEngine::serialize(encoded, reply)) {
-      Message::construct(brain->wBuffer, NeuronTopic::hotRetainedHandoff, encoded);
-      Ring::queueSend(brain);
-    }
-  }
-
-  bool scheduleHotRetainedReadback(ProdigyHotRetainedMemberControl request)
-  {
-    const uint128_t sourceUUID = request.handoff.members[request.memberIndex].sourceContainerUUID;
-    if (hotRetainedReadbacksPending.contains(sourceUUID)) return true;
-    if (!artifactIO || !brain) return false;
-    const auto generation = brain->ioGeneration;
-    const std::weak_ptr<uint8_t> lifetime = brain->connectionLifetime;
-    const std::weak_ptr<uint8_t> operationLifetime = asyncOperationLifetime;
-    auto reply = std::make_shared<ProdigyHotRetainedMemberControl>(std::move(request));
-    hotRetainedReadbacksPending.insert(sourceUUID);
-    auto complete = [this, operationLifetime, lifetime, generation, sourceUUID, reply] {
-      // The artifact worker can finish after Neuron teardown.  Do not touch
-      // its pending set or control stream unless its owning operation still
-      // exists; the durable handoff will be retried by the next owner.
-      if (operationLifetime.expired()) return;
-      hotRetainedReadbacksPending.erase(sourceUUID);
-      if (!lifetime.expired() && brain && brain->ioGeneration == generation && streamIsActive(brain))
-        replyHotRetainedMemberControl(*reply);
-    };
-    if (artifactIO->submit(0,
-        [reply] {
-          reply->ready = ContainerManager::stageHotRetainedReadback(reply->handoff,
-              reply->handoff.members[reply->memberIndex], reply->successorConfig, reply->proof, &reply->failure);
-        }, complete, [complete, reply](std::exception_ptr) {
-          reply->failure.assign("Hot retained readback worker failed"_ctv);
-          complete();
-        })) return true;
-    hotRetainedReadbacksPending.erase(sourceUUID);
-    return false;
-  }
-
-  void handleHotRetainedMemberControl(ProdigyHotRetainedMemberControl request)
-  {
-    using Action = ProdigyHotRetainedMemberAction;
-    using Phase = ProdigyHotRetainedHandoffPhase;
-    if (!brain || !streamIsActive(brain) || !brain->tlsPeerVerified || request.response || request.ready ||
-        request.protocolVersion != ProdigyHotRetainedMemberControl::version || !request.failure.empty() ||
-        request.memberIndex >= request.handoff.members.size()) return;
-    if (request.action == Action::discover) {
-      auto& scope = request.handoff;
-      auto& local = scope.members[request.memberIndex];
-      if (scope.protocolVersion != ProdigyHotRetainedHandoff::version || !scope.operationUUID ||
-          !statefulPreparationClusterMatches(scope.clusterUUID) || scope.members.size() != 3 ||
-          scope.receipt.phase != Phase::prepared || scope.receipt.generation != 0 || !scope.memberProofs.empty() ||
-          !scope.receipt.proofSHA256.empty() || !request.challenge || local.machineUUID != uuid ||
-          !local.sourceContainerUUID || !local.runtimeIncarnation || !prodigyIsSHA256HexDigest(local.runtimePlanSHA256) ||
-          local.sourcePID || local.sourceStartTicks || local.sourceDevice || local.sourceInode ||
-          local.sourceUID || local.sourceGID || !local.sourceBootID.empty()) return;
-      request.response = true;
-      const auto found = containers.find(local.sourceContainerUUID);
-      auto* source = found == containers.end() ? nullptr : found->second;
-      if (!source || source->killedOnPurpose || source->plan.config.containerBlobSHA256 != scope.sourceArtifactSHA256 ||
-          source->plan.config.containerBlobBytes != scope.sourceArtifactBytes)
-        request.failure.assign("Hot discovery source artifact or running process changed"_ctv);
-      else
-        request.ready = Container::observeHotSource(source, scope, local, &request.failure);
-      replyHotRetainedMemberControl(request);
-      return;
-    }
-    if (request.challenge != request.handoff.receipt.generation || !prodigyHotRetainedHandoffValid(request.handoff)) return;
-    const auto& handoff = request.handoff;
-    const auto& member = handoff.members[request.memberIndex];
-    if (member.machineUUID != uuid || !statefulPreparationClusterMatches(handoff.clusterUUID)) return;
-    if (request.action == Action::artifactReady) {
-      request.response = true;
-      request.ready = ContainerStore::containsAppArtifactBytes(
-          handoff.successorDeploymentID, handoff.successorArtifactBytes,
-          &handoff.successorArtifactSHA256);
-      if (!request.ready)
-        request.failure.assign("Hot successor artifact is not present in the exact local cache"_ctv);
-      replyHotRetainedMemberControl(request);
-      return;
-    }
-    auto position = containers.find(member.sourceContainerUUID);
-    auto* live = position == containers.end() ? nullptr : position->second;
-    request.response = true;
-    if (request.action == Action::inspect && handoff.receipt.phase == Phase::prepared) {
-      request.ready = ContainerManager::hotSourceMatches(live, handoff, member, &request.failure);
-    } else if (request.action == Action::retainAndStop && handoff.receipt.phase == Phase::writerFenced) {
-      if (live) {
-        if (!live->killedOnPurpose && ContainerManager::sealHotSourceStop(live, handoff, member, &request.failure)) {
-          if (!retireContainerLaunch(member.sourceContainerUUID)) {
-            request.failure.assign("Hot source restart gate cannot retire the current launch"_ctv);
-          } else {
-            HotRetainedStopReceipt pending = {};
-            pending.handoff = handoff;
-            pending.memberIndex = request.memberIndex;
-            pending.pid = live->pid;
-            hotRetainedStopReceipts.insert_or_assign(member.sourceContainerUUID, std::move(pending));
-            live->stop();
-          }
-        }
-        // Stopping is asynchronous.  Do not acknowledge this phase merely
-        // because a signal was sent or /proc happened to be absent: waitid
-        // must have reaped the exact recorded PID and the retained direct
-        // store/cgroup must still match the sealed handoff identity.
-        if (live->killedOnPurpose && request.failure.empty()) {
-          request.ready = ContainerManager::hotSourceLifecycleStopped(live, member, &request.failure) &&
-              ContainerManager::hotSourceFenceMatches(handoff, member);
-        }
-      } else {
-        const auto receipt = hotRetainedStopReceipts.find(member.sourceContainerUUID);
-        if (receipt != hotRetainedStopReceipts.end() && receipt->second.memberIndex == request.memberIndex &&
-            receipt->second.handoff.sameIdentity(handoff) &&
-            ContainerManager::hotSourceLifecycleExitObserved(receipt->second.pid, true, false,
-                receipt->second.infop, member, &request.failure)) {
-          request.ready = ContainerManager::hotSourceStopped(member, &request.failure) &&
-              ContainerManager::hotSourceFenceMatches(handoff, member);
-        } else if (ContainerManager::hotSourceStoppedReceiptMatches(handoff, member, &request.failure)) {
-          request.ready = ContainerManager::hotSourceStopped(member, &request.failure) &&
-              ContainerManager::hotSourceFenceMatches(handoff, member);
-        } else if (!isPendingContainerLaunch(member.sourceContainerUUID)) {
-          // A Neuron restart cannot infer a writer exit from PID absence; hold
-          // the handoff for explicit recovery rather than advancing a
-          // potentially live source.
-          request.failure.assign("Hot source lifecycle owner is unavailable for stop attestation"_ctv);
-        }
-      }
-    } else if (request.action == Action::readback && handoff.receipt.phase == Phase::sourceStopped) {
-      if (live || isPendingContainerLaunch(member.sourceContainerUUID)) return;
-      // sourceStopped is now durably replicated by Brain; the prior local
-      // waitid receipt has served its only purpose.
-      hotRetainedStopReceipts.erase(member.sourceContainerUUID);
-      if (scheduleHotRetainedReadback(request)) return;
-      request.failure.assign("Hot retained readback worker is unavailable"_ctv);
-    } else return;
-    replyHotRetainedMemberControl(request);
-  }
-
   void neuronHandler(Message *message)
   {
     if (brain != nullptr && brain->commandsRejected)
@@ -9259,15 +9077,6 @@ public:
           container->statefulLocalTopologyHandoffRequest = std::move(request);
           Message::construct(container->wBuffer, ContainerTopic::statefulLocalTopologyHandoff, encoded);
           Ring::queueSend(container);
-          break;
-        }
-      case NeuronTopic::hotRetainedHandoff:
-        {
-          String encoded;
-          Message::extractToStringView(args, encoded);
-          ProdigyHotRetainedMemberControl request;
-          if (args == terminal && BitseryEngine::deserializeSafe(encoded, request))
-            handleHotRetainedMemberControl(std::move(request));
           break;
         }
       case NeuronTopic::statefulStoreProofRecovery:
@@ -10012,22 +9821,7 @@ public:
           ContainerPlan plan;
           NeuronContainerMetricPolicy metricPolicy;
           NeuronContainerBootstrap bootstrap;
-          ProdigyHotRetainedSuccessorBootstrap hotBootstrap;
-          const bool hotSuccessor = BitseryEngine::deserializeSafe(buffer, hotBootstrap) &&
-              hotBootstrap.protocolVersion == ProdigyHotRetainedSuccessorBootstrap::version;
-          if (hotSuccessor)
-          {
-            plan = hotBootstrap.bootstrap.plan;
-            metricPolicy = hotBootstrap.bootstrap.metricPolicy;
-            if (replaceContainerUUID || !prodigyHotRetainedHandoffValid(hotBootstrap.handoff) ||
-                hotBootstrap.handoff.receipt.phase < ProdigyHotRetainedHandoffPhase::successorAdmitted ||
-                plan.config.deploymentID() != hotBootstrap.handoff.successorDeploymentID)
-            {
-              basics_log("neuron spinContainer Hot successor handoff is not admitted or exact\n");
-              break;
-            }
-          }
-          else if (BitseryEngine::deserializeSafe(buffer, bootstrap))
+          if (BitseryEngine::deserializeSafe(buffer, bootstrap))
           {
             plan = std::move(bootstrap.plan);
             metricPolicy = bootstrap.metricPolicy;
@@ -10048,11 +9842,6 @@ public:
           RetainedContainerStorageSource retainedSource;
           if (args != terminal)
           {
-            if (hotSuccessor)
-            {
-              basics_log("neuron spinContainer Hot successor cannot carry a legacy retained source\n");
-              break;
-            }
             String serializedSource;
             Message::extractToStringView(args, serializedSource);
             if (args != terminal || BitseryEngine::deserializeSafe(serializedSource, retainedSource) == false ||
@@ -10062,10 +9851,7 @@ public:
               break;
             }
           }
-          if (hotSuccessor)
-            launchHotRetainedContainerFromBrain(std::move(hotBootstrap));
-          else
-            launchContainerFromBrain(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
+          launchContainerFromBrain(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
           // Replacement is asynchronous and can reject before stopping the old
           // owner. Its destruction finalizer, not dispatch, acknowledges removal.
 

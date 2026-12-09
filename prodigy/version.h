@@ -33,7 +33,10 @@ constexpr inline uint64_t ProdigyBrainUpgradeCapabilityProtocolMinimumVersion = 
 //   262144 (1 << 18)   remote all-masters seed bootstrap
 //   524288 (1 << 19)   initial remote all-masters seed bootstrap
 //   1048576 (1 << 20)  stateless deployment retirement (min version 44)
+//   16777216 (1 << 24) Hot retained handoff
+//   33554432 (1 << 25) Hot retained handoff cancellation
 constexpr inline uint64_t ProdigyRetiredBrainCapabilityBits =
     uint64_t(8) | uint64_t(16) | uint64_t(32) | uint64_t(64) | uint64_t(128) | uint64_t(256) |
     uint64_t(512) | uint64_t(1024) | uint64_t(8192) | uint64_t(16384) | uint64_t(32768) |
-    uint64_t(65536) | uint64_t(131072) | uint64_t(262144) | uint64_t(524288) | uint64_t(1048576);
+    uint64_t(65536) | uint64_t(131072) | uint64_t(262144) | uint64_t(524288) | uint64_t(1048576) |
+    (uint64_t(1) << 24) | (uint64_t(1) << 25);

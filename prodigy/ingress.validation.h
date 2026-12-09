@@ -281,9 +281,6 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
 
   switch (MothershipTopic(rawTopic))
   {
-    case MothershipTopic::statefulDataAuthority:
-      return consumeVariableBounded(cursor, terminal, 2 * 1024 * 1024) &&
-             (cursor == terminal || consumeVariable(cursor, terminal)) && cursor == terminal;
     case MothershipTopic::statefulStoreProofRecovery:
     case MothershipTopic::statefulStoreSourceCut:
       return consumeVariableBounded(cursor, terminal, 4096) && cursor == terminal;
@@ -406,6 +403,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     // Retired COUSIN route authority.
     case MothershipTopic::reserved52:
     case MothershipTopic::reserved53:
+    // Retired Hot retained handoff.
+    case MothershipTopic::reserved54:
     // Retired MASQUE gateway authority, private BGP secret and readiness.
     case MothershipTopic::reserved55:
     case MothershipTopic::reserved56:
@@ -818,8 +817,6 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
 
   switch (NeuronTopic(rawTopic))
   {
-    case NeuronTopic::hotRetainedHandoff:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     // Retired cross-cluster stateful data authority and three-site Nametag
     // qualification. The slots stay reserved; every payload is rejected.
     case NeuronTopic::reserved54:
@@ -860,6 +857,8 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
     case NeuronTopic::reserved71:
     // Retired global single-writer control.
     case NeuronTopic::reserved76:
+    // Retired Hot retained handoff member control.
+    case NeuronTopic::reserved80:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
     case NeuronTopic::statefulLocalTopologyHandoff:
@@ -1217,8 +1216,6 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
 
   switch (NeuronTopic(rawTopic))
   {
-    case NeuronTopic::hotRetainedHandoff:
-      return consumeVariableBounded(cursor, terminal, 16 * 1024) && cursor == terminal;
     case NeuronTopic::nametagSourceBaseline:
       {
         uint128_t containerUUID = 0;
@@ -1283,6 +1280,8 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::reserved71:
     // Retired global single-writer control.
     case NeuronTopic::reserved76:
+    // Retired Hot retained handoff member control.
+    case NeuronTopic::reserved80:
       return false;
     case NeuronTopic::statefulStoreSourceCut:
     case NeuronTopic::statefulLocalTopologyHandoff:

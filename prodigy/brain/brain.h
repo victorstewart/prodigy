@@ -40,7 +40,6 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/upgrade.rollout.receipts.h>
 #include <prodigy/container.mesh.identity.h>
 #include <prodigy/container.retirement.h>
-#include <prodigy/hot.retained.control.h>
 #include <prodigy/stateful.serving.authority.h>
 #include <prodigy/stateful.local.topology.handoff.h>
 #include <prodigy/application.container.privileges.h>
@@ -2398,26 +2397,6 @@ public:
 
   Vector<PendingDeploymentVersionReservationReply> pendingDeploymentVersionReservationReplies;
 
-  class PendingHotRetainedArtifactStage
-  {
-  public:
-    Mothership *stream = nullptr;
-    uint64_t streamIncarnation = 0;
-    uint64_t authorityEpoch = 0;
-    ProdigyHotRetainedHandoffOperation request;
-    ProdigyHotRetainedHandoff expected;
-    String failure = {};
-    ContainerStore::PreparedAppArtifact prepared = {};
-  };
-  bytell_hash_map<uint128_t, std::shared_ptr<PendingHotRetainedArtifactStage>> pendingHotRetainedArtifactStages;
-
-  struct HotRetainedMasterArtifactStage
-  {
-    ProdigyHotRetainedHandoff expected;
-    uint64_t authorityEpoch = 0;
-  };
-  bytell_hash_map<uint128_t, HotRetainedMasterArtifactStage> hotRetainedMasterArtifactStages;
-
   // Ephemeral evidence is deliberately lost on Brain restart or master change.
   // A retained application cut is usable only through this exact incarnation.
   struct StatefulSourceCutCache
@@ -4219,10 +4198,6 @@ public:
         return false;
       }
       reportedMachineContainerFragments.insert(plan.fragment);
-      if (prodigyHotRetainedRuntimeConflicts(uploadRetirements, machineUUID, plan)) {
-        malformedStateUpload = true;
-        return false;
-      }
       if (const auto *retired =
               prodigyFindContainerRetirementIntentInValidatedJournal(uploadRetirements, plan.uuid))
       {
@@ -4236,11 +4211,6 @@ public:
         validated.plan = std::move(plan);
         validatedPlans.push_back(std::move(validated));
         continue;
-      }
-      if (prodigyHotPredecessorLaunchFenced(uploadRetirements, plan.config.deploymentID()))
-      {
-        malformedStateUpload = true;
-        return false;
       }
       if (plan.system.kind == SystemContainerKind::mothershipTunnelProvider)
       {
@@ -9977,8 +9947,7 @@ public:
 
   // Records X's permanent retirement once, when the master finally destroys a
   // launched stateful member. Not a retirement: a member that never launched,
-  // one an in-place successor continues, or one whose identity a hot-retained
-  // successor already holds. Restarts never destroy the view.
+  // or one an in-place successor continues. Restarts never destroy the view.
   void recordStatefulMemberRetirement(ContainerView *container) override
   {
     if (!weAreMaster || container == nullptr || !container->statefulRetirementApplies() ||
@@ -11275,1039 +11244,6 @@ public:
            commissionedRetirementPeersCurrent();
   }
 
-  struct HotRetainedMemberWitness {
-    ProdigyHotRetainedMemberControl reply;
-    uint64_t ioGeneration = 0;
-    uint64_t masterEpoch = 0;
-  };
-  bytell_hash_map<uint128_t, HotRetainedMemberWitness> hotRetainedMemberWitnesses;
-  bytell_hash_map<uint128_t, HotRetainedMemberWitness> hotRetainedArtifactWitnesses;
-
-  struct HotRetainedArtifactDelivery {
-    uint128_t operationUUID = 0;
-    uint64_t deploymentID = 0;
-    uint64_t ioGeneration = 0;
-    uint64_t masterEpoch = 0;
-    bool inFlight = false;
-    bool queued = false;
-  };
-  bytell_hash_map<uint128_t, HotRetainedArtifactDelivery> hotRetainedArtifactDeliveries;
-
-  // Discovery precedes the validated retirement journal.  It is deliberately
-  // ephemeral: any master or Neuron stream generation change forces a fresh
-  // authenticated observation before a complete scope can be prepared.
-  struct HotRetainedDiscoveryObservation {
-    ProdigyHotRetainedHandoff scope;
-    uint64_t attempt = 0;
-    uint64_t challenge = 0;
-    uint64_t masterEpoch = 0;
-    uint64_t authorityGeneration = 0;
-    std::chrono::steady_clock::time_point expires;
-    std::array<uint64_t, 3> streamGenerations = {};
-    std::array<ProdigyHotRetainedHandoffMember, 3> observations = {};
-    String failure;
-  };
-  bytell_hash_map<uint128_t, HotRetainedDiscoveryObservation> hotRetainedDiscoveries;
-
-  static ProdigyHotRetainedMemberAction hotRetainedAction(ProdigyHotRetainedHandoffPhase phase)
-  {
-    using Phase = ProdigyHotRetainedHandoffPhase;
-    using Action = ProdigyHotRetainedMemberAction;
-    if (phase == Phase::prepared) return Action::inspect;
-    if (phase == Phase::writerFenced) return Action::retainAndStop;
-    return Action::readback;
-  }
-
-  bool hotRetainedSourceCohortCurrent(const ProdigyHotRetainedHandoff& handoff,
-                                     std::array<uint64_t, 3>* incarnations = nullptr)
-  {
-    DeploymentIdentityReport observed;
-    if (handoff.clusterUUID != brainConfig.clusterUUID ||
-        !observeStatefulPreparationCohort(handoff.sourceDeploymentID, 0, observed) || observed.nShardGroups != 1 ||
-        handoff.members.size() != 3 || observed.statefulCohort.size() != handoff.members.size() ||
-        !prodigyHotRetainedDiscoveryPlanMatches(observed.normalizedDeploymentPlan, handoff.sourceDeploymentID,
-            handoff.sourcePlanSHA256, handoff.sourceArtifactSHA256, handoff.sourceArtifactBytes)) return false;
-    const auto source = deployments.find(handoff.sourceDeploymentID);
-    if (source == deployments.end() || !source->second || source->second->next) return false;
-    for (uint32_t i = 0; i < handoff.members.size(); ++i) {
-      const auto& member = handoff.members[i];
-      const auto& accepted = observed.statefulCohort[i];
-      const auto live = containers.find(accepted.containerUUID);
-      if (live == containers.end() || !live->second) return false;
-      const uint64_t incarnation = uint64_t(live->second->nCrashes) + 1;
-      if (member.sourceContainerUUID != accepted.containerUUID || member.machineUUID != accepted.machineUUID ||
-          member.runtimePlanSHA256 != accepted.planSHA256 ||
-          (member.successorContainerUUID && containers.contains(member.successorContainerUUID))) return false;
-      if (incarnations) (*incarnations)[i] = incarnation;
-      else if (member.runtimeIncarnation != incarnation) return false;
-    }
-    return true;
-  }
-
-  static bool prodigyHotPredecessorLaunchFenced(const ProdigyContainerRetirementJournal& journal, uint64_t deploymentID)
-  {
-    return std::any_of(journal.hotRetainedHandoffs.begin(), journal.hotRetainedHandoffs.end(), [&](const auto& handoff) {
-      return handoff.sourceDeploymentID == deploymentID &&
-          handoff.receipt.phase >= ProdigyHotRetainedHandoffPhase::writerFenced;
-    });
-  }
-
-  bool hotRetainedHandoffPeersCapable(bool cancellation = false) const
-  {
-    ClusterTopology topology;
-    if (!loadAuthoritativeClusterTopology(topology)) return false;
-    for (const auto& member : topology.machines) {
-      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
-      auto* peer = brainPeerForTopologyMember(member);
-      if (!containerRetirementPeerCapabilityCurrent(peer) ||
-          !peer->hotRetainedHandoffCapabilityAcknowledged ||
-          (cancellation && !peer->hotRetainedCancellationCapabilityAcknowledged))
-        return false;
-    }
-    return true;
-  }
-
-  const ProdigyHotRetainedHandoff *hotRetainedArtifactStageRecord(
-      const ProdigyHotRetainedHandoffOperation& request,
-      ProdigyContainerRetirementJournal& journal, String& failure) const
-  {
-    if (!weAreMaster || !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) {
-      failure.assign("Hot artifact staging requires the current master and readable retirement journal"_ctv);
-      return nullptr;
-    }
-    const auto *record = prodigyFindHotRetainedHandoffInValidatedJournal(journal, request.operationUUID);
-    if (!record || prodigyHotRetainedCancellationFor(journal, request.operationUUID) ||
-        !prodigyHotRetainedArtifactStageMatches(request, *record)) {
-      failure.assign("Hot artifact staging does not match the exact durable handoff"_ctv);
-      return nullptr;
-    }
-    return record;
-  }
-
-  bool hotRetainedMasterArtifactCurrent(const ProdigyHotRetainedHandoff& handoff) const
-  {
-    const auto staged = hotRetainedMasterArtifactStages.find(handoff.operationUUID);
-    return staged != hotRetainedMasterArtifactStages.end() &&
-        staged->second.authorityEpoch == masterAuthorityEpoch &&
-        staged->second.expected.sameIdentity(handoff) &&
-        ContainerStore::containsAppArtifactBytes(
-            handoff.successorDeploymentID, handoff.successorArtifactBytes,
-            &handoff.successorArtifactSHA256);
-  }
-
-  bool hotRetainedArtifactWitnessCurrent(const ProdigyHotRetainedHandoff& handoff,
-      uint32_t memberIndex) const
-  {
-    if (memberIndex >= handoff.members.size()) return false;
-    const auto& member = handoff.members[memberIndex];
-    const auto found = hotRetainedArtifactWitnesses.find(member.sourceContainerUUID);
-    auto *machine = findMachineByUUID(member.machineUUID);
-    if (found == hotRetainedArtifactWitnesses.end() || !machine ||
-        !containerRetirementNeuronAuthorized(&machine->neuron, member.machineUUID)) return false;
-    const auto& witness = found->second;
-    return witness.masterEpoch == masterAuthorityEpoch &&
-        witness.ioGeneration == machine->neuron.ioGeneration &&
-        witness.reply.action == ProdigyHotRetainedMemberAction::artifactReady &&
-        witness.reply.response && witness.reply.ready && witness.reply.failure.empty() &&
-        witness.reply.memberIndex == memberIndex && witness.reply.handoff.sameIdentity(handoff);
-  }
-
-  bool hotRetainedArtifactsReady(const ProdigyHotRetainedHandoff& handoff) const
-  {
-    if (!hotRetainedMasterArtifactCurrent(handoff)) return false;
-    for (uint32_t i = 0; i < handoff.members.size(); ++i)
-      if (!hotRetainedArtifactWitnessCurrent(handoff, i)) return false;
-    return true;
-  }
-
-  bool queueHotRetainedArtifactDelivery(const ProdigyHotRetainedHandoff& handoff,
-      uint32_t memberIndex, Machine *machine)
-  {
-    if (memberIndex >= handoff.members.size() || !machine || !ensureArtifactIO() ||
-        handoff.successorArtifactBytes > ProdigyWire::maxControlFrameBytes ||
-        handoff.successorArtifactBytes > UINT64_MAX / 2) return false;
-    const auto& member = handoff.members[memberIndex];
-    if (machine->uuid != member.machineUUID ||
-        !containerRetirementNeuronAuthorized(&machine->neuron, member.machineUUID)) return false;
-    HotRetainedArtifactDelivery delivery;
-    delivery.operationUUID = handoff.operationUUID;
-    delivery.deploymentID = handoff.successorDeploymentID;
-    delivery.ioGeneration = machine->neuron.ioGeneration;
-    delivery.masterEpoch = masterAuthorityEpoch;
-    delivery.inFlight = true;
-    hotRetainedArtifactDeliveries.insert_or_assign(member.sourceContainerUUID, delivery);
-    struct Result { String frame, failure; bool success = false; };
-    auto result = std::make_shared<Result>();
-    const uint64_t expectedBytes = handoff.successorArtifactBytes;
-    const uint64_t deploymentID = handoff.successorDeploymentID;
-    const String expectedDigest = handoff.successorArtifactSHA256.substr(
-        0, handoff.successorArtifactSHA256.size(), Copy::yes);
-    const uint128_t sourceUUID = member.sourceContainerUUID;
-    const uint128_t machineUUID = member.machineUUID;
-    const uint64_t ioGeneration = delivery.ioGeneration;
-    const uint64_t authorityEpoch = delivery.masterEpoch;
-    const uint128_t operationUUID = handoff.operationUUID;
-    return artifactIO->submit(expectedBytes * 2,
-        [result, deploymentID, expectedBytes, expectedDigest] {
-          String blob, digest;
-          ContainerStore::get(deploymentID, blob);
-          if (blob.size() != expectedBytes ||
-              !prodigyComputeSHA256Hex(blob, digest, &result->failure) || digest != expectedDigest) return;
-          Message::construct(result->frame, NeuronTopic::requestContainerBlob, deploymentID, blob);
-          result->success = true;
-        },
-        [this, result, machineUUID, sourceUUID, ioGeneration, authorityEpoch, operationUUID, deploymentID] {
-          auto delivery = hotRetainedArtifactDeliveries.find(sourceUUID);
-          auto *currentMachine = findMachineByUUID(machineUUID);
-          ProdigyContainerRetirementJournal journal;
-          const auto *record = decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)
-              ? prodigyFindHotRetainedHandoffInValidatedJournal(journal, operationUUID) : nullptr;
-          const bool current = delivery != hotRetainedArtifactDeliveries.end() &&
-              delivery->second.operationUUID == operationUUID && delivery->second.deploymentID == deploymentID &&
-              delivery->second.ioGeneration == ioGeneration && delivery->second.masterEpoch == authorityEpoch &&
-              masterAuthorityEpoch == authorityEpoch && record && !prodigyHotRetainedCancellationFor(journal, operationUUID) &&
-              hotRetainedMasterArtifactCurrent(*record) && currentMachine && currentMachine->uuid == machineUUID &&
-              containerRetirementNeuronAuthorized(&currentMachine->neuron, machineUUID) &&
-              currentMachine->neuron.ioGeneration == ioGeneration;
-          if (!current) {
-            if (delivery != hotRetainedArtifactDeliveries.end() &&
-                delivery->second.operationUUID == operationUUID) hotRetainedArtifactDeliveries.erase(delivery);
-            return;
-          }
-          String failure;
-          if (!result->success || !currentMachine->neuron.queueArtifactMessage(std::move(result->frame), &failure)) {
-            hotRetainedArtifactDeliveries.erase(delivery);
-            return;
-          }
-          delivery->second.inFlight = false;
-          delivery->second.queued = true;
-          Ring::queueSend(&currentMachine->neuron);
-        },
-        [this, sourceUUID, operationUUID](std::exception_ptr) {
-          auto delivery = hotRetainedArtifactDeliveries.find(sourceUUID);
-          if (delivery != hotRetainedArtifactDeliveries.end() &&
-              delivery->second.operationUUID == operationUUID) hotRetainedArtifactDeliveries.erase(delivery);
-        });
-  }
-
-  bool driveHotRetainedArtifactStaging(const ProdigyHotRetainedHandoff& handoff)
-  {
-    if (!hotRetainedMasterArtifactCurrent(handoff)) return false;
-    uint32_t ready = 0;
-    for (uint32_t i = 0; i < handoff.members.size(); ++i) {
-      const auto& member = handoff.members[i];
-      auto *machine = findMachineByUUID(member.machineUUID);
-      if (hotRetainedArtifactWitnessCurrent(handoff, i)) { ++ready; continue; }
-      if (!machine || !containerRetirementNeuronAuthorized(&machine->neuron, member.machineUUID)) continue;
-      auto delivery = hotRetainedArtifactDeliveries.find(member.sourceContainerUUID);
-      const bool currentDelivery = delivery != hotRetainedArtifactDeliveries.end() &&
-          delivery->second.operationUUID == handoff.operationUUID &&
-          delivery->second.deploymentID == handoff.successorDeploymentID &&
-          delivery->second.ioGeneration == machine->neuron.ioGeneration &&
-          delivery->second.masterEpoch == masterAuthorityEpoch;
-      if (!currentDelivery) {
-        if (delivery != hotRetainedArtifactDeliveries.end()) hotRetainedArtifactDeliveries.erase(delivery);
-        (void)queueHotRetainedArtifactDelivery(handoff, i, machine);
-        continue;
-      }
-      if (!delivery->second.queued) continue;
-      ProdigyHotRetainedMemberControl request;
-      request.action = ProdigyHotRetainedMemberAction::artifactReady;
-      request.challenge = handoff.receipt.generation;
-      request.memberIndex = i;
-      request.handoff = handoff;
-      String encoded;
-      if (BitseryEngine::serialize(encoded, request)) {
-        Message::construct(machine->neuron.wBuffer, NeuronTopic::hotRetainedHandoff, encoded);
-        Ring::queueSend(&machine->neuron);
-      }
-    }
-    return ready == handoff.members.size();
-  }
-
-  bool pendingHotRetainedArtifactStageStreamCurrent(
-      const std::shared_ptr<PendingHotRetainedArtifactStage>& pending)
-  {
-    return pending && weAreMaster && pending->authorityEpoch == masterAuthorityEpoch &&
-        pending->stream && activeMotherships.contains(pending->stream) &&
-        pending->stream->connectionIncarnation == pending->streamIncarnation &&
-        streamIsActive(pending->stream) && !Ring::socketIsClosing(pending->stream);
-  }
-
-  const ProdigyHotRetainedHandoff *pendingHotRetainedArtifactStageRecord(
-      const std::shared_ptr<PendingHotRetainedArtifactStage>& pending,
-      ProdigyContainerRetirementJournal& journal)
-  {
-    if (!pendingHotRetainedArtifactStageStreamCurrent(pending) ||
-        pending->request.expectedAuthorityGeneration != masterAuthorityRuntimeState.generation ||
-        pending->request.expectedMasterUUID != getExistingMasterUUID() ||
-        pending->request.expectedMasterBootNs != boottimens ||
-        !hotRetainedReleasesAcknowledged() || !hotRetainedHandoffPeersCapable(true) ||
-        !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) return nullptr;
-    const auto *record = prodigyFindHotRetainedHandoffInValidatedJournal(
-        journal, pending->request.operationUUID);
-    return record && !prodigyHotRetainedCancellationFor(journal, pending->request.operationUUID) &&
-        record->sameIdentity(pending->expected) && record->receipt.sameValue(pending->expected.receipt) &&
-        prodigyHotRetainedArtifactStageMatches(pending->request, *record) &&
-        hotRetainedTargetUnmaterialized(*record) ? record : nullptr;
-  }
-
-  void discardPendingHotRetainedArtifactStage(
-      const std::shared_ptr<PendingHotRetainedArtifactStage>& pending)
-  {
-    if (!pending || !pending->prepared.prepared) return;
-    if (!ensureArtifactIO() || !artifactIO->continueWith(
-        [pending] { ContainerStore::discardPreparedAppArtifact(pending->prepared); },
-        [] {}, [](std::exception_ptr) {
-          std::fprintf(stderr, "Hot retained artifact stage cleanup worker failed\n");
-        }))
-      std::fprintf(stderr, "Hot retained artifact stage cleanup could not be queued\n");
-  }
-
-  void erasePendingHotRetainedArtifactStage(
-      const std::shared_ptr<PendingHotRetainedArtifactStage>& pending)
-  {
-    if (!pending) return;
-    auto current = pendingHotRetainedArtifactStages.find(pending->request.operationUUID);
-    if (current != pendingHotRetainedArtifactStages.end() && current->second == pending)
-      pendingHotRetainedArtifactStages.erase(current);
-  }
-
-  void clearPendingHotRetainedArtifactStagesForStream(Mothership *stream)
-  {
-    if (!stream) return;
-    Vector<std::shared_ptr<PendingHotRetainedArtifactStage>> stale;
-    for (const auto& [operationUUID, pending] : pendingHotRetainedArtifactStages) {
-      (void)operationUUID;
-      if (pending && pending->stream == stream) stale.push_back(pending);
-    }
-    for (const auto& pending : stale) {
-      erasePendingHotRetainedArtifactStage(pending);
-      discardPendingHotRetainedArtifactStage(pending);
-    }
-  }
-
-  void invalidateHotRetainedArtifactStageState()
-  {
-    Vector<std::shared_ptr<PendingHotRetainedArtifactStage>> stale;
-    for (const auto& [operationUUID, pending] : pendingHotRetainedArtifactStages) {
-      (void)operationUUID;
-      if (pending) stale.push_back(pending);
-    }
-    pendingHotRetainedArtifactStages.clear();
-    for (const auto& pending : stale) discardPendingHotRetainedArtifactStage(pending);
-    hotRetainedMasterArtifactStages.clear();
-    hotRetainedArtifactDeliveries.clear();
-    hotRetainedArtifactWitnesses.clear();
-  }
-
-  void replyPendingHotRetainedArtifactStage(
-      const std::shared_ptr<PendingHotRetainedArtifactStage>& pending, const String& failure = {})
-  {
-    if (!pending || !pendingHotRetainedArtifactStageStreamCurrent(pending)) return;
-    auto response = pending->request;
-    response.response = true;
-    response.accepted = false;
-    response.successorDeploymentPlan.clear();
-    response.sourceStreamGenerations = {};
-    response.cancellation = {};
-    response.failure = failure;
-    response.expectedAuthorityGeneration = masterAuthorityRuntimeState.generation;
-    response.expectedMasterUUID = getExistingMasterUUID();
-    response.expectedMasterBootNs = response.expectedMasterUUID == selfBrainUUID() ? boottimens : 0;
-    ProdigyContainerRetirementJournal journal;
-    const auto *record = decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)
-        ? prodigyFindHotRetainedHandoffInValidatedJournal(journal, pending->request.operationUUID) : nullptr;
-    if (record && !prodigyHotRetainedCancellationFor(journal, pending->request.operationUUID))
-      response.handoff = *record;
-    if (response.failure.empty()) {
-      if (!record || !prodigyHotRetainedArtifactStageMatches(pending->request, *record) ||
-          !hotRetainedMasterArtifactCurrent(*record))
-        response.failure.assign("Hot artifact stage lost its exact durable authority"_ctv);
-      else
-        response.accepted = driveHotRetainedArtifactStaging(*record);
-    }
-    String encoded;
-    if (BitseryEngine::serialize(encoded, response)) {
-      Message::construct(pending->stream->wBuffer, MothershipTopic::statefulDataAuthority, encoded);
-      (void)flushActiveMothershipSendBuffer(pending->stream, "hot-retained-artifact-stage");
-    }
-  }
-
-  bool beginHotRetainedArtifactStage(Mothership *stream,
-      ProdigyHotRetainedHandoffOperation request, const String& blob, String& failure)
-  {
-    failure.clear();
-    ProdigyContainerRetirementJournal journal;
-    const auto *record = hotRetainedArtifactStageRecord(request, journal, failure);
-    const uint128_t masterUUID = getExistingMasterUUID();
-    if (!record || request.query || request.expectedAuthorityGeneration != masterAuthorityRuntimeState.generation ||
-        request.expectedMasterUUID != masterUUID || masterUUID != selfBrainUUID() ||
-        request.expectedMasterBootNs != boottimens || !hotRetainedReleasesAcknowledged() ||
-        !hotRetainedHandoffPeersCapable(true) || !hotRetainedTargetUnmaterialized(*record)) {
-      if (failure.empty()) failure.assign("Hot artifact stage requires the exact current settled authority"_ctv);
-      return false;
-    }
-    if (blob.size() != record->successorArtifactBytes || blob.empty() ||
-        blob.size() > ProdigyWire::maxControlFrameBytes) {
-      failure.assign("Hot artifact stage bytes do not match the durable successor artifact"_ctv);
-      return false;
-    }
-    if (pendingHotRetainedArtifactStages.contains(request.operationUUID) ||
-        pendingHotRetainedArtifactStages.size() >= 64 || !ensureArtifactIO()) {
-      failure.assign("Hot artifact stage is already active or its artifact worker is unavailable"_ctv);
-      return false;
-    }
-    auto pending = std::make_shared<PendingHotRetainedArtifactStage>();
-    pending->stream = stream;
-    pending->streamIncarnation = stream ? stream->connectionIncarnation : 0;
-    pending->authorityEpoch = masterAuthorityEpoch;
-    pending->request = std::move(request);
-    pending->expected = *record;
-    String ownedBlob(blob.data(), blob.size(), Copy::yes, blob.size());
-    pendingHotRetainedArtifactStages.insert_or_assign(pending->request.operationUUID, pending);
-    const bool submitted = artifactIO->submit(ownedBlob.size(),
-        [pending, ownedBlob = std::move(ownedBlob)]() mutable {
-          String stagePath = ContainerStore::pathForContainerImage(
-              pending->expected.successorDeploymentID);
-          stagePath.append(".hot-retained.XXXXXX"_ctv);
-          stagePath.addNullTerminator();
-          int stageFD = ::mkstemp(reinterpret_cast<char *>(stagePath.data()));
-          if (stageFD < 0) {
-            pending->failure.assign("Hot artifact stage file creation failed"_ctv);
-            return;
-          }
-          ::close(stageFD);
-          if (!ContainerStore::prepareAppArtifactAtPath(pending->prepared,
-                  pending->expected.successorDeploymentID, stagePath, ownedBlob,
-                  pending->expected.successorArtifactSHA256, pending->expected.successorArtifactBytes,
-                  &pending->failure)) {
-            (void)::unlink(stagePath.c_str());
-            if (pending->failure.empty()) pending->failure.assign("Hot artifact preparation failed"_ctv);
-          }
-        },
-        [this, pending] {
-          auto current = pendingHotRetainedArtifactStages.find(pending->request.operationUUID);
-          if (current == pendingHotRetainedArtifactStages.end() || current->second != pending) {
-            discardPendingHotRetainedArtifactStage(pending);
-            return;
-          }
-          if (!pendingHotRetainedArtifactStageStreamCurrent(pending)) {
-            erasePendingHotRetainedArtifactStage(pending);
-            discardPendingHotRetainedArtifactStage(pending);
-            return;
-          }
-          ProdigyContainerRetirementJournal journal;
-          if (!pending->prepared.prepared || !pendingHotRetainedArtifactStageRecord(pending, journal)) {
-            String reason = pending->failure.empty()
-                ? String("Hot artifact stage authority changed during preparation"_ctv) : pending->failure;
-            erasePendingHotRetainedArtifactStage(pending);
-            replyPendingHotRetainedArtifactStage(pending, reason);
-            discardPendingHotRetainedArtifactStage(pending);
-            return;
-          }
-          if (!artifactIO->continueWith(
-              [pending] {
-                if (!ContainerStore::publishPreparedAppArtifact(pending->prepared, &pending->failure) &&
-                    pending->failure.empty())
-                  pending->failure.assign("Hot artifact publication failed"_ctv);
-              },
-              [this, pending] {
-                auto current = pendingHotRetainedArtifactStages.find(pending->request.operationUUID);
-                if (current == pendingHotRetainedArtifactStages.end() || current->second != pending) {
-                  discardPendingHotRetainedArtifactStage(pending);
-                  return;
-                }
-                if (!pendingHotRetainedArtifactStageStreamCurrent(pending)) {
-                  erasePendingHotRetainedArtifactStage(pending);
-                  discardPendingHotRetainedArtifactStage(pending);
-                  return;
-                }
-                ProdigyContainerRetirementJournal journal;
-                const auto *record = pendingHotRetainedArtifactStageRecord(pending, journal);
-                if (!record || !pending->prepared.published ||
-                    !ContainerStore::adoptPreparedAppArtifact(pending->prepared)) {
-                  String reason = pending->failure.empty()
-                      ? String("Hot artifact stage lost authority before publication"_ctv) : pending->failure;
-                  erasePendingHotRetainedArtifactStage(pending);
-                  replyPendingHotRetainedArtifactStage(pending, reason);
-                  discardPendingHotRetainedArtifactStage(pending);
-                  return;
-                }
-                hotRetainedMasterArtifactStages.insert_or_assign(record->operationUUID,
-                    HotRetainedMasterArtifactStage{*record, masterAuthorityEpoch});
-                erasePendingHotRetainedArtifactStage(pending);
-                replyPendingHotRetainedArtifactStage(pending);
-                discardPendingHotRetainedArtifactStage(pending);
-              },
-              [this, pending](std::exception_ptr) {
-                erasePendingHotRetainedArtifactStage(pending);
-                replyPendingHotRetainedArtifactStage(
-                    pending, String("Hot artifact publication worker failed"_ctv));
-                discardPendingHotRetainedArtifactStage(pending);
-              })) {
-            erasePendingHotRetainedArtifactStage(pending);
-            replyPendingHotRetainedArtifactStage(
-                pending, String("Hot artifact publication could not be queued"_ctv));
-            discardPendingHotRetainedArtifactStage(pending);
-          }
-        },
-        [this, pending](std::exception_ptr) {
-          erasePendingHotRetainedArtifactStage(pending);
-          replyPendingHotRetainedArtifactStage(
-              pending, String("Hot artifact preparation worker failed"_ctv));
-          discardPendingHotRetainedArtifactStage(pending);
-        });
-    if (!submitted) {
-      erasePendingHotRetainedArtifactStage(pending);
-      failure.assign("Hot artifact preparation could not be queued"_ctv);
-      return false;
-    }
-    return true;
-  }
-
-  bool hotRetainedReleasesAcknowledged() const override
-  {
-    return masterAuthorityRuntimeStateDurable &&
-        durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation &&
-        containerRetirementAuthorityAcknowledged();
-  }
-
-  bool hotRetainedTargetUnmaterialized(const ProdigyHotRetainedHandoff& handoff) const
-  {
-    const auto id = handoff.successorDeploymentID;
-    if (deployments.contains(id) || deploymentPlans.contains(id) || pendingMothershipSpinArtifacts.contains(id) ||
-        pendingReplicatedContainerRuntimeStates.contains(id)) return false;
-    for (const auto& [uuid, container] : containers)
-      if (container && (container->deploymentID == id || std::any_of(handoff.members.begin(), handoff.members.end(),
-          [&](const auto& member) { return uuid && uuid == member.successorContainerUUID; }))) return false;
-    for (const auto& runtime : statefulServingRuntimeStates)
-      if (runtime.plan.config.deploymentID() == id || std::any_of(handoff.members.begin(), handoff.members.end(),
-          [&](const auto& member) { return runtime.plan.uuid && runtime.plan.uuid == member.successorContainerUUID; })) return false;
-    return std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
-        masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& authority) {
-          return authority.deploymentID == id;
-        });
-  }
-
-  bool hotRetainedSuccessorReconciled(const ProdigyHotRetainedHandoff& handoff,
-                                      ApplicationDeployment *deployment) const
-  {
-    using Phase = ProdigyHotRetainedHandoffPhase;
-    if ((handoff.receipt.phase != Phase::successorAdmitted && handoff.receipt.phase != Phase::terminal) ||
-        !prodigyHotRetainedHandoffValid(handoff) || deployment == nullptr) return false;
-    const auto found = deployments.find(handoff.successorDeploymentID);
-    if (found == deployments.end() || found->second != deployment ||
-        (deployment->state != DeploymentState::deploying && deployment->state != DeploymentState::running) ||
-        deployment->next != nullptr || deployment->containers.size() != handoff.members.size() ||
-        deployment->nShardGroups != 1 || !deployment->toSchedule.empty() ||
-        !deployment->waitingOnContainers.empty() || deployment->nSuspended != 0 ||
-        deployment->nTarget() != handoff.members.size() || deployment->nDeployed() != handoff.members.size() ||
-        deployment->nHealthy() != handoff.members.size()) return false;
-    if (deployment->previous == nullptr ||
-        deployment->previous->plan.config.deploymentID() != handoff.sourceDeploymentID ||
-        !deployment->previous->containers.empty()) return false;
-    const auto head = deploymentsByApp.find(deployment->plan.config.applicationID);
-    DeploymentPlan normalizedSource = deployment->previous->plan;
-    DeploymentPlan normalized = deployment->plan;
-    String serializedSource = {};
-    String serialized = {};
-    if (head == deploymentsByApp.end() || head->second != deployment ||
-        !BitseryEngine::serialize(serializedSource, normalizedSource) ||
-        !BitseryEngine::serialize(serialized, normalized) ||
-        !prodigyHotRetainedDiscoveryPlanMatches(serializedSource, handoff.sourceDeploymentID,
-            handoff.sourcePlanSHA256, handoff.sourceArtifactSHA256, handoff.sourceArtifactBytes) ||
-        !prodigyHotRetainedDiscoveryPlanMatches(serialized, handoff.successorDeploymentID,
-            handoff.successorPlanSHA256, handoff.successorArtifactSHA256, handoff.successorArtifactBytes)) return false;
-
-    bytell_hash_set<uint128_t> exactSuccessors = {};
-    for (const auto& member : handoff.members) {
-      const auto live = containers.find(member.successorContainerUUID);
-      if (live == containers.end() || live->second == nullptr ||
-          !exactSuccessors.insert(member.successorContainerUUID).second) return false;
-      auto *container = live->second;
-      auto *machine = container->machine;
-      if (!deployment->containers.contains(container) || container->deploymentID != handoff.successorDeploymentID ||
-          container->applicationID != deployment->plan.config.applicationID ||
-          container->shardGroup != 0 || container->fragment != member.successorFragment || machine == nullptr ||
-          machine->uuid != member.machineUUID || !machines.contains(machine) ||
-          !machine->usedContainerFragments.contains(member.successorFragment) ||
-          !prodigyMachineReadyForScheduling(machine) || !neuronControlStreamActive(machine) ||
-          !statefulServingResourceObservationSupported(machine) ||
-          container->state != ContainerState::healthy || !container->runtimeReady ||
-          container->plannedWork != nullptr || container->destructionWaiterDeploymentID != 0) return false;
-    }
-
-    Vector<ProdigyStatefulServingAuthority> authorities = {};
-    Vector<BrainReplicatedContainerRuntimeState> states = {};
-    for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
-      if (authority.deploymentID == handoff.successorDeploymentID) authorities.push_back(authority);
-    if (!authorities.empty()) {
-      for (const auto& state : statefulServingRuntimeStates)
-        if (state.plan.config.deploymentID() == handoff.successorDeploymentID) states.push_back(state);
-      if (!prodigyValidateStatefulServingAuthorities(authorities, states, masterAuthorityRuntimeState.generation)) return false;
-      for (const auto successorUUID : exactSuccessors) {
-        bool covered = false;
-        for (const auto& authority : authorities)
-          covered |= std::any_of(authority.members.begin(), authority.members.end(), [&](const auto& member) {
-            return member.containerUUID == successorUUID;
-          });
-        if (!covered) return false;
-      }
-    }
-    return true;
-  }
-
-  bool prepareHotRetainedSuccessorCompletion(ApplicationDeployment *deployment) override
-  {
-    using Phase = ProdigyHotRetainedHandoffPhase;
-    if (deployment == nullptr) return true;
-    ProdigyContainerRetirementJournal journal = {};
-    if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) return false;
-    auto record = std::find_if(journal.hotRetainedHandoffs.begin(), journal.hotRetainedHandoffs.end(), [&](const auto& handoff) {
-      return handoff.successorDeploymentID == deployment->plan.config.deploymentID();
-    });
-    if (record == journal.hotRetainedHandoffs.end()) return true;
-    if (prodigyHotRetainedCancellationFor(journal, record->operationUUID) ||
-        !hotRetainedSuccessorReconciled(*record, deployment)) return false;
-    if (record->receipt.phase == Phase::terminal) return hotRetainedReleasesAcknowledged();
-    if (record->receipt.phase != Phase::successorAdmitted || !hotRetainedReleasesAcknowledged() ||
-        masterAuthorityPersistencePending != 0 || masterAuthorityRuntimeState.generation >= UINT64_MAX - 1 ||
-        !prodigyHotRetainedHandoffSetPhase(*record, Phase::terminal, masterAuthorityRuntimeState.generation + 1) ||
-        !prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions, journal,
-            Time::now<TimeResolution::ms>())) return false;
-    commitMasterAuthorityStateChangeAsync({});
-    return false;
-  }
-
-  bool reserveHotRetainedSuccessor(const ProdigyHotRetainedHandoffOperation& request,
-      ProdigyContainerRetirementJournal& journal, ProdigyHotRetainedHandoff& reserved, String& failure)
-  {
-    auto reject = [&](const char *reason) { failure.assign(reason); return false; };
-    const auto& observed = request.handoff;
-    const auto pending = hotRetainedDiscoveries.find(request.operationUUID);
-    if (!request.discoveryAttempt || pending == hotRetainedDiscoveries.end() ||
-        pending->second.attempt != request.discoveryAttempt || pending->second.masterEpoch != masterAuthorityEpoch ||
-        pending->second.authorityGeneration != masterAuthorityRuntimeState.generation ||
-        pending->second.streamGenerations != request.sourceStreamGenerations || !pending->second.failure.empty() ||
-        pending->second.expires <= std::chrono::steady_clock::now() || !hotRetainedSourceCohortCurrent(observed))
-      return reject("Hot reservation requires the current authenticated source cohort and discovery");
-    auto witnessed = pending->second.scope;
-    for (uint32_t i = 0; i < witnessed.members.size(); ++i) witnessed.members[i] = pending->second.observations[i];
-    if (!witnessed.sameIdentity(observed) || !hotRetainedTargetUnmaterialized(observed))
-      return reject("Hot reservation changes or materializes the observed scope");
-
-    // A prepared reservation consumes durable UUID and fragment authority.
-    // Do not publish those allocations into the live journal when the
-    // established snapshot owner is already full or permanently unavailable.
-    // Discovery remains read-only and can be retried with the same witnessed
-    // cohort after transient backpressure clears.
-    const UpdateSelfPersistenceAdmission persistenceAdmission = updateSelfPersistenceAdmission();
-    if (persistenceAdmission == UpdateSelfPersistenceAdmission::backpressured)
-      return reject("Hot reservation persistence is backpressured");
-    if (persistenceAdmission != UpdateSelfPersistenceAdmission::admitted)
-      return reject("Hot reservation persistence is unavailable");
-
-    auto candidate = observed;
-    Vector<uint128_t> staged;
-    for (uint32_t i = 0; i < candidate.members.size(); ++i) {
-      auto& member = candidate.members[i];
-      auto *machine = findMachineByUUID(member.machineUUID);
-      if (!machine || !containerRetirementNeuronAuthorized(&machine->neuron, member.machineUUID) ||
-          !machine->neuron.tlsPeerVerified || machine->neuron.ioGeneration != request.sourceStreamGenerations[i])
-        return reject("Hot reservation source Neuron stream changed since discovery");
-      member.successorContainerUUID = allocateContainerUUID(0, staged);
-      member.successorFragment = machine->selectContainerFragment(
-          prodigyHotRetainedFragmentReservations(journal, member.machineUUID));
-      if (!member.successorContainerUUID || !member.successorFragment)
-        return reject("Hot reservation has no available successor UUID or machine fragment");
-      staged.push_back(member.successorContainerUUID);
-    }
-    if (!prodigyHotRetainedHandoffSetPhase(candidate, ProdigyHotRetainedHandoffPhase::prepared,
-            masterAuthorityRuntimeState.generation + 1) ||
-        !prodigyUpsertHotRetainedHandoff(journal, candidate) ||
-        !prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions, journal,
-            Time::now<TimeResolution::ms>()))
-      return reject("Hot reservation conflicts with the durable retirement journal");
-    reserved = std::move(candidate);
-    hotRetainedDiscoveries.erase(request.operationUUID);
-    commitMasterAuthorityStateChangeAsync({});
-    return true;
-  }
-
-  ProdigyHotRetainedHandoffOperation hotRetainedHandoffOperation(ProdigyHotRetainedHandoffOperation request)
-  {
-    auto response = request;
-    response.response = true;
-    response.accepted = false;
-    response.failure.clear();
-    response.successorDeploymentPlan.clear();
-    response.sourceStreamGenerations = {};
-    response.expectedAuthorityGeneration = masterAuthorityRuntimeState.generation;
-    response.expectedMasterUUID = getExistingMasterUUID();
-    response.expectedMasterBootNs = response.expectedMasterUUID == selfBrainUUID() ? boottimens : 0;
-    auto reject = [&](const char* reason) { response.failure.assign(reason); return response; };
-    using Operation = ProdigyHotRetainedHandoffOperation;
-    ProdigyContainerRetirementJournal journal;
-    response.cancellation = {};
-    if ((request.protocolVersion != Operation::version && request.protocolVersion != Operation::statusVersion &&
-         request.protocolVersion != Operation::reservationVersion && request.protocolVersion != Operation::cancellationVersion &&
-         request.protocolVersion != Operation::activationVersion && request.protocolVersion != Operation::admissionVersion &&
-         request.protocolVersion != Operation::artifactStageVersion) ||
-        request.response || request.accepted || !request.operationUUID || !request.failure.empty() || !weAreMaster ||
-        !request.cancellation.sameValue({}) || (request.cancel &&
-          (request.query || request.protocolVersion != Operation::cancellationVersion)) ||
-        !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal))
-      return reject("Hot handoff requires the current master and a readable retirement journal");
-    const auto *record = prodigyFindHotRetainedHandoffInValidatedJournal(journal, request.operationUUID);
-    const auto *cancelled = prodigyHotRetainedCancellationFor(journal, request.operationUUID);
-    const bool settled = hotRetainedReleasesAcknowledged();
-    const auto currentAuthority = [&] {
-      return response.expectedAuthorityGeneration && response.expectedAuthorityGeneration < UINT64_MAX - 1 &&
-          response.expectedMasterUUID && response.expectedMasterBootNs > 0 &&
-          request.expectedAuthorityGeneration == response.expectedAuthorityGeneration &&
-          request.expectedMasterUUID == response.expectedMasterUUID &&
-          request.expectedMasterBootNs == response.expectedMasterBootNs && settled && hotRetainedHandoffPeersCapable(true);
-    };
-    if (request.protocolVersion == Operation::artifactStageVersion) {
-      if (!request.query || request.cancel || !record || cancelled ||
-          !prodigyHotRetainedArtifactStageMatches(request, *record))
-        return reject("Hot artifact readiness query does not match the durable handoff");
-      response.handoff = *record;
-      if (!currentAuthority())
-        return reject("Hot artifact readiness requires the current settled authority");
-      response.accepted = driveHotRetainedArtifactStaging(*record);
-      return response;
-    }
-    if (request.cancel) {
-      if (!record || record->clusterUUID != brainConfig.clusterUUID || request.handoff.operationUUID != request.operationUUID ||
-          request.discoveryAttempt || !request.successorDeploymentPlan.empty() ||
-          request.sourceStreamGenerations != std::array<uint64_t, 3>{} ||
-          !record->sameIdentity(request.handoff) || !record->receipt.sameValue(request.handoff.receipt) ||
-          record->receipt.phase != ProdigyHotRetainedHandoffPhase::prepared || !prodigyHotRetainedHandoffValid(request.handoff))
-        return reject("Hot cancellation requires the exact unfenced prepared reservation");
-      response.handoff = *record;
-      if (cancelled) {
-        response.cancellation = *cancelled;
-        response.accepted = settled;
-        return response;
-      }
-      if (!currentAuthority() || !hotRetainedTargetUnmaterialized(*record))
-        return reject("Hot cancellation requires current settled authority and a never-launched successor");
-      if (!prodigyCancelHotRetainedReservation(journal, request.handoff, masterAuthorityRuntimeState.generation + 1,
-              response.cancellation) ||
-          !prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions, journal,
-              Time::now<TimeResolution::ms>())) {
-        response.cancellation = {};
-        return reject("Hot cancellation could not extend the retirement journal");
-      }
-      commitMasterAuthorityStateChangeAsync({});
-      response.expectedAuthorityGeneration = masterAuthorityRuntimeState.generation;
-      return response;
-    }
-    const auto sameHandoffIdentityRequest = [&](const ProdigyHotRetainedHandoff& expected) {
-      return record && !cancelled && request.handoff.operationUUID == request.operationUUID &&
-          expected.clusterUUID == brainConfig.clusterUUID && request.handoff.sameIdentity(expected) &&
-          prodigyHotRetainedHandoffValid(request.handoff) && request.discoveryAttempt == 0 &&
-          request.sourceStreamGenerations == std::array<uint64_t, 3>{};
-    };
-    const auto exactCurrentHandoffRequest = [&](const ProdigyHotRetainedHandoff& expected) {
-      return sameHandoffIdentityRequest(expected) && request.handoff.receipt.sameValue(expected.receipt);
-    };
-    const auto persistExactHandoffPhase = [&](ProdigyHotRetainedHandoff updated) {
-      if (!prodigyHotRetainedHandoffSetPhase(updated, ProdigyHotRetainedHandoffPhase(uint8_t(updated.receipt.phase) + 1),
-              masterAuthorityRuntimeState.generation + 1) ||
-          !prodigyUpsertHotRetainedHandoff(journal, updated) ||
-          !prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions, journal,
-              Time::now<TimeResolution::ms>())) return false;
-      response.handoff = std::move(updated);
-      commitMasterAuthorityStateChangeAsync({});
-      response.expectedAuthorityGeneration = masterAuthorityRuntimeState.generation;
-      return true;
-    };
-    if (request.protocolVersion == Operation::activationVersion || request.protocolVersion == Operation::admissionVersion) {
-      const bool activation = request.protocolVersion == Operation::activationVersion;
-      const auto required = activation ? ProdigyHotRetainedHandoffPhase::prepared :
-          ProdigyHotRetainedHandoffPhase::readbacksVerified;
-      const auto completed = activation ? ProdigyHotRetainedHandoffPhase::writerFenced :
-          ProdigyHotRetainedHandoffPhase::successorAdmitted;
-      if (!record || cancelled || request.cancel || !sameHandoffIdentityRequest(*record))
-        return reject("Hot handoff activation requires the exact settled authority and reservation");
-      const bool planMatches = activation ? request.successorDeploymentPlan.empty() :
-          prodigyHotRetainedDiscoveryPlanMatches(request.successorDeploymentPlan, record->successorDeploymentID,
-              record->successorPlanSHA256, record->successorArtifactSHA256, record->successorArtifactBytes);
-      if (!planMatches) return reject("Hot handoff admission requires its exact successor plan");
-      if (request.query) {
-        if (!currentAuthority() || record->receipt.phase < completed)
-          return reject("Hot handoff status has not reached the requested durable phase");
-        response.handoff = *record;
-        response.accepted = settled;
-        return response;
-      }
-      if (record->receipt.phase == completed) {
-        // Retry only the generation immediately produced by this mutation;
-        // later authority changes cannot make a stale write idempotent.
-        if (request.handoff.receipt.phase != required || request.expectedAuthorityGeneration == UINT64_MAX ||
-            response.expectedAuthorityGeneration != request.expectedAuthorityGeneration + 1 ||
-            request.expectedMasterUUID != response.expectedMasterUUID ||
-            request.expectedMasterBootNs != response.expectedMasterBootNs)
-          return reject("Hot handoff retry does not bind the immediately persisted phase");
-        response.handoff = *record;
-        response.accepted = settled;
-        return response;
-      }
-      if (!exactCurrentHandoffRequest(*record) || !currentAuthority() || record->receipt.phase != required ||
-          !hotRetainedTargetUnmaterialized(*record) ||
-          (activation && (!hotRetainedSourceCohortCurrent(*record) || !hotRetainedArtifactsReady(*record))))
-        return reject("Hot handoff phase or exact source/target identity is no longer activatable");
-      if (!persistExactHandoffPhase(*record))
-        return reject("Hot handoff phase could not be persisted in the retirement journal");
-      return response;
-    }
-    if (!request.query) {
-      const auto& observed = request.handoff;
-      if (request.protocolVersion != Operation::reservationVersion || cancelled ||
-          observed.operationUUID != request.operationUUID || observed.clusterUUID != brainConfig.clusterUUID ||
-          !prodigyHotRetainedDiscoveryScopeValid(observed, true) ||
-          !prodigyHotRetainedDiscoveryPlanMatches(request.successorDeploymentPlan, observed.successorDeploymentID,
-              observed.successorPlanSHA256, observed.successorArtifactSHA256, observed.successorArtifactBytes))
-        return reject("Hot reservation requires a complete v4 observation and exact successor plan");
-      if (record) {
-        if (!prodigyHotRetainedReservationMatchesDiscovery(*record, observed))
-          return reject("Hot reservation retry conflicts with the durable scope");
-        response.handoff = *record;
-        response.accepted = settled;
-        return response;
-      }
-      if (!currentAuthority() || response.expectedAuthorityGeneration >= UINT64_MAX - 2)
-        return reject("Hot reservation requires current settled authority, cancellation generation, and capable peers");
-      if (reserveHotRetainedSuccessor(request, journal, response.handoff, response.failure))
-        response.expectedAuthorityGeneration = masterAuthorityRuntimeState.generation;
-      return response;
-    }
-    if (!request.discoveryAttempt) {
-      if (cancelled && request.protocolVersion != Operation::cancellationVersion)
-        return reject("Hot reservation was cancelled; use v5 for its release receipt");
-      if (record) {
-        response.handoff = *record;
-        if (cancelled) response.cancellation = *cancelled;
-        response.accepted = settled;
-      }
-      return response;
-    }
-
-    const auto& scope = request.handoff;
-    if (request.protocolVersion != Operation::version || scope.operationUUID != request.operationUUID ||
-        !prodigyHotRetainedDiscoveryScopeValid(scope, false) ||
-        request.sourceStreamGenerations != std::array<uint64_t, 3>{} ||
-        !response.expectedAuthorityGeneration || !response.expectedMasterUUID || response.expectedMasterBootNs <= 0 ||
-        request.expectedAuthorityGeneration != response.expectedAuthorityGeneration ||
-        request.expectedMasterUUID != response.expectedMasterUUID || request.expectedMasterBootNs != response.expectedMasterBootNs ||
-        !settled || !hotRetainedHandoffPeersCapable() ||
-        !prodigyHotRetainedDiscoveryPlanMatches(request.successorDeploymentPlan, scope.successorDeploymentID,
-            scope.successorPlanSHA256, scope.successorArtifactSHA256, scope.successorArtifactBytes))
-      return reject("Hot discovery does not bind the current authority and exact successor plan");
-    for (const auto& record : journal.hotRetainedHandoffs) {
-      if (record.operationUUID == scope.operationUUID ||
-          (!prodigyHotRetainedCancellationFor(journal, record.operationUUID) &&
-           (record.sourceDeploymentID == scope.sourceDeploymentID || record.successorDeploymentID == scope.successorDeploymentID)))
-        return reject("Hot discovery conflicts with the durable retirement journal");
-    }
-    if (deployments.contains(scope.successorDeploymentID) || deploymentPlans.contains(scope.successorDeploymentID) ||
-        pendingMothershipSpinArtifacts.contains(scope.successorDeploymentID))
-      return reject("Hot discovery successor deployment already exists or is launching");
-    std::array<uint64_t, 3> incarnations = {};
-    if (!hotRetainedSourceCohortCurrent(scope, &incarnations))
-      return reject("Hot discovery source shard cohort or plan changed");
-    auto current = scope;
-    std::array<NeuronView*, 3> streams = {};
-    for (uint32_t i = 0; i < current.members.size(); ++i) {
-      auto& member = current.members[i];
-      member.runtimeIncarnation = incarnations[i];
-      auto* machine = findMachineByUUID(member.machineUUID);
-      if (!machine || !containerRetirementNeuronAuthorized(&machine->neuron, member.machineUUID) ||
-          !machine->neuron.tlsPeerVerified || !machine->neuron.ioGeneration)
-        return reject("Hot discovery requires all three current authenticated Neuron streams");
-      streams[i] = &machine->neuron;
-    }
-
-    const auto now = std::chrono::steady_clock::now();
-    Vector<uint128_t> expiredOperations;
-    for (const auto& pending : hotRetainedDiscoveries)
-      if (pending.second.expires <= now || pending.second.masterEpoch != masterAuthorityEpoch)
-        expiredOperations.push_back(pending.first);
-    for (const auto uuid : expiredOperations) hotRetainedDiscoveries.erase(uuid);
-    auto found = hotRetainedDiscoveries.find(scope.operationUUID);
-    if (found != hotRetainedDiscoveries.end()) {
-      auto& pending = found->second;
-      if (pending.attempt != request.discoveryAttempt || pending.authorityGeneration != request.expectedAuthorityGeneration ||
-          !pending.scope.sameIdentity(current))
-        return reject("Hot discovery conflicts with an active attempt or changed authority or source incarnation");
-      for (uint32_t i = 0; i < current.members.size(); ++i)
-        if (pending.streamGenerations[i] != streams[i]->ioGeneration)
-          return reject("Hot discovery Neuron stream changed during observation");
-      if (!pending.failure.empty()) {
-        response.failure = pending.failure;
-        hotRetainedDiscoveries.erase(scope.operationUUID);
-        return response;
-      }
-      for (uint32_t i = 0; i < current.members.size(); ++i) {
-        if (!pending.observations[i].sourcePID) return response;
-        current.members[i] = pending.observations[i];
-      }
-      if (!prodigyHotRetainedDiscoveryScopeValid(current, true))
-        return reject("Hot discovery returned an incomplete or mismatched cohort");
-      response.handoff = std::move(current);
-      response.sourceStreamGenerations = pending.streamGenerations;
-      response.accepted = true;
-      // The v4 reserve must consume this observation while the exact live
-      // authority and the three authenticated streams still own it.
-      return response;
-    }
-
-    HotRetainedDiscoveryObservation discovery = {};
-    discovery.scope = std::move(current);
-    discovery.attempt = request.discoveryAttempt;
-    discovery.masterEpoch = masterAuthorityEpoch;
-    discovery.authorityGeneration = request.expectedAuthorityGeneration;
-    discovery.expires = now + std::chrono::seconds(20);
-    if (hotRetainedDiscoveries.size() >= 64 ||
-        RAND_priv_bytes(reinterpret_cast<unsigned char*>(&discovery.challenge), sizeof(discovery.challenge)) != 1 ||
-        !discovery.challenge)
-      return reject("Hot discovery challenge is unavailable");
-    std::array<String, 3> frames;
-    for (uint32_t i = 0; i < discovery.scope.members.size(); ++i) {
-      discovery.streamGenerations[i] = streams[i]->ioGeneration;
-      ProdigyHotRetainedMemberControl control;
-      control.action = ProdigyHotRetainedMemberAction::discover;
-      control.challenge = discovery.challenge;
-      control.memberIndex = i;
-      control.handoff = discovery.scope;
-      if (!BitseryEngine::serialize(frames[i], control)) return reject("Hot discovery member request is invalid");
-    }
-    hotRetainedDiscoveries.insert_or_assign(scope.operationUUID, std::move(discovery));
-    for (uint32_t i = 0; i < scope.members.size(); ++i) {
-      Message::construct(streams[i]->wBuffer, NeuronTopic::hotRetainedHandoff, frames[i]);
-      Ring::queueSend(streams[i]);
-    }
-    return response;
-  }
-
-  void reconcileHotRetainedHandoffs()
-  {
-    using Phase = ProdigyHotRetainedHandoffPhase;
-    ProdigyContainerRetirementJournal journal;
-    if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) || journal.hotRetainedHandoffs.empty() ||
-        !containerRetirementAuthorityAcknowledged() || !hotRetainedHandoffPeersCapable()) return;
-    for (auto record : journal.hotRetainedHandoffs) {
-      const auto phase = record.receipt.phase;
-      // Prepared records retain identities only: the current source has
-      // one writer, and overlap authority is still required before sealing.
-      if (phase == Phase::prepared || phase >= Phase::readbacksVerified) continue;
-      Vector<ProdigyHotRetainedHandoffMemberProof> proofs;
-      size_t ready = 0;
-      for (uint32_t i = 0; i < record.members.size(); ++i) {
-        const auto& member = record.members[i];
-        auto* machine = findMachineByUUID(member.machineUUID);
-        if (!machine || !containerRetirementNeuronAuthorized(&machine->neuron, machine->uuid) ||
-            !statefulServingResourceObservationSupported(machine)) continue;
-        const auto cached = hotRetainedMemberWitnesses.find(member.sourceContainerUUID);
-        if (cached != hotRetainedMemberWitnesses.end()) {
-          const auto& witness = cached->second;
-          if (witness.masterEpoch == masterAuthorityEpoch && witness.ioGeneration == machine->neuron.ioGeneration &&
-              witness.reply.challenge == record.receipt.generation && witness.reply.handoff.sameIdentity(record) &&
-              witness.reply.memberIndex == i && witness.reply.ready) {
-            ++ready;
-            if (phase == Phase::sourceStopped) proofs.push_back(witness.reply.proof);
-            continue;
-          }
-        }
-        ProdigyHotRetainedMemberControl request;
-        request.action = hotRetainedAction(phase);
-        request.challenge = record.receipt.generation;
-        request.memberIndex = i;
-        request.handoff = record;
-        if (phase == Phase::sourceStopped) {
-          const auto source = deploymentPlans.find(record.sourceDeploymentID);
-          if (source == deploymentPlans.end()) continue;
-          auto successor = source->second;
-          successor.config.versionID = record.successorDeploymentID & ((uint64_t(1) << 48) - 1);
-          successor.config.containerBlobSHA256 = record.successorArtifactSHA256;
-          successor.config.containerBlobBytes = record.successorArtifactBytes;
-          String plan, digest;
-          if (!BitseryEngine::serialize(plan, successor) || !prodigyComputeSHA256Hex(plan, digest) || digest != record.successorPlanSHA256) continue;
-          request.successorConfig = successor.config;
-        }
-        String encoded;
-        if (!BitseryEngine::serialize(encoded, request)) continue;
-        Message::construct(machine->neuron.wBuffer, NeuronTopic::hotRetainedHandoff, encoded);
-        Ring::queueSend(&machine->neuron);
-      }
-      if (ready != record.members.size()) continue;
-      if (phase == Phase::sourceStopped) record.memberProofs = std::move(proofs);
-      if (!prodigyHotRetainedHandoffSetPhase(record, Phase(uint8_t(phase) + 1), masterAuthorityRuntimeState.generation + 1) ||
-          !prodigyUpsertHotRetainedHandoff(journal, record) ||
-          !prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions, journal, Time::now<TimeResolution::ms>())) continue;
-      for (const auto& member : record.members) hotRetainedMemberWitnesses.erase(member.sourceContainerUUID);
-      commitMasterAuthorityStateChangeAsync({});
-      return;
-    }
-  }
-
-  void observeHotRetainedMember(NeuronView* neuron, ProdigyHotRetainedMemberControl reply)
-  {
-    if (reply.action == ProdigyHotRetainedMemberAction::discover) {
-      const auto found = hotRetainedDiscoveries.find(reply.handoff.operationUUID);
-      if (found == hotRetainedDiscoveries.end() || !reply.response ||
-          reply.protocolVersion != ProdigyHotRetainedMemberControl::version ||
-          reply.memberIndex >= found->second.scope.members.size()) return;
-      auto& pending = found->second;
-      const auto index = reply.memberIndex;
-      const auto& expectedMember = pending.scope.members[index];
-      if (pending.masterEpoch != masterAuthorityEpoch || pending.authorityGeneration != masterAuthorityRuntimeState.generation ||
-          pending.challenge != reply.challenge ||
-          std::chrono::steady_clock::now() >= pending.expires ||
-          !containerRetirementNeuronAuthorized(neuron, expectedMember.machineUUID) ||
-          !neuron->tlsPeerVerified || !statefulServingResourceObservationSupported(neuron->machine) ||
-          pending.streamGenerations[index] != neuron->ioGeneration || !pending.failure.empty()) return;
-      (void)prodigyHotRetainedRecordSourceObservation(pending.scope, std::move(reply),
-          pending.observations[index], pending.failure);
-      return;
-    }
-    ProdigyContainerRetirementJournal journal;
-    if (!weAreMaster || !neuron || !neuron->machine || !reply.response || !reply.ready || !reply.failure.empty() ||
-        reply.protocolVersion != ProdigyHotRetainedMemberControl::version ||
-        !containerRetirementNeuronAuthorized(neuron, neuron->machine->uuid) ||
-        !statefulServingResourceObservationSupported(neuron->machine) ||
-        !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) return;
-    if (reply.action == ProdigyHotRetainedMemberAction::artifactReady) {
-      for (const auto& record : journal.hotRetainedHandoffs) {
-        if (record.operationUUID != reply.handoff.operationUUID ||
-            record.receipt.phase >= ProdigyHotRetainedHandoffPhase::successorAdmitted ||
-            !record.sameIdentity(reply.handoff) || !record.receipt.sameValue(reply.handoff.receipt) ||
-            reply.challenge != record.receipt.generation || reply.memberIndex >= record.members.size() ||
-            !hotRetainedMasterArtifactCurrent(record)) continue;
-        const auto& member = record.members[reply.memberIndex];
-        if (member.machineUUID != neuron->machine->uuid) return;
-        hotRetainedArtifactWitnesses.insert_or_assign(member.sourceContainerUUID,
-            HotRetainedMemberWitness{std::move(reply), neuron->ioGeneration, masterAuthorityEpoch});
-        return;
-      }
-      return;
-    }
-    for (const auto& record : journal.hotRetainedHandoffs) {
-      if (record.operationUUID != reply.handoff.operationUUID || !record.sameIdentity(reply.handoff) ||
-          !record.receipt.sameValue(reply.handoff.receipt) || reply.memberIndex >= record.members.size() ||
-          reply.action != hotRetainedAction(record.receipt.phase) || reply.challenge != record.receipt.generation) continue;
-      const auto& member = record.members[reply.memberIndex];
-      if (member.machineUUID != neuron->machine->uuid ||
-          (reply.action == ProdigyHotRetainedMemberAction::readback && reply.proof.sourceContainerUUID != member.sourceContainerUUID)) return;
-      hotRetainedMemberWitnesses.insert_or_assign(member.sourceContainerUUID,
-          HotRetainedMemberWitness{std::move(reply), neuron->ioGeneration, masterAuthorityEpoch});
-      return;
-    }
-  }
-
   bool decodeContainerRetirementJournal(const ProdigyMasterAuthorityRuntimeState& state,
                                        ProdigyContainerRetirementJournal& journal) const
   {
@@ -12327,13 +11263,7 @@ public:
   {
     ProdigyContainerRetirementJournal journal = {};
     return !decodeContainerRetirementJournal(state, journal) ||
-           prodigyFindContainerRetirementIntentInValidatedJournal(journal, containerUUID) != nullptr ||
-           std::any_of(journal.hotRetainedHandoffs.begin(), journal.hotRetainedHandoffs.end(), [&](const auto& handoff) {
-             return handoff.receipt.phase >= ProdigyHotRetainedHandoffPhase::writerFenced &&
-                 std::any_of(handoff.members.begin(), handoff.members.end(), [&](const auto& member) {
-                   return member.sourceContainerUUID == containerUUID;
-                 });
-           });
+           prodigyFindContainerRetirementIntentInValidatedJournal(journal, containerUUID) != nullptr;
   }
 
   uint32_t requiredContainerRetirementJournalReaderVersion() const
@@ -12343,14 +11273,12 @@ public:
     return decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) ? journal.version : UINT32_MAX;
   }
 
-  // A writer-fenced Hot retained handoff blocks every scheduler, recovery
-  // and replication path from relaunching its source deployment. A journal
-  // that cannot be decoded fails closed.
-  bool deploymentLaunchFenced(uint64_t deploymentID) const override
+  // A retirement journal that cannot be decoded blocks every scheduler,
+  // recovery and replication path from launching (fail closed).
+  bool deploymentLaunchFenced(uint64_t) const override
   {
     ProdigyContainerRetirementJournal journal = {};
-    return !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) ||
-           prodigyHotPredecessorLaunchFenced(journal, deploymentID);
+    return !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal);
   }
 
   bool containerRetirementAuthorityAcknowledged(uint32_t *acknowledgedPeers = nullptr,
@@ -12368,9 +11296,7 @@ public:
     if (!statefulTopologyRetirementPeersCapable() ||
         (!masterAuthorityRuntimeState.statefulServingAuthorities.empty() && !statefulServingPeersCapable())) return false;
     ProdigyContainerRetirementJournal retirementJournal = {};
-    if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, retirementJournal) ||
-        (!retirementJournal.hotRetainedHandoffs.empty() && !hotRetainedHandoffPeersCapable(
-            retirementJournal.version == ProdigyContainerRetirementJournal::hotRetainedVersion))) return false;
+    if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, retirementJournal)) return false;
     String serialized, digest;
     if (!serializeCurrentMasterAuthorityTransition(serialized, digest)) return false;
     bool allAcknowledged = true;
@@ -12880,15 +11806,6 @@ public:
     }
     for (const auto& intent : containerRetirementJournal.intents)
       if (intent.intentGeneration > restoredRuntimeState.generation) return false;
-    for (const auto& handoff : containerRetirementJournal.hotRetainedHandoffs)
-      if (handoff.clusterUUID != brainConfig.clusterUUID || handoff.receipt.generation > restoredRuntimeState.generation) return false;
-    for (const auto& release : containerRetirementJournal.hotRetainedCancellations)
-      if (release.generation > restoredRuntimeState.generation) return false;
-    if (!containerRetirementJournal.hotRetainedHandoffs.empty()) {
-      for (const auto* states : {&package.containerRuntimeStates, &package.servingRuntimeStates})
-        for (const auto& state : *states)
-          if (prodigyHotRetainedRuntimeConflicts(containerRetirementJournal, state.machineUUID, state.plan)) return false;
-    }
     if (restoredRuntimeState.nextPendingElasticAddressOperationID == 0)
     {
       restoredRuntimeState.nextPendingElasticAddressOperationID = 1;
@@ -13131,10 +12048,6 @@ public:
         (masterAuthorityRuntimeState.taskExecutions.contains(prodigyContainerRetirementJournalExecutionID) &&
          !prodigyMergeContainerRetirementJournal(currentRetirements, incomingRetirements, mergedRetirements)))
       return false;
-    for (const auto& handoff : incomingRetirements.hotRetainedHandoffs)
-      if (handoff.clusterUUID != brainConfig.clusterUUID || handoff.receipt.generation > incoming.generation) return false;
-    for (const auto& release : incomingRetirements.hotRetainedCancellations)
-      if (release.generation > incoming.generation) return false;
     for (const auto& intent : incomingRetirements.intents)
     {
       if (intent.intentGeneration > incoming.generation) return false;
@@ -13560,9 +12473,6 @@ public:
         incoming.runtimeState.pendingElasticAddressReleases.empty() == false;
     ProdigyContainerRetirementJournal incomingRetirements = {};
     const bool incomingRetirementsValid = decodeContainerRetirementJournal(incoming.runtimeState, incomingRetirements);
-    if (!incomingRetirements.hotRetainedHandoffs.empty())
-      for (const auto& state : incoming.servingRuntimeStates)
-        if (prodigyHotRetainedRuntimeConflicts(incomingRetirements, state.machineUUID, state.plan)) return false;
     if (!incoming.supportedVersion() || !incomingRetirementsValid ||
         ((!incoming.runtimeState.transportCredentialEnrollments.empty() ||
           !incoming.runtimeState.transportCredentialEnrollmentOperations.empty() ||
@@ -14010,10 +12920,7 @@ public:
            (!masterAuthorityRuntimeState.taskExecutions.contains(prodigyContainerRetirementJournalExecutionID) ||
             (containerRetirementPeerCapabilityCurrent(peer) && [&]() {
               ProdigyContainerRetirementJournal journal = {};
-              return decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) &&
-                     (journal.hotRetainedHandoffs.empty() || peer->hotRetainedHandoffCapabilityAcknowledged) &&
-                     (journal.version != ProdigyContainerRetirementJournal::hotRetainedVersion ||
-                      peer->hotRetainedCancellationCapabilityAcknowledged);
+              return decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal);
             }())) &&
            (!machineRetirementJournalPresent(masterAuthorityRuntimeState) ||
             peer->version >= machineRetirementJournalMinimumPeerVersion);
@@ -14506,9 +13413,6 @@ public:
 
   ReplicatedContainerRuntimeStateApplyResult applyReplicatedContainerRuntimeStateNow(const BrainReplicatedContainerRuntimeState& state)
   {
-    ProdigyContainerRetirementJournal allocations;
-    if (!containerAllocationJournal(allocations) || prodigyHotRetainedRuntimeConflicts(allocations, state.machineUUID, state.plan))
-      return ReplicatedContainerRuntimeStateApplyResult::rejected;
     if (containerRuntimeStateRetired(masterAuthorityRuntimeState, state.plan.uuid) ||
         deploymentLaunchFenced(state.plan.config.deploymentID()))
     {
@@ -18094,19 +16998,6 @@ public:
 
     spinApplication(deployment);
     return true;
-  }
-
-  void resumeHotRetainedDeploymentsAfterAuthorityAcknowledgement()
-  {
-    if (!hotRetainedReleasesAcknowledged()) return;
-    Vector<uint64_t> pending = {};
-    for (const auto& [id, deployment] : deployments)
-      if (deployment != nullptr && deployment->hotRetainedCompletionAwaitingAuthority()) pending.push_back(id);
-    for (const uint64_t id : pending) {
-      const auto current = deployments.find(id);
-      if (current != deployments.end() && current->second != nullptr)
-        current->second->resumeHotRetainedCompletion();
-    }
   }
 
   bool authoritativeTopologyContainsRemoteBrainUUID(uint128_t uuid) const
@@ -23058,8 +21949,6 @@ public:
     retryPendingPeerMasterElectionPersistence();
     retryMasterAuthorityRuntimeStatePersistence();
     reconcileStatefulLocalTopologyHandoffs();
-    reconcileHotRetainedHandoffs();
-    resumeHotRetainedDeploymentsAfterAuthorityAcknowledgement();
     for (auto it = pendingReplacementTCPRetirements.begin(); it != pendingReplacementTCPRetirements.end();)
     {
       const auto live = containers.find(*it);
@@ -30409,7 +29298,6 @@ public:
 
   void advanceMasterAuthorityEpoch(void)
   {
-    invalidateHotRetainedArtifactStageState();
     masterAuthorityEpoch += 1;
     if (masterAuthorityEpoch == 0)
     {
@@ -34970,7 +33858,6 @@ public:
       return;
     }
 
-    clearPendingHotRetainedArtifactStagesForStream(stream);
 
     if (stream->closeReason == nullptr && reason != nullptr)
     {
@@ -35023,7 +33910,6 @@ public:
     PRODIGY_DEBUG_FLUSH();
 
     stream->closeAfterSendDrain = false;
-    clearPendingHotRetainedArtifactStagesForStream(stream);
     if (stream->closeReason == nullptr && reason != nullptr)
     {
       stream->closeReason = reason;
@@ -43944,8 +42830,7 @@ public:
     static constexpr uint64_t aegisCapabilities = uint64_t(2048 | 4096) |
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigyLocalTopologyHandoffCapability;
-    static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) |
-        ProdigyHotRetainedHandoffCapability | ProdigyHotRetainedCancellationCapability;
+    static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     return baseCapabilities | (bv->transportAEGISEnabled() ? aegisCapabilities : 0);
   }
@@ -44631,8 +43516,6 @@ public:
           bv->statefulServingAuthorityCapabilityAcknowledged = false;
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
           bv->localTopologyHandoffCapabilityAcknowledged = false;
-          bv->hotRetainedHandoffCapabilityAcknowledged = false;
-          bv->hotRetainedCancellationCapabilityAcknowledged = false;
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
@@ -45372,8 +44255,6 @@ public:
           uint64_t capabilities = 0;
           Message::extractArg<ArgumentNature::fixed>(args, capabilities);
           bv->localTopologyHandoffCapabilityAcknowledged = false;
-          bv->hotRetainedHandoffCapabilityAcknowledged = false;
-          bv->hotRetainedCancellationCapabilityAcknowledged = false;
           bv->memberSeedBootstrapCapabilityAcknowledged = false;
           bv->transportCredentialLifecycleCapabilityAcknowledged = false;
           bv->authorityElectionCapabilityAcknowledged = false;
@@ -45384,8 +44265,6 @@ public:
               bv->tlsPeerUUID == bv->uuid && bv->uuid != 0 && bv->boottimens != 0)
           {
             bv->containerRetirementCapabilityAcknowledged = true;
-            bv->hotRetainedHandoffCapabilityAcknowledged = (capabilities & ProdigyHotRetainedHandoffCapability) != 0;
-            bv->hotRetainedCancellationCapabilityAcknowledged = (capabilities & ProdigyHotRetainedCancellationCapability) != 0;
             bv->statefulServingAuthorityCapabilityAcknowledged = (capabilities & uint64_t(4)) != 0;
             bv->dormantBridgeSlotNormalizationCapabilityAcknowledged =
                 bv->transportAEGISEnabled() && (capabilities & ProdigyDormantBridgeSlotNormalizationCapability) != 0;
@@ -45455,10 +44334,6 @@ public:
               (incoming.version < 5 || (bv->transportAEGISEnabled() &&
                                        bv->isTransportNegotiated() && bv->tlsPeerVerified && bv->tlsPeerUUID == bv->uuid)) &&
               decodeContainerRetirementJournal(incoming.runtimeState, incomingRetirements) &&
-              (incomingRetirements.hotRetainedHandoffs.empty() ||
-               (containerRetirementPeerCapabilityCurrent(bv) && bv->hotRetainedHandoffCapabilityAcknowledged)) &&
-              (incomingRetirements.version != ProdigyContainerRetirementJournal::hotRetainedVersion ||
-               (containerRetirementPeerCapabilityCurrent(bv) && bv->hotRetainedCancellationCapabilityAcknowledged)) &&
               validatePendingElasticAddressOperations(incoming.runtimeState,
                                                       &incoming.brainConfig))
           {
@@ -48883,11 +47758,6 @@ public:
       (void)deploymentID;
       if (pending != nullptr) retire(pending->prepared);
     }
-    for (auto& [operationUUID, pending] : pendingHotRetainedArtifactStages)
-    {
-      (void)operationUUID;
-      if (pending != nullptr) retire(pending->prepared);
-    }
     for (auto& [key, operation] : livePeerArtifactStores)
     {
       (void)key;
@@ -48899,18 +47769,15 @@ public:
   // A stage left by an earlier process, or by a worker torn down
   // mid-preparation, has no owner. Each stage kind is named after its
   // deployment; only a deployment with a live operation of that kind may own
-  // one, so every other stage of these three kinds is removed.
+  // one, so every other stage of these kinds is removed. The Hot retained
+  // handoff is retired, so an older host's .hot-retained. stage never has an
+  // owner.
   uint32_t sweepOrphanedArtifactStages(void)
   {
     uint32_t removed = ContainerStore::sweepOrphanedStageFiles(".mothership-spin.", [this](uint64_t deploymentID) {
       return pendingMothershipSpinArtifacts.contains(deploymentID);
     });
-    removed += ContainerStore::sweepOrphanedStageFiles(".hot-retained.", [this](uint64_t deploymentID) {
-      for (const auto& [operationUUID, pending] : pendingHotRetainedArtifactStages)
-      {
-        (void)operationUUID;
-        if (pending != nullptr && pending->expected.successorDeploymentID == deploymentID) return true;
-      }
+    removed += ContainerStore::sweepOrphanedStageFiles(".hot-retained.", [](uint64_t) {
       return false;
     });
     removed += ContainerStore::sweepOrphanedStageFiles(".incoming.", [this](uint64_t deploymentID) {
@@ -49468,56 +48335,9 @@ public:
         !prodigyIsSHA256HexDigest(report.masterApprovedBundleSHA256) ||
         recoveringPersistedNeuronInventory) return false;
 
-    // A Hot source is deliberately removed from the live deployment/runtime
-    // rows once its writer fence has stopped it, while its canonical plan
-    // remains in the journal until the successor is reconciled.  This is the
-    // sole retained-workload exception: derive it from the validated durable
-    // journal, bind it into the receipt below, and leave every other plan,
-    // deployment, and container subject to the normal exact-live checks.
     ProdigyContainerRetirementJournal retirements = {};
     if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, retirements)) return false;
-    bytell_hash_set<uint64_t> retainedHotSourceDeployments = {};
-    Vector<const ProdigyHotRetainedHandoff *> retainedHotHandoffs = {};
-    for (const auto& handoff : retirements.hotRetainedHandoffs)
-    {
-      if (handoff.receipt.phase < ProdigyHotRetainedHandoffPhase::sourceStopped ||
-          prodigyHotRetainedCancellationFor(retirements, handoff.operationUUID) != nullptr) continue;
-      // The journal validator has already checked the phase proof, immutable
-      // scope, member ordering, and (when present) readback witnesses.  Do
-      // not turn a stale source plan into a generic retained exception.
-      const auto sourcePlan = deploymentPlans.find(handoff.sourceDeploymentID);
-      String serializedSourcePlan = {};
-      if (sourcePlan == deploymentPlans.end() ||
-          !BitseryEngine::serialize(serializedSourcePlan, sourcePlan->second) ||
-          !prodigyHotRetainedDiscoveryPlanMatches(serializedSourcePlan, handoff.sourceDeploymentID,
-                                                   handoff.sourcePlanSHA256, handoff.sourceArtifactSHA256,
-                                                   handoff.sourceArtifactBytes) ||
-          sourcePlan->second.config.containerBlobBytes != handoff.sourceArtifactBytes ||
-          !retainedHotSourceDeployments.insert(handoff.sourceDeploymentID).second) return false;
-      retainedHotHandoffs.push_back(&handoff);
-    }
-    if (retainedHotHandoffs.empty())
-    {
-      // Do not weaken the pre-Hot private admission contract.
-      if (report.activeDeploymentCount != deployments.size()) return false;
-    }
-    else
-    {
-      // No unclassified retained plan, pending spin, or failed deployment may
-      // be hidden by the Hot exception.  A source that has already been
-      // removed from deployments contributes exactly one additional active ID;
-      // a still-materialized source is accounted for by deployments itself.
-      uint64_t expectedActive = deployments.size();
-      for (const uint64_t deploymentID : retainedHotSourceDeployments)
-        if (!deployments.contains(deploymentID)) ++expectedActive;
-      if (expectedActive > UINT32_MAX || report.activeDeploymentCount != expectedActive) return false;
-      for (const auto& [deploymentID, plan] : deploymentPlans)
-      {
-        (void)plan;
-        if (!deployments.contains(deploymentID) && !retainedHotSourceDeployments.contains(deploymentID)) return false;
-      }
-      if (!pendingMothershipSpinArtifacts.empty() || !failedDeployments.empty()) return false;
-    }
+    if (report.activeDeploymentCount != deployments.size()) return false;
 
     const auto *package = committedWorkerTransitionPackage();
     if (!package || package->runtimeState.generation != report.authorityGeneration) return false;
@@ -49552,32 +48372,19 @@ public:
     bytell_hash_map<uint128_t, String> allMastersRuntimeDigests;
     for (const auto& [deploymentID, deployment] : deployments)
     {
-      const bool retainedHotSource = retainedHotSourceDeployments.contains(deploymentID);
-      if (!deployment || deployment->previous ||
-          (!retainedHotSource && (deployment->state != DeploymentState::running ||
-                                  deployment->nTarget() == 0 ||
+      if (!deployment || deployment->previous || deployment->state != DeploymentState::running ||
+          deployment->nTarget() == 0 ||
           deployment->nTarget() != deployment->nDeployed() || deployment->nTarget() != deployment->nHealthy() ||
-                                  deployment->nTarget() != deployment->containers.size()))) return false;
+          deployment->nTarget() != deployment->containers.size()) return false;
       const auto head = deploymentsByApp.find(deployment->plan.config.applicationID);
       const auto desired = package->deploymentPlans.find(deploymentID);
       if (head == deploymentsByApp.end() || head->second != deployment || desired == package->deploymentPlans.end() ||
           desired->second.config.containerBlobSHA256 != deployment->plan.config.containerBlobSHA256 ||
           !prodigyIsSHA256HexDigest(deployment->plan.config.containerBlobSHA256)) return false;
-      if (retainedHotSource)
-      {
-        // A sourceStopped receipt must not coexist with a schedulable or live
-        // source view. Its removed runtime rows are intentionally absent from
-        // the committed package; accepting any local remnant would widen the
-        // exception beyond the exact fenced source identities.
-        if (deployment->state == DeploymentState::running || !deployment->plan.isStateful ||
-            !deployment->containers.empty() || deployment->nTarget() != 0 || deployment->nDeployed() != 0 ||
-            deployment->nHealthy() != 0) return false;
-        continue;
-      }
       if (deployment->plan.isStateful)
       {
         // The runtime rollover keeps these application owners and their
-        // storage. The stopped-source Hot import is a different operation.
+        // storage.
         const auto app = deployment->plan.config.applicationID;
         if ((app != 3 && app != 4) || deployment->plan.stateful.neverShard ||
             deployment->statefulWorkerTopologyUpgradePending ||
@@ -49648,17 +48455,9 @@ public:
       mothershipUpgradeAppendUUID(evidence, worker->uuid);
       mothershipUpgradeAppendUInt(evidence, worker->neuron.ioGeneration);
     }
-    mothershipUpgradeAppendUInt(evidence, retainedHotHandoffs.size());
-    for (const auto *handoff : retainedHotHandoffs)
-    {
-      String scope = {};
-      if (!prodigyComputeHotRetainedHandoffScopeSHA256(*handoff, scope)) return false;
-      mothershipUpgradeAppendUUID(evidence, handoff->operationUUID);
-      mothershipUpgradeAppendField(evidence, scope);
-      mothershipUpgradeAppendUInt(evidence, uint64_t(handoff->receipt.phase));
-      mothershipUpgradeAppendUInt(evidence, handoff->receipt.generation);
-      mothershipUpgradeAppendField(evidence, handoff->receipt.proofSHA256);
-    }
+    // Retired Hot retained handoff count: always zero, kept so the evidence
+    // layout is unchanged.
+    mothershipUpgradeAppendUInt(evidence, 0);
     mothershipUpgradeAppendUInt(evidence, serving.size());
     for (const auto *container : serving)
     {
@@ -53325,72 +52124,6 @@ public:
           Message::construct(mothership->wBuffer, MothershipTopic::statefulStoreSourceCut, reply);
           break;
         }
-      case MothershipTopic::statefulDataAuthority:
-        {
-          String encoded, blob;
-          Message::extractToStringView(args, encoded);
-          uint32_t discriminator = 0;
-          if (encoded.size() >= sizeof(discriminator)) memcpy(&discriminator, encoded.data(), sizeof(discriminator));
-          if (discriminator == ProdigyHotRetainedHandoffOperation::version ||
-              discriminator == ProdigyHotRetainedHandoffOperation::statusVersion ||
-              discriminator == ProdigyHotRetainedHandoffOperation::reservationVersion ||
-              discriminator == ProdigyHotRetainedHandoffOperation::cancellationVersion ||
-              // v6/v7 use the same authenticated operation handler; that
-              // handler owns their distinct phase and authority checks.
-              discriminator == ProdigyHotRetainedHandoffOperation::activationVersion ||
-              discriminator == ProdigyHotRetainedHandoffOperation::admissionVersion ||
-              discriminator == ProdigyHotRetainedHandoffOperation::artifactStageVersion) {
-            ProdigyHotRetainedHandoffOperation request, response;
-            response.protocolVersion = discriminator;
-            if (discriminator == ProdigyHotRetainedHandoffOperation::artifactStageVersion &&
-                args != message->terminal())
-              Message::extractToStringView(args, blob);
-            if (args != message->terminal() || !BitseryEngine::deserializeSafe(encoded, request)) {
-              response.response = true;
-              response.failure.assign("invalid Hot retained handoff request"_ctv);
-            }
-            else if (discriminator != ProdigyHotRetainedHandoffOperation::artifactStageVersion)
-              response = hotRetainedHandoffOperation(std::move(request));
-            else if (request.query) {
-              if (!blob.empty()) {
-                response = request;
-                response.response = true;
-                response.accepted = false;
-                response.failure.assign("Hot artifact readiness query cannot carry artifact bytes"_ctv);
-              }
-              else response = hotRetainedHandoffOperation(std::move(request));
-            }
-            else {
-              String failure;
-              if (!blob.empty() && beginHotRetainedArtifactStage(mothership, request, blob, failure))
-                break; // The artifact worker owns the typed completion reply.
-              response = request;
-              response.response = true;
-              response.accepted = false;
-              response.failure = failure.empty()
-                  ? String("Hot artifact stage requires its exact trailing artifact"_ctv) : failure;
-              response.successorDeploymentPlan.clear();
-              response.sourceStreamGenerations = {};
-              response.cancellation = {};
-              response.expectedAuthorityGeneration = masterAuthorityRuntimeState.generation;
-              response.expectedMasterUUID = getExistingMasterUUID();
-              response.expectedMasterBootNs = response.expectedMasterUUID == selfBrainUUID() ? boottimens : 0;
-              ProdigyContainerRetirementJournal journal;
-              const auto *record = decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)
-                  ? prodigyFindHotRetainedHandoffInValidatedJournal(journal, request.operationUUID) : nullptr;
-              if (record) response.handoff = *record;
-            }
-            String reply;
-            if (BitseryEngine::serialize(reply, response))
-              Message::construct(mothership->wBuffer, MothershipTopic::statefulDataAuthority, reply);
-            break;
-          }
-          // The retired cross-cluster data-authority and remote all-masters
-          // seed bootstrap operations shared this topic. Only the Hot retained
-          // handoff remains; any other payload is ignored without touching
-          // authority state.
-          break;
-        }
       case MothershipTopic::statefulStoreProofRecovery:
         {
           String encoded = {}; Message::extractToStringView(args, encoded);
@@ -53535,16 +52268,6 @@ public:
                 reasonText);
             delete deployment;
           };
-          if (applicationID == 3) {
-            ProdigyContainerRetirementJournal journal;
-            if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal) ||
-                prodigyHotPredecessorLaunchFenced(journal, deployment->plan.config.deploymentID()) ||
-                !prodigyHotRetainedSpinPlanAllowed(journal, deployment->plan.config.deploymentID(), serializedPlan)) {
-              rejectInvalidPlan("Hot retained handoff requires an exact admitted storage import"_ctv);
-              break;
-            }
-          }
-
           auto rejectInvalidPlanFailure = [&](const String& failure, const String& fallback) {
             const String& detail = failure.size() > 0 ? failure : fallback;
             String reason;
@@ -57273,15 +55996,6 @@ public:
               container->statefulLocalTopologyHandoffAuthorityGeneration != masterAuthorityRuntimeState.generation ||
               container->statefulLocalTopologyHandoffCrashCount != container->nCrashes) break;
           container->statefulLocalTopologyHandoffReceipt = std::move(reply);
-          break;
-        }
-      case NeuronTopic::hotRetainedHandoff:
-        {
-          String encoded;
-          Message::extractToStringView(args, encoded);
-          ProdigyHotRetainedMemberControl reply;
-          if (args == terminal && BitseryEngine::deserializeSafe(encoded, reply))
-            observeHotRetainedMember(neuron, std::move(reply));
           break;
         }
       case NeuronTopic::refreshContainerCredentials:
