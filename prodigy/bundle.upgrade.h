@@ -48,11 +48,29 @@ static inline bool prodigyUpgradeVersionAtLeast(const String& text, uint64_t min
   return parsed.ec == std::errc{} && parsed.ptr == last && version >= minimumVersion;
 }
 
+// Bundle inspection writes large scratch files: an approved bundle's snapshot
+// and its extracted executables.  An absolute TMPDIR places them on the
+// filesystem the host chose instead of a possibly small RAM-backed /tmp.  The
+// stem stays the basename prefix; libbpf derives map names from it.
+static inline String prodigyBundleScratchTemplate(const char *stem)
+{
+  const char *directory = ::getenv("TMPDIR");
+  if (directory == nullptr || directory[0] != '/') directory = "/tmp";
+  size_t length = std::strlen(directory);
+  while (length > 1 && directory[length - 1] == '/') --length;
+  String path;
+  path.append(reinterpret_cast<const uint8_t *>(directory), length);
+  path.append("/"_ctv);
+  path.append(reinterpret_cast<const uint8_t *>(stem), std::strlen(stem));
+  path.append(".XXXXXX"_ctv);
+  return path;
+}
+
 static inline bool prodigyExtractFlatBundleEntry(const String& bundlePath, const String& entry,
                                                  String& temporaryPath, uint64_t maximumBytes, String *failure = nullptr,
-                                                 const char *pathTemplate = "/tmp/prodigy-bundle-entry.XXXXXX")
+                                                 const char *stem = "prodigy-bundle-entry")
 {
-  temporaryPath.assign(pathTemplate);
+  temporaryPath.assign(prodigyBundleScratchTemplate(stem));
   temporaryPath.addNullTerminator();
   int fd = ::mkstemp(reinterpret_cast<char *>(temporaryPath.data()));
   if (fd < 0) { temporaryPath.clear(); if (failure) failure->assign("bundle entry extraction temporary file creation failed"_ctv); return false; }
@@ -73,12 +91,12 @@ static inline bool prodigyExtractFlatBundleEntry(const String& bundlePath, const
 
 static inline bool prodigyExtractFlatBundleEntryEitherPrefix(const String& bundlePath, const String& entry,
                                                              String& path, uint64_t maximumBytes, String *failure = nullptr,
-                                                             const char *pathTemplate = "/tmp/prodigy-bundle-entry.XXXXXX")
+                                                             const char *stem = "prodigy-bundle-entry")
 {
-  if (prodigyExtractFlatBundleEntry(bundlePath, entry, path, maximumBytes, failure, pathTemplate)) return true;
+  if (prodigyExtractFlatBundleEntry(bundlePath, entry, path, maximumBytes, failure, stem)) return true;
   String prefixed;
   prefixed.append("./"_ctv); prefixed.append(entry);
-  return prodigyExtractFlatBundleEntry(bundlePath, prefixed, path, maximumBytes, failure, pathTemplate);
+  return prodigyExtractFlatBundleEntry(bundlePath, prefixed, path, maximumBytes, failure, stem);
 }
 
 // Warm exec retains these runtime hooks. Test VDCs can use the development
@@ -275,7 +293,7 @@ static inline bool prodigyPreparePrimaryRuntimeBPFHandoff(
     // libbpf derives global-data map names from the basename before the
     // first dot. Both temporary files must retain the installed "balancer" stem.
     return prodigyExtractFlatBundleEntryEitherPrefix(bundle.retainedSnapshotPath, "balancer.ebpf.o"_ctv,
-        path, 64ULL * 1024 * 1024, &failure, "/tmp/balancer.XXXXXX") &&
+        path, 64ULL * 1024 * 1024, &failure, "balancer") &&
         prodigyComputeFileSHA256Hex(path, digest, &failure) && digest == expected && ::chmod(path.c_str(), 0400) == 0;
   };
   if (!extract(source, actual.sourceSHA256, prepared.sourceObjectPath) ||
@@ -303,7 +321,7 @@ static inline bool prodigyApproveBundleUpgradeContract(const String& bundlePath,
   // Every entry must come from the same approved bytes. Reopening the caller's
   // pathname for each tar invocation would permit a changed bundle to mix an
   // approved digest with a different contract or component.
-  snapshotPath.assign("/tmp/prodigy-approved-bundle.XXXXXX"_ctv);
+  snapshotPath.assign(prodigyBundleScratchTemplate("prodigy-approved-bundle"));
   snapshotPath.addNullTerminator();
   int snapshotFD = ::mkstemp(reinterpret_cast<char *>(snapshotPath.data()));
   if (snapshotFD < 0)

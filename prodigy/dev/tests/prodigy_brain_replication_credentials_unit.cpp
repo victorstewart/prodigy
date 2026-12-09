@@ -47412,6 +47412,7 @@ int main(void)
   testAdmittedUpdateCanonicalOperationPassesFreshFence(suite);
   testGeneratedUpgradeBundlePolicyAndAsyncOwner(suite);
   testGeneratedUnsupportedBundleFailsAdmittedAsyncProofBeforePublication(suite);
+  testBundleApprovalScratchFollowsTMPDIR(suite);
   testUpgradeAdmissionObservedCapacityFacts(suite);
   testUpgradeAdmissionTargetBoundStagingCapacity(suite);
   testDeploymentIdentityReceipt(suite);

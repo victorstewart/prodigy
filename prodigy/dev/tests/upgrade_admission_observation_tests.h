@@ -1028,6 +1028,48 @@ static void testGeneratedUpgradeBundlePolicyAndAsyncOwner(TestSuite& suite)
   artifactIO.reset();
 }
 
+// Approval keeps a snapshot of the bundle and extracts its executables to hash
+// them. Those scratch files follow an absolute TMPDIR, so a host can keep them
+// off a small RAM-backed /tmp.
+static void testBundleApprovalScratchFollowsTMPDIR(TestSuite& suite)
+{
+  ScopedTempDir scratch = {};
+  if (suite.require(scratch.valid(), "bundle_scratch_tmpdir_created") == false) return;
+  const char *previous = std::getenv("TMPDIR");
+  const std::string restore = previous ? previous : "";
+  const std::string directory = scratch.path.string();
+  auto entries = [&]() -> std::vector<std::string> {
+    std::vector<std::string> names;
+    std::error_code error;
+    for (const auto& entry : std::filesystem::directory_iterator(scratch.path, error))
+      names.push_back(entry.path().filename().string());
+    return names;
+  };
+
+  ::setenv("TMPDIR", (directory + "//").c_str(), 1);
+  const String trailing = prodigyBundleScratchTemplate("stem");
+  suite.expect(std::string(reinterpret_cast<const char *>(trailing.data()), trailing.size()) == directory + "/stem.XXXXXX",
+               "bundle_scratch_template_uses_absolute_tmpdir");
+  ::setenv("TMPDIR", "relative-scratch", 1);
+  const String relative = prodigyBundleScratchTemplate("stem");
+  suite.expect(relative.equal("/tmp/stem.XXXXXX"_ctv), "bundle_scratch_template_ignores_relative_tmpdir");
+
+  ::setenv("TMPDIR", directory.c_str(), 1);
+  ProdigyApprovedUpgradeBundle approved = {};
+  String failure = {};
+  const bool approvedBundle = prodigyApproveBundleUpgradeContract(String(PRODIGY_TEST_UPGRADE_BUNDLE), approved, &failure);
+  const std::string snapshot(reinterpret_cast<const char *>(approved.retainedSnapshotPath.data()), approved.retainedSnapshotPath.size());
+  const auto during = entries();
+  suite.expect(approvedBundle && snapshot.rfind(directory + "/prodigy-approved-bundle.", 0) == 0,
+               "bundle_approval_snapshot_is_under_tmpdir");
+  suite.expect(during.size() == 1, "bundle_approval_keeps_only_its_snapshot_under_tmpdir");
+  approved.reset();
+  suite.expect(entries().empty(), "bundle_approval_reset_removes_its_tmpdir_snapshot");
+
+  if (previous) ::setenv("TMPDIR", restore.c_str(), 1);
+  else ::unsetenv("TMPDIR");
+}
+
 static void testGeneratedUnsupportedBundleFailsAdmittedAsyncProofBeforePublication(TestSuite& suite)
 {
   ScopedAsyncMothershipRing ring = {};
