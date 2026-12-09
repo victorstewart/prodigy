@@ -6762,7 +6762,7 @@ static inline void prodigyStringifyMachineHardwareProfile(const MachineHardwareP
 {
   string.appendTabs(nTabs);
   string.snprintf_add<"collectedAtMs={itoa} inventoryComplete={itoa} benchmarksComplete={itoa}\n"_ctv>(
-      uint32_t(hardware.collectedAtMs > 0 ? hardware.collectedAtMs : 0),
+      uint64_t(hardware.collectedAtMs > 0 ? hardware.collectedAtMs : 0),
       hardware.inventoryComplete ? 1u : 0u,
       hardware.benchmarksComplete ? 1u : 0u);
 

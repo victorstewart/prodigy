@@ -1198,6 +1198,8 @@ int main(void)
     machine.approvedBundleSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
     machine.updateStage = "idle"_ctv;
     machine.hardware.inventoryComplete = true;
+    // A Unix-epoch millisecond stamp no longer fits in 32 bits.
+    machine.hardware.collectedAtMs = 1'796'776'868'186;
     machine.hardware.cpu.model = "Intel(R) Xeon(R)"_ctv;
     machine.hardware.cpu.logicalCores = 8;
     machine.hardware.memory.totalMB = 32'768;
@@ -1216,6 +1218,7 @@ int main(void)
     report.stringify(text);
     suite.expect(stringContains(text, "Machine: state=healthy role=brain cloudSchema=aws-brain-vm"), "cluster_report_includes_machine_schema");
     suite.expect(stringContains(text, "role=brain"), "cluster_report_includes_machine_role");
+    suite.expect(stringContains(text, "collectedAtMs=1796776868186 inventoryComplete=1"), "cluster_report_prints_full_hardware_collection_time");
     suite.expect(stringContains(text, "placement containers=c-1 applications=radar deploymentIDs=101 shardGroups=7"), "cluster_report_includes_placement");
     suite.expect(stringContains(text, "capacity active containers=1 isolatedLogicalCores=2 sharedCPUMillis=0 memoryMB=2048 storageMB=8192 reserved containers=1 isolatedLogicalCores=2 sharedCPUMillis=500 memoryMB=1024 storageMB=4096"), "cluster_report_includes_capacity");
     suite.expect(stringContains(text, "maintenance runningProdigyVersion= approvedBundleSHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa updateStage=idle stagedBundleSHA256="), "cluster_report_includes_maintenance");
