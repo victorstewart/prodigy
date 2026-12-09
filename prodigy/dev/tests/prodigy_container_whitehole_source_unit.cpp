@@ -3,6 +3,7 @@
 
 #include <prodigy/types.h>
 #include <networking/netlink.h>
+#include <prodigy/neuron/container.default.route.mtu.h>
 #include <prodigy/neuron/container.whitehole.addresses.h>
 
 #include <arpa/inet.h>
@@ -676,6 +677,27 @@ int main(int argc, char **argv)
   suite.expect(connectedUDPSource(nullptr, 0, publicDestination4, 443, source, sourcePort) &&
                    sameAddress(source, wormholeAddress4),
                "whitehole_source_unbound_ipv4_after_reinstall_selects_wormhole_address");
+
+  // The default-route MTU helper must fail closed when a request cannot carry
+  // its RTAX_MTU metric (here: a zero MTU), and must leave the routes as they
+  // were. The kernel acknowledges a neutralized control message as success,
+  // so only the helper's own bookkeeping can report the failure.
+  suite.expect(installContainerDefaultRouteMTU(peer, 0) == false,
+               "default_route_mtu_unappendable_metric_fails_closed");
+  // Nothing may stay queued for a later flush to send.
+  suite.expect(peer.pendingRequests.empty() && peer.nPendingResponses == 0,
+               "default_route_mtu_failed_install_drains_its_requests");
+  KernelRouteAnswer untouched6 = kernelRouteGet(publicDestination);
+  KernelRouteAnswer untouched4 = kernelRouteGet(publicDestination4);
+  suite.expect(untouched6.answered && untouched6.oif == peer.ifidx && untouched6.mtu == 0 &&
+                   untouched4.answered && untouched4.oif == peer.ifidx && untouched4.mtu == 0,
+               "default_route_mtu_failed_install_leaves_routes_unchanged");
+  suite.expect(installContainerDefaultRouteMTU(peer, 1448), "default_route_mtu_install_succeeds");
+  KernelRouteAnswer metric6 = kernelRouteGet(publicDestination);
+  KernelRouteAnswer metric4 = kernelRouteGet(publicDestination4);
+  suite.expect(metric6.answered && metric6.oif == peer.ifidx && metric6.mtu == 1448 &&
+                   metric4.answered && metric4.oif == peer.ifidx && metric4.mtu == 1448,
+               "default_route_mtu_install_sets_both_default_routes");
 
   std::printf("SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
