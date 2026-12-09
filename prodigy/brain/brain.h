@@ -111,7 +111,8 @@ enum class BrainTimeoutFlags : uint64_t {
   machineRetirementRecheck,
   wormholeRuntimeAckDeadline,
   operatorCancellationContinuation,
-  deploymentRecoveryRecheck
+  deploymentRecoveryRecheck,
+  singleHolderRecheck
 };
 
 static inline bool brainAddCertificateSubjectAltNames(X509 *cert, const Vector<String>& dnsSans, const Vector<IPAddress>& ipSans)
@@ -4256,6 +4257,7 @@ public:
     masterAuthorityRuntimeState.deferredStatefulScaleIntents = deferredStatefulScaleIntentRuntimeState;
     masterAuthorityRuntimeState.statefulInPlaceUpdates = statefulInPlaceUpdateRuntimeState;
     masterAuthorityRuntimeState.statelessAutoscaleStates = statelessAutoscaleRuntimeState;
+    masterAuthorityRuntimeState.singleHolders = singleHolderRuntimeState;
     masterAuthorityRuntimeState.routableResourceLeases = routableResourceLeaseRuntimeState;
     masterAuthorityRuntimeState.hasCompletedInitialMasterElection = hasCompletedInitialMasterElection;
     masterAuthorityRuntimeState.nextMintedClientTlsGeneration = nextMintedClientTlsGeneration;
@@ -4293,6 +4295,40 @@ public:
   void noteStatelessAutoscaleRuntimeStateChanged(void) override
   {
     noteMasterAuthorityRuntimeStateChanged();
+  }
+
+  // Single-holder decisions belong to the active master once recovered
+  // inventory has settled; a recovering master keeps the persisted holder.
+  bool singleHolderAuthorityActive(void) const override
+  {
+    return isActiveMaster() && recoveringPersistedNeuronInventory == false;
+  }
+
+  void commitSingleHolderRuntimeStateAsync(PersistenceCompletion completion) override
+  {
+    commitMasterAuthorityStateChangeAsync(std::move(completion));
+  }
+
+  TimeoutPacket singleHolderRecheck;
+  bool singleHolderRecheckInstalled = false;
+  bool singleHolderRecheckArmed = false;
+
+  void armSingleHolderRecheck(uint32_t delayMs) override
+  {
+    if (singleHolderRecheckArmed || RingDispatcher::dispatcher == nullptr || Ring::getRingFD() <= 0)
+    {
+      return;
+    }
+    if (singleHolderRecheckInstalled == false)
+    {
+      singleHolderRecheck.flags = uint64_t(BrainTimeoutFlags::singleHolderRecheck);
+      singleHolderRecheck.dispatcher = this;
+      RingDispatcher::installMultiplexee(&singleHolderRecheck, this);
+      singleHolderRecheckInstalled = true;
+    }
+    singleHolderRecheck.setTimeoutMs(std::max<uint32_t>(delayMs, 1));
+    singleHolderRecheckArmed = true;
+    Ring::queueTimeout(&singleHolderRecheck);
   }
 
   void noteRoutableResourceLeaseRuntimeStateChanged(void) override
@@ -11533,6 +11569,7 @@ public:
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
+    loadSingleHolderRuntimeState(masterAuthorityRuntimeState.singleHolders);
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
     if (masterAuthorityRuntimeState.nextPendingAddMachinesOperationID == 0)
@@ -12058,6 +12095,7 @@ public:
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     statelessAutoscaleRuntimeState = masterAuthorityRuntimeState.statelessAutoscaleStates;
+    loadSingleHolderRuntimeState(masterAuthorityRuntimeState.singleHolders);
     routableResourceLeaseRuntimeState = masterAuthorityRuntimeState.routableResourceLeases;
     appliedDNSRecordLeases.clear();
     restoreMothershipTunnelProviderDesiredStateFromMasterAuthority();
@@ -12900,11 +12938,11 @@ public:
       container->advertisements.clear();
       container->advertisingOnPorts.clear();
       detachContainerRuntimeState(container);
-      auto master = owner->second->masterForShardGroup.find(container->shardGroup);
-      if (master != owner->second->masterForShardGroup.end() && master->second == container)
-        owner->second->masterForShardGroup.erase(master);
       container->runtimeReady = false;
       container->state = ContainerState::destroying;
+      // A retirement waiter no longer declares anything; a single holder it
+      // held moves (break-before-make) like any departed member's.
+      noteSingleHolderMemberChanged(container);
       container->destructionWaiterDeploymentID = intent.deploymentID;
       // Preserve object lifetime for the existing destruction receipt owner.
       // It is no longer a serving or placement entry on this follower.
@@ -14007,6 +14045,20 @@ public:
       sendDeploymentVersionReservationReply(pending);
       pendingReplies.erase(pendingReplies.begin() + index);
     }
+  }
+
+  // Every live version of an application shares its service numbers, so a
+  // successor must keep each live predecessor's single-holder rule (its
+  // writerMode is allMasters exactly when theirs is).
+  bool singleHolderSuccessorCompatible(const DeploymentPlan& plan) const
+  {
+    auto head = deploymentsByApp.find(plan.config.applicationID);
+    if (head == deploymentsByApp.end()) return true;
+    for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
+    {
+      if (prodigyPlanHasSingleHolder(live->plan) != prodigyPlanHasSingleHolder(plan)) return false;
+    }
+    return true;
   }
 
   bool deploymentIDAdmissionAllowed(const DeploymentPlan& plan) const
@@ -18820,6 +18872,9 @@ public:
     if (!reconcileContainerRetirements()) return reject("container retirement reconciliation is incomplete");
     recoveringPersistedNeuronInventory = false;
     persistedInventoryConfirmedAbsentContainers.clear();
+    // Keep each persisted holder that is still healthy and reachable, revoke
+    // replayed pairings of every other member, and move the rest.
+    reconcileAllSingleHolderServices();
     return true;
   }
 
@@ -21507,6 +21562,7 @@ public:
         machine->reportedDatacenterFragment = 0;
         machine->reportedFragment = 0;
         machinesAwaitingPostCloseInventory.insert(machine->uuid);
+        noteSingleHolderMachineStreamLost(machine);
       }
 
       neuron->cancelSuspended();
@@ -29631,11 +29687,6 @@ public:
         deploymentContainers.insert(container);
       }
     }
-    for (const auto& [shardGroup, master] : deployment->masterForShardGroup)
-    {
-      (void)shardGroup;
-      deploymentContainers.insert(master);
-    }
 
     Vector<DeploymentWork *> pendingWork;
     for (ContainerView *container : deploymentContainers)
@@ -31866,6 +31917,12 @@ public:
         {
           RingDispatcher::eraseMultiplexee(packet);
           delete packet;
+          break;
+        }
+      case BrainTimeoutFlags::singleHolderRecheck:
+        {
+          singleHolderRecheckArmed = false;
+          reconcileAllSingleHolderServices();
           break;
         }
       case BrainTimeoutFlags::dnsReconcileRetry:
@@ -51646,6 +51703,12 @@ public:
             return;
           }
 
+          if (singleHolderSuccessorCompatible(deployment->plan) == false)
+          {
+            rejectInvalidPlan("invalid plan: stateful.writerMode must keep allMasters (or not) across live versions of this application"_ctv);
+            return;
+          }
+
           if (auto existing = deploymentsByApp.find(deployment->plan.config.applicationID);
               existing != deploymentsByApp.end() && existing->second != nullptr &&
               existing->second->state == DeploymentState::failed &&
@@ -54015,7 +54078,21 @@ public:
             container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
             deployment->traceStatefulClientDeclaration("neuron-upload-apply", container);
 
-            if (!reseedPredecessor)
+            if (container->singleHolderStreamDemoted && !reseedPredecessor)
+            {
+              // Demoted for stream loss: every pairing it reports (now what
+              // its process holds) was withdrawn while its machine was away.
+              // Withdraw each held tuple on its Neuron now, ahead of its
+              // notices; it is re-paired once they are queued
+              // (restoreSingleHolderStreamDemotedMembers).
+              revokeSingleHolderStreamDemotedUpload(container);
+              for (const auto& [service, advertisement] : container->advertisements)
+              {
+                (void)service;
+                container->advertisingOnPorts.insert(advertisement.port);
+              }
+            }
+            else if (!reseedPredecessor)
             {
               for (const auto& [service, subscription] : container->subscriptions)
               {
@@ -54255,6 +54332,10 @@ public:
 
           const bool postCloseInventory = awaitingPostCloseInventory &&
                                           machinesAwaitingPostCloseInventory.erase(neuron->machine->uuid) > 0;
+          // A fresh stream carries no earlier notice: tell this machine's
+          // members their single-holder status again, re-pair any member
+          // demoted while it was away, then re-decide.
+          noteSingleHolderMachineStateUploaded(neuron->machine);
           bool replayMissingExactOwners = false;
           if (postCloseInventory)
           {
