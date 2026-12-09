@@ -112,7 +112,8 @@ enum class BrainTimeoutFlags : uint64_t {
   dnsReconcileRetry,
   machineRetirementRecheck,
   wormholeRuntimeAckDeadline,
-  operatorCancellationContinuation
+  operatorCancellationContinuation,
+  deploymentRecoveryRecheck
 };
 
 static inline bool brainAddCertificateSubjectAltNames(X509 *cert, const Vector<String>& dnsSans, const Vector<IPAddress>& ipSans)
@@ -2320,6 +2321,8 @@ public:
   constexpr static uint64_t machineRetirementJournalMinimumPeerVersion = 5;
   TimeoutPacket machineRetirementRecheck;
   bool machineRetirementRecheckArmed = false;
+  TimeoutPacket deploymentRecoveryRecheck;
+  bool deploymentRecoveryRecheckArmed = false;
   // A retirement transition must not let the recheck advance to provider
   // destruction while its journal or topology receipt is still outstanding.
   bool machineRetirementPersistencePending = false;
@@ -24362,6 +24365,17 @@ public:
         continue;
       }
       Machine *machine = current->second->machine;
+      // A machine declared failed never uploads an inventory again, and the
+      // inventory barrier already treats it as an authoritative fact. Its
+      // members belong to that machine's retirement, which drains and
+      // replaces them once the deployment resumes. Waiting here for a replay
+      // that cannot come would hold recovery, and so that very drain, forever.
+      if (machine != nullptr &&
+          (machine->state == MachineState::hardwareFailure || machine->state == MachineState::decommissioning))
+      {
+        observed.push_back(uuid);
+        continue;
+      }
       if (machine == nullptr || !machine->runtimeReady || !neuronControlStreamActive(machine) ||
           !persistedMachineInventoryUploaded.contains(machine->uuid)) continue;
       auto inventory = containerRetirementInventoryByMachine.find(machine->uuid);
@@ -32029,6 +32043,24 @@ public:
     }
   }
 
+  // A deployment whose resume found an unfinished local transition holds
+  // its recovery until that transition settles. Re-check on a bounded
+  // cadence, so a quiet fleet with no later inventory or health event still
+  // resumes it.
+  void armDeploymentRecoveryRecheck(void) override
+  {
+    if (deploymentRecoveryRecheckArmed || weAreMaster == false ||
+        RingDispatcher::dispatcher == nullptr || Ring::getRingFD() <= 0)
+    {
+      return;
+    }
+    deploymentRecoveryRecheckArmed = true;
+    deploymentRecoveryRecheck.dispatcher = this;
+    deploymentRecoveryRecheck.flags = uint64_t(BrainTimeoutFlags::deploymentRecoveryRecheck);
+    deploymentRecoveryRecheck.setTimeoutMs(1000);
+    Ring::queueTimeout(&deploymentRecoveryRecheck);
+  }
+
   void armMachineRetirementRecheck(void)
   {
     if (machineRetirementRecheckArmed ||
@@ -32873,6 +32905,18 @@ public:
           {
             it->second->drainMachine(machine, true, false, &drainNow);
           }
+          continue;
+        }
+        // A promoted master has not yet resumed this deployment: its owner
+        // counters are rebuilt only when it resumes. Draining now would
+        // launch a replacement into that unresumed lifecycle and stall its
+        // resume. Keep the members on the retiring machine until it resumes;
+        // the retirement re-check then evacuates them as an ordinary loss.
+        if (it->second->lifecycleAwaitingPromotionResume())
+        {
+          // Drive the resume too: a quiet fleet may send no later event.
+          armDeploymentRecoveryRecheck();
+          armMachineRetirementRecheck();
           continue;
         }
         it->second->drainMachine(machine, true);
@@ -34012,6 +34056,12 @@ public:
         {
           machineRetirementRecheckArmed = false;
           reapRetiringMachines();
+          break;
+        }
+      case BrainTimeoutFlags::deploymentRecoveryRecheck:
+        {
+          deploymentRecoveryRecheckArmed = false;
+          recoverDeploymentsAfterNeuronState();
           break;
         }
       case BrainTimeoutFlags::wormholeRuntimeAckDeadline:

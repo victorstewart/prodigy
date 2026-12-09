@@ -972,6 +972,7 @@ public:
   // inventory is attested; deployment lifecycles resume only after that
   // inventory recovery barrier opens.
   virtual bool deploymentLifecycleRecoveryPending(void) const { return false; }
+  virtual void armDeploymentRecoveryRecheck(void) {}
   virtual StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
       ApplicationDeployment *, const ApplicationConfig&)
   {

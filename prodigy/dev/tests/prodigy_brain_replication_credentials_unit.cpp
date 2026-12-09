@@ -41259,6 +41259,139 @@ static void testRetirementJournalDoesNotWaitForFailedBrainPeer(TestSuite& suite)
   brain.brains.erase(&lost);
 }
 
+// A promoted master's inventory barrier waits for every restored member to be
+// replayed by its machine's Neuron. The lost master's machine never answers
+// again. Once it is declared failed, its member belongs to that machine's
+// retirement, which holds the drain until the deployment resumes. If the
+// barrier kept waiting on that member, the resume and the drain would wait on
+// each other forever. A member of a machine that is only missing still holds
+// the barrier: that machine may yet return with it.
+static void testRestoredInventoryReplayReleasesMemberOfFailedMachine(TestSuite& suite)
+{
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.ignited = true;
+  brain.recoveringPersistedNeuronInventory = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(52'340, 1);
+  deployment.plan.isStateful = true;
+  deployment.plan.config.type = ApplicationType::stateful;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  Machine lostMachine = {};
+  lostMachine.uuid = uint128_t(0x52340);
+  lostMachine.state = MachineState::missing;
+  lostMachine.runtimeReady = false;
+  lostMachine.neuron.machine = &lostMachine;
+  brain.machines.insert(&lostMachine);
+  brain.machinesByUUID.insert_or_assign(lostMachine.uuid, &lostMachine);
+
+  ContainerView member = {};
+  member.uuid = uint128_t(0x52341);
+  member.deploymentID = deployment.plan.config.deploymentID();
+  member.applicationID = deployment.plan.config.applicationID;
+  member.machine = &lostMachine;
+  member.isStateful = true;
+  member.lifetime = ApplicationLifetime::base;
+  member.state = ContainerState::healthy;
+  deployment.containers.insert(&member);
+  lostMachine.upsertContainerIndexEntry(member.deploymentID, &member);
+  brain.containers.insert_or_assign(member.uuid, &member);
+  brain.pendingRestoredContainerInventory.insert(member.uuid);
+
+  suite.expect(deployment.lifecycleAwaitingPromotionResume(), "failed_machine_replay_fixture_awaits_resume");
+  suite.expect(brain.replayRestoredContainerInventory() == false &&
+                   brain.pendingRestoredContainerInventory.contains(member.uuid),
+               "restored_inventory_replay_waits_for_member_of_missing_machine");
+
+  lostMachine.state = MachineState::hardwareFailure;
+  suite.expect(brain.replayRestoredContainerInventory() &&
+                   brain.pendingRestoredContainerInventory.contains(member.uuid) == false,
+               "restored_inventory_replay_releases_member_of_failed_machine");
+  // The barrier only releases the member: it stays with its retiring machine
+  // for retirement to drain once the deployment resumes.
+  suite.expect(brain.containers.contains(member.uuid) && deployment.containers.contains(&member) &&
+                   member.machine == &lostMachine,
+               "restored_inventory_replay_leaves_failed_member_to_retirement");
+
+  // Resuming rebuilds the owner counters. Even if the lost member keeps it in
+  // state none, the lifecycle owns its members again, so retirement drains.
+  member.state = ContainerState::crashedRestarting;
+  deployment.recoveredCountersRebuilt = true;
+  suite.expect(deployment.state == DeploymentState::none && deployment.lifecycleAwaitingPromotionResume() == false,
+               "resumed_deployment_in_state_none_no_longer_defers_retirement_drain");
+
+  lostMachine.removeContainerIndexEntry(member.deploymentID, &member);
+  deployment.containers.clear();
+  brain.containers.clear();
+  brain.deployments.clear();
+  brain.machinesByUUID.clear();
+  brain.machines.clear();
+  thisBrain = previousBrain;
+}
+
+// A promoted master's resume can find an unfinished local transition: a
+// suspended, waiting member. It must not resume over that transition, but it
+// must not wait for an event that may never come either. It arms a bounded
+// re-check of deployment recovery, which re-enters the resume.
+static void testDeferredDeploymentResumeArmsRecoveryRecheck(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(52'330, 1);
+  deployment.state = DeploymentState::none;
+  ContainerView waiting = {};
+  waiting.uuid = uint128_t(0x5330);
+  deployment.waitingOnContainers.insert_or_assign(&waiting, ContainerState::healthy);
+  deployment.nSuspended = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  suite.require(brain.deploymentRecoveryRecheckArmed == false, "deferred_resume_recheck_starts_disarmed");
+  deployment.recoverAfterReboot();
+  suite.expect(deployment.state == DeploymentState::none && deployment.nSuspended == 1,
+               "deferred_resume_holds_unfinished_transition");
+  suite.expect(brain.deploymentRecoveryRecheckArmed,
+               "deferred_resume_arms_recovery_recheck");
+
+  // The re-check fires and re-enters deployment recovery. Dispatch only a
+  // queued re-check: an unarmed packet carries no flag, and dispatching it
+  // would treat a member packet as a canceled heap timeout.
+  const bool recheckQueued = brain.deploymentRecoveryRecheckArmed &&
+      brain.deploymentRecoveryRecheck.flags == uint64_t(BrainTimeoutFlags::deploymentRecoveryRecheck);
+  suite.expect(recheckQueued, "deferred_resume_recheck_is_queued_with_its_flag");
+  if (recheckQueued)
+  {
+    brain.dispatchTimeout(&brain.deploymentRecoveryRecheck);
+    suite.expect(brain.deploymentRecoveryRecheckArmed == false,
+                 "deferred_resume_recheck_reenters_recovery");
+  }
+
+  // Without an unfinished transition, nothing is deferred or re-armed.
+  deployment.waitingOnContainers.clear();
+  deployment.nSuspended = 0;
+  deployment.state = DeploymentState::failed;
+  deployment.recoverAfterReboot();
+  suite.expect(brain.deploymentRecoveryRecheckArmed == false,
+               "settled_deployment_does_not_arm_recovery_recheck");
+
+  if (brain.deploymentRecoveryRecheckArmed)
+  {
+    Ring::queueCancelTimeout(&brain.deploymentRecoveryRecheck);
+  }
+  brain.deployments.clear();
+  thisBrain = previousBrain;
+}
+
 // The bootstrap master records its own hardware before it holds authority,
 // so a follower's replicated topology can lack the master machine's
 // inventory. The follower's own evidence is the master Brain's registration:
@@ -41729,6 +41862,22 @@ static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
     prodigyDebitMachineScalarResources(&machines[index], deployment.plan.config, 1);
   }
   const uint128_t lostUUID = members[memberCount - 1]->uuid;
+
+  // A promoted master that has not yet resumed this deployment holds the
+  // lost member: a replacement launched now would stall the resume.
+  deployment.state = DeploymentState::none;
+  brain.evacuateFailedMachineContainers(&lostMachine);
+  suite.expect(brain.containers.contains(lostUUID) && deployment.containers.size() == memberCount &&
+                   deployment.waitingOnContainers.empty() && deployment.countPerMachine.getIf(&spareMachine) == 0,
+               "lost_stateful_member_evacuation_waits_for_unresumed_deployment");
+  suite.expect(brain.deploymentRecoveryRecheckArmed,
+               "lost_stateful_member_evacuation_deferral_drives_deployment_resume");
+  if (brain.deploymentRecoveryRecheckArmed)
+  {
+    Ring::queueCancelTimeout(&brain.deploymentRecoveryRecheck);
+    brain.deploymentRecoveryRecheckArmed = false;
+  }
+  deployment.state = DeploymentState::running;
 
   // The lost machine's Neuron window exhausts after its SSH budget is spent.
   brain.handleMachineStateChange(&lostMachine, MachineState::missing);
@@ -48943,6 +49092,9 @@ int main(void)
     testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
     testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);
     testRetirementJournalDoesNotWaitForFailedBrainPeer(suite);
+    testDeferredDeploymentResumeArmsRecoveryRecheck(suite);
+    testRestoredInventoryReplayReleasesMemberOfFailedMachine(suite);
+    testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
     std::printf("MASTER_MACHINE_LOSS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -50428,6 +50580,8 @@ int main(void)
   testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
   testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);
   testRetirementJournalDoesNotWaitForFailedBrainPeer(suite);
+  testDeferredDeploymentResumeArmsRecoveryRecheck(suite);
+  testRestoredInventoryReplayReleasesMemberOfFailedMachine(suite);
   testBrainNeuronHandlerAppliesMachineHardwareProfile(suite);
   testBrainReplaysHardwareReceivedBeforeTopologyAdmission(suite);
   testBrainHardwareReplayRetainsConcurrentInventory(suite);

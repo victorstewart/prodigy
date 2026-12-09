@@ -8600,6 +8600,8 @@ public:
     {
       if (activeLocalTransition)
       {
+        // Resume once that transition settles; nothing else may re-enter.
+        if (state == DeploymentState::none) thisBrain->armDeploymentRecoveryRecheck();
         return;
       }
 
