@@ -1304,6 +1304,140 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     suite.expect(!BitseryEngine::deserializeSafe(truncated, decoded),
                  "master_authority_runtime_state_v33_rejects_truncated_member_retirements");
   }
+  {
+    // v34 is cumulative through v33 and appends the serial rollout
+    // coordinator record. The prior record is a real v33 carrying a
+    // non-empty stateless autoscale tail and a member retirement.
+    ProdigyMasterAuthorityRuntimeState prior = retainedRearmState;
+    ProdigyStatelessAutoscaleState autoscale = {};
+    autoscale.deploymentID = 0x7a5c000000000001ULL; autoscale.applicationID = 0x7a5c;
+    autoscale.targetBase = 4; autoscale.targetSurge = 2;
+    autoscale.observationStartMs = 1'000'000; autoscale.downscaleSinceMs = 1'003'600;
+    autoscale.surgeSamples.push_back(ProdigyStatelessAutoscaleSurgeSample {1'000'000, 3});
+    prior.statelessAutoscaleStates.push_back(autoscale);
+    ProdigyStatefulMemberRetirement retired = {};
+    retired.sequence = 4; retired.recordedGeneration = 3; retired.applicationID = 0x2BCD;
+    retired.deploymentID = (uint64_t(0x2BCD) << 48) | 2; retired.containerUUID = 0x31A1;
+    retired.address = uint128_t(0xFD00) << 112; retired.shardGroup = 1;
+    retired.acknowledgedBy = {uint128_t(0x31B1)};
+    prior.nextStatefulMemberRetirementSequence = 5;
+    prior.statefulMemberRetirements.push_back(retired);
+    String priorBytes = {};
+    BitseryEngine::serialize(priorBytes, prior);
+
+    ProdigyMasterAuthorityRuntimeState rollout = prior;
+    auto& coordinator = rollout.upgradeRolloutCoordinator;
+    coordinator.operationID = (uint128_t(0x5e1a) << 64) | 0x10e0;
+    coordinator.sourceBundleSHA256.assign("dd6421368fd9b3bb1e7adfb55214e84e0f84c34ff056bd065f47480a7340c028"_ctv);
+    coordinator.targetBundleSHA256.assign("24e9546c28f187f70ea3f52440c7d0578ae431b8ba97dc4daea0546209416266"_ctv);
+    coordinator.coordinatorUUID = 0x34C0;
+    coordinator.coordinatorBootNs = 1'796'792'628'043'114'932LL;
+    coordinator.phase = uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::followers);
+    coordinator.followerBrainUUIDs = {uint128_t(0x34A1), uint128_t(0x34A2)};
+    coordinator.readyFollowerBrainUUIDs = {uint128_t(0x34A1)};
+    coordinator.workerMachineUUIDs = {uint128_t(0x34B1), uint128_t(0x34B2)};
+    coordinator.workerStateUploadedMachineUUIDs = {uint128_t(0x34B1), uint128_t(0x34B2)};
+    String bytes = {};
+    BitseryEngine::serialize(bytes, rollout);
+    ProdigyMasterAuthorityRuntimeState decoded = {};
+    suite.expect(encodedVersion(priorBytes) == 33 && encodedVersion(bytes) == 34 &&
+                     BitseryEngine::deserializeSafe(bytes, decoded) && decoded == rollout,
+                 "master_authority_runtime_state_v34_roundtrips_the_rollout_coordinator");
+
+    // v34 = the v33 record (version field aside) + operationID(16) +
+    // two length-prefixed digests (1+64 each) + coordinator(16) + boot(8) +
+    // phase(1) + four counted UUID sets.
+    constexpr size_t versionEnd = 2 * sizeof(uint64_t);
+    const size_t tailAt = priorBytes.size();
+    const size_t tailBytes = 16 + 2 * (1 + 64) + 16 + 8 + 1 + (1 + 2 * 16) + (1 + 16) + (1 + 2 * 16) + (1 + 2 * 16);
+    uint128_t tailOperation = 0;
+    if (bytes.size() >= tailAt + 16) memcpy(&tailOperation, bytes.data() + tailAt, sizeof(tailOperation));
+    const bool exactLayout = bytes.size() == tailAt + tailBytes &&
+        memcmp(bytes.data(), priorBytes.data(), sizeof(uint64_t)) == 0 &&
+        memcmp(bytes.data() + versionEnd, priorBytes.data() + versionEnd, priorBytes.size() - versionEnd) == 0 &&
+        tailOperation == coordinator.operationID && uint8_t(bytes[tailAt + 16]) == 64 &&
+        memcmp(bytes.data() + tailAt + 17, coordinator.sourceBundleSHA256.data(), 64) == 0 &&
+        memcmp(bytes.data() + bytes.size() - 32, &coordinator.workerStateUploadedMachineUUIDs[0], 16) == 0;
+    suite.expect(exactLayout && decoded.statelessAutoscaleStates.size() == 1 &&
+                     decoded.statefulMemberRetirements.size() == 1 && decoded.nextStatefulMemberRetirementSequence == 5,
+                 "master_authority_runtime_state_v34_is_the_v33_record_plus_the_rollout_tail");
+
+    // Without a recorded rollout the writer keeps the lowest version that
+    // holds the state: the same v33 bytes, and v32 without retirements.
+    ProdigyMasterAuthorityRuntimeState withoutRollout = decoded;
+    withoutRollout.upgradeRolloutCoordinator = {};
+    String withoutBytes = {}, v32Bytes = {};
+    BitseryEngine::serialize(withoutBytes, withoutRollout);
+    ProdigyMasterAuthorityRuntimeState v32State = withoutRollout;
+    v32State.statefulMemberRetirements.clear();
+    v32State.nextStatefulMemberRetirementSequence = 1;
+    BitseryEngine::serialize(v32Bytes, v32State);
+    suite.expect(withoutBytes.equals(priorBytes) && encodedVersion(v32Bytes) == 32,
+                 "master_authority_runtime_state_without_a_rollout_keeps_earlier_bytes");
+    // A rollout alone still needs the v34 tail; the slots before it are the
+    // canonical empty ones.
+    ProdigyMasterAuthorityRuntimeState rolloutOnly = retainedRearmState;
+    rolloutOnly.upgradeRolloutCoordinator = coordinator;
+    String rolloutOnlyBytes = {};
+    BitseryEngine::serialize(rolloutOnlyBytes, rolloutOnly);
+    decoded = {};
+    suite.expect(encodedVersion(rolloutOnlyBytes) == 34 && BitseryEngine::deserializeSafe(rolloutOnlyBytes, decoded) &&
+                     decoded == rolloutOnly,
+                 "master_authority_runtime_state_v34_carries_a_rollout_without_other_tails");
+    decoded = {};
+    suite.expect(BitseryEngine::deserializeSafe(priorBytes, decoded) && decoded.upgradeRolloutCoordinator.empty(),
+                 "master_authority_runtime_state_v33_decodes_without_a_rollout");
+
+    // The tail exists only at v34: relabelled v33 it is left unread and
+    // fails closed; an empty v34 tail is refused.
+    String claimsV33 = bytes;
+    const uint64_t v33 = 33;
+    memcpy(reinterpret_cast<uint8_t *>(claimsV33.data()) + sizeof(uint64_t), &v33, sizeof(v33));
+    ProdigyMasterAuthorityRuntimeState refused = {};
+    suite.expect(!BitseryEngine::deserializeSafe(claimsV33, refused),
+                 "master_authority_runtime_state_v34_tail_is_read_only_at_v34");
+    const uint64_t v34 = 34;
+    refused = {};
+    String emptyTail = priorBytes;
+    memcpy(reinterpret_cast<uint8_t *>(emptyTail.data()) + sizeof(uint64_t), &v34, sizeof(v34));
+    ProdigyUpgradeRolloutCoordinatorRecord none = {};
+    String noneBytes = {};
+    BitseryEngine::serialize(noneBytes, none);
+    emptyTail.append(noneBytes);
+    suite.expect(!BitseryEngine::deserializeSafe(emptyTail, refused),
+                 "master_authority_runtime_state_v34_refuses_an_empty_rollout_tail");
+
+    auto rejects = [&](ProdigyUpgradeRolloutCoordinatorRecord invalid) {
+      ProdigyMasterAuthorityRuntimeState state = prior;
+      state.upgradeRolloutCoordinator = std::move(invalid);
+      String invalidBytes = {};
+      BitseryEngine::serialize(invalidBytes, state);
+      ProdigyMasterAuthorityRuntimeState rejected = {};
+      return encodedVersion(invalidBytes) == 34 && !BitseryEngine::deserializeSafe(invalidBytes, rejected);
+    };
+    auto invalid = coordinator;
+    invalid.followerBrainUUIDs = {uint128_t(0x34A2), uint128_t(0x34A1)};
+    bool rejected = rejects(invalid);
+    invalid = coordinator; invalid.readyFollowerBrainUUIDs = {uint128_t(0x34A9)};
+    rejected = rejected && rejects(invalid);
+    invalid = coordinator; invalid.followerBrainUUIDs = {uint128_t(0x34A1), uint128_t(0x34C0)};
+    invalid.readyFollowerBrainUUIDs = {uint128_t(0x34A1)};
+    rejected = rejected && rejects(invalid);
+    invalid = coordinator; invalid.targetBundleSHA256 = invalid.sourceBundleSHA256;
+    rejected = rejected && rejects(invalid);
+    invalid = coordinator; invalid.phase = 5;
+    rejected = rejected && rejects(invalid);
+    invalid = coordinator; invalid.operationID = 0;
+    rejected = rejected && rejects(invalid);
+    invalid = coordinator; invalid.workerStateUploadedMachineUUIDs = {uint128_t(0x34B3)};
+    rejected = rejected && rejects(invalid);
+    suite.expect(rejected, "master_authority_runtime_state_v34_rejects_noncanonical_rollout_records");
+    String truncated = bytes;
+    truncated.resize(truncated.size() - 1);
+    decoded = {};
+    suite.expect(!BitseryEngine::deserializeSafe(truncated, decoded),
+                 "master_authority_runtime_state_v34_rejects_a_truncated_rollout_tail");
+  }
 
   // Versions 23 and 24 were retired database-repair tails.  Their old
   // framing remains readable only when each bounded tail is canonically empty.

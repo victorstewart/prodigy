@@ -10595,6 +10595,102 @@ static inline ProdigyStatefulMemberRetirementNotice prodigyStatefulMemberRetirem
   return notice;
 }
 
+// The serial rollout coordinator's durable record (master-authority v34
+// tail). The coordinating master writes it with every durable progress batch,
+// so a Brain promoted after the coordinator fails knows which operation was in
+// flight, from which bundle to which, and which Brains and workers it covers.
+// Peer echoes, send credits and the bundle payload stay process-local.
+enum class ProdigyUpgradeRolloutCoordinatorPhase : uint8_t {
+  none = 0,
+  workers = 1,
+  bundleStaging = 2,
+  followers = 3,
+  masterTransfer = 4,
+};
+
+constexpr static uint32_t prodigyUpgradeRolloutCoordinatorMaximumMembers = 4096;
+
+class ProdigyUpgradeRolloutCoordinatorRecord {
+public:
+  uint128_t operationID = 0;
+  String sourceBundleSHA256;
+  String targetBundleSHA256;
+  // The Brain that ran this phase and its boot identity.
+  uint128_t coordinatorUUID = 0;
+  int64_t coordinatorBootNs = 0;
+  uint8_t phase = 0;
+  // Sorted, unique. Every Brain of the rollout other than its coordinator.
+  Vector<uint128_t> followerBrainUUIDs;
+  // Sorted, unique subsets of followerBrainUUIDs and workerMachineUUIDs.
+  Vector<uint128_t> readyFollowerBrainUUIDs;
+  Vector<uint128_t> workerMachineUUIDs;
+  Vector<uint128_t> workerStateUploadedMachineUUIDs;
+
+  bool empty(void) const
+  {
+    return operationID == 0 && sourceBundleSHA256.empty() && targetBundleSHA256.empty() && coordinatorUUID == 0 &&
+        coordinatorBootNs == 0 && phase == 0 && followerBrainUUIDs.empty() && readyFollowerBrainUUIDs.empty() &&
+        workerMachineUUIDs.empty() && workerStateUploadedMachineUUIDs.empty();
+  }
+
+  bool workersComplete(void) const { return workerStateUploadedMachineUUIDs.size() == workerMachineUUIDs.size(); }
+
+  bool operator==(const ProdigyUpgradeRolloutCoordinatorRecord& other) const
+  {
+    return operationID == other.operationID && sourceBundleSHA256.equals(other.sourceBundleSHA256) &&
+        targetBundleSHA256.equals(other.targetBundleSHA256) && coordinatorUUID == other.coordinatorUUID &&
+        coordinatorBootNs == other.coordinatorBootNs && phase == other.phase &&
+        followerBrainUUIDs == other.followerBrainUUIDs && readyFollowerBrainUUIDs == other.readyFollowerBrainUUIDs &&
+        workerMachineUUIDs == other.workerMachineUUIDs &&
+        workerStateUploadedMachineUUIDs == other.workerStateUploadedMachineUUIDs;
+  }
+  bool operator!=(const ProdigyUpgradeRolloutCoordinatorRecord& other) const { return !(*this == other); }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyUpgradeRolloutCoordinatorRecord& record)
+{
+  serializer.value16b(record.operationID);
+  serializer.text1b(record.sourceBundleSHA256, 64);
+  serializer.text1b(record.targetBundleSHA256, 64);
+  serializer.value16b(record.coordinatorUUID);
+  serializer.value8b(record.coordinatorBootNs);
+  serializer.value1b(record.phase);
+  auto uuids = [&](Vector<uint128_t>& values) {
+    serializer.container(values, prodigyUpgradeRolloutCoordinatorMaximumMembers,
+        [](auto& nested, uint128_t& uuid) { nested.value16b(uuid); });
+  };
+  uuids(record.followerBrainUUIDs);
+  uuids(record.readyFollowerBrainUUIDs);
+  uuids(record.workerMachineUUIDs);
+  uuids(record.workerStateUploadedMachineUUIDs);
+}
+
+static inline bool prodigyUpgradeRolloutCoordinatorRecordValid(const ProdigyUpgradeRolloutCoordinatorRecord& record)
+{
+  if (record.empty()) return true;
+  const auto canonical = [](const Vector<uint128_t>& values) {
+    for (uint32_t index = 0; index < values.size(); ++index)
+      if (values[index] == 0 || (index && values[index - 1] >= values[index])) return false;
+    return true;
+  };
+  const auto subset = [](const Vector<uint128_t>& part, const Vector<uint128_t>& whole) {
+    return std::all_of(part.begin(), part.end(), [&](uint128_t uuid) {
+      return std::binary_search(whole.begin(), whole.end(), uuid);
+    });
+  };
+  return record.operationID != 0 && prodigyIsSHA256HexDigest(record.sourceBundleSHA256) &&
+      prodigyIsSHA256HexDigest(record.targetBundleSHA256) &&
+      !record.sourceBundleSHA256.equals(record.targetBundleSHA256) && record.coordinatorUUID != 0 &&
+      record.coordinatorBootNs > 0 && record.phase >= uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::workers) &&
+      record.phase <= uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::masterTransfer) &&
+      canonical(record.followerBrainUUIDs) && canonical(record.readyFollowerBrainUUIDs) &&
+      canonical(record.workerMachineUUIDs) && canonical(record.workerStateUploadedMachineUUIDs) &&
+      !std::binary_search(record.followerBrainUUIDs.begin(), record.followerBrainUUIDs.end(), record.coordinatorUUID) &&
+      subset(record.readyFollowerBrainUUIDs, record.followerBrainUUIDs) &&
+      subset(record.workerStateUploadedMachineUUIDs, record.workerMachineUUIDs);
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -10654,6 +10750,8 @@ public:
   // members and the next cluster-wide notice sequence.
   uint64_t nextStatefulMemberRetirementSequence = 1;
   Vector<ProdigyStatefulMemberRetirement> statefulMemberRetirements;
+  // Version-34 tail: the serial rollout coordinator record.
+  ProdigyUpgradeRolloutCoordinatorRecord upgradeRolloutCoordinator;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -10666,6 +10764,7 @@ public:
         statelessAutoscaleStates.size() != other.statelessAutoscaleStates.size() ||
         nextStatefulMemberRetirementSequence != other.nextStatefulMemberRetirementSequence ||
         statefulMemberRetirements != other.statefulMemberRetirements ||
+        upgradeRolloutCoordinator != other.upgradeRolloutCoordinator ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
@@ -11889,11 +11988,18 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // retirement tail: the next notice sequence and the outstanding notices.
   // A writer emits it only when that tail is not empty, so a record without
   // retirements keeps its earlier bytes. A pre-v33 binary fails closed on it.
-  constexpr uint64_t explicitVersion = 33;
+  //
+  // Version 34 is cumulative through v33 and appends the serial rollout
+  // coordinator record. A writer emits v34 only while a rollout is recorded,
+  // so every other record keeps its earlier bytes: v34 is exactly the v33
+  // encoding of the same state followed by this tail. Version 35 is reserved
+  // for the single-holder table. A pre-v34 binary fails closed on it.
+  constexpr uint64_t explicitVersion = 34;
   constexpr uint64_t singleClusterVersion = 30;
   constexpr uint64_t statefulInPlaceUpdateVersion = 31;
   constexpr uint64_t statelessAutoscaleVersion = 32;
   constexpr uint64_t statefulMemberRetirementVersion = 33;
+  constexpr uint64_t upgradeRolloutCoordinatorVersion = 34;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -11929,6 +12035,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasStatelessAutoscaleStates = false;
   bool hasStatefulInPlaceUpdates = false;
   bool hasStatefulMemberRetirements = false;
+  bool hasUpgradeRolloutCoordinator = false;
 
   // Slot presence for every explicit version >= 8 (and the reader's view of
   // every explicit version). Retired multi-cluster slots exist only before v30.
@@ -11966,6 +12073,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasStatefulInPlaceUpdates = layoutVersion >= statefulInPlaceUpdateVersion;
     hasStatelessAutoscaleStates = layoutVersion >= statelessAutoscaleVersion;
     hasStatefulMemberRetirements = layoutVersion >= statefulMemberRetirementVersion;
+    hasUpgradeRolloutCoordinator = layoutVersion >= upgradeRolloutCoordinatorVersion;
   };
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -12003,6 +12111,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
     {
       version = legacyWriteVersion;
+      applyVersionLayout(version);
+    }
+    else if (!state.upgradeRolloutCoordinator.empty())
+    {
+      version = upgradeRolloutCoordinatorVersion;
       applyVersionLayout(version);
     }
     else if (statefulMemberRetirementTailPresent)
@@ -12405,6 +12518,24 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     state.nextStatefulMemberRetirementSequence = 1;
     state.statefulMemberRetirements.clear();
+  }
+  if (hasUpgradeRolloutCoordinator)
+  {
+    serializer.object(state.upgradeRolloutCoordinator);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    {
+      // A v34 record exists only to carry this tail.
+      if ((version == upgradeRolloutCoordinatorVersion && state.upgradeRolloutCoordinator.empty()) ||
+          !prodigyUpgradeRolloutCoordinatorRecordValid(state.upgradeRolloutCoordinator))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+    }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.upgradeRolloutCoordinator = {};
   }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {

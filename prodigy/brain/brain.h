@@ -1886,6 +1886,10 @@ public:
   // Set when a new worker cohort starts the rollout's receipt log, so the
   // follower phase that follows continues the same log.
   bool updateSelfRolloutReceiptsCarryWorkers = false;
+  // Identity of the admitted rollout this process coordinates. It names the
+  // replicated rollout coordinator record a successor resumes from.
+  uint128_t updateSelfRolloutOperationID = 0;
+  String updateSelfRolloutSourceBundleSHA256;
   String updateSelfWorkerExpectedBundleSHA256;
   ProdigyWorkerBundleTransitionBinding updateSelfWorkerBundleTransition;
   String updateSelfBootstrapCheckpointSHA256;
@@ -4199,6 +4203,7 @@ public:
     masterAuthorityRuntimeState.tlsResumptionSnapshotsByWormhole = captureTlsResumptionSnapshotsByWormhole();
     masterAuthorityRuntimeState.mothershipTunnelProviderDesiredState = {mothershipConnectivity, mothershipTunnelGatewayAuth};
     masterAuthorityRuntimeState.updateSelf = capturePersistentUpdateSelfState();
+    masterAuthorityRuntimeState.upgradeRolloutCoordinator = captureUpgradeRolloutCoordinatorRecord();
     masterAuthorityRuntimeState.updateSelfFollowerConcurrency = updateSelfFollowerConcurrency;
     masterAuthorityRuntimeState.updateSelfFollowerTransitionIssuedPeerKeys.assign(
         updateSelfTransitionIssuedPeerKeys.begin(), updateSelfTransitionIssuedPeerKeys.end());
@@ -12680,6 +12685,7 @@ public:
     package.runtimeState.nextTlsResumptionGeneration = (nextTlsResumptionGeneration == 0) ? 1 : nextTlsResumptionGeneration;
     package.runtimeState.tlsResumptionSnapshotsByWormhole = captureTlsResumptionSnapshotsByWormhole();
     package.runtimeState.updateSelf = capturePersistentUpdateSelfState();
+    package.runtimeState.upgradeRolloutCoordinator = captureUpgradeRolloutCoordinatorRecord();
     package.runtimeState.updateSelfFollowerConcurrency = updateSelfFollowerConcurrency;
     package.runtimeState.updateSelfFollowerTransitionIssuedPeerKeys.assign(
         updateSelfTransitionIssuedPeerKeys.begin(), updateSelfTransitionIssuedPeerKeys.end());
@@ -36810,6 +36816,55 @@ public:
     persistUpdateSelfProgress([this] { transitionToNewBundle(); });
   }
 
+  // The replicated record of the rollout this process coordinates, derived
+  // from its live coordinator state. Any other Brain, and a master that does
+  // not coordinate a rollout, carries the record forward unchanged.
+  ProdigyUpgradeRolloutCoordinatorRecord captureUpgradeRolloutCoordinatorRecord(void) const
+  {
+    using Phase = ProdigyUpgradeRolloutCoordinatorPhase;
+    const ProdigyUpgradeRolloutCoordinatorRecord& current = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+    if (weAreMaster == false) return current;
+    const bool workersActive = updateSelfWorkerMachineUUIDs.empty() == false &&
+        updateSelfWorkerStateUploadedMachineUUIDs.size() != updateSelfWorkerMachineUUIDs.size();
+    if (updateSelfState == UpdateSelfState::idle && workersActive == false) return current;
+    ProdigyUpgradeRolloutCoordinatorRecord record = {};
+    record.operationID = updateSelfRolloutOperationID != 0 ? updateSelfRolloutOperationID
+                                                           : updateSelfWorkerBundleTransition.operationID;
+    record.sourceBundleSHA256 = updateSelfRolloutSourceBundleSHA256.empty()
+        ? updateSelfWorkerBundleTransition.sourceBundleSHA256 : updateSelfRolloutSourceBundleSHA256;
+    record.targetBundleSHA256 = updateSelfWorkerExpectedBundleSHA256;
+    // A restarted coordinator keeps the admitted identity it replicated.
+    if (record.operationID == 0 && current.targetBundleSHA256 == record.targetBundleSHA256)
+    {
+      record.operationID = current.operationID;
+      record.sourceBundleSHA256 = current.sourceBundleSHA256;
+    }
+    record.coordinatorUUID = selfBrainUUID();
+    record.coordinatorBootNs = boottimens;
+    if (workersActive) record.phase = uint8_t(Phase::workers);
+    else if (updateSelfState == UpdateSelfState::waitingForRelinquishEchos ||
+             (updateSelfState == UpdateSelfState::waitingForBundleEchos && updateSelfExpectedEchos == 0))
+      record.phase = uint8_t(Phase::masterTransfer);
+    else if (updateSelfState == UpdateSelfState::waitingForBundleEchos) record.phase = uint8_t(Phase::bundleStaging);
+    else record.phase = uint8_t(Phase::followers);
+    for (const auto& [peerKey, bootNs] : updateSelfFollowerBootNsByPeerKey)
+    {
+      (void)bootNs;
+      record.followerBrainUUIDs.push_back(peerKey);
+      const bool ready = updateSelfFollowerReadyPeerKeys.contains(peerKey) ||
+          (updateSelfFollowerConcurrency == 0 && updateSelfFollowerRebootedPeerKeys.contains(peerKey));
+      if (ready) record.readyFollowerBrainUUIDs.push_back(peerKey);
+    }
+    for (uint128_t uuid : updateSelfWorkerMachineUUIDs) record.workerMachineUUIDs.push_back(uuid);
+    for (uint128_t uuid : updateSelfWorkerStateUploadedMachineUUIDs)
+      if (updateSelfWorkerMachineUUIDs.contains(uuid)) record.workerStateUploadedMachineUUIDs.push_back(uuid);
+    std::sort(record.followerBrainUUIDs.begin(), record.followerBrainUUIDs.end());
+    std::sort(record.readyFollowerBrainUUIDs.begin(), record.readyFollowerBrainUUIDs.end());
+    std::sort(record.workerMachineUUIDs.begin(), record.workerMachineUUIDs.end());
+    std::sort(record.workerStateUploadedMachineUUIDs.begin(), record.workerStateUploadedMachineUUIDs.end());
+    return prodigyUpgradeRolloutCoordinatorRecordValid(record) ? record : current;
+  }
+
   void resetUpdateSelfState(bool clearBundleBlob = true)
   {
     // A queued tick may still arrive, but it cannot submit the old batch or
@@ -51217,6 +51272,9 @@ public:
           if (response.failure.empty())
           {
             response.success = true;
+            if (!prodigyParseCanonicalHex128(pending->admittedRequest.operationID, updateSelfRolloutOperationID))
+              updateSelfRolloutOperationID = 0;
+            updateSelfRolloutSourceBundleSHA256.assign(pending->admittedRequest.sourceBundleSHA256);
 
             // Persist payload for retries in distributed mode by default.
             // The staged fast path is only safe when every brain shares one writable
