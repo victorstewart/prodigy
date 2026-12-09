@@ -34,6 +34,9 @@ application_report()
 }
 
 deploy_report_application=test
+# Selectors the harness defines; empty means the newest deployment in any state.
+deploy_report_state=
+deploy_report_deployment=
 deploy_report_min_healthy=3
 deploy_report_min_target=3
 deploy_report_min_deployed=3
