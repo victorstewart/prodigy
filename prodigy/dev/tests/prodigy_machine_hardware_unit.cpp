@@ -1240,6 +1240,126 @@ int main(void)
   }
 
   {
+    // wizard's real lsblk and df: four SN8100 boot disks hold md127 (/boot)
+    // and md126 RAID5 xfs (/, 5713079 MB), four SN7100 4 TB disks are ZFS
+    // members with no imported pool, and the BMC exposes an empty 0-byte
+    // virtual disk. /containers is a directory on /.
+    const String lsblk =
+        "{\"blockdevices\":[{\"name\":\"sda\",\"type\":\"disk\",\"size\":0,\"model\":\"Virtual HDisk0\",\"tran\":\"usb\",\"mountpo"
+        "ints\":[]},{\"name\":\"sr0\",\"type\":\"rom\",\"size\":1073741312,\"model\":\"Virtual CDROM0\",\"tran\":\"usb\",\"mountp"
+        "oints\":[]},{\"name\":\"nvme1n1\",\"type\":\"disk\",\"size\":2000398934016,\"model\":\"WD_BLACK SN8100 2000GB\",\"tr"
+        "an\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"nvme1n1p1\",\"type\":\"part\",\"size\":536870912,\"tran\":\"n"
+        "vme\",\"mountpoints\":[]},{\"name\":\"nvme1n1p2\",\"type\":\"part\",\"size\":2147483648,\"tran\":\"nvme\",\"mountpoint"
+        "s\":[],\"children\":[{\"name\":\"md127\",\"type\":\"raid1\",\"size\":2147418112,\"mountpoints\":[\"/boot\"]}]},{\"name"
+        "\":\"nvme1n1p3\",\"type\":\"part\",\"size\":1997713513984,\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":"
+        "\"md126\",\"type\":\"raid5\",\"size\":5992734523392,\"mountpoints\":[\"/\"]}]}]},{\"name\":\"nvme0n1\",\"type\":\"disk\""
+        ",\"size\":2000398934016,\"model\":\"WD_BLACK SN8100 2000GB\",\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\""
+        "name\":\"nvme0n1p1\",\"type\":\"part\",\"size\":536870912,\"tran\":\"nvme\",\"mountpoints\":[\"/boot/efi\"]},{\"name\":"
+        "\"nvme0n1p2\",\"type\":\"part\",\"size\":2147483648,\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"md12"
+        "7\",\"type\":\"raid1\",\"size\":2147418112,\"mountpoints\":[\"/boot\"]}]},{\"name\":\"nvme0n1p3\",\"type\":\"part\",\"si"
+        "ze\":1997713513984,\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"md126\",\"type\":\"raid5\",\"size\":5"
+        "992734523392,\"mountpoints\":[\"/\"]}]}]},{\"name\":\"nvme7n1\",\"type\":\"disk\",\"size\":2000398934016,\"model\":\""
+        "WD_BLACK SN8100 2000GB\",\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"nvme7n1p1\",\"type\":\"part\""
+        ",\"size\":536870912,\"tran\":\"nvme\",\"mountpoints\":[]},{\"name\":\"nvme7n1p2\",\"type\":\"part\",\"size\":214748364"
+        "8,\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"md127\",\"type\":\"raid1\",\"size\":2147418112,\"mount"
+        "points\":[\"/boot\"]}]},{\"name\":\"nvme7n1p3\",\"type\":\"part\",\"size\":1997713513984,\"tran\":\"nvme\",\"mountpoin"
+        "ts\":[],\"children\":[{\"name\":\"md126\",\"type\":\"raid5\",\"size\":5992734523392,\"mountpoints\":[\"/\"]}]}]},{\"na"
+        "me\":\"nvme6n1\",\"type\":\"disk\",\"size\":2000398934016,\"model\":\"WD_BLACK SN8100 2000GB\",\"tran\":\"nvme\",\"mou"
+        "ntpoints\":[],\"children\":[{\"name\":\"nvme6n1p1\",\"type\":\"part\",\"size\":536870912,\"tran\":\"nvme\",\"mountpoin"
+        "ts\":[]},{\"name\":\"nvme6n1p2\",\"type\":\"part\",\"size\":2147483648,\"tran\":\"nvme\",\"mountpoints\":[],\"children"
+        "\":[{\"name\":\"md127\",\"type\":\"raid1\",\"size\":2147418112,\"mountpoints\":[\"/boot\"]}]},{\"name\":\"nvme6n1p3\",\""
+        "type\":\"part\",\"size\":1997713513984,\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"md126\",\"type\":"
+        "\"raid5\",\"size\":5992734523392,\"mountpoints\":[\"/\"]}]}]},{\"name\":\"nvme2n1\",\"type\":\"disk\",\"size\":4000787"
+        "030016,\"model\":\"WD_BLACK SN7100 4TB\",\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"nvme2n1p1\","
+        "\"type\":\"part\",\"size\":4000776716288,\"tran\":\"nvme\",\"mountpoints\":[]},{\"name\":\"nvme2n1p9\",\"type\":\"part\""
+        ",\"size\":8388608,\"tran\":\"nvme\",\"mountpoints\":[]}]},{\"name\":\"nvme5n1\",\"type\":\"disk\",\"size\":40007870300"
+        "16,\"model\":\"WD_BLACK SN7100 4TB\",\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"nvme5n1p1\",\"typ"
+        "e\":\"part\",\"size\":4000776716288,\"tran\":\"nvme\",\"mountpoints\":[]},{\"name\":\"nvme5n1p9\",\"type\":\"part\",\"si"
+        "ze\":8388608,\"tran\":\"nvme\",\"mountpoints\":[]}]},{\"name\":\"nvme3n1\",\"type\":\"disk\",\"size\":4000787030016,\""
+        "model\":\"WD_BLACK SN7100 4TB\",\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"nvme3n1p1\",\"type\":\""
+        "part\",\"size\":4000776716288,\"tran\":\"nvme\",\"mountpoints\":[]},{\"name\":\"nvme3n1p9\",\"type\":\"part\",\"size\":"
+        "8388608,\"tran\":\"nvme\",\"mountpoints\":[]}]},{\"name\":\"nvme4n1\",\"type\":\"disk\",\"size\":4000787030016,\"mode"
+        "l\":\"WD_BLACK SN7100 4TB\",\"tran\":\"nvme\",\"mountpoints\":[],\"children\":[{\"name\":\"nvme4n1p1\",\"type\":\"part"
+        "\",\"size\":4000776716288,\"tran\":\"nvme\",\"mountpoints\":[]},{\"name\":\"nvme4n1p9\",\"type\":\"part\",\"size\":8388"
+        "608,\"tran\":\"nvme\",\"mountpoints\":[]}]}]}"_ctv;
+    Vector<ProdigyLsblkRow> rows = {};
+    suite.expect(prodigyParseLsblkJSON(lsblk, rows), "wizard_lsblk_parses");
+    MachineHardwareProfile hardware = {};
+    prodigyBuildDisksFromLsblkRows(rows, hardware.disks);
+    bool sawEmptyVirtualDisk = false;
+    uint64_t rawMB = 0;
+    for (const MachineDiskHardwareProfile& disk : hardware.disks)
+    {
+      sawEmptyVirtualDisk = sawEmptyVirtualDisk || disk.name == "sda"_ctv;
+      rawMB += disk.sizeMB;
+    }
+    suite.expect(hardware.disks.size() == 8 && sawEmptyVirtualDisk == false, "wizard_disks_exclude_empty_virtual_media");
+    suite.expect(rawMB == 22'892'704, "wizard_raw_disk_sum");
+    suite.expect(prodigyMachineHardwareContainerStorageMB(hardware) == 22'892'704,
+                 "container_storage_falls_back_to_raw_sum_for_neuron_without_filesystem_entries");
+
+    auto wizardStat = [](const String& path, uint64_t& sizeMB, uint64_t& deviceID) -> bool {
+      if (path == "/containers"_ctv)
+      {
+        sizeMB = 5'713'079;
+        deviceID = 2430;
+        return true;
+      }
+      return false;
+    };
+    prodigyAppendContainerStorageFilesystems(hardware.disks, wizardStat);
+    suite.expect(hardware.disks.size() == 9 && prodigyDiskIsContainerStorageFilesystem(hardware.disks[8]) &&
+                     hardware.disks[8].mountPath == "/containers"_ctv,
+                 "wizard_container_store_filesystem_entry");
+    suite.expect(prodigyMachineHardwareContainerStorageMB(hardware) == 5'713'079, "wizard_container_storage_is_the_data_volume");
+
+    hardware.inventoryComplete = true;
+    hardware.cpu.logicalCores = 48;
+    hardware.memory.totalMB = 257'067;
+    ClusterMachine clusterMachine = {};
+    prodigyApplyHardwareProfileToClusterMachine(clusterMachine, hardware);
+    suite.expect(clusterMachine.totalStorageMB == 5'713'079, "wizard_brain_total_storage_is_container_capacity");
+    Machine machine = {};
+    prodigyApplyHardwareProfileToMachine(machine, hardware);
+    suite.expect(machine.totalStorageMB == 5'713'079, "wizard_machine_total_storage_is_container_capacity");
+  }
+
+  {
+    // A separate data volume adds its filesystem once; a mount on the same
+    // device as /containers adds nothing.
+    Vector<MachineDiskHardwareProfile> disks = {};
+    MachineDiskHardwareProfile root = {};
+    root.name = "nvme0n1"_ctv;
+    root.sizeMB = 1'907'729;
+    root.mountPath = "/"_ctv;
+    disks.push_back(root);
+    MachineDiskHardwareProfile dataA = {};
+    dataA.name = "nvme2n1"_ctv;
+    dataA.sizeMB = 3'815'447;
+    dataA.mountPath = "/srv/data"_ctv;
+    disks.push_back(dataA);
+    MachineDiskHardwareProfile dataB = dataA;
+    dataB.name = "nvme3n1"_ctv;
+    disks.push_back(dataB);
+    MachineDiskHardwareProfile sameDevice = {};
+    sameDevice.name = "nvme4n1"_ctv;
+    sameDevice.sizeMB = 3'815'447;
+    sameDevice.mountPath = "/srv/scratch"_ctv;
+    disks.push_back(sameDevice);
+    auto stat = [](const String& path, uint64_t& sizeMB, uint64_t& deviceID) -> bool {
+      if (path == "/containers"_ctv) { sizeMB = 1'800'000; deviceID = 1; return true; }
+      if (path == "/srv/data"_ctv) { sizeMB = 3'700'000; deviceID = 2; return true; }
+      if (path == "/srv/scratch"_ctv) { sizeMB = 1'800'000; deviceID = 1; return true; }
+      return false;
+    };
+    prodigyAppendContainerStorageFilesystems(disks, stat);
+    MachineHardwareProfile hardware = {};
+    hardware.disks = disks;
+    suite.expect(prodigyMachineHardwareContainerStorageMB(hardware) == 5'500'000,
+                 "container_storage_counts_each_filesystem_once");
+  }
+
+  {
     String command = {};
     prodigyBuildDiskInventoryLsblkCommand(command);
     suite.expect(prodigyStringContains(command, "lsblk -J -e7 -b"), "disk_inventory_lsblk_excludes_loop_devices");

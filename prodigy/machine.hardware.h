@@ -20,6 +20,7 @@
 #include <spawn.h>
 #include <string>
 #include <linux/if_packet.h>
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <thread>
@@ -30,6 +31,7 @@
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/child.process.signal.h>
 #include <prodigy/machine.hardware.types.h>
+#include <prodigy/neuron/container.storage.layout.h>
 #include <services/filesystem.h>
 #include <services/time.h>
 
@@ -2197,6 +2199,101 @@ static inline void prodigyAssignDiskMountPathsFromLsblkRows(const Vector<Prodigy
   }
 }
 
+// Block devices from lsblk rows. A zero-byte device (a BMC's virtual media
+// with nothing inserted) has no storage and is left out.
+static inline void prodigyBuildDisksFromLsblkRows(const Vector<ProdigyLsblkRow>& rows, Vector<MachineDiskHardwareProfile>& disks)
+{
+  disks.clear();
+  for (const ProdigyLsblkRow& row : rows)
+  {
+    if (row.type.equal("disk"_ctv) == false || row.sizeBytes == 0)
+    {
+      continue;
+    }
+
+    MachineDiskHardwareProfile disk = {};
+    disk.name.assign(row.name);
+    disk.path.assign(row.path);
+    disk.model.assign(row.model);
+    disk.serial.assign(row.serial);
+    disk.wwn.assign(row.wwn);
+    disk.kind = prodigyParseDiskKind(row);
+    disk.bus = prodigyParseDiskBus(row.transport, row.name);
+    disk.formFactor = prodigyParseDiskFormFactor(row);
+    disk.logicalSectorBytes = row.logicalSectorBytes;
+    disk.physicalSectorBytes = row.physicalSectorBytes;
+    disk.sizeMB = row.sizeBytes / (1024ULL * 1024ULL);
+    disk.mountPath.assign(row.mountPath);
+    disks.push_back(std::move(disk));
+  }
+
+  prodigyAssignDiskMountPathsFromLsblkRows(rows, disks);
+}
+
+// Container storage filesystems: the /containers store and each separate
+// data mount the Neuron would place container storage on, one entry per
+// filesystem. statFilesystem(path, sizeMB, deviceID) reads one.
+template <typename StatFilesystem>
+static inline void prodigyAppendContainerStorageFilesystems(Vector<MachineDiskHardwareProfile>& disks, StatFilesystem&& statFilesystem)
+{
+  Vector<String> dataMounts = {};
+  prodigyCollectUniqueContainerStorageMountPaths(disks, dataMounts);
+
+  Vector<uint64_t> devices = {};
+  auto append = [&](const String& path) -> void {
+    uint64_t sizeMB = 0;
+    uint64_t device = 0;
+    if (statFilesystem(path, sizeMB, device) == false || sizeMB == 0)
+    {
+      return;
+    }
+    for (uint64_t seen : devices)
+    {
+      if (seen == device)
+      {
+        return;
+      }
+    }
+    devices.push_back(device);
+
+    MachineDiskHardwareProfile filesystem = {};
+    filesystem.name.assign(path);
+    filesystem.path.assign(path);
+    filesystem.model.assign(prodigyContainerStorageFilesystemModel);
+    filesystem.mountPath.assign(path);
+    filesystem.sizeMB = sizeMB;
+    disks.push_back(std::move(filesystem));
+  };
+
+  append("/containers"_ctv);
+  for (const String& mountPath : dataMounts)
+  {
+    append(mountPath);
+  }
+}
+
+static inline bool prodigyStatContainerStorageFilesystem(const String& path, uint64_t& sizeMB, uint64_t& deviceID)
+{
+  sizeMB = 0;
+  deviceID = 0;
+  std::string nativePath(reinterpret_cast<const char *>(path.data()), path.size());
+  struct statvfs filesystem = {};
+  struct stat node = {};
+  if (::statvfs(nativePath.c_str(), &filesystem) != 0 || ::stat(nativePath.c_str(), &node) != 0)
+  {
+    return false;
+  }
+
+  sizeMB = (uint64_t(filesystem.f_blocks) * uint64_t(filesystem.f_frsize)) / (1024ULL * 1024ULL);
+  deviceID = uint64_t(node.st_dev);
+  return true;
+}
+
+static inline void prodigyAppendContainerStorageFilesystems(Vector<MachineDiskHardwareProfile>& disks)
+{
+  prodigyAppendContainerStorageFilesystems(disks, prodigyStatContainerStorageFilesystem);
+}
+
 static inline bool prodigyCollectDiskInventory(
     Vector<MachineDiskHardwareProfile>& disks,
     Vector<MachineToolCapture>& captures,
@@ -2223,36 +2320,15 @@ static inline bool prodigyCollectDiskInventory(
     return false;
   }
 
-  for (const ProdigyLsblkRow& row : rows)
+  prodigyBuildDisksFromLsblkRows(rows, disks);
+  for (MachineDiskHardwareProfile& disk : disks)
   {
-    if (row.type.equal("disk"_ctv) == false)
-    {
-      continue;
-    }
-
-    MachineDiskHardwareProfile disk = {};
-    disk.name.assign(row.name);
-    disk.path.assign(row.path);
-    disk.model.assign(row.model);
-    disk.serial.assign(row.serial);
-    disk.wwn.assign(row.wwn);
-    disk.kind = prodigyParseDiskKind(row);
-    disk.bus = prodigyParseDiskBus(row.transport, row.name);
-    disk.formFactor = prodigyParseDiskFormFactor(row);
-    disk.logicalSectorBytes = row.logicalSectorBytes;
-    disk.physicalSectorBytes = row.physicalSectorBytes;
-    disk.sizeMB = row.sizeBytes / (1024ULL * 1024ULL);
-    disk.mountPath.assign(row.mountPath);
-
     if (disk.bus == MachineDiskBus::pcie)
     {
-      prodigyPopulateDiskPcieLink(row.name, disk);
+      prodigyPopulateDiskPcieLink(disk.name, disk);
     }
-
-    disks.push_back(std::move(disk));
   }
 
-  prodigyAssignDiskMountPathsFromLsblkRows(rows, disks);
   return disks.size() > 0;
 }
 
@@ -2520,6 +2596,25 @@ static inline void prodigyCollectDiskBenchmarks(Vector<MachineDiskHardwareProfil
     if (disk.mountPath.size() == 0)
     {
       disk.benchmark.failure.assign("no writable mount path"_ctv);
+      continue;
+    }
+
+    const MachineDiskHardwareProfile *measured = nullptr;
+    for (const MachineDiskHardwareProfile& earlier : disks)
+    {
+      if (&earlier == &disk)
+      {
+        break;
+      }
+      if (earlier.mountPath.equals(disk.mountPath) && earlier.benchmark.failure.size() == 0)
+      {
+        measured = &earlier;
+      }
+    }
+    if (measured != nullptr)
+    {
+      // Every disk under one mount measures the same filesystem.
+      disk.benchmark = measured->benchmark;
       continue;
     }
 
@@ -4734,6 +4829,7 @@ static inline void prodigyCollectMachineHardwareProfile(MachineHardwareProfile& 
   prodigyCollectMemoryHardwareProfile(hardware.memory, hardware.cpu, options);
   bool haveDisks = prodigyCollectDiskInventory(hardware.disks, hardware.captures, options);
   prodigyAppendDevContainerStorageMountPaths(hardware.disks);
+  prodigyAppendContainerStorageFilesystems(hardware.disks);
   if (!networkProbe.valid()) prodigyCollectNicInventory(hardware.network, options);
   prodigyCollectGpuInventory(hardware.gpus, options);
   if (networkProbe.valid()) networkProbe.get();

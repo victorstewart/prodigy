@@ -732,6 +732,42 @@ static inline bool prodigyMachineInternetBenchmarkMeasured(const MachineInternet
   return benchmark.attempted && benchmark.failure.size() == 0 && benchmark.latencyMs > 0 && benchmark.downloadMbps > 0 && benchmark.uploadMbps > 0;
 }
 
+// A disk entry with this model describes a filesystem the Neuron can give
+// containers (the /containers store and each separate data mount), not a
+// block device. Its sizeMB is that filesystem's capacity.
+constexpr static char prodigyContainerStorageFilesystemModel[] = "prodigy container storage filesystem";
+
+static inline bool prodigyDiskIsContainerStorageFilesystem(const MachineDiskHardwareProfile& disk)
+{
+  return disk.model.size() == sizeof(prodigyContainerStorageFilesystemModel) - 1 &&
+         memcmp(disk.model.data(), prodigyContainerStorageFilesystemModel, sizeof(prodigyContainerStorageFilesystemModel) - 1) == 0;
+}
+
+// Storage a machine can give containers: the sum of its container storage
+// filesystems. RAID, ZFS and LVM members, and empty virtual media, are not
+// capacity. A Neuron that predates those entries reports block devices only;
+// fall back to their raw sum for it.
+static inline uint64_t prodigyMachineHardwareContainerStorageMB(const MachineHardwareProfile& hardware)
+{
+  uint64_t filesystemsMB = 0;
+  bool haveFilesystems = false;
+  uint64_t rawMB = 0;
+  for (const MachineDiskHardwareProfile& disk : hardware.disks)
+  {
+    if (prodigyDiskIsContainerStorageFilesystem(disk))
+    {
+      filesystemsMB += disk.sizeMB;
+      haveFilesystems = true;
+    }
+    else
+    {
+      rawMB += disk.sizeMB;
+    }
+  }
+
+  return haveFilesystems ? filesystemsMB : rawMB;
+}
+
 static inline bool prodigyMachineHardwareHasInternetAccess(const MachineHardwareProfile& hardware)
 {
   if (prodigyMachineInternetBenchmarkMeasured(hardware.network.internet))

@@ -1339,11 +1339,7 @@ static inline void prodigyApplyHardwareProfileToClusterMachine(ClusterMachine& m
   machine.totalLogicalCores = hardware.cpu.logicalCores;
   machine.totalMemoryMB = hardware.memory.totalMB;
 
-  uint64_t totalStorageMB = 0;
-  for (const MachineDiskHardwareProfile& disk : hardware.disks)
-  {
-    totalStorageMB += disk.sizeMB;
-  }
+  uint64_t totalStorageMB = prodigyMachineHardwareContainerStorageMB(hardware);
 
   if (totalStorageMB > UINT32_MAX)
   {
@@ -1442,11 +1438,7 @@ static inline void prodigyApplyHardwareProfileToMachine(
   machine.totalLogicalCores = hardware.cpu.logicalCores;
   machine.totalMemoryMB = hardware.memory.totalMB;
 
-  uint64_t totalStorageMB = 0;
-  for (const MachineDiskHardwareProfile& disk : hardware.disks)
-  {
-    totalStorageMB += disk.sizeMB;
-  }
+  uint64_t totalStorageMB = prodigyMachineHardwareContainerStorageMB(hardware);
 
   if (totalStorageMB > UINT32_MAX)
   {
