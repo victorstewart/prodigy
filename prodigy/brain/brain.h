@@ -33706,6 +33706,7 @@ public:
           runBrainPeerHeartbeatTick();
           reconcilePendingAdmittedUpdateObservationRenewal();
           expireContainerLogRequests();
+          expireUnconfirmedContainerLaunches(Time::now<TimeResolution::ms>());
           brainPeerHeartbeatTicker.setTimeoutMs(brainPeerHeartbeatIntervalMs);
           Ring::queueTimeout(&brainPeerHeartbeatTicker);
           break;
@@ -45080,6 +45081,168 @@ public:
     noteMasterAuthorityRuntimeStateChanged();
   }
 
+  // Only a Neuron registered at this Brain's binary version on its live
+  // stream understands NeuronTopic::containerLaunched (the same rule
+  // neuronsBehindBinaryVersion applies to in-place rollouts).
+  bool neuronConfirmsContainerLaunches(const Machine *machine) const
+  {
+    return machine != nullptr && neuronControlStreamActive(machine) &&
+           machine->neuron.reportedBinaryVersionIOGeneration == machine->neuron.ioGeneration &&
+           machine->neuron.reportedBinaryVersion >= ProdigyBinaryVersion;
+  }
+
+  void requestContainerLaunchConfirmation(ContainerView *container) override
+  {
+    if (container == nullptr)
+    {
+      return;
+    }
+    Machine *machine = container->machine;
+    if (neuronConfirmsContainerLaunches(machine) == false)
+    {
+      // An older Neuron cannot confirm a start; never fail it for silence.
+      container->launchConfirmationDeadlineMs = 0;
+      return;
+    }
+    machine->queueSend(NeuronTopic::containerLaunched, container->uuid);
+    container->launchConfirmationIOGeneration = machine->neuron.ioGeneration;
+    container->launchConfirmationDeadlineMs =
+        Time::now<TimeResolution::ms>() + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs);
+  }
+
+  // The Neuron confirmed the start, reported health or readiness, or
+  // reported the launch's failure: the start deadline no longer applies.
+  void noteContainerLaunchSettled(uint128_t containerUUID, const NeuronView *neuron)
+  {
+    auto it = containers.find(containerUUID);
+    if (it == containers.end() || it->second == nullptr)
+    {
+      return;
+    }
+    ContainerView *container = it->second;
+    if (neuron != nullptr && (container->machine == nullptr || &container->machine->neuron != neuron))
+    {
+      return;
+    }
+    container->launchConfirmationDeadlineMs = 0;
+  }
+
+  // Bounds Brain's belief that a container is launching or running when its
+  // Neuron never confirmed the start. A request that belonged to an older
+  // stream is asked again on the live one; a Neuron that cannot confirm is
+  // never judged. An expired launch is killed on its Neuron (fencing a late
+  // start of the UUID) and becomes a named failure: a task attempt fails per
+  // its retry policy, any other container through containerFailed.
+  void expireUnconfirmedContainerLaunches(int64_t nowMs)
+  {
+    if (weAreMaster == false)
+    {
+      return;
+    }
+    Vector<uint128_t> expired = {};
+    for (const auto& [uuid, container] : containers)
+    {
+      if (container == nullptr || container->launchConfirmationDeadlineMs == 0 ||
+          nowMs < container->launchConfirmationDeadlineMs)
+      {
+        continue;
+      }
+      Machine *machine = container->machine;
+      if (machine == nullptr)
+      {
+        container->launchConfirmationDeadlineMs = 0;
+        continue;
+      }
+      if (neuronControlStreamActive(machine) == false)
+      {
+        // Machine-loss handling owns a Neuron that is gone; the request is
+        // repeated once its replacement stream is live.
+        container->launchConfirmationDeadlineMs = nowMs + int64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs);
+        continue;
+      }
+      if (machine->neuron.ioGeneration != container->launchConfirmationIOGeneration)
+      {
+        requestContainerLaunchConfirmation(container);
+        continue;
+      }
+      expired.push_back(uuid);
+    }
+    for (uint128_t uuid : expired)
+    {
+      failUnconfirmedContainerLaunch(uuid, nowMs);
+    }
+  }
+
+  void failUnconfirmedContainerLaunch(uint128_t containerUUID, int64_t nowMs)
+  {
+    auto it = containers.find(containerUUID);
+    if (it == containers.end() || it->second == nullptr)
+    {
+      return;
+    }
+    ContainerView *container = it->second;
+    container->launchConfirmationDeadlineMs = 0;
+    container->launchConfirmationExpired = true;
+    String report = {};
+    report.snprintf<"container launch was not confirmed by its neuron within {itoa} ms"_ctv>(
+        uint64_t(prodigyBrainContainerLaunchConfirmationTimeoutMs));
+    std::fprintf(stderr, "brain container launch unconfirmed uuid=%llu deploymentID=%llu machinePrivate4=%u timeoutMs=%u\n",
+                 (unsigned long long)containerUUID,
+                 (unsigned long long)container->deploymentID,
+                 container->machine ? unsigned(container->machine->private4) : 0u,
+                 unsigned(prodigyBrainContainerLaunchConfirmationTimeoutMs));
+    std::fflush(stderr);
+    if (container->machine != nullptr)
+    {
+      container->machine->queueSend(NeuronTopic::killContainer, containerUUID);
+    }
+
+    ApplicationDeployment *deployment = nullptr;
+    if (auto deploymentIt = deployments.find(container->deploymentID); deploymentIt != deployments.end())
+    {
+      deployment = deploymentIt->second;
+    }
+    if (deployment == nullptr)
+    {
+      return;
+    }
+    if (deployment->plan.config.type == ApplicationType::task && container->taskAttemptNumber > 0)
+    {
+      TaskTermination termination = {};
+      termination.kind = TaskTerminationKind::startupFailed;
+      termination.observedAtMs = nowMs;
+      termination.summary = report;
+      noteTaskAttemptTerminal(deployment, container, termination);
+      return;
+    }
+    Machine *machine = container->machine;
+    deployment->containerFailed(container, nowMs, 0, report, false);
+    if (machine != nullptr)
+    {
+      isMachineDrained(machine);
+    }
+  }
+
+  // A Neuron reported a task container through the generic failure path
+  // (a launch or restore failure). The task's attempt record, not the
+  // deployment's crash accounting, owns that outcome.
+  static TaskTermination taskTerminationForContainerFailure(int64_t approxTimeMs, int signal, const String& report)
+  {
+    TaskTermination termination = {};
+    termination.kind = signal != 0 ? TaskTerminationKind::signaled : TaskTerminationKind::startupFailed;
+    termination.signal = signal;
+    termination.observedAtMs = approxTimeMs > 0 ? approxTimeMs : Time::now<TimeResolution::ms>();
+    if (report.size() > 0)
+    {
+      termination.summary = report;
+    }
+    else
+    {
+      termination.summary.assign("container failed without a report"_ctv);
+    }
+    return termination;
+  }
+
   void noteTaskAttemptTerminal(ApplicationDeployment *deployment, ContainerView *container, const TaskTermination& termination) override
   {
     if (deployment == nullptr || container == nullptr)
@@ -55680,6 +55843,7 @@ public:
 
           uint128_t containerUUID;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          noteContainerLaunchSettled(containerUUID, neuron);
 #if PRODIGY_DEBUG
           basics_log("brain neuronHandler containerHealthy private4=%u uuid=%llu master=%d tracked=%llu\n",
                      unsigned(neuron->machine ? neuron->machine->private4 : 0u),
@@ -55691,10 +55855,20 @@ public:
 
           break;
         }
+      case NeuronTopic::containerLaunched:
+        {
+          // containerUUID(16): the process of a container this Brain spun
+          // and asked about has started on that Neuron.
+          uint128_t containerUUID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          noteContainerLaunchSettled(containerUUID, neuron);
+          break;
+        }
       case NeuronTopic::containerRuntimeReady:
         {
           uint128_t containerUUID = 0;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          noteContainerLaunchSettled(containerUUID, neuron);
           if (privateRetainedUpgradeScope() && args == terminal && neuron->machine && !neuron->machine->isThisMachine &&
               prodigyIsSHA256HexDigest(neuron->verifiedInstalledBundleSHA256) &&
               workerBundleControlCurrent(neuron->machine, neuron->verifiedInstalledBundleSHA256))
@@ -56112,7 +56286,7 @@ public:
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
 
           if (auto current = containers.find(containerUUID); current != containers.end() &&
-              current->second && current->second->replacementTCPDrain) break;
+              current->second && (current->second->replacementTCPDrain || current->second->launchConfirmationExpired)) break;
           if (containerRuntimeStateRetired(masterAuthorityRuntimeState, containerUUID))
           {
             // Journaled sources complete only from the durable authority
@@ -56138,6 +56312,7 @@ public:
           {
             break;
           }
+          noteContainerLaunchSettled(containerUUID, neuron);
 
           auto containerIt = containers.find(containerUUID);
           if (containerIt == containers.end() || containerIt->second == nullptr)
@@ -56246,6 +56421,7 @@ public:
 
           bool restarted;
           Message::extractArg<ArgumentNature::fixed>(args, restarted);
+          noteContainerLaunchSettled(containerUUID, neuron);
 
           if (noteMothershipTunnelProviderInstanceFailed(containerUUID, report, restarted))
           {
@@ -56287,6 +56463,18 @@ public:
 
             if (deployment == nullptr)
             {
+              break;
+            }
+
+            if (deployment->plan.config.type == ApplicationType::task && container->taskAttemptNumber > 0)
+            {
+              // A task launch or restore failure reaches Brain here; it is a
+              // failed attempt under the task's retry policy, never a crash
+              // that leaves the attempt "running".
+              if (restarted == false && deployment->plan.config.deploymentID() == container->deploymentID)
+              {
+                noteTaskAttemptTerminal(deployment, container, taskTerminationForContainerFailure(approxTimeMs, signal, report));
+              }
               break;
             }
 

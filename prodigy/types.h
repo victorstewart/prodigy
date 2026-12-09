@@ -4482,6 +4482,45 @@ static inline bool taskExecutionCommitAttempt(TaskExecutionRecord& record, const
   return true;
 }
 
+// The taskReport suffix naming why the task ended: the deciding attempt's
+// termination kind and summary (` termination=<kind> reason="<summary>"`).
+// The final attempt decides a terminal task; otherwise the latest failed,
+// lost or cancelled attempt explains a retry. Empty when neither exists.
+static inline String prodigyTaskExecutionReportOutcome(const TaskExecutionRecord& record)
+{
+  String outcome = {};
+  const TaskAttemptRecord *attempt = record.hasFinalAttempt ? &record.finalAttempt
+                                     : (record.hasLatestNonSuccessAttempt ? &record.latestNonSuccessAttempt : nullptr);
+  if (attempt == nullptr)
+  {
+    return outcome;
+  }
+  // One printable line: the summary can carry a crash report.
+  String reason = {};
+  const String& summary = attempt->termination.summary;
+  for (uint64_t index = 0; index < summary.size() && index < 512; ++index)
+  {
+    char c = char(summary[index]);
+    if (c == '\0')
+    {
+      break;
+    }
+    if (c == '"')
+    {
+      c = '\'';
+    }
+    else if (c < 32 || c > 126)
+    {
+      c = ' ';
+    }
+    reason.append(c);
+  }
+  String kind = {};
+  kind.assign(prodigyTaskTerminationKindName(attempt->termination.kind));
+  outcome.snprintf<" termination={} reason=\"{}\""_ctv>(kind, reason);
+  return outcome;
+}
+
 // Value 2 was the retired cross-cluster global single writer. It stays
 // reserved (never reuse); a plan carrying it fails to decode.
 enum class StatefulWriterMode : uint8_t {

@@ -819,7 +819,18 @@ protected:
 
   bool persistTaskAttemptJournalRecord(TaskAttemptJournalRecord& record, String *failureReport = nullptr)
   {
-    (void)Filesystem::createDirectoryAt(-1, taskAttemptJournalRoot(), 0755);
+    // A fresh machine need not have /var/lib/prodigy yet: create the whole
+    // journal path and name the failure rather than letting the write fail
+    // later with a bare ENOENT.
+    String directoryFailure = {};
+    if (ContainerStore::ensureDirectoryTree(taskAttemptJournalRoot(), 0755, &directoryFailure) == false)
+    {
+      if (failureReport)
+      {
+        failureReport->snprintf<"task attempt journal directory unavailable: {}"_ctv>(directoryFailure);
+      }
+      return false;
+    }
     String payload = {};
     BitseryEngine::serialize(payload, record);
     return ContainerStore::atomicWriteRuntimeFile(taskAttemptJournalPath(record.deploymentID, record.attemptNumber), payload, failureReport);
@@ -1002,17 +1013,21 @@ protected:
     record.termination = termination;
 
     String failure = {};
-    if (persistTaskAttemptJournalRecord(record, &failure) == false)
+    const bool durable = persistTaskAttemptJournalRecord(record, &failure);
+    if (durable == false)
     {
       basics_log("task terminal journal persist failed deploymentID=%llu attempt=%u reason=%s\n",
                  (unsigned long long)record.deploymentID,
                  unsigned(record.attemptNumber),
                  failure.c_str());
-      return false;
     }
 
+    // The journal only makes the outcome survive a Neuron restart. A failed
+    // write must not also withhold it from Brain: the attempt would stay
+    // "running" there forever. The in-memory terminal record still replays
+    // on every Brain reconnect until Brain acknowledges it.
     reportTaskAttemptTerminal(record.deploymentID, record.attemptNumber, record.containerUUID, record.termination);
-    return true;
+    return durable;
   }
 
   void acknowledgeTaskAttemptTerminal(uint64_t deploymentID, uint32_t attemptNumber)
@@ -1112,9 +1127,41 @@ protected:
     return false;
   }
 
+  // The process restart itself. Tests substitute it to exercise the failure
+  // report without starting a real process.
+  virtual bool restartContainerProcess(Container *container, String *restartFailure)
+  {
+    return ContainerManager::restartContainer(container, restartFailure);
+  }
+
+  // Brain was told restarted=true when the process failed. A restart that
+  // cannot start the process again tears the container down, so Brain must
+  // hear a named terminal failure or it keeps the replica forever.
+  bool restartFailedContainerOrReport(Container *container)
+  {
+    if (container == nullptr)
+    {
+      return false;
+    }
+    // The failed restart can free the container: keep its identity first.
+    const uint128_t containerUUID = container->plan.uuid;
+    String restartFailure = {};
+    if (restartContainerProcess(container, &restartFailure))
+    {
+      return true;
+    }
+    if (restartFailure.size() > 0)
+    {
+      basics_log("neuron container restart failed uuid=%llu reason=%s\n",
+                 (unsigned long long)containerUUID, restartFailure.c_str());
+      reportContainerFailed(containerUUID, Time::now<TimeResolution::ms>(), 0, restartFailure, false);
+    }
+    return false;
+  }
+
   virtual bool resumeFailedContainerRestart(Container *container)
   {
-    return retireContainerControlBeforeRestart(container) || ContainerManager::restartContainer(container);
+    return retireContainerControlBeforeRestart(container) || restartFailedContainerOrReport(container);
   }
 
   void scheduleFailedContainerRestart(Container *container, int64_t failureTimeMs)
@@ -5512,8 +5559,15 @@ public:
       return false;
     }
 
-    std::error_code createLogDirError = {};
-    std::filesystem::create_directories("/var/log/prodigy", createLogDirError);
+    String createLogDirFailure = {};
+    if (prodigyEnsureDirectoryTree(String("/var/log/prodigy"_ctv), 0755, &createLogDirFailure) == false)
+    {
+      if (failure)
+      {
+        failure->snprintf<"OS update log directory unavailable: {}"_ctv>(createLogDirFailure);
+      }
+      return false;
+    }
 
     String command = {};
     command.assign(updateCommandText);
@@ -8049,10 +8103,10 @@ protected:
     Container *container = operation.container.release();
     if (container == nullptr) return false;
     container->assignNeuronListenerPath();
-    if (container->neuronListenerPath.size() == 0) { String empty = {}; reportContainerFailed(container->plan.uuid, 0, 0, empty, false); ContainerManager::destroyContainer(container); return false; }
+    if (container->neuronListenerPath.size() == 0) { const String report = "restored container has no neuron listener path"_ctv; reportContainerFailed(container->plan.uuid, 0, 0, report, false); ContainerManager::destroyContainer(container); return false; }
     container->setSocketPath(container->neuronListenerPath.c_str());
     // `pushContainer` remains the sole publication owner.
-    pushContainer(container); noteTaskAttemptRunning(container->plan); queueRestoredStateUploadContainerWaitid(container);
+    pushContainer(container); noteTaskAttemptRunning(container->plan); noteContainerLaunched(containerUUID); queueRestoredStateUploadContainerWaitid(container);
     if (container->exposesNeuronSocket()) Ring::queueConnect(container);
     operation.settled = true;
     if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending() && epoch == stateUploadRestoreEpoch)
@@ -9149,13 +9203,14 @@ public:
               container->assignNeuronListenerPath();
               if (container->neuronListenerPath.size() == 0)
               {
-                String empty;
-                reportContainerFailed(container->plan.uuid, 0, 0, empty, false);
+                const String report = "restored container has no neuron listener path"_ctv;
+                reportContainerFailed(container->plan.uuid, 0, 0, report, false);
                 continue;
               }
               container->setSocketPath(container->neuronListenerPath.c_str());
               pushContainer(container);
               noteTaskAttemptRunning(container->plan);
+              noteContainerLaunched(container->plan.uuid);
               ContainerManager::queueContainerWaitid(container);
               Ring::queueConnect(container);
             }
@@ -9189,6 +9244,7 @@ public:
 
                 bool restarted = false;
                 uint128_t restoredUUID = container->plan.uuid;
+                String restartFailure = {};
                 if (container->plan.restartOnFailure)
                 {
                   // This wrapper was reconstructed from state upload, but its
@@ -9200,7 +9256,7 @@ public:
                     close(container->cgroup);
                     container->cgroup = -1;
                   }
-                  restarted = ContainerManager::restartContainer(container);
+                  restarted = ContainerManager::restartContainer(container, &restartFailure);
                 }
                 else
                 {
@@ -9220,8 +9276,11 @@ public:
                     break;
                   }
                 }
-                String empty;
-                reportContainerFailed(restoredUUID, 0, 0, empty, restarted);
+                if (restarted == false && restartFailure.size() == 0)
+                {
+                  restartFailure.assign("container process missing during neuron restore"_ctv);
+                }
+                reportContainerFailed(restoredUUID, 0, 0, restartFailure, restarted);
               }
             }
             }
@@ -9550,6 +9609,14 @@ public:
 
           break;
         }
+      case NeuronTopic::containerLaunched:
+        {
+          // containerUUID(16): confirm this spun container's process started.
+          uint128_t containerUUID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          requestContainerLaunchConfirmation(containerUUID);
+          break;
+        }
       case NeuronTopic::taskAttemptTerminalAck:
         {
           uint64_t deploymentID = 0;
@@ -9722,6 +9789,7 @@ public:
           uint128_t containerUUID;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
 
+          forgetContainerLaunchConfirmation(containerUUID);
           // Kill is terminal for this UUID. It can overtake a queued spin whose
           // coroutine has not claimed the pending-launch map yet.
           if (retireContainerLaunch(containerUUID) == false)
@@ -11062,7 +11130,7 @@ public:
         if (container->pendingDestroy == false && container->killedOnPurpose == false &&
             container->restartTimer == nullptr)
         {
-          ContainerManager::restartContainer(container);
+          (void)restartFailedContainerOrReport(container);
         }
         return;
       }
@@ -11388,6 +11456,40 @@ public:
     if (streamIsActive(brain))
     {
       Ring::queueSend(brain);
+    }
+  }
+
+  void reportContainerLaunched(uint128_t containerUUID) override
+  {
+    if (brain == nullptr)
+    {
+      return;
+    }
+    Message::construct(brain->wBuffer, NeuronTopic::containerLaunched, containerUUID);
+    if (streamIsActive(brain))
+    {
+      Ring::queueSend(brain);
+    }
+  }
+
+  // Brain -> Neuron NeuronTopic::containerLaunched: answer now when the
+  // process already runs, or when the pending launch starts it. A UUID with
+  // neither has no launch here; Brain's own start deadline names that.
+  void requestContainerLaunchConfirmation(uint128_t containerUUID)
+  {
+    if (containerUUID == 0)
+    {
+      return;
+    }
+    if (auto it = containers.find(containerUUID);
+        it != containers.end() && it->second != nullptr && it->second->pendingDestroy == false)
+    {
+      reportContainerLaunched(containerUUID);
+      return;
+    }
+    if (isPendingContainerLaunch(containerUUID) && isContainerLaunchRetired(containerUUID) == false)
+    {
+      containerLaunchConfirmationRequests.insert(containerUUID);
     }
   }
 

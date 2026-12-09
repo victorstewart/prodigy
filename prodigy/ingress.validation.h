@@ -985,6 +985,12 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         }
         return (cursor == terminal);
       }
+    case NeuronTopic::containerLaunched:
+      {
+        // containerUUID(16): the spun container's process started.
+        uint128_t containerUUID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && cursor == terminal;
+      }
     case NeuronTopic::updateContainerInPlace:
       {
         // containerUUID(16) deploymentID(8) result(1) report{4}
@@ -1422,6 +1428,12 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
           return false;
         }
         return (cursor == terminal);
+      }
+    case NeuronTopic::containerLaunched:
+      {
+        // containerUUID(16): Brain asks for the launch confirmation.
+        uint128_t containerUUID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && cursor == terminal;
       }
     case NeuronTopic::updateContainerInPlace:
       {

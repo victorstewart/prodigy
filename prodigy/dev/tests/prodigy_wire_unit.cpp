@@ -1027,6 +1027,28 @@ struct InPlaceFakeSteps {
   }
 };
 
+// Brain asks a same-version Neuron to confirm a spun container's start;
+// the Neuron answers with the same one-UUID frame. Both directions reject a
+// missing identity or trailing bytes.
+static void testContainerLaunchedWire(TestSuite& suite)
+{
+  using namespace ProdigyIngressValidation;
+  static_assert(uint16_t(NeuronTopic::containerLaunched) == 85); // 82 statefulMemberRetired; 83, 84 claimed
+  String frame;
+  auto validate = [&](bool toBrain, uint128_t uuid, bool trailing) {
+    frame.clear();
+    if (trailing) Message::construct(frame, NeuronTopic::containerLaunched, uuid, uint8_t(1));
+    else Message::construct(frame, NeuronTopic::containerLaunched, uuid);
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return toBrain ? validateNeuronPayloadForBrain(message->topic, message->args, message->terminal())
+                   : validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+  };
+  suite.expect(validate(true, 7, false) && validate(false, 7, false), "container_launched_wire_names_one_container");
+  suite.expect(!validate(true, 0, false) && !validate(false, 0, false) &&
+                   !validate(true, 7, true) && !validate(false, 7, true),
+               "container_launched_wire_rejects_missing_identity_or_trailing_bytes");
+}
+
 static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
 {
   using namespace ProdigyIngressValidation;
@@ -1396,6 +1418,7 @@ int main(int argc, char **argv)
   testStatefulMemberRetirementWire(suite);
   testWorkerBundleTransitionWire(suite);
   testContainerInPlaceUpdateWireAndSequencing(suite);
+  testContainerLaunchedWire(suite);
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);

@@ -23,7 +23,11 @@ static inline int spawn_with_logs(const char *path,
   posix_spawn_file_actions_t fa;
   posix_spawn_file_actions_init(&fa);
 
-  ensure_dirs(p);
+  if (ensure_dirs(p) != 0)
+  {
+    posix_spawn_file_actions_destroy(&fa);
+    return -1;
+  }
   int rc = setup_posix_spawn_stdio(&fa, p.stdoutPath, p.stderrPath);
   if (rc != 0)
   {

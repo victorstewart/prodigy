@@ -257,6 +257,32 @@ public:
     return terminalContainerLaunchUUIDs.contains(uuid);
   }
 
+  // NeuronTopic::containerLaunched. A Brain at this Neuron's binary version
+  // asks, after each spin, to hear when that container's process started.
+  // A request that arrives while the launch is still pending is answered by
+  // the launch itself; a failed launch answers through its failure report.
+  // Requests belong to one Brain control generation: a new stream re-asks.
+  bytell_hash_set<uint128_t> containerLaunchConfirmationRequests;
+
+  virtual void reportContainerLaunched(uint128_t containerUUID)
+  {
+    (void)containerUUID;
+  }
+
+  // The container's process is running: answer a pending request.
+  void noteContainerLaunched(uint128_t containerUUID)
+  {
+    if (containerLaunchConfirmationRequests.erase(containerUUID) > 0)
+    {
+      reportContainerLaunched(containerUUID);
+    }
+  }
+
+  void forgetContainerLaunchConfirmation(uint128_t containerUUID)
+  {
+    containerLaunchConfirmationRequests.erase(containerUUID);
+  }
+
   void resetContainerLaunchControlGeneration(bool preservePendingLaunches = false)
   {
     containerLaunchControlGeneration += 1;
@@ -264,6 +290,7 @@ public:
     {
       containerLaunchControlGeneration = 1;
     }
+    containerLaunchConfirmationRequests.clear();
     if (preservePendingLaunches == false)
     {
       pendingContainerLaunchPlans.clear();

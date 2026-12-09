@@ -2,6 +2,7 @@
 
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/container.contract.h>
+#include <prodigy/directory.tree.h>
 
 #include <cerrno>
 #include <charconv>
@@ -124,7 +125,10 @@ private:
       return false;
     }
 
-    (void)Filesystem::createDirectoryAt(-1, parentPath, 0755);
+    if (ensureDirectoryTree(parentPath, 0755, failureReport) == false)
+    {
+      return false;
+    }
 
     String tempPath = {};
     tempPath.assign(parentPath);
@@ -531,6 +535,13 @@ private:
   }
 
 public:
+
+  // Every state directory is created with all of its ancestors and a named
+  // failure; see prodigyEnsureDirectoryTree.
+  static bool ensureDirectoryTree(const String& path, mode_t mode, String *failureReport = nullptr)
+  {
+    return prodigyEnsureDirectoryTree(path, mode, failureReport);
+  }
 
   struct PreparedAppArtifact {
     uint64_t deploymentID = 0;

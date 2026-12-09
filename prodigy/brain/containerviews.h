@@ -61,6 +61,16 @@ public:
 
   DeploymentWork *plannedWork = nullptr;
   uint64_t destructionWaiterDeploymentID = 0;
+  // Brain asked this container's Neuron (registered at Brain's binary
+  // version) to confirm the launch on stream incarnation
+  // launchConfirmationIOGeneration. Zero once the Neuron confirmed or
+  // reported the launch, or when it was never asked. Brain-local only.
+  int64_t launchConfirmationDeadlineMs = 0;
+  uint64_t launchConfirmationIOGeneration = 0;
+  // The start deadline expired and Brain killed the UUID on its Neuron. The
+  // kill echo must not tear down a task view whose terminal commit is still
+  // in flight.
+  bool launchConfirmationExpired = false;
   bool suppressStartupPairingNotifications = false;
   bool runtimeReady = false;
   // A same-container binary update was sent and its Neuron receipt has not

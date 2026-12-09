@@ -829,6 +829,13 @@ public:
     (void)container;
     (void)termination;
   }
+  // Called right after a spinContainer frame is queued: ask the Neuron to
+  // confirm the process start and bound the wait (Brain::
+  // expireUnconfirmedContainerLaunches).
+  virtual void requestContainerLaunchConfirmation(ContainerView *container)
+  {
+    (void)container;
+  }
   virtual bool deploymentApiCredentialsAvailableForLaunch(const DeploymentPlan& deploymentPlan, String *failure = nullptr) const
   {
     (void)deploymentPlan;

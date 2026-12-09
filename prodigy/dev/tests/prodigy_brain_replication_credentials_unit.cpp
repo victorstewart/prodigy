@@ -1476,6 +1476,20 @@ public:
     return true;
   }
 
+  bool failRestartProcessForTest = false;
+  String restartProcessFailureForTest = {};
+  bool restartContainerProcess(Container *container, String *restartFailure) override
+  {
+    if (!failRestartProcessForTest) return Neuron::restartContainerProcess(container, restartFailure);
+    if (restartFailure) restartFailure->assign(restartProcessFailureForTest);
+    return false;
+  }
+
+  bool restartFailedContainerOrReportForTest(Container *container)
+  {
+    return restartFailedContainerOrReport(container);
+  }
+
   NoopNeuronIaaS localIaaS;
   bool failAcceptedBrainTransportTLSForTest = false;
   bool liveContainerInventoryCompleteForTest = true;
@@ -42431,6 +42445,7 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/prodigy_brain_async_core_tests.h>
 #include <prodigy/dev/tests/async_retirement_tests.h>
 #include <prodigy/dev/tests/async_task_tests.h>
+#include <prodigy/dev/tests/launch_failure_tests.h>
 #include <prodigy/dev/tests/async_cleanup_tests.h>
 #include <prodigy/dev/tests/async_add_machines_tests.h>
 #include <prodigy/dev/tests/async_add_machines_recovery_tests.h>
@@ -46734,6 +46749,12 @@ int main(void)
     runAsyncTaskTests(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "launch-failure") == 0)
+  {
+    runLaunchFailureTests(suite);
+    dprintf(STDERR_FILENO, "launch-failure passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-tls") == 0)
   {
     testAsyncTlsLifecyclePersistenceGate(suite);
@@ -47661,6 +47682,7 @@ int main(void)
   testBrainNeuronStateUploadHealthyContainerClearsWaiters(suite);
   testCanaryRollbackPersistsTerminalApplicationReport(suite);
   testDeployingContainerFailureFailsDeployment(suite);
+  runLaunchFailureTests(suite);
   testSpinApplicationRejectsMaterializedFailedPredecessor(suite);
   testBoundedOperatorDeploymentCancellation(suite);
   testMaterializedStatefulRecoveryAdmission(suite);

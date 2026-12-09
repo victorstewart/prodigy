@@ -22952,12 +22952,13 @@ LOCAL_RUNTIME
           {
             TaskExecutionRecord record = {};
             if (BitseryEngine::deserializeSafe(responseMessage, record))
-              basics_log("taskReport found=1 deploymentID=%llu policy=%s state=%s attempt=%u started=%u succeeded=%u failed=%u lost=%u cancelled=%u completedAtMs=%lld expiresAtMs=%lld resultBytes=%u\n",
+              basics_log("taskReport found=1 deploymentID=%llu policy=%s state=%s attempt=%u started=%u succeeded=%u failed=%u lost=%u cancelled=%u completedAtMs=%lld expiresAtMs=%lld resultBytes=%u%s\n",
                          (unsigned long long)record.executionID, prodigyTaskExecutionPolicyName(record.policy),
                          prodigyTaskExecutionStateName(record.state), unsigned(record.currentAttemptNumber),
                          unsigned(record.attemptsStarted), unsigned(record.attemptsSucceeded), unsigned(record.attemptsFailed),
                          unsigned(record.attemptsLost), unsigned(record.attemptsCancelled), (long long)record.completedAtMs,
-                         (long long)record.expiresAtMs, unsigned(record.hasFinalAttempt ? record.finalAttempt.termination.result.size() : 0u));
+                         (long long)record.expiresAtMs, unsigned(record.hasFinalAttempt ? record.finalAttempt.termination.result.size() : 0u),
+                         prodigyTaskExecutionReportOutcome(record).c_str());
           }
           result.state = DeploymentDispatchState::finished;
           socket.close();
@@ -26114,7 +26115,7 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    basics_log("taskReport found=1 deploymentID=%llu policy=%s state=%s attempt=%u started=%u succeeded=%u failed=%u lost=%u cancelled=%u completedAtMs=%lld expiresAtMs=%lld resultBytes=%u\n",
+    basics_log("taskReport found=1 deploymentID=%llu policy=%s state=%s attempt=%u started=%u succeeded=%u failed=%u lost=%u cancelled=%u completedAtMs=%lld expiresAtMs=%lld resultBytes=%u%s\n",
                (unsigned long long)record.executionID,
                prodigyTaskExecutionPolicyName(record.policy),
                prodigyTaskExecutionStateName(record.state),
@@ -26126,7 +26127,8 @@ LOCAL_RUNTIME
                unsigned(record.attemptsCancelled),
                (long long)record.completedAtMs,
                (long long)record.expiresAtMs,
-               unsigned(record.hasFinalAttempt ? record.finalAttempt.termination.result.size() : 0u));
+               unsigned(record.hasFinalAttempt ? record.finalAttempt.termination.result.size() : 0u),
+               prodigyTaskExecutionReportOutcome(record).c_str());
   }
 
   void runContainerLogs(int argc, char *argv[])

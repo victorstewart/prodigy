@@ -37,6 +37,10 @@ cat > "${work}/stub/ip" <<'EOF'
 workspace=/var/lib/prodigy-test-clusters/prodigy-vdc-0x1
 [[ -e /var/lib/machine-var-lib.marker && -e /root/machine-root.marker && -d /containers/store &&
    -d /mnt/prodigy-vdc-workspace/machines/1 && -d "${workspace}/machines/1/root" ]] || exit 3
+# Production prodigy.service creates /var/lib/prodigy 0700 before start; the
+# fake machine must match it (task-attempt journals live beneath it).
+[[ -d /var/lib/prodigy && "$(stat -c %a /var/lib/prodigy)" == 700 &&
+   -d "${workspace}/machines/1/var/lib/prodigy" ]] || { echo MISSING_VAR_LIB_PRODIGY; exit 4; }
 echo RUN_MACHINE_REACHED_RUNTIME
 EOF
 cat > "${work}/stub/case.sh" <<'EOF'

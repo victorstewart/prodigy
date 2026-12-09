@@ -71,6 +71,10 @@ run_machine()
    mkdir -p "${workspace}"
    mount --bind /mnt/prodigy-vdc-workspace "${workspace}"
    [[ "${machine_root}/var/lib" -ef /var/lib ]]
+   # Production prodigy.service runs `install -d -m 0700 /var/lib/prodigy`
+   # before every start (ExecStartPre, prodigy/remote.bootstrap.h). This fake
+   # machine execs Prodigy directly, so make the same directory here.
+   install -d -m 0700 /var/lib/prodigy
    mount --bind "${machine_root}/root" /root
    mount --bind "${containers_root}" /containers
    mkdir -p /containers/store

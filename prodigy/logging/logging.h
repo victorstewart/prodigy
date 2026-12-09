@@ -11,6 +11,7 @@
 
 #include <base/includes.h>
 #include <services/filesystem.h>
+#include <prodigy/directory.tree.h>
 
 #include <fcntl.h>
 #include <spawn.h>
@@ -79,17 +80,16 @@ static inline ContainerLogPaths paths_for(uint16_t appID, const uint128_t& uuid)
   return p;
 }
 
-static inline int ensure_dirs(const ContainerLogPaths& p)
+// Creates the base and perf directories with every missing ancestor (the
+// per-application level included). Returns -1 with a named failure when any
+// component cannot be created.
+static inline int ensure_dirs(const ContainerLogPaths& p, String *failure = nullptr)
 {
-  // Best-effort mkdir -p style
-  // /var/log
-  Filesystem::createDirectoryAt(-1, "/var/log"_ctv, 0755);
-  Filesystem::createDirectoryAt(-1, "/var/log/prodigy"_ctv, 0755);
-  Filesystem::createDirectoryAt(-1, "/var/log/prodigy/containers"_ctv, 0755);
-
-  // Ensure base and perf dirs exist
-  Filesystem::createDirectoryAt(-1, p.baseDir, 0755);
-  Filesystem::createDirectoryAt(-1, p.perfDir, 0755);
+  if (prodigyEnsureDirectoryTree(p.baseDir, 0755, failure) == false ||
+      prodigyEnsureDirectoryTree(p.perfDir, 0755, failure) == false)
+  {
+    return -1;
+  }
   return 0;
 }
 
@@ -368,9 +368,11 @@ static inline int zstd_compress_file(const String& srcPath, const String& destPa
 // Returns empty String on failure.
 static inline String make_crash_bundle(const ContainerLogPaths& p, int64_t crashTimeMs)
 {
-  ensure_dirs(p);
   String outDir = crash_bundle_dir(p, crashTimeMs);
-  Filesystem::createDirectoryAt(-1, outDir, 0755);
+  if (ensure_dirs(p) != 0 || prodigyEnsureDirectoryTree(outDir, 0755) == false)
+  {
+    return String();
+  }
 
   String soGz, seGz;
   soGz.snprintf<"{}/stdout.log.zst"_ctv>(outDir);

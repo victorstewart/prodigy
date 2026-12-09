@@ -15301,6 +15301,9 @@ public:
       {
         if (neuron != nullptr)
         {
+          // A started launch already answered its confirmation request; any
+          // other ending answers through its failure report or a kill.
+          neuron->forgetContainerLaunchConfirmation(uuid);
           neuron->finishPendingContainerLaunch(uuid, admissionGeneration);
         }
       }
@@ -15805,6 +15808,7 @@ public:
     if (thisNeuron != nullptr)
     {
       thisNeuron->noteTaskAttemptRunning(plan);
+      thisNeuron->noteContainerLaunched(plan.uuid);
     }
   }
 
@@ -16569,7 +16573,10 @@ public:
 
   enum class DestroyCause : uint8_t { lifecycle, processFailure };
 
-  static bool restartContainer(Container *container)
+  // On failure `restartFailure` names why the process could not be started
+  // again; the caller reports that to Brain. It stays empty only when no
+  // restart was attempted (no container, or a Hot handoff owns the source).
+  static bool restartContainer(Container *container, String *restartFailure = nullptr)
   {
     if (container == nullptr || hotSourceRestartFenced(container->plan))
     {
@@ -16595,6 +16602,10 @@ public:
 
     if (container->cleanupNetwork() == false)
     {
+      if (restartFailure)
+      {
+        restartFailure->assign("restart could not clean up the previous process network"_ctv);
+      }
       if (coldRestart)
       {
         container->deleteStorageOnCleanUp = false;
@@ -16610,6 +16621,10 @@ public:
     String failureReport;
     if (coldRestart && container->removeVerifiedResidualColdRestartNetkit(&failureReport) == false)
     {
+      if (restartFailure)
+      {
+        restartFailure->snprintf<"cold restart could not remove the residual netkit: {}"_ctv>(failureReport);
+      }
       container->deleteStorageOnCleanUp = false;
       cleanupContainerAfterFailedCreate(container, true, coldRestartCoresAllocated);
       return false;
@@ -16620,6 +16635,10 @@ public:
                    "restartContainer cold preparation failed uuid=%llu reason=%s\n",
                    (unsigned long long)container->plan.uuid,
                    failureReport.c_str());
+      if (restartFailure)
+      {
+        restartFailure->snprintf<"cold restart preparation failed: {}"_ctv>(failureReport);
+      }
       cleanupContainerAfterFailedCreate(container, true, coldRestartCoresAllocated);
       return false;
     }
@@ -16645,6 +16664,11 @@ public:
                    coldRestart ? "cold" : "warm",
                    (unsigned long long)container->plan.uuid,
                    failureReport.c_str());
+      if (restartFailure)
+      {
+        if (coldRestart) restartFailure->snprintf<"cold restart failed: {}"_ctv>(failureReport);
+        else restartFailure->snprintf<"warm restart failed: {}"_ctv>(failureReport);
+      }
       if (coldRestart)
       {
         cleanupContainerAfterFailedCreate(container, true, coldRestartCoresAllocated);

@@ -442,7 +442,14 @@ enum class NeuronTopic : uint16_t {
   // stateful member that another member of its application is permanently
   // retired. Neuron -> Brain: recipientUUID(16) ack(variable) relays that
   // member's acknowledgement.
-  statefulMemberRetired = 82
+  statefulMemberRetired = 82,
+  // 83 and 84 are claimed by in-flight work (83 singleHolder, 84 the
+  // hardware-inventory failure report). Never reuse them for anything else.
+  // Brain -> Neuron: after a spin, confirm when this container's process
+  // starts (sent only to a Neuron registered at the Brain's binary version).
+  // Neuron -> Brain: the process started. A launch that fails answers through
+  // containerFailed or taskAttemptTerminal instead. Brain bounds the wait.
+  containerLaunched = 85
 };
 
 enum class ContainerTopic : uint16_t {

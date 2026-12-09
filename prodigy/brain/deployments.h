@@ -6633,6 +6633,7 @@ private:
           {
             queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
           }
+          brain->requestContainerLaunchConfirmation(container);
         });
   }
 

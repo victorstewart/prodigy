@@ -171,6 +171,15 @@
 #define PRODIGY_BRAIN_FAILED_DEPLOYMENT_CLEANER_INTERVAL_MS 90'000u
 #endif
 
+// After a spin, a Neuron at the Brain's binary version must confirm the
+// container's process start (artifact transfer, verification, Btrfs receive
+// and process start included) or report its failure within this bound. An
+// unconfirmed launch becomes a named failure; a task attempt fails per its
+// retry policy. Health after the start is the Neuron health timeout's job.
+#ifndef PRODIGY_BRAIN_CONTAINER_LAUNCH_CONFIRMATION_TIMEOUT_MS
+#define PRODIGY_BRAIN_CONTAINER_LAUNCH_CONFIRMATION_TIMEOUT_MS 600'000u
+#endif
+
 // Local maintenance intervals.
 #ifndef PRODIGY_BRAIN_METRIC_RETENTION_MS
 #define PRODIGY_BRAIN_METRIC_RETENTION_MS (6ull * 60ull * 60ull * 1000ull)
@@ -227,6 +236,8 @@ constexpr inline uint32_t prodigyBrainOSUpdateRebootWatchdogMs = PRODIGY_BRAIN_O
 constexpr inline uint32_t prodigyBrainOSUpdateReconnectWindowMs = PRODIGY_BRAIN_OS_UPDATE_RECONNECT_WINDOW_MS;
 constexpr inline uint32_t prodigyBrainSpotDecommissionCheckIntervalMs = PRODIGY_BRAIN_SPOT_DECOMMISSION_CHECK_INTERVAL_MS;
 constexpr inline uint32_t prodigyBrainFailedDeploymentCleanerIntervalMs = PRODIGY_BRAIN_FAILED_DEPLOYMENT_CLEANER_INTERVAL_MS;
+constexpr inline uint32_t prodigyBrainContainerLaunchConfirmationTimeoutMs = PRODIGY_BRAIN_CONTAINER_LAUNCH_CONFIRMATION_TIMEOUT_MS;
+static_assert(prodigyBrainContainerLaunchConfirmationTimeoutMs > 0, "container launch confirmation timeout must be non-zero");
 
 constexpr inline uint64_t prodigyBrainMetricRetentionMs = PRODIGY_BRAIN_METRIC_RETENTION_MS;
 constexpr inline uint32_t prodigyBrainMetricTrimMinIntervalMs = PRODIGY_BRAIN_METRIC_TRIM_MIN_INTERVAL_MS;
