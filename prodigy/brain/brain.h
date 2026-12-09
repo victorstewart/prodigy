@@ -9698,6 +9698,11 @@ public:
     return false;
   }
 
+  bool deploymentLifecycleRecoveryPending(void) const override
+  {
+    return weAreMaster && recoveringPersistedNeuronInventory;
+  }
+
   uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID) const override
   {
     uint32_t observed = 0;

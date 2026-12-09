@@ -8645,6 +8645,7 @@ public:
     }
 
     rebuildRecoveredContainerCounts();
+    recoveredCountersRebuilt = true;
 
     if (nTarget() == 0)
     {
@@ -8758,6 +8759,10 @@ public:
       }
     }
   }
+
+  // Set once recoverAfterReboot has rebuilt the owner counters from the
+  // recovered members; see lifecycleAwaitingPromotionResume().
+  bool recoveredCountersRebuilt = false;
 
   uint32_t brainEchos = 0; // we wait until both brains echo that they have the deployment blob when one is required
   bytell_hash_set<uint128_t> brainBlobQueuedPeerKeys = {};
@@ -15646,6 +15651,94 @@ public:
     return nFit;
   }
 
+  // On the master, a deployment that holds members but has never rebuilt its
+  // owner counters is one a promotion materialized and recovery has not yet
+  // resumed. Once recoverAfterReboot rebuilds them, the lifecycle owns its
+  // members again, even if it stays in state none because a member is lost.
+  bool lifecycleAwaitingPromotionResume(void) const
+  {
+    return state == DeploymentState::none && recoveredCountersRebuilt == false &&
+           containers.empty() == false && plan.config.type != ApplicationType::task;
+  }
+
+  // A promoted master materializes each durable plan with state none and zero
+  // counters; recoverAfterReboot rebuilds them only once the inventory
+  // recovery barrier opens. Until then the owner still holds its declared
+  // plan and the replicated runtime of every member, so report those rather
+  // than an empty deployment: the target from the plan and its recovered
+  // topology, every replicated member as deployed, and as healthy only a
+  // member whose machine has attested its inventory to this master. State
+  // stays none because the lifecycle has not resumed. Report-only: nothing
+  // here changes the owner or feeds a scheduling decision.
+  void reportRecoveryPendingInventory(DeploymentStatusReport& report) const
+  {
+    // Owner counters are only rebuilt when the barrier opens; until then a
+    // retiring machine's evacuation can leave them partial. Report the
+    // replicated members and the declared target instead.
+    if (thisBrain == nullptr || state != DeploymentState::none || plan.config.type == ApplicationType::task ||
+        (thisBrain->deploymentLifecycleRecoveryPending() == false && lifecycleAwaitingPromotionResume() == false))
+    {
+      return;
+    }
+
+    uint32_t targetBase = 0;
+    uint32_t shardGroups = 0;
+    if (plan.isStateful)
+    {
+      shardGroups = std::max(nShardGroups, recoveredStatefulShardGroupCount());
+      const uint32_t authoritativeGroups = thisBrain->desiredStatefulShardGroupCount(plan.config.deploymentID());
+      if (authoritativeGroups != UINT32_MAX)
+      {
+        shardGroups = std::max(shardGroups, authoritativeGroups);
+      }
+      shardGroups = std::max(shardGroups, stableAllMastersRuntimePlanShardGroupFloor());
+      if (shardGroups == 0 && previous == nullptr)
+      {
+        shardGroups = 1;
+      }
+      for (uint32_t shardGroup = 0; shardGroup < shardGroups; ++shardGroup)
+      {
+        targetBase += desiredReplicaCountForShardGroup(shardGroup);
+      }
+    }
+    else
+    {
+      targetBase = std::max(nTargetBase, plan.stateless.nBase);
+    }
+
+    uint32_t deployed[3] = {0, 0, 0};
+    uint32_t healthy[3] = {0, 0, 0};
+    for (const ContainerView *container : containers)
+    {
+      if (container == nullptr || container->state == ContainerState::none ||
+          container->state == ContainerState::destroyed)
+      {
+        continue;
+      }
+      const uint32_t lifetime = container->lifetime == ApplicationLifetime::canary ? 0u
+          : (container->lifetime == ApplicationLifetime::surge ? 2u : 1u);
+      deployed[lifetime] += 1;
+      const Machine *machine = container->machine;
+      if (container->state == ContainerState::healthy && machine != nullptr && machine->runtimeReady &&
+          machine->state != MachineState::hardwareFailure && machine->state != MachineState::decommissioning)
+      {
+        healthy[lifetime] += 1;
+      }
+    }
+
+    report.nShardGroups = std::max(report.nShardGroups, shardGroups);
+    report.nTargetBase = std::max(report.nTargetBase, targetBase);
+    report.nTarget = report.nTargetBase + report.nTargetSurge;
+    report.nDeployedCanary = deployed[0];
+    report.nDeployedBase = deployed[1];
+    report.nDeployedSurge = deployed[2];
+    report.nDeployed = deployed[0] + deployed[1] + deployed[2];
+    report.nHealthyCanary = healthy[0];
+    report.nHealthyBase = healthy[1];
+    report.nHealthySurge = healthy[2];
+    report.nHealthy = healthy[0] + healthy[1] + healthy[2];
+  }
+
   DeploymentStatusReport generateReport(void)
   {
     DeploymentStatusReport report {};
@@ -15673,6 +15766,7 @@ public:
     report.nHealthySurge = nHealthySurge;
     report.nCrashes = nCrashes;
     report.rolloutHold = inPlaceRolloutHold;
+    reportRecoveryPendingInventory(report);
 
     if (failureReports.size() <= maxFailureReports)
     {

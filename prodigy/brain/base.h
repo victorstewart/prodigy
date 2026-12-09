@@ -968,6 +968,10 @@ public:
   virtual void deliverStatefulMemberRetirementsTo(ContainerView *) {}
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
   virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
+  // A promoted master materializes every durable plan before its retained
+  // inventory is attested; deployment lifecycles resume only after that
+  // inventory recovery barrier opens.
+  virtual bool deploymentLifecycleRecoveryPending(void) const { return false; }
   virtual StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
       ApplicationDeployment *, const ApplicationConfig&)
   {

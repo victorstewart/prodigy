@@ -41207,6 +41207,117 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   suite.expect(brain.racks.contains(rackUUID) == false, "cluster_health_hard_reboot_timeout_removes_empty_rack");
 }
 
+// A promoted master materializes each durable plan with state none and zero
+// counters; the lifecycle resumes only after the inventory recovery barrier.
+// While that barrier waits (for example on the lost master's machine), the
+// report must carry the full replicated deployment, never an empty one, and
+// must not change the owner it reports on.
+static void testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.ignited = true;
+  brain.recoveringPersistedNeuronInventory = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 52'310;
+  Machine machines[3] = {};
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(52'310, 1);
+  deployment.plan.isStateful = true;
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.stateful.neverShard = true;
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  // Exactly what promotion leaves: the durable plan, state none, no counters.
+  suite.require(deployment.state == DeploymentState::none && deployment.nTarget() == 0 &&
+                    deployment.nDeployed() == 0 && deployment.nHealthy() == 0,
+                "promoted_report_fixture_is_materialized_owner");
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  ContainerView members[3] = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    Machine& machine = machines[index];
+    machine.uuid = uint128_t(0x52310 + index);
+    machine.private4 = 0x0A000040 + index;
+    machine.rack = &rack;
+    machine.neuron.machine = &machine;
+    // Machine 0 held the former master and is gone: it never attests.
+    machine.state = index == 0 ? MachineState::missing : MachineState::healthy;
+    machine.runtimeReady = index != 0;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+    ContainerView& member = members[index];
+    member.uuid = uint128_t(0x52320 + index);
+    member.deploymentID = deployment.plan.config.deploymentID();
+    member.applicationID = deployment.plan.config.applicationID;
+    member.machine = &machine;
+    member.isStateful = true;
+    member.shardGroup = 0;
+    member.lifetime = ApplicationLifetime::base;
+    // The replicated runtime still says healthy for the lost member.
+    member.state = ContainerState::healthy;
+    deployment.containers.insert(&member);
+    deployment.containersByShardGroup.insert(member.shardGroup, &member);
+    machine.upsertContainerIndexEntry(member.deploymentID, &member);
+    brain.containers.insert_or_assign(member.uuid, &member);
+  }
+
+  DeploymentStatusReport report = deployment.generateReport();
+  suite.expect(report.nTarget == 3 && report.nTargetBase == 3 && report.nShardGroups == 1,
+               "promoted_report_before_recovery_carries_declared_target");
+  suite.expect(report.nDeployed == 3 && report.nDeployedBase == 3,
+               "promoted_report_before_recovery_carries_replicated_members");
+  suite.expect(report.nHealthy == 2 && report.nHealthyBase == 2,
+               "promoted_report_before_recovery_counts_only_attested_healthy_members");
+  suite.expect(report.state == DeploymentState::none, "promoted_report_before_recovery_keeps_unresumed_state");
+  suite.expect(deployment.state == DeploymentState::none && deployment.nTarget() == 0 &&
+                   deployment.nDeployed() == 0 && deployment.nHealthy() == 0 && deployment.nShardGroups == 0,
+               "promoted_report_before_recovery_does_not_mutate_owner");
+
+  // A lost machine's evacuation can leave the unrebuilt owner counters
+  // partial before the barrier opens; the report still shows the members.
+  deployment.nDeployedBase = 1;
+  report = deployment.generateReport();
+  suite.expect(report.nTarget == 3 && report.nDeployed == 3 && report.nHealthy == 2,
+               "promoted_report_before_recovery_ignores_partial_owner_counters");
+
+  // The barrier opening alone does not resume the lifecycle: until it
+  // resumes, the report still shows the members, never an empty deployment.
+  brain.recoveringPersistedNeuronInventory = false;
+  report = deployment.generateReport();
+  suite.expect(report.nTarget == 3 && report.nDeployed == 3,
+               "promoted_report_after_barrier_before_resume_carries_members");
+
+  // Once the lifecycle resumes, it owns its own counters.
+  deployment.state = DeploymentState::running;
+  report = deployment.generateReport();
+  suite.expect(report.nTarget == 0 && report.nDeployed == 1,
+               "promoted_report_after_resume_reports_owner_counters");
+  deployment.state = DeploymentState::none;
+  deployment.nDeployedBase = 0;
+
+  for (Machine& machine : machines)
+  {
+    machine.containersByDeploymentID.clear();
+  }
+  brain.containers.clear();
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+  brain.machines.clear();
+  brain.machinesByUUID.clear();
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  thisBrain = previousBrain;
+}
+
 // A machine created under a minute ago serves workloads and then crashes for
 // good. Its SSH remediation keeps failing, and the provider (a test cluster,
 // with no cloud identity) cannot power-cycle it. The Brain must still declare
@@ -48616,6 +48727,13 @@ int main(void)
     std::printf("PRIMARY_BALANCER_JOURNAL_PATH_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "master-machine-loss") == 0)
+  {
+    TestSuite suite = {};
+    testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
+    std::printf("MASTER_MACHINE_LOSS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "machine-loss-remediation") == 0)
   {
     TestSuite suite = {};
@@ -50094,6 +50212,7 @@ int main(void)
   testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
   testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
+  testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
   testBrainNeuronHandlerAppliesMachineHardwareProfile(suite);
   testBrainReplaysHardwareReceivedBeforeTopologyAdmission(suite);
   testBrainHardwareReplayRetainsConcurrentInventory(suite);
