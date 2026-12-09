@@ -14715,6 +14715,52 @@ public:
     formatContainerStartupFailure(reason, ContainerStartupStep::none, 0, crashReport, prodigyContainerStartupFailureReasonMaxBytes);
   }
 
+  // startContainerProcess's failure paths set errno to the failed step's
+  // cause and return; these cleanups run after that, while startContainer
+  // reads errno. Their own close, mkdir or unlink failures (EBADF, EEXIST,
+  // ENOENT) must never replace the step's errno, or a report names a cause
+  // that did not happen.
+  struct StartupOutputLogCleanup {
+    int *fds = nullptr;
+
+    ~StartupOutputLogCleanup()
+    {
+      const int stepErrno = errno;
+      if (fds != nullptr)
+      {
+        for (uint8_t index = 0; index < 2; ++index)
+        {
+          if (fds[index] >= 0)
+          {
+            close(fds[index]);
+          }
+        }
+      }
+      errno = stepErrno;
+    }
+  };
+
+  struct StartupNeuronListenerCleanup {
+    Container *container = nullptr;
+    int *listenerFD = nullptr;
+    bool released = false;
+
+    ~StartupNeuronListenerCleanup()
+    {
+      const int stepErrno = errno;
+      if (listenerFD != nullptr && *listenerFD >= 0)
+      {
+        close(*listenerFD);
+        *listenerFD = -1;
+      }
+      if (released == false)
+      {
+        ContainerManager::cleanupContainerNeuronListener(container);
+      }
+      errno = stepErrno;
+    }
+  };
+
   // Every Neuron-side step before the child execs names itself and its errno
   // in failureReport (see startContainerProcess for the steps); the child's
   // own steps arrive later over the startup failure channel.
@@ -14847,24 +14893,7 @@ public:
     }
 
     int containerOutputLogFDs[2] = {-1, -1};
-    struct ContainerOutputLogCleanup {
-      int *fds = nullptr;
-
-      ~ContainerOutputLogCleanup()
-      {
-        if (fds == nullptr)
-        {
-          return;
-        }
-        for (uint8_t index = 0; index < 2; ++index)
-        {
-          if (fds[index] >= 0)
-          {
-            close(fds[index]);
-          }
-        }
-      }
-    } containerOutputLogCleanup {containerOutputLogFDs};
+    StartupOutputLogCleanup containerOutputLogCleanup {containerOutputLogFDs};
     step = ContainerStartupStep::output;
     if (prepareContainerOutputLogs(container, containerOutputLogFDs[0], containerOutputLogFDs[1], failureReport) == false)
     {
@@ -14873,24 +14902,7 @@ public:
 
     bool exposeNeuronSocket = container->exposesNeuronSocket();
     int neuronListenerFD = -1;
-    struct NeuronListenerCleanup {
-      Container *container = nullptr;
-      int *listenerFD = nullptr;
-      bool released = false;
-
-      ~NeuronListenerCleanup()
-      {
-        if (listenerFD != nullptr && *listenerFD >= 0)
-        {
-          close(*listenerFD);
-          *listenerFD = -1;
-        }
-        if (released == false)
-        {
-          ContainerManager::cleanupContainerNeuronListener(container);
-        }
-      }
-    } neuronListenerCleanup;
+    StartupNeuronListenerCleanup neuronListenerCleanup;
     neuronListenerCleanup.container = container;
     neuronListenerCleanup.listenerFD = &neuronListenerFD;
     step = ContainerStartupStep::descriptors;

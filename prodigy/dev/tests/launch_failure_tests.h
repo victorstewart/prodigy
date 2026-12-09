@@ -1060,8 +1060,43 @@ static void testIdmappedRootfsTreeReadsRootOwnedHome(TestSuite& suite)
 #endif
 }
 
+// A pre-exec step fails by setting errno and returning; the start's
+// cleanups run after that, before startContainer reads errno. A cleanup's own
+// failure must not replace the step's cause: an in-place restart whose child
+// died before the supplementary group handshake (errno EPROTO) was reported
+// as errno 17 EEXIST, the runtime root's mkdir inside the listener cleanup.
+static void testStartupCleanupsKeepTheFailedStepErrno(TestSuite& suite)
+{
+  // An fd number that is not open: closing it fails with EBADF.
+  int unopened = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  if (!suite.require(unopened >= 0, "startup_cleanup_errno_fixture_fd")) return;
+  ::close(unopened);
+
+  {
+    int logFDs[2] = {unopened, -1};
+    errno = 0;
+    {
+      ContainerManager::StartupOutputLogCleanup cleanup {logFDs};
+      errno = EPROTO;
+    }
+    suite.expect(errno == EPROTO, "startup_output_log_cleanup_keeps_failed_step_errno");
+  }
+
+  {
+    int listenerFD = unopened;
+    errno = 0;
+    {
+      ContainerManager::StartupNeuronListenerCleanup cleanup;
+      cleanup.listenerFD = &listenerFD;
+      errno = EPROTO;
+    }
+    suite.expect(errno == EPROTO && listenerFD == -1, "startup_listener_cleanup_keeps_failed_step_errno");
+  }
+}
+
 static void runLaunchFailureTests(TestSuite& suite)
 {
+  testStartupCleanupsKeepTheFailedStepErrno(suite);
   testPreExecFailureStepReachesBrain(suite);
   testIdmappedRootfsTreeReadsRootOwnedHome(suite);
   testTaskAttemptJournalCreatesMissingDirectoryTree(suite);
