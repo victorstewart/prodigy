@@ -4011,15 +4011,21 @@ static void exerciseRemoteWormholeUDPSegmentTrains(TestSuite& suite,
 // straight to a; c's hosted-ingress route must never carry the request.
 // allowlistClient runs the whitehole client under the system container's
 // destinationAllowlist policy with the wormhole's tuple allowlisted.
+// hostedWhitehole places the client's whitehole address in a single-machine
+// host prefix its own machine owns, so the server machine's hosted-ingress
+// route carries the reply in plain IPv6-in-IPv6 to the client machine, which
+// must decapsulate it for the bound whitehole whatever its transport.
 static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t proto, bool whiteholeClient,
                                                   bool declaredBehindPrefixOwner = false,
-                                                  bool allowlistClient = false)
+                                                  bool allowlistClient = false,
+                                                  bool hostedWhitehole = false)
 {
   char label[160] = {};
   std::snprintf(label, sizeof(label), "switchboard_remote_wormhole_%s_client_%s",
                 declaredBehindPrefixOwner ? "declared_whitehole_behind_prefix_owner"
                                           : (allowlistClient ? "allowlisted_whitehole"
-                                                             : (whiteholeClient ? "whitehole" : "private")),
+                                                             : (hostedWhitehole ? "hosted_whitehole"
+                                                                                : (whiteholeClient ? "whitehole" : "private"))),
                 proto == IPPROTO_TCP ? "tcp" : "udp");
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -4046,7 +4052,8 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
     return;
   }
   uint32_t testIfindex = uint32_t(::getpid()) ^ (proto == IPPROTO_TCP ? 0x50525654u : 0x50525655u) ^
-                         (declaredBehindPrefixOwner ? 0x00000100u : 0u) ^ (allowlistClient ? 0x00000400u : 0u);
+                         (declaredBehindPrefixOwner ? 0x00000100u : 0u) ^ (allowlistClient ? 0x00000400u : 0u) ^
+                         (hostedWhitehole ? 0x00001000u : 0u);
   String establishedPinPath = {};
   String pendingPinPath = {};
   switchboardWormholeFlowPinPath(establishedPinPath, testIfindex);
@@ -4239,6 +4246,17 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
                 "installs_prefix_owner_hosted_ingress_routes");
   }
 
+  if (hostedWhitehole)
+  {
+    // The client machine owns the single-machine host prefix of its own
+    // whitehole address, so the server machine routes replies to it there.
+    switchboard_overlay_hosted_ingress_route6 hosted = {};
+    hosted.machine_fragment = machineIdentity(client);
+    expectNamed(updateProgramMapElement(serverEgress, "ovl_host6"_ctv,
+                                        switchboardMakeOverlayPrefix6Key(makePrefix("2602:fac0:0:12ab:34cd::a/128")), hosted),
+                "installs_client_owned_hosted_ingress_route");
+  }
+
   // App6's portal: routable [2602:...::1]:443 selects the server's 8443.
   portal_definition portal = {};
   std::memcpy(portal.addr6, routable, sizeof(portal.addr6));
@@ -4389,10 +4407,19 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
     expectNamed(run(serverEgress, reply, 0, serverOutput, nullptr) == NETKIT_PASS,
                 step("server_egress_forwards_reply"));
     const struct ipv6hdr *replyOuter = innerAt(serverOutput, sizeof(struct ethhdr));
-    const struct ipv6hdr *replyInner = whiteholeClient
+    const struct ipv6hdr *replyInner = whiteholeClient && !hostedWhitehole
                                            ? replyOuter
                                            : innerAt(serverOutput, sizeof(struct ethhdr) + sizeof(struct ipv6hdr));
-    if (whiteholeClient)
+    if (hostedWhitehole)
+    {
+      // The whitehole address belongs to the client machine's hosted prefix,
+      // so the reply rides that machine's hosted-ingress route.
+      expectNamed(replyOuter != nullptr && replyOuter->nexthdr == IPPROTO_IPV6 &&
+                      std::memcmp(replyOuter->saddr.s6_addr, serverUnderlay, 16) == 0 &&
+                      std::memcmp(replyOuter->daddr.s6_addr, clientUnderlay, 16) == 0,
+                  step("reply_rides_client_hosted_ingress_route"));
+    }
+    else if (whiteholeClient)
     {
       // The reply's destination is the client's public whitehole tuple, not a
       // container or registered overlay address, so it leaves unencapsulated
@@ -4919,6 +4946,142 @@ static void exerciseRemoteWormholeIPv4ClientRoundTrip(TestSuite& suite, uint8_t 
   }
 
   closeAll();
+}
+
+// A sibling's host routing carries a packet for a single-machine host prefix
+// in plain IPv6-in-IPv6 to the prefix owner. The owner decapsulates it only
+// for a declared endpoint and then treats TCP and UDP alike: a wormhole it
+// serves through a container elsewhere goes on through its portal, with the
+// provenance header, straight to the serving machine. An undeclared public
+// destination stays refused for both transports.
+static void exerciseHostedIngressOwnerRelaysThroughPortal(TestSuite& suite, uint8_t proto)
+{
+  char label[128] = {};
+  std::snprintf(label, sizeof(label), "switchboard_hosted_ingress_owner_relays_portal_%s",
+                proto == IPPROTO_TCP ? "tcp" : "udp");
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "%s_%s", label, suffix);
+    suite.expect(condition, name);
+  };
+
+  String hostPath = {};
+  hostPath.assign(PRODIGY_TEST_BINARY_DIR);
+  hostPath.append("/host.ingress.router.ebpf.o"_ctv);
+  BPFProgram owner = {};
+  expectNamed(owner.load(hostPath, "host_ingress"_ctv), "loads_owner_host_ingress");
+  if (owner.prog_fd < 0)
+  {
+    return;
+  }
+
+  const uint8_t ownerMachine[4] = {0x01, 0x07, 0x7c, 0x1d};
+  const uint8_t server[5] = {0x01, 0x16, 0x25, 0x5b, 0x4e};
+  local_container_subnet6 ownerSubnet = {};
+  ownerSubnet.dpfx = ownerMachine[0];
+  std::memcpy(ownerSubnet.mpfx, ownerMachine + 1, sizeof(ownerSubnet.mpfx));
+  owner.setArrayElement("lc_subnet"_ctv, 0, ownerSubnet);
+
+  uint8_t senderUnderlay[16] = {};
+  uint8_t ownerUnderlay[16] = {};
+  uint8_t serverUnderlay[16] = {};
+  uint8_t routable[16] = {};
+  uint8_t senderPublic[16] = {};
+  parseIPv6Bytes("fd00:10::4", senderUnderlay);
+  parseIPv6Bytes("fd00:10::c", ownerUnderlay);
+  parseIPv6Bytes("fd00:10::1", serverUnderlay);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::3", routable);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::b", senderPublic);
+
+  switchboard_overlay_machine_route toServer = {};
+  toServer.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  toServer.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
+  std::memcpy(toServer.source6, ownerUnderlay, sizeof(toServer.source6));
+  std::memcpy(toServer.next_hop6, serverUnderlay, sizeof(toServer.next_hop6));
+  const uint32_t serverIdentity = switchboardMakeOverlayMachineIdentity(server[0],
+      (uint32_t(server[1]) << 16) | (uint32_t(server[2]) << 8) | uint32_t(server[3]));
+  expectNamed(updateProgramMapElement(owner, "ovl_mach_full"_ctv, switchboardMakeOverlayMachineRouteKey(serverIdentity), toServer) &&
+                  installOverlayIngressPeerIPv6(owner, senderUnderlay, ownerUnderlay),
+              "installs_sibling_peer_and_server_route");
+
+  portal_definition portal = {};
+  std::memcpy(portal.addr6, routable, sizeof(portal.addr6));
+  portal.port = htons(443);
+  portal.proto = proto;
+  portal_meta meta = {};
+  meta.slot = proto == IPPROTO_TCP ? 65u : 64u;
+  switchboard_wormhole_target_key target = {};
+  target.slot = meta.slot;
+  std::memcpy(target.container, server, sizeof(target.container));
+  __be16 targetPort = htons(8443);
+  expectNamed(updateProgramMapElement(owner, "ext_portals"_ctv, portal, meta) &&
+                  installSingleContainerPortalRing(owner, meta.slot, server) &&
+                  updateProgramMapElement(owner, "wh_targets"_ctv, target, targetPort),
+              "installs_owner_portal_selection");
+
+  auto overlay = [&](const std::vector<uint8_t>& inner) -> std::vector<uint8_t> {
+    std::vector<uint8_t> frame(inner.size() + sizeof(struct ipv6hdr));
+    std::memcpy(frame.data(), inner.data(), sizeof(struct ethhdr));
+    std::memcpy(frame.data() + sizeof(struct ethhdr) + sizeof(struct ipv6hdr),
+                inner.data() + sizeof(struct ethhdr), inner.size() - sizeof(struct ethhdr));
+    struct ipv6hdr *outer = reinterpret_cast<struct ipv6hdr *>(frame.data() + sizeof(struct ethhdr));
+    std::memset(outer, 0, sizeof(*outer));
+    outer->version = 6;
+    outer->nexthdr = IPPROTO_IPV6;
+    outer->hop_limit = 64;
+    outer->payload_len = htons(uint16_t(inner.size() - sizeof(struct ethhdr)));
+    std::memcpy(outer->saddr.s6_addr, senderUnderlay, 16);
+    std::memcpy(outer->daddr.s6_addr, ownerUnderlay, 16);
+    return frame;
+  };
+  auto run = [&](const std::vector<uint8_t>& frame, std::vector<uint8_t>& output) -> uint32_t {
+    output.resize(frame.size() + 128u);
+    struct __sk_buff context = {};
+    context.ifindex = 1;
+    context.ingress_ifindex = 1;
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+                .data_in = frame.data(), .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(frame.size()),
+                .data_size_out = static_cast<__u32>(output.size()),
+                .ctx_in = &context, .ctx_size_in = sizeof(context), .repeat = 1, );
+    if (bpf_prog_test_run_opts(owner.prog_fd, &opts) != 0)
+    {
+      return UINT32_MAX;
+    }
+    output.resize(opts.data_size_out);
+    return opts.retval;
+  };
+
+  std::vector<uint8_t> output = {};
+  std::vector<uint8_t> relayed = overlay(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 443));
+  expectNamed(run(relayed, output) == TC_ACT_REDIRECT, "owner_decapsulates_and_forwards_portal_flow");
+  const size_t provenanceOffset = sizeof(struct ethhdr) + sizeof(struct ipv6hdr);
+  const size_t innerOffset = provenanceOffset + sizeof(struct switchboard_wormhole_overlay_header);
+  const struct ipv6hdr *outer = output.size() >= innerOffset + sizeof(struct ipv6hdr)
+                                    ? reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr))
+                                    : nullptr;
+  const struct switchboard_wormhole_overlay_header *provenance =
+      outer != nullptr ? reinterpret_cast<const struct switchboard_wormhole_overlay_header *>(output.data() + provenanceOffset)
+                       : nullptr;
+  const struct ipv6hdr *inner = outer != nullptr ? reinterpret_cast<const struct ipv6hdr *>(output.data() + innerOffset) : nullptr;
+  expectNamed(outer != nullptr && outer->nexthdr == IPPROTO_GRE &&
+                  std::memcmp(outer->saddr.s6_addr, ownerUnderlay, 16) == 0 &&
+                  std::memcmp(outer->daddr.s6_addr, serverUnderlay, 16) == 0,
+              "portal_flow_leaves_as_gre_to_serving_machine");
+  expectNamed(provenance != nullptr && switchboardWormholeOverlayHeaderValid(provenance) &&
+                  std::memcmp(provenance->container, server, sizeof(server)) == 0,
+              "portal_flow_carries_selected_server_provenance");
+  expectNamed(inner != nullptr && inner->nexthdr == proto &&
+                  std::memcmp(inner->saddr.s6_addr, senderPublic, 16) == 0 &&
+                  std::memcmp(inner->daddr.s6_addr, routable, 16) == 0,
+              "portal_flow_keeps_inner_public_tuple");
+
+  // Public-to-public transit to no declared endpoint stays refused for both
+  // transports: the owner never hands it to its host stack.
+  std::vector<uint8_t> undeclared = overlay(makeIPv6L4EthernetFrame(senderPublic, routable, proto, 49'152, 179));
+  expectNamed(run(undeclared, output) == TC_ACT_SHOT, "owner_refuses_undeclared_public_transit");
+
+  owner.close();
 }
 
 static void exerciseWormholeTCPPromotionMapFull(TestSuite& suite)
@@ -5632,6 +5795,10 @@ int main(int argc, char **argv)
     exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, true);
     exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, false, true);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, false, true);
+    exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_UDP);
+    exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_TCP);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -6040,8 +6207,8 @@ int main(int argc, char **argv)
       otherLocalMachine[14] = 0x66;
       suite.expect(runTunnelFrame(makeIPv6InIPv6EthernetFrame(outerSrc, outerDst, innerSrc, otherLocalMachine)) == TC_ACT_SHOT,
                    "switchboard_host_ingress_overlay_decap_never_relays_to_other_local_machine");
-      // The retired public-endpoint BGP transit is gone: GUA-to-GUA TCP inside
-      // an ordinary overlay tuple never reaches the host stack.
+      // GUA-to-GUA TCP to an undeclared endpoint (here BGP) inside an
+      // ordinary overlay tuple never decapsulates or reaches the host stack.
       uint8_t publicPeer[16] = {0x26, 0x02, 0xfa, 0xc0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1};
       uint8_t publicLocal[16] = {0x26, 0x02, 0xfa, 0xc0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1};
       std::vector<uint8_t> control = makeIPv6L4EthernetFrame(publicPeer, publicLocal, IPPROTO_TCP, 49'152, 179);
@@ -6112,6 +6279,10 @@ int main(int argc, char **argv)
   exerciseRemoteWormholeIPv4ClientRoundTrip(suite, IPPROTO_TCP, CONTAINER_NETWORK_DESTINATION_ALLOWLIST);
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, true);
   exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, true);
+  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true, false, false, true);
+  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true, false, false, true);
+  exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_UDP);
+  exerciseHostedIngressOwnerRelaysThroughPortal(suite, IPPROTO_TCP);
   exerciseContainerIngressHasNoGatewayBypass(suite);
   exerciseWormholeTCPPromotionMapFull(suite);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_UDP);

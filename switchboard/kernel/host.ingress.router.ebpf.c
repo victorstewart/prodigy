@@ -839,22 +839,14 @@ __attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet
       return false;
     }
 
-    // Retired public-endpoint BGP transit carried GUA-to-GUA TCP inside an
-    // ordinary overlay tuple only with an exact endpoint grant. That grant no
-    // longer exists, so such inner TCP never decapsulates here.
-    if (ipv6h->nexthdr == IPPROTO_IPV6)
-    {
-      struct ipv6hdr *inner6 = (void *)(ipv6h + 1);
-      if ((void *)(inner6 + 1) <= data_end && inner6->nexthdr == IPPROTO_TCP &&
-          switchboardIPv6IsGUA(inner6->saddr.s6_addr) && switchboardIPv6IsGUA(inner6->daddr.s6_addr))
-      {
-        return false;
-      }
-    }
-
     void *inner_l3 = (void *)(ipv6h + 1);
     // The overlay path only decapsulates packets that already target this
-    // machine or a declared local endpoint.
+    // machine or a declared local endpoint, whatever their transport. A
+    // sibling's hosted-ingress route carries public traffic for this
+    // machine's host prefix here: a bound whitehole receives it, and a
+    // wormhole served elsewhere continues through its portal to the serving
+    // machine. Every other public destination is refused, never handed to
+    // the host stack.
     if (overlay_inner_targets_local(ipv6h->nexthdr, inner_l3, data_end) == false)
     {
       return false;

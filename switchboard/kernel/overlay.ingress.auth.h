@@ -17,11 +17,6 @@ struct {
   __uint(max_entries, 1024);
 } ovl_peer6 SEC(".maps");
 
-__attribute__((__always_inline__)) static inline bool switchboardIPv6IsGUA(const __u8 address[16])
-{
-  return address != NULL && (address[0] & 0xe0u) == 0x20u;
-}
-
 __attribute__((__always_inline__)) static inline bool overlayIngressPeerAuthorizedIPv4(__be32 source, __be32 destination)
 {
   struct switchboard_overlay_ingress_peer4_key key = {
