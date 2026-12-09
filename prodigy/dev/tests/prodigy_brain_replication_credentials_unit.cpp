@@ -1264,6 +1264,7 @@ public:
   bool provisioningSettled = true;
   Vector<uint64_t> provisioningOperationIDs;
   Vector<uint32_t> provisioningInstructionIndices;
+  Vector<uint32_t> spinCounts;
 
   void boot(void) override {}
 
@@ -1271,9 +1272,9 @@ public:
   {
     (void)lifetime;
     (void)config;
-    (void)count;
 
     spinCalls += 1;
+    spinCounts.push_back(count);
     if (suspendSpinWithFailure)
     {
       suspendedSpinStack = coro;
@@ -35090,6 +35091,84 @@ static void testMachineHealthyRebalanceKeepsShardGroupMembersApart(TestSuite& su
                "machine_healthy_rebalance_moves_a_member_onto_a_machine_free_of_its_group");
 }
 
+// Fail closed without looping: a stateful ticket asks for at least one new
+// machine per member of its largest group, and stops provisioning once a
+// round of new machines accepts nothing.
+static void testStatefulProvisioningIsSizedAndBoundedBySeparation(TestSuite& suite)
+{
+  ResumableAddMachinesBrain brain;
+  AutoProvisionBrainIaaS iaas;
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.clusterUUID = 0x62111001;
+  iaas.observedBrain = &brain;
+
+  MachineConfig machineConfig;
+  machineConfig.slug.assign("separation-autonomous"_ctv);
+  machineConfig.nLogicalCores = 64;
+  machineConfig.nMemoryMB = 65'536;
+  machineConfig.nStorageMB = 65'536;
+  machineConfig.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+  brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
+
+  ApplicationDeployment deployment;
+  seedStatefulDeployRequestPlan(deployment.plan, 62'111);
+  deployment.nShardGroups = 1;
+  deployment.nTargetBase = 3;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  // Every machine the provider returns lands in a rack that already holds the
+  // group, so no new machine can take any member.
+  Rack rack = {};
+  rack.uuid = 62'111;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  deployment.racksByShardGroup[0].insert(&rack);
+  Machine provisioned[4] = {};
+  for (uint32_t index = 0; index < 4; ++index)
+  {
+    Machine& machine = provisioned[index];
+    machine.uuid = uint128_t(0x62111100 + index);
+    machine.private4 = 0x0a006f00 + index;
+    machine.slug.assign(machineConfig.slug);
+    machine.rack = &rack;
+    machine.rackUUID = rack.uuid;
+    machine.state = MachineState::deploying;
+    machine.lifetime = MachineLifetime::ondemand;
+    machine.hardware.inventoryComplete = true;
+    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.logicalCores = 64;
+    machine.hardware.memory.totalMB = 65'536;
+    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 64;
+    machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 65'536;
+    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 65'536;
+    Vector<Machine *> batch = {};
+    batch.push_back(&machine);
+    iaas.snapshotBatchesToReturn.push_back(std::move(batch));
+  }
+
+  MachineTicket ticket;
+  ticket.coro = new CoroutineStack();
+  for (uint32_t count = 0; count < 3; ++count) ticket.shardGroups.push_back(0);
+  brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 3);
+
+  suite.expect(iaas.spinCounts.size() > 0 && iaas.spinCounts[0] == 3,
+               "stateful_provisioning_asks_one_machine_per_member_of_a_group");
+  suite.expect(iaas.spinCalls == 1,
+               "stateful_provisioning_stops_when_new_machines_accept_no_member");
+
+  for (Machine& machine : provisioned)
+  {
+    machine.claims.clear();
+    brain.machines.erase(&machine);
+  }
+  delete ticket.coro;
+  brain.racks.erase(rack.uuid);
+  brain.deployments.erase(deployment.plan.config.deploymentID());
+  delete brain.mesh;
+  brain.mesh = nullptr;
+}
+
 static void testMachineHealthySkipsScheduledStatelessDonorMoveUntilQuiescent(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -50274,6 +50353,7 @@ int main(void)
   if (std::getenv("PRODIGY_TEST_SHARD_GROUP_SEPARATION") != nullptr)
   {
     testMachineHealthyRebalanceKeepsShardGroupMembersApart(suite);
+    testStatefulProvisioningIsSizedAndBoundedBySeparation(suite);
     return suite.failed == 0 ? 0 : 1;
   }
   if (std::getenv("PRODIGY_TEST_AUTONOMOUS_PROVISIONING_JOURNAL") != nullptr)
@@ -50653,6 +50733,7 @@ int main(void)
   testStatefulRequestMachinesClaimsDeployingMachinesWithSpecializedTicket(suite);
   testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(suite);
   testAutonomousProvisioningRetiresSuspendedProviderStack(suite);
+  testStatefulProvisioningIsSizedAndBoundedBySeparation(suite);
   testSpinApplicationFailedFrameCarriesReason(suite);
   testMachineSchemaMutationsQueueRuntimeStateReplication(suite);
   testManagedMachineSchemaRequestCarriesClusterUUID(suite);

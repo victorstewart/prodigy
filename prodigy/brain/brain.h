@@ -29261,6 +29261,12 @@ public:
       failMachineTicket(ticket, nMore, reason);
     };
 
+    // Provisioning is bounded: each round must let the new machines claim at
+    // least one more placement, or the ticket fails and its scheduler waits.
+    // Stateful separation can leave a fresh machine unable to take anything.
+    uint32_t nMoreAtLastProvisioning = 0;
+    bool provisioned = false;
+
   retry: // there will be new MachineState::deploying machines now
 
     for (Machine *machine : machines)
@@ -29304,6 +29310,17 @@ public:
           }
         }
       }
+    }
+
+    if (nMore > 0 && provisioned && nMore >= nMoreAtLastProvisioning)
+    {
+      basics_log("requestMachines failure reason=provisioned-machines-accepted-no-placement applicationID=%u deploymentID=%llu lifetime=%u requested=%u\n",
+                 unsigned(config.applicationID),
+                 (unsigned long long)config.deploymentID(),
+                 unsigned(lifetime),
+                 unsigned(nMore));
+      failUnprovisioned("provisioned-machines-accepted-no-placement");
+      co_return;
     }
 
     if (nMore > 0) // we still need more machines
@@ -29392,6 +29409,17 @@ public:
         uint32_t nByMemory = divideAndRoundUp(uint64_t(nMore) * config.totalMemoryMB(), machineConfig->nMemoryMB);
         uint32_t nByStorage = divideAndRoundUp(uint64_t(nMore) * config.totalStorageMB(), machineConfig->nStorageMB);
         nMoreMachines = std::max(nByCores, std::max(nByMemory, nByStorage));
+        if (deployment->plan.isStateful)
+        {
+          // One machine hosts at most one member of a shard group.
+          uint32_t membersOfOneGroup = 0;
+          for (uint32_t shardGroup : ticket->shardGroups)
+          {
+            membersOfOneGroup = std::max(membersOfOneGroup,
+                uint32_t(std::count(ticket->shardGroups.begin(), ticket->shardGroups.end(), shardGroup)));
+          }
+          nMoreMachines = std::max(nMoreMachines, membersOfOneGroup);
+        }
         provisioningOperationID = co_await ProdigyHostCompletion<uint64_t>(
             [this, &config, lifetime, &slug, nMoreMachines](auto completion) {
               journalAutonomousProvisioningOperationAsync(config.deploymentID(), lifetime, slug, nMoreMachines,
@@ -29473,6 +29501,8 @@ public:
         failUnprovisioned("provider-supplied-no-machines");
         co_return;
       }
+      provisioned = true;
+      nMoreAtLastProvisioning = nMore;
       goto retry;
     }
   }
