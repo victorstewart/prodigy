@@ -2,6 +2,7 @@
 #include <prodigy/neuron.hub.h>
 #include <prodigy/persistent.writer.h>
 #include <limits.h>
+#include <chrono>
 #include <dirent.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
@@ -2591,6 +2592,21 @@ public:
     Ring::start();
     Ring::exit = false;
   }
+
+  // Runs the Ring in short slices until ready() holds or the bound passes.
+  // Artifact staging, verification and fsync run on the artifact worker
+  // thread, so a fixed window loses that race on a loaded host.
+  template <typename Ready>
+  bool runUntil(Ready&& ready, uint64_t maxMilliseconds = 10'000)
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxMilliseconds);
+    while (ready() == false)
+    {
+      if (std::chrono::steady_clock::now() >= deadline) return false;
+      runFor(10);
+    }
+    return true;
+  }
 };
 
 class ArtifactIOExecQuiesceWaiter final : public TimeoutDispatcher {
@@ -4359,7 +4375,10 @@ static void testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(T
   String echoBufferA = {};
   Message *echoA = buildBrainMessage(echoBufferA, BrainTopic::replicateDeployment, deployment->plan.config.deploymentID());
   brain.brainHandler(&followerA, echoA);
-  scopedRing.runFor(100);
+  (void)scopedRing.runUntil([&] {
+    countReplicateDeploymentFrames(followerA, followerAEmpty, followerABlob);
+    return followerABlob > 0;
+  });
   countReplicateDeploymentFrames(followerA, followerAEmpty, followerABlob);
   countReplicateDeploymentFrames(followerB, followerBEmpty, followerBBlob);
   suite.expect(followerAEmpty == 1 && followerABlob == 1, "spin_application_stage_blob_first_echo_queues_blob_only_to_echoing_peer");
@@ -4374,7 +4393,10 @@ static void testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(T
   String echoBufferB = {};
   Message *echoB = buildBrainMessage(echoBufferB, BrainTopic::replicateDeployment, deployment->plan.config.deploymentID());
   brain.brainHandler(&followerB, echoB);
-  scopedRing.runFor(100);
+  (void)scopedRing.runUntil([&] {
+    countReplicateDeploymentFrames(followerB, followerBEmpty, followerBBlob);
+    return followerBBlob > 0;
+  });
   countReplicateDeploymentFrames(followerB, followerBEmpty, followerBBlob);
   suite.expect(followerBEmpty == 1 && followerBBlob == 1, "spin_application_stage_blob_first_echo_queues_blob_to_second_peer");
 
@@ -4392,6 +4414,8 @@ static void testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(T
   if (brain.artifactIO) { (void)quiesceArtifactIOForTest(brain.artifactIO.get()); brain.artifactIO.reset(); }
 
 }
+
+static uint32_t countTopicFrames(String& buffer, BrainTopic topic);
 
 static void testSpinApplicationReplicatesInitialBlobWithPlan(TestSuite& suite)
 {
@@ -4447,7 +4471,6 @@ static void testSpinApplicationReplicatesInitialBlobWithPlan(TestSuite& suite)
       serializedPlan,
       containerBlob);
   brain.mothershipHandler(&mothership, message);
-  scopedRing.runFor(200);
 
   auto countInitialBlobFrames =
       [&](BrainView& follower, uint32_t& frameCount, uint32_t& matchingBlobFrames) -> void {
@@ -4476,6 +4499,12 @@ static void testSpinApplicationReplicatesInitialBlobWithPlan(TestSuite& suite)
   uint32_t followerABlobs = 0;
   uint32_t followerBFrames = 0;
   uint32_t followerBBlobs = 0;
+  // Admission waits for the artifact worker to stage and fsync the blob.
+  (void)scopedRing.runUntil([&] {
+    countInitialBlobFrames(followerA, followerAFrames, followerABlobs);
+    countInitialBlobFrames(followerB, followerBFrames, followerBBlobs);
+    return followerABlobs > 0 && followerBBlobs > 0;
+  });
   countInitialBlobFrames(followerA, followerAFrames, followerABlobs);
   countInitialBlobFrames(followerB, followerBFrames, followerBBlobs);
   suite.expect(followerAFrames == 1 && followerABlobs == 1, "spin_application_initial_replication_carries_blob_to_first_peer");
@@ -5052,7 +5081,11 @@ static void testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(Tes
       serializedPlan,
       containerBlob);
   brain.mothershipHandler(&mothership, request);
-  scopedRing.runFor(200);
+  // Admission waits for the artifact worker to stage and fsync the blob.
+  (void)scopedRing.runUntil([&] {
+    return brain.deployments.contains(plan.config.deploymentID()) &&
+           countTopicFrames(followerA.wBuffer, BrainTopic::replicateDeployment) > 0;
+  });
 
   auto deploymentIt = brain.deployments.find(plan.config.deploymentID());
   ApplicationDeployment *deployment = deploymentIt != brain.deployments.end() ? deploymentIt->second : nullptr;
@@ -5097,13 +5130,16 @@ static void testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(Tes
                         "test-kernel"_ctv,
                         "test-os"_ctv,
                         "test-version"_ctv));
-  scopedRing.runFor(100);
+  (void)scopedRing.runUntil([&] {
+    return followerB.artifacts.queuedTransfers() > 0 ||
+           countTopicFrames(followerB.wBuffer, BrainTopic::replicateDeployment) > 0;
+  });
   materializeArtifactFrames(followerB);
   suite.expect(countTopicFrames(followerB.wBuffer, BrainTopic::replicateDeployment) == 1,
                "initial_deployment_replication_registration_replays_missing_plan_to_known_uuid");
 
   brain.brainHandler(&followerB, buildBrainMessage(echoBuffer, BrainTopic::replicateDeployment, plan.config.deploymentID()));
-  scopedRing.runFor(100);
+  (void)scopedRing.runUntil([&] { return followerB.artifacts.queuedTransfers() > 0; });
   suite.expect(deployment->state == DeploymentState::none,
                "initial_deployment_replication_first_replay_echo_only_queues_store_backed_completion");
   suite.expect(followerB.artifacts.queuedTransfers() == 1,
