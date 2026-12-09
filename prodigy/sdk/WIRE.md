@@ -245,7 +245,9 @@ a successor deployment, Neuron sends `stop` only after every router has
 stopped admitting new flows to it, so the application can finish its existing
 connections and exit. A stateless container that has not exited 15 seconds
 after `stop` (or sooner, if its `sTilKillable` is shorter) is killed with
-every process in its cgroup. Topic `36`, which carried a retired App6-only
+every process in its cgroup. Stateful and task containers are killed when
+their own `sTilKillable` expires: Mothership accepts 1 to 120000 seconds.
+Topic `36`, which carried a retired App6-only
 graceful-drain capability and receipt, is reserved; both directions reject it.
 
 #### `resourceDelta`

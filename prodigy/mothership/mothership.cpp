@@ -23503,7 +23503,10 @@ LOCAL_RUNTIME
 
                 plan.config.sTilHealthcheck = uint32_t(value);
               }
-              else if (subkey.equal("sTilKillable"_ctv)) // maximum 2 minutes for now
+              // Seconds, 1..120000 (about 33 hours). Stateful and task
+              // containers use it as given; Neuron caps stateless ones at
+              // prodigyStatelessStopTimeoutSeconds (15).
+              else if (subkey.equal("sTilKillable"_ctv))
               {
                 if (subfield.value.type() != simdjson::dom::element_type::INT64)
                 {
