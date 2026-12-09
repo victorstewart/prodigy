@@ -694,7 +694,10 @@ fi
 # rollout halts by name (the member and its container UUID) and that member
 # is rolled back inside its own container.  The deploy is rejected with that
 # reason, and the original deployment must end running with all three
-# members healthy; the harness removes the cluster on exit.
+# members healthy; the harness removes the cluster on exit.  The original
+# stays decommissioning until the Brain retires the failed deployment
+# (PRODIGY_BRAIN_FAILED_DEPLOYMENT_CLEANER_INTERVAL_MS, 90 s), so the report
+# wait covers that retention.
 if [[ -z "${ONLY_CASE}" || "${ONLY_CASE}" == stateful_upgrade_in_place_never_healthy_rolls_back ]]
 then
    if [[ ! -x "${PINGPONG_UNREADY_BIN}" ]]
@@ -724,6 +727,7 @@ then
       --deploy-report-application="${stateful_app}" \
       --deploy-report-deployment=primary \
       --deploy-report-state=DeploymentState::running \
+      --deploy-report-attempts=600 \
       --deploy-report-min-healthy=3 \
       --deploy-report-final-healthy-min=3 \
       --deploy-report-min-target=3 \
