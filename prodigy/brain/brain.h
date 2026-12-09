@@ -1450,6 +1450,11 @@ static inline bool prodigySourceCutProofFreshOrRetained(const ProdigyStatefulSto
 class Brain : public BrainBase, public TimeoutDispatcher {
 public:
 
+  ~Brain()
+  {
+    stopArtifactIO();
+  }
+
 
 
 
@@ -47752,6 +47757,32 @@ public:
            pending->authorityEpoch == masterAuthorityEpoch &&
            pending->requestFrame.size() == message->size &&
            memcmp(pending->requestFrame.data(), message, message->size) == 0;
+  }
+
+  // The artifact worker has stopped, so no completion will publish or discard
+  // these stages.  A published artifact is immutable and stays.
+  void retireAbandonedArtifactStages(void) override
+  {
+    for (auto& [deploymentID, pending] : pendingMothershipSpinArtifacts)
+    {
+      (void)deploymentID;
+      if (pending != nullptr && pending->prepared.prepared && pending->prepared.published == false)
+      {
+        ContainerStore::discardPreparedAppArtifact(pending->prepared);
+      }
+    }
+  }
+
+  // A spin stage left by an earlier process, or by a worker torn down
+  // mid-preparation, has no owner. Only a deployment with a live spin
+  // preparation may own a stage file, so every other one is removed.
+  uint32_t sweepOrphanedMothershipSpinStages(void)
+  {
+    const String *configured = containerArtifactStoreRoot();
+    const String root = configured != nullptr ? *configured : String("/containers/store"_ctv);
+    return ContainerStore::sweepOrphanedStageFiles(root, ".mothership-spin.", [this](uint64_t deploymentID) {
+      return pendingMothershipSpinArtifacts.contains(deploymentID);
+    });
   }
 
   // This is always dispatched through the same bounded artifact worker that

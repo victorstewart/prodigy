@@ -89,6 +89,11 @@ private:
     {
       BrainType *brain = new BrainType(*hostControlNetwork);
       thisBrain = brain;
+      // No spin preparation exists yet, so every spin stage is an orphan.
+      if (const uint32_t removed = brain->sweepOrphanedMothershipSpinStages(); removed > 0)
+      {
+        basics_log("brain removed %u orphaned mothership spin stage files\n", removed);
+      }
 
       brain->getBrains();
     }

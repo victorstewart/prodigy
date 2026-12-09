@@ -4415,6 +4415,111 @@ static void testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(T
 
 }
 
+static std::set<std::string> directoryEntryNames(const std::filesystem::path& directory)
+{
+  std::set<std::string> names;
+  std::error_code error;
+  for (const auto& entry : std::filesystem::directory_iterator(directory, error))
+    names.insert(entry.path().filename().string());
+  return names;
+}
+
+static bool hasMothershipSpinStage(const std::set<std::string>& names)
+{
+  for (const std::string& name : names)
+    if (name.find(".mothership-spin.") != std::string::npos) return true;
+  return false;
+}
+
+// A spin preparation whose artifact worker stops before its completion runs,
+// as in a bundle exec, must not leave its stage file in the container store.
+static void testMothershipSpinStageRetiredWhenArtifactWorkerStops(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  ScopedTempDir store = {};
+  if (suite.require(store.valid(), "spin_stage_retire_store_created") == false) return;
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  Mothership mothership = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.nBrains = 1;
+  brain.mothership = &mothership;
+  brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
+  mothership.isFixedFile = true;
+  mothership.fslot = 1;
+  suite.expect(brain.activateMothershipConnection(&mothership), "spin_stage_retire_activates_mothership");
+
+  DeploymentPlan plan = {};
+  seedDeployRequestPlan(plan, 62'031);
+  String reserveFailure = {};
+  suite.require(brain.reserveApplicationIDMapping("SpinStageRetire"_ctv, plan.config.applicationID, &reserveFailure),
+                "spin_stage_retire_reserves_application");
+  String serializedPlan = {};
+  BitseryEngine::serialize(serializedPlan, plan);
+  String containerBlob = prodigyDiscombobulatorBlobHeaderText();
+  containerBlob.append("spin-stage-retire-blob"_ctv);
+  String requestBuffer = {};
+  brain.mothershipHandler(&mothership, buildMothershipMessage(
+      requestBuffer, MothershipTopic::spinApplication, uint16_t(plan.config.applicationID), serializedPlan, containerBlob));
+
+  // The Ring never runs, so the preparation's completion cannot. Wait for the
+  // worker to create the stage, then stop the worker under it.
+  bool staged = false;
+  for (uint32_t attempt = 0; attempt < 5'000 && staged == false; ++attempt)
+  {
+    staged = hasMothershipSpinStage(directoryEntryNames(store.path));
+    if (staged == false) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  suite.require(staged, "spin_stage_retire_worker_creates_stage");
+  // Quiesce as a bundle exec does: the worker stops, its completions are
+  // dropped, and the Ring acknowledges the cancelled wake poll.
+  suite.expect(quiesceArtifactIOForTest(brain.artifactIO.get()) && brain.quiesceArtifactIOForBundleExec(),
+               "spin_stage_retire_quiesces_artifact_worker");
+  const auto remaining = directoryEntryNames(store.path);
+  suite.expect(hasMothershipSpinStage(remaining) == false, "spin_stage_retired_when_artifact_worker_stops");
+  suite.expect(remaining.empty(), "spin_stage_retire_publishes_nothing");
+  brain.pendingMothershipSpinArtifacts.clear();
+  brain.artifactIO.reset();
+}
+
+// Startup removes only Brain's own spin stage pattern, and never a stage for a
+// deployment with a live spin preparation.
+static void testMothershipSpinStageSweepRemovesOnlyOrphans(TestSuite& suite)
+{
+  ScopedTempDir store = {};
+  if (suite.require(store.valid(), "spin_stage_sweep_store_created") == false) return;
+  StreamingTestBrain brain = {};
+  brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
+  auto touch = [&](const char *name) {
+    Filesystem::openWriteAtClose(-1, String((store.path / name).c_str()), "stage"_ctv);
+  };
+  touch("100.zst.mothership-spin.AbC123");   // orphan
+  touch("101.zst.mothership-spin.zz9900");   // orphan
+  touch("200.zst.mothership-spin.XyZ789");   // a live preparation owns 200
+  touch("100.zst");                          // a final artifact
+  touch("100.zst.incoming.AbC123");          // another writer's stage
+  touch("100.zst.mothership-spin.AB");       // not a mkstemp suffix
+  touch("100.zst.mothership-spin.AbC12-");   // not a mkstemp suffix
+  touch("0100.zst.mothership-spin.AbC123");  // not an itoa deployment ID
+  touch("x100.zst.mothership-spin.AbC123");  // not a deployment ID
+  touch("100.mothership-spin.AbC123");       // no .zst
+  std::error_code error;
+  std::filesystem::create_directory(store.path / "300.zst.mothership-spin.Dir123", error);
+  std::filesystem::create_symlink(store.path / "100.zst", store.path / "400.zst.mothership-spin.Lnk123", error);
+  brain.pendingMothershipSpinArtifacts.insert_or_assign(200, std::make_shared<Brain::PendingMothershipSpinArtifact>());
+
+  const uint32_t removed = brain.sweepOrphanedMothershipSpinStages();
+  const std::set<std::string> expected = {
+      "200.zst.mothership-spin.XyZ789", "100.zst", "100.zst.incoming.AbC123", "100.zst.mothership-spin.AB",
+      "100.zst.mothership-spin.AbC12-", "0100.zst.mothership-spin.AbC123", "x100.zst.mothership-spin.AbC123",
+      "100.mothership-spin.AbC123", "300.zst.mothership-spin.Dir123", "400.zst.mothership-spin.Lnk123"};
+  suite.expect(removed == 2, "spin_stage_sweep_removes_each_orphan");
+  suite.expect(directoryEntryNames(store.path) == expected, "spin_stage_sweep_keeps_owned_and_foreign_files");
+  brain.pendingMothershipSpinArtifacts.clear();
+}
+
 static uint32_t countTopicFrames(String& buffer, BrainTopic topic);
 
 static void testSpinApplicationReplicatesInitialBlobWithPlan(TestSuite& suite)
@@ -46699,6 +46804,8 @@ int main(void)
   {
     testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(suite);
     testSpinApplicationReplicatesInitialBlobWithPlan(suite);
+    testMothershipSpinStageRetiredWhenArtifactWorkerStops(suite);
+    testMothershipSpinStageSweepRemovesOnlyOrphans(suite);
     testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
     testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
     testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);
@@ -47339,6 +47446,8 @@ int main(void)
   testSpinApplicationProgressStaysOnOriginalDeployStream(suite);
   testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(suite);
   testSpinApplicationReplicatesInitialBlobWithPlan(suite);
+  testMothershipSpinStageRetiredWhenArtifactWorkerStops(suite);
+  testMothershipSpinStageSweepRemovesOnlyOrphans(suite);
   testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
   testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
   testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);

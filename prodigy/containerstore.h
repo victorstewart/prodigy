@@ -4,6 +4,8 @@
 #include <prodigy/container.contract.h>
 
 #include <cerrno>
+#include <charconv>
+#include <dirent.h>
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
@@ -678,6 +680,55 @@ public:
   // staging inode. A published immutable final path can be shared by another
   // accepted request, so normal ContainerStore lifecycle owns its removal.
   // Parent fsync stays off the Ring.
+  // Removes regular files named "<deploymentID>.zst<marker><6 mkstemp
+  // characters>" directly in the store directory, unless owned(deploymentID)
+  // says a live preparation may hold that deployment's stage.  Final
+  // artifacts and every other writer's temporaries never match the pattern.
+  // Returns the number of files removed.
+  template <typename Owned>
+  static uint32_t sweepOrphanedStageFiles(const String& storeRoot, const char *marker, Owned&& owned)
+  {
+    String root = {};
+    root.assign(storeRoot);
+    const int rootFD = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (rootFD < 0) return 0;
+    DIR *directory = ::fdopendir(rootFD);
+    if (directory == nullptr)
+    {
+      ::close(rootFD);
+      return 0;
+    }
+    const size_t markerLength = std::strlen(marker);
+    uint32_t removed = 0;
+    while (const struct dirent *entry = ::readdir(directory))
+    {
+      const char *name = entry->d_name;
+      size_t digits = 0;
+      while (name[digits] >= '0' && name[digits] <= '9') ++digits;
+      // The deployment ID is written by itoa: 1-20 digits, no leading zero.
+      if (digits == 0 || digits > 20 || (name[0] == '0' && digits > 1)) continue;
+      if (std::strncmp(name + digits, ".zst", 4) != 0) continue;
+      const char *suffix = name + digits + 4;
+      if (std::strncmp(suffix, marker, markerLength) != 0) continue;
+      const char *unique = suffix + markerLength;
+      if (std::strlen(unique) != 6) continue;
+      bool mkstempSuffix = true;
+      for (size_t index = 0; index < 6; ++index)
+      {
+        const char c = unique[index];
+        mkstempSuffix = mkstempSuffix && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+      }
+      uint64_t deploymentID = 0;
+      if (mkstempSuffix == false || std::from_chars(name, name + digits, deploymentID).ec != std::errc{} || owned(deploymentID)) continue;
+      struct stat metadata = {};
+      if (::fstatat(rootFD, name, &metadata, AT_SYMLINK_NOFOLLOW) != 0 || S_ISREG(metadata.st_mode) == false) continue;
+      if (::unlinkat(rootFD, name, 0) == 0) removed += 1;
+    }
+    if (removed > 0) (void)::fsync(rootFD);
+    ::closedir(directory);
+    return removed;
+  }
+
   static void discardPreparedAppArtifact(PreparedAppArtifact& prepared)
   {
     String path = {};

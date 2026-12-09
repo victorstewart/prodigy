@@ -425,9 +425,26 @@ public:
     return artifactIO != nullptr;
   }
 
+  // Ring-thread only, once the artifact worker has stopped: every
+  // preparation's result is visible and none of their completions will run,
+  // so an owner removes the stage files those preparations left behind.
+  virtual void retireAbandonedArtifactStages(void) {}
+
+  void stopArtifactIO(void)
+  {
+    if (artifactIO)
+    {
+      artifactIO->stop();
+      artifactIO.reset();
+    }
+    retireAbandonedArtifactStages();
+  }
+
   bool quiesceArtifactIOForBundleExec(void)
   {
-    return !artifactIO || artifactIO->quiesceForExec();
+    if (artifactIO && artifactIO->quiesceForExec() == false) return false;
+    retireAbandonedArtifactStages();
+    return true;
   }
 
 
