@@ -30769,8 +30769,12 @@ public:
         nv->recreateSocket();
         if (installNeuronControlSocketFromBrain(nv))
         {
+          // A promoted master gives a machine that already completed its
+          // first boot the steady-state reconnect window, not the
+          // creation-aware bootstrap allowance: a former master's machine
+          // that is gone for good must enter remediation promptly.
           nv->attemptForMs(BrainBase::machineInitialConnectAttemptTimeMs(
-              machine->creationTimeMs,
+              machineRemediationCreationTimeMs(machine),
               nv->connectTimeoutMs,
               nv->nDefaultAttemptsBudget));
           nv->attemptConnect();
@@ -33607,12 +33611,25 @@ public:
   }
 
   // The creation-aware bootstrap allowance covers only a host that has not
-  // completed its first boot. Once this Brain has seen the machine healthy,
-  // its loss is an ordinary host failure and uses the steady-state windows.
+  // completed its first boot. Once the machine has been healthy, its loss is
+  // an ordinary host failure and uses the steady-state windows. A promoted
+  // master never saw the former master's machines healthy itself. It still
+  // has two proofs that a machine's first boot completed: the machine's
+  // Brain peer holds an authenticated registration (its boot time survives
+  // transport resets), or the replicated topology holds its hardware
+  // inventory, which a master records only after that machine's running
+  // Neuron reported it. Neither needs a provider identity.
   // A permanently dead young machine is still declared failed in bounded time.
   static int64_t machineRemediationCreationTimeMs(const Machine *machine)
   {
-    return (machine == nullptr || machine->bootstrapObservedHealthy) ? 0 : machine->creationTimeMs;
+    if (machine == nullptr || machine->bootstrapObservedHealthy ||
+        prodigyMachineHardwareInventoryReady(machine->hardware) ||
+        (machine->brain != nullptr && machine->brain->uuid == machine->uuid &&
+         machine->brain->boottimens != 0))
+    {
+      return 0;
+    }
+    return machine->creationTimeMs;
   }
 
   static uint32_t machineSoftEscalationTimeoutMs(const Machine *machine)

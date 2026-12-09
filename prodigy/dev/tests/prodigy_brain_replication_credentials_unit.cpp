@@ -41207,6 +41207,163 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
   suite.expect(brain.racks.contains(rackUUID) == false, "cluster_health_hard_reboot_timeout_removes_empty_rack");
 }
 
+// The bootstrap master records its own hardware before it holds authority,
+// so a follower's replicated topology can lack the master machine's
+// inventory. The follower's own evidence is the master Brain's registration:
+// Prodigy ran on that machine, so its first boot is complete. The registration
+// can arrive before topology links the peer to its machine, and it must still
+// count after the peer's transport is lost. If the follower is promoted after
+// that machine's loss, it must remediate it with the steady-state windows,
+// not the seven-minute bootstrap allowance.
+static void testFollowerTreatsRegisteredBrainPeerMachineAsBooted(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing ring = {};
+  TestBrain brain = {};
+  brain.weAreMaster = false;
+  brain.ignited = true;
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x7233);
+  machine.private4 = 0x0a580024;
+  machine.isBrain = true;
+  machine.state = MachineState::healthy;
+  machine.creationTimeMs = Time::now<TimeResolution::ms>() - 50'000;
+  machine.neuron.machine = &machine;
+  machine.neuron.connectTimeoutMs = 50;
+  machine.neuron.nDefaultAttemptsBudget = 1;
+
+  BrainView peer = {};
+  peer.machine = &machine;
+  peer.private4 = machine.private4;
+  peer.uuid = machine.uuid;
+  machine.brain = &peer;
+
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+  brain.brains.insert(&peer);
+
+  suite.require(machine.hardware.inventoryComplete == false, "registered_peer_machine_has_no_replicated_inventory");
+  suite.expect(TestBrain::machineRemediationCreationTimeMs(&machine) == machine.creationTimeMs,
+               "registered_peer_unregistered_machine_keeps_bootstrap_allowance");
+
+  String buffer = {};
+  Message::construct(buffer, BrainTopic::registration, machine.uuid, int64_t(100), uint64_t(1), machine.uuid,
+                     "linux-test"_ctv, "ubuntu"_ctv, "24.04"_ctv);
+  brain.brainHandler(&peer, reinterpret_cast<Message *>(buffer.data()));
+
+  suite.expect(TestBrain::machineRemediationCreationTimeMs(&machine) == 0,
+               "registered_peer_machine_uses_steady_state_remediation");
+
+  // The machine dies: its peer transport resets but keeps the registration.
+  peer.reset();
+  suite.expect(TestBrain::machineRemediationCreationTimeMs(&machine) == 0,
+               "registered_peer_machine_lost_transport_uses_steady_state_remediation");
+
+  brain.brains.erase(&peer);
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
+// A young cluster's master machine is lost for good and a follower takes
+// over. The new master never saw that machine healthy itself, but the
+// replicated topology holds its hardware inventory, which a master records
+// only after the machine's running Neuron reported it. Its loss must use the
+// steady-state remediation windows and reach hardware failure in bounded
+// time with no provider identity, not the seven-minute bootstrap allowance.
+static void testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+
+  TestBrain brain = {};
+  TrackingBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.recoveringPersistedNeuronInventory = true;
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5233);
+  machine.private4 = 0x0a000011;
+  machine.state = MachineState::deploying;
+  machine.sshAddress.assign("127.0.0.1"_ctv);
+  machine.sshPort = 1;
+  machine.creationTimeMs = Time::now<TimeResolution::ms>() - 50'000;
+  machine.neuron.machine = &machine;
+  machine.neuron.connectTimeoutMs = 250;
+  machine.neuron.nDefaultAttemptsBudget = 3;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  // Restored from the authoritative topology, as a promoted master does.
+  machine.hardware.inventoryComplete = true;
+  machine.hardware.cpu.logicalCores = 4;
+  machine.hardware.memory.totalMB = 8192;
+  suite.require(machine.bootstrapObservedHealthy == false, "promoted_loss_new_master_never_saw_machine_healthy");
+
+  constexpr int64_t remediationStepBudgetMs = 10'000;
+  suite.expect(brain.machineRemediationCreationTimeMs(&machine) == 0,
+               "promoted_loss_registered_machine_has_completed_first_boot");
+
+  auto remediationSSH = [&](MachineSSH *known = nullptr) -> MachineSSH * {
+    for (MachineSSH *ssh : brain.sshs)
+    {
+      if (ssh != nullptr && ssh != known && ssh->machine == &machine && ssh->remediationCanceled == false)
+      {
+        return ssh;
+      }
+    }
+    return nullptr;
+  };
+  auto refuseSSH = [&](MachineSSH *ssh) {
+    if (ssh == nullptr || brain.sshs.contains(ssh) == false) return;
+    ssh->attemptDeadlineMs = std::max<int64_t>(ssh->attemptDeadlineMs, Time::now<TimeResolution::ms>() + 600'000);
+    brain.connectHandler(ssh, -ECONNREFUSED);
+    brain.closeHandler(ssh);
+  };
+
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  MachineSSH *firstSSH = remediationSSH();
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  suite.expect(firstSSH != nullptr && firstSSH->attemptDeadlineMs > 0 &&
+                   firstSSH->attemptDeadlineMs - nowMs <= remediationStepBudgetMs,
+               "promoted_loss_ssh_window_uses_steady_state");
+  suite.expect(machine.softWatchdog != nullptr && machine.softWatchdog->timeoutMs() <= remediationStepBudgetMs,
+               "promoted_loss_soft_escalation_uses_steady_state");
+  refuseSSH(firstSSH);
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  MachineSSH *secondSSH = remediationSSH(firstSSH);
+  refuseSSH(secondSSH);
+  brain.handleMachineStateChange(&machine, MachineState::missing);
+  refuseSSH(firstSSH);
+  refuseSSH(secondSSH);
+  if (machine.softWatchdog != nullptr)
+  {
+    brain.dispatchTimeout(machine.softWatchdog);
+  }
+  suite.expect(iaas.hardRebootCalls == 0 && machine.hardRebootWatchdog != nullptr &&
+                   machine.hardRebootWatchdog->timeoutMs() <= int64_t(prodigyBrainHardRebootWatchdogMs),
+               "promoted_loss_without_provider_identity_arms_bounded_failure_watchdog");
+  if (machine.hardRebootWatchdog != nullptr)
+  {
+    brain.dispatchTimeout(machine.hardRebootWatchdog);
+  }
+  suite.expect(iaas.reportHardwareFailureCalls == 1 && iaas.lastReportedHardwareFailureUUID == machine.uuid &&
+                   (machine.state == MachineState::hardwareFailure || machine.state == MachineState::decommissioning),
+               "promoted_loss_declares_machine_failed");
+
+  // A genuinely fresh machine that never reported its inventory keeps its allowance.
+  Machine fresh = {};
+  fresh.uuid = uint128_t(0x5234);
+  fresh.creationTimeMs = Time::now<TimeResolution::ms>() - 50'000;
+  suite.expect(brain.machineRemediationCreationTimeMs(&fresh) == fresh.creationTimeMs,
+               "promoted_loss_unregistered_young_machine_keeps_bootstrap_allowance");
+
+  brain.cancelMachineSoftWatchdog(&machine);
+  brain.cancelMachineHardRebootWatchdog(&machine);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
 // A promoted master materializes each durable plan with state none and zero
 // counters; the lifecycle resumes only after the inventory recovery barrier.
 // While that barrier waits (for example on the lost master's machine), the
@@ -48731,6 +48888,8 @@ int main(void)
   {
     TestSuite suite = {};
     testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
+    testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
+    testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);
     std::printf("MASTER_MACHINE_LOSS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -50213,6 +50372,8 @@ int main(void)
   testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
   testPromotedMasterReportsReplicatedDeploymentBeforeInventoryRecovery(suite);
+  testPromotedMasterDeclaresLostRegisteredMachineFailedWithinBudget(suite);
+  testFollowerTreatsRegisteredBrainPeerMachineAsBooted(suite);
   testBrainNeuronHandlerAppliesMachineHardwareProfile(suite);
   testBrainReplaysHardwareReceivedBeforeTopologyAdmission(suite);
   testBrainHardwareReplayRetainsConcurrentInventory(suite);
