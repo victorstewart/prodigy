@@ -150,8 +150,9 @@ wait_ready initial || fail "cluster did not become ready"
 
 # ---- deploy ----------------------------------------------------------------
 APP_ID=$(prodigy_dev_harness_application_id 7)
-prodigy_dev_reserve_harness_application "$DB" "$MOTHERSHIP_BIN" "$CLUSTER" "$APP_ID" "$ROOT/reserve-app.log" ||
+if ! prodigy_dev_reserve_harness_application "$DB" "$MOTHERSHIP_BIN" "$CLUSTER" "$APP_ID" "$ROOT/reserve-app.log"; then
   fail "reserveApplicationID failed"
+fi
 cat >"$ROOT/plan.json" <<EOF
 {
   "name": "$(prodigy_dev_harness_application_name "$APP_ID")",
