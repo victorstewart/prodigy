@@ -300,6 +300,9 @@ public:
   // creation-aware bootstrap allowance.
   bool bootstrapObservedHealthy = false;
   int64_t lastUpdatedOSMs = 0;
+  // Wall-clock ms at which the machine's current Neuron started, from its
+  // registration. Reports derive uptime from this alone.
+  int64_t neuronBootTimeMs = 0;
   bool osUpdateCommandIssued = false;
   uint32_t hardRebootAttempts = 0;
   int64_t lastHardRebootMs = 0;

@@ -1843,7 +1843,9 @@ public:
   uint32_t brainPeerHeartbeatIntervalMs = prodigyBrainPeerHeartbeatIntervalMs;
   uint32_t brainPeerHeartbeatTimeoutMs = prodigyBrainPeerHeartbeatTimeoutMs;
   int64_t lastBrainPeerHeartbeatTickMs = 0;
-  int64_t boottimens;
+  // This Brain's boot identity. getBrains() assigns it only while it is zero,
+  // so an uninitialised value would leak heap garbage into peer registrations.
+  int64_t boottimens = 0;
 
   TCPSocket brainSocket;
   struct sockaddr_storage brain_saddr = {};
@@ -28823,6 +28825,7 @@ public:
         machine->osID = thisNeuron->osID;
         machine->osVersionID = thisNeuron->osVersionID;
         machine->lastUpdatedOSMs = thisNeuron->bootTimeMs;
+        machine->neuronBootTimeMs = thisNeuron->bootTimeMs;
         thisNeuron->ensureDeferredHardwareInventoryProgress();
         // The local neuron can finish deferred inventory before topology
         // restore links it to the runtime Machine. Replay any completed
@@ -50627,10 +50630,13 @@ public:
             mreport.rebooting = (machine->state == MachineState::neuronRebooting || machine->state == MachineState::hardRebooting);
             mreport.updatingOS = (machine->state == MachineState::updatingOS);
             mreport.hardwareFailure = (machine->state == MachineState::hardwareFailure || machine->hardwareFailureReport.size() > 0);
-            mreport.bootTimeMs = machine->lastUpdatedOSMs;
-            if (machine->lastUpdatedOSMs > 0 && machine->lastUpdatedOSMs <= nowMs)
+            // Only the Neuron's wall-clock start time is comparable with
+            // nowMs. A Brain peer's boot identity is not, and an unreachable
+            // machine has no current uptime.
+            mreport.bootTimeMs = machine->neuronBootTimeMs;
+            if (mreport.controlPlaneReachable && machine->neuronBootTimeMs > 0 && machine->neuronBootTimeMs <= nowMs)
             {
-              mreport.uptimeMs = nowMs - machine->lastUpdatedOSMs;
+              mreport.uptimeMs = nowMs - machine->neuronBootTimeMs;
             }
             if (machine->uuid != 0)
             {
@@ -55573,6 +55579,8 @@ public:
           bool needsStateRefresh = machineNeedsNeuronStateRefresh(machine);
 
           Message::extractArg<ArgumentNature::fixed>(args, machine->lastUpdatedOSMs);
+          // The Neuron stamps this from its own wall clock at start.
+          machine->neuronBootTimeMs = machine->lastUpdatedOSMs;
           Message::extractToString(args, machine->kernel);
           Message::extractToString(args, machine->osID);
           Message::extractToString(args, machine->osVersionID);

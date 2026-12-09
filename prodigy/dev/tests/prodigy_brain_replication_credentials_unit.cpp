@@ -41216,6 +41216,98 @@ static void testBrainHealthyRequiresInventoryAndFragment(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// A Brain's boot identity starts at zero so getBrains() stamps it; heap
+// garbage (0xA8000000000 in a crashed master's restart) must never become a
+// peer's identity or a machine's boot time. Uptime comes from the Neuron's
+// wall-clock start only, and only while the machine is reachable.
+static void testMachineUptimeUsesNeuronWallClockOnly(TestSuite& suite)
+{
+  {
+    void *storage = ::operator new(sizeof(TestBrain));
+    std::memset(storage, 0xA5, sizeof(TestBrain));
+    TestBrain *dirty = new (storage) TestBrain;
+    suite.expect(dirty->boottimens == 0, "brain_boot_identity_starts_zero_on_reused_memory");
+    dirty->~TestBrain();
+    ::operator delete(storage);
+  }
+
+  bool createdRing = false;
+  if (Ring::getRingFD() <= 0)
+  {
+    Ring::createRing(8, 8, 32, 32, -1, -1, 0);
+    createdRing = true;
+  }
+
+  TestBrain brain = {};
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  // A Brain peer registration stamps lastUpdatedOSMs from its boot identity;
+  // here the garbage value a crashed master carried.
+  const int64_t peerBootIdentityMs = int64_t(0xA8000000000LL / 1'000'000LL);
+
+  Machine reachable = {};
+  reachable.uuid = uint128_t(0x8821);
+  reachable.state = MachineState::healthy;
+  reachable.lastUpdatedOSMs = peerBootIdentityMs;
+  reachable.neuronBootTimeMs = nowMs - 5'000;
+  reachable.neuron.machine = &reachable;
+  reachable.neuron.isFixedFile = true;
+  reachable.neuron.fslot = 26;
+  reachable.neuron.connected = true;
+
+  Machine unreachable = {};
+  unreachable.uuid = uint128_t(0x8822);
+  unreachable.state = MachineState::deploying;
+  unreachable.lastUpdatedOSMs = peerBootIdentityMs;
+  unreachable.neuronBootTimeMs = nowMs - 600'000;
+  unreachable.neuron.machine = &unreachable;
+  unreachable.neuron.isFixedFile = true;
+  unreachable.neuron.fslot = 27;
+  unreachable.neuron.connected = false;
+
+  for (Machine *machine : {&reachable, &unreachable})
+  {
+    brain.machines.insert(machine);
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+    brain.neurons.insert(&machine->neuron);
+  }
+
+  ClusterStatusReport report = {};
+  suite.require(pullClusterStatusReportForTest(brain, report), "machine_uptime_report_deserializes");
+  const MachineStatusReport *reachableReport = nullptr;
+  const MachineStatusReport *unreachableReport = nullptr;
+  for (const MachineStatusReport& candidate : report.machineReports)
+  {
+    if (candidate.bootTimeMs == reachable.neuronBootTimeMs) reachableReport = &candidate;
+    if (candidate.bootTimeMs == unreachable.neuronBootTimeMs) unreachableReport = &candidate;
+  }
+  suite.expect(reachableReport != nullptr, "machine_boot_time_reports_neuron_wall_clock_start");
+  suite.expect(reachableReport != nullptr && reachableReport->uptimeMs >= 5'000 && reachableReport->uptimeMs < 600'000,
+               "machine_uptime_is_wall_clock_since_neuron_start");
+  suite.expect(unreachableReport != nullptr && unreachableReport->uptimeMs == 0, "unreachable_machine_reports_no_uptime");
+  for (const MachineStatusReport& candidate : report.machineReports)
+  {
+    suite.expect(candidate.bootTimeMs != peerBootIdentityMs && candidate.uptimeMs < nowMs - peerBootIdentityMs - 1'000,
+                 "machine_uptime_never_mixes_peer_boot_identity_with_wall_clock");
+  }
+
+  for (Machine *machine : {&reachable, &unreachable})
+  {
+    brain.neurons.erase(&machine->neuron);
+    brain.machinesByUUID.erase(machine->uuid);
+    brain.machines.erase(machine);
+  }
+  if (createdRing)
+  {
+    Ring::shutdownForExec();
+  }
+  thisBrain = savedBrain;
+}
+
 // After a master failover the new master restores each machine from the
 // authoritative topology. A machine whose Neuron has not reported to this
 // Brain keeps its last-known hardware for reports, but only a live Neuron
@@ -48720,6 +48812,7 @@ int main(void)
   testBrainHardwareReplayRetainsConcurrentInventory(suite);
   testBrainIgnitionRequiresNeuronControlBeforeHealthy(suite);
   testBrainHealthyRequiresInventoryAndFragment(suite);
+  testMachineUptimeUsesNeuronWallClockOnly(suite);
   testFailoverRestoresLastKnownHardwareWithoutPromotion(suite);
   testTopologyRestoreKeepsLastKnownHardwareProfile(suite);
   testTestClusterConfigOverridesCollectedHardwareCapacity(suite);
