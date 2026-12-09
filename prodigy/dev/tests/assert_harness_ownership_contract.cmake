@@ -309,3 +309,51 @@ foreach(_required IN ITEMS
       message(FATAL_ERROR "Prodigy harness Mothership-only control contract missing: ${_required}")
    endif()
 endforeach()
+
+# faultTestCluster kill is pure disruption. The provider body may only read
+# the machine's cgroup and /proc views and send one signal through a pidfd;
+# it must never write Prodigy-owned runtime state or repair anything.
+string(FIND "${_provider_source}" "fault_kill_container()\n{\n" _kill_begin)
+string(FIND "${_provider_source}" "\ncase \"\${1:-}\" in" _kill_end)
+if(_kill_begin EQUAL -1 OR _kill_end LESS _kill_begin)
+   message(FATAL_ERROR "the test-cluster container kill fault must live in the Mothership provider")
+endif()
+math(EXPR _kill_length "${_kill_end} - ${_kill_begin}")
+string(SUBSTRING "${_provider_source}" ${_kill_begin} ${_kill_length} _kill_body)
+foreach(_forbidden IN ITEMS
+   "cgroup.freeze" "cgroup.kill" "write_text" "os.write" "os.rename" "os.unlink" "os.remove"
+   "os.mkdir" "rmtree" "mount" "btrfs" "bpftool" "ip link" "ip netns" "nsenter" "unshare" "tc " "iptables"
+   "rm -" "mv -" "/containers/storage" "prodigy.state" "fault-machine" "start_machine" "reset_machine_cgroup"
+   "kill -" "os.kill" "signal.SIGSTOP" "signal.SIGCONT" "subprocess")
+   string(FIND "${_kill_body}" "${_forbidden}" _position)
+   if(NOT _position EQUAL -1)
+      message(FATAL_ERROR "the container kill fault may not mutate or repair runtime state: ${_forbidden}")
+   endif()
+endforeach()
+foreach(_required IN ITEMS
+   "pidfd_send_signal(pidfd, signal.SIGKILL if signal_name == \"KILL\" else signal.SIGTERM)"
+   "[[ \"\${signal_name}\" == KILL || \"\${signal_name}\" == TERM ]] || return 2"
+   ">> \"\${workspace}/fault-events.log\"")
+   string(FIND "${_kill_body}" "${_required}" _position)
+   if(_position EQUAL -1)
+      message(FATAL_ERROR "the container kill fault must signal exactly one validated container: ${_required}")
+   endif()
+endforeach()
+# Its only file write is the provider's own fault-event journal.
+string(REGEX MATCHALL ">>? \"[^\"]*\"" _kill_writes "${_kill_body}")
+foreach(_write IN LISTS _kill_writes)
+   if(NOT _write STREQUAL ">> \"\${workspace}/fault-events.log\"")
+      message(FATAL_ERROR "the container kill fault may only append its provider fault-event record: ${_write}")
+   endif()
+endforeach()
+# Mothership's typed code validates and proves placement before it authorizes
+# the provider.
+string(FIND "${_mothership_source}" "void runFaultTestClusterContainerKill(" _kill_command)
+string(FIND "${_mothership_source}" "mothershipParseTestContainerKillRequest(argv[2]" _kill_parse)
+string(FIND "${_mothership_source}" "mothershipTestContainerKillUUIDOnMachine(status" _kill_placed)
+string(FIND "${_mothership_source}" "mothershipResolveTestContainerKillSelector(view" _kill_selected)
+string(FIND "${_mothership_source}" "mothershipBuildTestContainerKillProviderArguments(" _kill_provider)
+if(_kill_command EQUAL -1 OR _kill_parse LESS _kill_command OR _kill_placed LESS _kill_parse OR
+   _kill_selected LESS _kill_parse OR _kill_provider LESS _kill_placed OR _kill_provider LESS _kill_selected)
+   message(FATAL_ERROR "Mothership must validate the kill request and prove placement before authorizing the provider")
+endif()

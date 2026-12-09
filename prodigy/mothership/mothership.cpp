@@ -58,6 +58,7 @@
 #include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
+#include <prodigy/mothership/mothership.test.container.kill.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.neuron.checkpoint.h>
 #include <prodigy/mothership/mothership.ssh.h>
@@ -17415,11 +17416,88 @@ REMOTE_RUNTIME
                archiveSHA.c_str(), executableSHA.c_str());
   }
 
+  // Pure disruption of one container: the typed request names one admitted
+  // machine, one container placed on it, and KILL or TERM. Mothership proves
+  // the placement from the live cluster before authorizing the provider; the
+  // provider only signals that container's init. The Neuron owns recovery.
+  void runFaultTestClusterContainerKill(int argc, char *argv[])
+  {
+    if (argc != 4 && argc != 5)
+    {
+      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|deploymentID/shardGroup] [KILL|TERM]\n");
+      exit(EXIT_FAILURE);
+    }
+    String identity(argv[0]), failure;
+    MothershipProdigyCluster cluster = {};
+    auto reject = [&](const char *reason) {
+      basics_log("faultTestCluster success=0 identity=%s mode=kill failure=%s\n", identity.c_str(),
+                 failure.empty() ? reason : failure.c_str());
+      exit(EXIT_FAILURE);
+    };
+    if (!loadClusterForScopedMutation("faultTestCluster", identity, cluster, failure) ||
+        cluster.deploymentMode != MothershipClusterDeploymentMode::test)
+      reject("faultTestCluster requires deploymentMode=test");
+    MothershipTestContainerKillRequest request = {};
+    if (!mothershipParseTestContainerKillRequest(argv[2], argv[3], argc == 5 ? std::string_view(argv[4]) : std::string_view(),
+                                                 cluster.test.machineCount, request, failure))
+      reject("invalid kill request");
+    const auto machine = std::find_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+        [&](const ClusterMachine& value) { return value.rackUUID == request.machineIndex; });
+    if (machine == cluster.topology.machines.end() || machine->uuid == 0 ||
+        std::count_if(cluster.topology.machines.begin(), cluster.topology.machines.end(),
+                      [&](const ClusterMachine& value) { return value.rackUUID == request.machineIndex; }) != 1)
+      reject("machine index does not identify one admitted machine");
+    uint128_t containerUUID = request.containerUUID;
+    if (request.bySelector)
+    {
+      DeploymentIdentityReport view = {};
+      if (!readDeploymentIdentity(cluster, request.deploymentID, view, failure) ||
+          !mothershipResolveTestContainerKillSelector(view, request, cluster.clusterUUID, machine->uuid, containerUUID, failure))
+        reject("kill selector is unresolved");
+    }
+    else
+    {
+      ClusterStatusReport status = {};
+      if (!readManagedClusterStatus(cluster, status, failure) ||
+          !mothershipTestContainerKillUUIDOnMachine(status, machine->uuid, containerUUID, failure))
+        reject("kill target is not placed on the machine");
+    }
+    String containerText = {};
+    containerText.assignItoh(containerUUID);
+    std::printf("faultTestCluster admitted=1 identity=%s mode=kill machineIndex=%u containerUUID=%s signal=%s\n",
+                identity.c_str(), unsigned(request.machineIndex), containerText.c_str(),
+                mothershipTestContainerKillSignalName(request.signal));
+    std::fflush(stdout);
+    Vector<String> arguments = {};
+    mothershipBuildTestContainerKillProviderArguments(cluster.test.workspaceRoot, request, containerUUID, arguments);
+    String receipt = {};
+    const int64_t faultStartedMs = upgradeQualificationRealtimeMs();
+    const bool faulted = mothershipRunVirtualDatacenterProvider(std::move(arguments), &receipt, &failure, 4096, 30'000, true) &&
+        std::string_view(reinterpret_cast<const char *>(receipt.data()), receipt.size()).find("faultKill success=1 ") != std::string_view::npos;
+    {
+      String record = {}, indexText = {};
+      indexText.assignItoa(request.machineIndex);
+      record.snprintf<"fault mode=kill indices={} container={} startMs={itoa} endMs={itoa} success={itoa}"_ctv>(
+          indexText, containerText, uint64_t(faultStartedMs), uint64_t(upgradeQualificationRealtimeMs()), uint64_t(faulted ? 1 : 0));
+      appendUpgradeQualificationJournal(cluster, "faults", record);
+    }
+    if (!faulted) reject("provider container kill failed");
+    std::fwrite(receipt.data(), 1, receipt.size(), stdout);
+    basics_log("faultTestCluster success=1 identity=%s mode=kill machineIndex=%u containerUUID=%s signal=%s\n",
+               identity.c_str(), unsigned(request.machineIndex), containerText.c_str(),
+               mothershipTestContainerKillSignalName(request.signal));
+  }
+
   void runFaultTestCluster(int argc, char *argv[])
   {
+    if (argc >= 2 && std::string_view(argv[1]) == "kill")
+    {
+      runFaultTestClusterContainerKill(argc, argv);
+      return;
+    }
     if (argc != 7)
     {
-      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
+      basics_log("wrong number of arguments. ex: faultTestCluster [name|clusterUUID] [link|crash|flap|digest] [machine indices csv] [durationMs] [cycles] [downMs] [upMs] | faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|deploymentID/shardGroup] [KILL|TERM]\n");
       exit(EXIT_FAILURE);
     }
 
@@ -34156,6 +34234,7 @@ int main(int argc, char *argv[])
     message.append("withdrawRemoteRuntimeRecovery [cluster] [original approved target bundle] [operationUUID] [--check]\n");
     message.append("\tretires an untouched recovery admission only while every original source process and unfenced machine identity still match\n");
     message.append("faultTestCluster [name|clusterUUID] [link|crash|flap] [machine indices csv] [durationMs] [cycles] [downMs] [upMs]\n");
+    message.append("faultTestCluster [name|clusterUUID] kill [machine index] [0xcontainerUUID|deploymentID/shardGroup] [KILL|TERM]\n");
     message.append("\trequests a bounded virtual-datacenter machine fault through the Mothership-owned test provider\n");
     message.append("armTestWorkerExecFault CLUSTER MACHINE_UUID MACHINE_INDEX OPERATION_UUID SOURCE_SHA256 TARGET_SHA256 late-revocation|target-exec-failed\n");
     message.append("\ttest-VDC-only one-shot worker transition fault, bound to one admitted machine and exact protected transition\n");

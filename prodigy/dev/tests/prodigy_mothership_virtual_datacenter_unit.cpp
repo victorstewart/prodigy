@@ -1,6 +1,9 @@
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
+#include <prodigy/mothership/mothership.test.container.kill.h>
 #include <sys/wait.h>
+#include <initializer_list>
+#include <tuple>
 
 #include <services/debug.h>
 
@@ -876,15 +879,21 @@ static void testUnexpectedRuntimeExitPreservesLiveApplicationCgroup(TestSuite& s
   std::string text(reinterpret_cast<const char *>(source.data()), source.size());
   size_t begin = text.find("machine_application_container_state()\n{\n");
   size_t end = text.find("\nif [[ \"${adopted_mode}\" -eq 0 ]]", begin);
-  if (begin == std::string::npos || end == std::string::npos)
+  // The exit policy consults the supervisor-owned timed-fault expiry.
+  const size_t expiryBegin = text.find("fault_uptime_ms()\n{\n");
+  const size_t expiryEnd = text.find("\n# A fault can outlive provider adoption.", expiryBegin);
+  if (begin == std::string::npos || end == std::string::npos ||
+      expiryBegin == std::string::npos || expiryEnd == std::string::npos)
   { suite.expect(false, "runtime_exit_guard_extracts_provider_owner"); return; }
   // Execute the real post-exit policy against plain fixture cgroup files and
   // lifecycle mocks. No cgroup mount, process signal, namespace, or provider
   // lifecycle operation occurs in this unit.
-  std::string script = "set -euo pipefail\n" + text.substr(begin, end - begin) + R"TEST(
+  std::string script = "set -euo pipefail\n" + text.substr(expiryBegin, expiryEnd - expiryBegin) + "\n" +
+      text.substr(begin, end - begin) + R"TEST(
 cgroup_root="$PWD/cgroups"
 workspace="$PWD/workspace"
 machine_count=1
+pid=4242
 machine_exit_held=()
 mkdir -p "$cgroup_root/machine1" "$workspace"
 printf 'populated 0\nfrozen 0\n' > "$cgroup_root/machine1/cgroup.events"
@@ -914,6 +923,27 @@ mv "$workspace/fault-machine-1" "$workspace/fault-machine-reset-1"
 handle_machine_exit 1 777
 [[ "${calls[*]}" == "reset start publish" && "${machine_exit_held[0]}" == 0 ]]
 [[ ! -e "$workspace/fault-machine-reset-1" ]]
+# A timed fault whose issuing command was interrupted still ends on time: the
+# supervisor holds the machine down until the marker's own deadline, then
+# turns it into the exact reset ticket and restarts the machine.
+calls=()
+machine_exit_held=()
+printf '777 5000\n' > "$workspace/fault-machine-1"
+fault_uptime_ms() { printf '4999\n'; }
+handle_machine_exit 1 777
+[[ "${#calls[@]}" == 0 && -e "$workspace/fault-machine-1" && ! -e "$workspace/fault-machine-reset-1" ]]
+fault_uptime_ms() { printf '5000\n'; }
+handle_machine_exit 1 777
+[[ "${calls[*]}" == "reset start publish" ]]
+[[ ! -e "$workspace/fault-machine-1" && ! -e "$workspace/fault-machine-reset-1" ]]
+grep -qx '.*MOTHERSHIP_RUNTIME_FAULT_EXPIRED .* machine=1 pid=777 deadlineMs=5000 nowMs=5000' "$workspace/machine-exits.log"
+# A permanent fault (no deadline) keeps holding the machine.
+calls=()
+printf '777\n' > "$workspace/fault-machine-1"
+fault_uptime_ms() { printf '999999999\n'; }
+handle_machine_exit 1 777
+[[ "${#calls[@]}" == 0 && -e "$workspace/fault-machine-1" ]]
+rm -f "$workspace/fault-machine-1"
 # Missing or malformed authoritative state is not evidence of emptiness.
 machine_exit_held=()
 calls=()
@@ -1001,10 +1031,30 @@ kill() {
   return 1
 }
 sleep_milliseconds() { printf '888\n' > "$workspace/virtual-datacenter.runtime"; }
+fault_uptime_ms() { printf '1000\n'; }
 fault_datacenter "$workspace" crash 1 1 0 0 0
 [[ "$(<"$workspace/kills")" == $'-KILL -- -777\n-KILL 777' ]]
+# The issuer binds the timed fault to the killed PID and its own deadline;
+# it never writes the reset ticket itself, so interrupting it cannot strand
+# the machine: the supervisor alone ends the fault at the deadline.
+[[ "$(<"$workspace/fault-machine-1")" == "777 1001" ]]
+[[ ! -e "$workspace/fault-machine-reset-1" ]]
+pid=55
+fault_uptime_ms() { printf '1000\n'; }
+! expire_timed_machine_fault 1
+[[ -e "$workspace/fault-machine-1" && ! -e "$workspace/fault-machine-reset-1" ]]
+fault_uptime_ms() { printf '1001\n'; }
+expire_timed_machine_fault 1
 [[ "$(<"$workspace/fault-machine-reset-1")" == 777 ]]
 [[ ! -e "$workspace/fault-machine-1" ]]
+# A permanent crash (duration 0) carries no deadline and never expires.
+rm -f "$workspace/fault-machine-reset-1" "$workspace/kills"
+printf '777\n' > "$workspace/virtual-datacenter.runtime"
+fault_datacenter "$workspace" crash 1 0 0 0 0
+[[ "$(<"$workspace/fault-machine-1")" == 777 ]]
+fault_uptime_ms() { printf '999999999\n'; }
+! expire_timed_machine_fault 1
+[[ -e "$workspace/fault-machine-1" && ! -e "$workspace/fault-machine-reset-1" ]]
 )TEST";
   char temporary[] = "./vdc-fault-ticket-unit.XXXXXX";
   if (::mkdtemp(temporary) == nullptr)
@@ -1587,6 +1637,149 @@ static void testFrozenServiceCgroupUsesOwnedFixtureRoot(TestSuite& suite)
   std::filesystem::remove_all(root);
 }
 
+// faultTestCluster kill: Mothership's typed validation of the operator request,
+// its placement proofs, and the exact provider argument vector.
+static void testContainerKillFaultRequest(TestSuite& suite)
+{
+  MothershipTestContainerKillRequest request = {};
+  String failure = {};
+  suite.expect(mothershipParseTestContainerKillRequest("2", "0x2db453eabe279deffbc4679d9315b059", "", 5, request, failure) &&
+                   request.machineIndex == 2 && !request.bySelector &&
+                   request.containerUUID == ((uint128_t(0x2db453eabe279defULL) << 64) | uint128_t(0xfbc4679d9315b059ULL)) &&
+                   request.signal == MothershipTestContainerKillSignal::kill,
+               "container_kill_parses_uuid_target_with_default_sigkill");
+  const uint64_t deploymentID = (uint64_t(3) << 48) | 1;
+  String selector = {};
+  selector.assignItoa(deploymentID);
+  selector.append("/0"_ctv);
+  suite.expect(mothershipParseTestContainerKillRequest("5", std::string_view(selector.c_str(), selector.size()), "TERM", 5,
+                                                       request, failure) &&
+                   request.bySelector && request.deploymentID == deploymentID && request.shardGroup == 0 &&
+                   request.signal == MothershipTestContainerKillSignal::term,
+               "container_kill_parses_stateful_member_selector_and_sigterm");
+  for (const auto& [machine, target, signal] : std::initializer_list<std::tuple<const char *, const char *, const char *>>{
+           {"0", "0x1", ""}, {"6", "0x1", ""}, {"01", "0x1", ""}, {"x", "0x1", ""}, {"1", "0x0", ""},
+           {"1", "0X1", ""}, {"1", "0xABC", ""}, {"1", "0x1g", ""}, {"1", "0x123456789012345678901234567890123", ""},
+           {"1", "1", ""}, {"1", "1/0", ""}, {"1", "281474976710657/", ""}, {"1", "/0", ""},
+           {"1", "0x1", "HUP"}, {"1", "0x1", "STOP"}, {"1", "0x1", "9"}, {"1", "0x1; rm -rf /", ""}})
+  {
+    suite.expect(!mothershipParseTestContainerKillRequest(machine, target, signal, 5, request, failure) && failure.size() > 0,
+                 "container_kill_rejects_malformed_request");
+  }
+
+  ClusterStatusReport status = {};
+  auto& machineReport = status.machineReports.emplace_back();
+  machineReport.machineUUID.assign("0xc7cd18f53b65fdeb44b78a9415e077ff"_ctv);
+  machineReport.deployedContainers.push_back("0x3d28b32056ff86bb7c1f05d80da35b99"_ctv);
+  auto& otherReport = status.machineReports.emplace_back();
+  otherReport.machineUUID.assign("0x4b55bd19fb6fb34f490c87e201b007a1"_ctv);
+  otherReport.deployedContainers.push_back("0x1807f242e3ca4d9677dcdf7fc14d4282"_ctv);
+  const uint128_t machineUUID = (uint128_t(0xc7cd18f53b65fdebULL) << 64) | uint128_t(0x44b78a9415e077ffULL);
+  const uint128_t placed = (uint128_t(0x3d28b32056ff86bbULL) << 64) | uint128_t(0x7c1f05d80da35b99ULL);
+  const uint128_t elsewhere = (uint128_t(0x1807f242e3ca4d96ULL) << 64) | uint128_t(0x77dcdf7fc14d4282ULL);
+  suite.expect(mothershipTestContainerKillUUIDOnMachine(status, machineUUID, placed, failure),
+               "container_kill_admits_container_placed_on_named_machine");
+  suite.expect(!mothershipTestContainerKillUUIDOnMachine(status, machineUUID, elsewhere, failure),
+               "container_kill_rejects_container_placed_on_another_machine");
+
+  DeploymentIdentityReport identity = {};
+  identity.found = true;
+  identity.isStateful = true;
+  identity.deploymentID = deploymentID;
+  identity.clusterUUID = 0x77;
+  for (const auto& [group, machine, container] : std::initializer_list<std::tuple<uint32_t, uint128_t, uint128_t>>{
+           {0, machineUUID, placed}, {0, uint128_t(0x99), uint128_t(0x98)}, {1, machineUUID, uint128_t(0x97)}})
+  {
+    auto& member = identity.statefulRuntimeCohort.emplace_back();
+    member.shardGroup = group;
+    member.machineUUID = machine;
+    member.containerUUID = container;
+  }
+  request = {};
+  request.bySelector = true;
+  request.deploymentID = deploymentID;
+  request.shardGroup = 0;
+  uint128_t resolved = 0;
+  suite.expect(mothershipResolveTestContainerKillSelector(identity, request, 0x77, machineUUID, resolved, failure) &&
+                   resolved == placed,
+               "container_kill_selector_resolves_the_shard_member_on_named_machine");
+  suite.expect(!mothershipResolveTestContainerKillSelector(identity, request, 0x78, machineUUID, resolved, failure) &&
+                   resolved == 0,
+               "container_kill_selector_rejects_another_cluster");
+  suite.expect(!mothershipResolveTestContainerKillSelector(identity, request, 0x77, uint128_t(0x55), resolved, failure),
+               "container_kill_selector_rejects_machine_without_member");
+  identity.statefulRuntimeCohort.emplace_back(identity.statefulRuntimeCohort.front());
+  identity.statefulRuntimeCohort.back().containerUUID = uint128_t(0x96);
+  suite.expect(!mothershipResolveTestContainerKillSelector(identity, request, 0x77, machineUUID, resolved, failure),
+               "container_kill_selector_rejects_ambiguous_member");
+
+  request.machineIndex = 3;
+  request.signal = MothershipTestContainerKillSignal::kill;
+  Vector<String> arguments = {};
+  mothershipBuildTestContainerKillProviderArguments("/var/lib/prodigy-test-clusters/prodigy-vdc-0x1"_ctv, request, placed, arguments);
+  String expectedUUID = {};
+  expectedUUID.assignItoa(placed);
+  suite.expect(arguments.size() == 5 && arguments[0] == "--fault-kill"_ctv &&
+                   arguments[1] == "/var/lib/prodigy-test-clusters/prodigy-vdc-0x1"_ctv && arguments[2] == "3"_ctv &&
+                   arguments[3] == expectedUUID && arguments[4] == "KILL"_ctv,
+               "container_kill_builds_exact_provider_request");
+}
+
+// The provider's container-kill entry rejects every malformed request before
+// touching any process: run it for real with argument errors only.
+static void testProviderContainerKillRejectsMalformedRequests(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  if (root == std::string::npos) { suite.expect(false, "provider_kill_fixture_locates_provider_owner"); return; }
+  sourcePath.resize(root);
+  sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
+  String source = {};
+  if (mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024) == false)
+  { suite.expect(false, "provider_kill_fixture_reads_provider_owner"); return; }
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  const size_t begin = text.find("fault_kill_container()\n{\n");
+  const size_t end = text.find("\ncase \"${1:-}\" in", begin);
+  if (begin == std::string::npos || end == std::string::npos)
+  { suite.expect(false, "provider_kill_fixture_extracts_provider_owner"); return; }
+  std::string script = "set -euo pipefail\n" + text.substr(begin, end - begin) + R"TEST(
+workspace="$PWD/workspace"
+mkdir -p "$workspace"
+valid_workspace() { [[ "$1" == "$workspace" ]]; }
+python3() { printf 'python-reached\n' >> "$workspace/reached"; return 1; }
+
+for args in "1 5 KILL" "$workspace 0 5 KILL" "$workspace 1 0 KILL" "$workspace 1 5 HUP" "$workspace 1 5" \
+            "$workspace x 5 KILL" "$workspace 1 0x5 KILL" "/tmp 1 5 KILL" "$workspace 1 5 KILL extra"
+do
+  rc=0
+  read -r -a parts <<< "$args"
+  fault_kill_container "${parts[@]}" || rc=$?
+  [[ "$rc" -ne 0 ]]
+done
+[[ ! -e "$workspace/reached" && ! -e "$workspace/fault-events.log" ]]
+)TEST";
+  char temporary[] = "./vdc-fault-kill-unit.XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "provider_kill_fixture_creates_owned_directory"); return; }
+  String scriptPath = {};
+  mothershipVirtualDatacenterPath(String(temporary), "probe.sh", scriptPath);
+  String failure = {};
+  bool written = mothershipVirtualDatacenterWriteFile(scriptPath, String(script.c_str()), 0600, &failure);
+  pid_t child = written ? ::fork() : -1;
+  if (child == 0)
+  {
+    if (::chdir(temporary) != 0) _exit(125);
+    ::execl("/bin/bash", "bash", "probe.sh", static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  int status = 0;
+  pid_t waited = -1;
+  if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  suite.expect(written && waited == child && child > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "provider_container_kill_rejects_malformed_requests_before_any_signal");
+  std::error_code error;
+  std::filesystem::remove_all(temporary, error);
+}
+
 int main(void)
 {
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
@@ -1611,6 +1804,8 @@ int main(void)
   testRuntimeReceiptFailureReturnsProviderEvidence(suite);
   testUnexpectedRuntimeExitPreservesLiveApplicationCgroup(suite);
   testFaultDatacenterBindsResetTicketToKilledPID(suite);
+  testContainerKillFaultRequest(suite);
+  testProviderContainerKillRejectsMalformedRequests(suite);
   testFaultLinkRebindsPublishedProvider(suite);
   testFreshProviderOwnsPrivateNetnsHandleDirectory(suite);
   testCleanupReceiptBindsExactOwnedRuntime(suite);

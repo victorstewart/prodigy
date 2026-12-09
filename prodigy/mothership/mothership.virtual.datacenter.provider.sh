@@ -761,6 +761,41 @@ fault_monotonic_ms()
    python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_BOOTTIME)//1_000_000)'
 }
 
+# Cheap boot-clock milliseconds for the supervisor's 100 ms loop: /proc/uptime
+# carries centisecond resolution, enough for a timed fault deadline.
+fault_uptime_ms()
+{
+   local uptime="" rest=""
+   read -r uptime rest < /proc/uptime
+   [[ "${uptime}" =~ ^([0-9]+)\.([0-9]{2})$ ]] || return 1
+   printf '%s\n' "$(( BASH_REMATCH[1] * 1000 + 10#${BASH_REMATCH[2]} * 10 ))"
+}
+
+# The supervisor is the sole owner that ends a timed whole-machine fault. When
+# the marker's deadline has passed, convert it into the reset ticket for the
+# exact runtime the fault killed. Returns 0 when the fault has ended (or has
+# no marker), 1 while the fault must still hold the machine down.
+expire_timed_machine_fault()
+{
+   local index="$1"
+   local marker="${workspace}/fault-machine-${index}"
+   local ticket="${workspace}/fault-machine-reset-${index}"
+   local fault_pid="" deadline="" extra="" now=""
+   [[ -e "${marker}" ]] || return 0
+   read -r fault_pid deadline extra < "${marker}" || return 1
+   # A permanent fault, or a marker from an older fault command that ends its
+   # own fault, keeps holding the machine.
+   [[ "${fault_pid}" =~ ^[0-9]+$ && "${deadline}" =~ ^[0-9]+$ && -z "${extra}" ]] || return 1
+   now="$(fault_uptime_ms)" || return 1
+   [[ "${now}" -ge "${deadline}" ]] || return 1
+   printf '%s\n' "${fault_pid}" > "${ticket}.${pid}.tmp"
+   mv -f "${ticket}.${pid}.tmp" "${ticket}"
+   rm -f "${marker}"
+   printf 'MOTHERSHIP_RUNTIME_FAULT_EXPIRED epoch=%(%s)T machine=%s pid=%s deadlineMs=%s nowMs=%s\n' \
+      -1 "${index}" "${fault_pid}" "${deadline}" "${now}" >>"${workspace}/machine-exits.log" || true
+   return 0
+}
+
 # A fault can outlive provider adoption. Resolve the published owner at each
 # link transition and bind it to the original retained namespace identity.
 fault_link_set()
@@ -857,15 +892,25 @@ fault_datacenter()
       return 0
    fi
 
-   local marker="" fault_pid=""
+   local marker="" fault_pid="" deadline=""
    for index in "${parsed[@]}"
    do
       marker="${workspace}/fault-machine-${index}"
       fault_pid="${machine_pids[$((index - 1))]}"
       [[ "${fault_pid}" =~ ^[0-9]+$ ]] || return 1
-      # Bind a timed whole-machine fault to the exact runtime it killed. The
-      # atomic marker becomes the reset ticket only after the requested delay.
-      printf '%s\n' "${fault_pid}" > "${marker}.$$.tmp"
+      # Bind a timed whole-machine fault to the exact runtime it killed. A
+      # timed fault carries its own boot-clock deadline: the long-lived
+      # supervisor turns it into the reset ticket once the deadline passes,
+      # so the outage ends on time even if this fault command is interrupted
+      # (for example by a client timeout that signals its process group).
+      # A permanent fault (duration 0) carries no deadline.
+      if [[ "${duration_ms}" -ne 0 ]]
+      then
+         deadline="$(( $(fault_uptime_ms) + duration_ms ))"
+         printf '%s %s\n' "${fault_pid}" "${deadline}" > "${marker}.$$.tmp"
+      else
+         printf '%s\n' "${fault_pid}" > "${marker}.$$.tmp"
+      fi
       mv -f "${marker}.$$.tmp" "${marker}"
       kill -KILL -- "-${fault_pid}" >/dev/null 2>&1 || true
       kill -KILL "${fault_pid}" >/dev/null 2>&1 || true
@@ -873,12 +918,6 @@ fault_datacenter()
    done
    [[ "${duration_ms}" -ne 0 ]] || return 0
    sleep_milliseconds "${duration_ms}"
-   for index in "${parsed[@]}"
-   do
-      # Preserve the explicit whole-machine-fault authorization until the
-      # supervisor resets the dead machine cgroup and starts its replacement.
-      mv -f "${workspace}/fault-machine-${index}" "${workspace}/fault-machine-reset-${index}"
-   done
 
    local ready=0
    for _ in $(seq 1 300)
@@ -2470,9 +2509,112 @@ except BaseException as error:
 PYMEMBERSTORAGE
 }
 
+# Pure disruption: signal one container's init process inside one fake
+# machine. Mothership has already validated the request and proved that the
+# container belongs to that machine. This only reads the machine's cgroup and
+# /proc views and sends one signal through a pidfd; it writes no Prodigy-owned
+# state (no cgroup, mount, storage, link, BPF or runtime file) and repairs
+# nothing. Recovery belongs to the machine's Neuron.
+fault_kill_container()
+{
+   [[ "$#" -eq 4 && "${EUID}" -eq 0 ]] || return 2
+   local workspace="$1" index="$2" uuid="$3" signal_name="$4"
+   valid_workspace "${workspace}" || return 2
+   [[ "${index}" =~ ^[1-9][0-9]*$ && "${uuid}" =~ ^[1-9][0-9]{0,38}$ ]] || return 2
+   [[ "${signal_name}" == KILL || "${signal_name}" == TERM ]] || return 2
+
+   local pid_path="${workspace}/virtual-datacenter.pid"
+   local runtime_path="${workspace}/virtual-datacenter.runtime"
+   [[ -r "${pid_path}" && -r "${runtime_path}" ]] || return 1
+   local provider_pid="$(<"${pid_path}")"
+   provider_process "${provider_pid}" "${workspace}" || return 1
+   local runtime_identity=""
+   runtime_identity="$(runtime_identity_for_workspace "${workspace}" "${provider_pid}")" || return 1
+   local -a machine_pids=()
+   mapfile -t machine_pids < "${runtime_path}"
+   [[ "${index}" -le "${#machine_pids[@]}" ]] || return 2
+   local machine_pid="${machine_pids[$((index - 1))]}"
+   [[ "${machine_pid}" =~ ^[1-9][0-9]*$ && -r "/proc/${machine_pid}/stat" ]] || return 1
+
+   local receipt=""
+   receipt="$(python3 - "${index}" "${uuid}" "${signal_name}" "${machine_pid}" <<'PYKILLCONTAINER'
+import os
+from pathlib import Path
+import select
+import signal
+import sys
+import time
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+def proc_start(pid):
+    return int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19])
+
+def proc_ppid(pid):
+    return int((Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
+
+def proc_cgroup(pid):
+    rows = (Path("/proc") / str(pid) / "cgroup").read_text().splitlines()
+    require(len(rows) == 1 and rows[0].startswith("0::"), "process cgroup is ambiguous")
+    return rows[0][3:]
+
+try:
+    index, uuid, signal_name, machine_pid_text = sys.argv[1:]
+    machine_pid = int(machine_pid_text)
+    machine_start = proc_start(machine_pid)
+    machine = Path("/proc") / str(machine_pid)
+    require(proc_cgroup(machine_pid).endswith("/machine{}/prodigy-runtime".format(index)),
+            "machine runtime cgroup changed")
+    machine_mnt_ns = os.open(machine / "ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
+    machine_cgroup_ns = os.open(machine / "ns/cgroup", os.O_RDONLY | os.O_CLOEXEC)
+    # Join only the machine's mnt and cgroup namespaces to read its container
+    # cgroup; this process never enters a container.
+    os.setns(machine_mnt_ns, os.CLONE_NEWNS)
+    os.setns(machine_cgroup_ns, os.CLONE_NEWCGROUP)
+    require(proc_start(machine_pid) == machine_start and proc_cgroup(machine_pid) == "/prodigy-runtime",
+            "machine identity changed before the container fault")
+    leaf = Path("/sys/fs/cgroup/containers.slice/{}.slice/leaf".format(uuid))
+    require(leaf.is_dir() and not leaf.is_symlink(), "container cgroup is unavailable on this machine")
+    members = [int(value) for value in (leaf / "cgroup.procs").read_text().split() if value.isdigit()]
+    require(len(members) > 0, "container has no live process")
+    member_set = set(members)
+    # The container's init is the one member whose parent lives outside the
+    # container cgroup (its parent is the Neuron's launcher).
+    roots = [pid for pid in members if proc_ppid(pid) not in member_set]
+    require(len(roots) == 1, "container init process is ambiguous")
+    target = roots[0]
+    target_start = proc_start(target)
+    require(proc_cgroup(target).endswith("/containers.slice/{}.slice/leaf".format(uuid)),
+            "container process cgroup changed")
+    pidfd = os.pidfd_open(target)
+    try:
+        require(proc_start(target) == target_start, "container PID identity changed before signal")
+        signal.pidfd_send_signal(pidfd, signal.SIGKILL if signal_name == "KILL" else signal.SIGTERM)
+        waiter = select.poll()
+        waiter.register(pidfd, select.POLLIN)
+        exited = bool(waiter.poll(10000))
+    finally:
+        os.close(pidfd)
+    require(signal_name != "KILL" or exited, "container init did not exit after SIGKILL")
+    print("faultKill success=1 machine={} uuid={} pid={} pidStart={} signal={} exited={} atMs={}".format(
+        index, uuid, target, target_start, signal_name, int(exited), int(time.time() * 1000)))
+except SystemExit:
+    raise
+except BaseException as error:
+    print("fault-kill failed: {}".format(error), file=sys.stderr)
+    raise SystemExit(1)
+PYKILLCONTAINER
+)" || return 1
+   printf '%s\n' "${receipt}"
+   printf 'fault-kill runtime=%s %s\n' "${runtime_identity}" "${receipt}" >> "${workspace}/fault-events.log"
+}
+
 case "${1:-}" in
    --recover-storage-mounts) shift; recover_storage_mounts "$@"; exit ;;
    --fault-member-storage) shift; fault_member_storage "$@"; exit ;;
+   --fault-kill) shift; fault_kill_container "$@"; exit ;;
    --enter-spare) shift; enter_spare_machine "$@"; exit ;;
    --run-spare) shift; run_spare_machine "$@"; exit ;;
    --bounded-log)
@@ -3285,9 +3427,10 @@ handle_machine_exit()
    local application_state=0
    local reset_marker="${workspace}/fault-machine-reset-${index}"
    local reset_pid="" reset_extra=""
-   # A current marker keeps the explicit fault in progress. A reset marker is
-   # durable authorization to finish its deliberate whole-machine teardown.
-   [[ -e "${workspace}/fault-machine-${index}" ]] && return 0
+   # A current marker keeps the explicit fault in progress until its own
+   # deadline. A reset marker is durable authorization to finish its
+   # deliberate whole-machine teardown.
+   expire_timed_machine_fault "${index}" || return 0
    if [[ -e "${reset_marker}" ]]
    then
       if read -r reset_pid reset_extra < "${reset_marker}" &&
