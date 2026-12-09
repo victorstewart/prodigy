@@ -884,7 +884,8 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
   }
   String workerWormholeProof;
   bool workerResetApplied = false;
-  if (!prepareWorkerBundleSwitchboardReset(machine, workerWormholeProof, workerResetApplied))
+  bool workerResetSuppressed = false;
+  if (!prepareWorkerBundleSwitchboardReset(machine, workerWormholeProof, workerResetApplied, workerResetSuppressed))
   {
     deferSync();
     return;
@@ -943,8 +944,14 @@ inline void BrainBase::sendNeuronSwitchboardStateSync(Machine *machine, bool rep
     else
       Message::construct(machine->neuron.wBuffer, NeuronTopic::resetSwitchboardState, localWormholeProof);
   }
-  machine->switchboardBaselineEstablished = true;
-  machine->switchboardBaselineIOGeneration = machine->neuron.ioGeneration;
+  // A suppressed reset kept retained state without reconciling it to this
+  // master, so the stream has no baseline yet: once the suppression ends, the
+  // next sync resets as a new stream's first sync would.
+  if (!workerResetSuppressed)
+  {
+    machine->switchboardBaselineEstablished = true;
+    machine->switchboardBaselineIOGeneration = machine->neuron.ioGeneration;
+  }
 
   String serializedEnvironment;
   BitseryEngine::serialize(serializedEnvironment, brainConfig.runtimeEnvironment);
@@ -40527,13 +40534,13 @@ public:
     Ring::queueSend(&neuron);
   }
 
-  bool prepareWorkerBundleSwitchboardReset(Machine *machine, String& encoded, bool& applied) override
+  bool prepareWorkerBundleSwitchboardReset(Machine *machine, String& encoded, bool& applied, bool& suppressed) override
   {
     if (!workerBundleSwitchboardResetProtected(machine))
     {
       if (!updateWorkerBundleSourceResetSuppressed(machine))
       {
-        if (inheritedBundleExecResetSuppressed(machine)) applied = true;
+        if (inheritedBundleExecResetSuppressed(machine)) applied = suppressed = true;
         return true;
       }
       // A replacement Brain can replay state before this source worker's
@@ -40544,7 +40551,7 @@ public:
       // idempotent desired-route replay. Once issuance is durable, the normal
       // carrier-bound reset path above owns reconciliation.
       if (!workerBundleResetControlCurrent(machine, true)) return false;
-      applied = true;
+      applied = suppressed = true;
       return true;
     }
     auto& neuron = machine->neuron;

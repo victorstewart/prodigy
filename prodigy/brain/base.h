@@ -1782,7 +1782,14 @@ public:
   bool prepareNeuronPairingOverlay(Machine *machine, const uint8_t *peer);
   // An empty proof permits ordinary local/legacy reset semantics. Returning
   // false holds a protected reset without allowing the ordinary fallback.
-  virtual bool prepareWorkerBundleSwitchboardReset(Machine *, String&, bool&) { return true; }
+  // `applied` omits the legacy reset; `suppressed` says it was omitted without
+  // any reset reconciling the Neuron to this master's authority.
+  virtual bool prepareWorkerBundleSwitchboardReset(Machine *, String&, bool& applied, bool& suppressed)
+  {
+    (void)applied;
+    (void)suppressed;
+    return true;
+  }
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

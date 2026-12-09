@@ -11866,6 +11866,11 @@ static void testInheritedBundleExecReplayRetainsWitnessedSwitchboardState(TestSu
   suite.expect(sawReset && sawConfiguration,
                "completed_inherited_bundle_exec_restores_ordinary_switchboard_reset");
 
+  // That reset is the stream's baseline; later syncs on it replay without one.
+  replay(sawReset, sawConfiguration);
+  suite.expect(!sawReset && sawConfiguration,
+               "completed_inherited_bundle_exec_reset_establishes_the_stream_baseline");
+
   successor.machinesByUUID.erase(formerMaster.uuid);
   successor.machines.erase(&formerMaster);
   thisNeuron = previousNeuron;
@@ -17062,8 +17067,9 @@ static void testLegacySourceCarrierSupersessionUsesPostReceiptInventory(TestSuit
 
   String resetProof = {};
   bool resetApplied = false;
-  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&worker, resetProof, resetApplied) &&
-                   resetProof.empty() && !resetApplied,
+  bool resetSuppressed = false;
+  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&worker, resetProof, resetApplied, resetSuppressed) &&
+                   resetProof.empty() && !resetApplied && !resetSuppressed,
                "legacy_carrier_supersession_defers_stale_reset_until_successor_exec");
   brain.updateSelfPersistencePending = false;
   brain.queueWorkerBundleTransitionIfReady<protectedControllerVersion>();
