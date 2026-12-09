@@ -34974,6 +34974,122 @@ static void testMachineHealthyDefersClaimWakeUntilRuntimeReady(TestSuite& suite)
   brain.racks.erase(rack.uuid);
 }
 
+// Gap 4: a reserved or owned machine turning healthy draws stateful members
+// off on-demand donors. It must never take a member onto a machine that holds
+// a live member of the same shard group, whichever version owns that member.
+// 1 when the healthy machine drew the donor's planned member, 0 when the
+// member stayed on its donor, -1 otherwise. With `liveMemberOnTarget`, a
+// predecessor member of the same group lives on the healthy machine.
+static int machineHealthyRebalanceMovesPlannedMember(bool liveMemberOnTarget)
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'110;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  auto seedMachine = [&](Machine& machine, uint128_t uuid, uint32_t private4, MachineState state, MachineLifetime lifetime) -> void {
+    machine.uuid = uuid;
+    machine.private4 = private4;
+    machine.state = state;
+    machine.lifetime = lifetime;
+    machine.runtimeReady = true;
+    machine.rack = &rack;
+    machine.rackUUID = rack.uuid;
+    machine.hardware.inventoryComplete = true;
+    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+    machine.hardware.cpu.logicalCores = 32;
+    machine.hardware.memory.totalMB = 32'768;
+    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
+    machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
+    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
+    rack.machines.insert(&machine);
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  };
+  Machine target = {};
+  Machine donor = {};
+  seedMachine(target, uint128_t(0x62110001), IPAddress("10.0.0.111", false).v4, MachineState::deploying, MachineLifetime::owned);
+  seedMachine(donor, uint128_t(0x62110002), IPAddress("10.0.0.112", false).v4, MachineState::healthy, MachineLifetime::ondemand);
+
+  ApplicationDeployment predecessor = {};
+  seedStatefulDeployRequestPlan(predecessor.plan, 62'110);
+  predecessor.plan.config.versionID = 1;
+  predecessor.state = DeploymentState::decommissioning;
+  predecessor.nShardGroups = 1;
+  ApplicationDeployment deployment = {};
+  deployment.plan = predecessor.plan;
+  deployment.plan.config.versionID = 2;
+  deployment.previous = &predecessor;
+  predecessor.next = &deployment;
+  deployment.state = DeploymentState::deploying;
+  deployment.nShardGroups = 1;
+  brain.deployments.insert_or_assign(predecessor.plan.config.deploymentID(), &predecessor);
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  ContainerView live = {};
+  if (liveMemberOnTarget)
+  {
+    live.uuid = uint128_t(0x62110010);
+    live.deploymentID = predecessor.plan.config.deploymentID();
+    live.applicationID = predecessor.plan.config.applicationID;
+    live.isStateful = true;
+    live.shardGroup = 0;
+    live.lifetime = ApplicationLifetime::base;
+    live.state = ContainerState::healthy;
+    live.machine = &target;
+    predecessor.containers.insert(&live);
+    predecessor.containersByShardGroup.insert(0, &live);
+    target.upsertContainerIndexEntry(live.deploymentID, &live);
+  }
+
+  DeploymentWork *work = deployment.planStatefulConstruction(&donor, uint32_t(0), DataStrategy::seeding);
+  ContainerView *planned = work ? work->getBase()->container : nullptr;
+  const bool plannedOnDonor = planned != nullptr && planned->machine == &donor &&
+      ApplicationDeployment::nFitOnMachine(&deployment, &target, 1) == 1;
+
+  brain.handleMachineStateChange(&target, MachineState::healthy);
+  const bool moved = plannedOnDonor && planned->machine == &target &&
+      target.containersByDeploymentID.hasEntryFor(deployment.plan.config.deploymentID(), planned) &&
+      donor.containersByDeploymentID.contains(deployment.plan.config.deploymentID()) == false;
+  const bool stayed = plannedOnDonor && planned->machine == &donor &&
+      donor.containersByDeploymentID.hasEntryFor(deployment.plan.config.deploymentID(), planned) &&
+      target.containersByDeploymentID.contains(deployment.plan.config.deploymentID()) == false;
+
+  deployment.toSchedule.clear();
+  predecessor.containers.clear();
+  brain.deployments.clear();
+  brain.containers.clear();
+  target.containersByDeploymentID.clear();
+  donor.containersByDeploymentID.clear();
+  for (Machine *machine : {&target, &donor})
+  {
+    rack.machines.erase(machine);
+    brain.machines.erase(machine);
+    brain.machinesByUUID.erase(machine->uuid);
+  }
+  brain.racks.erase(rack.uuid);
+  thisBrain = previousBrain;
+  return moved ? 1 : (stayed ? 0 : -1);
+}
+
+// Gap 4: a reserved or owned machine turning healthy draws stateful members
+// off on-demand donors. It must never take a member onto a machine that holds
+// a live member of the same shard group, whichever version owns that member.
+static void testMachineHealthyRebalanceKeepsShardGroupMembersApart(TestSuite& suite)
+{
+  suite.expect(machineHealthyRebalanceMovesPlannedMember(true) == 0,
+               "machine_healthy_rebalance_never_moves_a_member_onto_its_groups_machine");
+  // Control: with no member of the group on that machine, the same move
+  // happens, so the refusal above is the separation rule and not a misfit.
+  suite.expect(machineHealthyRebalanceMovesPlannedMember(false) == 1,
+               "machine_healthy_rebalance_moves_a_member_onto_a_machine_free_of_its_group");
+}
+
 static void testMachineHealthySkipsScheduledStatelessDonorMoveUntilQuiescent(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -50155,6 +50271,11 @@ int main(void)
     testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutBrainStream(suite);
     return suite.failed == 0 ? 0 : 1;
   }
+  if (std::getenv("PRODIGY_TEST_SHARD_GROUP_SEPARATION") != nullptr)
+  {
+    testMachineHealthyRebalanceKeepsShardGroupMembersApart(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
   if (std::getenv("PRODIGY_TEST_AUTONOMOUS_PROVISIONING_JOURNAL") != nullptr)
   {
     testAutonomousProvisioningJournalReplaysAmbiguousLaunchAfterRestart(suite);
@@ -50745,6 +50866,7 @@ int main(void)
   testMachineHealthyClaimWakePreservesTicketOutstandingCount(suite);
   testMachineHealthyDefersClaimWakeUntilRuntimeReady(suite);
   testMachineHealthySkipsScheduledStatelessDonorMoveUntilQuiescent(suite);
+  testMachineHealthyRebalanceKeepsShardGroupMembersApart(suite);
   testDrainMachineSkipsScheduledLiveRedeployUntilHealthy(suite);
   testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(suite);
   testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAuthority(suite);

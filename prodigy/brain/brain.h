@@ -34245,6 +34245,11 @@ public:
                           {
                             case ContainerState::planned:
                               {
+                                if (plan.isStateful && deployment->machineHostsLiveShardGroupMember(machine, container->shardGroup))
+                                {
+                                  break;
+                                }
+
                                 if (donor->rack != machine->rack)
                                 {
                                   if (plan.isStateful)
@@ -34336,6 +34341,15 @@ public:
                                       (deployment->statelessCompactionDonorIsQuiescent() == false) || (ApplicationDeployment::statelessCompactionContainerIsEligible(container) == false);
                                 }
 
+                                // The donor member keeps serving until its
+                                // replacement is healthy, so the target must
+                                // hold no live member of the group at all.
+                                if (plan.isStateful && skipLiveMove == false &&
+                                    deployment->machineHostsLiveShardGroupMember(machine, container->shardGroup))
+                                {
+                                  break;
+                                }
+
                                 if (skipLiveMove)
                                 {
                                   basics_log(
@@ -34402,9 +34416,11 @@ public:
                               {
                                 break;
                               }
-
-                              it++;
                           }
+
+                          // Every case that keeps the container in this index
+                          // leaves it here; a skipped one must not stall the walk.
+                          it++;
                         }
                       }
                     }
