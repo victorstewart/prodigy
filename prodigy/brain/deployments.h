@@ -9102,6 +9102,92 @@ public:
     return static_cast<uint32_t>(canScheduleN);
   }
 
+  // A registered whitehole prefix can share its range with machine addresses
+  // (a site whose hosts number from the routable prefix, such as ::a for machine
+  // a) and with wormhole addresses. A whitehole lives as a /128 or /32 inside
+  // its container, so handing out one of those addresses makes delivery
+  // ambiguous: the host stack, the site router, or a wormhole portal already
+  // owns it. Reserve every machine, gateway, and wormhole address.
+  static bool registeredWhiteholeAddressReserved(const IPAddress& candidate)
+  {
+    if (candidate.isNull() || thisBrain == nullptr)
+    {
+      return true;
+    }
+
+    auto literalMatches = [&](const String& literal) -> bool {
+      IPAddress parsed = {};
+      return literal.size() > 0 && ClusterMachine::parseIPAddressLiteral(literal, parsed) && parsed.equals(candidate);
+    };
+
+    Vector<ClusterMachinePeerAddress> machineAddresses = {};
+    for (Machine *machine : thisBrain->machines)
+    {
+      if (machine == nullptr)
+      {
+        continue;
+      }
+
+      if (candidate.is6 == false && machine->private4 != 0 && candidate.v4 == machine->private4)
+      {
+        return true;
+      }
+      if (machine->hardware.network.internet.sourceAddress.equals(candidate))
+      {
+        return true;
+      }
+
+      prodigyCollectMachineOverlayRouteAddresses(*machine, machineAddresses);
+      for (const ClusterMachinePeerAddress& address : machineAddresses)
+      {
+        if (literalMatches(address.address) || literalMatches(address.gateway))
+        {
+          return true;
+        }
+      }
+    }
+
+    auto wormholeMatches = [&](const Vector<Wormhole>& wormholes) -> bool {
+      for (const Wormhole& wormhole : wormholes)
+      {
+        if ((wormhole.externalAddress.isNull() == false && wormhole.externalAddress.equals(candidate)) ||
+            (wormhole.deliveryAddress.isNull() == false && wormhole.deliveryAddress.equals(candidate)))
+        {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (const RoutableResourceLease& lease : thisBrain->routableResourceLeaseRuntimeState)
+    {
+      if (lease.kind == RoutableResourceLeaseKind::wormholeAddress && lease.address.equals(candidate))
+      {
+        return true;
+      }
+    }
+
+    for (const auto& [deploymentID, deployment] : thisBrain->deployments)
+    {
+      (void)deploymentID;
+      if (deployment != nullptr && wormholeMatches(deployment->plan.wormholes))
+      {
+        return true;
+      }
+    }
+
+    for (const auto& [uuid, container] : thisBrain->containers)
+    {
+      (void)uuid;
+      if (container != nullptr && container->state != ContainerState::destroyed && wormholeMatches(container->wormholes))
+      {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   static bool resolveWhiteholeSourceAddressForScheduling(
       Machine *machine,
       Whitehole& whitehole,
@@ -9173,13 +9259,27 @@ public:
       }
 
       IPPrefix registered = subnet->subnet.canonicalized();
-      uint64_t firstOffset = distributableExternalSubnetIsHostPrefix(*subnet) ? 0 : 1;
+      // A host prefix is an explicit single-address grant; keep it as given.
+      // Wider prefixes skip their subnet-router anycast address (offset 0),
+      // an IPv4 broadcast address, and every reserved cluster address.
+      bool hostPrefix = distributableExternalSubnetIsHostPrefix(*subnet);
+      uint64_t firstOffset = hostPrefix ? 0 : 1;
       for (uint64_t offset = firstOffset; offset < firstOffset + 65'536u; ++offset)
       {
         IPAddress candidate = {};
         if (routablePrefixAddressAtOffset(registered, offset, candidate) == false)
         {
           break;
+        }
+        if (hostPrefix == false)
+        {
+          IPAddress next = {};
+          bool ipv4Broadcast = candidate.is6 == false && registered.cidr < 31 &&
+                               routablePrefixAddressAtOffset(registered, offset + 1, next) == false;
+          if (ipv4Broadcast || registeredWhiteholeAddressReserved(candidate))
+          {
+            continue;
+          }
         }
         if (candidate.isNull() == false && whiteholeAddressHasFreePort(candidate, owner))
         {

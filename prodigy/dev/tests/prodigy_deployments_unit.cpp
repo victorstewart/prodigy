@@ -16087,6 +16087,112 @@ int main(void)
   }
 
   {
+    // A registered whitehole prefix can hold the machines' own addresses (the
+    // test cluster numbers bond0 from the routable prefix) and wormhole anycast
+    // addresses. A whitehole must never be handed one of them.
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    Rack rack {};
+    rack.uuid = 7810;
+
+    Machine worker;
+    worker.uuid = uint128_t(0x1010);
+    worker.fragment = 0x000020u;
+    worker.slug = "whitehole-reserved-worker"_ctv;
+    worker.rack = &rack;
+    worker.state = MachineState::healthy;
+    worker.nLogicalCores_available = 8;
+    worker.memoryMB_available = 4096;
+    worker.storageMB_available = 4096;
+    worker.hasInternetAccess = true;
+    worker.publicAddress = "2602:fac0:0:12ab:34cd::1"_ctv;
+    worker.private4 = IPAddress("198.18.1.1", false).v4;
+    brain.machines.insert(&worker);
+
+    Machine peer;
+    peer.uuid = uint128_t(0x1011);
+    peer.fragment = 0x000021u;
+    peer.slug = "whitehole-reserved-peer"_ctv;
+    peer.rack = &rack;
+    peer.state = MachineState::healthy;
+    peer.peerAddresses.push_back(ClusterMachinePeerAddress {"2602:fac0:0:12ab:34cd::2"_ctv, 64, "2602:fac0:0:12ab:34cd::3"_ctv});
+    peer.peerAddresses.push_back(ClusterMachinePeerAddress {"198.18.1.2"_ctv, 30});
+    brain.machines.insert(&peer);
+
+    MachineConfig workerConfig = {};
+    workerConfig.slug = worker.slug;
+    brain.brainConfig.configBySlug.insert_or_assign(worker.slug, workerConfig);
+
+    RoutableResourceLeaseOwner wormholeOwner = {};
+    wormholeOwner.applicationID = 7811;
+    wormholeOwner.deploymentID = 781'100'001;
+    wormholeOwner.lineageID = wormholeOwner.applicationID;
+    RoutableResourceLease wormholeLease = {};
+    wormholeLease.kind = RoutableResourceLeaseKind::wormholeAddress;
+    wormholeLease.owner = wormholeOwner;
+    wormholeLease.address = IPAddress("2602:fac0:0:12ab:34cd::4", true);
+    brain.routableResourceLeaseRuntimeState.push_back(wormholeLease);
+
+    DistributableExternalSubnet subnet6 = {};
+    subnet6.uuid = uint128_t(0x78100001);
+    subnet6.name = "whitehole-reserved-ipv6"_ctv;
+    subnet6.subnet = IPPrefix("2602:fac0:0:12ab:34cd::", true, 80);
+    subnet6.subnet.canonicalize();
+    subnet6.usage = ExternalSubnetUsage::both;
+    brain.brainConfig.distributableExternalSubnets.push_back(subnet6);
+
+    DistributableExternalSubnet subnet4 = {};
+    subnet4.uuid = uint128_t(0x78100002);
+    subnet4.name = "whitehole-reserved-ipv4"_ctv;
+    subnet4.subnet = IPPrefix("198.18.1.0", false, 30);
+    subnet4.subnet.canonicalize();
+    subnet4.usage = ExternalSubnetUsage::whiteholes;
+    brain.brainConfig.distributableExternalSubnets.push_back(subnet4);
+
+    RoutableResourceLeaseOwner owner = {};
+    owner.applicationID = 7812;
+    owner.deploymentID = 781'200'001;
+    owner.lineageID = owner.applicationID;
+
+    Whitehole whitehole6 = {};
+    whitehole6.transport = ExternalAddressTransport::quic;
+    whitehole6.family = ExternalAddressFamily::ipv6;
+    whitehole6.source = ExternalAddressSource::registeredRoutablePrefix;
+    suite.expect(ApplicationDeployment::resolveWhiteholeSourceAddressForScheduling(&worker, whitehole6, nullptr, nullptr, &owner),
+                 "whitehole_registered_prefix_resolves_past_reserved_addresses");
+    suite.expect(whitehole6.address.equals(IPAddress("2602:fac0:0:12ab:34cd::5", true)),
+                 "whitehole_registered_prefix_skips_host_peer_gateway_and_wormhole_addresses");
+    for (const char *reserved : {"2602:fac0:0:12ab:34cd::1", "2602:fac0:0:12ab:34cd::2",
+                                 "2602:fac0:0:12ab:34cd::3", "2602:fac0:0:12ab:34cd::4"})
+    {
+      suite.expect(whitehole6.address.equals(IPAddress(reserved, true)) == false,
+                   "whitehole_registered_prefix_never_equals_host_or_underlay_address");
+    }
+
+    // 198.18.1.0/30: .1 is the worker's private4, .2 the peer's underlay,
+    // and .3 the broadcast address. Nothing remains to hand out.
+    Whitehole whitehole4 = {};
+    whitehole4.transport = ExternalAddressTransport::tcp;
+    whitehole4.family = ExternalAddressFamily::ipv4;
+    whitehole4.source = ExternalAddressSource::registeredRoutablePrefix;
+    suite.expect(ApplicationDeployment::resolveWhiteholeSourceAddressForScheduling(&worker, whitehole4, nullptr, nullptr, &owner) == false &&
+                     whitehole4.hasAddress == false,
+                 "whitehole_registered_prefix_refuses_when_only_reserved_addresses_remain");
+
+    // A host prefix is an explicit single-address grant and stays usable.
+    brain.brainConfig.distributableExternalSubnets[1].subnet = IPPrefix("198.18.1.2", false, 32);
+    Whitehole hostGrant = whitehole4;
+    suite.expect(ApplicationDeployment::resolveWhiteholeSourceAddressForScheduling(&worker, hostGrant, nullptr, nullptr, &owner) &&
+                     hostGrant.address.equals(IPAddress("198.18.1.2", false)),
+                 "whitehole_registered_host_prefix_keeps_its_single_address");
+
+    thisBrain = savedBrain;
+  }
+
+  {
     ScopedFreshRing ring;
     TestBrain brain;
     BrainBase *savedBrain = thisBrain;
