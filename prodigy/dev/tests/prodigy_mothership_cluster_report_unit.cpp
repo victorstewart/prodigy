@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
@@ -175,6 +177,25 @@ struct ControlServerState {
   uint16_t deployApplicationID = 0;
   String deployProgressMessage = {};
   String failure = {};
+};
+
+// The Mothership state this test creates, removed on every return.  The
+// mothership commands below leave a daemon serving it, and the test itself is
+// that daemon's client; deleting the state directory is what ends the daemon,
+// which exits as soon as this process's connection has closed.
+class ScopedMothershipStateRoot {
+public:
+
+  std::string path = {};
+
+  ~ScopedMothershipStateRoot()
+  {
+    if (path.empty() == false)
+    {
+      std::error_code ignored = {};
+      std::filesystem::remove_all(path, ignored);
+    }
+  }
 };
 
 class ScopedUnixListener {
@@ -1369,17 +1390,11 @@ static bool handleDeployStep(
   return sendAll(clientFD, response, failure);
 }
 
-int main(void)
+static int runClusterReportUnit(const char *created)
 {
   TestSuite suite = {};
-
-  char scratch[] = "/tmp/nametag-mothership-cluster-report-XXXXXX";
-  char *created = ::mkdtemp(scratch);
-  suite.expect(created != nullptr, "mkdtemp_created");
-  if (created == nullptr)
-  {
-    return EXIT_FAILURE;
-  }
+  ScopedMothershipStateRoot stateRoot = {};
+  stateRoot.path = created;
 
   String dbRoot = {};
   dbRoot.assign(created);
@@ -2138,4 +2153,87 @@ int main(void)
   }
 
   return EXIT_SUCCESS;
+}
+
+// Whether any process still names a path under root in its argv: a Mothership
+// daemon's argv names its daemon directory, which lives in its state root.
+static bool processNamesPathUnder(const std::string& root)
+{
+  std::error_code error = {};
+  for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator("/proc", error))
+  {
+    const std::string name = entry.path().filename().string();
+    if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos)
+    {
+      continue;
+    }
+
+    std::ifstream cmdline(entry.path() / "cmdline", std::ios::binary);
+    const std::string arguments((std::istreambuf_iterator<char>(cmdline)), std::istreambuf_iterator<char>());
+    if (arguments.find(root + "/") != std::string::npos)
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+int main(void)
+{
+  char scratch[] = "/tmp/nametag-mothership-cluster-report-XXXXXX";
+  char *created = ::mkdtemp(scratch);
+  if (created == nullptr)
+  {
+    std::fprintf(stderr, "FAIL: mkdtemp_created\n");
+    return EXIT_FAILURE;
+  }
+  std::fprintf(stdout, "PASS: mkdtemp_created\n");
+  const std::string root = created;
+
+  // The test runs in a child.  Once the child has exited, and with it its
+  // connection to the Mothership daemon its commands started, this process
+  // checks that the test left neither its state nor that daemon behind.
+  std::fflush(nullptr);
+  const pid_t child = ::fork();
+  if (child < 0)
+  {
+    std::fprintf(stderr, "FAIL: fork_test_process\n");
+    std::error_code ignored = {};
+    std::filesystem::remove_all(root, ignored);
+    return EXIT_FAILURE;
+  }
+  if (child == 0)
+  {
+    const int result = runClusterReportUnit(created);
+    std::fflush(nullptr);
+    ::_exit(result);
+  }
+
+  int status = 0;
+  while (::waitpid(child, &status, 0) < 0 && errno == EINTR)
+  {
+  }
+  const bool testPassed = WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS;
+
+  bool daemonGone = false;
+  for (int attempt = 0; attempt < 500 && daemonGone == false; ++attempt)
+  {
+    daemonGone = processNamesPathUnder(root) == false;
+    if (daemonGone == false)
+    {
+      ::usleep(20'000);
+    }
+  }
+  std::error_code ignored = {};
+  const bool stateGone = std::filesystem::exists(root, ignored) == false;
+  std::fprintf(stateGone ? stdout : stderr, "%s: test_removes_its_mothership_state\n", stateGone ? "PASS" : "FAIL");
+  std::fprintf(daemonGone ? stdout : stderr, "%s: test_leaves_no_mothership_daemon\n", daemonGone ? "PASS" : "FAIL");
+  if (stateGone == false)
+  {
+    // Ends a daemon that the failed check left behind.
+    std::filesystem::remove_all(root, ignored);
+  }
+
+  return testPassed && stateGone && daemonGone ? EXIT_SUCCESS : EXIT_FAILURE;
 }
