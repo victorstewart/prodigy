@@ -25102,7 +25102,8 @@ public:
     // machines need hardware inventory; isolated test clusters may use the
     // configured synthetic capacity because local runners often expose only
     // loop-backed storage to lsblk.
-    bool hasInventoryOrTestCapacity = machine->hardware.inventoryComplete;
+    // A profile restored from topology is not a live Neuron's inventory.
+    bool hasInventoryOrTestCapacity = machine->hardware.inventoryComplete && machine->hardwareRestoredFromTopology == false;
     if (hasInventoryOrTestCapacity == false && brainConfig.runtimeEnvironment.test.enabled)
     {
       hasInventoryOrTestCapacity = prodigyMachineReadyResourcesAvailable(*machine);
@@ -25157,7 +25158,7 @@ public:
           machine->neuron.bootstrapRegistrationGeneration != machine->neuron.ioGeneration ||
           machine->neuron.bootstrapHardwareGeneration != machine->neuron.ioGeneration ||
           (machine->lastUpdatedOSMs <= 0 && machine->kernel.empty()) ||
-          !prodigyMachineHardwareInventoryReady(machine->hardware)) return false;
+          !prodigyMachineLiveHardwareInventoryReady(*machine)) return false;
     }
 
     // A partial live index can have only healthy entries. Check its membership
@@ -25214,7 +25215,7 @@ public:
     for (Machine *machine : machines)
     {
       if ((machine->lastUpdatedOSMs > 0 || machine->kernel.size() > 0) &&
-          prodigyMachineHardwareInventoryReady(machine->hardware))
+          prodigyMachineLiveHardwareInventoryReady(*machine))
       {
         if (machine->fragment == 0)
         {
@@ -25821,7 +25822,8 @@ public:
       return;
     }
 
-    bool changed = (machine->hardware != hardware);
+    // A live report always replaces a restored profile, even an identical one.
+    bool changed = (machine->hardware != hardware) || machine->hardwareRestoredFromTopology;
     if (changed)
     {
       prodigyApplyHardwareProfileToMachine(*machine, hardware, brainConfig.machineReservedResources);
@@ -27949,7 +27951,7 @@ public:
     machine->ownedLogicalCores = clusterMachine.ownedLogicalCores;
     machine->ownedMemoryMB = clusterMachine.ownedMemoryMB;
     machine->ownedStorageMB = clusterMachine.ownedStorageMB;
-    prodigySeedMachineInternetBenchmarkFromClusterMachine(*machine, clusterMachine);
+    prodigySeedMachineHardwareFromClusterMachine(*machine, clusterMachine);
 
     bool thisIsMachine = clusterMachineMatchesThisBrain(clusterMachine);
     uint128_t resolvedMachineUUID = clusterMachine.uuid;
@@ -28743,7 +28745,10 @@ public:
       // topology intentionally strips tool captures from hardware profiles.
       MachineHardwareProfile durableHardware = machine->hardware;
       prodigyStripMachineHardwareCapturesForClusterReport(durableHardware);
-      if (knownMachine && durableHardware.inventoryComplete && clusterMachine.hardware != durableHardware)
+      // A restored profile came from topology and must never be written back
+      // over a newer one.
+      if (knownMachine && machine->hardwareRestoredFromTopology == false &&
+          durableHardware.inventoryComplete && clusterMachine.hardware != durableHardware)
       {
         machinesWithHardwareToReplay.push_back(machine);
       }

@@ -408,7 +408,7 @@ static void testInternetBenchmarkMachineRecord(TestSuite& suite)
                "internet_benchmark_topology_persists_measurement");
 
   Machine failoverMachine = {};
-  prodigySeedMachineInternetBenchmarkFromClusterMachine(failoverMachine, restored.machines[0]);
+  prodigySeedMachineHardwareFromClusterMachine(failoverMachine, restored.machines[0]);
   prodigyApplyHardwareProfileToMachine(failoverMachine, unmeasured);
   suite.expect(failoverMachine.hardware.inventoryComplete && failoverMachine.hardware.network.internet.downloadMbps == 940 &&
                    failoverMachine.hasInternetAccess,

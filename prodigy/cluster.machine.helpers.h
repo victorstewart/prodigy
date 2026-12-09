@@ -1182,9 +1182,17 @@ static inline bool prodigyMachineHardwareInventoryReady(const MachineHardwarePro
   return hardware.inventoryComplete && hardware.cpu.logicalCores > 0 && hardware.memory.totalMB > 0;
 }
 
+// Inventory this Brain received from the machine's live Neuron. A profile
+// restored from the authoritative topology is last-known state for reports
+// and never satisfies a readiness gate.
+static inline bool prodigyMachineLiveHardwareInventoryReady(const Machine& machine)
+{
+  return machine.hardwareRestoredFromTopology == false && prodigyMachineHardwareInventoryReady(machine.hardware);
+}
+
 static inline bool prodigyMachineReadyResourcesAvailable(const Machine& machine)
 {
-  if (prodigyMachineHardwareInventoryReady(machine.hardware))
+  if (prodigyMachineLiveHardwareInventoryReady(machine))
   {
     return true;
   }
@@ -1211,7 +1219,7 @@ static inline const MachineNicHardwareProfile *prodigyFindMachineNicByAssignedAd
     *matchedSubnet = nullptr;
   }
 
-  if (address.isNull() || prodigyMachineHardwareInventoryReady(machine.hardware) == false)
+  if (address.isNull() || prodigyMachineLiveHardwareInventoryReady(machine) == false)
   {
     return nullptr;
   }
@@ -1245,7 +1253,7 @@ static inline const MachineNicHardwareProfile *prodigyFindMachineNicContainingAd
     *matchedSubnet = nullptr;
   }
 
-  if (address.isNull() || prodigyMachineHardwareInventoryReady(machine.hardware) == false)
+  if (address.isNull() || prodigyMachineLiveHardwareInventoryReady(machine) == false)
   {
     return nullptr;
   }
@@ -1346,11 +1354,30 @@ static inline void prodigyApplyHardwareProfileToClusterMachine(ClusterMachine& m
   (void)clusterMachineApplyOwnedResourcesFromTotals(machine, machine.totalLogicalCores, machine.totalMemoryMB, machine.totalStorageMB, reservedResources);
 }
 
-// The authoritative topology carries each machine's last published Internet
-// benchmark. A Brain restoring the machine (failover, restart) keeps that
-// result until the Neuron's next attempt replaces it.
-static inline void prodigySeedMachineInternetBenchmarkFromClusterMachine(Machine& machine, const ClusterMachine& clusterMachine)
+// The authoritative topology carries each machine's last published hardware
+// profile, Internet benchmark included. A Brain restoring the machine
+// (failover, restart) keeps that profile, marked restored, until the
+// machine's live Neuron reports. Live inventory is never overwritten.
+static inline void prodigySeedMachineHardwareFromClusterMachine(Machine& machine, const ClusterMachine& clusterMachine)
 {
+  if (prodigyMachineLiveHardwareInventoryReady(machine) == false && prodigyMachineHardwareInventoryReady(clusterMachine.hardware))
+  {
+    MachineInternetBenchmarkProfile internet = {};
+    const bool keepInternet = machine.hardware.network.internet.attempted && clusterMachine.hardware.network.internet.attempted == false;
+    if (keepInternet)
+    {
+      internet = machine.hardware.network.internet;
+    }
+    machine.hardware = clusterMachine.hardware;
+    if (keepInternet)
+    {
+      machine.hardware.network.internet = std::move(internet);
+    }
+    machine.hardwareRestoredFromTopology = true;
+    machine.hasInternetAccess = prodigyMachineHardwareHasInternetAccess(machine.hardware);
+    return;
+  }
+
   if (machine.hardware.network.internet.attempted == false && clusterMachine.hardware.network.internet.attempted)
   {
     machine.hardware.network.internet = clusterMachine.hardware.network.internet;
@@ -1382,7 +1409,7 @@ static inline void prodigyApplyHardwareProfileToMachine(
   const bool retainInternetBenchmark =
       (hardware.network.internet.attempted == false && machine.hardware.network.internet.attempted);
 
-  if (prodigyMachineHardwareInventoryReady(machine.hardware) &&
+  if (prodigyMachineLiveHardwareInventoryReady(machine) &&
       prodigyMachineHardwareDiffersOnlyInInternetBenchmark(machine.hardware, hardware))
   {
     // Capacity is unchanged, so live resource accounting must survive.
@@ -1400,6 +1427,7 @@ static inline void prodigyApplyHardwareProfileToMachine(
     retained = machine.hardware.network.internet;
   }
   machine.hardware = hardware;
+  machine.hardwareRestoredFromTopology = false;
   if (retainInternetBenchmark)
   {
     machine.hardware.network.internet = std::move(retained);

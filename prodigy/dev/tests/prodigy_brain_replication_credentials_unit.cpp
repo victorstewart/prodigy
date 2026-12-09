@@ -40810,6 +40810,45 @@ static void testTopologyRestoreAppliesMachineReservationProfile(TestSuite& suite
   }
 }
 
+// The Brain's own topology restore (follower promotion, restart) keeps the
+// full last-known hardware profile, not only its Internet section.
+static void testTopologyRestoreKeepsLastKnownHardwareProfile(TestSuite& suite)
+{
+  ResumableAddMachinesBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.brainConfig.machineReservedResources = prodigySmokeMachineReservedResources;
+
+  ClusterTopology topology = {};
+  ClusterMachine machine = makeCreatedBrainClusterMachineForTest(
+      0x4206, "gcp-follower-6"_ctv, "10.128.15.218"_ctv, "34.10.44.23"_ctv);
+  machine.totalLogicalCores = 2;
+  machine.totalMemoryMB = 4096;
+  machine.totalStorageMB = 20'480;
+  machine.hardware.inventoryComplete = true;
+  machine.hardware.collectedAtMs = 111'222'336;
+  machine.hardware.cpu.logicalCores = 2;
+  machine.hardware.memory.totalMB = 4096;
+  MachineDiskHardwareProfile disk = {};
+  disk.name = "nvme0n1"_ctv;
+  disk.sizeMB = 20'480;
+  machine.hardware.disks.push_back(disk);
+  topology.machines.push_back(machine);
+
+  suite.require(brain.restoreMachinesFromClusterTopology(topology), "topology_restore_hardware_restores_machine");
+  Machine *restored = brain.findMachineByUUIDForTest(machine.uuid);
+  suite.require(restored != nullptr, "topology_restore_hardware_finds_machine");
+  if (restored != nullptr)
+  {
+    suite.expect(restored->hardware.inventoryComplete && restored->hardware.cpu.logicalCores == 2 &&
+                     restored->hardware.memory.totalMB == 4096 && restored->hardware.disks.size() == 1 &&
+                     restored->hardware.collectedAtMs == 111'222'336,
+                 "topology_restore_keeps_last_known_hardware_profile");
+    suite.expect(restored->hardwareRestoredFromTopology, "topology_restore_marks_hardware_restored");
+    suite.expect(prodigyMachineLiveHardwareInventoryReady(*restored) == false, "topology_restore_hardware_is_not_live_inventory");
+  }
+}
+
 class DeferredTopologyInventoryBrain final : public ResumableAddMachinesBrain {
 public:
   class PendingTopologyPersistence {
@@ -41174,6 +41213,113 @@ static void testBrainHealthyRequiresInventoryAndFragment(TestSuite& suite)
     Ring::shutdownForExec();
   }
 
+  thisBrain = savedBrain;
+}
+
+// After a master failover the new master restores each machine from the
+// authoritative topology. A machine whose Neuron has not reported to this
+// Brain keeps its last-known hardware for reports, but only a live Neuron
+// profile may make it healthy and schedulable.
+static void testFailoverRestoresLastKnownHardwareWithoutPromotion(TestSuite& suite)
+{
+  bool createdRing = false;
+  if (Ring::getRingFD() <= 0)
+  {
+    Ring::createRing(8, 8, 32, 32, -1, -1, 0);
+    createdRing = true;
+  }
+
+  TestBrain brain = {};
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.datacenterFragment = 1;
+
+  ClusterMachine durable = {};
+  durable.uuid = uint128_t(0x8813);
+  durable.hardware.inventoryComplete = true;
+  durable.hardware.collectedAtMs = 1'796'776'868'186;
+  durable.hardware.cpu.model = "AMD Ryzen Threadripper PRO 9965WX 24-Cores"_ctv;
+  durable.hardware.cpu.logicalCores = 48;
+  durable.hardware.memory.totalMB = 257'067;
+  MachineDiskHardwareProfile disk = {};
+  disk.name = "nvme0n1"_ctv;
+  disk.sizeMB = 1'907'729;
+  durable.hardware.disks.push_back(disk);
+  durable.hardware.network.internet.attempted = true;
+  durable.hardware.network.internet.failure = "local command exited with status 2"_ctv;
+
+  Machine machine = {};
+  machine.uuid = durable.uuid;
+  machine.state = MachineState::deploying;
+  machine.fragment = 1;
+  machine.lastUpdatedOSMs = 1;
+  machine.kernel = "linux"_ctv;
+  machine.totalLogicalCores = 48;
+  machine.totalMemoryMB = 257'067;
+  machine.totalStorageMB = 1'907'729;
+  machine.neuron.machine = &machine;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 25;
+  // The machine's Neuron has reconnected but not yet sent its profile.
+  machine.neuron.connected = true;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+
+  prodigySeedMachineHardwareFromClusterMachine(machine, durable);
+  suite.expect(machine.hardwareRestoredFromTopology && machine.hardware.cpu.logicalCores == 48 &&
+                   machine.hardware.disks.size() == 1 && machine.hardware.network.internet.attempted,
+               "failover_restores_last_known_hardware_profile");
+
+  ClusterStatusReport report = {};
+  suite.require(pullClusterStatusReportForTest(brain, report), "failover_restored_hardware_report_deserializes");
+  const MachineStatusReport *reported = nullptr;
+  for (const MachineStatusReport& candidate : report.machineReports)
+  {
+    if (candidate.hardware.cpu.logicalCores == 48)
+    {
+      reported = &candidate;
+    }
+  }
+  suite.expect(reported != nullptr && reported->hardware.inventoryComplete && reported->hardware.memory.totalMB == 257'067 &&
+                   reported->hardware.disks.size() == 1 && reported->hardware.collectedAtMs == 1'796'776'868'186,
+               "failover_report_shows_crashed_machine_hardware");
+
+  suite.expect(brain.machineReadyForHealthyState(&machine) == false, "failover_restored_hardware_does_not_satisfy_healthy_gate");
+  brain.promoteMachineToHealthyIfReady(&machine);
+  suite.expect(machine.state != MachineState::healthy, "failover_restored_hardware_does_not_promote_machine");
+  suite.expect(prodigyMachineReadyForScheduling(&machine) == false, "failover_restored_hardware_machine_is_not_schedulable");
+
+  // A later topology refresh must not overwrite the restored copy with
+  // itself as if it were live inventory.
+  prodigySeedMachineHardwareFromClusterMachine(machine, durable);
+  suite.expect(machine.hardwareRestoredFromTopology, "failover_topology_refresh_keeps_profile_marked_restored");
+
+  // The Neuron's own profile, even an identical one, makes it live.
+  MachineHardwareProfile live = machine.hardware;
+  brain.applyMachineHardwareProfile(&machine, live);
+  suite.expect(machine.hardwareRestoredFromTopology == false, "failover_live_neuron_profile_replaces_restored_hardware");
+  suite.expect(brain.machineReadyForHealthyState(&machine), "failover_live_neuron_profile_satisfies_healthy_gate");
+  brain.promoteMachineToHealthyIfReady(&machine);
+  suite.expect(machine.state == MachineState::healthy, "failover_live_neuron_profile_promotes_machine");
+
+  // Live inventory is never replaced by the topology copy.
+  ClusterMachine older = durable;
+  older.hardware.cpu.logicalCores = 16;
+  prodigySeedMachineHardwareFromClusterMachine(machine, older);
+  suite.expect(machine.hardware.cpu.logicalCores == 48 && machine.hardwareRestoredFromTopology == false,
+               "failover_topology_restore_never_overwrites_live_hardware");
+
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+
+  if (createdRing)
+  {
+    Ring::shutdownForExec();
+  }
   thisBrain = savedBrain;
 }
 
@@ -48574,6 +48720,8 @@ int main(void)
   testBrainHardwareReplayRetainsConcurrentInventory(suite);
   testBrainIgnitionRequiresNeuronControlBeforeHealthy(suite);
   testBrainHealthyRequiresInventoryAndFragment(suite);
+  testFailoverRestoresLastKnownHardwareWithoutPromotion(suite);
+  testTopologyRestoreKeepsLastKnownHardwareProfile(suite);
   testTestClusterConfigOverridesCollectedHardwareCapacity(suite);
   testBrainIgnitionAssignsFragmentBeforeHealthyTransition(suite);
   testBrainNeuronHandlerClosesOnInvalidMachineHardwareProfile(suite);
