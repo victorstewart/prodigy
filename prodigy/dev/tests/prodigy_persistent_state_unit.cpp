@@ -797,6 +797,8 @@ public:
 class VersionOneRuntimeStateWire {
 public:
   ProdigyMasterAuthorityRuntimeState state;
+  // Count prefix of the retired materialized stateful recovery operations.
+  uint8_t retiredRecoveryOperationCount = 0;
 };
 
 // Both parent histories wrote version six, but assigned it different tails.
@@ -819,6 +821,8 @@ public:
   // v8 appended the retired stateless-admission container; only its count
   // prefix is modelled, since any non-zero count must be rejected unread.
   uint8_t retiredAdmissionCount = 0;
+  // Count prefix of the retired materialized stateful recovery retries.
+  uint8_t retiredRecoveryRetryCount = 0;
 };
 
 class LegacyPersistentMasterAuthorityPackageWire {
@@ -826,8 +830,11 @@ public:
   ProdigyPersistentMasterAuthorityPackage package;
 };
 
-template <bool includesMaterializedStatefulRecoveryOperations, typename S>
-static void serializeLegacyRuntimeStateFields(S&& serializer, ProdigyMasterAuthorityRuntimeState& state)
+// Versions 1 and 4 added the retired materialized stateful recovery
+// operations and retries. Legacy fixtures model only their count prefix.
+template <bool includesRetiredRecoveryOperationSlot, typename S>
+static void serializeLegacyRuntimeStateFields(S&& serializer, ProdigyMasterAuthorityRuntimeState& state,
+                                              uint8_t retiredRecoveryOperationCount = 0)
 {
   serializer.value8b(state.generation);
   serializer.value1b(state.hasCompletedInitialMasterElection);
@@ -844,9 +851,9 @@ static void serializeLegacyRuntimeStateFields(S&& serializer, ProdigyMasterAutho
   serializer.object(state.pendingElasticAddressReleases);
   serializer.object(state.statefulWorkerTopologyUpgradeOperations);
   serializer.object(state.deferredStatefulScaleIntents);
-  if constexpr (includesMaterializedStatefulRecoveryOperations)
+  if constexpr (includesRetiredRecoveryOperationSlot)
   {
-    serializer.object(state.materializedStatefulRecoveryOperations);
+    serializer.value1b(retiredRecoveryOperationCount);
   }
   serializer.object(state.machineSchemas);
   serializer.object(state.routableResourceLeases);
@@ -858,8 +865,10 @@ static void serializeLegacyRuntimeStateFields(S&& serializer, ProdigyMasterAutho
 }
 
 template <typename S>
-static void serializeVersionFourRuntimeStateFields(S&& serializer, ProdigyMasterAuthorityRuntimeState& state)
+static void serializeVersionFourRuntimeStateFields(S&& serializer, ProdigyMasterAuthorityRuntimeState& state,
+                                                   uint8_t retiredRecoveryRetryCount = 0)
 {
+  uint8_t retiredRecoveryOperationCount = 0;
   serializer.value8b(state.generation);
   serializer.value1b(state.hasCompletedInitialMasterElection);
   serializer.object(state.transportTLSAuthority);
@@ -875,9 +884,9 @@ static void serializeVersionFourRuntimeStateFields(S&& serializer, ProdigyMaster
   serializer.object(state.pendingElasticAddressReleases);
   serializer.object(state.statefulWorkerTopologyUpgradeOperations);
   serializer.object(state.deferredStatefulScaleIntents);
-  serializer.object(state.materializedStatefulRecoveryOperations);
+  serializer.value1b(retiredRecoveryOperationCount);
   serializer.object(state.apiCredentialExpiryNotices);
-  serializer.object(state.materializedStatefulRecoveryRetries);
+  serializer.value1b(retiredRecoveryRetryCount);
   serializer.object(state.machineSchemas);
   serializer.object(state.routableResourceLeases);
   serializer.object(state.publicTlsCertificates);
@@ -902,7 +911,7 @@ static void serialize(S&& serializer, VersionOneRuntimeStateWire& wire)
   uint64_t version = 1;
   serializer.value8b(marker);
   serializer.value8b(version);
-  serializeLegacyRuntimeStateFields<true>(serializer, wire.state);
+  serializeLegacyRuntimeStateFields<true>(serializer, wire.state, wire.retiredRecoveryOperationCount);
 }
 
 template <typename S>
@@ -941,7 +950,7 @@ static void serialize(S&& serializer, P6RuntimeStateWire& wire)
   uint64_t marker = UINT64_MAX;
   serializer.value8b(marker);
   serializer.value8b(wire.version);
-  serializeVersionFourRuntimeStateFields(serializer, wire.state);
+  serializeVersionFourRuntimeStateFields(serializer, wire.state, wire.retiredRecoveryRetryCount);
   serializer.container(wire.state.deploymentPlacementPolicies, 4096);
   serializer.container(wire.state.statefulServingAuthorities, 4096);
   if (wire.version >= 8)
@@ -994,7 +1003,6 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                    legacyDecoded.generation == 19 &&
                    legacyDecoded.deferredStatefulScaleIntents.size() == 1 &&
                    legacyDecoded.deferredStatefulScaleIntents[0].deploymentID == nested.deploymentID &&
-                   legacyDecoded.materializedStatefulRecoveryOperations.empty() &&
                    legacyDecoded.apiCredentialExpiryNotices.empty(),
                "master_authority_runtime_state_reads_unversioned_legacy_fixture");
 
@@ -1003,16 +1011,6 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
   BitseryEngine::serialize(neitherBytes, neither);
   suite.expect(neitherBytes.equals(legacyBytes),
                "master_authority_runtime_state_neither_vector_keeps_legacy_layout");
-
-  ProdigyMaterializedStatefulRecoveryOperation operation = {};
-  operation.operationID.assign("00000000-0000-4000-8000-000000000001"_ctv);
-  operation.activeDeploymentID = 0x7101000000000001ULL;
-  operation.successorDeploymentID = 0x7101000000000002ULL;
-  operation.successorBlobSHA256.assign("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  operation.accepted = true;
-  operation.started = true;
-  operation.completed = true;
-  operation.updatedAtMs = 123457;
 
   ApiCredentialExpiryNotice notice = {};
   notice.stableID = 0xdecafbadULL;
@@ -1044,21 +1042,27 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                    payloadDecoded.snapshotComplete,
                "api_credential_expiry_notice_payload_roundtrips_catalog_flags");
 
-  ProdigyMasterAuthorityRuntimeState recoveryOnly = legacy.state;
-  recoveryOnly.materializedStatefulRecoveryOperations.push_back(operation);
-  String recoveryOnlyBytes = {};
-  BitseryEngine::serialize(recoveryOnlyBytes, recoveryOnly);
   VersionOneRuntimeStateWire legacyVersionOne = {};
-  legacyVersionOne.state = recoveryOnly;
+  legacyVersionOne.state = legacy.state;
   String legacyVersionOneBytes = {};
   BitseryEngine::serialize(legacyVersionOneBytes, legacyVersionOne);
-  ProdigyMasterAuthorityRuntimeState recoveryOnlyDecoded = {};
-  suite.expect(BitseryEngine::deserializeSafe(legacyVersionOneBytes, recoveryOnlyDecoded) &&
-                   recoveryOnlyDecoded == recoveryOnly &&
-                   recoveryOnlyDecoded.apiCredentialExpiryNotices.empty(),
+  ProdigyMasterAuthorityRuntimeState versionOneDecoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(legacyVersionOneBytes, versionOneDecoded) &&
+                   versionOneDecoded == legacy.state &&
+                   versionOneDecoded.apiCredentialExpiryNotices.empty(),
                "master_authority_runtime_state_reads_legacy_v1_fixture");
-  suite.expect(recoveryOnlyBytes.equals(legacyVersionOneBytes),
-               "master_authority_runtime_state_writes_legacy_v1_recovery_layout");
+  // The v1 slot carried the retired materialized stateful recovery
+  // operations. A live one fails closed with an operator reason.
+  legacyVersionOne.retiredRecoveryOperationCount = 1;
+  legacyVersionOneBytes.clear();
+  BitseryEngine::serialize(legacyVersionOneBytes, legacyVersionOne);
+  prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+  versionOneDecoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(legacyVersionOneBytes, versionOneDecoded) == false &&
+                   prodigyMasterAuthorityRuntimeStateRetiredStateFailure ==
+                       prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure,
+               "master_authority_runtime_state_rejects_live_retired_materialized_recovery_operation_slot");
+  prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
 
   ProdigyMasterAuthorityRuntimeState noticeOnly = legacy.state;
   noticeOnly.apiCredentialExpiryNotices.push_back(notice);
@@ -1066,98 +1070,20 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
   BitseryEngine::serialize(noticeOnlyBytes, noticeOnly);
   ProdigyMasterAuthorityRuntimeState noticeOnlyDecoded = {};
   suite.expect(BitseryEngine::deserializeSafe(noticeOnlyBytes, noticeOnlyDecoded) &&
-                   noticeOnlyDecoded == noticeOnly &&
-                   noticeOnlyDecoded.materializedStatefulRecoveryOperations.empty(),
+                   noticeOnlyDecoded == noticeOnly,
                "master_authority_runtime_state_roundtrips_v2_notice_only");
 
-  ProdigyMasterAuthorityRuntimeState both = recoveryOnly;
-  both.apiCredentialExpiryNotices.push_back(notice);
-  String bothBytes = {};
-  BitseryEngine::serialize(bothBytes, both);
-  ProdigyMasterAuthorityRuntimeState bothDecoded = {};
-  suite.expect(BitseryEngine::deserializeSafe(bothBytes, bothDecoded) && bothDecoded == both,
-               "master_authority_runtime_state_roundtrips_v2_recovery_and_notice");
-
-  ProdigyMasterAuthorityRuntimeState retryState = both;
-  ProdigyMaterializedStatefulRecoveryRetry retry = {};
-  retry.operationID = operation.operationID;
-  retry.activeDeploymentID = operation.activeDeploymentID;
-  retry.failedSuccessorDeploymentID = operation.successorDeploymentID;
-  retry.failedSuccessorBlobSHA256 = operation.successorBlobSHA256;
-  retry.replacementSuccessorDeploymentID = 0x7101000000000003ULL;
-  retry.replacementSuccessorBlobSHA256.assign("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"_ctv);
-  retry.source.sourceContainerUUID = uint128_t(0x1234);
-  retry.source.failedSuccessorContainerUUID = uint128_t(0x5678);
-  retry.source.machineUUID = uint128_t(0x9abc);
-  retry.source.sourceDevice = 56;
-  retry.source.sourceInode = 265;
-  retry.source.sourceUID = 12517185;
-  retry.source.sourceGID = 12517185;
-  retry.source.sourcePID = 42;
-  retry.source.captureSHA256 = operation.successorBlobSHA256;
-  retry.retryContainerUUID = uint128_t(0xdef0);
-  retry.phase = ProdigyMaterializedStatefulRecoveryRetryPhase::storageLaunchDispatched;
-  retry.updatedAtMs = 123458;
-  retryState.materializedStatefulRecoveryRetries.push_back(retry);
-  String retryBytes = {};
-  BitseryEngine::serialize(retryBytes, retryState);
-  ProdigyMasterAuthorityRuntimeState retryDecoded = {};
-  suite.expect(BitseryEngine::deserializeSafe(retryBytes, retryDecoded) && retryDecoded == retryState,
-               "master_authority_runtime_state_roundtrips_v4_retained_storage_retry");
-
-  ProdigyMasterAuthorityRuntimeState retainedRearmState = legacy.state;
-  retainedRearmState.generation = 20;
-  ProdigyMaterializedStatefulRecoveryOperation retainedOperation = {};
-  retainedOperation.operationID.assign("00000000-0000-4000-8000-000000000022"_ctv);
-  retainedOperation.activeDeploymentID = 0;
-  retainedOperation.successorDeploymentID = 0x7101000000000002ULL;
-  retainedOperation.successorBlobSHA256 = operation.successorBlobSHA256;
-  retainedOperation.accepted = retainedOperation.started = true;
-  retainedOperation.updatedAtMs = 123460;
-  retainedRearmState.materializedStatefulRecoveryOperations.push_back(retainedOperation);
-  ProdigyRetainedStatefulRearmProof retainedProof = {};
-  retainedProof.scope.operationID = retainedOperation.operationID;
-  retainedProof.scope.clusterUUID = 0x100;
-  retainedProof.scope.applicationName.assign("retained-rearm"_ctv);
-  retainedProof.scope.applicationID = 0x7101;
-  retainedProof.scope.versionID = 2;
-  retainedProof.scope.deploymentID = retainedOperation.successorDeploymentID;
-  retainedProof.scope.canonicalPlanSHA256.assign(
-      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-  retainedProof.scope.artifactSHA256 = retainedOperation.successorBlobSHA256;
-  retainedProof.scope.artifactBytes = 4096;
-  retainedProof.scope.machineUUIDs = {uint128_t(0x101), uint128_t(0x102), uint128_t(0x103)};
-  retainedProof.scope.retainedMembers.push_back({
-      .containerUUID = uint128_t(0x201), .machineUUID = uint128_t(0x101), .shardGroup = 0,
-      .state = ContainerState::healthy, .runtimeReady = true});
-  retainedProof.scope.retainedMembers.push_back({
-      .containerUUID = uint128_t(0x202), .machineUUID = uint128_t(0x102), .shardGroup = 0,
-      .state = ContainerState::healthy, .runtimeReady = true});
-  retainedProof.scope.expectedState = DeploymentState::none;
-  retainedProof.scope.expectedTarget = 0;
-  retainedProof.scope.expectedDeployed = 0;
-  retainedProof.scope.expectedHealthy = 2;
-  retainedProof.scope.expectedAcknowledgedPeers = 2;
-  retainedProof.scope.expectedRuntimeMembers = 2;
-  retainedProof.scope.expectedRuntimeStateRecords = 0;
-  retainedProof.scope.desiredReplicas = 3;
-  retainedProof.scope.expectedAuthorityGeneration = 19;
-  retainedProof.scope.expectedMasterUUID = 0x101;
-  retainedProof.scope.expectedMasterBootNs = 123456789;
-  retainedProof.scope.expectedIPv6Only = true;
-  retainedProof.acceptedAtMs = 123460;
-  suite.expect(prodigyRetainedStatefulRearmScopeSHA256(
-                   retainedProof.scope, retainedProof.retainedStateSHA256) &&
-                   prodigyRetainedStatefulRearmProofValid(retainedProof),
-               "retained_stateful_rearm_proof_accepts_exact_target_zero_scope");
-  retainedRearmState.retainedStatefulRearmProofs.push_back(retainedProof);
-  String retainedRearmBytes = {};
-  BitseryEngine::serialize(retainedRearmBytes, retainedRearmState);
-  ProdigyMasterAuthorityRuntimeState retainedRearmDecoded = {};
-  suite.expect(BitseryEngine::deserializeSafe(retainedRearmBytes, retainedRearmDecoded) &&
-                   retainedRearmDecoded == retainedRearmState &&
-                   prodigyRetainedStatefulRearmProofsValid(retainedRearmDecoded),
-               "master_authority_runtime_state_roundtrips_v22_retained_rearm_proof");
+  // A machine fragment assignment needs the v8 tail, so this fixture is
+  // written in the current single-cluster layout.
+  ProdigyMasterAuthorityRuntimeState singleClusterState = legacy.state;
+  singleClusterState.generation = 20;
+  singleClusterState.machineFragmentAssignments.push_back({uint128_t(0x101), 0x6311});
+  String singleClusterBytes = {};
+  BitseryEngine::serialize(singleClusterBytes, singleClusterState);
+  ProdigyMasterAuthorityRuntimeState singleClusterDecoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(singleClusterBytes, singleClusterDecoded) &&
+                   singleClusterDecoded == singleClusterState,
+               "master_authority_runtime_state_roundtrips_single_cluster_fixture");
 
   // Produce an exact pre-v30 cumulative layout. Every retired slot it carries
   // is the canonical empty container the old single-cluster writer emitted.
@@ -1175,7 +1101,7 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     memcpy(&version, bytes.data() + sizeof(marker), sizeof(version));
     return marker == UINT64_MAX ? version : uint64_t(0);
   };
-  suite.expect(encodedVersion(retainedRearmBytes) == 30,
+  suite.expect(encodedVersion(singleClusterBytes) == 30,
                "master_authority_runtime_state_writes_single_cluster_v30");
   {
     // v33 is cumulative through v32 and appends the stateful member
@@ -1183,7 +1109,7 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     // A state without retirements keeps the exact bytes of the lowest version
     // that holds it. The prior record here is a real v32: an in-flight
     // in-place update and a non-empty stateless autoscale tail.
-    ProdigyMasterAuthorityRuntimeState prior = retainedRearmState;
+    ProdigyMasterAuthorityRuntimeState prior = singleClusterState;
     ProdigyStatefulInPlaceUpdateOperation inPlace = {};
     inPlace.successorDeploymentID = 0x3302; inPlace.predecessorDeploymentID = 0x3301;
     inPlace.containerUUID = 0x33A0; inPlace.machineUUID = 0x33B0; inPlace.issuedAtMs = 33'000;
@@ -1247,7 +1173,7 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     v30State.statefulInPlaceUpdates.clear();
     BitseryEngine::serialize(v30Bytes, v30State);
     suite.expect(withoutBytes.equals(priorBytes) && encodedVersion(v31Bytes) == 31 &&
-                     v30Bytes.equals(retainedRearmBytes),
+                     v30Bytes.equals(singleClusterBytes),
                  "master_authority_runtime_state_without_member_retirements_keeps_earlier_bytes");
     // A consumed sequence alone still needs the tail so it is never reused.
     ProdigyMasterAuthorityRuntimeState consumed = v30State;
@@ -1260,7 +1186,7 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                      decoded.nextStatefulMemberRetirementSequence == 5 && decoded == consumed,
                  "master_authority_runtime_state_v33_keeps_a_consumed_retirement_sequence");
     decoded = {};
-    suite.expect(BitseryEngine::deserializeSafe(retainedRearmBytes, decoded) &&
+    suite.expect(BitseryEngine::deserializeSafe(singleClusterBytes, decoded) &&
                      decoded.nextStatefulMemberRetirementSequence == 1 && decoded.statefulMemberRetirements.empty(),
                  "master_authority_runtime_state_v30_decodes_without_member_retirements");
 
@@ -1302,7 +1228,7 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     // v34 is cumulative through v33 and appends the serial rollout
     // coordinator record. The prior record is a real v33 carrying a
     // non-empty stateless autoscale tail and a member retirement.
-    ProdigyMasterAuthorityRuntimeState prior = retainedRearmState;
+    ProdigyMasterAuthorityRuntimeState prior = singleClusterState;
     ProdigyStatelessAutoscaleState autoscale = {};
     autoscale.deploymentID = 0x7a5c000000000001ULL; autoscale.applicationID = 0x7a5c;
     autoscale.targetBase = 4; autoscale.targetSurge = 2;
@@ -1370,7 +1296,7 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                  "master_authority_runtime_state_without_a_rollout_keeps_earlier_bytes");
     // A rollout alone still needs the v34 tail; the slots before it are the
     // canonical empty ones.
-    ProdigyMasterAuthorityRuntimeState rolloutOnly = retainedRearmState;
+    ProdigyMasterAuthorityRuntimeState rolloutOnly = singleClusterState;
     rolloutOnly.upgradeRolloutCoordinator = coordinator;
     String rolloutOnlyBytes = {};
     BitseryEngine::serialize(rolloutOnlyBytes, rolloutOnly);
@@ -1436,19 +1362,19 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
   // Versions 23 and 24 were retired database-repair tails.  Their old
   // framing remains readable only when each bounded tail is canonically empty.
   auto retiredTail = [&](uint64_t version, uint8_t firstCount, uint8_t secondCount = 0) {
-    String bytes = legacyLayoutBytes(retainedRearmState, version);
+    String bytes = legacyLayoutBytes(singleClusterState, version);
     if (encodedVersion(bytes) != version) return false;
     if (version == 23) bytes[bytes.size() - 1] = char(firstCount);
     else { bytes[bytes.size() - 2] = char(firstCount); bytes[bytes.size() - 1] = char(secondCount); }
     ProdigyMasterAuthorityRuntimeState decoded = {};
-    return BitseryEngine::deserializeSafe(bytes, decoded) && decoded == retainedRearmState;
+    return BitseryEngine::deserializeSafe(bytes, decoded) && decoded == singleClusterState;
   };
   suite.expect(retiredTail(23, 0) && retiredTail(24, 0, 0),
       "master_authority_runtime_state_accepts_empty_retired_v23_v24_tails");
   suite.expect(!retiredTail(23, 1) && !retiredTail(24, 1, 0) && !retiredTail(24, 0, 1),
       "master_authority_runtime_state_rejects_nonempty_retired_v23_v24_tails");
   {
-    String truncated = legacyLayoutBytes(retainedRearmState, 23);
+    String truncated = legacyLayoutBytes(singleClusterState, 23);
     truncated.resize(truncated.size() - 1);
     ProdigyMasterAuthorityRuntimeState decoded = {};
     suite.expect(!BitseryEngine::deserializeSafe(truncated, decoded),
@@ -1462,18 +1388,18 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     // It always appends the v28 worker bundle transition (an empty binding is
     // 66 bytes) and the v29 commit proof (two empty containers).
     constexpr size_t emptyWorkerBundleTailBytes = 66 + 2;
-    const String v27 = legacyLayoutBytes(retainedRearmState, 27);
+    const String v27 = legacyLayoutBytes(singleClusterState, 27);
     ProdigyMasterAuthorityRuntimeState decoded = {};
     suite.expect(encodedVersion(v27) == 27 &&
-                     v27.size() - 8 + emptyWorkerBundleTailBytes == retainedRearmBytes.size() &&
-                     BitseryEngine::deserializeSafe(v27, decoded) && decoded == retainedRearmState,
+                     v27.size() - 8 + emptyWorkerBundleTailBytes == singleClusterBytes.size() &&
+                     BitseryEngine::deserializeSafe(v27, decoded) && decoded == singleClusterState,
                  "master_authority_runtime_state_v27_with_empty_retired_slots_decodes_to_v30_state");
     decoded = {};
-    suite.expect(BitseryEngine::deserializeSafe(retainedRearmBytes, decoded) && decoded == retainedRearmState,
+    suite.expect(BitseryEngine::deserializeSafe(singleClusterBytes, decoded) && decoded == singleClusterState,
                  "master_authority_runtime_state_v30_roundtrips");
     String reencoded = {};
     BitseryEngine::serialize(reencoded, decoded);
-    suite.expect(reencoded.equals(retainedRearmBytes),
+    suite.expect(reencoded.equals(singleClusterBytes),
                  "master_authority_runtime_state_v27_record_rewrites_as_v30");
 
     // Every explicit legacy layout from v8 through v27 still decodes when its
@@ -1504,7 +1430,8 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     // stateless admissions, v10 pair enrollments, v12 pair operations, v15
     // COUSIN permissions, v18 COUSIN routes, v20 MASQUE gateway authorities,
     // v21 stateless retirements, v25 global single-writer projections, v26
-    // local topology handoffs and v27 native sibling replay markers.
+    // local topology handoffs and v27 native sibling replay markers. v22
+    // retained stateful re-arm proofs end their own layout too.
     auto rejectsLiveSlot = [&](uint64_t version, const char *reason) {
       String bytes = legacyLayoutBytes(plain, version);
       if (encodedVersion(bytes) != version || bytes.size() == 0 || bytes[bytes.size() - 1] != 0) return false;
@@ -1530,6 +1457,8 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                  "master_authority_runtime_state_rejects_live_retired_cousin_route_slot");
     suite.expect(rejectsLiveSlot(20, prodigyMasterAuthorityRuntimeStateRetiredGatewayAuthorityFailure),
                  "master_authority_runtime_state_rejects_live_retired_gateway_authority_slot");
+    suite.expect(rejectsLiveSlot(22, prodigyMasterAuthorityRuntimeStateRetiredRetainedRearmFailure),
+                 "master_authority_runtime_state_rejects_live_retired_retained_rearm_slot");
     suite.expect(rejectsLiveSlot(25, prodigyMasterAuthorityRuntimeStateRetiredGlobalSingleWriterFailure),
                  "master_authority_runtime_state_rejects_live_retired_global_single_writer_slot");
     suite.expect(rejectsLiveSlot(26, prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure),
@@ -1619,7 +1548,7 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
   {
     // v31 is v30 plus the in-flight same-container updates, written only
     // while one is in flight; without one the record stays v30.
-    ProdigyMasterAuthorityRuntimeState inFlight = retainedRearmState;
+    ProdigyMasterAuthorityRuntimeState inFlight = singleClusterState;
     ProdigyStatefulInPlaceUpdateOperation first = {};
     first.successorDeploymentID = 0x3102;
     first.predecessorDeploymentID = 0x3101;
@@ -1642,9 +1571,9 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
     BitseryEngine::serialize(bytes, inFlight);
     ProdigyMasterAuthorityRuntimeState decoded = {};
     suite.expect(encodedVersion(bytes) == 31 && BitseryEngine::deserializeSafe(bytes, decoded) && decoded == inFlight &&
-                     decoded != retainedRearmState,
+                     decoded != singleClusterState,
                  "master_authority_runtime_state_v31_roundtrips_in_flight_in_place_updates");
-    suite.expect(bytes.size() == retainedRearmBytes.size() + 1 + 2 * 56,
+    suite.expect(bytes.size() == singleClusterBytes.size() + 1 + 2 * 56,
                  "master_authority_runtime_state_v31_is_v30_plus_one_tail");
     ProdigyMasterAuthorityRuntimeState cleared = decoded;
     suite.expect(prodigyEraseStatefulInPlaceUpdateOperation(cleared.statefulInPlaceUpdates, 0x31A0) &&
@@ -1653,7 +1582,7 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                  "stateful_in_place_update_operations_erase_by_member");
     String clearedBytes = {};
     BitseryEngine::serialize(clearedBytes, cleared);
-    suite.expect(encodedVersion(clearedBytes) == 30 && clearedBytes.equals(retainedRearmBytes),
+    suite.expect(encodedVersion(clearedBytes) == 30 && clearedBytes.equals(singleClusterBytes),
                  "master_authority_runtime_state_returns_to_v30_when_no_update_is_in_flight");
     // A duplicate member or an incomplete record fails closed.
     ProdigyMasterAuthorityRuntimeState duplicate = inFlight;
@@ -1669,14 +1598,6 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                      !BitseryEngine::deserializeSafe(incompleteBytes, rejected),
                  "master_authority_runtime_state_v31_rejects_duplicate_or_incomplete_in_place_updates");
   }
-  auto changedProof = retainedProof;
-  changedProof.scope.retainedMembers[0].machineUUID = uint128_t(0x103);
-  suite.expect(!prodigyRetainedStatefulRearmProofValid(changedProof),
-               "retained_stateful_rearm_proof_rejects_changed_storage_owner");
-  auto missingProof = retainedRearmState;
-  missingProof.retainedStatefulRearmProofs.clear();
-  suite.expect(!prodigyRetainedStatefulRearmProofsValid(missingProof),
-               "retained_stateful_rearm_operation_rejects_missing_proof_sidecar");
 
   ProdigyPersistentMasterAuthorityPackage v5Package = {};
   v5Package.runtimeState.generation = 23;
@@ -1690,7 +1611,6 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
   suite.expect(
       BitseryEngine::deserializeSafe(v5PackageBytes, v5Decoded) &&
           v5Decoded.runtimeState.generation == v5Package.runtimeState.generation &&
-          v5Decoded.runtimeState.materializedStatefulRecoveryRetries.empty() &&
           v5Decoded.runtimeState.deploymentPlacementPolicies.empty() &&
           v5Decoded.containerRuntimeStates.size() == 1 &&
           equalSerializedObjects(v5Decoded.containerRuntimeStates[0], v5Runtime),
@@ -1758,6 +1678,19 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
                    "merged_runtime_reader_rejects_live_p6_v8_stateless_admission_with_reason");
       prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
     }
+    // The v4 slot carried the retired materialized stateful recovery
+    // retries. A live one fails closed with an operator reason.
+    p6.retiredAdmissionCount = 0;
+    p6.retiredRecoveryRetryCount = 1;
+    p6Bytes.clear();
+    BitseryEngine::serialize(p6Bytes, p6);
+    prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+    p6Decoded = {};
+    suite.expect(BitseryEngine::deserializeSafe(p6Bytes, p6Decoded) == false &&
+                     prodigyMasterAuthorityRuntimeStateRetiredStateFailure ==
+                         prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure,
+                 "master_authority_runtime_state_rejects_live_retired_materialized_recovery_retry_slot");
+    prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
   }
 
   DivergentMainV6RuntimeStateWire mainV6 = {};
@@ -1780,13 +1713,13 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
   suite.expect(BitseryEngine::deserializeSafe(p6V6Bytes, rejectedV6) == false,
                "master_authority_runtime_state_rejects_p6_placement_v6_fixture");
 
-  String truncated = bothBytes;
+  String truncated = singleClusterBytes;
   truncated.resize(8);
   ProdigyMasterAuthorityRuntimeState malformed = {};
   suite.expect(BitseryEngine::deserializeSafe(truncated, malformed) == false,
                "master_authority_runtime_state_rejects_truncated_version_marker");
 
-  String unknownVersion = bothBytes;
+  String unknownVersion = singleClusterBytes;
   uint64_t unsupportedVersion = 11;
   memcpy(unknownVersion.data() + sizeof(uint64_t), &unsupportedVersion, sizeof(unsupportedVersion));
   malformed = {};
@@ -2516,6 +2449,61 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                    cleared.statelessAutoscaleStates.size() == 1 && cleared.upgradeRolloutCoordinator == coordinator &&
                    [&] { cleared.deploymentVersionReservations.clear(); return encode(cleared).equals(v34Bytes); }(),
                "deployment_version_cleared_marks_give_the_exact_v34_bytes");
+
+  // v34 and v36 keep the bytes of the five retired database slots: the
+  // materialized recovery operations and retries (one empty notice container
+  // apart), then the retained re-arm proofs, local topology handoffs and
+  // native sibling replay markers side by side. The writer emits each one as
+  // an empty count, and a reader refuses a live one with its operator reason.
+  // Both records carry them at the same offsets, since v36 only appends to
+  // the v34 bytes. Setting a zero byte to one elsewhere can shift the parse
+  // onto a slot, so the scan matches the slots by their layout, and any other
+  // refusal must name one of the same three retired reasons.
+  auto retiredRefusals = [](const String& bytes) {
+    Vector<std::pair<uint32_t, const char *>> found = {};
+    for (uint32_t offset = 16; offset < bytes.size(); ++offset)
+    {
+      if (bytes[offset] != 0) continue;
+      String patched = {};
+      patched.assign(bytes.data(), bytes.size());
+      patched.data()[offset] = 1;
+      prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+      ProdigyMasterAuthorityRuntimeState rejected = {};
+      if (!BitseryEngine::deserializeSafe(patched, rejected) && prodigyMasterAuthorityRuntimeStateRetiredStateFailure)
+        found.push_back({offset, prodigyMasterAuthorityRuntimeStateRetiredStateFailure});
+    }
+    prodigyMasterAuthorityRuntimeStateRetiredStateFailure = nullptr;
+    return found;
+  };
+  const auto v34Refusals = retiredRefusals(v34Bytes);
+  const auto v36Refusals = retiredRefusals(v36Bytes);
+  const char *const recovery = prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure;
+  const char *const rearm = prodigyMasterAuthorityRuntimeStateRetiredRetainedRearmFailure;
+  const char *const topology = prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure;
+  auto refusedAs = [&](uint32_t offset, const char *reason) {
+    for (const auto& refusal : v36Refusals)
+      if (refusal.first == offset) return refusal.second == reason;
+    return false;
+  };
+  bool onlyRetiredReasons = v34Refusals.size() == v36Refusals.size();
+  for (uint32_t index = 0; onlyRetiredReasons && index < v36Refusals.size(); ++index)
+  {
+    const auto& refusal = v36Refusals[index];
+    onlyRetiredReasons = refusal == v34Refusals[index] &&
+        (refusal.second == recovery || refusal.second == rearm || refusal.second == topology);
+  }
+  bool recoveryPair = false, rearmTriple = false;
+  for (const auto& refusal : v36Refusals)
+  {
+    recoveryPair = recoveryPair || (refusal.second == recovery && refusedAs(refusal.first + 2, recovery));
+    rearmTriple = rearmTriple ||
+        (refusal.second == rearm && refusedAs(refusal.first + 1, topology) && refusedAs(refusal.first + 2, topology));
+  }
+  const bool retiredSlotsEmptyAndAligned = onlyRetiredReasons && recoveryPair && rearmTriple;
+  ProdigyMasterAuthorityRuntimeState v36Decoded = {};
+  suite.expect(retiredSlotsEmptyAndAligned && BitseryEngine::deserializeSafe(v36Bytes, v36Decoded) &&
+                   v36Decoded == v36State && encode(v36Decoded).equals(v36Bytes),
+               "deployment_version_v36_roundtrips_with_every_retired_slot_empty");
 
   // Over v30: the v30 bytes, the empty v31 and v32 slots, the empty v33
   // retirement tail (next sequence 1, no records), the empty v34 coordinator

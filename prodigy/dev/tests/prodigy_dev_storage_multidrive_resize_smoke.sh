@@ -8,15 +8,15 @@ test_mode="${4:-resize}"
 storage_devices="${5:-2}"
 upgrade_bundle="${6:-}"
 case "${test_mode}" in
-   resize|mount-only|legacy-handoff|legacy-recovery|legacy-recovery-zero|initial-health-zero|provider-handoff|bootstrap-supersession|follower-retained) ;;
-   *) echo "error: expected resize, mount-only, legacy-handoff, legacy-recovery, legacy-recovery-zero, initial-health-zero, provider-handoff, bootstrap-supersession or follower-retained mode" >&2; exit 2 ;;
+   resize|mount-only|legacy-handoff|provider-handoff|bootstrap-supersession|follower-retained) ;;
+   *) echo "error: expected resize, mount-only, legacy-handoff, provider-handoff, bootstrap-supersession or follower-retained mode" >&2; exit 2 ;;
 esac
 is_handoff=0
-[[ "${test_mode}" != legacy-handoff && "${test_mode}" != legacy-recovery && "${test_mode}" != legacy-recovery-zero && "${test_mode}" != initial-health-zero && "${test_mode}" != provider-handoff && "${test_mode}" != bootstrap-supersession && "${test_mode}" != follower-retained ]] || is_handoff=1
+[[ "${test_mode}" != legacy-handoff && "${test_mode}" != provider-handoff && "${test_mode}" != bootstrap-supersession && "${test_mode}" != follower-retained ]] || is_handoff=1
 [[ "${storage_devices}" == 0 || "${storage_devices}" == 2 ]] || { echo "error: expected zero or two storage devices" >&2; exit 2; }
 [[ "${test_mode}" != resize || "${storage_devices}" == 2 ]] || { echo "error: resize requires two storage devices" >&2; exit 2; }
 [[ "${is_handoff}" == 0 || "${storage_devices}" == 0 ]] || { echo "error: legacy handoff requires zero storage devices" >&2; exit 2; }
-[[ "${test_mode}" == initial-health-zero || "${is_handoff}" == 0 || -s "${upgrade_bundle}" ]] || { echo "error: handoff update modes require an exact upgrade bundle" >&2; exit 2; }
+[[ "${is_handoff}" == 0 || -s "${upgrade_bundle}" ]] || { echo "error: handoff update modes require an exact upgrade bundle" >&2; exit 2; }
 [[ "${is_handoff}" == 0 || "${PRODIGY_STORAGE_HANDOFF_EXPECTED_RUNTIME_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || { echo "error: legacy handoff requires the sealed successor runtime hash" >&2; exit 2; }
 if [[ "${test_mode}" == provider-handoff || "${test_mode}" == bootstrap-supersession || "${test_mode}" == follower-retained ]]; then
    old_bundle_sha="${PRODIGY_STORAGE_HANDOFF_EXPECTED_OLD_BUNDLE_SHA256:-}"
@@ -58,7 +58,7 @@ prodigy_dev_reexec_in_private_mount_namespace_once PRODIGY_DEV_STORAGE_MULTIDRIV
 
 if [[ -z "${PRODIGY_BIN}" || -z "${MOTHERSHIP_BIN}" || -z "${PINGPONG_BIN}" ]]
 then
-   echo "usage: $0 /path/to/prodigy /path/to/mothership /path/to/prodigy_pingpong_container [resize|mount-only|legacy-handoff|legacy-recovery|initial-health-zero|provider-handoff] [0|2 storage devices] [upgrade bundle]"
+   echo "usage: $0 /path/to/prodigy /path/to/mothership /path/to/prodigy_pingpong_container [resize|mount-only|legacy-handoff|provider-handoff] [0|2 storage devices] [upgrade bundle]"
    exit 2
 fi
 
@@ -340,16 +340,6 @@ then
    fi
    expected_healthy=3
    initial_healthy=3
-   if [[ "${test_mode}" == legacy-recovery || "${test_mode}" == legacy-recovery-zero || "${test_mode}" == initial-health-zero ]]
-   then
-      initial_healthy=1
-      if [[ "${test_mode}" == legacy-recovery-zero || "${test_mode}" == initial-health-zero ]]
-      then
-         initial_healthy=0
-      fi
-      initial_state=deploying
-      recovered_state=none
-   fi
    application_type=stateful
    is_stateful=true
    handoff_id="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
@@ -603,11 +593,6 @@ prodigy_dev_write_common_prodigy_assets "${discombobulator_file}"
 if [[ "${is_handoff}" == 1 ]]
 then
    printf 'ENV PINGPONG_STORAGE_HANDOFF_MODE=seed\nENV PINGPONG_STORAGE_HANDOFF_ID=%s\n' "${handoff_id}" >> "${discombobulator_file}"
-   if [[ "${test_mode}" == legacy-recovery || "${test_mode}" == legacy-recovery-zero || "${test_mode}" == initial-health-zero ]]
-   then
-      # Recovery fixtures retain real seeded data owners while readiness is withheld.
-      printf 'ENV PINGPONG_STORAGE_HANDOFF_WAIT_FOR_TRAFFIC=1\n' >> "${discombobulator_file}"
-   fi
 fi
 cat >> "${discombobulator_file}" <<'EOF'
 EXECUTE ["/root/pingpong_container"]
@@ -686,7 +671,7 @@ python3 - "${plan_json}" "${test_mode}" <<'PY_STORAGE_PLAN'
 import json, sys
 with open(sys.argv[1]) as stream:
     plan = json.load(stream)
-if sys.argv[2] in ('legacy-handoff', 'legacy-recovery', 'legacy-recovery-zero', 'initial-health-zero', 'provider-handoff', 'bootstrap-supersession', 'follower-retained'):
+if sys.argv[2] in ('legacy-handoff', 'provider-handoff', 'bootstrap-supersession', 'follower-retained'):
     plan.pop('stateless')
     plan['verticalScalers'] = []
 else:
@@ -811,41 +796,6 @@ then
    echo "FAIL: retained follower stateless traffic deployment failed" >&2
    sed -n '1,200p' "${tmpdir}/follower-traffic-deploy.log" >&2 || true
    exit 1
-fi
-
-if [[ "${test_mode}" == legacy-recovery ]]
-then
-   # Reuse the fixture's ordinary ping/pong readiness path on exactly one owned
-   # process. All replicas have seeded real data before accepting traffic.
-   python3 - "${manifest_path}" "${PINGPONG_BIN}" >"${tmpdir}/seed-readiness-probe.log" 2>&1 <<'PY_SEED_TRAFFIC'
-import hashlib, json, pathlib, subprocess, sys, time
-manifest, binary = map(pathlib.Path, sys.argv[1:])
-node = next(node for node in json.loads(manifest.read_text())['nodes'] if node['index'] == 2)
-parent = pathlib.Path('/proc') / str(node['pid'])
-expected = hashlib.sha256(binary.read_bytes()).hexdigest()
-probe = "import socket; s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM); s.settimeout(2); s.connect(('::1',19090)); s.sendall(b'ping\\n'); data=b''\nwhile not data.endswith(b'\\n'): data += s.recv(32)\nassert data == b'pong\\n',data\nprint('pong')"
-deadline = time.monotonic() + 60
-last = ''
-while time.monotonic() < deadline:
-    children = (parent / 'task' / str(node['pid']) / 'children').read_text().split()
-    for pid in children:
-        child = pathlib.Path('/proc') / pid
-        try:
-            if (child / 'exe').readlink().name != 'pingpong_container':
-                continue
-            assert hashlib.sha256((child / 'exe').read_bytes()).hexdigest() == expected
-            assert (child / 'ns/net').readlink() != (parent / 'ns/net').readlink()
-            result = subprocess.run(['nsenter', '--net=' + str(child / 'ns/net'), sys.executable, '-c', probe],
-                                    capture_output=True, text=True, timeout=3)
-            if result.returncode == 0:
-                print('SEED_TRAFFIC_READY machineIndex=2 pid=' + pid + ' response=' + result.stdout.strip())
-                sys.exit(0)
-            last = result.stderr[-1000:]
-        except (FileNotFoundError, ProcessLookupError, subprocess.TimeoutExpired) as error:
-            last = str(error)
-    time.sleep(0.5)
-raise RuntimeError('owned seed replica did not serve its readiness probe: ' + last)
-PY_SEED_TRAFFIC
 fi
 
 healthy=0
@@ -1039,7 +989,6 @@ PY
    }
    run_successor_handoff()
    {
-      local active_state="$1"
    # A second Discombobulator artifact reads the data before signaling healthy;
    # the harness never seeds or modifies a live container's storage.
    sed 's/PINGPONG_STORAGE_HANDOFF_MODE=seed/PINGPONG_STORAGE_HANDOFF_MODE=verify/' \
@@ -1052,53 +1001,6 @@ PY
    env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
       "${MOTHERSHIP_BIN}" deploy "${cluster_name}" "$(cat "${tmpdir}/verify.plan.json")" \
       "${tmpdir}/verify.container.zst" >"${tmpdir}/verify-deploy.log" 2>&1
-   if [[ -n "${active_state}" ]]
-   then
-      queued=0
-      for _ in $(seq 1 120)
-      do
-         if env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-            timeout 8s "${MOTHERSHIP_BIN}" applicationReport "${cluster_name}" "${application_name}" >"${tmpdir}/recovery-admission-report.log" 2>&1 &&
-            report_version_ready "${tmpdir}/recovery-admission-report.log" "${version_id}" 3 "${initial_healthy}" "${active_state}" &&
-            report_version_ready "${tmpdir}/recovery-admission-report.log" "$((version_id + 1))" 0 0 waitingToDeploy
-         then
-            queued=1
-            break
-         fi
-         sleep 0.5
-      done
-      [[ "${queued}" == 1 ]] || { echo "FAIL: exact retained 3/${initial_healthy} predecessor and empty waiting successor not observed" >&2; exit 1; }
-      python3 - "${version_id}" "${tmpdir}/verify.container.zst" "${tmpdir}/recovery-request.json" "${application_name}" "${application_id}" <<'PY_RECOVERY_REQUEST'
-import hashlib, json, pathlib, sys, uuid
-version, blob, output, application_name, application_id = sys.argv[1:]
-request = dict(applicationName=application_name, applicationID=int(application_id), activeVersionID=int(version),
-               successorVersionID=int(version) + 1, operationID=str(uuid.uuid4()),
-               successorBlobSHA256=hashlib.sha256(pathlib.Path(blob).read_bytes()).hexdigest())
-pathlib.Path(output).write_text(json.dumps(request) + '\n')
-PY_RECOVERY_REQUEST
-      for admission in initial retry
-      do
-         env PRODIGY_MOTHERSHIP_TIDESDB_PATH="${mothership_db_path}" \
-            timeout 15s "${MOTHERSHIP_BIN}" recoverMaterializedStatefulDeployment "${cluster_name}" \
-            "$(cat "${tmpdir}/recovery-request.json")" >"${tmpdir}/recovery-${admission}.log" 2>&1
-         python3 - "${tmpdir}/recovery-request.json" "${tmpdir}/recovery-${admission}.log" <<'PY_RECOVERY_ACCEPTED'
-import json, pathlib, re, sys
-request = json.loads(pathlib.Path(sys.argv[1]).read_text())
-text = pathlib.Path(sys.argv[2]).read_text()
-line = next((line for line in text.splitlines() if line.startswith('recoverMaterializedStatefulDeployment accepted=')), '')
-fields = dict(re.findall(r'(\w+)=([^\s]*)', line))
-assert fields.get('accepted') == '1' and fields.get('failure') == '', line
-assert fields.get('operationID') == request['operationID'], line
-assert int(fields['appID']) == request['applicationID']
-for name in ('activeVersionID', 'successorVersionID'):
-    assert int(fields[name]) == request[name]
-    deployment = name.replace('VersionID', 'DeploymentID')
-    assert int(fields[deployment]) == ((request['applicationID'] << 48) | request[name])
-assert int(fields['durableGeneration']) > 0, line
-print('RECOVERY_API_ACCEPTED', pathlib.Path(sys.argv[2]).name, request['operationID'])
-PY_RECOVERY_ACCEPTED
-      done
-   fi
    # Each replacement waits for actual predecessor exit, then actual health.
    # Budget every serial stop grace; a fixed one-minute loop cuts off replica 3.
    handoff_wait_seconds="$(python3 - "${plan_json}" "${expected_healthy}" <<'PY_HANDOFF_WAIT'
@@ -1132,39 +1034,7 @@ PY_HANDOFF_WAIT
    observe_handoff after
    }
 
-   if [[ "${test_mode}" == initial-health-zero ]]
-   then
-      # nDeployed is a scheduler admission count. Reuse the exact owner observer
-      # as the materialization barrier; it writes handoff-before.json only after
-      # the three sealed processes and their seeded storage are verified.
-      observe_deadline=$((SECONDS + 60))
-      observe_attempt=0
-      : > "${tmpdir}/initial-replica-observe-attempts.log"
-      while (( SECONDS < observe_deadline ))
-      do
-         observe_attempt=$((observe_attempt + 1))
-         if observe_handoff before >> "${tmpdir}/initial-replica-observe-attempts.log" 2>&1
-         then
-            break
-         fi
-         printf 'attempt=%s elapsedSeconds=%s\n' "${observe_attempt}" "$((SECONDS + 60 - observe_deadline))" \
-            >> "${tmpdir}/initial-replica-observe-attempts.log"
-         sleep 0.5
-      done
-      [[ -s "${tmpdir}/handoff-before.json" ]] || {
-         echo "FAIL: initial-health-zero fixture replicas were not materialized within 60s" >&2
-         tail -80 "${tmpdir}/initial-replica-observe-attempts.log" >&2 || true
-         exit 1
-      }
-   else
-      observe_handoff before
-   fi
-   if [[ "${test_mode}" == initial-health-zero ]]
-   then
-      run_successor_handoff deploying
-      echo "PASS: direct-runtime initial 3/0 health recovery, durable idempotent operation and three-replica storage readback"
-      exit 0
-   fi
+   observe_handoff before
    if [[ "${test_mode}" == follower-retained ]]; then
       # This is a bounded mechanics/storage experiment with finite endpoint and
       # control-socket observations. It does not claim uninterrupted traffic or
@@ -1694,18 +1564,8 @@ PY_FOLLOWER_TRAFFIC_HISTORY
       echo "FAIL: controller recovery replaced original application/storage owners; no successor submitted" >&2
       exit 1
    }
-   recovery_active_state=""
-   if [[ "${test_mode}" == legacy-recovery || "${test_mode}" == legacy-recovery-zero ]]
-   then
-      recovery_active_state=none
-   fi
-   run_successor_handoff "${recovery_active_state}"
-   if [[ "${test_mode}" == legacy-recovery || "${test_mode}" == legacy-recovery-zero ]]
-   then
-      echo "PASS: durably admitted retained 3/${initial_healthy} recovery, idempotent retry and three-replica storage readback"
-   else
-      echo "PASS: worker-preserving bundle upgrade and lifecycle-quiesced legacy storage handoff with logical readback"
-   fi
+   run_successor_handoff
+   echo "PASS: worker-preserving bundle upgrade and lifecycle-quiesced legacy storage handoff with logical readback"
    exit 0
 fi
 

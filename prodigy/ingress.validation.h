@@ -356,8 +356,6 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         return (cursor == terminal);
       }
     case MothershipTopic::cancelDeployment:
-    case MothershipTopic::recoverMaterializedStatefulDeployment:
-    case MothershipTopic::rearmRetainedStatefulDeployment:
     case MothershipTopic::repairLocalBundleRecoveryWitness:
     case MothershipTopic::commitDeploymentPlacementPolicy:
       {
@@ -387,6 +385,9 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::reserved38:
     case MothershipTopic::reserved39:
     case MothershipTopic::reserved40:
+    // Retired materialized stateful recovery and retained stateful re-arm.
+    case MothershipTopic::reserved31:
+    case MothershipTopic::reserved68:
     // Retired three-site Nametag qualification matrix.
     case MothershipTopic::reserved63:
     // Retired cluster-pair enrollment, revocation and epoch rotation.
@@ -1356,10 +1357,6 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
           return false;
         }
         if (consumeVariable(cursor, terminal) == false)
-        {
-          return false;
-        }
-        if (cursor != terminal && consumeVariable(cursor, terminal) == false)
         {
           return false;
         }

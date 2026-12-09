@@ -8378,10 +8378,9 @@ public:
   // identity without changing the production launch sequencing.
   virtual void launchContainerFromBrain(ContainerPlan plan,
                                         uint128_t replaceContainerUUID,
-                                        NeuronContainerMetricPolicy metricPolicy,
-                                        RetainedContainerStorageSource retainedSource = {})
+                                        NeuronContainerMetricPolicy metricPolicy)
   {
-    ContainerManager::spinContainer(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
+    ContainerManager::spinContainer(std::move(plan), replaceContainerUUID, metricPolicy);
   }
 
   // The production path is Container-owned; tests use this narrow Neuron
@@ -9778,19 +9777,12 @@ public:
                        plan.config.containerBlobSHA256.c_str());
           PRODIGY_DEBUG_FLUSH();
 
-          RetainedContainerStorageSource retainedSource;
           if (args != terminal)
           {
-            String serializedSource;
-            Message::extractToStringView(args, serializedSource);
-            if (args != terminal || BitseryEngine::deserializeSafe(serializedSource, retainedSource) == false ||
-                retainedSource.sourceContainerUUID == 0 || replaceContainerUUID != retainedSource.sourceContainerUUID)
-            {
-              basics_log("neuron spinContainer retained source deserialize failed\n");
-              break;
-            }
+            basics_log("neuron spinContainer carries an unsupported trailing argument\n");
+            break;
           }
-          launchContainerFromBrain(std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
+          launchContainerFromBrain(std::move(plan), replaceContainerUUID, metricPolicy);
           // Replacement is asynchronous and can reject before stopping the old
           // owner. Its destruction finalizer, not dispatch, acknowledges removal.
 

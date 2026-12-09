@@ -51,9 +51,6 @@ static void testPersistentWriterOwnsVersionedAuthorityState(TestSuite& suite)
   String failedReason = {}; failedReason.assign("terminal-failure"_ctv);
   String scalerName = {}; scalerName.assign("terminal-scaler"_ctv);
   String cancellationOperationID = {}; cancellationOperationID.assign("00000000-0000-4000-8000-000000000001"_ctv);
-  String recoveryOperationID = {}; recoveryOperationID.assign("00000000-0000-4000-8000-000000000002"_ctv);
-  String recoveryBlob = {}; recoveryBlob.assign("recovery-blob"_ctv);
-  String retryBlob = {}; retryBlob.assign("retry-blob"_ctv);
   String reservedName = {}; reservedName.assign("reserved-name"_ctv);
   String reservedValue = {}; reservedValue.assign("reserved-value"_ctv);
 
@@ -89,20 +86,6 @@ static void testPersistentWriterOwnsVersionedAuthorityState(TestSuite& suite)
   failed.cancellationPhase = CancelDeploymentPhase::accepted;
   failed.cancellationGeneration = 1;
   snapshot.masterAuthority.failedDeployments.insert_or_assign(failed.deploymentID, std::move(failed));
-  ProdigyMaterializedStatefulRecoveryOperation recovery = {};
-  recovery.operationID = persistenceView(recoveryOperationID);
-  recovery.activeDeploymentID = (uint64_t(91) << 48) | 3;
-  recovery.successorDeploymentID = (uint64_t(91) << 48) | 4;
-  recovery.successorBlobSHA256 = persistenceView(recoveryBlob);
-  snapshot.masterAuthority.runtimeState.materializedStatefulRecoveryOperations.push_back(std::move(recovery));
-  ProdigyMaterializedStatefulRecoveryRetry retry = {};
-  retry.operationID = persistenceView(recoveryOperationID);
-  retry.activeDeploymentID = (uint64_t(91) << 48) | 3;
-  retry.failedSuccessorDeploymentID = (uint64_t(91) << 48) | 4;
-  retry.replacementSuccessorDeploymentID = (uint64_t(91) << 48) | 5;
-  retry.failedSuccessorBlobSHA256 = persistenceView(recoveryBlob);
-  retry.replacementSuccessorBlobSHA256 = persistenceView(retryBlob);
-  snapshot.masterAuthority.runtimeState.materializedStatefulRecoveryRetries.push_back(std::move(retry));
   snapshot.masterAuthority.reservedApplicationIDsByName.insert_or_assign(persistenceView(reservedName), 91);
   snapshot.masterAuthority.reservedApplicationNamesByID.insert_or_assign(91, persistenceView(reservedValue));
 
@@ -117,9 +100,6 @@ static void testPersistentWriterOwnsVersionedAuthorityState(TestSuite& suite)
   corruptPersistenceBacking(failedReason);
   corruptPersistenceBacking(scalerName);
   corruptPersistenceBacking(cancellationOperationID);
-  corruptPersistenceBacking(recoveryOperationID);
-  corruptPersistenceBacking(recoveryBlob);
-  corruptPersistenceBacking(retryBlob);
   corruptPersistenceBacking(reservedName);
   corruptPersistenceBacking(reservedValue);
 
@@ -138,10 +118,6 @@ static void testPersistentWriterOwnsVersionedAuthorityState(TestSuite& suite)
       failedIt->second.terminalReport.lastScalerStates.size() == 1 &&
       failedIt->second.terminalReport.lastScalerStates[0].name.equals("terminal-scaler"_ctv) &&
       failedIt->second.operationID.equals("00000000-0000-4000-8000-000000000001"_ctv) &&
-      snapshot.masterAuthority.runtimeState.materializedStatefulRecoveryOperations.size() == 1 &&
-      snapshot.masterAuthority.runtimeState.materializedStatefulRecoveryOperations[0].successorBlobSHA256.equals("recovery-blob"_ctv) &&
-      snapshot.masterAuthority.runtimeState.materializedStatefulRecoveryRetries.size() == 1 &&
-      snapshot.masterAuthority.runtimeState.materializedStatefulRecoveryRetries[0].replacementSuccessorBlobSHA256.equals("retry-blob"_ctv) &&
       reservedIDIt != snapshot.masterAuthority.reservedApplicationIDsByName.end() && reservedIDIt->second == 91 &&
       reservedNameIt != snapshot.masterAuthority.reservedApplicationNamesByID.end() && reservedNameIt->second.equals("reserved-value"_ctv);
   suite.expect(owned, "async_persistence_writer_owns_versioned_authority_fields_and_sorted_maps");
@@ -189,10 +165,6 @@ static void testPersistentWriterOwnsVersionedAuthorityState(TestSuite& suite)
                    recoveredFailed->second.terminalReport.lastScalerStates.size() == 1 &&
                    recoveredFailed->second.terminalReport.lastScalerStates[0].name.equals("terminal-scaler"_ctv) &&
                    recoveredFailed->second.operationID.equals("00000000-0000-4000-8000-000000000001"_ctv) &&
-                   recovered.masterAuthority.runtimeState.materializedStatefulRecoveryOperations.size() == 1 &&
-                   recovered.masterAuthority.runtimeState.materializedStatefulRecoveryOperations[0].successorBlobSHA256.equals("recovery-blob"_ctv) &&
-                   recovered.masterAuthority.runtimeState.materializedStatefulRecoveryRetries.size() == 1 &&
-                   recovered.masterAuthority.runtimeState.materializedStatefulRecoveryRetries[0].replacementSuccessorBlobSHA256.equals("retry-blob"_ctv) &&
                    recoveredReservedID != recovered.masterAuthority.reservedApplicationIDsByName.end() &&
                    recoveredReservedName != recovered.masterAuthority.reservedApplicationNamesByID.end() &&
                    recoveredReservedName->second.equals("reserved-value"_ctv),

@@ -5,8 +5,8 @@
 
 static_assert(std::is_same_v<
               decltype(&ContainerManager::spinContainer),
-              void (*)(ContainerPlan, uint128_t, NeuronContainerMetricPolicy, RetainedContainerStorageSource)>,
-              "suspending container launch must own its metric policy and retained storage source");
+              void (*)(ContainerPlan, uint128_t, NeuronContainerMetricPolicy)>,
+              "suspending container launch must own its metric policy");
 
 #include <atomic>
 #include <cerrno>

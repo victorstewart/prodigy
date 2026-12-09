@@ -98,92 +98,6 @@ static void serialize(S&& serializer, CancelDeploymentResponse& response)
   serializer.value8b(response.durableGeneration);
 }
 
-class RecoverMaterializedStatefulDeployment {
-public:
-  String applicationName;
-  uint16_t applicationID = 0;
-  uint64_t activeVersionID = 0;
-  uint64_t successorVersionID = 0;
-  String operationID;
-  String successorBlobSHA256;
-  // A retry replaces an already accepted successor which failed before its
-  // first health acknowledgement.  Storage identity is descriptive only;
-  // the Neuron derives every filesystem path from the UUIDs.
-  bool retryFailedSuccessor = false;
-  uint64_t replacementSuccessorVersionID = 0;
-  String replacementSuccessorBlobSHA256;
-  uint128_t sourceContainerUUID = 0;
-  uint128_t failedSuccessorContainerUUID = 0;
-  uint128_t sourceMachineUUID = 0;
-  uint64_t sourceDevice = 0;
-  uint64_t sourceInode = 0;
-  uint32_t sourceUID = 0;
-  uint32_t sourceGID = 0;
-  uint64_t sourcePID = 0;
-  String captureSHA256;
-  bool success = false;
-  String failure;
-  uint64_t activeDeploymentID = 0;
-  uint64_t successorDeploymentID = 0;
-  uint64_t durableGeneration = 0;
-};
-template <typename S>
-static void serialize(S&& serializer, RecoverMaterializedStatefulDeployment& payload)
-{
-  serializer.text1b(payload.applicationName, 128);
-  serializer.value2b(payload.applicationID);
-  serializer.value8b(payload.activeVersionID);
-  serializer.value8b(payload.successorVersionID);
-  serializer.text1b(payload.operationID, 36);
-  serializer.text1b(payload.successorBlobSHA256, 128);
-  serializer.value1b(payload.retryFailedSuccessor);
-  serializer.value8b(payload.replacementSuccessorVersionID);
-  serializer.text1b(payload.replacementSuccessorBlobSHA256, 128);
-  serializer.value16b(payload.sourceContainerUUID);
-  serializer.value16b(payload.failedSuccessorContainerUUID);
-  serializer.value16b(payload.sourceMachineUUID);
-  serializer.value8b(payload.sourceDevice);
-  serializer.value8b(payload.sourceInode);
-  serializer.value4b(payload.sourceUID);
-  serializer.value4b(payload.sourceGID);
-  serializer.value8b(payload.sourcePID);
-  serializer.text1b(payload.captureSHA256, 128);
-  serializer.value1b(payload.success);
-  serializer.text1b(payload.failure, UINT32_MAX);
-  serializer.value8b(payload.activeDeploymentID);
-  serializer.value8b(payload.successorDeploymentID);
-  serializer.value8b(payload.durableGeneration);
-}
-
-// The trusted control plane identifies retained storage by immutable host
-// identity.  Callers never supply a path: ContainerManager derives it from
-// sourceContainerUUID and verifies the capture receipt before use.
-class RetainedContainerStorageSource {
-public:
-  uint128_t sourceContainerUUID = 0;
-  uint128_t failedSuccessorContainerUUID = 0;
-  uint128_t machineUUID = 0;
-  uint64_t sourceDevice = 0;
-  uint64_t sourceInode = 0;
-  uint32_t sourceUID = 0;
-  uint32_t sourceGID = 0;
-  uint64_t sourcePID = 0;
-  String captureSHA256;
-};
-template <typename S>
-static void serialize(S&& serializer, RetainedContainerStorageSource& source)
-{
-  serializer.value16b(source.sourceContainerUUID);
-  serializer.value16b(source.failedSuccessorContainerUUID);
-  serializer.value16b(source.machineUUID);
-  serializer.value8b(source.sourceDevice);
-  serializer.value8b(source.sourceInode);
-  serializer.value4b(source.sourceUID);
-  serializer.value4b(source.sourceGID);
-  serializer.value8b(source.sourcePID);
-  serializer.text1b(source.captureSHA256, 128);
-}
-
 static inline bool prodigyCanonicalOperationUUID(const String& value)
 {
   if (value.size() != 36)
@@ -204,208 +118,6 @@ static inline bool prodigyCanonicalOperationUUID(const String& value)
     }
   }
   return true;
-}
-
-// A retained stateful deployment is re-armed only from an exact observation of
-// its existing identity.  Container UUID is also the durable storage owner, so
-// pairing it with the registered machine UUID binds the retained runtime and
-// storage lineage without accepting an operator-selected filesystem path.
-class ProdigyRetainedStatefulRearmMember {
-public:
-  uint128_t containerUUID = 0;
-  uint128_t machineUUID = 0;
-  uint32_t shardGroup = UINT32_MAX;
-  ContainerState state = ContainerState::none;
-  bool runtimeReady = false;
-};
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyRetainedStatefulRearmMember& member)
-{
-  serializer.value16b(member.containerUUID);
-  serializer.value16b(member.machineUUID);
-  serializer.value4b(member.shardGroup);
-  serializer.value1b(member.state);
-  serializer.value1b(member.runtimeReady);
-}
-
-// Immutable request scope.  The canonical digest below covers every field in
-// this object; acceptedAtMs deliberately lives outside it so retries compare
-// only operator-supplied and freshly observed authority.
-class ProdigyRetainedStatefulRearmScope {
-public:
-  String operationID;
-  uint128_t clusterUUID = 0;
-  String applicationName;
-  uint16_t applicationID = 0;
-  uint64_t deploymentID = 0;
-  uint64_t versionID = 0;
-  String canonicalPlanSHA256;
-  String artifactSHA256;
-  uint64_t artifactBytes = 0;
-  Vector<uint128_t> machineUUIDs;
-  Vector<ProdigyRetainedStatefulRearmMember> retainedMembers;
-  DeploymentState expectedState = DeploymentState::none;
-  uint32_t expectedTarget = 0;
-  uint32_t expectedDeployed = 0;
-  uint32_t expectedHealthy = 0;
-  uint32_t expectedAcknowledgedPeers = 0;
-  uint32_t expectedRuntimeMembers = 0;
-  uint32_t expectedRuntimeStateRecords = 0;
-  uint32_t desiredReplicas = 0;
-  uint64_t expectedAuthorityGeneration = 0;
-  uint128_t expectedMasterUUID = 0;
-  int64_t expectedMasterBootNs = 0;
-  bool expectedIPv6Only = true;
-};
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyRetainedStatefulRearmScope& scope)
-{
-  serializer.text1b(scope.operationID, 36);
-  serializer.value16b(scope.clusterUUID);
-  serializer.text1b(scope.applicationName, 128);
-  serializer.value2b(scope.applicationID);
-  serializer.value8b(scope.deploymentID);
-  serializer.value8b(scope.versionID);
-  serializer.text1b(scope.canonicalPlanSHA256, 64);
-  serializer.text1b(scope.artifactSHA256, 64);
-  serializer.value8b(scope.artifactBytes);
-  serializer.container(scope.machineUUIDs, 3, [](auto& nested, uint128_t& uuid) { nested.value16b(uuid); });
-  serializer.container(scope.retainedMembers, 3,
-      [](auto& nested, ProdigyRetainedStatefulRearmMember& member) { nested.object(member); });
-  serializer.value1b(scope.expectedState);
-  serializer.value4b(scope.expectedTarget);
-  serializer.value4b(scope.expectedDeployed);
-  serializer.value4b(scope.expectedHealthy);
-  serializer.value4b(scope.expectedAcknowledgedPeers);
-  serializer.value4b(scope.expectedRuntimeMembers);
-  serializer.value4b(scope.expectedRuntimeStateRecords);
-  serializer.value4b(scope.desiredReplicas);
-  serializer.value8b(scope.expectedAuthorityGeneration);
-  serializer.value16b(scope.expectedMasterUUID);
-  serializer.value8b(scope.expectedMasterBootNs);
-  serializer.value1b(scope.expectedIPv6Only);
-}
-
-class ProdigyRetainedStatefulRearmProof {
-public:
-  ProdigyRetainedStatefulRearmScope scope;
-  String retainedStateSHA256;
-  int64_t acceptedAtMs = 0;
-};
-
-template <typename S>
-static void serialize(S&& serializer, ProdigyRetainedStatefulRearmProof& proof)
-{
-  serializer.object(proof.scope);
-  serializer.text1b(proof.retainedStateSHA256, 64);
-  serializer.value8b(proof.acceptedAtMs);
-}
-
-static inline bool prodigyRetainedStatefulRearmScopeValid(
-    const ProdigyRetainedStatefulRearmScope& scope)
-{
-  if (!prodigyCanonicalOperationUUID(scope.operationID) || scope.clusterUUID == 0 ||
-      scope.applicationName.empty() || scope.applicationName.size() > 128 || scope.applicationID == 0 ||
-      scope.versionID == 0 || scope.versionID >= (uint64_t(1) << 48) ||
-      scope.deploymentID != ((uint64_t(scope.applicationID) << 48) | scope.versionID) ||
-      !prodigyIsSHA256HexDigest(scope.canonicalPlanSHA256) ||
-      !prodigyIsSHA256HexDigest(scope.artifactSHA256) || scope.artifactBytes == 0 ||
-      scope.machineUUIDs.size() != 3 || scope.retainedMembers.size() != 2 ||
-      scope.expectedState != DeploymentState::none || scope.expectedTarget != 0 ||
-      scope.expectedDeployed != 0 || scope.expectedHealthy != 2 || scope.desiredReplicas != 3 ||
-      scope.expectedAcknowledgedPeers != 2 || scope.expectedRuntimeMembers != 2 ||
-      // The retained predecessor predates a sealed serving-authority package.
-      // Its three fresh runtime rows are a post-recovery identity observation,
-      // not an authority record that may be inferred before the missing replica
-      // is launched.
-      scope.expectedRuntimeStateRecords != 0 || scope.expectedAuthorityGeneration == 0 ||
-      scope.expectedMasterUUID == 0 || scope.expectedMasterBootNs <= 0 || !scope.expectedIPv6Only)
-  {
-    return false;
-  }
-  uint128_t previousMachine = 0;
-  for (uint128_t machineUUID : scope.machineUUIDs)
-  {
-    if (machineUUID == 0 || (previousMachine != 0 && machineUUID <= previousMachine)) return false;
-    previousMachine = machineUUID;
-  }
-  uint128_t previousContainer = 0;
-  uint32_t runtimeReady = 0;
-  for (const auto& member : scope.retainedMembers)
-  {
-    if (member.containerUUID == 0 || member.machineUUID == 0 || member.shardGroup != 0 ||
-        member.state != ContainerState::healthy ||
-        (previousContainer != 0 && member.containerUUID <= previousContainer) ||
-        !std::binary_search(scope.machineUUIDs.begin(), scope.machineUUIDs.end(), member.machineUUID))
-    {
-      return false;
-    }
-    for (const auto& other : scope.retainedMembers)
-      if (&other != &member && other.machineUUID == member.machineUUID) return false;
-    previousContainer = member.containerUUID;
-    runtimeReady += member.runtimeReady;
-  }
-  return runtimeReady == scope.expectedRuntimeMembers;
-}
-
-static inline bool prodigyRetainedStatefulRearmScopeSHA256(
-    const ProdigyRetainedStatefulRearmScope& scope, String& digest)
-{
-  if (!prodigyRetainedStatefulRearmScopeValid(scope)) return false;
-  String encoded = {};
-  auto copy = scope;
-  return BitseryEngine::serialize(encoded, copy) && prodigyComputeSHA256Hex(encoded, digest);
-}
-
-static inline bool prodigyRetainedStatefulRearmProofValid(
-    const ProdigyRetainedStatefulRearmProof& proof, bool requireAccepted = true)
-{
-  String digest = {};
-  return prodigyRetainedStatefulRearmScopeSHA256(proof.scope, digest) &&
-      digest.equals(proof.retainedStateSHA256) && (!requireAccepted || proof.acceptedAtMs > 0);
-}
-
-static inline bool prodigyRetainedStatefulRearmProofEqual(
-    const ProdigyRetainedStatefulRearmProof& left,
-    const ProdigyRetainedStatefulRearmProof& right,
-    bool includeAcceptanceTime = true)
-{
-  String a = {}, b = {};
-  auto leftScope = left.scope, rightScope = right.scope;
-  return BitseryEngine::serialize(a, leftScope) && BitseryEngine::serialize(b, rightScope) && a == b &&
-      left.retainedStateSHA256.equals(right.retainedStateSHA256) &&
-      (!includeAcceptanceTime || left.acceptedAtMs == right.acceptedAtMs);
-}
-
-// One shared payload is used for request and response on the bidirectional
-// re-arm topic.  `response` prevents a shifted or reflected request from being
-// interpreted as an acceptance receipt.
-class RearmRetainedStatefulDeployment {
-public:
-  static constexpr uint32_t version = 1;
-  uint32_t protocolVersion = version;
-  bool response = false;
-  ProdigyRetainedStatefulRearmProof proof;
-  bool success = false;
-  bool idempotent = false;
-  bool completed = false;
-  uint64_t durableGeneration = 0;
-  String failure;
-};
-
-template <typename S>
-static void serialize(S&& serializer, RearmRetainedStatefulDeployment& payload)
-{
-  serializer.value4b(payload.protocolVersion);
-  serializer.value1b(payload.response);
-  serializer.object(payload.proof);
-  serializer.value1b(payload.success);
-  serializer.value1b(payload.idempotent);
-  serializer.value1b(payload.completed);
-  serializer.value8b(payload.durableGeneration);
-  serializer.text1b(payload.failure, 4096);
 }
 
 enum class ProdigyLocalBundleRecoveryWitnessRepairAction : uint8_t {
@@ -10145,70 +9857,6 @@ static inline bool routableResourceLeasesConflict(const RoutableResourceLease& l
   return routableResourceLeaseOwnersCompatible(lhs.owner, rhs.owner) == false && routableResourceLeaseResourcesIntersect(lhs, rhs);
 }
 
-class ProdigyMaterializedStatefulRecoveryOperation {
-public:
-  String operationID;
-  uint64_t activeDeploymentID = 0;
-  uint64_t successorDeploymentID = 0;
-  String successorBlobSHA256;
-  bool accepted = false;
-  bool started = false;
-  bool completed = false;
-  int64_t updatedAtMs = 0;
-};
-template <typename S>
-static void serialize(S&& serializer, ProdigyMaterializedStatefulRecoveryOperation& operation)
-{
-  serializer.text1b(operation.operationID, 36);
-  serializer.value8b(operation.activeDeploymentID);
-  serializer.value8b(operation.successorDeploymentID);
-  serializer.text1b(operation.successorBlobSHA256, 128);
-  serializer.value1b(operation.accepted);
-  serializer.value1b(operation.started);
-  serializer.value1b(operation.completed);
-  serializer.value8b(operation.updatedAtMs);
-}
-
-enum class ProdigyMaterializedStatefulRecoveryRetryPhase : uint8_t {
-  authorized,
-  successorAdmitted,
-  storageLaunchDispatched,
-  storageLaunchHealthy,
-  completed,
-};
-
-// Kept separate from the original operation so version-three durable state
-// remains readable without interpreting a changed operation layout.
-class ProdigyMaterializedStatefulRecoveryRetry {
-public:
-  String operationID;
-  uint64_t activeDeploymentID = 0;
-  uint64_t failedSuccessorDeploymentID = 0;
-  String failedSuccessorBlobSHA256;
-  uint64_t replacementSuccessorDeploymentID = 0;
-  String replacementSuccessorBlobSHA256;
-  RetainedContainerStorageSource source;
-  uint128_t retryContainerUUID = 0;
-  ProdigyMaterializedStatefulRecoveryRetryPhase phase = ProdigyMaterializedStatefulRecoveryRetryPhase::authorized;
-  int64_t updatedAtMs = 0;
-};
-template <typename S>
-static void serialize(S&& serializer, ProdigyMaterializedStatefulRecoveryRetry& retry)
-{
-  serializer.text1b(retry.operationID, 36);
-  serializer.value8b(retry.activeDeploymentID);
-  serializer.value8b(retry.failedSuccessorDeploymentID);
-  serializer.text1b(retry.failedSuccessorBlobSHA256, 128);
-  serializer.value8b(retry.replacementSuccessorDeploymentID);
-  serializer.text1b(retry.replacementSuccessorBlobSHA256, 128);
-  serializer.object(retry.source);
-  serializer.value16b(retry.retryContainerUUID);
-  uint8_t phase = uint8_t(retry.phase);
-  serializer.value1b(phase);
-  retry.phase = ProdigyMaterializedStatefulRecoveryRetryPhase(phase);
-  serializer.value8b(retry.updatedAtMs);
-}
-
 enum class ApiCredentialExpirySeverity : uint8_t {
   warning,
   expired,
@@ -10818,13 +10466,6 @@ public:
   // Version-36 tail: per-application deployment version high-water marks,
   // canonical by application ID.
   Vector<ProdigyDeploymentVersionReservation> deploymentVersionReservations;
-  Vector<ProdigyMaterializedStatefulRecoveryOperation> materializedStatefulRecoveryOperations;
-  Vector<ProdigyMaterializedStatefulRecoveryRetry> materializedStatefulRecoveryRetries;
-  // Immutable proof sidecars for the retained-deployment mode of the existing
-  // materialized recovery operation ledger.  Lifecycle phase remains owned by
-  // materializedStatefulRecoveryOperations; this vector is not another state
-  // machine.
-  Vector<ProdigyRetainedStatefulRearmProof> retainedStatefulRearmProofs;
   Vector<ApiCredentialExpiryNotice> apiCredentialExpiryNotices;
   Vector<ProdigyManagedMachineSchema> machineSchemas;
   Vector<RoutableResourceLease> routableResourceLeases;
@@ -10859,7 +10500,7 @@ public:
 
   bool operator==(const ProdigyMasterAuthorityRuntimeState& other) const
   {
-    if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || materializedStatefulRecoveryOperations.size() != other.materializedStatefulRecoveryOperations.size() || materializedStatefulRecoveryRetries.size() != other.materializedStatefulRecoveryRetries.size() || retainedStatefulRearmProofs.size() != other.retainedStatefulRearmProofs.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
+    if (generation != other.generation || hasCompletedInitialMasterElection != other.hasCompletedInitialMasterElection || transportTLSAuthority != other.transportTLSAuthority || nextMintedClientTlsGeneration != other.nextMintedClientTlsGeneration || nextTlsResumptionGeneration != other.nextTlsResumptionGeneration || nextPendingAddMachinesOperationID != other.nextPendingAddMachinesOperationID || nextPendingElasticAddressOperationID != other.nextPendingElasticAddressOperationID || nextDNSIntentRevision != other.nextDNSIntentRevision || tlsResumptionSnapshotsByWormhole.size() != other.tlsResumptionSnapshotsByWormhole.size() || pendingAddMachinesOperations.size() != other.pendingAddMachinesOperations.size() || pendingAddMachinesProvisioningIntents.size() != other.pendingAddMachinesProvisioningIntents.size() || pendingAutonomousProvisioningOperations.size() != other.pendingAutonomousProvisioningOperations.size() || pendingElasticAddressAssignments.size() != other.pendingElasticAddressAssignments.size() || pendingElasticAddressReleases.size() != other.pendingElasticAddressReleases.size() || statefulWorkerTopologyUpgradeOperations.size() != other.statefulWorkerTopologyUpgradeOperations.size() || statefulServingAuthorities.size() != other.statefulServingAuthorities.size() || deferredStatefulScaleIntents.size() != other.deferredStatefulScaleIntents.size() || apiCredentialExpiryNotices.size() != other.apiCredentialExpiryNotices.size() || machineSchemas.size() != other.machineSchemas.size() || routableResourceLeases.size() != other.routableResourceLeases.size() || publicTlsCertificates.size() != other.publicTlsCertificates.size() || privateTlsVaultLifecycles.size() != other.privateTlsVaultLifecycles.size() || taskExecutions.size() != other.taskExecutions.size() || mothershipTunnelProviderDesiredState != other.mothershipTunnelProviderDesiredState || updateSelf != other.updateSelf || updateSelfFollowerConcurrency != other.updateSelfFollowerConcurrency || updateSelfFollowerTransitionIssuedPeerKeys != other.updateSelfFollowerTransitionIssuedPeerKeys || updateSelfFollowerReadyPeerKeys != other.updateSelfFollowerReadyPeerKeys ||
         prodigyDeploymentPlacementPoliciesEqual(deploymentPlacementPolicies, other.deploymentPlacementPolicies) == false ||
         machineFragmentAssignments != other.machineFragmentAssignments ||
         statelessAutoscaleStates.size() != other.statelessAutoscaleStates.size() ||
@@ -10958,55 +10599,6 @@ public:
       }
     }
 
-    for (uint32_t index = 0; index < materializedStatefulRecoveryOperations.size(); ++index)
-    {
-      const auto& a = materializedStatefulRecoveryOperations[index];
-      const auto& b = other.materializedStatefulRecoveryOperations[index];
-      if (a.operationID.equals(b.operationID) == false ||
-          a.activeDeploymentID != b.activeDeploymentID ||
-          a.successorDeploymentID != b.successorDeploymentID ||
-          a.successorBlobSHA256.equals(b.successorBlobSHA256) == false ||
-          a.accepted != b.accepted ||
-          a.started != b.started ||
-          a.completed != b.completed ||
-          a.updatedAtMs != b.updatedAtMs)
-      {
-        return false;
-      }
-    }
-
-    for (uint32_t index = 0; index < materializedStatefulRecoveryRetries.size(); ++index)
-    {
-      const auto& a = materializedStatefulRecoveryRetries[index];
-      const auto& b = other.materializedStatefulRecoveryRetries[index];
-      if (a.operationID.equals(b.operationID) == false ||
-          a.activeDeploymentID != b.activeDeploymentID ||
-          a.failedSuccessorDeploymentID != b.failedSuccessorDeploymentID ||
-          a.failedSuccessorBlobSHA256.equals(b.failedSuccessorBlobSHA256) == false ||
-          a.replacementSuccessorDeploymentID != b.replacementSuccessorDeploymentID ||
-          a.replacementSuccessorBlobSHA256.equals(b.replacementSuccessorBlobSHA256) == false ||
-          a.source.sourceContainerUUID != b.source.sourceContainerUUID ||
-          a.source.failedSuccessorContainerUUID != b.source.failedSuccessorContainerUUID ||
-          a.source.machineUUID != b.source.machineUUID ||
-          a.source.sourceDevice != b.source.sourceDevice || a.source.sourceInode != b.source.sourceInode ||
-          a.source.sourceUID != b.source.sourceUID || a.source.sourceGID != b.source.sourceGID ||
-          a.source.sourcePID != b.source.sourcePID ||
-          a.source.captureSHA256.equals(b.source.captureSHA256) == false ||
-          a.retryContainerUUID != b.retryContainerUUID || a.phase != b.phase || a.updatedAtMs != b.updatedAtMs)
-      {
-        return false;
-      }
-    }
-
-    for (uint32_t index = 0; index < retainedStatefulRearmProofs.size(); ++index)
-    {
-      if (!prodigyRetainedStatefulRearmProofEqual(
-              retainedStatefulRearmProofs[index], other.retainedStatefulRearmProofs[index]))
-      {
-        return false;
-      }
-    }
-
     for (uint32_t index = 0; index < apiCredentialExpiryNotices.size(); ++index)
     {
       const auto& a = apiCredentialExpiryNotices[index];
@@ -11077,53 +10669,6 @@ public:
 };
 
 class BrainReplicatedContainerRuntimeState;
-
-static inline bool prodigyRetainedStatefulRearmProofsValid(
-    const ProdigyMasterAuthorityRuntimeState& state)
-{
-  if (state.retainedStatefulRearmProofs.size() > 4096) return false;
-  for (const auto& operation : state.materializedStatefulRecoveryOperations)
-  {
-    if (operation.activeDeploymentID != 0) continue;
-    uint32_t matchingProofs = 0;
-    for (const auto& proof : state.retainedStatefulRearmProofs)
-      matchingProofs += proof.scope.operationID.equals(operation.operationID);
-    if (matchingProofs != 1) return false;
-  }
-  for (uint32_t index = 0; index < state.retainedStatefulRearmProofs.size(); ++index)
-  {
-    const auto& proof = state.retainedStatefulRearmProofs[index];
-    if (!prodigyRetainedStatefulRearmProofValid(proof) ||
-        proof.scope.expectedAuthorityGeneration >= state.generation)
-    {
-      return false;
-    }
-    uint32_t matchingOperations = 0;
-    for (const auto& operation : state.materializedStatefulRecoveryOperations)
-    {
-      if (!operation.operationID.equals(proof.scope.operationID)) continue;
-      if (operation.activeDeploymentID != 0 ||
-          operation.successorDeploymentID != proof.scope.deploymentID ||
-          !operation.successorBlobSHA256.equals(proof.scope.artifactSHA256) ||
-          !operation.accepted || !operation.started)
-      {
-        return false;
-      }
-      ++matchingOperations;
-    }
-    if (matchingOperations != 1) return false;
-    for (uint32_t earlier = 0; earlier < index; ++earlier)
-    {
-      const auto& prior = state.retainedStatefulRearmProofs[earlier].scope;
-      if (prior.operationID.equals(proof.scope.operationID) ||
-          prior.deploymentID == proof.scope.deploymentID)
-      {
-        return false;
-      }
-    }
-  }
-  return true;
-}
 
 template <typename S>
 static void prodigySerializeMasterAuthorityRuntimeState(
@@ -12056,6 +11601,12 @@ constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredGlobalSing
 constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredLocalTopologyHandoffFailure =
     "persistent brain runtime state carries a live local topology handoff or native sibling replay marker; "
     "this Prodigy no longer runs them. Let the topology operation finish (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure =
+    "persistent brain runtime state carries a live materialized stateful recovery operation or retry; "
+    "this Prodigy no longer runs them. Let the recovery finish (or downgrade) before upgrading";
+constexpr inline const char *prodigyMasterAuthorityRuntimeStateRetiredRetainedRearmFailure =
+    "persistent brain runtime state carries a live retained stateful re-arm proof; "
+    "this Prodigy no longer runs retained re-arm. Let the re-arm finish (or downgrade) before upgrading";
 
 // Package-only version-five framing keeps its optional container view inside the
 // final runtime-state field, so legacy package records retain their exact outer
@@ -12148,10 +11699,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
   uint64_t version = 0;
-  bool hasMaterializedStatefulRecoveryOperations = false;
+  bool hasRetiredMaterializedRecoverySlot = false;
   bool hasApiCredentialExpiryNotices = false;
   bool hasAllMachineRecoveryWitnesses = false;
-  bool hasMaterializedStatefulRecoveryRetries = false;
+  bool hasRetiredMaterializedRecoveryRetrySlot = false;
   bool hasContainerRuntimeStates = false;
   bool hasDeploymentPlacementPolicies = false;
   bool hasStatefulServingAuthorities = false;
@@ -12168,7 +11719,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   bool hasPendingAddMachinesProvisioningIntents = false;
   bool hasRetiredGatewayAuthoritySlot = false;
   bool hasRetiredRetirementSlot = false;
-  bool hasRetainedStatefulRearmProofs = false;
+  bool hasRetiredRetainedRearmSlot = false;
   bool hasRetiredStoreSelections = false;
   bool hasRetiredMemberRepairs = false;
   bool hasRetiredGlobalSingleWriterSlot = false;
@@ -12187,10 +11738,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // every explicit version). Retired multi-cluster slots exist only before v30.
   auto applyVersionLayout = [&](uint64_t layoutVersion) {
     const bool legacy = layoutVersion < singleClusterVersion;
-    hasMaterializedStatefulRecoveryOperations = true;
+    hasRetiredMaterializedRecoverySlot = true;
     hasApiCredentialExpiryNotices = layoutVersion >= 2;
     hasAllMachineRecoveryWitnesses = layoutVersion >= 3;
-    hasMaterializedStatefulRecoveryRetries = layoutVersion >= 4;
+    hasRetiredMaterializedRecoveryRetrySlot = layoutVersion >= 4;
     hasContainerRuntimeStates = layoutVersion == 5 || (layoutVersion >= 6 && containerRuntimeStates != nullptr);
     hasDeploymentPlacementPolicies = layoutVersion >= 6;
     hasStatefulServingAuthorities = layoutVersion >= 7;
@@ -12208,7 +11759,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     hasPendingAddMachinesProvisioningIntents = layoutVersion >= 19;
     hasRetiredGatewayAuthoritySlot = legacy && layoutVersion >= 20;
     hasRetiredRetirementSlot = legacy && layoutVersion >= 21;
-    hasRetainedStatefulRearmProofs = layoutVersion >= 22;
+    hasRetiredRetainedRearmSlot = layoutVersion >= 22;
     hasRetiredStoreSelections = layoutVersion == 23 || layoutVersion == 24;
     hasRetiredMemberRepairs = layoutVersion == 24;
     hasRetiredGlobalSingleWriterSlot = legacy && layoutVersion >= 25;
@@ -12226,10 +11777,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
 
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
-    hasMaterializedStatefulRecoveryOperations = state.materializedStatefulRecoveryOperations.empty() == false;
     hasApiCredentialExpiryNotices = state.apiCredentialExpiryNotices.empty() == false;
     hasAllMachineRecoveryWitnesses = state.updateSelf.machineRecoveryWitnesses.empty() == false;
-    hasMaterializedStatefulRecoveryRetries = state.materializedStatefulRecoveryRetries.empty() == false;
     hasDeploymentPlacementPolicies = state.deploymentPlacementPolicies.empty() == false;
     hasStatefulServingAuthorities = state.statefulServingAuthorities.empty() == false;
     // The two merged histories used incompatible v6 layouts. Placement-only
@@ -12252,7 +11801,6 @@ static void prodigySerializeMasterAuthorityRuntimeState(
         state.updateSelfFollowerConcurrency != 0 ||
         !state.transportCredentialEnrollments.empty() || !state.transportCredentialEnrollmentOperations.empty() ||
         !state.machineFragmentAssignments.empty() || !state.pendingAddMachinesProvisioningIntents.empty() ||
-        !state.retainedStatefulRearmProofs.empty() ||
         workerBundleTransitionPresent;
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
     if (legacyWriteVersion >= 8 && legacyWriteVersion < singleClusterVersion)
@@ -12294,19 +11842,19 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     {
       // Version-four framing is cumulative: emit the earlier optional fields
       // (empty when unused) so a version-three reader has an unambiguous tail.
-      if (hasAllMachineRecoveryWitnesses || hasMaterializedStatefulRecoveryRetries || hasContainerRuntimeStates || hasDeploymentPlacementPolicies || hasStatefulServingAuthorities)
+      if (hasAllMachineRecoveryWitnesses || hasContainerRuntimeStates || hasDeploymentPlacementPolicies || hasStatefulServingAuthorities)
       {
-        hasMaterializedStatefulRecoveryOperations = true;
+        hasRetiredMaterializedRecoverySlot = true;
         hasApiCredentialExpiryNotices = true;
         hasAllMachineRecoveryWitnesses = true;
-        hasMaterializedStatefulRecoveryRetries = true;
+        hasRetiredMaterializedRecoveryRetrySlot = true;
       }
-      if (hasMaterializedStatefulRecoveryOperations || hasApiCredentialExpiryNotices || hasAllMachineRecoveryWitnesses || hasMaterializedStatefulRecoveryRetries || hasContainerRuntimeStates || hasDeploymentPlacementPolicies || hasStatefulServingAuthorities)
+      if (hasApiCredentialExpiryNotices || hasAllMachineRecoveryWitnesses || hasContainerRuntimeStates || hasDeploymentPlacementPolicies || hasStatefulServingAuthorities)
       {
         version = 1;
         if (hasApiCredentialExpiryNotices) version = 2;
         if (hasAllMachineRecoveryWitnesses) version = 3;
-        if (hasMaterializedStatefulRecoveryRetries) version = 4;
+        if (hasRetiredMaterializedRecoveryRetrySlot) version = 4;
         if (hasContainerRuntimeStates) version = 5;
         if (hasDeploymentPlacementPolicies) version = 6;
         if (hasStatefulServingAuthorities) version = 7;
@@ -12385,29 +11933,21 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   serializer.object(state.pendingElasticAddressReleases);
   serializer.object(state.statefulWorkerTopologyUpgradeOperations);
   serializer.object(state.deferredStatefulScaleIntents);
+  // Versions 1 and 4 added the retired materialized stateful recovery
+  // operations and their retries. Writers emit the canonical empty container;
+  // readers accept only it.
+  if (!retiredEmptySlot(hasRetiredMaterializedRecoverySlot || hasApiCredentialExpiryNotices,
+                        prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure)) return;
   if (hasApiCredentialExpiryNotices)
   {
-    serializer.object(state.materializedStatefulRecoveryOperations);
     serializer.object(state.apiCredentialExpiryNotices);
   }
-  else if (hasMaterializedStatefulRecoveryOperations)
-  {
-    serializer.object(state.materializedStatefulRecoveryOperations);
-    if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false) state.apiCredentialExpiryNotices.clear();
-  }
   else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
-    state.materializedStatefulRecoveryOperations.clear();
     state.apiCredentialExpiryNotices.clear();
   }
-  if (hasMaterializedStatefulRecoveryRetries)
-  {
-    serializer.object(state.materializedStatefulRecoveryRetries);
-  }
-  else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
-  {
-    state.materializedStatefulRecoveryRetries.clear();
-  }
+  if (!retiredEmptySlot(hasRetiredMaterializedRecoveryRetrySlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredMaterializedRecoveryFailure)) return;
   serializer.object(state.machineSchemas);
   serializer.object(state.routableResourceLeases);
   serializer.object(state.publicTlsCertificates);
@@ -12534,18 +12074,9 @@ static void prodigySerializeMasterAuthorityRuntimeState(
                         prodigyMasterAuthorityRuntimeStateRetiredGatewayAuthorityFailure)) return;
   if (!retiredEmptySlot(hasRetiredRetirementSlot,
                         prodigyMasterAuthorityRuntimeStateRetiredStatelessRetirementFailure)) return;
-  if (hasRetainedStatefulRearmProofs)
-  {
-    serializer.container(state.retainedStatefulRearmProofs, 4096,
-        [](auto& nested, ProdigyRetainedStatefulRearmProof& proof) { nested.object(proof); });
-    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (!prodigyRetainedStatefulRearmProofsValid(state))
-        serializer.adapter().error(bitsery::ReaderError::InvalidData);
-  }
-  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-  {
-    state.retainedStatefulRearmProofs.clear();
-  }
+  // Version 22 added the retired retained stateful re-arm proofs.
+  if (!retiredEmptySlot(hasRetiredRetainedRearmSlot,
+                        prodigyMasterAuthorityRuntimeStateRetiredRetainedRearmFailure)) return;
   if (!retiredEmptySlot(hasRetiredGlobalSingleWriterSlot,
                         prodigyMasterAuthorityRuntimeStateRetiredGlobalSingleWriterFailure)) return;
   // Versions 26 and 27 added the retired local topology handoffs and native
@@ -12796,10 +12327,8 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.apiCredentialPolicy);
 }
 
-// The materialized recovery owner and the sealed retained-recovery preparer
-// must admit the same in-place stateful lineage.  Keep the compatibility
-// invariant with the durable plan type instead of duplicating it at either
-// lifecycle boundary.
+// Cold reconstruction of a recovered in-place stateful successor admits only
+// this lineage.  Keep the compatibility invariant with the durable plan type.
 static inline bool prodigyMaterializedStatefulRecoveryPlansAreCompatible(
     const DeploymentPlan& active, const DeploymentPlan& successor)
 {

@@ -17723,31 +17723,6 @@ REMOTE_RUNTIME
     basics_log("repairTestClusterTransport success=1 identity=%s elfSHA256=%s\n", identity.c_str(), expectedSHA256.c_str());
   }
 
-  void runRecoverRetainedFleet(int argc, char *argv[])
-  {
-    String failure;
-    const bool supersede=argc==3 && std::strcmp(argv[1], "supersede-preactivation")==0;
-    const bool repair=argc==3 && (std::strcmp(argv[1], "recover")==0 || std::strcmp(argv[1], "prepare")==0 || std::strcmp(argv[1], "compact-contained")==0 || std::strcmp(argv[1], "resume-compacted")==0);
-    if ((argc != 2 && argc != 3) || (!supersede && !repair && argc != 2) ||
-        !MothershipRetainedRecovery::runFile(argv[0], argv[1], &failure, repair ? argv[2] : nullptr, supersede ? argv[2] : nullptr)) {
-      basics_log("recoverRetainedFleet success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE);
-    }
-    basics_log("recoverRetainedFleet success=1 action=%s applicationHealthAttested=0\n", argv[1]);
-  }
-
-  void runPrepareRetainedRecoveryLocal(int argc, char *argv[])
-  {
-    String failure;
-    String previousBundleSHA;
-    if (argc == 4) previousBundleSHA.assign(argv[3]);
-    if ((argc != 3 && argc != 4) || (argc == 4 && !prodigyIsSHA256HexDigest(previousBundleSHA)) ||
-        (std::strcmp(argv[2], "prepare") != 0 && std::strcmp(argv[2], "verify") != 0) ||
-        !MothershipRetainedRecovery::prepareLocal(argv[0], argv[1], std::strcmp(argv[2], "verify") == 0, &failure, previousBundleSHA)) {
-      basics_log("prepareRetainedRecoveryLocal success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE);
-    }
-    basics_log("prepareRetainedRecoveryLocal success=1\n");
-  }
-
   [[noreturn]] void runRecoverStoppedLocalVM(int argc, char *argv[])
   {
     uint128_t operationUUID = 0;
@@ -17858,43 +17833,6 @@ REMOTE_RUNTIME
     basics_log("removeLocalVM success=1\n");
     if (!output.empty()) basics_log("%s", output.c_str());
     exit(EXIT_SUCCESS);
-  }
-
-  void runPrepareRetainedRecoveryArtifactLocal(int argc, char *argv[])
-  {
-    String failure = {};
-    uint64_t deploymentID = 0;
-    const bool validArguments = argc == 5 &&
-        mothershipParseUnsignedArgument(argv[2], UINT64_MAX, deploymentID) && deploymentID != 0 &&
-        (std::strcmp(argv[4], "prepare") == 0 || std::strcmp(argv[4], "verify") == 0);
-    if (!validArguments ||
-        !MothershipRetainedRecovery::prepareArtifactLocal(
-            argv[0], argv[1], deploymentID, argv[3], std::strcmp(argv[4], "verify") == 0, &failure))
-    {
-      basics_log("prepareRetainedRecoveryArtifactLocal success=0 failure=%s\n", failure.c_str());
-      exit(EXIT_FAILURE);
-    }
-    basics_log("prepareRetainedRecoveryArtifactLocal success=1 deploymentID=%llu\n",
-               static_cast<unsigned long long>(deploymentID));
-  }
-
-  void runVerifyRetiredConflictingClientLocal(int argc, char *argv[])
-  {
-    String failure, previousBundleSHA, kind;
-    uint128_t target = 0;
-    if (argc == 4) previousBundleSHA.assign(argv[3]);
-    if (argc != 4 || !prodigyIsSHA256HexDigest(previousBundleSHA))
-    {
-      basics_log("verifyRetiredConflictingClientLocal success=0 failure=invalid arguments\n"); exit(EXIT_FAILURE);
-    }
-    try { target=MothershipTidesMigration::uuid(argv[2]); }
-    catch (...) { basics_log("verifyRetiredConflictingClientLocal success=0 failure=invalid target\n"); exit(EXIT_FAILURE); }
-    if (!MothershipRetainedRecovery::verifyRetiredConflictingClientLocal(argv[0],argv[1],target,previousBundleSHA,&kind,&failure))
-    {
-      basics_log("verifyRetiredConflictingClientLocal success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE);
-    }
-    std::printf("retained-conflicting-client-kind=%s\n",kind.c_str()); std::fflush(stdout);
-    basics_log("verifyRetiredConflictingClientLocal success=1 kind=%s\n",kind.c_str());
   }
 
   // Explicit, offline form of the preparation every registry open performs:
@@ -30364,455 +30302,6 @@ LOCAL_RUNTIME
     if (response.success == false) exit(EXIT_FAILURE);
   }
 
-  void runRecoverMaterializedStatefulDeployment(int argc, char *argv[])
-  {
-    if (argc < 2)
-    {
-      basics_log("too few arguments. ex: recoverMaterializedStatefulDeployment [target: local|clusterName|clusterUUID] [json]\n");
-      exit(EXIT_FAILURE);
-    }
-    String json;
-    json.append(argv[1]);
-    json.need(simdjson::SIMDJSON_PADDING);
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    RecoverMaterializedStatefulDeployment request = {};
-    bool sawApplicationName = false;
-    bool sawApplicationID = false;
-    bool sawActiveVersionID = false;
-    bool sawSuccessorVersionID = false;
-    bool sawOperationID = false;
-    bool sawSuccessorBlobSHA256 = false;
-    bool sawRetry = false, sawReplacementVersion = false, sawReplacementBlob = false;
-    bool sawSourceContainer = false, sawFailedContainer = false, sawSourceMachine = false;
-    bool sawSourceDevice = false, sawSourceInode = false, sawSourceUID = false, sawSourceGID = false, sawSourcePID = false, sawCaptureSHA = false;
-    if (parser.parse(json.data(), json.size()).get(doc))
-    {
-      basics_log("invalid json for recoverMaterializedStatefulDeployment\n");
-      exit(EXIT_FAILURE);
-    }
-    for (auto field : doc.get_object())
-    {
-      String key;
-      key.setInvariant(field.key.data(), field.key.size());
-      if (key.equal("applicationName"_ctv) || key.equal("operationID"_ctv) || key.equal("successorBlobSHA256"_ctv) ||
-          key.equal("replacementSuccessorBlobSHA256"_ctv) || key.equal("captureSHA256"_ctv) ||
-          key.equal("sourceContainerUUID"_ctv) || key.equal("failedSuccessorContainerUUID"_ctv) || key.equal("sourceMachineUUID"_ctv))
-      {
-        if (field.value.type() != simdjson::dom::element_type::STRING)
-        {
-          basics_log("recoverMaterializedStatefulDeployment.%s requires string\n", key.c_str());
-          exit(EXIT_FAILURE);
-        }
-        bool *seen = key.equal("applicationName"_ctv) ? &sawApplicationName : key.equal("operationID"_ctv) ? &sawOperationID :
-                     key.equal("successorBlobSHA256"_ctv) ? &sawSuccessorBlobSHA256 : key.equal("replacementSuccessorBlobSHA256"_ctv) ? &sawReplacementBlob :
-                     key.equal("captureSHA256"_ctv) ? &sawCaptureSHA : key.equal("sourceContainerUUID"_ctv) ? &sawSourceContainer :
-                     key.equal("failedSuccessorContainerUUID"_ctv) ? &sawFailedContainer : &sawSourceMachine;
-        if (*seen)
-        {
-          basics_log("recoverMaterializedStatefulDeployment duplicate field %s\n", key.c_str());
-          exit(EXIT_FAILURE);
-        }
-        *seen = true;
-        if (key.equal("applicationName"_ctv)) request.applicationName.assign(field.value.get_c_str());
-        else if (key.equal("operationID"_ctv)) request.operationID.assign(field.value.get_c_str());
-        else if (key.equal("successorBlobSHA256"_ctv)) request.successorBlobSHA256.assign(field.value.get_c_str());
-        else if (key.equal("replacementSuccessorBlobSHA256"_ctv)) request.replacementSuccessorBlobSHA256.assign(field.value.get_c_str());
-        else if (key.equal("captureSHA256"_ctv)) request.captureSHA256.assign(field.value.get_c_str());
-        else
-        {
-          String uuidText = {};
-          uuidText.assign(field.value.get_c_str());
-          uint128_t uuid = 0;
-          if (!prodigyParseCanonicalHex128(uuidText, uuid) || uuid == 0)
-          {
-            basics_log("recoverMaterializedStatefulDeployment.%s requires canonical nonzero UUID\n", key.c_str());
-            exit(EXIT_FAILURE);
-          }
-          if (key.equal("sourceContainerUUID"_ctv)) request.sourceContainerUUID = uuid;
-          else if (key.equal("failedSuccessorContainerUUID"_ctv)) request.failedSuccessorContainerUUID = uuid;
-          else request.sourceMachineUUID = uuid;
-        }
-      }
-      else if (key.equal("applicationID"_ctv) || key.equal("activeVersionID"_ctv) || key.equal("successorVersionID"_ctv) || key.equal("replacementSuccessorVersionID"_ctv) ||
-               key.equal("sourceDevice"_ctv) || key.equal("sourceInode"_ctv) || key.equal("sourceUID"_ctv) || key.equal("sourceGID"_ctv) || key.equal("sourcePID"_ctv))
-      {
-        uint64_t value = 0;
-        if ((field.value.type() != simdjson::dom::element_type::INT64 &&
-             field.value.type() != simdjson::dom::element_type::UINT64) ||
-            field.value.get(value) != simdjson::SUCCESS || value == 0)
-        {
-          basics_log("recoverMaterializedStatefulDeployment.%s requires positive integer\n", key.c_str());
-          exit(EXIT_FAILURE);
-        }
-        bool *seen = key.equal("applicationID"_ctv) ? &sawApplicationID : key.equal("activeVersionID"_ctv) ? &sawActiveVersionID :
-                     key.equal("successorVersionID"_ctv) ? &sawSuccessorVersionID : key.equal("replacementSuccessorVersionID"_ctv) ? &sawReplacementVersion :
-                     key.equal("sourceDevice"_ctv) ? &sawSourceDevice : key.equal("sourceInode"_ctv) ? &sawSourceInode :
-                     key.equal("sourceUID"_ctv) ? &sawSourceUID : key.equal("sourceGID"_ctv) ? &sawSourceGID : &sawSourcePID;
-        if (*seen)
-        {
-          basics_log("recoverMaterializedStatefulDeployment duplicate field %s\n", key.c_str());
-          exit(EXIT_FAILURE);
-        }
-        *seen = true;
-        if ((key.equal("sourceUID"_ctv) || key.equal("sourceGID"_ctv)) && value > UINT32_MAX)
-        {
-          basics_log("recoverMaterializedStatefulDeployment.%s exceeds host identity range\n", key.c_str());
-          exit(EXIT_FAILURE);
-        }
-        if (key.equal("applicationID"_ctv))
-        {
-          if (value > UINT16_MAX) { basics_log("recoverMaterializedStatefulDeployment.applicationID invalid\n"); exit(EXIT_FAILURE); }
-          request.applicationID = uint16_t(value);
-        }
-        else if (key.equal("activeVersionID"_ctv)) request.activeVersionID = value;
-        else if (key.equal("successorVersionID"_ctv)) request.successorVersionID = value;
-        else if (key.equal("replacementSuccessorVersionID"_ctv)) request.replacementSuccessorVersionID=value;
-        else if (key.equal("sourceDevice"_ctv)) request.sourceDevice=value;
-        else if (key.equal("sourceInode"_ctv)) request.sourceInode=value;
-        else if (key.equal("sourceUID"_ctv)) request.sourceUID=uint32_t(value);
-        else if (key.equal("sourceGID"_ctv)) request.sourceGID=uint32_t(value);
-        else request.sourcePID=value;
-      }
-      else if (key.equal("retryFailedSuccessor"_ctv))
-      {
-        if (sawRetry || field.value.type() != simdjson::dom::element_type::BOOL || field.value.get(request.retryFailedSuccessor) != simdjson::SUCCESS) { basics_log("recoverMaterializedStatefulDeployment.retryFailedSuccessor requires bool\n"); exit(EXIT_FAILURE); }
-        sawRetry=true;
-      }
-      else
-      {
-        basics_log("recoverMaterializedStatefulDeployment invalid field\n");
-        exit(EXIT_FAILURE);
-      }
-    }
-    if (!sawApplicationName || !sawApplicationID || !sawActiveVersionID || !sawSuccessorVersionID ||
-        !sawOperationID || !sawSuccessorBlobSHA256 || request.applicationName.size() == 0 || request.applicationName.size() > 128 || request.applicationID == 0 ||
-        request.activeVersionID == 0 || request.activeVersionID >= (uint64_t(1) << 48) ||
-        request.successorVersionID >= (uint64_t(1) << 48) ||
-        request.successorVersionID <= request.activeVersionID ||
-        prodigyCanonicalOperationUUID(request.operationID) == false ||
-        prodigyIsSHA256HexDigest(request.successorBlobSHA256) == false)
-    {
-      basics_log("recoverMaterializedStatefulDeployment requires applicationName, applicationID, activeVersionID, successorVersionID, canonical operationID, and bounded successorBlobSHA256\n");
-      exit(EXIT_FAILURE);
-    }
-    if (request.retryFailedSuccessor && (!sawReplacementVersion || !sawReplacementBlob || !sawSourceContainer || !sawFailedContainer || !sawSourceMachine || !sawSourceDevice || !sawSourceInode || !sawSourceUID || !sawSourceGID || !sawSourcePID || !sawCaptureSHA || request.replacementSuccessorVersionID <= request.successorVersionID || request.replacementSuccessorVersionID >= (uint64_t(1) << 48) || request.sourceContainerUUID == 0 || request.failedSuccessorContainerUUID == 0 || request.sourceMachineUUID == 0 || request.sourceDevice == 0 || request.sourceInode == 0 || request.sourcePID == 0 || prodigyIsSHA256HexDigest(request.replacementSuccessorBlobSHA256) == false || prodigyIsSHA256HexDigest(request.captureSHA256) == false))
-    {
-      basics_log("recoverMaterializedStatefulDeployment retry requires replacement identity and retained source receipt identity\n"); exit(EXIT_FAILURE);
-    }
-    if (!configureControlTarget(argv[0]))
-    {
-      exit(EXIT_FAILURE);
-    }
-    String serializedRequest = {};
-    BitseryEngine::serialize(serializedRequest, request);
-    if (socket.ensureConnected() == false)
-    {
-      String failure = socket.connectFailureDetail();
-      basics_log("recoverMaterializedStatefulDeployment success=0 failure=%s\n", failure.c_str());
-      exit(EXIT_FAILURE);
-    }
-    Message::construct(socket.wBuffer, MothershipTopic::recoverMaterializedStatefulDeployment, serializedRequest);
-    if (socket.send() == false)
-    {
-      exit(EXIT_FAILURE);
-    }
-    Message *message = socket.recvExpectedTopic(MothershipTopic::recoverMaterializedStatefulDeployment, 4096);
-    if (message == nullptr)
-    {
-      String failure = socket.ioFailureDetail();
-      basics_log("recoverMaterializedStatefulDeployment success=0 failure=%s\n", failure.c_str());
-      exit(EXIT_FAILURE);
-    }
-    String serializedResponse = {};
-    uint8_t *args = message->args;
-    Message::extractToStringView(args, serializedResponse);
-    RecoverMaterializedStatefulDeployment response = {};
-    if (args != message->terminal() || BitseryEngine::deserializeSafe(serializedResponse, response) == false)
-    {
-      basics_log("recoverMaterializedStatefulDeployment success=0 failure=invalid response payload\n");
-      exit(EXIT_FAILURE);
-    }
-    basics_log("recoverMaterializedStatefulDeployment accepted=%d completion=applicationReport operationID=%s appID=%u activeVersionID=%llu successorVersionID=%llu activeDeploymentID=%llu successorDeploymentID=%llu durableGeneration=%llu failure=%s\n",
-               int(response.success), response.operationID.c_str(),
-               unsigned(response.applicationID),
-               (unsigned long long)response.activeVersionID,
-               (unsigned long long)response.successorVersionID,
-               (unsigned long long)response.activeDeploymentID,
-               (unsigned long long)response.successorDeploymentID,
-               (unsigned long long)response.durableGeneration, response.failure.c_str());
-    if (response.success == false) exit(EXIT_FAILURE);
-  }
-
-  void runRearmRetainedStatefulDeployment(int argc, char *argv[])
-  {
-    String failure = {}, json = {};
-    if (argc != 2 || !resolveJSONArgument("rearmRetainedStatefulDeployment", argv[1], json))
-    {
-      basics_log("rearmRetainedStatefulDeployment success=0 failure=usage: rearmRetainedStatefulDeployment TARGET JSON_OR_AT_PATH\n");
-      exit(EXIT_FAILURE);
-    }
-    json.need(simdjson::SIMDJSON_PADDING);
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc) ||
-        doc.type() != simdjson::dom::element_type::OBJECT)
-    {
-      basics_log("rearmRetainedStatefulDeployment success=0 failure=invalid proof JSON\n");
-      exit(EXIT_FAILURE);
-    }
-    RearmRetainedStatefulDeployment request = {};
-    auto& scope = request.proof.scope;
-    bool sawOperation = false, sawCluster = false, sawApplicationName = false;
-    bool sawApplicationID = false, sawDeploymentID = false, sawVersionID = false;
-    bool sawPlan = false, sawArtifact = false, sawArtifactBytes = false;
-    bool sawMachines = false, sawMembers = false, sawState = false, sawTarget = false;
-    bool sawDeployed = false, sawHealthy = false, sawPeers = false, sawRuntimeMembers = false;
-    bool sawRuntimeRecords = false, sawDesired = false, sawGeneration = false;
-    bool sawMaster = false, sawBoot = false, sawIPv6 = false;
-    auto parseUUID = [&](simdjson::dom::element value, uint128_t& uuid) {
-      if (value.type() != simdjson::dom::element_type::STRING) return false;
-      String text = {};
-      text.assign(value.get_c_str());
-      return prodigyParseCanonicalHex128(text, uuid) && uuid != 0;
-    };
-    auto parseUnsigned = [&](simdjson::dom::element value, uint64_t& number) {
-      return (value.type() == simdjson::dom::element_type::UINT64 ||
-              value.type() == simdjson::dom::element_type::INT64) &&
-          value.get(number) == simdjson::SUCCESS;
-    };
-    auto invalidField = [&](String& key) {
-      basics_log("rearmRetainedStatefulDeployment success=0 failure=invalid or duplicate field %.*s\n",
-                 int(key.size()), key.data());
-      exit(EXIT_FAILURE);
-    };
-    for (auto field : doc.get_object())
-    {
-      String key = {};
-      key.setInvariant(field.key.data(), field.key.size());
-      if (key.equal("operationID"_ctv) || key.equal("applicationName"_ctv) ||
-          key.equal("canonicalPlanSHA256"_ctv) || key.equal("artifactSHA256"_ctv))
-      {
-        bool *seen = key.equal("operationID"_ctv) ? &sawOperation :
-                     key.equal("applicationName"_ctv) ? &sawApplicationName :
-                     key.equal("canonicalPlanSHA256"_ctv) ? &sawPlan : &sawArtifact;
-        if (*seen || field.value.type() != simdjson::dom::element_type::STRING) invalidField(key);
-        *seen = true;
-        if (key.equal("operationID"_ctv)) scope.operationID.assign(field.value.get_c_str());
-        else if (key.equal("applicationName"_ctv)) scope.applicationName.assign(field.value.get_c_str());
-        else if (key.equal("canonicalPlanSHA256"_ctv)) scope.canonicalPlanSHA256.assign(field.value.get_c_str());
-        else scope.artifactSHA256.assign(field.value.get_c_str());
-      }
-      else if (key.equal("clusterUUID"_ctv) || key.equal("expectedMasterUUID"_ctv))
-      {
-        bool *seen = key.equal("clusterUUID"_ctv) ? &sawCluster : &sawMaster;
-        uint128_t *target = key.equal("clusterUUID"_ctv) ? &scope.clusterUUID : &scope.expectedMasterUUID;
-        if (*seen || !parseUUID(field.value, *target)) invalidField(key);
-        *seen = true;
-      }
-      else if (key.equal("machineUUIDs"_ctv))
-      {
-        if (sawMachines || field.value.type() != simdjson::dom::element_type::ARRAY) invalidField(key);
-        sawMachines = true;
-        for (auto item : field.value.get_array())
-        {
-          uint128_t uuid = 0;
-          if (scope.machineUUIDs.size() >= 3 || !parseUUID(item, uuid)) invalidField(key);
-          scope.machineUUIDs.push_back(uuid);
-        }
-        std::sort(scope.machineUUIDs.begin(), scope.machineUUIDs.end());
-      }
-      else if (key.equal("retainedMembers"_ctv))
-      {
-        if (sawMembers || field.value.type() != simdjson::dom::element_type::ARRAY) invalidField(key);
-        sawMembers = true;
-        for (auto item : field.value.get_array())
-        {
-          if (scope.retainedMembers.size() >= 2 || item.type() != simdjson::dom::element_type::OBJECT)
-            invalidField(key);
-          ProdigyRetainedStatefulRearmMember member = {};
-          bool container = false, machine = false, shard = false, state = false, ready = false;
-          for (auto memberField : item.get_object())
-          {
-            String memberKey = {};
-            memberKey.setInvariant(memberField.key.data(), memberField.key.size());
-            if (memberKey.equal("containerUUID"_ctv))
-            {
-              if (container || !parseUUID(memberField.value, member.containerUUID)) invalidField(memberKey);
-              container = true;
-            }
-            else if (memberKey.equal("machineUUID"_ctv))
-            {
-              if (machine || !parseUUID(memberField.value, member.machineUUID)) invalidField(memberKey);
-              machine = true;
-            }
-            else if (memberKey.equal("shardGroup"_ctv) || memberKey.equal("state"_ctv))
-            {
-              uint64_t value = 0;
-              bool *seen = memberKey.equal("shardGroup"_ctv) ? &shard : &state;
-              if (*seen || !parseUnsigned(memberField.value, value) || value > UINT32_MAX ||
-                  (memberKey.equal("state"_ctv) && value > UINT8_MAX)) invalidField(memberKey);
-              *seen = true;
-              if (memberKey.equal("shardGroup"_ctv)) member.shardGroup = uint32_t(value);
-              else member.state = ContainerState(uint8_t(value));
-            }
-            else if (memberKey.equal("runtimeReady"_ctv))
-            {
-              if (ready || memberField.value.type() != simdjson::dom::element_type::BOOL ||
-                  memberField.value.get(member.runtimeReady) != simdjson::SUCCESS) invalidField(memberKey);
-              ready = true;
-            }
-            else invalidField(memberKey);
-          }
-          if (!container || !machine || !shard || !state || !ready) invalidField(key);
-          scope.retainedMembers.push_back(member);
-        }
-        std::sort(scope.retainedMembers.begin(), scope.retainedMembers.end(), [](const auto& left, const auto& right) {
-          return left.containerUUID < right.containerUUID;
-        });
-      }
-      else if (key.equal("expectedIPv6Only"_ctv))
-      {
-        if (sawIPv6 || field.value.type() != simdjson::dom::element_type::BOOL ||
-            field.value.get(scope.expectedIPv6Only) != simdjson::SUCCESS) invalidField(key);
-        sawIPv6 = true;
-      }
-      else
-      {
-        uint64_t value = 0;
-        if (!parseUnsigned(field.value, value)) invalidField(key);
-        bool *seen = nullptr;
-        if (key.equal("applicationID"_ctv)) seen = &sawApplicationID;
-        else if (key.equal("deploymentID"_ctv)) seen = &sawDeploymentID;
-        else if (key.equal("versionID"_ctv)) seen = &sawVersionID;
-        else if (key.equal("artifactBytes"_ctv)) seen = &sawArtifactBytes;
-        else if (key.equal("expectedState"_ctv)) seen = &sawState;
-        else if (key.equal("expectedTarget"_ctv)) seen = &sawTarget;
-        else if (key.equal("expectedDeployed"_ctv)) seen = &sawDeployed;
-        else if (key.equal("expectedHealthy"_ctv)) seen = &sawHealthy;
-        else if (key.equal("expectedAcknowledgedPeers"_ctv)) seen = &sawPeers;
-        else if (key.equal("expectedRuntimeMembers"_ctv)) seen = &sawRuntimeMembers;
-        else if (key.equal("expectedRuntimeStateRecords"_ctv)) seen = &sawRuntimeRecords;
-        else if (key.equal("desiredReplicas"_ctv)) seen = &sawDesired;
-        else if (key.equal("expectedAuthorityGeneration"_ctv)) seen = &sawGeneration;
-        else if (key.equal("expectedMasterBootNs"_ctv)) seen = &sawBoot;
-        else invalidField(key);
-        if (*seen) invalidField(key);
-        if ((key.equal("expectedTarget"_ctv) || key.equal("expectedDeployed"_ctv) ||
-             key.equal("expectedHealthy"_ctv) || key.equal("expectedAcknowledgedPeers"_ctv) ||
-             key.equal("expectedRuntimeMembers"_ctv) || key.equal("expectedRuntimeStateRecords"_ctv) ||
-             key.equal("desiredReplicas"_ctv)) && value > UINT32_MAX)
-        {
-          invalidField(key);
-        }
-        *seen = true;
-        if (key.equal("applicationID"_ctv))
-        {
-          if (value > UINT16_MAX) invalidField(key);
-          scope.applicationID = uint16_t(value);
-        }
-        else if (key.equal("deploymentID"_ctv)) scope.deploymentID = value;
-        else if (key.equal("versionID"_ctv)) scope.versionID = value;
-        else if (key.equal("artifactBytes"_ctv)) scope.artifactBytes = value;
-        else if (key.equal("expectedState"_ctv))
-        {
-          if (value > UINT8_MAX) invalidField(key);
-          scope.expectedState = DeploymentState(uint8_t(value));
-        }
-        else if (key.equal("expectedTarget"_ctv)) scope.expectedTarget = uint32_t(value);
-        else if (key.equal("expectedDeployed"_ctv)) scope.expectedDeployed = uint32_t(value);
-        else if (key.equal("expectedHealthy"_ctv)) scope.expectedHealthy = uint32_t(value);
-        else if (key.equal("expectedAcknowledgedPeers"_ctv)) scope.expectedAcknowledgedPeers = uint32_t(value);
-        else if (key.equal("expectedRuntimeMembers"_ctv)) scope.expectedRuntimeMembers = uint32_t(value);
-        else if (key.equal("expectedRuntimeStateRecords"_ctv)) scope.expectedRuntimeStateRecords = uint32_t(value);
-        else if (key.equal("desiredReplicas"_ctv)) scope.desiredReplicas = uint32_t(value);
-        else if (key.equal("expectedAuthorityGeneration"_ctv)) scope.expectedAuthorityGeneration = value;
-        else
-        {
-          if (value > uint64_t(INT64_MAX)) invalidField(key);
-          scope.expectedMasterBootNs = int64_t(value);
-        }
-      }
-    }
-    const bool complete = sawOperation && sawCluster && sawApplicationName && sawApplicationID &&
-        sawDeploymentID && sawVersionID && sawPlan && sawArtifact && sawArtifactBytes && sawMachines &&
-        sawMembers && sawState && sawTarget && sawDeployed && sawHealthy && sawPeers &&
-        sawRuntimeMembers && sawRuntimeRecords && sawDesired && sawGeneration && sawMaster && sawBoot && sawIPv6;
-    if (!complete || !prodigyRetainedStatefulRearmScopeSHA256(scope, request.proof.retainedStateSHA256))
-    {
-      basics_log("rearmRetainedStatefulDeployment success=0 failure=incomplete or non-canonical immutable proof\n");
-      exit(EXIT_FAILURE);
-    }
-
-    MothershipProdigyCluster cluster = {};
-    {
-      auto registry = openClusterRegistry();
-      if (!registry.getClusterByIdentity(String(argv[0]), cluster, &failure))
-      {
-        basics_log("rearmRetainedStatefulDeployment success=0 failure=%s\n", failure.c_str());
-        exit(EXIT_FAILURE);
-      }
-    }
-    Vector<uint128_t> registeredMachines = {};
-    for (const ClusterMachine& machine : cluster.topology.machines)
-    {
-      if (!machine.isBrain || machine.uuid == 0)
-      {
-        basics_log("rearmRetainedStatefulDeployment success=0 failure=cluster registry topology is not an exact Brain set\n");
-        exit(EXIT_FAILURE);
-      }
-      registeredMachines.push_back(machine.uuid);
-    }
-    std::sort(registeredMachines.begin(), registeredMachines.end());
-    if (cluster.clusterUUID != scope.clusterUUID || registeredMachines != scope.machineUUIDs ||
-        !configureControlTarget(argv[0], &failure))
-    {
-      basics_log("rearmRetainedStatefulDeployment success=0 failure=%s\n",
-                 failure.empty() ? "proof differs from the registered cluster identity" : failure.c_str());
-      exit(EXIT_FAILURE);
-    }
-    String serializedRequest = {};
-    BitseryEngine::serialize(serializedRequest, request);
-    if (!socket.ensureConnected())
-    {
-      failure = socket.connectFailureDetail();
-      basics_log("rearmRetainedStatefulDeployment success=0 operationID=%s proofSHA256=%s failure=%s\n",
-                 scope.operationID.c_str(), request.proof.retainedStateSHA256.c_str(), failure.c_str());
-      exit(EXIT_FAILURE);
-    }
-    Message::construct(socket.wBuffer, MothershipTopic::rearmRetainedStatefulDeployment, serializedRequest);
-    if (!socket.send()) exit(EXIT_FAILURE);
-    Message *message = socket.recvExpectedTopic(MothershipTopic::rearmRetainedStatefulDeployment, 16 * 1024);
-    if (message == nullptr)
-    {
-      failure = socket.ioFailureDetail();
-      basics_log("rearmRetainedStatefulDeployment success=0 operationID=%s proofSHA256=%s failure=%s\n",
-                 scope.operationID.c_str(), request.proof.retainedStateSHA256.c_str(), failure.c_str());
-      exit(EXIT_FAILURE);
-    }
-    String serializedResponse = {};
-    uint8_t *args = message->args;
-    Message::extractToStringView(args, serializedResponse);
-    RearmRetainedStatefulDeployment response = {};
-    if (args != message->terminal() || !BitseryEngine::deserializeSafe(serializedResponse, response) ||
-        response.protocolVersion != RearmRetainedStatefulDeployment::version || !response.response ||
-        (response.success && (!prodigyRetainedStatefulRearmProofValid(response.proof) ||
-          !prodigyRetainedStatefulRearmProofEqual(response.proof, request.proof, false) ||
-          response.durableGeneration == 0)))
-    {
-      basics_log("rearmRetainedStatefulDeployment success=0 operationID=%s proofSHA256=%s failure=invalid response payload\n",
-                 scope.operationID.c_str(), request.proof.retainedStateSHA256.c_str());
-      exit(EXIT_FAILURE);
-    }
-    basics_log("rearmRetainedStatefulDeployment success=%u idempotent=%u completed=%u operationID=%s deploymentID=%llu proofSHA256=%s durableGeneration=%llu acceptedAtMs=%lld failure=%s\n",
-               unsigned(response.success), unsigned(response.idempotent), unsigned(response.completed),
-               scope.operationID.c_str(), (unsigned long long)scope.deploymentID,
-               request.proof.retainedStateSHA256.c_str(),
-               (unsigned long long)response.durableGeneration,
-               (long long)response.proof.acceptedAtMs, response.failure.c_str());
-    if (!response.success) exit(EXIT_FAILURE);
-  }
-
   void runRepairLocalBundleRecoveryWitness(int argc, char *argv[])
   {
     const bool legacyQuery = argc == 3 && std::strcmp(argv[2], "--query-legacy") == 0;
@@ -33337,8 +32826,6 @@ public:
         {"offlineDNSCleanupInventory",      &Mothership::runOfflineDNSCleanupInventory     },
         {"placementPolicy",                 &Mothership::runCommitDeploymentPlacementPolicy },
         {"planUpgrade",                     &Mothership::runPlanUpgrade                     },
-        {"prepareRetainedRecoveryArtifactLocal", &Mothership::runPrepareRetainedRecoveryArtifactLocal},
-        {"prepareRetainedRecoveryLocal", &Mothership::runPrepareRetainedRecoveryLocal},
         {"printClusters",                   &Mothership::runPrintClusters                  },
         {"probeTestCluster",                &Mothership::runProbeTestCluster               },
         {"probeTestClusterTraffic",         &Mothership::runProbeTestClusterTraffic        },
@@ -33351,13 +32838,10 @@ public:
         {"pullRoutableSubnets",             &Mothership::runPullRoutableSubnets            },
         {"queryDelegatedPublicIPv6Origin",  &Mothership::runQueryDelegatedPublicIPv6Origin },
         {"queryPublicIPv6FleetPool",        &Mothership::runQueryPublicIPv6FleetPool       },
-        {"rearmRetainedStatefulDeployment", &Mothership::runRearmRetainedStatefulDeployment},
         {"recommendClusterForApplications", &Mothership::runRecommendClusterForApplications},
         {"reconcileAdoptedVultrMachineTags", &Mothership::runReconcileAdoptedVultrMachineTags},
         {"recoverLocalClusterAuthority",    &Mothership::runRecoverLocalClusterAuthority   },
-        {"recoverMaterializedStatefulDeployment", &Mothership::runRecoverMaterializedStatefulDeployment },
         {"recoverRemoteClusterRuntime", &Mothership::runRecoverRemoteClusterRuntime},
-        {"recoverRetainedFleet", &Mothership::runRecoverRetainedFleet},
         {"recoverStoppedLocalVM",           &Mothership::runRecoverStoppedLocalVM          },
         {"recoverTestClusterBundle",        &Mothership::runRecoverTestClusterBundle       },
         {"recoverTestClusterFollowerBrain", &Mothership::runRecoverTestClusterFollowerBrain},
@@ -33402,7 +32886,6 @@ public:
         {"upsertDNSBinding",                &Mothership::runUpsertDNSBinding               },
         {"upsertMachineSchemas",            &Mothership::runUpsertMachineSchemas           },
         {"upsertTlsVaultFactory",           &Mothership::runUpsertTlsVaultFactory          },
-        {"verifyRetiredConflictingClientLocal", &Mothership::runVerifyRetiredConflictingClientLocal},
         {"withdrawRemoteRuntimeRecovery", &Mothership::runWithdrawRemoteRuntimeRecovery},
     };
 
@@ -33463,7 +32946,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, rearmRetainedStatefulDeployment, recoverLocalClusterAuthority, recoverMaterializedStatefulDeployment, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, reserveServiceID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33550,8 +33033,6 @@ int main(int argc, char *argv[])
     message.append("faultLocalClusterMachine [operationUUID] [localVMBoundaryUUID] recover-unready-upgrade [timeoutMs] [upgradeOperationUUID] [approvedTargetBundle]\n");
     message.append("\tcold-reboots one exact registered VM in a three-Brain deploymentMode=local cluster and proves its new healthy boot identity; the recovery form additionally requires an exact admitted peer-inventory phase and a newer complete post-reboot inventory\n");
     message.append("recoverLocalClusterAuthority [operationUUID] [cluster] [timeoutMs] [--runtime-upgrade upgradeOperation approvedBundle --admitted-active-runtime|--plan-bound-active-runtime|--supersede-released-runtime=recoveryOperation|--plan-bound-supersede-released-runtime=recoveryOperation]\n");
-    message.append("rearmRetainedStatefulDeployment [cluster] [proof JSON|-|@path]\n");
-    message.append("\tdurably re-arms only the exact target-zero, two-member all-masters deployment named by an immutable three-machine authority proof\n");
     message.append("repairLocalBundleRecoveryWitness [cluster] [operation UUID] --query|--retire [scope SHA256]\n");
     message.append("\tinspects and conditionally retires only an idle exact-three-machine local bundle recovery witness, with one durable idempotent authority receipt\n");
     message.append("recoverStoppedLocalVM [absolute state path] [taskID] [operationUUID canonical hex] [expected guest UUID] [expected state SHA256]\n");

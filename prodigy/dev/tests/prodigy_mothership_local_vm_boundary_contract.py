@@ -47,7 +47,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
 
     def test_fresh_local_vm_launch_is_a_fixed_persistent_sealed_boundary_action(self):
         begin = MOTHERSHIP.index("[[noreturn]] void runLaunchLocalVM")
-        end = MOTHERSHIP.index("void runPrepareRetainedRecoveryArtifactLocal", begin)
+        end = MOTHERSHIP.index("void runRepairRegistryStore", begin)
         command = MOTHERSHIP[begin:end]
         self.assertIn('arguments.emplace_back("launch"_ctv)', command)
         self.assertIn('arguments.emplace_back("--state"_ctv); arguments.emplace_back(argv[0])', command)
@@ -100,7 +100,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
 
     def test_remove_local_vm_is_the_fixed_sealed_idempotent_boundary_action(self):
         begin = MOTHERSHIP.index("[[noreturn]] void runRemoveLocalVM")
-        end = MOTHERSHIP.index("void runPrepareRetainedRecoveryArtifactLocal", begin)
+        end = MOTHERSHIP.index("void runRepairRegistryStore", begin)
         command = MOTHERSHIP[begin:end]
         self.assertIn('argc != 2 || argv[0][0] != \'/\'', command)
         self.assertIn('arguments.emplace_back("remove"_ctv)', command)

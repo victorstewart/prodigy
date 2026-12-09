@@ -382,6 +382,43 @@ class RetiredDatabaseMechanismContract(unittest.TestCase):
         self.assertIsNotNone(match)
         self.assertLess(int(match.group(1)), 6, "journal layouts six to eight carried the retired Hot handoff")
 
+    RETIRED_RECOVERY_SOURCE_FILES = ("prodigy/docs/retained-fleet-recovery.md",)
+    MATERIALIZED_RECOVERY_TOKENS = re.compile(
+        r'materializedStatefulRecovery|ProdigyMaterializedStatefulRecoveryOperation|'
+        r'ProdigyMaterializedStatefulRecoveryRetry|RecoverMaterializedStatefulDeployment|'
+        r'recoverMaterializedStatefulDeployment|MaterializedStatefulInitialHealth|'
+        r'RetainedStatefulRearm|retainedStatefulRearm|RearmRetainedStatefulDeployment|'
+        r'rearmRetainedStatefulDeployment|RetainedContainerStorageSource|validateRetainedStorageCapture|'
+        r'RetainedStorageRecovery|retainedStorageRecovery|recoverRetainedFleet|prepareRetainedRecovery|'
+        r'verifyRetiredConflictingClient|Schema[4-9]Request|Schema[4-9]Snapshot|RetainedRecoveryMixedProof|'
+        r'RetainedRecoveryPartialHandoff|OrphanedStatefulPredecessor|ColdCanonical|retainedRecoveryMode|'
+        r'sealedRetainedRecovery')
+
+    def test_materialized_recovery_and_retained_rearm_stay_removed(self):
+        present = [name for name in self.RETIRED_RECOVERY_SOURCE_FILES if (ROOT / name).exists()]
+        self.assertEqual(present, [], "retired retained-fleet recovery runbook returned")
+        findings = self.retired_token_findings(self.MATERIALIZED_RECOVERY_TOKENS)
+        self.assertEqual(findings, [], "\n".join(findings))
+        # The ordinary TidesDB migration reads only its uniform schema-one plan.
+        migration = (ROOT / "prodigy/mothership/mothership.tidesdb.migration.command.h").read_text()
+        self.assertIsNotNone(re.search(r'schemaVersion"\]\.get_uint64\(\)\.get\(version\) == simdjson::SUCCESS && version == 1,',
+                                       migration), "the TidesDB migration admits a retired retained-recovery schema")
+        # A Neuron launch carries no retained storage source.
+        validation = (ROOT / "prodigy/ingress.validation.h").read_text()
+        spin = validation[validation.index("case NeuronTopic::spinContainer:"):]
+        spin = spin[:spin.index("return (cursor == terminal);")]
+        self.assertEqual(spin.count("consumeVariable("), 1, "spinContainer admits a trailing retained storage source")
+
+    def test_materialized_recovery_and_retained_rearm_topics_stay_reserved(self):
+        enums = (ROOT / "enums/datacenter.h").read_text()
+        for slot in (31, 68):
+            self.assertIn(f"  reserved{slot},", enums)
+            self.assertIn(f"case MothershipTopic::reserved{slot}:", enums)
+        validation = (ROOT / "prodigy/ingress.validation.h").read_text()
+        rejected = re.search(r'case MothershipTopic::reserved31:\s*case MothershipTopic::reserved68:(?:\s*//[^\n]*|'
+                             r'\s*case MothershipTopic::\w+:)*\s*\{\s*return false;', validation)
+        self.assertIsNotNone(rejected, "Brain ingress must reject Mothership topics 31 and 68")
+
 
 if __name__ == "__main__":
     unittest.main()

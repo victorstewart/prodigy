@@ -1623,13 +1623,12 @@ public:
 
   void launchContainerFromBrain(ContainerPlan plan,
                                 uint128_t replaceContainerUUID,
-                                NeuronContainerMetricPolicy metricPolicy,
-                                RetainedContainerStorageSource retainedSource = {}) override
+                                NeuronContainerMetricPolicy metricPolicy) override
   {
     if (interceptContainerLaunchForTest == false)
     {
       Neuron::launchContainerFromBrain(
-          std::move(plan), replaceContainerUUID, metricPolicy, retainedSource);
+          std::move(plan), replaceContainerUUID, metricPolicy);
       return;
     }
     ++launchedContainerPlansForTest;
@@ -43603,438 +43602,6 @@ static bool issueDeploymentLifecycleOperationForTest(TestBrain& brain,
 }
 
 
-static void testMaterializedStatefulRecoveryAdmission(TestSuite& suite)
-{
-  ScopedFreshRing ring = {};
-  ScopedSocketPair controlSockets = {};
-  StreamingTestBrain brain = {};
-  // Recovery re-enters the scheduler only after retirement reconciliation
-  // settles against the authoritative topology.
-  ScopedSoleBrainTopology soleBrain(brain, uint128_t(0x7b10ff));
-  Mothership mothership = {};
-  if (!controlSockets.create(suite, "deployment_lifecycle_control_socket")) return;
-  mothership.isFixedFile = true;
-  mothership.fslot = controlSockets.adoptLeftIntoFixedFileSlot();
-  if (!suite.require(mothership.fslot >= 0 && brain.activateMothershipConnection(&mothership),
-                     "deployment_lifecycle_active_control_connection")) return;
-  NoopBrainIaaS iaas = {};
-  brain.iaas = &iaas;
-  brain.weAreMaster = true;
-  brain.ignited = true;
-  BrainBase *savedBrain = thisBrain;
-  thisBrain = &brain;
-  constexpr uint16_t applicationID = 63112;
-  const String name = "materialized-recovery-test"_ctv;
-  brain.reservedApplicationIDsByName.insert_or_assign(name, applicationID);
-  brain.reservedApplicationNamesByID.insert_or_assign(applicationID, name);
-  auto *active = new ApplicationDeployment();
-  auto *successor = new ApplicationDeployment();
-  active->plan = makeDeploymentPlan(applicationID, 201);
-  active->plan.config.type = ApplicationType::stateful;
-  active->plan.isStateful = true;
-  active->plan.canaryCount = 0;
-  active->plan.config.nLogicalCores = 1;
-  active->plan.config.memoryMB = 64;
-  active->plan.config.storageMB = 256;
-  active->plan.stateful.allowUpdateInPlace = true;
-  active->state = DeploymentState::none;
-  active->nShardGroups = 1;
-  active->nTargetBase = active->nDeployedBase = 3;
-  active->nHealthyBase = 1;
-  successor->plan = active->plan;
-  successor->plan.config.versionID = 202;
-  successor->plan.config.containerBlobSHA256.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
-  successor->state = DeploymentState::waitingToDeploy;
-  active->next = successor;
-  successor->previous = active;
-  const uint64_t activeID = active->plan.config.deploymentID();
-  const uint64_t successorID = successor->plan.config.deploymentID();
-  brain.deployments.insert_or_assign(activeID, active);
-  brain.deployments.insert_or_assign(successorID, successor);
-  brain.deploymentsByApp.insert_or_assign(applicationID, successor);
-  Machine machines[3] = {};
-  ContainerView containers[3] = {};
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    Machine& machine = machines[index];
-    machine.uuid = 0x7b1000 + index;
-    machine.state = MachineState::healthy;
-    machine.runtimeReady = true;
-    machine.ownedLogicalCores = 4;
-    machine.memoryMB_available = 4096;
-    machine.storageMB_available = 4096;
-    prodigyRecomputeMachineCPUAvailability(&machine, prodigyActiveSharedCPUOvercommitPermille());
-    machine.neuron.isFixedFile = true;
-    machine.neuron.fslot = 100 + index;
-    machine.neuron.connected = true;
-    ContainerView& container = containers[index];
-    container.uuid = 0x7b2000 + index;
-    container.deploymentID = activeID;
-    container.applicationID = applicationID;
-    container.isStateful = true;
-    container.lifetime = ApplicationLifetime::base;
-    container.shardGroup = 0;
-    container.machine = &machine;
-    container.state = index == 0 ? ContainerState::healthy : ContainerState::scheduled;
-    active->containers.insert(&container);
-    brain.containers.insert_or_assign(container.uuid, &container);
-  }
-  suite.expect(active->recoveredMaterializedStatefulRollForwardIsSafe(),
-               "materialized_recovery_request_fixture_is_admissible");
-  RecoverMaterializedStatefulDeployment request = {};
-  request.applicationName = name;
-  request.applicationID = applicationID;
-  request.activeVersionID = 201;
-  request.successorVersionID = 202;
-  request.operationID.assign("123e4567-e89b-42d3-a456-426614174010"_ctv);
-  request.successorBlobSHA256 = successor->plan.config.containerBlobSHA256;
-  auto issue = [&](RecoverMaterializedStatefulDeployment input) {
-    RecoverMaterializedStatefulDeployment response = {};
-    suite.expect(issueDeploymentLifecycleOperationForTest<MothershipTopic::recoverMaterializedStatefulDeployment>(
-                     brain, mothership, input, response), "materialized_recovery_response_decodes");
-    return response;
-  };
-  auto malformed = request;
-  malformed.successorBlobSHA256.assign("bad"_ctv);
-  suite.expect(issue(malformed).success == false, "materialized_recovery_rejects_bad_digest");
-  malformed = request;
-  malformed.successorVersionID = uint64_t(1) << 48;
-  suite.expect(issue(malformed).success == false, "materialized_recovery_rejects_version_overflow");
-  brain.persistSucceeds = false;
-  auto failed = issue(request);
-  suite.expect(failed.success == false && brain.persistCalls > 0 &&
-                   brain.masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.empty() &&
-                   successor->toSchedule.empty() && successor->containers.empty() &&
-                   active->state == DeploymentState::none,
-               "materialized_recovery_failed_persist_cannot_schedule_or_accept");
-  brain.persistSucceeds = true;
-
-  ProdigyMaterializedStatefulRecoveryOperation operation = {};
-  operation.operationID = request.operationID;
-  operation.activeDeploymentID = activeID;
-  operation.successorDeploymentID = successorID;
-  operation.successorBlobSHA256 = request.successorBlobSHA256;
-  operation.accepted = operation.started = true;
-  brain.masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.push_back(operation);
-  // An empty successor must remain the recovery barrier even when the ordinary
-  // selector would walk back to its materialized, incompletely restored owner.
-  active->containers.erase(&containers[2]);
-  const auto incomplete = issue(request);
-  suite.expect(incomplete.success && active->nDeployedBase == 3 &&
-                   active->containers.size() == 2 && active->toSchedule.empty() &&
-                   successor->containers.empty() && successor->state == DeploymentState::waitingToDeploy,
-               "materialized_recovery_holds_indexed_head_before_predecessor_selection");
-  active->containers.insert(&containers[2]);
-  active->state = DeploymentState::decommissioning;
-  successor->state = DeploymentState::deploying;
-  // An overlapping incomplete inventory must be held, including on exact retries.
-  ContainerView pending = {};
-  pending.uuid = 0x7b3000;
-  pending.deploymentID = successorID;
-  pending.isStateful = true;
-  pending.state = ContainerState::scheduled;
-  successor->containers.insert(&pending);
-  const auto accepted = issue(request);
-  suite.expect(accepted.success && successor->toSchedule.empty() &&
-                   successor->state == DeploymentState::deploying &&
-                   brain.masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.size() == 1,
-               "materialized_recovery_retry_is_idempotent_and_holds_incomplete_successor");
-  auto conflict = request;
-  conflict.operationID.assign("123e4567-e89b-42d3-a456-426614174011"_ctv);
-  suite.expect(issue(conflict).success == false &&
-                   brain.masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.size() == 1,
-               "materialized_recovery_rejects_conflicting_operation");
-
-  // A corrected successor is authorized only after the original recovery has
-  // hit its health barrier.  The two retained predecessor views need not be
-  // healthy: old SDKs can report them running without a health callback.
-  successor->containers.clear();
-  active->containers.erase(&containers[2]);
-  successor->state = DeploymentState::failed;
-  successor->materializedStatefulRecoveryOwnsTransition = true;
-  successor->materializedStatefulRecoveryHealthFailed = true;
-  brain.machines.insert(&machines[2]);
-  brain.containers.erase(containers[2].uuid);
-  containers[0].state = ContainerState::scheduled;
-  active->nHealthyBase = 0;
-  auto retry = request;
-  retry.retryFailedSuccessor = true;
-  retry.replacementSuccessorVersionID = 203;
-  retry.replacementSuccessorBlobSHA256.assign("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv);
-  retry.sourceContainerUUID = uint128_t(0x7b4001);
-  retry.failedSuccessorContainerUUID = uint128_t(0x7b4002);
-  retry.sourceMachineUUID = machines[2].uuid;
-  retry.sourceDevice = 56;
-  retry.sourceInode = 265;
-  retry.sourceUID = 12517185;
-  retry.sourceGID = 12517185;
-  retry.sourcePID = 42;
-  retry.captureSHA256.assign("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv);
-  const uint64_t generationBeforeRetry = brain.masterAuthorityRuntimeState.generation;
-  brain.persistSucceeds = false;
-  suite.expect(!issue(retry).success && brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.empty() &&
-                   brain.masterAuthorityRuntimeState.generation == generationBeforeRetry && active->containers.size() == 2,
-               "materialized_recovery_retry_failed_acceptance_preserves_authority_and_old_pair");
-  brain.persistSucceeds = true;
-  auto retryAccepted = issue(retry);
-  suite.expect(retryAccepted.success && brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.size() == 1 &&
-                   active->containers.size() == 2 && successor->state == DeploymentState::failed,
-               "materialized_recovery_retry_accepts_exact_source_without_stopping_retained_predecessors");
-  auto retryRepeat = issue(retry);
-  suite.expect(retryRepeat.success && brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.size() == 1,
-               "materialized_recovery_retry_is_idempotent_across_replay");
-  auto wrongSource = retry;
-  wrongSource.sourceInode += 1;
-  suite.expect(issue(wrongSource).success == false,
-               "materialized_recovery_retry_rejects_changed_retained_source_identity");
-  ApplicationDeployment corrected = {};
-  corrected.plan = successor->plan;
-  corrected.plan.config.versionID = retry.replacementSuccessorVersionID;
-  corrected.plan.config.containerBlobSHA256 = retry.replacementSuccessorBlobSHA256;
-  corrected.state = DeploymentState::waitingToDeploy;
-  corrected.previous = successor;
-  successor->next = &corrected;
-  // The durable promotion owner resolves each link through the canonical
-  // deployment index.  Register the admitted replacement before exercising
-  // its failed receipt, while leaving the failed successor as the app head
-  // until spinApplication performs the ordinary admission handoff below.
-  brain.deployments.insert_or_assign(corrected.plan.config.deploymentID(), &corrected);
-  brain.persistSucceeds = false;
-  suite.expect(!brain.promoteRetainedStorageRecoverySuccessor(
-                   brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.front(), &corrected) &&
-                   active->next == successor && corrected.previous == successor &&
-                   brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.front().phase ==
-                     ProdigyMaterializedStatefulRecoveryRetryPhase::authorized,
-               "materialized_recovery_retry_failed_promotion_restores_exact_chain");
-  brain.persistSucceeds = true;
-  successor->state = DeploymentState::none;
-  successor->materializedStatefulRecoveryHealthFailed = false;
-  // Let Brain advance through dispatch without invoking the scheduler on
-  // this admission-only fixture's synthetic sockets. The deployment fixture
-  // separately verifies the exact launch frame and serial health handoff.
-  machines[2].memoryMB_available = 0;
-  brain.spinApplication(&corrected);
-  suite.expect(brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.front().phase ==
-                     ProdigyMaterializedStatefulRecoveryRetryPhase::storageLaunchDispatched &&
-                   brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.front().retryContainerUUID != 0 &&
-                   active->next == &corrected && corrected.previous == active && successor->previous == nullptr &&
-                   active->containers.size() == 2 && active->nDeployed() == 2 && active->nHealthy() == 0,
-               "materialized_recovery_cold_spin_reaches_durable_dispatch_without_another_event");
-  const uint128_t fixedRetryUUID = brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.front().retryContainerUUID;
-  brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.front().phase =
-      ProdigyMaterializedStatefulRecoveryRetryPhase::authorized;
-  active->next = successor;
-  successor->previous = active;
-  successor->next = &corrected;
-  corrected.previous = successor;
-  brain.recoverDeploymentsAfterNeuronState();
-  suite.expect(brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.front().phase ==
-                     ProdigyMaterializedStatefulRecoveryRetryPhase::storageLaunchDispatched &&
-                   brain.masterAuthorityRuntimeState.materializedStatefulRecoveryRetries.front().retryContainerUUID == fixedRetryUUID &&
-                   corrected.previous == active && active->containers.size() == 2 && corrected.containers.empty(),
-               "materialized_recovery_authorized_retry_reaches_same_durable_dispatch_in_one_call");
-  suite.expect(issue(retry).success,
-               "materialized_recovery_retry_exact_request_remains_idempotent_after_chain_promotion");
-  corrected.previous = nullptr;
-  brain.containers.clear();
-  brain.machines.erase(&machines[2]);
-  active->containers.clear();
-  successor->containers.clear();
-  brain.deployments.clear();
-  brain.deploymentsByApp.clear();
-  active->next = nullptr;
-  successor->previous = nullptr;
-  delete successor;
-  delete active;
-  thisBrain = savedBrain;
-}
-
-static void testOrphanedMaterializedStatefulHeadRecovery(TestSuite& suite)
-{
-  ScopedFreshRing ring = {};
-  StreamingTestBrain brain = {};
-  // Recovery re-enters the scheduler only after retirement reconciliation
-  // settles against the authoritative topology.
-  ScopedSoleBrainTopology soleBrain(brain, uint128_t(0x6311ff));
-  NoopBrainIaaS iaas = {};
-  brain.iaas = &iaas;
-  brain.weAreMaster = true;
-  brain.ignited = true;
-  // Deployment recovery runs only from a durable authority snapshot.
-  brain.masterAuthorityRuntimeStateDurable = true;
-  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
-  BrainBase *savedBrain = thisBrain;
-  thisBrain = &brain;
-
-  constexpr uint16_t applicationID = 63'113;
-  ApplicationDeployment *head = new ApplicationDeployment();
-  head->plan = makeDeploymentPlan(applicationID, 204);
-  head->plan.isStateful = true;
-  head->plan.config.type = ApplicationType::stateful;
-  head->plan.config.architecture = nametagCurrentBuildMachineArchitecture();
-  head->plan.config.containerBlobSHA256.assign("dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
-  head->plan.canaryCount = 0;
-  head->plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
-  head->plan.stateful.allowUpdateInPlace = true;
-  head->plan.stateful.clientPrefix = (uint64_t(applicationID) << 48) | (uint64_t(1) << 40);
-  head->plan.stateful.siblingPrefix = (uint64_t(applicationID) << 48) | (uint64_t(2) << 40);
-  head->plan.stateful.cousinPrefix = (uint64_t(applicationID) << 48) | (uint64_t(3) << 40);
-  head->plan.stateful.seedingPrefix = (uint64_t(applicationID) << 48) | (uint64_t(4) << 40);
-  head->plan.stateful.shardingPrefix = (uint64_t(applicationID) << 48) | (uint64_t(5) << 40);
-  head->state = DeploymentState::none;
-
-  Rack racks[3] = {};
-  Machine machines[3] = {};
-  ScopedSocketPair sockets[3] = {};
-  bool machinesReady = true;
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    racks[index].uuid = 0x631130 + index;
-    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
-    machinesReady = sockets[index].create(suite, "orphaned_materialized_head_creates_control_socket") && machinesReady;
-    Machine& machine = machines[index];
-    machine.uuid = uint128_t(0x631140 + index);
-    machine.private4 = 0x0a631140 + index;
-    machine.rack = &racks[index];
-    machine.state = MachineState::healthy;
-    machine.lifetime = MachineLifetime::owned;
-    machine.isBrain = true;
-    machine.hardware.inventoryComplete = true;
-    machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
-    machine.hardware.cpu.logicalCores = machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 8;
-    machine.hardware.memory.totalMB = machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 8192;
-    machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 4096;
-    machine.neuron.machine = &machine;
-    machine.neuron.isFixedFile = true;
-    machine.neuron.fslot = sockets[index].adoptLeftIntoFixedFileSlot();
-    machine.neuron.connected = machine.neuron.fslot >= 0;
-    machine.runtimeReady = machine.neuron.connected;
-    racks[index].machines.insert(&machine);
-    brain.machines.insert(&machine);
-    machinesReady = machine.neuron.connected && machinesReady;
-  }
-  suite.require(machinesReady, "orphaned_materialized_head_arms_three_control_streams");
-
-  const StatefulMeshRoles roles = StatefulMeshRoles::forShardGroup(head->plan.stateful, applicationID, 0);
-  ContainerView retained[2] = {};
-  for (uint32_t index = 0; index < 2; ++index)
-  {
-    retained[index].uuid = uint128_t(0x631150 + index);
-    retained[index].deploymentID = head->plan.config.deploymentID();
-    retained[index].applicationID = applicationID;
-    retained[index].machine = &machines[index];
-    retained[index].lifetime = ApplicationLifetime::base;
-    retained[index].isStateful = true;
-    retained[index].shardGroup = 0;
-    retained[index].state = ContainerState::healthy;
-    retained[index].runtimeReady = true;
-    retained[index].explicitStatefulMeshRoles = roles;
-    if (index == 0)
-    {
-      retained[index].advertisements.emplace(roles.client,
-          Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 19'113));
-      retained[index].advertisingOnPorts.insert(19'113);
-    }
-    head->containers.insert(&retained[index]);
-    head->containersByShardGroup.insert(0, &retained[index]);
-    head->countPerMachine[&machines[index]] = 1;
-    head->countPerRack[&racks[index]] = 1;
-    head->racksByShardGroup[0].insert(&racks[index]);
-    brain.containers.insert_or_assign(retained[index].uuid, &retained[index]);
-    machines[index].upsertContainerIndexEntry(retained[index].deploymentID, &retained[index]);
-  }
-  brain.deployments.insert_or_assign(head->plan.config.deploymentID(), head);
-  brain.deploymentsByApp.insert_or_assign(applicationID, head);
-  ProdigyMaterializedStatefulRecoveryOperation operation = {};
-  operation.operationID.assign("123e4567-e89b-42d3-a456-426614174012"_ctv);
-  operation.activeDeploymentID = head->plan.config.deploymentID() - 1;
-  operation.successorDeploymentID = head->plan.config.deploymentID();
-  operation.successorBlobSHA256 = head->plan.config.containerBlobSHA256;
-  operation.accepted = operation.started = true;
-  brain.masterAuthorityRuntimeState.materializedStatefulRecoveryOperations.push_back(operation);
-
-  // Each rejected shape must remain held by the accepted-operation owner;
-  // only the exact two-healthy canonical cohort below may enter the ordinary
-  // recovered scheduler.
-  head->materializedStatefulRecoveryHealthFailed = true;
-  brain.recoverDeploymentsAfterNeuronState();
-  suite.expect(head->containers.size() == 2,
-               "orphaned_materialized_head_failed_barrier_remains_held");
-  head->materializedStatefulRecoveryHealthFailed = false;
-  retained[1].advertisements.emplace(roles.client,
-      Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 19'114));
-  retained[1].advertisingOnPorts.insert(19'114);
-  brain.recoverDeploymentsAfterNeuronState();
-  suite.expect(head->containers.size() == 2,
-               "orphaned_materialized_head_duplicate_client_remains_held");
-  retained[1].advertisements.erase(roles.client);
-  retained[1].advertisingOnPorts.erase(19'114);
-  retained[1].state = ContainerState::scheduled;
-  brain.recoverDeploymentsAfterNeuronState();
-  suite.expect(head->containers.size() == 2,
-               "orphaned_materialized_head_one_healthy_remains_held");
-  retained[1].state = ContainerState::healthy;
-  head->nSuspended = 1;
-  brain.recoverDeploymentsAfterNeuronState();
-  suite.expect(head->containers.size() == 2,
-               "orphaned_materialized_head_pending_scheduler_remains_held");
-  head->nSuspended = 0;
-  ApplicationDeployment historical = {};
-  historical.next = head;
-  head->previous = &historical;
-  brain.recoverDeploymentsAfterNeuronState();
-  suite.expect(head->containers.size() == 2,
-               "orphaned_materialized_head_predecessor_remains_held");
-  head->previous = nullptr;
-  historical.next = nullptr;
-
-  ApplicationDeployment queuedSuccessor = {};
-  head->next = &queuedSuccessor;
-  queuedSuccessor.previous = head;
-  brain.recoverDeploymentsAfterNeuronState();
-  suite.expect(head->containers.size() == 2,
-               "orphaned_materialized_head_queued_successor_remains_held");
-  head->next = nullptr;
-  queuedSuccessor.previous = nullptr;
-
-  if (machinesReady)
-  {
-    brain.recoverDeploymentsAfterNeuronState();
-  }
-  ContainerView *replacement = nullptr;
-  for (ContainerView *container : head->containers)
-    if (container != &retained[0] && container != &retained[1]) replacement = container;
-  suite.expect(replacement != nullptr && head->previous == nullptr && head->nShardGroups == 1 &&
-                   head->nTarget() == 3 && head->nDeployed() == 3 && head->nHealthy() == 2 &&
-                   head->waitingOnContainers.size() == 1 && replacement->shardGroup == 0,
-               "orphaned_materialized_head_schedules_exactly_one_replacement");
-  suite.expect(replacement != nullptr && replacement->subscriptions.contains(roles.seeding),
-               "orphaned_materialized_head_replacement_uses_seeding_strategy");
-  suite.expect(head->masterForShardGroup[0] == &retained[0],
-               "orphaned_materialized_head_preserves_client_master");
-  brain.recoverDeploymentsAfterNeuronState();
-  suite.expect(head->containers.size() == 3 && head->waitingOnContainers.size() == 1,
-               "orphaned_materialized_head_repeat_recovery_does_not_double_launch");
-
-  if (replacement)
-  {
-    head->containerIsHealthy(replacement);
-    head->destructContainer(replacement);
-    head->containerDestroyed(replacement);
-  }
-  brain.containers.clear();
-  brain.deployments.clear();
-  brain.deploymentsByApp.clear();
-  for (uint32_t index = 0; index < 3; ++index)
-  {
-    racks[index].machines.erase(&machines[index]);
-    brain.machines.erase(&machines[index]);
-    brain.racks.erase(racks[index].uuid);
-  }
-  delete head;
-  thisBrain = savedBrain;
-}
-
 static void testBoundedOperatorDeploymentCancellation(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
@@ -49492,11 +49059,9 @@ int main(void)
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-recovery") == 0)
   {
-    testAsyncMaterializedRecoveryAcceptance(suite);
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
-    testAsyncRetainedStatefulRearmAcceptance(suite);
-    testMaterializedRecoveryBlockers(suite);
+    testPersistedInventoryRecoveryBlockers(suite);
     testDurableWitnessReplaysThreeRetainedMachinesAfterProjectionReload(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -49529,11 +49094,9 @@ int main(void)
     testAsyncTopologyCallers(suite);
     runAsyncAddMachinesTests(suite);
     testAsyncAddMachinesRecoveryPersistence(suite);
-    testAsyncMaterializedRecoveryAcceptance(suite);
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
-    testAsyncRetainedStatefulRearmAcceptance(suite);
-    testMaterializedRecoveryBlockers(suite);
+    testPersistedInventoryRecoveryBlockers(suite);
     testAsyncMachineRetirementJournalDurability(suite);
     testAsyncStaticRoutableRegistryPersistenceGates(suite);
     testAsyncElasticRoutablePersistenceGates(suite);
@@ -50133,16 +49696,6 @@ int main(void)
     return suite.failed == 0 ? 0 : 1;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && strcmp(only, "orphaned-materialized-head") == 0)
-  {
-    testOrphanedMaterializedStatefulHeadRecovery(suite);
-    if (createdRing)
-    {
-      Ring::shutdownForExec();
-    }
-    return suite.failed == 0 ? 0 : 1;
-  }
-  if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "operator-cancellation") == 0)
   {
     testBoundedOperatorDeploymentCancellation(suite);
@@ -50152,8 +49705,6 @@ int main(void)
   if (std::getenv("PRODIGY_TEST_OPERATOR_CANCELLATION_ONLY") != nullptr)
   {
     testBoundedOperatorDeploymentCancellation(suite);
-    testMaterializedStatefulRecoveryAdmission(suite);
-    testOrphanedMaterializedStatefulHeadRecovery(suite);
     if (createdRing)
     {
       Ring::shutdownForExec();
@@ -50450,8 +50001,6 @@ int main(void)
   runLaunchFailureTests(suite);
   testSpinApplicationRejectsMaterializedFailedPredecessor(suite);
   testBoundedOperatorDeploymentCancellation(suite);
-  testMaterializedStatefulRecoveryAdmission(suite);
-  testOrphanedMaterializedStatefulHeadRecovery(suite);
   testBrainNeuronStateUploadRestoresOnlyActiveMeshServices(suite);
   testBrainNeuronStateUploadRuntimeReadyFalseClearsStatefulTopologyBarrier(suite);
   testBrainNeuronStateUploadRequiresMatchingAssignedFragmentForMachineRuntimeReady(suite);

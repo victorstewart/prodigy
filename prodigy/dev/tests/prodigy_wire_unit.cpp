@@ -1564,6 +1564,38 @@ int main(int argc, char **argv)
     suite.expect(mothershipRejected && neuronRejected, "retired_hot_retained_handoff_topics_rejected");
   }
 
+  {
+    // Materialized stateful recovery and retained stateful re-arm left; their
+    // positional Mothership topics stay reserved and every payload is rejected.
+    // A spinContainer frame no longer carries a retained storage source.
+    static_assert(uint16_t(MothershipTopic::reserved31) == 31);
+    static_assert(uint16_t(MothershipTopic::reserved68) == 68);
+    String encoded;
+    encoded.assign("payload"_ctv);
+    String frame;
+    bool mothershipRejected = true;
+    for (MothershipTopic topic : {MothershipTopic::reserved31, MothershipTopic::reserved68})
+    {
+      frame.clear();
+      Message::construct(frame, topic, encoded);
+      Message *message = reinterpret_cast<Message *>(frame.data());
+      mothershipRejected = mothershipRejected &&
+          !ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+    }
+    frame.clear();
+    Message::construct(frame, NeuronTopic::spinContainer, uint128_t(0), String("bootstrap"_ctv));
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    const bool plainSpinAccepted =
+        ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    frame.clear();
+    Message::construct(frame, NeuronTopic::spinContainer, uint128_t(0), String("bootstrap"_ctv), String("source"_ctv));
+    message = reinterpret_cast<Message *>(frame.data());
+    const bool retainedSourceRejected =
+        !ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    suite.expect(mothershipRejected && plainSpinAccepted && retainedSourceRejected,
+                 "retired_materialized_recovery_and_retained_rearm_topics_rejected");
+  }
+
 
   {
     // Cross-cluster stateless admission and paired source retirement left;

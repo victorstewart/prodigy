@@ -1684,8 +1684,6 @@ private:
     bool waitingForMachineIdentity = false;
     bool persistenceInFlight = false;
     bool repersistAfterIdentityRebind = false;
-    bool retainedStorageRecoveryLaunch = false;
-    String retainedSourceBootstrap = {};
     uint64_t deploymentID = 0;
     uint64_t authorityEpoch = 0;
   };
@@ -1959,9 +1957,7 @@ private:
           retry.containerUUID,
           retry.replaceContainerUUID,
           std::move(retry.bootstrap),
-          std::move(retry.launchPlan),
-          retry.retainedStorageRecoveryLaunch,
-          std::move(retry.retainedSourceBootstrap));
+          std::move(retry.launchPlan));
     }
     armDurableContainerLaunchPersistenceContinuation();
   }
@@ -4088,8 +4084,6 @@ private:
         return false;
       }
     }
-    materializedStatefulRecoveryOwnsTransition = false;
-    materializedStatefulRecoveryHealthFailed = false;
     state = DeploymentState::running;
     stateChangedAtMs = Time::now<TimeResolution::ms>();
     if (plan.config.type == ApplicationType::task)
@@ -4128,12 +4122,6 @@ private:
 
   void consumeSchedulingExecution(void)
   {
-    // Every continuation source, including duplicate health and equivalent
-    // waiter reconciliation, must respect a failed recovery health barrier.
-    if (materializedStatefulRecoveryOwnsTransition && materializedStatefulRecoveryHealthFailed)
-    {
-      return;
-    }
     CoroutineStack *execution = schedulingStack.execution;
     if (execution == nullptr)
     {
@@ -4206,25 +4194,6 @@ private:
   {
     if (auto it = waitingOnContainers.find(container); it != waitingOnContainers.end())
     {
-      if (materializedStatefulRecoveryOwnsTransition &&
-          it->second == ContainerState::healthy &&
-          (container->state == ContainerState::destroying ||
-           container->state == ContainerState::destroyed))
-      {
-        // A dead replacement cannot authorize taking down another predecessor.
-        // Remove the pointer before destruction, but leave the scheduler paused.
-        materializedStatefulRecoveryHealthFailed = true;
-        waitingOnContainers.erase(it);
-        return;
-      }
-      if (materializedStatefulRecoveryHealthFailed)
-      {
-        if (container->state == ContainerState::destroyed)
-        {
-          waitingOnContainers.erase(it);
-        }
-        return;
-      }
       if (it->second == ContainerState::healthy &&
           (container->state == ContainerState::destroying || container->state == ContainerState::destroyed) &&
           container->deploymentID == plan.config.deploymentID() &&
@@ -4450,8 +4419,7 @@ public:
         nShardGroups != 0 || previous != nullptr || next != nullptr ||
         statefulWorkerTopologyUpgradePending ||
         statefulWorkerTopologyUpgradePhase != StatefulWorkerTopologyUpgradePhase::none ||
-        statefulDeferredScaleIntentPending() || materializedStatefulRecoveryOwnsTransition ||
-        hasRetainedStorageRecoverySource)
+        statefulDeferredScaleIntentPending())
     {
       return 0;
     }
@@ -6368,9 +6336,7 @@ private:
       uint128_t containerUUID,
       uint128_t replaceContainerUUID,
       String bootstrap,
-      ContainerPlan launchPlan,
-      bool retainedStorageRecoveryLaunch,
-      String retainedSourceBootstrap = {})
+      ContainerPlan launchPlan)
   {
     // The Neuron can keep a launched process alive across a Brain restart.
     // Do not make that process the only copy of its launch identity: persist
@@ -6393,8 +6359,6 @@ private:
         .replaceContainerUUID = replaceContainerUUID,
         .bootstrap = std::move(bootstrap),
         .launchPlan = std::move(launchPlan),
-        .retainedStorageRecoveryLaunch = retainedStorageRecoveryLaunch,
-        .retainedSourceBootstrap = std::move(retainedSourceBootstrap),
         .deploymentID = deploymentID,
         .authorityEpoch = authorityEpoch};
 
@@ -6528,15 +6492,7 @@ private:
           }
           brain->replicateContainerRuntimeStateToFollowers(container);
           prodigyTraceContainerStage("brain-launch-dispatch", deferred.deploymentID, deferred.containerUUID);
-          if (deferred.retainedStorageRecoveryLaunch)
-          {
-            queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID,
-                      deferred.bootstrap, deferred.retainedSourceBootstrap);
-          }
-          else
-          {
-            queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
-          }
+          queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
           brain->requestContainerLaunchConfirmation(container);
         });
   }
@@ -10022,9 +9978,6 @@ public:
   // A durable operator cancellation, not normal roll-forward, owns unlinking
   // this deployment and starting its specifically named successor.
   bool operatorCancellationOwnsTransition = false;
-  // Restored by Brain from the durable, version-scoped recovery acceptance.
-  bool materializedStatefulRecoveryOwnsTransition = false;
-  bool materializedStatefulRecoveryHealthFailed = false;
   // Routine stateful version change bookkeeping: each predecessor retires
   // behind the exact constructive successor launched for it.
   bytell_hash_map<uint128_t, uint128_t> routineStatefulRetirementSuccessors;
@@ -10112,12 +10065,6 @@ public:
   // Bounds every wait for a Neuron outcome; see inPlaceUpdateOutcomeDeadlineExpired.
   TimeoutPacket inPlaceUpdateOutcomeTimer;
   static inline int64_t inPlaceUpdateOutcomeDeadlineOverrideMs = 0;
-  // This is transient dispatch state reconstructed from Brain's durable retry
-  // record.  It is consumed by exactly one construct and never serialized in
-  // a DeploymentPlan.
-  bool hasRetainedStorageRecoverySource = false;
-  uint128_t retainedStorageRecoveryContainerUUID = 0;
-  RetainedContainerStorageSource retainedStorageRecoverySource;
 
   bytell_hash_map<uint32_t, ContainerView *> masterForShardGroup; // only for stateful + !allMasters
 
@@ -12140,36 +12087,12 @@ public:
 
             String buffer;
             BitseryEngine::serialize(buffer, bootstrap);
-            const bool retainedStorageRecoveryLaunch =
-                hasRetainedStorageRecoverySource &&
-                retainedStorageRecoveryContainerUUID == container->uuid &&
-                replacingContainer == nullptr;
-            if (retainedStorageRecoveryLaunch)
-            {
-              // The established spinContainer wire remains unchanged for all
-              // ordinary launches.  The recovery owner appends one bounded
-              // descriptor; Neuron derives its own canonical paths.
-              String retainedSourceBuffer = {};
-              BitseryEngine::serialize(retainedSourceBuffer, retainedStorageRecoverySource);
-              queueDurableContainerSpin(
-                  machine,
-                  container->uuid,
-                  retainedStorageRecoverySource.sourceContainerUUID,
-                  std::move(buffer),
-                  bootstrap.plan,
-                  true,
-                  std::move(retainedSourceBuffer));
-            }
-            else
-            {
-              queueDurableContainerSpin(
-                  machine,
-                  container->uuid,
-                  replaceContainerUUID,
-                  std::move(buffer),
-                  bootstrap.plan,
-                  false);
-            }
+            queueDurableContainerSpin(
+                machine,
+                container->uuid,
+                replaceContainerUUID,
+                std::move(buffer),
+                bootstrap.plan);
 
             if (state == DeploymentState::failed)
             {
@@ -12537,9 +12460,7 @@ public:
     if (state == DeploymentState::deploying)
     {
       if (plan.config.type != ApplicationType::task &&
-          (nDeployed() < nTarget() ||
-           (materializedStatefulRecoveryOwnsTransition &&
-            (materializedStatefulRecoveryHealthFailed || nHealthy() < nTarget()))))
+          nDeployed() < nTarget())
       {
         co_return;
       }
@@ -12562,9 +12483,8 @@ public:
     }
   }
 
-  // A routine stateful version change follows its plan.  Qualified retained
-  // storage recovery, a worker-topology upgrade and an operator
-  // cancellation own their own durable handoff
+  // A routine stateful version change follows its plan.  A worker-topology
+  // upgrade and an operator cancellation own their own durable handoff
   // protocols and remain the preferred paths when they apply; they are not
   // routine and identify themselves below.  Every other same-application
   // version change of a live stateful predecessor is routine:
@@ -12593,7 +12513,6 @@ public:
     return plan.isStateful && previous != nullptr && previous->plan.isStateful &&
         plan.config.applicationID == previous->plan.config.applicationID &&
         plan.config.versionID != previous->plan.config.versionID &&
-        !materializedStatefulRecoveryOwnsTransition && !hasRetainedStorageRecoverySource &&
         !statefulWorkerTopologyUpgradePending && !previous->statefulWorkerTopologyUpgradePending &&
         !operatorCancellationOwnsTransition && !previous->operatorCancellationOwnsTransition;
   }
@@ -13495,26 +13414,6 @@ public:
       return nFitOnMachine(this, machine, 1, credited);
     };
 
-    if (materializedStatefulRecoveryOwnsTransition)
-    {
-      if (materializedStatefulRecoveryHealthFailed || previous == nullptr)
-      {
-        co_return;
-      }
-      // Recovery is allowed only through the retained-storage in-place owner.
-      // Capacity or control loss must not fall through to destructive relocation.
-      for (ContainerView *container : previous->containers)
-      {
-        MachineResourcesDelta credited;
-        if (container == nullptr || container->machine == nullptr ||
-            BrainBase::neuronControlStreamActive(container->machine) == false ||
-            replacementFit(container, MachineResourcesDelta {}, credited) == 0)
-        {
-          co_return;
-        }
-      }
-    }
-
     // A routine plan that permits only in-place replacement must be able to
     // update every live member in place. Otherwise the generic placer below
     // would pair a destroy-first relocation with an empty successor.
@@ -13526,7 +13425,7 @@ public:
         MachineResourcesDelta credited;
         if (container->machine == nullptr ||
             BrainBase::neuronControlStreamActive(container->machine) == false ||
-            (materializedStatefulRecoveryOwnsTransition == false && statefulMemberCanUpdateInPlace(container) == false) ||
+            statefulMemberCanUpdateInPlace(container) == false ||
             replacementFit(container, MachineResourcesDelta {}, credited) == 0)
         {
           String refusal = {};
@@ -13619,99 +13518,64 @@ public:
       {
         if (plan.stateful.allowUpdateInPlace) // even if moveConstructively were true, this would override that for any that can be done in place
         {
-          // Planning changes container state, so select the unhealthy cohort
-          // first and erase it before selecting healthy predecessors. Execution
-          // still uses the existing serial update-in-place health wait.
-          const uint32_t passes = materializedStatefulRecoveryOwnsTransition ? 2 : 1;
-          for (uint32_t pass = 0; pass < passes; ++pass)
+          for (auto it = containersToDestroy.begin(); it != containersToDestroy.end();)
           {
-            for (auto it = containersToDestroy.begin(); it != containersToDestroy.end();)
-            {
-              ContainerView *container = *it;
-              if (materializedStatefulRecoveryOwnsTransition &&
-                  (container->state == ContainerState::healthy) != (pass == 1))
-              {
-                ++it;
-                continue;
-              }
+            ContainerView *container = *it;
 
-              Machine *machine = container->machine;
-              const bool controlActive = BrainBase::neuronControlStreamActive(machine);
-              MachineResourcesDelta credited;
-              const uint32_t fit = controlActive ? replacementFit(container, deltasByMachine[machine], credited) : 0;
+            Machine *machine = container->machine;
+            const bool controlActive = BrainBase::neuronControlStreamActive(machine);
+            MachineResourcesDelta credited;
+            const uint32_t fit = controlActive ? replacementFit(container, deltasByMachine[machine], credited) : 0;
 #if PRODIGY_DEBUG
-              PRODIGY_DEBUG_LOG("stateful inplace candidate deploymentID=%llu head=%llu previous=%llu oldContainer=%llu host=%u controlActive=%d runtimeReady=%d nFit=%u\n",
-                                (unsigned long long)plan.config.deploymentID(),
-                                (unsigned long long)plan.config.deploymentID(),
-                                (unsigned long long)(previous ? previous->plan.config.deploymentID() : 0),
-                                (unsigned long long)container->uuid,
-                                machine ? unsigned(machine->private4) : 0u,
-                                int(controlActive), machine ? int(machine->runtimeReady) : 0, unsigned(fit));
+            PRODIGY_DEBUG_LOG("stateful inplace candidate deploymentID=%llu head=%llu previous=%llu oldContainer=%llu host=%u controlActive=%d runtimeReady=%d nFit=%u\n",
+                              (unsigned long long)plan.config.deploymentID(),
+                              (unsigned long long)plan.config.deploymentID(),
+                              (unsigned long long)(previous ? previous->plan.config.deploymentID() : 0),
+                              (unsigned long long)container->uuid,
+                              machine ? unsigned(machine->private4) : 0u,
+                              int(controlActive), machine ? int(machine->runtimeReady) : 0, unsigned(fit));
 #endif
-              if (controlActive == false)
-              {
-                it++;
-                continue;
-              }
-
-              // Retained-storage recovery replaces its members on their
-              // machines.  Every other in-place update keeps the member's
-              // own container; a member whose container would have to change
-              // is not updated in place.
-              const bool sameContainer = materializedStatefulRecoveryOwnsTransition == false;
-              if (sameContainer && statefulMemberCanUpdateInPlace(container) == false)
-              {
-                it++;
-                continue;
-              }
-
-              if (fit > 0)
-              {
-                MachineResourcesDelta& deltas = deltasByMachine[machine];
-                if (sameContainer)
-                {
-                  // The member keeps its GPU devices: credit only the
-                  // predecessor's scalar reservation.
-                  prodigyApplyPlannedMachineScalarDelta(deltas, previous->plan.config, -1);
-                }
-                else
-                {
-                  deltas = std::move(credited);
-                }
-
-                if (onlyMeasure)
-                {
-                  logInitialMachineResources(machine);
-                }
-                // these may temporarily go negative but it doesn't matter
-                prodigyDebitMachineScalarResources(machine, plan.config, 1);
-
-                nDeployedBase += 1;
-
-                // we don't need to change countPerMachine, countPerRack or racksByShardGroup because they remain the same with an in-place update
-
-                shardsForCreation.erase(std::find(shardsForCreation.begin(), shardsForCreation.end(), container->shardGroup));
-
-                if (sameContainer)
-                {
-                  scheduleStatefulUpdateInPlace(container, true);
-                }
-                else
-                {
-                  Vector<uint32_t> assignedGPUMemoryMBs = {};
-                  Vector<AssignedGPUDevice> assignedGPUDevices = {};
-                  bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, nullptr, &deltas, plan.config, assignedGPUMemoryMBs, assignedGPUDevices);
-                  assert(assignedGPUs && "stateful replacement on its machine must reserve GPUs");
-                  scheduleStatefulReplaceOnMachine(container, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
-                }
-
-                it = containersToDestroy.erase(it);
-
-                continue;
-              }
-
+            if (controlActive == false)
+            {
               it++;
+              continue;
             }
+
+            // An in-place update keeps the member's own container; a member
+            // whose container would have to change is not updated in place.
+            if (statefulMemberCanUpdateInPlace(container) == false)
+            {
+              it++;
+              continue;
+            }
+
+            if (fit > 0)
+            {
+              // The member keeps its GPU devices: credit only the
+              // predecessor's scalar reservation.
+              prodigyApplyPlannedMachineScalarDelta(deltasByMachine[machine], previous->plan.config, -1);
+
+              if (onlyMeasure)
+              {
+                logInitialMachineResources(machine);
+              }
+              // these may temporarily go negative but it doesn't matter
+              prodigyDebitMachineScalarResources(machine, plan.config, 1);
+
+              nDeployedBase += 1;
+
+              // we don't need to change countPerMachine, countPerRack or racksByShardGroup because they remain the same with an in-place update
+
+              shardsForCreation.erase(std::find(shardsForCreation.begin(), shardsForCreation.end(), container->shardGroup));
+
+              scheduleStatefulUpdateInPlace(container, true);
+
+              it = containersToDestroy.erase(it);
+
+              continue;
+            }
+
+            it++;
           }
         }
       }
@@ -14367,56 +14231,6 @@ public:
     return true;
   }
 
-  // A failed health barrier may retain planner-only views for replacements
-  // which were never sent to a Neuron.  They reserve accounting but own no
-  // process or storage, so discard them only as a single all-planned cohort.
-  bool canDiscardUnlaunchedMaterializedRecoveryViews(void) const
-  {
-    if (state != DeploymentState::failed || materializedStatefulRecoveryHealthFailed == false ||
-        !schedulingExecutionQuiescent()) return false;
-    for (ContainerView *container : containers)
-    {
-      if (container == nullptr || container->machine == nullptr || container->state != ContainerState::planned ||
-          container->deploymentID != plan.config.deploymentID() ||
-          container->fragment != 0 || !container->whiteholes.empty() ||
-          thisBrain->containers.find(container->uuid) == thisBrain->containers.end() ||
-          thisBrain->containers.find(container->uuid)->second != container)
-      {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  bool retainedRecoveryFailedHeadCanBeReplaced(void) const
-  {
-    // A cold restart reconstructs an empty plan as NONE; the durable accepted
-    // recovery and authenticated retained-storage receipt remain its authority.
-    return canDiscardUnlaunchedMaterializedRecoveryViews() ||
-           ((state == DeploymentState::none || state == DeploymentState::waitingToDeploy) &&
-            lifecycleIsUnmaterialized());
-  }
-
-  bool discardUnlaunchedMaterializedRecoveryViews(void)
-  {
-    if (canDiscardUnlaunchedMaterializedRecoveryViews() == false)
-    {
-      return false;
-    }
-    Vector<ContainerView *> discarded = {};
-    for (ContainerView *container : containers) discarded.push_back(container);
-    for (ContainerView *container : discarded)
-    {
-      releaseContainerPlacementCounts(container);
-      // These existing owners release scalar/GPU reservations, shard indexes,
-      // and the canonical view. No kill is sent for a planner-only container.
-      destructContainer(container);
-      containerDestroyed(container);
-    }
-    rebuildRecoveredContainerCounts();
-    return true;
-  }
-
   bool beginStatefulReseedMember(ContainerView *stale, uint128_t reservedUUID, const ProdigyAllMastersSeedBootstrap& binding)
   {
     if (!stale || stale->uuid != binding.qualificationRunUUID || !containers.contains(stale) ||
@@ -14472,273 +14286,6 @@ public:
     queueSend(machine, NeuronTopic::killContainer, staleUUID);
     waitingOnContainers.insert_or_assign(stale, ContainerState::destroyed);
     return true;
-  }
-
-  // Start exactly the missing retained-storage replica.  The caller has
-  // already durably allocated retryUUID and verified the source Machine.
-  // No predecessor work is considered here; normal recovery resumes only
-  // after this container becomes healthy.
-  bool beginRetainedStorageRecoverySlot(Machine *machine, uint128_t retryUUID,
-                                        const RetainedContainerStorageSource& source)
-  {
-    if (machine == nullptr || retryUUID == 0 || thisBrain == nullptr || thisBrain->containers.contains(retryUUID) || source.machineUUID != machine->uuid ||
-        source.sourceContainerUUID == 0 || source.failedSuccessorContainerUUID == 0 ||
-        source.sourceDevice == 0 || source.sourceInode == 0 || source.sourcePID == 0 ||
-        source.captureSHA256.size() == 0 || previous == nullptr || containers.empty() == false ||
-        state != DeploymentState::waitingToDeploy || plan.isStateful == false || nShardGroups > 1 ||
-        previous->nShardGroups != 1 ||
-        previous->containers.size() != 2 || BrainBase::neuronControlStreamActive(machine) == false ||
-        machine->runtimeReady == false || nFitOnMachine(this, machine, 1) == 0)
-    {
-      return false;
-    }
-    nShardGroups = 1;
-    calculateTargets();
-    if (nTarget() != 3) return false;
-    ContainerView *container = constructOnMachine(machine, ApplicationLifetime::base, {}, {}, retryUUID);
-    if (container == nullptr) return false;
-    container->shardGroup = 0;
-    containersByShardGroup.insert(0, container);
-    nDeployedBase = 1;
-    countPerMachine[machine] += 1;
-    countPerRack[machine->rack] += 1;
-    racksByShardGroup[0].insert(machine->rack);
-    prodigyDebitMachineScalarResources(machine, plan.config, 1);
-    hasRetainedStorageRecoverySource = true;
-    retainedStorageRecoveryContainerUUID = retryUUID;
-    retainedStorageRecoverySource = source;
-    materializedStatefulRecoveryOwnsTransition = true;
-    state = DeploymentState::deploying;
-    stateChangedAtMs = Time::now<TimeResolution::ms>();
-    toSchedule.push_back(planStatefulConstruction(machine, container, DataStrategy::seeding));
-    schedule(nullptr);
-    return true;
-  }
-
-  void resumeMaterializedStatefulRecovery(void)
-  {
-    if (materializedStatefulRecoveryOwnsTransition == false ||
-        materializedStatefulRecoveryHealthFailed || previous == nullptr ||
-        plan.isStateful == false || previous->plan.isStateful == false ||
-        previous->previous != nullptr || previous->next != this || next != nullptr ||
-        (state != DeploymentState::none && state != DeploymentState::waitingToDeploy &&
-         state != DeploymentState::deploying) ||
-        waitingOnCompactions || canaryStack != nullptr || currentlyExecutingWork != nullptr ||
-        schedulingStack.execution != nullptr || retiredSchedulingExecution != nullptr ||
-        consumingSchedulingExecution || schedulingStack.waiters.empty() == false ||
-        toSchedule.empty() == false || waitingOnContainers.empty() == false || nSuspended != 0 ||
-        previous->waitingOnCompactions || previous->canaryStack != nullptr ||
-        previous->currentlyExecutingWork != nullptr || previous->schedulingStack.execution != nullptr ||
-        previous->retiredSchedulingExecution != nullptr || previous->consumingSchedulingExecution ||
-        previous->schedulingStack.waiters.empty() == false || previous->toSchedule.empty() == false ||
-        previous->waitingOnContainers.empty() == false || previous->nSuspended != 0)
-    {
-      return;
-    }
-
-    // A partial handoff may resume only once every already-started replacement
-    // is healthy. Missing, dying, or overlapping runtime owners stay held.
-    if (containers.size() + previous->containers.size() != 3)
-    {
-      return;
-    }
-    for (ApplicationDeployment *owner : {previous, this})
-    {
-      for (ContainerView *container : owner->containers)
-      {
-        if (container == nullptr || container->machine == nullptr ||
-            container->deploymentID != owner->plan.config.deploymentID() ||
-            container->isStateful == false || container->shardGroup != 0 ||
-            container->lifetime != ApplicationLifetime::base || container->plannedWork != nullptr ||
-            (container->state != ContainerState::healthy &&
-             (owner == this || (container->state != ContainerState::scheduled &&
-                                container->state != ContainerState::crashedRestarting))))
-        {
-          return;
-        }
-      }
-    }
-    previous->rebuildRecoveredContainerCounts();
-    previous->calculateTargets();
-    rebuildRecoveredContainerCounts();
-    calculateTargets();
-
-    if (containers.empty())
-    {
-      // Persisted queued plans can be reconstructed as NONE. The durable
-      // acceptance identifies this exact unmaterialized successor.
-      state = DeploymentState::waitingToDeploy;
-      if (previous->recoveredMaterializedStatefulRollForwardIsSafe())
-      {
-        previous->rollForward();
-      }
-      else if (previous->state == DeploymentState::none &&
-               previous->nHealthy() == previous->nTarget())
-      {
-        previous->recoverAfterReboot();
-      }
-      return;
-    }
-
-    previous->beginDecommissioningForRollForward();
-    // Reuse normal inventory reconstruction and scheduling. Its recovery flag
-    // forbids relocating retained storage or moving beyond unhealthy replicas.
-    recoverAfterReboot();
-  }
-
-  // A restored deployment chain can retain one older, already-empty NONE
-  // record ahead of the active materialized cohort.  It owns neither process
-  // nor scheduler state and is detached by Brain only after the recovery
-  // operation is durable; accepting any materialized ancestor would orphan a
-  // container owner when the active cohort is later culled.
-  bool materializedStatefulRecoveryHistoricalPredecessorIsEmpty(void) const
-  {
-    return previous == nullptr ||
-           (previous->previous == nullptr && previous->next == this &&
-            previous->state == DeploymentState::none &&
-            previous->plan.config.applicationID == plan.config.applicationID &&
-            previous->lifecycleIsUnmaterialized());
-  }
-
-  // Call only from the durable recovery-acceptance continuation.  Brain owns
-  // erasing, culling, and deleting the returned historical record so the
-  // unlink cannot outrun its replicated durable operation.
-  ApplicationDeployment *detachMaterializedStatefulRecoveryHistoricalPredecessor(void)
-  {
-    if (previous == nullptr)
-    {
-      return nullptr;
-    }
-    if (materializedStatefulRecoveryHistoricalPredecessorIsEmpty() == false)
-    {
-      return nullptr;
-    }
-    ApplicationDeployment *historical = previous;
-    previous = nullptr;
-    historical->next = nullptr;
-    return historical;
-  }
-
-  // Shared structural guard for the only retained-storage recovery path.
-  // It deliberately excludes mutable scheduler state; the two callers below
-  // own their distinct NONE and sole-initial-health-wait lifecycle barriers.
-  bool materializedStatefulRecoveryCohortAndSuccessorAreCompatible(void)
-  {
-    if (plan.isStateful == false || plan.config.type != ApplicationType::stateful ||
-        materializedStatefulRecoveryHistoricalPredecessorIsEmpty() == false || next == nullptr || nShardGroups != 1 ||
-        nTarget() != 3 || nDeployed() != nTarget() || containers.size() != nTarget() ||
-        nHealthy() >= nTarget())
-    {
-      return false;
-    }
-    if (next->previous != this || next->next != nullptr ||
-        prodigyMaterializedStatefulRecoveryPlansAreCompatible(plan, next->plan) == false ||
-        next->state != DeploymentState::waitingToDeploy || next->lifecycleIsUnmaterialized() == false)
-    {
-      return false;
-    }
-
-    uint32_t healthy = 0;
-    bytell_hash_set<Machine *> sourceMachines;
-    for (ContainerView *container : containers)
-    {
-      if (container == nullptr || container->machine == nullptr ||
-          container->deploymentID != plan.config.deploymentID() || container->isStateful == false ||
-          container->shardGroup != 0 || container->lifetime != ApplicationLifetime::base ||
-          container->plannedWork != nullptr ||
-          (container->state != ContainerState::healthy && container->state != ContainerState::scheduled &&
-           container->state != ContainerState::crashedRestarting) ||
-          BrainBase::neuronControlStreamActive(container->machine) == false ||
-          sourceMachines.insert(container->machine).second == false ||
-          nFitOnMachine(next, container->machine, 1) == 0)
-      {
-        return false;
-      }
-      healthy += container->state == ContainerState::healthy;
-    }
-    if (healthy != nHealthy()) return false;
-
-    for (Machine *machine : thisBrain->machines)
-    {
-      if (machine == nullptr) continue;
-      for (const Machine::Claim& claim : machine->claims)
-      {
-        if (claim.ticket != nullptr &&
-            (claim.ticket->deployment == this || claim.ticket->deployment == next))
-        {
-          return false;
-        }
-      }
-    }
-    return true;
-  }
-
-  // A recovered initial stateful deployment can retain the normal scheduler's
-  // sole health wait even though every concrete storage owner is materialized.
-  bool materializedStatefulInitialHealthWaitCanPark(void)
-  {
-    if (state != DeploymentState::deploying || waitingOnCompactions || canaryStack != nullptr ||
-        currentlyExecutingWork != nullptr || schedulingStack.execution == nullptr ||
-        retiredSchedulingExecution != nullptr || consumingSchedulingExecution ||
-        schedulingStack.waiters.empty() == false || toSchedule.empty() == false || nSuspended != 1 ||
-        materializedStatefulRecoveryCohortAndSuccessorAreCompatible() == false ||
-        waitingOnContainers.size() != (nTarget() - nHealthy()))
-    {
-      return false;
-    }
-    for (ContainerView *container : containers)
-    {
-      const auto wait = waitingOnContainers.find(container);
-      if (container->state == ContainerState::healthy)
-      {
-        if (wait != waitingOnContainers.end()) return false;
-      }
-      else if (wait == waitingOnContainers.end() || wait->second != ContainerState::healthy)
-      {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  // Call only after durable acceptance. State changes before the original
-  // scheduler is consumed so its normal tail cannot mark an unhealthy cohort
-  // running or release its retained container owners.
-  void parkMaterializedStatefulInitialHealthWait(void)
-  {
-    assert(materializedStatefulInitialHealthWaitCanPark());
-    state = DeploymentState::none;
-    stateChangedAtMs = Time::now<TimeResolution::ms>();
-    waitingOnContainers.clear();
-
-    // The scheduler tail treats any next pointer as a decommissioning request.
-    // This sole health wait has no queued work, waiters, or active work, so its
-    // consume is synchronous and no chain observer can run before restoration.
-    // Hide the already validated successor only while it retires, then restore
-    // the exact retained handoff chain.
-    ApplicationDeployment *successor = next;
-    next = nullptr;
-    consumeSchedulingExecution();
-    next = successor;
-
-    assert(schedulingStack.execution == nullptr && retiredSchedulingExecution == nullptr &&
-           consumingSchedulingExecution == false && schedulingStack.waiters.empty() &&
-           waitingOnContainers.empty() && toSchedule.empty() && nSuspended == 0 &&
-           state == DeploymentState::none && next == successor && successor != nullptr &&
-           successor->previous == this && containers.size() == nTarget());
-  }
-
-  bool recoveredMaterializedStatefulRollForwardIsSafe(void)
-  {
-    if (state != DeploymentState::none || waitingOnCompactions || canaryStack != nullptr ||
-        currentlyExecutingWork != nullptr || schedulingStack.execution != nullptr ||
-        retiredSchedulingExecution != nullptr || consumingSchedulingExecution ||
-        schedulingStack.waiters.empty() == false || toSchedule.empty() == false ||
-        waitingOnContainers.empty() == false || nSuspended != 0)
-    {
-      return false;
-    }
-    return materializedStatefulRecoveryCohortAndSuccessorAreCompatible();
   }
 
   void rollForward(void)

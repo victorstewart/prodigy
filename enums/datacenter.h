@@ -49,7 +49,9 @@ enum class MothershipTopic : uint16_t {
   // Version-scoped recovery for a non-serving stateless rollout head.  Keep
   // this appended: MothershipTopic is a wire enum.
   cancelDeployment,
-  recoverMaterializedStatefulDeployment,
+  // 31 carried the retired materialized stateful recovery. The slot stays
+  // reserved (never reuse or renumber); Brain ingress rejects it.
+  reserved31,
   credentialExpiryNotices,
   // Versioned separately from ClusterStatusReport so old fixed-order report
   // decoders fail closed instead of accepting shifted fields.
@@ -115,10 +117,9 @@ enum class MothershipTopic : uint16_t {
   // 67 carried the retired cross-cluster gateway path fault. The slot stays
   // reserved (never reuse or renumber); Brain ingress rejects it.
   reserved67,
-  // Durable target restoration for one exact retained stateful deployment.
-  // Appended so older Brains reject it instead of decoding another lifecycle
-  // payload. Request and response use one shared proof type on this topic.
-  rearmRetainedStatefulDeployment,
+  // 68 carried the retired retained stateful re-arm. The slot stays reserved
+  // (never reuse or renumber); Brain ingress rejects it.
+  reserved68,
   // Read-only inspection and narrowly fenced retirement of a dormant local
   // bundle recovery witness. Appended so older Brains fail closed.
   repairLocalBundleRecoveryWitness,
@@ -206,8 +207,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "pullContainerLogs";
     case MothershipTopic::cancelDeployment:
       return "cancelDeployment";
-    case MothershipTopic::recoverMaterializedStatefulDeployment:
-      return "recoverMaterializedStatefulDeployment";
+    case MothershipTopic::reserved31:
+      return "reserved31";
     case MothershipTopic::credentialExpiryNotices:
       return "credentialExpiryNotices";
     case MothershipTopic::pullUpgradeAdmissionReport:
@@ -284,8 +285,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "statefulStoreProofRecovery";
     case MothershipTopic::reserved67:
       return "reserved67";
-    case MothershipTopic::rearmRetainedStatefulDeployment:
-      return "rearmRetainedStatefulDeployment";
+    case MothershipTopic::reserved68:
+      return "reserved68";
     case MothershipTopic::repairLocalBundleRecoveryWitness:
       return "repairLocalBundleRecoveryWitness";
     case MothershipTopic::reserved70:
