@@ -40,6 +40,33 @@ __attribute__((__always_inline__)) static inline bool containerWhiteholePublicEg
   return whitehole_binding_lookup(ip6h->nexthdr, true, ip6h->saddr.s6_addr, l4.source, &binding);
 }
 
+// A container may source IPv6 only from its own container address or from an
+// exact whitehole tuple bound to it. Callers exempt authenticated wormhole
+// replies, whose source the reply rewrite already set. A whitehole address can
+// be the machine's own public address (hostPublicAddress), and the host stack
+// owns every port of it that no whitehole binds. A packet from such an address
+// and an unbound port has no eligible mapping: its reply would reach the host
+// stack, never this container, so it must not leave.
+__attribute__((__always_inline__)) static inline bool containerIPv6SourceAuthorized(struct ipv6hdr *ip6h, void *data_end)
+{
+  if ((void *)(ip6h + 1) > data_end)
+  {
+    return false;
+  }
+  if (containerNetworkAddressMatches(ip6h->saddr.s6_addr))
+  {
+    return true;
+  }
+  struct switchboard_l4_ports l4 = {};
+  if ((ip6h->nexthdr != IPPROTO_TCP && ip6h->nexthdr != IPPROTO_UDP) ||
+      switchboard_parse_l4_ports((void *)(ip6h + 1), data_end, ip6h->nexthdr, 0, &l4) == false)
+  {
+    return false;
+  }
+  struct switchboard_whitehole_binding binding = {};
+  return whitehole_binding_lookup(ip6h->nexthdr, true, ip6h->saddr.s6_addr, l4.source, &binding);
+}
+
 __attribute__((__always_inline__)) static inline bool containerDeclaredInternalEgressIPv6(struct ipv6hdr *ip6h, void *data_end)
 {
   if (containerNetworkAddressMatches(ip6h->saddr.s6_addr) == false ||

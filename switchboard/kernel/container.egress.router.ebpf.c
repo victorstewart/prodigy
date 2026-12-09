@@ -116,6 +116,14 @@ int ct_egress(struct __sk_buff *skb)
     l3_data = (void *)(eth + 1);
   }
 
+  // Fail closed on an IPv6 source this container does not own: neither its
+  // container address nor a whitehole tuple bound to it.
+  if (protocol == BE_ETH_P_IPV6 && wormholeReply == SWITCHBOARD_WORMHOLE_REPLY_NONE &&
+      containerIPv6SourceAuthorized((struct ipv6hdr *)l3_data, data_end) == false)
+  {
+    return NETKIT_DROP;
+  }
+
   // The container/netkit MTU protects private overlay delivery.  Public
   // Wormhole replies have a narrower route-specific contract: they may leave
   // the private jumbo path only after exact flow authentication, and must fit

@@ -3485,16 +3485,24 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   egress.close();
 }
 
-// A cluster task container with no whitehole and no declared network access
-// dials an application's routable wormhole address from its private ULA. The
-// portal's selected server lives on another machine. Drive every Switchboard
-// hook the request and its reply cross, each machine with its own programs and
-// maps: client egress and host ingress on the client machine (m4), host
-// ingress plus server ingress and egress on the server machine (m1).
-static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8_t proto)
+// A cluster task container dials an application's routable wormhole address.
+// The portal's selected server lives on another machine. Drive every
+// Switchboard hook the request and its reply cross, each machine with its own
+// programs and maps: client egress and host ingress on the client machine (m4),
+// host ingress plus server ingress and egress on the server machine (m1).
+//
+// Without whiteholeClient the client has no whitehole and no declared network
+// access and dials from its private ULA; the reply returns over the private
+// overlay. With whiteholeClient the client dials from its whitehole tuple,
+// whose address is also the client machine's own public bond0 address (the
+// hostPublicAddress whitehole). The server's reply then leaves m1 as plain
+// IPv6 to that public address, and m4's host ingress must steer it into the
+// client container by its exact whitehole binding and learned reply flow.
+static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t proto, bool whiteholeClient)
 {
   char label[128] = {};
-  std::snprintf(label, sizeof(label), "switchboard_remote_wormhole_private_client_%s",
+  std::snprintf(label, sizeof(label), "switchboard_remote_wormhole_%s_client_%s",
+                whiteholeClient ? "whitehole" : "private",
                 proto == IPPROTO_TCP ? "tcp" : "udp");
   auto expectNamed = [&](bool condition, const char *suffix) -> void {
     char name[256] = {};
@@ -3543,16 +3551,30 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
   expectNamed(serverIngressLoaded && serverIngressReused && serverEgressLoaded && serverEgressReused,
               "loads_server_container_hooks_with_shared_flow_maps");
 
+  // The client machine shares its whitehole reply-flow map between host
+  // ingress and the client container's egress, as Neuron pins it.
   BPFProgram clientHost = {};
   BPFProgram clientIngress = {};
   BPFProgram clientEgress = {};
-  expectNamed(clientHost.load(hostPath, "host_ingress"_ctv) &&
+  uint32_t clientIfindexPin = testIfindex ^ 0x00ff0000u;
+  String clientReplyPinPath = {};
+  switchboardWhiteholeReplyFlowPinPath(clientReplyPinPath, clientIfindexPin);
+  (void)unlink(clientReplyPinPath.c_str());
+  bool clientHostLoaded = clientHost.load(hostPath, "host_ingress"_ctv);
+  bool clientReplyPinned = clientHostLoaded && switchboardPinWhiteholeReplyFlowMap(&clientHost, clientIfindexPin);
+  bool clientReplyReused = false;
+  bool clientEgressLoaded = clientEgress.load(egressPath, "ct_egress"_ctv,
+      [&](struct bpf_object *obj, Vector<int>& innerMapFDs) -> void {
+        clientReplyReused = switchboardReusePinnedWhiteholeReplyFlowMap(obj, clientIfindexPin, innerMapFDs);
+      });
+  expectNamed(clientHostLoaded && clientReplyPinned &&
                   clientIngress.load(ingressPath, "ct_ingress"_ctv) &&
-                  clientEgress.load(egressPath, "ct_egress"_ctv),
+                  clientEgressLoaded && clientReplyReused,
               "loads_client_machine_hooks");
   auto closeAll = [&]() -> void {
     (void)unlink(establishedPinPath.c_str());
     (void)unlink(pendingPinPath.c_str());
+    (void)unlink(clientReplyPinPath.c_str());
     serverHost.close();
     serverIngress.close();
     serverEgress.close();
@@ -3597,7 +3619,14 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
   parseIPv6Bytes("fd00:10::1", serverUnderlay);
   parseIPv6Bytes("fd00:10::4", clientUnderlay);
 
-  // Neither container has a whitehole or declared network access.
+  // Neither container has declared network access. Only the whitehole
+  // client variant holds a whitehole: m4's public address and one bound port.
+  uint8_t clientSource[16] = {};
+  std::memcpy(clientSource, clientAddress, sizeof(clientSource));
+  if (whiteholeClient)
+  {
+    parseIPv6Bytes("2602:fac0:0:12ab:34cd::a", clientSource);
+  }
   container_network_policy serverPolicy = {};
   serverPolicy.mode = CONTAINER_NETWORK_UNRESTRICTED;
   serverPolicy.containerFragment = server[4];
@@ -3720,7 +3749,21 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
     tcp->check = checksumIPv6Transport(ip6h->saddr.s6_addr, ip6h->daddr.s6_addr, IPPROTO_TCP, tcp, sizeof(*tcp));
   };
 
-  const uint16_t clientPort = 50'000;
+  const uint16_t clientPort = whiteholeClient ? 49'152 : 50'000;
+  portal_definition clientWhitehole = {};
+  std::memcpy(clientWhitehole.addr6, clientSource, sizeof(clientWhitehole.addr6));
+  clientWhitehole.port = htons(clientPort);
+  clientWhitehole.proto = proto;
+  switchboard_whitehole_binding clientWhiteholeBinding = {};
+  clientWhiteholeBinding.container.hasID = true;
+  std::memcpy(clientWhiteholeBinding.container.value, client, sizeof(client));
+  clientWhiteholeBinding.nonce = 0x5157;
+  if (whiteholeClient)
+  {
+    expectNamed(updateProgramMapElement(clientEgress, "whiteholes"_ctv, clientWhitehole, clientWhiteholeBinding) &&
+                    updateProgramMapElement(clientHost, "whiteholes"_ctv, clientWhitehole, clientWhiteholeBinding),
+                "installs_client_whitehole_binding");
+  }
   std::vector<uint8_t> clientOutput = {}, serverHostOutput = {}, serverOutput = {}, clientHostOutput = {}, delivered = {};
   uint32_t mark = 0;
 
@@ -3735,7 +3778,7 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
     };
 
     // m4: the probe sends to App6's routable address.
-    std::vector<uint8_t> request = makeIPv6L4EthernetFrame(clientAddress, routable, proto, clientPort, 443);
+    std::vector<uint8_t> request = makeIPv6L4EthernetFrame(clientSource, routable, proto, clientPort, 443);
     if (proto == IPPROTO_TCP)
     {
       setTCP(request, syn, ack, seq, ackSeq);
@@ -3757,7 +3800,7 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
     {
       ports(atServer, sourcePort, destinationPort);
     }
-    expectNamed(atServer != nullptr && std::memcmp(atServer->saddr.s6_addr, clientAddress, 16) == 0 &&
+    expectNamed(atServer != nullptr && std::memcmp(atServer->saddr.s6_addr, clientSource, 16) == 0 &&
                     std::memcmp(atServer->daddr.s6_addr, serverAddress, 16) == 0 &&
                     sourcePort == clientPort && destinationPort == 8443,
                 step("request_reaches_server_tuple"));
@@ -3765,7 +3808,7 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
                 step("server_ingress_admits_request"));
 
     // m1: App6 replies from its container address and listening port.
-    std::vector<uint8_t> reply = makeIPv6L4EthernetFrame(serverAddress, clientAddress, proto, 8443, clientPort, replyPayload);
+    std::vector<uint8_t> reply = makeIPv6L4EthernetFrame(serverAddress, clientSource, proto, 8443, clientPort, replyPayload);
     if (proto == IPPROTO_TCP)
     {
       setTCP(reply, replySyn, true, replySeq, replyAck);
@@ -3776,26 +3819,40 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
     expectNamed(run(serverEgress, reply, 0, serverOutput, nullptr) == NETKIT_PASS,
                 step("server_egress_forwards_reply"));
     const struct ipv6hdr *replyOuter = innerAt(serverOutput, sizeof(struct ethhdr));
-    const struct ipv6hdr *replyInner = innerAt(serverOutput, sizeof(struct ethhdr) + sizeof(struct ipv6hdr));
-    expectNamed(replyOuter != nullptr && replyOuter->nexthdr == IPPROTO_IPV6 &&
-                    std::memcmp(replyOuter->saddr.s6_addr, serverUnderlay, 16) == 0 &&
-                    std::memcmp(replyOuter->daddr.s6_addr, clientUnderlay, 16) == 0,
-                step("reply_is_encapsulated_to_client_machine"));
+    const struct ipv6hdr *replyInner = whiteholeClient
+                                           ? replyOuter
+                                           : innerAt(serverOutput, sizeof(struct ethhdr) + sizeof(struct ipv6hdr));
+    if (whiteholeClient)
+    {
+      // The reply's destination is the client's public whitehole tuple, not a
+      // container or registered overlay address, so it leaves unencapsulated
+      // on the public path, as the live capture shows.
+      expectNamed(replyOuter != nullptr && replyOuter->nexthdr == proto,
+                  step("reply_leaves_server_machine_as_plain_ipv6"));
+    }
+    else
+    {
+      expectNamed(replyOuter != nullptr && replyOuter->nexthdr == IPPROTO_IPV6 &&
+                      std::memcmp(replyOuter->saddr.s6_addr, serverUnderlay, 16) == 0 &&
+                      std::memcmp(replyOuter->daddr.s6_addr, clientUnderlay, 16) == 0,
+                  step("reply_is_encapsulated_to_client_machine"));
+    }
     if (replyInner != nullptr)
     {
       ports(replyInner, sourcePort, destinationPort);
     }
     expectNamed(replyInner != nullptr && std::memcmp(replyInner->saddr.s6_addr, routable, 16) == 0 &&
-                    std::memcmp(replyInner->daddr.s6_addr, clientAddress, 16) == 0 &&
+                    std::memcmp(replyInner->daddr.s6_addr, clientSource, 16) == 0 &&
                     sourcePort == 443 && destinationPort == clientPort,
                 step("reply_restores_routable_source_tuple"));
 
-    // m4: host ingress decapsulates and delivers to the probe.
+    // m4: host ingress decapsulates (private client) or matches the exact
+    // whitehole reply flow (whitehole client) and delivers to the probe.
     expectNamed(run(clientHost, serverOutput, 0, clientHostOutput, nullptr) == TC_ACT_REDIRECT,
                 step("client_host_redirects_reply_to_client"));
     const struct ipv6hdr *atClient = innerAt(clientHostOutput, sizeof(struct ethhdr));
     expectNamed(atClient != nullptr && std::memcmp(atClient->saddr.s6_addr, routable, 16) == 0 &&
-                    std::memcmp(atClient->daddr.s6_addr, clientAddress, 16) == 0,
+                    std::memcmp(atClient->daddr.s6_addr, clientSource, 16) == 0,
                 step("reply_reaches_client_tuple"));
     expectNamed(run(clientIngress, clientHostOutput, 0, delivered, nullptr) == NETKIT_PASS,
                 step("client_ingress_admits_reply"));
@@ -3805,8 +3862,11 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
   // its kernel sizes replies to this private client by that budget rather than
   // the 1448-byte public default-route metric. A 1500-byte L3 reply exceeds the
   // public contract but fits the private overlay that actually carries it.
+  // A whitehole client's reply leaves on the public path, so its largest
+  // reply is the 1448-byte public contract instead.
   const size_t largeReplyPayload =
-      1500u - sizeof(struct ipv6hdr) - (proto == IPPROTO_TCP ? sizeof(struct tcphdr) : sizeof(struct udphdr));
+      (whiteholeClient ? size_t(WORMHOLE_PUBLIC_INGRESS_L3_MTU) : size_t(1500u)) -
+      sizeof(struct ipv6hdr) - (proto == IPPROTO_TCP ? sizeof(struct tcphdr) : sizeof(struct udphdr));
   if (proto == IPPROTO_TCP)
   {
     exchange("handshake", true, false, 100, 0, true, 700, 101, 0);
@@ -3818,6 +3878,42 @@ static void exerciseRemoteWormholePrivateClientRoundTrip(TestSuite& suite, uint8
     exchange("first", false, false, 0, 0, false, 0, 0, 0);
     exchange("second", false, false, 0, 0, false, 0, 0, 0);
     exchange("large", false, false, 0, 0, false, 0, 0, largeReplyPayload);
+  }
+
+  if (whiteholeClient)
+  {
+    // The live probe dialed from its whitehole address with a kernel-chosen
+    // ephemeral port that has no whitehole binding. That source tuple has no
+    // eligible mapping: m4's host owns every unbound port of its own address,
+    // so the reply would reach m4's host stack, never the probe. Client
+    // egress must refuse the request instead of forwarding it.
+    const uint16_t unboundPort = 57'601;
+    std::vector<uint8_t> unboundRequest = makeIPv6L4EthernetFrame(clientSource, routable, proto, unboundPort, 443);
+    if (proto == IPPROTO_TCP)
+    {
+      setTCP(unboundRequest, true, false, 500, 0);
+    }
+    expectNamed(run(clientEgress, unboundRequest, 0, clientOutput, nullptr) == NETKIT_DROP,
+                "client_egress_drops_unbound_whitehole_address_source");
+    std::vector<uint8_t> unboundICMP = makeIPv6L4EthernetFrame(clientSource, routable, IPPROTO_UDP, unboundPort, 443);
+    reinterpret_cast<struct ipv6hdr *>(unboundICMP.data() + sizeof(struct ethhdr))->nexthdr = IPPROTO_ICMPV6;
+    expectNamed(run(clientEgress, unboundICMP, 0, clientOutput, nullptr) == NETKIT_DROP,
+                "client_egress_drops_non_transport_from_whitehole_address");
+    // The same packet from the client's own container address still leaves.
+    std::vector<uint8_t> meshRequest = makeIPv6L4EthernetFrame(clientAddress, routable, proto, unboundPort, 443);
+    if (proto == IPPROTO_TCP)
+    {
+      setTCP(meshRequest, true, false, 500, 0);
+    }
+    expectNamed(run(clientEgress, meshRequest, 0, clientOutput, nullptr) == NETKIT_PASS,
+                "client_egress_still_forwards_container_address_source");
+
+    // A plain reply to the unbound port is host traffic for m4's own address.
+    std::vector<uint8_t> unboundReply = makeIPv6L4EthernetFrame(routable, clientSource, proto, 443, unboundPort);
+    expectNamed(run(clientHost, unboundReply, 0, clientHostOutput, nullptr) == TC_ACT_OK,
+                "client_host_leaves_unbound_port_of_own_address_to_host_stack");
+    closeAll();
+    return;
   }
 
   // A public client's reply leaves on the public path and keeps the exact
@@ -4547,12 +4643,23 @@ int main(int argc, char **argv)
     return suite.failed == 0 ? 0 : 1;
   }
 
+  if (argc == 2 && std::strcmp(argv[1], "--remote-wormhole-whitehole-client-only") == 0)
+  {
+    TestSuite suite = {};
+    libbpf_set_print(switchboardWhiteholeLibbpfDiagnostics);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
   if (argc == 2 && std::strcmp(argv[1], "--remote-wormhole-private-client-only") == 0)
   {
     TestSuite suite = {};
     libbpf_set_print(switchboardWhiteholeLibbpfDiagnostics);
-    exerciseRemoteWormholePrivateClientRoundTrip(suite, IPPROTO_UDP);
-    exerciseRemoteWormholePrivateClientRoundTrip(suite, IPPROTO_TCP);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, false);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, false);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true);
+    exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -4998,8 +5105,10 @@ int main(int argc, char **argv)
   exerciseBalancerLocalIPv6PortalPassesUnchangedToHostIngress(suite);
   exerciseBalancerRemotePortalRoutesWithOverlay(suite);
   exerciseWormholeSharedFlowOwnership(suite);
-  exerciseRemoteWormholePrivateClientRoundTrip(suite, IPPROTO_UDP);
-  exerciseRemoteWormholePrivateClientRoundTrip(suite, IPPROTO_TCP);
+  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, false);
+  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, false);
+  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_UDP, true);
+  exerciseRemoteWormholeClientRoundTrip(suite, IPPROTO_TCP, true);
   exerciseContainerIngressHasNoGatewayBypass(suite);
   exerciseWormholeTCPPromotionMapFull(suite);
   exerciseHostIngressPlainLocalIPv6(suite, IPPROTO_UDP);
