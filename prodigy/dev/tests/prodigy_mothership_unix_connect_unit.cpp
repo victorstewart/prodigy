@@ -223,7 +223,12 @@ public:
       return;
     }
     String config = {};
-    config.snprintf<"Port {itoa}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nPermitRootLogin yes\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nUsePAM no\nStrictModes no\nAuthorizedKeysFile {}\nAllowStreamLocalForwarding yes\nLogLevel ERROR\n"_ctv>(
+    // With UsePAM no, OpenSSH rejects any account whose shadow password starts
+    // with "!" ("User root not allowed because account is locked"), even for
+    // public-key auth. Hosts that lock root's password would then fail every
+    // fixture login, so leave account checks to PAM, as the remote bootstrap
+    // unit's sshd fixture already does.
+    config.snprintf<"Port {itoa}\nListenAddress 127.0.0.1\nHostKey {}\nPidFile {}\nPermitRootLogin yes\nPubkeyAuthentication yes\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nChallengeResponseAuthentication no\nUsePAM yes\nStrictModes no\nAuthorizedKeysFile {}\nAllowStreamLocalForwarding yes\nLogLevel ERROR\n"_ctv>(
         uint64_t(port),
         hostKeyPath,
         pidPath,
