@@ -1952,6 +1952,14 @@ public:
   bool updateSelfResumeLoading = false;
   int64_t updateSelfResumeBlockedSinceMs = 0;
   uint64_t updateSelfResumeTargetMismatchEpoch = 0;
+  // A promoted master that runs the target itself also resumes an inherited
+  // worker phase. It re-issues the worker binding under its own identity;
+  // workers the failed coordinator already moved hold carriers bound to that
+  // coordinator and are re-bound before their carrier solicitation, only
+  // while they run this master's own verified bundle.
+  bool updateSelfWorkerResumeActive = false;
+  String updateSelfWorkerResumeOwnBundleSHA256;
+  bytell_hash_set<uint128_t> updateSelfWorkerInheritedCarrierMachineUUIDs;
   String updateSelfWorkerExpectedBundleSHA256;
   ProdigyWorkerBundleTransitionBinding updateSelfWorkerBundleTransition;
   String updateSelfBootstrapCheckpointSHA256;
@@ -37203,6 +37211,9 @@ public:
     updateSelfResumedExpectedFollowers = 0;
     updateSelfResumeActive = false;
     updateSelfResumeBlockedSinceMs = 0;
+    updateSelfWorkerResumeActive = false;
+    updateSelfWorkerResumeOwnBundleSHA256.clear();
+    updateSelfWorkerInheritedCarrierMachineUUIDs.clear();
   }
 
   static constexpr int64_t upgradeRolloutResumeGraceMs = 15'000;
@@ -37236,7 +37247,7 @@ public:
   {
     using Phase = ProdigyUpgradeRolloutCoordinatorPhase;
     const ProdigyUpgradeRolloutCoordinatorRecord& record = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
-    if (weAreMaster == false || updateSelfResumeActive || updateSelfResumeLoading ||
+    if (weAreMaster == false || updateSelfResumeActive || updateSelfResumeLoading || updateSelfWorkerResumeActive ||
         updateSelfState != UpdateSelfState::idle || pendingMothershipUpdateArtifact != nullptr ||
         upgradeRolloutRecordInherited() == false || record.phase == uint8_t(Phase::masterTransfer))
     {
@@ -37260,14 +37271,24 @@ public:
       return;
     }
     if (settled == false) return;
-    if (record.phase == uint8_t(Phase::workers) || record.workersComplete() == false)
+    // Unfinished workers resume only on a master already running the target:
+    // only it can re-bind the carriers of workers its predecessor moved.
+    constexpr const char *workersUnfinished = "its workers had not all uploaded their target state";
+    constexpr const char *targetNotRun = "this master does not run the rollout's target bundle";
+    const bool workersPending = upgradeRolloutRecordWorkersPending(record);
+    if (workersPending)
     {
-      failUnresumableUpgradeRollout("its workers had not all uploaded their target state");
-      return;
+      const String *own = thisNeuron == nullptr ? nullptr : thisNeuron->readyInstalledBundleDigest();
+      if (own == nullptr || own->equals(record.targetBundleSHA256) == false ||
+          updateSelfResumeTargetMismatchEpoch == masterAuthorityEpoch)
+      {
+        failUnresumableUpgradeRollout(workersUnfinished);
+        return;
+      }
     }
-    if (updateSelfResumeTargetMismatchEpoch == masterAuthorityEpoch)
+    else if (updateSelfResumeTargetMismatchEpoch == masterAuthorityEpoch)
     {
-      failUnresumableUpgradeRollout("this master does not run the rollout's target bundle");
+      failUnresumableUpgradeRollout(targetNotRun);
       return;
     }
     if (!ensureArtifactIO())
@@ -37301,15 +37322,18 @@ public:
           const ProdigyUpgradeRolloutCoordinatorRecord& current = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
           if (weAreMaster == false || masterAuthorityEpoch != epoch || current.operationID != operationID ||
               upgradeRolloutRecordInherited() == false || updateSelfState != UpdateSelfState::idle) return;
+          const bool workersPending = upgradeRolloutRecordWorkersPending(current);
           if (load->readable == false || load->digest.equals(current.targetBundleSHA256) == false)
           {
             // The installed bundle cannot change under this process: read it
             // once per authority epoch.
             updateSelfResumeTargetMismatchEpoch = epoch;
-            failUnresumableUpgradeRollout("this master does not run the rollout's target bundle");
+            failUnresumableUpgradeRollout(workersPending ? "its workers had not all uploaded their target state"
+                                                         : "this master does not run the rollout's target bundle");
             return;
           }
-          beginInheritedUpgradeRolloutResume(std::move(load->bundle));
+          if (workersPending) beginInheritedWorkerTransitionResume(std::move(load->bundle), load->digest);
+          else beginInheritedUpgradeRolloutResume(std::move(load->bundle));
         },
         [this, lifetime](std::exception_ptr) {
           if (lifetime.expired()) return;
@@ -37318,6 +37342,159 @@ public:
     {
       updateSelfResumeLoading = false;
     }
+  }
+
+  static bool upgradeRolloutRecordWorkersPending(const ProdigyUpgradeRolloutCoordinatorRecord& record)
+  {
+    return record.phase == uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::workers) || record.workersComplete() == false;
+  }
+
+  // The worker phase of an inherited rollout, resumed by a master that
+  // verified it runs the target. The binding is re-issued under this master:
+  // the same operation and bundles, its own identity and boot, and its current
+  // authority generation, newer than any its predecessor issued. Nothing uses
+  // the binding until it is durable: workers are credited and staged only in
+  // the continuation, and a carrier is re-bound only from the committed
+  // package's issued set.
+  void beginInheritedWorkerTransitionResume(String&& bundle, const String& ownBundleSHA256)
+  {
+    const ProdigyUpgradeRolloutCoordinatorRecord record = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+    ProdigyWorkerBundleTransitionBinding binding = {};
+    binding.operationID = record.operationID;
+    binding.sourceBundleSHA256 = record.sourceBundleSHA256;
+    binding.targetBundleSHA256 = record.targetBundleSHA256;
+    binding.clusterUUID = brainConfig.clusterUUID;
+    binding.masterUUID = selfBrainUUID();
+    binding.masterBootNs = boottimens;
+    binding.authorityGeneration = masterAuthorityRuntimeState.generation;
+    if (!prodigyWorkerBundleTransitionBindingValid(binding) || record.workerMachineUUIDs.empty() ||
+        ownBundleSHA256.equals(record.targetBundleSHA256) == false)
+    {
+      failUnresumableUpgradeRollout("its workers had not all uploaded their target state");
+      return;
+    }
+    clearUpgradeRolloutResume();
+    updateSelfResumedFromCoordinatorUUID = record.coordinatorUUID;
+    updateSelfResumedFromCoordinatorBootNs = record.coordinatorBootNs;
+    updateSelfResumedTargetBundleSHA256 = record.targetBundleSHA256;
+    updateSelfWorkerResumeActive = true;
+    updateSelfWorkerResumeOwnBundleSHA256 = ownBundleSHA256;
+    updateSelfRolloutOperationID = record.operationID;
+    updateSelfRolloutSourceBundleSHA256 = record.sourceBundleSHA256;
+    updateSelfRolloutReceiptsCarryWorkers = false;
+    updateSelfUseStagedBundleOnly = false;
+    updateSelfBundleBlob = std::move(bundle);
+    updateSelfWorkerExpectedBundleSHA256 = record.targetBundleSHA256;
+    updateSelfWorkerBundleTransition = binding;
+    updateSelfBootstrapCheckpointSHA256.clear();
+    updateSelfWorkerRetirementAuthorizedMachineUUIDs.clear();
+    updateSelfWorkerFailure.clear();
+    updateSelfWorkerMachineUUIDs.clear();
+    updateSelfWorkerStagedMachineUUIDs.clear();
+    updateSelfWorkerTransitionIssuedMachineUUIDs.clear();
+    updateSelfWorkerRebootedMachineUUIDs.clear();
+    updateSelfWorkerStateUploadedMachineUUIDs.clear();
+    workerBundleSourceRecoveryRetryCount.clear();
+    for (uint128_t uuid : record.workerMachineUUIDs) updateSelfWorkerMachineUUIDs.insert(uuid);
+    // A worker that finished under the failed coordinator retired its
+    // carrier: it is staged (the serial transition counts it) but never
+    // issued, so it is not solicited for a carrier it no longer holds.
+    for (uint128_t uuid : record.workerStateUploadedMachineUUIDs)
+    {
+      updateSelfWorkerStateUploadedMachineUUIDs.insert(uuid);
+      updateSelfWorkerStagedMachineUUIDs.insert(uuid);
+    }
+    String from = {}, operation = {};
+    from.assignItoh(record.coordinatorUUID);
+    operation.assignItoh(record.operationID);
+    basics_log("updateProdigy rollout-resume workers operation=%s resumedFrom=%s resumedFromBootNs=%lld workers=%u uploaded=%u\n",
+               operation.c_str(), from.c_str(), (long long)record.coordinatorBootNs,
+               uint32_t(record.workerMachineUUIDs.size()), uint32_t(record.workerStateUploadedMachineUUIDs.size()));
+    persistUpdateSelfProgress([this, binding] {
+      if (!updateSelfWorkerResumeActive || updateSelfWorkerBundleTransition != binding) return;
+      // Registrations that arrived before the binding was durable replay now:
+      // moved workers are credited, source workers are staged.
+      for (Machine *machine : machines)
+      {
+        const String *digest = machineVerifiedInstalledBundleSHA256(machine);
+        if (digest != nullptr) noteWorkerRegistration(&machine->neuron, *digest);
+      }
+      completeWorkerBundleUpgradeIfReady();
+    });
+  }
+
+  // A worker the failed coordinator already moved registers on the target
+  // outside this master's issued set. It is credited as staged and issued;
+  // its registration then credits the reboot and requires a fresh state
+  // upload, and its carrier is re-bound before it is solicited.
+  bool creditInheritedWorkerTransition(Machine *machine)
+  {
+    const auto& binding = updateSelfWorkerBundleTransition;
+    if (!updateSelfWorkerResumeActive || machine == nullptr || machine->isThisMachine ||
+        !updateSelfWorkerMachineUUIDs.contains(machine->uuid) ||
+        updateSelfWorkerStateUploadedMachineUUIDs.contains(machine->uuid) ||
+        updateSelfWorkerTransitionIssuedMachineUUIDs.contains(machine->uuid) ||
+        !workerBundleControlCurrent(machine, binding.targetBundleSHA256)) return false;
+    updateSelfWorkerStagedMachineUUIDs.insert(machine->uuid);
+    updateSelfWorkerTransitionIssuedMachineUUIDs.insert(machine->uuid);
+    updateSelfWorkerInheritedCarrierMachineUUIDs.insert(machine->uuid);
+    machine->inBinaryUpdate = true;
+    return true;
+  }
+
+  // Marker 7, queued immediately before the carrier solicitation. Only a
+  // worker running this master's own verified bundle understands it.
+  void queueWorkerBundleCarrierRebind(Machine *machine)
+  {
+    if (!updateSelfWorkerResumeActive || machine == nullptr ||
+        !updateSelfWorkerInheritedCarrierMachineUUIDs.contains(machine->uuid)) return;
+    const String *digest = machineVerifiedInstalledBundleSHA256(machine);
+    if (digest == nullptr || updateSelfWorkerResumeOwnBundleSHA256.empty() ||
+        digest->equals(updateSelfWorkerResumeOwnBundleSHA256) == false) return;
+    String encoded = {};
+    auto wireBinding = updateSelfWorkerBundleTransition;
+    if (!BitseryEngine::serialize(encoded, wireBinding)) return;
+    Message::construct(machine->neuron.wBuffer, NeuronTopic::transitionToNewBundle,
+                       ProdigyIngressValidation::rebindWorkerBundleResetCarrier, encoded);
+  }
+
+  // Every worker of the inherited phase has uploaded its target state. The
+  // record now says so, the worker transition retires, and the follower phase
+  // resumes from the record on a later heartbeat.
+  void finishInheritedWorkerTransitionResume(void)
+  {
+    ProdigyUpgradeRolloutCoordinatorRecord& record = masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+    record.workerStateUploadedMachineUUIDs = record.workerMachineUUIDs;
+    if (record.phase == uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::workers))
+      record.phase = uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::bundleStaging);
+    basics_log("updateProdigy rollout-resume workers complete\n");
+    for (Machine *machine : machines)
+      if (machine != nullptr && updateSelfWorkerMachineUUIDs.contains(machine->uuid)) machine->inBinaryUpdate = false;
+    clearUpgradeRolloutResume();
+    updateSelfBundleBlob.clear();
+    updateSelfWorkerExpectedBundleSHA256.clear();
+    updateSelfWorkerBundleTransition = {};
+    updateSelfWorkerRetirementAuthorizedMachineUUIDs.clear();
+    updateSelfWorkerFailure.clear();
+    updateSelfWorkerMachineUUIDs.clear();
+    updateSelfWorkerStagedMachineUUIDs.clear();
+    updateSelfWorkerTransitionIssuedMachineUUIDs.clear();
+    updateSelfWorkerRebootedMachineUUIDs.clear();
+    updateSelfWorkerStateUploadedMachineUUIDs.clear();
+    workerBundleSourceRecoveryRetryCount.clear();
+    noteMasterAuthorityRuntimeStateChanged();
+  }
+
+  // The record a resumed worker phase keeps naming the failed coordinator
+  // still tracks each upload, so a later successor never re-solicits a
+  // carrier that has already been retired.
+  void noteInheritedWorkerStateUploaded(uint128_t machineUUID)
+  {
+    if (!updateSelfWorkerResumeActive) return;
+    Vector<uint128_t>& uploaded = masterAuthorityRuntimeState.upgradeRolloutCoordinator.workerStateUploadedMachineUUIDs;
+    if (std::binary_search(uploaded.begin(), uploaded.end(), machineUUID)) return;
+    uploaded.push_back(machineUUID);
+    std::sort(uploaded.begin(), uploaded.end());
   }
 
   void beginInheritedUpgradeRolloutResume(String&& bundle)
@@ -41178,6 +41355,9 @@ public:
       if (neuron.workerBundleResetSolicitedOperation != solicitationOperation)
       {
         neuron.workerBundleResetSolicitedOperation = solicitationOperation;
+        // A carrier the failed coordinator issued answers only after it is
+        // re-bound to this master; the re-bind precedes it on the stream.
+        if (!legacyRecovery) queueWorkerBundleCarrierRebind(machine);
         // Exact legacy one-byte shape. Older Neurons ignore markers other
         // than 1, so an unknown target receives no reset or new reply shape.
         Message::construct(neuron.wBuffer, NeuronTopic::transitionToNewBundle,
@@ -42654,6 +42834,12 @@ public:
     if (recoveringPersistedNeuronInventory || !boundWorkerSwitchboardRecoveryReady()) return;
     // A resumed rollout completes the recovery itself, after its transfer.
     if (updateSelfResumeActive) return;
+    // A resumed worker phase hands its completion to the follower phase.
+    if (updateSelfWorkerResumeActive)
+    {
+      completeWorkerBundleUpgradeIfReady();
+      return;
+    }
     // Every captured machine attests the target: the rollout this record
     // names is finished.
     if (upgradeRolloutRecordInherited()) masterAuthorityRuntimeState.upgradeRolloutCoordinator = {};
@@ -42709,6 +42895,15 @@ public:
   void completeWorkerBundleUpgradeIfReady(void)
   {
     if (updateSelfPersistencePending || updateSelfPersistenceFailed) return;
+    if (updateSelfWorkerResumeActive)
+    {
+      // A resumed worker phase answers no Mothership request: its record
+      // carries the completion to the follower phase.
+      if (updateSelfWorkerMachineUUIDs.empty() == false &&
+          updateSelfWorkerStateUploadedMachineUUIDs.size() == updateSelfWorkerMachineUUIDs.size())
+        finishInheritedWorkerTransitionResume();
+      return;
+    }
     if (updateSelfWorkerMachineUUIDs.empty() ||
         updateSelfWorkerStateUploadedMachineUUIDs.size() != updateSelfWorkerMachineUUIDs.size() ||
         updateSelfWorkerMothership == nullptr || streamIsActive(updateSelfWorkerMothership) == false)
@@ -42901,7 +43096,8 @@ public:
         !workerBundleControlCurrent(neuron->machine, installedDigest) ||
         (installedDigest != binding.sourceBundleSHA256 && installedDigest != binding.targetBundleSHA256) ||
         (installedDigest == binding.targetBundleSHA256 &&
-         !updateSelfWorkerTransitionIssuedMachineUUIDs.contains(neuron->machine->uuid)))) return;
+         !updateSelfWorkerTransitionIssuedMachineUUIDs.contains(neuron->machine->uuid) &&
+         !creditInheritedWorkerTransition(neuron->machine)))) return;
     if (updateSelfWorkerStagedMachineUUIDs.contains(neuron->machine->uuid) == false)
     {
       // A master restart can occur before the staging acknowledgement is
@@ -43186,6 +43382,7 @@ public:
          (neuron->machine->switchboardStateSyncPending &&
           neuron->machine->switchboardStateSyncIOGeneration == neuron->ioGeneration))) return;
     if (!updateSelfWorkerStateUploadedMachineUUIDs.insert(neuron->machine->uuid).second) return;
+    noteInheritedWorkerStateUploaded(neuron->machine->uuid);
     recordUpdateSelfWorkerRolloutReceipt(ProdigyUpgradeRolloutReceiptKind::workerStateUploaded, neuron->machine);
     traceUpdateSelfWorkerStage("successor-inventory-accepted", neuron->machine);
     const uint128_t uploadedMachineUUID = neuron->machine->uuid;

@@ -1532,6 +1532,34 @@ public:
     installedBundleDigestReady = ready;
   }
 
+  // The exec carrier a post-exec worker inherited from its predecessor
+  // process, reduced to the binding the reset authority checks.
+  void inheritWorkerExecCarrierForTest(const ProdigyWorkerBundleTransitionBinding& binding, const String& installed)
+  {
+    inheritedWorkerExecSnapshot.emplace();
+    // This fixture has no on-disk install root, so it carries no predecessor
+    // stage root for retirement to re-check; the Neuron artifact unit covers
+    // that check.
+    inheritedWorkerExecSnapshot->protocolVersion = WorkerExecSnapshot::legacyVersion;
+    inheritedWorkerExecSnapshot->binding = binding;
+    setInstalledBundleDigestForTest(installed);
+  }
+
+  const ProdigyWorkerBundleTransitionBinding *inheritedWorkerCarrierBindingForTest() const
+  {
+    return inheritedWorkerBundleResetBinding();
+  }
+
+  bool workerExecCarrierRetiredForTest() const
+  {
+    return !inheritedWorkerExecSnapshot;
+  }
+
+  bool beginAcceptedBrainTransportForTest(NeuronBrainControlStream *stream)
+  {
+    return beginAcceptedBrainTransportTLS(stream);
+  }
+
   bool brainCommandsRejectedForTest() const
   {
     return brain != nullptr && brain->commandsRejected;
@@ -39669,6 +39697,375 @@ static void testInheritedUpgradeRolloutResumesOnTarget(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// A worker credential ledger for one promoted master, enrolled exactly as
+// the cluster enrolls its Brains and Neurons.
+static ProdigyTransportCredentialAuthorityRoot inheritedWorkerCredentialRoot()
+{
+  ProdigyTransportCredentialAuthorityRoot authority = {};
+  authority.authorityEpoch = 7;
+  authority.keyEpoch = 9;
+  authority.authorityGeneration = 10;
+  std::memset(authority.root, 0x5b, sizeof(authority.root));
+  return authority;
+}
+
+static ProdigyTransportCredentialEnrollment inheritedWorkerEnrollment(
+    uint128_t operationUUID, uint128_t nodeUUID, uint128_t clusterUUID, ProdigyTransportCredentialNodeRole role)
+{
+  ProdigyTransportCredentialEnrollment enrollment = {};
+  enrollment.operationUUID = operationUUID;
+  enrollment.nodeUUID = nodeUUID;
+  enrollment.clusterUUID = clusterUUID;
+  enrollment.authorityEpoch = 7;
+  enrollment.keyEpoch = 9;
+  enrollment.authorityGeneration = 10;
+  enrollment.role = role;
+  enrollment.state = ProdigyTransportCredentialEnrollmentState::active;
+  return enrollment;
+}
+
+// The worker side of the promoted master's control stream: a real Neuron
+// accepting an AEGIS stream authenticated by its enrolled credentials.
+static bool beginInheritedWorkerControlStream(TestNeuron& neuron, NeuronBrainControlStream& stream,
+    ProdigyTransportTLSStream& remote, uint128_t workerUUID, uint128_t masterUUID, uint128_t clusterUUID)
+{
+  const auto authority = inheritedWorkerCredentialRoot();
+  const auto local = inheritedWorkerEnrollment(0x7c02, workerUUID, clusterUUID, ProdigyTransportCredentialNodeRole::neuron);
+  const auto master = inheritedWorkerEnrollment(0x7c03, masterUUID, clusterUUID, ProdigyTransportCredentialNodeRole::brain);
+  const Vector<ProdigyTransportCredentialEnrollment> ledger = {master, local};
+  ProdigyTransportCredentialBootstrap bootstrap = {};
+  if (!prodigyBuildTransportCredentialBootstrap(authority, local, ledger, true, bootstrap, 10) ||
+      !prodigyTransportCredentialBootstrapValid(bootstrap)) return false;
+  ProdigyTransportCredentialPrelude prelude = {};
+  prelude.operationUUID = master.operationUUID;
+  prelude.nodeUUID = master.nodeUUID;
+  prelude.authorityEpoch = master.authorityEpoch;
+  prelude.keyEpoch = master.keyEpoch;
+  prelude.authorityGeneration = master.authorityGeneration;
+  prelude.role = master.role;
+  String encodedPrelude = {};
+  neuron.controlTransportCredentials = bootstrap;
+  return prodigyRenderTransportCredentialPrelude(prelude, encodedPrelude) &&
+      neuron.beginAcceptedBrainTransportForTest(&stream) &&
+      remote.beginTransportAEGISWithPrelude(false, master.nodeUUID, encodedPrelude,
+          [authority, ledger, master](const String& claimed, std::array<uint8_t, 32>& psk,
+                                      String& context, uint128_t& peerUUID) {
+            return prodigyResolveBrainTransportCredentialPeer(authority, ledger, master.nodeUUID, master.role,
+                claimed, "brain-neuron"_ctv, psk.data(), context, peerUUID);
+          }) &&
+      completeTransportHandshake(remote, stream);
+}
+
+// The coordinator crashed after it moved a worker. The promoted master runs
+// the target itself, so it resumes the worker phase from the replicated
+// record: it re-issues the binding under its own identity, durably, credits
+// the moved worker as staged, issued and rebooted, re-binds its inherited
+// carrier, and drives the carrier through the bound reset, retirement and
+// fresh state upload with the real Neuron. The record then says the workers
+// are done and the follower phase follows.
+static void testPromotedMasterCompletesInheritedWorkerTransition(TestSuite& suite)
+{
+  using Phase = ProdigyUpgradeRolloutCoordinatorPhase;
+  constexpr uint128_t clusterUUID = uint128_t(0x7c01);
+  constexpr uint128_t promotedUUID = uint128_t(0x7c10);
+  constexpr uint128_t crashedUUID = uint128_t(0x7c11);
+  constexpr uint128_t workerUUID = uint128_t(0x7c12);
+  constexpr uint128_t finishedWorkerUUID = uint128_t(0x7c13);
+  ScopedFreshRing ring = {};
+  ScopedSocketPair sockets = {};
+  if (!sockets.create(suite, "inherited_worker_resume_creates_worker_socket")) return;
+
+  struct CommittingBrain final : TestBrain {
+    mutable ProdigyPersistentMasterAuthorityPackage committed;
+    const ProdigyPersistentMasterAuthorityPackage *committedWorkerTransitionPackage() const override
+    {
+      if (persistCalls == 0) return nullptr;
+      committed.runtimeState = lastPersistedMasterAuthorityState;
+      committed.runtimeState.updateSelf = lastPersistedUpdateSelfState;
+      return &committed;
+    }
+  } brain;
+  TestNeuron local = {};
+  BrainBase *previousBrain = thisBrain;
+  NeuronBase *previousNeuron = thisNeuron;
+  thisBrain = &brain;
+  thisNeuron = &local;
+  local.uuid = promotedUUID;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.nBrains = 1;
+  brain.brainConfig.clusterUUID = clusterUUID;
+  brain.brainConfig.datacenterFragment = 1;
+  brain.boottimens = 2000;
+  brain.masterAuthorityEpoch = 7;
+  brain.masterAuthorityRuntimeState.generation = 11;
+  brain.durableMasterAuthorityRuntimeStateGeneration = 11;
+  brain.masterAuthorityRuntimeStateDurable = true;
+
+  const String source = "1111111111111111111111111111111111111111111111111111111111111111"_ctv;
+  const String target = "2222222222222222222222222222222222222222222222222222222222222222"_ctv;
+  ProdigyUpgradeRolloutCoordinatorRecord record = {};
+  record.operationID = uint128_t(0x5e1a10e8);
+  record.sourceBundleSHA256 = source;
+  record.targetBundleSHA256 = target;
+  record.coordinatorUUID = crashedUUID;
+  record.coordinatorBootNs = 1000;
+  record.phase = uint8_t(Phase::workers);
+  record.workerMachineUUIDs.push_back(workerUUID);
+  // A second worker finished under the crashed coordinator.
+  record.workerMachineUUIDs.push_back(finishedWorkerUUID);
+  record.workerStateUploadedMachineUUIDs.push_back(finishedWorkerUUID);
+  suite.require(prodigyUpgradeRolloutCoordinatorRecordValid(record), "inherited_worker_resume_record_valid");
+  brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator = record;
+
+  // The carrier the crashed coordinator issued, inherited by the worker.
+  ProdigyWorkerBundleTransitionBinding crashed = {};
+  crashed.operationID = record.operationID;
+  crashed.sourceBundleSHA256 = source;
+  crashed.targetBundleSHA256 = target;
+  crashed.clusterUUID = clusterUUID;
+  crashed.masterUUID = crashedUUID;
+  crashed.masterBootNs = 1000;
+  crashed.authorityGeneration = 7;
+
+  // The worker's control stream as the promoted master sees it.
+  Machine worker = {};
+  worker.uuid = workerUUID;
+  worker.fragment = 17;
+  worker.state = MachineState::healthy;
+  worker.runtimeReady = true;
+  worker.neuron.machine = &worker;
+  worker.neuron.isFixedFile = true;
+  worker.neuron.fslot = sockets.adoptLeftIntoFixedFileSlot();
+  worker.neuron.connected = worker.neuron.fslot >= 0;
+  worker.neuron.ioGeneration = 3;
+  worker.neuron.bootstrapRegistrationGeneration = worker.neuron.ioGeneration;
+  worker.neuron.verifiedInstalledBundleSHA256 = target;
+  worker.neuron.verifiedInstalledBundleIOGeneration = worker.neuron.ioGeneration;
+  worker.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  ProdigyTransportTLSStream workerPeer = {};
+  reserveTransportStream(worker.neuron);
+  reserveTransportStream(workerPeer);
+  std::array<uint8_t, 32> psk = {};
+  psk.fill(41);
+  suite.require(worker.neuron.beginTransportAEGIS(true, psk.data(), "inherited-worker-resume"_ctv, promotedUUID, workerUUID) &&
+                    workerPeer.beginTransportAEGIS(false, psk.data(), "inherited-worker-resume"_ctv, workerUUID, promotedUUID) &&
+                    completeTransportHandshake(worker.neuron, workerPeer),
+                "inherited_worker_resume_authenticates_master_side_stream");
+  // Keep queued frames as plaintext for the worker Neuron below.
+  worker.neuron.pendingSend = true;
+  brain.machines.insert(&worker);
+  brain.machinesByUUID.insert_or_assign(worker.uuid, &worker);
+
+  // The crashed coordinator restarted on the source: a stranded Brain.
+  Machine formerMachine = {};
+  formerMachine.uuid = crashedUUID;
+  formerMachine.neuron.ioGeneration = 1;
+  formerMachine.neuron.verifiedInstalledBundleSHA256 = source;
+  formerMachine.neuron.verifiedInstalledBundleIOGeneration = 1;
+  formerMachine.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  BrainView formerPeer = {};
+  formerPeer.uuid = crashedUUID;
+  formerPeer.boottimens = 1500;
+  formerPeer.connected = true;
+  formerPeer.isFixedFile = true;
+  formerPeer.fslot = 61;
+  formerPeer.ioGeneration = 2;
+  formerPeer.transportEpoch = 3;
+  formerPeer.registrationFresh = true;
+  formerPeer.existingMasterUUID = promotedUUID;
+  formerPeer.machine = &formerMachine;
+  brain.brains.insert(&formerPeer);
+  brain.nBrains = 2;
+
+  // The real post-exec worker Neuron, holding the crashed master's carrier.
+  TestNeuron workerNeuron = {};
+  workerNeuron.uuid = workerUUID;
+  auto *control = new NeuronBrainControlStream(); // a closed stream's address must never be reused
+  ProdigyTransportTLSStream remote = {};
+  reserveTransportStream(*control);
+  reserveTransportStream(remote);
+  suite.require(beginInheritedWorkerControlStream(workerNeuron, *control, remote, workerUUID, promotedUUID, clusterUUID),
+                "inherited_worker_resume_authenticates_worker_side_stream");
+  control->connected = true;
+  control->tlsPeerVerified = true;
+  control->tlsPeerUUID = promotedUUID;
+  control->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  control->isFixedFile = false;
+  control->pendingSend = true;
+  workerNeuron.brain = control;
+  workerNeuron.inheritWorkerExecCarrierForTest(crashed, target);
+
+  // Frames cross from the master's queue to the worker Neuron, and the
+  // worker's receipts back to the master, exactly as the handlers read them.
+  auto deliverToWorker = [&](NeuronTopic topic) {
+    uint32_t delivered = 0;
+    String pending = worker.neuron.wBuffer;
+    worker.neuron.wBuffer.clear();
+    forEachMessageInBuffer(pending, [&](Message *message) {
+      if (NeuronTopic(message->topic) != topic) return;
+      String frame = {};
+      frame.append(reinterpret_cast<uint8_t *>(message), message->size);
+      workerNeuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+      delivered += 1;
+    });
+    return delivered;
+  };
+  auto returnReceipts = [&] {
+    uint32_t returned = 0;
+    String pending = control->wBuffer;
+    control->wBuffer.clear();
+    forEachMessageInBuffer(pending, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::transitionToNewBundle) return;
+      ProdigyIngressValidation::WorkerBundleResetReceipt receipt = {};
+      if (!ProdigyIngressValidation::decodeWorkerBundleResetReceipt(message->args, message->terminal(), receipt)) return;
+      brain.receiveWorkerBundleResetReceipt(&worker.neuron, receipt);
+      returned += 1;
+    });
+    return returned;
+  };
+  auto transitionMarkers = [&] {
+    std::vector<uint8_t> markers;
+    forEachMessageInBuffer(worker.neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::transitionToNewBundle || message->args == message->terminal()) return;
+      markers.push_back(*message->args);
+    });
+    return markers;
+  };
+
+  // A master that does not run the target does not resume the workers: the
+  // C3 bounded named failure stands.
+  local.setInstalledBundleDigestForTest(source);
+  brain.maybeResumeInheritedUpgradeRollout();
+  suite.expect(!brain.updateSelfWorkerResumeActive && !brain.updateSelfResumeLoading &&
+                   brain.updateSelfWorkerBundleTransition.empty() && brain.updateSelfResumeBlockedSinceMs != 0,
+               "inherited_worker_phase_is_not_resumed_off_the_target");
+  brain.updateSelfResumeBlockedSinceMs = 0;
+  local.setInstalledBundleDigestForTest(target);
+
+  // Resume: the binding is re-issued under this master and persisted before
+  // any worker is credited or reached.
+  brain.holdRuntimePersistence = true;
+  brain.beginInheritedWorkerTransitionResume("target-bundle"_ctv, target);
+  const ProdigyWorkerBundleTransitionBinding reissued = brain.updateSelfWorkerBundleTransition;
+  suite.expect(brain.updateSelfWorkerResumeActive && reissued.operationID == crashed.operationID &&
+                   reissued.sourceBundleSHA256 == source && reissued.targetBundleSHA256 == target &&
+                   reissued.clusterUUID == clusterUUID && reissued.masterUUID == promotedUUID &&
+                   reissued.masterBootNs == brain.boottimens && reissued.authorityGeneration == 11 &&
+                   reissued.authorityGeneration > crashed.authorityGeneration &&
+                   brain.updateSelfResumedFromCoordinatorUUID == crashedUUID,
+               "promoted_master_reissues_the_worker_binding_under_itself");
+  suite.expect(!brain.updateSelfWorkerTransitionIssuedMachineUUIDs.contains(workerUUID) &&
+                   transitionMarkers().empty() && brain.pendingRuntimePersistence.size() == 1,
+               "reissued_worker_binding_is_durable_before_use");
+  brain.finishRuntimePersistence(true);
+  suite.expect(brain.updateSelfWorkerStagedMachineUUIDs.contains(workerUUID) &&
+                   brain.updateSelfWorkerTransitionIssuedMachineUUIDs.contains(workerUUID) &&
+                   brain.updateSelfWorkerRebootedMachineUUIDs.contains(workerUUID) &&
+                   !brain.updateSelfWorkerStateUploadedMachineUUIDs.contains(workerUUID) &&
+                   worker.stateUploadRequestPending,
+               "moved_worker_is_credited_staged_issued_rebooted_and_owes_a_fresh_upload");
+  suite.expect(brain.updateSelfWorkerStagedMachineUUIDs.contains(finishedWorkerUUID) &&
+                   brain.updateSelfWorkerStateUploadedMachineUUIDs.contains(finishedWorkerUUID) &&
+                   !brain.updateSelfWorkerTransitionIssuedMachineUUIDs.contains(finishedWorkerUUID),
+               "worker_finished_under_the_failed_coordinator_counts_as_staged_but_is_never_solicited");
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+  worker.neuron.wBuffer.clear();
+
+  // Only a worker running this master's own bundle is sent the re-bind.
+  String proof = {};
+  bool applied = false, suppressed = false;
+  brain.updateSelfWorkerResumeOwnBundleSHA256 = source;
+  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&worker, proof, applied, suppressed) &&
+                   transitionMarkers() == std::vector<uint8_t>{ProdigyIngressValidation::solicitWorkerBundleResetReceipt},
+               "rebind_is_sent_only_to_a_worker_on_the_masters_own_bundle");
+  brain.updateSelfWorkerResumeOwnBundleSHA256 = target;
+  worker.neuron.workerBundleResetSolicitedOperation = 0;
+  worker.neuron.wBuffer.clear();
+  suite.expect(!brain.prepareWorkerBundleSwitchboardReset(&worker, proof, applied, suppressed) &&
+                   transitionMarkers() == std::vector<uint8_t>({ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+                                                                ProdigyIngressValidation::solicitWorkerBundleResetReceipt}),
+               "rebind_precedes_the_carrier_solicitation");
+
+  // The worker adopts the re-issued binding and answers the solicitation.
+  suite.expect(deliverToWorker(NeuronTopic::transitionToNewBundle) == 2 &&
+                   workerNeuron.inheritedWorkerCarrierBindingForTest() != nullptr &&
+                   *workerNeuron.inheritedWorkerCarrierBindingForTest() == reissued &&
+                   !workerNeuron.brainCommandsRejectedForTest(),
+               "worker_neuron_rebinds_the_inherited_carrier_to_the_promoted_master");
+  suite.expect(returnReceipts() == 1 && worker.neuron.workerBundleResetReadyOperation == reissued.operationID,
+               "promoted_master_accepts_the_rebound_carrier_receipt");
+
+  // The fresh state upload the credit required arrives on this generation;
+  // the bound retaining reset follows on that inventory.
+  auto& inventory = brain.containerRetirementInventoryByMachine[worker.uuid];
+  inventory.authorityEpoch = brain.masterAuthorityEpoch;
+  inventory.ioGeneration = worker.neuron.ioGeneration;
+  worker.runtimeReady = true;
+  worker.stateUploadRequestPending = false;
+  worker.stateUploadAcceptedRequestSequence = worker.stateUploadPendingRequestSequence;
+  brain.noteWorkerStateUpload(&worker.neuron);
+  suite.expect(!brain.updateSelfWorkerStateUploadedMachineUUIDs.contains(workerUUID),
+               "upload_before_the_bound_reset_does_not_complete_the_worker");
+  proof.clear();
+  const bool resetReady = brain.prepareWorkerBundleSwitchboardReset(&worker, proof, applied, suppressed);
+  suite.expect(resetReady && !proof.empty() && worker.neuron.workerBundleResetPending,
+               "promoted_master_proves_the_retaining_reset");
+  if (resetReady)
+  {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::resetSwitchboardState, proof);
+    workerNeuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  }
+  suite.expect(returnReceipts() == 1 && worker.neuron.workerBundleResetAppliedOperation == reissued.operationID &&
+                   !worker.neuron.workerBundleResetRejected && !workerNeuron.brainCommandsRejectedForTest(),
+               "worker_neuron_applies_the_reset_bound_to_the_promoted_master");
+
+  // The fresh inventory after the reset, then carrier retirement.
+  worker.switchboardStateSyncPending = false;
+  worker.runtimeReady = true;
+  worker.stateUploadRequestPending = false;
+  worker.stateUploadAcceptedRequestSequence = worker.stateUploadPendingRequestSequence;
+  suite.expect(worker.stateUploadAcceptedRequestSequence > worker.neuron.workerBundleRetirementInventoryAfterSequence,
+               "reset_receipt_requests_a_post_reset_inventory");
+  {
+    auto& postReset = brain.containerRetirementInventoryByMachine[worker.uuid];
+    postReset.authorityEpoch = brain.masterAuthorityEpoch;
+    postReset.ioGeneration = worker.neuron.ioGeneration;
+  }
+  worker.neuron.wBuffer.clear();
+  brain.noteWorkerStateUpload(&worker.neuron);
+  suite.expect(worker.neuron.workerBundleRetirementPending &&
+                   deliverToWorker(NeuronTopic::transitionToNewBundle) == 1 &&
+                   workerNeuron.workerExecCarrierRetiredForTest(),
+               "worker_neuron_retires_the_rebound_carrier");
+  brain.holdRuntimePersistence = true;
+  suite.expect(returnReceipts() == 1 && worker.neuron.workerBundleRetiredOperation == reissued.operationID &&
+                   brain.updateSelfWorkerStateUploadedMachineUUIDs.contains(workerUUID),
+               "promoted_master_credits_the_fresh_target_state");
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  brain.holdRuntimePersistence = false;
+
+  // The worker phase is done: the record says so and still names the failed
+  // coordinator, so the follower phase resumes from it.
+  const ProdigyUpgradeRolloutCoordinatorRecord& after = brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+  suite.expect(!brain.updateSelfWorkerResumeActive && brain.updateSelfWorkerBundleTransition.empty() &&
+                   brain.updateSelfWorkerMachineUUIDs.empty() && !worker.inBinaryUpdate &&
+                   after.coordinatorUUID == crashedUUID && after.workersComplete() &&
+                   after.phase == uint8_t(Phase::bundleStaging) && prodigyUpgradeRolloutCoordinatorRecordValid(after) &&
+                   !Brain::upgradeRolloutRecordWorkersPending(after),
+               "inherited_worker_phase_completes_and_hands_off_to_the_followers");
+
+  workerNeuron.brain = nullptr;
+  brain.brains.erase(&formerPeer);
+  brain.containerRetirementInventoryByMachine.erase(worker.uuid);
+  brain.machinesByUUID.erase(worker.uuid);
+  brain.machines.erase(&worker);
+  thisNeuron = previousNeuron;
+  thisBrain = previousBrain;
+}
+
 static void testFormerMasterCoordinatorYieldsToNewerMatchingAuthority(TestSuite& suite)
 {
   TestBrain formerMaster = {};
@@ -48402,6 +48799,12 @@ int main(void)
     std::printf("AUTHORITY_DURABLE_REPLAY_RECONNECT_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "inherited-worker-resume") == 0)
+  {
+    testPromotedMasterCompletesInheritedWorkerTransition(suite);
+    std::printf("INHERITED_WORKER_RESUME_RESULT failed_assertions=%d\n", suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "inherited-rollout-resume") == 0)
   {
     testInheritedUpgradeRolloutResumesOnTarget(suite);
@@ -49267,6 +49670,7 @@ int main(void)
   testMachineConstructionInitializesLifecycleState(suite);
   testBundleCheckpointCapturesOnlyAcknowledgedNeuronInventory(suite);
   testInheritedUpgradeRolloutResumesOnTarget(suite);
+  testPromotedMasterCompletesInheritedWorkerTransition(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);
