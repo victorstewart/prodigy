@@ -4498,12 +4498,93 @@ static void testMothershipSpinStageRetiredWhenArtifactWorkerStops(TestSuite& sui
   brain.artifactIO.reset();
 }
 
-// Startup removes only Brain's own spin stage pattern, and never a stage for a
-// deployment with a live spin preparation.
-static void testMothershipSpinStageSweepRemovesOnlyOrphans(TestSuite& suite)
+// Prepares a real stage the way an artifact worker does: mkstemp in the store
+// directory, then the verified prepare that a later publish would consume.
+static bool prepareArtifactStageForTest(const std::filesystem::path& store, uint64_t deploymentID,
+                                        const char *marker, ContainerStore::PreparedAppArtifact& prepared)
+{
+  String blob = prodigyDiscombobulatorBlobHeaderText();
+  blob.append("artifact-stage-retire-blob"_ctv);
+  String digest = {}, failure = {};
+  if (!prodigyComputeSHA256Hex(blob, digest, &failure)) return false;
+  const String root(store.c_str());
+  String stagePath = ContainerStore::pathForContainerImage(deploymentID, &root);
+  stagePath.append(reinterpret_cast<const uint8_t *>(marker), std::strlen(marker));
+  stagePath.append("XXXXXX"_ctv);
+  stagePath.addNullTerminator();
+  const int fd = ::mkstemp(reinterpret_cast<char *>(stagePath.data()));
+  if (fd < 0) return false;
+  ::close(fd);
+  stagePath = stagePath.substr(0, std::strlen(stagePath.c_str()), Copy::yes);
+  return ContainerStore::prepareAppArtifactAtPath(prepared, deploymentID, stagePath, blob, digest, blob.size(), &failure, &root);
+}
+
+// Teardown removes the stage of every live Hot retained stage and peer
+// artifact store, as it does for spin preparations.
+static void testOwnedArtifactStagesRetiredOnTeardown(TestSuite& suite)
 {
   ScopedTempDir store = {};
-  if (suite.require(store.valid(), "spin_stage_sweep_store_created") == false) return;
+  if (suite.require(store.valid(), "owned_stage_retire_store_created") == false) return;
+  StreamingTestBrain brain = {};
+  brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
+  auto hot = std::make_shared<Brain::PendingHotRetainedArtifactStage>();
+  hot->expected.successorDeploymentID = (uint64_t(62'034) << 48) | 1;
+  auto peer = std::make_shared<Brain::PeerArtifactStore>();
+  seedDeployRequestPlan(peer->plan, 62'035);
+  suite.require(prepareArtifactStageForTest(store.path, hot->expected.successorDeploymentID, ".hot-retained.", hot->prepared) &&
+                    prepareArtifactStageForTest(store.path, peer->plan.config.deploymentID(), ".incoming.", peer->prepared),
+                "owned_stage_retire_prepares_stages");
+  brain.pendingHotRetainedArtifactStages.insert_or_assign(uint128_t(0x62034), hot);
+  brain.livePeerArtifactStores.insert_or_assign(peer.get(), peer);
+  suite.expect(directoryEntryNames(store.path).size() == 2, "owned_stage_retire_stages_exist");
+  brain.stopArtifactIO();
+  suite.expect(directoryEntryNames(store.path).empty(), "owned_hot_and_incoming_stages_retired_on_teardown");
+  suite.expect(brain.livePeerArtifactStores.empty(), "owned_stage_retire_releases_peer_stores");
+  brain.pendingHotRetainedArtifactStages.clear();
+}
+
+// A peer artifact store registers itself when its preparation is submitted,
+// so a worker stopped before the completion runs leaves no .incoming. stage.
+static void testPeerArtifactStageRetiredWhenArtifactWorkerStops(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  ScopedTempDir store = {};
+  if (suite.require(store.valid(), "peer_stage_retire_store_created") == false) return;
+  StreamingTestBrain brain = {};
+  brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
+  BrainView peer = {};
+  peer.uuid = 0x62036;
+  peer.connected = true;
+  DeploymentPlan plan = {};
+  seedDeployRequestPlan(plan, 62'036);
+  String blob = prodigyDiscombobulatorBlobHeaderText();
+  blob.append("peer-stage-retire-blob"_ctv);
+  String failure = {};
+  suite.require(prodigyComputeSHA256Hex(blob, plan.config.containerBlobSHA256, &failure), "peer_stage_retire_digest");
+  plan.config.containerBlobBytes = blob.size();
+  suite.require(brain.queuePeerArtifactStore(&peer, plan, blob) == ProdigyArtifactIO::Admission::admitted,
+                "peer_stage_retire_admits_store");
+  suite.expect(brain.livePeerArtifactStores.size() == 1, "peer_stage_retire_registers_live_store");
+  bool staged = false;
+  for (uint32_t attempt = 0; attempt < 5'000 && staged == false; ++attempt)
+  {
+    for (const std::string& name : directoryEntryNames(store.path))
+      staged = staged || name.find(".incoming.") != std::string::npos;
+    if (staged == false) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  suite.require(staged, "peer_stage_retire_worker_creates_stage");
+  suite.expect(quiesceArtifactIOForTest(brain.artifactIO.get()) && brain.quiesceArtifactIOForBundleExec(),
+               "peer_stage_retire_quiesces_artifact_worker");
+  suite.expect(directoryEntryNames(store.path).empty(), "peer_stage_retired_when_artifact_worker_stops");
+  brain.artifactIO.reset();
+}
+
+// Startup removes only Brain's own stage patterns, and never a stage for a
+// deployment with a live operation of that kind.
+static void testArtifactStageSweepRemovesOnlyOrphans(TestSuite& suite)
+{
+  ScopedTempDir store = {};
+  if (suite.require(store.valid(), "artifact_stage_sweep_store_created") == false) return;
   StreamingTestBrain brain = {};
   brain.testContainerArtifactStoreRoot.assign(store.path.c_str());
   auto touch = [&](const char *name) {
@@ -4511,9 +4592,14 @@ static void testMothershipSpinStageSweepRemovesOnlyOrphans(TestSuite& suite)
   };
   touch("100.zst.mothership-spin.AbC123");   // orphan
   touch("101.zst.mothership-spin.zz9900");   // orphan
-  touch("200.zst.mothership-spin.XyZ789");   // a live preparation owns 200
+  touch("102.zst.incoming.AbC123");          // orphan
+  touch("103.zst.hot-retained.AbC123");      // orphan
+  touch("200.zst.mothership-spin.XyZ789");   // a live spin preparation owns 200
+  touch("201.zst.incoming.XyZ789");          // a live peer store owns 201
+  touch("202.zst.hot-retained.XyZ789");      // a live Hot stage owns 202
+  touch("200.zst.incoming.XyZ789");          // 200's owner is a spin, not a peer store
   touch("100.zst");                          // a final artifact
-  touch("100.zst.incoming.AbC123");          // another writer's stage
+  touch("100.zst.containerstore.tmp.AbC123"); // another writer's temporary
   touch("100.zst.mothership-spin.AB");       // not a mkstemp suffix
   touch("100.zst.mothership-spin.AbC12-");   // not a mkstemp suffix
   touch("0100.zst.mothership-spin.AbC123");  // not an itoa deployment ID
@@ -4521,17 +4607,30 @@ static void testMothershipSpinStageSweepRemovesOnlyOrphans(TestSuite& suite)
   touch("100.mothership-spin.AbC123");       // no .zst
   std::error_code error;
   std::filesystem::create_directory(store.path / "300.zst.mothership-spin.Dir123", error);
-  std::filesystem::create_symlink(store.path / "100.zst", store.path / "400.zst.mothership-spin.Lnk123", error);
+  std::filesystem::create_symlink(store.path / "100.zst", store.path / "400.zst.incoming.Lnk123", error);
   brain.pendingMothershipSpinArtifacts.insert_or_assign(200, std::make_shared<Brain::PendingMothershipSpinArtifact>());
+  auto peer = std::make_shared<Brain::PeerArtifactStore>();
+  peer->plan.config.applicationID = 0;
+  peer->plan.config.versionID = 201;
+  const uint64_t peerDeploymentID = peer->plan.config.deploymentID();
+  brain.livePeerArtifactStores.insert_or_assign(peer.get(), peer);
+  auto hot = std::make_shared<Brain::PendingHotRetainedArtifactStage>();
+  hot->expected.successorDeploymentID = 202;
+  brain.pendingHotRetainedArtifactStages.insert_or_assign(uint128_t(202), hot);
 
-  const uint32_t removed = brain.sweepOrphanedMothershipSpinStages();
-  const std::set<std::string> expected = {
-      "200.zst.mothership-spin.XyZ789", "100.zst", "100.zst.incoming.AbC123", "100.zst.mothership-spin.AB",
-      "100.zst.mothership-spin.AbC12-", "0100.zst.mothership-spin.AbC123", "x100.zst.mothership-spin.AbC123",
-      "100.mothership-spin.AbC123", "300.zst.mothership-spin.Dir123", "400.zst.mothership-spin.Lnk123"};
-  suite.expect(removed == 2, "spin_stage_sweep_removes_each_orphan");
-  suite.expect(directoryEntryNames(store.path) == expected, "spin_stage_sweep_keeps_owned_and_foreign_files");
+  const uint32_t removed = brain.sweepOrphanedArtifactStages();
+  std::set<std::string> expected = {
+      "200.zst.mothership-spin.XyZ789", "202.zst.hot-retained.XyZ789", "100.zst",
+      "100.zst.containerstore.tmp.AbC123", "100.zst.mothership-spin.AB", "100.zst.mothership-spin.AbC12-",
+      "0100.zst.mothership-spin.AbC123", "x100.zst.mothership-spin.AbC123", "100.mothership-spin.AbC123",
+      "300.zst.mothership-spin.Dir123", "400.zst.incoming.Lnk123"};
+  if (peerDeploymentID == 201) expected.insert("201.zst.incoming.XyZ789");
+  suite.require(peerDeploymentID == 201, "artifact_stage_sweep_peer_fixture_owns_201");
+  suite.expect(removed == 5, "artifact_stage_sweep_removes_each_orphan");
+  suite.expect(directoryEntryNames(store.path) == expected, "artifact_stage_sweep_keeps_owned_and_foreign_files");
   brain.pendingMothershipSpinArtifacts.clear();
+  brain.livePeerArtifactStores.clear();
+  brain.pendingHotRetainedArtifactStages.clear();
 }
 
 static uint32_t countTopicFrames(String& buffer, BrainTopic topic);
@@ -46843,7 +46942,9 @@ int main(void)
     testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(suite);
     testSpinApplicationReplicatesInitialBlobWithPlan(suite);
     testMothershipSpinStageRetiredWhenArtifactWorkerStops(suite);
-    testMothershipSpinStageSweepRemovesOnlyOrphans(suite);
+    testArtifactStageSweepRemovesOnlyOrphans(suite);
+    testOwnedArtifactStagesRetiredOnTeardown(suite);
+    testPeerArtifactStageRetiredWhenArtifactWorkerStops(suite);
     testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
     testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
     testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);
@@ -47486,7 +47587,9 @@ int main(void)
   testSpinApplicationStagesFollowerBlobReplicationBehindMetadataEcho(suite);
   testSpinApplicationReplicatesInitialBlobWithPlan(suite);
   testMothershipSpinStageRetiredWhenArtifactWorkerStops(suite);
-  testMothershipSpinStageSweepRemovesOnlyOrphans(suite);
+  testArtifactStageSweepRemovesOnlyOrphans(suite);
+  testOwnedArtifactStagesRetiredOnTeardown(suite);
+  testPeerArtifactStageRetiredWhenArtifactWorkerStops(suite);
   testInitialDeploymentWaitsForDurableAuthoritativePeerReplication(suite);
   testRecoveredIndexedSuccessorWaitsForDurableReplication(suite);
   testRestoredDeploymentChainOrderingAndLateAcknowledgements(suite);

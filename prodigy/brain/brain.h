@@ -42797,10 +42797,21 @@ public:
     uint128_t masterUUID = 0;
     DeploymentPlan plan;
     String blob;
+    String storeRoot;
     String failure;
     ContainerStore::PreparedAppArtifact prepared;
     bool success = false;
   };
+
+  // Peer artifact stores whose stage may still exist: from submission until
+  // the artifact is adopted or its discard has run.  Teardown removes the
+  // stages of the ones still here, and the startup sweep spares them.
+  bytell_hash_map<PeerArtifactStore *, std::shared_ptr<PeerArtifactStore>> livePeerArtifactStores;
+
+  void releasePeerArtifactStore(const std::shared_ptr<PeerArtifactStore>& operation)
+  {
+    livePeerArtifactStores.erase(operation.get());
+  }
 
   bool completeDeferredPeerArtifactReconciliation(
       BrainView *peer, uint128_t peerUUID, int64_t peerBootTime, uint64_t peerGeneration,
@@ -42900,8 +42911,13 @@ public:
   {
     if (artifactIO && !artifactIO->continueWith(
         [operation] { ContainerStore::discardPreparedAppArtifact(operation->prepared); },
-        [] {}, [](std::exception_ptr) { std::fprintf(stderr, "peer artifact cleanup worker failed\n"); }))
+        [this, operation] { releasePeerArtifactStore(operation); },
+        [this, operation](std::exception_ptr) {
+          releasePeerArtifactStore(operation);
+          std::fprintf(stderr, "peer artifact cleanup worker failed\n");
+        }))
     {
+      // The stage stays registered, so teardown or the next startup removes it.
       std::fprintf(stderr, "peer artifact cleanup deferred: I/O queue is full\n");
     }
   }
@@ -42923,6 +42939,7 @@ public:
     operation->masterUUID = peer->uuid;
     operation->plan = plan;
     operation->blob.append(blob.data(), blob.size());
+    if (const String *storeRoot = containerArtifactStoreRoot(); storeRoot) operation->storeRoot.assign(*storeRoot);
     auto failure = [this, operation](std::exception_ptr) {
       std::fprintf(stderr, "peer artifact preparation/publication failed: %s\n", operation->failure.c_str());
       discardPeerArtifactStore(operation);
@@ -42931,7 +42948,8 @@ public:
     };
     if (artifactIO->submit(operation->blob.size(),
         [operation] {
-          String path = ContainerStore::pathForContainerImage(operation->plan.config.deploymentID());
+          const String *storeRoot = operation->storeRoot.empty() ? nullptr : &operation->storeRoot;
+          String path = ContainerStore::pathForContainerImage(operation->plan.config.deploymentID(), storeRoot);
           path.append(".incoming.XXXXXX"_ctv);
           path.addNullTerminator();
           int fd = ::mkstemp(reinterpret_cast<char *>(path.data()));
@@ -42940,7 +42958,7 @@ public:
           operation->success = ContainerStore::prepareAppArtifactAtPath(
               operation->prepared, operation->plan.config.deploymentID(), path, operation->blob,
               operation->plan.config.containerBlobSHA256, operation->plan.config.containerBlobBytes,
-              &operation->failure);
+              &operation->failure, storeRoot);
           if (!operation->success) (void)::unlink(path.c_str());
           operation->blob.reset();
         },
@@ -42953,6 +42971,7 @@ public:
                 if (!operation->success) { failure({}); return; }
                 if (!peerArtifactStoreStillCurrent(*operation)) { discardPeerArtifactStore(operation); return; }
                 if (!ContainerStore::adoptPreparedAppArtifact(operation->prepared)) { failure({}); return; }
+                releasePeerArtifactStore(operation);
                 const uint64_t deploymentID = operation->plan.config.deploymentID();
                 deploymentPlans.insert_or_assign(deploymentID, operation->plan);
                 applyReplicatedDeploymentPlanLiveState(operation->plan);
@@ -42984,6 +43003,7 @@ public:
     {
       return ProdigyArtifactIO::Admission::submissionRejected;
     }
+    livePeerArtifactStores.insert_or_assign(operation.get(), operation);
     return ProdigyArtifactIO::Admission::admitted;
   }
 
@@ -47933,26 +47953,55 @@ public:
   // these stages.  A published artifact is immutable and stays.
   void retireAbandonedArtifactStages(void) override
   {
+    auto retire = [](ContainerStore::PreparedAppArtifact& prepared) {
+      if (prepared.prepared && prepared.published == false) ContainerStore::discardPreparedAppArtifact(prepared);
+    };
     for (auto& [deploymentID, pending] : pendingMothershipSpinArtifacts)
     {
       (void)deploymentID;
-      if (pending != nullptr && pending->prepared.prepared && pending->prepared.published == false)
-      {
-        ContainerStore::discardPreparedAppArtifact(pending->prepared);
-      }
+      if (pending != nullptr) retire(pending->prepared);
     }
+    for (auto& [operationUUID, pending] : pendingHotRetainedArtifactStages)
+    {
+      (void)operationUUID;
+      if (pending != nullptr) retire(pending->prepared);
+    }
+    for (auto& [key, operation] : livePeerArtifactStores)
+    {
+      (void)key;
+      if (operation != nullptr) retire(operation->prepared);
+    }
+    livePeerArtifactStores.clear();
   }
 
-  // A spin stage left by an earlier process, or by a worker torn down
-  // mid-preparation, has no owner. Only a deployment with a live spin
-  // preparation may own a stage file, so every other one is removed.
-  uint32_t sweepOrphanedMothershipSpinStages(void)
+  // A stage left by an earlier process, or by a worker torn down
+  // mid-preparation, has no owner. Each stage kind is named after its
+  // deployment; only a deployment with a live operation of that kind may own
+  // one, so every other stage of these three kinds is removed.
+  uint32_t sweepOrphanedArtifactStages(void)
   {
     const String *configured = containerArtifactStoreRoot();
     const String root = configured != nullptr ? *configured : String("/containers/store"_ctv);
-    return ContainerStore::sweepOrphanedStageFiles(root, ".mothership-spin.", [this](uint64_t deploymentID) {
+    uint32_t removed = ContainerStore::sweepOrphanedStageFiles(root, ".mothership-spin.", [this](uint64_t deploymentID) {
       return pendingMothershipSpinArtifacts.contains(deploymentID);
     });
+    removed += ContainerStore::sweepOrphanedStageFiles(root, ".hot-retained.", [this](uint64_t deploymentID) {
+      for (const auto& [operationUUID, pending] : pendingHotRetainedArtifactStages)
+      {
+        (void)operationUUID;
+        if (pending != nullptr && pending->expected.successorDeploymentID == deploymentID) return true;
+      }
+      return false;
+    });
+    removed += ContainerStore::sweepOrphanedStageFiles(root, ".incoming.", [this](uint64_t deploymentID) {
+      for (const auto& [key, operation] : livePeerArtifactStores)
+      {
+        (void)key;
+        if (operation != nullptr && operation->plan.config.deploymentID() == deploymentID) return true;
+      }
+      return false;
+    });
+    return removed;
   }
 
   // This is always dispatched through the same bounded artifact worker that
