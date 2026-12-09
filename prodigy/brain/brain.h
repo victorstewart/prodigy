@@ -23148,8 +23148,16 @@ public:
 
     Vector<Machine::Claim> claims = {};
     claims.swap(machine->claims);
-    for (Machine::Claim& claim : claims)
+    // The detached batch stays visible to placement until each claim has
+    // placed its members; nothing below dereferences `machine` after a resume.
+    ResumingMachineClaims resuming = {};
+    resuming.machine = machine;
+    resuming.claims = &claims;
+    resumingMachineClaims.push_back(&resuming);
+    for (uint32_t index = 0; index < claims.size(); ++index)
     {
+      resuming.next = index;
+      Machine::Claim& claim = claims[index];
       // Resuming placement executes scheduler code that may append, erase, or
       // clear this machine's claims. Detach the bounded ready batch before
       // crossing that coroutine boundary so no vector reference or iterator
@@ -23165,6 +23173,8 @@ public:
 
       ticket->coro->co_consume();
     }
+
+    resumingMachineClaims.erase(std::find(resumingMachineClaims.begin(), resumingMachineClaims.end(), &resuming));
   }
 
   static void ownMachineConfig(const MachineConfig& source, MachineConfig& owned)

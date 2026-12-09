@@ -589,6 +589,9 @@ public:
   bytell_hash_map<uint128_t, ContainerView *> containers;
   bytell_hash_set<uint128_t> pendingReplacementTCPRetirements;
   bytell_hash_map<uint64_t, ApplicationDeployment *> deployments;
+  // Claim batches being consumed right now, so shard-group separation still
+  // counts the claims that left machine->claims for that pass.
+  Vector<ResumingMachineClaims *> resumingMachineClaims;
   bytell_hash_map<uint16_t, ApplicationDeployment *> deploymentsByApp; // when not master we only fill this
   // these are were non master brains store deployment plans
   bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans;

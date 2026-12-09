@@ -4723,8 +4723,9 @@ public:
   //     blue and green topology members, and planned placements;
   //   - any version's container that still names the machine but has left its
   //     index, such as a held member of a missing or drained machine;
-  //   - a machine claim of any version that has not arrived yet, and the claim
-  //     the caller is still building (pendingClaim).
+  //   - a machine claim of any version that has not arrived yet, including a
+  //     claim detached while its batch is being consumed, and the claim the
+  //     caller is still building (pendingClaim).
   // `excluding` is only ever the member being replaced, and only once that
   // member can no longer run beside its replacement.
   bool machineHostsLiveShardGroupMember(Machine *machine, uint32_t shardGroup,
@@ -4795,12 +4796,36 @@ public:
       return std::find(claim.shardGroups.begin(), claim.shardGroups.end(), shardGroup) != claim.shardGroups.end();
     };
 
+    auto claimOfApplicationHoldsGroup = [&](const Machine::Claim& claim) -> bool {
+      return claim.ticket != nullptr && claim.ticket->deployment != nullptr &&
+          claim.ticket->deployment->plan.config.applicationID == applicationID && claimHoldsGroup(claim);
+    };
+
     for (const Machine::Claim& claim : machine->claims)
     {
-      if (claim.ticket != nullptr && claim.ticket->deployment != nullptr &&
-          claim.ticket->deployment->plan.config.applicationID == applicationID && claimHoldsGroup(claim))
+      if (claimOfApplicationHoldsGroup(claim))
       {
         return true;
+      }
+    }
+
+    // Claims detached for consumption have not all placed their members yet.
+    if (thisBrain != nullptr)
+    {
+      for (const ResumingMachineClaims *resuming : thisBrain->resumingMachineClaims)
+      {
+        if (resuming->machine != machine)
+        {
+          continue;
+        }
+
+        for (uint32_t index = resuming->next; index < resuming->claims->size(); ++index)
+        {
+          if (claimOfApplicationHoldsGroup((*resuming->claims)[index]))
+          {
+            return true;
+          }
+        }
       }
     }
 

@@ -543,6 +543,15 @@ public:
   }
 };
 
+// A batch of claims that resumeMachineClaimsIfSchedulingReady detached from
+// machine->claims and is consuming. Claims from `next` on have not placed
+// their members yet; placement must still see them.
+struct ResumingMachineClaims {
+  const Machine *machine = nullptr;
+  const Vector<Machine::Claim> *claims = nullptr;
+  uint32_t next = 0;
+};
+
 static inline void prodigyResolveMachineRestartSSHCredentials(const Machine *machine, String& user, String& privateKeyPath)
 {
   if (const char *overrideUser = getenv("PRODIGY_MACHINE_SSH_USER"); overrideUser && overrideUser[0] != '\0')

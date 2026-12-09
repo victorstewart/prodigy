@@ -34978,6 +34978,116 @@ static void testMachineHealthyDefersClaimWakeUntilRuntimeReady(TestSuite& suite)
 // Gap 4: a reserved or owned machine turning healthy draws stateful members
 // off on-demand donors. It must never take a member onto a machine that holds
 // a live member of the same shard group, whichever version owns that member.
+// Scheduler work that runs while resumeMachineClaimsIfSchedulingReady consumes
+// a detached claim batch: it places onto the same machine through the claim
+// path and records what it was allowed to take.
+struct ShardSeparationResumeProbe {
+  ApplicationDeployment *deployment = nullptr;
+  Machine *machine = nullptr;
+  uint32_t fitBlockedGroup = UINT32_MAX;
+  uint32_t fitFreeGroup = UINT32_MAX;
+  uint32_t batchesVisible = 0;
+
+  void placeDuringResume(CoroutineStack *coro)
+  {
+    co_await coro->suspend();
+    batchesVisible = uint32_t(thisBrain->resumingMachineClaims.size());
+    MachineTicket blocked = {};
+    blocked.deployment = deployment;
+    blocked.shardGroups.push_back(0); // a later claim in the batch holds group 0
+    fitBlockedGroup = deployment->nFitOnMachineClaim(&blocked, machine, 1);
+    MachineTicket free = {};
+    free.deployment = deployment;
+    free.shardGroups.push_back(2); // nothing holds group 2 here
+    fitFreeGroup = deployment->nFitOnMachineClaim(&free, machine, 1);
+  }
+};
+
+// Gap: resumeMachineClaimsIfSchedulingReady swaps a machine's claims out
+// before consuming them. Placement that runs during that consumption must
+// still count the claims not yet consumed.
+static void testClaimResumeKeepsShardGroupMembersApart(TestSuite& suite)
+{
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'120;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  Machine machine = {};
+  machine.uuid = uint128_t(0x62120001);
+  machine.private4 = IPAddress("10.0.0.121", false).v4;
+  machine.state = MachineState::deploying;
+  machine.lifetime = MachineLifetime::owned;
+  machine.runtimeReady = true;
+  machine.rack = &rack;
+  machine.rackUUID = rack.uuid;
+  machine.hardware.inventoryComplete = true;
+  machine.hardware.cpu.architecture = nametagCurrentBuildMachineArchitecture();
+  machine.hardware.cpu.logicalCores = 32;
+  machine.hardware.memory.totalMB = 32'768;
+  machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 32;
+  machine.ownedMemoryMB = machine.totalMemoryMB = machine.memoryMB_available = 32'768;
+  machine.ownedStorageMB = machine.totalStorageMB = machine.storageMB_available = 32'768;
+  rack.machines.insert(&machine);
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, 62'120);
+  deployment.state = DeploymentState::deploying;
+  deployment.nShardGroups = 3;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  ShardSeparationResumeProbe probe = {};
+  probe.deployment = &deployment;
+  probe.machine = &machine;
+  CoroutineStack probeStack = {};
+  probe.placeDuringResume(&probeStack);
+
+  // First claim: its consumption runs the probe. Second claim: group 0, not
+  // yet consumed while the probe runs.
+  MachineTicket first = {};
+  first.deployment = &deployment;
+  first.coro = &probeStack;
+  first.nMore = 1;
+  Machine::Claim firstClaim = {};
+  firstClaim.ticket = &first;
+  firstClaim.shardGroups.push_back(1);
+  machine.claims.push_back(std::move(firstClaim));
+  MachineTicket second = {};
+  CoroutineStack secondStack = {};
+  second.deployment = &deployment;
+  second.coro = &secondStack;
+  second.nMore = 1;
+  Machine::Claim secondClaim = {};
+  secondClaim.ticket = &second;
+  secondClaim.shardGroups.push_back(0);
+  machine.claims.push_back(std::move(secondClaim));
+
+  brain.handleMachineStateChange(&machine, MachineState::healthy);
+
+  suite.expect(probe.batchesVisible == 1 && probe.fitBlockedGroup == 0,
+               "claim_resume_never_places_beside_a_detached_claim_of_the_group");
+  // Control: the same placement for a group no claim holds succeeds, so the
+  // refusal above is the separation rule and not a misfit.
+  suite.expect(probe.fitFreeGroup == 1, "claim_resume_places_a_group_no_claim_holds");
+  suite.expect(brain.resumingMachineClaims.empty() && second.machineNow == &machine,
+               "claim_resume_releases_its_batch_after_consuming_every_claim");
+
+  machine.claims.clear();
+  brain.deployments.clear();
+  rack.machines.erase(&machine);
+  brain.machines.erase(&machine);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.racks.erase(rack.uuid);
+  thisBrain = previousBrain;
+}
+
 // 1 when the healthy machine drew the donor's planned member, 0 when the
 // member stayed on its donor, -1 otherwise. With `liveMemberOnTarget`, a
 // predecessor member of the same group lives on the healthy machine.
@@ -50353,6 +50463,7 @@ int main(void)
   if (std::getenv("PRODIGY_TEST_SHARD_GROUP_SEPARATION") != nullptr)
   {
     testMachineHealthyRebalanceKeepsShardGroupMembersApart(suite);
+    testClaimResumeKeepsShardGroupMembersApart(suite);
     testStatefulProvisioningIsSizedAndBoundedBySeparation(suite);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -50948,6 +51059,7 @@ int main(void)
   testMachineHealthyDefersClaimWakeUntilRuntimeReady(suite);
   testMachineHealthySkipsScheduledStatelessDonorMoveUntilQuiescent(suite);
   testMachineHealthyRebalanceKeepsShardGroupMembersApart(suite);
+  testClaimResumeKeepsShardGroupMembersApart(suite);
   testDrainMachineSkipsScheduledLiveRedeployUntilHealthy(suite);
   testBrainNeuronHandlerRecordsContainerStatisticsAndReplicates(suite);
   testBrainNeuronHandlerContainerStatisticsRequiresStatefulTopologyAuthority(suite);
