@@ -11852,12 +11852,22 @@ public:
       // touching the mesh: the member keeps serving its predecessor services
       // until its process really stops.
       bool deferServiceActivation = false;
+      // A same-container update keeps each surviving service on the port its
+      // predecessor advertised (prodigyInPlaceInheritedAdvertisementPorts).
+      bytell_hash_map<uint64_t, uint16_t> inheritedAdvertisementPorts;
 
       auto setupContainerServices = [&](ContainerView *container) -> void {
         auto setupAdvertisement = [&](uint64_t service, ContainerState startAt, ContainerState stopAt, uint16_t port = 0, ServiceUserCapacity userCapacity = {}) -> void {
           if (port == 0)
           {
-            port = container->getRandomAdvertisementPort(); // assign dynamically
+            if (auto inherited = inheritedAdvertisementPorts.find(service); inherited != inheritedAdvertisementPorts.end())
+            {
+              port = inherited->second;
+            }
+            else
+            {
+              port = container->getRandomAdvertisementPort(); // assign dynamically
+            }
           }
 
           Advertisement advertisement(service, startAt, stopAt, port);
@@ -11975,6 +11985,15 @@ public:
               container->subscriptions.clear();
               container->advertisements.clear();
               container->advertisingOnPorts.clear();
+              // Every port the predecessor advertised stays reserved while
+              // the successor's services are declared, so a new service draws
+              // a fresh port that collides with none of them.
+              inheritedAdvertisementPorts = prodigyInPlaceInheritedAdvertisementPorts(
+                  adoption.predecessor.advertisements, plan.advertisements);
+              for (const auto& [service, advertisement] : adoption.predecessor.advertisements)
+              {
+                container->advertisingOnPorts.insert(advertisement.port);
+              }
               container->remainingSubscriberCapacity = plan.minimumSubscriberCapacity;
               container->wormholes = plan.wormholes;
               container->networkAccess = plan.networkAccess;
@@ -11987,6 +12006,12 @@ public:
               deferServiceActivation = true;
               setupContainerServices(container);
               deferServiceActivation = false;
+              inheritedAdvertisementPorts.clear();
+              container->advertisingOnPorts.clear();
+              for (const auto& [service, advertisement] : container->advertisements)
+              {
+                container->advertisingOnPorts.insert(advertisement.port);
+              }
 
               ApplicationConfig containerConfig = resourceConfigForContainer(container);
               container->runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(containerConfig));

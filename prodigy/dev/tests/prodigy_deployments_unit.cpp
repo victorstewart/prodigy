@@ -5927,6 +5927,80 @@ static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
   }
 }
 
+// A same-container update keeps every service the member already advertised
+// on the same port, through the update and through a rollback.  A service
+// that is new in the successor draws a fresh port that collides with none of
+// the member's.
+static void testRoutineStatefulInPlaceKeepsAdvertisementPorts(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_ports_fixture_ready");
+  if (!fixture.ready) return;
+  const uint64_t freshService = (uint64_t(19'870) << 48) | (uint64_t(9) << 40);
+  successor->plan.advertisements.push_back(Advertisement(freshService, ContainerState::scheduled, ContainerState::destroying, 0));
+  auto indexOf = [&](const ContainerView *view) -> int {
+    for (uint32_t index = 0; index < 3; ++index)
+      if (fixture.members[index] == view) return int(index);
+    return -1;
+  };
+  auto seedingPort = [&](const ContainerView *view) -> uint16_t {
+    auto it = view->advertisements.find(fixture.roles.seeding);
+    return it == view->advertisements.end() ? 0 : it->second.port;
+  };
+  // The ports declared on the view are exactly the ports it reserves.
+  auto portsConsistent = [&](const ContainerView *view) -> bool {
+    if (view->advertisingOnPorts.size() != view->advertisements.size()) return false;
+    for (const auto& [service, advertisement] : view->advertisements)
+      if (advertisement.port == 0 || view->advertisingOnPorts.contains(advertisement.port) == false) return false;
+    return true;
+  };
+  auto freshPortClean = [&](const ContainerView *view) -> bool {
+    auto fresh = view->advertisements.find(freshService);
+    if (fresh == view->advertisements.end() || fresh->second.port < 1024) return false;
+    for (uint32_t index = 0; index < 3; ++index)
+      if (fresh->second.port == uint16_t(32'100 + index)) return false;
+    for (const auto& [service, advertisement] : view->advertisements)
+      if (service != freshService && advertisement.port == fresh->second.port) return false;
+    return true;
+  };
+
+  successor->deploy();
+  ContainerView *first = routineStatefulPendingInPlaceMember(successor);
+  const int firstIndex = indexOf(first);
+  if (first) successor->containerInPlaceUpdateReceipt(first, ContainerInPlaceUpdateResult::stopping, String());
+  suite.expect(firstIndex >= 0 && seedingPort(first) == uint16_t(32'100 + firstIndex) &&
+                   fixture.brain.mesh->isAdvertising(fixture.roles.seeding, first) == false &&
+                   portsConsistent(first) && freshPortClean(first),
+               "routine_inplace_successor_services_keep_the_predecessor_ports_and_new_ones_draw_fresh_ports");
+  if (first)
+  {
+    successor->containerInPlaceUpdateReceipt(first, ContainerInPlaceUpdateResult::applied, String());
+    successor->containerIsHealthy(first);
+    successor->containerIsRuntimeReady(first);
+  }
+  suite.expect(firstIndex >= 0 && seedingPort(first) == uint16_t(32'100 + firstIndex) &&
+                   fixture.brain.mesh->isAdvertising(fixture.roles.seeding, first) && portsConsistent(first),
+               "routine_inplace_member_serves_on_the_same_port_after_its_update");
+
+  ContainerView *second = routineStatefulPendingInPlaceMember(successor);
+  const int secondIndex = indexOf(second);
+  if (second)
+  {
+    successor->containerInPlaceUpdateReceipt(second, ContainerInPlaceUpdateResult::stopping, String());
+    successor->containerInPlaceUpdateReceipt(second, ContainerInPlaceUpdateResult::rolledBack, "rollback"_ctv);
+    if (fixture.source) fixture.source->containerIsHealthy(second);
+  }
+  suite.expect(secondIndex >= 0 && second != first && fixture.source != nullptr &&
+                   fixture.source->containers.contains(second) &&
+                   seedingPort(second) == uint16_t(32'100 + secondIndex) &&
+                   second->advertisements.contains(freshService) == false &&
+                   fixture.brain.mesh->isAdvertising(fixture.roles.seeding, second) && portsConsistent(second),
+               "routine_inplace_rolled_back_member_serves_on_its_previous_port");
+  fixture.source = nullptr;
+}
+
 // An updated member that dies before it is healthy halts the rollout with
 // the remaining members still serving.
 static void testRoutineStatefulInPlaceDeadMemberHalts(TestSuite& suite)
@@ -7611,6 +7685,7 @@ int main(void)
     testRoutineStatefulVersionChangePreservesPredecessor(suite);
     testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
     testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
+    testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite);
@@ -19437,6 +19512,7 @@ int main(void)
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
+  testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
   testRoutineStatefulInPlaceReconnectReconciles(suite);

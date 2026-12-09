@@ -259,6 +259,32 @@ static inline bool prodigyContainerInPlaceUpdateAdmissible(const ContainerPlan& 
   return true;
 }
 
+// The ports a same-container update keeps: every service the predecessor
+// advertised stays on its port, so its peers' pairings, policies and
+// rollback all see one port across the update.  A port the successor
+// declares explicitly for some other service goes to that service; the
+// predecessor's service then draws a fresh port.
+static inline bytell_hash_map<uint64_t, uint16_t> prodigyInPlaceInheritedAdvertisementPorts(
+    const bytell_hash_map<uint64_t, Advertisement>& predecessor, const Vector<Advertisement>& declared)
+{
+  bytell_hash_map<uint64_t, uint16_t> inherited;
+  for (const auto& [service, advertisement] : predecessor)
+  {
+    if (advertisement.port == 0) continue;
+    bool claimedElsewhere = false;
+    for (const Advertisement& successor : declared)
+    {
+      if (successor.port == advertisement.port && successor.service != service)
+      {
+        claimedElsewhere = true;
+        break;
+      }
+    }
+    if (claimedElsewhere == false) inherited.insert_or_assign(service, advertisement.port);
+  }
+  return inherited;
+}
+
 // The quiescent part of an in-place update, after the old process has exited.
 // Steps must provide:
 //   bool exchangeArtifact(String& report)   atomic exchange of the staged and live artifacts

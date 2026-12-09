@@ -53707,6 +53707,10 @@ public:
             bool previousRuntimeReady = container->runtimeReady;
             ContainerState uploadedState = plan.state;
             uint128_t previousPairingAddress = container->pairingAddress();
+            // A same-container update keeps each advertisement's port, so an
+            // in-place member never changes port here.  The Neuron's plan is
+            // still authoritative for any other healthy advertiser whose
+            // reported port differs from the view's.
             bool replayActivePeerPairings = false;
 
             if (previousState == ContainerState::healthy && uploadedState == ContainerState::healthy)
