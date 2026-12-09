@@ -19621,7 +19621,7 @@ public:
         if (!beginInternalControlTransport(neuron, false, ProdigyTransportCredentialNodeRole::neuron,
                                            neuron->machine ? neuron->machine->uuid : 0))
         {
-          queueCloseIfActive(neuron);
+          queueCloseIfActive(neuron, "control transport could not begin after connect");
           return;
         }
 
@@ -19755,7 +19755,7 @@ public:
           basics_log("neuron connect failed private4=%u result=%d fslot=%d attempt=%u/%u\n",
                      machinePrivate4, result, neuron->fslot, attemptNumber, attemptBudget);
         }
-        queueCloseIfActive(neuron);
+        queueCloseIfActive(neuron, "connect failed", result);
 
         if (neuron->connectAttemptFailed())
         {
@@ -20336,7 +20336,7 @@ public:
         neuron->tlsPeerVerified == false;
     if (inertDisconnectedGeneration && Ring::socketIsClosing(neuron) == false)
     {
-      abandonSocketGeneration(neuron);
+      abandonSocketGeneration(neuron, "reconnect found an inert disconnected generation");
     }
 
     if (rawStreamIsActive(neuron) || neuron->connectAttemptPending())
@@ -20360,6 +20360,9 @@ public:
       return;
     }
 
+    // Each reconnect attempt starts a fresh transport generation.
+    noteNeuronStreamResetCause(neuron, reason != nullptr ? reason : "reconnect attempt", 0);
+    logNeuronStreamReset(neuron, "reconnecting");
     neuron->ProdigyArtifactStream::reset();
     neuron->recreateSocket();
     if (installNeuronControlSocket(neuron))
@@ -21469,6 +21472,7 @@ public:
     {
       NeuronView *neuron = static_cast<NeuronView *>(socket);
       const bool duplicateInactiveNeuronClose = (weAreMaster && neuronReconnectWaiters.contains(neuron) && rawStreamIsActive(neuron) == false && neuron->connectAttemptPending() == false && neuron->pendingSend == false && neuron->pendingRecv == false);
+      logNeuronStreamReset(neuron, duplicateInactiveNeuronClose ? "closed-inactive" : "closed");
       if (duplicateInactiveNeuronClose)
       {
         co_return;
@@ -21553,9 +21557,10 @@ public:
         // survives the prior socket, queueSend() can stay wedged behind a dead
         // pendingSend flag and the first post-reconnect registration/control
         // frames never get re-armed.
+        // Already logged above as this close's reset.
         if (rawStreamIsActive(neuron))
         {
-          abandonSocketGeneration(neuron);
+          abandonSocketGeneration<NeuronView>(neuron);
         }
         else
         {
@@ -28565,7 +28570,7 @@ public:
             continue;
           }
 
-          abandonSocketGeneration(nv);
+          abandonSocketGeneration(nv, "self-election re-armed neuron control over an inactive socket");
         }
       }
 
@@ -29893,6 +29898,7 @@ public:
       neuron->fd = fenceFD;
     }
 
+    noteNeuronStreamResetCause(neuron, "machine retirement", 0);
     Ring::queueClose(neuron);
     retirement.closeQueued = true;
     return true;
@@ -31204,7 +31210,7 @@ protected:
     {
       disarmNeuronControlReconnect(&machine->neuron);
       machine->neuron.connected = false;
-      queueCloseIfActive(&machine->neuron);
+      queueCloseIfActive(&machine->neuron, "this brain is not master");
       basics_log("brain armMachineNeuronControl skip-follower uuid=%llu private4=%u privateAddress=%s fd=%d isFixed=%d fslot=%d\n",
                  (unsigned long long)machine->uuid,
                  unsigned(machine->private4),
@@ -31267,7 +31273,7 @@ protected:
         return;
       }
 
-      abandonSocketGeneration(neuron);
+      abandonSocketGeneration(neuron, "neuron control re-armed over an inactive socket");
     }
 
     PRODIGY_DEBUG_LOG(
@@ -32475,6 +32481,71 @@ public:
     return true;
   }
 
+  // Every reset of a Neuron control stream (a close, or an abandoned socket
+  // generation) is logged with its cause and the code path that reset it, in
+  // every build: a stream generation must never advance silently.
+  String lastNeuronStreamReset;
+  uint64_t neuronStreamResetsLogged = 0;
+
+  void noteNeuronStreamResetCause(NeuronView *neuron, const char *cause, int result,
+                                  std::source_location caller = std::source_location::current())
+  {
+    if (neuron == nullptr || neuron->resetCause != nullptr) return;
+    neuron->resetCause = cause != nullptr ? cause : "closed";
+    neuron->resetResult = result;
+    neuron->resetSiteFunction = caller.function_name();
+    neuron->resetSiteLine = caller.line();
+  }
+
+  void logNeuronStreamReset(NeuronView *neuron, const char *how)
+  {
+    if (neuron == nullptr) return;
+    char line[768];
+    std::snprintf(line, sizeof(line),
+                  "brain neuron stream reset %s machine=%llu private4=%u generation=%llu cause=%s result=%d site=%s:%u",
+                  how,
+                  (unsigned long long)(neuron->machine ? neuron->machine->uuid : 0),
+                  unsigned(neuron->machine ? neuron->machine->private4 : 0u),
+                  (unsigned long long)neuron->ioGeneration,
+                  neuron->resetCause != nullptr ? neuron->resetCause : "transport closed with no recorded cause",
+                  neuron->resetResult,
+                  neuron->resetSiteFunction != nullptr ? neuron->resetSiteFunction : "unknown",
+                  unsigned(neuron->resetSiteLine));
+    std::fprintf(stderr, "%s\n", line);
+    lastNeuronStreamReset.assign(line);
+    neuronStreamResetsLogged += 1;
+    neuron->resetCause = nullptr;
+    neuron->resetResult = 0;
+    neuron->resetSiteFunction = nullptr;
+    neuron->resetSiteLine = 0;
+  }
+
+  // A Neuron stream's close records why, and where, before it is queued.
+  void queueCloseIfActive(NeuronView *neuron, const char *cause = nullptr, int result = 0,
+                          std::source_location caller = std::source_location::current())
+  {
+    if (neuron == nullptr || rawStreamIsActive(neuron) == false || Ring::socketIsClosing(neuron))
+    {
+      return;
+    }
+    noteNeuronStreamResetCause(neuron, cause, result, caller);
+    queueCloseIfActive<NeuronView>(neuron);
+  }
+
+  // Abandoning a generation resets the stream with no close completion, so
+  // it is logged here.
+  void abandonSocketGeneration(NeuronView *neuron, const char *cause = nullptr,
+                               std::source_location caller = std::source_location::current())
+  {
+    if (neuron == nullptr || Ring::socketIsClosing(neuron))
+    {
+      return;
+    }
+    noteNeuronStreamResetCause(neuron, cause, 0, caller);
+    logNeuronStreamReset(neuron, "abandoned");
+    abandonSocketGeneration<NeuronView>(neuron);
+  }
+
   template <typename T>
   void queueCloseIfActive(T *stream
 #if PRODIGY_DEBUG
@@ -33507,7 +33578,7 @@ public:
                      neuron->fd,
                      neuron->fslot);
           neuron->rBuffer.clear();
-          queueCloseIfActive(neuron);
+          queueCloseIfActive(neuron, "recv overflowed the read buffer", result);
           return;
         }
 
@@ -33528,7 +33599,7 @@ public:
                          (unsigned long long)neuron->queuedSendOutstandingBytes());
             PRODIGY_DEBUG_FLUSH();
             neuron->rBuffer.clear();
-            queueCloseIfActive(neuron);
+            queueCloseIfActive(neuron, "transport decryption or peer verification failed");
             return;
           }
         }
@@ -33548,7 +33619,7 @@ public:
                        neuron->fd,
                        neuron->fslot);
             neuron->rBuffer.clear();
-            queueCloseIfActive(neuron);
+            queueCloseIfActive(neuron, "neuron sent an invalid payload", int(message->topic));
             return;
           }
 
@@ -33600,7 +33671,7 @@ public:
                      unsigned(sample[6]),
                      unsigned(sample[7]));
           neuron->rBuffer.clear();
-          queueCloseIfActive(neuron);
+          queueCloseIfActive(neuron, "neuron sent an unparseable frame");
           return;
         }
 
@@ -33688,7 +33759,7 @@ public:
                    uint32_t(neuron->wBuffer.outstandingBytes()),
                    (unsigned long long)neuron->rBuffer.outstandingBytes(),
                    (neuron->machine ? int(neuron->machine->state) : -1));
-        queueCloseIfActive(neuron);
+        queueCloseIfActive(neuron, result == 0 ? "neuron closed the connection" : "recv failed", result);
         // try to reconnect... then when that fails...
       }
     }
@@ -33914,7 +33985,7 @@ public:
                    neuron->fd,
                    (neuron->machine ? int(neuron->machine->state) : -1),
                    unsigned(bytesBefore));
-        queueCloseIfActive(neuron);
+        queueCloseIfActive(neuron, "send failed", result);
         return;
       }
       sendHandler(neuron, result);
@@ -36091,7 +36162,7 @@ public:
     {
       if (neuronControlSocketArmed(machine))
       {
-        queueCloseIfActive(neuron);
+        queueCloseIfActive(neuron, "machine neuron reconnect armed over an armed socket");
         reconnectArmedByClose = Ring::socketIsClosing(neuron);
       }
     }
@@ -53585,6 +53656,7 @@ public:
             neuron->rBuffer.clear();
             if (streamIsActive(neuron))
             {
+              noteNeuronStreamResetCause(neuron, "stateUpload carried a malformed plan payload", 0);
               Ring::queueClose(neuron);
             }
             break;
@@ -53668,7 +53740,11 @@ public:
                          unsigned(neuron->machine->private4));
               neuron->machine->runtimeReady = false;
               neuron->rBuffer.clear();
-              if (streamIsActive(neuron)) Ring::queueClose(neuron);
+              if (streamIsActive(neuron))
+              {
+                noteNeuronStreamResetCause(neuron, "stateUpload named a container with a missing deployment owner", 0);
+                Ring::queueClose(neuron);
+              }
               break;
             }
           }
@@ -53702,7 +53778,11 @@ public:
                        (unsigned long long)plan.uuid);
             neuron->machine->runtimeReady = false;
             neuron->rBuffer.clear();
-            if (streamIsActive(neuron)) Ring::queueClose(neuron);
+            if (streamIsActive(neuron))
+            {
+              noteNeuronStreamResetCause(neuron, "stateUpload named an ownerless container", 0);
+              Ring::queueClose(neuron);
+            }
             break;
           }
           for (ValidatedStateUploadPlan& validated : validatedStateUploadPlans)
@@ -53970,6 +54050,7 @@ public:
             neuron->rBuffer.clear();
             if (streamIsActive(neuron))
             {
+              noteNeuronStreamResetCause(neuron, "stateUpload carried a malformed plan payload", 0);
               Ring::queueClose(neuron);
             }
             break;

@@ -49,6 +49,13 @@ public:
   Machine *machine = nullptr;
   bool connected = false;
   bool hadSuccessfulConnection = false;
+  // Why this transport generation is being reset (the first cause recorded
+  // wins) and the code path that reset it; logged with the reset and cleared
+  // for the next generation.
+  const char *resetCause = nullptr;
+  int resetResult = 0;
+  const char *resetSiteFunction = nullptr;
+  uint32_t resetSiteLine = 0;
   // Per-connection startup observations. Machine inventory copies start disconnected.
   uint64_t bootstrapRegistrationGeneration = 0;
   uint64_t bootstrapHardwareGeneration = 0;

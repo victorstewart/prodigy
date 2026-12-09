@@ -37788,6 +37788,86 @@ static void testBrainNeuronRegistrationDefersUnprovenFragmentDuringPersistedReco
   brain.deployments.erase(deployment.plan.config.deploymentID());
 }
 
+// The master's stream to a Neuron advances its transport generation on every
+// close, abandoned generation and reconnect attempt.  Each of those is logged
+// with its cause and the code path that reset it, in every build, so a
+// generation never advances silently.
+static void testNeuronControlStreamResetsAreLoggedWithTheirCause(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.ignited = true;
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5e7a01);
+  machine.private4 = 0x0a000501;
+  machine.state = MachineState::healthy;
+  machine.neuron.machine = &machine;
+  machine.neuron.connectTimeoutMs = 1;
+  machine.neuron.nDefaultAttemptsBudget = 1;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+  NeuronView *neuron = &machine.neuron;
+
+  auto logged = [&](const char *needle) {
+    String terminated = {};
+    terminated.assign(brain.lastNeuronStreamReset);
+    return std::strstr(terminated.c_str(), needle) != nullptr;
+  };
+
+  // A refused dial: the close records why before it is queued, and its
+  // completion logs that cause with the dialling code path.
+  ScopedSocketPair refused = {};
+  if (refused.create(suite, "neuron_stream_reset_refused_socketpair"))
+  {
+    neuron->fd = refused.takeLeft();
+    neuron->isFixedFile = false;
+    const uint64_t before = brain.neuronStreamResetsLogged;
+    brain.connectHandler(neuron, -ECONNREFUSED);
+    const bool recorded = neuron->resetCause != nullptr && neuron->resetResult == -ECONNREFUSED;
+    brain.closeHandler(neuron);
+    suite.expect(recorded && brain.neuronStreamResetsLogged == before + 1 &&
+                     logged("brain neuron stream reset closed") && logged("cause=connect failed result=-111") &&
+                     logged("connectHandler") && neuron->resetCause == nullptr,
+                 "neuron_stream_reset_logs_a_refused_dial_with_its_errno_and_code_path");
+  }
+
+  // A close with nothing recorded is still logged, never silent.
+  {
+    const uint64_t before = brain.neuronStreamResetsLogged;
+    brain.closeHandler(neuron);
+    suite.expect(brain.neuronStreamResetsLogged == before + 1 && logged("cause=transport closed with no recorded cause"),
+                 "neuron_stream_reset_logs_a_close_with_no_recorded_cause");
+  }
+
+  // An abandoned generation has no close completion: it is logged when it
+  // is abandoned, with the generation it ends.
+  ScopedSocketPair abandoned = {};
+  if (abandoned.create(suite, "neuron_stream_reset_abandon_socketpair"))
+  {
+    neuron->fd = abandoned.takeLeft();
+    neuron->isFixedFile = false;
+    const uint64_t generation = neuron->ioGeneration;
+    const uint64_t before = brain.neuronStreamResetsLogged;
+    brain.abandonSocketGeneration(neuron, "test abandons the generation");
+    String expected = {};
+    expected.snprintf<"generation={itoa} cause=test abandons the generation"_ctv>(generation);
+    expected.addNullTerminator();
+    suite.expect(brain.neuronStreamResetsLogged == before + 1 && neuron->ioGeneration != generation &&
+                     logged("brain neuron stream reset abandoned") && logged(expected.c_str()),
+                 "neuron_stream_reset_logs_an_abandoned_generation_with_its_cause");
+  }
+
+  // Every generation advance in this sequence was logged.
+  suite.expect(brain.neuronStreamResetsLogged == 3, "neuron_stream_reset_no_generation_advances_silently");
+
+  brain.neurons.erase(neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
 static void testNeuronControlClosePreservesExactOwnersUntilFreshInventory(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
@@ -49751,6 +49831,7 @@ int main(void)
     testNeuronFreshScheduledStateUploadResumesOrdinarySpin(suite);
     testNeuronStateUploadSkipsExistingLiveContainer(suite);
     testNeuronControlClosePreservesExactOwnersUntilFreshInventory(suite);
+    testNeuronControlStreamResetsAreLoggedWithTheirCause(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
@@ -49862,6 +49943,7 @@ int main(void)
     testAllMachineRecoveryWitnessRetainsReplicationAcknowledgement(suite);
     testBrainNeuronRegistrationKeepsHealthyRuntimeReadyWithoutRefresh(suite);
     testNeuronControlClosePreservesExactOwnersUntilFreshInventory(suite);
+    testNeuronControlStreamResetsAreLoggedWithTheirCause(suite);
     testBrainNeuronRegistrationRefreshesWorkerAfterBundleTransition(suite);
     testPersistedLocalBrainRefreshBypassesIgnition(suite);
     testMachineHealthyDefersStatelessRecoveryUntilInventoryComplete(suite);
@@ -50507,6 +50589,7 @@ int main(void)
   testBrainNeuronStateUploadRuntimeReadyFalseClearsStatefulTopologyBarrier(suite);
   testBrainNeuronStateUploadRequiresMatchingAssignedFragmentForMachineRuntimeReady(suite);
   testNeuronControlClosePreservesExactOwnersUntilFreshInventory(suite);
+  testNeuronControlStreamResetsAreLoggedWithTheirCause(suite);
   testBrainNeuronControlHandshakeWatchdogClosesStalledRebootRecovery(suite);
   testBrainNeuronControlHandshakeWatchdogClosesStalledRebootRecovery(suite, true);
   testBrainPeerHandshakeWatchdogClosesStalledRegistration(suite);
