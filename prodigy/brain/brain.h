@@ -55040,7 +55040,11 @@ public:
   }
 
   // Each TCP portal must already have a healthy successor with applied routing.
-  // The source remains an addressable target until its process exits.
+  // Healthy includes Neuron's proof that the successor accepts TCP on each
+  // declared container port (prodigyContainerTCPListenerProofTimeoutMs): a
+  // successor that never accepts is never healthy, so the source is never
+  // withdrawn or stopped behind it and keeps serving while that deployment
+  // fails. The source remains an addressable target until its process exits.
   bool replacementTCPHasSuccessor(ContainerView *source) override
   {
     if (!source || !source->machine || !source->replacementTCPDrain || source->isStateful) return false;

@@ -106,6 +106,7 @@ deploy_task_report_state=
 deploy_task_report_expect=
 deploy_task_report_attempts=240
 deploy_second_rogue_drain=0
+deploy_second_wrong_port=0
 # A stateless relay subscribed to the in-place application's client service,
 # deployed after the primary and served on the public endpoint: clients reach
 # the stateful members only through it.
@@ -226,7 +227,7 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-second-wrong-port=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -386,6 +387,13 @@ then
    [[ "${deploy_public_endpoint}" == 1 && "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 &&
       -n "${deploy_second_plan_json}" && "${deploy_second_expect_in_place}" == 0 ]] ||
       fail "rogue drain observation needs a public endpoint probe and a replacing second deployment"
+fi
+boolean "${deploy_second_wrong_port}" || fail "boolean option is invalid: ${deploy_second_wrong_port}"
+if [[ "${deploy_second_wrong_port}" == 1 ]]
+then
+   [[ "${deploy_public_endpoint}" == 1 && "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 &&
+      -n "${deploy_second_plan_json}" && "${deploy_second_expect_in_place}" == 0 && "${deploy_second_rogue_drain}" == 0 ]] ||
+      fail "wrong-port observation needs a public endpoint probe and a replacing second deployment"
 fi
 if [[ -n "${deploy_relay_plan_json}" || -n "${deploy_relay_container_zstd}" ]]
 then
@@ -1548,6 +1556,53 @@ ROGUE_TRAFFIC
    echo "ROGUE_ASSERT drain_admissions_reach_the_successor_and_survive_the_kill"
 }
 
+# Successor on the wrong port (--deploy-second-wrong-port=1). The second
+# deployment declares the primary's TCP port but its container listens on
+# another. Neuron must never count it healthy: it fails it by name when the
+# listener proof expires, and the primary, never withdrawn or stopped, keeps
+# serving every new connection throughout. Observe only through Mothership
+# and the machines' Prodigy logs.
+wrong_port_assert_after()
+{
+   [[ "${resolved_application_id}" =~ ^[0-9]+$ && "${deploy_assigned_version_second:-}" =~ ^[0-9]+$ &&
+      "${deploy_assigned_version_primary:-}" =~ ^[0-9]+$ ]] ||
+      fail "wrong-port successor: the deployments have no assigned identity"
+   local successor_deployment="$(( (resolved_application_id << 48) | deploy_assigned_version_second ))"
+   local attempt served=0 refused=0 expired_at=0 now
+   # One fresh connection a second: each is a new admission, so any routed
+   # successor that does not listen would refuse some of them.
+   for attempt in $(seq 1 120)
+   do
+      if timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${upgrade_public_address}" "${deploy_ping_port}" \
+         "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1
+      then
+         served=$(( served + 1 ))
+      else
+         refused=$(( refused + 1 ))
+      fi
+      now="$(date +%s)"
+      if (( expired_at == 0 ))
+      then
+         rogue_machine_logs >"${tmpdir}/wrong-port-machine-logs.log" 2>/dev/null || true
+         rg -q "neuron container TCP listener proof expired uuid=[0-9]+ deploymentID=${successor_deployment} port=${deploy_ping_port}:" \
+            "${tmpdir}/wrong-port-machine-logs.log" && expired_at="${now}"
+      fi
+      # Keep observing for 20 s after the failure.
+      (( expired_at != 0 && now - expired_at >= 20 )) && break
+      sleep 1
+   done
+   echo "WRONG_PORT_TRAFFIC served=${served} refused=${refused} successorFailed=$(( expired_at != 0 ))"
+   (( expired_at != 0 )) || fail "wrong-port successor: Neuron never failed the successor that does not accept on its declared port"
+   (( refused == 0 && served >= 30 )) || fail "wrong-port successor: new connections were refused while the successor was not accepting"
+   ! rg -q "neuron containerHealthy uuid=[0-9]+ deploymentID=${successor_deployment} " "${tmpdir}/wrong-port-machine-logs.log" ||
+      fail "wrong-port successor: Neuron reported the non-accepting successor healthy"
+   application_report "${resolved_application}" "${tmpdir}/wrong-port-report.log" || true
+   rg -n "versionID|state|did not accept TCP|failed" "${tmpdir}/wrong-port-report.log" | sed 's/^/WRONG_PORT_REPORT /' | head -40
+   rg -q "versionID: ${deploy_assigned_version_primary}\$" "${tmpdir}/wrong-port-report.log" ||
+      fail "wrong-port successor: the primary deployment is no longer reported"
+   echo "WRONG_PORT_ASSERT successor_failed_by_name_and_primary_kept_serving"
+}
+
 if [[ -n "${deploy_second_plan_json}" || -n "${deploy_second_container_zstd}" ]]
 then
    [[ -n "${deploy_second_plan_json}" && -n "${deploy_second_container_zstd}" ]] || fail "second deployment requires both plan and container"
@@ -1557,6 +1612,7 @@ then
    deploy_one second "${deploy_second_plan_json}" "${deploy_second_container_zstd}" "${deploy_second_expect_accept}" "${deploy_second_expect_text}"
    [[ "${deploy_second_expect_in_place}" != 1 ]] || in_place_assert_after
    [[ "${deploy_second_rogue_drain}" != 1 ]] || rogue_drain_assert_after
+   [[ "${deploy_second_wrong_port}" != 1 ]] || wrong_port_assert_after
 fi
 if [[ -n "${deploy_second_container_log_receipt}" ]]
 then

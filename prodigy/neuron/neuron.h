@@ -5875,6 +5875,11 @@ public:
     siginfo_t infop = container->infop;
     bool pidfdExitStatusUnknown = container->pidfdExitStatusUnknown;
     bool nonRestartableStartupFailure = (pidfdExitStatusUnknown == false && infop.si_code == CLD_EXITED && infop.si_status == containerStartupFailureExitCode);
+    // A process that never accepted on a declared TCP port was killed for it;
+    // restarting the same artifact would only repeat that.
+    String listenerFailureReport = std::move(container->tcpListenerFailureReport);
+    container->tcpListenerFailureReport.clear();
+    if (listenerFailureReport.size() > 0) nonRestartableStartupFailure = true;
     String containerName = container->name;
     {
       containerUUID = container->plan.uuid;
@@ -6033,7 +6038,11 @@ public:
                    retainedBundlePath.c_str());
       }
 
-      if (pidfdExitStatusUnknown)
+      if (listenerFailureReport.size() > 0)
+      {
+        crashReport = std::move(listenerFailureReport);
+      }
+      else if (pidfdExitStatusUnknown)
       {
         crashReport.assign("retained process exited; exit status unavailable"_ctv);
       }
@@ -6183,6 +6192,162 @@ public:
     }
   }
 
+  // The container reported healthy and every declared TCP port accepts.
+  void acceptContainerHealthy(Container *container)
+  {
+    if (container->plan.state != ContainerState::healthy)
+      prodigyTraceContainerStage("neuron-healthy", container->plan.config.deploymentID(), container->plan.uuid);
+    container->plan.state = ContainerState::healthy;
+    basics_log("neuron containerHealthy uuid=%llu deploymentID=%llu appID=%u\n",
+               (unsigned long long)container->plan.uuid,
+               (unsigned long long)container->plan.config.deploymentID(),
+               unsigned(container->plan.config.applicationID));
+    PRODIGY_DEBUG_LOG(
+                 "neuron containerHealthy dispatch uuid=%llu deploymentID=%llu appID=%u thisBrain=%p canControl=%d brainPresent=%d brainActive=%d fd=%d fslot=%d pendingSend=%d pendingRecv=%d\n",
+                 (unsigned long long)container->plan.uuid,
+                 (unsigned long long)container->plan.config.deploymentID(),
+                 unsigned(container->plan.config.applicationID),
+                 static_cast<void *>(thisBrain),
+                 int(thisBrain != nullptr && thisBrain->canControlNeurons()),
+                 int(brain != nullptr),
+                 int(brain != nullptr && streamIsActive(brain)),
+                 brain ? brain->fd : -1,
+                 brain ? brain->fslot : -1,
+                 int(brain ? brain->pendingSend : 0),
+                 int(brain ? brain->pendingRecv : 0));
+    PRODIGY_DEBUG_FLUSH();
+
+    bool controllingBrainActive = (brain != nullptr && streamIsActive(brain));
+    if (thisBrain != nullptr && (thisBrain->canControlNeurons() || controllingBrainActive == false))
+    {
+      thisBrain->noteLocalContainerHealthy(container->plan.uuid);
+    }
+#if PRODIGY_DEBUG
+    basics_log("neuron containerHealthy brain-state uuid=%llu brainPresent=%d brainConnected=%d brainActive=%d pendingSend=%d pendingRecv=%d fd=%d fslot=%d\n",
+               (unsigned long long)container->plan.uuid,
+               int(brain != nullptr),
+               int(brain ? brain->connected : 0),
+               int(controllingBrainActive),
+               int(brain ? brain->pendingSend : 0),
+               int(brain ? brain->pendingRecv : 0),
+               brain ? brain->fd : -1,
+               brain ? brain->fslot : -1);
+#endif
+
+    // Explicitly notify brain that this container passed startup.
+    // Deployment scheduling waits on this signal.
+    if (brain)
+    {
+      if (verboseNeuronSocketLogsEnabled())
+      {
+        PRODIGY_DEBUG_LOG(
+                     "neuron containerHealthy forward-begin uuid=%llu brain=%p active=%d pendingSend=%d pendingRecv=%d wbytes=%u queued=%llu fd=%d fslot=%d\n",
+                     (unsigned long long)container->plan.uuid,
+                     static_cast<void *>(brain),
+                     int(controllingBrainActive),
+                     int(brain->pendingSend),
+                     int(brain->pendingRecv),
+                     unsigned(brain->wBuffer.outstandingBytes()),
+                     (unsigned long long)brain->queuedSendOutstandingBytes(),
+                     brain->fd,
+                     brain->fslot);
+        PRODIGY_DEBUG_FLUSH();
+      }
+      Message::construct(brain->wBuffer, NeuronTopic::containerHealthy, container->plan.uuid);
+      if (verboseNeuronSocketLogsEnabled())
+      {
+        PRODIGY_DEBUG_LOG(
+                     "neuron containerHealthy forward-constructed uuid=%llu pendingSend=%d wbytes=%u queued=%llu fd=%d fslot=%d\n",
+                     (unsigned long long)container->plan.uuid,
+                     int(brain->pendingSend),
+                     unsigned(brain->wBuffer.outstandingBytes()),
+                     (unsigned long long)brain->queuedSendOutstandingBytes(),
+                     brain->fd,
+                     brain->fslot);
+        PRODIGY_DEBUG_FLUSH();
+      }
+      if (controllingBrainActive)
+      {
+        Ring::queueSend(brain);
+        if (verboseNeuronSocketLogsEnabled())
+        {
+          PRODIGY_DEBUG_LOG(
+                       "neuron containerHealthy forward-queued uuid=%llu pendingSend=%d pendingSendBytes=%u wbytes=%u queued=%llu fd=%d fslot=%d\n",
+                       (unsigned long long)container->plan.uuid,
+                       int(brain->pendingSend),
+                       unsigned(brain->pendingSendBytes),
+                       unsigned(brain->wBuffer.outstandingBytes()),
+                       (unsigned long long)brain->queuedSendOutstandingBytes(),
+                       brain->fd,
+                       brain->fslot);
+          PRODIGY_DEBUG_FLUSH();
+        }
+      }
+      else if (verboseNeuronSocketLogsEnabled())
+      {
+        PRODIGY_DEBUG_LOG(
+                     "neuron containerHealthy forward-buffered uuid=%llu pendingSend=%d wbytes=%u queued=%llu fd=%d fslot=%d\n",
+                     (unsigned long long)container->plan.uuid,
+                     int(brain->pendingSend),
+                     unsigned(brain->wBuffer.outstandingBytes()),
+                     (unsigned long long)brain->queuedSendOutstandingBytes(),
+                     brain->fd,
+                     brain->fslot);
+        PRODIGY_DEBUG_FLUSH();
+      }
+    }
+  }
+
+  // Healthy is held until each declared TCP container port accepts (see
+  // prodigyContainerTCPListenerProofTimeoutMs). True once this process has
+  // proven it; otherwise a probe starts or continues and acceptContainerHealthy
+  // runs when it passes.
+  bool containerTCPListenersProven(Container *container)
+  {
+    if (!ContainerManager::containerDeclaresTCPListener(container) || container->tcpListenersProvenPid == container->pid)
+      return true;
+    if (container->tcpListenerProbePid != container->pid)
+    {
+      container->tcpListenerProbePid = container->pid;
+      container->tcpListenerProbeStartedAtMs = Time::now<TimeResolution::ms>();
+    }
+    return probeContainerTCPListenersNow(container);
+  }
+
+  bool probeContainerTCPListenersNow(Container *container)
+  {
+    uint16_t port = 0;
+    if (ContainerManager::probeContainerTCPListeners(container, port) == ContainerManager::TCPListenerProbe::accepting)
+    {
+      container->tcpListenersProvenPid = container->pid;
+      basics_log("neuron container TCP listeners accept uuid=%llu deploymentID=%llu\n",
+                 (unsigned long long)container->plan.uuid, (unsigned long long)container->plan.config.deploymentID());
+      return true;
+    }
+    const int64_t waitedMs = Time::now<TimeResolution::ms>() - container->tcpListenerProbeStartedAtMs;
+    if (waitedMs >= int64_t(prodigyContainerTCPListenerProofTimeoutMs))
+    {
+      container->tcpListenerFailureReport.snprintf<"container reported healthy but did not accept TCP on its declared container port {itoa} within {itoa} ms"_ctv>(
+          uint64_t(port), uint64_t(prodigyContainerTCPListenerProofTimeoutMs));
+      std::fprintf(stderr, "neuron container TCP listener proof expired uuid=%llu deploymentID=%llu port=%u: failing it without restart\n",
+                   (unsigned long long)container->plan.uuid, (unsigned long long)container->plan.config.deploymentID(), unsigned(port));
+      ContainerManager::signalLiveContainerProcess(container, SIGKILL);
+      ContainerManager::killContainer(container);
+      return false;
+    }
+    if (container->tcpListenerProbeTimer == nullptr)
+    {
+      TimeoutPacket *timer = new TimeoutPacket();
+      timer->identifier = container->plan.uuid;
+      timer->flags = uint64_t(NeuronTimeoutFlags::probeContainerTCPListeners);
+      timer->originator = this;
+      timer->setTimeoutMs(prodigyContainerTCPListenerProbeIntervalMs);
+      container->tcpListenerProbeTimer = timer;
+      Ring::queueTimeout(timer);
+    }
+    return false;
+  }
+
   void containerHandler(Container *container, Message *message)
   {
     uint8_t *args = message->args;
@@ -6219,108 +6384,8 @@ public:
         }
       case ContainerTopic::healthy:
         {
-          if (container->plan.state != ContainerState::healthy)
-            prodigyTraceContainerStage("neuron-healthy", container->plan.config.deploymentID(), container->plan.uuid);
-          container->plan.state = ContainerState::healthy;
-          basics_log("neuron containerHealthy uuid=%llu deploymentID=%llu appID=%u\n",
-                     (unsigned long long)container->plan.uuid,
-                     (unsigned long long)container->plan.config.deploymentID(),
-                     unsigned(container->plan.config.applicationID));
-          PRODIGY_DEBUG_LOG(
-                       "neuron containerHealthy dispatch uuid=%llu deploymentID=%llu appID=%u thisBrain=%p canControl=%d brainPresent=%d brainActive=%d fd=%d fslot=%d pendingSend=%d pendingRecv=%d\n",
-                       (unsigned long long)container->plan.uuid,
-                       (unsigned long long)container->plan.config.deploymentID(),
-                       unsigned(container->plan.config.applicationID),
-                       static_cast<void *>(thisBrain),
-                       int(thisBrain != nullptr && thisBrain->canControlNeurons()),
-                       int(brain != nullptr),
-                       int(brain != nullptr && streamIsActive(brain)),
-                       brain ? brain->fd : -1,
-                       brain ? brain->fslot : -1,
-                       int(brain ? brain->pendingSend : 0),
-                       int(brain ? brain->pendingRecv : 0));
-          PRODIGY_DEBUG_FLUSH();
-
-          bool controllingBrainActive = (brain != nullptr && streamIsActive(brain));
-          if (thisBrain != nullptr && (thisBrain->canControlNeurons() || controllingBrainActive == false))
-          {
-            thisBrain->noteLocalContainerHealthy(container->plan.uuid);
-          }
-#if PRODIGY_DEBUG
-          basics_log("neuron containerHealthy brain-state uuid=%llu brainPresent=%d brainConnected=%d brainActive=%d pendingSend=%d pendingRecv=%d fd=%d fslot=%d\n",
-                     (unsigned long long)container->plan.uuid,
-                     int(brain != nullptr),
-                     int(brain ? brain->connected : 0),
-                     int(controllingBrainActive),
-                     int(brain ? brain->pendingSend : 0),
-                     int(brain ? brain->pendingRecv : 0),
-                     brain ? brain->fd : -1,
-                     brain ? brain->fslot : -1);
-#endif
-
-          // Explicitly notify brain that this container passed startup.
-          // Deployment scheduling waits on this signal.
-          if (brain)
-          {
-            if (verboseNeuronSocketLogsEnabled())
-            {
-              PRODIGY_DEBUG_LOG(
-                           "neuron containerHealthy forward-begin uuid=%llu brain=%p active=%d pendingSend=%d pendingRecv=%d wbytes=%u queued=%llu fd=%d fslot=%d\n",
-                           (unsigned long long)container->plan.uuid,
-                           static_cast<void *>(brain),
-                           int(controllingBrainActive),
-                           int(brain->pendingSend),
-                           int(brain->pendingRecv),
-                           unsigned(brain->wBuffer.outstandingBytes()),
-                           (unsigned long long)brain->queuedSendOutstandingBytes(),
-                           brain->fd,
-                           brain->fslot);
-              PRODIGY_DEBUG_FLUSH();
-            }
-            Message::construct(brain->wBuffer, NeuronTopic::containerHealthy, container->plan.uuid);
-            if (verboseNeuronSocketLogsEnabled())
-            {
-              PRODIGY_DEBUG_LOG(
-                           "neuron containerHealthy forward-constructed uuid=%llu pendingSend=%d wbytes=%u queued=%llu fd=%d fslot=%d\n",
-                           (unsigned long long)container->plan.uuid,
-                           int(brain->pendingSend),
-                           unsigned(brain->wBuffer.outstandingBytes()),
-                           (unsigned long long)brain->queuedSendOutstandingBytes(),
-                           brain->fd,
-                           brain->fslot);
-              PRODIGY_DEBUG_FLUSH();
-            }
-            if (controllingBrainActive)
-            {
-              Ring::queueSend(brain);
-              if (verboseNeuronSocketLogsEnabled())
-              {
-                PRODIGY_DEBUG_LOG(
-                             "neuron containerHealthy forward-queued uuid=%llu pendingSend=%d pendingSendBytes=%u wbytes=%u queued=%llu fd=%d fslot=%d\n",
-                             (unsigned long long)container->plan.uuid,
-                             int(brain->pendingSend),
-                             unsigned(brain->pendingSendBytes),
-                             unsigned(brain->wBuffer.outstandingBytes()),
-                             (unsigned long long)brain->queuedSendOutstandingBytes(),
-                             brain->fd,
-                             brain->fslot);
-                PRODIGY_DEBUG_FLUSH();
-              }
-            }
-            else if (verboseNeuronSocketLogsEnabled())
-            {
-              PRODIGY_DEBUG_LOG(
-                           "neuron containerHealthy forward-buffered uuid=%llu pendingSend=%d wbytes=%u queued=%llu fd=%d fslot=%d\n",
-                           (unsigned long long)container->plan.uuid,
-                           int(brain->pendingSend),
-                           unsigned(brain->wBuffer.outstandingBytes()),
-                           (unsigned long long)brain->queuedSendOutstandingBytes(),
-                           brain->fd,
-                           brain->fslot);
-              PRODIGY_DEBUG_FLUSH();
-            }
-          }
-
+          if (!containerTCPListenersProven(container)) break;
+          acceptContainerHealthy(container);
           break;
         }
       case ContainerTopic::runtimeReady:
@@ -11297,6 +11362,13 @@ public:
           it->second->restartTimer = nullptr;
         }
       }
+      else if (NeuronTimeoutFlags(packet->flags) == NeuronTimeoutFlags::probeContainerTCPListeners)
+      {
+        if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->tcpListenerProbeTimer == packet)
+        {
+          it->second->tcpListenerProbeTimer = nullptr;
+        }
+      }
 
       delete packet;
       return;
@@ -11325,6 +11397,24 @@ public:
 
           delete packet;
 
+          break;
+        }
+      case NeuronTimeoutFlags::probeContainerTCPListeners:
+        {
+          if (auto it = containers.find(packet->identifier); it != containers.end() && it->second->tcpListenerProbeTimer == packet)
+          {
+            Container *container = it->second;
+            container->tcpListenerProbeTimer = nullptr;
+            // Only the process that reported healthy, while it still runs
+            // under its ordinary lifecycle, continues its proof.
+            if (container->pendingDestroy == false && container->killedOnPurpose == false && container->pid > 0 &&
+                container->tcpListenerProbePid == container->pid && container->tcpListenersProvenPid != container->pid &&
+                container->tcpListenerFailureReport.size() == 0 && probeContainerTCPListenersNow(container))
+            {
+              acceptContainerHealthy(container);
+            }
+          }
+          delete packet;
           break;
         }
       case NeuronTimeoutFlags::restartContainer:

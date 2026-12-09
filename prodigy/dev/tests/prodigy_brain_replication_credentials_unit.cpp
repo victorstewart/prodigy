@@ -29328,6 +29328,138 @@ static void testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(TestSuit
   }
 }
 
+// A container that declares a TCP wormhole is healthy only once its declared
+// container port accepts: Prodigy routes to it and replaces (drains) its
+// predecessor on healthy. A port that never accepts fails it at the bound.
+static void testContainerHealthyWaitsForTCPListeners(TestSuite& suite)
+{
+  auto forkIdle = []() -> pid_t {
+    const pid_t child = fork();
+    if (child == 0)
+    {
+      for (;;) pause();
+    }
+    return child;
+  };
+  // A bound but not listening socket refuses at once; listen() then accepts.
+  auto reservePort = [](int& fd) -> uint16_t {
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    if (fd < 0 || bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+        getsockname(fd, reinterpret_cast<sockaddr *>(&address), &length) != 0) return 0;
+    return ntohs(address.sin_port);
+  };
+  auto healthyFrames = [](TestNeuron& neuron, uint128_t uuid) -> uint32_t {
+    uint32_t frames = 0;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::containerHealthy) return;
+      uint8_t *args = frame->args;
+      uint128_t observed = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, observed);
+      if (observed == uuid) frames += 1;
+    });
+    return frames;
+  };
+
+  const pid_t serving = forkIdle();
+  const pid_t refusing = forkIdle();
+  int servingSocket = -1, refusingSocket = -1;
+  const uint16_t servingPort = reservePort(servingSocket);
+  const uint16_t refusingPort = reservePort(refusingSocket);
+  const int servingPidfd = serving > 0 ? int(syscall(SYS_pidfd_open, serving, 0)) : -1;
+  const int refusingPidfd = refusing > 0 ? int(syscall(SYS_pidfd_open, refusing, 0)) : -1;
+  suite.expect(serving > 0 && refusing > 0 && servingPort && refusingPort && servingPidfd >= 0 && refusingPidfd >= 0,
+               "tcp_listener_gate_fixture_ready");
+
+  {
+    ScopedAsyncMothershipRing scopedRing = {};
+    TestNeuron neuron = {};
+    neuron.seedBrainStreamForTest(true);
+    RingDispatcher::installMultiplexee(&neuron, &neuron);
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = &neuron;
+
+    auto makeListenerContainer = [&](uint128_t uuid, pid_t pid, int pidfd, uint16_t port) -> Container * {
+      Container *container = makeDrainedReplacementContainerForTest(neuron, uuid, 0, pid);
+      container->replacementTCPDrainPublished = false;
+      container->plan.state = ContainerState::scheduled;
+      container->pidfd = pidfd;
+      container->waitidPending = true;
+      Wormhole wormhole = {};
+      wormhole.layer4 = IPPROTO_TCP;
+      wormhole.isQuic = false;
+      wormhole.externalPort = port;
+      wormhole.containerPort = port;
+      wormhole.deliveryAddress.v4 = htonl(INADDR_LOOPBACK);
+      wormhole.deliveryAddress.is6 = false;
+      container->plan.wormholes.push_back(wormhole);
+      return container;
+    };
+
+    Container *container = makeListenerContainer(uint128_t(0x5206), serving, servingPidfd, servingPort);
+    String buffer = {};
+    neuron.containerHandler(container, buildContainerMessage(buffer, ContainerTopic::healthy));
+    suite.expect(container->plan.state != ContainerState::healthy && healthyFrames(neuron, container->plan.uuid) == 0,
+                 "tcp_listener_gate_holds_healthy_while_the_declared_port_refuses");
+    suite.expect(container->tcpListenerProbeTimer != nullptr, "tcp_listener_gate_keeps_probing_the_declared_port");
+
+    (void)listen(servingSocket, 4);
+    scopedRing.runFor(prodigyContainerTCPListenerProbeIntervalMs * 3);
+    suite.expect(container->plan.state == ContainerState::healthy && healthyFrames(neuron, container->plan.uuid) == 1 &&
+                 container->tcpListenersProvenPid == serving,
+                 "tcp_listener_gate_forwards_healthy_once_the_declared_port_accepts");
+
+    Container *silent = makeListenerContainer(uint128_t(0x5207), refusing, refusingPidfd, refusingPort);
+    neuron.containerHandler(silent, buildContainerMessage(buffer, ContainerTopic::healthy));
+    scopedRing.runFor(prodigyContainerTCPListenerProbeIntervalMs * 2);
+    suite.expect(silent->plan.state != ContainerState::healthy && silent->tcpListenerFailureReport.size() == 0,
+                 "tcp_listener_gate_keeps_a_refusing_container_inside_the_bound");
+    silent->tcpListenerProbeStartedAtMs -= int64_t(prodigyContainerTCPListenerProofTimeoutMs);
+    siginfo_t info = {};
+    bool killed = false;
+    for (uint32_t attempt = 0; attempt < 100 && !killed; ++attempt)
+    {
+      scopedRing.runFor(20);
+      std::memset(&info, 0, sizeof(info));
+      killed = waitid(P_PID, id_t(refusing), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == refusing;
+    }
+    suite.expect(killed && info.si_code == CLD_KILLED && info.si_status == SIGKILL,
+                 "tcp_listener_gate_kills_a_container_whose_port_never_accepts_at_the_bound");
+    String expected = {};
+    expected.snprintf<"did not accept TCP on its declared container port {itoa}"_ctv>(uint64_t(refusingPort));
+    suite.expect(silent->plan.state != ContainerState::healthy && healthyFrames(neuron, silent->plan.uuid) == 0 &&
+                 std::string_view(silent->tcpListenerFailureReport.c_str(), silent->tcpListenerFailureReport.size())
+                     .find(std::string_view(expected.c_str(), expected.size())) != std::string_view::npos,
+                 "tcp_listener_gate_fails_it_by_name_without_forwarding_healthy");
+
+    for (Container *owned : {container, silent})
+    {
+      neuron.containers.erase(owned->plan.uuid);
+      owned->cgroup = -1;
+      owned->pidfd = -1;
+      delete owned;
+    }
+    RingDispatcher::eraseMultiplexee(&neuron);
+    thisNeuron = previousNeuron;
+  }
+  for (pid_t child : {serving, refusing})
+  {
+    if (child <= 0) continue;
+    kill(child, SIGKILL);
+    siginfo_t reaped = {};
+    (void)waitid(P_PID, id_t(child), &reaped, WEXITED);
+  }
+  if (servingPidfd >= 0) close(servingPidfd);
+  if (refusingPidfd >= 0) close(refusingPidfd);
+  if (servingSocket >= 0) close(servingSocket);
+  if (refusingSocket >= 0) close(refusingSocket);
+}
+
 static void testNeuronHandlerKillContainerFencesAbsentQueuedLaunch(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -47599,6 +47731,7 @@ int main(void)
     testReplacementTCPDrainAppliesToEveryApplication(suite);
     testReplacementTCPRetirementSuccessor(suite);
     testReplacementTCPDrainBoundsRouterWithdrawal(suite);
+    testContainerHealthyWaitsForTCPListeners(suite);
     std::printf("GRACEFUL_DRAIN_RESULT failed_assertions=%d\n", int(suite.failed));
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }

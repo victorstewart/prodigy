@@ -11512,6 +11512,16 @@ static void serialize(S&& serializer, AssignedGPUDevice& gpu)
 // A shorter declared sTilKillable still applies; an unset one uses the bound.
 constexpr static uint32_t prodigyStatelessStopTimeoutSeconds = 15;
 
+// Prodigy publishes a container's wormholes, counts it healthy and only then
+// replaces (and drains) its predecessor. A container that declares a TCP
+// wormhole is therefore healthy only once Neuron has connected to each declared
+// container port from inside the container's network namespace. Its own
+// healthy report starts this bound; a container still not accepting on every
+// such port when it expires is failed without restart, so its deployment fails
+// by name and the predecessor keeps serving.
+constexpr static uint32_t prodigyContainerTCPListenerProofTimeoutMs = 30'000;
+constexpr static uint32_t prodigyContainerTCPListenerProbeIntervalMs = 250;
+
 class ContainerPlan {
 public:
 

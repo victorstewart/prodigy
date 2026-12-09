@@ -1571,6 +1571,16 @@ public:
   bool pendingDestroy = false;
   bool restartAfterClose = false;
   TimeoutPacket *restartTimer = nullptr;
+  // TCP listener proof for one process incarnation (pid). Healthy is held
+  // until every declared TCP container port accepts; see
+  // prodigyContainerTCPListenerProofTimeoutMs.
+  pid_t tcpListenersProvenPid = -1;
+  pid_t tcpListenerProbePid = -1;
+  int64_t tcpListenerProbeStartedAtMs = 0;
+  TimeoutPacket *tcpListenerProbeTimer = nullptr;
+  // Set when the proof expired: the process is killed and its exit is a
+  // non-restartable failure carrying this report.
+  String tcpListenerFailureReport;
   int64_t lastRestartFailureMs = 0;
   uint32_t restartFailureStreak = 0;
   bool waitidPending = false;
@@ -11248,6 +11258,109 @@ public:
   // A process can outlive the container's main process in its cgroup tree.
   // Kill the whole tree, wait (bounded) for the kernel to report it empty, and
   // only then report whether the tree is gone.
+  enum class TCPListenerProbe : uint8_t { none, accepting, notAccepting };
+
+  // Each TCP (not QUIC) wormhole's container port, at the address Switchboard
+  // delivers it to: the wormhole's IPv4 delivery address, or the container's
+  // own IPv6 address.
+  static bool containerTCPListenerTarget(const Container *container, const Wormhole& wormhole, sockaddr_storage& target, socklen_t& length)
+  {
+    target = {};
+    length = 0;
+    if (wormhole.layer4 != IPPROTO_TCP || wormhole.isQuic || wormhole.containerPort == 0) return false;
+    const IPAddress& delivery = wormholeSwitchboardAddress(wormhole);
+    if (!delivery.isNull() && !delivery.is6)
+    {
+      sockaddr_in *v4 = reinterpret_cast<sockaddr_in *>(&target);
+      v4->sin_family = AF_INET;
+      v4->sin_port = htons(wormhole.containerPort);
+      v4->sin_addr.s_addr = delivery.v4;
+      length = sizeof(sockaddr_in);
+      return true;
+    }
+    for (const IPPrefix& prefix : container->plan.addresses)
+    {
+      if (!prefix.network.is6 || prefix.cidr != 128) continue;
+      sockaddr_in6 *v6 = reinterpret_cast<sockaddr_in6 *>(&target);
+      v6->sin6_family = AF_INET6;
+      v6->sin6_port = htons(wormhole.containerPort);
+      std::memcpy(&v6->sin6_addr, prefix.network.v6, sizeof(v6->sin6_addr));
+      length = sizeof(sockaddr_in6);
+      return true;
+    }
+    return false;
+  }
+
+  // Only a container with its own network namespace can be probed from it.
+  static bool containerDeclaresTCPListener(const Container *container)
+  {
+    return container != nullptr && !container->plan.useHostNetworkNamespace &&
+           std::any_of(container->plan.wormholes.begin(), container->plan.wormholes.end(), [](const Wormhole& wormhole) {
+             return wormhole.layer4 == IPPROTO_TCP && !wormhole.isQuic && wormhole.containerPort != 0;
+           });
+  }
+
+  // Connect to every declared TCP container port from inside the container's
+  // network namespace, so neither Switchboard nor host routes take part. A
+  // loopback connect completes or is refused at once; 20 ms bounds a stalled
+  // one. notAccepting names the first port that did not accept.
+  static TCPListenerProbe probeContainerTCPListeners(const Container *container, uint16_t& failedPort)
+  {
+    failedPort = 0;
+    if (container == nullptr || container->pid <= 0) return TCPListenerProbe::notAccepting;
+    String path;
+    path.snprintf<"/proc/{itoa}/ns/net"_ctv>(container->pid);
+    const int peer = Filesystem::openFileAt(-1, path, O_RDONLY | O_CLOEXEC);
+    const int host = Filesystem::openFileAt(-1, "/proc/self/ns/net"_ctv, O_RDONLY | O_CLOEXEC);
+    if (peer < 0 || host < 0)
+    {
+      if (peer >= 0) ::close(peer);
+      if (host >= 0) ::close(host);
+      return TCPListenerProbe::notAccepting;
+    }
+    TCPListenerProbe result = TCPListenerProbe::none;
+    for (const Wormhole& wormhole : container->plan.wormholes)
+    {
+      if (wormhole.layer4 != IPPROTO_TCP || wormhole.isQuic || wormhole.containerPort == 0) continue;
+      sockaddr_storage target = {};
+      socklen_t length = 0;
+      bool accepted = false;
+      if (containerTCPListenerTarget(container, wormhole, target, length) && ::setns(peer, CLONE_NEWNET) == 0)
+      {
+        const int probe = ::socket(target.ss_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        // Continuing in the container's namespace would run every later Ring
+        // operation there.
+        if (::setns(host, CLONE_NEWNET) != 0) std::abort();
+        if (probe >= 0)
+        {
+          int rc = ::connect(probe, reinterpret_cast<const sockaddr *>(&target), length);
+          if (rc != 0 && errno == EINPROGRESS)
+          {
+            pollfd ready = {.fd = probe, .events = POLLOUT, .revents = 0};
+            if (::poll(&ready, 1, 20) == 1)
+            {
+              int error = 0;
+              socklen_t errorLength = sizeof(error);
+              rc = (::getsockopt(probe, SOL_SOCKET, SO_ERROR, &error, &errorLength) == 0 && error == 0) ? 0 : -1;
+            }
+          }
+          accepted = rc == 0;
+          ::close(probe);
+        }
+      }
+      if (!accepted)
+      {
+        failedPort = wormhole.containerPort;
+        result = TCPListenerProbe::notAccepting;
+        break;
+      }
+      result = TCPListenerProbe::accepting;
+    }
+    ::close(peer);
+    ::close(host);
+    return result;
+  }
+
   static bool reapContainerCgroupTree(const Container *container)
   {
     if (container->name.size() == 0)

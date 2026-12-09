@@ -795,6 +795,38 @@ run_harness_case "stateless_tcp_drain_rogue_killed_at_bound" 300 \
    --deploy-report-attempts=600
 rg '^(ROGUE_|MOTHERSHIP_DEPLOY|CASE_)' "${tmpdir}/stateless_tcp_drain_rogue_killed_at_bound.harness.log" 2>/dev/null || true
 
+# Case 5c: a stateless TCP successor declares the primary's container port but
+# its binary listens on another (the alt pingpong listens on 19091). Neuron
+# never counts it healthy, so it is never routed and the primary is never
+# withdrawn or stopped; the listener proof expires and fails it by name while
+# the primary keeps serving every new connection.
+wrongport_v1="$(next_version_id)"
+wrongport_v2="$(next_version_id)"
+wrongport_plan_v1="${tmpdir}/wrong_port.v1.plan.json"
+wrongport_plan_v2="${tmpdir}/wrong_port.v2.plan.json"
+wrongport_blob_v1="${tmpdir}/wrong_port.v1.container.zst"
+wrongport_blob_v2="${tmpdir}/wrong_port.v2.container.zst"
+if [[ -z "${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES:-}" ||
+      ",${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES}," == *",stateless_tcp_successor_wrong_port_keeps_primary,"* ]]
+then
+   write_stateless_plan "${wrongport_plan_v1}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 0 1 true true
+   write_stateless_plan "${wrongport_plan_v2}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 0 1 true true
+   build_blob_with_binary "${wrongport_blob_v1}" "${stateless_app_id}" "${wrongport_v1}" "${PINGPONG_BIN}"
+   build_blob_with_binary "${wrongport_blob_v2}" "${stateless_app_id}" "${wrongport_v2}" "${PINGPONG_ALT_BIN}"
+fi
+run_harness_case "stateless_tcp_successor_wrong_port_keeps_primary" 300 \
+   --deploy-plan-json="${wrongport_plan_v1}" \
+   --deploy-container-zstd="${wrongport_blob_v1}" \
+   --deploy-second-plan-json="${wrongport_plan_v2}" \
+   --deploy-second-container-zstd="${wrongport_blob_v2}" \
+   --deploy-second-start=5 \
+   --deploy-second-wrong-port=1 \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+   --deploy-ping-port=19090 \
+   --deploy-ping-payload=ping \
+   --deploy-ping-expect=pong
+rg '^(WRONG_PORT_|MOTHERSHIP_DEPLOY|CASE_)' "${tmpdir}/stateless_tcp_successor_wrong_port_keeps_primary.harness.log" 2>/dev/null || true
+
 # Case 6: stateful bad upgrade rollback.
 case6_v1="$(next_version_id)"
 case6_v2="$(next_version_id)"
