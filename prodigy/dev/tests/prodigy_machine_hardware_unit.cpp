@@ -888,6 +888,40 @@ int main(void)
     prodigyParseEthtoolDriverInfoOutput("driver: ena\nversion: 1.2.3\nbus-info: 0000:00:05.0\n"_ctv, nics[0]);
     suite.expect(nics[0].driver == "ena"_ctv, "parse_ethtool_driver");
     suite.expect(nics[0].busAddress == "0000:00:05.0"_ctv, "parse_ethtool_bus_info");
+    {
+      // Software devices name their driver in bus-info. They have no bus.
+      MachineNicHardwareProfile tun = {};
+      prodigyParseEthtoolDriverInfoOutput("driver: tun\nversion: 1.6\nbus-info: tun\n"_ctv, tun);
+      suite.expect(tun.driver == "tun"_ctv && tun.busAddress.empty(), "parse_ethtool_tun_has_no_bus_address");
+      MachineNicHardwareProfile bridge = {};
+      prodigyParseEthtoolDriverInfoOutput("driver: bridge\nversion: 2.3\nbus-info: N/A\n"_ctv, bridge);
+      suite.expect(bridge.busAddress.empty(), "parse_ethtool_bridge_has_no_bus_address");
+      MachineNicHardwareProfile netkit = {};
+      prodigyParseEthtoolDriverInfoOutput("driver: netkit\nbus-info: \n"_ctv, netkit);
+      suite.expect(netkit.busAddress.empty(), "parse_ethtool_netkit_has_no_bus_address");
+      // The sysfs device link already named this USB adapter's interface.
+      MachineNicHardwareProfile usb = {};
+      usb.busAddress = "7-6.3:2.0"_ctv;
+      prodigyParseEthtoolDriverInfoOutput("driver: cdc_ether\nbus-info: usb-0000:ad:00.0-6.3\n"_ctv, usb);
+      suite.expect(usb.busAddress == "7-6.3:2.0"_ctv, "parse_ethtool_keeps_sysfs_bus_address");
+
+      MachineHardwareProfile hardware = {};
+      hardware.inventoryComplete = true;
+      MachineNicHardwareProfile& uplink = hardware.network.nics.emplace_back();
+      prodigyParseEthtoolDriverInfoOutput("driver: i40e\nbus-info: 0000:d3:00.0\n"_ctv, uplink);
+      uplink.up = true;
+      MachineNicSubnetHardwareProfile& uplinkSubnet = uplink.subnets.emplace_back();
+      uplinkSubnet.address = IPAddress("fe80::1", true);
+      uplinkSubnet.internetReachable = false;
+      MachineNicHardwareProfile& bridgeNic = hardware.network.nics.emplace_back();
+      prodigyParseEthtoolDriverInfoOutput("driver: bridge\nbus-info: N/A\n"_ctv, bridgeNic);
+      bridgeNic.up = true;
+      bridgeNic.subnets.emplace_back().address = IPAddress("fe80::2", true);
+      IPAddress linkLocal = {};
+      const MachineNicHardwareProfile *overlay = prodigyFleetPrivateOverlayNIC(hardware, linkLocal);
+      suite.expect(overlay == &hardware.network.nics[0] && linkLocal.equals(IPAddress("fe80::1", true)),
+                   "private_overlay_nic_ignores_bridge_with_link_local");
+    }
 
     const String addressJSON = "[{\"ifname\":\"ens5\",\"addr_info\":[{\"family\":\"inet\",\"local\":\"10.0.2.15\",\"prefixlen\":24},{\"family\":\"inet6\",\"local\":\"fd72:6e61:6d65:1::10\",\"prefixlen\":64},{\"family\":\"inet6\",\"local\":\"fdf8:42::10\",\"prefixlen\":120},{\"family\":\"inet6\",\"local\":\"fe80::10\",\"prefixlen\":64}]}]"_ctv;
     suite.expect(prodigyPopulateNicSubnetsFromJSON(nics, addressJSON), "populate_nic_subnets_from_json");

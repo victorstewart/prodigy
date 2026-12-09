@@ -3174,6 +3174,29 @@ static inline void prodigyParseEthtoolOutput(const String& output, MachineNicHar
   }
 }
 
+// "dddd:bb:dd.f", the spelling of the sysfs device link of a PCI function.
+static inline bool prodigyNicBusInfoIsPciAddress(const String& text)
+{
+  if (text.size() != 12 || text[4] != ':' || text[7] != ':' || text[10] != '.')
+  {
+    return false;
+  }
+
+  for (uint64_t index = 0; index < text.size(); ++index)
+  {
+    if (index == 4 || index == 7 || index == 10)
+    {
+      continue;
+    }
+    if (std::isxdigit(unsigned(text[index])) == 0)
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 static inline void prodigyParseEthtoolDriverInfoOutput(const String& output, MachineNicHardwareProfile& nic)
 {
   String field = {};
@@ -3181,7 +3204,11 @@ static inline void prodigyParseEthtoolDriverInfoOutput(const String& output, Mac
   {
     nic.driver.assign(field);
   }
-  if (prodigyReadFirstCpuinfoField(output, "bus-info", field))
+  // The bus address marks a physical link. Software devices report a driver
+  // label here ("tun", "N/A" for a bridge), and a USB adapter reports its
+  // host-controller path, so only a PCI function can fill an unset address.
+  if (nic.busAddress.size() == 0 && prodigyReadFirstCpuinfoField(output, "bus-info", field) &&
+      prodigyNicBusInfoIsPciAddress(field))
   {
     nic.busAddress.assign(field);
   }
