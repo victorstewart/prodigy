@@ -11316,6 +11316,9 @@ public:
             // The stop deadline expired. Kill the main process and every
             // other process in its cgroup tree; destroy then verifies the
             // tree is empty and removes it.
+            std::fprintf(stderr, "neuron container stop deadline expired uuid=%llu deploymentID=%llu stopTimeoutSeconds=%u: "
+                         "killing its cgroup tree\n", (unsigned long long)container->plan.uuid,
+                         (unsigned long long)container->plan.config.deploymentID(), container->plan.stopTimeoutSeconds());
             ContainerManager::signalLiveContainerProcess(container, SIGKILL);
             ContainerManager::killContainer(container);
           }

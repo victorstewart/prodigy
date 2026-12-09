@@ -1340,6 +1340,8 @@ class PingPongContainer final : public NeuronHubDispatch, public TimeoutDispatch
 private:
 
   std::atomic<bool> running {true};
+  // PINGPONG_IGNORE_STOP=1: ignore Prodigy's stop and SIGTERM.
+  bool ignoreStop = false;
   PingPongServer server;
   std::unique_ptr<NeuronHub> neuronHub;
   uint64_t requestMetricKey = 0;
@@ -1595,6 +1597,18 @@ public:
 #if PRODIGY_PINGPONG_IGNORE_SHUTDOWN == 1
     return;
 #endif
+    if (ignoreStop)
+    {
+      // A rogue: log when stop arrived (CLOCK_MONOTONIC, read back through
+      // containerLogs), then keep serving every open connection and never
+      // exit. Only Neuron's stop deadline ends it.
+      struct timespec now = {};
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      std::fprintf(stderr, "pingpong-stop-ignored monotonicNs=%llu\n",
+                   (unsigned long long)(uint64_t(now.tv_sec) * 1'000'000'000ULL + uint64_t(now.tv_nsec)));
+      std::fflush(stderr);
+      return;
+    }
     running.store(false);
     server.stop();
   }
@@ -1794,6 +1808,11 @@ public:
     // member its subscription pairs it with.
     const bool serveStatefulClients = getenv("PINGPONG_SERVE_STATEFUL_CLIENTS") != nullptr;
     const bool relay = getenv("PINGPONG_RELAY") != nullptr;
+    if (const char *ignore = getenv("PINGPONG_IGNORE_STOP"); ignore && strcmp(ignore, "1") == 0)
+    {
+      ignoreStop = true;
+      std::signal(SIGTERM, SIG_IGN);
+    }
 
     if (!prepareStorageHandoffFixture())
     {

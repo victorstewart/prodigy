@@ -105,6 +105,7 @@ deploy_second_expect_in_place=0
 deploy_task_report_state=
 deploy_task_report_expect=
 deploy_task_report_attempts=240
+deploy_second_rogue_drain=0
 # A stateless relay subscribed to the in-place application's client service,
 # deployed after the primary and served on the public endpoint: clients reach
 # the stateful members only through it.
@@ -225,7 +226,7 @@ do
       --fault-wait-timeout=*)
          fault_wait_timeout="${1#*=}"
          ;;
-      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*)
+      --mothership-plan-upgrade-target-bundle=*|--mothership-plan-upgrade-source-bundle=*|--mothership-plan-upgrade-operation-id=*|--update-continuity-probe=*|--update-continuity-probe-interval-ms=*|--update-continuity-max-failures=*|--update-fault-receipt=*|--update-command-timeout=*|--upgrade-qualification-case=*|--deploy-second-expect-in-place=*|--deploy-second-rogue-drain=*|--deploy-relay-plan-json=*|--deploy-relay-container-zstd=*|--deploy-task-report-state=*|--deploy-task-report-expect=*|--deploy-task-report-attempts=*)
          key="${1%%=*}"
          key="${key#--}"
          key="${key//-/_}"
@@ -378,6 +379,13 @@ fi
 if [[ "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 && "${deploy_public_endpoint}" == 0 && -z "${upgrade_qualification_case}" ]]
 then
    fail "application probes require --deploy-public-endpoint=1 or --deploy-skip-probe=1"
+fi
+boolean "${deploy_second_rogue_drain}" || fail "boolean option is invalid: ${deploy_second_rogue_drain}"
+if [[ "${deploy_second_rogue_drain}" == 1 ]]
+then
+   [[ "${deploy_public_endpoint}" == 1 && "${deploy_ping_port}" -gt 0 && "${deploy_skip_probe}" == 0 &&
+      -n "${deploy_second_plan_json}" && "${deploy_second_expect_in_place}" == 0 ]] ||
+      fail "rogue drain observation needs a public endpoint probe and a replacing second deployment"
 fi
 if [[ -n "${deploy_relay_plan_json}" || -n "${deploy_relay_container_zstd}" ]]
 then
@@ -1392,13 +1400,163 @@ in_place_assert_after()
    fi
 }
 
+# Rogue drain (--deploy-second-rogue-drain=1). The primary deployment is a
+# single stateless TCP container that ignores stop, keeps serving its open
+# connections and never exits (pingpong PINGPONG_IGNORE_STOP=1). The second
+# deployment replaces it. Observe only through Mothership (traffic probe,
+# containerLogs, applicationReport) and the machines' Prodigy logs: the old
+# container is stopped, still serves its open connections after stop, is
+# killed at Neuron's 15 s bound with its whole cgroup tree removed, and the
+# successor serves.
+rogue_drain_capture_before()
+{
+   local attempt
+   for attempt in $(seq 1 120)
+   do
+      timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${upgrade_public_address}" "${deploy_ping_port}" \
+         "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1 && break
+      sleep 0.5
+   done
+   timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${upgrade_public_address}" "${deploy_ping_port}" \
+      "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1 ||
+      fail "rogue drain observation: the primary never served its public endpoint"
+   [[ "${resolved_application_id}" =~ ^[0-9]+$ && "${deploy_assigned_version_primary:-}" =~ ^[0-9]+$ ]] ||
+      fail "rogue drain observation: the primary deployment has no assigned identity"
+   rogue_application="${resolved_application}"
+   rogue_deployment_id="$(( (resolved_application_id << 48) | deploy_assigned_version_primary ))"
+   echo "ROGUE_BEFORE application=${rogue_application} deployment=${rogue_deployment_id}"
+   # Four clients, each holding one connection and pinging every 250 ms for
+   # 150 s: the open connections reach the rogue, the only server now.
+   "${mothership_bin}" probeTestClusterTraffic "${cluster_name}" "${upgrade_public_address}" "${deploy_ping_port}" \
+      "${deploy_ping_payload}" "${deploy_ping_expect}" 1000 0 4 600 250 >"${tmpdir}/rogue-traffic.log" 2>&1 &
+   rogue_traffic_pid=$!
+   sleep 2
+}
+
+rogue_machine_logs()
+{
+   local index role log_path
+   while IFS=$'\t' read -r index role log_path
+   do
+      [[ -r "${log_path}" ]] && cat "${log_path}"
+   done < <(jq -r '.nodes[] | [.index, .role, .stdoutLog] | @tsv' "${provider_manifest}")
+}
+
+rogue_drain_assert_after()
+{
+   local attempt stop_ns="" logs="${tmpdir}/rogue-container-logs.log" expired=0 removed=0
+   # The rogue logs when stop arrives (CLOCK_MONOTONIC); read it while it
+   # still runs, then wait for Neuron to report the expired deadline and the
+   # removed cgroup tree for exactly that deployment.
+   for attempt in $(seq 1 240)
+   do
+      if [[ -z "${stop_ns}" ]] && container_logs "${rogue_application}" "${logs}"
+      then
+         stop_ns="$(sed -n -E 's/.*pingpong-stop-ignored monotonicNs=([0-9]+).*/\1/p' "${logs}" | head -n 1)"
+         if [[ -n "${stop_ns}" ]]
+         then
+            # New admissions during the drain: four clients open fresh
+            # connections now and ping every 250 ms for 30 s. They must
+            # reach the successor and survive the rogue's kill.
+            "${mothership_bin}" probeTestClusterTraffic "${cluster_name}" "${upgrade_public_address}" "${deploy_ping_port}" \
+               "${deploy_ping_payload}" "${deploy_ping_expect}" 1000 0 4 120 250 >"${tmpdir}/rogue-drain-traffic.log" 2>&1 &
+            rogue_drain_traffic_pid=$!
+         fi
+      fi
+      rogue_machine_logs >"${tmpdir}/rogue-machine-logs.log" 2>/dev/null || true
+      expired="$(rg -c "neuron container stop deadline expired uuid=[0-9]+ deploymentID=${rogue_deployment_id} stopTimeoutSeconds=15:" "${tmpdir}/rogue-machine-logs.log" || true)"
+      removed="$(rg -c "neuron container cgroup tree removed uuid=[0-9]+ deploymentID=${rogue_deployment_id}\$" "${tmpdir}/rogue-machine-logs.log" || true)"
+      [[ -n "${stop_ns}" && "${expired:-0}" -ge 1 && "${removed:-0}" -ge 1 ]] && break
+      sleep 1
+   done
+   [[ -n "${stop_ns}" ]] || fail "rogue drain: the old container never logged that it received stop"
+   [[ "${expired:-0}" -ge 1 ]] || fail "rogue drain: Neuron never killed the old container at its 15 s stop deadline"
+   [[ "${removed:-0}" -ge 1 ]] || fail "rogue drain: Neuron never removed the old container's cgroup tree"
+   echo "ROGUE_ASSERT killed_at_15s_deadline_and_cgroup_tree_removed deployment=${rogue_deployment_id}"
+   # Neuron removes a cgroup only once it is empty, so no process remains.
+   ! rg -q "neuron container cgroup tree still populated after cgroup.kill uuid=[0-9]+ " "${tmpdir}/rogue-machine-logs.log" ||
+      fail "rogue drain: a container cgroup tree stayed populated after cgroup.kill"
+   for attempt in $(seq 1 60)
+   do
+      if application_report "${rogue_application}" "${tmpdir}/rogue-report.log" &&
+         ! rg -q "versionID: ${deploy_assigned_version_primary}\$" "${tmpdir}/rogue-report.log"
+      then
+         break
+      fi
+      sleep 1
+   done
+   ! rg -q "versionID: ${deploy_assigned_version_primary}\$" "${tmpdir}/rogue-report.log" ||
+      fail "rogue drain: the old deployment is still reported"
+   echo "ROGUE_ASSERT old_deployment_retired version=${deploy_assigned_version_primary}"
+   # One fresh connection after the kill must reach the successor.
+   local successor_probe=0
+   timeout 3s "${mothership_bin}" probeTestCluster "${cluster_name}" "${upgrade_public_address}" "${deploy_ping_port}" \
+      "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >"${tmpdir}/rogue-successor-probe.log" 2>&1 || successor_probe=1
+   echo "ROGUE_SUCCESSOR_PROBE failed=${successor_probe}"
+   # The traffic probes end on their own within their bounded schedules.
+   wait "${rogue_drain_traffic_pid}" 2>/dev/null || true
+   wait "${rogue_traffic_pid}" 2>/dev/null || true
+   local admission=0
+   python3 - "${tmpdir}/rogue-drain-traffic.log" <<'ROGUE_ADMISSION' || admission=1
+import json, sys
+requests = []
+for line in open(sys.argv[1], errors='replace'):
+    line = line.strip()
+    if line.startswith('{'):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if item.get('type') == 'request':
+            requests.append(item)
+failed = [r for r in requests if not r['success']]
+reconnected = [r for r in requests if r['connection'] > 1]
+print(f"ROGUE_ADMISSION requests={len(requests)} failed={len(failed)} reconnected={len(reconnected)} "
+      f"firstFailure={failed[0]['outcome'] if failed else None}")
+sys.exit(0 if len(requests) == 480 and not failed and not reconnected else 1)
+ROGUE_ADMISSION
+   python3 - "${tmpdir}/rogue-traffic.log" "${stop_ns}" <<'ROGUE_TRAFFIC' || fail "rogue drain: client traffic did not show the old container serving after stop, its kill at the bound and the successor serving after it"
+import json, sys
+log, stop_ns = sys.argv[1], int(sys.argv[2])
+requests = []
+for line in open(log, errors='replace'):
+    line = line.strip()
+    if line.startswith('{'):
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if item.get('type') == 'request':
+            requests.append(item)
+first = [r for r in requests if r['connection'] == 1]
+served_after_stop = [r for r in first if r['success'] and r['endNs'] > stop_ns]
+last_served_ms = max((r['endNs'] - stop_ns for r in served_after_stop), default=0) // 1_000_000
+broke = [r['endNs'] for r in first if not r['success'] and r['endNs'] > stop_ns]
+broke_ms = (min(broke) - stop_ns) // 1_000_000 if broke else None
+successor = [r for r in requests if r['connection'] > 1 and r['success'] and broke and r['startNs'] > min(broke)]
+print(f"ROGUE_TRAFFIC requests={len(requests)} openConnectionServedAfterStop={len(served_after_stop)} "
+      f"lastOpenServeAfterStopMs={last_served_ms} openConnectionBrokeAfterStopMs={broke_ms} successorServed={len(successor)}")
+# It ignores stop, so its open connections keep being served until the kill
+# at the 15 s bound, which must land by 15 s plus slack (kill, reap, the
+# probe's 1 s request timeout).
+ok = served_after_stop and last_served_ms >= 13_000 and broke_ms is not None and 14_000 <= broke_ms <= 18_000 and successor
+sys.exit(0 if ok else 1)
+ROGUE_TRAFFIC
+   echo "ROGUE_ASSERT open_connection_served_until_the_bound_and_successor_serves"
+   [[ "${admission}" == 0 ]] ||
+      fail "rogue drain: new connections during the drain did not reach a successor that kept serving them through the old container's kill"
+   echo "ROGUE_ASSERT drain_admissions_reach_the_successor_and_survive_the_kill"
+}
+
 if [[ -n "${deploy_second_plan_json}" || -n "${deploy_second_container_zstd}" ]]
 then
    [[ -n "${deploy_second_plan_json}" && -n "${deploy_second_container_zstd}" ]] || fail "second deployment requires both plan and container"
    sleep "${deploy_second_start}"
    [[ "${deploy_second_expect_in_place}" != 1 ]] || in_place_capture_before
+   [[ "${deploy_second_rogue_drain}" != 1 ]] || rogue_drain_capture_before
    deploy_one second "${deploy_second_plan_json}" "${deploy_second_container_zstd}" "${deploy_second_expect_accept}" "${deploy_second_expect_text}"
    [[ "${deploy_second_expect_in_place}" != 1 ]] || in_place_assert_after
+   [[ "${deploy_second_rogue_drain}" != 1 ]] || rogue_drain_assert_after
 fi
 if [[ -n "${deploy_second_container_log_receipt}" ]]
 then

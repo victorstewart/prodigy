@@ -11250,9 +11250,20 @@ public:
   // only then report whether the tree is gone.
   static bool reapContainerCgroupTree(const Container *container)
   {
-    if (removeContainerCgroupTree(container) || container->name.size() == 0) return true;
+    if (container->name.size() == 0)
+    {
+      (void)removeContainerCgroupTree(container);
+      return true;
+    }
     String path;
     prodigyContainerCgroupSlicePath(container->name, path);
+    const auto removed = [&] {
+      std::fprintf(stderr, "neuron container cgroup tree removed uuid=%llu deploymentID=%llu\n",
+                   (unsigned long long)container->plan.uuid, (unsigned long long)container->plan.config.deploymentID());
+      return true;
+    };
+    const bool existed = access(path.c_str(), F_OK) == 0;
+    if (removeContainerCgroupTree(container)) return existed ? removed() : true;
     const int slice = Filesystem::openDirectoryAt(-1, path);
     if (slice < 0) return errno == ENOENT;
     (void)Filesystem::openWriteAtClose(slice, "cgroup.kill"_ctv, "1"_ctv);
@@ -11264,7 +11275,7 @@ public:
       usleep(1'000);
     }
     Filesystem::close(slice);
-    if (removeContainerCgroupTree(container)) return true;
+    if (removeContainerCgroupTree(container)) return removed();
     std::fprintf(stderr, "neuron container cgroup tree still populated after cgroup.kill uuid=%llu path=%s\n",
                  (unsigned long long)container->plan.uuid, path.c_str());
     return false;

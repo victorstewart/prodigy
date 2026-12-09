@@ -362,6 +362,15 @@ run_harness_case()
    local duration_s="$2"
    shift 2
 
+   # PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES (comma-separated case names)
+   # limits a focused run to those cases.
+   if [[ -n "${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES:-}" &&
+         ",${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES}," != *",${case_name},"* ]]
+   then
+      echo "CASE_SKIP ${case_name}"
+      return 0
+   fi
+
    total_cases=$((total_cases + 1))
 
    local case_log="${tmpdir}/${case_name}.harness.log"
@@ -744,6 +753,47 @@ run_harness_case "stateless_upgrade_rollback_bad" 150 \
    --deploy-report-final-healthy-max=1 \
    --deploy-report-final-target-max=1 \
    --deploy-report-attempts=600
+
+# Case 5b: a stateless TCP application whose container ignores stop and keeps
+# serving its open connections is replaced. Neuron must kill it, with its
+# whole cgroup, about 15 s after stop (its declared sTilKillable is 30), and
+# the successor must serve.
+rogue_v1="$(next_version_id)"
+rogue_v2="$(next_version_id)"
+rogue_plan_v1="${tmpdir}/rogue_drain.v1.plan.json"
+rogue_plan_v2="${tmpdir}/rogue_drain.v2.plan.json"
+rogue_blob_v1="${tmpdir}/rogue_drain.v1.container.zst"
+rogue_blob_v2="${tmpdir}/rogue_drain.v2.container.zst"
+if [[ -z "${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES:-}" ||
+      ",${PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES}," == *",stateless_tcp_drain_rogue_killed_at_bound,"* ]]
+then
+   write_stateless_plan "${rogue_plan_v1}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 0 1 true true
+   write_stateless_plan "${rogue_plan_v2}" "${stateless_app_id}" 1 1 256 64 "1.0" "1.0" 0 1 true true
+   build_blob_with_binary "${rogue_blob_v1}" "${stateless_app_id}" "${rogue_v1}" "${PINGPONG_BIN}" "ENV PINGPONG_IGNORE_STOP=1"
+   # The successor must serve the same container port (19090); the alt
+   # binary listens on 19091.
+   build_blob_with_binary "${rogue_blob_v2}" "${stateless_app_id}" "${rogue_v2}" "${PINGPONG_BIN}"
+fi
+run_harness_case "stateless_tcp_drain_rogue_killed_at_bound" 300 \
+   --deploy-plan-json="${rogue_plan_v1}" \
+   --deploy-container-zstd="${rogue_blob_v1}" \
+   --deploy-second-plan-json="${rogue_plan_v2}" \
+   --deploy-second-container-zstd="${rogue_blob_v2}" \
+   --deploy-second-start=5 \
+   --deploy-second-rogue-drain=1 \
+   "${PRODIGY_DEV_PUBLIC_ENDPOINT_HARNESS_ARGS[@]}" \
+   --deploy-ping-port=19090 \
+   --deploy-ping-payload=ping \
+   --deploy-ping-expect=pong \
+   --deploy-report-application="${stateless_app}" \
+   --deploy-report-deployment=second \
+   --deploy-report-state=DeploymentState::running \
+   --deploy-report-min-healthy=1 \
+   --deploy-report-final-healthy-min=1 \
+   --deploy-report-final-healthy-max=1 \
+   --deploy-report-min-target=1 \
+   --deploy-report-attempts=600
+rg '^(ROGUE_|MOTHERSHIP_DEPLOY|CASE_)' "${tmpdir}/stateless_tcp_drain_rogue_killed_at_bound.harness.log" 2>/dev/null || true
 
 # Case 6: stateful bad upgrade rollback.
 case6_v1="$(next_version_id)"

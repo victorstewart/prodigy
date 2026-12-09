@@ -55129,7 +55129,7 @@ public:
           waiting = true;
           source->replacementTCPRouterRenewals.insert_or_assign(machine->fragment,
               ContainerView::ReplacementTCPRouterRenewal{generation, now});
-          basics_log("brain replacement TCP drain router withdrawal timed out containerUUID=%llu deploymentID=%llu "
+          std::fprintf(stderr, "brain replacement TCP drain router withdrawal timed out containerUUID=%llu deploymentID=%llu "
                      "routerFragment=%u ioGeneration=%llu: renewing its control stream\n",
                      (unsigned long long)source->uuid, (unsigned long long)source->deploymentID,
                      machine->fragment, (unsigned long long)generation);
