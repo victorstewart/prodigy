@@ -1296,7 +1296,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   autoscale,
   shardGroupReady,
   statefulTopologyRollbackWindow,
-  inPlaceUpdateOutcomeDeadline
+  inPlaceUpdateOutcomeDeadline,
+  inPlaceHealthDeadline
 };
 
 enum class LifecycleOp {
@@ -8381,7 +8382,14 @@ public:
     PRODIGY_DEBUG_FLUSH();
 #endif
 
-    if (state == DeploymentState::failed || state == DeploymentState::decommissioning)
+    if (state == DeploymentState::failed)
+    {
+      // A halted rollout can still own a member it is rolling back, or one
+      // whose rolled-back binary must come back within its deadline.
+      (void)reconcileRecoveredInPlaceUpdates();
+      return;
+    }
+    if (state == DeploymentState::decommissioning)
     {
       return;
     }
@@ -10164,11 +10172,32 @@ public:
     // on the view and the predecessor's have left the mesh.
     bool servicesSwapped = false;
     // The exact command, kept to ask the Neuron again after a lost outcome.
+    // During a rollback it is the command that returns the predecessor.
     String bootstrap;
     int64_t lastIssuedAtMs = 0;
     uint32_t reissues = 0;
+    // pending: the Neuron has not reported the outcome.  applied: the new
+    // binary runs and must be healthy and runtime ready by healthDueMs.
+    // rollingBack: it was not, and the predecessor is being swapped back
+    // into the same container.
+    enum class Phase : uint8_t { pending, applied, rollingBack };
+    Phase phase = Phase::pending;
+    int64_t healthDueMs = 0;
+    // The rollback's own `stopping` notice withdrew the successor's services.
+    bool rollbackServicesSwapped = false;
+    // Why the member is being rolled back; every later outcome names it.
+    String haltReason;
   };
   bytell_hash_map<uint128_t, InPlaceAdoption> inPlaceAdoptions;
+  // A member rolled back to the predecessor in its own container, until its
+  // old binary is healthy and runtime ready again (or that deadline fails
+  // the rollback by name).  Owned by the successor that rolled it back.
+  struct InPlaceRollback {
+    uint64_t predecessorDeploymentID = 0;
+    int64_t healthDueMs = 0;
+    String haltReason;
+  };
+  bytell_hash_map<uint128_t, InPlaceRollback> inPlaceRollbacks;
   bytell_hash_set<uint128_t> inPlaceUpdatedMembers;
   // Set while the executor itself queues an update, so an immediate refusal
   // does not resume the executor from inside its own step.
@@ -10183,6 +10212,11 @@ public:
   // Bounds every wait for a Neuron outcome; see inPlaceUpdateOutcomeDeadlineExpired.
   TimeoutPacket inPlaceUpdateOutcomeTimer;
   static inline int64_t inPlaceUpdateOutcomeDeadlineOverrideMs = 0;
+  // Bounds the wait for an updated member, and for a rolled-back one, to be
+  // healthy and runtime ready; see inPlaceHealthDeadlineExpired.
+  TimeoutPacket inPlaceHealthTimer;
+  static constexpr int64_t inPlaceHealthGraceMs = 60'000;
+  static inline int64_t inPlaceHealthDeadlineOverrideMs = 0;
 
   bytell_hash_map<uint32_t, ContainerView *> masterForShardGroup; // only for stateful + !allMasters
 
@@ -10374,6 +10408,11 @@ public:
       case DeploymentTimeoutFlags::inPlaceUpdateOutcomeDeadline:
         {
           inPlaceUpdateOutcomeDeadlineExpired();
+          break;
+        }
+      case DeploymentTimeoutFlags::inPlaceHealthDeadline:
+        {
+          inPlaceHealthDeadlineExpired();
           break;
         }
     }
@@ -10934,6 +10973,7 @@ public:
     // Publish the acknowledged health before callbacks can resume a scheduler
     // and evaluate the complete healthy target.
     container->state = ContainerState::healthy;
+    noteInPlaceMemberProgress(container);
     container->noteStatefulInPlaceUpdateSettled();
     prodigyTraceContainerStage("brain-healthy", container->deploymentID, container->uuid);
     switch (container->lifetime)
@@ -11046,6 +11086,7 @@ public:
     }
 
     commitStatefulWorkerTopologyUpgradeCutover();
+    noteInPlaceMemberProgress(container);
     container->noteStatefulInPlaceUpdateSettled();
     if (container->isStateful) thisBrain->deliverStatefulMemberRetirementsTo(container);
     // A routine constructive predecessor waits for its successor's readiness,
@@ -11196,10 +11237,8 @@ public:
     assert(container->state != ContainerState::destroyed && "containerDestroyed called on an already-destroyed container");
     retainedStatefulWhiteholeTransfers.erase(container);
     rejectedStatefulWhiteholeTransfers.erase(container);
-    inPlaceAdoptions.erase(container->uuid);
+    releaseInPlaceUpdateForPermanentDestruction(container);
     inPlaceUpdatedMembers.erase(container->uuid);
-    container->inPlaceUpdateReceiptPending = false;
-    clearPersistedInPlaceUpdate(container->uuid);
     RoutableResourceLeaseOwner owner = {};
     owner.applicationID = container->applicationID;
     owner.deploymentID = container->deploymentID;
@@ -11455,8 +11494,10 @@ public:
 
     container->state = ContainerState::destroyed;
     // A complete inventory proved the process gone; the deficit scheduler
-    // builds a new member, so this identity never returns.
-    if (container->isStateful && !thisBrain->statefulInPlaceUpdateOwnsMember(container->uuid, container->inPlaceUpdateReceiptPending))
+    // builds a new member, so this identity never returns, even when an
+    // in-place update was open on it.
+    releaseInPlaceUpdateForPermanentDestruction(container);
+    if (container->isStateful)
     {
       thisBrain->recordStatefulMemberRetirement(container);
     }
@@ -11695,6 +11736,30 @@ public:
 
     if (restarted == false)
     {
+      // The member's process is gone for good, so no same-container update
+      // or rollback owns its identity any longer.
+      for (ApplicationDeployment *owner = this; owner != nullptr; owner = owner->next)
+      {
+        auto adoption = owner->inPlaceAdoptions.find(container->uuid);
+        if (adoption != owner->inPlaceAdoptions.end() && adoption->second.phase == InPlaceAdoption::Phase::rollingBack)
+        {
+          String reason = {};
+          reason.snprintf<"{}; the member's process failed during its rollback: {}"_ctv>(adoption->second.haltReason, report);
+          owner->failInPlaceRollback(container, reason);
+        }
+        else if (owner->inPlaceRollbacks.contains(container->uuid))
+        {
+          String reason = {};
+          reason.snprintf<"{}; its rolled-back binary failed before serving again: {}"_ctv>(
+              owner->inPlaceRollbacks[container->uuid].haltReason, report);
+          owner->failInPlaceRollback(container, reason);
+        }
+        else
+        {
+          owner->closeInPlaceUpdate(container);
+        }
+      }
+
       if (failedBeforeDeployHealthy)
       {
         state = DeploymentState::failed;
@@ -11857,87 +11922,10 @@ public:
       bytell_hash_map<uint64_t, uint16_t> inheritedAdvertisementPorts;
 
       auto setupContainerServices = [&](ContainerView *container) -> void {
-        auto setupAdvertisement = [&](uint64_t service, ContainerState startAt, ContainerState stopAt, uint16_t port = 0, ServiceUserCapacity userCapacity = {}) -> void {
-          if (port == 0)
-          {
-            if (auto inherited = inheritedAdvertisementPorts.find(service); inherited != inheritedAdvertisementPorts.end())
-            {
-              port = inherited->second;
-            }
-            else
-            {
-              port = container->getRandomAdvertisementPort(); // assign dynamically
-            }
-          }
-
-          Advertisement advertisement(service, startAt, stopAt, port);
-          advertisement.userCapacity = userCapacity;
-          container->advertisements.emplace(service, advertisement);
-          container->advertisingOnPorts.insert(port);
-
-          if (startAt == ContainerState::scheduled && deferServiceActivation == false)
-          {
-            thisBrain->mesh->advertise(service, container, port, false);
-          }
-        };
-
-        auto setupSubscription = [&](uint64_t service, ContainerState startAt, ContainerState stopAt, SubscriptionNature nature) -> void {
-          container->subscriptions.emplace(service, Subscription(service, startAt, stopAt, nature));
-
-          if (startAt == ContainerState::scheduled && deferServiceActivation == false)
-          {
-            thisBrain->mesh->subscribe(service, container, nature, false);
-          }
-        };
-
-        ProdigyContainerServiceDefinitionContext definitionContext = {};
-        definitionContext.isStateful = std::is_same_v<T, StatefulWork>;
-        if constexpr (std::is_same_v<T, StatefulWork>)
-        {
-          definitionContext.roles = container->effectiveStatefulMeshRoles(plan);
-          definitionContext.topology = container->effectiveStatefulTopology(plan);
-          definitionContext.advertiseClient = definitionContext.roles.client != 0 &&
-              ((plan.stateful.writerMode == StatefulWriterMode::allMasters) ||
-               (!masterForShardGroup.contains(container->shardGroup) &&
-                !routineStatefulPredecessorOwnsClient(container->shardGroup)));
-          definitionContext.dataStrategy = work.data;
-          definitionContext.nShardGroups = nShardGroups;
-          if (work.data == DataStrategy::sharding)
-          {
-            for (uint32_t shardGroup = 0; shardGroup < (nShardGroups - 1); ++shardGroup)
-            {
-              definitionContext.priorShardRoles.push_back(statefulMeshRolesForShardGroup(shardGroup));
-            }
-          }
-          if (definitionContext.advertiseClient && prodigyStatefulTopologyServesClients(definitionContext.topology) && plan.stateful.writerMode != StatefulWriterMode::allMasters)
-          {
-            masterForShardGroup.insert_or_assign(container->shardGroup, container);
-          }
-        }
-
-        ProdigyContainerServiceDefinitions definitions = {};
-        if (prodigyBuildContainerServiceDefinitions(plan, definitionContext, definitions) == false)
-        {
-          basics_log("schedule could not build container service definitions deploymentID=%llu appID=%u\n",
-                     (unsigned long long)plan.config.deploymentID(), unsigned(plan.config.applicationID));
-          return;
-        }
-        // Preserve the established mesh activation order: explicit services,
-        // then generated advertisements, then generated subscriptions.
-        for (uint32_t index = 0; index < plan.subscriptions.size(); ++index)
-        {
-          const Subscription& subscription = definitions.subscriptions[index];
-          setupSubscription(subscription.service, subscription.startAt, subscription.stopAt, subscription.nature);
-        }
-        for (const Advertisement& advertisement : definitions.advertisements)
-        {
-          setupAdvertisement(advertisement.service, advertisement.startAt, advertisement.stopAt, advertisement.port, advertisement.userCapacity);
-        }
-        for (uint32_t index = plan.subscriptions.size(); index < definitions.subscriptions.size(); ++index)
-        {
-          const Subscription& subscription = definitions.subscriptions[index];
-          setupSubscription(subscription.service, subscription.startAt, subscription.stopAt, subscription.nature);
-        }
+        DataStrategy data = DataStrategy::none;
+        if constexpr (std::is_same_v<T, StatefulWork>) data = work.data;
+        declareContainerServices(container, std::is_same_v<T, StatefulWork>, data, deferServiceActivation == false,
+                                 inheritedAdvertisementPorts);
       };
 
       switch (work.lifecycle)
@@ -12863,6 +12851,96 @@ public:
   // update.  UUID, fragment, mesh address, machine and storage stay as they
   // are.  The member keeps serving its predecessor services: the mesh is not
   // touched until its Neuron reports that the process is stopping.
+  // Declares this deployment's services on a view: the plan's own, then the
+  // generated ones.  `activate` puts the services that start at `scheduled`
+  // on the mesh at once; a same-container update declares them without
+  // touching the mesh.  A service named in `inheritedPorts` keeps that port.
+  void declareContainerServices(ContainerView *container, bool isStateful, DataStrategy data, bool activate,
+                                const bytell_hash_map<uint64_t, uint16_t>& inheritedPorts)
+  {
+    auto setupAdvertisement = [&](uint64_t service, ContainerState startAt, ContainerState stopAt, uint16_t port = 0, ServiceUserCapacity userCapacity = {}) -> void {
+      if (port == 0)
+      {
+        if (auto inherited = inheritedPorts.find(service); inherited != inheritedPorts.end())
+        {
+          port = inherited->second;
+        }
+        else
+        {
+          port = container->getRandomAdvertisementPort(); // assign dynamically
+        }
+      }
+
+      Advertisement advertisement(service, startAt, stopAt, port);
+      advertisement.userCapacity = userCapacity;
+      container->advertisements.emplace(service, advertisement);
+      container->advertisingOnPorts.insert(port);
+
+      if (startAt == ContainerState::scheduled && activate)
+      {
+        thisBrain->mesh->advertise(service, container, port, false);
+      }
+    };
+
+    auto setupSubscription = [&](uint64_t service, ContainerState startAt, ContainerState stopAt, SubscriptionNature nature) -> void {
+      container->subscriptions.emplace(service, Subscription(service, startAt, stopAt, nature));
+
+      if (startAt == ContainerState::scheduled && activate)
+      {
+        thisBrain->mesh->subscribe(service, container, nature, false);
+      }
+    };
+
+    ProdigyContainerServiceDefinitionContext definitionContext = {};
+    definitionContext.isStateful = isStateful;
+    if (isStateful)
+    {
+      definitionContext.roles = container->effectiveStatefulMeshRoles(plan);
+      definitionContext.topology = container->effectiveStatefulTopology(plan);
+      definitionContext.advertiseClient = definitionContext.roles.client != 0 &&
+          ((plan.stateful.writerMode == StatefulWriterMode::allMasters) ||
+           (!masterForShardGroup.contains(container->shardGroup) &&
+            !routineStatefulPredecessorOwnsClient(container->shardGroup)));
+      definitionContext.dataStrategy = data;
+      definitionContext.nShardGroups = nShardGroups;
+      if (data == DataStrategy::sharding)
+      {
+        for (uint32_t shardGroup = 0; shardGroup < (nShardGroups - 1); ++shardGroup)
+        {
+          definitionContext.priorShardRoles.push_back(statefulMeshRolesForShardGroup(shardGroup));
+        }
+      }
+      if (definitionContext.advertiseClient && prodigyStatefulTopologyServesClients(definitionContext.topology) && plan.stateful.writerMode != StatefulWriterMode::allMasters)
+      {
+        masterForShardGroup.insert_or_assign(container->shardGroup, container);
+      }
+    }
+
+    ProdigyContainerServiceDefinitions definitions = {};
+    if (prodigyBuildContainerServiceDefinitions(plan, definitionContext, definitions) == false)
+    {
+      basics_log("schedule could not build container service definitions deploymentID=%llu appID=%u\n",
+                 (unsigned long long)plan.config.deploymentID(), unsigned(plan.config.applicationID));
+      return;
+    }
+    // Preserve the established mesh activation order: explicit services,
+    // then generated advertisements, then generated subscriptions.
+    for (uint32_t index = 0; index < plan.subscriptions.size(); ++index)
+    {
+      const Subscription& subscription = definitions.subscriptions[index];
+      setupSubscription(subscription.service, subscription.startAt, subscription.stopAt, subscription.nature);
+    }
+    for (const Advertisement& advertisement : definitions.advertisements)
+    {
+      setupAdvertisement(advertisement.service, advertisement.startAt, advertisement.stopAt, advertisement.port, advertisement.userCapacity);
+    }
+    for (uint32_t index = plan.subscriptions.size(); index < definitions.subscriptions.size(); ++index)
+    {
+      const Subscription& subscription = definitions.subscriptions[index];
+      setupSubscription(subscription.service, subscription.startAt, subscription.stopAt, subscription.nature);
+    }
+  }
+
   bool adoptPredecessorMemberForInPlaceUpdate(ContainerView *container, StatefulWork& work)
   {
     ApplicationDeployment *source = previous;
@@ -13129,6 +13207,435 @@ public:
     }
   }
 
+  // How a member is named in every in-place halt and rollback reason.
+  static String inPlaceMemberName(const ContainerView *container)
+  {
+    String name = {};
+    if (container == nullptr)
+    {
+      name.assign("(gone)"_ctv);
+      return name;
+    }
+    String uuid = {};
+    uuid.assignItoh(container->uuid);
+    name.snprintf<"of shard group {itoa} (container {})"_ctv>(uint64_t(container->shardGroup), uuid);
+    return name;
+  }
+
+  int64_t inPlaceHealthDeadlineMs(const ApplicationConfig& config) const
+  {
+    if (inPlaceHealthDeadlineOverrideMs > 0) return inPlaceHealthDeadlineOverrideMs;
+    return int64_t(config.msTilHealthy) + inPlaceHealthGraceMs;
+  }
+
+  void armInPlaceHealthDeadline(void)
+  {
+    if (Ring::getRingFD() <= 0) return;
+    int64_t soonest = INT64_MAX;
+    for (const auto& [uuid, adoption] : inPlaceAdoptions)
+      if (adoption.phase == InPlaceAdoption::Phase::applied) soonest = std::min(soonest, adoption.healthDueMs);
+    for (const auto& [uuid, rollback] : inPlaceRollbacks) soonest = std::min(soonest, rollback.healthDueMs);
+    if (soonest == INT64_MAX) return;
+    const int64_t delayMs = std::max<int64_t>(1, soonest - Time::now<TimeResolution::ms>());
+    inPlaceHealthTimer.setTimeoutMs(uint64_t(delayMs));
+    inPlaceHealthTimer.dispatcher = this;
+    inPlaceHealthTimer.flags = uint64_t(DeploymentTimeoutFlags::inPlaceHealthDeadline);
+    if (inPlaceHealthTimer.isLive()) Ring::queueUpdateTimeout(&inPlaceHealthTimer);
+    else Ring::queueTimeout(&inPlaceHealthTimer);
+  }
+
+  // Whether a same-container update or its rollback still owns the member's
+  // identity: in flight, applied but not serving yet, being rolled back, or
+  // rolled back but not serving yet.  Each of those is replicated.
+  bool inPlaceUpdateOwnsMember(const ContainerView *container) const
+  {
+    if (container == nullptr) return false;
+    if (container->inPlaceUpdateReceiptPending || inPlaceAdoptions.contains(container->uuid) ||
+        inPlaceRollbacks.contains(container->uuid)) return true;
+    if (thisBrain == nullptr) return false;
+    for (const ProdigyStatefulInPlaceUpdateOperation& operation : thisBrain->statefulInPlaceUpdateRuntimeState)
+      if (operation.containerUUID == container->uuid) return true;
+    return false;
+  }
+
+  // An in-place update never retires a member; destroying the member for
+  // good always does, even mid-update.  Before a permanent destruction the
+  // update (here, and a rollback its successor tracks) is closed, so the
+  // destruction records the member's retirement.
+  void releaseInPlaceUpdateForPermanentDestruction(ContainerView *container)
+  {
+    for (ApplicationDeployment *owner = this; owner != nullptr; owner = owner->next)
+    {
+      owner->closeInPlaceUpdate(container);
+    }
+  }
+
+  // Every terminal end of a same-container update other than serving again
+  // comes through here, before anything destroys the member: the update no
+  // longer owns its identity, so a later destruction is that member's
+  // retirement and emits the member-retired signal.
+  void closeInPlaceUpdate(ContainerView *container)
+  {
+    if (container == nullptr) return;
+    inPlaceAdoptions.erase(container->uuid);
+    inPlaceRollbacks.erase(container->uuid);
+    container->inPlaceUpdateReceiptPending = false;
+    container->statefulInPlaceUpdateOpen = false;
+    clearPersistedInPlaceUpdate(container->uuid);
+  }
+
+  // A rollback that cannot return the member to serving fails the deployment
+  // by name, even when the halt that started it already failed it.
+  void failInPlaceRollback(ContainerView *container, const String& reason)
+  {
+    const bool alreadyFailed = state == DeploymentState::failed;
+    closeInPlaceUpdate(container);
+    String text = reason;
+    std::fprintf(stderr, "Prodigy deployment %llu: %s\n",
+                 static_cast<unsigned long long>(plan.config.deploymentID()), text.c_str());
+    haltInPlaceRollout(container, reason);
+    if (alreadyFailed && thisBrain != nullptr)
+    {
+      thisBrain->deploymentFailed(this, plan.config.applicationID, plan.config.deploymentID(), reason, generateReport());
+    }
+  }
+
+  // The command that swaps the predecessor's artifact back into the member's
+  // container: the predecessor's plan for the same container, its services
+  // and credentials, with no pairings and no readiness (they follow the
+  // rollback's `stopping` notice, as for the update).  Storage never shrinks
+  // in place, so the member keeps the volume it has.
+  bool buildInPlaceRollbackBootstrap(ContainerView *container, InPlaceAdoption& adoption, String& out, String& failure)
+  {
+    ApplicationDeployment *source = previous;
+    if (thisBrain == nullptr || container == nullptr || container->machine == nullptr || source == nullptr ||
+        source->plan.config.deploymentID() != adoption.predecessorDeploymentID)
+    {
+      failure.assign("the predecessor deployment is gone"_ctv);
+      return false;
+    }
+    InPlaceServingSide current = {};
+    current.capture(container);
+    const ApplicationConfig running = resourceConfigForContainer(container);
+    ApplicationConfig config = adoption.predecessorConfig;
+    config.storageMB = std::max(config.storageMB, running.storageMB);
+    const bool runtimeReady = container->runtimeReady;
+    adoption.predecessor.apply(container);
+    container->runtimeReady = false;
+    ContainerPlan containerPlan = container->generatePlan(source->plan, source->nShardGroups, &config);
+    current.apply(container);
+    container->runtimeReady = runtimeReady;
+    if (containerPlan.isStateful)
+    {
+      prodigyPopulateDefaultStatefulTopology(containerPlan.statefulTopology, containerPlan.shardGroup, containerPlan.config);
+    }
+    containerPlan.runtimeReady = false;
+    containerPlan.subscriptionPairings = {};
+    containerPlan.advertisementPairings = {};
+    containerPlan.hasCredentialBundle = adoption.predecessor.hasCredentialBundle;
+    containerPlan.credentialBundle = adoption.predecessor.credentialBundle;
+    if (thisBrain->prepareStatefulServingLaunch(source, container, containerPlan, container->machine->uuid) !=
+        BrainBase::StatefulServingLaunchAdmission::ready)
+    {
+      failure.assign("serving authority does not admit the predecessor's plan"_ctv);
+      return false;
+    }
+    NeuronContainerBootstrap bootstrap;
+    bootstrap.plan = std::move(containerPlan);
+    bootstrap.metricPolicy = deriveNeuronMetricPolicyForDeployment(source->plan);
+    out.clear();
+    BitseryEngine::serialize(out, bootstrap);
+    return true;
+  }
+
+  // An updated member that is not healthy and runtime ready by its deadline
+  // halts the rollout by name, then is rolled back the way an update is
+  // applied: the predecessor's artifact goes back into the same container
+  // and its binary restarts there.
+  void beginInPlaceRollback(ContainerView *container, const String& reason)
+  {
+    auto found = inPlaceAdoptions.find(container->uuid);
+    if (found == inPlaceAdoptions.end()) return;
+    InPlaceAdoption& adoption = found->second;
+    adoption.haltReason = reason;
+    String text = reason;
+    std::fprintf(stderr, "Prodigy deployment %llu: %s\n",
+                 static_cast<unsigned long long>(plan.config.deploymentID()), text.c_str());
+    haltInPlaceRollout(container, reason);
+
+    found = inPlaceAdoptions.find(container->uuid);
+    if (found == inPlaceAdoptions.end()) return;
+    String bootstrap = {};
+    String failure = {};
+    if (buildInPlaceRollbackBootstrap(container, found->second, bootstrap, failure) == false)
+    {
+      String failed = {};
+      failed.snprintf<"{}; the rollback could not be issued: {}"_ctv>(reason, failure);
+      failInPlaceRollback(container, failed);
+      return;
+    }
+    InPlaceAdoption& rolling = found->second;
+    // Health the new binary reached no longer counts: it is being replaced.
+    if (container->state == ContainerState::healthy)
+    {
+      switch (container->lifetime)
+      {
+        case ApplicationLifetime::canary: if (nHealthyCanary > 0) nHealthyCanary -= 1; break;
+        case ApplicationLifetime::base: if (nHealthyBase > 0) nHealthyBase -= 1; break;
+        case ApplicationLifetime::surge: if (nHealthySurge > 0) nHealthySurge -= 1; break;
+      }
+      container->state = ContainerState::scheduled;
+      container->runtimeReady = false;
+      container->reconcileMeshAgainstState(false);
+    }
+    rolling.phase = InPlaceAdoption::Phase::rollingBack;
+    rolling.rollbackServicesSwapped = false;
+    rolling.bootstrap = bootstrap;
+    rolling.reissues = 0;
+    rolling.lastIssuedAtMs = Time::now<TimeResolution::ms>();
+    container->inPlaceUpdateReceiptPending = true;
+    waitingOnContainers.erase(container);
+    if (container->machine != nullptr)
+    {
+      queueSend(container->machine, NeuronTopic::updateContainerInPlace, container->uuid, rolling.bootstrap);
+    }
+    armInPlaceUpdateOutcomeDeadline();
+    if (thisBrain != nullptr) thisBrain->pushSpinApplicationProgressToMothership(this, reason);
+  }
+
+  // Whether a Neuron receipt naming `reportedDeploymentID` for this member
+  // answers the rollback this deployment is running.
+  bool inPlaceRollbackTargets(const ContainerView *container, uint64_t reportedDeploymentID) const
+  {
+    if (container == nullptr) return false;
+    auto found = inPlaceAdoptions.find(container->uuid);
+    return found != inPlaceAdoptions.end() && found->second.phase == InPlaceAdoption::Phase::rollingBack &&
+        found->second.predecessorDeploymentID == reportedDeploymentID;
+  }
+
+  // The Neuron's outcome for a rollback.  `stopping` withdraws the new
+  // binary's services and sends the predecessor's current pairings;
+  // `applied` returns the member to the predecessor, where its old binary
+  // must be healthy and runtime ready within its own deadline.  Any other
+  // outcome fails the deployment by name.
+  void containerInPlaceRollbackReceipt(ContainerView *container, ContainerInPlaceUpdateResult result, const String& report)
+  {
+    if (container == nullptr || container->inPlaceUpdateReceiptPending == false ||
+        container->deploymentID != plan.config.deploymentID() || containers.contains(container) == false)
+    {
+      return;
+    }
+    auto found = inPlaceAdoptions.find(container->uuid);
+    if (found == inPlaceAdoptions.end() || found->second.phase != InPlaceAdoption::Phase::rollingBack) return;
+    InPlaceAdoption& adoption = found->second;
+
+    if (result == ContainerInPlaceUpdateResult::stopping)
+    {
+      if (adoption.rollbackServicesSwapped) return;
+      adoption.rollbackServicesSwapped = true;
+      if (thisBrain != nullptr && thisBrain->mesh != nullptr)
+      {
+        thisBrain->mesh->stopAllSubscriptions(container);
+        thisBrain->mesh->stopAllAdvertisments(container);
+      }
+      adoption.predecessor.apply(container);
+      container->state = ContainerState::scheduled;
+      container->runtimeReady = false;
+      container->statefulReseedControlGeneration = 0;
+      container->statefulReseedAuthorityEpoch = 0;
+      container->statefulReseedCrashCount = 0;
+      container->reconcileMeshAgainstState(false);
+      sendInPlaceStartupPairings(container, adoption);
+      return;
+    }
+
+    const String haltReason = adoption.haltReason;
+    const uint64_t predecessorDeploymentID = adoption.predecessorDeploymentID;
+    if (result == ContainerInPlaceUpdateResult::applied)
+    {
+      const uint128_t uuid = container->uuid;
+      Machine *machine = container->machine;
+      if (restoreInPlaceAdoption(container, false) == false)
+      {
+        String reason = {};
+        reason.snprintf<"{}; the rolled-back member could not be returned to deployment {itoa}"_ctv>(
+            haltReason, predecessorDeploymentID);
+        failInPlaceRollback(container, reason);
+        return;
+      }
+      // The replicated record stays until the old binary serves again.
+      if (thisBrain != nullptr && machine != nullptr)
+      {
+        ProdigyStatefulInPlaceUpdateOperation operation = {};
+        operation.successorDeploymentID = plan.config.deploymentID();
+        operation.predecessorDeploymentID = predecessorDeploymentID;
+        operation.containerUUID = uuid;
+        operation.machineUUID = machine->uuid;
+        operation.issuedAtMs = Time::now<TimeResolution::ms>();
+        prodigyUpsertStatefulInPlaceUpdateOperation(thisBrain->statefulInPlaceUpdateRuntimeState, operation);
+        thisBrain->commitStatefulInPlaceUpdateRuntimeStateAsync({});
+      }
+      InPlaceRollback& rollback = inPlaceRollbacks[uuid];
+      rollback.predecessorDeploymentID = predecessorDeploymentID;
+      rollback.healthDueMs = Time::now<TimeResolution::ms>() +
+          inPlaceHealthDeadlineMs(previous != nullptr ? previous->plan.config : plan.config);
+      rollback.haltReason = haltReason;
+      armInPlaceHealthDeadline();
+      String progress = {};
+      progress.snprintf<"{}; the member runs deployment {itoa} again in the same container"_ctv>(haltReason, predecessorDeploymentID);
+      std::fprintf(stderr, "Prodigy deployment %llu: %s\n",
+                   static_cast<unsigned long long>(plan.config.deploymentID()), progress.c_str());
+      return;
+    }
+
+    String reason = {};
+    switch (result)
+    {
+      case ContainerInPlaceUpdateResult::refused:
+        reason.snprintf<"{}; its rollback to deployment {itoa} was refused and the new binary still runs: {}"_ctv>(
+            haltReason, predecessorDeploymentID, report);
+        break;
+      case ContainerInPlaceUpdateResult::rolledBack:
+        reason.snprintf<"{}; its rollback to deployment {itoa} failed and the new binary was restarted: {}"_ctv>(
+            haltReason, predecessorDeploymentID, report);
+        break;
+      default:
+        reason.snprintf<"{}; its rollback to deployment {itoa} failed and neither binary runs; its storage is retained: {}"_ctv>(
+            haltReason, predecessorDeploymentID, report);
+        break;
+    }
+    failInPlaceRollback(container, reason);
+  }
+
+  // A member's health or readiness changed: an updated member that serves
+  // again ends its update, and a rolled-back one ends its rollback.
+  void noteInPlaceMemberProgress(ContainerView *container)
+  {
+    if (container == nullptr || container->state != ContainerState::healthy || container->runtimeReady == false ||
+        container->inPlaceUpdateReceiptPending)
+    {
+      return;
+    }
+    for (ApplicationDeployment *owner = this; owner != nullptr; owner = owner->next)
+    {
+      if (auto found = owner->inPlaceAdoptions.find(container->uuid);
+          found != owner->inPlaceAdoptions.end() && found->second.phase == InPlaceAdoption::Phase::applied &&
+          container->deploymentID == owner->plan.config.deploymentID())
+      {
+        owner->inPlaceAdoptions.erase(found);
+        owner->clearPersistedInPlaceUpdate(container->uuid);
+      }
+      if (auto found = owner->inPlaceRollbacks.find(container->uuid);
+          found != owner->inPlaceRollbacks.end() && container->deploymentID == found->second.predecessorDeploymentID)
+      {
+        String progress = {};
+        progress.snprintf<"{}; rolled back: the member is healthy and runtime ready in deployment {itoa} again"_ctv>(
+            found->second.haltReason, found->second.predecessorDeploymentID);
+        std::fprintf(stderr, "Prodigy deployment %llu: %s\n",
+                     static_cast<unsigned long long>(owner->plan.config.deploymentID()), progress.c_str());
+        owner->inPlaceRollbacks.erase(found);
+        owner->clearPersistedInPlaceUpdate(container->uuid);
+        if (thisBrain != nullptr) thisBrain->pushSpinApplicationProgressToMothership(owner, progress);
+      }
+    }
+  }
+
+  // Neither wait after `applied` is open-ended: an updated member not
+  // serving by its deadline is rolled back, and a rolled-back one not
+  // serving by its own deadline fails the deployment by name.
+  void inPlaceHealthDeadlineExpired(void)
+  {
+    if (thisBrain == nullptr) return;
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    Vector<ContainerView *> overdue = {};
+    Vector<ContainerView *> overdueRollbacks = {};
+    for (const auto& [uuid, adoption] : inPlaceAdoptions)
+    {
+      if (adoption.phase != InPlaceAdoption::Phase::applied || nowMs < adoption.healthDueMs) continue;
+      auto found = thisBrain->containers.find(uuid);
+      if (found != thisBrain->containers.end() && found->second != nullptr) overdue.push_back(found->second);
+    }
+    for (const auto& [uuid, rollback] : inPlaceRollbacks)
+    {
+      if (nowMs < rollback.healthDueMs) continue;
+      auto found = thisBrain->containers.find(uuid);
+      if (found != thisBrain->containers.end() && found->second != nullptr) overdueRollbacks.push_back(found->second);
+    }
+    for (ContainerView *member : overdue)
+    {
+      String missing = {};
+      if (member->state == ContainerState::healthy) missing.assign("runtime ready"_ctv);
+      else missing.assign("healthy"_ctv);
+      String reason = {};
+      reason.snprintf<"stateful in-place update halted: member {} did not become {} within {itoa} ms of running deployment {itoa}; rolling it back to deployment {itoa} in the same container"_ctv>(
+          inPlaceMemberName(member), missing,
+          uint64_t(inPlaceHealthDeadlineMs(plan.config)), plan.config.deploymentID(),
+          inPlaceAdoptions[member->uuid].predecessorDeploymentID);
+      beginInPlaceRollback(member, reason);
+    }
+    for (ContainerView *member : overdueRollbacks)
+    {
+      auto rollback = inPlaceRollbacks.find(member->uuid);
+      if (rollback == inPlaceRollbacks.end()) continue;
+      String reason = {};
+      reason.snprintf<"{}; its rolled-back binary was not healthy and runtime ready within {itoa} ms"_ctv>(
+          rollback->second.haltReason,
+          uint64_t(inPlaceHealthDeadlineMs(previous != nullptr ? previous->plan.config : plan.config)));
+      failInPlaceRollback(member, reason);
+    }
+    armInPlaceHealthDeadline();
+  }
+
+  // A Brain that took over holds the replicated record of an applied update
+  // whose member is not serving yet, but not its in-memory adoption.  The
+  // adoption is rebuilt from the predecessor's plan, the member keeping its
+  // ports, and the deadline starts again here.
+  void recoverAppliedInPlaceUpdate(ContainerView *member, const ProdigyStatefulInPlaceUpdateOperation& operation)
+  {
+    InPlaceAdoption record = {};
+    record.predecessorDeploymentID = operation.predecessorDeploymentID;
+    record.servicesSwapped = true;
+    record.phase = InPlaceAdoption::Phase::applied;
+    record.healthDueMs = Time::now<TimeResolution::ms>() + inPlaceHealthDeadlineMs(plan.config);
+    record.successor.capture(member);
+    ApplicationDeployment *source = previous;
+    if (source != nullptr && source->plan.config.deploymentID() == operation.predecessorDeploymentID)
+    {
+      record.predecessorConfig = source->resourceConfigForContainer(member);
+      const uint32_t shardGroup = member->shardGroup;
+      const bool hadMaster = source->masterForShardGroup.contains(shardGroup);
+      member->subscriptions.clear();
+      member->advertisements.clear();
+      member->advertisingOnPorts.clear();
+      bytell_hash_map<uint64_t, uint16_t> inherited = prodigyInPlaceInheritedAdvertisementPorts(
+          record.successor.advertisements, source->plan.advertisements);
+      for (const auto& [service, advertisement] : record.successor.advertisements) member->advertisingOnPorts.insert(advertisement.port);
+      member->remainingSubscriberCapacity = source->plan.minimumSubscriberCapacity;
+      member->wormholes = source->plan.wormholes;
+      member->networkAccess = source->plan.networkAccess;
+      source->declareContainerServices(member, true, DataStrategy::changelog, false, inherited);
+      member->advertisingOnPorts.clear();
+      for (const auto& [service, advertisement] : member->advertisements) member->advertisingOnPorts.insert(advertisement.port);
+      if (hadMaster == false)
+      {
+        auto master = source->masterForShardGroup.find(shardGroup);
+        if (master != source->masterForShardGroup.end() && master->second == member)
+        {
+          record.predecessorMaster = true;
+          source->masterForShardGroup.erase(master);
+        }
+      }
+      record.predecessor.capture(member);
+      record.successor.apply(member);
+    }
+    else
+    {
+      record.predecessor = record.successor;
+    }
+    inPlaceAdoptions.insert_or_assign(member->uuid, std::move(record));
+    armInPlaceHealthDeadline();
+  }
+
   // The Neuron's exact outcome for a same-container update.  Every outcome
   // other than `applied` stops the rollout before another member goes down.
   void containerInPlaceUpdateReceipt(ContainerView *container, ContainerInPlaceUpdateResult result, const String& report)
@@ -13155,10 +13662,21 @@ public:
       // The new binary runs in the same container.  Its own health and
       // readiness reports follow this receipt on the same control stream.
       // A lost `stopping` notice is completed here.
-      if (adoption != inPlaceAdoptions.end()) applyInPlaceSuccessorServices(container, adoption->second);
+      // The replicated record and the adoption stay until the new binary is
+      // healthy and runtime ready (noteInPlaceMemberProgress), so the
+      // deadline below and a rollback survive a Brain failover.
       container->inPlaceUpdateReceiptPending = false;
-      inPlaceAdoptions.erase(container->uuid);
-      clearPersistedInPlaceUpdate(container->uuid);
+      if (adoption != inPlaceAdoptions.end())
+      {
+        applyInPlaceSuccessorServices(container, adoption->second);
+        adoption->second.phase = InPlaceAdoption::Phase::applied;
+        adoption->second.healthDueMs = Time::now<TimeResolution::ms>() + inPlaceHealthDeadlineMs(plan.config);
+        armInPlaceHealthDeadline();
+      }
+      else
+      {
+        clearPersistedInPlaceUpdate(container->uuid);
+      }
       return;
     }
 
@@ -13169,9 +13687,7 @@ public:
       // Neither binary runs.  The member stays in this deployment with its
       // storage retained; the Neuron's terminal failure report retires it.
       if (adoption != inPlaceAdoptions.end()) applyInPlaceSuccessorServices(container, adoption->second);
-      container->inPlaceUpdateReceiptPending = false;
-      inPlaceAdoptions.erase(uuid);
-      clearPersistedInPlaceUpdate(uuid);
+      closeInPlaceUpdate(container);
       reason.snprintf<"stateful in-place update failed: member {itoa} could not run its new or previous binary; its storage is retained: {}"_ctv>(
           uint64_t(uuid), report);
     }
@@ -13285,6 +13801,22 @@ public:
     {
       return false;
     }
+    if (auto rollback = inPlaceAdoptions.find(container->uuid);
+        rollback != inPlaceAdoptions.end() && rollback->second.phase == InPlaceAdoption::Phase::rollingBack)
+    {
+      if (reportedDeploymentID == rollback->second.predecessorDeploymentID)
+      {
+        containerInPlaceRollbackReceipt(container, ContainerInPlaceUpdateResult::applied,
+            "the Neuron's inventory reports the predecessor deployment"_ctv);
+        return false;
+      }
+      if (reportedDeploymentID == plan.config.deploymentID())
+      {
+        reissueInPlaceUpdate(container);
+        return true;
+      }
+      return false;
+    }
     if (reportedDeploymentID == plan.config.deploymentID())
     {
       containerInPlaceUpdateReceipt(container, ContainerInPlaceUpdateResult::applied,
@@ -13356,6 +13888,14 @@ public:
         stillPending = true;
         continue;
       }
+      if (adoption->second.phase == InPlaceAdoption::Phase::rollingBack)
+      {
+        String reason = {};
+        reason.snprintf<"{}; its rollback reported no outcome within {itoa} ms after being asked again"_ctv>(
+            adoption->second.haltReason, uint64_t(deadlineMs));
+        failInPlaceRollback(member, reason);
+        continue;
+      }
       inPlaceAdoptions.erase(adoption);
       member->inPlaceUpdateReceiptPending = false;
       clearPersistedInPlaceUpdate(member->uuid);
@@ -13398,7 +13938,37 @@ public:
         member->inPlaceUpdateReceiptPending = false;
         member->statefulInPlaceUpdateOpen = true;
         inPlaceUpdatedMembers.insert(member->uuid);
-        clearPersistedInPlaceUpdate(member->uuid);
+        if (member->state == ContainerState::healthy && member->runtimeReady)
+        {
+          clearPersistedInPlaceUpdate(member->uuid);
+          member->noteStatefulInPlaceUpdateSettled();
+          continue;
+        }
+        // Not serving yet: the update still owns the member, and the
+        // deadline for its new binary starts again under this master.  If
+        // a rollback was in flight, the deadline issues the same command
+        // again and the Neuron answers it from its own record.
+        recoverAppliedInPlaceUpdate(member, operation);
+        continue;
+      }
+      if (member != nullptr && previous != nullptr &&
+          member->deploymentID == operation.predecessorDeploymentID && previous->containers.contains(member) &&
+          state == DeploymentState::failed)
+      {
+        // Rolled back after this deployment halted: the old binary must be
+        // healthy and runtime ready again within its deadline.
+        if (member->state == ContainerState::healthy && member->runtimeReady)
+        {
+          clearPersistedInPlaceUpdate(member->uuid);
+          continue;
+        }
+        member->statefulInPlaceUpdateOpen = true;
+        InPlaceRollback& rollback = inPlaceRollbacks[member->uuid];
+        rollback.predecessorDeploymentID = operation.predecessorDeploymentID;
+        rollback.healthDueMs = Time::now<TimeResolution::ms>() + inPlaceHealthDeadlineMs(previous->plan.config);
+        rollback.haltReason.snprintf<"stateful in-place update of member {} was rolled back to deployment {itoa} before a Brain failover"_ctv>(
+            inPlaceMemberName(member), operation.predecessorDeploymentID);
+        armInPlaceHealthDeadline();
         continue;
       }
       if (member != nullptr && previous != nullptr &&

@@ -9789,6 +9789,13 @@ public:
     if (const auto *adoption = deployment->inPlaceAdoptionFor(target);
         adoption != nullptr && adoption->predecessorDeploymentID == reportedDeploymentID)
     {
+      // A rollback swaps the predecessor back in: from its `stopping` notice
+      // the process running is the predecessor's again.
+      if (adoption->phase == ApplicationDeployment::InPlaceAdoption::Phase::rollingBack &&
+          adoption->rollbackServicesSwapped)
+      {
+        return StatefulMemberIdentity::predecessorBeforeInPlaceSwap;
+      }
       return adoption->servicesSwapped ? StatefulMemberIdentity::predecessorAfterInPlaceSwap
                                        : StatefulMemberIdentity::predecessorBeforeInPlaceSwap;
     }
@@ -54646,8 +54653,23 @@ public:
           }
           auto containerIt = containers.find(containerUUID);
           if (containerIt == containers.end() || containerIt->second == nullptr ||
-              containerIt->second->machine != neuron->machine || containerIt->second->deploymentID != deploymentID)
+              containerIt->second->machine != neuron->machine)
           {
+            break;
+          }
+          if (containerIt->second->deploymentID != deploymentID)
+          {
+            // A rollback names the predecessor the member is returning to
+            // while its view is still in the successor that rolls it back.
+            auto owner = deployments.find(containerIt->second->deploymentID);
+            if (owner != deployments.end() && owner->second != nullptr &&
+                owner->second->inPlaceRollbackTargets(containerIt->second, deploymentID))
+            {
+              std::fprintf(stderr, "Prodigy stateful in-place rollback container=%llu deployment=%llu result=%s %.*s\n",
+                           static_cast<unsigned long long>(containerUUID), static_cast<unsigned long long>(deploymentID),
+                           prodigyContainerInPlaceUpdateResultName(ContainerInPlaceUpdateResult(result)), int(report.size()), report.data());
+              owner->second->containerInPlaceRollbackReceipt(containerIt->second, ContainerInPlaceUpdateResult(result), report);
+            }
             break;
           }
           auto deploymentIt = deployments.find(deploymentID);

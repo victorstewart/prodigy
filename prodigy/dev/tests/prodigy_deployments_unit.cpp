@@ -6112,6 +6112,341 @@ static void testRoutineStatefulInPlaceStartsWithCurrentPairings(TestSuite& suite
   fixture.source = nullptr;
 }
 
+static bool routineStatefulMemberRecorded(RoutineStatefulVersionFixture& fixture, const ContainerView *member)
+{
+  for (const ProdigyStatefulInPlaceUpdateOperation& operation : fixture.brain.statefulInPlaceUpdateRuntimeState)
+    if (member != nullptr && operation.containerUUID == member->uuid) return true;
+  return false;
+}
+
+static bool routineStatefulTextContains(const String& text, const char *needle)
+{
+  String terminated = {};
+  terminated.assign(text);
+  return std::strstr(terminated.c_str(), needle) != nullptr;
+}
+
+static bool routineStatefulNamesMember(const String& text, const ContainerView *member)
+{
+  if (member == nullptr) return false;
+  String uuid = {};
+  uuid.assignItoh(member->uuid);
+  String terminated = {};
+  terminated.assign(text);
+  return std::strstr(terminated.c_str(), uuid.c_str()) != nullptr;
+}
+
+// Takes one member through `applied` and past its health deadline.  Returns
+// the member, now being rolled back, or nullptr.
+static ContainerView *routineStatefulRollBackOneMember(TestSuite& suite, RoutineStatefulVersionFixture& fixture,
+                                                       bool reachHealth, const char *label)
+{
+  ApplicationDeployment *successor = fixture.successor;
+  successor->deploy();
+  ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+  if (member == nullptr)
+  {
+    suite.expect(false, label);
+    return nullptr;
+  }
+  successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+  successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+  if (reachHealth) successor->containerIsHealthy(member);
+  auto adoption = successor->inPlaceAdoptions.find(member->uuid);
+  if (adoption == successor->inPlaceAdoptions.end() ||
+      adoption->second.phase != ApplicationDeployment::InPlaceAdoption::Phase::applied)
+  {
+    suite.expect(false, label);
+    return nullptr;
+  }
+  adoption->second.healthDueMs = 0;
+  successor->inPlaceHealthDeadlineExpired();
+  return member;
+}
+
+// After `applied` the new binary has msTilHealthy plus a fixed grace to be
+// healthy and runtime ready.  One that is not halts the rollout by name and
+// is rolled back the way an update is applied: the predecessor's artifact is
+// swapped back into the same container and its binary restarts there.
+static void testRoutineStatefulInPlaceHealthDeadlineRollsBack(TestSuite& suite)
+{
+  for (bool reachHealth : {false, true})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    ApplicationDeployment *successor = fixture.successor;
+    suite.expect(fixture.ready, "routine_inplace_health_deadline_fixture_ready");
+    if (!fixture.ready) return;
+    const uint64_t sourceID = fixture.source->plan.config.deploymentID();
+    const uint64_t successorID = successor->plan.config.deploymentID();
+
+    successor->deploy();
+    ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+    if (member == nullptr)
+    {
+      suite.expect(false, "routine_inplace_health_deadline_adopts_a_member");
+      return;
+    }
+    const uint128_t uuid = member->uuid;
+    const uint8_t fragment = member->fragment;
+    auto seedingPort = [&]() -> uint16_t {
+      auto it = member->advertisements.find(fixture.roles.seeding);
+      return it == member->advertisements.end() ? 0 : it->second.port;
+    };
+    const uint16_t port = seedingPort();
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    const int64_t appliedAtMs = Time::now<TimeResolution::ms>();
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+    auto adoption = successor->inPlaceAdoptions.find(uuid);
+    const int64_t deadlineMs = int64_t(successor->plan.config.msTilHealthy) + ApplicationDeployment::inPlaceHealthGraceMs;
+    suite.expect(adoption != successor->inPlaceAdoptions.end() &&
+                     adoption->second.phase == ApplicationDeployment::InPlaceAdoption::Phase::applied &&
+                     adoption->second.healthDueMs >= appliedAtMs + deadlineMs &&
+                     routineStatefulMemberRecorded(fixture, member) && successor->inPlaceUpdateOwnsMember(member),
+                 "routine_inplace_applied_member_waits_under_a_replicated_health_deadline");
+    if (adoption == successor->inPlaceAdoptions.end()) return;
+    if (reachHealth)
+    {
+      successor->containerIsHealthy(member);
+      suite.expect(member->state == ContainerState::healthy && successor->nHealthyBase == 1 &&
+                       successor->inPlaceAdoptions.contains(uuid) && routineStatefulMemberRecorded(fixture, member),
+                   "routine_inplace_health_alone_does_not_end_the_update");
+    }
+
+    // Before the deadline nothing happens.
+    successor->inPlaceHealthDeadlineExpired();
+    suite.expect(successor->state != DeploymentState::failed && fixture.brain.failureCount == 0,
+                 "routine_inplace_health_deadline_waits_for_a_slow_starter");
+
+    const size_t commandsBefore = routineStatefulInPlaceBootstraps(*member->machine, member).size();
+    adoption->second.healthDueMs = 0;
+    successor->inPlaceHealthDeadlineExpired();
+    Vector<NeuronContainerBootstrap> sent = routineStatefulInPlaceBootstraps(*member->machine, member);
+    const bool rollbackSent = sent.size() == commandsBefore + 1 && sent.back().plan.uuid == uuid &&
+        sent.back().plan.config.deploymentID() == sourceID && sent.back().plan.runtimeReady == false &&
+        routineStatefulPairingCount(sent.back().plan) == 0 &&
+        sent.back().plan.config.storageMB >= successor->plan.config.storageMB;
+    const char *halted = reachHealth ? "routine_inplace_healthy_but_never_runtime_ready_member_halts_by_name_and_is_rolled_back_in_its_container"
+                                     : "routine_inplace_never_healthy_member_halts_by_name_and_is_rolled_back_in_its_container";
+    suite.expect(successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
+                     routineStatefulTextContains(fixture.brain.lastFailureMessage,
+                                                 reachHealth ? "did not become runtime ready" : "did not become healthy") &&
+                     routineStatefulNamesMember(fixture.brain.lastFailureMessage, member) && rollbackSent &&
+                     member->inPlaceUpdateReceiptPending && successor->nHealthyBase == 0 &&
+                     successor->inPlaceAdoptions[uuid].phase == ApplicationDeployment::InPlaceAdoption::Phase::rollingBack &&
+                     fixture.livePredecessors() == 2 && member->deploymentID == successorID,
+                 halted);
+
+    // The rollback's `stopping`: the new binary's services leave, the
+    // predecessor's come back on the same ports with current pairings.
+    successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    sent = routineStatefulInPlaceBootstraps(*member->machine, member);
+    suite.expect(sent.size() == commandsBefore + 2 && sent.back().plan.config.deploymentID() == sourceID &&
+                     seedingPort() == port,
+                 "routine_inplace_rollback_stopping_restores_the_predecessor_services_on_their_ports");
+
+    successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+    suite.expect(fixture.source->containers.contains(member) && successor->containers.contains(member) == false &&
+                     member->deploymentID == sourceID && member->uuid == uuid && member->fragment == fragment &&
+                     successor->inPlaceRollbacks.contains(uuid) && routineStatefulMemberRecorded(fixture, member) &&
+                     member->inPlaceUpdateReceiptPending == false,
+                 "routine_inplace_rollback_applied_returns_the_member_to_its_predecessor");
+
+    fixture.source->containerIsHealthy(member);
+    fixture.source->containerIsRuntimeReady(member);
+    suite.expect(successor->inPlaceRollbacks.empty() && routineStatefulMemberRecorded(fixture, member) == false &&
+                     successor->inPlaceUpdateOwnsMember(member) == false && fixture.livePredecessors() == 3 &&
+                     fixture.brain.failureCount == 1 && seedingPort() == port,
+                 "routine_inplace_rolled_back_member_serves_its_predecessor_in_the_same_container");
+    fixture.source = nullptr;
+  }
+}
+
+// A rollback that cannot return the member to serving fails the deployment
+// by name, whatever stops it, and no longer owns the member's identity, so
+// its later destruction is the member's retirement.
+static void testRoutineStatefulInPlaceRollbackFailuresNameTheMember(TestSuite& suite)
+{
+  enum class Ending : uint8_t { refused, rolledBack, failed, noOutcome, oldBinaryNeverServes };
+  for (Ending ending : {Ending::refused, Ending::rolledBack, Ending::failed, Ending::noOutcome, Ending::oldBinaryNeverServes})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    ApplicationDeployment *successor = fixture.successor;
+    suite.expect(fixture.ready, "routine_inplace_rollback_failure_fixture_ready");
+    if (!fixture.ready) return;
+    ContainerView *member = routineStatefulRollBackOneMember(suite, fixture, false, "routine_inplace_rollback_failure_starts");
+    if (member == nullptr) return;
+    const char *expected = nullptr;
+    const char *label = nullptr;
+    switch (ending)
+    {
+      case Ending::refused:
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::refused, "neuron refused"_ctv);
+        expected = "was refused";
+        label = "routine_inplace_refused_rollback_fails_by_name";
+        break;
+      case Ending::rolledBack:
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::rolledBack, "neuron restored"_ctv);
+        expected = "the new binary was restarted";
+        label = "routine_inplace_reverted_rollback_fails_by_name";
+        break;
+      case Ending::failed:
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::failed, "neuron failed"_ctv);
+        expected = "neither binary runs";
+        label = "routine_inplace_failed_rollback_fails_by_name";
+        break;
+      case Ending::noOutcome:
+      {
+        ApplicationDeployment::inPlaceUpdateOutcomeDeadlineOverrideMs = 1;
+        const size_t before = routineStatefulInPlaceBootstraps(*member->machine, member).size();
+        successor->inPlaceAdoptions[member->uuid].lastIssuedAtMs = 0;
+        successor->inPlaceUpdateOutcomeDeadlineExpired();
+        const bool askedAgain = routineStatefulInPlaceBootstraps(*member->machine, member).size() == before + 1 &&
+            fixture.brain.failureCount == 1;
+        suite.expect(askedAgain, "routine_inplace_silent_rollback_is_asked_again_once");
+        successor->inPlaceAdoptions[member->uuid].lastIssuedAtMs = 0;
+        successor->inPlaceUpdateOutcomeDeadlineExpired();
+        ApplicationDeployment::inPlaceUpdateOutcomeDeadlineOverrideMs = 0;
+        expected = "its rollback reported no outcome";
+        label = "routine_inplace_silent_rollback_fails_by_name";
+        break;
+      }
+      case Ending::oldBinaryNeverServes:
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+        successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+        if (successor->inPlaceRollbacks.contains(member->uuid)) successor->inPlaceRollbacks[member->uuid].healthDueMs = 0;
+        successor->inPlaceHealthDeadlineExpired();
+        expected = "rolled-back binary was not healthy and runtime ready";
+        label = "routine_inplace_rolled_back_binary_that_never_serves_fails_by_name";
+        break;
+    }
+    suite.expect(fixture.brain.failureCount == 2 && routineStatefulTextContains(fixture.brain.lastFailureMessage, expected) &&
+                     routineStatefulTextContains(fixture.brain.lastFailureMessage, "stateful in-place update halted") &&
+                     routineStatefulNamesMember(fixture.brain.lastFailureMessage, member) &&
+                     successor->inPlaceUpdateOwnsMember(member) == false && routineStatefulMemberRecorded(fixture, member) == false &&
+                     successor->inPlaceAdoptions.empty() && successor->inPlaceRollbacks.empty(),
+                 label);
+    if (ending == Ending::failed)
+    {
+      // The Neuron's terminal report for the member that runs neither binary.
+      ApplicationDeployment *owner = successor->containers.contains(member) ? successor : fixture.source;
+      const uint128_t memberUUID = member->uuid;
+      const bool openBefore = member->statefulInPlaceUpdateOpen;
+      owner->containerFailed(member, Time::now<TimeResolution::ms>(), 0, "neither binary runs"_ctv, false);
+      suite.expect(fixture.brain.failureCount == 2 && owner->containers.contains(member) == false,
+                   "routine_inplace_failed_rollback_member_is_destroyed_as_itself");
+      suite.expect(openBefore == false && fixture.brain.statefulRetirementsOf(memberUUID) == 1 &&
+                       fixture.brain.statefulInPlaceUpdateOwnsMember(memberUUID, false) == false,
+                   "routine_inplace_failed_rollback_member_destruction_emits_its_retirement");
+    }
+    fixture.source = nullptr;
+  }
+
+  // A member whose update itself failed is released before its Neuron's
+  // terminal report destroys it, as is one that dies for good after
+  // `applied` but before serving.
+  for (bool afterApplied : {false, true})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    ApplicationDeployment *successor = fixture.successor;
+    suite.expect(fixture.ready, "routine_inplace_failed_update_fixture_ready");
+    if (!fixture.ready) return;
+    successor->deploy();
+    ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+    if (member == nullptr) return;
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    successor->containerInPlaceUpdateReceipt(member,
+        afterApplied ? ContainerInPlaceUpdateResult::applied : ContainerInPlaceUpdateResult::failed, "neuron outcome"_ctv);
+    const bool ownedBefore = successor->inPlaceUpdateOwnsMember(member);
+    const uint128_t memberUUID = member->uuid;
+    successor->containerFailed(member, Time::now<TimeResolution::ms>(), 0, "process gone"_ctv, false);
+    suite.expect(ownedBefore == afterApplied && successor->inPlaceUpdateOwnsMember(member) == false &&
+                     routineStatefulMemberRecorded(fixture, member) == false && successor->inPlaceAdoptions.empty() &&
+                     successor->containers.contains(member) == false,
+                 afterApplied ? "routine_inplace_member_dead_after_applied_is_released_before_destruction"
+                              : "routine_inplace_failed_update_member_is_released_before_destruction");
+    // Released, so its destruction is the member's permanent retirement.
+    suite.expect(fixture.brain.statefulRetirementsOf(memberUUID) == 1 &&
+                     fixture.brain.statefulInPlaceUpdateOwnsMember(memberUUID, false) == false,
+                 afterApplied ? "routine_inplace_member_dead_after_applied_emits_its_retirement"
+                              : "routine_inplace_failed_update_member_destruction_emits_its_retirement");
+    fixture.source = nullptr;
+  }
+}
+
+// A Brain failover between `applied` and serving keeps the update: the
+// replicated record names the member, the new master rebuilds its adoption
+// with the predecessor's services on the same ports and starts the deadline
+// again, and the rollback still happens.  The same holds for a member that
+// was rolled back but does not serve again yet.
+static void testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "routine_inplace_failover_deadline_fixture_ready");
+  if (!fixture.ready) return;
+  const uint64_t sourceID = fixture.source->plan.config.deploymentID();
+  successor->deploy();
+  ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+  if (member == nullptr) return;
+  auto seedingPort = [&](const bytell_hash_map<uint64_t, Advertisement>& advertisements) -> uint16_t {
+    auto it = advertisements.find(fixture.roles.seeding);
+    return it == advertisements.end() ? 0 : it->second.port;
+  };
+  const uint16_t port = seedingPort(member->advertisements);
+  successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+  successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+
+  // The new master has the replicated record, not the in-memory adoption.
+  successor->inPlaceAdoptions.clear();
+  successor->inPlaceUpdatedMembers.clear();
+  member->statefulInPlaceUpdateOpen = false;
+  const int64_t takeoverMs = Time::now<TimeResolution::ms>();
+  successor->reconcileRecoveredInPlaceUpdates();
+  auto adoption = successor->inPlaceAdoptions.find(member->uuid);
+  suite.expect(member->statefulInPlaceUpdateOpen && member->statefulRetirementApplies() == false &&
+                   adoption != successor->inPlaceAdoptions.end() &&
+                   adoption->second.phase == ApplicationDeployment::InPlaceAdoption::Phase::applied &&
+                   adoption->second.healthDueMs >= takeoverMs + successor->inPlaceHealthDeadlineMs(successor->plan.config) &&
+                   adoption->second.predecessorDeploymentID == sourceID &&
+                   seedingPort(adoption->second.predecessor.advertisements) == port &&
+                   routineStatefulMemberRecorded(fixture, member) && successor->inPlaceUpdateOwnsMember(member) &&
+                   successor->inPlaceUpdatedMembers.contains(member->uuid) && seedingPort(member->advertisements) == port,
+               "routine_inplace_failover_after_applied_keeps_the_update_and_restarts_its_deadline");
+  if (adoption == successor->inPlaceAdoptions.end()) return;
+  adoption->second.healthDueMs = 0;
+  successor->inPlaceHealthDeadlineExpired();
+  Vector<NeuronContainerBootstrap> sent = routineStatefulInPlaceBootstraps(*member->machine, member);
+  suite.expect(successor->state == DeploymentState::failed && !sent.empty() &&
+                   sent.back().plan.config.deploymentID() == sourceID && member->inPlaceUpdateReceiptPending,
+               "routine_inplace_failover_deadline_still_rolls_the_member_back");
+
+  successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+  successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+  suite.expect(fixture.source->containers.contains(member) && seedingPort(member->advertisements) == port,
+               "routine_inplace_failover_rollback_returns_the_member_on_its_port");
+
+  // Another failover before the old binary serves again.
+  successor->inPlaceRollbacks.clear();
+  member->statefulInPlaceUpdateOpen = false;
+  successor->recoverAfterReboot();
+  suite.expect(member->statefulInPlaceUpdateOpen && successor->inPlaceRollbacks.contains(member->uuid) &&
+                   routineStatefulMemberRecorded(fixture, member) &&
+                   successor->inPlaceUpdateOwnsMember(member),
+               "routine_inplace_failover_after_rollback_keeps_the_old_binary_deadline");
+  fixture.source->containerIsHealthy(member);
+  fixture.source->containerIsRuntimeReady(member);
+  suite.expect(successor->inPlaceRollbacks.empty() && routineStatefulMemberRecorded(fixture, member) == false &&
+                   member->statefulInPlaceUpdateOpen == false && fixture.livePredecessors() == 3,
+               "routine_inplace_failover_rolled_back_member_serves_again");
+  fixture.source = nullptr;
+}
+
 // An updated member that dies before it is healthy halts the rollout with
 // the remaining members still serving.
 static void testRoutineStatefulInPlaceDeadMemberHalts(TestSuite& suite)
@@ -6125,17 +6460,21 @@ static void testRoutineStatefulInPlaceDeadMemberHalts(TestSuite& suite)
   ContainerView *member = routineStatefulPendingInPlaceMember(successor);
   const uint128_t memberUUID = member ? member->uuid : 0;
   if (member) successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+  // The update itself retires nothing: the member keeps its UUID through it.
+  const bool updateRetiredNothing = member != nullptr && fixture.brain.statefulRetirements.empty() &&
+      member->statefulInPlaceUpdateOpen && member->statefulRetirementApplies() == false;
   if (member) ProdigyDeploymentTargetTestAccess::destroyPlannedContainer(*successor, member);
   suite.expect(member != nullptr && successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 &&
                    fixture.brain.lastFailureMessage.equals(
                        "stateful version change halted: a successor member failed before becoming healthy, so no further member is taken down"_ctv) &&
                    fixture.livePredecessors() == 2 && successor->toSchedule.empty(),
                "routine_inplace_dead_member_halts_before_taking_another_member_down");
-  // The member died while its in-place update was in flight: the update owns
-  // its identity, so its destruction is never reported as a retirement.
-  suite.expect(member != nullptr && fixture.brain.statefulRetirements.size() == 1 &&
-                   fixture.brain.statefulRetirements[0].uuid == memberUUID && fixture.brain.retiredStatefulMembers() == 0,
-               "stateful_retirement_never_for_an_in_place_update");
+  // An in-place update never retires a member; destroying the member for
+  // good does, even mid-update, so its destruction is its one retirement.
+  suite.expect(updateRetiredNothing && fixture.brain.statefulRetirements.size() == 1 &&
+                   fixture.brain.statefulRetirements[0].uuid == memberUUID && fixture.brain.retiredStatefulMembers() == 1 &&
+                   fixture.brain.statefulInPlaceUpdateOwnsMember(memberUUID, false) == false,
+               "stateful_retirement_never_from_an_in_place_update_but_on_its_permanent_destruction");
   fixture.source = nullptr;
 }
 
@@ -6145,13 +6484,6 @@ static uint32_t routineStatefulInPlaceCommands(RoutineStatefulVersionFixture& fi
   for (uint32_t index = 0; index < fixture.nMachines; ++index)
     commands += routineStatefulNeuronFrames(fixture.machines[index], nullptr, deploymentID).inPlaceUpdates;
   return commands;
-}
-
-static bool routineStatefulTextContains(const String& text, const char *needle)
-{
-  String terminated = {};
-  terminated.assign(text);
-  return std::strstr(terminated.c_str(), needle) != nullptr;
 }
 
 // No member goes down for a same-container update while any connected Neuron
@@ -6257,7 +6589,9 @@ static void testRoutineStatefulInPlaceReconnectReconciles(TestSuite& suite)
   const bool replay = successor->reconcileInPlaceUpdateFromInventory(member, successorID) == false;
   suite.expect(replay && member->inPlaceUpdateReceiptPending == false && member->state == ContainerState::scheduled &&
                    fixture.brain.mesh->isAdvertising(fixture.roles.seeding, member) == false &&
-                   fixture.brain.statefulInPlaceUpdateRuntimeState.empty() && fixture.brain.failureCount == 0,
+                   fixture.brain.statefulInPlaceUpdateRuntimeState.size() == 1 &&
+                   fixture.brain.statefulInPlaceUpdateRuntimeState[0].containerUUID == member->uuid &&
+                   fixture.brain.failureCount == 0,
                "routine_inplace_reconnect_with_the_successor_plan_means_applied");
   successor->containerIsHealthy(member);
   successor->containerIsRuntimeReady(member);
@@ -7798,6 +8132,9 @@ int main(void)
     testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
     testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
     testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
+    testRoutineStatefulInPlaceHealthDeadlineRollsBack(suite);
+    testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
+    testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
     testRoutineStatefulInPlaceDeadMemberHalts(suite);
     testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
     testRoutineStatefulInPlaceReconnectReconciles(suite);
@@ -19626,6 +19963,9 @@ int main(void)
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
+  testRoutineStatefulInPlaceHealthDeadlineRollsBack(suite);
+  testRoutineStatefulInPlaceRollbackFailuresNameTheMember(suite);
+  testRoutineStatefulInPlaceHealthDeadlineSurvivesFailover(suite);
   testRoutineStatefulInPlaceDeadMemberHalts(suite);
   testRoutineStatefulInPlaceHeldForOlderNeurons(suite);
   testRoutineStatefulInPlaceReconnectReconciles(suite);
