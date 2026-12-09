@@ -1568,7 +1568,7 @@ wrong_port_assert_after()
       "${deploy_assigned_version_primary:-}" =~ ^[0-9]+$ ]] ||
       fail "wrong-port successor: the deployments have no assigned identity"
    local successor_deployment="$(( (resolved_application_id << 48) | deploy_assigned_version_second ))"
-   local attempt served=0 refused=0 expired_at=0 now
+   local attempt served=0 refused=0 expired_at=0 now outcome refused_before=0 refused_after=0
    # One fresh connection a second: each is a new admission, so any routed
    # successor that does not listen would refuse some of them.
    for attempt in $(seq 1 120)
@@ -1577,21 +1577,29 @@ wrong_port_assert_after()
          "${deploy_ping_payload}" "${deploy_ping_expect}" 1500 0 >/dev/null 2>&1
       then
          served=$(( served + 1 ))
+         outcome=served
       else
          refused=$(( refused + 1 ))
+         outcome=refused
+         if (( expired_at == 0 )); then refused_before=$(( refused_before + 1 )); else refused_after=$(( refused_after + 1 )); fi
       fi
       now="$(date +%s)"
+      echo "${now} ${outcome} successorFailedAt=${expired_at}" >>"${tmpdir}/wrong-port-attempts.log"
       if (( expired_at == 0 ))
       then
          rogue_machine_logs >"${tmpdir}/wrong-port-machine-logs.log" 2>/dev/null || true
-         rg -q "neuron container TCP listener proof expired uuid=[0-9]+ deploymentID=${successor_deployment} port=${deploy_ping_port}:" \
-            "${tmpdir}/wrong-port-machine-logs.log" && expired_at="${now}"
+         if rg -q "neuron container TCP listener proof expired uuid=[0-9]+ deploymentID=${successor_deployment} port=${deploy_ping_port}:" \
+            "${tmpdir}/wrong-port-machine-logs.log"
+         then
+            expired_at="${now}"
+            application_report "${resolved_application}" "${tmpdir}/wrong-port-report-at-failure.log" || true
+         fi
       fi
       # Keep observing for 20 s after the failure.
       (( expired_at != 0 && now - expired_at >= 20 )) && break
       sleep 1
    done
-   echo "WRONG_PORT_TRAFFIC served=${served} refused=${refused} successorFailed=$(( expired_at != 0 ))"
+   echo "WRONG_PORT_TRAFFIC served=${served} refused=${refused} refusedBeforeFailure=${refused_before} refusedAfterFailure=${refused_after} successorFailed=$(( expired_at != 0 ))"
    (( expired_at != 0 )) || fail "wrong-port successor: Neuron never failed the successor that does not accept on its declared port"
    (( refused == 0 && served >= 30 )) || fail "wrong-port successor: new connections were refused while the successor was not accepting"
    ! rg -q "neuron containerHealthy uuid=[0-9]+ deploymentID=${successor_deployment} " "${tmpdir}/wrong-port-machine-logs.log" ||
