@@ -25,7 +25,6 @@
     }
   ],
   "bootstrapSshUser": "root",
-  "bootstrapSshPrivateKeyPath": "REPLACE_SSH_PRIVATE_KEY_PATH",
   "remoteProdigyPath": "/root/prodigy",
   "desiredEnvironment": "aws"
 }
