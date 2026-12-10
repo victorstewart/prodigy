@@ -63,10 +63,6 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV6Inter
                      switchboardOverlayEncapOffloadFlags(skb->gso_size != 0, wormhole != NULL, innerTransport);
   const __s32 growth = (__s32)(sizeof(struct ipv6hdr) + provenanceBytes);
   long grown = bpf_skb_adjust_room(skb, growth, BPF_ADJ_ROOM_NET, encapFlags);
-  if (grown == -SWITCHBOARD_ADJUST_ROOM_EALREADY)
-  {
-    grown = bpf_skb_adjust_room(skb, growth, BPF_ADJ_ROOM_NET, switchboardOverlayRelayAdjustRoomFlags(encapFlags));
-  }
   if (grown)
   {
     return false;
@@ -193,10 +189,6 @@ __attribute__((__always_inline__)) static inline bool switchboardEncapSKBV4Inter
                      switchboardOverlayEncapOffloadFlags(skb->gso_size != 0, wormhole != NULL, innerTransport);
   const __s32 growth = (__s32)(sizeof(struct iphdr) + provenanceBytes);
   long grown = bpf_skb_adjust_room(skb, growth, BPF_ADJ_ROOM_NET, encapFlags);
-  if (grown == -SWITCHBOARD_ADJUST_ROOM_EALREADY)
-  {
-    grown = bpf_skb_adjust_room(skb, growth, BPF_ADJ_ROOM_NET, switchboardOverlayRelayAdjustRoomFlags(encapFlags));
-  }
   if (grown)
   {
     return false;

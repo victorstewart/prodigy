@@ -105,19 +105,36 @@ __attribute__((__always_inline__)) static inline __u64 switchboardOverlayEncapOf
   return flags;
 }
 
-// bpf_skb_adjust_room() refuses a second encapsulation with -EALREADY while
-// skb->encapsulation is set, and decapsulation never clears that bit. A prefix
-// owner relaying a sibling's hosted-ingress packet to a portal's serving
-// machine meets exactly that skb: the sibling's tunnel metadata survives veth
-// forwarding, and GRO sets it for merged tunnel packets on a physical NIC. The
-// relay puts the inner packet back at the same offsets the sibling's
-// encapsulation recorded, so that metadata still describes it; repeat the
-// growth without the encapsulation flags, keeping the offload flags.
-enum { SWITCHBOARD_ADJUST_ROOM_EALREADY = 114 };
+// Decapsulation must also remove the tunnel state the kernel keeps beside the
+// bytes. A packet that arrived tunnelled carries skb->encapsulation, its
+// inner-header offsets and a tunnel GSO type: GRO sets them on a physical NIC
+// and a sibling's own encapsulation keeps them across veth forwarding. Linux
+// 7.3 added decapsulation flags that clear them as the outer headers are
+// removed: bpf_skb_net_shrink() (net/core/filter.c) drops the named tunnel GSO
+// type and, once no tunnel GSO type remains, clears skb->encapsulation. Every
+// Switchboard decapsulation names the tunnel it removes, so a decapsulated
+// packet is plain again and a later encapsulation, such as a prefix owner's
+// portal relay, records its own tunnel and GSO type from scratch. The values
+// are the kernel's ABI (include/uapi/linux/bpf.h); the userspace headers this
+// builds against may predate them.
+#define SWITCHBOARD_ADJ_ROOM_DECAP_L4_GRE (1ULL << 9)
+#define SWITCHBOARD_ADJ_ROOM_DECAP_IPXIP4 (1ULL << 11)
+#define SWITCHBOARD_ADJ_ROOM_DECAP_IPXIP6 (1ULL << 12)
 
-__attribute__((__always_inline__)) static inline __u64 switchboardOverlayRelayAdjustRoomFlags(__u64 encapFlags)
+// Removes one outer IP header (IP-in-IP or IPv6-in-IPv6 overlay).
+__attribute__((__always_inline__)) static inline __u64 switchboardOverlayDecapAdjustRoomFlags(bool outerIPv6, bool innerIPv6)
 {
-  return encapFlags & (BPF_F_ADJ_ROOM_NO_CSUM_RESET | BPF_F_ADJ_ROOM_FIXED_GSO);
+  return switchboardAdjustRoomPreserveOffloadFlags() |
+         (innerIPv6 ? BPF_F_ADJ_ROOM_DECAP_L3_IPV6 : BPF_F_ADJ_ROOM_DECAP_L3_IPV4) |
+         (outerIPv6 ? SWITCHBOARD_ADJ_ROOM_DECAP_IPXIP6 : SWITCHBOARD_ADJ_ROOM_DECAP_IPXIP4);
+}
+
+// Removes an outer IP header and the wormhole provenance (GRE) header.
+__attribute__((__always_inline__)) static inline __u64 switchboardWormholeDecapAdjustRoomFlags(bool innerIPv6)
+{
+  return switchboardAdjustRoomPreserveOffloadFlags() |
+         (innerIPv6 ? BPF_F_ADJ_ROOM_DECAP_L3_IPV6 : BPF_F_ADJ_ROOM_DECAP_L3_IPV4) |
+         SWITCHBOARD_ADJ_ROOM_DECAP_L4_GRE;
 }
 
 __attribute__((__always_inline__)) static inline __u16 fold_l4_checksum_sum16(__u64 csum)

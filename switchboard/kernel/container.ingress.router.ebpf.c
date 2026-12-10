@@ -48,9 +48,7 @@ int ct_ingress(struct __sk_buff *skb)
 
     if (ipv6h->nexthdr == IPPROTO_IPIP || ipv6h->nexthdr == IPPROTO_IPV6) // we encapsulated 4 in 6 || 6 in 6
     {
-      __u64 decap_flags = switchboardAdjustRoomPreserveOffloadFlags() | (ipv6h->nexthdr == IPPROTO_IPV6
-                                                                             ? BPF_F_ADJ_ROOM_DECAP_L3_IPV6
-                                                                             : BPF_F_ADJ_ROOM_DECAP_L3_IPV4);
+      __u64 decap_flags = switchboardOverlayDecapAdjustRoomFlags(true, ipv6h->nexthdr == IPPROTO_IPV6);
 
       // strip the encapsulation header
       if (bpf_skb_adjust_room(skb,

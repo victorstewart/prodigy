@@ -61,6 +61,7 @@ cleanup()
 {
    ip link delete pwhsyn0 >/dev/null 2>&1 || true
    ip link delete pwhgso0 >/dev/null 2>&1 || true
+   ip link delete pwhrly0 >/dev/null 2>&1 || true
    ip link delete pwhnk0 >/dev/null 2>&1 || true
    umount /sys/fs/bpf >/dev/null 2>&1 || true
 }
@@ -98,6 +99,31 @@ ip link set pwhgso1 addrgenmode none
 ip link set pwhgso1 gso_max_segs 1
 ip link set pwhgso0 up
 ip link set pwhgso1 up
+
+# Owner portal relay GRO coverage: a burst of IPv6-in-IPv6 wire packets
+# crosses into pwhrly1, whose GRO merges it into one tunnelled super-packet
+# (the flush timeout keeps the merge open across NAPI polls). Host ingress
+# relays it back out of pwhrly1 as a GRE wormhole tunnel, and the
+# single-segment GSO budget with transmit checksumming off makes the kernel
+# segment it and finish every checksum in software before pwhrly0 reads it.
+if command -v ethtool >/dev/null 2>&1
+then
+   ip link add pwhrly0 type veth peer name pwhrly1
+   ip link set pwhrly0 addrgenmode none
+   ip link set pwhrly1 addrgenmode none
+   ip link set pwhrly1 gso_max_segs 1
+   ip link set pwhrly0 up
+   ip link set pwhrly1 up
+   ethtool -K pwhrly1 gro on tx off >/dev/null
+   # /sys belongs to the parent namespace; read this one's links privately.
+   relay_sysfs="$(mktemp -d)"
+   mount -t sysfs sysfs "${relay_sysfs}"
+   echo 20000000 > "${relay_sysfs}/class/net/pwhrly1/gro_flush_timeout"
+   umount "${relay_sysfs}"
+   rmdir "${relay_sysfs}"
+else
+   echo "SKIP: owner portal relay GRO coverage needs ethtool to enable veth GRO"
+fi
 
 # Container egress segment-train coverage: an L3 netkit pair shaped like
 # Neuron's container pair (9000-byte MTU, single-segment GSO budget on the

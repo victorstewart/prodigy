@@ -758,8 +758,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_wormhole_ove
     return TC_ACT_SHOT;
   }
 
-  __u64 decapFlags = switchboardAdjustRoomPreserveOffloadFlags() |
-                     (wormhole.protocol == BE_ETH_P_IPV6 ? BPF_F_ADJ_ROOM_DECAP_L3_IPV6 : BPF_F_ADJ_ROOM_DECAP_L3_IPV4);
+  __u64 decapFlags = switchboardWormholeDecapAdjustRoomFlags(wormhole.protocol == BE_ETH_P_IPV6);
   if (bpf_skb_adjust_room(skb,
                           -(__s32)(outerBytes + sizeof(wormhole)),
                           BPF_ADJ_ROOM_MAC,
@@ -852,9 +851,7 @@ __attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet
       return false;
     }
 
-    __u64 decap_flags = switchboardAdjustRoomPreserveOffloadFlags() | (ipv6h->nexthdr == IPPROTO_IPV6
-                                                                           ? BPF_F_ADJ_ROOM_DECAP_L3_IPV6
-                                                                           : BPF_F_ADJ_ROOM_DECAP_L3_IPV4);
+    __u64 decap_flags = switchboardOverlayDecapAdjustRoomFlags(true, ipv6h->nexthdr == IPPROTO_IPV6);
     return bpf_skb_adjust_room(skb,
                                -(__s32)sizeof(struct ipv6hdr),
                                BPF_ADJ_ROOM_MAC,
@@ -880,9 +877,7 @@ __attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet
       return false;
     }
 
-    __u64 decap_flags = switchboardAdjustRoomPreserveOffloadFlags() | (iph->protocol == IPPROTO_IPV6
-                                                                           ? BPF_F_ADJ_ROOM_DECAP_L3_IPV6
-                                                                           : BPF_F_ADJ_ROOM_DECAP_L3_IPV4);
+    __u64 decap_flags = switchboardOverlayDecapAdjustRoomFlags(false, iph->protocol == IPPROTO_IPV6);
     return bpf_skb_adjust_room(skb,
                                -(__s32)sizeof(struct iphdr),
                                BPF_ADJ_ROOM_MAC,
