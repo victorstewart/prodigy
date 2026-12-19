@@ -33,6 +33,11 @@ public:
   {
     return ContainerManager::readContainerLogAt(rootFD, relativePath, maximumBytes, output, truncated, failure);
   }
+  static bool copyFailureArtifact(const std::filesystem::path& root, const char *relative,
+                                  const std::filesystem::path& destination, String *failure)
+  {
+    return ContainerManager::copyRegularFileIfPresent(root, relative, destination, failure);
+  }
 };
 
 class TestSuite {
@@ -639,6 +644,33 @@ static void testEmptyBundleUpdateIsRefused(TestSuite& suite)
                "an empty updateBundle frame is refused before Neuron reads it");
 }
 
+// A failed container's retained logs are read beneath its root. A directory
+// link the container planted must not lead the copy to a host file.
+static void testFailureArtifactCopyRefusesDirectoryLink(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "failure artifact scratch created") == false) return;
+  const std::filesystem::path root = std::filesystem::path(scratch.root) / "rootfs";
+  const std::filesystem::path host = std::filesystem::path(scratch.root) / "host";
+  const std::filesystem::path bundle = std::filesystem::path(scratch.root) / "bundle";
+  std::filesystem::create_directories(root);
+  std::filesystem::create_directories(host);
+  std::ofstream(host / "stdout.log") << "host secret";
+  std::filesystem::create_directory_symlink(host, root / "logs");
+  String failure = {};
+  (void)ContainerManagerStorageTestAccess::copyFailureArtifact(root, "logs/stdout.log", bundle / "logs/stdout.log", &failure);
+  suite.expect(std::filesystem::exists(bundle / "logs/stdout.log") == false,
+               "a linked log directory is not followed out of the container root");
+  std::filesystem::remove(root / "logs");
+  std::filesystem::create_directories(root / "logs");
+  std::ofstream(root / "logs/stdout.log") << "container output";
+  suite.expect(ContainerManagerStorageTestAccess::copyFailureArtifact(root, "logs/stdout.log", bundle / "logs/stdout.log", &failure) &&
+                   std::filesystem::exists(bundle / "logs/stdout.log"),
+               "a regular log beneath the container root is retained");
+  suite.expect(ContainerManagerStorageTestAccess::copyFailureArtifact(root, "absent.log", bundle / "absent.log", &failure),
+               "an absent artifact is skipped");
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -656,6 +688,7 @@ int main()
   testUnauthenticatedAcceptKeepsBrainStream(suite);
   testRuntimeBPFJournalRecordsItsBoot(suite);
   testEmptyBundleUpdateIsRefused(suite);
+  testFailureArtifactCopyRefusesDirectoryLink(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

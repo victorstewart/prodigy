@@ -6809,51 +6809,16 @@ private:
     return true;
   }
 
+  // Copies sourceRelative beneath sourceRoot. The container owns every
+  // component under its root, so no component may be a link: a directory
+  // link would otherwise read a host file into the retained bundle.
   static bool copyRegularFileIfPresent(
-      const std::filesystem::path& sourcePath,
+      const std::filesystem::path& sourceRoot,
+      const char *sourceRelative,
       const std::filesystem::path& destinationPath,
       String *failureReport = nullptr)
   {
-    std::error_code statusError = {};
-    std::filesystem::file_status status = std::filesystem::symlink_status(sourcePath, statusError);
-    if (statusError)
-    {
-      if (statusError == std::make_error_code(std::errc::no_such_file_or_directory) || statusError.value() == ENOENT)
-      {
-        return true;
-      }
-
-      if (failureReport)
-      {
-        failureReport->snprintf<"failed to stat failure artifact {} reason={}"_ctv>(
-            prodigyStringFromFilesystemPath(sourcePath),
-            String(statusError.message().c_str()));
-      }
-
-      return false;
-    }
-
-    if (std::filesystem::exists(status) == false)
-    {
-      return true;
-    }
-
-    if (std::filesystem::is_regular_file(status) == false)
-    {
-      if (failureReport)
-      {
-        failureReport->snprintf<"failure artifact {} is not a regular file"_ctv>(
-            prodigyStringFromFilesystemPath(sourcePath));
-      }
-
-      return false;
-    }
-
-    if (ensureDirectoryTree(destinationPath.parent_path(), failureReport) == false)
-    {
-      return false;
-    }
-
+    const std::filesystem::path sourcePath = sourceRoot / sourceRelative;
     // The container wrote these files and its logs grow without bound, and
     // this copy runs on the Ring when a container fails: keep at most the
     // last failedContainerArtifactMaximumBytes of each file, opened without
@@ -6868,11 +6833,29 @@ private:
       }
       return false;
     };
-    const int source = ::open(sourcePath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
-    if (source < 0)
+    const int rootFD = ::open(sourceRoot.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootFD < 0)
     {
       if (errno == ENOENT) return true;
       return copyFailure(errno);
+    }
+    String relative = {};
+    relative.assign(sourceRelative);
+    const int source = Filesystem::openFileAt(rootFD, relative,
+                                              O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY, 0,
+                                              secureContainerResolveFlags);
+    const int openError = errno;
+    ::close(rootFD);
+    if (source < 0)
+    {
+      if (openError == ENOENT) return true;
+      if (failureReport && (openError == ELOOP || openError == EXDEV))
+      {
+        failureReport->snprintf<"failure artifact {} is not a regular file"_ctv>(
+            prodigyStringFromFilesystemPath(sourcePath));
+        return false;
+      }
+      return copyFailure(openError);
     }
     struct stat sourceStatus = {};
     const bool statted = ::fstat(source, &sourceStatus) == 0;
@@ -6880,7 +6863,18 @@ private:
     {
       const int error = statted ? EINVAL : errno;
       ::close(source);
+      if (statted && failureReport)
+      {
+        failureReport->snprintf<"failure artifact {} is not a regular file"_ctv>(
+            prodigyStringFromFilesystemPath(sourcePath));
+        return false;
+      }
       return copyFailure(error);
+    }
+    if (ensureDirectoryTree(destinationPath.parent_path(), failureReport) == false)
+    {
+      ::close(source);
+      return false;
     }
     const uint64_t sourceBytes = uint64_t(sourceStatus.st_size);
     const uint64_t keptBytes = std::min<uint64_t>(sourceBytes, failedContainerArtifactMaximumBytes);
@@ -7125,7 +7119,8 @@ private:
     for (const FailedArtifactCopy& copy : copies)
     {
       if (copyRegularFileIfPresent(
-              (*copy.sourceRoot) / copy.sourceRelative,
+              *copy.sourceRoot,
+              copy.sourceRelative,
               bundlePath / copy.destinationRelative,
               failureReport) == false)
       {
