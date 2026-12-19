@@ -278,3 +278,53 @@ func TestReactorReattachesAfterNeuronRestart(t *testing.T) {
 	}
 	_ = hub.Close()
 }
+
+// Close while Reattach waits on the listener must end the wait with an error,
+// and a Neuron that connects afterwards must not become the closed hub's
+// stream.
+func TestCloseDuringReattachEndsTheWaitAndInstallsNothing(t *testing.T) {
+	_, path := neuronListener(t)
+	container, peer := neuronSocketpair(t)
+	hub, err := NewNeuronHubFromParameters(DispatchBase{}, ContainerParameters{NeuronFD: int32(container)})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	_ = syscall.Close(peer)
+	if err := hub.RunOnce(); !errors.Is(err, io.EOF) {
+		t.Fatalf("run once = %v, want EOF", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- hub.Reattach() }()
+	time.Sleep(100 * time.Millisecond)
+	if err := hub.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	var reattachErr error
+	select {
+	case reattachErr = <-done:
+	case <-time.After(2 * time.Second):
+		t.Error("Reattach still waiting on the listener after Close")
+		// Unblock the accept to see what a late Neuron connection does.
+		neuron, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatalf("dial listener: %v", err)
+		}
+		defer neuron.Close()
+		select {
+		case reattachErr = <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("Reattach did not return after a connection")
+		}
+	}
+	if !errors.Is(reattachErr, os.ErrClosed) {
+		t.Errorf("reattach after close = %v, want os.ErrClosed", reattachErr)
+	}
+	if file := hub.currentFile(); file != nil {
+		t.Fatalf("closed hub installed a new stream %v", file.Name())
+	}
+	if err := hub.RunOnce(); err == nil {
+		t.Error("closed hub resumed reading")
+	}
+}

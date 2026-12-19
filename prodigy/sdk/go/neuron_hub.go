@@ -549,6 +549,10 @@ type NeuronHub struct {
 	hasListener         bool
 	readyLatched        bool
 	runtimeReadyLatched bool
+	// While a Reattach waits on the listener: the eventfd Close signals to
+	// end that wait.
+	reattaching  bool
+	reattachWake int
 }
 
 type singleHolderKey struct {
@@ -732,6 +736,10 @@ func (hub *NeuronHub) Close() error {
 	hub.closed.Store(true)
 	hub.connection.Lock()
 	defer hub.connection.Unlock()
+	if hub.reattaching {
+		// End a Reattach waiting on the listener; it installs nothing.
+		signalReattachWake(hub.reattachWake)
+	}
 	if hub.file == nil {
 		return nil
 	}
@@ -1009,9 +1017,38 @@ func (hub *NeuronHub) Reattach() error {
 		return ErrNoNeuronListener
 	}
 
-	fd, err := acceptNeuronConnection(hub.listenerFD)
+	// Close signals wake to end the wait; a hub closed before or during it
+	// installs nothing.
+	wake, err := newReattachWake()
+	if err != nil {
+		return fmt.Errorf("prodigy: reattach wake: %w", err)
+	}
+	hub.connection.Lock()
+	if hub.closed.Load() || hub.reattaching {
+		hub.connection.Unlock()
+		_ = syscall.Close(wake)
+		if hub.closed.Load() {
+			return os.ErrClosed
+		}
+		return errors.New("prodigy: a reattach is already waiting")
+	}
+	hub.reattaching = true
+	hub.reattachWake = wake
+	hub.connection.Unlock()
+
+	fd, err := acceptNeuronConnection(hub.listenerFD, wake)
+
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	hub.reattaching = false
+	hub.reattachWake = -1
+	_ = syscall.Close(wake)
 	if err != nil {
 		return fmt.Errorf("prodigy: accept neuron connection: %w", err)
+	}
+	if hub.closed.Load() {
+		_ = syscall.Close(fd)
+		return os.ErrClosed
 	}
 	file := os.NewFile(uintptr(fd), "prodigy-neuron")
 	if file == nil {
@@ -1025,8 +1062,6 @@ func (hub *NeuronHub) Reattach() error {
 		return err
 	}
 
-	hub.connection.Lock()
-	defer hub.connection.Unlock()
 	if hub.file != nil {
 		_ = hub.file.Close()
 	}

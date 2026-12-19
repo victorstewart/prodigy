@@ -14,6 +14,12 @@ func validNeuronListenerFD(int) bool {
 	return false
 }
 
-func acceptNeuronConnection(int) (int, error) {
+func acceptNeuronConnection(int, int) (int, error) {
 	return -1, syscall.ENOTSUP
 }
+
+func newReattachWake() (int, error) {
+	return -1, syscall.ENOTSUP
+}
+
+func signalReattachWake(int) {}
