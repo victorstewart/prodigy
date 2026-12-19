@@ -206,16 +206,23 @@ void reattachAfterNeuronRestart(void)
   pump(reactor, seen);
   expect(expectTopic(restarted, ContainerTopic::ping), "ping answered on the new stream");
 
-  // Frames after stop in the same read are still handled, and the end of the
-  // stream after stop closes instead of re-attaching.
+  // Frames after stop in the same read are still handled, but shutdown is
+  // the last Neuron event: the stream is not read after it, and its end
+  // neither closes nor re-attaches.
   writeFrames(restarted, {ContainerTopic::ping, ContainerTopic::stop, ContainerTopic::ping});
   expect(nextNeuronEvent(reactor) == NeuronEvent::shutdown, "stop reports shutdown");
-  expect(nextNeuronEvent(reactor) == NeuronEvent::activity, "the frame after stop is handled");
+  seen.clear();
   pump(reactor, seen);
+  expect(seen.empty(), "no Neuron event follows shutdown");
   expect(expectTopic(restarted, ContainerTopic::ping) && expectTopic(restarted, ContainerTopic::ping),
          "both pings around stop are answered");
+  writeFrames(restarted, {ContainerTopic::ping});
   (void)::close(restarted);
-  expect(nextNeuronEvent(reactor) == NeuronEvent::closed, "after stop the stream end closes");
+  const int late = connectTo(listener);
+  pump(reactor, seen);
+  pump(reactor, seen);
+  expect(seen.empty(), "after shutdown the stream end is neither closed nor re-attached");
+  (void)::close(late);
   (void)::close(listener.fd);
 }
 

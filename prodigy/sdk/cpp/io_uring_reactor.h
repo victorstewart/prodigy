@@ -25,7 +25,7 @@ namespace ProdigySDK::IOUring {
 enum class NeuronEvent : std::uint8_t {
   activity = 1,
   shutdown = 2,
-  // The stream ended after stop, or ended with no listener to re-attach on.
+  // The stream ended with no listener to re-attach on (never after shutdown).
   closed = 3,
   // The Neuron restarted and connected to PRODIGY_NEURON_LISTENER_FD: the
   // new stream replaced the lost one and the latched ready/runtimeReady
@@ -605,7 +605,9 @@ private:
       }
     }
 
-    if (processedFrame)
+    // Shutdown is the last Neuron event: frames decoded after stop are still
+    // answered, silently.
+    if (processedFrame && source.shutdownReported == false)
     {
       event = NeuronEvent::activity;
       produced = true;
@@ -872,6 +874,13 @@ public:
               break;
             }
 
+            if (neuron.hub.shutdownRequested())
+            {
+              // After stop the stream is no longer read: what arrives, or its
+              // end, is not reported and never re-attached.
+              break;
+            }
+
             if (result == -EAGAIN || result == -EINTR)
             {
               Result rearm = armNeuronRecv(index);
@@ -886,9 +895,9 @@ public:
             if (result == 0 || (result < 0 && Detail::streamLost(-result)))
             {
               source.connected = false;
-              if (neuron.hub.shutdownRequested() || neuron.listenerFD < 0)
+              if (neuron.listenerFD < 0)
               {
-                if (result < 0 && neuron.hub.shutdownRequested() == false)
+                if (result < 0)
                 {
                   return Result::io;
                 }
