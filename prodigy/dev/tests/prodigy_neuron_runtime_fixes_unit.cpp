@@ -401,6 +401,54 @@ static void testCgroupTreeRemovalSparesReplacementTree(TestSuite& suite)
   Ring::shutdownForExec();
 }
 
+static std::string readWholeFile(const std::filesystem::path& path)
+{
+  std::ifstream input(path);
+  return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+
+// A container granted no storage must still take a CPU or memory resize. Its
+// grant reaches the CPU and memory steps, and a failed memory step puts the
+// CPU grant back and leaves the plan's cores as they were.
+static void testZeroStorageResizeReachesCPUAndMemory(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "resize scratch created") == false) return;
+  const std::filesystem::path root = std::filesystem::path(scratch.root) / "containers.slice";
+  const std::filesystem::path slice = root / "65.slice";
+  std::filesystem::create_directories(slice / "leaf");
+  // A shared-CPU slice with CPU controls and no memory controls: the CPU step
+  // succeeds and the memory step fails.
+  const std::string oneCoreQuota = prodigySharedCPUQuotaString(prodigyCPUUnitsPerCore);
+  std::ofstream(slice / "cpu.max") << oneCoreQuota;
+  std::ofstream(slice / "cpu.weight") << prodigySharedCPUWeightString(prodigyCPUUnitsPerCore);
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(String(root.c_str()));
+
+  Container container = {};
+  container.plan.uuid = uint128_t(65);
+  container.name.assignItoa(container.plan.uuid);
+  container.plan.config.cpuMode = ApplicationCPUMode::shared;
+  container.plan.config.nLogicalCores = 1;
+  container.plan.config.memoryMB = 256;
+  container.plan.config.storageMB = 0;
+  bool settled = false;
+  bool granted = true;
+  String report = {};
+  ContainerManager::applyContainerResizeGrant(&container, 2, 512, 0, [&](bool ok, const String& failure) {
+    settled = true;
+    granted = ok;
+    report.assign(failure);
+  });
+  const std::string reportText(reinterpret_cast<const char *>(report.data()), report.size());
+  suite.expect(settled && granted == false, "zero-storage resize settles with the failed memory step");
+  suite.expect(reportText.find("storage") == std::string::npos,
+               "zero-storage resize is not refused for its storage grant");
+  suite.expect(readWholeFile(slice / "cpu.max").rfind(oneCoreQuota, 0) == 0 && container.plan.config.nLogicalCores == 1,
+               "failed memory step restores the CPU grant and the plan's cores");
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -410,6 +458,7 @@ int main()
   testFailedRetainedNetworkRestoreIsWatched(suite);
   testFailedCreateReapsPopulatedCgroupTree(suite);
   testCgroupTreeRemovalSparesReplacementTree(suite);
+  testZeroStorageResizeReachesCPUAndMemory(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

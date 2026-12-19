@@ -12348,45 +12348,6 @@ public:
     return failure == nullptr;
   }
 
-  static bool applyContainerResourceTargets(Container *container, uint16_t targetCores, uint32_t targetMemoryMB, uint32_t targetStorageMB, String *failureReport = nullptr)
-  {
-    if (targetStorageMB == 0)
-    {
-      if (failureReport)
-      {
-        failureReport->assign("target storage must be positive"_ctv);
-      }
-      return false;
-    }
-
-    const uint16_t oldCores = uint16_t(container->plan.config.nLogicalCores);
-    if (applyContainerCPUCoreTarget(container, oldCores, targetCores, failureReport) == false)
-    {
-      return false;
-    }
-
-    // Storage growth is retriable. Finish it before changing the memory cap
-    // so a failed storage change cannot force a running cgroup back down.
-    if (resizeContainerStorage(container, targetStorageMB, failureReport) == false)
-    {
-      String rollbackFailure;
-      (void)applyContainerCPUCoreTarget(container, targetCores, oldCores, &rollbackFailure);
-      return false;
-    }
-
-    if (applyContainerMemoryTarget(container, targetMemoryMB, failureReport) == false)
-    {
-      String rollbackFailure;
-      (void)applyContainerCPUCoreTarget(container, targetCores, oldCores, &rollbackFailure);
-      return false;
-    }
-
-    applicationApplyCPUCoreTarget(container->plan.config, targetCores);
-    container->plan.config.memoryMB = targetMemoryMB;
-    container->plan.config.storageMB = targetStorageMB;
-    return true;
-  }
-
   static bool retainsRootfsLocalStorageForHandoff(const Container *container, const String& containersRoot = ContainerStoreRoot::containers())
   {
     if (container == nullptr || container->plan.config.storageMB == 0 || container->deleteStorageOnCleanUp ||
@@ -15071,53 +15032,88 @@ public:
     return true;
   }
 
-  // A resize's grant: CPU, then storage on the artifact worker under the
-  // container's storage turn, then memory, as applyContainerResourceTargets
-  // orders them; Ring never waits on the storage step. done runs on Ring,
-  // unless the container is destroyed first. A failed step leaves the
-  // previous CPU grant in place.
+  // A resize's grant: storage on the artifact worker under the container's
+  // storage turn, then CPU, then memory, both inline on Ring; Ring never
+  // waits on the storage step. done runs on Ring, unless the container is
+  // destroyed first. Nothing is booked across the storage step, so a destroy
+  // meanwhile releases exactly what the plan names. A failed step puts the
+  // earlier steps back, and the plan always records what the cgroup and the
+  // grant hold, including a step whose rollback failed.
   static void applyContainerResizeGrant(Container *container, uint16_t targetCores, uint32_t targetMemoryMB,
                                         uint32_t targetStorageMB, std::function<void(bool, const String&)> done)
   {
     String failure;
     if (container == nullptr) co_return;
-    if (targetStorageMB == 0)
+    const uint32_t oldStorageMB = container->plan.config.storageMB;
+    // A container without storage keeps none; one with storage keeps some.
+    // Neither refuses a CPU or memory step that leaves storage as it is.
+    if (targetStorageMB != oldStorageMB && (targetStorageMB == 0 || oldStorageMB == 0))
     {
-      failure.assign("target storage must be positive"_ctv);
+      if (targetStorageMB == 0) failure.assign("target storage must be positive"_ctv);
+      else failure.assign("runtime storage create from zero is unsupported"_ctv);
       done(false, failure);
       co_return;
     }
     StorageTurn turn(container);
     if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
-    const uint16_t oldCores = uint16_t(container->plan.config.nLogicalCores);
-    if (!applyContainerCPUCoreTarget(container, oldCores, targetCores, &failure))
+    if (targetStorageMB != oldStorageMB)
     {
-      turn.release();
-      done(false, failure);
-      co_return;
-    }
-    bool ok = true;
-    if (targetStorageMB != container->plan.config.storageMB)
-    {
-      ok = co_await runStorageStepOnWorker(
+      const bool grown = co_await runStorageStepOnWorker(
           [container, targetStorageMB](String *stepFailure) { return resizeContainerStorage(container, targetStorageMB, stepFailure); },
           &failure);
       if (!turn.alive()) co_return;
+      if (!grown)
+      {
+        turn.release();
+        done(false, failure);
+        co_return;
+      }
+      container->plan.config.storageMB = targetStorageMB;
     }
-    if (ok) ok = applyContainerMemoryTarget(container, targetMemoryMB, &failure);
-    if (!ok)
+
+    const uint16_t oldCores = uint16_t(container->plan.config.nLogicalCores);
+    bool coresApplied = false;
+    bool ok = applyContainerCPUCoreTarget(container, oldCores, targetCores, &failure);
+    if (ok)
     {
-      String rollbackFailure;
-      (void)applyContainerCPUCoreTarget(container, targetCores, oldCores, &rollbackFailure);
+      coresApplied = true;
+      applicationApplyCPUCoreTarget(container->plan.config, targetCores);
+      ok = applyContainerMemoryTarget(container, targetMemoryMB, &failure);
+    }
+    if (ok)
+    {
+      container->plan.config.memoryMB = targetMemoryMB;
       turn.release();
-      done(false, failure);
+      done(true, failure);
       co_return;
     }
-    applicationApplyCPUCoreTarget(container->plan.config, targetCores);
-    container->plan.config.memoryMB = targetMemoryMB;
-    container->plan.config.storageMB = targetStorageMB;
+
+    // Roll back in reverse order. CPU first, inline: nothing ran on Ring
+    // since it was applied, so the cores it released are still free.
+    if (coresApplied)
+    {
+      String rollbackFailure;
+      if (applyContainerCPUCoreTarget(container, targetCores, oldCores, &rollbackFailure))
+        applicationApplyCPUCoreTarget(container->plan.config, oldCores);
+      else
+        basics_log("neuron resize CPU rollback failed uuid=%llu cores=%u reason=%s\n",
+                   (unsigned long long)container->plan.uuid, unsigned(targetCores), rollbackFailure.c_str());
+    }
+    if (container->plan.config.storageMB != oldStorageMB)
+    {
+      // Loop devices never shrink; the quota returns to the earlier grant.
+      String rollbackFailure;
+      const bool restored = co_await runStorageStepOnWorker(
+          [container, oldStorageMB](String *stepFailure) { return resizeContainerStorage(container, oldStorageMB, stepFailure); },
+          &rollbackFailure);
+      if (!turn.alive()) co_return;
+      if (restored) container->plan.config.storageMB = oldStorageMB;
+      else
+        basics_log("neuron resize storage rollback failed uuid=%llu storageMB=%u reason=%s\n",
+                   (unsigned long long)container->plan.uuid, unsigned(targetStorageMB), rollbackFailure.c_str());
+    }
     turn.release();
-    done(true, failure);
+    done(false, failure);
   }
 
   // Puts CPU and memory back to an earlier grant after a refused or unused
