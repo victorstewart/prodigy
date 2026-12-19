@@ -15,7 +15,9 @@
 #include <cstring>
 #include <cerrno>
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <vector>
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -738,6 +740,26 @@ static bool sshdFixtureDiesWithOwner(String& failure)
   return false;
 }
 
+static void testBlockingSSHCommandSignalFails(TestSuite& suite, const ScopedSSHD& sshd)
+{
+  auto connect = [&](LIBSSH2_SESSION *& session, int& fd) -> bool {
+    String failure = {};
+    return prodigyConnectBlockingSSHSession("127.0.0.1"_ctv, sshd.port, sshd.hostPublicKeyOpenSSH, "root"_ctv,
+                                            prodigyTestClientSSHPrivateKeyPath(), session, fd, &failure);
+  };
+
+  {
+    LIBSSH2_SESSION *session = nullptr;
+    int fd = -1;
+    String failure = {};
+    const bool connected = connect(session, fd);
+    const bool ran = connected && prodigyRunBlockingSSHCommand(session, fd, "kill -KILL $$"_ctv, &failure);
+    std::fprintf(stderr, "REMOTE_SIGNAL connected=%d ran=%d failure=%s\n", int(connected), int(ran), failure.c_str());
+    suite.expect(connected && !ran && stringContains(failure, "signal"), "blocking_ssh_command_killed_by_signal_fails");
+    prodigyCloseBlockingSSHSession(session, fd);
+  }
+}
+
 // B2: stopping Prodigy on a machine whose bootstrap failed must not hold the
 // Brain's Ring. The legacy blocking session (kept for callers without a Ring)
 // is measured first; ProdigyRemoteBootstrapStopper then runs the same stop on
@@ -1290,6 +1312,7 @@ int main(void)
   ScopedSSHD sshd = {};
   suite.expect(sshd.ready(), "blocking_ssh_fixture_ready");
   if (sshd.ready()) testRemoteBootstrapStopRunsOnTheRing(suite, sshd);
+  if (sshd.ready()) testBlockingSSHCommandSignalFails(suite, sshd);
   if (sshd.ready() == false && sshd.failure.size() > 0)
   {
     basics_log("DETAIL: blocking_ssh_fixture_failure='%s'\n", sshd.failure.c_str());

@@ -773,6 +773,19 @@ static inline bool prodigyRunBlockingSSHCommandUntil(LIBSSH2_SESSION *& session,
 
   bool closeOk = prodigyCloseBlockingSSHChannelUntil(session, fd, channel, command, deadline, failure);
   int exitStatus = libssh2_channel_get_exit_status(channel);
+  // A command killed by a signal reports exit-signal (RFC 4254) and leaves
+  // the exit status 0; it must never read as success.
+  String exitSignal = {};
+  {
+    char *signalName = nullptr;
+    size_t signalNameLength = 0;
+    if (libssh2_channel_get_exit_signal(channel, &signalName, &signalNameLength, nullptr, nullptr, nullptr, nullptr) == 0 &&
+        signalName != nullptr)
+    {
+      exitSignal.assign(reinterpret_cast<const uint8_t *>(signalName), signalNameLength);
+      libssh2_free(session, signalName);
+    }
+  }
   bool freeOk = prodigyFreeBlockingSSHChannelUntil(session, fd, channel, deadline);
   if (closeOk == false || freeOk == false)
   {
@@ -780,6 +793,15 @@ static inline bool prodigyRunBlockingSSHCommandUntil(LIBSSH2_SESSION *& session,
     if (freeOk == false && failure)
     {
       failure->assign("timed out while freeing ssh channel"_ctv);
+    }
+    return false;
+  }
+
+  if (exitSignal.size() > 0)
+  {
+    if (failure)
+    {
+      failure->snprintf<"remote command killed by signal {}: {}"_ctv>(exitSignal, command);
     }
     return false;
   }
