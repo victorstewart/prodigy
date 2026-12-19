@@ -2925,11 +2925,8 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
   {
     case PRODIGY_CONTAINER_TOPIC_NONE:
       {
-        if (payload_size != 0)
-        {
-          return PRODIGY_RESULT_PROTOCOL;
-        }
-
+        /* none, ping, pong and stop carry no payload; like every other SDK,
+         * ignore any bytes a future writer adds. */
         if (hub->callbacks.end_of_dynamic_args != NULL)
         {
           hub->callbacks.end_of_dynamic_args(hub->context, hub);
@@ -2938,11 +2935,6 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
       }
     case PRODIGY_CONTAINER_TOPIC_PING:
       {
-        if (payload_size != 0)
-        {
-          return PRODIGY_RESULT_PROTOCOL;
-        }
-
         if (automatic_response != NULL)
         {
           automatic_response->topic = PRODIGY_CONTAINER_TOPIC_PING;
@@ -2950,6 +2942,9 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
         return PRODIGY_RESULT_OK;
       }
     case PRODIGY_CONTAINER_TOPIC_PONG:
+      {
+        return PRODIGY_RESULT_OK;
+      }
     case PRODIGY_CONTAINER_TOPIC_HEALTHY:
     case PRODIGY_CONTAINER_TOPIC_RUNTIME_READY:
       {
@@ -2966,11 +2961,6 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
       }
     case PRODIGY_CONTAINER_TOPIC_STOP:
       {
-        if (payload_size != 0)
-        {
-          return PRODIGY_RESULT_PROTOCOL;
-        }
-
         hub->stop_requested = 1;
         if (hub->callbacks.begin_shutdown != NULL)
         {
@@ -3079,7 +3069,8 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
       }
     case PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH:
       {
-        if (hub->callbacks.credentials_refresh != NULL)
+        /* An empty frame is an ACK echo or no-op, never a refresh. */
+        if (payload_size != 0u && hub->callbacks.credentials_refresh != NULL)
         {
           hub->callbacks.credentials_refresh(hub->context, hub, payload, payload_size);
         }

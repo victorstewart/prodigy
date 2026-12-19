@@ -1109,7 +1109,10 @@ static prodigy_result handle_resource_delta_fixture(
   return result;
 }
 
-static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_fd)
+static prodigy_neuron_hub *create_parameters_hub(
+    callback_state *state,
+    int neuron_fd,
+    const prodigy_neuron_hub_callbacks *callbacks_override)
 {
   static const uint8_t private6[16] = {0xfdu};
   test_buffer parameters = {{0}, 0};
@@ -1154,15 +1157,86 @@ static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_f
   memset(&callbacks, 0, sizeof(callbacks));
   memset(&options, 0, sizeof(options));
   callbacks.resource_delta = resource_delta;
+  if (callbacks_override != NULL)
+  {
+    callbacks = *callbacks_override;
+  }
   options.abi_version = PRODIGY_NEURON_HUB_ABI_VERSION;
   options.argc = 1;
   options.argv = argv;
   options.neuron_fd_override = neuron_fd;
   options.preserve_neuron_fd = 1;
   hub = prodigy_neuron_hub_create(&callbacks, state, &options);
-  expect_true(hub != NULL, "resize hub creation failed");
+  if (hub == NULL)
+  {
+    /* Creation failed before reading the startup state. */
+    (void)close(bootstrap_pipe[0]);
+  }
   expect_true(unsetenv("PRODIGY_PARAMS_FD") == 0, "resize unsetenv failed");
   return hub;
+}
+
+static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_fd)
+{
+  prodigy_neuron_hub *hub = create_parameters_hub(state, neuron_fd, NULL);
+  expect_true(hub != NULL, "resize hub creation failed");
+  return hub;
+}
+
+/* none, ping, pong and stop ignore payload bytes; an empty credentialsRefresh
+ * is an ACK echo, never a refresh callback. */
+static void test_control_payload_tolerance(void)
+{
+  static const uint8_t extra[3] = {1u, 2u, 3u};
+  static const uint16_t topics[4] = {
+      PRODIGY_CONTAINER_TOPIC_NONE,
+      PRODIGY_CONTAINER_TOPIC_PING,
+      PRODIGY_CONTAINER_TOPIC_PONG,
+      PRODIGY_CONTAINER_TOPIC_STOP,
+  };
+  callback_state state;
+  prodigy_neuron_hub_callbacks callbacks;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_message_frame frame;
+  prodigy_message_frame automatic_response;
+  size_t index = 0;
+  int sockets[2] = {-1, -1};
+
+  memset(&state, 0, sizeof(state));
+  memset(&callbacks, 0, sizeof(callbacks));
+  callbacks.begin_shutdown = begin_shutdown;
+  callbacks.credentials_refresh = credentials_refresh;
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "tolerance socketpair failed");
+  hub = create_parameters_hub(&state, sockets[0], &callbacks);
+  expect_true(hub != NULL, "tolerance hub creation failed");
+
+  for (index = 0; index < 4u; index += 1u)
+  {
+    memset(&frame, 0, sizeof(frame));
+    frame.topic = (prodigy_container_topic)topics[index];
+    frame.payload.data = (uint8_t *)extra;
+    frame.payload.size = sizeof(extra);
+    expect_true(
+        prodigy_neuron_hub_handle_message_frame(hub, &frame, &automatic_response) == PRODIGY_RESULT_OK,
+        "control topic with payload rejected");
+    expect_true(
+        automatic_response.topic == ((topics[index] == PRODIGY_CONTAINER_TOPIC_PING) ? PRODIGY_CONTAINER_TOPIC_PING : PRODIGY_CONTAINER_TOPIC_NONE) &&
+            automatic_response.payload.size == 0u,
+        "unexpected control topic response");
+    prodigy_message_frame_free(&automatic_response);
+  }
+  expect_true(state.shutdown_count == 1, "stop with payload did not stop");
+
+  memset(&frame, 0, sizeof(frame));
+  frame.topic = PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH;
+  expect_true(
+      prodigy_neuron_hub_handle_message_frame(hub, &frame, &automatic_response) == PRODIGY_RESULT_OK,
+      "empty credentials refresh rejected");
+  expect_true(state.credential_refresh_count == 0, "empty credentials refresh reached the callback");
+  prodigy_message_frame_free(&automatic_response);
+
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "tolerance cleanup failed");
 }
 
 static void expect_parameters(
@@ -2359,6 +2433,7 @@ int main(void)
   test_collection_limits();
   test_application_name_rule();
   test_malformed_fixtures();
+  test_control_payload_tolerance();
   test_utf8_reasons();
   test_frame_size_limit();
   test_single_holder();

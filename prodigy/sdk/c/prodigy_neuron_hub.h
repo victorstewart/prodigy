@@ -404,6 +404,8 @@ typedef struct prodigy_neuron_hub_callbacks {
       void *context,
       prodigy_neuron_hub *hub,
       const prodigy_resource_delta *delta);
+  /* A credential delta; never called for an empty credentialsRefresh frame,
+   * which is an ACK echo. Apply the delta before acknowledging it. */
   void (*credentials_refresh)(
       void *context,
       prodigy_neuron_hub *hub,
