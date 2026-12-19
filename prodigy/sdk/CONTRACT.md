@@ -29,16 +29,20 @@ Startup payload type:
 
 Before processing live control frames, runtimes should seed local state from startup pairings and initial parameters.
 
+Every wire `string`, including credential material such as `key_pem` and API `material`, must be valid UTF-8. Every SDK rejects invalid bytes as a malformed payload; none replaces or passes them through.
+
+The Neuron also passes `PRODIGY_NEURON_LISTENER_FD`, the container's listening `AF_UNIX` stream socket. When it is unset or empty, the SDK has no listener and cannot re-attach. When it is set, it must name such a socket; otherwise hub construction fails. See [Neuron Reconnect](#neuron-reconnect).
+
 ## Inbound Callback Mapping
 
 These are the semantic callbacks every SDK should expose, even if the exact language names vary.
 
 - `none`
   - callback: `endOfDynamicArgs`
-  - note: payload is empty
+  - note: the Neuron sends it empty; every SDK ignores any payload
 - `stop`
   - callback: `beginShutdown`
-  - note: set local shutdown state before or alongside callback delivery
+  - note: set local shutdown state before or alongside callback delivery; any payload is ignored. Owned blocking and reactor loops keep reading until EOF and never re-attach after `stop`
 - `advertisementPairing`
   - callback: `advertisementPairing`
 - `subscriptionPairing`
@@ -74,9 +78,9 @@ No callback is required for:
 The shared frame handler should behave like this:
 
 - `ping`
-  - return one empty outbound `ping` frame
+  - return one empty outbound `ping` frame; any inbound payload is ignored
 - `pong`
-  - no-op
+  - no-op; any payload is ignored
 - `runtimeReady` and `healthy`
   - Neither triggers a callback or reply. The C handler rejects nonempty inbound payloads on either topic with `PRODIGY_RESULT_PROTOCOL`. The other five SDK handlers ignore both topics.
 - `statistics`
@@ -107,7 +111,7 @@ Ack behavior is policy-driven:
   - empty ACK marks non-resumption credential updates, including public/private `TlsIdentity` generations, as successfully applied by that container for master-brain freshness tracking
   - application may send a typed `CredentialApplyAck` to report `TlsIdentity` generation success or rejection
   - application must include typed resumption results when it applies TLS resumption snapshots or deltas, because resumption readiness is per wormhole and generation
-  - or the SDK may auto-queue one if configured
+  - or the SDK may auto-queue one if configured, but only after the `credentialsRefresh` callback has returned with the delta applied; an ACK never precedes the application's apply
 
 ## Required Outbound Operations
 
@@ -129,6 +133,17 @@ Every SDK should provide helpers for:
   - sends an empty `credentialsRefresh` frame
 
 If an SDK offers queueing helpers, queued responses should preserve caller order and should be encodable without rebuilding frame logic in user code.
+
+## Neuron Reconnect
+
+The Neuron reconnects to a live container through `PRODIGY_NEURON_LISTENER_FD` after it restarts or loses the control stream. The startup `neuron_fd` is one end of a socketpair and is never reused. Every SDK follows the native hub ([`../neuron.hub.h`](../neuron.hub.h)):
+
+- `signalReady` and `signalRuntimeReady`, and their reactor equivalents, latch their state before sending, so a frame that could not be written is still replayed.
+- Connection loss is EOF, or a reset, broken-pipe or not-connected error on a read or write. After `stop`, or without a listener, loss ends the owned loop as before.
+- Otherwise the SDK closes the old stream, discards buffered partial inbound bytes, accepts one connection on the listener and makes it the current stream. It then writes, in order, the ready frames if ready is latched (`healthy` with the resize adoption declaration, then the latest answer to the pending resize, if any) and an empty `runtimeReady` if runtime-ready is latched, and resumes reading.
+- Outbound bytes not yet written to the lost stream are dropped; the replay above restores the Neuron's view of readiness and the pending resize answer.
+- Blocking SDKs also expose an explicit re-attach operation for callers that drive single reads themselves.
+- The new Neuron replays the current pairings as live frames. An activate for a pairing the application already holds, with the same secret, address and port, needs no new connection.
 
 ## Transport Model
 

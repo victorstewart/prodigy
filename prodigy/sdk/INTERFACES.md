@@ -75,7 +75,7 @@ All scalar fields are little-endian.
 - `u128`: 16 bytes little-endian
 - `bool`: `u8`, where `0` is false and `1` is true
 - `bytes`: `u32 length` followed by raw bytes
-- `string`: `bytes`, UTF-8 by convention
+- `string`: `bytes` holding valid UTF-8; decoders reject invalid UTF-8 as a malformed payload
 - `array<T>`: `u32 count` followed by `count` encoded elements
 - `map<string,string>`: `u32 count` followed by repeated `string key, string value`
 - `name`: `u8 length` (1-96) followed by that many bytes of `[A-Za-z0-9_.-]`, the first not a digit; an application name
@@ -294,21 +294,21 @@ Topic values:
 Inbound semantics for the shared frame handler:
 
 - `none`
-  - payload: empty
+  - payload: empty (every SDK ignores any payload)
   - meaning: end-of-dynamic-args sentinel
   - handler behavior: notify the `endOfDynamicArgs`-style callback
 - `ping`
-  - payload: empty
+  - payload: empty (every SDK ignores any payload)
   - meaning: keepalive
   - handler behavior: return exactly one empty `ping` response frame and do not surface a callback by default
 - `pong`
-  - payload: empty
+  - payload: empty (every SDK ignores any payload)
   - meaning: protocol housekeeping only
   - handler behavior: no-op
 - `stop`
-  - payload: empty
+  - payload: empty (every SDK ignores any payload)
   - meaning: begin shutdown; for a stateless container whose TCP wormholes are being withdrawn behind a successor, also the drain signal, sent after every router has stopped admitting new flows
-  - handler behavior: mark local shutdown state and notify the `beginShutdown`-style callback
+  - handler behavior: mark local shutdown state and notify the `beginShutdown`-style callback; owned blocking and reactor loops keep reading until EOF and do not re-attach after `stop`
   - bound: a stateless container still running 15 seconds after `stop` (or its shorter `sTilKillable`) is killed with every process in its cgroup, so an application that ignores `stop` or leaves `beginShutdown` at its no-op default only delays its own exit to that bound
   - topic `36` (a retired single-application graceful-drain capability and receipt) is reserved and rejected; there is no separate drain topic or opt-in
 - `advertisementPairing`
@@ -473,7 +473,8 @@ Every SDK delivers both directions as one record with the fields `activate`, `ro
 
 Identifying a peer:
 
-- name a peer service by `(peer_application_name, role, service_shard_group)`, and one specific pairing by its `secret`; key pairing tables, connection pools, and DNS clients that way
+- one specific pairing is identified by its `secret`: key pairing tables and connection pools by `secret`
+- `(peer_application_name, role, service_shard_group)` names a peer service, not one peer: every member of a 3-member shard group shares it. Use it to select the pairings to a peer service, such as the DNS resolver, never as a table key
 - the DNS resolver is the peer named `"DNS"` with role `clients`
 - applications must not compute or compare internal service numbers
 
@@ -568,7 +569,7 @@ This is the intended order for a clean-room SDK implementation.
    - `resourceDelta` answers: adopted, rejected and deferred
    - empty `credentialsRefresh` ack
    - `statefulMemberRetired` ack
-9. Seed local pairing state from startup pairings before processing live pairing updates. Key it by `secret`, or by `(peer_application_name, role, service_shard_group)`, never by a service number.
+9. Seed local pairing state from startup pairings before processing live pairing updates. Key it by `secret`, never by a service number; `(peer_application_name, role, service_shard_group)` selects the pairings to one peer service but is not unique per peer.
 10. Treat automatic responses as a separate output stream from the parser:
    - `ping` echo
    - optional auto-queued acks

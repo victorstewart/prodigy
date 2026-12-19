@@ -30,7 +30,7 @@ All scalar fields are little-endian.
 - `u128`: 16 bytes little-endian
 - `bool`: encoded as `u8`, where `0` is false and `1` is true
 - `bytes`: `u32 length` followed by `length` raw bytes
-- `string`: `bytes`, UTF-8 by convention
+- `string`: `bytes` holding valid UTF-8; every SDK decoder rejects invalid UTF-8 as a malformed payload
 - `array<T>`: `u32 count` followed by `count` encoded elements
 - `map<string,string>`: `u32 count` followed by repeated `string key, string value`
 - `name`: `u8 length` (1-96) followed by that many bytes of `[A-Za-z0-9_.-]`, the first not a digit; an application name
