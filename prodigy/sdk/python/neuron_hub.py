@@ -14,7 +14,8 @@ import sys
 import threading
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, auto
-from typing import Any, Awaitable, Iterable
+from collections import deque
+from typing import Any, Awaitable, Callable, Iterable
 
 from gxhash import GxHash64
 from pyaegis import Aegis128L
@@ -1477,6 +1478,9 @@ class NeuronHub:
       # an adoption finished while disconnected is still heard.
       self._pending_resource_delta: ResourceDelta | None = None
       self._pending_resource_delta_reply: bytes | None = None
+      # Set by an event-loop owner of a non-blocking transport: every encoded
+      # frame goes to it, in call order, instead of a blocking write.
+      self._frame_sink: Callable[[bytes], None] | None = None
       if self.fd < 0:
          raise ValueError("invalid neuron fd")
 
@@ -1542,7 +1546,11 @@ class NeuronHub:
          os.close(self.fd)
 
    def _send(self, topic: ContainerTopic, payload: bytes = b"") -> None:
-      _write_all(self.fd, _build_frame(topic, payload))
+      frame = _build_frame(topic, payload)
+      if self._frame_sink is not None:
+         self._frame_sink(frame)
+      else:
+         _write_all(self.fd, frame)
 
    def send_frame(self, frame: MessageFrame) -> None:
       self._send(frame.topic, frame.payload)
@@ -1870,6 +1878,14 @@ class AsyncioNeuron:
       self._dispatch.owner = self
       self._socket = socket.socket(fileno=self.hub.fd)
       self._socket.setblocking(False)
+      # The socket is non-blocking, so the hub never writes it directly: each
+      # frame is queued whole and the writer task sends the queue in order
+      # through the event loop. A synchronous write could fail with EAGAIN
+      # after half a frame and desynchronize the stream.
+      self._outbound: deque[bytes] = deque()
+      self._outbound_ready = asyncio.Event()
+      self._writer_closing = False
+      self.hub._frame_sink = self._queue_frame
       self._decoder = FrameDecoder()
       self._shutdown_requested = False
       self._auto_ack_credentials_refresh = False
@@ -1899,17 +1915,50 @@ class AsyncioNeuron:
    def parameters(self) -> ContainerParameters:
       return self.hub.parameters
 
+   def _queue_frame(self, frame: bytes) -> None:
+      self._outbound.append(frame)
+      self._outbound_ready.set()
+
+   async def _write_queued(self) -> None:
+      loop = asyncio.get_running_loop()
+      while True:
+         while self._outbound:
+            await loop.sock_sendall(self._socket, self._outbound.popleft())
+         if self._writer_closing:
+            return
+         await self._outbound_ready.wait()
+         self._outbound_ready.clear()
+
    async def _run(self, commands: "asyncio.Queue[str]", sink: ReactorSink) -> None:
+      writer = asyncio.create_task(self._write_queued())
+      try:
+         await self._read_commands(commands, sink, writer)
+         # Flush what is queued (a ping reply, a retirement ack) before the
+         # reactor stops; a Neuron that has gone cannot receive it.
+         self._writer_closing = True
+         self._outbound_ready.set()
+         try:
+            await writer
+         except (ConnectionError, OSError):
+            pass
+      finally:
+         writer.cancel()
+
+   async def _read_commands(self, commands: "asyncio.Queue[str]", sink: ReactorSink, writer: "asyncio.Task[None]") -> None:
       loop = asyncio.get_running_loop()
       while True:
          recv_task = asyncio.create_task(loop.sock_recv(self._socket, 4096))
          command_task = asyncio.create_task(commands.get())
          done, pending = await asyncio.wait(
-            {recv_task, command_task},
+            {recv_task, command_task, writer},
             return_when=asyncio.FIRST_COMPLETED,
          )
          for task in pending:
-            task.cancel()
+            if task is not writer:
+               task.cancel()
+         if writer in done:
+            # The writer only ends by raising.
+            writer.result()
 
          if recv_task in done:
             data = recv_task.result()

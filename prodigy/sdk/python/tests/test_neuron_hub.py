@@ -842,6 +842,37 @@ async def test_reactor_credentials_ack_after_apply(params: prodigy.ContainerPara
       neuron_b.close()
 
 
+# The asyncio wrapper owns a non-blocking socket. Frames larger than the
+# socket buffer, sent while the Neuron is not reading, must reach it whole and
+# in order instead of failing with EAGAIN after half a frame.
+async def test_reactor_writes_survive_backpressure(params: prodigy.ContainerParameters) -> None:
+   reactor = prodigy.AsyncioReactor()
+   neuron_a, neuron_b = socket.socketpair()
+   try:
+      neuron_b.setblocking(False)
+      async_neuron = prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=neuron_a.detach())
+      reactor.attach_neuron(async_neuron)
+      batches = 8
+      metrics_per_batch = 64 * 1024  # 1 MiB of metric pairs per frame
+      for batch in range(batches):
+         async_neuron.hub.publish_statistics(
+            prodigy.MetricPair(batch, index) for index in range(metrics_per_batch)
+         )
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+      frames = await _recv_frames(neuron_b, batches + 1, timeout=10.0)
+      for batch, frame in enumerate(frames[:batches]):
+         assert frame.topic == prodigy.ContainerTopic.STATISTICS
+         pairs = prodigy._decode_metric_pairs(frame.payload)
+         assert len(pairs) == metrics_per_batch and pairs[0] == prodigy.MetricPair(batch, 0)
+         assert pairs[-1] == prodigy.MetricPair(batch, metrics_per_batch - 1)
+      assert frames[batches].topic == prodigy.ContainerTopic.PING
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      event = await reactor.next()
+      assert event.neuron == prodigy.NeuronEvent.SHUTDOWN
+   finally:
+      neuron_b.close()
+
+
 def resource_delta_frame(name: str) -> prodigy.MessageFrame:
    return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
 
@@ -1118,6 +1149,7 @@ def main() -> None:
    test_container_cpu_range()
    asyncio.run(test_reactor(params))
    asyncio.run(test_reactor_credentials_ack_after_apply(params))
+   asyncio.run(test_reactor_writes_survive_backpressure(params))
    print("python prodigy-sdk tests passed")
 
 
