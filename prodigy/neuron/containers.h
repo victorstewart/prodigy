@@ -1418,6 +1418,9 @@ public:
   uint64_t storageTurnGeneration = 0;
   // Destroyed while a storage step held the turn: deleted when it is idle.
   bool deleteWhenStorageIdle = false;
+  // An adopted member's storage proof waits for the hardware inventory that
+  // names its storage mounts; the inventory's arrival runs it.
+  bool storageHydrationAwaitsInventory = false;
   std::deque<std::pair<std::shared_ptr<bool>, std::function<void(bool)>>> storageTurnWaiters;
 
   ~Container()
@@ -10406,9 +10409,26 @@ public:
   // container holds its storage turn from the start, with its backend empty,
   // so every later storage step queues behind this one and a handoff before
   // it finishes refuses unproven storage, exactly as after a failed proof.
+  // Loop-backed storage mounts come only from the hardware inventory (or the
+  // dev-mode list). Before it arrives every grant looks deviceless.
+  static bool storageMountsAwaitInventory(void)
+  {
+    if (thisNeuron == nullptr) return false;
+    if (prodigyMachineHardwareDevModeEnabled() && getenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS") != nullptr) return false;
+    return thisNeuron->latestHardwareProfileIfReady() == nullptr;
+  }
+
   static void hydrateObservedContainerStorageBackendAsync(Container *container)
   {
     if (container == nullptr || container->plan.config.storageMB == 0) co_return;
+    if (storageMountsAwaitInventory())
+    {
+      // Proving now would find no loop devices and leave the member's
+      // storage unproven for good. Its backend stays empty until then.
+      container->storageHydrationAwaitsInventory = true;
+      co_return;
+    }
+    container->storageHydrationAwaitsInventory = false;
     StorageTurn turn(container);
     if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
     // The worker proves a private copy carrying only the name and plan it

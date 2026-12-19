@@ -38,6 +38,10 @@ public:
   {
     return ContainerManager::receiveCappedImageStream(payload, workspace, cap, store, failure, idleMs, overallMs);
   }
+  static void hydrateObservedStorage(Container *container)
+  {
+    ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
+  }
   static bool copyFailureArtifact(const std::filesystem::path& root, const char *relative,
                                   const std::filesystem::path& destination, String *failure)
   {
@@ -710,6 +714,23 @@ static void testStalledImageReceiverHonoursTimeBound(TestSuite& suite)
   suite.expect(bounded, "a stalled image receiver is stopped within the relay's time bound");
 }
 
+// A member adopted before the hardware inventory names its storage mounts
+// cannot prove loop storage yet; the proof must wait for the inventory
+// rather than fail for good.
+static void testAdoptedStorageProofAwaitsInventory(TestSuite& suite)
+{
+  RetainedRestoreNeuron neuron = {};
+  NeuronBase *previousNeuron = std::exchange(thisNeuron, &neuron);
+  Container container = {};
+  container.plan.uuid = uint128_t(69);
+  container.name.assignItoa(container.plan.uuid);
+  container.plan.config.storageMB = 1024;
+  ContainerManagerStorageTestAccess::hydrateObservedStorage(&container);
+  suite.expect(container.storageHydrationAwaitsInventory && container.storageRootPath.empty(),
+               "an adopted member's storage proof waits for the hardware inventory");
+  thisNeuron = previousNeuron;
+}
+
 // A grant created on one device and grown in place keeps that one device.
 // Its later restart, adoption or replacement must plan the devices it has,
 // not a fresh device count derived from its grown size.
@@ -767,6 +788,7 @@ int main()
   testEmptyBundleUpdateIsRefused(suite);
   testFailureArtifactCopyRefusesDirectoryLink(suite);
   testStalledImageReceiverHonoursTimeBound(suite);
+  testAdoptedStorageProofAwaitsInventory(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

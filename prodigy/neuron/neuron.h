@@ -2968,6 +2968,17 @@ protected:
     }
     resetDeferredHardwareInventoryRetry();
 
+    if (hardwareProfile.inventoryComplete)
+    {
+      // Members adopted before the inventory named their storage mounts.
+      for (auto& [containerUUID, container] : containers)
+      {
+        (void)containerUUID;
+        if (container && container->storageHydrationAwaitsInventory && !container->pendingDestroy)
+          ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
+      }
+    }
+
     // Networking may start before the local hardware inventory arrives.
     // Install the private ingress before publishing this machine's inventory.
     if (hardwareProfile.inventoryComplete && tcx_ingress_program && tcx_egress_program &&
