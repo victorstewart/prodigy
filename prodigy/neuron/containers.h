@@ -2117,6 +2117,15 @@ public:
     syncPeerWhiteholeBindingsFrom(noWhiteholes);
   }
 
+  // An entry already gone is deleted. The datapath deletes entries of maps
+  // such as ct_tcp_flows itself, and an LRU map evicts them, so a key read
+  // during iteration may be absent by the time it is deleted.
+  static bool deleteBPFMapEntry(int mapFD, const void *key)
+  {
+    const int result = bpf_map_delete_elem(mapFD, key);
+    return result == 0 || result == -ENOENT || (result < 0 && errno == ENOENT);
+  }
+
   template <typename Key, StringType MapName>
   static bool clearBPFMap(BPFProgram *program, MapName&& mapName)
   {
@@ -2136,7 +2145,7 @@ public:
       while (result == 0)
       {
         current = next;
-        if (bpf_map_delete_elem(mapFD, &current) != 0)
+        if (deleteBPFMapEntry(mapFD, &current) == false)
         {
           ok = false;
         }
@@ -2185,7 +2194,7 @@ public:
         }
         if (retained == false)
         {
-          ok &= bpf_map_delete_elem(mapFD, &key) == 0;
+          ok &= deleteBPFMapEntry(mapFD, &key);
         }
       }
     });
@@ -2225,7 +2234,7 @@ public:
       ok &= result == -ENOENT || errno == ENOENT;
       for (const flow_key& flow : revoked)
       {
-        ok &= bpf_map_delete_elem(mapFD, &flow) == 0;
+        ok &= deleteBPFMapEntry(mapFD, &flow);
       }
     });
     return ok;
