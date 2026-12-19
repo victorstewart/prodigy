@@ -18029,10 +18029,17 @@ public:
 
       bool exchangeArtifact(String& report)
       {
-        return exchangeContainerArtifactRoots(stagingPath, livePath, report);
+        if (exchangeContainerArtifactRoots(stagingPath, livePath, report) == false) return false;
+        liveDeploymentID = liveDeploymentID == journal->stagedDeploymentID ? journal->liveDeploymentID
+                                                                          : journal->stagedDeploymentID;
+        return true;
       }
 
       const PreparedStorage& storage;
+
+      // The deployment whose root is at livePath now. Each exchange swaps it.
+      const ContainerInPlaceArtifactJournal *journal = nullptr;
+      uint64_t liveDeploymentID = 0;
 
       bool adoptPlan(String& report)
       {
@@ -18152,13 +18159,24 @@ public:
       }
     } steps {container, std::move(plan), metricPolicy, livePath, stagingPath, {}, 0, 0, false, {}, prepared};
     steps.receipt = receipt;
+    steps.journal = &journal;
+    steps.liveDeploymentID = journal.liveDeploymentID;
 
     const std::weak_ptr<uint8_t> updateLifetime = container->storageLifetime;
     const ContainerInPlaceUpdateResult result = co_await prodigyCompleteContainerInPlaceUpdate(steps);
+    if (steps.abandoned())
+    {
+      // Destroyed or retired while a process started: its lifecycle owns it.
+      // That destroy cannot finish, nor acknowledge its kill, while the
+      // retirement this update enrolled stays unrequested and holds the
+      // machine-wide image lease. Retire the root that is not live, as a
+      // kill during the stop does.
+      requestContainerInPlaceRetirement(uuid, journal, steps.liveDeploymentID);
+      if (updateLifetime.expired() == false) container->inPlaceUpdateInProgress = false;
+      co_return;
+    }
     if (updateLifetime.expired()) co_return;
     container->inPlaceUpdateInProgress = false;
-    // Destroyed or retired while the process started: its lifecycle owns it.
-    if (steps.abandoned()) co_return;
     if (steps.runningDeploymentID)
       requestContainerInPlaceRetirement(uuid, journal, steps.runningDeploymentID);
     if (result == ContainerInPlaceUpdateResult::failed)
