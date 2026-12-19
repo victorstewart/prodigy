@@ -730,11 +730,23 @@ inline bool rewrite(const std::string& path, const std::vector<std::string>& dec
   freshCreated = false;
   // From here the live path holds the verified store and <fresh> holds the old
   // directory, which only ever gets renamed: it is the operator's backup.
-  (void)fsyncPath(parentOf(path), true);
+  // The exchange is durable only once the parent directory is synced. Every
+  // later commit lands in the store the live path names now; if that binding
+  // could revert on a crash, those commits would silently move to the backup
+  // name. Report the failure instead of opening the store as durable. Both
+  // directories hold the same verified records, so either one is a valid
+  // store if the binding does revert; the next open simply finds no rewrite
+  // left to do.
+  const bool exchangeDurable = fsyncPath(parentOf(path), true);
+  const int exchangeErrno = errno;
   if (::rename(fresh.c_str(), backup.c_str()) == 0) report.backupPath = backup;
   else report.backupPath = fresh;
-  (void)fsyncPath(parentOf(path), true);
+  const bool backupDurable = fsyncPath(parentOf(path), true);
+  const int backupErrno = errno;
   removeTree(scratch);
+  if (!exchangeDurable || !backupDurable)
+    return fail(failure, std::string("cannot fsync the directory holding the rewritten store: ") +
+                             std::strerror(exchangeDurable ? backupErrno : exchangeErrno));
   report.rewritten = true;
   report.families = uint32_t(families.size());
   return true;
@@ -820,7 +832,13 @@ inline bool prepare(const std::string& path, const std::vector<std::string>& dec
   if (report.segmentsBefore > 0)
   {
     rc = TDB_ERR_LOCKED;
-    for (int attempt = 0; attempt < 50 && rc == TDB_ERR_LOCKED; ++attempt) rc = tidesdb_flush_memtable(db);
+    for (int attempt = 0; attempt < 50 && rc == TDB_ERR_LOCKED; ++attempt)
+    {
+      rc = tidesdb_flush_memtable(db);
+      // Give the holder of the lock time to finish, as the config update
+      // above does; 50 back-to-back attempts span microseconds.
+      if (rc == TDB_ERR_LOCKED) ::usleep(20'000);
+    }
     if (rc != TDB_SUCCESS)
     {
       (void)closeStore(db);
