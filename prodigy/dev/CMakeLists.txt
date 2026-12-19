@@ -730,6 +730,7 @@ add_executable(prodigy_machine_pinger_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/pro
 add_executable(prodigy_switchboard_routable_prefix_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_routable_prefix_unit.cpp)
 add_executable(prodigy_switchboard_balancer_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_balancer_unit.cpp)
 add_executable(prodigy_switchboard_maglev_async_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_maglev_async_unit.cpp)
+add_executable(prodigy_switchboard_maglev_order_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_maglev_order_unit.cpp)
 add_executable(prodigy_switchboard_ring_publication_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_ring_publication_unit.cpp)
 add_executable(prodigy_container_storage_layout_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_layout_unit.cpp)
 add_executable(prodigy_switchboard_overlay_route_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_overlay_route_unit.cpp)
@@ -884,6 +885,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_switchboard_routable_prefix_unit
    prodigy_switchboard_balancer_unit
    prodigy_switchboard_maglev_async_unit
+   prodigy_switchboard_maglev_order_unit
    prodigy_switchboard_ring_publication_unit
    prodigy_container_storage_layout_unit
    prodigy_switchboard_overlay_route_unit
@@ -1231,6 +1233,7 @@ target_compile_options(prodigy_machine_pinger_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_routable_prefix_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_balancer_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_maglev_async_unit PUBLIC -O2)
+target_compile_options(prodigy_switchboard_maglev_order_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_ring_publication_unit PUBLIC -O2)
 target_link_options(prodigy_switchboard_ring_publication_unit PRIVATE "-Wl,--wrap=bpf_map_create" "-Wl,--wrap=bpf_map_update_elem" "-Wl,--wrap=bpf_map_delete_elem" "-Wl,--wrap=bpf_map_get_next_key" "-Wl,--wrap=bpf_map_get_info_by_fd" "-Wl,--wrap=bpf_map_lookup_elem" "-Wl,--wrap=bpf_object__find_map_by_name" "-Wl,--wrap=bpf_map__fd")
 target_compile_options(prodigy_container_storage_layout_unit PUBLIC -O2)
@@ -2578,6 +2581,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_maglev_async_unit
    )
    set_tests_properties(prodigy_switchboard_maglev_async_unit PROPERTIES TIMEOUT 10)
+   add_test(
+      NAME prodigy_switchboard_maglev_order_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_maglev_order_unit
+   )
+   set_tests_properties(prodigy_switchboard_maglev_order_unit PROPERTIES TIMEOUT 10)
    add_test(
       NAME prodigy_switchboard_ring_publication_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_ring_publication_unit

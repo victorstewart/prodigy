@@ -2986,6 +2986,9 @@ private:
       endpoints.push_back({wormhole->containerID, wormhole->weight ? wormhole->weight : 1, wormhole->hash()});
       stateFingerprints.push_back(wormhole->ringStateFingerprint());
     }
+    // portal->wormholes iterates in heap-address order. Canonicalize so the
+    // republication comparison and the generated ring never depend on it.
+    MaglevHashV2::canonicalizeEndpoints(endpoints, stateFingerprints);
     auto& state = portalRings[portal];
     if (state.generation == 0 || state.datacenterPrefix != subnet.dpfx ||
         !sameRingEndpoints(state.endpoints, endpoints) || state.stateFingerprints != stateFingerprints || state.failed)

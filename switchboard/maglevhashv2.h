@@ -100,8 +100,46 @@ private:
 
 public:
 
-  static std::array<uint32_t, RING_SIZE> generateHashRingForEndpoints(const std::vector<Endpoint>& endpoints)
+  // Population is round-robin in vector order, so the order decides which
+  // endpoint wins a contested slot. Every machine must build the same ring
+  // for the same backends, across restarts, so callers' container iteration
+  // order (heap addresses in a hash set) must never reach the ring. The key
+  // uses only machine-independent endpoint fields.
+  static bool endpointPrecedes(const Endpoint& lhs, const Endpoint& rhs)
   {
+    if (lhs.num != rhs.num) return lhs.num < rhs.num;
+    if (lhs.hash != rhs.hash) return lhs.hash < rhs.hash;
+    return lhs.weight < rhs.weight;
+  }
+
+  // Sort endpoints into canonical order, carrying a parallel per-endpoint
+  // vector (for example change fingerprints) along with them.
+  template <typename Companion>
+  static void canonicalizeEndpoints(std::vector<Endpoint>& endpoints, std::vector<Companion>& companions)
+  {
+    std::vector<uint32_t> order(endpoints.size());
+    for (uint32_t index = 0; index < order.size(); ++index) order[index] = index;
+    std::sort(order.begin(), order.end(), [&](uint32_t lhs, uint32_t rhs) {
+      return endpointPrecedes(endpoints[lhs], endpoints[rhs]);
+    });
+    std::vector<Endpoint> sortedEndpoints;
+    std::vector<Companion> sortedCompanions;
+    sortedEndpoints.reserve(order.size());
+    sortedCompanions.reserve(order.size());
+    for (uint32_t index : order)
+    {
+      sortedEndpoints.push_back(endpoints[index]);
+      if (index < companions.size()) sortedCompanions.push_back(std::move(companions[index]));
+    }
+    endpoints = std::move(sortedEndpoints);
+    companions = std::move(sortedCompanions);
+  }
+
+  static std::array<uint32_t, RING_SIZE> generateHashRingForEndpoints(const std::vector<Endpoint>& unorderedEndpoints)
+  {
+    std::vector<Endpoint> endpoints = unorderedEndpoints;
+    std::sort(endpoints.begin(), endpoints.end(), endpointPrecedes);
+
     std::array<uint32_t, RING_SIZE> ring;
     ring.fill(0);
 
