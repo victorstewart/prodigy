@@ -2,6 +2,39 @@
 
 #include <prodigy/dns/provider.http.h>
 
+// Vultr lists a zone's records in pages and returns the next page's cursor in
+// meta.links.next, empty on the last page.
+static inline bool prodigyDNSVultrNextCursor(const String& response, String& cursor, String& failure)
+{
+  cursor.clear();
+  String text = {};
+  text.assign(response);
+  text.need(simdjson::SIMDJSON_PADDING);
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  if (parser.parse(text.data(), text.size()).get(doc))
+  {
+    failure.assign("vultr dns list response parse failed"_ctv);
+    return false;
+  }
+  simdjson::dom::element nextElement;
+  const simdjson::error_code error = doc["meta"]["links"]["next"].get(nextElement);
+  if (error == simdjson::NO_SUCH_FIELD || (error == simdjson::SUCCESS && nextElement.is_null()))
+  {
+    failure.clear();
+    return true;
+  }
+  std::string_view next = {};
+  if (error != simdjson::SUCCESS || nextElement.get(next) != simdjson::SUCCESS)
+  {
+    failure.assign("vultr dns list response pagination invalid"_ctv);
+    return false;
+  }
+  cursor.assign(next);
+  failure.clear();
+  return true;
+}
+
 class VultrDNSProvider : public ProdigyHTTPDNSProvider {
 public:
 
@@ -140,21 +173,65 @@ private:
     co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns delete failed");
   }
 
+  // A zone can hold more records than one page; a record on a later page is
+  // still present, so every page is read before reporting it missing.
   ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const String& relativeName, const ApiCredential& credential, ProdigyDNSRecordPresence& presence, String& id, String& failure, bool exactOnly = false)
   {
-    ProdigyDNSHTTPRequest request = {};
-    request.method = MultiCurlClient::Method::get;
-    if (vultrURL(record.zone, {}, request.url, failure) == false)
+    constexpr uint32_t maximumPages = 200;
+    presence = ProdigyDNSRecordPresence::missing;
+    id.clear();
+    String cursor = {};
+    for (uint32_t page = 0; page < maximumPages; ++page)
     {
-      co_return false;
+      ProdigyDNSHTTPRequest request = {};
+      request.method = MultiCurlClient::Method::get;
+      if (vultrURL(record.zone, {}, request.url, failure) == false)
+      {
+        co_return false;
+      }
+      request.url.append("?per_page=500"_ctv);
+      if (cursor.size() > 0)
+      {
+        String encodedCursor = {};
+        if (prodigyDNSEncodePathPart(cursor, encodedCursor, failure) == false)
+        {
+          co_return false;
+        }
+        request.url.snprintf_add<"&cursor={}"_ctv>(encodedCursor);
+      }
+      request.bearer(credential.material);
+      String response = {};
+      long httpCode = 0;
+      if (acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns list failed") == false)
+      {
+        co_return false;
+      }
+      if (prodigyDNSFindJSONRecord(response, "records", record, relativeName, "data", exactOnly, presence, id, failure) == false)
+      {
+        co_return false;
+      }
+      if (presence == ProdigyDNSRecordPresence::exact)
+      {
+        co_return true;
+      }
+      String next = {};
+      if (prodigyDNSVultrNextCursor(response, next, failure) == false)
+      {
+        co_return false;
+      }
+      if (next.size() == 0)
+      {
+        failure.clear();
+        co_return true;
+      }
+      if (next.equals(cursor))
+      {
+        failure.assign("vultr dns list pagination did not advance"_ctv);
+        co_return false;
+      }
+      cursor = std::move(next);
     }
-    request.bearer(credential.material);
-    String response = {};
-    long httpCode = 0;
-    if (acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns list failed") == false)
-    {
-      co_return false;
-    }
-    co_return prodigyDNSFindJSONRecord(response, "records", record, relativeName, "data", exactOnly, presence, id, failure);
+    failure.assign("vultr dns list exceeded page limit"_ctv);
+    co_return false;
   }
 };

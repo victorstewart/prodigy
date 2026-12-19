@@ -231,11 +231,46 @@ static void testGcpDeletionsUseLiveTTL(TestSuite& suite)
                 "dns_provider_gcp_remove_names_live_ttl");
 }
 
+// Vultr lists a zone's records in pages. A record on a later page is present:
+// removing it must delete it, not report success after reading page one.
+static void testVultrReadsEveryPage(TestSuite& suite)
+{
+   ProdigyDNSRecordBinding record = {};
+   record.provider = "vultr-dns"_ctv;
+   record.zone = "example.com"_ctv;
+   record.name = "api.example.com"_ctv;
+   record.type = "A"_ctv;
+   record.values.push_back("203.0.113.10"_ctv);
+   record.ttl = 60;
+   ApiCredential credential = {};
+   credential.material = "token"_ctv;
+   String failure;
+
+   RecordingHTTPProvider<VultrDNSProvider> provider = {};
+   provider.responses.push_back("{\"records\":[{\"id\":\"other\",\"type\":\"A\",\"name\":\"www\",\"data\":\"203.0.113.11\"}],\"meta\":{\"total\":2,\"links\":{\"next\":\"cursor+2\",\"prev\":\"\"}}}"_ctv);
+   provider.responses.push_back("{\"records\":[{\"id\":\"rec-2\",\"type\":\"A\",\"name\":\"api\",\"data\":\"203.0.113.10\"}],\"meta\":{\"total\":2,\"links\":{\"next\":\"\",\"prev\":\"cursor+1\"}}}"_ctv);
+   provider.responses.push_back("{}"_ctv);
+   const bool removed = run(provider, Op::remove, record, credential, failure);
+   suite.expect(removed && provider.requests.size() == 3 &&
+                    contains(provider.requests[1].url, "cursor=cursor%2B2") &&
+                    provider.requests[2].method == MultiCurlClient::Method::delete_ &&
+                    contains(provider.requests[2].url, "/rec-2"),
+                "dns_provider_vultr_remove_finds_record_on_later_page");
+
+   RecordingHTTPProvider<VultrDNSProvider> stuck = {};
+   stuck.responses.push_back("{\"records\":[],\"meta\":{\"links\":{\"next\":\"same\"}}}"_ctv);
+   stuck.responses.push_back("{\"records\":[],\"meta\":{\"links\":{\"next\":\"same\"}}}"_ctv);
+   suite.expect(run(stuck, Op::remove, record, credential, failure) == false &&
+                    stuck.requests.size() == 2,
+                "dns_provider_vultr_rejects_pagination_that_does_not_advance");
+}
+
 int main(void)
 {
    TestSuite suite;
    testRoute53DeleteUsesLiveTTL(suite);
    testRoute53DecodesXMLText(suite);
    testGcpDeletionsUseLiveTTL(suite);
+   testVultrReadsEveryPage(suite);
    return suite.failed == 0 ? 0 : 1;
 }
