@@ -261,6 +261,29 @@ static void testReconfigurePlan(void)
   expect(!off.apply, "bgp_transient_disabled_refresh_keeps_running_sessions");
 }
 
+// Session timers must run on the boot clock. A wall-clock reading here is
+// ~1.7e12 ms, far outside the boot-clock window the stamps must fall in.
+static void testSessionTimersUseBootClock(void)
+{
+  BGPPeer peer = {};
+  peer.state = BGPState::established;
+  peer.startSessionTimers(0);
+  const uint8_t keepalive[19] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x13, 0x04};
+  peer.rBuffer.append(keepalive, sizeof(keepalive));
+  const int64_t receiveStart = Time::msSinceBoot();
+  (void)peer.handleMessage();
+  const int64_t receiveEnd = Time::msSinceBoot();
+  expect(peer.lastReceivedMs >= receiveStart && peer.lastReceivedMs <= receiveEnd, "bgp_hold_timer_restarts_on_boot_clock");
+
+  BGPPeer *sender = ringPeer();
+  sender->state = BGPState::established;
+  sender->startSessionTimers(0);
+  const int64_t sendStart = Time::msSinceBoot();
+  sender->sendKeepalive();
+  const int64_t sendEnd = Time::msSinceBoot();
+  expect(sender->lastKeepaliveSentMs >= sendStart && sender->lastKeepaliveSentMs <= sendEnd, "bgp_keepalive_timer_runs_on_boot_clock");
+}
+
 int main(void)
 {
   Ring::interfacer = &dispatcher;
@@ -273,6 +296,7 @@ int main(void)
   testOpenNegotiatesHoldTime();
   testSessionTimers();
   testKeepaliveRestartsHoldTimerWithoutEcho();
+  testSessionTimersUseBootClock();
 #ifdef __linux__
   testMD5FailureBlocksReconnect();
 #endif

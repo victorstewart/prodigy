@@ -737,7 +737,15 @@ public:
   static constexpr uint16_t largeHoldTimeSeconds = 240;
 
   // Session timers run from TCP connect until the session closes. Times are
-  // milliseconds on the caller's monotonic clock.
+  // milliseconds on sessionClockMs(), which a wall-clock step (NTP, VM
+  // resume, an operator date change) never moves: on CLOCK_REALTIME a forward
+  // step would expire every session at once and a backward one would stall
+  // keepalives until the peer dropped us.
+  static int64_t sessionClockMs(void)
+  {
+    return Time::msSinceBoot();
+  }
+
   bool sessionTimersRunning = false;
   uint16_t negotiatedHoldTimeSeconds = localHoldTimeSeconds;
   int64_t lastReceivedMs = 0;
@@ -904,7 +912,7 @@ public:
 
   void sendKeepalive(void)
   {
-    lastKeepaliveSentMs = Time::now<TimeResolution::ms>();
+    lastKeepaliveSentMs = sessionClockMs();
 
     wBuffer.need(19);
     fillKeepaliveMessage(wBuffer);
@@ -1043,7 +1051,7 @@ public:
 #endif
       // RFC 4271 section 6: any complete, well-formed message restarts the
       // hold timer (only KEEPALIVE and UPDATE are required to).
-      lastReceivedMs = Time::now<TimeResolution::ms>();
+      lastReceivedMs = sessionClockMs();
 
       switch (message_type)
       {
@@ -1454,7 +1462,7 @@ public:
     if (result == 0)
     {
       basics_log("BGP peer TCP connected\n");
-      peer->startSessionTimers(Time::now<TimeResolution::ms>());
+      peer->startSessionTimers(BGPPeer::sessionClockMs());
       peer->sendOpen();
       Ring::queueRecv(peer);
     }
@@ -1581,7 +1589,7 @@ public:
         if (shuttingDown && peers.empty() && !timersQueued()) hasShutdownBGP();
         return;
       }
-      (void)serviceSessionTimers(Time::now<TimeResolution::ms>());
+      (void)serviceSessionTimers(BGPPeer::sessionClockMs());
       armSessionTimer();
       return;
     }
