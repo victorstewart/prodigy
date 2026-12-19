@@ -6302,3 +6302,127 @@ fn write_http_response_with_headers(
 fn sha256_prefixed(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
+
+// Compiles a C program into `rootfs_context` at `/tool/<name>` together with
+// its host runtime closure, and returns the COPY lines that install them.
+fn stage_tool_in_rootfs_context(
+    project: &Path,
+    rootfs_context: &Path,
+    name: &str,
+    source: &str,
+) -> String {
+    let source_path = project.join(format!("{name}.c"));
+    fs::write(&source_path, source).unwrap();
+    let binary = project.join(name);
+    let compiled = Command::new("clang")
+        .arg(&source_path)
+        .arg("-O2")
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    copy_host_runtime_closure(
+        &binary,
+        rootfs_context,
+        &Path::new("/tool").join(name),
+    );
+    let mut lines = String::new();
+    for top_level in ["tool", "lib", "lib64", "usr"] {
+        if rootfs_context.join(top_level).exists() {
+            lines.push_str(&format!("COPY {{root}} ./{top_level} /{top_level}\n"));
+        }
+    }
+    lines
+}
+
+const CWD_RUNNER_SOURCE: &str = r#"
+#include <stdio.h>
+#include <unistd.h>
+
+int main(int argc, char **argv)
+{
+   char cwd[4096];
+   if (argc != 2 || getcwd(cwd, sizeof(cwd)) == NULL)
+   {
+      return 2;
+   }
+   FILE *file = fopen(argv[1], "w");
+   if (file == NULL)
+   {
+      return 3;
+   }
+   fprintf(file, "%s\n", cwd);
+   fclose(file);
+   return 0;
+}
+"#;
+
+#[test]
+fn copy_and_workdir_resolve_inherited_absolute_symlinks_inside_the_workspace() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let arch = current_build_architecture();
+    let rootfs_context = project.join("rootfs");
+    fs::create_dir_all(rootfs_context.join("var")).unwrap();
+    // The image's /var/run is an absolute symlink.  Its target is also a real
+    // builder-host directory, so writing through the symlink is observable.
+    let host_run = rootfs_context.join("hostrun");
+    fs::create_dir_all(&host_run).unwrap();
+    std::os::unix::fs::symlink(&host_run, rootfs_context.join("var/run")).unwrap();
+    fs::write(rootfs_context.join("payload.txt"), "payload\n").unwrap();
+
+    let mut recipe = format!("FROM scratch for {arch}\n");
+    recipe.push_str(&stage_tool_in_rootfs_context(
+        project,
+        &rootfs_context,
+        "runner",
+        CWD_RUNNER_SOURCE,
+    ));
+    recipe.push_str("COPY {root} ./var /var\n");
+    recipe.push_str("COPY {root} ./payload.txt /var/run/payload.txt\n");
+    recipe.push_str("WORKDIR /var/run/work\n");
+    recipe.push_str("RUN [\"/tool/runner\", \"result.txt\"]\n");
+    let file = project.join("InheritedSymlink.DiscombobuFile");
+    fs::write(&file, recipe).unwrap();
+
+    let output_blob = project.join("inherited-symlink.blob.zst");
+    let build = build_with_contexts_and_env(
+        project,
+        &file,
+        &output_blob,
+        "base",
+        &[format!("root={}", rootfs_context.display())],
+        &[],
+    );
+    let host_entries = fs::read_dir(&host_run)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert!(
+        host_entries.is_empty(),
+        "COPY or WORKDIR wrote through the image symlink onto the builder host: {host_entries:?}"
+    );
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let mounted = MountedBlob::receive(&output_blob);
+    let in_image = mounted
+        .artifact_root()
+        .join(host_run.strip_prefix("/").unwrap());
+    assert_eq!(
+        fs::read_to_string(in_image.join("payload.txt")).unwrap(),
+        "payload\n"
+    );
+    assert_eq!(
+        fs::read_to_string(in_image.join("work/result.txt")).unwrap(),
+        format!("{}\n", host_run.join("work").display())
+    );
+}

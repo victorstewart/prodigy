@@ -1183,7 +1183,7 @@ fn execute_run_step(
     run: &ResolvedRun,
 ) -> Result<()> {
     let env_pairs = build_run_env_pairs(&run.env);
-    fs::create_dir_all(workspace_root.join(run.workdir.trim_start_matches('/')))?;
+    confined_workspace_path(workspace_root, Path::new(&run.workdir), true, true)?;
     let executable =
         resolve_run_executable(workspace_root, &run.workdir, &run.argv[0], &env_pairs)?;
     let emulator = install_run_emulator(workspace_root, host_arch, target_arch)?;
@@ -1478,8 +1478,9 @@ fn resolve_run_executable(
             .with_context(|| format!("RUN executable {executable} was not found in build root"))?
     };
 
+    // Resolve symlinks against the build root, as the RUN namespace will.
     let host_path = workspace_root.join(candidate.trim_start_matches('/'));
-    if host_path.exists() == false {
+    if workspace_runtime_path(workspace_root, Path::new(&candidate), true).is_err() {
         bail!(
             "RUN executable {candidate} was not found in build root at {}",
             host_path.display()
@@ -1498,8 +1499,9 @@ fn find_executable_in_path(
             continue;
         }
         let candidate = normalize_absolute_path(&Path::new(directory).join(executable))?;
-        let host_path = workspace_root.join(candidate.trim_start_matches('/'));
-        if host_path.is_file() {
+        if workspace_runtime_path(workspace_root, Path::new(&candidate), true)
+            .is_ok_and(|resolved| resolved.is_file())
+        {
             return Ok(Some(candidate));
         }
     }
@@ -3033,14 +3035,27 @@ fn remove_existing_path(path: &Path) -> Result<()> {
 fn apply_copy(ctx: &BuildCtx, copy: &crate::plan::ResolvedCopy) -> Result<()> {
     let (context_root, matches) =
         resolve_context_matches_for_copy(ctx.contexts, Some(&ctx.copy_match_cache), copy)?;
+    copy_context_matches(
+        ctx.workspace_root,
+        &context_root,
+        &matches,
+        &copy.destination,
+    )
+}
 
-    let destination = ctx
-        .workspace_root
-        .join(copy.destination.trim_start_matches('/'));
-    let destination_is_directory =
-        matches.len() > 1 || destination.to_string_lossy().ends_with('/');
+// COPY runs on the builder host as root, so every destination is resolved in
+// the workspace namespace: a base image's `/var/run -> /run` must reach the
+// workspace's `/run`, never the host's.
+fn copy_context_matches(
+    workspace_root: &Path,
+    context_root: &Path,
+    matches: &[PathBuf],
+    destination: &str,
+) -> Result<()> {
+    let destination_is_directory = matches.len() > 1 || destination.ends_with('/');
+    let destination = Path::new(destination);
     if destination_is_directory {
-        fs::create_dir_all(&destination)?;
+        confined_workspace_path(workspace_root, destination, true, true)?;
     }
 
     for source in matches {
@@ -3058,13 +3073,86 @@ fn apply_copy(ctx: &BuildCtx, copy: &crate::plan::ResolvedCopy) -> Result<()> {
         let target = if destination_is_directory {
             destination.join(source.file_name().unwrap_or_else(|| OsStr::new("copy")))
         } else {
-            destination.clone()
+            destination.to_path_buf()
         };
 
-        copy_context_entry(&context_root, &source, &target)?;
+        copy_context_entry(context_root, source, workspace_root, &target)?;
     }
 
     Ok(())
+}
+
+// Resolve the absolute container `path` beneath `workspace_root` the way the
+// RUN namespace sees it: every symlink, absolute ones included, resolves
+// against the workspace root rather than the builder host's `/`, and `..`
+// never climbs above that root.  Missing parents are created as real
+// directories, and so is the leaf when `create_leaf_directory` is set.  When
+// `follow_leaf` is false a leaf symlink is returned as is, so the caller can
+// replace it instead of writing through it.
+fn confined_workspace_path(
+    workspace_root: &Path,
+    path: &Path,
+    follow_leaf: bool,
+    create_leaf_directory: bool,
+) -> Result<PathBuf> {
+    let normalized = PathBuf::from(normalize_absolute_path(path)?);
+    let mut remaining = normalized
+        .strip_prefix("/")?
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect::<VecDeque<_>>();
+    let mut resolved = Vec::<OsString>::new();
+    let mut links = 0usize;
+    while let Some(component) = remaining.pop_front() {
+        if component == ".." {
+            resolved.pop();
+            continue;
+        }
+        let is_leaf = remaining.is_empty();
+        let candidate = workspace_root
+            .join(resolved.iter().collect::<PathBuf>())
+            .join(&component);
+        match fs::symlink_metadata(&candidate) {
+            Ok(metadata) if metadata.file_type().is_symlink() && (!is_leaf || follow_leaf) => {
+                links += 1;
+                if links > 40 {
+                    bail!(
+                        "workspace path {} has too many symlink links",
+                        normalized.display()
+                    );
+                }
+                let target = fs::read_link(&candidate)?;
+                if target.is_absolute() {
+                    resolved.clear();
+                }
+                for part in target.components().rev() {
+                    match part {
+                        Component::Normal(value) => remaining.push_front(value.to_os_string()),
+                        Component::ParentDir => remaining.push_front(OsString::from("..")),
+                        Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
+                    }
+                }
+            }
+            Ok(metadata) => {
+                if (!is_leaf || create_leaf_directory) && !metadata.is_dir() {
+                    bail!(
+                        "workspace path {} has a non-directory component {}",
+                        normalized.display(),
+                        component.to_string_lossy()
+                    );
+                }
+                resolved.push(component);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !is_leaf || create_leaf_directory {
+                    fs::create_dir(&candidate)?;
+                }
+                resolved.push(component);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(workspace_root.join(resolved.iter().collect::<PathBuf>()))
 }
 
 fn resolve_context_matches(context_root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
@@ -4422,23 +4510,150 @@ mod runtime_closure_tests {
     }
 }
 
-fn copy_context_entry(context_root: &Path, source: &Path, destination: &Path) -> Result<()> {
+#[cfg(test)]
+mod workspace_confinement_tests {
+    use super::*;
+
+    struct Fixture {
+        _temp: TempDir,
+        workspace: PathBuf,
+        context: PathBuf,
+        outside: PathBuf,
+    }
+
+    // A base image whose `/var/run` is an absolute symlink.  Its target names
+    // a real builder-host directory so that writing through it is observable.
+    fn fixture() -> Fixture {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let context = temp.path().join("context");
+        let outside = temp.path().join("host-run");
+        fs::create_dir_all(workspace.join("var")).unwrap();
+        fs::create_dir_all(&context).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, workspace.join("var/run")).unwrap();
+        fs::write(context.join("payload.txt"), b"payload").unwrap();
+        Fixture {
+            _temp: temp,
+            workspace,
+            context,
+            outside,
+        }
+    }
+
+    fn workspace_view(fixture: &Fixture, path: &Path) -> PathBuf {
+        fixture
+            .workspace
+            .join(fixture.outside.strip_prefix("/").unwrap())
+            .join(path)
+    }
+
+    #[test]
+    fn copy_destination_resolves_absolute_symlinks_inside_the_workspace() {
+        let fixture = fixture();
+        copy_context_matches(
+            &fixture.workspace,
+            &fixture.context,
+            &[fixture.context.join("payload.txt")],
+            "/var/run/payload.txt",
+        )
+        .unwrap();
+        assert!(!fixture.outside.join("payload.txt").exists());
+        assert_eq!(
+            fs::read(workspace_view(&fixture, Path::new("payload.txt"))).unwrap(),
+            b"payload"
+        );
+    }
+
+    #[test]
+    fn copy_directory_destination_resolves_absolute_symlinks_inside_the_workspace() {
+        let fixture = fixture();
+        fs::create_dir_all(fixture.context.join("tree/sub")).unwrap();
+        fs::write(fixture.context.join("tree/sub/file"), b"file").unwrap();
+        copy_context_matches(
+            &fixture.workspace,
+            &fixture.context,
+            &[fixture.context.join("tree")],
+            "/var/run/tree",
+        )
+        .unwrap();
+        assert!(!fixture.outside.join("tree").exists());
+        assert_eq!(
+            fs::read(workspace_view(&fixture, Path::new("tree/sub/file"))).unwrap(),
+            b"file"
+        );
+    }
+
+    #[test]
+    fn copy_replaces_an_inherited_leaf_symlink_instead_of_writing_through_it() {
+        let fixture = fixture();
+        fs::create_dir_all(fixture.workspace.join("etc")).unwrap();
+        symlink(
+            fixture.outside.join("conf"),
+            fixture.workspace.join("etc/conf"),
+        )
+        .unwrap();
+        copy_context_matches(
+            &fixture.workspace,
+            &fixture.context,
+            &[fixture.context.join("payload.txt")],
+            "/etc/conf",
+        )
+        .unwrap();
+        assert!(!fixture.outside.join("conf").exists());
+        let replaced = fs::symlink_metadata(fixture.workspace.join("etc/conf")).unwrap();
+        assert!(replaced.is_file());
+    }
+
+    #[test]
+    fn workdir_creation_resolves_absolute_symlinks_inside_the_workspace() {
+        let fixture = fixture();
+        let created = confined_workspace_path(
+            &fixture.workspace,
+            Path::new("/var/run/work/deeper"),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!fixture.outside.join("work").exists());
+        assert_eq!(created, workspace_view(&fixture, Path::new("work/deeper")));
+        assert!(created.is_dir());
+    }
+
+    #[test]
+    fn relative_symlinks_cannot_climb_above_the_workspace_root() {
+        let fixture = fixture();
+        symlink("../../../../../..", fixture.workspace.join("up")).unwrap();
+        let created =
+            confined_workspace_path(&fixture.workspace, Path::new("/up/escaped"), true, true)
+                .unwrap();
+        assert_eq!(created, fixture.workspace.join("escaped"));
+        assert!(created.is_dir());
+    }
+}
+
+// `destination` is an absolute container path, resolved beneath
+// `workspace_root` for every entry the copy creates.
+fn copy_context_entry(
+    context_root: &Path,
+    source: &Path,
+    workspace_root: &Path,
+    destination: &Path,
+) -> Result<()> {
     let metadata = fs::symlink_metadata(source)?;
     if metadata.file_type().is_symlink() {
         let target = fs::read_link(source)?;
         ensure_context_symlink_target(context_root, source, &target)?;
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let _ = fs::remove_file(destination);
-        symlink(target, destination)?;
+        let destination = confined_workspace_path(workspace_root, destination, false, false)?;
+        let _ = fs::remove_file(&destination);
+        symlink(target, &destination)?;
         return Ok(());
     }
 
     if metadata.is_dir() {
-        fs::create_dir_all(destination)?;
+        let host_destination = confined_workspace_path(workspace_root, destination, true, true)?;
         fs::set_permissions(
-            destination,
+            &host_destination,
             fs::Permissions::from_mode(metadata.permissions().mode()),
         )?;
         for entry in fs::read_dir(source)? {
@@ -4446,18 +4661,21 @@ fn copy_context_entry(context_root: &Path, source: &Path, destination: &Path) ->
             copy_context_entry(
                 context_root,
                 &entry.path(),
+                workspace_root,
                 &destination.join(entry.file_name()),
             )?;
         }
         return Ok(());
     }
 
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
+    let destination = confined_workspace_path(workspace_root, destination, false, false)?;
+    // Replace an inherited leaf symlink; never write through it.
+    if fs::symlink_metadata(&destination).is_ok_and(|existing| existing.file_type().is_symlink()) {
+        fs::remove_file(&destination)?;
     }
-    fs::copy(source, destination)?;
+    fs::copy(source, &destination)?;
     fs::set_permissions(
-        destination,
+        &destination,
         fs::Permissions::from_mode(metadata.permissions().mode()),
     )?;
     Ok(())
