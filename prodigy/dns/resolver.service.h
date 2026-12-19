@@ -191,18 +191,41 @@ public:
       return owner;
    }
 
-   bool claim(uint64_t hash, Stream *owner, uint128_t& secret)
+   // Find the secret for a hash without taking ownership. The hash travels in
+   // clear as the first bytes of every connection, so knowing it proves
+   // nothing: a stream may own the entry only after it proves the key.
+   bool lookup(uint64_t hash, uint128_t& secret) const
    {
       auto existing = entries.find(hash);
-      if (existing == entries.end() || owner == nullptr ||
-          (existing->second.owner != nullptr && existing->second.owner != owner))
+      if (existing == entries.end())
       {
          secret = 0;
          return false;
       }
-      existing->second.owner = owner;
       secret = existing->second.secret;
       return true;
+   }
+
+   struct Adoption
+   {
+      bool adopted = false;
+      Stream *displacedOwner = nullptr;
+   };
+
+   // Make a stream that proved the key the owner. A previous owner is
+   // displaced: its connection may have died without a FIN reaching us, and
+   // keeping it would lock the subscriber out until the pairing is reissued.
+   Adoption adopt(uint64_t hash, uint128_t secret, Stream *owner)
+   {
+      auto existing = entries.find(hash);
+      if (existing == entries.end() || owner == nullptr || secret == 0 ||
+          existing->second.secret != secret)
+      {
+         return {};
+      }
+      Stream *previous = existing->second.owner;
+      existing->second.owner = owner;
+      return {true, previous == owner ? nullptr : previous};
    }
 
    bool release(uint64_t hash, uint128_t secret, Stream *owner)
@@ -421,7 +444,7 @@ private:
       uint64_t hash = 0;
       memcpy(&hash, stream->rBuffer.pHead(), sizeof(hash));
       uint128_t secret = 0;
-      if (pairings.claim(hash, stream, secret) == false)
+      if (pairings.lookup(hash, secret) == false)
       {
          closeStream(stream);
          return false;
@@ -448,6 +471,20 @@ private:
           exactSessionEcho(expected, received) == false)
       {
          return false;
+      }
+
+      // The echo decrypted under the pairing key and matched this stream's
+      // fresh nonce and generation, so the peer holds the key. Only now may it
+      // own the pairing, displacing a stale owner.
+      const PairingRegistry::Adoption adoption = pairings.adopt(
+          AegisStream::generateSecretHash(stream->secret), stream->secret, stream);
+      if (adoption.adopted == false)
+      {
+         return false;
+      }
+      if (adoption.displacedOwner && streamPool.contains(adoption.displacedOwner))
+      {
+         closeStream(adoption.displacedOwner);
       }
 
       stream->authenticated = true;

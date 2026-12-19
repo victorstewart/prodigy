@@ -274,22 +274,25 @@ static void testPairingCollision(TestSuite& suite)
    ProdigyDns::Stream third;
    suite.expect(pairings.activate(7, 11).status ==
                     ProdigyDns::PairingRegistry::Activation::accepted &&
-                    pairings.claim(7, &first, found) && found == 11,
+                    pairings.lookup(7, found) && found == 11 &&
+                    pairings.adopt(7, found, &first).adopted,
                 "dns_pairing_registry_accepts_first_secret");
    suite.expect(pairings.activate(7, 11).status ==
                     ProdigyDns::PairingRegistry::Activation::alreadyPresent &&
-                    pairings.claim(7, &second, found) == false,
+                    pairings.lookup(7, found) && found == 11,
                 "dns_pairing_registry_accepts_idempotent_activation");
    const ProdigyDns::PairingRegistry::ActivationResult collision =
        pairings.activate(7, 12);
    suite.expect(collision.status ==
                     ProdigyDns::PairingRegistry::Activation::collision &&
                     collision.displacedOwner == &first &&
-                    pairings.claim(7, &second, found) == false,
+                    pairings.lookup(7, found) == false && found == 0 &&
+                    pairings.adopt(7, 11, &second).adopted == false &&
+                    pairings.adopt(7, 12, &second).adopted == false,
                 "dns_pairing_registry_fails_closed_on_hash_collision");
    suite.expect(pairings.activate(8, 13).status ==
                     ProdigyDns::PairingRegistry::Activation::accepted &&
-                    pairings.claim(8, &first, found) && found == 13 &&
+                    pairings.adopt(8, 13, &first).adopted &&
                     pairings.deactivate(8, 12) == nullptr &&
                     pairings.deactivate(8, 13) == &first,
                 "dns_pairing_registry_requires_exact_deactivation_secret");
@@ -306,18 +309,53 @@ static void testPairingCollision(TestSuite& suite)
                 "dns_pairing_registry_enforces_capacity_after_idempotence");
 
    ProdigyDns::PairingRegistry ownership(2);
-   suite.expect(ownership.activate(101, 201).status ==
-                    ProdigyDns::PairingRegistry::Activation::accepted &&
-                    ownership.activate(102, 202).status ==
-                        ProdigyDns::PairingRegistry::Activation::accepted &&
-                    ownership.claim(101, &first, found) &&
-                    ownership.claim(101, &first, found) &&
-                    ownership.claim(101, &second, found) == false,
-                "dns_pairing_registry_rejects_duplicate_live_owner");
+   const ProdigyDns::PairingRegistry::Adoption firstAdoption =
+       ownership.activate(101, 201).status ==
+               ProdigyDns::PairingRegistry::Activation::accepted
+           ? ownership.adopt(101, 201, &first)
+           : ProdigyDns::PairingRegistry::Adoption {};
+   const ProdigyDns::PairingRegistry::Adoption repeatAdoption =
+       ownership.adopt(101, 201, &first);
+   suite.expect(firstAdoption.adopted && firstAdoption.displacedOwner == nullptr &&
+                    repeatAdoption.adopted && repeatAdoption.displacedOwner == nullptr,
+                "dns_pairing_registry_adoption_is_idempotent_for_owner");
    suite.expect(ownership.release(101, 201, &second) == false &&
                     ownership.release(101, 201, &first) &&
-                    ownership.claim(101, &third, found),
+                    ownership.adopt(101, 201, &third).adopted,
                 "dns_pairing_registry_releases_only_exact_owner");
+}
+
+// A connection can die without a FIN reaching the resolver. The subscriber's
+// reconnect proves the key and must displace the stale owner; a claimant that
+// only knows the clear-text hash must never hold or displace the owner.
+static void testPairingOwnershipRequiresProof(TestSuite& suite)
+{
+   ProdigyDns::PairingRegistry pairings(4);
+   ProdigyDns::Stream stale;
+   ProdigyDns::Stream reconnect;
+   ProdigyDns::Stream unproven;
+   uint128_t found = 0;
+   suite.expect(pairings.activate(301, 401).status ==
+                        ProdigyDns::PairingRegistry::Activation::accepted &&
+                    pairings.adopt(301, 401, &stale).adopted,
+                "dns_pairing_owner_established_after_proof");
+
+   suite.expect(pairings.lookup(301, found) && found == 401 &&
+                    pairings.adopt(301, 402, &unproven).adopted == false &&
+                    pairings.adopt(301, 0, &unproven).adopted == false &&
+                    pairings.adopt(301, 401, nullptr).adopted == false,
+                "dns_pairing_unproven_claimant_cannot_take_owner");
+   // The stale owner is still the owner: only it may release the entry.
+   suite.expect(pairings.release(301, 401, &unproven) == false,
+                "dns_pairing_unproven_claimant_never_holds_slot");
+
+   const ProdigyDns::PairingRegistry::Adoption displaced =
+       pairings.adopt(301, 401, &reconnect);
+   suite.expect(displaced.adopted && displaced.displacedOwner == &stale,
+                "dns_pairing_proven_reconnect_displaces_stale_owner");
+   suite.expect(pairings.release(301, 401, &stale) == false &&
+                    pairings.deactivate(301, 401) == &reconnect,
+                "dns_pairing_displaced_owner_cannot_release_new_owner");
 }
 
 static void testResultTranslation(TestSuite& suite)
@@ -366,6 +404,7 @@ int main(void)
    testRuntimeConfig(suite);
    testSessionIdentity(suite);
    testPairingCollision(suite);
+   testPairingOwnershipRequiresProof(suite);
    testResultTranslation(suite);
    return suite.failed == 0 ? 0 : 1;
 }
