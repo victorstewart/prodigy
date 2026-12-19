@@ -2599,6 +2599,7 @@ export class AsyncNeuron
 export class AsyncNeuronHandle
 {
    private readySent = false
+   private runtimeReadySent = false
    private readonly parametersValue: ContainerParameters
    private readonly hub: NeuronHub
 
@@ -2644,6 +2645,20 @@ export class AsyncNeuronHandle
 
       this.hub.signalReady()
       this.readySent = true
+   }
+
+   // Tells the Neuron this process can handle live pairings, so the Brain
+   // pairs it. An advertiser calls it once its listener is bound; a
+   // subscriber calls it before waiting for its first pairing. Sent once.
+   async runtimeReady(): Promise<void>
+   {
+      if (this.runtimeReadySent)
+      {
+         return
+      }
+
+      this.hub.signalRuntimeReady()
+      this.runtimeReadySent = true
    }
 }
 

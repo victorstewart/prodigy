@@ -26,6 +26,10 @@ const neuron = reactor.attachNeuron(
    AsyncNeuron.fromProcess(dispatch).withAutoAcks(),
 )
 dispatch.seed(neuron.parameters())
+await mesh.start()
+// Pairings arrive only after runtimeReady: an advertiser sends it once its
+// listener is bound, a subscriber before it waits for its first pairing.
+await neuron.runtimeReady()
 
 for await (const event of reactor)
 {
@@ -57,7 +61,7 @@ Example files:
 - `examples/aegis_roundtrip.ts`
   Standalone Aegis quickstart with pairing hash, TFO bytes, and one encrypt/decrypt cycle.
 - `examples/mesh_pingpong.ts`
-  Current control-plane reference example with startup pairings, live updates, ACK policy, and ready signaling. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
+  Current control-plane reference example with startup pairings, live updates, ACK policy, `runtimeReady` before pairing, and ready signaling. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
 - `examples/mesh_pingpong.advertiser.deployment.plan.v1.json`
 - `examples/mesh_pingpong.subscriber.deployment.plan.v1.json`
 

@@ -1069,6 +1069,18 @@ async function testAsyncNeuronCredentialsAckOrder(dir: string): Promise<void>
    await assert.rejects(run.neuron.next())
 }
 
+async function testAsyncNeuronRuntimeReady(dir: string): Promise<void>
+{
+   const run = await startContainerChild(dir, "runtime-ready")
+   assert.deepEqual(await run.lines.next(), { signalled: true })
+   assert.deepEqual(await run.neuron.next(), { topic: sdk.ContainerTopic.RuntimeReady, payload: Buffer.alloc(0) })
+   assert.equal((await run.neuron.next()).topic, sdk.ContainerTopic.Healthy)
+   run.neuron.socket.end()
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Closed })
+   assert.equal(await run.exit, 0)
+   await assert.rejects(run.neuron.next())
+}
+
 async function testAsyncNeuron(): Promise<void>
 {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-async-"))
@@ -1078,6 +1090,7 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronShutdownReset(dir)
       await testAsyncNeuronClosedWrite(dir)
       await testAsyncNeuronCredentialsAckOrder(dir)
+      await testAsyncNeuronRuntimeReady(dir)
    }
    finally
    {

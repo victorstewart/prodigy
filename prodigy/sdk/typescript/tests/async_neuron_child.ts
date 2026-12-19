@@ -130,6 +130,17 @@ async function main(): Promise<void>
          }
          return
       }
+      case "runtime-ready":
+      {
+         // runtimeReady is sent once however often it is called.
+         const handle = reactor.attachNeuron(neuron)
+         await handle.runtimeReady()
+         await handle.runtimeReady()
+         await handle.ready()
+         report({ signalled: true })
+         report({ event: await nextNeuronEvent(reactor) })
+         return
+      }
       default:
       {
          throw new Error(`unknown mode ${mode}`)

@@ -363,6 +363,10 @@ async function main(): Promise<void>
    )
 
    await mesh.start()
+   // The Brain pairs this container only after runtimeReady: the advertiser
+   // sends it once its listener is bound, the subscriber before it waits
+   // for the advertiser's pairing.
+   await neuron.runtimeReady()
    if (role === "advertiser")
    {
       await neuron.ready()
