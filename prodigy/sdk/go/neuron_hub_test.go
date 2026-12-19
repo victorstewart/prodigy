@@ -1162,6 +1162,18 @@ func TestResourceDeltaCodec(t *testing.T) {
 			t.Fatalf("malformed request %d decoded", index)
 		}
 	}
+	// A reason that is not UTF-8 is malformed, like any other wire string.
+	rejection := want
+	rejection.Phase = ResourceDeltaPhaseRejected
+	rejection.Reason = "not now"
+	rejectionBytes, encodeErr := EncodeResourceDeltaPayload(rejection)
+	if encodeErr != nil {
+		t.Fatalf("encode rejection: %v", encodeErr)
+	}
+	rejectionBytes[len(rejectionBytes)-1] = 0xFF
+	if _, err := DecodeResourceDeltaPayload(rejectionBytes); err == nil {
+		t.Fatalf("decoded a reason that is not UTF-8")
+	}
 	long := want
 	long.Phase = ResourceDeltaPhaseRejected
 	long.Reason = string(bytes.Repeat([]byte{'x'}, 257))

@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"syscall"
+	"unicode/utf8"
 )
 
 const (
@@ -1355,6 +1356,9 @@ func DecodeResourceDeltaPayload(payload []byte) (ResourceDelta, error) {
 	if err != nil {
 		return ResourceDelta{}, err
 	}
+	if !utf8.Valid(reason) {
+		return ResourceDelta{}, errors.New("prodigy: resource delta reason is not valid UTF-8")
+	}
 	delta.Reason = string(reason)
 	if !decoder.done() {
 		return ResourceDelta{}, errors.New("prodigy: trailing bytes in resource delta")
@@ -1969,10 +1973,16 @@ func (decoder *byteDecoder) sizedBytes() ([]byte, error) {
 	return decoder.bytes(int(length))
 }
 
+// Wire strings are UTF-8. Invalid bytes are a malformed payload, rejected
+// like any other defect, so a corrupted key PEM or credential never reaches
+// the application as if it were genuine.
 func (decoder *byteDecoder) string() (string, error) {
 	bytes, err := decoder.sizedBytes()
 	if err != nil {
 		return "", err
+	}
+	if !utf8.Valid(bytes) {
+		return "", errors.New("prodigy: wire string is not valid UTF-8")
 	}
 	return string(bytes), nil
 }
