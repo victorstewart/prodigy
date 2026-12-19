@@ -8431,6 +8431,41 @@ int main(void)
     delete peerB;
   }
 
+  // Legacy authority mode: a master that cannot make its authority durable
+  // steps down once the bound passes with no durable receipt at all.
+  {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.nBrains = 1;
+    brain.authorityCommitTimeoutMs = 0;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.masterAuthorityRuntimeState.generation = 5;
+    brain.masterAuthorityRuntimeStateDurable = false;
+    const int64_t start = Time::msSinceBoot();
+    const int64_t limit = Brain::legacyAuthorityDurabilityLimitMs;
+    suite.expect(!brain.stepDownForNonDurableLegacyAuthority(start) &&
+                     !brain.stepDownForNonDurableLegacyAuthority(start + limit - 1) && brain.weAreMaster,
+                 "legacy_authority_non_durable_master_keeps_authority_within_bound");
+    brain.lastDurableAuthorityReceiptMs = start + limit - 1;
+    suite.expect(!brain.stepDownForNonDurableLegacyAuthority(start + limit + 1) && brain.weAreMaster,
+                 "legacy_authority_recent_durable_receipt_keeps_authority");
+    suite.expect(brain.stepDownForNonDurableLegacyAuthority(start + 2 * limit) && brain.weAreMaster == false,
+                 "legacy_authority_master_that_cannot_persist_steps_down");
+
+    TestBrain durable = {};
+    durable.iaas = new NoopBrainIaaS();
+    durable.nBrains = 1;
+    durable.weAreMaster = true;
+    durable.noMasterYet = false;
+    durable.masterAuthorityRuntimeState.generation = 5;
+    durable.masterAuthorityRuntimeStateDurable = true;
+    durable.durableMasterAuthorityRuntimeStateGeneration = 5;
+    suite.expect(!durable.stepDownForNonDurableLegacyAuthority(start) &&
+                     !durable.stepDownForNonDurableLegacyAuthority(start + 2 * limit) && durable.weAreMaster,
+                 "legacy_authority_durable_master_keeps_authority");
+  }
+
   {
     TestBrain brain = {};
     brain.iaas = new NoopBrainIaaS();

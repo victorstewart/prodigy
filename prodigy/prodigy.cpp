@@ -975,6 +975,18 @@ class ProdigyBrain : public Brain {
     return snapshotBytes + bootStateBytes;
   }
 
+  // Maintenance owner. A failed commit latches the writer so the writes
+  // queued behind it cannot land; once their receipts have all drained,
+  // reopen it so a transient storage failure does not disable persistence
+  // for the life of the process. A bounded-mode unconfirmed snapshot stays
+  // fenced: only a fresh, reconciled Brain may take over from it.
+  void recoverPersistenceWriterAfterFailure(void) override
+  {
+    if (!persistentWriter || !persistentWriter->failureLatched() || persistentWriter->hasPending() ||
+        authorityWriterFence == AuthorityWriterFence::unconfirmedSnapshot || authorityEnrollmentPending()) return;
+    (void)persistentWriter->recoverAfterFailure();
+  }
+
   bool ensurePersistentWriter()
   {
     if (persistentWriter) return true;

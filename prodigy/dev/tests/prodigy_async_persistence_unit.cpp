@@ -1021,6 +1021,63 @@ int main()
     }
   }
 
+  // The latch fences the requests queued behind a failure, not the life of
+  // the process: once they have all delivered receipts, the owner can reopen
+  // admission and a later write commits.
+  {
+    PersistenceRing ring;
+    ScopedPersistentRoot root;
+    ProdigyPersistentStateStore store(root.path);
+    auto io = ProdigyArtifactIO::startOwned();
+    suite.expect(io != nullptr, "async_persistence_starts_recovery_writer");
+    if (io)
+    {
+      std::atomic<bool> failNext = true;
+      ProdigyPersistentStateWriter writer(store, *io, [&](auto&, auto& request) {
+        if (failNext.exchange(false))
+        {
+          request.result.failure.assign("injected transient persistence failure"_ctv);
+          return;
+        }
+        request.result.bootStateDurable = true;
+        request.result.durable = true;
+      });
+      uint32_t receipts = 0;
+      bool dependentDurable = true;
+      suite.expect(writer.submitBootState(bootState("failing"), bootRequestBytes, [&](auto&&) {
+                     if (++receipts == 2) Ring::exit = true;
+                   }) &&
+                       writer.submitBootState(bootState("dependent"), bootRequestBytes, [&](auto&& result) {
+                         dependentDurable = result.durable;
+                         if (++receipts == 2) Ring::exit = true;
+                       }),
+                   "async_persistence_recovery_fixture_admits_failure_and_dependent");
+      suite.expect(writer.recoverAfterFailure() == false,
+                   "async_persistence_recovery_refused_while_requests_pending");
+      ring.armDeadline(asyncPersistenceHangGuardMs);
+      Ring::start();
+      suite.expect(!ring.timedOut && receipts == 2 && !dependentDurable && writer.failureLatched() &&
+                       writer.admission(bootRequestBytes) == ProdigyArtifactIO::Admission::submissionRejected,
+                   "async_persistence_recovery_failure_fences_dependent");
+      suite.expect(writer.recoverAfterFailure() && !writer.failureLatched() &&
+                       writer.admission(bootRequestBytes) == ProdigyArtifactIO::Admission::admitted,
+                   "async_persistence_recovery_reopens_admission_after_drain");
+      bool laterDurable = false;
+      suite.expect(writer.submitBootState(bootState("after-recovery"), bootRequestBytes, [&](auto&& result) {
+                     laterDurable = result.durable;
+                     Ring::exit = true;
+                   }),
+                   "async_persistence_recovery_admits_later_write");
+      // The deadline armed above is still pending and bounds this run too.
+      Ring::exit = false;
+      Ring::start();
+      suite.expect(!ring.timedOut && laterDurable && writer.drainForExec(),
+                   "async_persistence_recovery_later_write_commits");
+      io->stop();
+      ring.drainStoppedIO();
+    }
+  }
+
   // Existing ArtifactIO pressure is a clean admission failure: it must not
   // run the request, invoke its completion, or poison later writer admission.
   {

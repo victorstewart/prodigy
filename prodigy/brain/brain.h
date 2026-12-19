@@ -11181,6 +11181,56 @@ public:
     if (!lifetime.expired()) expireMasterAuthorityCommits(Time::msSinceBoot());
   }
 
+  // Legacy authority mode (authorityCommitTimeoutMs == 0) has no commit
+  // deadline and no stall limit by default, so a master whose writer failed
+  // or never completes would keep heartbeating while none of its authority
+  // changes became durable. Bound that: a master whose current revision has
+  // not been durable, with no durable authority receipt either, for this long
+  // steps down. A busy master that keeps writing makes receipts and never
+  // trips it.
+  static constexpr int64_t legacyAuthorityDurabilityLimitMs = 120'000;
+  int64_t legacyAuthorityNonDurableSinceMs = 0;
+  int64_t lastDurableAuthorityReceiptMs = 0;
+
+  bool stepDownForNonDurableLegacyAuthority(int64_t nowMs)
+  {
+    if (authorityCommitTimeoutMs || authorityEnrollmentPending() || !weAreMaster || promotionPending ||
+        authorityWriterFenced())
+    {
+      legacyAuthorityNonDurableSinceMs = 0;
+      return false;
+    }
+    if (masterAuthorityRuntimeStateDurable &&
+        durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation)
+    {
+      legacyAuthorityNonDurableSinceMs = 0;
+      return false;
+    }
+    if (legacyAuthorityNonDurableSinceMs == 0)
+    {
+      legacyAuthorityNonDurableSinceMs = nowMs;
+      return false;
+    }
+    const int64_t since = std::max(legacyAuthorityNonDurableSinceMs, lastDurableAuthorityReceiptMs);
+    if (nowMs - since < legacyAuthorityDurabilityLimitMs) return false;
+    std::fprintf(stderr, "ProdigyBrain stepping down: authority generation=%llu not durable for %lld ms without a durable receipt\n",
+                 (unsigned long long)masterAuthorityRuntimeState.generation, (long long)(nowMs - since));
+    std::fflush(stderr);
+    legacyAuthorityNonDurableSinceMs = 0;
+    // An admitted write still owns the store. Bar re-election until it
+    // drains, as an indeterminate withdrawal does.
+    if (masterAuthorityPersistencePending) authorityWriterFence = AuthorityWriterFence::draining;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    forfeitMasterStatus();
+    if (lifetime.expired()) return true;
+    settleMasterAuthorityGenerationWaiters();
+    if (!lifetime.expired()) expireMasterAuthorityCommits(nowMs);
+    return true;
+  }
+
+  // A latched snapshot writer refuses every later write. Its owner reopens
+  // it once the failed writes have drained; see recoverAfterFailure.
+  virtual void recoverPersistenceWriterAfterFailure(void) {}
   bool stepDownForStalledAuthorityWriter(int64_t nowMs)
   {
     if (!authorityWriterStallLimitMs || !ownsAuthorityReplication() || authorityWriterFenced() ||
@@ -11484,6 +11534,7 @@ public:
 
   void noteMasterAuthorityGenerationWritten(uint64_t epoch, uint64_t generation)
   {
+    lastDurableAuthorityReceiptMs = Time::msSinceBoot();
 #if PRODIGY_DEBUG
     traceAuthorityCommit("local-durable", generation);
 #endif
@@ -26241,6 +26292,7 @@ public:
     expireMasterAuthorityCommits(Time::msSinceBoot());
     if (!authorityCommitWaiters.empty()) observeAuthorityCommits();
     driveMasterFailoverReachabilityCheck(Time::msSinceBoot());
+    recoverPersistenceWriterAfterFailure();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       if (!pendingProvisioningAcknowledgements.empty()) retryMasterAuthorityRuntimeStatePersistence();
@@ -26306,6 +26358,7 @@ public:
   void runBrainPeerHeartbeatTick(void)
   {
     if (authorityWriterStallLimitMs && stepDownForStalledAuthorityWriter(Time::msSinceBoot())) return;
+    if (stepDownForNonDurableLegacyAuthority(Time::msSinceBoot())) return;
     if (promotionPending)
     {
       // During promotion only replication and peer liveness may progress.

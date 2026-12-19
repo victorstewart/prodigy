@@ -530,6 +530,25 @@ public:
         durableCache, std::move(transform), std::move(completion)) == ProdigyArtifactIO::Admission::admitted;
   }
 
+  bool failureLatched(void) const { return commitFailureLatched; }
+
+  // The failure latch fences the requests queued behind a failed commit,
+  // because each may depend on it. Once every one of them has delivered its
+  // receipt nothing depends on the failure any more, but the latch would
+  // otherwise refuse every later write for the life of the process. The owner
+  // reopens admission here after it has reconciled with the failed receipts
+  // (for example, a master that could not persist has stepped down). New
+  // writes are then built from current state, as after a restart.
+  bool recoverAfterFailure(void)
+  {
+    if (!commitFailureLatched || pendingRequests != 0 || !accepting) return false;
+    commitFailureLatched = false;
+    workerFailureLatched.store(false, std::memory_order_release);
+    std::fprintf(stderr, "Prodigy persistent writer reopened admission after its failed commits drained\n");
+    std::fflush(stderr);
+    return true;
+  }
+
   bool hasPending(void) const { return pendingRequests != 0; }
   bool drainForExec(void) { accepting = false; return !hasPending(); }
 };
