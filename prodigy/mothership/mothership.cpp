@@ -29690,6 +29690,7 @@ LOCAL_RUNTIME
     struct PendingCredentialWrite {
       MothershipProviderCredential stored;
       MothershipProviderCredential previous;
+      MothershipProviderCredential committed;
       bool existed = false;
       bool written = false;
     };
@@ -29768,30 +29769,33 @@ LOCAL_RUNTIME
       {
         String restoreFailure = {};
         if (pending->written &&
-            providerCredentialRegistry.restoreCredential(pending->stored.name, pending->existed, pending->previous, &restoreFailure) == false)
+            providerCredentialRegistry.restoreCredential(pending->stored.name, pending->existed, pending->previous, pending->committed, &restoreFailure) == false)
         {
           basics_log("createCluster failed to restore provider credential %s: %s\n", pending->stored.name.c_str(), restoreFailure.c_str());
         }
       }
     };
+    // The slow SSH key installation runs before any credential is stored,
+    // so a command killed during it leaves no credential without a cluster.
+    if (mothershipInstallClusterBootstrapKeys(firstContacts, request.bootstrapSshKeyPackage, &failure) == false)
+    {
+      basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
+      exit(EXIT_FAILURE);
+    }
+
+    // Each credential is written only if the record it replaces is still the
+    // one validated above; a restore undoes only this command's own write.
     for (PendingCredentialWrite *pending : {&pendingProviderCredential, &pendingDNSCredential})
     {
       if (pending->stored.name.size() == 0) continue;
       MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
-      if (providerCredentialRegistry.upsertCredential(pending->stored, nullptr, &failure) == false)
+      if (providerCredentialRegistry.commitCredentialUpsert(pending->stored, pending->existed, pending->previous, pending->committed, &failure) == false)
       {
         restorePendingCredentials();
         basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
       }
       pending->written = true;
-    }
-
-    if (mothershipInstallClusterBootstrapKeys(firstContacts, request.bootstrapSshKeyPackage, &failure) == false)
-    {
-      restorePendingCredentials();
-      basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
-      exit(EXIT_FAILURE);
     }
 
     MothershipProdigyCluster stored = {};

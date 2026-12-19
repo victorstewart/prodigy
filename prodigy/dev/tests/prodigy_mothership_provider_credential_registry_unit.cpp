@@ -862,6 +862,84 @@ int main(void)
     }
   }
 
+  // createCluster writes an inline credential only if the record it
+  // replaces is still the one it validated, and its failure path undoes
+  // only its own write.
+  {
+    MothershipProviderCredentialRegistry registry(dbPath);
+    String failure;
+    auto inlineCredential = [&](const char *name, const char *material) {
+      MothershipProviderCredential credential = aws;
+      credential.name = String(name);
+      credential.material = String(material);
+      return credential;
+    };
+    auto storedMaterial = [&](const char *name, String& material) -> bool {
+      MothershipProviderCredential stored = {};
+      String readFailure;
+      if (registry.getCredential(String(name), stored, &readFailure) == false) return false;
+      material = stored.material;
+      return true;
+    };
+
+    // Two creates name the same new inline credential.  The second must not
+    // overwrite the first's, nor remove it when it fails.
+    const MothershipProviderCredential first = inlineCredential("race-cred", "first-secret");
+    const MothershipProviderCredential second = inlineCredential("race-cred", "second-secret");
+    MothershipProviderCredential firstStored, firstPrevious, firstWritten;
+    MothershipProviderCredential secondStored, secondPrevious, secondWritten;
+    bool firstExisted = true, secondExisted = true;
+    suite.expect(registry.previewCredentialUpsert(first, firstStored, firstExisted, firstPrevious, &failure) &&
+                     registry.previewCredentialUpsert(second, secondStored, secondExisted, secondPrevious, &failure) &&
+                     firstExisted == false && secondExisted == false,
+                 "credential_race_both_previews_see_no_record");
+    const bool firstCommitted = registry.commitCredentialUpsert(firstStored, firstExisted, firstPrevious, firstWritten, &failure);
+    const bool secondCommitted = registry.commitCredentialUpsert(secondStored, secondExisted, secondPrevious, secondWritten, &failure);
+    if (secondCommitted)
+    {
+      String restoreFailure;
+      (void)registry.restoreCredential(second.name, secondExisted, secondPrevious, secondWritten, &restoreFailure);
+    }
+    String material;
+    suite.expect(firstCommitted && secondCommitted == false && storedMaterial("race-cred", material) &&
+                     material.equals("first-secret"_ctv),
+                 "credential_race_second_create_never_replaces_or_removes_the_first");
+
+    // An operator rotates the credential after a create wrote it; the
+    // create's failure path must not undo the rotation.
+    const MothershipProviderCredential created = inlineCredential("rotated-cred", "created-secret");
+    MothershipProviderCredential createdStored, createdPrevious, createdWritten;
+    bool createdExisted = true;
+    suite.expect(registry.previewCredentialUpsert(created, createdStored, createdExisted, createdPrevious, &failure) &&
+                     registry.commitCredentialUpsert(createdStored, createdExisted, createdPrevious, createdWritten, &failure),
+                 "credential_rotation_create_writes");
+    suite.expect(registry.upsertCredential(inlineCredential("rotated-cred", "rotated-secret"), nullptr, &failure),
+                 "credential_rotation_operator_rotates");
+    String restoreFailure;
+    const bool restored = registry.restoreCredential(created.name, createdExisted, createdPrevious, createdWritten, &restoreFailure);
+    suite.expect(restored == false && storedMaterial("rotated-cred", material) && material.equals("rotated-secret"_ctv),
+                 "credential_restore_never_undoes_a_later_rotation");
+
+    // With nothing changed since, the restore puts the previous record back,
+    // or removes a record the command created.
+    const MothershipProviderCredential replacement = inlineCredential("rotated-cred", "replacement-secret");
+    MothershipProviderCredential replacementStored, replacementPrevious, replacementWritten;
+    bool replacementExisted = false;
+    suite.expect(registry.previewCredentialUpsert(replacement, replacementStored, replacementExisted, replacementPrevious, &failure) &&
+                     registry.commitCredentialUpsert(replacementStored, replacementExisted, replacementPrevious, replacementWritten, &failure) &&
+                     registry.restoreCredential(replacement.name, replacementExisted, replacementPrevious, replacementWritten, &failure) &&
+                     storedMaterial("rotated-cred", material) && material.equals("rotated-secret"_ctv),
+                 "credential_restore_puts_the_previous_record_back");
+    const MothershipProviderCredential fresh = inlineCredential("fresh-cred", "fresh-secret");
+    MothershipProviderCredential freshStored, freshPrevious, freshWritten;
+    bool freshExisted = true;
+    suite.expect(registry.previewCredentialUpsert(fresh, freshStored, freshExisted, freshPrevious, &failure) &&
+                     registry.commitCredentialUpsert(freshStored, freshExisted, freshPrevious, freshWritten, &failure) &&
+                     registry.restoreCredential(fresh.name, freshExisted, freshPrevious, freshWritten, &failure) &&
+                     storedMaterial("fresh-cred", material) == false,
+                 "credential_restore_removes_a_record_the_command_created");
+  }
+
   std::error_code cleanupError;
   std::filesystem::remove_all(std::string(reinterpret_cast<const char *>(dbPath.data()), dbPath.size()), cleanupError);
   suite.expect(!cleanupError, "cleanup_registry_directory");

@@ -807,8 +807,8 @@ public:
 
   // The record upsertCredential would store, computed without writing, plus
   // the record it would replace.  A caller that must validate before any
-  // side effect uses it, then writes with upsertCredential and, if a later
-  // step fails, puts the previous record back with restoreCredential.
+  // side effect uses it, then writes with commitCredentialUpsert and, if a
+  // later step fails, undoes the write with restoreCredential.
   bool previewCredentialUpsert(const MothershipProviderCredential& credential, MothershipProviderCredential& stored,
                                bool& existed, MothershipProviderCredential& previous, String *failure = nullptr)
   {
@@ -816,8 +816,73 @@ public:
     return mergeCredentialForUpsert(credential, stored, existed, previous, failure);
   }
 
-  bool restoreCredential(const String& name, bool existed, const MothershipProviderCredential& previous, String *failure = nullptr)
+  static bool sameStoredCredential(const MothershipProviderCredential& left, const MothershipProviderCredential& right)
   {
+    MothershipProviderCredential leftCopy = left;
+    MothershipProviderCredential rightCopy = right;
+    String leftSerialized;
+    String rightSerialized;
+    BitseryEngine::serialize(leftSerialized, leftCopy);
+    BitseryEngine::serialize(rightSerialized, rightCopy);
+    return leftSerialized.equals(rightSerialized);
+  }
+
+  // Writes credential as upsertCredential does, in one store section with
+  // reading the record it replaces, and only if that record is still the
+  // one previewCredentialUpsert answered (previewedExisted,
+  // previewedPrevious): a record another command wrote meanwhile is never
+  // overwritten unseen.  written is the exact record stored, which
+  // restoreCredential needs.
+  bool commitCredentialUpsert(const MothershipProviderCredential& credential, bool previewedExisted,
+                              const MothershipProviderCredential& previewedPrevious,
+                              MothershipProviderCredential& written, String *failure = nullptr)
+  {
+    auto section = db.section();
+    MothershipProviderCredential stored = {};
+    MothershipProviderCredential previous = {};
+    bool existed = false;
+    if (mergeCredentialForUpsert(credential, stored, existed, previous, failure) == false)
+    {
+      return false;
+    }
+    if (existed != previewedExisted || (existed && sameStoredCredential(previous, previewedPrevious) == false))
+    {
+      if (failure) failure->snprintf<"provider credential {} changed while the command ran"_ctv>(stored.name);
+      return false;
+    }
+    String serialized;
+    BitseryEngine::serialize(serialized, stored);
+    if (db.write(credentialsColumnFamily, stored.name, serialized, failure) == false)
+    {
+      return false;
+    }
+    written = stored;
+    return true;
+  }
+
+  // Undoes commitCredentialUpsert: puts previous back, or removes the record
+  // if none existed, only while the stored record is still exactly written.
+  // A record another command wrote or removed since is left as it is, and
+  // the call fails saying so.
+  bool restoreCredential(const String& name, bool existed, const MothershipProviderCredential& previous,
+                         const MothershipProviderCredential& written, String *failure = nullptr)
+  {
+    auto section = db.section();
+    bool exists = false;
+    if (credentialExists(name, exists, failure) == false)
+    {
+      return false;
+    }
+    MothershipProviderCredential current = {};
+    if (exists && getCredential(name, current, failure) == false)
+    {
+      return false;
+    }
+    if (exists == false || sameStoredCredential(current, written) == false)
+    {
+      if (failure) failure->snprintf<"provider credential {} changed since this command wrote it; left as it is"_ctv>(name);
+      return false;
+    }
     if (existed == false)
     {
       return removeCredential(name, failure);
