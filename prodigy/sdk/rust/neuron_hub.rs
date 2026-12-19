@@ -2263,7 +2263,15 @@ fn read_exact_or_eof(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<bo
    let mut offset = 0usize;
    while offset < buffer.len()
    {
-      match reader.read(&mut buffer[offset..])?
+      // A signal can interrupt the read after part of the header arrived;
+      // retry in place so the bytes already read are kept.
+      let read = match reader.read(&mut buffer[offset..])
+      {
+         Ok(read) => read,
+         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+         Err(error) => return Err(error),
+      };
+      match read
       {
          0 if offset == 0 => return Ok(false),
          0 => {
@@ -4341,5 +4349,57 @@ mod tests {
       assert_eq!(frames[1].topic, ContainerTopic::Ping);
       let read = read_frame(&mut Cursor::new(message)).unwrap().unwrap();
       assert_eq!(read.payload, b"hello");
+   }
+
+   // Returns its chunks in order, at most one chunk per read, with an
+   // Interrupted error before every read after the first.
+   struct InterruptingReader
+   {
+      chunks: Vec<Vec<u8>>,
+      interrupt_next: bool,
+   }
+
+   impl Read for InterruptingReader
+   {
+      fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+      {
+         if self.interrupt_next
+         {
+            self.interrupt_next = false;
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+         }
+         if self.chunks.is_empty()
+         {
+            return Ok(0);
+         }
+         let count = self.chunks[0].len().min(buffer.len());
+         buffer[..count].copy_from_slice(&self.chunks[0][..count]);
+         self.chunks[0].drain(..count);
+         if self.chunks[0].is_empty()
+         {
+            self.chunks.remove(0);
+         }
+         self.interrupt_next = true;
+         Ok(count)
+      }
+   }
+
+   #[test]
+   fn blocking_frame_read_retries_an_interrupted_header()
+   {
+      let message = build_message_frame(ContainerTopic::Message, b"hello").unwrap();
+      let ping = build_message_frame(ContainerTopic::Ping, &[]).unwrap();
+      // A signal lands after three header bytes: the read must resume at the
+      // fourth byte, not restart the header there.
+      let mut reader = InterruptingReader {
+         chunks: vec![message[..3].to_vec(), message[3..].to_vec(), ping.clone()],
+         interrupt_next: false,
+      };
+      let frame = read_frame(&mut reader).unwrap().unwrap();
+      assert_eq!(frame.topic, ContainerTopic::Message);
+      assert_eq!(frame.payload, b"hello");
+      let frame = read_frame(&mut reader).unwrap().unwrap();
+      assert_eq!(frame.topic, ContainerTopic::Ping);
+      assert!(read_frame(&mut reader).unwrap().is_none());
    }
 }
