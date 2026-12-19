@@ -770,6 +770,7 @@ add_executable(prodigy_brain_elastic_address_operations_unit ${CMAKE_CURRENT_SOU
 add_executable(prodigy_command_capture_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_command_capture_unit.cpp)
 add_executable(prodigy_mothership_pricing_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_pricing_unit.cpp ${PRODIGY_VIRTUAL_DATACENTER_PROVIDER_HEADER} ${PRODIGY_LOCAL_VM_BOUNDARY_HEADER} ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_provider_rack_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_provider_rack_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
+add_executable(prodigy_provider_inventory_safety_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_provider_inventory_safety_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_provider_elastic_address_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_provider_elastic_address_unit.cpp ${PRODIGY_IAAS_PRICING_PROVIDER_SOURCES})
 add_executable(prodigy_machine_hardware_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_machine_hardware_unit.cpp)
 add_executable(prodigy_machine_fragment_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_machine_fragment_unit.cpp)
@@ -925,6 +926,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_command_capture_unit
    prodigy_mothership_pricing_unit
    prodigy_provider_rack_unit
+   prodigy_provider_inventory_safety_unit
    prodigy_provider_elastic_address_unit
    prodigy_machine_hardware_unit
    prodigy_machine_fragment_unit
@@ -1273,6 +1275,7 @@ target_compile_options(prodigy_mothership_pricing_unit PUBLIC -O0 -fno-lto)
 target_compile_options(${PRODIGY_PLAN_ADMISSION_TARGET} PRIVATE -O0 -fno-lto)
 target_compile_options(prodigy_mothership_provider_capture_unit PRIVATE -O0 -fno-lto)
 target_compile_options(prodigy_provider_rack_unit PUBLIC -O0 -fno-lto)
+target_compile_options(prodigy_provider_inventory_safety_unit PUBLIC -O0 -fno-lto)
 target_compile_options(prodigy_provider_elastic_address_unit PUBLIC -O0 -fno-lto)
 target_compile_options(prodigy_machine_hardware_unit PUBLIC -O2)
 target_compile_options(prodigy_machine_fragment_unit PUBLIC -O2)
@@ -1327,6 +1330,7 @@ target_link_options(prodigy_mothership_pricing_unit PRIVATE -fno-lto)
 target_link_options(${PRODIGY_PLAN_ADMISSION_TARGET} PRIVATE -fno-lto)
 target_link_options(prodigy_mothership_provider_capture_unit PRIVATE -fno-lto)
 target_link_options(prodigy_provider_rack_unit PRIVATE -fno-lto)
+target_link_options(prodigy_provider_inventory_safety_unit PRIVATE -fno-lto)
 target_link_options(prodigy_provider_elastic_address_unit PRIVATE -fno-lto)
 
 # -g adds BTF information, which we need to access the maps
@@ -3083,6 +3087,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_provider_rack_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_provider_rack_unit
+   )
+
+   add_test(
+      NAME prodigy_provider_inventory_safety_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_provider_inventory_safety_unit
    )
 
    add_test(

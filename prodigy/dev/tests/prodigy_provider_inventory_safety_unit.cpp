@@ -1,0 +1,299 @@
+// Provider client regressions found by the pre-release audit: inventory
+// scoping, pagination, purchase settlement and destroy idempotence. Every
+// provider here runs against scripted HTTP and delay fakes; no test reaches a
+// real provider API.
+#include <string_view>
+#include <networking/includes.h>
+#include <services/debug.h>
+#include <services/base64.h>
+#include <prodigy/iaas/aws/aws.h>
+#include <prodigy/iaas/gcp/gcp.h>
+#include <prodigy/iaas/azure/azure.h>
+#include <prodigy/iaas/vultr/vultr.h>
+
+#include <cstdio>
+#include <cstring>
+#include <simdjson.h>
+
+class TestSuite {
+public:
+
+  int failed = 0;
+
+  // Returns the condition so a scenario stops feeding scripted replies once
+  // the provider diverged from the expected request sequence.
+  bool expect(bool condition, const char *name)
+  {
+    if (condition)
+    {
+      std::fprintf(stdout, "PASS: %s\n", name);
+    }
+    else
+    {
+      std::fprintf(stderr, "FAIL: %s\n", name);
+      failed += 1;
+    }
+    std::fflush(stdout);
+    return condition;
+  }
+};
+
+static bool stringContains(const String& haystack, const char *needle)
+{
+  std::string_view haystackView(reinterpret_cast<const char *>(haystack.data()), size_t(haystack.size()));
+  return needle != nullptr && haystackView.find(needle) != std::string_view::npos;
+}
+
+// Completes outstanding requests oldest first, so batch submissions work.
+class ScriptedHttp
+{
+public:
+
+  struct Pending {
+    MultiCurlClient::Ticket ticket = {};
+    MultiCurlClient::Callback callback = {};
+  };
+
+  uint64_t nextTicket = 0;
+  Vector<Pending> pending = {};
+  Vector<MultiCurlClient::Request> requests = {};
+
+  static MultiCurlClient::Ticket submit(void *context,
+                                        MultiCurlClient::Request&& request,
+                                        MultiCurlClient::Callback callback)
+  {
+    ScriptedHttp& client = *static_cast<ScriptedHttp *>(context);
+    MultiCurlClient::Ticket ticket = {++client.nextTicket, 1};
+    client.pending.push_back({ticket, callback});
+    client.requests.push_back(std::move(request));
+    return ticket;
+  }
+
+  static bool cancel(void *context, MultiCurlClient::Ticket ticket)
+  {
+    ScriptedHttp& client = *static_cast<ScriptedHttp *>(context);
+    for (uint64_t index = 0; index < client.pending.size(); ++index)
+    {
+      if (client.pending[index].ticket.identifier == ticket.identifier)
+      {
+        client.pending.erase(client.pending.begin() + index);
+        break;
+      }
+    }
+    return true;
+  }
+
+  ProdigyHostHttpSubmission submission(void)
+  {
+    return {this, submit, cancel};
+  }
+
+  bool complete(MultiCurlClient::Status status, long statusCode, const String& body = {})
+  {
+    if (pending.empty()) return false;
+    Pending next = pending[0];
+    pending.erase(pending.begin());
+    MultiCurlClient::Result result = {};
+    result.status = status;
+    result.statusCode = statusCode;
+    result.body = body;
+    next.callback.function(next.callback.context, next.ticket, std::move(result));
+    return true;
+  }
+
+  bool ok(const String& body, long statusCode = 200)
+  {
+    return complete(MultiCurlClient::Status::success, statusCode, body);
+  }
+
+  const MultiCurlClient::Request& last(void) const
+  {
+    return requests[requests.size() - 1];
+  }
+
+  uint32_t count(MultiCurlClient::Method method) const
+  {
+    uint32_t total = 0;
+    for (const auto& request : requests)
+      if (request.method == method) total += 1;
+    return total;
+  }
+};
+
+class ScriptedDelay
+{
+public:
+
+  TimeoutPacket *pending = nullptr;
+  uint32_t scheduled = 0;
+
+  static void queue(void *context, TimeoutPacket *packet)
+  {
+    auto& owner = *static_cast<ScriptedDelay *>(context);
+    owner.pending = packet;
+    owner.scheduled += 1;
+  }
+
+  static void cancel(void *context, TimeoutPacket *packet)
+  {
+    auto& owner = *static_cast<ScriptedDelay *>(context);
+    if (owner.pending == packet) owner.pending = nullptr;
+  }
+
+  ProdigyHostDelayOperation::Submission submission(void)
+  {
+    return {this, queue, cancel};
+  }
+
+  bool complete(void)
+  {
+    if (pending == nullptr) return false;
+    TimeoutPacket *packet = pending;
+    pending = nullptr;
+    packet->dispatcher->dispatchTimeout(packet);
+    return true;
+  }
+};
+
+class CountingProgressSink final : public BrainIaaSMachineProvisioningProgressSink {
+public:
+
+  Vector<String> provisioned = {};
+
+  void reportMachineProvisioned(const Machine& machine) override
+  {
+    provisioned.push_back(machine.cloudID);
+  }
+
+  void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>&) override
+  {}
+};
+
+// ---------------------------------------------------------------- Vultr
+
+static void configureVultr(VultrBrainIaaS& provider, ScriptedHttp& http, ScriptedDelay *delay = nullptr)
+{
+  ProdigyProviderServices services = {};
+  services.http = http.submission();
+  if (delay != nullptr) services.delay = delay->submission();
+  services.operationDeadline = MultiCurlClient::Clock::now() + std::chrono::minutes(30);
+  provider.configureProviderServices(services);
+  ProdigyRuntimeEnvironmentConfig runtime = {};
+  runtime.kind = ProdigyEnvironmentKind::vultr;
+  runtime.providerCredentialMaterial.assign("unit-test-vultr-credential"_ctv);
+  runtime.providerScope = "ewr"_ctv;
+  provider.configureRuntimeEnvironment(runtime);
+}
+
+static const char *vultrScopedVPCPage = R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}]})json";
+
+static void testVultrPagination(TestSuite& suite)
+{
+  // Cluster destroy must find tagged machines past the first page.
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    http.ok(R"json({"instances":[{"id":"vm-1","label":"a","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"links":{"next":"page-two"}}})json"_ctv);
+    if (suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 2 &&
+                         http.last().method == MultiCurlClient::Method::get &&
+                         stringContains(http.last().url, "/instances?") && stringContains(http.last().url, "cursor=page-two"),
+                     "vultr_cluster_destroy_reads_second_machine_page"))
+    {
+      http.ok(R"json({"instances":[{"id":"vm-2","label":"b","tags":["prodigy","prodigy-cluster-0x1234"]}]})json"_ctv);
+      http.ok(R"json({"bare_metals":[]})json"_ctv);
+      suite.expect(destroyed == 2 && http.count(MultiCurlClient::Method::delete_) == 2,
+                   "vultr_cluster_destroy_deletes_machines_from_every_page");
+    }
+    stack.reset();
+  }
+
+  // A tagged machine that survives on page two keeps verification pending.
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    http.ok(R"json({"instances":[{"id":"vm-1","label":"a","tags":["prodigy","prodigy-cluster-0x1234"]}]})json"_ctv);
+    http.ok(R"json({"bare_metals":[]})json"_ctv);
+    // Batch delete of vm-1.
+    http.ok({}, 204);
+    // Verification: first page empty but more pages remain.
+    if (stringContains(http.last().url, "/instances?"))
+      http.ok(R"json({"instances":[],"meta":{"links":{"next":"later"}}})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() && stringContains(http.last().url, "cursor=later"),
+                 "vultr_cluster_destroy_verification_reads_every_page");
+    stack.reset();
+  }
+
+  // The managed VPC may sit on a later page: never create a duplicate.
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    http.ok(R"json({"vpcs":[{"id":"other","region":"ewr","description":"unrelated"}],"meta":{"links":{"next":"vpc-two"}}})json"_ctv);
+    if (suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 2 &&
+                         http.last().method == MultiCurlClient::Method::get &&
+                         stringContains(http.last().url, "/vpcs?") && stringContains(http.last().url, "cursor=vpc-two"),
+                     "vultr_managed_vpc_lookup_reads_second_page_before_create"))
+    {
+      http.ok(String(vultrScopedVPCPage));
+      suite.expect(stack.hasSuspendedCoroutines() && http.requests.size() == 3 &&
+                       http.last().method == MultiCurlClient::Method::get &&
+                       stringContains(http.last().url, "/bare-metals?"),
+                   "vultr_managed_vpc_found_on_later_page_is_reused");
+    }
+    stack.reset();
+  }
+
+  // Boot blocks for a destroyed VM may sit on a later page.
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    http.ok(R"json({"instances":[{"id":"vm-1","label":"node-a","tags":["prodigy","prodigy-cluster-0x1234"]}]})json"_ctv);
+    http.ok(R"json({"bare_metals":[]})json"_ctv);
+    http.ok({}, 204);
+    http.ok(R"json({"instances":[]})json"_ctv);
+    http.ok(R"json({"bare_metals":[]})json"_ctv);
+    if (suite.expect(stack.hasSuspendedCoroutines() && stringContains(http.last().url, "/blocks?"),
+                     "vultr_cluster_destroy_lists_boot_blocks"))
+    {
+      http.ok(R"json({"blocks":[],"meta":{"links":{"next":"blocks-two"}}})json"_ctv);
+      suite.expect(stack.hasSuspendedCoroutines() && stringContains(http.last().url, "/blocks?") &&
+                       stringContains(http.last().url, "cursor=blocks-two"),
+                   "vultr_boot_block_cleanup_reads_second_page");
+    }
+    stack.reset();
+  }
+}
+
+
+int main(void)
+{
+  TestSuite suite;
+  testVultrPagination(suite);
+  std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
+  return suite.failed == 0 ? 0 : 1;
+}

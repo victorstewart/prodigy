@@ -1608,6 +1608,60 @@ private:
     co_return VultrHttpTransport::succeeded(result);
   }
 
+  // Visits every page of one Vultr list endpoint in order. A failed or
+  // unparsable page, a repeated cursor or the page limit fails the whole scan,
+  // so no caller acts on a truncated inventory. visit(doc) returns false to
+  // stop with its own error.
+  template <typename Visitor>
+  ProdigyHostTask<bool> visitListPages(CoroutineStack *coro,
+                                       const String& resource,
+                                       const String& listFailure,
+                                       const String& parseFailure,
+                                       Visitor& visit,
+                                       String& error)
+  {
+    VultrHttpTransport client = transport();
+    String cursor = {};
+    bytell_hash_set<String> cursors = {};
+    for (uint32_t page = 0; page < 10'000; ++page)
+    {
+      String url = {};
+      url.snprintf<"https://api.vultr.com/v2/{}?per_page=200"_ctv>(resource);
+      if (!cursor.empty())
+      {
+        url.append("&cursor="_ctv);
+        if (!vultrAppendURLEncodedQueryValue(url, cursor, &error)) co_return false;
+      }
+      MultiCurlClient::Result response = co_await client.send(
+          coro, client.request(MultiCurlClient::Method::get, url, nullptr,
+                               VultrHttpTransport::getTimeout));
+      if (!VultrHttpTransport::succeeded(response))
+      {
+        error.assign(listFailure);
+        co_return false;
+      }
+      simdjson::dom::parser parser;
+      simdjson::dom::element doc = {};
+      if (parser.parse(response.body.c_str(), response.body.size()).get(doc))
+      {
+        error.assign(parseFailure);
+        co_return false;
+      }
+      if (!visit(doc)) co_return false;
+      String nextCursor = {};
+      (void)vultrExtractPaginationNextCursor(doc, nextCursor);
+      if (nextCursor.empty()) co_return true;
+      if (nextCursor.equals(cursor) || !cursors.insert(nextCursor).second)
+      {
+        error.snprintf<"{} pagination did not advance"_ctv>(listFailure);
+        co_return false;
+      }
+      cursor = std::move(nextCursor);
+    }
+    error.snprintf<"{} pagination limit exceeded"_ctv>(listFailure);
+    co_return false;
+  }
+
   ProdigyHostTask<bool> findMachineIDByLabelAcrossInventory(
       CoroutineStack *coro,
       MachineConfig::MachineKind kind,
@@ -1751,18 +1805,10 @@ private:
     std::string_view wantedRegion(reinterpret_cast<const char *>(region.data()), size_t(region.size()));
     std::string_view wantedDescription(reinterpret_cast<const char *>(description.data()), size_t(description.size()));
 
-    auto extractExistingVPC = [&](const String& response) -> bool {
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc = {};
-      String padded = {};
-      padded.assign(response);
-      padded.need(simdjson::SIMDJSON_PADDING);
-      if (parser.parse(padded.c_str(), padded.size()).get(doc))
-      {
-        error.assign("vultr vpc list parse failed"_ctv);
-        return false;
-      }
-
+    // A match may sit on any page. Creating after a partial scan would make a
+    // duplicate VPC, so the whole inventory is read before deciding.
+    uint32_t matches = 0;
+    auto extractExistingVPC = [&](simdjson::dom::element doc) -> bool {
       simdjson::dom::array vpcs = {};
       if (doc["vpcs"].get(vpcs) != simdjson::SUCCESS)
       {
@@ -1770,7 +1816,6 @@ private:
         return false;
       }
 
-      uint32_t matches = 0;
       for (auto vpc : vpcs)
       {
         std::string_view vpcRegion = {};
@@ -1819,17 +1864,8 @@ private:
     };
 
     VultrHttpTransport client = transport();
-    const String listURL = "https://api.vultr.com/v2/vpcs?per_page=200"_ctv;
-    MultiCurlClient::Result listResult = co_await client.send(
-        coro, client.request(MultiCurlClient::Method::get, listURL, nullptr,
-                             VultrHttpTransport::getTimeout));
-    if (VultrHttpTransport::succeeded(listResult) == false)
-    {
-      error.assign("vultr vpc list failed"_ctv);
-      co_return false;
-    }
-
-    if (extractExistingVPC(listResult.body) == false)
+    if (co_await visitListPages(coro, "vpcs"_ctv, "vultr vpc list failed"_ctv,
+                                "vultr vpc list parse failed"_ctv, extractExistingVPC, error) == false)
     {
       co_return false;
     }
@@ -2422,20 +2458,11 @@ private:
       co_return true;
     }
 
-    auto collectMatchingBlocks = [&](const String& response,
-                                     Vector<String>& deletableBlockIDs,
-                                     bool& hasAttachedBlocks) -> bool {
-      deletableBlockIDs.clear();
-      hasAttachedBlocks = false;
-
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc = {};
-      if (parser.parse(reinterpret_cast<const char *>(response.data()), response.size()).get(doc))
-      {
-        error.assign("vultr block list parse failed"_ctv);
-        return false;
-      }
-
+    // Accumulates across every page: a boot block on a later page must still
+    // be deleted, and an attached one anywhere must still be waited for.
+    Vector<String> deletableBlockIDs = {};
+    bool hasAttachedBlocks = false;
+    auto collectMatchingBlocks = [&](simdjson::dom::element doc) -> bool {
       simdjson::dom::array blocks = {};
       if (doc["blocks"].get(blocks) != simdjson::SUCCESS)
       {
@@ -2479,23 +2506,17 @@ private:
     };
 
     VultrHttpTransport client = transport();
-    const String blocksURL = "https://api.vultr.com/v2/blocks?per_page=200"_ctv;
     for (uint32_t attempt = 0; attempt < 30; ++attempt)
     {
-      MultiCurlClient::Result listResult = co_await client.send(
-          coro, client.request(MultiCurlClient::Method::get, blocksURL, nullptr,
-                               VultrHttpTransport::getTimeout));
-      if (VultrHttpTransport::succeeded(listResult) == false)
-      {
-        error.assign("vultr block list failed"_ctv);
-        co_return false;
-      }
-      Vector<String> blockIDs = {};
-      bool hasAttachedBlocks = false;
-      if (collectMatchingBlocks(listResult.body, blockIDs, hasAttachedBlocks) == false)
+      deletableBlockIDs.clear();
+      hasAttachedBlocks = false;
+      if (co_await visitListPages(coro, "blocks"_ctv, "vultr block list failed"_ctv,
+                                  "vultr block list parse failed"_ctv, collectMatchingBlocks, error) == false)
       {
         co_return false;
       }
+      Vector<String> blockIDs = std::move(deletableBlockIDs);
+      deletableBlockIDs = {};
 
       if (hasAttachedBlocks == false && blockIDs.empty())
       {
@@ -3403,46 +3424,33 @@ private:
     {
       labels->clear();
     }
-    String url;
-    url.snprintf<"https://api.vultr.com/v2/{}?per_page=200"_ctv>(String(resourcePath(kind)));
-    VultrHttpTransport client = transport();
-    MultiCurlClient::Result response = co_await client.send(
-        coro, client.request(MultiCurlClient::Method::get, url, nullptr,
-                             VultrHttpTransport::getTimeout));
-    if (VultrHttpTransport::succeeded(response) == false)
-    {
-      error.assign("vultr list machines failed"_ctv);
-      co_return false;
-    }
-
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    if (parser.parse(response.body.c_str(), response.body.size()).get(doc))
-    {
-      error.assign("vultr machine list json parse failed"_ctv);
-      co_return false;
-    }
-    for (auto machine : getMachineArray(doc, kind))
-    {
-      if (hasTag(machine, "prodigy"_ctv) == false || hasTag(machine, clusterTag) == false)
+    // Cluster destroy reports success only after this list is empty, so it
+    // must cover every page, not the first 200 machines.
+    auto collect = [&](simdjson::dom::element doc) -> bool {
+      for (auto machine : getMachineArray(doc, kind))
       {
-        continue;
-      }
-      String cloudID;
-      if (prodigyJSONString(machine["id"], cloudID) == simdjson::SUCCESS && cloudID.empty() == false)
-      {
-        cloudIDs.push_back(cloudID);
-      }
-      if (labels)
-      {
-        String label;
-        if (vultrExtractResourceLabel(machine, label))
+        if (hasTag(machine, "prodigy"_ctv) == false || hasTag(machine, clusterTag) == false)
         {
-          labels->push_back(std::move(label));
+          continue;
+        }
+        String cloudID;
+        if (prodigyJSONString(machine["id"], cloudID) == simdjson::SUCCESS && cloudID.empty() == false)
+        {
+          cloudIDs.push_back(cloudID);
+        }
+        if (labels)
+        {
+          String label;
+          if (vultrExtractResourceLabel(machine, label))
+          {
+            labels->push_back(std::move(label));
+          }
         }
       }
-    }
-    co_return true;
+      return true;
+    };
+    co_return co_await visitListPages(coro, String(resourcePath(kind)), "vultr list machines failed"_ctv,
+                                      "vultr machine list json parse failed"_ctv, collect, error);
   }
 
   ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro,
