@@ -6426,3 +6426,88 @@ fn copy_and_workdir_resolve_inherited_absolute_symlinks_inside_the_workspace() {
         format!("{}\n", host_run.join("work").display())
     );
 }
+
+fn build_published_base(project: &Path, file: &Path, output: &Path, context: &str, name: &str) {
+    let binary = env!("CARGO_BIN_EXE_discombobulator");
+    let build = Command::new(binary)
+        .current_dir(project)
+        .args([
+            "build",
+            "--file",
+            file.to_str().unwrap(),
+            "--context",
+            context,
+            "--output",
+            output.to_str().unwrap(),
+            "--kind",
+            "base",
+            "--publish-base",
+            name,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+}
+
+#[test]
+fn republished_local_base_replaces_the_named_tag() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let source_dir = project.join("srcctx");
+    fs::create_dir_all(&source_dir).unwrap();
+    let base_file = project.join("Base.DiscombobuFile");
+    fs::write(
+        &base_file,
+        "FROM scratch for x86_64\nCOPY {src} ./message.txt /app/message.txt\n",
+    )
+    .unwrap();
+    let context = format!("src={}", source_dir.display());
+
+    fs::write(source_dir.join("message.txt"), "one\n").unwrap();
+    build_published_base(
+        project,
+        &base_file,
+        &project.join("base-one.blob.zst"),
+        &context,
+        "message-base:latest",
+    );
+    fs::write(source_dir.join("message.txt"), "two\n").unwrap();
+    build_published_base(
+        project,
+        &base_file,
+        &project.join("base-two.blob.zst"),
+        &context,
+        "message-base:latest",
+    );
+    // An unnamed rebuild of the same content must not erase the name.
+    build_blob_with_contexts(
+        project,
+        &base_file,
+        &project.join("base-unnamed.blob.zst"),
+        "base",
+        &[context.clone()],
+    );
+
+    let follow_file = project.join("Follow.DiscombobuFile");
+    fs::write(&follow_file, "FROM message-base:latest for x86_64\n").unwrap();
+    let follow_blob = project.join("follow.blob.zst");
+    build_blob(project, &follow_file, &follow_blob, "base");
+    let mounted = MountedBlob::receive(&follow_blob);
+    assert_eq!(
+        fs::read_to_string(mounted.artifact_root().join("app/message.txt")).unwrap(),
+        "two\n"
+    );
+
+    let named_rows: i64 = open_registry(project)
+        .query_row(
+            "SELECT COUNT(*) FROM artifacts WHERE kind='base' AND name='message-base' AND tag='latest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(named_rows, 1);
+}

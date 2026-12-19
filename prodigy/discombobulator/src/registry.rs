@@ -224,14 +224,25 @@ impl Registry {
 
     pub fn upsert_artifact(&self, record: &ArtifactRecord) -> Result<()> {
         let now = epoch_seconds();
-        self.connection.execute(
+        let transaction = self.connection.unchecked_transaction()?;
+        // A name:tag names one artifact.  Republishing it moves the name to
+        // the new digest; the previous row stays as an unnamed artifact.
+        if let (Some(name), Some(tag)) = (&record.name, &record.tag) {
+            transaction.execute(
+                "UPDATE artifacts SET name=NULL, tag=NULL
+                 WHERE kind=?1 AND arch=?2 AND name=?3 AND tag=?4 AND digest<>?5",
+                params![record.kind, record.arch, name, tag, record.digest],
+            )?;
+        }
+        // An unnamed rebuild of a published digest must not erase its name.
+        transaction.execute(
          "INSERT INTO artifacts (kind, arch, name, tag, digest, path, size_bytes, created_at, updated_at, last_used_at)
           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
           ON CONFLICT(digest) DO UPDATE SET
              kind=excluded.kind,
              arch=excluded.arch,
-             name=excluded.name,
-             tag=excluded.tag,
+             name=CASE WHEN excluded.name IS NULL THEN artifacts.name ELSE excluded.name END,
+             tag=CASE WHEN excluded.name IS NULL THEN artifacts.tag ELSE excluded.tag END,
              path=excluded.path,
              size_bytes=excluded.size_bytes,
              updated_at=excluded.updated_at,
@@ -247,6 +258,7 @@ impl Registry {
             now
          ],
       )?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -260,7 +272,9 @@ impl Registry {
             .query_row(
                 "SELECT kind, arch, name, tag, digest, path, size_bytes
                  FROM artifacts
-                 WHERE kind='base' AND name=?1 AND tag=?2 AND arch=?3",
+                 WHERE kind='base' AND name=?1 AND tag=?2 AND arch=?3
+                 ORDER BY updated_at DESC, rowid DESC
+                 LIMIT 1",
                 params![name, tag, arch],
                 |row| {
                     Ok(ArtifactRecord {
