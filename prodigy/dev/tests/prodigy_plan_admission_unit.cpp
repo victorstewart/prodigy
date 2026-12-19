@@ -589,6 +589,29 @@ static void testDeploymentReleaseDigests(TestSuite& suite, Mothership& mothershi
                    !changedArtifact.artifactSHA256.equals(first.artifactSHA256),
                "release_digest_changes_with_the_artifact");
 
+  // The artifact is admitted from the very bytes sent: a blob rewritten after
+  // its version was reserved is refused, and nothing of it is left queued.
+  {
+    const std::string header(reinterpret_cast<const char *>(prodigyDiscombobulatorBlobHeaderText().data()),
+                             prodigyDiscombobulatorBlobHeaderText().size());
+    String swapped = writeArtifact("release-swapped.blob", (header + "reserved payload").c_str());
+    DeploymentVersionReserveRequest reservedFor = {};
+    const bool reserved = reserve(plan, swapped, reservedFor);
+    String rewritten = writeArtifact("release-swapped.blob", (header + "different payload").c_str());
+    String wBuffer = {};
+    wBuffer.assign("queued"_ctv);
+    String failure = {};
+    const bool admitted = mothershipAppendDeploymentArtifact(wBuffer, rewritten, 64, reservedFor.artifactSHA256, failure);
+    suite.expect(reserved && !admitted && wBuffer.equals("queued"_ctv) && failureContains(failure, "changed after its version was reserved"),
+                 "deploy_refuses_an_artifact_rewritten_after_its_version_was_reserved");
+    String headerless = writeArtifact("release-headerless.blob", "no contract header");
+    failure.clear();
+    suite.expect(!mothershipAppendDeploymentArtifact(wBuffer, headerless, 64, String(), failure) && wBuffer.equals("queued"_ctv),
+                 "deploy_refuses_the_sent_bytes_of_an_artifact_without_the_contract_header");
+    ::unlink(rewritten.c_str());
+    ::unlink(headerless.c_str());
+  }
+
   ::unlink(artifactA.c_str());
   ::unlink(artifactB.c_str());
 }

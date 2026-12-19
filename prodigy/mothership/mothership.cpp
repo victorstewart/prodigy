@@ -135,6 +135,102 @@ static bool mothershipValidateDiscombobulatorContainerBlobContract(
   return prodigyValidateDiscombobulatorContainerBlobHeader(containerPath, failureReport);
 }
 
+// Appends a deployment artifact to wBuffer in Message::appendFile's framing,
+// reading the blob once through one descriptor, and admits only the bytes
+// actually appended: the contract header, the wire limit and, when the
+// release's version was reserved for a digest, that digest. A blob rewritten
+// after its version was reserved is never sent under that version. On
+// failure wBuffer is restored.
+template <typename Buffer>
+static bool mothershipAppendDeploymentArtifact(Buffer& wBuffer, const String& containerPath, uint64_t companionBytes,
+                                               const String& reservedSHA256, String& failure)
+{
+  failure.clear();
+  String pathText = {};
+  pathText.assign(containerPath);
+  const int fd = ::open(pathText.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0)
+  {
+    failure.snprintf<"failed to open container blob {} errno={itoa}"_ctv>(containerPath, uint64_t(errno));
+    return false;
+  }
+  struct stat status = {};
+  if (::fstat(fd, &status) != 0 || S_ISREG(status.st_mode) == false)
+  {
+    ::close(fd);
+    failure.snprintf<"container blob {} is not a regular file"_ctv>(containerPath);
+    return false;
+  }
+  const uint64_t size = uint64_t(status.st_size);
+  if (ProdigyWire::containerArtifactFitsWire(size, companionBytes, &failure) == false)
+  {
+    ::close(fd);
+    return false;
+  }
+
+  const uint64_t rollback = wBuffer.size();
+  auto reject = [&](void) -> bool {
+    ::close(fd);
+    wBuffer.resize(rollback);
+    return false;
+  };
+  uint32_t frameSize = uint32_t(size);
+  wBuffer.template alignedAppend<Alignment::four>((uint8_t *)&frameSize, sizeof(uint32_t));
+  wBuffer.template alignTail<Alignment::eight>();
+  const uint64_t start = wBuffer.size();
+  if (wBuffer.need(size) == false)
+  {
+    failure.assign("container blob does not fit in memory"_ctv);
+    return reject();
+  }
+  uint64_t got = 0;
+  while (got < size)
+  {
+    const ssize_t count = ::read(fd, wBuffer.data() + start + got, size_t(size - got));
+    if (count < 0 && errno == EINTR) continue;
+    if (count <= 0) break;
+    got += uint64_t(count);
+  }
+  uint8_t extra = 0;
+  ssize_t trailing = 0;
+  do
+  {
+    trailing = got == size ? ::read(fd, &extra, 1) : 0;
+  } while (trailing < 0 && errno == EINTR);
+  if (got != size || trailing != 0)
+  {
+    failure.snprintf<"container blob {} changed size while it was read"_ctv>(containerPath);
+    return reject();
+  }
+  wBuffer.advance(size);
+  const uint8_t *bytes = wBuffer.data() + start;
+
+  String header = {};
+  const String expectedHeader = prodigyDiscombobulatorBlobHeaderText();
+  header.assign(bytes, std::min<uint64_t>(size, expectedHeader.size()));
+  String contractFailure = {};
+  if (prodigyValidateDiscombobulatorBlobHeaderText(header, &contractFailure) == false)
+  {
+    failure.snprintf<"container artifact rejected: {}"_ctv>(contractFailure);
+    return reject();
+  }
+  if (reservedSHA256.size() > 0)
+  {
+    String digest = {};
+    if (prodigyComputeSHA256Hex(bytes, size, digest, &failure) == false)
+    {
+      return reject();
+    }
+    if (digest.equals(reservedSHA256) == false)
+    {
+      failure.snprintf<"container artifact rejected: {} changed after its version was reserved for sha256 {}"_ctv>(containerPath, reservedSHA256);
+      return reject();
+    }
+  }
+  ::close(fd);
+  return true;
+}
+
 static bool parseBoolArg(const char *text, bool& value)
 {
   if (text == nullptr)
@@ -22437,7 +22533,8 @@ LOCAL_RUNTIME
                                    bool returnAfterInitialSpinOkay,
                                    bool emitCLIOutput,
                                    DeploymentDispatchResult& result,
-                                   int64_t outcomeWaitMs)
+                                   int64_t outcomeWaitMs,
+                                   const String& reservedArtifactSHA256 = {})
   {
     const bool debugDeploy = (std::getenv("PRODIGY_MOTHERSHIP_DEBUG_DEPLOY") != nullptr);
     auto debugLog = [debugDeploy](const char *stage) -> void {
@@ -22526,7 +22623,13 @@ LOCAL_RUNTIME
     Message::append(socket.wBuffer, plan.config.applicationID);
     Message::appendValue(socket.wBuffer, serializedPlan);
     debugLog("spin_plan_serialized");
-    Message::appendFile(socket.wBuffer, containerPath);
+    if (mothershipAppendDeploymentArtifact(socket.wBuffer, containerPath, serializedPlan.size() + sizeof(plan.config.applicationID),
+                                           reservedArtifactSHA256, result.failure) == false)
+    {
+      socket.wBuffer.resize(spinHeaderOffset);
+      if (emitCLIOutput) basics_log("%s\n", result.failure.c_str());
+      return false;
+    }
     debugLog("spin_blob_appended");
     Message::finish(socket.wBuffer, spinHeaderOffset);
     if (socket.send() == false)
@@ -22813,9 +22916,10 @@ LOCAL_RUNTIME
   // replicating nor a master failover can hand the same ID to another
   // release.
   bool reserveDeploymentPlanVersionID(DeploymentPlan& plan, const String& artifactPath,
-                                      bool& createdVersion, String& failure)
+                                      bool& createdVersion, String& failure, String *reservedArtifactSHA256 = nullptr)
   {
     createdVersion = false;
+    if (reservedArtifactSHA256) reservedArtifactSHA256->clear();
     DeploymentVersionReserveRequest request = {};
     request.applicationID = plan.config.applicationID;
     uint64_t ignoredArtifactBytes = 0;
@@ -22840,6 +22944,7 @@ LOCAL_RUNTIME
     if (mothershipAcceptDeploymentVersionReservation(request, response, plan.config.versionID, failure) == false)
       return false;
     createdVersion = response.created;
+    if (reservedArtifactSHA256) reservedArtifactSHA256->assign(request.artifactSHA256);
     return true;
   }
 
@@ -22875,10 +22980,12 @@ LOCAL_RUNTIME
                              bool& returnAfterInitialSpinOkay,
                              String& deploymentFailure,
                              bool reserveVersion = true,
-                             bool *createdVersion = nullptr)
+                             bool *createdVersion = nullptr,
+                             String *reservedArtifactSHA256 = nullptr)
   {
     deploymentFailure.clear();
     if (createdVersion) *createdVersion = false;
+    if (reservedArtifactSHA256) reservedArtifactSHA256->clear();
     preparedPlan = {};
     preparedArtifactPath.clear();
     returnAfterInitialSpinOkay = false;
@@ -25656,7 +25763,7 @@ LOCAL_RUNTIME
     if (reserveVersion)
     {
       bool created = false;
-      if (reserveDeploymentPlanVersionID(plan, containerPath, created, deploymentFailure) == false)
+      if (reserveDeploymentPlanVersionID(plan, containerPath, created, deploymentFailure, reservedArtifactSHA256) == false)
       {
         if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
         return false;
@@ -25685,8 +25792,9 @@ LOCAL_RUNTIME
     String failure = {};
     bool returnAfterInitialSpinOkay = false;
     bool createdVersion = false;
+    String reservedArtifactSHA256 = {};
     if (prepareDeploymentPlan(argv[0], argv[1], argv[2], plan, containerPath, returnAfterInitialSpinOkay, failure,
-                              true, &createdVersion) == false)
+                              true, &createdVersion, &reservedArtifactSHA256) == false)
     {
       if (failure.size() > 0) basics_log("deploy failed: %s\n", failure.c_str());
       exit(EXIT_FAILURE);
@@ -25698,7 +25806,7 @@ LOCAL_RUNTIME
 
     DeploymentDispatchResult dispatch = {};
     if (dispatchValidatedDeployment(plan, containerPath, returnAfterInitialSpinOkay, true, dispatch,
-                                    int64_t(waitSeconds) * 1000) == false)
+                                    int64_t(waitSeconds) * 1000, reservedArtifactSHA256) == false)
     {
       // The ID was reserved for exactly this artifact and plan, so Brain
       // holding it means this release is already admitted.
