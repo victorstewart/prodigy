@@ -26295,7 +26295,9 @@ public:
     recoverPersistenceWriterAfterFailure();
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
-      if (!pendingProvisioningAcknowledgements.empty()) retryMasterAuthorityRuntimeStatePersistence();
+      // Without peer heartbeats this tick is the only retry owner of a
+      // failed authority commit, whether or not acknowledgements wait on it.
+      retryMasterAuthorityRuntimeStatePersistence();
       return false;
     }
     return true;

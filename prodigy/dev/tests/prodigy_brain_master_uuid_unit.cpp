@@ -8466,6 +8466,25 @@ int main(void)
                  "legacy_authority_durable_master_keeps_authority");
   }
 
+  // Without peer heartbeats the maintenance tick is the only retry owner of a
+  // failed authority commit, with or without pending acknowledgements.
+  {
+    ScopedRing scopedRing = {};
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.nBrains = 1;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.brainPeerHeartbeatIntervalMs = 0;
+    brain.brainPeerHeartbeatTimeoutMs = 0;
+    brain.masterAuthorityRuntimeState.generation = 5;
+    brain.masterAuthorityRuntimeStateDurable = false;
+    const uint32_t before = brain.persistCalls;
+    (void)brain.runBrainMaintenanceTick();
+    suite.expect(brain.persistCalls > before && brain.masterAuthorityRuntimeStateDurable,
+                 "maintenance_without_heartbeats_retries_failed_authority_commit");
+  }
+
   {
     TestBrain brain = {};
     brain.iaas = new NoopBrainIaaS();
