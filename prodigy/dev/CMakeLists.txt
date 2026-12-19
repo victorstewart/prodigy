@@ -774,6 +774,7 @@ add_executable(prodigy_test_cluster_boot_json ${CMAKE_CURRENT_SOURCE_DIR}/tests/
 add_executable(prodigy_bundle_artifact_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bundle_artifact_unit.cpp)
 add_executable(prodigy_dns_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dns_registry_unit.cpp)
 add_executable(prodigy_dns_resolver_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dns_resolver_unit.cpp)
+add_executable(prodigy_dns_provider_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dns_provider_unit.cpp ${PRODIGY_IAAS_AWS_SOURCE})
 add_executable(prodigy_host_http_operation_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_host_http_operation_unit.cpp)
 add_executable(prodigy_host_control_network_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_host_control_network_unit.cpp)
 add_executable(prodigy_host_delay_operation_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_host_delay_operation_unit.cpp)
@@ -924,6 +925,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_bundle_artifact_unit
    prodigy_dns_registry_unit
    prodigy_dns_resolver_unit
+   prodigy_dns_provider_unit
    prodigy_host_http_operation_unit
    prodigy_host_control_network_unit
    prodigy_host_delay_operation_unit
@@ -2882,6 +2884,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_dns_resolver_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_dns_resolver_unit
+   )
+   add_test(
+      NAME prodigy_dns_provider_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_dns_provider_unit
    )
    add_test(
       NAME prodigy_host_http_operation_unit

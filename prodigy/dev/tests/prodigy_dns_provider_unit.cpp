@@ -1,0 +1,170 @@
+// DNS provider back ends against recorded responses. The recording providers
+// answer every request synchronously, so no operation suspends and no ring is
+// needed.
+#include <prodigy/dns.providers.h>
+
+#include <cstdio>
+#include <string_view>
+
+class TestSuite
+{
+public:
+
+   int failed = 0;
+
+   void expect(bool condition, const char *name)
+   {
+      basics_log("%s: %s\n", condition ? "PASS" : "FAIL", name);
+      if (condition == false)
+      {
+         std::fprintf(stderr, "FAIL: %s\n", name);
+      }
+      failed += condition ? 0 : 1;
+   }
+};
+
+static bool contains(const String& haystack, const char *needle)
+{
+   std::string_view view(reinterpret_cast<const char *>(haystack.data()), size_t(haystack.size()));
+   return view.find(needle) != std::string_view::npos;
+}
+
+class CapturedRequest
+{
+public:
+
+   MultiCurlClient::Method method = MultiCurlClient::Method::get;
+   String url;
+   String body;
+};
+
+template <class Provider>
+class RecordingHTTPProvider final : public Provider
+{
+public:
+
+   Vector<CapturedRequest> requests;
+   Vector<String> responses;
+
+protected:
+
+   ProdigyHostTask<bool> sendHTTP(CoroutineStack *, ProdigyDNSHTTPRequest& request, String& response, long& httpCode, String& failure) override
+   {
+      CapturedRequest captured = {};
+      captured.method = request.method;
+      captured.url = request.url;
+      captured.body = request.body;
+      const uint64_t index = requests.size();
+      requests.push_back(captured);
+      response = index < responses.size() ? responses[index] : String("{}"_ctv);
+      httpCode = 200;
+      failure.clear();
+      co_return true;
+   }
+};
+
+class RecordingRoute53Provider final : public Route53DNSProvider
+{
+public:
+
+   Vector<CapturedRequest> requests;
+   Vector<String> responses;
+
+protected:
+
+   ProdigyHostTask<bool> sendAWS(CoroutineStack *,
+                                 MultiCurlClient::Method method,
+                                 const AwsHttpRequest::Target& target,
+                                 const AwsCredentialMaterial&,
+                                 const String *requestBody,
+                                 String& response,
+                                 long& httpCode,
+                                 String& failure) override
+   {
+      CapturedRequest captured = {};
+      captured.method = method;
+      captured.url = target.path;
+      captured.body = requestBody ? *requestBody : String();
+      const uint64_t index = requests.size();
+      requests.push_back(captured);
+      response = index < responses.size() ? responses[index] : String("<ok/>"_ctv);
+      httpCode = 200;
+      failure.clear();
+      co_return true;
+   }
+};
+
+template <class Operation>
+static bool runSynchronously(Operation&& operation)
+{
+   CoroutineStack coroutine = {};
+   bool complete = false;
+   bool success = false;
+   [&]() -> void {
+      success = co_await operation(&coroutine);
+      complete = true;
+   }();
+   return complete && success;
+}
+
+enum class Op
+{
+   remove,
+   presentTXT,
+   cleanupTXT
+};
+
+template <class Provider>
+static bool run(Provider& provider, Op op, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure)
+{
+   return runSynchronously([&](CoroutineStack *coro) {
+      switch (op)
+      {
+         case Op::remove:
+            return provider.remove(coro, record, credential, failure);
+         case Op::presentTXT:
+            return provider.presentTXT(coro, record, credential, failure);
+         case Op::cleanupTXT:
+            break;
+      }
+      return provider.cleanupTXT(coro, record, credential, failure);
+   });
+}
+
+static ProdigyDNSRecordBinding txtRecord(const char *provider, const char *zone)
+{
+   ProdigyDNSRecordBinding record = {};
+   record.provider.assign(provider);
+   record.zone.assign(zone);
+   record.name = "_acme-challenge.api.example.com."_ctv;
+   record.type = "TXT"_ctv;
+   record.values.push_back("token-1"_ctv);
+   record.ttl = 60;
+   return record;
+}
+
+// Route53 deletes a record set only when the request matches it exactly, TTL
+// included. A last-value cleanup of a set whose TTL differs from the binding's
+// must name the live TTL, or it fails on every retry.
+static void testRoute53DeleteUsesLiveTTL(TestSuite& suite)
+{
+   const ProdigyDNSRecordBinding record = txtRecord("route53", "/hostedzone/Z123");
+   ApiCredential credential = {};
+   credential.material = "AKIA:SECRET"_ctv;
+   String failure;
+
+   RecordingRoute53Provider provider = {};
+   provider.responses.push_back("<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>_acme-challenge.api.example.com.</Name><Type>TXT</Type><TTL>300</TTL><ResourceRecords><ResourceRecord><Value>\"token-1\"</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"_ctv);
+   const bool ok = run(provider, Op::cleanupTXT, record, credential, failure);
+   suite.expect(ok && provider.requests.size() == 2 &&
+                    contains(provider.requests[1].body, "<Action>DELETE</Action>") &&
+                    contains(provider.requests[1].body, "<TTL>300</TTL>"),
+                "dns_provider_route53_txt_delete_names_live_ttl");
+}
+
+int main(void)
+{
+   TestSuite suite;
+   testRoute53DeleteUsesLiveTTL(suite);
+   return suite.failed == 0 ? 0 : 1;
+}

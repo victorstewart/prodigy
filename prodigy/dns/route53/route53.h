@@ -297,6 +297,7 @@ private:
     co_return co_await changeRecordSet(coro,
                                        removing ? "DELETE" : "CREATE",
                                        record,
+                                       record.ttl,
                                        credential,
                                        zone,
                                        region,
@@ -329,7 +330,8 @@ private:
     }
     Vector<String> oldValues = {};
     bool found = false;
-    if (prodigyDNSCollectRoute53RecordValues(response, record, oldValues, found, failure) == false)
+    uint32_t oldTTL = 0;
+    if (prodigyDNSCollectRoute53RecordValues(response, record, oldValues, found, failure, &oldTTL) == false)
     {
       co_return false;
     }
@@ -343,8 +345,10 @@ private:
       }
       if (newValues.size() == 0)
       {
+        // Route53 deletes a record set only when the request matches it
+        // exactly, TTL included, so name the TTL that was read back.
         co_return co_await changeRecordSet(
-            coro, "DELETE", record, credential, zone, region, oldValues, failure);
+            coro, "DELETE", record, oldTTL, credential, zone, region, oldValues, failure);
       }
     }
     else
@@ -359,13 +363,14 @@ private:
       newValues.push_back(quoted);
     }
     co_return co_await changeRecordSet(
-        coro, "UPSERT", record, credential, zone, region, newValues, failure);
+        coro, "UPSERT", record, record.ttl, credential, zone, region, newValues, failure);
   }
 
   ProdigyHostTask<bool> changeRecordSet(
       CoroutineStack *coro,
       const char *action,
       const ProdigyDNSRecordBinding& record,
+      uint32_t ttl,
       const AwsCredentialMaterial& credential,
       const String& zone,
       const String& region,
@@ -387,7 +392,7 @@ private:
     prodigyDNSAppendRoute53XMLText(body, record.name);
     body.append("</Name><Type>"_ctv);
     prodigyDNSAppendRoute53XMLText(body, record.type);
-    body.snprintf_add<"</Type><TTL>{itoa}</TTL><ResourceRecords>"_ctv>(record.ttl);
+    body.snprintf_add<"</Type><TTL>{itoa}</TTL><ResourceRecords>"_ctv>(ttl);
     for (const String& value : values)
     {
       body.append("<ResourceRecord><Value>"_ctv);
