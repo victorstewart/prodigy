@@ -180,6 +180,23 @@ static inline bool vultrVerifiedResourceNotFound(MultiCurlClient::Status status,
   return status == MultiCurlClient::Status::success && statusCode == 404;
 }
 
+// A complete 4xx reply with a Vultr error object is the API refusing a
+// create (validation, plan or region capacity, account limits): no machine
+// exists for that request. 408 and 429 are retryable and prove nothing.
+static inline bool vultrCreateRejected(const MultiCurlClient::Result& result)
+{
+  if (result.status != MultiCurlClient::Status::success || result.statusCode < 400 || result.statusCode >= 500 ||
+      result.statusCode == 408 || result.statusCode == 429)
+  {
+    return false;
+  }
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc = {};
+  std::string_view message = {};
+  return !parser.parse(reinterpret_cast<const char *>(result.body.data()), result.body.size()).get(doc) &&
+         doc.is_object() && !doc["error"].get(message) && !message.empty();
+}
+
 static inline bool vultrManagedVPCDeleteBlockedByLingeringAttachment(
     const MultiCurlClient::Result& result)
 {
@@ -1744,6 +1761,40 @@ private:
     co_return false;
   }
 
+  // Deletes a machine this purchase created and proves it is gone, so a
+  // rolled-back purchase can settle on evidence instead of an unchecked DELETE.
+  ProdigyHostTask<bool> deleteCreatedMachineVerified(CoroutineStack *coro,
+                                                     MachineConfig::MachineKind kind,
+                                                     const String& cloudID)
+  {
+    VultrHttpTransport client = transport();
+    String url;
+    url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(kind)), cloudID);
+    MultiCurlClient::Result response = co_await client.send(
+        coro, client.request(MultiCurlClient::Method::delete_, url));
+    if (!VultrHttpTransport::succeeded(response) &&
+        !vultrVerifiedResourceNotFound(response.status, response.statusCode))
+    {
+      co_return false;
+    }
+    for (uint32_t attempt = 0; attempt < vultrMachineDeleteMaxAttempts; ++attempt)
+    {
+      String detail;
+      MultiCurlClient::Status detailStatus = MultiCurlClient::Status::initializationFailure;
+      long detailStatusCode = 0;
+      if (!co_await fetchMachineDetail(coro, cloudID, kind, detail, &detailStatus, &detailStatusCode))
+      {
+        co_return vultrVerifiedResourceNotFound(detailStatus, detailStatusCode);
+      }
+      if (attempt + 1 < vultrMachineDeleteMaxAttempts &&
+          !co_await client.wait(coro, std::chrono::milliseconds(vultrMachineDeleteRetryMs)))
+      {
+        co_return false;
+      }
+    }
+    co_return false;
+  }
+
   ProdigyHostTask<bool> recoverCreatedMachineIDByLabel(CoroutineStack *coro,
                                                        MachineConfig::MachineKind kind,
                                                        const String& label,
@@ -2913,6 +2964,7 @@ public:
     Vector<PendingMachineProvisioning> pendingMachines;
     Vector<Machine *> readyMachines;
     bool preserveForReview = false;
+    bool createRejected = false;
     auto parseCreateResponse = [&](const String& response, String& createdID, String& parseFailure) -> bool {
       simdjson::dom::parser parser;
       simdjson::dom::element doc = {};
@@ -2942,6 +2994,7 @@ public:
       PendingCreateSubmission& submission = submissions[index];
       String createdID = submission.recoveredID;
       String createFailure;
+      bool rejected = false;
       if (createdID.empty())
       {
         MultiCurlClient::Result result = submission.requestIndex < results.size()
@@ -2953,9 +3006,19 @@ public:
         }
         else
         {
-          createFailure.snprintf<"vultr create failed http={itoa} body={}"_ctv>(
-              uint32_t(result.statusCode), result.body);
+          rejected = vultrCreateRejected(result);
+          createFailure.snprintf<"vultr create {} http={itoa} body={}"_ctv>(
+              rejected ? String("rejected"_ctv) : String("failed"_ctv), uint32_t(result.statusCode), result.body);
         }
+      }
+
+      // A definitive rejection created nothing: there is no identity to
+      // recover or review, only the batch's other creates to roll back.
+      if (rejected)
+      {
+        createRejected = true;
+        if (error.empty()) error = std::move(createFailure);
+        continue;
       }
 
       // A mutable label after an uncertain POST is not an accepted ID.
@@ -3058,10 +3121,25 @@ public:
       for (const auto& pending : pendingMachines) ++claims[pending.createdID];
 
       Vector<String> labels;
+      bool rollbackProven = true;
       for (const PendingMachineProvisioning& pending : pendingMachines)
       {
-        if (claims[pending.createdID] != 1 || reportedIDs.contains(pending.createdID)) continue;
+        if (reportedIDs.contains(pending.createdID)) continue;
+        if (claims[pending.createdID] != 1)
+        {
+          rollbackProven = false;
+          continue;
+        }
         labels.push_back(pending.hostname);
+        if (bound)
+        {
+          // Settlement needs evidence that the machine is gone.
+          if (!co_await deleteCreatedMachineVerified(coro, config.kind, pending.createdID))
+          {
+            rollbackProven = false;
+          }
+          continue;
+        }
         String destroyURL;
         destroyURL.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(
             String(resourcePath(config.kind)), pending.createdID);
@@ -3072,6 +3150,13 @@ public:
       {
         String cleanupFailure;
         (void)(co_await destroyBootBlocksForMachineLabels(coro, labels, cleanupFailure));
+      }
+      // Every request is accounted for: rejected outright, reported to the
+      // Brain, or created and then proven deleted. That outcome is known, so
+      // the durable reservation is released.
+      if (bound && rollbackProven)
+      {
+        call.settle();
       }
       co_return;
     }

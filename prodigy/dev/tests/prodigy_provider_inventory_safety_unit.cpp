@@ -1153,6 +1153,73 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- Vultr create rejection
+
+static void testVultrCreateRejection(TestSuite& suite)
+{
+  for (bool bound : {true, false})
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    SSHVultr provider = {};
+    configureVultr(provider, http, &delay);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    CoroutineStack stack = {};
+    if (bound)
+    {
+      call.bindPurchase(stack, [](const auto&, auto receipt) { receipt(true); }, [] { return true; });
+    }
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    uint32_t creates = 0;
+    uint32_t listsAfterCreate = 0;
+    bool bm1Deleted = false;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 2, false, machines, failure);
+    serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+      if (request.method == MultiCurlClient::Method::post && stringContains(request.url, "/bare-metals"))
+      {
+        creates += 1;
+        if (creates == 1) return {202, R"json({"bare_metal":{"id":"bm-1"}})json"_ctv};
+        return {400, R"json({"error":"Plan is not available in the selected region","status":400})json"_ctv};
+      }
+      if (request.method == MultiCurlClient::Method::delete_ && stringContains(request.url, "/bare-metals/bm-1"))
+      {
+        bm1Deleted = true;
+        return {204, {}};
+      }
+      if (stringContains(request.url, "/vpcs?")) return {200, String(vultrScopedVPCPage)};
+      if (stringContains(request.url, "?per_page="))
+      {
+        if (creates > 0) listsAfterCreate += 1;
+        if (stringContains(request.url, "/bare-metals?"))
+          return {200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":"","prev":""}}})json"_ctv};
+        return {200, R"json({"instances":[],"meta":{"total":0,"links":{"next":"","prev":""}}})json"_ctv};
+      }
+      if (stringContains(request.url, "/bare-metals/bm-1"))
+      {
+        if (bm1Deleted) return {404, R"json({"error":"not found","status":404})json"_ctv};
+        return {200, R"json({"bare_metal":{"id":"bm-1","status":"pending","region":"ewr","plan":"vbm-4c-32gb","tags":["prodigy","prodigy-cluster-0x1234"]}})json"_ctv};
+      }
+      std::fprintf(stderr, "unscripted vultr request %s\n", String(request.url).c_str());
+      return {404, {}};
+    });
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false && machines.empty() &&
+                     bm1Deleted,
+                 bound ? "vultr_bound_rejection_deletes_successful_creates"
+                       : "vultr_unbound_rejection_deletes_successful_creates");
+    if (bound)
+      suite.expect(call.settled(), "vultr_bound_rejection_settles_after_proven_rollback");
+    else
+      suite.expect(listsAfterCreate == 0, "vultr_rejection_skips_label_recovery");
+    stack.reset();
+  }
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -1166,6 +1233,7 @@ int main(void)
   testAwsPurchaseWait(suite);
   testSSHReadiness(suite);
   testRollbackKeepsReportedMachines(suite);
+  testVultrCreateRejection(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }
