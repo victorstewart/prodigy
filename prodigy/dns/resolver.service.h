@@ -702,6 +702,38 @@ public:
       {
          return false;
       }
+      // Accepted streams inherit these. An authenticated stream waits for
+      // requests without a deadline, so a subscriber that vanished without a
+      // FIN must be found by keepalive probes, or its stream would hold a pool
+      // slot and its pairing for as long as the resolver runs.
+      const int keepaliveIdleSeconds = 30;
+      const int keepaliveIntervalSeconds = 10;
+      const int keepaliveProbes = 3;
+      const unsigned int userTimeoutMilliseconds = 60'000;
+      if (setsockopt(listener.fd, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)) != 0 ||
+          setsockopt(listener.fd,
+                     IPPROTO_TCP,
+                     TCP_KEEPIDLE,
+                     &keepaliveIdleSeconds,
+                     sizeof(keepaliveIdleSeconds)) != 0 ||
+          setsockopt(listener.fd,
+                     IPPROTO_TCP,
+                     TCP_KEEPINTVL,
+                     &keepaliveIntervalSeconds,
+                     sizeof(keepaliveIntervalSeconds)) != 0 ||
+          setsockopt(listener.fd,
+                     IPPROTO_TCP,
+                     TCP_KEEPCNT,
+                     &keepaliveProbes,
+                     sizeof(keepaliveProbes)) != 0 ||
+          setsockopt(listener.fd,
+                     IPPROTO_TCP,
+                     TCP_USER_TIMEOUT,
+                     &userTimeoutMilliseconds,
+                     sizeof(userTimeoutMilliseconds)) != 0)
+      {
+         return false;
+      }
       listener.setSaddr(runtime.listenAddress, runtime.listenPort);
       listener.bindThenListen();
       Ring::installFDIntoFixedFileSlot(&listener);
