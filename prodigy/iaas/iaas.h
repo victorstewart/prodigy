@@ -201,6 +201,15 @@ public:
   {
     (void)machine;
   }
+  // A ready machine is offered to the caller. Return true only when the
+  // caller has journaled it as a cluster member, so it stays the caller's
+  // even if the rest of the batch fails. A provider rolls back every machine
+  // whose offer returned false, exactly as if it had never been reported.
+  virtual bool adoptProvisionedMachine(const Machine& machine)
+  {
+    reportMachineProvisioned(machine);
+    return false;
+  }
   virtual void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>& progress) = 0;
 };
 
@@ -312,7 +321,8 @@ public:
     }
   }
 
-  void notifyMachineProvisioned(const Machine& machine)
+  // Returns whether the sink took ownership of the machine.
+  bool notifyMachineProvisioned(const Machine& machine)
   {
     std::lock_guard<std::mutex> lock(sinkMutex);
     if (sink != nullptr)
@@ -323,8 +333,9 @@ public:
                    static_cast<void *>(sink),
                    static_cast<const void *>(&machine));
 #endif
-      sink->reportMachineProvisioned(machine);
+      return sink->adoptProvisionedMachine(machine);
     }
+    return false;
   }
 };
 

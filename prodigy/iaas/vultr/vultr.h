@@ -1226,6 +1226,8 @@ private:
     String createdID;
     uint32_t requestedStorageMB = 0;
     bool managedVPCRequestedAtCreate = false;
+    // The caller journaled this machine when it was reported ready.
+    bool adopted = false;
   };
 
 
@@ -2160,8 +2162,10 @@ private:
                                       Machine *& machine,
                                       String& error,
                                       const String *requiredVMVPCID = nullptr,
-                                      bool vpcRequestedAtCreate = false)
+                                      bool vpcRequestedAtCreate = false,
+                                      bool *adopted = nullptr)
   {
+    if (adopted) *adopted = false;
     VultrHttpTransport client = transport();
     machine = nullptr;
     bool waitingForVPCPrivateAddress = requiredVMVPCID != nullptr && requiredVMVPCID->size() > 0;
@@ -2309,7 +2313,8 @@ private:
         lastStatus.assign("active"_ctv);
         progress.status.assign("active"_ctv);
         progress.ready = true;
-        provisioningProgress.notifyMachineProvisioned(*machine);
+        const bool taken = provisioningProgress.notifyMachineProvisioned(*machine);
+        if (adopted) *adopted = taken;
         provisioningProgress.emitNow();
         co_return true;
       }
@@ -3083,7 +3088,8 @@ public:
                                     machine,
                                     error,
                                     managedVPCID.empty() ? nullptr : &managedVPCID,
-                                    pending.managedVPCRequestedAtCreate) == false || !machine)
+                                    pending.managedVPCRequestedAtCreate,
+                                    &pending.adopted) == false || !machine)
         {
           if (error.empty())
           {
@@ -3102,12 +3108,16 @@ public:
 
     if (error.empty() == false)
     {
-      // A ready machine was already reported provisioned: the Brain journals
-      // and bootstraps it, so the rollback must never delete it.
+      // A ready machine the caller adopted is a journaled cluster member, so
+      // the rollback must never delete it. One that was only reported is
+      // still this purchase's to roll back.
       bytell_hash_set<String> reportedIDs;
+      for (const PendingMachineProvisioning& pending : pendingMachines)
+      {
+        if (pending.adopted) reportedIDs.insert(pending.createdID);
+      }
       for (Machine *machine : readyMachines)
       {
-        reportedIDs.insert(machine->cloudID);
         delete machine;
       }
       readyMachines.clear();

@@ -2650,8 +2650,8 @@ private:
   {
     // Never replay RunInstances after failure. The first response and a
     // read-only lookup of this launch are the only sources of owned IDs.
-    // Retained IDs were already reported provisioned: the Brain owns them
-    // now, so they count toward the batch but are never terminated here.
+    // Retained IDs were adopted by the caller when reported provisioned: it
+    // owns them now, so they count toward the batch but are never terminated.
     Vector<String> instanceIDs = {};
     for (const String& instanceID : acceptedIDs)
     {
@@ -3194,6 +3194,8 @@ public:
     Vector<String> createdInstanceIDs = {};
     Vector<String> ownedInstanceIDs = {};
     Vector<String> provisionedInstanceIDs = {};
+    // Reported machines the caller journaled: compensation leaves them running.
+    Vector<String> adoptedInstanceIDs = {};
     auto provisioningAlreadyReported = [&](const String& instanceID) -> bool {
       for (const String& candidate : provisionedInstanceIDs)
       {
@@ -3339,7 +3341,7 @@ public:
           }
           else error.assign("aws RunInstances dispatch failed or unconfirmed"_ctv);
         }
-        else (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, provisionedInstanceIDs, error);
+        else (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, adoptedInstanceIDs, error);
         co_return;
       }
 
@@ -3388,7 +3390,7 @@ public:
         {
           error.snprintf<"aws RunInstances returned {itoa} distinct instance IDs but {itoa} were requested"_ctv>(
               uint32_t(createdInstanceIDs.size()), count);
-          (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, provisionedInstanceIDs, error);
+          (void)co_await compensateFailedLaunch(call, coro, ownedInstanceIDs, count, launchToken, adoptedInstanceIDs, error);
           co_return;
         }
       }
@@ -3457,7 +3459,7 @@ public:
           {
             error.assign("aws instance provisioning wait canceled"_ctv);
             (void)co_await compensateFailedLaunch(
-                call, coro, ownedInstanceIDs, count, launchToken, provisionedInstanceIDs, error);
+                call, coro, ownedInstanceIDs, count, launchToken, adoptedInstanceIDs, error);
             co_return;
           }
           continue;
@@ -3469,7 +3471,7 @@ public:
           error.assign("aws purchase inventory unconfirmed"_ctv);
         }
         else (void)co_await compensateFailedLaunch(
-            call, coro, ownedInstanceIDs, count, launchToken, provisionedInstanceIDs, error);
+            call, coro, ownedInstanceIDs, count, launchToken, adoptedInstanceIDs, error);
         co_return;
       }
 
@@ -3511,7 +3513,7 @@ public:
       {
         error.snprintf<"aws instance {} entered {} before provisioning completed"_ctv>(terminalInstanceID, terminalState);
         (void)co_await compensateFailedLaunch(
-            call, coro, ownedInstanceIDs, count, launchToken, provisionedInstanceIDs, error);
+            call, coro, ownedInstanceIDs, count, launchToken, adoptedInstanceIDs, error);
         co_return;
       }
 
@@ -3563,7 +3565,10 @@ public:
             progress.ready = true;
             if (provisioningAlreadyReported(machine->cloudID) == false)
             {
-              provisioningProgress.notifyMachineProvisioned(*machine);
+              if (provisioningProgress.notifyMachineProvisioned(*machine))
+              {
+                adoptedInstanceIDs.push_back(machine->cloudID);
+              }
               provisionedInstanceIDs.push_back(machine->cloudID);
             }
           }
@@ -3589,7 +3594,7 @@ public:
       {
         error.assign("aws instance provisioning wait canceled"_ctv);
         (void)co_await compensateFailedLaunch(
-            call, coro, ownedInstanceIDs, count, launchToken, provisionedInstanceIDs, error);
+            call, coro, ownedInstanceIDs, count, launchToken, adoptedInstanceIDs, error);
         co_return;
       }
     }
@@ -3598,7 +3603,7 @@ public:
     {
       error.assign("aws instance provisioning timed out"_ctv);
       (void)co_await compensateFailedLaunch(
-          call, coro, ownedInstanceIDs, count, launchToken, provisionedInstanceIDs, error);
+          call, coro, ownedInstanceIDs, count, launchToken, adoptedInstanceIDs, error);
       co_return;
     }
 

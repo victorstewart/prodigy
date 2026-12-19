@@ -159,10 +159,18 @@ class CountingProgressSink final : public BrainIaaSMachineProvisioningProgressSi
 public:
 
   Vector<String> provisioned = {};
+  // Whether this sink journals what it is offered (takes ownership).
+  bool adopts = false;
 
   void reportMachineProvisioned(const Machine& machine) override
   {
     provisioned.push_back(machine.cloudID);
+  }
+
+  bool adoptProvisionedMachine(const Machine& machine) override
+  {
+    reportMachineProvisioned(machine);
+    return adopts;
   }
 
   void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>&) override
@@ -1033,7 +1041,9 @@ static void serve(ScriptedHttp& http, ScriptedDelay& delay, Responder responder,
 static void testRollbackKeepsReportedMachines(TestSuite& suite)
 {
   // AWS: i-a is reported provisioned, then EC2 reclaims i-b. Compensation
-  // terminates only i-b and still settles the purchase.
+  // keeps i-a only if the caller adopted it, and settles once the rest is
+  // proven terminated.
+  for (bool adopts : {true, false})
   {
     SSHScriptedAws provider = {};
     ScriptedDelay delay = {};
@@ -1046,6 +1056,7 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     scriptAwsLaunchPreamble(provider);
 
     CountingProgressSink sink = {};
+    sink.adopts = adopts;
     BrainIaaSProvisioningCall call{0x1234, 7, 0, &sink};
     call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
       const String token = attempts.front().requestIdentity;
@@ -1066,7 +1077,9 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
       second.append(awsLaunchInstance("i-b", token, "terminated"));
       provider.script("DescribeInstances", awsLaunchInventory(second));
       provider.script("TerminateInstances", "<TerminateInstancesResponse><instancesSet><item><instanceId>i-b</instanceId></item></instancesSet></TerminateInstancesResponse>"_ctv);
-      provider.script("DescribeInstances", awsLaunchInventory(awsLaunchInstance("i-b", token, "terminated")));
+      String gone = awsLaunchInstance("i-b", token, "terminated");
+      if (!adopts) gone.append(awsLaunchInstance("i-a", token, "terminated"));
+      provider.script("DescribeInstances", awsLaunchInventory(gone));
       receipt(true);
     }, [] { return true; });
 
@@ -1084,16 +1097,19 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     for (const String& body : provider.bodies)
       if (stringContains(body, "Action=TerminateInstances") && stringContains(body, "=i-a")) terminatedReported = true;
     suite.expect(sink.provisioned.size() == 1 && sink.provisioned[0] == "i-a"_ctv &&
-                     provider.count("TerminateInstances") == 1 && terminatedReported == false,
-                 "aws_rollback_keeps_machine_reported_provisioned");
+                     provider.count("TerminateInstances") == 1 && terminatedReported == !adopts,
+                 adopts ? "aws_rollback_keeps_machine_the_caller_adopted"
+                        : "aws_rollback_terminates_machine_reported_but_not_adopted");
     suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false && call.settled(),
-                 "aws_rollback_with_reported_machine_settles_once_rest_terminated");
+                 adopts ? "aws_rollback_with_adopted_machine_settles_once_rest_terminated"
+                        : "aws_rollback_without_adoption_settles_once_all_terminated");
     for (Machine *machine : machines) delete machine;
     stack.reset();
   }
 
   // Vultr: bm-1 is reported provisioned, then bm-2 fails readiness. The
-  // rollback deletes bm-2 only.
+  // rollback keeps bm-1 only if the caller adopted it.
+  for (bool adopts : {true, false})
   {
     ScriptedHttp http = {};
     ScriptedDelay delay = {};
@@ -1109,6 +1125,7 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     bytell_hash_set<Machine *> machines = {};
     String failure = {};
     CountingProgressSink sink = {};
+    sink.adopts = adopts;
     call.progress.configureSink(&sink);
     uint32_t creates = 0;
     Vector<String> deleted = {};
@@ -1146,8 +1163,9 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
                      sink.provisioned.size() == 1 && sink.provisioned[0] == "bm-1"_ctv,
                  "vultr_rollback_fixture_reports_first_machine");
-    suite.expect(deletedReported == false && deletedFailed,
-                 "vultr_rollback_keeps_machine_reported_provisioned");
+    suite.expect(deletedReported == !adopts && deletedFailed,
+                 adopts ? "vultr_rollback_keeps_machine_the_caller_adopted"
+                        : "vultr_rollback_deletes_machine_reported_but_not_adopted");
     call.progress.configureSink(nullptr);
     stack.reset();
   }
