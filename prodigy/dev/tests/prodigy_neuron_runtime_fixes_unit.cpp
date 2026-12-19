@@ -231,6 +231,21 @@ public:
 
   void deferPairing(uint128_t uuid, const String& payload) { deferStartupPairing(uuid, true, payload); }
 
+  bool authenticateBrainControl = false;
+  NeuronBrainControlStream *seedAuthenticatedBrain(void)
+  {
+    brain = new NeuronBrainControlStream();
+    brain->tlsPeerVerified = true;
+    return brain;
+  }
+  NeuronBrainControlStream *currentBrain(void) const { return brain; }
+  NeuronBrainControlStream *pendingBrain(void) const
+  {
+    return pendingBrainControls.empty() ? nullptr : pendingBrainControls[0];
+  }
+  void acceptBrainControl(int fslot) { acceptHandler(&brainListener, fslot); }
+  bool promote(NeuronBrainControlStream *stream) { return promotePendingBrainControlIfAuthenticated(stream); }
+
   uint32_t queuedAdvertisementPairings(uint128_t uuid) const
   {
     auto found = pendingAdvertisementPairings.find(uuid);
@@ -253,6 +268,9 @@ public:
 
 protected:
   String containerCgroupInventoryRoot(void) const override { return root; }
+
+  bool brainControlRequiresAuthentication(void) const override { return authenticateBrainControl; }
+  bool beginAcceptedBrainTransportTLS(NeuronBrainControlStream *) override { return true; }
 
   ProdigyHostTask<bool> restoreStateUploadNetworkAsync(
       Container *, CoroutineStack *, String *, std::function<bool()> current) override
@@ -544,6 +562,39 @@ static void testOversizedContainerFrameIsRefused(TestSuite& suite)
                "an oversized container frame is refused before it is buffered");
 }
 
+// An accepted control connection must not displace the authenticated Brain
+// stream until it has authenticated its own peer.
+static void testUnauthenticatedAcceptKeepsBrainStream(TestSuite& suite)
+{
+  createFreshTestRing();
+  int pair[2] = {-1, -1};
+  if (suite.require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0, "socketpair created") == false)
+    return;
+  const int fslot = Ring::adoptProcessFDIntoFixedFileSlot(pair[0]);
+  if (suite.require(fslot >= 0, "accepted socket installed in a fixed slot") == false)
+  {
+    ::close(pair[0]);
+    ::close(pair[1]);
+    return;
+  }
+  RetainedRestoreNeuron neuron = {};
+  neuron.authenticateBrainControl = true;
+  NeuronBrainControlStream *current = neuron.seedAuthenticatedBrain();
+  neuron.acceptBrainControl(fslot);
+  NeuronBrainControlStream *accepted = neuron.pendingBrain();
+  suite.expect(neuron.currentBrain() == current && accepted != nullptr && accepted != current,
+               "an unauthenticated accept leaves the authenticated Brain stream in place");
+  if (accepted != nullptr)
+  {
+    suite.expect(neuron.promote(accepted) == false && neuron.currentBrain() == current,
+                 "an unproven accepted stream is not promoted");
+    accepted->tlsPeerVerified = true;
+    suite.expect(neuron.promote(accepted) && neuron.currentBrain() == accepted,
+                 "an authenticated accepted stream displaces the current Brain stream");
+  }
+  ::close(pair[1]);
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -558,6 +609,7 @@ int main()
   testStartupPairingQueueHoldsEveryHeldPairing(suite);
   testHardwareFailureReportCarriesPayload(suite);
   testOversizedContainerFrameIsRefused(suite);
+  testUnauthenticatedAcceptKeepsBrainStream(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

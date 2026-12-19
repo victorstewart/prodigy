@@ -1713,52 +1713,59 @@ protected:
 
   bool verifyBrainTransportTLSPeer(void)
   {
-    if (brain != nullptr && brain->transportAEGISEnabled() && brain->tlsPeerVerified)
+    return verifyBrainTransportTLSPeer(brain);
+  }
+
+  // Verifies the current stream or an accepted one that has not yet proven
+  // its peer. Only the current stream gets the post-authentication kick.
+  bool verifyBrainTransportTLSPeer(NeuronBrainControlStream *stream)
+  {
+    if (stream != nullptr && stream->transportAEGISEnabled() && stream->tlsPeerVerified)
     {
       // The stream has just published the mutual proof. Preserve the same
       // post-authentication hardware-profile kick as the TLS path.
-      if (!brain->transportLifecycleCandidate)
+      if (stream == brain && !stream->transportLifecycleCandidate)
         (void)queueMachineHardwareProfileToBrainIfReady("transport-aegis-peer-verified");
       return true;
     }
-    if (brain == nullptr || brain->transportEncryptionEnabled() == false || brain->tlsPeerVerified)
+    if (stream == nullptr || stream->transportEncryptionEnabled() == false || stream->tlsPeerVerified)
     {
       return true;
     }
 
-    if (brain->isTransportNegotiated() == false)
+    if (stream->isTransportNegotiated() == false)
     {
       return true;
     }
 
     uint128_t peerUUID = 0;
-    if (brain->extractAuthenticatedPeerUUID(peerUUID) == false)
+    if (stream->extractAuthenticatedPeerUUID(peerUUID) == false)
     {
-      basics_log("neuron transport tls missing brain peer uuid fd=%d fslot=%d\n", brain->fd, brain->fslot);
+      basics_log("neuron transport tls missing brain peer uuid fd=%d fslot=%d\n", stream->fd, stream->fslot);
       PRODIGY_DEBUG_LOG(
                    "neuron brain tls-verify missing-peer-uuid fd=%d fslot=%d pendingSend=%d pendingRecv=%d tlsNegotiated=%d\n",
-                   brain->fd,
-                   brain->fslot,
-                   int(brain->pendingSend),
-                   int(brain->pendingRecv),
-                   int(brain->isTransportNegotiated()));
+                   stream->fd,
+                   stream->fslot,
+                   int(stream->pendingSend),
+                   int(stream->pendingRecv),
+                   int(stream->isTransportNegotiated()));
       PRODIGY_DEBUG_FLUSH();
       return false;
     }
 
-    brain->tlsPeerUUID = peerUUID;
-    brain->tlsPeerVerified = true;
-    basics_log("neuron brain transport tls peer verified fd=%d fslot=%d\n", brain->fd, brain->fslot);
+    stream->tlsPeerUUID = peerUUID;
+    stream->tlsPeerVerified = true;
+    basics_log("neuron brain transport tls peer verified fd=%d fslot=%d\n", stream->fd, stream->fslot);
     PRODIGY_DEBUG_LOG(
                  "neuron brain tls-verify ok peerUUID=%llu fd=%d fslot=%d pendingSend=%d pendingRecv=%d queued=%llu\n",
                  (unsigned long long)peerUUID,
-                 brain->fd,
-                 brain->fslot,
-                 int(brain->pendingSend),
-                 int(brain->pendingRecv),
-                 (unsigned long long)brain->queuedSendOutstandingBytes());
+                 stream->fd,
+                 stream->fslot,
+                 int(stream->pendingSend),
+                 int(stream->pendingRecv),
+                 (unsigned long long)stream->queuedSendOutstandingBytes());
     PRODIGY_DEBUG_FLUSH();
-    (void)queueMachineHardwareProfileToBrainIfReady("transport-tls-peer-verified");
+    if (stream == brain) (void)queueMachineHardwareProfileToBrainIfReady("transport-tls-peer-verified");
     return true;
   }
 
@@ -6066,6 +6073,70 @@ public:
   }
 
   bytell_hash_set<NeuronBrainControlStream *> closingBrainControls;
+  // Accepted control streams that have not yet authenticated their peer.
+  // Only an authenticated stream may displace the current Brain stream; an
+  // arbitrary TCP connection to the control port must not preempt it.
+  Vector<NeuronBrainControlStream *> pendingBrainControls;
+  constexpr static uint32_t pendingBrainControlLimit = 4;
+
+  virtual bool brainControlRequiresAuthentication(void) const
+  {
+    return controlTransportCredentials.enabled || ProdigyTransportTLSRuntime::configured();
+  }
+
+  int32_t pendingBrainControlIndex(const void *socket) const
+  {
+    for (uint32_t index = 0; index < pendingBrainControls.size(); ++index)
+      if ((const void *)pendingBrainControls[index] == socket) return int32_t(index);
+    return -1;
+  }
+
+  void discardPendingBrainControl(NeuronBrainControlStream *stream, const char *reason)
+  {
+    const int32_t index = pendingBrainControlIndex(stream);
+    if (index < 0) return;
+    pendingBrainControls.erase(pendingBrainControls.begin() + index);
+    basics_log("neuron discard unauthenticated brain control stream=%p reason=%s fd=%d fslot=%d\n",
+               static_cast<void *>(stream), reason, stream->fd, stream->fslot);
+    if (Ring::socketIsClosing(stream) || rawStreamIsActive(stream) || stream->pendingSend || stream->pendingRecv)
+    {
+      queueCloseIfActive(stream);
+      closingBrainControls.insert(stream);
+      return;
+    }
+    destroyRetiredBrainControlStream(stream);
+  }
+
+  // Holds an accepted stream until it authenticates. The oldest unproven
+  // stream yields when the bound is reached.
+  void admitPendingBrainControl(NeuronBrainControlStream *stream)
+  {
+    if (pendingBrainControls.size() >= pendingBrainControlLimit)
+      discardPendingBrainControl(pendingBrainControls[0], "pending-limit");
+    pendingBrainControls.push_back(stream);
+  }
+
+  // Makes an authenticated pending stream the Brain stream, retiring the one
+  // it displaces. Returns false while the stream is still unproven.
+  bool promotePendingBrainControlIfAuthenticated(NeuronBrainControlStream *stream)
+  {
+    const int32_t index = pendingBrainControlIndex(stream);
+    if (index < 0 || stream->tlsPeerVerified == false || Ring::socketIsClosing(stream)) return false;
+    pendingBrainControls.erase(pendingBrainControls.begin() + index);
+    if (brain != nullptr)
+    {
+      // A promoted master must be able to displace a stale live stream left
+      // behind by the old master during handoff/failover.
+      retireBrainControlStream(brain, streamIsActive(brain) ? "accept-preempt-active" : "accept-replace");
+    }
+    brain = stream;
+    basics_log("neuron brain control authenticated stream=%p fd=%d fslot=%d\n",
+               static_cast<void *>(brain), brain->fd, brain->fslot);
+    queueInstalledBundleDigestAttestation(brain);
+    if (!brain->transportLifecycleCandidate)
+      (void)queueMachineHardwareProfileToBrainIfReady("brain-control-authenticated");
+    return true;
+  }
   OSUpdateProcess osUpdateProcess;
 
   ~Neuron()
@@ -11739,7 +11810,9 @@ public:
         if (stream->transportEncryptionEnabled())
         {
           const bool decrypted = stream->decryptTransportTLS(uint32_t(result));
-          const bool brainPeerVerified = decrypted && ((void *)stream != (void *)brain || verifyBrainTransportTLSPeer());
+          const bool brainPeerVerified = decrypted &&
+              (((void *)stream != (void *)brain && pendingBrainControlIndex((void *)stream) < 0) ||
+               verifyBrainTransportTLSPeer(reinterpret_cast<NeuronBrainControlStream *>(stream)));
           if (!decrypted || !brainPeerVerified)
           {
             if constexpr (std::is_same_v<T, NeuronBrainControlStream>)
@@ -11946,6 +12019,20 @@ public:
         neuronHandler(message);
       });
     }
+    else if (pendingBrainControlIndex(socket) >= 0)
+    {
+      NeuronBrainControlStream *pending = static_cast<NeuronBrainControlStream *>(socket);
+      recvHandler(pending, result, [&](Message *message) -> void {
+        // No frame is acted on before its stream has displaced the current one.
+        if (pending != brain && promotePendingBrainControlIfAuthenticated(pending) == false)
+        {
+          queueCloseIfActive(pending);
+          return;
+        }
+        if (pending == brain) neuronHandler(message);
+      });
+      if (pending != brain) (void)promotePendingBrainControlIfAuthenticated(pending);
+    }
     else if (closingBrainControls.contains(static_cast<NeuronBrainControlStream *>(socket)))
     {
       NeuronBrainControlStream *closingBrain = static_cast<NeuronBrainControlStream *>(socket);
@@ -12142,6 +12229,13 @@ public:
     {
       sendHandler(brain, result);
     }
+    else if (pendingBrainControlIndex(socket) >= 0)
+    {
+      // The responder's confirmation can be the step that proves the peer.
+      NeuronBrainControlStream *pending = static_cast<NeuronBrainControlStream *>(socket);
+      sendHandler(pending, result);
+      (void)promotePendingBrainControlIfAuthenticated(pending);
+    }
     else if (closingBrainControls.contains(static_cast<NeuronBrainControlStream *>(socket)))
     {
       NeuronBrainControlStream *closingBrain = static_cast<NeuronBrainControlStream *>(socket);
@@ -12193,69 +12287,81 @@ public:
       // stream half-open; the next accepted stream must be able to
       // preempt it without waiting for kernel EOF on the stale socket.
       queueBrainAccept();
-      if (brain != nullptr)
+      // Only one controlling brain stream is valid at a time. Where the
+      // control transport authenticates its peer, an authenticated current
+      // stream is displaced only by an accepted stream that has proven its
+      // own peer; any other TCP connection must not preempt it.
+      const bool authenticate = brainControlRequiresAuthentication();
+      const bool holdUntilAuthenticated = authenticate && brain != nullptr && brain->tlsPeerVerified &&
+                                          Ring::socketIsClosing(brain) == false;
+      NeuronBrainControlStream *accepted = new NeuronBrainControlStream();
+      if (holdUntilAuthenticated)
       {
-        // Only one controlling brain stream is valid at a time. A promoted
-        // master must be able to displace a stale live stream left behind by
-        // the old master during handoff/failover, so the accepted stream wins.
-        retireBrainControlStream(brain, streamIsActive(brain) ? "accept-preempt-active" : "accept-replace");
+        admitPendingBrainControl(accepted);
       }
-
-      brain = new NeuronBrainControlStream();
-      brain->connected = true;
-      brain->rBuffer.reserve(8_KB);
-      brain->wBuffer.reserve(16_KB);
+      else
+      {
+        if (brain != nullptr)
+        {
+          retireBrainControlStream(brain, streamIsActive(brain) ? "accept-preempt-active" : "accept-replace");
+        }
+        brain = accepted;
+      }
+      accepted->connected = true;
+      accepted->rBuffer.reserve(8_KB);
+      accepted->wBuffer.reserve(16_KB);
       basics_log("neuron accepted brain control fslot=%d tlsConfigured=%d\n",
                  fslot,
                  int(ProdigyTransportTLSRuntime::configured()));
 
       // Accept-direct returns a fixed-file slot. Configure accepted TCP tuning
       // through io_uring socket commands and keep the steady-state path fixed-file only.
-      brain->fslot = fslot;
-      brain->isFixedFile = true;
-      brain->isNonBlocking = true;
-      Ring::queueSetSockOptRaw(brain, SOL_TCP, TCP_CONGESTION, "dctcp", socklen_t(strlen("dctcp")), "neuron accepted brain control congestion");
-      Ring::queueSetSockOptInt(brain, SOL_SOCKET, SO_KEEPALIVE, 1, "neuron accepted brain control keepalive");
-      Ring::queueSetSockOptInt(brain, SOL_TCP, TCP_KEEPIDLE, int(std::max<uint32_t>(brainControlKeepaliveSeconds, 1u)), "neuron accepted brain control keepidle");
-      Ring::queueSetSockOptInt(brain, SOL_TCP, TCP_KEEPINTVL, int(std::max<uint32_t>(brainControlKeepaliveSeconds / 3, 1u)), "neuron accepted brain control keepintvl");
-      Ring::queueSetSockOptInt(brain, SOL_TCP, TCP_KEEPCNT, 3, "neuron accepted brain control keepcnt");
+      accepted->fslot = fslot;
+      accepted->isFixedFile = true;
+      accepted->isNonBlocking = true;
+      Ring::queueSetSockOptRaw(accepted, SOL_TCP, TCP_CONGESTION, "dctcp", socklen_t(strlen("dctcp")), "neuron accepted brain control congestion");
+      Ring::queueSetSockOptInt(accepted, SOL_SOCKET, SO_KEEPALIVE, 1, "neuron accepted brain control keepalive");
+      Ring::queueSetSockOptInt(accepted, SOL_TCP, TCP_KEEPIDLE, int(std::max<uint32_t>(brainControlKeepaliveSeconds, 1u)), "neuron accepted brain control keepidle");
+      Ring::queueSetSockOptInt(accepted, SOL_TCP, TCP_KEEPINTVL, int(std::max<uint32_t>(brainControlKeepaliveSeconds / 3, 1u)), "neuron accepted brain control keepintvl");
+      Ring::queueSetSockOptInt(accepted, SOL_TCP, TCP_KEEPCNT, 3, "neuron accepted brain control keepcnt");
       if (uint32_t maxSegmentSize = controlPlaneTCPMaxSegmentSize(AF_INET6); maxSegmentSize > 0)
       {
-        Ring::queueSetSockOptInt(brain, SOL_TCP, TCP_MAXSEG, int(maxSegmentSize), "neuron accepted brain control tcp maxseg");
+        Ring::queueSetSockOptInt(accepted, SOL_TCP, TCP_MAXSEG, int(maxSegmentSize), "neuron accepted brain control tcp maxseg");
       }
       basics_log("neuron accepted brain control stream=%p fd=%d fslot=%d\n",
-                 static_cast<void *>(brain),
-                 brain->fd,
-                 brain->fslot);
+                 static_cast<void *>(accepted),
+                 accepted->fd,
+                 accepted->fslot);
       PRODIGY_DEBUG_LOG( "neuron brain control accepted-live stream=%p fd=%d fslot=%d retained=%zu\n",
-                   static_cast<void *>(brain),
-                   brain->fd,
-                   brain->fslot,
+                   static_cast<void *>(accepted),
+                   accepted->fd,
+                   accepted->fslot,
                    size_t(closingBrainControls.size()));
       PRODIGY_DEBUG_FLUSH();
 
-      if ((controlTransportCredentials.enabled || ProdigyTransportTLSRuntime::configured()) &&
-          beginAcceptedBrainTransportTLS(brain) == false)
+      if (authenticate && beginAcceptedBrainTransportTLS(accepted) == false)
       {
-        queueCloseIfActive(brain);
+        if (accepted != brain) RingDispatcher::installMultiplexee(accepted, this);
+        queueCloseIfActive(accepted);
         return;
       }
 
-      RingDispatcher::installMultiplexee(brain, this);
-      if (brain->needsTransportTLSSendKick()) Ring::queueSend(brain);
-      const uint8_t recvGenerationBefore = brain->ioGeneration;
-      Ring::queueRecv(brain);
+      RingDispatcher::installMultiplexee(accepted, this);
+      if (accepted->needsTransportTLSSendKick()) Ring::queueSend(accepted);
+      const uint8_t recvGenerationBefore = accepted->ioGeneration;
+      Ring::queueRecv(accepted);
       basics_log("neuron accepted brain control recv-arm stream=%p fd=%d fslot=%d pendingSend=%d pendingRecv=%d tagBefore=%u tagAfter=%u rcap=%llu\n",
-                 static_cast<void *>(brain),
-                 brain->fd,
-                 brain->fslot,
-                 int(brain->pendingSend),
-                 int(brain->pendingRecv),
+                 static_cast<void *>(accepted),
+                 accepted->fd,
+                 accepted->fslot,
+                 int(accepted->pendingSend),
+                 int(accepted->pendingRecv),
                  unsigned(recvGenerationBefore),
-                 unsigned(brain->ioGeneration),
-                 (unsigned long long)brain->rBuffer.remainingCapacity());
+                 unsigned(accepted->ioGeneration),
+                 (unsigned long long)accepted->rBuffer.remainingCapacity());
 
-      queueInstalledBundleDigestAttestation(brain);
+      // An authenticated stream is attested when it is promoted.
+      if (accepted == brain) queueInstalledBundleDigestAttestation(accepted);
     }
     else
     {
@@ -12339,6 +12445,10 @@ public:
 
       retireBrainControlStream(closingBrain, "close-live-drain");
       queueBrainAccept();
+    }
+    else if (pendingBrainControlIndex(socket) >= 0)
+    {
+      discardPendingBrainControl(static_cast<NeuronBrainControlStream *>(socket), "closed-before-authentication");
     }
     else if (closingBrainControls.contains(static_cast<NeuronBrainControlStream *>(socket)))
     {
