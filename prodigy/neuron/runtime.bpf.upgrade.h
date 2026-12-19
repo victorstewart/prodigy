@@ -199,7 +199,16 @@ inline bool recover(uint128_t cluster, bool legacyActive, Owner owner, String& f
 {
   Journal journal;
   bool found = false;
-  if (!Store::load(journal, found, failure) || !sweep(found ? journal.operationID : 0, failure)) return false;
+  if (!Store::load(journal, found, failure)) return false;
+  if (found && Store::recordedBeforeThisBoot())
+  {
+    // A reboot detached every hook and cleared bpffs; this start attaches
+    // the installed bundle's programs afresh. Nothing remains to recover.
+    basics_log("runtime BPF handoff journal predates this boot; discarding operation\n");
+    if (!Store::remove(failure)) return false;
+    found = false;
+  }
+  if (!sweep(found ? journal.operationID : 0, failure)) return false;
   if (!found) return true;
   if (legacyActive || (cluster && journal.clusterUUID != cluster))
     return refuse(failure, "conflicting handoff or cluster");

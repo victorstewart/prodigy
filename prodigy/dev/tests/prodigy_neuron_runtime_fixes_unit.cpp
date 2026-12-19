@@ -9,6 +9,7 @@
 #include <networking/multiplexer.h>
 #include <networking/ring.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/neuron/runtime.bpf.journal.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/test_scratch.h>
 
@@ -595,6 +596,40 @@ static void testUnauthenticatedAcceptKeepsBrainStream(TestSuite& suite)
   ::close(pair[1]);
 }
 
+// A runtime BPF handoff journal names programs, hooks and pins that a reboot
+// destroys. One persisted in an earlier boot must be recognised as such.
+static void testRuntimeBPFJournalRecordsItsBoot(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "journal scratch created") == false) return;
+  String path = {};
+  path.assign((scratch.root + "/runtime-bpf-handoff").c_str());
+  const String digestA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+  const String digestB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv;
+  const String digestC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv;
+  ProdigyRuntimeBPFHandoffJournal journal = {};
+  journal.clusterUUID = 1;
+  journal.operationID = 2;
+  journal.operationBindingSHA256 = digestA;
+  journal.sourceBundleSHA256 = digestB;
+  journal.targetBundleSHA256 = digestC;
+  ProdigyRuntimeBPFHandoffObject object = {};
+  object.sourceSHA256 = digestA;
+  object.targetSHA256 = digestB;
+  journal.objects.push_back(object);
+  String failure = {};
+  if (suite.require(ProdigyRuntimeBPFJournalStore::persist(path, journal, failure), "journal persisted") == false) return;
+  suite.expect(ProdigyRuntimeBPFJournalStore::recordedBeforeThisBoot(path) == false,
+               "a journal persisted in this boot is current");
+  std::ofstream(ProdigyRuntimeBPFJournalStore::bootPath(path).c_str(), std::ios::trunc)
+      << "00000000-0000-0000-0000-000000000000";
+  suite.expect(ProdigyRuntimeBPFJournalStore::recordedBeforeThisBoot(path),
+               "a journal persisted in an earlier boot is recognised as stale");
+  suite.expect(ProdigyRuntimeBPFJournalStore::remove(path, failure) &&
+                   ::access(ProdigyRuntimeBPFJournalStore::bootPath(path).c_str(), F_OK) != 0,
+               "removing the journal removes its boot record");
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -610,6 +645,7 @@ int main()
   testHardwareFailureReportCarriesPayload(suite);
   testOversizedContainerFrameIsRefused(suite);
   testUnauthenticatedAcceptKeepsBrainStream(suite);
+  testRuntimeBPFJournalRecordsItsBoot(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
