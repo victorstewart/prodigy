@@ -345,6 +345,37 @@ static void testFailedRetainedNetworkRestoreIsWatched(TestSuite& suite)
   Ring::shutdownForExec();
 }
 
+// A start that fails after clone hands its child to an asynchronous reaper, so
+// the failed-create cleanup can find the cgroup tree still populated. It must
+// kill and retry the removal like destroy does instead of one rmdir attempt.
+static void testFailedCreateReapsPopulatedCgroupTree(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "failed create scratch created") == false) return;
+  const std::filesystem::path root = std::filesystem::path(scratch.root) / "containers.slice";
+  std::filesystem::create_directories(root / "63.slice" / "leaf");
+  std::ofstream(root / "63.slice" / "leaf" / "still-populated") << "1";
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(String(root.c_str()));
+  const uint32_t liveBefore = ContainerCgroupTreeRemoval::live();
+
+  Container *container = new Container();
+  container->plan.uuid = uint128_t(63);
+  container->name.assignItoa(container->plan.uuid);
+  ContainerManager::cleanupContainerAfterFailedCreate(container, true, false);
+  suite.expect(ContainerCgroupTreeRemoval::live() == liveBefore + 1,
+               "failed create cleanup retries removal of a still-populated cgroup tree");
+
+  std::filesystem::remove(root / "63.slice" / "leaf" / "still-populated");
+  std::filesystem::remove(root / "63.slice" / "cgroup.kill");
+  const bool removed = runRingUntil([&] { return ContainerCgroupTreeRemoval::live() == liveBefore; }, 5000);
+  suite.expect(removed && std::filesystem::exists(root / "63.slice") == false,
+               "failed create cleanup removes the cgroup tree once it empties");
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
+  Ring::shutdownForExec();
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -352,6 +383,7 @@ int main()
   testContainerLogFifoDoesNotBlock(suite);
   testStateUploadAdoptsEveryRetainedContainer(suite);
   testFailedRetainedNetworkRestoreIsWatched(suite);
+  testFailedCreateReapsPopulatedCgroupTree(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

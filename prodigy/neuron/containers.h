@@ -12978,8 +12978,11 @@ public:
       close(container->backgroundChildCgroup);
       container->backgroundChildCgroup = -1;
     }
-    // destroy cgroup tree
-    (void)removeContainerCgroupTree(container);
+    // Destroy the cgroup tree. A failed start hands its child to an
+    // asynchronous reaper (abandonStartupChild), so the tree can still be
+    // populated here: kill what remains and retry the removal on a Ring timer
+    // like destroy does, or the slice (and an isolated-CPU partition) leaks.
+    (void)reapContainerCgroupTree(container);
     cleanupContainerNeuronListener(container);
 
     // Best-effort external teardown (btrfs/cgroup shell calls) used to be skipped here.
