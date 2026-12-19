@@ -897,6 +897,12 @@ class ChildLines
             newline = this.partial.indexOf("\n")
          }
       })
+      // A child that dies early ends its output; report that instead of hanging.
+      child.stdout!.on("end", () => {
+         const waiter = this.waiters.shift()
+         if (waiter === undefined) this.lines.push({ stdoutEnded: true })
+         else waiter({ stdoutEnded: true })
+      })
    }
 
    next(): Promise<unknown>
@@ -979,7 +985,11 @@ interface ContainerChild
 
 // Starts tests/async_neuron_child.ts with one connected Neuron stream as fd 4
 // and, when given, a listening socket as fd 3 named by PRODIGY_NEURON_LISTENER_FD.
-async function startContainerChild(dir: string, mode: string, listener: net.Server | null = null): Promise<ContainerChild>
+async function startContainerChild(
+   dir: string,
+   mode: string,
+   listener: net.Server | null = null,
+   extraArgs: string[] = []): Promise<ContainerChild>
 {
    const pairPath = path.join(dir, `${mode}.pair.sock`)
    const pairServer = await listenUnix(pairPath, true)
@@ -989,7 +999,7 @@ async function startContainerChild(dir: string, mode: string, listener: net.Serv
    const env = { ...process.env }
    delete env.PRODIGY_NEURON_LISTENER_FD
    if (listener !== null) env.PRODIGY_NEURON_LISTENER_FD = "3"
-   const child = spawn(process.execPath, ["--experimental-strip-types", path.join(TEST_DIR, "async_neuron_child.ts"), mode], {
+   const child = spawn(process.execPath, ["--experimental-strip-types", path.join(TEST_DIR, "async_neuron_child.ts"), mode, ...extraArgs], {
       env,
       stdio: ["ignore", "pipe", "inherit", listener === null ? "ignore" : handleFD(listener), handleFD(containerSocket)],
    })
@@ -1019,12 +1029,37 @@ async function testAsyncNeuronBackpressure(dir: string): Promise<void>
    assert.equal(await run.exit, 0)
 }
 
+async function testAsyncNeuronShutdownReset(dir: string): Promise<void>
+{
+   const run = await startContainerChild(dir, "shutdown-reset")
+   run.neuron.socket.pause()
+   run.neuron.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   assert.deepEqual(await run.lines.next(), { sent: true })
+   await new Promise((resolve) => setTimeout(resolve, 50))
+   // Unread container bytes make the close a reset on the container side.
+   run.neuron.socket.destroy()
+   assert.deepEqual(await run.lines.next(), { alive: true })
+   assert.equal(await run.exit, 0)
+}
+
+async function testAsyncNeuronClosedWrite(dir: string): Promise<void>
+{
+   const run = await startContainerChild(dir, "closed-write", null, [dir])
+   run.neuron.socket.end()
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Closed })
+   assert.deepEqual(await run.lines.next(), { threw: "ProtocolError", fileBytes: 0 })
+   assert.equal(await run.exit, 0)
+}
+
 async function testAsyncNeuron(): Promise<void>
 {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-async-"))
    try
    {
       await testAsyncNeuronBackpressure(dir)
+      await testAsyncNeuronShutdownReset(dir)
+      await testAsyncNeuronClosedWrite(dir)
    }
    finally
    {

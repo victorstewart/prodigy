@@ -65,6 +65,46 @@ async function main(): Promise<void>
          report({ event: await nextNeuronEvent(reactor) })
          return
       }
+      case "shutdown-reset":
+      {
+         // After stop, the Neuron resets the stream while it still holds
+         // unread container bytes: the socket error must not crash the process.
+         reactor.attachNeuron(neuron)
+         report({ event: await nextNeuronEvent(reactor) })
+         // 1 MiB: more than the paused Neuron end reads ahead into memory.
+         const metrics = Array.from({ length: 1024 }, (_, index) => ({ key: BigInt(index), value: 1n }))
+         for (let frame = 0; frame < 64; frame += 1)
+         {
+            neuron.hub.publishStatistics(metrics)
+         }
+         report({ sent: true })
+         await new Promise((resolve) => setTimeout(resolve, 300))
+         report({ alive: true })
+         return
+      }
+      case "closed-write":
+      {
+         // A write after the stream closed must fail, not reach whatever the
+         // closed descriptor number names next.
+         reactor.attachNeuron(neuron)
+         report({ event: await nextNeuronEvent(reactor) })
+         await new Promise((resolve) => setImmediate(resolve))
+         const file = path.join(process.argv[3]!, "reused-fd")
+         const fd = fs.openSync(file, "w")
+         let threw = "none"
+         try
+         {
+            neuron.hub.publishStatistic({ key: 1n, value: 2n })
+         }
+         catch (error)
+         {
+            threw = error instanceof Error ? error.name : String(error)
+         }
+         await new Promise((resolve) => setTimeout(resolve, 100))
+         fs.closeSync(fd)
+         report({ threw, fileBytes: fs.statSync(file).size })
+         return
+      }
       default:
       {
          throw new Error(`unknown mode ${mode}`)

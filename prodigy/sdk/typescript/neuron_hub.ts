@@ -2464,6 +2464,11 @@ export class AsyncNeuron
    private readonly dispatch: NodeNeuronDispatch
    private readonly decoder = new FrameDecoder()
    private readonly socket: net.Socket
+   // False once the socket closed: frames are refused, never written to a
+   // descriptor number the process may have reused.
+   private connected = true
+   // Set once Shutdown, Closed or an error has been delivered to the sink.
+   private finished = false
    shutdownRequested = false
    autoAckCredentialsRefresh = false
 
@@ -2473,7 +2478,7 @@ export class AsyncNeuron
       // Every frame goes through the socket, which queues whole frames in
       // order while the Neuron is not reading.
       this.hub = new NeuronHub(this.dispatch, parameters, fd, false, {
-         write: (frame) => { this.socket.write(frame) },
+         write: (frame) => { this.write(frame) },
       })
       this.dispatch.owner = this
       this.socket = new net.Socket({
@@ -2519,16 +2524,35 @@ export class AsyncNeuron
       return this.withCredentialsRefreshAck()
    }
 
+   private write(frame: Buffer): void
+   {
+      if (!this.connected || this.socket.destroyed)
+      {
+         throw new ProtocolError("neuron stream is closed")
+      }
+
+      this.socket.write(frame)
+   }
+
    attach<E>(sink: ReactorSink<E>): AsyncNeuronHandle
    {
-      const cleanup = (): void =>
+      const finish = (deliver: () => void): void =>
       {
-         this.socket.removeAllListeners("data")
-         this.socket.removeAllListeners("close")
-         this.socket.removeAllListeners("error")
+         if (!this.finished)
+         {
+            this.finished = true
+            deliver()
+         }
       }
 
       this.socket.on("data", (chunk: Buffer) => {
+         // After Shutdown, keep reading to the end of the stream without
+         // dispatching, so the stream still drains and reports its end.
+         if (this.finished)
+         {
+            return
+         }
+
          try
          {
             for (const frame of this.decoder.feed(chunk))
@@ -2540,24 +2564,29 @@ export class AsyncNeuron
             }
             if (this.shutdownRequested)
             {
-               cleanup()
-               sink.neuron(NeuronEvent.Shutdown)
+               finish(() => sink.neuron(NeuronEvent.Shutdown))
             }
          }
          catch (error)
          {
-            cleanup()
-            sink.error(error)
+            finish(() => sink.error(error))
+            this.socket.destroy()
          }
       })
 
-      this.socket.once("close", () => {
-         cleanup()
-         sink.neuron(NeuronEvent.Closed)
+      // The error listener stays for the socket's lifetime: an error after
+      // Shutdown (a reset while bytes are unread) must not become an
+      // unhandled 'error' event that kills the process.
+      let streamError: Error | null = null
+      this.socket.on("error", (error) => {
+         streamError ??= error
       })
-      this.socket.once("error", (error) => {
-         cleanup()
-         sink.error(error)
+      this.socket.once("close", () => {
+         this.connected = false
+         finish(() => {
+            if (streamError !== null) sink.error(streamError)
+            else sink.neuron(NeuronEvent.Closed)
+         })
       })
 
       return new AsyncNeuronHandle(this.hub.parameters, this.hub)
