@@ -40,6 +40,16 @@ inline bool canQueueFrame(uint64_t outstandingBytes, uint64_t plaintextBytes)
           outstandingBytes <= maximumQueuedCiphertextBytes - frameBytes;
 }
 
+// The answer to a well-formed resolve that finds no free request slot.
+inline bool encodeOverloadedResult(uint64_t requestID,
+                                   uint64_t generation,
+                                   String& frame)
+{
+   AsyncDnsResolver::Result result;
+   result.status = AsyncDnsResolver::Status::overloaded;
+   return Resolver::encodeResult(requestID, generation, std::move(result), frame);
+}
+
 struct PendingRequest;
 
 class Stream final : public AegisStream
@@ -507,7 +517,12 @@ private:
       PendingRequest *pending = requestPool.get();
       if (pending == nullptr)
       {
-         return false;
+         // The shared pool is a service-wide limit that this stream did not
+         // necessarily exhaust, so answer overloaded instead of closing it.
+         // The high-water check above leaves room for this one frame.
+         String frame;
+         return encodeOverloadedResult(request.requestID, request.generation, frame) &&
+                queueFrame(stream, frame);
       }
       pending->reset();
       pending->owner = this;

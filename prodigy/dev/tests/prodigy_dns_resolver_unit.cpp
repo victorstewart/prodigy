@@ -398,6 +398,26 @@ static void testResultTranslation(TestSuite& suite)
                 "dns_result_translation_preserves_negative_status");
 }
 
+// An exhausted shared request pool must answer the resolve as overloaded with
+// the caller's identifiers, not close an innocent stream.
+static void testOverloadedAnswer(TestSuite& suite)
+{
+   String frame;
+   ProdigyDns::Wire::Resolve result;
+   suite.expect(ProdigyDns::encodeOverloadedResult(95, 96, frame) &&
+                    ProdigyDns::Wire::parseResolveResult(
+                        frame.data(), frame.size(), result) &&
+                    result.requestID == 95 && result.generation == 96 &&
+                    result.status == ProdigyDns::Wire::ResolveStatus::overloaded &&
+                    result.addresses.empty(),
+                "dns_service_answers_overloaded_when_request_pool_is_full");
+   suite.expect(ProdigyDns::canQueueFrame(
+                    ProdigyDns::maximumQueuedCiphertextBytes -
+                        ProdigyDns::maximumEncryptedFrameBytes,
+                    frame.size()),
+                "dns_service_overloaded_answer_fits_admission_headroom");
+}
+
 int main(void)
 {
    TestSuite suite;
@@ -406,5 +426,6 @@ int main(void)
    testPairingCollision(suite);
    testPairingOwnershipRequiresProof(suite);
    testResultTranslation(suite);
+   testOverloadedAnswer(suite);
    return suite.failed == 0 ? 0 : 1;
 }
