@@ -3,6 +3,95 @@
 #include <prodigy/dns/provider.http.h>
 #include <prodigy/iaas/aws/aws.h>
 
+// Route53 returns record text XML-escaped. Values are compared with the
+// binding and written back in later changes, so they must be decoded first or
+// a value holding '&', '<' or '"' never matches and is escaped twice.
+static inline bool prodigyDNSDecodeRoute53XMLText(const String& text, String& decoded)
+{
+  decoded.clear();
+  decoded.reserve(text.size());
+  for (uint64_t index = 0; index < text.size(); ++index)
+  {
+    const uint8_t byte = text[index];
+    if (byte != '&')
+    {
+      decoded.append(byte);
+      continue;
+    }
+    uint64_t end = index + 1;
+    while (end < text.size() && text[end] != ';' && end - index <= 10)
+    {
+      end += 1;
+    }
+    if (end >= text.size() || text[end] != ';')
+    {
+      return false;
+    }
+    const std::string_view entity(reinterpret_cast<const char *>(text.data()) + index + 1, size_t(end - index - 1));
+    uint32_t codepoint = 0;
+    if (entity == "amp") codepoint = '&';
+    else if (entity == "lt") codepoint = '<';
+    else if (entity == "gt") codepoint = '>';
+    else if (entity == "quot") codepoint = '"';
+    else if (entity == "apos") codepoint = '\'';
+    else if (entity.size() >= 2 && entity[0] == '#')
+    {
+      const bool hex = entity[1] == 'x' || entity[1] == 'X';
+      const std::string_view digits = entity.substr(hex ? 2 : 1);
+      if (digits.empty())
+      {
+        return false;
+      }
+      for (char digit : digits)
+      {
+        uint32_t value = 0;
+        if (digit >= '0' && digit <= '9') value = uint32_t(digit - '0');
+        else if (hex && digit >= 'a' && digit <= 'f') value = uint32_t(digit - 'a' + 10);
+        else if (hex && digit >= 'A' && digit <= 'F') value = uint32_t(digit - 'A' + 10);
+        else return false;
+        codepoint = codepoint * (hex ? 16 : 10) + value;
+        if (codepoint > 0x10ffff)
+        {
+          return false;
+        }
+      }
+      if (codepoint == 0 || (codepoint >= 0xd800 && codepoint <= 0xdfff))
+      {
+        return false;
+      }
+    }
+    else
+    {
+      return false;
+    }
+
+    if (codepoint < 0x80)
+    {
+      decoded.append(uint8_t(codepoint));
+    }
+    else if (codepoint < 0x800)
+    {
+      decoded.append(uint8_t(0xc0 | (codepoint >> 6)));
+      decoded.append(uint8_t(0x80 | (codepoint & 0x3f)));
+    }
+    else if (codepoint < 0x10000)
+    {
+      decoded.append(uint8_t(0xe0 | (codepoint >> 12)));
+      decoded.append(uint8_t(0x80 | ((codepoint >> 6) & 0x3f)));
+      decoded.append(uint8_t(0x80 | (codepoint & 0x3f)));
+    }
+    else
+    {
+      decoded.append(uint8_t(0xf0 | (codepoint >> 18)));
+      decoded.append(uint8_t(0x80 | ((codepoint >> 12) & 0x3f)));
+      decoded.append(uint8_t(0x80 | ((codepoint >> 6) & 0x3f)));
+      decoded.append(uint8_t(0x80 | (codepoint & 0x3f)));
+    }
+    index = end;
+  }
+  return true;
+}
+
 static inline void prodigyDNSCollectRoute53ResourceRecords(const String& row, Vector<String>& blocks)
 {
   blocks.clear();
@@ -40,9 +129,12 @@ static inline bool prodigyDNSCollectRoute53RecordValues(const String& response,
   }
 
   String row = response.substr(open, close - open, Copy::yes);
+  String escapedName = {};
   String name = {};
   String type = {};
-  if (awsExtractXMLValue(row, "Name", name) == false || awsExtractXMLValue(row, "Type", type) == false)
+  if (awsExtractXMLValue(row, "Name", escapedName) == false ||
+      prodigyDNSDecodeRoute53XMLText(escapedName, name) == false ||
+      awsExtractXMLValue(row, "Type", type) == false)
   {
     failure.assign("route53 dns list response parse failed"_ctv);
     return false;
@@ -76,8 +168,10 @@ static inline bool prodigyDNSCollectRoute53RecordValues(const String& response,
   found = true;
   for (const String& block : blocks)
   {
+    String escapedValue = {};
     String value = {};
-    if (awsExtractXMLValue(block, "Value", value) == false)
+    if (awsExtractXMLValue(block, "Value", escapedValue) == false ||
+        prodigyDNSDecodeRoute53XMLText(escapedValue, value) == false)
     {
       failure.assign("route53 dns list response parse failed"_ctv);
       return false;

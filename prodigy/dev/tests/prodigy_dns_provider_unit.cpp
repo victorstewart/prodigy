@@ -162,9 +162,45 @@ static void testRoute53DeleteUsesLiveTTL(TestSuite& suite)
                 "dns_provider_route53_txt_delete_names_live_ttl");
 }
 
+// Route53 returns record text XML-escaped. A value holding '&' must still
+// match the binding and be written back escaped exactly once.
+static void testRoute53DecodesXMLText(TestSuite& suite)
+{
+   ProdigyDNSRecordBinding record = txtRecord("route53", "/hostedzone/Z123");
+   ApiCredential credential = {};
+   credential.material = "AKIA:SECRET"_ctv;
+   String failure;
+
+   RecordingRoute53Provider cleanup = {};
+   record.values.clear();
+   record.values.push_back("a&b"_ctv);
+   cleanup.responses.push_back("<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>_acme-challenge.api.example.com.</Name><Type>TXT</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>&quot;a&amp;b&quot;</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"_ctv);
+   suite.expect(run(cleanup, Op::cleanupTXT, record, credential, failure) &&
+                    cleanup.requests.size() == 2 &&
+                    contains(cleanup.requests[1].body, "<Action>DELETE</Action>"),
+                "dns_provider_route53_cleanup_matches_escaped_value");
+
+   RecordingRoute53Provider present = {};
+   record.values.clear();
+   record.values.push_back("token-1"_ctv);
+   present.responses.push_back("<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>_acme-challenge.api.example.com.</Name><Type>TXT</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>\"x&amp;y\"</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"_ctv);
+   suite.expect(run(present, Op::presentTXT, record, credential, failure) &&
+                    present.requests.size() == 2 &&
+                    contains(present.requests[1].body, "<Value>&quot;x&amp;y&quot;</Value>") &&
+                    contains(present.requests[1].body, "&amp;amp;") == false,
+                "dns_provider_route53_present_preserves_sibling_without_double_escape");
+
+   RecordingRoute53Provider malformed = {};
+   malformed.responses.push_back("<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>_acme-challenge.api.example.com.</Name><Type>TXT</Type><TTL>60</TTL><ResourceRecords><ResourceRecord><Value>\"x&bogus;\"</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"_ctv);
+   suite.expect(run(malformed, Op::presentTXT, record, credential, failure) == false &&
+                    malformed.requests.size() == 1,
+                "dns_provider_route53_rejects_unknown_entity");
+}
+
 int main(void)
 {
    TestSuite suite;
    testRoute53DeleteUsesLiveTTL(suite);
+   testRoute53DecodesXMLText(suite);
    return suite.failed == 0 ? 0 : 1;
 }
