@@ -25,7 +25,8 @@ enum class NeuronTimeoutFlags : uint64_t {
   bgpIPv6ReadinessRetry,
   probeContainerTCPListeners,
   healthDeadline,
-  recoveryProgressRelay
+  recoveryProgressRelay,
+  brainControlHandshakeDeadline
 };
 
 // Cloud BGP cannot be configured until the kernel has installed a usable

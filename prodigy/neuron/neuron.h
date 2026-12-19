@@ -98,6 +98,11 @@ public:
   bool transportLifecycleCandidate = false;
   bool closeAfterTransportLifecycleAck = false;
   bool commandsRejected = false;
+  // Accepted control streams: when this one was accepted, whether its peer
+  // has sent anything, and its identity while it waits to authenticate.
+  int64_t acceptedAtMs = 0;
+  bool receivedFromPeer = false;
+  uint64_t pendingControlID = 0;
   std::shared_ptr<uint8_t> connectionLifetime = std::make_shared<uint8_t>(0);
 
   void reset(void) override
@@ -123,6 +128,9 @@ public:
     transportLifecycleCandidate = false;
     closeAfterTransportLifecycleAck = false;
     commandsRejected = false;
+    acceptedAtMs = 0;
+    receivedFromPeer = false;
+    pendingControlID = 0;
   }
 };
 
@@ -6146,13 +6154,59 @@ public:
     destroyRetiredBrainControlStream(stream);
   }
 
-  // Holds an accepted stream until it authenticates. The oldest unproven
-  // stream yields when the bound is reached.
-  void admitPendingBrainControl(NeuronBrainControlStream *stream)
+  // An unproven stream must authenticate within this deadline.
+  uint64_t brainControlHandshakeDeadlineMs = 10'000;
+  uint64_t nextPendingBrainControlID = 0;
+
+  // The current stream is still within its handshake: an arrival must not
+  // displace it, only a stream that has proven its own peer.
+  bool brainControlHandshaking(void) const
   {
+    return brain != nullptr && brain->tlsPeerVerified == false && brain->acceptedAtMs > 0 &&
+           Time::now<TimeResolution::ms>() - brain->acceptedAtMs < int64_t(brainControlHandshakeDeadlineMs);
+  }
+
+  // Holds an accepted stream until it authenticates, for at most the
+  // handshake deadline. At the bound, the oldest stream whose peer has sent
+  // nothing yields; when every held stream is handshaking the arrival is
+  // refused instead (returns false), so arrivals cannot evict a stream that
+  // is progressing. The stream is listed either way; the caller discards a
+  // refused one once its socket is set up.
+  bool admitPendingBrainControl(NeuronBrainControlStream *stream)
+  {
+    bool admitted = true;
     if (pendingBrainControls.size() >= pendingBrainControlLimit)
-      discardPendingBrainControl(pendingBrainControls[0], "pending-limit");
+    {
+      NeuronBrainControlStream *idle = nullptr;
+      for (NeuronBrainControlStream *held : pendingBrainControls)
+        if (held->receivedFromPeer == false) { idle = held; break; }
+      if (idle != nullptr) discardPendingBrainControl(idle, "pending-limit-idle");
+      else admitted = false;
+    }
+    stream->pendingControlID = ++nextPendingBrainControlID;
     pendingBrainControls.push_back(stream);
+    if (admitted)
+    {
+      TimeoutPacket *deadline = new TimeoutPacket();
+      deadline->identifier = stream->pendingControlID;
+      deadline->flags = uint64_t(NeuronTimeoutFlags::brainControlHandshakeDeadline);
+      deadline->originator = this;
+      deadline->setTimeoutMs(brainControlHandshakeDeadlineMs);
+      Ring::queueTimeout(deadline);
+    }
+    return admitted;
+  }
+
+  // The handshake deadline of a held stream: one still unproven is closed.
+  void expirePendingBrainControl(uint64_t pendingControlID)
+  {
+    for (NeuronBrainControlStream *held : pendingBrainControls)
+    {
+      if (held->pendingControlID != pendingControlID) continue;
+      if (promotePendingBrainControlIfAuthenticated(held) == false)
+        discardPendingBrainControl(held, "handshake-deadline");
+      return;
+    }
   }
 
   // Makes an authenticated pending stream the Brain stream, retiring the one
@@ -12189,6 +12243,7 @@ public:
     else if (pendingBrainControlIndex(socket) >= 0)
     {
       NeuronBrainControlStream *pending = static_cast<NeuronBrainControlStream *>(socket);
+      if (result > 0) pending->receivedFromPeer = true;
       recvHandler(pending, result, [&](Message *message) -> void {
         // No frame is acted on before its stream has displaced the current one.
         if (pending != brain && promotePendingBrainControlIfAuthenticated(pending) == false)
@@ -12459,12 +12514,17 @@ public:
       // stream is displaced only by an accepted stream that has proven its
       // own peer; any other TCP connection must not preempt it.
       const bool authenticate = brainControlRequiresAuthentication();
-      const bool holdUntilAuthenticated = authenticate && brain != nullptr && brain->tlsPeerVerified &&
+      // A current stream still within its handshake deadline is protected
+      // the same way, so a reconnecting Brain is not displaced mid-handshake.
+      const bool holdUntilAuthenticated = authenticate && brain != nullptr &&
+                                          (brain->tlsPeerVerified || brainControlHandshaking()) &&
                                           Ring::socketIsClosing(brain) == false;
       NeuronBrainControlStream *accepted = new NeuronBrainControlStream();
+      accepted->acceptedAtMs = Time::now<TimeResolution::ms>();
+      bool refused = false;
       if (holdUntilAuthenticated)
       {
-        admitPendingBrainControl(accepted);
+        refused = admitPendingBrainControl(accepted) == false;
       }
       else
       {
@@ -12514,6 +12574,11 @@ public:
       }
 
       RingDispatcher::installMultiplexee(accepted, this);
+      if (refused)
+      {
+        discardPendingBrainControl(accepted, "pending-limit-handshaking");
+        return;
+      }
       if (accepted->needsTransportTLSSendKick()) Ring::queueSend(accepted);
       const uint8_t recvGenerationBefore = accepted->ioGeneration;
       Ring::queueRecv(accepted);
@@ -13000,6 +13065,12 @@ public:
               }
             }
           }
+          delete packet;
+          break;
+        }
+      case NeuronTimeoutFlags::brainControlHandshakeDeadline:
+        {
+          expirePendingBrainControl(uint64_t(packet->identifier));
           delete packet;
           break;
         }

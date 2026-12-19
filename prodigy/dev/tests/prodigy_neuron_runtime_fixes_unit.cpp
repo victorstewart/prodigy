@@ -294,6 +294,17 @@ public:
     return false;
   }
 
+  NeuronBrainControlStream *seedHandshakingBrain(void)
+  {
+    brain = new NeuronBrainControlStream();
+    brain->acceptedAtMs = Time::now<TimeResolution::ms>();
+    return brain;
+  }
+  uint32_t pendingBrainCount(void) const { return uint32_t(pendingBrainControls.size()); }
+  NeuronBrainControlStream *pendingBrainAt(uint32_t index) const { return pendingBrainControls[index]; }
+  static uint32_t pendingBrainLimit(void) { return pendingBrainControlLimit; }
+  void expirePending(uint64_t id) { expirePendingBrainControl(id); }
+
   uint32_t queuedAdvertisementPairings(uint128_t uuid) const
   {
     auto found = pendingAdvertisementPairings.find(uuid);
@@ -901,6 +912,58 @@ static void testAdoptionPinsOnlyALiveMember(TestSuite& suite)
   (void)::waitpid(child, &status, 0);
 }
 
+static int adoptSocketForAccept(int peers[2])
+{
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, peers) != 0) return -1;
+  return Ring::adoptProcessFDIntoFixedFileSlot(peers[0]);
+}
+
+// A Brain stream still within its handshake is not displaced by arrivals,
+// held arrivals that are handshaking are not evicted by newer ones, and a
+// held arrival that does not authenticate in time is closed.
+static void testHandshakingBrainControlIsNotEvicted(TestSuite& suite)
+{
+  createFreshTestRing();
+  RetainedRestoreNeuron neuron = {};
+  neuron.authenticateBrainControl = true;
+  NeuronBrainControlStream *current = neuron.seedHandshakingBrain();
+  Vector<int> peers = {};
+  bool adopted = true;
+  for (uint32_t index = 0; index < RetainedRestoreNeuron::pendingBrainLimit(); ++index)
+  {
+    int pair[2] = {-1, -1};
+    const int fslot = adoptSocketForAccept(pair);
+    adopted = adopted && fslot >= 0;
+    if (pair[1] >= 0) peers.push_back(pair[1]);
+    if (fslot >= 0) neuron.acceptBrainControl(fslot);
+  }
+  suite.require(adopted, "accepted sockets installed in fixed slots");
+  suite.expect(neuron.currentBrain() == current, "a Brain stream within its handshake is not displaced by an arrival");
+  suite.expect(neuron.pendingBrainCount() == RetainedRestoreNeuron::pendingBrainLimit(), "arrivals are held until they authenticate");
+
+  for (uint32_t index = 0; index < neuron.pendingBrainCount(); ++index) neuron.pendingBrainAt(index)->receivedFromPeer = true;
+  NeuronBrainControlStream *oldest = neuron.pendingBrainCount() ? neuron.pendingBrainAt(0) : nullptr;
+  {
+    int pair[2] = {-1, -1};
+    const int fslot = adoptSocketForAccept(pair);
+    if (pair[1] >= 0) peers.push_back(pair[1]);
+    if (fslot >= 0) neuron.acceptBrainControl(fslot);
+  }
+  suite.expect(neuron.pendingBrainCount() == RetainedRestoreNeuron::pendingBrainLimit() && neuron.pendingBrainAt(0) == oldest,
+               "an arrival at the bound does not evict a handshaking stream");
+
+  if (neuron.pendingBrainCount() > 1)
+  {
+    NeuronBrainControlStream *expiring = neuron.pendingBrainAt(1);
+    neuron.expirePending(expiring->pendingControlID);
+    bool stillHeld = false;
+    for (uint32_t index = 0; index < neuron.pendingBrainCount(); ++index)
+      stillHeld = stillHeld || neuron.pendingBrainAt(index) == expiring;
+    suite.expect(stillHeld == false, "a held stream past its handshake deadline is closed");
+  }
+  for (int peer : peers) ::close(peer);
+}
+
 // A grant created on one device and grown in place keeps that one device.
 // Its later restart, adoption or replacement must plan the devices it has,
 // not a fresh device count derived from its grown size.
@@ -963,6 +1026,7 @@ int main()
   testUnrestoredCandidateReleasesReply(suite);
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
+  testHandshakingBrainControlIsNotEvicted(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
