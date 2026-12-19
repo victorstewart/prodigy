@@ -19,7 +19,8 @@ Pairings and identity:
 
 - Each pairing arrives as one `Pairing` record (`AdvertisementPairing` and `SubscriptionPairing` are aliases) carrying the peer's `peer_application_name`, the paired service's `role` (`ServiceRole::Clients`, `Siblings`, `Cousins`, `Seeding` or `Sharding`), `service_shard_group`, `peer_shard_group` (`NO_SHARD_GROUP` when stateless), `port`, `secret` and `address`.
 - A subscription names the advertiser and its service. An advertisement names the subscriber and the receiving member’s own service. The peer group belongs to the peer in either direction.
-- Key pairing tables by `(peer_application_name, role, service_shard_group)`, or by `secret` for one specific pairing. The DNS resolver is the peer named `"DNS"` with role `Clients`.
+- Key pairing tables by `secret`: it names one specific pairing. `(peer_application_name, role, service_shard_group)` selects the pairings to one peer service and is not unique per peer (every member of a three-member shard group shares it). The DNS resolver is the peer named `"DNS"` with role `Clients`.
+- `PairingBook` returns no action for an activate identical to the pairing it holds (the Neuron replays pairings after every connect), replaces a pairing whose endpoint changed under the same secret, and ignores a revoke for an address it no longer holds.
 - Live pairings use version 2 (47 bytes plus the peer name). Startup pairings use 45 bytes plus the name. The eight-byte Aegis hash uses gxhash64 over the 16 secret bytes alone.
 - `ContainerParameters` (startup magic `PRDPAR04`) carries this member's own `application_name`, `own_roles` bitmask (`holds_role(...)`), `shard_group`, `shard_groups` and `own_services`, plus the startup pairing arrays.
 - `Dispatch::single_holder(hub, role, shard_group, generation, is_holder)` reports single-holder status; `NeuronHub::single_holder_state(role, shard_group)` returns the latest.
