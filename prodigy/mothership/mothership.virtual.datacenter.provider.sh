@@ -1859,6 +1859,95 @@ vdc_cleanup_receipt_exact()
    pair_receipt_exact "$path" "$expected"
 }
 
+# Removes one exact firewall rule until it is gone. iptables -C exits 1 only
+# when the rule is absent; any other failure leaves the rule unproven.
+vdc_remove_firewall_rule()
+{
+   local tool="$1" table="$2" status=0
+   shift 2
+   for _ in 1 2 3 4
+   do
+      "${tool}" -w 5 -t "${table}" -C "$@" >/dev/null 2>&1 || { status=$?; [[ "${status}" == 1 ]]; return; }
+      "${tool}" -w 5 -t "${table}" -D "$@" >/dev/null 2>&1 || return 1
+   done
+   return 1
+}
+
+# A provider that was KILLed, or that died on its own, never ran its EXIT
+# cleanup. Its private mount namespace takes its netns handles, mounts and
+# loop devices with it, and stop kills its cgroup. Host state it created
+# outlives it: the shared test-boundary lock, host firewall and policy rules,
+# the host forwarding sysctls it raised, public-ingress rules tagged with its
+# identity, and its filesystem mountpoint directory. Every rule here exists
+# only while the boundary lock names this exact provider, so release them only
+# under that proof and report anything left behind.
+vdc_release_dead_provider_host_state()
+{
+   [[ "$#" -eq 4 && "$2" =~ ^[1-9][0-9]*$ ]] || return 2
+   local workspace="$1" runtime="$2" lock="$3" filesystem_root="$4"
+   local suffix="" host_edge="" rule="" ipv4="" ipv6="" ok=1
+   local -a fields=()
+   suffix="$(vdc_interface_suffix "${runtime}")" || return 1
+   host_edge="vdh${suffix}"
+   if [[ -d "${lock}" && ! -L "${lock}" && -f "${lock}/owner" && ! -L "${lock}/owner" &&
+         "$(head -c 4096 -- "${lock}/owner")" == "runtimeIdentity=${runtime}"$'\n'"workspace=${workspace}" ]]
+   then
+      while IFS= read -r rule
+      do
+         read -r -a fields <<< "${rule//\"/}"
+         [[ "${fields[0]:-}" == -A && "${fields[1]:-}" == POSTROUTING ]] || { ok=0; continue; }
+         vdc_remove_firewall_rule iptables nat "${fields[@]:1}" || ok=0
+      done < <(iptables -w 5 -t nat -S POSTROUTING 2>/dev/null |
+         awk -v tag="prodigy-public-ingress-${runtime}" '{ for (i = 1; i < NF; ++i) { value = $(i + 1); gsub(/"/, "", value); if ($i == "--comment" && value == tag) { print; next } } }')
+      vdc_remove_firewall_rule iptables filter FORWARD -i "${host_edge}" ! -o "${host_edge}" -j ACCEPT || ok=0
+      vdc_remove_firewall_rule iptables filter FORWARD ! -i "${host_edge}" -o "${host_edge}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || ok=0
+      vdc_remove_firewall_rule iptables nat POSTROUTING ! -s 172.31.0.0/30 -d 198.18.0.0/16 -o "${host_edge}" -j SNAT --to-source 172.31.0.1 || ok=0
+      vdc_remove_firewall_rule iptables nat POSTROUTING -s 172.31.0.2/32 ! -o "${host_edge}" -j MASQUERADE || ok=0
+      vdc_remove_firewall_rule ip6tables filter FORWARD -i "${host_edge}" ! -o "${host_edge}" -j ACCEPT || ok=0
+      vdc_remove_firewall_rule ip6tables filter FORWARD ! -i "${host_edge}" -o "${host_edge}" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || ok=0
+      # These carry no interface identity; the lock proves they are this provider's.
+      vdc_remove_firewall_rule ip6tables nat POSTROUTING -s 2602:fac0:0:12ab:34cd::/88 -j MASQUERADE || ok=0
+      vdc_remove_firewall_rule ip6tables nat POSTROUTING -s fd00:31::2/128 -j MASQUERADE || ok=0
+      while ip -6 rule show priority 32700 2>/dev/null | grep -F "to 2602:fac0:0:12ab:34cd::/88 lookup main" >/dev/null
+      do
+         ip -6 rule del priority 32700 to 2602:fac0:0:12ab:34cd::/88 lookup main >/dev/null 2>&1 || { ok=0; break; }
+      done
+      if [[ -r "${workspace}/virtual-datacenter.forwarding" ]]
+      then
+         read -r ipv4 ipv6 < "${workspace}/virtual-datacenter.forwarding" || true
+         if [[ "${ipv4}" =~ ^[01]$ && "${ipv6}" =~ ^[01]$ ]]
+         then
+            sysctl -q -w "net.ipv4.ip_forward=${ipv4}" >/dev/null 2>&1 || ok=0
+            sysctl -q -w "net.ipv6.conf.all.forwarding=${ipv6}" >/dev/null 2>&1 || ok=0
+         else
+            ok=0
+         fi
+      fi
+      # The peer died with the provider's namespace; the kernel frees the
+      # host end asynchronously.
+      for _ in $(seq 1 50)
+      do
+         ip link show dev "${host_edge}" >/dev/null 2>&1 || break
+         sleep 0.1
+      done
+      ! ip link show dev "${host_edge}" >/dev/null 2>&1 || ok=0
+      if [[ "${ok}" == 1 ]]
+      then
+         rm -f -- "${lock}/owner" && rmdir -- "${lock}" || ok=0
+      fi
+   fi
+   if [[ -e "${filesystem_root}" || -L "${filesystem_root}" ]]
+   then
+      if [[ -d "${filesystem_root}" && ! -L "${filesystem_root}" ]] && ! mountpoint -q "${filesystem_root}"
+      then
+         rmdir -- "${filesystem_root}" 2>/dev/null || ok=0
+      else
+         ok=0
+      fi
+   fi
+   [[ "${ok}" == 1 ]]
+}
+
 pair_workspace_reset_flagged()
 {
    local path
@@ -1895,7 +1984,7 @@ stop_datacenter_locked()
    local pid_path="${workspace}/virtual-datacenter.pid"
    local cleanup_receipt_path="${workspace}/virtual-datacenter.cleanup"
    local provider_pid="" runtime_identity="" retained_cgroup_root="" retained_scope=""
-   local cleanup_receipt_ok=1
+   local provider_mount_namespace="" cleanup_receipt_ok=1
    [[ ! -r "${pid_path}" ]] || provider_pid="$(<"${pid_path}")"
    if [[ "${provider_pid}" =~ ^[0-9]+$ && "${provider_pid}" -gt 1 ]]
    then
@@ -1903,17 +1992,16 @@ stop_datacenter_locked()
       if provider_process "${provider_pid}" "${workspace}"
       then
          local provider_cgroup="$(cut -d: -f3 "/proc/${provider_pid}/cgroup")"
-         [[ "${provider_cgroup}" == */prodigy-vdc-${runtime_identity}/provider ]] || return 1
-         retained_cgroup_root="/sys/fs/cgroup${provider_cgroup%/provider}"
-      elif [[ -r "${workspace}/virtual-datacenter.cgroup" ]]
-      then
-         retained_cgroup_root="$(<"${workspace}/virtual-datacenter.cgroup")"
-      else
-         echo "cannot resolve retained provider cgroup owner" >&2
-         return 1
+         provider_mount_namespace="$(stat -Lc %i "/proc/${provider_pid}/ns/mnt")" || return 1
+         # A provider stopped while it still bootstraps may not have entered
+         # its cgroup yet. Its published record names that cgroup once the
+         # provider has stopped.
+         if [[ "${provider_cgroup}" == */prodigy-vdc-${runtime_identity}/provider ]]
+         then
+            retained_cgroup_root="/sys/fs/cgroup${provider_cgroup%/provider}"
+            valid_retained_cgroup_root "${retained_cgroup_root}" "${runtime_identity}" || return 1
+         fi
       fi
-      valid_retained_cgroup_root "${retained_cgroup_root}" "${runtime_identity}" || return 1
-      retained_scope="${retained_cgroup_root%/prodigy-vdc-${runtime_identity}}"
    fi
    if provider_process "${provider_pid}" "${workspace}"
    then
@@ -1927,30 +2015,96 @@ stop_datacenter_locked()
          sleep 0.2
       done
       provider_process "${provider_pid}" "${workspace}" && kill -KILL -- "-${provider_pid}"
+      for _ in $(seq 1 50)
+      do
+         provider_process "${provider_pid}" "${workspace}" || break
+         sleep 0.1
+      done
+      provider_process "${provider_pid}" "${workspace}" && return 1
    fi
+   if [[ "${provider_pid}" =~ ^[0-9]+$ && "${provider_pid}" -gt 1 ]]
+   then
+      # A provider publishes its PID before its cgroup record, and that record
+      # before it creates the cgroup, so a stopped provider without a record
+      # created no cgroup.
+      if [[ -z "${retained_cgroup_root}" && -r "${workspace}/virtual-datacenter.cgroup" ]]
+      then
+         retained_cgroup_root="$(<"${workspace}/virtual-datacenter.cgroup")"
+      fi
+      if [[ -n "${retained_cgroup_root}" ]]
+      then
+         valid_retained_cgroup_root "${retained_cgroup_root}" "${runtime_identity}" || return 1
+         retained_scope="${retained_cgroup_root%/prodigy-vdc-${runtime_identity}}"
+      fi
+   fi
+   # A provider whose own cleanup reported failure keeps that evidence and
+   # fails closed. One that left no receipt at all never finished cleanup.
+   local provider_cleanup_missing=0
    if [[ -n "${runtime_identity}" ]] &&
       ! vdc_cleanup_receipt_exact "${cleanup_receipt_path}" "${runtime_identity}"
    then
-      cleanup_receipt_ok=0
+      if [[ -e "${cleanup_receipt_path}" || -L "${cleanup_receipt_path}" ]]
+      then
+         cleanup_receipt_ok=0
+      else
+         provider_cleanup_missing=1
+      fi
    fi
    if [[ "${provider_pid}" =~ ^[0-9]+$ && "${provider_pid}" -gt 1 ]]
    then
       local cgroup_root="${retained_cgroup_root}"
       local host_edge="" parent_edge=""
-      [[ ! -w "${cgroup_root}/cgroup.kill" ]] || printf '1\n' > "${cgroup_root}/cgroup.kill"
-      for _ in $(seq 1 50)
-      do
-         find "${cgroup_root}" -depth -type d -exec rmdir {} \; >/dev/null 2>&1 || true
-         [[ -d "${cgroup_root}" ]] || break
-         sleep 0.02
-      done
-      [[ ! -d "${cgroup_root}" ]] || cleanup_receipt_ok=0
+      if [[ -n "${cgroup_root}" ]]
+      then
+         [[ ! -w "${cgroup_root}/cgroup.kill" ]] || printf '1\n' > "${cgroup_root}/cgroup.kill"
+         for _ in $(seq 1 50)
+         do
+            find "${cgroup_root}" -depth -type d -exec rmdir {} \; >/dev/null 2>&1 || true
+            [[ -d "${cgroup_root}" ]] || break
+            sleep 0.02
+         done
+         [[ ! -d "${cgroup_root}" ]] || cleanup_receipt_ok=0
+      fi
       if vdc_resolve_owned_boundary "${runtime_identity}" host_edge parent_edge
       then
          ip link del "${host_edge}" >/dev/null 2>&1 || true
       fi
    fi
    [[ -z "${retained_scope}" ]] || restore_cgroup_scope_if_idle "${retained_scope}"
+   # The provider never wrote its cleanup receipt: it was KILLed above or died
+   # on its own. Release what it left on the host once nothing can still hold
+   # its private mount namespace.
+   if [[ "${provider_cleanup_missing}" == 1 ]]
+   then
+      local mount_namespace_held=0 process=""
+      if [[ -n "${provider_mount_namespace}" ]]
+      then
+         for _ in $(seq 1 50)
+         do
+            mount_namespace_held=0
+            for process in /proc/[0-9]*
+            do
+               [[ "$(stat -Lc %i "${process}/ns/mnt" 2>/dev/null)" != "${provider_mount_namespace}" ]] || { mount_namespace_held=1; break; }
+            done
+            [[ "${mount_namespace_held}" == 1 ]] || break
+            sleep 0.1
+         done
+      fi
+      if [[ "${mount_namespace_held}" == 0 ]] &&
+         vdc_release_dead_provider_host_state "${workspace}" "${runtime_identity}" \
+            /run/prodigy-virtual-datacenter.boundary.lock "/mnt/prodigy-vdc-${runtime_identity}"
+      then
+         # Loop devices auto-clear once the namespace's last mount goes.
+         for _ in $(seq 1 100)
+         do
+            [[ -n "$(losetup -j "${workspace}/virtual-datacenter.btrfs" 2>/dev/null)" ]] || break
+            sleep 0.1
+         done
+         [[ -z "$(losetup -j "${workspace}/virtual-datacenter.btrfs" 2>/dev/null)" ]] || cleanup_receipt_ok=0
+      else
+         cleanup_receipt_ok=0
+      fi
+   fi
    rm -f -- "${control_socket_path}" || cleanup_receipt_ok=0
    if [[ -e "${control_socket_path%/*}" || -L "${control_socket_path%/*}" ]]
    then
@@ -3164,7 +3318,12 @@ cleanup()
       return
    fi
    cleaned=1
-   trap - ERR EXIT HUP INT TERM
+   # Drop only the handlers that would re-enter. Stop sends TERM to this whole
+   # process group and may send it again; with default dispositions a second
+   # signal would end this shell mid-teardown and strand what it had not yet
+   # released. Ignore them until cleanup has finished.
+   trap - ERR EXIT
+   trap '' HUP INT TERM
    # Before C++ commits the matching operation receipt, this process has only
    # observed retained resources. Leaving must return sole ownership to the
    # frozen original supervisor without touching its roots, cgroups, or links.
@@ -3283,6 +3442,11 @@ trap 'exit 143' TERM
 
 if [[ "${adopted_mode}" -eq 0 ]]
 then
+# Publish this provider before it creates anything. A stop that arrives while
+# bootstrap stalls finds and releases what was already created only through
+# the PID and runtime identity.
+atomic_write "${pid_path}" "${pid}\n"
+atomic_write "${identity_path}" "${runtime_identity}\n"
 if [[ "${fake_boundary}" == 1 ]]; then
    # A second provider shares the host's synthetic prefixes. Reject it before
    # creating a VDC. Only the provider that acquired the boundary can clean it.
@@ -3324,8 +3488,12 @@ then
    mv -f "${workspace}/virtual-datacenter.os-update.${pid}.tmp" "${workspace}/virtual-datacenter.os-update"
 fi
 
-prepare_cgroup_scope
+resolve_cgroup_scope
 cgroup_root="${cgroup_scope}/prodigy-vdc-${runtime_identity}"
+# Record the cgroup before delegating the scope or creating it.
+atomic_write "${workspace}/virtual-datacenter.cgroup" "${cgroup_root}\n"
+prepare_cgroup_scope
+[[ "${cgroup_root}" == "${cgroup_scope}/prodigy-vdc-${runtime_identity}" ]]
 mkdir -p "${cgroup_root}/provider"
 for controller in cpuset cpu memory pids
 do
@@ -3446,9 +3614,6 @@ do
    ip netns exec "${child_ns}" ip -6 route replace default via "${private6_prefix}::1" dev bond0
 done
 
-atomic_write "${pid_path}" "${pid}\n"
-atomic_write "${identity_path}" "${runtime_identity}\n"
-atomic_write "${workspace}/virtual-datacenter.cgroup" "${cgroup_root}\n"
 atomic_write "${ready_path}" "parentNamespace=${parent_ns} machineCount=${machine_count} nBrains=${brain_count} logicalCores=${machine_logical_cores} memoryMB=${machine_memory_mb} storageMB=${machine_storage_mb} storageDeviceCount=${storage_device_count} storageDeviceMB=${storage_device_mb}\n"
 while [[ ! -r "${provisioned_path}" ]]
 do

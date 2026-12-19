@@ -1582,6 +1582,206 @@ static void testStopCleanupContractFailsClosed(TestSuite& suite)
                "stop_verifies_exact_provider_before_cleaning_stalled_partial_bootstrap");
 }
 
+static bool runProviderProbe(const char *prefix, const std::string& script, int& exitStatus)
+{
+  std::string pattern = std::string("./") + prefix + ".XXXXXX";
+  std::vector<char> temporary(pattern.begin(), pattern.end());
+  temporary.push_back('\0');
+  if (::mkdtemp(temporary.data()) == nullptr) return false;
+  String path = {}, failure = {};
+  mothershipVirtualDatacenterPath(String(temporary.data()), "probe.sh", path);
+  const bool written = mothershipVirtualDatacenterWriteFile(path, String(script.c_str()), 0700, &failure);
+  const pid_t child = written ? ::fork() : -1;
+  if (child == 0) { if (::chdir(temporary.data()) != 0) _exit(125); ::execl("/bin/bash", "bash", "probe.sh", static_cast<char *>(nullptr)); _exit(127); }
+  int status = 0; pid_t waited = -1;
+  if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  std::error_code error;
+  std::filesystem::remove_all(temporary.data(), error);
+  if (!written || child <= 0 || waited != child || !WIFEXITED(status)) return false;
+  exitStatus = WEXITSTATUS(status);
+  return true;
+}
+
+static std::string providerFunction(const std::string& text, const char *name)
+{
+  const std::string head = std::string(name) + "()\n{\n";
+  const size_t begin = text.find(head);
+  if (begin == std::string::npos) return {};
+  const size_t end = text.find("\n}\n", begin);
+  return end == std::string::npos ? std::string() : text.substr(begin, end + 3 - begin);
+}
+
+static void testProviderTeardownSurvivesSignalsAndKills(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  if (root == std::string::npos) { suite.expect(false, "provider_teardown_fixture_locates_provider_owner"); return; }
+  sourcePath.resize(root); sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
+  String source = {};
+  if (!mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024))
+  { suite.expect(false, "provider_teardown_fixture_reads_provider_owner"); return; }
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+
+  // Run the cleanup handler's own signal setup, then deliver the signals stop
+  // sends to the provider's process group while teardown is still running.
+  const size_t cleanupBegin = text.find("\ncleanup()\n{\n");
+  const size_t setupBegin = cleanupBegin == std::string::npos ? std::string::npos : text.find("   cleaned=1\n", cleanupBegin);
+  const size_t setupEnd = setupBegin == std::string::npos ? std::string::npos : text.find("   # Before C++ commits", setupBegin);
+  suite.expect(setupBegin != std::string::npos && setupEnd != std::string::npos,
+               "provider_teardown_fixture_extracts_cleanup_signal_setup");
+  if (setupBegin != std::string::npos && setupEnd != std::string::npos)
+  {
+    const std::string setup = text.substr(setupBegin, setupEnd - setupBegin);
+    const std::string script = "set -Eeuo pipefail\ncleaned=0\ncleanup()\n{\n   local status=\"$?\"\n"
+                               "   if [[ \"${cleaned}\" -eq 1 ]]; then return; fi\n" + setup + R"TEST(
+   kill -TERM "$$"
+   kill -HUP "$$"
+   kill -INT "$$"
+   printf 'finished\n' > finished
+   exit "${status}"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+kill -TERM "$$"
+sleep 5
+)TEST";
+    // The probe runs in its own directory, so check the marker from inside.
+    const std::string checked = script;
+    int exitStatus = -1;
+    std::string wrapper = "set -euo pipefail\ncat > teardown.sh <<'VDC_TEARDOWN'\n" + checked +
+                          "VDC_TEARDOWN\nstatus=0\nbash teardown.sh || status=$?\n[[ \"$status\" == 143 && \"$(<finished)\" == finished ]]\n";
+    suite.expect(runProviderProbe("vdc-cleanup-signals-unit", wrapper, exitStatus) && exitStatus == 0,
+                 "provider_cleanup_finishes_when_stop_signals_arrive_during_teardown");
+  }
+
+  // A fresh provider publishes its PID, runtime identity and cgroup record
+  // before it creates any resource a stop must find.
+  const size_t body = text.find("\ntrap cleanup EXIT\n");
+  auto after = [&](const char *needle) { return body == std::string::npos ? std::string::npos : text.find(needle, body); };
+  const size_t pidWrite = after("atomic_write \"${pid_path}\" \"${pid}\\n\"");
+  const size_t identityWrite = after("atomic_write \"${identity_path}\" \"${runtime_identity}\\n\"");
+  const size_t cgroupWrite = after("atomic_write \"${workspace}/virtual-datacenter.cgroup\" \"${cgroup_root}\\n\"");
+  const size_t boundaryLock = after("mkdir -- \"${boundary_lock}\"");
+  const size_t image = after("truncate -s \"${filesystem_size_bytes}\"");
+  const size_t delegation = after("\nprepare_cgroup_scope\n");
+  const size_t cgroupCreate = after("mkdir -p \"${cgroup_root}/provider\"");
+  const size_t parentNamespace = after("ip netns add \"${parent_ns}\"");
+  suite.expect(pidWrite != std::string::npos && identityWrite != std::string::npos && boundaryLock != std::string::npos &&
+                   image != std::string::npos && parentNamespace != std::string::npos &&
+                   pidWrite < boundaryLock && identityWrite < boundaryLock && pidWrite < image && identityWrite < image &&
+                   pidWrite < parentNamespace,
+               "fresh_provider_publishes_pid_and_identity_before_creating_resources");
+  suite.expect(cgroupWrite != std::string::npos && delegation != std::string::npos && cgroupCreate != std::string::npos &&
+                   pidWrite < cgroupWrite && cgroupWrite < delegation && cgroupWrite < cgroupCreate,
+               "fresh_provider_records_its_cgroup_before_delegating_or_creating_it");
+
+  // After KILL the provider's EXIT cleanup never runs. Stop must release the
+  // host state it left before it may remove the workspace.
+  const size_t stopBegin = text.find("stop_datacenter_locked()\n{\n");
+  const size_t stopEnd = stopBegin == std::string::npos ? std::string::npos : text.find("\nstop_datacenter()\n", stopBegin);
+  const std::string stop = stopBegin == std::string::npos || stopEnd == std::string::npos ? std::string() : text.substr(stopBegin, stopEnd - stopBegin);
+  const size_t killed = stop.find("kill -KILL -- \"-${provider_pid}\"");
+  const size_t namespaceGone = stop.find("\"${provider_mount_namespace}\"", killed == std::string::npos ? 0 : killed);
+  const size_t released = stop.find("vdc_release_dead_provider_host_state", killed == std::string::npos ? 0 : killed);
+  const size_t removed = stop.find("rm -rf -- \"${workspace}\"");
+  suite.expect(killed != std::string::npos && namespaceGone != std::string::npos && released != std::string::npos &&
+                   removed != std::string::npos && killed < namespaceGone && namespaceGone < released && released < removed,
+               "stop_releases_a_killed_providers_host_state_before_removing_its_workspace");
+
+  const std::string functions = providerFunction(text, "vdc_interface_suffix") + providerFunction(text, "vdc_remove_firewall_rule") +
+                                providerFunction(text, "vdc_release_dead_provider_host_state");
+  suite.expect(functions.find("vdc_release_dead_provider_host_state()") != std::string::npos &&
+                   functions.find("vdc_remove_firewall_rule()") != std::string::npos,
+               "provider_teardown_fixture_extracts_host_state_release");
+  // Model the host firewall, policy rules, links and sysctls in files; the
+  // release itself runs unmodified against real lock and directory paths.
+  const std::string script = "set -euo pipefail\n" + functions + R"TEST(
+state="$PWD/state"
+mkdir -p "$state"
+firewall()
+{
+   local tool="$1" table=filter action spec file
+   shift
+   [[ "$1" != -w ]] || shift 2
+   if [[ "$1" == -t ]]; then table="$2"; shift 2; fi
+   action="$1"; shift
+   file="$state/$tool.$table"; touch "$file"
+   spec="$*"
+   case "$action" in
+      -S) grep -E -- "^-A $1( |\$)" "$file" | sed 's/--comment \([^ ]*\)/--comment "\1"/' || true ;;
+      -C) grep -Fxq -- "-A $spec" "$file" ;;
+      -D) grep -Fxq -- "-A $spec" "$file" || return 2
+          grep -Fxv -- "-A $spec" "$file" > "$file.new" || true
+          mv "$file.new" "$file" ;;
+      *) return 2 ;;
+   esac
+}
+iptables() { firewall iptables "$@"; }
+ip6tables() { firewall ip6tables "$@"; }
+ip()
+{
+   case "$*" in
+      "-6 rule show priority 32700") [[ ! -e "$state/rule32700" ]] || echo "32700: from all to 2602:fac0:0:12ab:34cd::/88 lookup main" ;;
+      "-6 rule del priority 32700 to 2602:fac0:0:12ab:34cd::/88 lookup main") rm "$state/rule32700" ;;
+      "link show dev "*) [[ -e "$state/link.${!#}" ]] ;;
+      *) return 2 ;;
+   esac
+}
+sysctl() { printf '%s\n' "$*" >> "$state/sysctl"; }
+mountpoint() { return 1; }
+sleep() { :; }
+
+workspace="$PWD/workspace"
+lock="$PWD/boundary.lock"
+filesystem_root="$PWD/prodigy-vdc-123"
+seed()
+{
+   rm -rf "$state" "$workspace" "$lock" "$filesystem_root"
+   mkdir -p "$state" "$workspace" "$lock" "$filesystem_root"
+   printf '0 1\n' > "$workspace/virtual-datacenter.forwarding"
+   printf 'runtimeIdentity=%s\nworkspace=%s\n' "$1" "$workspace" > "$lock/owner"
+   printf '%s\n' '-A FORWARD -i vdh123 ! -o vdh123 -j ACCEPT' \
+      '-A FORWARD ! -i vdh123 -o vdh123 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT' \
+      '-A FORWARD -i other -j ACCEPT' > "$state/iptables.filter"
+   printf '%s\n' '-A POSTROUTING ! -s 172.31.0.0/30 -d 198.18.0.0/16 -o vdh123 -j SNAT --to-source 172.31.0.1' \
+      '-A POSTROUTING -s 172.31.0.2/32 ! -o vdh123 -j MASQUERADE' \
+      '-A POSTROUTING ! -s 172.31.0.0/30 -d 198.18.0.5/32 -o vdh123 -p tcp -m tcp --dport 443 -m comment --comment prodigy-public-ingress-123 -j ACCEPT' \
+      '-A POSTROUTING ! -s 172.31.0.0/30 -d 198.18.0.6/32 -o vdh1234 -p tcp -m tcp --dport 443 -m comment --comment prodigy-public-ingress-1234 -j ACCEPT' > "$state/iptables.nat"
+   printf '%s\n' '-A FORWARD -i vdh123 ! -o vdh123 -j ACCEPT' \
+      '-A FORWARD ! -i vdh123 -o vdh123 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT' > "$state/ip6tables.filter"
+   printf '%s\n' '-A POSTROUTING -s 2602:fac0:0:12ab:34cd::/88 -j MASQUERADE' \
+      '-A POSTROUTING -s fd00:31::2/128 -j MASQUERADE' > "$state/ip6tables.nat"
+   touch "$state/rule32700"
+}
+
+# The killed provider owned the boundary: release every rule it created.
+seed 123
+vdc_release_dead_provider_host_state "$workspace" 123 "$lock" "$filesystem_root"
+[[ ! -e "$lock" && ! -e "$filesystem_root" && ! -e "$state/rule32700" ]]
+[[ "$(<"$state/iptables.filter")" == '-A FORWARD -i other -j ACCEPT' ]]
+[[ "$(<"$state/iptables.nat")" == *'prodigy-public-ingress-1234'* && "$(wc -l < "$state/iptables.nat")" == 1 ]]
+[[ ! -s "$state/ip6tables.filter" && ! -s "$state/ip6tables.nat" ]]
+[[ "$(<"$state/sysctl")" == $'-q -w net.ipv4.ip_forward=0\n-q -w net.ipv6.conf.all.forwarding=1' ]]
+
+# Another provider owns the boundary: its shared rules and lock stay.
+seed 999
+vdc_release_dead_provider_host_state "$workspace" 123 "$lock" "$filesystem_root"
+[[ -f "$lock/owner" && -e "$state/rule32700" && ! -e "$filesystem_root" && ! -e "$state/sysctl" ]]
+[[ "$(wc -l < "$state/ip6tables.nat")" == 2 ]]
+
+# A boundary link that outlives the provider keeps the lock and fails.
+seed 123
+touch "$state/link.vdh123"
+if vdc_release_dead_provider_host_state "$workspace" 123 "$lock" "$filesystem_root"; then exit 1; fi
+[[ -f "$lock/owner" ]]
+)TEST";
+  int exitStatus = -1;
+  suite.expect(runProviderProbe("vdc-killed-provider-release-unit", script, exitStatus) && exitStatus == 0,
+               "stop_releases_only_the_killed_providers_own_host_state");
+}
+
 static void testAbsentCgroupScopeRestorationIsIdempotent(TestSuite& suite)
 {
   std::string sourcePath = __FILE__;
@@ -1897,6 +2097,7 @@ int main(void)
   testFakeBoundaryPreflightRequiresEthtool(suite);
   testMachineOSUpdateContract(suite);
   testStopCleanupContractFailsClosed(suite);
+  testProviderTeardownSurvivesSignalsAndKills(suite);
   testAbsentCgroupScopeRestorationIsIdempotent(suite);
   testShortRuntimeBoundaryNamesRemainOwned(suite);
   testFrozenServiceCgroupUsesOwnedFixtureRoot(suite);
