@@ -1863,11 +1863,21 @@ export class DefaultDispatch extends NeuronHubDispatch
 {
 }
 
+export interface NeuronHubOptions
+{
+   // Writes one whole encoded frame to the Neuron stream instead of a
+   // blocking fs.writeSync on the fd. An event-loop transport (a net.Socket
+   // owns a non-blocking fd) must use this: a synchronous write there can
+   // fail with EAGAIN after part of a frame and desynchronize the stream.
+   write?: (frame: Buffer) => void
+}
+
 export class NeuronHub
 {
    readonly dispatch: NeuronHubDispatch
    readonly fd: number
    readonly ownsTransport: boolean
+   private readonly transportWrite: ((frame: Buffer) => void) | null
    parameters: ContainerParameters
    // The latest single-holder notice per (role, shard group).
    private readonly singleHolderStates = new Map<string, SingleHolderState>()
@@ -1884,12 +1894,14 @@ export class NeuronHub
       dispatch: NeuronHubDispatch,
       parameters: ContainerParameters,
       fd: number | null = null,
-      ownsTransport = true)
+      ownsTransport = true,
+      options: NeuronHubOptions = {})
    {
       this.dispatch = dispatch
       this.parameters = parameters
       this.fd = fd ?? parameters.neuronFD
       this.ownsTransport = ownsTransport
+      this.transportWrite = options.write ?? null
       if (this.fd < 0)
       {
          throw new ProtocolError("invalid neuron fd")
@@ -1954,6 +1966,12 @@ export class NeuronHub
 
    private sendEncoded(frame: Uint8Array): void
    {
+      if (this.transportWrite !== null)
+      {
+         this.transportWrite(Buffer.from(frame))
+         return
+      }
+
       writeAll(this.fd, frame)
    }
 
@@ -2452,7 +2470,11 @@ export class AsyncNeuron
    constructor(dispatch: NeuronHubDispatch, parameters: ContainerParameters, fd: number | null = null)
    {
       this.dispatch = new NodeNeuronDispatch(dispatch)
-      this.hub = NeuronHub.borrowedTransport(this.dispatch, parameters, fd)
+      // Every frame goes through the socket, which queues whole frames in
+      // order while the Neuron is not reading.
+      this.hub = new NeuronHub(this.dispatch, parameters, fd, false, {
+         write: (frame) => { this.socket.write(frame) },
+      })
       this.dispatch.owner = this
       this.socket = new net.Socket({
          fd: this.hub.fd,

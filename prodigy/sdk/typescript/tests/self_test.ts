@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import * as assert from "node:assert/strict"
+import { spawn, type ChildProcess } from "node:child_process"
 import * as fs from "node:fs"
+import * as net from "node:net"
 import * as os from "node:os"
 import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 
 import * as sdk from "../neuron_hub.ts"
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
 
 function fixtureBytes(name: string): Buffer
 {
@@ -863,6 +867,171 @@ function testMalformedFixtures(): void
    }
 }
 
+// The raw descriptor behind a Node socket or server, to hand to a child.
+function handleFD(value: net.Socket | net.Server): number
+{
+   const fd = (value as unknown as { _handle?: { fd?: number } })._handle?.fd
+   assert.ok(typeof fd === "number" && fd >= 0)
+   return fd
+}
+
+class ChildLines
+{
+   private readonly lines: unknown[] = []
+   private readonly waiters: ((value: unknown) => void)[] = []
+   private partial = ""
+
+   constructor(child: ChildProcess)
+   {
+      child.stdout!.setEncoding("utf8")
+      child.stdout!.on("data", (chunk: string) => {
+         this.partial += chunk
+         let newline = this.partial.indexOf("\n")
+         while (newline >= 0)
+         {
+            const value = JSON.parse(this.partial.slice(0, newline)) as unknown
+            this.partial = this.partial.slice(newline + 1)
+            const waiter = this.waiters.shift()
+            if (waiter === undefined) this.lines.push(value)
+            else waiter(value)
+            newline = this.partial.indexOf("\n")
+         }
+      })
+   }
+
+   next(): Promise<unknown>
+   {
+      if (this.lines.length > 0) return Promise.resolve(this.lines.shift())
+      return new Promise((resolve) => { this.waiters.push(resolve) })
+   }
+}
+
+// Reads whole control frames from the Neuron end of a container stream.
+class NeuronEnd
+{
+   readonly socket: net.Socket
+   private readonly decoder = new sdk.FrameDecoder()
+   private readonly frames: sdk.MessageFrame[] = []
+   private waiter: (() => void) | null = null
+   ended = false
+
+   constructor(socket: net.Socket)
+   {
+      this.socket = socket
+      socket.on("data", (chunk: Buffer) => {
+         this.frames.push(...this.decoder.feed(chunk))
+         this.wake()
+      })
+      socket.on("end", () => { this.ended = true; this.wake() })
+      socket.on("error", () => { this.ended = true; this.wake() })
+   }
+
+   private wake(): void
+   {
+      const waiter = this.waiter
+      this.waiter = null
+      waiter?.()
+   }
+
+   async next(): Promise<sdk.MessageFrame>
+   {
+      for (;;)
+      {
+         const frame = this.frames.shift()
+         if (frame !== undefined) return frame
+         assert.ok(!this.ended, "neuron stream ended before the expected frame")
+         await new Promise<void>((resolve) => { this.waiter = resolve })
+      }
+   }
+
+   send(topic: sdk.ContainerTopic, payload: Uint8Array = Buffer.alloc(0)): void
+   {
+      this.socket.write(sdk.buildMessageFrame(topic, payload))
+   }
+}
+
+async function listenUnix(socketPath: string, pauseOnConnect = false): Promise<net.Server>
+{
+   const server = net.createServer({ pauseOnConnect })
+   await new Promise<void>((resolve, reject) => {
+      server.once("error", reject)
+      server.listen(socketPath, () => resolve())
+   })
+   return server
+}
+
+async function connectUnix(socketPath: string): Promise<net.Socket>
+{
+   return await new Promise((resolve, reject) => {
+      const socket = net.createConnection(socketPath)
+      socket.once("error", reject)
+      socket.once("connect", () => resolve(socket))
+   })
+}
+
+interface ContainerChild
+{
+   child: ChildProcess
+   lines: ChildLines
+   neuron: NeuronEnd
+   exit: Promise<number | null>
+}
+
+// Starts tests/async_neuron_child.ts with one connected Neuron stream as fd 4
+// and, when given, a listening socket as fd 3 named by PRODIGY_NEURON_LISTENER_FD.
+async function startContainerChild(dir: string, mode: string, listener: net.Server | null = null): Promise<ContainerChild>
+{
+   const pairPath = path.join(dir, `${mode}.pair.sock`)
+   const pairServer = await listenUnix(pairPath, true)
+   const accepted = new Promise<net.Socket>((resolve) => { pairServer.once("connection", resolve) })
+   const neuronSocket = await connectUnix(pairPath)
+   const containerSocket = await accepted
+   const env = { ...process.env }
+   delete env.PRODIGY_NEURON_LISTENER_FD
+   if (listener !== null) env.PRODIGY_NEURON_LISTENER_FD = "3"
+   const child = spawn(process.execPath, ["--experimental-strip-types", path.join(TEST_DIR, "async_neuron_child.ts"), mode], {
+      env,
+      stdio: ["ignore", "pipe", "inherit", listener === null ? "ignore" : handleFD(listener), handleFD(containerSocket)],
+   })
+   containerSocket.destroy()
+   pairServer.close()
+   const exit = new Promise<number | null>((resolve) => { child.once("exit", (code) => resolve(code)) })
+   return { child, lines: new ChildLines(child), neuron: new NeuronEnd(neuronSocket), exit }
+}
+
+async function testAsyncNeuronBackpressure(dir: string): Promise<void>
+{
+   const run = await startContainerChild(dir, "backpressure")
+   // Do not drain until the container has queued 2 MiB, far past the socket buffer.
+   run.neuron.socket.pause()
+   assert.deepEqual(await run.lines.next(), { queued: 128 })
+   run.neuron.socket.resume()
+   for (let frame = 0; frame < 128; frame += 1)
+   {
+      const received = await run.neuron.next()
+      assert.equal(received.topic, sdk.ContainerTopic.Statistics)
+      const metrics = sdk.decodeMetricPairs(received.payload)
+      assert.equal(metrics.length, 1024)
+      assert.deepEqual(metrics[1023], { key: 1023n, value: 3069n })
+   }
+   run.neuron.socket.end()
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Closed })
+   assert.equal(await run.exit, 0)
+}
+
+async function testAsyncNeuron(): Promise<void>
+{
+   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-async-"))
+   try
+   {
+      await testAsyncNeuronBackpressure(dir)
+   }
+   finally
+   {
+      fs.rmSync(dir, { recursive: true, force: true })
+   }
+}
+
 async function main(): Promise<void>
 {
    const bundle = sdk.decodeCredentialBundle(fixtureBytes("startup.credential_bundle.full.bin"))
@@ -1014,6 +1183,8 @@ async function main(): Promise<void>
 
    assert.ok(sdk.applicationNameValid("Inventory") && sdk.applicationNameValid("a9"))
    assert.ok(!sdk.applicationNameValid("9lives") && !sdk.applicationNameValid("12345"))
+
+   await testAsyncNeuron()
 
    console.log("typescript prodigy-sdk tests passed")
 }
