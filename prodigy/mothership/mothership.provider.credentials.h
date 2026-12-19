@@ -805,12 +805,60 @@ public:
     return false;
   }
 
+  // The record upsertCredential would store, computed without writing, plus
+  // the record it would replace.  A caller that must validate before any
+  // side effect uses it, then writes with upsertCredential and, if a later
+  // step fails, puts the previous record back with restoreCredential.
+  bool previewCredentialUpsert(const MothershipProviderCredential& credential, MothershipProviderCredential& stored,
+                               bool& existed, MothershipProviderCredential& previous, String *failure = nullptr)
+  {
+    auto section = db.section();
+    return mergeCredentialForUpsert(credential, stored, existed, previous, failure);
+  }
+
+  bool restoreCredential(const String& name, bool existed, const MothershipProviderCredential& previous, String *failure = nullptr)
+  {
+    if (existed == false)
+    {
+      return removeCredential(name, failure);
+    }
+    String serialized;
+    BitseryEngine::serialize(serialized, previous);
+    return db.write(credentialsColumnFamily, previous.name, serialized, failure);
+  }
+
   bool upsertCredential(const MothershipProviderCredential& credential, MothershipProviderCredential *storedCredential = nullptr, String *failure = nullptr)
   {
-    MothershipProviderCredential stored = credential;
-
     auto section = db.section();
+    MothershipProviderCredential stored = {};
+    MothershipProviderCredential previous = {};
     bool exists = false;
+    if (mergeCredentialForUpsert(credential, stored, exists, previous, failure) == false)
+    {
+      return false;
+    }
+
+    String serialized;
+    BitseryEngine::serialize(serialized, stored);
+    if (db.write(credentialsColumnFamily, stored.name, serialized, failure) == false)
+    {
+      return false;
+    }
+
+    if (storedCredential != nullptr)
+    {
+      *storedCredential = stored;
+    }
+
+    return true;
+  }
+
+  bool mergeCredentialForUpsert(const MothershipProviderCredential& credential, MothershipProviderCredential& stored,
+                                bool& exists, MothershipProviderCredential& existing, String *failure)
+  {
+    stored = credential;
+    exists = false;
+    existing = {};
     if (credentialExists(stored.name, exists, failure) == false)
     {
       return false;
@@ -818,7 +866,6 @@ public:
 
     if (exists)
     {
-      MothershipProviderCredential existing = {};
       if (getCredential(stored.name, existing, failure) == false)
       {
         return false;
@@ -838,24 +885,7 @@ public:
       }
     }
 
-    if (normalizeCredentialForStorage(stored, !exists, failure) == false)
-    {
-      return false;
-    }
-
-    String serialized;
-    BitseryEngine::serialize(serialized, stored);
-    if (db.write(credentialsColumnFamily, stored.name, serialized, failure) == false)
-    {
-      return false;
-    }
-
-    if (storedCredential != nullptr)
-    {
-      *storedCredential = stored;
-    }
-
-    return true;
+    return normalizeCredentialForStorage(stored, !exists, failure);
   }
 
   bool createCredential(const MothershipProviderCredential& credential, MothershipProviderCredential *storedCredential = nullptr, String *failure = nullptr)

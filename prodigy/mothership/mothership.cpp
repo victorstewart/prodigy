@@ -10374,7 +10374,11 @@ private:
     return true;
   }
 
-  bool validateClusterProviderCredentialReference(const MothershipProdigyCluster& cluster, String& failure, MothershipProviderCredential *credentialOut = nullptr)
+  // pending is a credential the command will store but has not stored yet
+  // (createCluster's inline override); it stands in for the registry record
+  // of the same name.
+  bool validateClusterProviderCredentialReference(const MothershipProdigyCluster& cluster, String& failure, MothershipProviderCredential *credentialOut = nullptr,
+                                                  const MothershipProviderCredential *pending = nullptr)
   {
     if (cluster.deploymentMode == MothershipClusterDeploymentMode::local || cluster.deploymentMode == MothershipClusterDeploymentMode::test)
     {
@@ -10390,7 +10394,11 @@ private:
 
     MothershipProviderCredential credential = {};
     MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
-    if (providerCredentialRegistry.getCredential(cluster.providerCredentialName, credential, &failure) == false)
+    if (pending != nullptr && pending->name.equals(cluster.providerCredentialName))
+    {
+      credential = *pending;
+    }
+    else if (providerCredentialRegistry.getCredential(cluster.providerCredentialName, credential, &failure) == false)
     {
       if (failure.equal("record not found"_ctv))
       {
@@ -10421,7 +10429,8 @@ private:
     return true;
   }
 
-  bool validateClusterDNSProviderCredentialReference(const MothershipProdigyCluster& cluster, String& failure, MothershipProviderCredential *credentialOut = nullptr)
+  bool validateClusterDNSProviderCredentialReference(const MothershipProdigyCluster& cluster, String& failure, MothershipProviderCredential *credentialOut = nullptr,
+                                                     const MothershipProviderCredential *pending = nullptr)
   {
     if (cluster.dnsProvider == MothershipClusterProvider::unknown)
     {
@@ -10437,7 +10446,11 @@ private:
 
     MothershipProviderCredential credential = {};
     MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
-    if (providerCredentialRegistry.getCredential(cluster.dnsProviderCredentialName, credential, &failure) == false)
+    if (pending != nullptr && pending->name.equals(cluster.dnsProviderCredentialName))
+    {
+      credential = *pending;
+    }
+    else if (providerCredentialRegistry.getCredential(cluster.dnsProviderCredentialName, credential, &failure) == false)
     {
       if (failure.equal("record not found"_ctv))
       {
@@ -29521,17 +29534,38 @@ LOCAL_RUNTIME
       testInitialBundlePath = testInitialBundleInput;
     }
 
-    if (hasProviderCredentialOverride)
+    // Refuse a taken name before any side effect or provider call: storing
+    // credentials, provider preflight, and appending the cluster's key to
+    // adopted machines.
     {
-      if (resolveMothershipClusterInlineProviderCredentialOverride(request, providerCredentialOverride, &failure) == false)
+      MothershipClusterRegistry clusterRegistry = openClusterRegistry();
+      bool exists = false;
+      if (clusterRegistry.clusterExists(request.name, exists, &failure) == false || exists)
       {
+        if (exists) failure.assign("cluster already exists"_ctv);
         basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
       }
+    }
 
-      MothershipProviderCredential storedCredential = {};
+    // Inline credential overrides are validated as the records they would
+    // become, and stored only after the request, its credentials and its
+    // name have all been accepted, so a refused createCluster leaves every
+    // stored credential as it was.
+    struct PendingCredentialWrite {
+      MothershipProviderCredential stored;
+      MothershipProviderCredential previous;
+      bool existed = false;
+      bool written = false;
+    };
+    PendingCredentialWrite pendingProviderCredential = {};
+    PendingCredentialWrite pendingDNSCredential = {};
+    if (hasProviderCredentialOverride)
+    {
       MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
-      if (providerCredentialRegistry.upsertCredential(providerCredentialOverride, &storedCredential, &failure) == false)
+      if (resolveMothershipClusterInlineProviderCredentialOverride(request, providerCredentialOverride, &failure) == false ||
+          providerCredentialRegistry.previewCredentialUpsert(providerCredentialOverride, pendingProviderCredential.stored,
+                                                             pendingProviderCredential.existed, pendingProviderCredential.previous, &failure) == false)
       {
         basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
@@ -29540,15 +29574,10 @@ LOCAL_RUNTIME
 
     if (hasDNSProviderCredentialOverride)
     {
-      if (resolveMothershipClusterInlineDNSProviderCredentialOverride(request, dnsProviderCredentialOverride, &failure) == false)
-      {
-        basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
-        exit(EXIT_FAILURE);
-      }
-
-      MothershipProviderCredential storedCredential = {};
       MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
-      if (providerCredentialRegistry.upsertCredential(dnsProviderCredentialOverride, &storedCredential, &failure) == false)
+      if (resolveMothershipClusterInlineDNSProviderCredentialOverride(request, dnsProviderCredentialOverride, &failure) == false ||
+          providerCredentialRegistry.previewCredentialUpsert(dnsProviderCredentialOverride, pendingDNSCredential.stored,
+                                                             pendingDNSCredential.existed, pendingDNSCredential.previous, &failure) == false)
       {
         basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
@@ -29557,7 +29586,8 @@ LOCAL_RUNTIME
 
     MothershipProviderCredential referencedCredential = {};
     MothershipProviderCredential *credentialPtr = nullptr;
-    if (validateClusterProviderCredentialReference(request, failure, &referencedCredential) == false)
+    if (validateClusterProviderCredentialReference(request, failure, &referencedCredential,
+                                                   hasProviderCredentialOverride ? &pendingProviderCredential.stored : nullptr) == false)
     {
       basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);
@@ -29570,7 +29600,8 @@ LOCAL_RUNTIME
 
     MothershipProviderCredential referencedDNSCredential = {};
     MothershipProviderCredential *dnsCredentialPtr = nullptr;
-    if (validateClusterDNSProviderCredentialReference(request, failure, &referencedDNSCredential) == false)
+    if (validateClusterDNSProviderCredentialReference(request, failure, &referencedDNSCredential,
+                                                      hasDNSProviderCredentialOverride ? &pendingDNSCredential.stored : nullptr) == false)
     {
       basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);
@@ -29596,8 +29627,34 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
+    auto restorePendingCredentials = [&](void) -> void {
+      MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
+      for (PendingCredentialWrite *pending : {&pendingDNSCredential, &pendingProviderCredential})
+      {
+        String restoreFailure = {};
+        if (pending->written &&
+            providerCredentialRegistry.restoreCredential(pending->stored.name, pending->existed, pending->previous, &restoreFailure) == false)
+        {
+          basics_log("createCluster failed to restore provider credential %s: %s\n", pending->stored.name.c_str(), restoreFailure.c_str());
+        }
+      }
+    };
+    for (PendingCredentialWrite *pending : {&pendingProviderCredential, &pendingDNSCredential})
+    {
+      if (pending->stored.name.size() == 0) continue;
+      MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
+      if (providerCredentialRegistry.upsertCredential(pending->stored, nullptr, &failure) == false)
+      {
+        restorePendingCredentials();
+        basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
+        exit(EXIT_FAILURE);
+      }
+      pending->written = true;
+    }
+
     if (mothershipInstallClusterBootstrapKeys(firstContacts, request.bootstrapSshKeyPackage, &failure) == false)
     {
+      restorePendingCredentials();
       basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);
     }
@@ -29607,6 +29664,7 @@ LOCAL_RUNTIME
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
       if (clusterRegistry.createCluster(request, &stored, &failure) == false)
       {
+        restorePendingCredentials();
         basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
       }

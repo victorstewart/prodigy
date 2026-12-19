@@ -591,6 +591,119 @@ static void testMachinePurchaseResolutionCli(TestSuite& suite)
   suite.expect(!prodigyResolveMachinePurchaseResponseValid(request, response), "purchase_resolve_response_same_operation");
 }
 
+// A refused createCluster must leave every stored provider credential as it
+// was.  Its inline override used to be written before the name check and
+// before credential validation, replacing a credential other clusters use.
+static bool runRefusedCreateCluster(const String& request, const std::string& logPath)
+{
+  const pid_t child = ::fork();
+  if (child == 0)
+  {
+    const int log = ::open(logPath.c_str(), O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);
+    if (log >= 0)
+    {
+      ::dup2(log, STDOUT_FILENO);
+      ::dup2(log, STDERR_FILENO);
+    }
+    std::string requestText(reinterpret_cast<const char *>(request.data()), request.size());
+    char command[] = "createCluster";
+    char *argv[] = {command, requestText.data(), nullptr};
+    Mothership mothership;
+    mothership.start(2, argv);
+    std::fflush(nullptr);
+    ::_exit(0);
+  }
+  int status = 0;
+  return child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) != 0;
+}
+
+static void testCreateClusterRefusalKeepsStoredCredentials(TestSuite& suite)
+{
+  std::string scratchPath = prodigyTestScratchTemplate("prodigy-mothership-create-credential-XXXXXX");
+  char *created = mkdtemp(scratchPath.data());
+  suite.expect(created != nullptr, "create_refusal_mkdtemp_created");
+  if (created == nullptr) return;
+  ScopedEnvVar dbOverride("PRODIGY_MOTHERSHIP_TIDESDB_PATH", created);
+  String failure = {};
+
+  MothershipProviderCredential original = {};
+  {
+    MothershipProviderCredentialRegistry registry = MothershipProviderCredentialRegistry();
+    MothershipProviderCredential credential = {};
+    credential.name = "shared-vultr"_ctv;
+    credential.provider = MothershipClusterProvider::vultr;
+    credential.material = "original-material"_ctv;
+    credential.scope = "ewr"_ctv;
+    credential.allowPropagateToProdigy = true;
+    suite.expect(registry.createCredential(credential, &original, &failure), "create_refusal_shared_credential_created");
+  }
+  {
+    MothershipClusterRegistry registry = MothershipClusterRegistry();
+    MothershipProdigyCluster taken = {};
+    taken.name = "taken"_ctv;
+    taken.deploymentMode = MothershipClusterDeploymentMode::local;
+    taken.controls.push_back(MothershipProdigyClusterControl {
+        .kind = MothershipClusterControlKind::unixSocket,
+        .path = "/tmp/prodigy-taken.sock"_ctv});
+    MothershipProdigyClusterMachineSchema schema = {};
+    schema.schema = "local-dev"_ctv;
+    schema.kind = MachineConfig::MachineKind::bareMetal;
+    taken.machineSchemas.push_back(schema);
+    taken.bgp.specified = true;
+    taken.desiredEnvironment = ProdigyEnvironmentKind::dev;
+    const bool seeded = registry.createCluster(taken, nullptr, &failure);
+    if (!seeded) basics_log("detail create_refusal_taken_cluster: %s\n", failure.c_str());
+    suite.expect(seeded, "create_refusal_taken_cluster_created");
+  }
+
+  auto credentialUnchanged = [&](void) -> bool {
+    MothershipProviderCredentialRegistry registry = MothershipProviderCredentialRegistry();
+    MothershipProviderCredential current = {};
+    String readFailure = {};
+    return registry.getCredential("shared-vultr"_ctv, current, &readFailure) &&
+        current.material.equals(original.material) && current.updatedAtMs == original.updatedAtMs &&
+        current.createdAtMs == original.createdAtMs;
+  };
+  auto logContains = [](const std::string& path, const char *needle) -> bool {
+    std::string text = {};
+    if (FILE *file = std::fopen(path.c_str(), "r"))
+    {
+      char buffer[4096];
+      size_t n = 0;
+      while ((n = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, n);
+      std::fclose(file);
+    }
+    if (text.find(needle) == std::string::npos)
+    {
+      basics_log("detail create_refusal log %s: %s\n", path.c_str(), text.c_str());
+      return false;
+    }
+    return true;
+  };
+  const char *schemas = R"("machineSchemas":[{"schema":"plan","kind":"vm","lifetime":"ondemand","budget":3,"providerMachineType":"vhp-8c-16gb-amd"}])";
+
+  String takenName = {};
+  takenName.append(R"({"name":"taken","deploymentMode":"remote","provider":"vultr","providerScope":"ewr","providerCredentialOverride":{"name":"shared-vultr","material":"replacement-material-longer"},)");
+  takenName.append(schemas, std::strlen(schemas));
+  takenName.append("}");
+  const std::string takenLog = std::string(created) + "/taken.log";
+  suite.expect(runRefusedCreateCluster(takenName, takenLog) && logContains(takenLog, "cluster already exists") && credentialUnchanged(),
+               "create_cluster_with_a_taken_name_leaves_the_stored_credential_unchanged");
+
+  String badDNS = {};
+  badDNS.append(R"({"name":"fresh","deploymentMode":"remote","provider":"vultr","providerScope":"ewr","providerCredentialOverride":{"name":"shared-vultr","material":"replacement-material-longer"},"dnsProvider":"cloudflare","dnsProviderCredentialName":"missing-dns",)");
+  badDNS.append(schemas, std::strlen(schemas));
+  badDNS.append("}");
+  const std::string badDNSLog = std::string(created) + "/bad-dns.log";
+  MothershipProdigyCluster fresh = {};
+  suite.expect(runRefusedCreateCluster(badDNS, badDNSLog) && logContains(badDNSLog, "dnsProviderCredentialName is not registered") &&
+                   credentialUnchanged() &&
+                   !MothershipClusterRegistry().getCluster("fresh"_ctv, fresh, &failure),
+               "create_cluster_refused_by_validation_leaves_the_stored_credential_unchanged");
+
+  std::filesystem::remove_all(created);
+}
+
 // Budgets and prices past the uint64 microusd range must be rejected, not
 // wrapped into small values, and a storage request bigger than the biggest
 // priced tier must never be priced as that tier.
@@ -671,6 +784,7 @@ int main(void)
   testMachinePurchaseStatus(suite);
   testMachinePurchaseResolutionCli(suite);
   testPricingBounds(suite);
+  testCreateClusterRefusalKeepsStoredCredentials(suite);
 
   {
     ProviderMachineOfferSurveyRequest request = {};
