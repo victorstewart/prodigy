@@ -591,6 +591,68 @@ static void testMachinePurchaseResolutionCli(TestSuite& suite)
   suite.expect(!prodigyResolveMachinePurchaseResponseValid(request, response), "purchase_resolve_response_same_operation");
 }
 
+// Budgets and prices past the uint64 microusd range must be rejected, not
+// wrapped into small values, and a storage request bigger than the biggest
+// priced tier must never be priced as that tier.
+static void testPricingBounds(TestSuite& suite)
+{
+  auto parseUSD = [](const char *json, uint64_t& microusd) -> bool {
+    String storage = {};
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    if (parseJSON(json, storage, doc, parser) == false) return false;
+    String failure = {};
+    return mothershipParseUnsignedDecimalUSDToMicrousd(doc["v"], microusd, &failure);
+  };
+  auto parseGB = [](const char *json, uint64_t& mb) -> bool {
+    String storage = {};
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    if (parseJSON(json, storage, doc, parser) == false) return false;
+    String failure = {};
+    return mothershipParseUnsignedDecimalGBToMB(doc["v"], mb, &failure);
+  };
+
+  uint64_t value = 0;
+  suite.expect(parseUSD("{\"v\": 12.5}", value) && value == 12'500'000, "pricing_budget_parses_ordinary_value");
+  suite.expect(parseUSD("{\"v\": 9000000000000}", value) && value == 9'000'000'000'000'000'000ull, "pricing_budget_parses_largest_representable_value");
+  suite.expect(parseUSD("{\"v\": 1e300}", value) == false, "pricing_budget_rejects_value_past_uint64_range");
+  suite.expect(parseUSD("{\"v\": 20000000000000}", value) == false, "pricing_budget_rejects_value_past_llround_range");
+  suite.expect(parseGB("{\"v\": 1e300}", value) == false, "pricing_gb_rejects_value_past_uint64_range");
+  suite.expect(mothershipParseDecimalPriceMicrousd("1e300"_ctv, value) == false, "pricing_decimal_price_rejects_value_past_uint64_range");
+  suite.expect(mothershipParseDoubleMicrousd(1e300, value) == false, "pricing_double_price_rejects_value_past_uint64_range");
+
+  MothershipProviderMachineOffer offer = {};
+  offer.providerMachineType = "tiered"_ctv;
+  offer.kind = MachineConfig::MachineKind::vm;
+  offer.hourlyMicrousd = 10'000;
+  offer.nStorageMBDefault = 100 * 1024;
+  offer.priceCompleteness = MothershipProviderOfferPriceCompleteness::computeStorageNetwork;
+  offer.storageTiers.push_back(MothershipStoragePricingTier {100, 1'000});
+  offer.storageTiers.push_back(MothershipStoragePricingTier {500, 4'000});
+  Vector<MothershipProviderMachineOffer> offers = {};
+  offers.push_back(offer);
+
+  Vector<MothershipMachineOfferSelection> selections = {};
+  MothershipMachineOfferSelection selection = {};
+  selection.providerMachineType = "tiered"_ctv;
+  selection.kind = MachineConfig::MachineKind::vm;
+  selection.count = 1;
+  selection.storageMB = 400 * 1024;
+  selections.push_back(selection);
+  MothershipClusterCostBreakdown breakdown = {};
+  String failure = {};
+  suite.expect(mothershipComputeClusterCostBreakdown(selections, offers, 0, 0, breakdown, &failure) &&
+                   breakdown.storageHourlyMicrousd == 3'000,
+               "pricing_storage_request_within_tiers_priced_at_fitting_tier");
+
+  selections[0].storageMB = 2'000 * 1024;
+  breakdown = {};
+  failure.clear();
+  suite.expect(mothershipComputeClusterCostBreakdown(selections, offers, 0, 0, breakdown, &failure) == false,
+               "pricing_storage_request_past_largest_tier_is_not_priced_as_largest_tier");
+}
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {"list-machine-purchases"}) == false) return 2;
@@ -608,6 +670,7 @@ int main(void)
   testGcpPricingHttp(suite);
   testMachinePurchaseStatus(suite);
   testMachinePurchaseResolutionCli(suite);
+  testPricingBounds(suite);
 
   {
     ProviderMachineOfferSurveyRequest request = {};

@@ -1141,6 +1141,22 @@ static inline bool mothershipResolveTargetCredential(
   return true;
 }
 
+// Rounds value * scale to an integer the result type can hold. llround is
+// undefined past the long long range and the cast would wrap, so a huge
+// budget or price must be rejected rather than turned into a small one.
+static inline bool mothershipScaleNonNegativeToU64(double value, double scale, uint64_t& out)
+{
+  out = 0;
+  const double scaled = value * scale;
+  if (std::isfinite(scaled) == false || scaled < 0.0 || scaled >= 9223372036854775808.0)
+  {
+    return false;
+  }
+
+  out = uint64_t(std::llround(scaled));
+  return true;
+}
+
 static inline bool mothershipParseUnsignedDecimalUSDToMicrousd(const simdjson::dom::element& value, uint64_t& microusd, String *failure = nullptr, const String& fieldName = "budgetHourlyUSD"_ctv)
 {
   microusd = 0;
@@ -1184,7 +1200,14 @@ static inline bool mothershipParseUnsignedDecimalUSDToMicrousd(const simdjson::d
     return false;
   }
 
-  microusd = uint64_t(std::llround(hourly * 1000000.0));
+  if (mothershipScaleNonNegativeToU64(hourly, 1000000.0, microusd) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"{} is too large"_ctv>(fieldName);
+    }
+    return false;
+  }
   return true;
 }
 
@@ -1231,7 +1254,14 @@ static inline bool mothershipParseUnsignedDecimalGBToMB(const simdjson::dom::ele
     return false;
   }
 
-  mb = uint64_t(std::llround(gb * 1024.0));
+  if (mothershipScaleNonNegativeToU64(gb, 1024.0, mb) == false)
+  {
+    if (failure)
+    {
+      failure->snprintf<"{} is too large"_ctv>(fieldName);
+    }
+    return false;
+  }
   return true;
 }
 
@@ -1257,8 +1287,7 @@ static inline bool mothershipParseDecimalPriceMicrousd(const String& price, uint
     return false;
   }
 
-  microusd = uint64_t(std::llround(value * 1000000.0));
-  return true;
+  return mothershipScaleNonNegativeToU64(value, 1000000.0, microusd);
 }
 
 static inline bool mothershipParseDoubleMicrousd(double value, uint64_t& microusd)
@@ -1268,8 +1297,7 @@ static inline bool mothershipParseDoubleMicrousd(double value, uint64_t& microus
     return false;
   }
 
-  microusd = uint64_t(std::llround(value * 1000000.0));
-  return true;
+  return mothershipScaleNonNegativeToU64(value, 1000000.0, microusd);
 }
 
 static inline uint32_t mothershipCeilMBToGB(uint64_t mb)
@@ -1297,28 +1325,11 @@ static inline uint64_t mothershipPriceMicrousdPerGBHourFromMonthlyRate(uint64_t 
   return uint64_t(std::llround(double(monthlyMicrousdPerGB) / 730.0));
 }
 
+// The smallest priced tier that holds capacityGB, or nullptr when none does.
+// A request larger than the biggest tier cannot be bought at any listed
+// price, so it must never be priced as the biggest tier.
 static inline const MothershipStoragePricingTier *mothershipFindStorageTierForGB(const Vector<MothershipStoragePricingTier>& tiers, uint32_t capacityGB)
 {
-  const MothershipStoragePricingTier *smallest = nullptr;
-  const MothershipStoragePricingTier *largest = nullptr;
-  for (const MothershipStoragePricingTier& tier : tiers)
-  {
-    if (tier.capacityGB == 0 || tier.hourlyMicrousd == 0)
-    {
-      continue;
-    }
-
-    if (smallest == nullptr || tier.capacityGB < smallest->capacityGB)
-    {
-      smallest = &tier;
-    }
-
-    if (largest == nullptr || tier.capacityGB > largest->capacityGB)
-    {
-      largest = &tier;
-    }
-  }
-
   const MothershipStoragePricingTier *best = nullptr;
   for (const MothershipStoragePricingTier& tier : tiers)
   {
@@ -1333,20 +1344,18 @@ static inline const MothershipStoragePricingTier *mothershipFindStorageTierForGB
     }
   }
 
-  if (best)
-  {
-    return best;
-  }
-
-  return largest ? largest : smallest;
+  return best;
 }
 
-static inline uint64_t mothershipOfferExtraStorageHourlyMicrousd(const MothershipProviderMachineOffer& offer, uint32_t requestedStorageMB)
+// The extra hourly price of requestedStorageMB over the offer's default
+// storage. False when the offer has tiers and none holds the request.
+static inline bool mothershipOfferExtraStorageHourlyMicrousd(const MothershipProviderMachineOffer& offer, uint32_t requestedStorageMB, uint64_t& extraMicrousd)
 {
+  extraMicrousd = 0;
   const uint32_t effectiveStorageMB = requestedStorageMB > 0 ? requestedStorageMB : offer.nStorageMBDefault;
   if (effectiveStorageMB <= offer.nStorageMBDefault)
   {
-    return 0;
+    return true;
   }
 
   if (offer.storageTiers.empty() == false)
@@ -1354,16 +1363,21 @@ static inline uint64_t mothershipOfferExtraStorageHourlyMicrousd(const Mothershi
     const uint32_t requestedGB = mothershipCeilMBToGB(effectiveStorageMB);
     const uint32_t defaultGB = mothershipCeilMBToGB(offer.nStorageMBDefault);
     const MothershipStoragePricingTier *requestedTier = mothershipFindStorageTierForGB(offer.storageTiers, requestedGB);
-    const MothershipStoragePricingTier *defaultTier = mothershipFindStorageTierForGB(offer.storageTiers, defaultGB);
-    if (requestedTier && defaultTier && requestedTier->hourlyMicrousd > defaultTier->hourlyMicrousd)
+    if (requestedTier == nullptr)
     {
-      return requestedTier->hourlyMicrousd - defaultTier->hourlyMicrousd;
+      return false;
+    }
+    const MothershipStoragePricingTier *defaultTier = mothershipFindStorageTierForGB(offer.storageTiers, defaultGB);
+    if (defaultTier && requestedTier->hourlyMicrousd > defaultTier->hourlyMicrousd)
+    {
+      extraMicrousd = requestedTier->hourlyMicrousd - defaultTier->hourlyMicrousd;
     }
 
-    return 0;
+    return true;
   }
 
-  return mothershipScaleMicrousdPerGBByMB(offer.extraStorageMicrousdPerGBHour, uint64_t(effectiveStorageMB - offer.nStorageMBDefault));
+  extraMicrousd = mothershipScaleMicrousdPerGBByMB(offer.extraStorageMicrousdPerGBHour, uint64_t(effectiveStorageMB - offer.nStorageMBDefault));
+  return true;
 }
 
 class MothershipClusterCostBreakdown {
@@ -1998,7 +2012,15 @@ static inline bool mothershipComputeClusterCostBreakdown(
     haveSelectedOffers = true;
     breakdown.computeHourlyMicrousd += uint64_t(selection.count) * offer->hourlyMicrousd;
 
-    uint64_t selectionStorageMicrousd = mothershipOfferExtraStorageHourlyMicrousd(*offer, selection.storageMB);
+    uint64_t selectionStorageMicrousd = 0;
+    if (mothershipOfferExtraStorageHourlyMicrousd(*offer, selection.storageMB, selectionStorageMicrousd) == false)
+    {
+      if (failure)
+      {
+        failure->snprintf<"offer '{}:{}' has no storage tier for {itoa} MB"_ctv>(String(machineKindName(selection.kind)), selection.providerMachineType, uint64_t(selection.storageMB));
+      }
+      return false;
+    }
     if (selectionStorageMicrousd == 0 && selection.storageMB > offer->nStorageMBDefault && offer->priceCompleteness != MothershipProviderOfferPriceCompleteness::computeStorageNetwork)
     {
       if (failure)
