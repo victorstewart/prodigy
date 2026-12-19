@@ -243,6 +243,9 @@ async fn main() -> io::Result<()>
          {
             return Ok(());
          }
+         // A restarted Neuron connected; the reactor replayed ready and
+         // runtimeReady. Its pairing replay repeats pairings already seen.
+         ReactorEvent::Neuron(NeuronEvent::Reattached) => {}
       }
 
       if ready_sent == false && saw_pairing && mesh_complete

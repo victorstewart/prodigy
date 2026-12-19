@@ -4,21 +4,38 @@
 use std::future::Future;
 use std::io;
 use std::os::fd::FromRawFd;
-use std::os::unix::net::UnixStream as StdUnixStream;
+use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::{ContainerParameters, ControlPolicy, Dispatch, FrameDecoder, NeuronHub, ResourceDeltaReasonCode};
+use crate::{
+   encode_message_frames,
+   neuron_connection_lost,
+   neuron_listener_from_environment,
+   ContainerParameters,
+   ContainerTopic,
+   ControlPolicy,
+   Dispatch,
+   FrameDecoder,
+   NeuronHub,
+   ResourceDeltaReasonCode,
+};
 
 const READ_BUFFER_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NeuronEvent
 {
+   /// The Neuron sent `stop`; the reactor stops reading.
    Shutdown,
+   /// The Neuron stream ended and there is no listener to re-attach through.
    Closed,
+   /// The Neuron stream was lost and a restarted Neuron connected to the
+   /// listener; the ready frames and runtimeReady already signalled were
+   /// replayed to it. Pairings the new Neuron replays arrive as usual.
+   Reattached,
 }
 
 #[derive(Debug)]
@@ -68,7 +85,12 @@ pub struct TokioNeuron<D: Dispatch>
    hub: NeuronHub<D>,
    reader: tokio::net::unix::OwnedReadHalf,
    writer: tokio::net::unix::OwnedWriteHalf,
+   listener: Option<StdUnixListener>,
 }
+
+type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
+type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
+type Completion = oneshot::Sender<io::Result<ContainerParameters>>;
 
 pub struct TokioNeuronHandle
 {
@@ -167,8 +189,11 @@ where
 
 impl<D: Dispatch> TokioNeuron<D>
 {
+   /// Takes the Neuron stream from `parameters.neuron_fd` and the listener
+   /// a restarted Neuron connects to from `PRODIGY_NEURON_LISTENER_FD`.
    pub fn new(parameters: ContainerParameters, dispatch: D) -> io::Result<Self>
    {
+      let listener = neuron_listener_from_environment()?;
       let std_neuron = unsafe { StdUnixStream::from_raw_fd(parameters.neuron_fd) };
       std_neuron.set_nonblocking(true)?;
       let (reader, writer) = UnixStream::from_std(std_neuron)?.into_split();
@@ -176,7 +201,16 @@ impl<D: Dispatch> TokioNeuron<D>
          hub: NeuronHub::new_borrowed_transport(parameters, dispatch)?,
          reader,
          writer,
+         listener,
       })
+   }
+
+   /// Use `listener` instead of the one `PRODIGY_NEURON_LISTENER_FD` names
+   /// (or none).
+   pub fn with_neuron_listener(mut self, listener: Option<StdUnixListener>) -> Self
+   {
+      self.listener = listener;
+      self
    }
 
    pub fn from_process(dispatch: D) -> io::Result<Self>
@@ -222,13 +256,14 @@ where
    where
       E: Send + 'static,
    {
-      Self::attach_io(self.hub, self.reader, self.writer, sink)
+      Self::attach_io(self.hub, self.reader, self.writer, self.listener, sink)
    }
 
    fn attach_io<E>(
       hub: NeuronHub<D>,
       reader: impl AsyncRead + Unpin + Send + 'static,
       writer: impl AsyncWrite + Unpin + Send + 'static,
+      listener: Option<StdUnixListener>,
       sink: ReactorSink<E>,
    ) -> TokioNeuronHandle
    where
@@ -236,8 +271,10 @@ where
    {
       let parameters = hub.parameters.clone();
       let (command_tx, command_rx) = mpsc::channel(4);
+      let reader: BoxedReader = Box::new(reader);
+      let writer: BoxedWriter = Box::new(writer);
       tokio::spawn(async move {
-         if let Err(error) = Self::run(hub, reader, writer, command_rx, sink.clone()).await
+         if let Err(error) = Self::run(hub, reader, writer, listener, command_rx, sink.clone()).await
          {
             let _ = sink.error(error);
          }
@@ -250,85 +287,187 @@ where
       }
    }
 
+   // Applies one command to the hub. Frames it produces stay queued for the
+   // caller to write; a resize answer returns its completion, which the
+   // caller sends once the answer is written.
+   fn apply_command(hub: &mut NeuronHub<D>, command: Command) -> io::Result<Option<Completion>>
+   {
+      match command
+      {
+         Command::Ready =>
+         {
+            hub.queue_ready()?;
+            Ok(None)
+         }
+         Command::RuntimeReady =>
+         {
+            hub.queue_runtime_ready();
+            Ok(None)
+         }
+         Command::Resize(answer, done) =>
+         {
+            let result = match answer
+            {
+               ResizeAnswer::Adopt(id, cores, millis, memory, storage) =>
+                  hub.adopt_resource_delta(id, cores, millis, memory, storage),
+               ResizeAnswer::Defer(id, reason, code) => hub.defer_resource_delta(id, &reason, code),
+               ResizeAnswer::Reject(id, reason, code) => hub.reject_resource_delta(id, &reason, code),
+            };
+            // A stale delta ID concerns this caller only.
+            if let Err(error) = result
+            {
+               let _ = done.send(Err(error));
+               return Ok(None);
+            }
+            Ok(Some(done))
+         }
+      }
+   }
+
    async fn run<E>(
       mut hub: NeuronHub<D>,
-      mut reader: impl AsyncRead + Unpin,
-      mut writer: impl AsyncWrite + Unpin,
+      mut reader: BoxedReader,
+      mut writer: BoxedWriter,
+      listener: Option<StdUnixListener>,
       mut command_rx: mpsc::Receiver<Command>,
       sink: ReactorSink<E>,
    ) -> io::Result<()>
    where
       E: Send + 'static,
    {
+      let listener = match listener
+      {
+         Some(listener) =>
+         {
+            listener.set_nonblocking(true)?;
+            Some(UnixListener::from_std(listener)?)
+         }
+         None => None,
+      };
       let mut decoder = FrameDecoder::default();
       let mut read_buffer = [0; READ_BUFFER_BYTES];
       let mut commands_open = true;
+      // Resize completions whose answers were lost with the Neuron; they
+      // complete once the replay to the next Neuron is written.
+      let mut held: Vec<Completion> = Vec::new();
       loop
       {
-         tokio::select!
+         let lost = loop
          {
-            maybe_command = command_rx.recv(), if commands_open =>
+            tokio::select!
             {
-               let completion = match maybe_command
+               maybe_command = command_rx.recv(), if commands_open =>
                {
-                  Some(Command::Ready) =>
-                  {
-                     hub.queue_ready()?;
-                     None
-                  }
-                  Some(Command::RuntimeReady) =>
-                  {
-                     hub.queue_runtime_ready();
-                     None
-                  }
-                  Some(Command::Resize(answer, done)) =>
-                  {
-                     let result = match answer
-                     {
-                        ResizeAnswer::Adopt(id, cores, millis, memory, storage) =>
-                           hub.adopt_resource_delta(id, cores, millis, memory, storage),
-                        ResizeAnswer::Defer(id, reason, code) => hub.defer_resource_delta(id, &reason, code),
-                        ResizeAnswer::Reject(id, reason, code) => hub.reject_resource_delta(id, &reason, code),
-                     };
-                     // A stale delta ID concerns this caller only.
-                     if let Err(error) = result
-                     {
-                        let _ = done.send(Err(error));
-                        continue;
-                     }
-                     Some(done)
-                  }
-                  None =>
-                  {
+                  let Some(command) = maybe_command else {
                      commands_open = false;
                      continue;
+                  };
+                  let completion = Self::apply_command(&mut hub, command)?;
+                  if let Err(error) = write_frames(&mut writer, hub.drain_outbound_bytes()?).await
+                  {
+                     held.extend(completion);
+                     break Some(error);
                   }
-               };
-               write_frames(&mut writer, hub.drain_outbound_bytes()?).await?;
-               if let Some(done) = completion
-               {
-                  let _ = done.send(Ok(hub.parameters.clone()));
+                  if let Some(done) = completion
+                  {
+                     let _ = done.send(Ok(hub.parameters.clone()));
+                  }
                }
-            }
-            // Select only on the cancellation-safe read. Once a frame has
-            // been consumed, a command must not interrupt a partial write.
-            read = reader.read(&mut read_buffer) =>
-            {
-               let count = read?;
-               if count == 0
+               // Select only on the cancellation-safe read. Once a frame has
+               // been consumed, a command must not interrupt a partial write.
+               read = reader.read(&mut read_buffer) =>
                {
-                  let _ = sink.neuron(NeuronEvent::Closed);
-                  return Ok(());
-               }
+                  let count = match read
+                  {
+                     Ok(0) => break None,
+                     Ok(count) => count,
+                     Err(error) => break Some(error),
+                  };
 
-               write_frames(&mut writer, hub.handle_bytes(&mut decoder, &read_buffer[..count])?).await?;
-               if hub.shutdown_requested()
-               {
-                  let _ = sink.neuron(NeuronEvent::Shutdown);
-                  return Ok(());
+                  let frames = hub.handle_bytes(&mut decoder, &read_buffer[..count])?;
+                  if let Err(error) = write_frames(&mut writer, frames).await
+                  {
+                     break Some(error);
+                  }
+                  if hub.shutdown_requested()
+                  {
+                     let _ = sink.neuron(NeuronEvent::Shutdown);
+                     return Ok(());
+                  }
                }
             }
+         };
+
+         // The stream is gone. Without a listener that is the end; an error
+         // other than a lost connection is the reactor's.
+         let listener = match (&listener, lost)
+         {
+            (_, Some(error)) if !neuron_connection_lost(&error) => return Err(error),
+            (Some(listener), _) => listener,
+            (None, Some(error)) => return Err(error),
+            (None, None) =>
+            {
+               let _ = sink.neuron(NeuronEvent::Closed);
+               return Ok(());
+            }
+         };
+
+         // Re-attach: drop the lost stream and its partial frame, keep
+         // serving commands, and wait for the restarted Neuron.
+         drop(reader);
+         drop(writer);
+         decoder = FrameDecoder::default();
+         let stream = loop
+         {
+            tokio::select!
+            {
+               maybe_command = command_rx.recv(), if commands_open =>
+               {
+                  match maybe_command
+                  {
+                     Some(command) => held.extend(Self::apply_command(&mut hub, command)?),
+                     None => commands_open = false,
+                  }
+               }
+               accepted = listener.accept() =>
+               {
+                  match accepted
+                  {
+                     Ok((stream, _)) => break stream,
+                     Err(error)
+                        if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
+                     Err(error) => return Err(error),
+                  }
+               }
+            }
+         };
+         let (new_reader, new_writer) = stream.into_split();
+         reader = Box::new(new_reader);
+         writer = Box::new(new_writer);
+
+         // The replay carries the latest ready frames, resize answer and
+         // runtimeReady; frames queued while disconnected follow it, minus
+         // the ones the replay already holds.
+         let mut frames = hub.reattach_frames()?;
+         let ready_replayed = frames.iter().any(|frame| frame.topic == ContainerTopic::Healthy);
+         frames.extend(hub.drain_outbound().into_iter().filter(|frame| {
+            !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady)
+               && !(ready_replayed && frame.topic == ContainerTopic::ResourceDelta)
+         }));
+         if let Err(error) = write_frames(&mut writer, encode_message_frames(&frames)?).await
+         {
+            if !neuron_connection_lost(&error)
+            {
+               return Err(error);
+            }
+            // The new Neuron went away too: the read sees it and re-attaches.
+            continue;
          }
+         for done in held.drain(..)
+         {
+            let _ = done.send(Ok(hub.parameters.clone()));
+         }
+         let _ = sink.neuron(NeuronEvent::Reattached);
       }
    }
 }
@@ -457,7 +596,7 @@ mod tests
       let (transport, mut peer) = tokio::io::duplex(rejected.len());
       let (reader, writer) = tokio::io::split(transport);
       let reactor = TokioReactor::<()>::new();
-      let mut handle = TokioNeuron::attach_io(hub, reader, writer, reactor.sink());
+      let mut handle = TokioNeuron::attach_io(hub, reader, writer, None, reactor.sink());
 
       timeout(Duration::from_secs(2), async {
          peer.write_all(request).await.unwrap();
@@ -500,6 +639,94 @@ mod tests
          peer.read_exact(&mut bytes).await.unwrap();
          assert_eq!(bytes, rejected);
       }).await.expect("late resize answer was not flushed");
+   }
+
+   #[tokio::test(flavor = "current_thread")]
+   async fn reactor_reattaches_through_the_listener_and_replays_readiness()
+   {
+      use tokio::time::{timeout, Duration};
+
+      let nanos = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap()
+         .as_nanos();
+      let path = std::env::temp_dir().join(format!("prodigy-sdk-tokio-{}-{nanos}.sock", std::process::id()));
+      let listener = StdUnixListener::bind(&path).unwrap();
+      let (container_end, neuron_end) = StdUnixStream::pair().unwrap();
+      neuron_end.set_nonblocking(true).unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+
+      let mut reactor = TokioReactor::<()>::new();
+      let mut neuron = reactor.attach_neuron(
+         TokioNeuron::new(parameters, DefaultDispatch).unwrap().with_neuron_listener(Some(listener)),
+      );
+      let mut neuron_stream = UnixStream::from_std(neuron_end).unwrap();
+      let replay = [
+         build_ready_frame(&ResizeAdoptionDeclaration::default()).unwrap(),
+         build_runtime_ready_frame().unwrap(),
+      ]
+      .concat();
+      let ping = build_message_frame(crate::ContainerTopic::Ping, &[]).unwrap();
+
+      timeout(Duration::from_secs(5), async {
+         neuron.ready().await.unwrap();
+         neuron.runtime_ready().await.unwrap();
+         let mut bytes = vec![0u8; replay.len()];
+         neuron_stream.read_exact(&mut bytes).await.unwrap();
+         assert_eq!(bytes, replay);
+
+         // The Neuron dies three bytes into a frame and restarts.
+         neuron_stream.write_all(&ping[..3]).await.unwrap();
+         drop(neuron_stream);
+         let mut restarted = UnixStream::connect(&path).await.unwrap();
+         restarted.read_exact(&mut bytes).await.unwrap();
+         assert_eq!(bytes, replay);
+         match reactor.next().await.unwrap().unwrap()
+         {
+            ReactorEvent::Neuron(NeuronEvent::Reattached) => {}
+            event => panic!("unexpected reactor event: {event:?}"),
+         }
+
+         // The new stream starts at a frame boundary and is served.
+         restarted.write_all(&ping).await.unwrap();
+         let mut echoed = vec![0u8; ping.len()];
+         restarted.read_exact(&mut echoed).await.unwrap();
+         assert_eq!(echoed, ping);
+
+         restarted
+            .write_all(&build_message_frame(crate::ContainerTopic::Stop, &[]).unwrap())
+            .await
+            .unwrap();
+         match reactor.next().await.unwrap().unwrap()
+         {
+            ReactorEvent::Neuron(NeuronEvent::Shutdown) => {}
+            event => panic!("unexpected reactor event: {event:?}"),
+         }
+      })
+      .await
+      .expect("the reactor did not re-attach");
+      std::fs::remove_file(&path).unwrap();
+   }
+
+   #[tokio::test(flavor = "current_thread")]
+   async fn reactor_without_a_listener_reports_closed()
+   {
+      let (container_end, neuron_end) = StdUnixStream::pair().unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+      let mut reactor = TokioReactor::<()>::new();
+      let _neuron = reactor.attach_neuron(TokioNeuron::new(parameters, DefaultDispatch).unwrap());
+      drop(neuron_end);
+      match reactor.next().await.unwrap().unwrap()
+      {
+         ReactorEvent::Neuron(NeuronEvent::Closed) => {}
+         event => panic!("unexpected reactor event: {event:?}"),
+      }
    }
 
    #[tokio::test(flavor = "current_thread")]

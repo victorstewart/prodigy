@@ -26,6 +26,11 @@ Pairings and identity:
 - `Dispatch::single_holder(hub, role, shard_group, generation, is_holder)` reports single-holder status; `NeuronHub::single_holder_state(role, shard_group)` returns the latest.
 - Decoders reject malformed or truncated pairing, single-holder and retirement frames with an `io::Error`.
 
+Neuron restarts:
+
+- A container outlives its Neuron. `NeuronHub::new` and `TokioNeuron::new` take the listener named by `PRODIGY_NEURON_LISTENER_FD` (unset: no listener; set but not a listening unix stream socket: an error). When the Neuron stream ends before `stop`, `run_forever` and the Tokio reactor accept the restarted Neuron's connection on it, replay the ready frames (with the latest resize answer) and `runtimeReady` the application had signalled, and keep going; the reactor reports `NeuronEvent::Reattached`. Without a listener the end of the stream ends the loop (`NeuronEvent::Closed`), and after `stop` it always does.
+- Callers driving `run_once` themselves call `NeuronHub::reattach()` after an end of stream (`Ok(false)`) or an error for which `neuron_connection_lost` is true. Borrowed-transport callers take the listener with `neuron_listener_from_environment()` and write `NeuronHub::reattach_frames()` first on each accepted stream.
+
 Core features:
 
 - `DefaultDispatch` for no-op callback handling
@@ -43,7 +48,7 @@ Recommended example order:
 - [`examples/aegis_roundtrip.rs`](./examples/aegis_roundtrip.rs)
   Current transport-neutral Aegis quickstart. It starts from a `SubscriptionPairing`, builds TFO bytes, encrypts one frame, and decrypts it on the peer side.
 - [`examples/mesh_pingpong.rs`](./examples/mesh_pingpong.rs)
-  The advertiser calls `runtime_ready().await?` after binding its listener. The subscriber calls it before waiting for a pairing, then calls `ready().await?` after three successful exchanges. The subscriber recognizes its pairing by the advertiser's application name and the `clients` role. Submit both deployment plans with `mothership deploy ... --submit-only` and check both applications with `applicationReport`. The subscriber can initialize while the advertiser starts.
+  The advertiser calls `runtime_ready().await?` after binding its listener; both sides keep running across a Neuron restart (`NeuronEvent::Reattached`) and exit on `Shutdown` or `Closed`. The subscriber calls it before waiting for a pairing, then calls `ready().await?` after three successful exchanges. The subscriber recognizes its pairing by the advertiser's application name and the `clients` role. Submit both deployment plans with `mothership deploy ... --submit-only` and check both applications with `applicationReport`. The subscriber can initialize while the advertiser starts.
 - [`examples/opinionated_aegis_roundtrip.rs`](./examples/opinionated_aegis_roundtrip.rs)
   Higher-level paired-service example using `PairingBook` and `AegisStream`.
 

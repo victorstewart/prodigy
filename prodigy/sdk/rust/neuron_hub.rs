@@ -3,10 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixListener;
 
 pub const SDK_VERSION: &str = "2.0.0";
 pub const WIRE_SERIES: &str = "WIRE_V3";
@@ -16,6 +18,10 @@ const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR04";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
 const CREDENTIAL_DELTA_MAGIC: &[u8; 8] = b"PRDDEL01";
 const FRAME_HEADER_SIZE: usize = 8;
+
+/// The environment variable naming this container's Neuron listener: the
+/// unix stream socket a restarted Neuron connects to.
+pub const NEURON_LISTENER_FD_ENV: &str = "PRODIGY_NEURON_LISTENER_FD";
 
 /// Decoder limits shared by every Prodigy SDK. A frame larger than
 /// `MAX_MESSAGE_FRAME_BYTES` (the neuron's own control-frame ceiling) is
@@ -1491,6 +1497,12 @@ pub struct NeuronHub<D: Dispatch>
    // an adoption finished while disconnected is still heard.
    pending_resource_delta: Option<ResourceDelta>,
    pending_resource_delta_reply: Option<Vec<u8>>,
+   // The listener a restarted Neuron connects to, and what each new
+   // connection must hear again: the ready frames and runtimeReady, once
+   // the application has signalled them.
+   listener: Option<UnixListener>,
+   ready_latched: bool,
+   runtime_ready_latched: bool,
    pub parameters: ContainerParameters,
 }
 
@@ -1502,6 +1514,7 @@ impl<D: Dispatch> NeuronHub<D> {
          return Err(invalid_data("invalid neuron fd"));
       }
 
+      let listener = neuron_listener_from_environment()?;
       let stream = unsafe { File::from_raw_fd(parameters.neuron_fd) };
       Ok(Self {
          stream: Some(stream),
@@ -1513,6 +1526,9 @@ impl<D: Dispatch> NeuronHub<D> {
          resize_adoption_timeout_seconds: None,
          pending_resource_delta: None,
          pending_resource_delta_reply: None,
+         listener,
+         ready_latched: false,
+         runtime_ready_latched: false,
          parameters,
       })
    }
@@ -1537,6 +1553,9 @@ impl<D: Dispatch> NeuronHub<D> {
          resize_adoption_timeout_seconds: None,
          pending_resource_delta: None,
          pending_resource_delta_reply: None,
+         listener: None,
+         ready_latched: false,
+         runtime_ready_latched: false,
          parameters,
       })
    }
@@ -1581,10 +1600,107 @@ impl<D: Dispatch> NeuronHub<D> {
       Ok(true)
    }
 
+   /// Reads and handles frames until the Neuron stream ends. When the
+   /// Neuron goes away before sending `stop` and the hub has a listener, the
+   /// hub re-attaches: it waits for the restarted Neuron to connect and
+   /// replays the ready frames and runtimeReady it had signalled. Otherwise
+   /// the end of the stream ends the loop.
    pub fn run_forever(&mut self) -> io::Result<()>
    {
-      while self.run_once()? {}
+      loop
+      {
+         let lost = match self.run_once()
+         {
+            Ok(true) => continue,
+            Ok(false) => None,
+            Err(error) if neuron_connection_lost(&error) => Some(error),
+            Err(error) => return Err(error),
+         };
 
+         if self.shutdown_requested || self.listener.is_none()
+         {
+            return match lost
+            {
+               None => Ok(()),
+               Some(error) => Err(error),
+            };
+         }
+
+         match self.reattach()
+         {
+            Ok(()) => {}
+            // The new connection died during the replay: wait for the next.
+            Err(error) if neuron_connection_lost(&error) => {}
+            Err(error) => return Err(error),
+         }
+      }
+   }
+
+   /// Use `listener` instead of the one `PRODIGY_NEURON_LISTENER_FD` names
+   /// (or none).
+   pub fn with_neuron_listener(mut self, listener: Option<UnixListener>) -> Self
+   {
+      self.listener = listener;
+      self
+   }
+
+   pub fn has_neuron_listener(&self) -> bool
+   {
+      self.listener.is_some()
+   }
+
+   /// Hands the listener to a transport the caller drives.
+   pub fn take_neuron_listener(&mut self) -> Option<UnixListener>
+   {
+      self.listener.take()
+   }
+
+   /// What a new Neuron connection must receive first: the ready frames
+   /// (with the latest resize answer) once ready was signalled, then
+   /// runtimeReady once that was signalled.
+   pub fn reattach_frames(&self) -> io::Result<Vec<MessageFrame>>
+   {
+      let mut frames = Vec::new();
+      if self.ready_latched
+      {
+         frames.extend(self.ready_frames()?);
+      }
+      if self.runtime_ready_latched
+      {
+         frames.push(MessageFrame {
+            topic: ContainerTopic::RuntimeReady,
+            payload: Vec::new(),
+         });
+      }
+      Ok(frames)
+   }
+
+   /// Closes the current Neuron stream, waits on the listener for the
+   /// restarted Neuron, makes its connection the hub's stream and writes
+   /// `reattach_frames` to it. For callers driving `run_once` themselves;
+   /// `run_forever` does this on its own.
+   pub fn reattach(&mut self) -> io::Result<()>
+   {
+      let listener = self.listener.as_ref().ok_or_else(|| {
+         io::Error::new(io::ErrorKind::NotConnected, "no Neuron listener to re-attach through")
+      })?;
+      self.stream = None;
+      listener.set_nonblocking(false)?;
+      let stream = loop
+      {
+         match listener.accept()
+         {
+            Ok((stream, _)) => break stream,
+            Err(error)
+               if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {}
+            Err(error) => return Err(error),
+         }
+      };
+      self.stream = Some(File::from(OwnedFd::from(stream)));
+      for frame in self.reattach_frames()?
+      {
+         self.send_message_frame(&frame)?;
+      }
       Ok(())
    }
 
@@ -1617,6 +1733,8 @@ impl<D: Dispatch> NeuronHub<D> {
    /// Sends the ready frame, then the latest answer to the pending resize.
    pub fn signal_ready(&mut self) -> io::Result<()>
    {
+      // Latched first: a send lost with the Neuron is replayed on re-attach.
+      self.ready_latched = true;
       for frame in self.ready_frames()?
       {
          self.send_message_frame(&frame)?;
@@ -1776,6 +1894,7 @@ impl<D: Dispatch> NeuronHub<D> {
 
    pub fn signal_runtime_ready(&mut self) -> io::Result<()>
    {
+      self.runtime_ready_latched = true;
       self.send_empty(ContainerTopic::RuntimeReady)
    }
 
@@ -1826,6 +1945,7 @@ impl<D: Dispatch> NeuronHub<D> {
    /// Queues the ready frame, then the latest answer to the pending resize.
    pub fn queue_ready(&mut self) -> io::Result<()>
    {
+      self.ready_latched = true;
       for frame in self.ready_frames()?
       {
          self.queue_message_frame(frame);
@@ -1835,6 +1955,7 @@ impl<D: Dispatch> NeuronHub<D> {
 
    pub fn queue_runtime_ready(&mut self)
    {
+      self.runtime_ready_latched = true;
       self.queue_empty(ContainerTopic::RuntimeReady);
    }
 
@@ -2285,6 +2406,95 @@ fn read_exact_or_eof(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<bo
    }
 
    Ok(true)
+}
+
+/// Whether `error` means the Neuron stream is gone (EOF mid-frame, reset,
+/// broken pipe), as opposed to a protocol or local failure.
+pub fn neuron_connection_lost(error: &io::Error) -> bool
+{
+   matches!(
+      error.kind(),
+      io::ErrorKind::UnexpectedEof
+         | io::ErrorKind::ConnectionReset
+         | io::ErrorKind::ConnectionAborted
+         | io::ErrorKind::BrokenPipe
+         | io::ErrorKind::NotConnected
+   )
+}
+
+/// The listener `PRODIGY_NEURON_LISTENER_FD` names: a restarted Neuron
+/// connects to it. `None` when the variable is unset or empty (outside
+/// Prodigy); an error, failing closed, when it is set but does not name a
+/// listening unix stream socket.
+pub fn neuron_listener_from_environment() -> io::Result<Option<UnixListener>>
+{
+   neuron_listener_from_value(env::var_os(NEURON_LISTENER_FD_ENV))
+}
+
+fn neuron_listener_from_value(value: Option<OsString>) -> io::Result<Option<UnixListener>>
+{
+   let Some(value) = value else {
+      return Ok(None);
+   };
+   if value.is_empty()
+   {
+      return Ok(None);
+   }
+
+   let invalid = || invalid_data("PRODIGY_NEURON_LISTENER_FD does not name a listening unix stream socket");
+   let mut fd: RawFd = 0;
+   for byte in value.as_bytes()
+   {
+      if !byte.is_ascii_digit()
+      {
+         return Err(invalid());
+      }
+      fd = fd
+         .checked_mul(10)
+         .and_then(|fd| fd.checked_add(RawFd::from(byte - b'0')))
+         .ok_or_else(invalid)?;
+   }
+   if !listening_unix_stream_socket(fd)
+   {
+      return Err(invalid());
+   }
+   Ok(Some(unsafe { UnixListener::from_raw_fd(fd) }))
+}
+
+#[cfg(target_os = "linux")]
+fn listening_unix_stream_socket(fd: RawFd) -> bool
+{
+   extern "C" {
+      fn fcntl(fd: i32, command: i32, ...) -> i32;
+      fn getsockopt(fd: i32, level: i32, name: i32, value: *mut std::ffi::c_void, length: *mut u32) -> i32;
+   }
+   const F_GETFD: i32 = 1;
+   const SOL_SOCKET: i32 = 1;
+   const SO_TYPE: i32 = 3;
+   const SO_ACCEPTCONN: i32 = 30;
+   const SO_DOMAIN: i32 = 39;
+   const AF_UNIX: i32 = 1;
+   const SOCK_STREAM: i32 = 1;
+
+   let option = |name: i32| -> Option<i32> {
+      let mut value: i32 = 0;
+      let mut length = std::mem::size_of::<i32>() as u32;
+      let result = unsafe {
+         getsockopt(fd, SOL_SOCKET, name, (&mut value as *mut i32).cast(), &mut length)
+      };
+      (result == 0 && length as usize == std::mem::size_of::<i32>()).then_some(value)
+   };
+   fd >= 0
+      && unsafe { fcntl(fd, F_GETFD) } >= 0
+      && option(SO_DOMAIN) == Some(AF_UNIX)
+      && option(SO_TYPE) == Some(SOCK_STREAM)
+      && option(SO_ACCEPTCONN) == Some(1)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listening_unix_stream_socket(_fd: RawFd) -> bool
+{
+   false
 }
 
 fn read_all_from_fd(fd: RawFd) -> io::Result<Vec<u8>>
@@ -4349,6 +4559,122 @@ mod tests {
       assert_eq!(frames[1].topic, ContainerTopic::Ping);
       let read = read_frame(&mut Cursor::new(message)).unwrap().unwrap();
       assert_eq!(read.payload, b"hello");
+   }
+
+   fn temporary_socket_path(name: &str) -> std::path::PathBuf
+   {
+      let nanos = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap()
+         .as_nanos();
+      let path = std::env::temp_dir().join(format!("prodigy-sdk-{}-{nanos}-{name}.sock", std::process::id()));
+      let _ = std::fs::remove_file(&path);
+      path
+   }
+
+   fn read_exactly(stream: &mut impl Read, count: usize) -> Vec<u8>
+   {
+      let mut bytes = vec![0u8; count];
+      stream.read_exact(&mut bytes).unwrap();
+      bytes
+   }
+
+   #[test]
+   fn neuron_listener_environment_value_fails_closed()
+   {
+      use std::os::fd::IntoRawFd;
+
+      assert!(neuron_listener_from_value(None).unwrap().is_none());
+      assert!(neuron_listener_from_value(Some(OsString::new())).unwrap().is_none());
+      assert!(neuron_listener_from_value(Some("3x".into())).is_err());
+      assert!(neuron_listener_from_value(Some("-3".into())).is_err());
+      assert!(neuron_listener_from_value(Some("99999999999".into())).is_err());
+      // Not open.
+      assert!(neuron_listener_from_value(Some("2000000".into())).is_err());
+      // A connected stream, not a listener.
+      let (pair, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+      assert!(neuron_listener_from_value(Some(pair.as_raw_fd().to_string().into())).is_err());
+      // A listening TCP socket is not a unix socket.
+      let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+      assert!(neuron_listener_from_value(Some(tcp.as_raw_fd().to_string().into())).is_err());
+
+      let path = temporary_socket_path("env");
+      let fd = UnixListener::bind(&path).unwrap().into_raw_fd();
+      let adopted = neuron_listener_from_value(Some(fd.to_string().into())).unwrap().unwrap();
+      assert_eq!(adopted.as_raw_fd(), fd);
+      std::fs::remove_file(&path).unwrap();
+   }
+
+   #[test]
+   fn run_forever_reattaches_through_the_listener_after_neuron_loss()
+   {
+      use std::os::fd::IntoRawFd;
+      use std::os::unix::net::UnixStream;
+      use std::time::Duration;
+
+      let path = temporary_socket_path("reattach");
+      let listener = UnixListener::bind(&path).unwrap();
+      let (container_end, mut neuron_end) = UnixStream::pair().unwrap();
+      neuron_end.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+      let mut hub = NeuronHub::new(parameters, DefaultDispatch)
+         .unwrap()
+         .with_neuron_listener(Some(listener))
+         .with_resize_adoption(45)
+         .unwrap();
+      assert!(hub.has_neuron_listener());
+      hub.signal_ready().unwrap();
+      hub.signal_runtime_ready().unwrap();
+      let replay = [FIXTURE_HEALTHY_DECLARED_FRAME, &build_runtime_ready_frame().unwrap()].concat();
+      assert_eq!(read_exactly(&mut neuron_end, replay.len()), replay);
+
+      let runner = std::thread::spawn(move || {
+         let result = hub.run_forever();
+         (hub, result)
+      });
+
+      // The Neuron dies three bytes into a frame, then restarts and
+      // connects to the listener.
+      let ping = build_message_frame(ContainerTopic::Ping, &[]).unwrap();
+      neuron_end.write_all(&ping[..3]).unwrap();
+      drop(neuron_end);
+      let mut restarted = UnixStream::connect(&path).unwrap();
+      restarted.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+      assert_eq!(read_exactly(&mut restarted, replay.len()), replay);
+
+      // The new stream starts at a frame boundary and is served.
+      restarted.write_all(&ping).unwrap();
+      assert_eq!(read_exactly(&mut restarted, ping.len()), ping);
+
+      // After stop, the end of the stream is the end of the loop.
+      restarted.write_all(&build_message_frame(ContainerTopic::Stop, &[]).unwrap()).unwrap();
+      drop(restarted);
+      let (hub, result) = runner.join().unwrap();
+      result.unwrap();
+      assert!(hub.shutdown_requested());
+      std::fs::remove_file(&path).unwrap();
+   }
+
+   #[test]
+   fn run_forever_without_a_listener_ends_at_eof()
+   {
+      use std::os::fd::IntoRawFd;
+      use std::os::unix::net::UnixStream;
+
+      let (container_end, neuron_end) = UnixStream::pair().unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+      let mut hub = NeuronHub::new(parameters, DefaultDispatch).unwrap();
+      assert!(!hub.has_neuron_listener());
+      assert!(hub.reattach_frames().unwrap().is_empty());
+      drop(neuron_end);
+      hub.run_forever().unwrap();
+      assert_eq!(hub.reattach().unwrap_err().kind(), io::ErrorKind::NotConnected);
    }
 
    // Returns its chunks in order, at most one chunk per read, with an
