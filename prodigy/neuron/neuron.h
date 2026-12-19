@@ -9240,6 +9240,46 @@ protected:
     return newline == buffer + bytes - 1 && ::read(procs, buffer, 1) == 0;
   }
 
+  // True when pid is listed in the leaf's cgroup.procs now. Read after the
+  // pidfd is opened, it proves that pidfd names a member and not a process
+  // that reused the PID after the first read.
+  static bool stateUploadProcessIsMember(int cgroup, pid_t pid)
+  {
+    if (cgroup < 0 || pid <= 0) return false;
+    ProdigyBundleArtifactFD procs;
+    procs = ::openat(cgroup, "cgroup.procs", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (procs < 0) return false;
+    String listed = {};
+    char buffer[4096];
+    while (listed.size() < 1024 * 1024)
+    {
+      ssize_t bytes;
+      do { bytes = ::read(procs, buffer, sizeof(buffer)); } while (bytes < 0 && errno == EINTR);
+      if (bytes < 0) return false;
+      if (bytes == 0) break;
+      listed.append(buffer, uint64_t(bytes));
+    }
+    uint64_t start = 0;
+    for (uint64_t index = 0; index <= listed.size(); ++index)
+    {
+      if (index < listed.size() && listed[index] != '\n') continue;
+      if (index > start)
+      {
+        pid_t member = 0;
+        bool numeric = true;
+        for (uint64_t digit = start; digit < index && numeric; ++digit)
+        {
+          const char c = char(listed[digit]);
+          numeric = c >= '0' && c <= '9' && member <= (std::numeric_limits<pid_t>::max() - (c - '0')) / 10;
+          if (numeric) member = member * 10 + (c - '0');
+        }
+        if (numeric && member == pid) return true;
+      }
+      start = index + 1;
+    }
+    return false;
+  }
+
   static bool stateUploadProcessUsesRoot(int root, int cgroup, pid_t pid, int pidfd)
   {
     // The idmapped pivot and the host view have different mount IDs.
@@ -10518,6 +10558,14 @@ public:
               ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
               container->pidfd = syscall(SYS_pidfd_open, container->pid, 0);
               container->nonChildPidfdLiveness = false;
+              if (container->pidfd >= 0 && stateUploadProcessIsMember(container->cgroup, container->pid) == false)
+              {
+                // The PID left the leaf between the two reads; this pidfd may
+                // name an unrelated process that reused it. Never adopt it.
+                std::fprintf(stderr, "restoreContainer retained pid left its cgroup before pidfd adoption uuid=%llu pid=%d\n",
+                             (unsigned long long)container->plan.uuid, int(container->pid));
+                ::close(std::exchange(container->pidfd, -1));
+              }
               if (container->pidfd >= 0)
               {
                 // A self-upgrade can retain a direct child. Preserve normal

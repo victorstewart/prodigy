@@ -261,6 +261,8 @@ public:
   void acceptBrainControl(int fslot) { acceptHandler(&brainListener, fslot); }
   bool promote(NeuronBrainControlStream *stream) { return promotePendingBrainControlIfAuthenticated(stream); }
 
+  static bool leafMember(int cgroup, pid_t pid) { return stateUploadProcessIsMember(cgroup, pid); }
+
   uint32_t queuedAdvertisementPairings(uint128_t uuid) const
   {
     auto found = pendingAdvertisementPairings.find(uuid);
@@ -731,6 +733,21 @@ static void testAdoptedStorageProofAwaitsInventory(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// Adoption opens a pidfd after reading the leaf. A second read must prove the
+// pidfd names a member, not a process that reused an exited member's PID.
+static void testAdoptionRereadsLeafMembership(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "leaf scratch created") == false) return;
+  std::ofstream(scratch.root + "/cgroup.procs") << "4100\n4200\n";
+  const int leaf = ::open(scratch.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  suite.expect(RetainedRestoreNeuron::leafMember(leaf, 4200) && RetainedRestoreNeuron::leafMember(leaf, 4100),
+               "a listed process is a leaf member");
+  suite.expect(RetainedRestoreNeuron::leafMember(leaf, 420) == false && RetainedRestoreNeuron::leafMember(leaf, 9999) == false,
+               "an unlisted PID is not a leaf member");
+  if (leaf >= 0) ::close(leaf);
+}
+
 // A grant created on one device and grown in place keeps that one device.
 // Its later restart, adoption or replacement must plan the devices it has,
 // not a fresh device count derived from its grown size.
@@ -789,6 +806,7 @@ int main()
   testFailureArtifactCopyRefusesDirectoryLink(suite);
   testStalledImageReceiverHonoursTimeBound(suite);
   testAdoptedStorageProofAwaitsInventory(suite);
+  testAdoptionRereadsLeafMembership(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
