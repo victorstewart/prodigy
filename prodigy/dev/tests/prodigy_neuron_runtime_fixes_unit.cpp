@@ -263,6 +263,16 @@ public:
 
   static bool leafMember(int cgroup, pid_t pid) { return stateUploadProcessIsMember(cgroup, pid); }
 
+  // Pins the leaf's member as adoption does; pinned reports whether a pidfd
+  // was held for it.
+  static bool pinLeafMember(int cgroup, pid_t& pid, bool& pinned)
+  {
+    ProdigyBundleArtifactFD pidfd;
+    const bool known = pinStateUploadProcess(cgroup, 0, pid, pidfd);
+    pinned = int(pidfd) >= 0;
+    return known;
+  }
+
   void shortenRestoreRetries(uint64_t initialMs, uint64_t maximumMs)
   {
     stateUploadRestoreRetryInitialMs = initialMs;
@@ -853,6 +863,44 @@ static void testOverlayValueSyncDeletesOnlyItsOwnEntries(TestSuite& suite)
                "a trusted mirror deletes its stale entry and rewrites only a changed value");
 }
 
+// Adoption pins the leaf's member with a pidfd it proves by a second read.
+// A PID the leaf lists but that names no live member is never adopted.
+static void testAdoptionPinsOnlyALiveMember(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "pin scratch created") == false) return;
+  pid_t child = ::fork();
+  if (child == 0)
+  {
+    for (;;) ::pause();
+  }
+  if (suite.require(child > 0, "pin member forked") == false) return;
+  pid_t gone = ::fork();
+  if (gone == 0) ::_exit(0);
+  int status = 0;
+  (void)::waitpid(gone, &status, 0);
+
+  const std::string leafPath = scratch.root + "/leaf";
+  std::filesystem::create_directories(leafPath);
+  const int leaf = ::open(leafPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  pid_t pid = -1;
+  bool pinned = false;
+
+  std::ofstream(leafPath + "/cgroup.procs", std::ios::trunc) << child << "\n";
+  const bool liveKnown = RetainedRestoreNeuron::pinLeafMember(leaf, pid, pinned);
+  suite.expect(liveKnown && pid == child && pinned, "a live member is pinned");
+
+  std::ofstream(leafPath + "/cgroup.procs", std::ios::trunc) << gone << "\n";
+  pid = 1;
+  pinned = true;
+  (void)RetainedRestoreNeuron::pinLeafMember(leaf, pid, pinned);
+  suite.expect(pid <= 0 && pinned == false, "a PID with no live member is never adopted");
+
+  if (leaf >= 0) ::close(leaf);
+  ::kill(child, SIGKILL);
+  (void)::waitpid(child, &status, 0);
+}
+
 // A grant created on one device and grown in place keeps that one device.
 // Its later restart, adoption or replacement must plan the devices it has,
 // not a fresh device count derived from its grown size.
@@ -914,6 +962,7 @@ int main()
   testAdoptionRereadsLeafMembership(suite);
   testUnrestoredCandidateReleasesReply(suite);
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
+  testAdoptionPinsOnlyALiveMember(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

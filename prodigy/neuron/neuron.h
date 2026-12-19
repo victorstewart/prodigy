@@ -9311,6 +9311,33 @@ protected:
     return false;
   }
 
+  // Reads the leaf's first member and pins it with a pidfd proven, by a
+  // second read of cgroup.procs, to name that member rather than a process
+  // that reused its PID after the member exited. A member that exits between
+  // the reads is read again; an empty leaf is an absent process (pid -1).
+  // pidfd stays -1 when the member is present but cannot be pinned. False
+  // when the leaf cannot be read or never holds still.
+  static bool pinStateUploadProcess(int cgroup, int lookupError, pid_t& pid, ProdigyBundleArtifactFD& pidfd)
+  {
+    pidfd = -1;
+    for (uint32_t attempt = 0; attempt < 8; ++attempt)
+    {
+      if (!readStateUploadProcess(cgroup, lookupError, pid)) return false;
+      if (pid <= 0) return true;
+      const int candidate = int(::syscall(SYS_pidfd_open, pid, 0));
+      const int openError = errno;
+      if (candidate >= 0 && stateUploadProcessIsMember(cgroup, pid))
+      {
+        pidfd = candidate;
+        return true;
+      }
+      if (candidate >= 0) ::close(candidate);
+      else if (openError != ESRCH) return true;
+    }
+    pid = -1;
+    return false;
+  }
+
   static bool stateUploadProcessUsesRoot(int root, int cgroup, pid_t pid, int pidfd)
   {
     // The idmapped pivot and the host view have different mount IDs.
@@ -10507,9 +10534,11 @@ public:
             container->cgroup = Filesystem::openDirectoryAt(-1, path);
             const int cgroupLookupErrno = container->cgroup < 0 ? errno : 0;
             pid_t restoredPID = -1;
-            const bool known = readStateUploadProcess(container->cgroup, cgroupLookupErrno, restoredPID);
-            const bool processPresent = restoredPID > 0;
+            // The pidfd pins the exact member read here: a PID reused after
+            // the member exited is never adopted, signalled or waited on.
             ProdigyBundleArtifactFD observedPID;
+            const bool known = pinStateUploadProcess(container->cgroup, cgroupLookupErrno, restoredPID, observedPID);
+            const bool processPresent = restoredPID > 0;
             if (!known)
             {
               stateUploadRejection = "restore-cgroup-read";
@@ -10522,7 +10551,6 @@ public:
             if (ContainerManager::resolveContainerInPlaceStaging(
                     container->plan.uuid, container->plan.config.deploymentID(), processPresent,
                     [&](int liveArtifactFD) {
-                      observedPID = int(::syscall(SYS_pidfd_open, restoredPID, 0));
                       ProdigyBundleArtifactFD root;
                       root = ::openat(liveArtifactFD, "rootfs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                       return stateUploadProcessUsesRoot(root, container->cgroup, restoredPID, observedPID);
@@ -10639,16 +10667,10 @@ public:
               // so it runs on the artifact worker. It holds the container's
               // storage turn until done; the backend stays empty meanwhile.
               ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
-              container->pidfd = syscall(SYS_pidfd_open, container->pid, 0);
+              // The member pinned when the leaf was read, not a fresh open of
+              // a PID that may have been reused since.
+              container->pidfd = int(observedPID) >= 0 ? ::fcntl(int(observedPID), F_DUPFD_CLOEXEC, 0) : -1;
               container->nonChildPidfdLiveness = false;
-              if (container->pidfd >= 0 && stateUploadProcessIsMember(container->cgroup, container->pid) == false)
-              {
-                // The PID left the leaf between the two reads; this pidfd may
-                // name an unrelated process that reused it. Never adopt it.
-                std::fprintf(stderr, "restoreContainer retained pid left its cgroup before pidfd adoption uuid=%llu pid=%d\n",
-                             (unsigned long long)container->plan.uuid, int(container->pid));
-                ::close(std::exchange(container->pidfd, -1));
-              }
               if (container->pidfd >= 0)
               {
                 // A self-upgrade can retain a direct child. Preserve normal
