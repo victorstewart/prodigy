@@ -1,0 +1,285 @@
+// Regression tests for Neuron and container-runtime faults: each test names
+// the fault it pins. Unprivileged: no namespace, cgroup, BPF or mount state is
+// touched, and scratch lives under TMPDIR.
+#include <includes.h>
+#include <prodigy/dev/tests/test_signal.h>
+#include <networking/socket.h>
+#include <networking/stream.h>
+#include <networking/message.h>
+#include <networking/multiplexer.h>
+#include <networking/ring.h>
+#include <prodigy/neuron/neuron.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
+#include <prodigy/dev/tests/test_scratch.h>
+
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
+#include <string>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+class ContainerManagerStorageTestAccess {
+public:
+  static bool readContainerLogAt(int rootFD, const String& relativePath, uint32_t maximumBytes,
+                                 String& output, bool& truncated, String *failure)
+  {
+    return ContainerManager::readContainerLogAt(rootFD, relativePath, maximumBytes, output, truncated, failure);
+  }
+};
+
+class TestSuite {
+public:
+  int failed = 0;
+  int passed = 0;
+  void expect(bool value, const char *name)
+  {
+    if (!value)
+    {
+      dprintf(STDERR_FILENO, "FAIL: %s\n", name);
+      ++failed;
+    }
+    else ++passed;
+  }
+  bool require(bool value, const char *name)
+  {
+    expect(value, name);
+    return value;
+  }
+};
+
+class ScopedScratch {
+public:
+  std::string root = {};
+  ScopedScratch()
+  {
+    std::string pattern = prodigyTestScratchTemplate("prodigy-neuron-runtime-fixes-XXXXXX");
+    if (char *created = ::mkdtemp(pattern.data())) root.assign(created);
+  }
+  ~ScopedScratch()
+  {
+    if (root.empty()) return;
+    std::error_code error = {};
+    std::filesystem::remove_all(root, error);
+  }
+};
+
+// Runs body in a child and reports whether it exited 0 within timeoutMs. A
+// body that blocks forever is killed and counts as a failure.
+template <typename Body>
+static bool runBoundedChild(Body&& body, int timeoutMs)
+{
+  pid_t child = ::fork();
+  if (child < 0) return false;
+  if (child == 0)
+  {
+    ::_exit(body() ? 0 : 1);
+  }
+  int status = 0;
+  for (int waited = 0; waited < timeoutMs; waited += 10)
+  {
+    pid_t done = ::waitpid(child, &status, WNOHANG);
+    if (done == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    ::usleep(10 * 1000);
+  }
+  ::kill(child, SIGKILL);
+  (void)::waitpid(child, &status, 0);
+  return false;
+}
+
+// A container can make logs/stdout.log a FIFO. Reading the log runs on the
+// Neuron's Ring, so the open must not block waiting for a writer, and the
+// non-regular file must be refused.
+static void testContainerLogFifoDoesNotBlock(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "log fifo scratch created") == false) return;
+  std::filesystem::create_directories(scratch.root + "/logs");
+  suite.require(::mkfifo((scratch.root + "/logs/stdout.log").c_str(), 0600) == 0, "log fifo created");
+  bool refused = runBoundedChild([&]() -> bool {
+    int rootFD = ::open(scratch.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (rootFD < 0) return false;
+    String output = {};
+    bool truncated = false;
+    String failure = {};
+    bool read = ContainerManagerStorageTestAccess::readContainerLogAt(rootFD, "logs/stdout.log"_ctv, 4096, output, truncated, &failure);
+    ::close(rootFD);
+    return read == false && failure.size() > 0;
+  }, 5000);
+  suite.expect(refused, "container log FIFO is refused without blocking the reader");
+}
+
+static void createFreshTestRing()
+{
+  if (Ring::getRingFD() > 0) Ring::shutdownForExec();
+  Ring::lifecycler = nullptr;
+  Ring::createRing(8, 8, 256, 64, -1, -1, 0);
+}
+
+// Runs the Ring until done() holds or guardMs elapses.
+static bool runRingUntil(const std::function<bool()>& done, uint64_t guardMs)
+{
+  class Tick final : public TimeoutDispatcher {
+  public:
+    TimeoutPacket packet = {};
+    std::function<bool()> done = {};
+    int64_t deadlineMs = 0;
+    bool met = false;
+    void dispatchTimeout(TimeoutPacket *) override
+    {
+      if (done()) { met = true; Ring::exit = true; return; }
+      if (Time::now<TimeResolution::ms>() >= deadlineMs) { Ring::exit = true; return; }
+      packet.clear();
+      packet.dispatcher = this;
+      packet.setTimeoutMs(5);
+      Ring::queueTimeout(&packet);
+    }
+  } tick;
+  if (done()) return true;
+  tick.done = done;
+  tick.deadlineMs = Time::now<TimeResolution::ms>() + int64_t(guardMs);
+  tick.packet.dispatcher = &tick;
+  tick.packet.setTimeoutMs(5);
+  Ring::exit = false;
+  Ring::queueTimeout(&tick.packet);
+  Ring::start();
+  Ring::exit = false;
+  return tick.met;
+}
+
+// A Neuron whose retained-cgroup inventory lives in a scratch directory and
+// whose network restore outcome the test chooses. Nothing touches the host.
+class RetainedRestoreNeuron final : public Neuron {
+public:
+  String root = {};
+  bool restore = false;
+  uint32_t restoreAttempts = 0;
+  Vector<uint128_t> waitidQueued = {};
+
+  void seed(const String& cgroupRoot)
+  {
+    root = cgroupRoot;
+    lcsubnet6 = {};
+    lcsubnet6.dpfx = 1;
+    lcsubnet6.mpfx[2] = 7;
+    brain = new NeuronBrainControlStream();
+    brain->isFixedFile = true;
+    brain->fslot = 1;
+    brain->connected = true;
+    brain->pendingSend = true;
+  }
+
+  void receiveUpload(const Vector<String>& bootstraps)
+  {
+    String frame = {};
+    uint32_t header = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t*>(&lcsubnet6), sizeof(lcsubnet6));
+    for (const String& bootstrap : bootstraps) Message::appendValue(frame, bootstrap);
+    Message::finish(frame, header);
+    neuronHandler(reinterpret_cast<Message*>(frame.data()));
+  }
+
+  bool published(uint128_t uuid) const { return containers.contains(uuid); }
+  uint32_t publishedCount(void) const { return uint32_t(containers.size()); }
+  bool candidateRetained(uint128_t uuid) const
+  {
+    auto found = pendingStateUploadRestores.find(uuid);
+    return found != pendingStateUploadRestores.end() && found->second && found->second->container != nullptr;
+  }
+  bool replyPending(void) const { return stateUploadRestoreReplyPending; }
+  bool commandsRejected(void) const { return brain == nullptr || brain->commandsRejected; }
+  bool waitidQueuedFor(uint128_t uuid) const
+  {
+    for (uint128_t queued : waitidQueued) if (queued == uuid) return true;
+    return false;
+  }
+
+  void admitIngress(Container *container)
+  {
+    ingressAdmissionRecordRoot.clear();
+    admitLocalIngress(container);
+  }
+
+  void forgetContainers(void)
+  {
+    // The published wrappers name test-owned processes; drop them without
+    // any runtime teardown.
+    for (auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container && container->pidfd >= 0) ::close(std::exchange(container->pidfd, -1));
+      if (container && container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
+    }
+    containers.clear();
+    containerByPid.clear();
+  }
+
+protected:
+  String containerCgroupInventoryRoot(void) const override { return root; }
+
+  ProdigyHostTask<bool> restoreStateUploadNetworkAsync(
+      Container *, CoroutineStack *, String *, std::function<bool()> current) override
+  {
+    restoreAttempts += 1;
+    co_return restore && current();
+  }
+
+  void queueRestoredStateUploadContainerWaitid(Container *container) override
+  {
+    waitidQueued.push_back(container->plan.uuid);
+  }
+
+  void pushContainer(Container *container) override
+  {
+    if (container == nullptr) return;
+    containers.insert_or_assign(container->plan.uuid, container);
+    containerByPid.insert_or_assign(container->pid, container);
+  }
+};
+
+static bool writeRetainedCgroup(const std::string& root, uint128_t uuid, pid_t pid)
+{
+  String name = {};
+  name.assignItoa(uuid);
+  const auto leaf = std::filesystem::path(root) / (std::string(name.c_str()) + ".slice") / "leaf";
+  std::error_code error = {};
+  std::filesystem::create_directories(leaf, error);
+  if (error) return false;
+  std::ofstream(leaf.parent_path() / "cgroup.events") << "populated 1\nfrozen 0\n";
+  std::ofstream(leaf / "cgroup.procs") << pid << "\n";
+  return bool(std::ifstream(leaf / "cgroup.procs"));
+}
+
+static String retainedBootstrap(uint128_t uuid, uint8_t fragment)
+{
+  NeuronContainerBootstrap bootstrap = {};
+  bootstrap.plan.uuid = uuid;
+  bootstrap.plan.config.applicationID = 0x6201;
+  bootstrap.plan.config.versionID = 1;
+  bootstrap.plan.config.filesystemMB = 64;
+  bootstrap.plan.config.type = ApplicationType::stateless;
+  bootstrap.plan.config.cpuMode = ApplicationCPUMode::shared;
+  bootstrap.plan.config.nLogicalCores = 1;
+  bootstrap.plan.state = ContainerState::healthy;
+  bootstrap.plan.restartOnFailure = true;
+  bootstrap.plan.runtimeReady = true;
+  bootstrap.plan.fragment = fragment;
+  String serialized = {};
+  BitseryEngine::serialize(serialized, bootstrap);
+  return serialized;
+}
+
+int main()
+{
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
+  TestSuite suite = {};
+  testContainerLogFifoDoesNotBlock(suite);
+  dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
+  return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+}

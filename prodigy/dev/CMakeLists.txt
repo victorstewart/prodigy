@@ -726,6 +726,7 @@ add_executable(prodigy_cluster_topology_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/p
 add_executable(prodigy_neuron_hub_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_hub_unit.cpp)
 add_executable(prodigy_pairing_by_name_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_pairing_by_name_unit.cpp)
 add_executable(prodigy_neuron_artifact_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_artifact_unit.cpp)
+add_executable(prodigy_neuron_runtime_fixes_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_neuron_runtime_fixes_unit.cpp)
 add_executable(prodigy_ring_recvmsg_multishot_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_ring_recvmsg_multishot_unit.cpp)
 add_executable(prodigy_machine_pinger_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_machine_pinger_unit.cpp)
 add_executable(prodigy_switchboard_routable_prefix_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_routable_prefix_unit.cpp)
@@ -885,6 +886,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_neuron_hub_unit
    prodigy_pairing_by_name_unit
    prodigy_neuron_artifact_unit
+   prodigy_neuron_runtime_fixes_unit
    prodigy_ring_recvmsg_multishot_unit
    prodigy_machine_pinger_unit
    prodigy_switchboard_routable_prefix_unit
@@ -1237,6 +1239,8 @@ target_compile_options(prodigy_pairing_by_name_unit PUBLIC -O2)
 target_compile_definitions(prodigy_pairing_by_name_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_neuron_artifact_unit PUBLIC -O2)
 target_compile_definitions(prodigy_neuron_artifact_unit PUBLIC PRODIGY_DEBUG=1)
+target_compile_options(prodigy_neuron_runtime_fixes_unit PUBLIC -O2)
+target_compile_definitions(prodigy_neuron_runtime_fixes_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_options(prodigy_ring_recvmsg_multishot_unit PUBLIC -O2)
 target_compile_options(prodigy_machine_pinger_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_routable_prefix_unit PUBLIC -O2)
@@ -2532,6 +2536,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    add_test(NAME prodigy_pairing_by_name_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_pairing_by_name_unit)
    add_test(NAME prodigy_neuron_artifact_unit COMMAND ${CMAKE_BINARY_DIR}/prodigy_neuron_artifact_unit)
+   add_test(NAME prodigy_neuron_runtime_fixes_unit COMMAND $<TARGET_FILE:prodigy_neuron_runtime_fixes_unit>)
+   set_tests_properties(prodigy_neuron_runtime_fixes_unit PROPERTIES TIMEOUT 300)
    add_test(NAME prodigy_container_artifact_verification_async
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=container-artifact-verification-async $<TARGET_FILE:prodigy_neuron_artifact_unit>)
    add_test(NAME prodigy_post_exec_digest_fault

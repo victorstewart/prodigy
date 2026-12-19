@@ -6507,7 +6507,10 @@ private:
       return false;
     }
 
-    int fd = Filesystem::openFileAt(parentFD, filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0, secureContainerResolveFlags);
+    // The container owns this file and this read runs on the Ring: never
+    // block in open on a FIFO or device it planted; fstat rejects anything
+    // that is not a regular file below.
+    int fd = Filesystem::openFileAt(parentFD, filename, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY, 0, secureContainerResolveFlags);
     int openErrno = errno;
     close(parentFD);
     if (fd < 0)
