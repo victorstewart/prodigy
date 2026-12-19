@@ -3183,6 +3183,50 @@ static void testFollowerMetricIngestionTrimsBeforePersistence(TestSuite& suite)
                "follower_metric_retention_preserves_recent_instance_and_fleet_samples");
 }
 
+
+// Legacy authority mode (no --authority-commit-timeout-ms): while a replicated
+// authority candidate waits for its receipt, any snapshot built from live
+// state carries the previous revision and must not be queued behind it.
+static void testLegacyReplicatedCandidateFencesOrdinarySnapshots(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "legacy_candidate_fence_worker_starts");
+  if (!io) return;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io);
+  ProdigyHostControlNetwork network;
+  {
+    ProdigyBrain brain(network, writer);
+    brain.authorityCommitTimeoutMs = 0;
+    const auto snapshot = brain.buildPersistentBrainSnapshot();
+    suite.expect(brain.snapshotProjectionAdmission(snapshot) == BrainBase::UpdateSelfPersistenceAdmission::admitted,
+                 "legacy_snapshot_admitted_without_pending_candidate");
+    brain.pendingReplicatedMasterAuthorityTransition = std::make_shared<Brain::PendingReplicatedMasterAuthorityTransition>();
+    suite.expect(brain.snapshotProjectionAdmission(snapshot) == BrainBase::UpdateSelfPersistenceAdmission::backpressured,
+                 "legacy_ordinary_snapshot_waits_behind_pending_candidate");
+    suite.expect(brain.snapshotProjectionAdmission(snapshot, false, true) == BrainBase::UpdateSelfPersistenceAdmission::admitted,
+                 "legacy_pending_candidate_itself_is_admitted");
+    uint32_t results = 0;
+    BrainBase::RuntimePersistenceResult observed = BrainBase::RuntimePersistenceResult::durable;
+    brain.persistLocalRuntimeStateWithResultAsync([&](BrainBase::RuntimePersistenceResult result) {
+      ++results;
+      observed = result;
+    });
+    suite.expect(results == 1 && observed == BrainBase::RuntimePersistenceResult::backpressured && !writer->hasPending(),
+                 "legacy_ordinary_persist_reports_backpressure_behind_pending_candidate");
+    brain.pendingReplicatedMasterAuthorityTransition.reset();
+    suite.expect(brain.snapshotProjectionAdmission(snapshot) == BrainBase::UpdateSelfPersistenceAdmission::admitted,
+                 "legacy_snapshot_admitted_after_candidate_receipt");
+  }
+  writer.reset();
+  io->stop();
+  ring.drainStoppedIO();
+  io.reset();
+  (void)network.shutdown();
+  store.close();
+}
 static void testLargeMetricHistoryUsesImmutableAsyncCapture(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -4721,6 +4765,7 @@ int main(void)
   testAuthenticatedStateUploadInventoryDiagnostics(suite);
   testVolatileStatelessPlannerReservationRecoveryBarrier(suite);
   testFollowerMetricIngestionTrimsBeforePersistence(suite);
+  testLegacyReplicatedCandidateFencesOrdinarySnapshots(suite);
   testLargeMetricHistoryUsesImmutableAsyncCapture(suite);
   testMetricCheckpointPersistence(suite);
   testProductionPersistenceAPI(suite);
