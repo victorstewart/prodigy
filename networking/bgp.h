@@ -11,6 +11,14 @@ enum class BGPState : uint8_t {
   failed
 };
 
+// RFC 4271 section 8: what a peer's session timers require at a given instant.
+enum class BGPSessionTimerAction : uint8_t {
+
+  none = 0,
+  sendKeepalive,
+  holdTimerExpired
+};
+
 constexpr static uint16_t BGP_AFI_IPV6 = 2;
 constexpr static uint8_t BGP_SAFI_UNICAST = 1;
 
@@ -451,7 +459,7 @@ public:
     wBuffer.append(uint8_t(0x01)); // Open
     wBuffer.append(uint8_t(0x04)); // BGP version 4
     wBuffer.append(reverseByteOrder(localASN)); // our ASN
-    wBuffer.append(reverseByteOrder(uint16_t(180))); // hold time
+    wBuffer.append(reverseByteOrder(localHoldTimeSeconds)); // hold time
     wBuffer.append(bgpid);
 
     uint32_t optional_params_len_idx = wBuffer.size();
@@ -720,10 +728,65 @@ private:
 
   bytell_hash_map<IPPrefix, String> routes;
 
-  int64_t lastTime = 0;
-  int64_t firstTime = 0;
-
 public:
+
+  // RFC 4271 sections 4.2, 8 and 10. The hold time we advertise; the session
+  // uses the smaller of it and the peer's. Until the peer's OPEN arrives the
+  // hold timer runs with the suggested large value (4 minutes).
+  static constexpr uint16_t localHoldTimeSeconds = 180;
+  static constexpr uint16_t largeHoldTimeSeconds = 240;
+
+  // Session timers run from TCP connect until the session closes. Times are
+  // milliseconds on the caller's monotonic clock.
+  bool sessionTimersRunning = false;
+  uint16_t negotiatedHoldTimeSeconds = localHoldTimeSeconds;
+  int64_t lastReceivedMs = 0;
+  int64_t lastKeepaliveSentMs = 0;
+
+  void startSessionTimers(int64_t nowMs)
+  {
+    sessionTimersRunning = true;
+    negotiatedHoldTimeSeconds = localHoldTimeSeconds;
+    lastReceivedMs = nowMs;
+    lastKeepaliveSentMs = nowMs;
+  }
+
+  void stopSessionTimers(void)
+  {
+    sessionTimersRunning = false;
+  }
+
+  BGPSessionTimerAction evaluateSessionTimers(int64_t nowMs) const
+  {
+    if (!sessionTimersRunning) return BGPSessionTimerAction::none;
+    if (state == BGPState::opensent)
+    {
+      return nowMs - lastReceivedMs >= int64_t(largeHoldTimeSeconds) * 1000
+          ? BGPSessionTimerAction::holdTimerExpired
+          : BGPSessionTimerAction::none;
+    }
+    if (state != BGPState::openconfirm && state != BGPState::established) return BGPSessionTimerAction::none;
+    // A negotiated hold time of zero disables both timers (RFC 4271 4.4).
+    if (negotiatedHoldTimeSeconds == 0) return BGPSessionTimerAction::none;
+    const int64_t holdMs = int64_t(negotiatedHoldTimeSeconds) * 1000;
+    if (nowMs - lastReceivedMs >= holdMs) return BGPSessionTimerAction::holdTimerExpired;
+    if (nowMs - lastKeepaliveSentMs >= holdMs / 3) return BGPSessionTimerAction::sendKeepalive;
+    return BGPSessionTimerAction::none;
+  }
+
+  // The peer went silent past the hold time: send NOTIFICATION Hold Timer
+  // Expired (best effort) and close, so the hub reconnects and re-announces.
+  void expireHoldTimer(void)
+  {
+    std::fprintf(stderr, "BGP hold timer expired holdSeconds=%u\n", unsigned(negotiatedHoldTimeSeconds));
+    stopSessionTimers();
+    constexpr uint8_t notification[21] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x15, 0x03, 0x04, 0x00};
+    wBuffer.need(sizeof(notification));
+    wBuffer.append(notification, sizeof(notification));
+    Ring::queueSend(this);
+    state = BGPState::failed;
+    Ring::queueClose(this);
+  }
 
   uint32_t bgpid;
   uint16_t peerASN = 0;
@@ -736,6 +799,7 @@ public:
 
   void clearSessionBuffers(void)
   {
+    stopSessionTimers();
     receiveErrorCode = 0;
     receiveErrorSubcode = 0;
     rBuffer.clear();
@@ -745,6 +809,15 @@ public:
   // TCP-MD5 authentication (RFC 2385) support
   String md5Key; // stored in-memory only; do not log
   bool hasMD5 = false;
+
+  // The hub's close completion has run (or no socket could be connected) and
+  // the bounded reconnect owner will retry; no socket operation is in flight.
+  bool awaitingReconnect = false;
+
+  bool socketReadyToConnect(void) const
+  {
+    return fd >= 0;
+  }
 
 #ifdef __linux__
   bool applyMD5ToSocket()
@@ -826,15 +899,7 @@ public:
 
   void sendKeepalive(void)
   {
-    int64_t timeNow = Time::now<TimeResolution::sec>();
-
-    if (firstTime == 0)
-    {
-      firstTime = timeNow;
-      lastTime = timeNow;
-    }
-
-    lastTime = timeNow;
+    lastKeepaliveSentMs = Time::now<TimeResolution::ms>();
 
     wBuffer.need(19);
     fillKeepaliveMessage(wBuffer);
@@ -971,6 +1036,9 @@ public:
 #if BASICS_DEBUG
       (void)printMessage(cursor, message_len);
 #endif
+      // RFC 4271 section 6: any complete, well-formed message restarts the
+      // hold timer (only KEEPALIVE and UPDATE are required to).
+      lastReceivedMs = Time::now<TimeResolution::ms>();
 
       switch (message_type)
       {
@@ -982,6 +1050,14 @@ public:
               std::fprintf(stderr, "BGP OPEN rejected expected peer AS=%hu received AS=%hu\n", peerASN, openedASN);
               return failReceivedMessage(2, 2, "unexpected peer AS (Bad Peer AS)", openedASN);
             }
+            // RFC 4271 section 4.2: hold time is 0 or at least 3 seconds;
+            // the session uses the smaller of ours and the peer's.
+            const uint16_t peerHoldTime = uint16_t(uint16_t(cursor[22]) << 8 | cursor[23]);
+            if (peerHoldTime == 1 || peerHoldTime == 2)
+            {
+              return failReceivedMessage(2, 6, "hold time 1 or 2 seconds (Unacceptable Hold Time)", peerHoldTime);
+            }
+            negotiatedHoldTimeSeconds = std::min(peerHoldTime, localHoldTimeSeconds);
             sendKeepalive();
             state = BGPState::openconfirm;
 
@@ -1012,11 +1088,9 @@ public:
               basics_log("BGP peer session established\n");
               pushRoutes();
             }
-            else
-            {
-              // something is screwed up with our timer but if we send keepalives when we get one we should be good and never expire
-              sendKeepalive();
-            }
+            // In established, a KEEPALIVE only restarts the hold timer (done
+            // above). Our own KEEPALIVEs come from the session timer at a third
+            // of the negotiated hold time; echoing would double the traffic.
 
             break;
           }
@@ -1073,6 +1147,61 @@ private:
   TimeoutPacket reconnectTimer = {};
   bool reconnectTimerQueued = false;
   bool reconnectTimerCancellationQueued = false;
+  // One periodic tick drives every peer's RFC 4271 hold and keepalive timers.
+  TimeoutPacket sessionTimer = {};
+  bool sessionTimerQueued = false;
+  bool sessionTimerCancellationQueued = false;
+
+  bool timersQueued(void) const
+  {
+    return reconnectTimerQueued || sessionTimerQueued;
+  }
+
+  void armSessionTimer(void)
+  {
+    if (shuttingDown || sessionTimerQueued || peers.empty()) return;
+    sessionTimer.clear();
+    sessionTimer.originator = this;
+    sessionTimer.setTimeoutMs(sessionTimerTickMs);
+    sessionTimerQueued = true;
+    sessionTimerCancellationQueued = false;
+    RingDispatcher::installMultiplexee(this, this);
+    Ring::queueTimeout(&sessionTimer);
+  }
+
+  // Connect only a socket that exists; otherwise leave the peer failed for
+  // the bounded reconnect owner.
+  void connectOrRetry(BGPPeer *peer)
+  {
+    if (!peer->socketReadyToConnect())
+    {
+      if (peer->fd >= 0 && peer->isFixedFile == false)
+      {
+        ::close(peer->fd);
+        peer->fd = -1;
+      }
+      peer->state = BGPState::failed;
+      peer->awaitingReconnect = true;
+      scheduleReconnect(peer);
+      return;
+    }
+    peer->awaitingReconnect = false;
+    Ring::installFDIntoFixedFileSlot(peer);
+    if (!Ring::queueConnect(peer))
+    {
+      peer->state = BGPState::failed;
+      peer->awaitingReconnect = true;
+      scheduleReconnect(peer);
+    }
+  }
+
+  void registerPeer(BGPPeer *peer)
+  {
+    peers.insert(peer);
+    RingDispatcher::installMultiplexee(peer, this);
+    armSessionTimer();
+    connectOrRetry(peer);
+  }
 
   void scheduleReconnect(BGPPeer *peer)
   {
@@ -1101,6 +1230,38 @@ public:
 
   uint32_t ourBGPID;
   uint16_t ourASN = 35'870;
+
+  constexpr static uint32_t sessionTimerTickMs = 1000;
+
+  size_t peerCount(void) const
+  {
+    return peers.size();
+  }
+
+  // Applies each peer's session timers. Returns how many peers needed action.
+  uint32_t serviceSessionTimers(int64_t nowMs)
+  {
+    uint32_t actions = 0;
+    for (BGPPeer *peer : peers)
+    {
+      switch (peer->evaluateSessionTimers(nowMs))
+      {
+        case BGPSessionTimerAction::none:
+          break;
+        case BGPSessionTimerAction::sendKeepalive:
+          peer->sendKeepalive();
+          actions += 1;
+          break;
+        case BGPSessionTimerAction::holdTimerExpired:
+          // closeHandler schedules the reconnect; pushRoutes re-announces
+          // every retained prefix once the new session is established.
+          peer->expireHoldTimer();
+          actions += 1;
+          break;
+      }
+    }
+    return actions;
+  }
 
   constexpr static uint32_t reconnectDelayMs(uint32_t failures)
   {
@@ -1135,11 +1296,7 @@ public:
     peer->setSaddr(srcAddress);
     peer->setDatacenterCongestion();
 
-    peers.insert(peer);
-
-    RingDispatcher::installMultiplexee(peer, this);
-    Ring::installFDIntoFixedFileSlot(peer);
-    Ring::queueConnect(peer);
+    registerPeer(peer);
   }
 
   void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& srcAddress, const String& md5Password)
@@ -1168,11 +1325,7 @@ public:
     peer->setDatacenterCongestion();
     peer->setMD5Password(md5Password);
 
-    peers.insert(peer);
-
-    RingDispatcher::installMultiplexee(peer, this);
-    Ring::installFDIntoFixedFileSlot(peer);
-    Ring::queueConnect(peer);
+    registerPeer(peer);
   }
 
   void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& srcAddress, const String& md5Password, uint8_t hopLimit)
@@ -1208,11 +1361,7 @@ public:
     peer->setMD5Password(md5Password);
     peer->setHopLimit(hopLimit);
 
-    peers.insert(peer);
-
-    RingDispatcher::installMultiplexee(peer, this);
-    Ring::installFDIntoFixedFileSlot(peer);
-    Ring::queueConnect(peer);
+    registerPeer(peer);
   }
 
   void withdrawPeer(const IPAddress& peerAddress)
@@ -1226,7 +1375,20 @@ public:
         if (peer->daddrEqual(peerAddress))
         {
           peers.erase(it);
-          Ring::queueClose(peer);
+          peer->stopSessionTimers();
+          if (peer->awaitingReconnect && !(peer->isFixedFile && peer->fslot > -1))
+          {
+            // Already closed and waiting for reconnect: no close completion
+            // will arrive, and Ring::queueClose aborts on a released slot.
+            if (peer->isFixedFile == false && peer->fd >= 0) ::close(peer->fd);
+            RingDispatcher::eraseMultiplexee(peer);
+            delete peer;
+          }
+          else
+          {
+            // closeHandler deletes a peer that is no longer registered.
+            Ring::queueClose(peer);
+          }
           break;
         }
       }
@@ -1285,6 +1447,7 @@ public:
     if (result == 0)
     {
       basics_log("BGP peer TCP connected\n");
+      peer->startSessionTimers(Time::now<TimeResolution::ms>());
       peer->sendOpen();
       Ring::queueRecv(peer);
     }
@@ -1379,14 +1542,16 @@ public:
         peers.erase(peer);
         RingDispatcher::eraseMultiplexee(peer);
         delete peer;
-        if (peers.empty() && !reconnectTimerQueued)
+        if (peers.empty() && !timersQueued())
         {
           hasShutdownBGP();
         }
       }
       else
       {
+        peer->stopSessionTimers();
         peer->state = BGPState::failed;
+        peer->awaitingReconnect = true;
         scheduleReconnect(peer);
       }
     }
@@ -1399,6 +1564,21 @@ public:
 
   void timeoutHandler(TimeoutPacket *packet, int result) override
   {
+    if (packet == &sessionTimer)
+    {
+      sessionTimerQueued = false;
+      sessionTimerCancellationQueued = false;
+      if (!timersQueued()) RingDispatcher::eraseMultiplexee(this);
+      if (result == -ECANCELED || shuttingDown)
+      {
+        if (shuttingDown && peers.empty() && !timersQueued()) hasShutdownBGP();
+        return;
+      }
+      (void)serviceSessionTimers(Time::now<TimeResolution::ms>());
+      armSessionTimer();
+      return;
+    }
+
     if (packet != &reconnectTimer)
     {
       return;
@@ -1406,16 +1586,18 @@ public:
 
     reconnectTimerQueued = false;
     reconnectTimerCancellationQueued = false;
-    RingDispatcher::eraseMultiplexee(this);
+    if (!timersQueued()) RingDispatcher::eraseMultiplexee(this);
     if (result == -ECANCELED || shuttingDown)
     {
-      if (shuttingDown && peers.empty()) hasShutdownBGP();
+      if (shuttingDown && peers.empty() && !timersQueued()) hasShutdownBGP();
       return;
     }
 
     for (BGPPeer *peer : peers)
     {
-      if (peer->state == BGPState::failed)
+      // A failed peer whose close is still in flight is reconnected after its
+      // close completion schedules the retry; its socket is not ours yet.
+      if (peer->state == BGPState::failed && peer->awaitingReconnect)
       {
         basics_log("BGP peer reconnect attempt failures=%u\n", unsigned(peer->reconnectFailures));
         // The closed TCP session may have left a partial frame or unsent data.
@@ -1424,15 +1606,10 @@ public:
         // Socket recreation can fail. No close CQE exists in that case, so
         // re-arm the existing bounded reconnect owner instead of submitting
         // fd=-1.
-        if (peer->fd < 0)
-        {
-          scheduleReconnect(peer);
-          continue;
-        }
-        Ring::installFDIntoFixedFileSlot(peer);
-        if (!Ring::queueConnect(peer)) scheduleReconnect(peer);
+        connectOrRetry(peer);
       }
     }
+    armSessionTimer();
   }
 
   void shutdown(void)
@@ -1443,6 +1620,12 @@ public:
     {
       reconnectTimerCancellationQueued = true;
       Ring::queueCancelTimeout(&reconnectTimer);
+    }
+
+    if (sessionTimerQueued && !sessionTimerCancellationQueued)
+    {
+      sessionTimerCancellationQueued = true;
+      Ring::queueCancelTimeout(&sessionTimer);
     }
 
     for (BGPPeer *peer : peers)
