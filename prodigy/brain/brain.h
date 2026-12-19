@@ -16732,14 +16732,17 @@ public:
     pending->peerBootTime = peer->boottimens;
     pending->peerGeneration = peer->ioGeneration;
     pending->peerFileSlot = peer->fslot;
-    pendingReplicatedMasterAuthorityTransition = pending;
 
     ProdigyMasterAuthorityStateTransition candidate;
     candidate.brainConfig = pending->prepared.config;
     candidate.runtimeState = pending->prepared.runtime.runtimeState;
     candidate.servingRuntimeStates = pending->prepared.servingRuntimeStates;
     ProdigyContainerRetirementJournal candidateRetirements = {};
+    // Reject before claiming the single pending slot: nothing times that slot
+    // out, so claiming it first would park every later transition behind a
+    // candidate that is never persisted, applied or released.
     if (!decodeContainerRetirementJournal(candidate.runtimeState, candidateRetirements)) return true;
+    pendingReplicatedMasterAuthorityTransition = pending;
     if (!candidate.runtimeState.statefulServingAuthorities.empty()) candidate.version = 2;
     if (!candidate.runtimeState.transportCredentialEnrollments.empty()) candidate.version = 5;
     if (std::any_of(candidate.runtimeState.transportCredentialEnrollmentOperations.begin(),
