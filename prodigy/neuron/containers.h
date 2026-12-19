@@ -16438,7 +16438,6 @@ public:
       }
 
       prodigyTraceContainerStage("neuron-identity-prepared", container->plan.config.deploymentID(), container->plan.uuid);
-      container->setUnixPairHalf(socs[0]);
 
       if (container->plan.requiresDatacenterUniqueTag)
       {
@@ -16459,9 +16458,11 @@ public:
         if (lifetime.expired())
         {
           // Destroyed during the udev wait: its destroy path owns the
-          // container's pidfd, neuron listener, unix pair half and network.
+          // container's pidfd, neuron listener and network. The pair halves
+          // are still the start's; the container takes its half only once
+          // the network is ready.
           neuronListenerCleanup.released = true;
-          abandonStartOfDeletedContainer(childPid, {idmappedRootTreeFD, startupSync[1], startupFailureReadFD});
+          abandonStartOfDeletedContainer(childPid, {idmappedRootTreeFD, startupSync[1], socs[0], startupFailureReadFD});
           co_return false;
         }
         if (networkReady == false)
@@ -16499,6 +16500,7 @@ public:
         // container-to-container probes and other mesh-targeted traffic.
         installContainerMeshRoutes(thisNeuron->eth);
       }
+      container->setUnixPairHalf(socs[0]);
 
       if (container->plan.usesIsolatedCPUs())
       {
