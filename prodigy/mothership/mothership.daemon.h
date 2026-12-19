@@ -94,7 +94,9 @@ extern char **environ;
 
 namespace MothershipDaemon {
 
-constexpr uint32_t protocolVersion = 1;
+// 2: a started store operation is announced with Reply::started before its
+// answer (see StoreTable::await).
+constexpr uint32_t protocolVersion = 2;
 constexpr uint32_t maxFrameBytes = 256u << 20;
 constexpr const char *daemonFlag = "--daemon";
 constexpr const char *lockFDEnvironment = "PRODIGY_MOTHERSHIP_DAEMON_LOCK_FD";
@@ -124,7 +126,11 @@ enum class Reply : uint8_t {
   needDigest = 2,
   versionMismatch = 3,
   refusedDraining = 4,
-  refusedShutdown = 5
+  refusedShutdown = 5,
+  // Interim, alone in its frame: the request's store operation has started
+  // and its answer follows. The operation cannot be withdrawn from then on,
+  // so the client must wait for that answer however long it takes.
+  started = 6
 };
 
 inline int64_t nowMs(void)
@@ -146,6 +152,9 @@ inline int64_t idleMs(void) { return environmentInteger("PRODIGY_MOTHERSHIP_DAEM
 inline int64_t drainWaitMs(void) { return environmentInteger("PRODIGY_MOTHERSHIP_DAEMON_DRAIN_WAIT_SECONDS", 3600, 1, 86'400 * 7) * 1000; }
 inline int64_t sectionWaitMs(void) { return environmentInteger("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", 60, 1, 3600) * 1000; }
 inline int64_t startWaitMs(void) { return environmentInteger("PRODIGY_MOTHERSHIP_DAEMON_START_WAIT_SECONDS", 30, 1, 3600) * 1000; }
+// How long past the section wait a client waits for a request's first frame
+// before it presumes the daemon lost. Tests shorten it.
+inline int64_t replyMarginMs(void) { return environmentInteger("PRODIGY_MOTHERSHIP_DAEMON_TEST_REPLY_MARGIN_MS", 60'000, 1'000, 600'000); }
 // Test-only: how long a shutting-down daemon keeps refusing connections
 // before it closes its socket, so a test can connect inside that window.
 inline int64_t shutdownHoldMs(void) { return environmentInteger("PRODIGY_MOTHERSHIP_DAEMON_TEST_SHUTDOWN_HOLD_MS", 0, 0, 60'000); }
@@ -613,6 +622,7 @@ private:
       entry->queue.pop_front();
       if (task->cancelled) continue;
       task->started = true;
+      entry->taskDone.notify_all();
       lock.unlock();
       task->work();
       lock.lock();
@@ -638,16 +648,28 @@ private:
   }
 
   // Waits for the caller's own task. Not started by the deadline: cancelled
-  // and reported as held past the section wait. Started: waits for it.
-  static bool await(Entry& entry, const std::shared_ptr<Task>& task, Clock::time_point deadline, String *failure)
+  // and reported as held past the section wait. Started: onStarted tells the
+  // client (whose wait for an answer is otherwise bounded) that the answer
+  // will come, then this waits for it.
+  static bool await(Entry& entry, const std::shared_ptr<Task>& task, Clock::time_point deadline, String *failure,
+                    const std::function<void()>& onStarted)
   {
     std::unique_lock<std::mutex> lock(entry.queueMutex);
-    if (!entry.taskDone.wait_until(lock, deadline, [&] { return task->done || task->cancelled; }))
+    if (!entry.taskDone.wait_until(lock, deadline, [&] { return task->done || task->cancelled || task->started; }))
     {
       if (!task->started)
       {
         task->cancelled = true;
         return fail(failure, heldPastSectionWait());
+      }
+    }
+    if (task->started && !task->done)
+    {
+      if (onStarted)
+      {
+        lock.unlock();
+        onStarted();
+        lock.lock();
       }
       entry.taskDone.wait(lock, [&] { return task->done; });
     }
@@ -722,7 +744,8 @@ private:
 
   // Admits one request (section check and queueing under `mutex`), then
   // waits for it without holding `mutex`.
-  bool submit(uint64_t who, const MothershipStoreIdentity& store, String *failure, const std::function<void(Entry&)>& work)
+  bool submit(uint64_t who, const MothershipStoreIdentity& store, String *failure, const std::function<void(Entry&)>& work,
+              const std::function<void()>& onStarted)
   {
     const Clock::time_point deadline = Clock::now() + std::chrono::milliseconds(sectionWait);
     Entry *entry = nullptr;
@@ -734,7 +757,7 @@ private:
       if (!entry) return false;
       task = enqueue(*entry, [entry, &work] { work(*entry); });
     }
-    return await(*entry, task, deadline, failure);
+    return await(*entry, task, deadline, failure, onStarted);
   }
 
 public:
@@ -748,31 +771,34 @@ public:
 
   void configure(int64_t waitMs) { sectionWait = waitMs; }
 
-  bool attach(uint64_t who, const MothershipStoreIdentity& store, uint64_t& device, uint64_t& inode, String *failure)
+  bool attach(uint64_t who, const MothershipStoreIdentity& store, uint64_t& device, uint64_t& inode, String *failure,
+              const std::function<void()>& onStarted = {})
   {
     bool ok = false;
     if (!submit(who, store, failure, [&](Entry& entry) {
           ok = openOnStoreThread(entry, failure);
           device = entry.device;
           inode = entry.inode;
-        }))
+        }, onStarted))
       return false;
     return ok;
   }
 
-  bool repair(uint64_t who, const MothershipStoreIdentity& store, bool forceRewrite, MothershipInlineTidesDBReport& report, String *failure)
+  bool repair(uint64_t who, const MothershipStoreIdentity& store, bool forceRewrite, MothershipInlineTidesDBReport& report, String *failure,
+              const std::function<void()>& onStarted = {})
   {
     bool repaired = false;
-    if (!submit(who, store, failure, [&](Entry& entry) { repaired = repairOnStoreThread(entry, forceRewrite, report, failure); }))
+    if (!submit(who, store, failure, [&](Entry& entry) { repaired = repairOnStoreThread(entry, forceRewrite, report, failure); }, onStarted))
       return false;
     return repaired;
   }
 
   template <typename Operation>
-  bool run(uint64_t who, const MothershipStoreIdentity& store, String *failure, Operation&& operation)
+  bool run(uint64_t who, const MothershipStoreIdentity& store, String *failure, Operation&& operation,
+           const std::function<void()>& onStarted = {})
   {
     bool ok = false;
-    if (!submit(who, store, failure, [&](Entry& entry) { ok = openOnStoreThread(entry, failure) && operation(*entry.db); }))
+    if (!submit(who, store, failure, [&](Entry& entry) { ok = openOnStoreThread(entry, failure) && operation(*entry.db); }, onStarted))
       return false;
     return ok;
   }
@@ -1085,6 +1111,13 @@ private:
     Writer out;
     String failure;
     bool ok = false;
+    // The serving thread waits in the store table meanwhile, so this frame
+    // cannot interleave with another on the connection.
+    const std::function<void()> announceStarted = [&connection] {
+      Writer interim;
+      interim.u8(uint8_t(Reply::started));
+      (void)sendFrame(connection.fd, interim.bytes);
+    };
     switch (op)
     {
       case Op::attach:
@@ -1092,7 +1125,7 @@ private:
         MothershipStoreIdentity store;
         uint64_t device = 0, inode = 0;
         if (!in.identity(store) || !in.done()) return false;
-        ok = stores.attach(connection.id, store, device, inode, &failure);
+        ok = stores.attach(connection.id, store, device, inode, &failure, announceStarted);
         out.u8(uint8_t(ok ? Reply::ok : Reply::failed));
         out.text(failure);
         out.u64(device);
@@ -1106,7 +1139,7 @@ private:
         const bool forceRewrite = in.u8() != 0;
         if (!in.done()) return false;
         MothershipInlineTidesDBReport report = {};
-        ok = stores.repair(connection.id, store, forceRewrite, report, &failure);
+        ok = stores.repair(connection.id, store, forceRewrite, report, &failure, announceStarted);
         out.u8(uint8_t(ok ? Reply::ok : Reply::failed));
         out.text(failure);
         writeReport(out, report);
@@ -1132,7 +1165,7 @@ private:
             case Op::remove: return db.remove(family, key, &failure);
             default: return db.listValues(family, values, &failure);
           }
-        });
+        }, announceStarted);
         out.u8(uint8_t(ok ? Reply::ok : Reply::failed));
         out.text(failure);
         if (ok && op == Op::read) out.text(value);
@@ -1741,10 +1774,37 @@ private:
     std::string why;
     current.fd = connectSession(why);
     if (current.fd < 0) return fail(failure, why);
-    const int64_t waitSeconds = sectionWaitMs() / 1000 + 60;
-    struct timeval timeout = {time_t(waitSeconds), 0};
-    (void)::setsockopt(current.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    boundReplyWait(current.fd, true);
     return true;
+  }
+
+  // Bounded: a daemon that does not even start a request within the section
+  // wait plus the margin is presumed lost. Unbounded: the daemon announced
+  // the request's operation started, so its answer (the operation's outcome)
+  // must be awaited; giving up could report a committed write as failed.
+  static void boundReplyWait(int fd, bool bounded)
+  {
+    const int64_t waitMs = bounded ? sectionWaitMs() + replyMarginMs() : 0;
+    struct timeval timeout = {time_t(waitMs / 1000), suseconds_t((waitMs % 1000) * 1000)};
+    (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  }
+
+  // One request's answer, after any Reply::started notice.
+  static bool receiveAnswer(Connection& current, std::string& reply)
+  {
+    bool unbounded = false;
+    while (receiveFrame(current.fd, reply))
+    {
+      if (reply.size() == 1 && Reply(uint8_t(reply[0])) == Reply::started)
+      {
+        if (!unbounded) boundReplyWait(current.fd, false);
+        unbounded = true;
+        continue;
+      }
+      if (unbounded) boundReplyWait(current.fd, true);
+      return true;
+    }
+    return false;
   }
 
   // One request/response.  Returns false with failure set on a transport
@@ -1753,7 +1813,7 @@ private:
   static bool exchange(Connection& current, const std::string& request, std::string& reply, String *failure)
   {
     if (!ensure(current, failure)) return false;
-    if (sendFrame(current.fd, request) && receiveFrame(current.fd, reply)) return true;
+    if (sendFrame(current.fd, request) && receiveAnswer(current, reply)) return true;
     drop(current, "Mothership daemon connection lost");
     return fail(failure, "Mothership daemon connection lost");
   }

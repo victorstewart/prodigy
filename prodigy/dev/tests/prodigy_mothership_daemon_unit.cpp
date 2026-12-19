@@ -773,6 +773,37 @@ void testCancelledOperationNeverRuns(TestSuite& suite, const std::string& base)
   ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "60", 1);
 }
 
+// A request whose store operation has started cannot be withdrawn, so its
+// command must wait for the outcome even past its own bound on the reply: a
+// command that gave up could report a committed write as failed. Here the
+// operation (the store's open) is held well past the command's bound.
+void testStartedOperationIsAwaited(TestSuite& suite, const std::string& base)
+{
+  Case c(base, "started-wait");
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "1", 1);
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_TEST_REPLY_MARGIN_MS", "1000", 1);
+  suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts the started-wait daemon");
+  const std::string slow = c.state + "/slow";
+  StoreFormatLock held(slow);
+  const pid_t writer = spawn({"client-store-write", slow, "late"});
+  // Past the command's 2 s bound on its first reply frame. A build without
+  // the test margin bounds that wait at the section wait plus 60 s; set
+  // PRODIGY_DAEMON_UNIT_STARTED_HOLD_MS past that to exercise such a build.
+  const char *hold = std::getenv("PRODIGY_DAEMON_UNIT_STARTED_HOLD_MS");
+  const long holdMs = hold != nullptr ? std::strtol(hold, nullptr, 10) : 0;
+  ::usleep(useconds_t(holdMs >= 4'500 && holdMs <= 120'000 ? holdMs : 4'500) * 1000);
+  const bool waiting = alive(writer);
+  held.release();
+  const int status = waitStatusFor(writer, 35'000);
+  const int present = waitStatusFor(spawn({"client-store-read", slow, "late"}), 10'000);
+  std::printf("started-wait: writer waiting past its bound=%d status=%d present=%d\n", int(waiting), status, present);
+  suite.expect(held.fd < 0 && waiting && exitedZero(status) && exitedZero(present),
+               "a command waits for the outcome of its started store operation past its reply bound");
+  c.stop();
+  ::unsetenv("PRODIGY_MOTHERSHIP_DAEMON_TEST_REPLY_MARGIN_MS");
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "60", 1);
+}
+
 // A daemon that holds the lock and whose socket takes connections but never
 // answers (stuck, or still warming its stores): a command must give up after
 // its start wait instead of waiting in its hello forever.
@@ -985,6 +1016,7 @@ int main(int argc, char **argv)
         "shutdown-race",
         "silent-daemon",
         "single-instance",
+        "started-wait",
         "state-removed",
         "store-isolation",
         "terminate",
@@ -1048,6 +1080,7 @@ int main(int argc, char **argv)
   run("silent-daemon", testSilentDaemon);
   run("store-isolation", testStoreIsolation);
   run("cancel-race", testCancelledOperationNeverRuns);
+  run("started-wait", testStartedOperationIsAwaited);
   run("version", testVersionMismatchDrains);
   run("terminate", testTerminateCancelsCommands);
   run("shutdown-race", testShutdownRace);
