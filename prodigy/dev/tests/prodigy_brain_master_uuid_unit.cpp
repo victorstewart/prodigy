@@ -108,9 +108,34 @@ public:
   }
 };
 
+// Reports probe results on demand instead of sending ICMP.
+class FakeMetroNetworkMonitor final : public MetroNetworkMonitor {
+public:
+
+  uint32_t launches = 0;
+
+  void report(uint32_t address, bool reachable)
+  {
+    MachineBase machine = {};
+    machine.private4 = address;
+    if (reachable) machinePingable(&machine);
+    else machineUnpingable(&machine);
+  }
+
+protected:
+
+  void launchProbes(uint32_t ourPrivate4) override
+  {
+    (void)ourPrivate4;
+    launches += 1;
+  }
+};
+
 class TestBrain final : public Brain {
 public:
 
+  bool useFakeFailoverMonitor = false;
+  FakeMetroNetworkMonitor *fakeFailoverMonitor = nullptr;
   uint32_t persistCalls = 0;
   uint32_t metroReachabilityChecks = 0;
   bool overrideMetroReachabilityCheck = false;
@@ -738,17 +763,29 @@ public:
     if (deferredUpdateSelfPersistenceWake) deferredUpdateSelfPersistenceWake(available);
   }
 
-  void checkMetroReachabilityForMasterFailover(bool& connectedMajority, bool& reachableSwitchMajority) override
+  std::unique_ptr<MetroNetworkMonitor> makeMasterFailoverMetroNetworkMonitor(void) override
+  {
+    if (!useFakeFailoverMonitor) return Brain::makeMasterFailoverMetroNetworkMonitor();
+    auto monitor = std::make_unique<FakeMetroNetworkMonitor>();
+    fakeFailoverMonitor = monitor.get();
+    return monitor;
+  }
+
+  bool testMasterFailoverReachabilityCheckPending(void) const
+  {
+    return masterFailoverReachabilityCheckPending;
+  }
+
+  void checkMetroReachabilityForMasterFailover(void) override
   {
     metroReachabilityChecks += 1;
     if (overrideMetroReachabilityCheck)
     {
-      connectedMajority = forcedConnectedMajorityAfterMetroCheck;
-      reachableSwitchMajority = forcedReachableSwitchMajority;
+      completeMasterFailoverReachabilityCheck(forcedConnectedMajorityAfterMetroCheck, forcedReachableSwitchMajority);
       return;
     }
 
-    Brain::checkMetroReachabilityForMasterFailover(connectedMajority, reachableSwitchMajority);
+    Brain::checkMetroReachabilityForMasterFailover();
   }
 
 protected:
@@ -8289,6 +8326,104 @@ int main(void)
     suite.expect(brain.metroReachabilityChecks == 1, "derive_master_brain_if_non_majority_failed_check_runs_once");
     suite.expect(brain.noMasterYet, "derive_master_brain_if_non_majority_failed_check_keeps_no_master");
     suite.expect(brain.persistCalls == 0, "derive_master_brain_if_non_majority_failed_check_skips_persist");
+
+    brain.brains.erase(peerA);
+    brain.brains.erase(peerB);
+    delete peerA;
+    delete peerB;
+  }
+
+  // The real probe coroutine: its decision is made only after the probe
+  // reports, from the state at that time, and Brains behind one gateway
+  // share a single probe.
+  {
+    ScopedRing scopedRing = {};
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.nBrains = 3;
+    brain.boottimens = 10;
+    brain.isMasterMissing = true;
+    brain.useFakeFailoverMonitor = true;
+
+    BrainView *peerA = makePeer(uint128_t(0x050), 20, IPAddress("10.0.0.12", false).v4);
+    int peerFDs[2] = {-1, -1};
+    const bool peerSocket = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, peerFDs) == 0;
+    peerA->fd = peerFDs[0];
+    if (peerSocket) Ring::installFDIntoFixedFileSlot(peerA);
+    suite.expect(peerSocket && peerA->isFixedFile && peerA->fslot >= 0,
+                 "derive_master_brain_if_real_probe_fixture_installs_peer_socket");
+    peerA->connected = false;
+    peerA->gatewayPrivate4 = IPAddress("10.0.0.1", false).v4;
+    brain.brains.insert(peerA);
+
+    BrainView *peerB = makePeer(uint128_t(0x200), 30, IPAddress("10.0.0.13", false).v4);
+    peerB->connected = false;
+    peerB->isFixedFile = true;
+    peerB->fslot = 58;
+    peerB->gatewayPrivate4 = IPAddress("10.0.0.1", false).v4;
+    brain.brains.insert(peerB);
+
+    brain.testDeriveMasterBrainIf();
+
+    FakeMetroNetworkMonitor *monitor = brain.fakeFailoverMonitor;
+    suite.expect(monitor != nullptr && monitor->launches == 1 && monitor->probeCount() == 1 && monitor->pending(),
+                 "derive_master_brain_if_real_probe_shares_one_probe_per_gateway");
+    suite.expect(brain.testMasterFailoverReachabilityCheckPending() && brain.noMasterYet &&
+                     peerA->isMasterBrain == false && brain.persistCalls == 0,
+                 "derive_master_brain_if_real_probe_defers_decision_until_reported");
+
+    brain.testDeriveMasterBrainIf();
+    suite.expect(brain.fakeFailoverMonitor == monitor,
+                 "derive_master_brain_if_real_probe_runs_one_probe_at_a_time");
+
+    // The peer reconnects while the probe is outstanding; the decision must
+    // read the connectivity of that moment, not a value captured earlier.
+    peerA->connected = true;
+    if (monitor) monitor->report(IPAddress("10.0.0.1", false).v4, true);
+    suite.expect(brain.testMasterFailoverReachabilityCheckPending() == false,
+                 "derive_master_brain_if_real_probe_one_report_per_shared_gateway_settles");
+    suite.expect(peerA->isMasterBrain, "derive_master_brain_if_real_probe_majority_rederives_master");
+
+    brain.brains.erase(peerA);
+    brain.brains.erase(peerB);
+    if (peerA->isFixedFile) Ring::uninstallFromFixedFileSlot(peerA);
+    if (peerFDs[1] >= 0) ::close(peerFDs[1]);
+    delete peerA;
+    delete peerB;
+  }
+
+  // A peer with no IPv4 gateway (an IPv6-only view) is unreachable to the
+  // IPv4 probe: it neither aborts the check nor counts toward a failover.
+  {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.nBrains = 3;
+    brain.boottimens = 10;
+    brain.isMasterMissing = true;
+    brain.useFakeFailoverMonitor = true;
+
+    BrainView *peerA = makePeer(uint128_t(0x050), 20, IPAddress("10.0.0.12", false).v4);
+    peerA->connected = false;
+    peerA->isFixedFile = true;
+    peerA->fslot = 59;
+    peerA->gatewayPrivate4 = IPAddress("10.0.0.1", false).v4;
+    brain.brains.insert(peerA);
+
+    BrainView *peerB = makePeer(uint128_t(0x200), 30, IPAddress("10.0.0.13", false).v4);
+    peerB->connected = false;
+    peerB->isFixedFile = true;
+    peerB->fslot = 60;
+    peerB->gatewayPrivate4 = 0;
+    brain.brains.insert(peerB);
+
+    brain.testDeriveMasterBrainIf();
+    FakeMetroNetworkMonitor *monitor = brain.fakeFailoverMonitor;
+    suite.expect(monitor != nullptr && monitor->probeCount() == 1,
+                 "derive_master_brain_if_real_probe_skips_unknown_gateway");
+    if (monitor) monitor->report(IPAddress("10.0.0.1", false).v4, true);
+    suite.expect(brain.testMasterFailoverReachabilityCheckPending() == false && brain.noMasterYet &&
+                     peerA->isMasterBrain == false && brain.persistCalls == 0,
+                 "derive_master_brain_if_real_probe_unknown_gateway_withholds_failover");
 
     brain.brains.erase(peerA);
     brain.brains.erase(peerB);

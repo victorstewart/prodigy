@@ -26240,6 +26240,7 @@ public:
     expirePersistenceCapacityWaits(Time::msSinceBoot());
     expireMasterAuthorityCommits(Time::msSinceBoot());
     if (!authorityCommitWaiters.empty()) observeAuthorityCommits();
+    driveMasterFailoverReachabilityCheck(Time::msSinceBoot());
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       if (!pendingProvisioningAcknowledgements.empty()) retryMasterAuthorityRuntimeStatePersistence();
@@ -34663,29 +34664,95 @@ public:
 
       // our switch can't be dead because we're only in here because someone responded
 
-      bool reachableSwitchMajority = false;
-      checkMetroReachabilityForMasterFailover(connectedMajority, reachableSwitchMajority);
-      if (reachableSwitchMajority && connectedMajority)
-      {
-        // now counting alive (at least 1 other machine besdies us) + reachable, we have a majority
-        deriveMasterBrain(false);
-      }
-      else
-      {
-        // we don't have a majority so no brain right now... (this could only happen if we ever upgraded to 5 brains from 3, otherwise we'd
-        // always have 1 other brain alive, making 2 alive brains, to even be in this message handler)
-      }
+      // The probe completes asynchronously; completeMasterFailoverReachabilityCheck
+      // makes the decision once every gateway has reported.
+      checkMetroReachabilityForMasterFailover();
     }
   }
 
-  virtual void checkMetroReachabilityForMasterFailover(bool& connectedMajority, bool& reachableSwitchMajority)
-  {
-    std::unique_ptr<MetroNetworkMonitor> monitor = std::make_unique<MetroNetworkMonitor>();
-    monitor->check(thisNeuron->private4.v4, thisNeuron->gateway4.v4, brains);
-    co_await monitor->suspend();
+  // The failover reachability probe. Only one runs at a time. A finished
+  // monitor resumes its waiter from inside its own pinger callback, so it is
+  // retired here and destroyed later by the maintenance tick, outside every
+  // callback it can be running.
+  std::unique_ptr<MetroNetworkMonitor> masterFailoverMonitor;
+  Vector<std::unique_ptr<MetroNetworkMonitor>> retiredMasterFailoverMonitors;
+  bool masterFailoverReachabilityCheckPending = false;
+  int64_t masterFailoverReachabilityCheckStartedMs = 0;
+  static constexpr int64_t masterFailoverReachabilityCheckLimitMs = 30'000;
 
-    connectedMajority = hasConnectedBrainMajority();
-    reachableSwitchMajority = (monitor->ratioOfReachableSwitches() > 0.5f);
+  virtual std::unique_ptr<MetroNetworkMonitor> makeMasterFailoverMetroNetworkMonitor(void)
+  {
+    return std::make_unique<MetroNetworkMonitor>();
+  }
+
+  // Maintenance owner. A probe always reports within a few ping intervals;
+  // one that has not after the limit is abandoned (its waiter destroyed, no
+  // decision made) so a later failover vote can probe again.
+  void driveMasterFailoverReachabilityCheck(int64_t nowMs)
+  {
+    if (masterFailoverReachabilityCheckPending && masterFailoverMonitor &&
+        nowMs - masterFailoverReachabilityCheckStartedMs >= masterFailoverReachabilityCheckLimitMs)
+    {
+      basics_log("masterFailover reachability probe abandoned after %lld ms\n",
+                 (long long)(nowMs - masterFailoverReachabilityCheckStartedMs));
+      masterFailoverMonitor->cancelSuspended();
+      retiredMasterFailoverMonitors.push_back(std::move(masterFailoverMonitor));
+      masterFailoverReachabilityCheckPending = false;
+    }
+    retiredMasterFailoverMonitors.clear();
+  }
+
+  // Runs after the probe. The master may have been found, or this Brain may
+  // have been elected, while the probe was outstanding.
+  void completeMasterFailoverReachabilityCheck(bool connectedMajority, bool reachableSwitchMajority)
+  {
+    if (weAreMaster || promotionPending || noMasterYet == false)
+    {
+      return;
+    }
+
+    if (reachableSwitchMajority && connectedMajority)
+    {
+      // now counting alive (at least 1 other machine besdies us) + reachable, we have a majority
+      deriveMasterBrain(false);
+    }
+    else
+    {
+      // we don't have a majority so no brain right now... (this could only happen if we ever upgraded to 5 brains from 3, otherwise we'd
+      // always have 1 other brain alive, making 2 alive brains, to even be in this message handler)
+    }
+  }
+
+  // A coroutine: the decision is made only after co_await returns, from Brain
+  // state, never through references into the caller's finished frame.
+  virtual void checkMetroReachabilityForMasterFailover(void)
+  {
+    if (masterFailoverReachabilityCheckPending)
+    {
+      co_return;
+    }
+    masterFailoverReachabilityCheckPending = true;
+    masterFailoverReachabilityCheckStartedMs = Time::msSinceBoot();
+
+    if (masterFailoverMonitor)
+    {
+      retiredMasterFailoverMonitors.push_back(std::move(masterFailoverMonitor));
+    }
+    masterFailoverMonitor = makeMasterFailoverMetroNetworkMonitor();
+    MetroNetworkMonitor *monitor = masterFailoverMonitor.get();
+    monitor->check(thisNeuron ? thisNeuron->private4.v4 : 0u, thisNeuron ? thisNeuron->gateway4.v4 : 0u, brains);
+    if (monitor->pending())
+    {
+      co_await monitor->suspend();
+    }
+
+    const bool reachableSwitchMajority = (monitor->ratioOfReachableSwitches() > 0.5f);
+    if (masterFailoverMonitor.get() == monitor)
+    {
+      retiredMasterFailoverMonitors.push_back(std::move(masterFailoverMonitor));
+    }
+    masterFailoverReachabilityCheckPending = false;
+    completeMasterFailoverReachabilityCheck(hasConnectedBrainMajority(), reachableSwitchMajority);
   }
 
   static bool selectScaleOutMachineConfig(const bytell_hash_map<String, MachineConfig>& configBySlug,
