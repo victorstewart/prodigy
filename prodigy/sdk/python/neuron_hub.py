@@ -8,6 +8,7 @@ import asyncio
 import errno
 import ipaddress
 import os
+import select
 import socket
 import struct
 import sys
@@ -15,7 +16,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum, auto
 from collections import deque
-from typing import Any, Awaitable, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 from gxhash import GxHash64
 from pyaegis import Aegis128L
@@ -871,6 +872,54 @@ def _write_all(fd: int, data: bytes) -> None:
       total += written
 
 
+NEURON_LISTENER_FD_ENV = "PRODIGY_NEURON_LISTENER_FD"
+_SO_ACCEPTCONN = getattr(socket, "SO_ACCEPTCONN", 30)
+
+
+def neuron_listener_fd_from_env(env: Mapping[str, str] | None = None) -> int | None:
+   """The listening socket a restarted Neuron connects to, from
+   PRODIGY_NEURON_LISTENER_FD. None when unset or empty: the connection
+   cannot be re-attached. A value that is not an open AF_UNIX stream socket
+   in the listening state raises ValueError, as the native hub aborts."""
+   if env is None:
+      env = os.environ
+   value = env.get(NEURON_LISTENER_FD_ENV)
+   if not value:
+      return None
+   if not (value.isascii() and value.isdigit()) or int(value) > 0x7FFFFFFF:
+      raise ValueError(f"invalid {NEURON_LISTENER_FD_ENV} {value!r}")
+   fd = int(value)
+   try:
+      probe_fd = os.dup(fd)
+   except OSError as exc:
+      raise ValueError(f"{NEURON_LISTENER_FD_ENV} {fd} is not open") from exc
+   try:
+      probe = socket.socket(fileno=probe_fd)
+   except OSError as exc:
+      os.close(probe_fd)
+      raise ValueError(f"{NEURON_LISTENER_FD_ENV} {fd} is not a socket") from exc
+   try:
+      valid = (
+         probe.family == socket.AF_UNIX
+         and probe.type == socket.SOCK_STREAM
+         and probe.getsockopt(socket.SOL_SOCKET, _SO_ACCEPTCONN) == 1
+      )
+   except OSError:
+      valid = False
+   finally:
+      probe.close()
+   if not valid:
+      raise ValueError(f"{NEURON_LISTENER_FD_ENV} {fd} is not a listening unix stream socket")
+   return fd
+
+
+def _is_neuron_connection_loss(error: BaseException | None) -> bool:
+   """EOF, or a reset, broken or disconnected Neuron stream."""
+   if isinstance(error, (EOFError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+      return True
+   return isinstance(error, OSError) and error.errno == errno.ENOTCONN
+
+
 def _validate_message_frame_size(size: int) -> None:
    if size < _FRAME_HEADER.size or size > MAX_MESSAGE_FRAME_BYTES:
       raise ProtocolError("invalid frame size")
@@ -1463,11 +1512,19 @@ class NeuronHub:
       parameters: ContainerParameters,
       fd: int | None = None,
       owns_transport: bool = True,
+      env: Mapping[str, str] | None = None,
    ):
       self.dispatch = dispatch
       self.parameters = parameters
       self.fd = parameters.neuron_fd if fd is None else fd
       self._owns_transport = owns_transport
+      # A restarted Neuron connects to this listener; None when the process
+      # environment names none, and then a lost connection stays lost.
+      self.listener_fd = neuron_listener_fd_from_env(env)
+      # Latched so every new Neuron connection hears them again.
+      self._ready_latched = False
+      self._runtime_ready_latched = False
+      self._stop_received = False
       # The latest single-holder notice per (role, shard group).
       self._single_holder_states: dict[tuple[int, int], SingleHolderState] = {}
       # Set by declare_resize_adoption; None declares that this container does
@@ -1492,7 +1549,7 @@ class NeuronHub:
       env: dict[str, str] | None = None,
       fd: int | None = None,
    ) -> "NeuronHub":
-      return cls(dispatch, load_container_parameters_from_env_or_argv(argv=argv, env=env), fd=fd)
+      return cls(dispatch, load_container_parameters_from_env_or_argv(argv=argv, env=env), fd=fd, env=env)
 
    @classmethod
    def for_event_loop(
@@ -1500,8 +1557,9 @@ class NeuronHub:
       dispatch: NeuronHubDispatch,
       parameters: ContainerParameters,
       fd: int | None = None,
+      env: Mapping[str, str] | None = None,
    ) -> "NeuronHub":
-      return cls.borrowed_transport(dispatch, parameters, fd=fd)
+      return cls.borrowed_transport(dispatch, parameters, fd=fd, env=env)
 
    @classmethod
    def borrowed_transport(
@@ -1509,8 +1567,9 @@ class NeuronHub:
       dispatch: NeuronHubDispatch,
       parameters: ContainerParameters,
       fd: int | None = None,
+      env: Mapping[str, str] | None = None,
    ) -> "NeuronHub":
-      return cls(dispatch, parameters, fd=fd, owns_transport=False)
+      return cls(dispatch, parameters, fd=fd, owns_transport=False, env=env)
 
    @classmethod
    def from_env_or_argv_for_event_loop(
@@ -1539,6 +1598,7 @@ class NeuronHub:
          dispatch,
          load_container_parameters_from_env_or_argv(argv=argv, env=env),
          fd=fd,
+         env=env,
       )
 
    def close(self) -> None:
@@ -1577,11 +1637,70 @@ class NeuronHub:
       return frames
 
    def signal_ready(self) -> None:
+      self._ready_latched = True
       for frame in self.ready_frames():
          self.send_frame(frame)
 
    def signal_runtime_ready(self) -> None:
+      self._runtime_ready_latched = True
       self._send(ContainerTopic.RUNTIME_READY)
+
+   @property
+   def stop_received(self) -> bool:
+      return self._stop_received
+
+   def can_reattach(self) -> bool:
+      """A lost Neuron connection is re-attached unless stop was received
+      or there is no listener."""
+      return self.listener_fd is not None and not self._stop_received
+
+   def replay_frames(self) -> list[MessageFrame]:
+      """What a new Neuron connection hears first: the ready frames if
+      signal_ready was called, then runtimeReady if signal_runtime_ready was."""
+      frames = self.ready_frames() if self._ready_latched else []
+      if self._runtime_ready_latched:
+         frames.append(MessageFrame(ContainerTopic.RUNTIME_READY, b""))
+      return frames
+
+   def accept_neuron(self) -> int:
+      """Block until a Neuron connects to the listener; returns the new,
+      blocking stream fd."""
+      if self.listener_fd is None:
+         raise RuntimeError("no Neuron listener to re-attach through")
+      listener = socket.socket(fileno=os.dup(self.listener_fd))
+      try:
+         while True:
+            try:
+               connection, _ = listener.accept()
+            except BlockingIOError:
+               # An event loop may hold the shared listener non-blocking.
+               select.select([listener], [], [])
+               continue
+            except ConnectionAbortedError:
+               continue
+            connection.setblocking(True)
+            return connection.detach()
+      finally:
+         listener.close()
+
+   def adopt_neuron_fd(self, fd: int) -> list[MessageFrame]:
+      """Make fd the current Neuron stream and return the frames to send on
+      it first (replay_frames). An owned previous stream is closed."""
+      previous = self.fd
+      self.fd = fd
+      if self._owns_transport and previous >= 0 and previous != fd:
+         try:
+            os.close(previous)
+         except OSError:
+            pass
+      return self.replay_frames()
+
+   def reattach(self) -> None:
+      """Accept the next Neuron connection on the listener and replay the
+      latched ready and runtimeReady frames on it. For callers driving
+      run_once themselves; run_forever does this on its own."""
+      for frame in self.adopt_neuron_fd(self.accept_neuron()):
+         self.send_frame(frame)
 
    def publish_statistic(self, metric: MetricPair) -> None:
       self.publish_statistics([metric])
@@ -1682,6 +1801,7 @@ class NeuronHub:
       elif topic == ContainerTopic.PING:
          outbound.append(MessageFrame(ContainerTopic.PING, b""))
       elif topic == ContainerTopic.STOP:
+         self._stop_received = True
          self.dispatch.begin_shutdown(self)
       elif topic == ContainerTopic.ADVERTISEMENT_PAIRING:
          self.dispatch.advertisement_pairing(self, decode_pairing_payload(payload))
@@ -1759,8 +1879,16 @@ class NeuronHub:
       return frame.topic
 
    def run_forever(self) -> None:
+      """Serve the Neuron until its stream ends. A lost connection (a Neuron
+      restart) is re-attached through the listener; after stop, or without a
+      listener, the EOFError or connection error propagates."""
       while True:
-         self.run_once()
+         try:
+            self.run_once()
+         except (EOFError, OSError) as error:
+            if not _is_neuron_connection_loss(error) or not self.can_reattach():
+               raise
+            self.reattach()
 
 
 class NeuronEvent(Enum):
@@ -1872,12 +2000,24 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
 
 
 class AsyncioNeuron:
-   def __init__(self, dispatch: NeuronHubDispatch, parameters: ContainerParameters, fd: int | None = None):
+   def __init__(
+      self,
+      dispatch: NeuronHubDispatch,
+      parameters: ContainerParameters,
+      fd: int | None = None,
+      env: Mapping[str, str] | None = None,
+   ):
       self._dispatch = _AsyncioDispatchAdapter(dispatch)
-      self.hub = NeuronHub.borrowed_transport(self._dispatch, parameters, fd=fd)
+      self.hub = NeuronHub.borrowed_transport(self._dispatch, parameters, fd=fd, env=env)
       self._dispatch.owner = self
       self._socket = socket.socket(fileno=self.hub.fd)
       self._socket.setblocking(False)
+      # A restarted Neuron connects here; see _reattach.
+      self._listener: socket.socket | None = None
+      if self.hub.listener_fd is not None:
+         self._listener = socket.socket(fileno=os.dup(self.hub.listener_fd))
+         self._listener.setblocking(False)
+      self._writer: asyncio.Task[None] | None = None
       # The socket is non-blocking, so the hub never writes it directly: each
       # frame is queued whole and the writer task sends the queue in order
       # through the event loop. A synchronous write could fail with EAGAIN
@@ -1898,7 +2038,7 @@ class AsyncioNeuron:
       env: dict[str, str] | None = None,
       fd: int | None = None,
    ) -> "AsyncioNeuron":
-      return cls(dispatch, load_container_parameters_from_env_or_argv(argv=argv, env=env), fd=fd)
+      return cls(dispatch, load_container_parameters_from_env_or_argv(argv=argv, env=env), fd=fd, env=env)
 
    def with_resize_adoption(self, timeout_seconds: int = RESIZE_ADOPTION_DEFAULT_TIMEOUT_SECONDS) -> "AsyncioNeuron":
       """Declare resize adoption on the hub; see NeuronHub.declare_resize_adoption."""
@@ -1930,21 +2070,53 @@ class AsyncioNeuron:
          self._outbound_ready.clear()
 
    async def _run(self, commands: "asyncio.Queue[str]", sink: ReactorSink) -> None:
-      writer = asyncio.create_task(self._write_queued())
+      self._writer = asyncio.create_task(self._write_queued())
       try:
-         await self._read_commands(commands, sink, writer)
+         await self._read_commands(commands, sink)
          # Flush what is queued (a ping reply, a retirement ack) before the
          # reactor stops; a Neuron that has gone cannot receive it.
          self._writer_closing = True
          self._outbound_ready.set()
          try:
-            await writer
-         except (ConnectionError, OSError):
+            await self._writer
+         except OSError:
             pass
       finally:
-         writer.cancel()
+         self._writer.cancel()
+         # The inherited listener fd itself stays open; only this copy goes.
+         if self._listener is not None:
+            self._listener.close()
+            self._listener = None
 
-   async def _read_commands(self, commands: "asyncio.Queue[str]", sink: ReactorSink, writer: "asyncio.Task[None]") -> None:
+   async def _reattach(self) -> None:
+      """The Neuron stream is gone (a Neuron restart): accept the new Neuron's
+      connection on the listener, then send the latched ready and
+      runtimeReady frames on it ahead of anything queued meanwhile."""
+      loop = asyncio.get_running_loop()
+      assert self._listener is not None and self._writer is not None
+      self._writer.cancel()
+      await asyncio.wait({self._writer})
+      if not self._writer.cancelled():
+         self._writer.exception()
+      self._socket.close()
+      # Partial inbound frames and unsent outbound bytes belonged to the old
+      # stream.
+      self._decoder = FrameDecoder()
+      self._outbound.clear()
+      while True:
+         try:
+            connection, _ = await loop.sock_accept(self._listener)
+            break
+         except ConnectionAbortedError:
+            continue
+      connection.setblocking(False)
+      self._socket = connection
+      replay = [_build_frame(frame.topic, frame.payload) for frame in self.hub.adopt_neuron_fd(connection.fileno())]
+      self._outbound.extendleft(reversed(replay))
+      self._outbound_ready.set()
+      self._writer = asyncio.create_task(self._write_queued())
+
+   async def _read_commands(self, commands: "asyncio.Queue[str]", sink: ReactorSink) -> None:
       loop = asyncio.get_running_loop()
       # One read and one command wait stay outstanding across iterations and
       # are replaced only after they complete. Cancelling a pending sock_recv
@@ -1957,13 +2129,19 @@ class AsyncioNeuron:
                recv_task = asyncio.create_task(loop.sock_recv(self._socket, 4096))
             if command_task is None:
                command_task = asyncio.create_task(commands.get())
+            writer = self._writer
+            assert writer is not None
             done, _ = await asyncio.wait(
                {recv_task, command_task, writer},
                return_when=asyncio.FIRST_COMPLETED,
             )
+            lost = False
             if writer in done:
                # The writer only ends by raising.
-               writer.result()
+               error = writer.exception()
+               if not _is_neuron_connection_loss(error):
+                  writer.result()
+               lost = True
 
             if command_task in done:
                command = command_task.result()
@@ -1974,17 +2152,33 @@ class AsyncioNeuron:
                   self.hub.signal_runtime_ready()
 
             if recv_task in done:
-               data = recv_task.result()
+               finished = recv_task
                recv_task = None
+               try:
+                  data = finished.result()
+               except OSError as error:
+                  if not _is_neuron_connection_loss(error):
+                     raise
+                  data = b""
                if not data:
+                  lost = True
+               else:
+                  for frame in self._decoder.feed(data):
+                     for outbound in self.hub.handle_frame(frame):
+                        self.hub.send_frame(outbound)
+                  if self._shutdown_requested:
+                     await sink._neuron(NeuronEvent.SHUTDOWN)
+                     return
+
+            if lost:
+               if self._listener is None or not self.hub.can_reattach():
                   await sink._neuron(NeuronEvent.CLOSED)
                   return
-               for frame in self._decoder.feed(data):
-                  for outbound in self.hub.handle_frame(frame):
-                     self.hub.send_frame(outbound)
-               if self._shutdown_requested:
-                  await sink._neuron(NeuronEvent.SHUTDOWN)
-                  return
+               if recv_task is not None:
+                  recv_task.cancel()
+                  await asyncio.wait({recv_task})
+                  recv_task = None
+               await self._reattach()
       finally:
          for task in (recv_task, command_task):
             if task is not None:

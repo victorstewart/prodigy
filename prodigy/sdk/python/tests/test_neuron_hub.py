@@ -11,6 +11,7 @@ from pathlib import Path
 import socket
 import struct
 import sys
+import tempfile
 import threading
 
 import neuron_hub as prodigy
@@ -935,6 +936,139 @@ async def test_reactor_runtime_ready(params: prodigy.ContainerParameters) -> Non
       neuron_b.close()
 
 
+def _neuron_listener(directory: str) -> tuple[socket.socket, str]:
+   """The listener the Neuron hands a container: a restarted Neuron connects
+   to its path."""
+   path = os.path.join(directory, "neuron.sock")
+   listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+   listener.bind(path)
+   listener.listen(4)
+   return listener, path
+
+
+def _recv_frames_blocking(sock: socket.socket, count: int) -> list[prodigy.MessageFrame]:
+   sock.settimeout(5.0)
+   decoder = prodigy.FrameDecoder()
+   frames: list[prodigy.MessageFrame] = []
+   while len(frames) < count:
+      data = sock.recv(65536)
+      if not data:
+         raise AssertionError(f"peer closed after {len(frames)} of {count} frames")
+      frames.extend(decoder.feed(data))
+   return frames
+
+
+def test_neuron_listener_discovery(params: prodigy.ContainerParameters) -> None:
+   with tempfile.TemporaryDirectory() as directory:
+      listener, _ = _neuron_listener(directory)
+      hub_end, neuron_end = socket.socketpair()
+      closed_fd = os.dup(hub_end.fileno())
+      os.close(closed_fd)
+      try:
+         assert prodigy.NeuronHub(prodigy.DefaultDispatch(), params, fd=hub_end.fileno(), env={}).listener_fd is None
+         assert prodigy.NeuronHub(
+            prodigy.DefaultDispatch(), params, fd=hub_end.fileno(), env={prodigy.NEURON_LISTENER_FD_ENV: ""}
+         ).listener_fd is None
+         hub = prodigy.NeuronHub(
+            prodigy.DefaultDispatch(), params, fd=hub_end.fileno(), env={prodigy.NEURON_LISTENER_FD_ENV: str(listener.fileno())}
+         )
+         assert hub.listener_fd == listener.fileno()
+         # Set but unusable fails closed, like the native hub.
+         for value in ("abc", "-1", " 3", "99999999999", str(closed_fd), str(neuron_end.fileno())):
+            try:
+               prodigy.NeuronHub(prodigy.DefaultDispatch(), params, fd=hub_end.fileno(), env={prodigy.NEURON_LISTENER_FD_ENV: value})
+            except ValueError:
+               continue
+            raise AssertionError(f"listener {value!r} was accepted")
+      finally:
+         listener.close()
+         hub_end.close()
+         neuron_end.close()
+
+
+# A restarted Neuron connects to the listener. The blocking hub accepts it,
+# re-sends healthy and runtimeReady and keeps serving; after stop, EOF ends.
+def test_blocking_reattach(params: prodigy.ContainerParameters) -> None:
+   with tempfile.TemporaryDirectory() as directory:
+      listener, path = _neuron_listener(directory)
+      hub_end, neuron_end = socket.socketpair()
+      hub = prodigy.NeuronHub(
+         prodigy.DefaultDispatch(), params, fd=hub_end.detach(), env={prodigy.NEURON_LISTENER_FD_ENV: str(listener.fileno())}
+      )
+      first_fd = hub.fd
+      hub.declare_resize_adoption(45)
+      hub.signal_ready()
+      hub.signal_runtime_ready()
+      frames = _recv_frames_blocking(neuron_end, 2)
+      assert [frame.topic for frame in frames] == [prodigy.ContainerTopic.HEALTHY, prodigy.ContainerTopic.RUNTIME_READY]
+      outcome: list[BaseException | None] = []
+
+      def serve() -> None:
+         try:
+            hub.run_forever()
+            outcome.append(None)
+         except BaseException as error:
+            outcome.append(error)
+
+      thread = threading.Thread(target=serve, daemon=True)
+      thread.start()
+      neuron_end.close()
+      restarted = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+      try:
+         restarted.connect(path)
+         frames = _recv_frames_blocking(restarted, 2)
+         assert [frame.topic for frame in frames] == [prodigy.ContainerTopic.HEALTHY, prodigy.ContainerTopic.RUNTIME_READY]
+         assert prodigy.decode_resize_adoption_declaration(frames[0].payload) == prodigy.ResizeAdoptionDeclaration(True, 45)
+         restarted.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+         [pong] = _recv_frames_blocking(restarted, 1)
+         assert pong.topic == prodigy.ContainerTopic.PING
+         assert hub.fd != first_fd
+         restarted.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      finally:
+         restarted.close()
+      thread.join(5.0)
+      assert not thread.is_alive(), "run_forever did not end at EOF after stop"
+      assert len(outcome) == 1 and isinstance(outcome[0], EOFError), outcome
+      hub.close()
+      listener.close()
+
+
+async def test_reactor_reattach(params: prodigy.ContainerParameters) -> None:
+   loop = asyncio.get_running_loop()
+   with tempfile.TemporaryDirectory() as directory:
+      listener, path = _neuron_listener(directory)
+      reactor = prodigy.AsyncioReactor()
+      neuron_a, neuron_b = socket.socketpair()
+      restarted = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+      try:
+         neuron_b.setblocking(False)
+         restarted.setblocking(False)
+         handle = reactor.attach_neuron(prodigy.AsyncioNeuron(
+            prodigy.DefaultDispatch(),
+            params,
+            fd=neuron_a.detach(),
+            env={prodigy.NEURON_LISTENER_FD_ENV: str(listener.fileno())},
+         ))
+         await handle.runtime_ready()
+         await handle.ready()
+         frames = await _recv_frames(neuron_b, 2)
+         assert [frame.topic for frame in frames] == [prodigy.ContainerTopic.RUNTIME_READY, prodigy.ContainerTopic.HEALTHY]
+         neuron_b.close()
+         await loop.sock_connect(restarted, path)
+         frames = await _recv_frames(restarted, 2)
+         assert [frame.topic for frame in frames] == [prodigy.ContainerTopic.HEALTHY, prodigy.ContainerTopic.RUNTIME_READY]
+         restarted.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+         [pong] = await _recv_frames(restarted, 1)
+         assert pong.topic == prodigy.ContainerTopic.PING
+         restarted.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+         event = await asyncio.wait_for(reactor.next(), timeout=2.0)
+         assert event.neuron == prodigy.NeuronEvent.SHUTDOWN, event
+      finally:
+         restarted.close()
+         neuron_b.close()
+         listener.close()
+
+
 def resource_delta_frame(name: str) -> prodigy.MessageFrame:
    return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
 
@@ -1214,6 +1348,9 @@ def main() -> None:
    asyncio.run(test_reactor_writes_survive_backpressure(params))
    asyncio.run(test_reactor_command_never_cancels_read(params))
    asyncio.run(test_reactor_runtime_ready(params))
+   test_neuron_listener_discovery(params)
+   test_blocking_reattach(params)
+   asyncio.run(test_reactor_reattach(params))
    print("python prodigy-sdk tests passed")
 
 

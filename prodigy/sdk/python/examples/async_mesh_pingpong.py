@@ -266,6 +266,9 @@ async def main() -> None:
                reactor.source(run_subscriber(pairing))
          case ReactorEvent(app=Role.ADVERTISER | Role.SUBSCRIBER):
             mesh_complete = True
+         # A Neuron restart is not CLOSED: the reactor accepts the new
+         # Neuron on PRODIGY_NEURON_LISTENER_FD and re-sends runtimeReady and
+         # ready itself. CLOSED means the stream ended for good (no listener).
          case ReactorEvent(neuron=NeuronEvent.SHUTDOWN | NeuronEvent.CLOSED):
             return
 

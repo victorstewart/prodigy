@@ -20,6 +20,10 @@ For ergonomic `asyncio` integration, the package now also includes:
 - `examples/aegis_roundtrip.py` for a minimal pairing-driven secure exchange example
 - `examples/async_mesh_pingpong.py` for a single-binary advertiser/subscriber mesh pairing example that reacts to pairing callbacks and exchanges IPv6 ping/pong traffic before signaling ready
 
+## Neuron restarts
+
+The Neuron hands each container a listening socket in `PRODIGY_NEURON_LISTENER_FD`; a restarted Neuron connects to it. `NeuronHub` reads it at construction (`listener_fd`, `None` when the variable is unset; a value that is not a listening unix stream socket raises `ValueError`). When the Neuron stream ends or resets, `run_forever` and `AsyncioNeuron` accept the new connection and send, in order, the ready frames if `signal_ready` / `ready()` was called (with the latest pending resize answer) and `runtimeReady` if `signal_runtime_ready` / `runtime_ready()` was. Partial inbound frames and unsent outbound bytes of the old stream are dropped. After `stop`, or without a listener, the end of the stream is final: `run_forever` raises `EOFError` and the reactor reports `NeuronEvent.CLOSED`. Callers driving `run_once` themselves call `reattach()` (or `accept_neuron()` and `adopt_neuron_fd(fd)`, which returns the frames to send first) when `can_reattach()` is true. The new Neuron replays the current pairings as live frames, so key pairing tables by `secret` and treat an activate for a held secret as already applied.
+
 Recommended example order:
 
 1. `examples/aegis_roundtrip.py`
