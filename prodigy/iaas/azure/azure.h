@@ -1477,6 +1477,8 @@ private:
     request.headers.push_back({"Authorization"_ctv, std::move(auth)});
   }
 
+protected:
+
   class PendingMachineProvisioning {
   public:
 
@@ -2594,6 +2596,8 @@ private:
     co_return machine;
   }
 
+protected:
+
   ProdigyHostTask<bool> waitForMachines(CoroutineStack *coro, BrainIaaSMachineProvisioningProgressReporter& provisioningProgress,
                                         const String& schema,
                                         MachineLifetime lifetime,
@@ -2608,9 +2612,15 @@ private:
     const MultiCurlClient::TimePoint deadline = providerServices.operationDeadline < localDeadline ?
                                                     providerServices.operationDeadline : localDeadline;
     AzureHttpTransport transport(providerServices.http, providerServices.delay, deadline);
+    String tokenFailure = {};
     while (remaining > 0 && MultiCurlClient::Clock::now() < deadline)
     {
-      for (uint32_t waveStart = 0; waveStart < pendingMachines.size();)
+      // The AAD token can expire during a long wait. Polls build their own
+      // headers, so refresh it before every round; a failed refresh skips the
+      // round instead of polling with a token ARM will reject until timeout.
+      tokenFailure.clear();
+      const bool tokenReady = co_await ensureBearerToken(coro, tokenFailure);
+      for (uint32_t waveStart = 0; tokenReady && waveStart < pendingMachines.size();)
       {
         Vector<MultiCurlClient::Request> requests;
         Vector<uint32_t> indices;
@@ -2662,6 +2672,11 @@ private:
           PendingMachineProvisioning& pending = pendingMachines[indices[resultIndex]];
           if (AzureHttpTransport::succeeded(result) == false)
           {
+            if (result.status == MultiCurlClient::Status::success && result.statusCode == 401)
+            {
+              // ARM refused the token: force a refresh before the next round.
+              bearerTokenExpiryMs = 0;
+            }
             continue;
           }
           simdjson::dom::parser parser;
@@ -2728,11 +2743,18 @@ private:
     if (remaining > 0)
     {
       failure.assign("azure vm provisioning timed out"_ctv);
+      if (tokenFailure.size() > 0)
+      {
+        failure.append(": "_ctv);
+        failure.append(tokenFailure);
+      }
       co_return false;
     }
     failure.clear();
     co_return true;
   }
+
+private:
 
   ProdigyHostTask<bool> ensureVMTags(CoroutineStack *coro,
                                      const String& cloudID,

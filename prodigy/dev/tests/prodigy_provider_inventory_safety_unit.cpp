@@ -1220,6 +1220,87 @@ static void testVultrCreateRejection(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- Azure token refresh
+
+class AzureWaitProbe : public AzureBrainIaaS {
+public:
+
+  bool waitForOne(CoroutineStack *coro, BrainIaaSMachineProvisioningProgressReporter& progress, String& failure)
+  {
+    pending.clear();
+    PendingMachineProvisioning& machine = pending.emplace_back();
+    machine.vmName = "vm-a"_ctv;
+    machine.providerMachineType = "Standard_D2s_v5"_ctv;
+    waitForOneTask(coro, progress, failure);
+    return true;
+  }
+
+private:
+
+  Vector<PendingMachineProvisioning> pending = {};
+  Vector<Machine *> ready = {};
+
+  void waitForOneTask(CoroutineStack *coro, BrainIaaSMachineProvisioningProgressReporter& progress, String& failure)
+  {
+    (void)co_await waitForMachines(coro, progress, "schema"_ctv, MachineLifetime::ondemand, pending, ready, failure);
+  }
+};
+
+static String authorizationOf(const MultiCurlClient::Request& request)
+{
+  for (const auto& header : request.headers)
+    if (header.name == "Authorization"_ctv) return header.value;
+  return {};
+}
+
+static void testAzureTokenRefresh(TestSuite& suite)
+{
+  ScriptedHttp http = {};
+  ScriptedDelay delay = {};
+  AzureWaitProbe provider = {};
+  configureAzure(provider, &http, &delay,
+                 R"json({"tenantId":"tenant","clientId":"client","clientSecret":"secret"})json"_ctv);
+  uint32_t tokens = 0;
+  Vector<String> pollTokens = {};
+  auto respond = [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+    if (stringContains(request.url, "login.microsoftonline.com"))
+    {
+      tokens += 1;
+      String body = {};
+      body.snprintf<"{\"access_token\":\"tok-{itoa}\",\"expires_in\":1}"_ctv>(tokens);
+      return {200, body};
+    }
+    if (stringContains(request.url, "/virtualMachines/vm-a"))
+    {
+      pollTokens.push_back(authorizationOf(request));
+      return {401, R"json({"error":{"code":"ExpiredAuthenticationToken","message":"token expired"}})json"_ctv};
+    }
+    if (stringContains(request.url, "/virtualMachines?"))
+      return {200, R"json({"value":[]})json"_ctv};
+    std::fprintf(stderr, "unscripted azure request %s\n", String(request.url).c_str());
+    return {404, {}};
+  };
+
+  // Prime a short-lived token through an ordinary ARM call.
+  CoroutineStack stack = {};
+  bytell_hash_set<Machine *> machines = {};
+  String failure = {};
+  provider.getMachines(&stack, {}, machines, failure);
+  serve(http, delay, respond, 20);
+  suite.expect(tokens == 1 && failure.empty(), "azure_token_refresh_fixture_primes_token");
+  stack.reset();
+
+  BrainIaaSProvisioningCall call{0x1234, 7, 0};
+  CoroutineStack waitStack = {};
+  provider.waitForOne(&waitStack, call.progress, failure);
+  serve(http, delay, respond, 20);
+  bool refreshedPoll = false;
+  for (const String& token : pollTokens)
+    if (token == "Bearer tok-2"_ctv) refreshedPoll = true;
+  suite.expect(pollTokens.size() >= 2 && refreshedPoll, "azure_vm_wait_refreshes_expiring_token");
+  waitStack.reset();
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -1234,6 +1315,7 @@ int main(void)
   testSSHReadiness(suite);
   testRollbackKeepsReportedMachines(suite);
   testVultrCreateRejection(suite);
+  testAzureTokenRefresh(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }
