@@ -5,6 +5,7 @@ package neuronhub
 
 import (
 	"context"
+	"errors"
 	"io"
 	"syscall"
 	"testing"
@@ -229,4 +230,58 @@ func (fd fdReader) Read(buffer []byte) (int, error) {
 		return 0, io.EOF
 	}
 	return count, err
+}
+
+func attachedReactor(t *testing.T) (*Reactor[reactorEvent], *NeuronHub, int) {
+	t.Helper()
+	t.Setenv("PRODIGY_NEURON_LISTENER_FD", "")
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	hub, err := NewNeuronHubFromParameters(DispatchBase{}, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	t.Cleanup(func() { _ = hub.Close() })
+	reactor := NewReactor[reactorEvent]()
+	if _, err := reactor.AttachNeuron(hub); err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	return reactor, hub, fds[1]
+}
+
+// Shutdown is the reactor's last Neuron event: the end of the stream after
+// stop is not reported as Closed.
+func TestReactorShutdownIsTheLastNeuronEvent(t *testing.T) {
+	reactor, _, peer := attachedReactor(t)
+	if _, err := syscall.Write(peer, BuildMessageFrame(ContainerTopicStop, nil)); err != nil {
+		t.Fatalf("write stop: %v", err)
+	}
+	if event, err := reactor.Wait(); err != nil || event.Neuron == nil || *event.Neuron != NeuronEventShutdown {
+		t.Fatalf("shutdown event: err=%v event=%+v", err, event)
+	}
+	_ = syscall.Close(peer)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if event, err := reactor.Next(ctx); err != context.DeadlineExceeded {
+		t.Fatalf("event after shutdown: err=%v event=%+v", err, event)
+	}
+}
+
+// Without a listener only a clean end of stream is Closed; a stream cut in
+// the middle of a frame is an error, as before re-attach existed.
+func TestReactorReportsATruncatedStreamAsAnError(t *testing.T) {
+	reactor, _, peer := attachedReactor(t)
+	ping := BuildMessageFrame(ContainerTopicPing, nil)
+	if _, err := syscall.Write(peer, ping[:3]); err != nil {
+		t.Fatalf("write half frame: %v", err)
+	}
+	_ = syscall.Close(peer)
+
+	event, err := reactor.Wait()
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated stream: err=%v event=%+v, want ErrUnexpectedEOF", err, event)
+	}
 }

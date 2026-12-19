@@ -141,20 +141,19 @@ func (reactor *Reactor[T]) AttachNeuron(hub *NeuronHub) (*NeuronHandle, error) {
 		hub:        hub,
 	}
 
-	// The reader runs until the stream ends. A stop frame is reported once as
-	// NeuronEventShutdown and reading continues to the end of the stream. A
-	// connection lost before stop is re-attached on the listener from
-	// PRODIGY_NEURON_LISTENER_FD (see NeuronHub.Reattach); without one, or
-	// after stop, the end of the stream is NeuronEventClosed.
+	// The reader reports a stop frame as NeuronEventShutdown, its last
+	// Neuron event, and stops reading. A connection lost before stop is
+	// re-attached on the listener from PRODIGY_NEURON_LISTENER_FD (see
+	// NeuronHub.Reattach). Otherwise a clean end of the stream is
+	// NeuronEventClosed and any other read error is reported as an error.
 	go func() {
-		shutdownReported := false
 		for {
 			err := hub.RunOnce()
 			for err != nil && hub.canReattachAfter(err) {
 				err = hub.Reattach()
 			}
 			if err != nil {
-				if isNeuronConnectionLoss(err) {
+				if err == io.EOF {
 					closed := NeuronEventClosed
 					reactor.queue.push(ReactorResult[T]{
 						Event: ReactorEvent[T]{
@@ -167,14 +166,14 @@ func (reactor *Reactor[T]) AttachNeuron(hub *NeuronHub) (*NeuronHandle, error) {
 				return
 			}
 
-			if hub.ShutdownRequested() && !shutdownReported {
-				shutdownReported = true
+			if hub.ShutdownRequested() {
 				shutdown := NeuronEventShutdown
 				reactor.queue.push(ReactorResult[T]{
 					Event: ReactorEvent[T]{
 						Neuron: &shutdown,
 					},
 				})
+				return
 			}
 		}
 	}()

@@ -6,6 +6,7 @@
 package neuronhub
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -232,7 +233,7 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 }
 
 // The Reactor's reader re-attaches the same way and keeps delivering frames;
-// stop is reported once and the end of the stream after it closes the source.
+// stop is reported once, as its last Neuron event.
 func TestReactorReattachesAfterNeuronRestart(t *testing.T) {
 	_, path := neuronListener(t)
 	container, peer := neuronSocketpair(t)
@@ -272,9 +273,13 @@ func TestReactorReattachesAfterNeuronRestart(t *testing.T) {
 	if event, err := reactor.Wait(); err != nil || event.Neuron == nil || *event.Neuron != NeuronEventShutdown {
 		t.Fatalf("shutdown event: err=%v event=%+v", err, event)
 	}
+	// Shutdown is the last Neuron event: the end of the stream after it is
+	// neither re-attached nor reported.
 	_ = neuron.Close()
-	if event, err := reactor.Wait(); err != nil || event.Neuron == nil || *event.Neuron != NeuronEventClosed {
-		t.Fatalf("closed event: err=%v event=%+v", err, event)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if event, err := reactor.Next(ctx); err != context.DeadlineExceeded {
+		t.Fatalf("event after shutdown: err=%v event=%+v", err, event)
 	}
 	_ = hub.Close()
 }
