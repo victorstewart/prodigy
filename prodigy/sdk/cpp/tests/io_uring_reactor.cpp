@@ -219,6 +219,85 @@ void reattachAfterNeuronRestart(void)
   (void)::close(listener.fd);
 }
 
+// Frames produced while no Neuron stream is open reach the next Neuron after
+// the replay; the replay already carries healthy and runtimeReady.
+void framesWhileDisconnectedFollowReplay(void)
+{
+  Listener listener = makeListener("prodigy-sdk-held");
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  AttachedNeuron neuron(NeuronHub(nullptr, ContainerParameters {}), pair[0], listener.fd);
+  TestReactor reactor;
+  TestReactor::NeuronHandle handle;
+  expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach for held frames");
+  expect(handle.ready() == Result::ok, "signal ready before the loss");
+  std::vector<NeuronEvent> seen;
+  pump(reactor, seen);
+  expect(expectTopic(pair[1], ContainerTopic::healthy), "first stream gets healthy");
+
+  (void)::close(pair[1]);
+  for (int round = 0; round < 10 && neuron.fd >= 0; ++round)
+  {
+    pump(reactor, seen);
+  }
+  expect(neuron.fd < 0, "the lost stream is closed while waiting for the Neuron");
+
+  // Drained through the reactor while disconnected, then left on the hub.
+  neuron.hub.queueStatistics(std::vector<MetricPair> {{5, 6}});
+  expect(handle.runtimeReady() == Result::ok, "signal runtime ready while disconnected");
+  neuron.hub.queueCredentialsRefreshAck();
+
+  const int restarted = connectTo(listener);
+  expect(nextNeuronEvent(reactor) == NeuronEvent::reattached, "re-attach after frames were held");
+  // Sends go out one frame per completion: read on a thread while the
+  // reactor runs.
+  int done[2] {};
+  (void)::pipe(done);
+  bool healthyFirst = false;
+  bool runtimeReadySecond = false;
+  bool statisticsThird = false;
+  bool ackFourth = false;
+  bool nothingTwice = false;
+  std::thread reader([&] {
+    MessageFrame statistics;
+    std::vector<MetricPair> decoded;
+    healthyFirst = expectTopic(restarted, ContainerTopic::healthy);
+    runtimeReadySecond = expectTopic(restarted, ContainerTopic::runtimeReady);
+    statisticsThird = readFrame(restarted, statistics) && statistics.topic == ContainerTopic::statistics &&
+                      decodeMetricPairs(statistics.payload, decoded) == Result::ok && decoded.size() == 1 &&
+                      decoded[0].key == 5;
+    ackFourth = expectTopic(restarted, ContainerTopic::credentialsRefresh);
+    pollfd waitFor {restarted, POLLIN, 0};
+    nothingTwice = ::poll(&waitFor, 1, 200) == 0;
+    (void)::write(done[1], "x", 1);
+  });
+  (void)reactor.onceReadable(done[0], 11);
+  while (true)
+  {
+    IOUring::ReactorEvent<int> event;
+    if (reactor.next(event) != Result::ok)
+    {
+      expect(false, "reactor error while sending held frames");
+      break;
+    }
+    if (const int *app = std::get_if<int>(&event); app != nullptr && *app == 11)
+    {
+      break;
+    }
+  }
+  reader.join();
+  expect(healthyFirst, "replayed healthy first");
+  expect(runtimeReadySecond, "then replayed runtimeReady");
+  expect(statisticsThird, "then the statistics produced while disconnected");
+  expect(ackFourth, "then the ack left on the hub");
+  expect(nothingTwice, "nothing is sent twice");
+  (void)::close(done[0]);
+  (void)::close(done[1]);
+  (void)::close(restarted);
+  (void)::close(neuron.fd);
+  (void)::close(listener.fd);
+}
+
 void closeWithoutListener(void)
 {
   int pair[2] {};
@@ -385,6 +464,7 @@ int main(void)
   fullSubmissionQueue();
   largeSendsAreWholeAndOrdered();
   reattachAfterNeuronRestart();
+  framesWhileDisconnectedFollowReplay();
 
   if (failures != 0)
   {

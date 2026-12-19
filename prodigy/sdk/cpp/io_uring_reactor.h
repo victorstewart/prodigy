@@ -168,6 +168,16 @@ inline short interestMask(Interest interest)
 {
   return static_cast<short>(interest);
 }
+
+// The topic of an encoded frame (little-endian at bytes 4-5 of the header).
+inline ContainerTopic frameTopic(const Bytes& frame)
+{
+  if (frame.size() < 6)
+  {
+    return ContainerTopic::none;
+  }
+  return static_cast<ContainerTopic>(static_cast<std::uint16_t>(frame[4]) | (static_cast<std::uint16_t>(frame[5]) << 8u));
+}
 } // namespace Detail
 
 // The listener the Neuron reconnects to after a restart, as the native hub
@@ -340,6 +350,9 @@ private:
     bool connected = true;
     bool shutdownReported = false;
     std::deque<Bytes> sendQueue;
+    // Frames produced while no stream is open; they follow the replay on the
+    // next stream.
+    std::deque<Bytes> heldFrames;
     std::size_t sendOffset = 0;
     bool sendInFlight = false;
     // A send still in flight on a replaced stream keeps its buffer until its
@@ -413,7 +426,16 @@ private:
     NeuronSource& source = *neurons[neuronIndex];
     if (source.connected == false)
     {
-      // No stream: the latched frames are replayed once the Neuron is back.
+      // No stream: keep the frames for the next Neuron, as the native hub
+      // does. Healthy and runtimeReady are latched and replayed instead.
+      for (Bytes& frame : frames)
+      {
+        const ContainerTopic topic = Detail::frameTopic(frame);
+        if (frame.empty() == false && topic != ContainerTopic::healthy && topic != ContainerTopic::runtimeReady)
+        {
+          source.heldFrames.push_back(std::move(frame));
+        }
+      }
       return Result::ok;
     }
 
@@ -959,13 +981,45 @@ public:
               return Result::io;
             }
 
-            neuron.fd = result;
-            source.connected = true;
-            neuron.hub.queueReplayForNewConnection();
+            // Responses still on the hub are held too: the replay below
+            // replaces the hub's queue.
             Result replay = drainQueuedResponses(index);
             if (replay != Result::ok)
             {
+              (void)::close(result);
               return replay;
+            }
+
+            neuron.fd = result;
+            source.connected = true;
+            neuron.hub.queueReplayForNewConnection();
+            replay = drainQueuedResponses(index);
+            if (replay != Result::ok)
+            {
+              return replay;
+            }
+
+            // What was produced while disconnected follows the replay. The
+            // replayed ready frames carry the latest resize answer.
+            const bool readyReplayed = neuron.hub.readySignaled();
+            while (source.heldFrames.empty() == false)
+            {
+              Bytes frame = std::move(source.heldFrames.front());
+              source.heldFrames.pop_front();
+              if (readyReplayed && Detail::frameTopic(frame) == ContainerTopic::resourceDelta)
+              {
+                continue;
+              }
+              source.sendQueue.push_back(std::move(frame));
+            }
+
+            if (source.sendInFlight == false && source.sendQueue.empty() == false)
+            {
+              replay = submitSend(index);
+              if (replay != Result::ok)
+              {
+                return replay;
+              }
             }
 
             replay = armNeuronRecv(index);
