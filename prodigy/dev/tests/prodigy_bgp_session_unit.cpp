@@ -203,6 +203,64 @@ static void testMD5FailureBlocksReconnect(void)
 }
 #endif
 
+static NeuronBGPPeerConfig peerConfig(const char *address, NeuronBGPPeerScope scope, const char *md5 = "")
+{
+  NeuronBGPPeerConfig peer;
+  peer.peerASN = 64512;
+  peer.peerAddress = IPAddress(address, true);
+  peer.sourceAddress = IPAddress("2001:db8::10", true);
+  peer.md5Password.assign(md5);
+  peer.scope = scope;
+  return peer;
+}
+
+static void testReconfigurePlan(void)
+{
+  NeuronBGPConfig initial;
+  initial.enabled = true;
+  initial.ourBGPID = 7;
+  initial.nextHop6 = IPAddress("2001:db8::10", true);
+  initial.peers.push_back(peerConfig("2001:db8::1", NeuronBGPPeerScope::upstreamPublic, "a"));
+  initial.peers.push_back(peerConfig("2001:db8::2", NeuronBGPPeerScope::upstreamPublic));
+
+  NeuronBGPReconfigurePlan first = neuronBGPPlanReconfigure(NeuronBGPConfig(), false, initial);
+  expect(first.apply && first.removeCurrentPeers.empty() && first.addNextPeers.size() == 2 && first.reannounce,
+         "bgp_first_enabled_configuration_adds_every_peer");
+
+  NeuronBGPReconfigurePlan same = neuronBGPPlanReconfigure(initial, true, initial);
+  expect(!same.apply, "bgp_unchanged_refresh_keeps_sessions");
+
+  NeuronBGPConfig rekeyed = initial;
+  rekeyed.peers[0].md5Password.assign("b");
+  NeuronBGPReconfigurePlan rekey = neuronBGPPlanReconfigure(initial, true, rekeyed);
+  expect(rekey.apply && rekey.removeCurrentPeers.size() == 1 && rekey.removeCurrentPeers[0] == 0 &&
+             rekey.addNextPeers.size() == 1 && rekey.addNextPeers[0] == 0,
+         "bgp_md5_rotation_replaces_only_that_session");
+
+  NeuronBGPConfig moved = initial;
+  moved.peers[1] = peerConfig("2001:db8::3", NeuronBGPPeerScope::upstreamPublic);
+  NeuronBGPReconfigurePlan move = neuronBGPPlanReconfigure(initial, true, moved);
+  expect(move.apply && move.removeCurrentPeers.size() == 1 && move.removeCurrentPeers[0] == 1 &&
+             move.addNextPeers.size() == 1 && move.addNextPeers[0] == 1,
+         "bgp_peer_change_withdraws_old_and_adds_new_session");
+
+  NeuronBGPConfig renumbered = initial;
+  renumbered.nextHop6 = IPAddress("2001:db8::20", true);
+  NeuronBGPReconfigurePlan renumber = neuronBGPPlanReconfigure(initial, true, renumbered);
+  expect(renumber.apply && renumber.reannounce && renumber.removeCurrentPeers.empty() && renumber.addNextPeers.empty(),
+         "bgp_next_hop_change_reannounces_without_reconnecting");
+
+  NeuronBGPConfig newIdentity = initial;
+  newIdentity.ourBGPID = 8;
+  NeuronBGPReconfigurePlan identity = neuronBGPPlanReconfigure(initial, true, newIdentity);
+  expect(identity.removeCurrentPeers.size() == 2 && identity.addNextPeers.size() == 2,
+         "bgp_identifier_change_replaces_every_session");
+
+  NeuronBGPConfig disabled;
+  NeuronBGPReconfigurePlan off = neuronBGPPlanReconfigure(initial, true, disabled);
+  expect(!off.apply, "bgp_transient_disabled_refresh_keeps_running_sessions");
+}
+
 int main(void)
 {
   Ring::interfacer = &dispatcher;
@@ -215,8 +273,9 @@ int main(void)
   testOpenNegotiatesHoldTime();
   testSessionTimers();
   testKeepaliveRestartsHoldTimerWithoutEcho();
-  #ifdef __linux__
+#ifdef __linux__
   testMD5FailureBlocksReconnect();
 #endif
+  testReconfigurePlan();
   return failed == 0 ? 0 : 1;
 }

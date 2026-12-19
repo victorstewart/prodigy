@@ -39,6 +39,57 @@ static inline bool neuronBGPHasInternalPeers(const NeuronBGPConfig& config)
   return false;
 }
 
+// How a provider refresh changes a running BGP runtime. Peer indexes refer to
+// the current and next configurations' peer lists.
+class NeuronBGPReconfigurePlan {
+public:
+
+  bool apply = false;
+  Vector<uint32_t> removeCurrentPeers;
+  Vector<uint32_t> addNextPeers;
+  bool reannounce = false;
+};
+
+// A peer session depends on every field of its configuration (ASN, source,
+// MD5 key, hop limit, scope) and on our BGP identifier, so any change to them
+// replaces the session. A refresh that reports BGP disabled after sessions
+// exist is treated as transient provider state (for example public IPv6 not
+// yet visible) and leaves the running sessions alone.
+static inline NeuronBGPReconfigurePlan neuronBGPPlanReconfigure(const NeuronBGPConfig& current,
+                                                                bool configured,
+                                                                const NeuronBGPConfig& next)
+{
+  NeuronBGPReconfigurePlan plan;
+  if (!next.enabled) return plan;
+  if (configured && current == next) return plan;
+
+  plan.apply = true;
+  plan.reannounce = true;
+  const bool replaceAll = !configured || current.ourBGPID != next.ourBGPID;
+  auto contains = [](const Vector<NeuronBGPPeerConfig>& peers, const NeuronBGPPeerConfig& peer) -> bool {
+    for (const NeuronBGPPeerConfig& candidate : peers) if (candidate == peer) return true;
+    return false;
+  };
+
+  if (configured)
+  {
+    for (uint32_t index = 0; index < current.peers.size(); ++index)
+    {
+      const NeuronBGPPeerConfig& peer = current.peers[index];
+      if (!neuronBGPPeerScopeValid(peer.scope)) continue;
+      if (replaceAll || !contains(next.peers, peer)) plan.removeCurrentPeers.push_back(index);
+    }
+  }
+
+  for (uint32_t index = 0; index < next.peers.size(); ++index)
+  {
+    const NeuronBGPPeerConfig& peer = next.peers[index];
+    if (!neuronBGPPeerScopeValid(peer.scope)) continue;
+    if (replaceAll || !contains(current.peers, peer)) plan.addNextPeers.push_back(index);
+  }
+  return plan;
+}
+
 class NeuronBGPRuntime {
 private:
   NeuronBGPHub upstreamHub;
@@ -191,32 +242,59 @@ public:
     return prefixPresent(publicPrefixes, prefix);
   }
 
+  // Applies the first enabled configuration and every later provider refresh
+  // that changes it: replaced peers are withdrawn and reconnected, and all
+  // owned prefixes are re-announced with the current next hops and community.
   void configure(const NeuronBGPConfig& newConfig)
   {
-    if (configured) return;
-    config = newConfig;
-    if (!config.enabled) return;
+    const NeuronBGPReconfigurePlan plan = neuronBGPPlanReconfigure(config, configured, newConfig);
+    if (!plan.apply)
+    {
+      if (!configured) config = newConfig;
+      return;
+    }
 
+    for (uint32_t index : plan.removeCurrentPeers)
+    {
+      const NeuronBGPPeerConfig& peer = config.peers[index];
+      (peer.scope == NeuronBGPPeerScope::upstreamPublic ? upstreamHub : internalHub).withdrawPeer(peer.peerAddress);
+    }
+
+    config = newConfig;
     configured = true;
     upstreamHub.ourBGPID = config.ourBGPID;
     internalHub.ourBGPID = config.ourBGPID;
+    for (uint32_t index : plan.addNextPeers)
+    {
+      const NeuronBGPPeerConfig& peer = config.peers[index];
+      addPeer(peer.scope == NeuronBGPPeerScope::upstreamPublic ? upstreamHub : internalHub, peer);
+    }
+
+    internalNextHop4 = {};
+    internalNextHop6 = {};
     for (const NeuronBGPPeerConfig& peer : config.peers)
     {
-      if (!neuronBGPPeerScopeValid(peer.scope)) continue;
-      if (peer.scope == NeuronBGPPeerScope::upstreamPublic)
-      {
-        addPeer(upstreamHub, peer);
-        continue;
-      }
-      addPeer(internalHub, peer);
+      if (peer.scope != NeuronBGPPeerScope::internalMachine) continue;
       IPAddress& nextHop = peer.sourceAddress.is6 ? internalNextHop6 : internalNextHop4;
       // A BGPHub has one NEXT_HOP per address family. Do not guess an origin
       // address when an internal configuration is ambiguous.
       if (nextHop.isNull()) nextHop = peer.sourceAddress;
     }
 
-    for (const IPPrefix& prefix : machinePrefixes) announceMachinePrefixIfPossible(prefix);
-    for (const IPPrefix& prefix : publicPrefixes) announcePublicPrefixIfPossible(prefix);
+    if (!plan.reannounce) return;
+    // Retained sessions receive an implicit replacement; new sessions receive
+    // these routes once established. A prefix whose family lost its next hop
+    // is withdrawn rather than left advertised through the old one.
+    for (const IPPrefix& prefix : machinePrefixes)
+    {
+      if ((prefix.network.is6 ? internalNextHop6 : internalNextHop4).isNull()) internalHub.withdrawPrefix(prefix);
+      else announceMachinePrefixIfPossible(prefix);
+    }
+    for (const IPPrefix& prefix : publicPrefixes)
+    {
+      if ((prefix.network.is6 ? config.nextHop6 : config.nextHop4).isNull()) upstreamHub.withdrawPrefix(prefix);
+      else announcePublicPrefixIfPossible(prefix);
+    }
   }
 
   void resetPublicRoutablePrefixes(void)
