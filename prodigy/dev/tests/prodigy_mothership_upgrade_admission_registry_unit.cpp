@@ -957,5 +957,48 @@ int main(void)
     assert(!registry.recordUpgradeAdmission(conflicting, loaded, resumed, &failure));
     assert(failure == "upgrade admission operation identity conflicts with existing immutable record"_ctv);
   }
+  { // Removing a cluster removes its admissions and approved bundles, so a
+    // later cluster with the same UUID never inherits them; another
+    // cluster's rows stay.
+    MothershipClusterRegistry registry(path);
+    String failure = {};
+    MothershipProdigyCluster owner = {};
+    owner.name.assign("admission-owner"_ctv);
+    owner.clusterUUID = uint128_t(0xA11);
+    owner.deploymentMode = MothershipClusterDeploymentMode::local;
+    owner.controls.push_back(MothershipProdigyClusterControl {
+        .kind = MothershipClusterControlKind::unixSocket,
+        .path = "/tmp/prodigy-admission-owner.sock"_ctv});
+    MothershipProdigyClusterMachineSchema ownerSchema = {};
+    ownerSchema.schema.assign("local-dev"_ctv);
+    ownerSchema.kind = MachineConfig::MachineKind::bareMetal;
+    owner.machineSchemas.push_back(ownerSchema);
+    owner.bgp.specified = true;
+    owner.desiredEnvironment = ProdigyEnvironmentKind::dev;
+    if (!registry.createCluster(owner, nullptr, &failure)) {
+      std::fprintf(stderr, "admission owner create failure: %s\n", failure.c_str()); assert(false);
+    }
+    assert(registry.recordApprovedClusterBundle(uint128_t(0xA12), digest('8'), 99, &failure));
+    auto otherAdmission = expectedEligibleAdmission;
+    otherAdmission.clusterUUID = uint128_t(0xA12);
+    MothershipUpgradeAdmissionRecord recorded = {};
+    bool resumed = false;
+    assert(registry.recordUpgradeAdmission(otherAdmission, recorded, resumed, &failure));
+    if (!registry.removeCluster("admission-owner"_ctv, &failure)) {
+      std::fprintf(stderr, "admission owner remove failure: %s\n", failure.c_str()); assert(false);
+    }
+    MothershipUpgradeAdmissionRecord loaded = {};
+    MothershipClusterApprovedBundleReceipt receipt = {};
+    const bool admissionsGone =
+        !registry.loadUpgradeAdmission(expectedEligibleAdmission.clusterUUID, expectedEligibleAdmission.operationID, loaded, &failure) &&
+        !registry.loadUpgradeAdmission(expectedIneligibleAdmission.clusterUUID, expectedIneligibleAdmission.operationID, loaded, &failure);
+    const bool bundleGone = !registry.loadApprovedClusterBundle(uint128_t(0xA11), digest('9'), receipt, &failure);
+    const bool otherKept = registry.loadApprovedClusterBundle(uint128_t(0xA12), digest('8'), receipt, &failure) &&
+        registry.loadUpgradeAdmission(otherAdmission.clusterUUID, otherAdmission.operationID, loaded, &failure);
+    std::printf("%s: remove_cluster_removes_its_upgrade_admissions\n", admissionsGone ? "PASS" : "FAIL");
+    std::printf("%s: remove_cluster_removes_its_approved_bundles\n", bundleGone ? "PASS" : "FAIL");
+    std::printf("%s: remove_cluster_keeps_other_clusters_admissions_and_bundles\n", otherKept ? "PASS" : "FAIL");
+    if (!admissionsGone || !bundleGone || !otherKept) return 1;
+  }
   return 0;
 }

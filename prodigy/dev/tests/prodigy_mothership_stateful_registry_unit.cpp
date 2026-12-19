@@ -396,6 +396,38 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
            reseedAuthority.sourceCatchupWatermarkSHA256 == reseed.cut.headsSHA256 &&
            recoveredReseed.retirementConfirmed);
   }
+  { // Removing the target cluster removes the reseed and stage rows that
+    // name it as their target cluster.
+    MothershipClusterRegistry reopened(path);
+    MothershipProdigyCluster owner = {};
+    owner.name.assign("reseed-owner"_ctv);
+    owner.clusterUUID = uint128_t(0x310);
+    owner.deploymentMode = MothershipClusterDeploymentMode::local;
+    owner.controls.push_back(MothershipProdigyClusterControl {
+        .kind = MothershipClusterControlKind::unixSocket,
+        .path = "/tmp/prodigy-reseed-owner.sock"_ctv});
+    MothershipProdigyClusterMachineSchema ownerSchema = {};
+    ownerSchema.schema.assign("local-dev"_ctv);
+    ownerSchema.kind = MachineConfig::MachineKind::bareMetal;
+    owner.machineSchemas.push_back(ownerSchema);
+    owner.bgp.specified = true;
+    owner.desiredEnvironment = ProdigyEnvironmentKind::dev;
+    // The handoff run already registered the target cluster.
+    if (mothership == nullptr && !reopened.createCluster(owner, nullptr, &failure)) {
+      std::fprintf(stderr, "reseed owner create failure: %s\n", failure.c_str()); assert(false);
+    }
+    if (!reopened.removeCluster(mothership ? String("reseed-handoff-test"_ctv) : String("reseed-owner"_ctv), &failure)) {
+      std::fprintf(stderr, "reseed owner remove failure: %s\n", failure.c_str()); assert(false);
+    }
+    MothershipStatefulReseedStageRecord removedStage;
+    MothershipStatefulReseedRecord removedReseed;
+    bool stageFound = true, reseedFound = true;
+    assert(reopened.loadStatefulReseedStage(recovery.stale.targetContainerUUID, removedStage, stageFound, &failure));
+    assert(reopened.loadStatefulReseed(reseed.intent.stale.targetContainerUUID, removedReseed, reseedFound, &failure));
+    const bool removed = !stageFound && !reseedFound;
+    std::printf("%s: remove_cluster_removes_its_stateful_reseed_rows\n", removed ? "PASS" : "FAIL");
+    if (!removed) return 1;
+  }
   std::filesystem::remove_all(directory);
   std::puts("PASS: held member binding, source cut and reseed dispatch survive registry reopen");
   return 0;

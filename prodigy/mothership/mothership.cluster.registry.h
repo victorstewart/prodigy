@@ -6005,6 +6005,88 @@ public:
     return removeCluster(cluster.name, failure);
   }
 
+  // Removes the rows keyed by a cluster's UUID in the delegated public IPv6
+  // origin, upgrade admission, approved bundle and stateful reseed families.
+  // The store lists values, not keys, so each key is rebuilt from a decoded
+  // value and removed only when its stored bytes are that value.  Called
+  // inside removeCluster's section.
+  bool removeClusterDependentRows(uint128_t clusterUUID, String *failure = nullptr)
+  {
+    auto removeIfStored = [&](const String& family, const String& key, const String& value) -> bool {
+      String stored = {}, readFailure = {};
+      if (!db.read(family, key, stored, &readFailure))
+      {
+        if (readFailure.equal("record not found"_ctv)) return true;
+        if (failure) *failure = readFailure;
+        return false;
+      }
+      if (!stored.equals(value)) return true;
+      return db.remove(family, key, failure);
+    };
+    auto joined = [](uint128_t cluster, const String& suffix) -> String {
+      String key = {}, clusterKey = {};
+      clusterKey.assignItoh(cluster);
+      key.append(clusterKey); key.append('/'); key.append(suffix);
+      return key;
+    };
+
+    {
+      String family = {}, key = {}, readFailure = {}, encoded = {};
+      family.assign(delegatedPublicIPv6OriginsColumnFamily);
+      key.assignItoh(clusterUUID);
+      if (db.read(family, key, encoded, &readFailure))
+      {
+        if (!db.remove(family, key, failure)) return false;
+      }
+      else if (!readFailure.equal("record not found"_ctv))
+      {
+        if (failure) *failure = readFailure;
+        return false;
+      }
+    }
+
+    String family = {};
+    Vector<String> values = {};
+    family.assign(upgradeAdmissionsColumnFamily);
+    if (!db.listValues(family, values, failure)) return false;
+    for (const String& value : values)
+    {
+      MothershipUpgradeAdmissionRecord record = {};
+      if (!BitseryEngine::deserializeSafe(value, record) || record.clusterUUID != clusterUUID || record.operationID == 0) continue;
+      String operation = {};
+      operation.assignItoh(record.operationID);
+      if (!removeIfStored(family, joined(clusterUUID, operation), value)) return false;
+    }
+
+    family.assign(approvedClusterBundlesColumnFamily);
+    if (!db.listValues(family, values, failure)) return false;
+    for (const String& value : values)
+    {
+      MothershipClusterApprovedBundleReceipt receipt = {};
+      if (!BitseryEngine::deserializeSafe(value, receipt) || receipt.clusterUUID != clusterUUID) continue;
+      if (!removeIfStored(family, joined(clusterUUID, receipt.bundleSHA256), value)) return false;
+    }
+
+    family.assign(statefulReseedColumnFamily);
+    if (!db.listValues(family, values, failure)) return false;
+    for (const String& value : values)
+    {
+      MothershipStatefulReseedRecord record = {};
+      if (BitseryEngine::deserializeSafe(value, record) && record.intent.stale.targetClusterUUID == clusterUUID &&
+          record.intent.stale.targetContainerUUID != 0 &&
+          !removeIfStored(family, statefulReseedRecordKey(record.intent.stale.targetContainerUUID), value)) return false;
+      MothershipStatefulReseedRecordLegacy legacy = {};
+      if (BitseryEngine::deserializeSafe(value, legacy) && legacy.intent.stale.targetClusterUUID == clusterUUID &&
+          legacy.intent.stale.targetContainerUUID != 0 &&
+          !removeIfStored(family, statefulReseedRecordKey(legacy.intent.stale.targetContainerUUID), value)) return false;
+      MothershipStatefulReseedStageRecord stage = {};
+      if (BitseryEngine::deserializeSafe(value, stage) && stage.intent.stale.targetClusterUUID == clusterUUID &&
+          stage.intent.stale.targetContainerUUID != 0 &&
+          !removeIfStored(family, statefulReseedStageKey(stage.intent.stale.targetContainerUUID), value)) return false;
+    }
+    return true;
+  }
+
   bool removeCluster(const String& name, String *failure = nullptr)
   {
     if (name.size() == 0)
@@ -6021,6 +6103,14 @@ public:
 
     MothershipProdigyCluster cluster = {};
     if (getCluster(name, cluster, failure) == false)
+    {
+      return false;
+    }
+
+    // Rows other families keep for this cluster go first, so a failure
+    // leaves the cluster registered and a retry finishes the removal; a
+    // later cluster reusing the UUID never inherits them.
+    if (cluster.clusterUUID != 0 && removeClusterDependentRows(cluster.clusterUUID, failure) == false)
     {
       return false;
     }
