@@ -427,7 +427,29 @@ protected:
 
   ProdigyProviderServices providerServices;
 
+  // The canonical membership value (the assignItoh form of the cluster UUID)
+  // that every provider writes on the machines it creates. Once configured,
+  // inventory, brain discovery, spot checks, reboot and destroy act only on
+  // machines carrying it, so two clusters sharing one account and region can
+  // never adopt, reboot or destroy each other's machines. Empty means the
+  // caller is not a cluster (account-wide Mothership tooling).
+  String clusterMembershipValue;
+
 public:
+
+  virtual void configureClusterIdentity(uint128_t clusterUUID)
+  {
+    clusterMembershipValue.clear();
+    if (clusterUUID != 0)
+    {
+      clusterMembershipValue.assignItoh(clusterUUID);
+    }
+  }
+
+  const String& clusterIdentity(void) const
+  {
+    return clusterMembershipValue;
+  }
 
   struct MachineInventoryBinding {
     uint64_t generation = 0;

@@ -1378,6 +1378,20 @@ private:
     return false;
   }
 
+  // With a configured cluster identity a machine belongs to this cluster only
+  // if it carries the exact prodigy-cluster-<uuid> membership tag written at
+  // creation; account-wide callers accept every prodigy machine.
+  bool carriesClusterMembership(simdjson::dom::element machine) const
+  {
+    if (clusterMembershipValue.empty())
+    {
+      return true;
+    }
+    String clusterTag = {};
+    clusterTag.snprintf<"prodigy-cluster-{}"_ctv>(clusterMembershipValue);
+    return hasTag(machine, clusterTag);
+  }
+
   // Try to extract private4 + gateway from machine JSON
   bool extract_ipv4_and_gateway(simdjson::dom::element dev, uint32_t& private4, uint32_t& gateway4)
   {
@@ -3134,7 +3148,7 @@ private:
               if (value == "prodigy") tagged = true;
             }
           }
-          if (!tagged) continue;
+          if (!tagged || !carriesClusterMembership(row)) continue;
           if (region.empty() || plan.empty()) co_return;
           if (!metro.empty() && !String(region).equals(metro)) continue;
           std::unique_ptr<Machine> machine(buildMachineFromVultr(row, kind));
@@ -3152,7 +3166,8 @@ private:
                   !uniqueObject(detailDoc) || !extractResourceObject(detailDoc, kind, detail) ||
                   !uniqueObject(detail) || detail["id"].get(detailID) || detailID != id ||
                   detail["region"].get(detailRegion) || detailRegion != region ||
-                  detail["plan"].get(detailPlan) || detailPlan != plan || !hasTag(detail, "prodigy")) co_return;
+                  detail["plan"].get(detailPlan) || detailPlan != plan || !hasTag(detail, "prodigy") ||
+                  !carriesClusterMembership(detail)) co_return;
               machine.reset(buildMachineFromVultr(detail, kind));
               if (!machine) co_return;
               (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
@@ -3181,33 +3196,32 @@ public:
     selfIsBrain = false;
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
-      String url = {};
-      url.snprintf<"https://api.vultr.com/v2/{}?per_page=200"_ctv>(String(resourcePath(kind)));
-      MultiCurlClient::Result response = co_await client.send(
-          coro, client.request(MultiCurlClient::Method::get, url, nullptr,
-                               VultrHttpTransport::getTimeout));
-      if (VultrHttpTransport::succeeded(response) == false)
+      // Every page, and only this cluster's brains: a peer cluster's brain in
+      // the same account must never be dialed as one of ours.
+      Vector<Machine *> candidates = {};
+      auto collect = [&](simdjson::dom::element doc) -> bool {
+        for (auto v : getMachineArray(doc, kind))
+        {
+          if (hasTag(v, "brain") == false || carriesClusterMembership(v) == false)
+          {
+            continue;
+          }
+          if (Machine *candidate = buildMachineFromVultr(v, kind))
+          {
+            candidates.push_back(candidate);
+          }
+        }
+        return true;
+      };
+      String listFailure = {};
+      if (co_await visitListPages(coro, String(resourcePath(kind)), "vultr brain list failed"_ctv,
+                                  "vultr brain list parse failed"_ctv, collect, listFailure) == false)
       {
+        for (Machine *candidate : candidates) delete candidate;
         continue;
       }
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc;
-      if (parser.parse(response.body.c_str(), response.body.size()).get(doc))
+      for (Machine *machine : candidates)
       {
-        continue;
-      }
-      auto arr = getMachineArray(doc, kind);
-      for (auto v : arr)
-      {
-        if (hasTag(v, "brain") == false)
-        {
-          continue;
-        }
-        Machine *machine = buildMachineFromVultr(v, kind);
-        if (machine == nullptr)
-        {
-          continue;
-        }
         (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
         if (machine->uuid == selfUUID)
         {
@@ -3281,6 +3295,17 @@ public:
       if (co_await fetchMachineDetail(coro, cloudID, kind, detail) == false)
       {
         continue;
+      }
+      if (clusterMembershipValue.empty() == false)
+      {
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc = {}, resource = {};
+        if (parser.parse(detail.c_str(), detail.size()).get(doc) || !extractResourceObject(doc, kind, resource) ||
+            !carriesClusterMembership(resource))
+        {
+          failure.assign("vultr machine is not a member of this cluster"_ctv);
+          co_return;
+        }
       }
       String url;
       url.snprintf<"https://api.vultr.com/v2/{}/reboot"_ctv>(String(resourcePath(kind)));
@@ -3366,6 +3391,17 @@ public:
       {
         failure.assign("vultr machine deletion received invalid machine detail"_ctv);
         co_return;
+      }
+      if (clusterMembershipValue.empty() == false)
+      {
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc = {}, resource = {};
+        if (parser.parse(detailResponse.c_str(), detailResponse.size()).get(doc) ||
+            !extractResourceObject(doc, kind, resource) || !carriesClusterMembership(resource))
+        {
+          failure.assign("vultr machine is not a member of this cluster"_ctv);
+          co_return;
+        }
       }
       if (!label.empty()) vmLabels.push_back(std::move(label));
       String url;

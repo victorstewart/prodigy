@@ -3519,6 +3519,70 @@ public:
     call.settle();
   }
 
+private:
+
+  // With a configured cluster identity every listing is narrowed to this
+  // cluster's membership tag; account-wide callers keep the app tag scope.
+  void appendClusterMembershipFilter(String& filters, uint32_t filterIndex, bool& first) const
+  {
+    if (clusterMembershipValue.empty())
+    {
+      return;
+    }
+    String name = {};
+    String value = {};
+    name.snprintf<"Filter.{itoa}.Name"_ctv>(filterIndex);
+    value.snprintf<"Filter.{itoa}.Value.1"_ctv>(filterIndex);
+    awsAppendQueryParam(filters, name, "tag:prodigy_cluster_uuid"_ctv, first);
+    awsAppendQueryParam(filters, value, clusterMembershipValue, first);
+  }
+
+  enum class ClusterMembership : uint8_t { member, foreign, absent };
+
+  // Proves a machine belongs to this cluster before a reboot or destroy acts
+  // on it. Without a configured identity every machine is accepted.
+  ProdigyHostTask<bool> resolveClusterMembership(CoroutineStack *coro, const String& cloudID,
+                                                 ClusterMembership& membership, String& failure)
+  {
+    membership = ClusterMembership::member;
+    if (clusterMembershipValue.empty())
+    {
+      co_return true;
+    }
+    bool first = true;
+    String filters = {};
+    awsAppendQueryParam(filters, "InstanceId.1"_ctv, cloudID, first);
+    Vector<String> blocks;
+    String code;
+    if (co_await describeInstances(coro, filters, blocks, failure, nullptr, &code) == false)
+    {
+      if (awsIsInstanceNotFoundCode(code))
+      {
+        failure.clear();
+        membership = ClusterMembership::absent;
+        co_return true;
+      }
+      co_return false;
+    }
+    if (blocks.empty())
+    {
+      membership = ClusterMembership::absent;
+      co_return true;
+    }
+    String instanceID, cluster;
+    if (blocks.size() != 1 || !awsExtractXMLValue(blocks[0], "instanceId", instanceID) || instanceID != cloudID)
+    {
+      failure.assign("aws machine membership lookup returned an unexpected instance"_ctv);
+      co_return false;
+    }
+    membership = awsExtractTagValue(blocks[0], "prodigy_cluster_uuid"_ctv, cluster) && cluster == clusterMembershipValue
+                     ? ClusterMembership::member
+                     : ClusterMembership::foreign;
+    co_return true;
+  }
+
+public:
+
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
   {
     (void)coro;
@@ -3537,6 +3601,7 @@ public:
     awsAppendQueryParam(filters, "Filter.2.Value.2"_ctv, "running"_ctv, first);
     awsAppendQueryParam(filters, "Filter.2.Value.3"_ctv, "stopping"_ctv, first);
     awsAppendQueryParam(filters, "Filter.2.Value.4"_ctv, "stopped"_ctv, first);
+    appendClusterMembershipFilter(filters, 3, first);
 
     Vector<String> instanceBlocks;
     AwsInstanceInventory inventory;
@@ -3559,6 +3624,7 @@ public:
     awsAppendQueryParam(filters, "Filter.1.Name"_ctv, "tag:brain"_ctv, first);
     awsAppendQueryParam(filters, "Filter.1.Value.1"_ctv, "true"_ctv, first);
     awsAppendQueryParam(filters, "Filter.1.Value.2"_ctv, "1"_ctv, first);
+    appendClusterMembershipFilter(filters, 2, first);
 
     Vector<String> instanceBlocks;
     co_await describeInstances(coro, filters, instanceBlocks, failure);
@@ -3598,6 +3664,18 @@ public:
       co_return;
     }
 
+    ClusterMembership membership = ClusterMembership::member;
+    if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
+    {
+      co_return;
+    }
+    if (membership != ClusterMembership::member)
+    {
+      if (membership == ClusterMembership::absent) failure.assign("aws machine not found"_ctv);
+      else failure.assign("aws machine is not a member of this cluster"_ctv);
+      co_return;
+    }
+
     bool first = true;
     String body = {};
     awsAppendQueryParam(body, "Action"_ctv, "RebootInstances"_ctv, first);
@@ -3626,6 +3704,7 @@ public:
     awsAppendQueryParam(filters, "Filter.3.Name"_ctv, "instance-state-name"_ctv, first);
     awsAppendQueryParam(filters, "Filter.3.Value.1"_ctv, "shutting-down"_ctv, first);
     awsAppendQueryParam(filters, "Filter.3.Value.2"_ctv, "terminated"_ctv, first);
+    appendClusterMembershipFilter(filters, 4, first);
 
     Vector<String> instanceBlocks;
     String failure;
@@ -3652,6 +3731,21 @@ public:
     if (cloudID.size() == 0)
     {
       failure.assign("aws machine cloudID required"_ctv);
+      co_return;
+    }
+
+    ClusterMembership membership = ClusterMembership::member;
+    if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
+    {
+      co_return;
+    }
+    if (membership == ClusterMembership::absent)
+    {
+      co_return;
+    }
+    if (membership == ClusterMembership::foreign)
+    {
+      failure.assign("aws machine is not a member of this cluster"_ctv);
       co_return;
     }
 

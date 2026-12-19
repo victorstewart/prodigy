@@ -574,12 +574,227 @@ static void testAwsDestroyNotFound(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- Cluster scoping
+
+static const char *awsEmptyInventory = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>";
+
+static String awsMembershipReply(const char *instanceID, const char *cluster)
+{
+  String body = {};
+  body.snprintf<"<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceState><name>running</name></instanceState><tagSet><item><key>app</key><value>prodigy</value></item><item><key>prodigy_cluster_uuid</key><value>{}</value></item></tagSet></item></instancesSet></item></reservationSet></DescribeInstancesResponse>"_ctv>(
+      String(instanceID), String(cluster));
+  return body;
+}
+
+static void testAwsClusterScoping(TestSuite& suite)
+{
+  {
+    ScriptedAws provider = {};
+    configureAws(provider);
+    provider.configureClusterIdentity(0x1234);
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, {}, machines, failure);
+    suite.expect(provider.bodies.size() == 1 && stringContains(provider.bodies[0], "prodigy_cluster_uuid") &&
+                     stringContains(provider.bodies[0], "0x1234"),
+                 "aws_inventory_filters_on_cluster_membership_tag");
+  }
+
+  {
+    ScriptedAws provider = {};
+    configureAws(provider);
+    provider.configureClusterIdentity(0x1234);
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack = {};
+    bool selfIsBrain = false;
+    bytell_hash_set<BrainView *> brains = {};
+    String failure = {};
+    provider.getBrains(&stack, 0, selfIsBrain, brains, failure);
+    suite.expect(provider.bodies.size() == 1 && stringContains(provider.bodies[0], "prodigy_cluster_uuid") &&
+                     stringContains(provider.bodies[0], "0x1234"),
+                 "aws_brain_discovery_filters_on_cluster_membership_tag");
+  }
+
+  {
+    ScriptedAws provider = {};
+    configureAws(provider);
+    provider.configureClusterIdentity(0x1234);
+    provider.script("DescribeInstances", awsMembershipReply("i-peer", "0x9999"));
+    provider.script("RebootInstances", "<RebootInstancesResponse><return>true</return></RebootInstancesResponse>"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.hardRebootMachine(&stack, "i-peer"_ctv, failure);
+    suite.expect(failure.empty() == false && provider.count("RebootInstances") == 0,
+                 "aws_reboot_refuses_peer_cluster_machine");
+  }
+
+  {
+    ScriptedAws provider = {};
+    configureAws(provider);
+    provider.configureClusterIdentity(0x1234);
+    provider.script("DescribeInstances", awsMembershipReply("i-peer", "0x9999"));
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, "i-peer"_ctv, failure);
+    suite.expect(failure.empty() == false && provider.count("TerminateInstances") == 0,
+                 "aws_destroy_refuses_peer_cluster_machine");
+  }
+
+  {
+    ScriptedAws provider = {};
+    configureAws(provider);
+    provider.configureClusterIdentity(0x1234);
+    provider.script("DescribeInstances", awsMembershipReply("i-own", "0x1234"));
+    provider.script("RebootInstances", "<RebootInstancesResponse><return>true</return></RebootInstancesResponse>"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.hardRebootMachine(&stack, "i-own"_ctv, failure);
+    suite.expect(failure.empty() && provider.count("RebootInstances") == 1,
+                 "aws_reboot_accepts_own_cluster_machine");
+  }
+}
+
+static void testVultrClusterScoping(TestSuite& suite)
+{
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    provider.configureClusterIdentity(0x1234);
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, {}, machines, failure);
+    http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":"","prev":""}}})json"_ctv);
+    http.ok(R"json({"instances":[{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","tags":["prodigy","prodigy-cluster-0x9999"]}],"meta":{"total":1,"links":{"next":"","prev":""}}})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && machines.empty() &&
+                     http.requests.size() == 2,
+                 "vultr_inventory_skips_peer_cluster_machine");
+    for (Machine *machine : machines) delete machine;
+    stack.reset();
+  }
+
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    provider.configureClusterIdentity(0x1234);
+    CoroutineStack stack = {};
+    bool selfIsBrain = false;
+    bytell_hash_set<BrainView *> brains = {};
+    String failure = {};
+    provider.getBrains(&stack, 0, selfIsBrain, brains, failure);
+    http.ok(R"json({"bare_metals":[]})json"_ctv);
+    http.ok(R"json({"instances":[{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","internal_ip":"10.0.0.9","tags":["prodigy","brain","prodigy-cluster-0x9999"]}]})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() == false && brains.empty() && http.requests.size() == 2,
+                 "vultr_brain_discovery_skips_peer_cluster_brain");
+    for (BrainView *brain : brains) delete brain;
+    stack.reset();
+  }
+
+  for (bool destroy : {false, true})
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    provider.configureClusterIdentity(0x1234);
+    CoroutineStack stack = {};
+    String failure = {};
+    if (destroy) provider.destroyMachine(&stack, "vm-peer"_ctv, failure);
+    else provider.hardRebootMachine(&stack, "vm-peer"_ctv, failure);
+    http.ok(R"json({"error":"not found"})json"_ctv, 404);
+    http.ok(R"json({"instance":{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","tags":["prodigy","prodigy-cluster-0x9999"]}})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
+                     http.count(MultiCurlClient::Method::post) == 0 &&
+                     http.count(MultiCurlClient::Method::delete_) == 0,
+                 destroy ? "vultr_destroy_refuses_peer_cluster_machine" : "vultr_reboot_refuses_peer_cluster_machine");
+    stack.reset();
+  }
+}
+
+static const char *azurePeerID = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-peer";
+
+static void testAzureClusterScoping(TestSuite& suite)
+{
+  {
+    ScriptedAzure provider = {};
+    configureAzure(provider);
+    provider.configureClusterIdentity(0x1234);
+    provider.script(azurePage({azureVM("vm-own", "0x1234"), azureVM("vm-peer", "0x9999")}));
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, {}, machines, failure);
+    bool onlyOwn = machines.size() == 1;
+    for (Machine *machine : machines) onlyOwn = onlyOwn && stringContains(machine->cloudID, "vm-own");
+    suite.expect(failure.empty() && onlyOwn, "azure_inventory_skips_peer_cluster_machine");
+    for (Machine *machine : machines) delete machine;
+  }
+
+  for (bool destroy : {false, true})
+  {
+    ScriptedAzure provider = {};
+    configureAzure(provider);
+    provider.configureClusterIdentity(0x1234);
+    provider.script(azureVM("vm-peer", "0x9999"));
+    provider.script({}, 202);
+    CoroutineStack stack = {};
+    String failure = {};
+    if (destroy) provider.destroyMachine(&stack, String(azurePeerID), failure);
+    else provider.hardRebootMachine(&stack, String(azurePeerID), failure);
+    suite.expect(failure.empty() == false && provider.count(MultiCurlClient::Method::post) == 0 &&
+                     provider.count(MultiCurlClient::Method::delete_) == 0,
+                 destroy ? "azure_destroy_refuses_peer_cluster_machine" : "azure_reboot_refuses_peer_cluster_machine");
+  }
+}
+
+static void testGcpClusterScoping(TestSuite& suite)
+{
+  {
+    Vector<String> ids = {};
+    String nextPageToken = {};
+    const String page = R"json({"items":[{"id":"1","status":"TERMINATED","scheduling":{"provisioningModel":"SPOT"},"labels":{"app":"prodigy","prodigy_cluster_uuid":"0x1234"}},{"id":"2","status":"TERMINATED","scheduling":{"provisioningModel":"SPOT"},"labels":{"app":"prodigy","prodigy_cluster_uuid":"0x9999"}}]})json"_ctv;
+    const bool parsed = GcpBrainIaaS::parseSpotTerminationPage(page, ids, nextPageToken,
+                                                               GcpBrainIaaS::spotCheckMaxDecommissionedIDs, "0x1234"_ctv);
+    suite.expect(parsed && ids.size() == 1 && ids[0] == "1"_ctv, "gcp_spot_check_reports_only_own_cluster");
+  }
+
+  for (bool destroy : {false, true})
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    GcpMachineLifecycleTransaction transaction(http.submission(), delay.submission(), "project"_ctv, "zone"_ctv,
+                                               "token"_ctv, MultiCurlClient::Clock::now() + std::chrono::minutes(1));
+    transaction.requireClusterLabel("0x1234"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    transaction.run(&stack,
+                    destroy ? GcpMachineLifecycleTransaction::Action::destroy : GcpMachineLifecycleTransaction::Action::reset,
+                    "123"_ctv, failure);
+    http.ok(R"json({"items":[{"id":"123","name":"peer"}]})json"_ctv);
+    http.ok(R"json({"id":"123"})json"_ctv);
+    http.ok(R"json({"labels":{"app":"prodigy","prodigy_cluster_uuid":"0x9999"}})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
+                     http.count(MultiCurlClient::Method::post) == 0 &&
+                     http.count(MultiCurlClient::Method::delete_) == 0,
+                 destroy ? "gcp_destroy_refuses_peer_cluster_machine" : "gcp_reset_refuses_peer_cluster_machine");
+    stack.reset();
+  }
+}
+
 int main(void)
 {
   TestSuite suite;
   testVultrPagination(suite);
   testAzurePagination(suite);
   testAwsDestroyNotFound(suite);
+  testAwsClusterScoping(suite);
+  testVultrClusterScoping(suite);
+  testAzureClusterScoping(suite);
+  testGcpClusterScoping(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }

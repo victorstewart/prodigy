@@ -3713,6 +3713,55 @@ private:
     co_return false;
   }
 
+  // With a configured cluster identity a VM belongs to this cluster only if
+  // its prodigy_cluster_uuid tag carries it; account-wide callers accept every
+  // app=prodigy VM.
+  bool carriesClusterMembership(simdjson::dom::element vm) const
+  {
+    if (clusterMembershipValue.empty())
+    {
+      return true;
+    }
+    std::string_view cluster = {};
+    return vm["tags"]["prodigy_cluster_uuid"].get(cluster) == simdjson::SUCCESS &&
+           cluster == std::string_view(reinterpret_cast<const char *>(clusterMembershipValue.data()), size_t(clusterMembershipValue.size()));
+  }
+
+  enum class ClusterMembership : uint8_t { member, foreign, absent };
+
+  // Proves a VM belongs to this cluster before a restart or delete acts on it.
+  ProdigyHostTask<bool> resolveClusterMembership(CoroutineStack *coro, const String& cloudID,
+                                                 ClusterMembership& membership, String& failure)
+  {
+    membership = ClusterMembership::member;
+    if (clusterMembershipValue.empty())
+    {
+      co_return true;
+    }
+    String url = {};
+    url.snprintf<"https://management.azure.com{}?api-version=2025-04-01"_ctv>(cloudID);
+    String response = {};
+    long httpCode = 0;
+    if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure, &httpCode) == false)
+    {
+      if (httpCode == 404)
+      {
+        failure.clear();
+        membership = ClusterMembership::absent;
+        co_return true;
+      }
+      co_return false;
+    }
+    simdjson::dom::parser parser;
+    simdjson::dom::element vm;
+    if (azureParseJSONDocument(response, parser, vm, &failure, "azure vm json parse failed"_ctv) == false)
+    {
+      co_return false;
+    }
+    membership = carriesClusterMembership(vm) ? ClusterMembership::member : ClusterMembership::foreign;
+    co_return true;
+  }
+
 public:
 
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
@@ -3743,7 +3792,7 @@ public:
         for (auto vm : values.get_array())
         {
           std::string_view appTag;
-          if (vm["tags"]["app"].get(appTag) || appTag != "prodigy")
+          if (vm["tags"]["app"].get(appTag) || appTag != "prodigy" || carriesClusterMembership(vm) == false)
           {
             continue;
           }
@@ -3807,6 +3856,18 @@ public:
       co_return;
     }
 
+    ClusterMembership membership = ClusterMembership::member;
+    if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
+    {
+      co_return;
+    }
+    if (membership != ClusterMembership::member)
+    {
+      if (membership == ClusterMembership::absent) failure.assign("azure machine not found"_ctv);
+      else failure.assign("azure machine is not a member of this cluster"_ctv);
+      co_return;
+    }
+
     String url = {};
     url.snprintf<"https://management.azure.com{}/restart?api-version=2025-04-01"_ctv>(cloudID);
     String response;
@@ -3833,6 +3894,21 @@ public:
     if (cloudID.size() == 0)
     {
       failure.assign("azure machine cloudID required"_ctv);
+      co_return;
+    }
+
+    ClusterMembership membership = ClusterMembership::member;
+    if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
+    {
+      co_return;
+    }
+    if (membership == ClusterMembership::absent)
+    {
+      co_return;
+    }
+    if (membership == ClusterMembership::foreign)
+    {
+      failure.assign("azure machine is not a member of this cluster"_ctv);
       co_return;
     }
 

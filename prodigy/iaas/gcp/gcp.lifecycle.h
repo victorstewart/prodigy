@@ -22,6 +22,7 @@ public:
 private:
 
   GcpComputeTransaction compute;
+  String requiredClusterLabel;
 
   static void appendPartial(const String& name, String& failure)
   {
@@ -83,6 +84,14 @@ public:
                 std::move(token),
                 deadline)
   {}
+
+  // When set, reset and destroy mutate only an instance whose
+  // prodigy_cluster_uuid label equals this value, so a cluster can never
+  // reboot or delete another cluster's machine by cloud ID.
+  void requireClusterLabel(const String& clusterLabel)
+  {
+    requiredClusterLabel.assign(clusterLabel);
+  }
 
   void run(CoroutineStack *coro, Action action, const String& cloudID, String& failure)
   {
@@ -155,6 +164,44 @@ public:
     {
       failure.assign("gcp machine lifecycle target identity changed before mutation"_ctv);
       co_return;
+    }
+    if (requiredClusterLabel.empty() == false)
+    {
+      MultiCurlClient::Result labelsResult;
+      bool labelsComplete = false;
+      if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+            compute.fetchInstance(coro, name, "labels"_ctv, labelsResult, labelsComplete, failure);
+          }))
+      {
+        co_await coro->suspendAtIndex(suspendIndex);
+      }
+      if (failure.empty() == false || labelsComplete == false)
+      {
+        if (failure.empty())
+        {
+          failure.assign("gcp machine lifecycle membership request failed"_ctv);
+        }
+        co_return;
+      }
+      if (labelsResult.statusCode == 404)
+      {
+        if (action == Action::reset)
+        {
+          failure.assign("gcp machine lifecycle target disappeared before reset"_ctv);
+        }
+        co_return;
+      }
+      simdjson::dom::parser parser;
+      simdjson::dom::element document;
+      String text = labelsResult.body;
+      String cluster;
+      if (parser.parse(text.c_str(), text.size()).get(document) ||
+          prodigyJSONString(document["labels"]["prodigy_cluster_uuid"], cluster) != simdjson::SUCCESS ||
+          cluster != requiredClusterLabel)
+      {
+        failure.assign("gcp machine is not a member of this cluster"_ctv);
+        co_return;
+      }
     }
 
     // Reset and delete target only the name whose immutable provider ID was revalidated above.

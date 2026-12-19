@@ -120,6 +120,7 @@ private:
   AsyncBootStatePersistence asyncBootStatePersistence = {};
   BootstrapBrainIaaS bootstrapDelegate;
   std::unique_ptr<BrainIaaS> providerDelegate;
+  uint128_t clusterUUID = 0;
   uint64_t inventoryGeneration = 0;
   bool inventoryRefreshDeclined = false;
 
@@ -155,6 +156,8 @@ private:
     if (providerDelegate)
     {
       providerDelegate->configureRuntimeEnvironment(runtimeEnvironment);
+      // A replacement provider must keep acting only on this cluster.
+      providerDelegate->configureClusterIdentity(clusterUUID);
     }
     advanceInventoryGeneration();
     providerReconfigurationPending = false;
@@ -292,7 +295,19 @@ public:
     if (!providerDelegate) advanceInventoryGeneration();
     bootstrapConfig = bootstrap;
     bootstrapDelegate = BootstrapBrainIaaS(bootstrapConfig);
+    bootstrapDelegate.configureClusterIdentity(clusterUUID);
     persistBootState();
+  }
+
+  void configureClusterIdentity(uint128_t requestedClusterUUID) override
+  {
+    clusterUUID = requestedClusterUUID;
+    BrainIaaS::configureClusterIdentity(clusterUUID);
+    bootstrapDelegate.configureClusterIdentity(clusterUUID);
+    if (providerDelegate)
+    {
+      providerDelegate->configureClusterIdentity(clusterUUID);
+    }
   }
 
   MachineInventoryBinding machineInventoryBinding() const override

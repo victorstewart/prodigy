@@ -1431,6 +1431,18 @@ private:
     return false;
   }
 
+  // Empty clusterLabel means account-wide tooling: every Prodigy instance matches.
+  static bool isClusterInstance(simdjson::dom::element inst, const String& clusterLabel)
+  {
+    if (clusterLabel.empty())
+    {
+      return true;
+    }
+    String cluster;
+    return prodigyJSONString(inst["labels"]["prodigy_cluster_uuid"], cluster) == simdjson::SUCCESS &&
+           cluster == clusterLabel;
+  }
+
   static bool isSpotInstance(simdjson::dom::element inst)
   {
     return deriveLifetimeFromInstance(inst) == MachineLifetime::spot;
@@ -1441,7 +1453,8 @@ public:
   static bool parseSpotTerminationPage(const String& response,
                                        Vector<String>& decommissionedIDs,
                                        String& nextPageToken,
-                                       size_t maximumDecommissionedIDs = spotCheckMaxDecommissionedIDs)
+                                       size_t maximumDecommissionedIDs = spotCheckMaxDecommissionedIDs,
+                                       const String& clusterLabel = String())
   {
     nextPageToken.clear();
     simdjson::dom::parser parser;
@@ -1457,7 +1470,8 @@ public:
     {
       for (auto instance : items.get_array())
       {
-        if (isProdigyInstance(instance) == false || isSpotInstance(instance) == false)
+        if (isProdigyInstance(instance) == false || isSpotInstance(instance) == false ||
+            isClusterInstance(instance, clusterLabel) == false)
         {
           continue;
         }
@@ -2415,7 +2429,10 @@ public:
     } activeInventory {inventoryOperations};
     Vector<std::unique_ptr<Machine>> pendingMachines = {};
     auto visit = [&](simdjson::dom::element instance) -> bool {
-      pendingMachines.emplace_back(buildMachineFromInstance(instance));
+      if (isClusterInstance(instance, clusterMembershipValue))
+      {
+        pendingMachines.emplace_back(buildMachineFromInstance(instance));
+      }
       return true;
     };
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
@@ -2456,7 +2473,7 @@ public:
     bool pendingSelfIsBrain = false;
     Vector<std::unique_ptr<BrainView>> pendingBrains = {};
     auto visit = [&](simdjson::dom::element instance) -> bool {
-      if (isBrainInstance(instance) == false)
+      if (isBrainInstance(instance) == false || isClusterInstance(instance, clusterMembershipValue) == false)
       {
         return true;
       }
@@ -2583,6 +2600,7 @@ public:
                                                zone,
                                                token,
                                                deadline);
+    transaction.requireClusterLabel(clusterMembershipValue);
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
           transaction.run(coro, action, targetCloudID, failure);
         }))
@@ -2815,7 +2833,11 @@ public:
       }
 
       String followingPageToken = {};
-      if (parseSpotTerminationPage(result.body, decommissionedIDs, followingPageToken) == false)
+      if (parseSpotTerminationPage(result.body,
+                                   decommissionedIDs,
+                                   followingPageToken,
+                                   spotCheckMaxDecommissionedIDs,
+                                   clusterMembershipValue) == false)
       {
         break;
       }
