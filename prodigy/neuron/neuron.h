@@ -11309,7 +11309,10 @@ public:
             // an accepted operator cancellation) for the full application
             // shutdown timeout.  Cancel the pending restart and retire the
             // already-stopped container through the normal destruction owner.
-            if (container->restartTimer != nullptr || container->pid <= 0)
+            // A fired restart timer whose control close is still in flight
+            // (restartAfterClose) is the same state: the failed process is
+            // gone and nothing can answer a stop frame.
+            if (container->restartTimer != nullptr || container->pid <= 0 || container->restartAfterClose)
             {
               if (container->restartTimer != nullptr)
               {
