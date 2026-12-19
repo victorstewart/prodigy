@@ -115,6 +115,21 @@ if (PRODIGY_SDK_ENABLE_TESTS)
       NAME prodigy_sdk_c_selftest
       COMMAND prodigy_sdk_c_selftest
    )
+   # The C io_uring reactor and its mesh example need Linux and liburing.
+   find_path(PRODIGY_SDK_C_LIBURING_INCLUDE_DIR liburing.h)
+   find_library(PRODIGY_SDK_C_LIBURING_LIBRARY uring)
+   if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND PRODIGY_SDK_C_LIBURING_INCLUDE_DIR AND PRODIGY_SDK_C_LIBURING_LIBRARY)
+      find_package(Threads REQUIRED)
+      add_executable(prodigy_sdk_c_io_uring_reactor_selftest c/prodigy_io_uring_reactor_selftest.c)
+      target_include_directories(prodigy_sdk_c_io_uring_reactor_selftest PRIVATE "${PRODIGY_SDK_C_LIBURING_INCLUDE_DIR}")
+      target_link_libraries(prodigy_sdk_c_io_uring_reactor_selftest PRIVATE Prodigy::SdkC "${PRODIGY_SDK_C_LIBURING_LIBRARY}" Threads::Threads)
+      target_compile_definitions(prodigy_sdk_c_io_uring_reactor_selftest PRIVATE PRODIGY_SDK_FIXTURES_DIR="${CMAKE_CURRENT_LIST_DIR}/fixtures")
+      add_test(NAME prodigy_sdk_c_io_uring_reactor_selftest COMMAND prodigy_sdk_c_io_uring_reactor_selftest)
+      set_tests_properties(prodigy_sdk_c_io_uring_reactor_selftest PROPERTIES TIMEOUT 60)
+      add_executable(prodigy_sdk_c_mesh_pingpong_example c/examples/mesh_pingpong.c c/prodigy_io_uring_reactor.c)
+      target_include_directories(prodigy_sdk_c_mesh_pingpong_example PRIVATE "${PRODIGY_SDK_C_LIBURING_INCLUDE_DIR}")
+      target_link_libraries(prodigy_sdk_c_mesh_pingpong_example PRIVATE Prodigy::SdkC "${PRODIGY_SDK_C_LIBURING_LIBRARY}")
+   endif()
 
    add_executable(
       prodigy_sdk_c_aegis_example_smoke

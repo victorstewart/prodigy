@@ -1,0 +1,271 @@
+/* Copyright 2026 Victor Stewart */
+/* SPDX-License-Identifier: Apache-2.0 */
+
+/* White-box checks of the C io_uring reactor: the reactor source is included
+ * so the test can see its slot tables. */
+#include "prodigy_io_uring_reactor.c"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <sys/un.h>
+
+#ifndef PRODIGY_SDK_FIXTURES_DIR
+#define PRODIGY_SDK_FIXTURES_DIR "prodigy/sdk/fixtures"
+#endif
+
+static void fail_message(const char *message)
+{
+  fprintf(stderr, "%s\n", message);
+  exit(1);
+}
+
+static void expect_true(int condition, const char *message)
+{
+  if (!condition)
+  {
+    fail_message(message);
+  }
+}
+
+static void write_all(int fd, const uint8_t *bytes, size_t size)
+{
+  size_t offset = 0;
+  while (offset < size)
+  {
+    ssize_t written = write(fd, bytes + offset, size - offset);
+    if (written <= 0)
+    {
+      fail_message("write failed");
+    }
+    offset += (size_t)written;
+  }
+}
+
+static void read_all(int fd, uint8_t *bytes, size_t size)
+{
+  size_t offset = 0;
+  while (offset < size)
+  {
+    ssize_t received = read(fd, bytes + offset, size - offset);
+    if (received <= 0)
+    {
+      fail_message("read failed");
+    }
+    offset += (size_t)received;
+  }
+}
+
+/* Reads one whole frame and checks its topic. */
+static void expect_frame(int fd, prodigy_container_topic topic, const char *message)
+{
+  uint8_t header[8];
+  uint8_t body[512];
+  uint32_t frame_size = 0;
+
+  read_all(fd, header, sizeof(header));
+  frame_size = (uint32_t)header[0] | ((uint32_t)header[1] << 8) | ((uint32_t)header[2] << 16) | ((uint32_t)header[3] << 24);
+  expect_true(header[7] == 8u && frame_size >= 8u && frame_size - 8u <= sizeof(body), message);
+  expect_true((uint16_t)(header[4] | ((uint16_t)header[5] << 8)) == (uint16_t)topic, message);
+  read_all(fd, body, frame_size - 8u);
+}
+
+static void append_frame(prodigy_bytes *stream, prodigy_container_topic topic)
+{
+  prodigy_bytes frame;
+  uint8_t *grown = NULL;
+
+  memset(&frame, 0, sizeof(frame));
+  expect_true(prodigy_build_message_frame(topic, NULL, 0, &frame) == PRODIGY_RESULT_OK, "build frame failed");
+  grown = (uint8_t *)realloc(stream->data, stream->size + frame.size);
+  expect_true(grown != NULL, "frame buffer growth failed");
+  memcpy(grown + stream->size, frame.data, frame.size);
+  stream->data = grown;
+  stream->size += frame.size;
+  prodigy_bytes_free(&frame);
+}
+
+static prodigy_neuron_hub *create_hub(int neuron_fd)
+{
+  /* The canonical startup fixture, through PRODIGY_PARAMS_FD. */
+  char path[1024];
+  char fd_text[32];
+  char *argv[] = {(char *)"prodigy_io_uring_reactor_selftest", NULL};
+  prodigy_neuron_hub_options options;
+  prodigy_neuron_hub *hub = NULL;
+  int fd = -1;
+
+  snprintf(path, sizeof(path), "%s/startup.container_parameters.full.bin", PRODIGY_SDK_FIXTURES_DIR);
+  fd = open(path, O_RDONLY | O_CLOEXEC);
+  expect_true(fd >= 0, "open startup fixture failed");
+  snprintf(fd_text, sizeof(fd_text), "%d", fd);
+  expect_true(setenv("PRODIGY_PARAMS_FD", fd_text, 1) == 0, "setenv failed");
+  memset(&options, 0, sizeof(options));
+  options.abi_version = PRODIGY_NEURON_HUB_ABI_VERSION;
+  options.argc = 1;
+  options.argv = argv;
+  options.neuron_fd_override = neuron_fd;
+  options.preserve_neuron_fd = 1;
+  hub = prodigy_neuron_hub_create(NULL, NULL, &options);
+  expect_true(hub != NULL, "hub creation failed");
+  expect_true(unsetenv("PRODIGY_PARAMS_FD") == 0, "unsetenv failed");
+  return hub;
+}
+
+/* More watches than the 64-entry ring holds are armed without an error, and
+ * completed watch slots are reused. */
+static void test_watch_slots(void)
+{
+  prodigy_io_uring_reactor *reactor = prodigy_io_uring_reactor_create();
+  prodigy_io_uring_reactor_event event;
+  int pipe_fds[2] = {-1, -1};
+  size_t round = 0;
+  size_t index = 0;
+  uint8_t byte = 1u;
+
+  expect_true(reactor != NULL, "reactor creation failed");
+  expect_true(pipe(pipe_fds) == 0, "pipe failed");
+  write_all(pipe_fds[1], &byte, 1u);
+  for (round = 0; round < 3u; round += 1u)
+  {
+    uint64_t seen = 0;
+    for (index = 0; index < 100u; index += 1u)
+    {
+      expect_true(
+          prodigy_io_uring_reactor_once_readable(reactor, pipe_fds[0], 1000u + index) == PRODIGY_RESULT_OK,
+          "arming a watch past the ring size failed");
+    }
+    for (index = 0; index < 100u; index += 1u)
+    {
+      expect_true(prodigy_io_uring_reactor_next(reactor, &event) == PRODIGY_RESULT_OK, "watch completion failed");
+      expect_true(event.kind == PRODIGY_IO_URING_REACTOR_EVENT_APP && event.app_event >= 1000u && event.app_event < 1100u, "unexpected watch event");
+      seen += event.app_event;
+    }
+    expect_true(seen == 100u * 1000u + 4950u, "a watch event was lost or repeated");
+    expect_true(reactor->watch_count == 100u, "completed watch slots were not reused");
+  }
+  prodigy_io_uring_reactor_destroy(reactor);
+  expect_true(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0, "pipe close failed");
+}
+
+typedef struct reactor_thread_state {
+  prodigy_io_uring_reactor *reactor;
+  int shutdown_events;
+  int closed_events;
+  prodigy_result result;
+} reactor_thread_state;
+
+static void *run_reactor(void *argument)
+{
+  reactor_thread_state *state = (reactor_thread_state *)argument;
+  prodigy_io_uring_reactor_event event;
+
+  while (1)
+  {
+    state->result = prodigy_io_uring_reactor_next(state->reactor, &event);
+    if (state->result != PRODIGY_RESULT_OK)
+    {
+      return NULL;
+    }
+    if (event.kind == PRODIGY_IO_URING_REACTOR_EVENT_NEURON && event.neuron_event == PRODIGY_IO_URING_NEURON_EVENT_SHUTDOWN)
+    {
+      state->shutdown_events += 1;
+    }
+    if (event.kind == PRODIGY_IO_URING_REACTOR_EVENT_NEURON && event.neuron_event == PRODIGY_IO_URING_NEURON_EVENT_CLOSED)
+    {
+      state->closed_events += 1;
+      return NULL;
+    }
+  }
+}
+
+/* Thousands of replies through a tiny socket buffer arrive whole and in
+ * order; a restarted Neuron is accepted on the listener and hears ready
+ * again; after stop the end of the stream is CLOSED. */
+static void test_neuron_stream(void)
+{
+  enum { ping_count = 4000 };
+  reactor_thread_state state;
+  prodigy_io_uring_neuron_handle handle;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_bytes stream;
+  struct sockaddr_un address;
+  char directory[] = "/tmp/prodigy-c-reactor-XXXXXX";
+  char fd_text[32];
+  pthread_t thread;
+  int sockets[2] = {-1, -1};
+  int listener = -1;
+  int neuron = -1;
+  int small = 1024;
+  size_t index = 0;
+
+  memset(&state, 0, sizeof(state));
+  memset(&stream, 0, sizeof(stream));
+  expect_true(mkdtemp(directory) != NULL, "mkdtemp failed");
+  memset(&address, 0, sizeof(address));
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "%s/neuron.sock", directory);
+  listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(listener >= 0 && bind(listener, (const struct sockaddr *)&address, sizeof(address)) == 0 && listen(listener, 4) == 0, "listener failed");
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+  expect_true(setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0, "SO_SNDBUF failed");
+  expect_true(setsockopt(sockets[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)) == 0, "SO_RCVBUF failed");
+
+  snprintf(fd_text, sizeof(fd_text), "%d", listener);
+  expect_true(setenv("PRODIGY_NEURON_LISTENER_FD", fd_text, 1) == 0, "listener setenv failed");
+  hub = create_hub(sockets[0]);
+  expect_true(unsetenv("PRODIGY_NEURON_LISTENER_FD") == 0, "listener unsetenv failed");
+
+  state.reactor = prodigy_io_uring_reactor_create();
+  expect_true(state.reactor != NULL, "reactor creation failed");
+  expect_true(prodigy_io_uring_reactor_attach_neuron(state.reactor, hub, 0u, &handle) == PRODIGY_RESULT_OK, "attach failed");
+  expect_true(prodigy_io_uring_neuron_ready(&handle) == PRODIGY_RESULT_OK, "ready failed");
+  expect_true(pthread_create(&thread, NULL, run_reactor, &state) == 0, "reactor thread failed");
+
+  expect_frame(sockets[1], PRODIGY_CONTAINER_TOPIC_HEALTHY, "ready not sent");
+
+  for (index = 0; index < ping_count; index += 1u)
+  {
+    append_frame(&stream, PRODIGY_CONTAINER_TOPIC_PING);
+  }
+  write_all(sockets[1], stream.data, stream.size);
+  prodigy_bytes_free(&stream);
+  /* Let the replies back up against the tiny buffers before reading. */
+  usleep(200000);
+  for (index = 0; index < ping_count; index += 1u)
+  {
+    expect_frame(sockets[1], PRODIGY_CONTAINER_TOPIC_PING, "ping reply lost, torn or reordered");
+  }
+
+  /* The Neuron restarts. */
+  expect_true(close(sockets[1]) == 0, "close neuron stream failed");
+  sockets[1] = -1;
+  neuron = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(neuron >= 0 && connect(neuron, (const struct sockaddr *)&address, sizeof(address)) == 0, "reconnect failed");
+  expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_HEALTHY, "ready not replayed on the new Neuron");
+
+  append_frame(&stream, PRODIGY_CONTAINER_TOPIC_PING);
+  append_frame(&stream, PRODIGY_CONTAINER_TOPIC_STOP);
+  append_frame(&stream, PRODIGY_CONTAINER_TOPIC_PING);
+  write_all(neuron, stream.data, stream.size);
+  prodigy_bytes_free(&stream);
+  expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_PING, "ping on the new Neuron unanswered");
+  expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_PING, "frame after stop unanswered");
+  expect_true(shutdown(neuron, SHUT_WR) == 0, "neuron shutdown failed");
+
+  expect_true(pthread_join(thread, NULL) == 0, "reactor thread join failed");
+  expect_true(state.result == PRODIGY_RESULT_OK, "reactor failed");
+  expect_true(state.shutdown_events == 1 && state.closed_events == 1, "unexpected neuron events");
+
+  prodigy_io_uring_reactor_destroy(state.reactor);
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(neuron) == 0 && close(sockets[0]) == 0 && close(listener) == 0, "close failed");
+  expect_true(unlink(address.sun_path) == 0 && rmdir(directory) == 0, "path cleanup failed");
+}
+
+int main(void)
+{
+  test_watch_slots();
+  test_neuron_stream();
+  puts("c io_uring reactor self-test passed");
+  return 0;
+}

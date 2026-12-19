@@ -30,6 +30,13 @@ typedef struct prodigy_io_uring_reactor_event {
   prodigy_io_uring_neuron_event neuron_event;
 } prodigy_io_uring_reactor_event;
 
+/* The reactor owns the Neuron stream of each attached hub. Frames go out
+ * whole and in order, one send in flight per stream. When the stream ends
+ * before `stop` and the hub has a listener (PRODIGY_NEURON_LISTENER_FD), the
+ * reactor accepts the restarted Neuron's connection, replays the latched
+ * ready frames on it and keeps going without an event;
+ * after `stop`, or without a listener, the end of the stream is reported as
+ * PRODIGY_IO_URING_NEURON_EVENT_CLOSED. */
 typedef struct prodigy_io_uring_reactor prodigy_io_uring_reactor;
 
 typedef struct prodigy_io_uring_neuron_handle {
@@ -66,6 +73,8 @@ prodigy_result prodigy_io_uring_reactor_next(
     prodigy_io_uring_reactor *reactor,
     prodigy_io_uring_reactor_event *event);
 
+/* Queues the ready frame (healthy with the resize declaration, then the
+ * latest resize answer). Once per handle; latched in the hub. */
 prodigy_result prodigy_io_uring_neuron_ready(
     prodigy_io_uring_neuron_handle *handle);
 
