@@ -775,6 +775,7 @@ add_executable(prodigy_machine_hardware_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/p
 add_executable(prodigy_machine_fragment_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_machine_fragment_unit.cpp)
 add_executable(prodigy_test_cluster_boot_json ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_test_cluster_boot_json.cpp)
 add_executable(prodigy_bundle_artifact_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bundle_artifact_unit.cpp)
+add_executable(prodigy_bundle_extraction_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bundle_extraction_unit.cpp)
 add_executable(prodigy_dns_registry_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dns_registry_unit.cpp)
 add_executable(prodigy_dns_resolver_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dns_resolver_unit.cpp)
 add_executable(prodigy_dns_provider_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dns_provider_unit.cpp ${PRODIGY_IAAS_AWS_SOURCE})
@@ -929,6 +930,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_machine_fragment_unit
    prodigy_test_cluster_boot_json
    prodigy_bundle_artifact_unit
+   prodigy_bundle_extraction_unit
    prodigy_dns_registry_unit
    prodigy_dns_resolver_unit
    prodigy_dns_provider_unit
@@ -1277,6 +1279,7 @@ target_compile_options(prodigy_machine_fragment_unit PUBLIC -O2)
 target_compile_options(prodigy_persistent_state_unit PUBLIC -O0 -fno-lto)
 target_compile_options(prodigy_test_cluster_boot_json PUBLIC -O2)
 target_compile_options(prodigy_bundle_artifact_unit PUBLIC -O2)
+target_compile_options(prodigy_bundle_extraction_unit PUBLIC -O2)
 target_compile_options(prodigy_remote_bootstrap_unit PUBLIC -O2)
 target_compile_options(prodigy_local_secret_files_unit PUBLIC -O2)
 target_compile_options(prodigy_private_state_unit PUBLIC -O2)
@@ -3100,6 +3103,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_bundle_artifact_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_bundle_artifact_unit
+   )
+
+   add_test(
+      NAME prodigy_bundle_extraction_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_bundle_extraction_unit
    )
 
    add_test(

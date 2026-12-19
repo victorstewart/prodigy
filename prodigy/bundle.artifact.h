@@ -1519,7 +1519,9 @@ static inline void prodigyBuildBundleExtractionCommand(const String& bundlePath,
   String targetBundleSHA256Path = {};
   prodigyResolveBundleSHA256Path(targetBundlePath, targetBundleSHA256Path);
 
-  command.assign("mkdir -p "_ctv);
+  // Run standalone by prepare, so a partial tar extraction must fail the
+  // command itself rather than yield the status of the final sync.
+  command.assign("set -eu; mkdir -p "_ctv);
   prodigyAppendShellSingleQuoted(command, targetRoot);
   command.append("; tar --zstd -xf "_ctv);
   prodigyAppendShellSingleQuoted(command, bundlePath);
