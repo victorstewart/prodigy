@@ -316,6 +316,25 @@ static void testVultrPagination(TestSuite& suite)
     stack.reset();
   }
 
+  // Brain discovery must report a page it could not read rather than size
+  // the cluster from the brains it happened to see.
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    CoroutineStack stack = {};
+    String failure = {};
+    bool selfIsBrain = false;
+    bytell_hash_set<BrainView *> brains = {};
+    provider.getBrains(&stack, 0, selfIsBrain, brains, failure);
+    http.complete(MultiCurlClient::Status::success, 500, R"json({"error":"internal"})json"_ctv);
+    for (uint32_t guard = 0; guard < 8 && stack.hasSuspendedCoroutines() && http.pending.size() > 0; ++guard)
+      http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false,
+                 "vultr_brain_discovery_reports_unreadable_page");
+    for (BrainView *brain : brains) delete brain;
+    stack.reset();
+  }
 }
 
 // ---------------------------------------------------------------- Azure

@@ -3375,8 +3375,11 @@ public:
       if (co_await visitListPages(coro, String(resourcePath(kind)), "vultr brain list failed"_ctv,
                                   "vultr brain list parse failed"_ctv, collect, listFailure) == false)
       {
+        // An unreadable page hides brains: the caller must not size the
+        // cluster from what was read so far.
         for (Machine *candidate : candidates) delete candidate;
-        continue;
+        failure = std::move(listFailure);
+        co_return;
       }
       for (Machine *machine : candidates)
       {
