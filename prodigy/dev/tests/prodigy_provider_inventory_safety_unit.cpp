@@ -1473,6 +1473,34 @@ static void testAzureTokenRefresh(TestSuite& suite)
     if (token == "Bearer tok-2"_ctv) refreshedPoll = true;
   suite.expect(pollTokens.size() >= 2 && refreshedPoll, "azure_vm_wait_refreshes_expiring_token");
   waitStack.reset();
+
+  // A static access token ARM rejects cannot be renewed: the wait must stop
+  // and say so instead of re-polling with it until the deadline.
+  {
+    ScriptedHttp staticHttp = {};
+    ScriptedDelay staticDelay = {};
+    AzureWaitProbe staticProvider = {};
+    configureAzure(staticProvider, &staticHttp, &staticDelay, R"json({"accessToken":"static-token"})json"_ctv);
+    uint32_t polls = 0;
+    auto refuse = [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+      if (stringContains(request.url, "/virtualMachines/vm-a"))
+      {
+        polls += 1;
+        return {401, R"json({"error":{"code":"InvalidAuthenticationToken","message":"rejected"}})json"_ctv};
+      }
+      std::fprintf(stderr, "unscripted azure request %s\n", String(request.url).c_str());
+      return {404, {}};
+    };
+    BrainIaaSProvisioningCall staticCall{0x1234, 7, 0};
+    CoroutineStack staticStack = {};
+    String staticFailure = {};
+    staticProvider.waitForOne(&staticStack, staticCall.progress, staticFailure);
+    serve(staticHttp, staticDelay, refuse, 40);
+    suite.expect(staticStack.hasSuspendedCoroutines() == false && polls == 1 &&
+                     stringContains(staticFailure, "401"),
+                 "azure_vm_wait_stops_when_static_token_is_rejected");
+    staticStack.reset();
+  }
 }
 
 // ---------------------------------------------------------------- Azure spot terminations

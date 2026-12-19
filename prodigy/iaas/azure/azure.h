@@ -2616,6 +2616,9 @@ protected:
                                                     providerServices.operationDeadline : localDeadline;
     AzureHttpTransport transport(providerServices.http, providerServices.delay, deadline);
     String tokenFailure = {};
+    // The token ARM last answered 401 for, until a refresh replaces it.
+    String rejectedBearerToken = {};
+    bool armRejectedToken = false;
     while (remaining > 0 && MultiCurlClient::Clock::now() < deadline)
     {
       // The AAD token can expire during a long wait. Polls build their own
@@ -2623,6 +2626,17 @@ protected:
       // round instead of polling with a token ARM will reject until timeout.
       tokenFailure.clear();
       const bool tokenReady = co_await ensureBearerToken(coro, tokenFailure);
+      if (tokenReady && rejectedBearerToken.size() > 0)
+      {
+        if (bearerToken == rejectedBearerToken)
+        {
+          // A static access token (or a refresh that hands back the same
+          // one) cannot recover: every later poll would be refused too.
+          failure.assign("azure vm provisioning poll unauthorized: ARM rejected the bearer token (401) and it could not be renewed"_ctv);
+          co_return false;
+        }
+        rejectedBearerToken.clear();
+      }
       for (uint32_t waveStart = 0; tokenReady && waveStart < pendingMachines.size();)
       {
         Vector<MultiCurlClient::Request> requests;
@@ -2678,6 +2692,8 @@ protected:
             if (result.status == MultiCurlClient::Status::success && result.statusCode == 401)
             {
               // ARM refused the token: force a refresh before the next round.
+              rejectedBearerToken = bearerToken;
+              armRejectedToken = true;
               bearerTokenExpiryMs = 0;
             }
             continue;
@@ -2750,6 +2766,10 @@ protected:
       {
         failure.append(": "_ctv);
         failure.append(tokenFailure);
+      }
+      else if (armRejectedToken)
+      {
+        failure.append(": ARM rejected the bearer token (401)"_ctv);
       }
       co_return false;
     }
