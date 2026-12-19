@@ -749,10 +749,10 @@ func (hub *NeuronHub) Close() error {
 	return err
 }
 
-// Run reads frames until the stream ends. When the Neuron connection is lost
-// before a stop frame and PRODIGY_NEURON_LISTENER_FD names a listener, it
-// re-attaches (see Reattach) and keeps reading; otherwise it returns the
-// error, io.EOF for a clean end of stream.
+// Run reads frames until it has handled a stop frame, then returns nil. When
+// the Neuron connection is lost before stop and PRODIGY_NEURON_LISTENER_FD
+// names a listener, it re-attaches (see Reattach) and keeps reading;
+// otherwise it returns the error, io.EOF for a clean end of stream.
 func (hub *NeuronHub) Run() error {
 	for {
 		err := hub.RunOnce()
@@ -761,6 +761,9 @@ func (hub *NeuronHub) Run() error {
 		}
 		if err != nil {
 			return err
+		}
+		if hub.ShutdownRequested() {
+			return nil
 		}
 	}
 }

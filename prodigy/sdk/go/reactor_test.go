@@ -327,3 +327,34 @@ func TestReactorEventsGoroutineStopsAtClose(t *testing.T) {
 		t.Fatalf("wait after close = %v, want EOF", err)
 	}
 }
+
+// Run returns nil once it has handled stop, while the Neuron still holds the
+// stream open.
+func TestRunReturnsAtStop(t *testing.T) {
+	t.Setenv("PRODIGY_NEURON_LISTENER_FD", "")
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+	defer syscall.Close(peer)
+	hub, err := NewNeuronHubFromParameters(DispatchBase{}, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	defer hub.Close()
+
+	done := make(chan error, 1)
+	go func() { done <- hub.Run() }()
+	if _, err := syscall.Write(peer, BuildMessageFrame(ContainerTopicStop, nil)); err != nil {
+		t.Fatalf("write stop: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run at stop = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("run kept reading after stop")
+	}
+}

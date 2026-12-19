@@ -117,7 +117,7 @@ func TestNeuronListenerFDFromEnvironment(t *testing.T) {
 
 // After a Neuron restart the old stream ends and the new Neuron connects to
 // the listener. Run must accept it, replay ready and runtimeReady, and keep
-// reading; after stop, the end of the stream ends Run.
+// reading; stop ends Run.
 func TestRunReattachesAfterNeuronRestart(t *testing.T) {
 	_, path := neuronListener(t)
 	container, peer := neuronSocketpair(t)
@@ -156,14 +156,13 @@ func TestRunReattachesAfterNeuronRestart(t *testing.T) {
 	if _, err := neuron.Write(BuildMessageFrame(ContainerTopicStop, nil)); err != nil {
 		t.Fatalf("write stop: %v", err)
 	}
-	_ = neuron.Close()
 	select {
 	case err := <-done:
-		if !errors.Is(err, io.EOF) {
-			t.Fatalf("run after stop = %v, want EOF", err)
+		if err != nil {
+			t.Fatalf("run at stop = %v, want nil", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("run did not end after stop and end of stream")
+		t.Fatal("run did not end at stop")
 	}
 }
 
