@@ -1946,35 +1946,47 @@ class AsyncioNeuron:
 
    async def _read_commands(self, commands: "asyncio.Queue[str]", sink: ReactorSink, writer: "asyncio.Task[None]") -> None:
       loop = asyncio.get_running_loop()
-      while True:
-         recv_task = asyncio.create_task(loop.sock_recv(self._socket, 4096))
-         command_task = asyncio.create_task(commands.get())
-         done, pending = await asyncio.wait(
-            {recv_task, command_task, writer},
-            return_when=asyncio.FIRST_COMPLETED,
-         )
-         for task in pending:
-            if task is not writer:
+      # One read and one command wait stay outstanding across iterations and
+      # are replaced only after they complete. Cancelling a pending sock_recv
+      # when a command wins the race can discard bytes it already read.
+      recv_task: asyncio.Task[bytes] | None = None
+      command_task: asyncio.Task[str] | None = None
+      try:
+         while True:
+            if recv_task is None:
+               recv_task = asyncio.create_task(loop.sock_recv(self._socket, 4096))
+            if command_task is None:
+               command_task = asyncio.create_task(commands.get())
+            done, _ = await asyncio.wait(
+               {recv_task, command_task, writer},
+               return_when=asyncio.FIRST_COMPLETED,
+            )
+            if writer in done:
+               # The writer only ends by raising.
+               writer.result()
+
+            if command_task in done:
+               command = command_task.result()
+               command_task = None
+               if command == "ready":
+                  self.hub.signal_ready()
+
+            if recv_task in done:
+               data = recv_task.result()
+               recv_task = None
+               if not data:
+                  await sink._neuron(NeuronEvent.CLOSED)
+                  return
+               for frame in self._decoder.feed(data):
+                  for outbound in self.hub.handle_frame(frame):
+                     self.hub.send_frame(outbound)
+               if self._shutdown_requested:
+                  await sink._neuron(NeuronEvent.SHUTDOWN)
+                  return
+      finally:
+         for task in (recv_task, command_task):
+            if task is not None:
                task.cancel()
-         if writer in done:
-            # The writer only ends by raising.
-            writer.result()
-
-         if recv_task in done:
-            data = recv_task.result()
-            if not data:
-               await sink._neuron(NeuronEvent.CLOSED)
-               return
-            for frame in self._decoder.feed(data):
-               for outbound in self.hub.handle_frame(frame):
-                  self.hub.send_frame(outbound)
-            if self._shutdown_requested:
-               await sink._neuron(NeuronEvent.SHUTDOWN)
-               return
-
-         if command_task in done:
-            if command_task.result() == "ready":
-               self.hub.signal_ready()
 
    def _attach(self, sink: ReactorSink) -> "AsyncioNeuronHandle":
       commands: asyncio.Queue[str] = asyncio.Queue()

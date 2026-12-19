@@ -873,6 +873,44 @@ async def test_reactor_writes_survive_backpressure(params: prodigy.ContainerPara
       neuron_b.close()
 
 
+# A command (ready) arriving while a read is pending must not cancel that
+# read: a cancelled sock_recv can drop bytes it already took off the socket.
+async def test_reactor_command_never_cancels_read(params: prodigy.ContainerParameters) -> None:
+   loop = asyncio.get_running_loop()
+   original_sock_recv = loop.sock_recv
+   cancelled_reads = 0
+
+   async def watched_sock_recv(sock: socket.socket, size: int) -> bytes:
+      nonlocal cancelled_reads
+      try:
+         return await original_sock_recv(sock, size)
+      except asyncio.CancelledError:
+         cancelled_reads += 1
+         raise
+
+   loop.sock_recv = watched_sock_recv  # type: ignore[method-assign]
+   reactor = prodigy.AsyncioReactor()
+   neuron_a, neuron_b = socket.socketpair()
+   try:
+      neuron_b.setblocking(False)
+      handle = reactor.attach_neuron(prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=neuron_a.detach()))
+      for _ in range(5):
+         await asyncio.sleep(0)
+      await handle.ready()
+      [healthy] = await _recv_frames(neuron_b, 1)
+      assert healthy.topic == prodigy.ContainerTopic.HEALTHY
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+      [pong] = await _recv_frames(neuron_b, 1)
+      assert pong.topic == prodigy.ContainerTopic.PING
+      assert cancelled_reads == 0, f"{cancelled_reads} pending Neuron reads were cancelled"
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      event = await reactor.next()
+      assert event.neuron == prodigy.NeuronEvent.SHUTDOWN
+   finally:
+      del loop.sock_recv
+      neuron_b.close()
+
+
 def resource_delta_frame(name: str) -> prodigy.MessageFrame:
    return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
 
@@ -1150,6 +1188,7 @@ def main() -> None:
    asyncio.run(test_reactor(params))
    asyncio.run(test_reactor_credentials_ack_after_apply(params))
    asyncio.run(test_reactor_writes_survive_backpressure(params))
+   asyncio.run(test_reactor_command_never_cancels_read(params))
    print("python prodigy-sdk tests passed")
 
 
