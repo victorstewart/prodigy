@@ -1278,9 +1278,65 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
   Ring::shuttingDown = false;
 }
 
+// An install that waited for the machine's install lock after its SSH
+// client gave up must not install.
+static void testRemoteBootstrapInstallLockGuards(TestSuite& suite)
+{
+  suite.expect(uint64_t(prodigyRemoteBootstrapInstallLockWaitSeconds) * 1000 * 2 <= prodigyRemoteBootstrapInstallTimeoutMs,
+               "install_lock_wait_ends_well_before_the_install_step_times_out");
+
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-install-lock-XXXXXX");
+  char *root = ::mkdtemp(scratchTemplate.data());
+  suite.expect(root != nullptr, "install_lock_scratch_created");
+  if (root == nullptr) return;
+  const std::string base(root);
+  auto writeInstall = [&](const char *name, const char *marker) -> bool {
+    String directory = {};
+    directory.assign(base.c_str());
+    String payload = {};
+    payload.assign((base + "/" + name + ".tar").c_str());
+    String command = {};
+    command.assign("set -eu; "_ctv);
+    prodigyAppendRemoteBootstrapInstallLock(directory, payload, command);
+    command.append("echo installed > "_ctv);
+    command.append((base + "/" + marker).c_str());
+    command.append("\n"_ctv);
+    const std::string path = base + "/" + name + ".sh";
+    FILE *file = ::fopen(path.c_str(), "w");
+    if (file == nullptr) return false;
+    const bool written = ::fwrite(command.data(), 1, command.size(), file) == command.size();
+    FILE *payloadFile = ::fopen((base + "/" + name + ".tar").c_str(), "w");
+    const bool staged = payloadFile != nullptr && ::fclose(payloadFile) == 0;
+    return ::fclose(file) == 0 && written && staged;
+  };
+  auto exists = [&](const char *name) {
+    struct stat info = {};
+    return ::stat((base + "/" + name).c_str(), &info) == 0;
+  };
+  suite.expect(writeInstall("abandoned", "abandoned.ran") && writeInstall("attended", "attended.ran"),
+               "install_lock_scripts_written");
+
+  // A holder keeps the lock 2 s.  The abandoned install's client (its
+  // parent shell) exits once the install has started waiting; the attended
+  // one's waits for it.
+  String scenario = {};
+  scenario.snprintf<"cd '{}' || exit 1; (exec 8>install.lock; flock 8; sleep 2) & sleep 0.3; "
+                    "sh -c 'bash ./abandoned.sh 2>abandoned.err & sleep 0.3; exit 0'; "
+                    "bash ./attended.sh 2>attended.err; echo $? > attended.rc; sleep 0.5"_ctv>(String(base.c_str()));
+  int status = -1;
+  suite.expect(runShellCommand(scenario, status) && status == 0, "install_lock_scenario_ran");
+  std::printf("install lock abandonedRan=%d abandonedPayload=%d attendedRan=%d attendedPayload=%d\n",
+              int(exists("abandoned.ran")), int(exists("abandoned.tar")), int(exists("attended.ran")), int(exists("attended.tar")));
+  suite.expect(exists("abandoned.ran") == false, "install_whose_client_is_gone_never_installs");
+  suite.expect(exists("attended.ran"), "install_whose_client_waits_installs_after_the_lock");
+  std::error_code ignored;
+  std::filesystem::remove_all(base, ignored);
+}
+
 int main(void)
 {
   TestSuite suite;
+  testRemoteBootstrapInstallLockGuards(suite);
 
   {
     int fd = 41;
@@ -2349,7 +2405,7 @@ int main(void)
     String removeOld = {};
     removeOld.assign("rm -rf "_ctv);
     prodigyAppendShellSingleQuoted(removeOld, singleSeedPlan.installPaths.installRootTemp);
-    const size_t lock = at("flock -w 900 8");
+    const size_t lock = at("flock -w " + std::to_string(prodigyRemoteBootstrapInstallLockWaitSeconds) + " 8");
     const size_t python = at("command -v python3");
     const size_t stop = at("systemctl stop prodigy");
     const size_t preflight = at("--container-storage prepare");

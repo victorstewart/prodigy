@@ -2427,9 +2427,33 @@ static inline bool prodigyRemoteBootstrapAbsolutePathCanonical(const String& pat
 // The root-owned 0700 directory remote bootstrap stages its payload in, and
 // holds its install lock in.
 static constexpr auto prodigyRemoteBootstrapStageDirectory = "/var/lib/prodigy/remote-bootstrap"_ctv;
+// The install step's SSH command timeout.
+static constexpr uint32_t prodigyRemoteBootstrapInstallTimeoutMs = 600'000;
 // How long an install waits for an earlier one on the machine to finish:
-// longer than an install's own 600 s timeout.
-static constexpr uint32_t prodigyRemoteBootstrapInstallLockWaitSeconds = 900;
+// well inside the install step's own timeout, so the client is still
+// waiting when the lock is taken.  An install that cannot get the lock in
+// time fails, and its client retries later.
+static constexpr uint32_t prodigyRemoteBootstrapInstallLockWaitSeconds = 120;
+
+// Appends the start of an install command: it takes the machine's install
+// lock in directory, waiting at most
+// prodigyRemoteBootstrapInstallLockWaitSeconds, and, once it holds the lock,
+// installs nothing if its SSH client is gone.  sshd does not signal a
+// command whose client disconnected, so a waiter whose client timed out or
+// dropped would otherwise run a stale install later, with nobody reading
+// its output.  The command's parent is its sshd session; when that exits,
+// the command is reparented.
+static inline void prodigyAppendRemoteBootstrapInstallLock(const String& directory, const String& payloadPath, String& command)
+{
+  (void)payloadPath;
+  command.append("prodigy_install_client=$PPID; command -v flock >/dev/null 2>&1 || { echo 'missing flock on remote host' >&2; exit 1; }; exec 8>"_ctv);
+  command.append(directory);
+  command.append("/install.lock; flock -w "_ctv);
+  String lockWaitSeconds = {};
+  lockWaitSeconds.assignItoa(uint64_t(prodigyRemoteBootstrapInstallLockWaitSeconds));
+  command.append(lockWaitSeconds);
+  command.append(" 8 || { echo 'another Prodigy install still runs on this machine' >&2; exit 1; }; read -r _ _ _ prodigy_install_parent _ < /proc/$$/stat; if [ \"$prodigy_install_parent\" != \"$prodigy_install_client\" ]; then echo 'install client is gone; not installing' >&2; exit 1; fi; "_ctv);
+}
 
 // The running Prodigy on a machine is identified by its systemd unit's
 // InvocationID, which changes on every start of the unit.
@@ -2742,13 +2766,11 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   // fixed install paths below. It waits for that install's lock instead.
   // Nothing is stopped or changed before the prerequisites are known.
   plan.installCommand.assign(plan.stageCommand);
-  plan.installCommand.append("; command -v flock >/dev/null 2>&1 || { echo 'missing flock on remote host' >&2; exit 1; }; exec 8>"_ctv);
-  plan.installCommand.append(prodigyRemoteBootstrapStageDirectory);
-  plan.installCommand.append("/install.lock; flock -w "_ctv);
-  String lockWaitSeconds = {};
-  lockWaitSeconds.assignItoa(uint64_t(prodigyRemoteBootstrapInstallLockWaitSeconds));
-  plan.installCommand.append(lockWaitSeconds);
-  plan.installCommand.append(" 8 || { echo 'another Prodigy install still runs on this machine' >&2; exit 1; }; find "_ctv);
+  plan.installCommand.append("; "_ctv);
+  String stageDirectory = {};
+  stageDirectory.assign(prodigyRemoteBootstrapStageDirectory);
+  prodigyAppendRemoteBootstrapInstallLock(stageDirectory, plan.remoteStagePayloadPath, plan.installCommand);
+  plan.installCommand.append("find "_ctv);
   plan.installCommand.append(prodigyRemoteBootstrapStageDirectory);
   plan.installCommand.append(" -maxdepth 1 -name 'payload.*.tar' -mmin +1440 -delete 2>/dev/null || true; "_ctv);
   // A package installation only, never a system upgrade (pacman -Syu).
@@ -3671,7 +3693,7 @@ public:
 
       suspendIndex = nextSuspendIndex();
       String installOutput = {};
-      runCommandStep("install", prepared.plan.installCommand, 600'000, &installOutput);
+      runCommandStep("install", prepared.plan.installCommand, prodigyRemoteBootstrapInstallTimeoutMs, &installOutput);
       if (suspendIndex < nextSuspendIndex())
       {
         co_await suspendAtIndex(suspendIndex);
@@ -4322,7 +4344,7 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPrep
   prodigyLogRemoteBootstrapStep("ok", "upload-stage-payload", prepared.plan, &uploadDetail);
 
   prodigyLogRemoteBootstrapStep("start", "install", prepared.plan, nullptr);
-  if (prodigyRunBlockingSSHCommand(session, fd, prepared.plan.installCommand, failure, 600'000) == false)
+  if (prodigyRunBlockingSSHCommand(session, fd, prepared.plan.installCommand, failure, prodigyRemoteBootstrapInstallTimeoutMs) == false)
   {
     return fail("install", session, fd);
   }
