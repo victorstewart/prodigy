@@ -1114,6 +1114,48 @@ static inline bool prodigyParseRemoteMachineResources(const String& output, Prod
   return true;
 }
 
+// Restores a blocking session on every exit of an SFTP transfer, which runs
+// the session non-blocking so that each wait is bounded by its deadline.
+class ProdigyNonBlockingSSHSessionScope {
+  LIBSSH2_SESSION *session = nullptr;
+
+public:
+
+  explicit ProdigyNonBlockingSSHSessionScope(LIBSSH2_SESSION *activeSession)
+      : session(activeSession)
+  {
+    if (session != nullptr) libssh2_session_set_blocking(session, 0);
+  }
+
+  ~ProdigyNonBlockingSSHSessionScope()
+  {
+    if (session != nullptr) libssh2_session_set_blocking(session, 1);
+  }
+
+  ProdigyNonBlockingSSHSessionScope(const ProdigyNonBlockingSSHSessionScope&) = delete;
+  ProdigyNonBlockingSSHSessionScope& operator=(const ProdigyNonBlockingSSHSessionScope&) = delete;
+};
+
+// Retries one non-blocking libssh2 SFTP operation until it stops returning
+// EAGAIN or the deadline passes. The deadline bounds the whole wait.
+template <typename Operation>
+static inline int prodigyAwaitSFTPOperation(LIBSSH2_SESSION *session, int fd, ProdigySSHDeadline deadline, Operation&& operation)
+{
+  while (true)
+  {
+    const int rc = operation();
+    if (rc != LIBSSH2_ERROR_EAGAIN) return rc;
+    int remainingMs = 0;
+    if (prodigySSHDeadlineRemaining(deadline, remainingMs) == false ||
+        prodigyWaitForBlockingSSHSessionIO(session, fd, remainingMs) == false)
+    {
+      return LIBSSH2_ERROR_TIMEOUT;
+    }
+  }
+}
+
+// timeoutMs bounds every wait of the upload: setting up the SFTP channel and
+// opening the file, each stretch without write progress, and the close.
 static inline bool prodigyUploadLocalFileToSSHSession(LIBSSH2_SESSION *session, int fd, const String& localPath, const String& remotePath, long permissions, String *failure = nullptr, int timeoutMs = 120'000)
 {
   String localPathText = {};
@@ -1128,7 +1170,14 @@ static inline bool prodigyUploadLocalFileToSSHSession(LIBSSH2_SESSION *session, 
     return false;
   }
 
-  LIBSSH2_SFTP *sftp = libssh2_sftp_init(session);
+  ProdigyNonBlockingSSHSessionScope nonBlocking(session);
+  ProdigySSHDeadline deadline = prodigySSHDeadlineAfter(timeoutMs);
+  LIBSSH2_SFTP *sftp = nullptr;
+  (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int {
+    sftp = libssh2_sftp_init(session);
+    if (sftp != nullptr) return 0;
+    return libssh2_session_last_errno(session) == LIBSSH2_ERROR_EAGAIN ? LIBSSH2_ERROR_EAGAIN : -1;
+  });
   if (sftp == nullptr)
   {
     std::fclose(localFile);
@@ -1139,12 +1188,22 @@ static inline bool prodigyUploadLocalFileToSSHSession(LIBSSH2_SESSION *session, 
     return false;
   }
 
+  auto shutdownSFTP = [&]() -> void {
+    // Bounded like the rest: a peer that never answers must not hold us.
+    (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_shutdown(sftp); });
+  };
+
   String remotePathText = {};
   remotePathText.assign(remotePath);
-  LIBSSH2_SFTP_HANDLE *handle = libssh2_sftp_open(sftp, remotePathText.c_str(), LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC, permissions);
+  LIBSSH2_SFTP_HANDLE *handle = nullptr;
+  (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int {
+    handle = libssh2_sftp_open(sftp, remotePathText.c_str(), LIBSSH2_FXF_WRITE | LIBSSH2_FXF_CREAT | LIBSSH2_FXF_TRUNC, permissions);
+    if (handle != nullptr) return 0;
+    return libssh2_session_last_errno(session) == LIBSSH2_ERROR_EAGAIN ? LIBSSH2_ERROR_EAGAIN : -1;
+  });
   if (handle == nullptr)
   {
-    libssh2_sftp_shutdown(sftp);
+    shutdownSFTP();
     std::fclose(localFile);
     if (failure)
     {
@@ -1158,7 +1217,7 @@ static inline bool prodigyUploadLocalFileToSSHSession(LIBSSH2_SESSION *session, 
   // Bundle upload dominates the per-machine post-SSH path, so keep each
   // libssh2 SFTP write large to reduce round trips on the hot path.
   char buffer[1_MB];
-  int64_t deadlineMs = Time::now<TimeResolution::ms>() + int64_t(timeoutMs);
+  deadline = prodigySSHDeadlineAfter(timeoutMs);
   while (success)
   {
     size_t readBytes = std::fread(buffer, 1, sizeof(buffer), localFile);
@@ -1173,8 +1232,8 @@ static inline bool prodigyUploadLocalFileToSSHSession(LIBSSH2_SESSION *session, 
       ssize_t result = libssh2_sftp_write(handle, buffer + written, readBytes - written);
       if (result == LIBSSH2_ERROR_EAGAIN)
       {
-        int64_t nowMs = Time::now<TimeResolution::ms>();
-        if (nowMs >= deadlineMs || prodigyWaitForBlockingSSHSessionIO(session, fd, int(deadlineMs - nowMs)) == false)
+        int remainingMs = 0;
+        if (prodigySSHDeadlineRemaining(deadline, remainingMs) == false || prodigyWaitForBlockingSSHSessionIO(session, fd, remainingMs) == false)
         {
           lastWriteResult = result;
           success = false;
@@ -1192,7 +1251,7 @@ static inline bool prodigyUploadLocalFileToSSHSession(LIBSSH2_SESSION *session, 
       }
 
       written += size_t(result);
-      deadlineMs = Time::now<TimeResolution::ms>() + int64_t(timeoutMs);
+      deadline = prodigySSHDeadlineAfter(timeoutMs);
     }
 
     if (readBytes < sizeof(buffer) && std::feof(localFile))
@@ -1204,8 +1263,15 @@ static inline bool prodigyUploadLocalFileToSSHSession(LIBSSH2_SESSION *session, 
   bool localReadError = (std::ferror(localFile) != 0);
   uint64_t sftpError = libssh2_sftp_last_error(sftp);
   int sessionError = libssh2_session_last_errno(session);
-  libssh2_sftp_close(handle);
-  libssh2_sftp_shutdown(sftp);
+  // The close reports whether the server accepted the last writes.
+  deadline = prodigySSHDeadlineAfter(timeoutMs);
+  const int closeResult = prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_close(handle); });
+  if (success && closeResult != 0)
+  {
+    success = false;
+    lastWriteResult = closeResult;
+  }
+  shutdownSFTP();
   std::fclose(localFile);
 
   if (success == false && failure)
@@ -1242,6 +1308,9 @@ static inline bool prodigyDownloadRemoteFileFromSSHSession(
     return false;
   }
 
+  // Non-blocking, so every step below returns EAGAIN rather than blocking
+  // past the deadline.
+  ProdigyNonBlockingSSHSessionScope nonBlocking(session);
   const ProdigySSHDeadline deadline = prodigySSHDeadlineAfter(timeoutMs);
   String remotePathText = {};
   remotePathText.assign(remotePath);
@@ -1293,7 +1362,7 @@ static inline bool prodigyDownloadRemoteFileFromSSHSession(
     }
     if (waitForRetry("lstat'ing") == false)
     {
-      (void)libssh2_sftp_shutdown(sftp);
+      (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_shutdown(sftp); });
       return false;
     }
   }
@@ -1332,7 +1401,7 @@ static inline bool prodigyDownloadRemoteFileFromSSHSession(
         failure->snprintf<"remote file {} has incomplete lstat attributes"_ctv>(remotePath);
       }
     }
-    (void)libssh2_sftp_shutdown(sftp);
+    (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_shutdown(sftp); });
     return false;
   }
 
@@ -1350,7 +1419,7 @@ static inline bool prodigyDownloadRemoteFileFromSSHSession(
       {
         failure->snprintf<"failed to open remote file {} sessionErr={itoa} sftpErr={itoa}"_ctv>(remotePath, int64_t(libssh2_session_last_errno(session)), uint64_t(libssh2_sftp_last_error(sftp)));
       }
-      (void)libssh2_sftp_shutdown(sftp);
+      (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_shutdown(sftp); });
       return false;
     }
   }
@@ -1366,8 +1435,8 @@ static inline bool prodigyDownloadRemoteFileFromSSHSession(
     }
     if (waitForRetry("fstat'ing") == false)
     {
-      (void)libssh2_sftp_close(handle);
-      (void)libssh2_sftp_shutdown(sftp);
+      (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_close(handle); });
+      (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_shutdown(sftp); });
       return false;
     }
   }
@@ -1389,8 +1458,8 @@ static inline bool prodigyDownloadRemoteFileFromSSHSession(
         failure->snprintf<"opened remote file {} changed type, permissions, or size after lstat"_ctv>(remotePath);
       }
     }
-    (void)libssh2_sftp_close(handle);
-    (void)libssh2_sftp_shutdown(sftp);
+    (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_close(handle); });
+    (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_shutdown(sftp); });
     return false;
   }
 
@@ -1401,8 +1470,8 @@ static inline bool prodigyDownloadRemoteFileFromSSHSession(
     {
       failure->snprintf<"failed to securely create local file {} errno={itoa}"_ctv>(localPath, int64_t(errno));
     }
-    (void)libssh2_sftp_close(handle);
-    (void)libssh2_sftp_shutdown(sftp);
+    (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_close(handle); });
+    (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_shutdown(sftp); });
     return false;
   }
 
@@ -1494,8 +1563,8 @@ static inline bool prodigyDownloadRemoteFileFromSSHSession(
     localWriteError = errno;
     success = false;
   }
-  (void)libssh2_sftp_close(handle);
-  (void)libssh2_sftp_shutdown(sftp);
+  (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_close(handle); });
+  (void)prodigyAwaitSFTPOperation(session, fd, deadline, [&]() -> int { return libssh2_sftp_shutdown(sftp); });
 
   if (success == false)
   {

@@ -740,7 +740,67 @@ static bool sshdFixtureDiesWithOwner(String& failure)
   return false;
 }
 
-static void testBlockingSSHCommandSignalFails(TestSuite& suite, const ScopedSSHD& sshd)
+// Every process below root, by parent PID from /proc.
+static std::vector<pid_t> descendantProcesses(pid_t root)
+{
+  std::vector<pid_t> found = {};
+  std::vector<std::pair<pid_t, pid_t>> parents = {};
+  std::error_code error = {};
+  for (const auto& entry : std::filesystem::directory_iterator("/proc", error))
+  {
+    const std::string name = entry.path().filename().string();
+    if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) continue;
+    FILE *file = std::fopen((entry.path() / "stat").c_str(), "r");
+    if (file == nullptr) continue;
+    char buffer[1024] = {};
+    const size_t got = std::fread(buffer, 1, sizeof(buffer) - 1, file);
+    std::fclose(file);
+    const char *close = std::strrchr(buffer, ')');
+    if (got == 0 || close == nullptr) continue;
+    char state = 0;
+    int parent = 0;
+    if (std::sscanf(close + 1, " %c %d", &state, &parent) == 2) parents.emplace_back(pid_t(std::atoi(name.c_str())), pid_t(parent));
+  }
+  std::vector<pid_t> frontier = {root};
+  while (!frontier.empty())
+  {
+    const pid_t current = frontier.back();
+    frontier.pop_back();
+    for (const auto& [pid, parent] : parents)
+    {
+      if (parent == current) { found.push_back(pid); frontier.push_back(pid); }
+    }
+  }
+  return found;
+}
+
+// Runs body in a child process and reports whether it exited 0 within
+// boundMs; a child still running then (an unbounded wait) is killed.
+static bool childSucceedsWithin(int boundMs, const std::function<int()>& body)
+{
+  const pid_t child = ::fork();
+  if (child == 0) ::_exit(body());
+  if (child < 0) return false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(boundMs);
+  int status = 0;
+  while (true)
+  {
+    const pid_t done = ::waitpid(child, &status, WNOHANG);
+    if (done == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    if (done < 0 && errno != EINTR) return false;
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+      (void)prodigyTestKill(child, SIGKILL);
+      (void)::waitpid(child, &status, 0);
+      return false;
+    }
+    ::usleep(20'000);
+  }
+}
+
+// A remote command a signal killed has failed, and SFTP transfers end at
+// their timeout when the server stops answering.
+static void testBlockingSSHFailuresAreBounded(TestSuite& suite, const ScopedSSHD& sshd)
 {
   auto connect = [&](LIBSSH2_SESSION *& session, int& fd) -> bool {
     String failure = {};
@@ -758,6 +818,46 @@ static void testBlockingSSHCommandSignalFails(TestSuite& suite, const ScopedSSHD
     suite.expect(connected && !ran && stringContains(failure, "signal"), "blocking_ssh_command_killed_by_signal_fails");
     prodigyCloseBlockingSSHSession(session, fd);
   }
+
+  // The server's session processes are stopped once the session is up: an
+  // SFTP transfer must give up at its timeout instead of waiting forever.
+  const pid_t listener = sshd.pid;
+  auto frozenTransfer = [&](bool upload) -> int {
+    LIBSSH2_SESSION *session = nullptr;
+    int fd = -1;
+    if (connect(session, fd) == false) return 2;
+    const std::vector<pid_t> serving = descendantProcesses(listener);
+    for (pid_t pid : serving) (void)prodigyTestKill(pid, SIGSTOP);
+    String failure = {};
+    String local = {};
+    local.snprintf<"{}/{}"_ctv>(sshd.root, String(upload ? "upload.source" : "download.target"));
+    String remote = {};
+    remote.snprintf<"{}/{}"_ctv>(sshd.root, String(upload ? "upload.target" : "download.source"));
+    const auto began = std::chrono::steady_clock::now();
+    const bool transferred = upload
+        ? prodigyUploadLocalFileToSSHSession(session, fd, local, remote, 0600, &failure, 1'500)
+        : prodigyDownloadRemoteFileFromSSHSession(session, fd, remote, local, 1'024, nullptr, &failure, 1'500);
+    const double tookMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+    for (pid_t pid : serving) (void)prodigyTestKill(pid, SIGCONT);
+    std::fprintf(stderr, "REMOTE_SFTP %s frozen=%zu transferred=%d tookMs=%.0f failure=%s\n", upload ? "upload" : "download",
+                 serving.size(), int(transferred), tookMs, failure.c_str());
+    prodigyCloseBlockingSSHSession(session, fd);
+    return (!serving.empty() && !transferred && tookMs < 5'000) ? 0 : 1;
+  };
+  {
+    String source = {};
+    source.snprintf<"{}/upload.source"_ctv>(sshd.root);
+    String remote = {};
+    remote.snprintf<"{}/download.source"_ctv>(sshd.root);
+    String payload = {};
+    payload.assign("payload"_ctv);
+    (void)writeFileWithMode(source, payload, 0600);
+    (void)writeFileWithMode(remote, payload, 0600);
+  }
+  suite.expect(childSucceedsWithin(20'000, [&] { return frozenTransfer(true); }), "blocking_sftp_upload_ends_at_its_timeout");
+  suite.expect(childSucceedsWithin(20'000, [&] { return frozenTransfer(false); }), "blocking_sftp_download_ends_at_its_timeout");
+  // Nothing a frozen child left stopped may stall the cases after this one.
+  for (pid_t pid : descendantProcesses(listener)) (void)prodigyTestKill(pid, SIGCONT);
 }
 
 // B2: stopping Prodigy on a machine whose bootstrap failed must not hold the
@@ -1312,7 +1412,7 @@ int main(void)
   ScopedSSHD sshd = {};
   suite.expect(sshd.ready(), "blocking_ssh_fixture_ready");
   if (sshd.ready()) testRemoteBootstrapStopRunsOnTheRing(suite, sshd);
-  if (sshd.ready()) testBlockingSSHCommandSignalFails(suite, sshd);
+  if (sshd.ready()) testBlockingSSHFailuresAreBounded(suite, sshd);
   if (sshd.ready() == false && sshd.failure.size() > 0)
   {
     basics_log("DETAIL: blocking_ssh_fixture_failure='%s'\n", sshd.failure.c_str());
