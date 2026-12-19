@@ -805,6 +805,67 @@ static prodigy_result prodigy_read_u128(prodigy_reader *reader, prodigy_u128 *va
   return prodigy_read_exact_bytes(reader, value->bytes, sizeof(value->bytes));
 }
 
+/* Nonzero when `data` is well-formed UTF-8 (RFC 3629: no overlong forms, no
+ * surrogates, nothing above U+10FFFF). */
+static int prodigy_utf8_valid(const uint8_t *data, size_t size)
+{
+  size_t index = 0;
+
+  while (index < size)
+  {
+    uint8_t lead = data[index];
+    size_t continuation = 0;
+    uint8_t low = 0x80u;
+    uint8_t high = 0xbfu;
+    size_t step = 0;
+
+    if (lead < 0x80u)
+    {
+      index += 1;
+      continue;
+    }
+    if (lead >= 0xc2u && lead <= 0xdfu)
+    {
+      continuation = 1;
+    }
+    else if (lead >= 0xe0u && lead <= 0xefu)
+    {
+      continuation = 2;
+      low = (lead == 0xe0u) ? 0xa0u : 0x80u;
+      high = (lead == 0xedu) ? 0x9fu : 0xbfu;
+    }
+    else if (lead >= 0xf0u && lead <= 0xf4u)
+    {
+      continuation = 3;
+      low = (lead == 0xf0u) ? 0x90u : 0x80u;
+      high = (lead == 0xf4u) ? 0x8fu : 0xbfu;
+    }
+    else
+    {
+      return 0;
+    }
+    if (size - index <= continuation)
+    {
+      return 0;
+    }
+    for (step = 1; step <= continuation; step += 1)
+    {
+      uint8_t byte = data[index + step];
+      uint8_t min = (step == 1) ? low : 0x80u;
+      uint8_t max = (step == 1) ? high : 0xbfu;
+      if (byte < min || byte > max)
+      {
+        return 0;
+      }
+    }
+    index += continuation + 1;
+  }
+  return 1;
+}
+
+/* A wire `string`: u32 length and that many bytes, which must be UTF-8. Every
+ * SDK rejects invalid bytes as a malformed payload instead of passing them
+ * through or replacing them. */
 static prodigy_result prodigy_read_owned_bytes(prodigy_reader *reader, prodigy_bytes *value)
 {
   uint32_t length = 0;
@@ -814,7 +875,7 @@ static prodigy_result prodigy_read_owned_bytes(prodigy_reader *reader, prodigy_b
     return result;
   }
 
-  if (prodigy_reader_remaining(reader) < length)
+  if (prodigy_reader_remaining(reader) < length || prodigy_utf8_valid(reader->cursor, (size_t)length) == 0)
   {
     return PRODIGY_RESULT_PROTOCOL;
   }
@@ -2381,6 +2442,7 @@ prodigy_result prodigy_decode_resource_delta_payload(
       prodigy_read_u16(&reader, &delta->reason_length) != PRODIGY_RESULT_OK ||
       delta->reason_length > PRODIGY_RESOURCE_DELTA_MAX_REASON_BYTES ||
       prodigy_read_exact_bytes(&reader, delta->reason, delta->reason_length) != PRODIGY_RESULT_OK ||
+      prodigy_utf8_valid(delta->reason, delta->reason_length) == 0 ||
       prodigy_reader_remaining(&reader) != 0u)
   {
     memset(delta, 0, sizeof(*delta));

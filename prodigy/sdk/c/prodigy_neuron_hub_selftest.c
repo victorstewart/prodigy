@@ -1888,6 +1888,49 @@ static void test_pairings(prodigy_neuron_hub *hub, callback_state *state)
   free(advertisement_frame);
 }
 
+/* Wire strings and resource-delta reasons must be UTF-8 (RFC 3629). */
+static void test_utf8_reasons(void)
+{
+  static const struct {
+    uint8_t bytes[4];
+    size_t size;
+    int valid;
+  } cases[] = {
+      {{'o', 'k'}, 2u, 1},
+      {{0xc3u, 0xa9u}, 2u, 1},             /* U+00E9 */
+      {{0xf0u, 0x9fu, 0x98u, 0x80u}, 4u, 1}, /* U+1F600 */
+      {{0xffu}, 1u, 0},
+      {{0xc0u, 0x80u}, 2u, 0},             /* overlong NUL */
+      {{0xe0u, 0x80u, 0xafu}, 3u, 0},      /* overlong '/' */
+      {{0xedu, 0xa0u, 0x80u}, 3u, 0},      /* surrogate U+D800 */
+      {{0xf4u, 0x90u, 0x80u, 0x80u}, 4u, 0}, /* above U+10FFFF */
+      {{0xe2u, 0x82u}, 2u, 0},             /* truncated */
+      {{0x80u}, 1u, 0},                    /* lone continuation */
+  };
+  size_t fixture_size = 0;
+  uint8_t *fixture = read_fixture_named("payload.resource_delta.rejected_relaunch_required.bin", &fixture_size);
+  prodigy_resource_delta delta;
+  size_t index = 0;
+
+  memset(&delta, 0, sizeof(delta));
+  expect_true(prodigy_decode_resource_delta_payload(fixture, fixture_size, &delta) == PRODIGY_RESULT_OK, "utf8 fixture decode failed");
+  free(fixture);
+  for (index = 0; index < sizeof(cases) / sizeof(cases[0]); index += 1u)
+  {
+    prodigy_resource_delta candidate = delta;
+    prodigy_resource_delta decoded;
+    prodigy_bytes encoded;
+    memset(&encoded, 0, sizeof(encoded));
+    memcpy(candidate.reason, cases[index].bytes, cases[index].size);
+    candidate.reason_length = (uint16_t)cases[index].size;
+    expect_true(prodigy_encode_resource_delta_payload(&candidate, &encoded) == PRODIGY_RESULT_OK, "utf8 reason encode failed");
+    expect_true(
+        (prodigy_decode_resource_delta_payload(encoded.data, encoded.size, &decoded) == PRODIGY_RESULT_OK) == cases[index].valid,
+        "resource delta reason UTF-8 check is wrong");
+    prodigy_bytes_free(&encoded);
+  }
+}
+
 int main(void)
 {
   static const uint8_t private6[16] = {0xfdu};
@@ -2316,6 +2359,7 @@ int main(void)
   test_collection_limits();
   test_application_name_rule();
   test_malformed_fixtures();
+  test_utf8_reasons();
   test_frame_size_limit();
   test_single_holder();
 
