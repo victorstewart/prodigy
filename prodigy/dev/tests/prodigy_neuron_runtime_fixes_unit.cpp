@@ -215,6 +215,20 @@ public:
   }
   void detachBrain(void) { delete std::exchange(brain, nullptr); }
 
+  // Delivers one received header that declares a frame of claimedBytes.
+  void receiveContainerHeader(Container *container, uint32_t claimedBytes)
+  {
+    uint8_t header[16] = {};
+    const uint16_t topic = uint16_t(ContainerTopic::statistics);
+    memcpy(header, &claimedBytes, sizeof(claimedBytes));
+    memcpy(header + 4, &topic, sizeof(topic));
+    header[7] = 8; // headerSize
+    container->rBuffer.reserve(sizeof(header));
+    memcpy(container->rBuffer.pTail(), header, sizeof(header));
+    container->pendingRecv = true;
+    recvHandler(container, int(sizeof(header)), [](Message *) -> void {});
+  }
+
   void deferPairing(uint128_t uuid, const String& payload) { deferStartupPairing(uuid, true, payload); }
 
   uint32_t queuedAdvertisementPairings(uint128_t uuid) const
@@ -517,6 +531,19 @@ static void testHardwareFailureReportCarriesPayload(TestSuite& suite)
   neuron.detachBrain();
 }
 
+// A container frame larger than any container topic allows is refused when
+// its header arrives, before Neuron reserves memory for it.
+static void testOversizedContainerFrameIsRefused(TestSuite& suite)
+{
+  RetainedRestoreNeuron neuron = {};
+  Container container = {};
+  container.plan.uuid = uint128_t(68);
+  constexpr uint32_t claimed = 200u * 1024u * 1024u;
+  neuron.receiveContainerHeader(&container, claimed);
+  suite.expect(container.rBuffer.reservedBytes() < claimed && container.rBuffer.outstandingBytes() == 0,
+               "an oversized container frame is refused before it is buffered");
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -530,6 +557,7 @@ int main()
   testStoppingContainerIngressStaysWithdrawn(suite);
   testStartupPairingQueueHoldsEveryHeldPairing(suite);
   testHardwareFailureReportCarriesPayload(suite);
+  testOversizedContainerFrameIsRefused(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

@@ -11768,6 +11768,11 @@ public:
 
       bool parseFailed = false;
       bool artifactFailed = false;
+      // A container's frames are bounded by its own validator, not by
+      // Brain's control-frame limit; never reserve more for one.
+      constexpr uint32_t maxFrameBytes = std::is_same_v<T, Container>
+          ? ProdigyIngressValidation::maxContainerControlFrameBytes
+          : ProdigyWire::maxControlFrameBytes;
       stream->template extractMessages<Message>([&](Message *message, bool& stop) -> void {
         if constexpr (std::is_same_v<T, NeuronBrainControlStream>)
         {
@@ -11829,7 +11834,7 @@ public:
           }
         }
       },
-                                                true, UINT32_MAX, 16, ProdigyWire::maxControlFrameBytes, parseFailed);
+                                                true, UINT32_MAX, 16, maxFrameBytes, parseFailed);
       if (parseFailed || artifactFailed)
       {
         if constexpr (std::is_same_v<T, Container>)

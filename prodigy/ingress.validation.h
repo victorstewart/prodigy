@@ -16,6 +16,10 @@ constexpr inline uint32_t ProdigyStatefulControlEnvelopeMaximumBytes = 16384;
 namespace ProdigyIngressValidation {
 constexpr static uint32_t maxMetricPairsPerFrame = 1024;
 constexpr static uint32_t maxContainerMessagePayloadBytes = 1U << 20;
+// No container topic's payload exceeds maxContainerMessagePayloadBytes; the
+// header and alignment padding add far less than a page. Neuron refuses a
+// larger declared container frame before buffering it.
+constexpr static uint32_t maxContainerControlFrameBytes = maxContainerMessagePayloadBytes + 4096u;
 constexpr static uint32_t applicationIDEnrollmentMaximumBytes = 16U << 20;
 
 template <typename T>
