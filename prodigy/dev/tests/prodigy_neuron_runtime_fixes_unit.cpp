@@ -206,6 +206,15 @@ public:
     admitLocalIngress(container);
   }
 
+  void attachIdleBrain(void) { brain = new NeuronBrainControlStream(); }
+  String brainOutput(void) const
+  {
+    String sent = {};
+    if (brain) sent.assign(brain->wBuffer.data(), brain->wBuffer.size());
+    return sent;
+  }
+  void detachBrain(void) { delete std::exchange(brain, nullptr); }
+
   void deferPairing(uint128_t uuid, const String& payload) { deferStartupPairing(uuid, true, payload); }
 
   uint32_t queuedAdvertisementPairings(uint128_t uuid) const
@@ -493,6 +502,21 @@ static void testStartupPairingQueueHoldsEveryHeldPairing(TestSuite& suite)
                "every deferred startup pairing stays queued");
 }
 
+// Brain accepts a hardwareFailure frame only with its report payload.
+static void testHardwareFailureReportCarriesPayload(TestSuite& suite)
+{
+  RetainedRestoreNeuron neuron = {};
+  neuron.attachIdleBrain();
+  neuron.hardwareFailureOccured();
+  const String sent = neuron.brainOutput();
+  Message *message = reinterpret_cast<Message *>(const_cast<uint8_t *>(sent.data()));
+  const bool framed = sent.size() >= sizeof(Message) && message->topic == uint16_t(NeuronTopic::hardwareFailure);
+  suite.expect(framed && ProdigyIngressValidation::validateNeuronPayloadForBrain(
+                             message->topic, message->args, message->terminal()),
+               "the hardware failure frame passes Brain's validator");
+  neuron.detachBrain();
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -505,6 +529,7 @@ int main()
   testZeroStorageResizeReachesCPUAndMemory(suite);
   testStoppingContainerIngressStaysWithdrawn(suite);
   testStartupPairingQueueHoldsEveryHeldPairing(suite);
+  testHardwareFailureReportCarriesPayload(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

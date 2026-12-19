@@ -6503,7 +6503,9 @@ public:
       String report;
       Filesystem::openReadAtClose(-1, "/run/hardwarefailure.txt"_ctv, report);
 
-      Message::construct(brain->wBuffer, NeuronTopic::hardwareFailure);
+      // Brain's validator and handler require the report{4} payload; a bare
+      // frame is rejected and the failure is never recorded.
+      Message::construct(brain->wBuffer, NeuronTopic::hardwareFailure, report);
       if (streamIsActive(brain))
       {
         Ring::queueSend(brain);
