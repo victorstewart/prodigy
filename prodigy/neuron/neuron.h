@@ -4893,6 +4893,16 @@ protected:
           prepared.targetObjectSHA256, journal.receipt, &failure)) return false;
       if (!journal.persist(path, failure))
       {
+        // A persist can fail after its rename, on the directory fsync, and
+        // leave a journal naming these pins. Release them only once no
+        // journal can survive to name them; otherwise recovery needs them.
+        String withdrawFailure = {};
+        if (!ContainerStore::removeRuntimeFile(path, &withdrawFailure))
+        {
+          basics_log("primary balancer handoff journal not withdrawn; keeping its pins reason=%s\n",
+                     withdrawFailure.c_str());
+          return false;
+        }
         journal.receipt.phase = Phase::rolledBack;
         (void)switchboard->releasePrimaryBalancerHandoff(journal.receipt);
         return false;
