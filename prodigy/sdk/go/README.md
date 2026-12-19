@@ -19,9 +19,15 @@ Pairings and identity:
 - The optional `SingleHolderDispatch.SingleHolder(hub, role, shardGroup, generation, isHolder)` reports single-holder status; `NeuronHub.SingleHolderState(role, shardGroup)` returns the latest.
 - Decoders reject malformed or truncated pairing, single-holder and retirement frames with an error.
 
+Neuron restarts:
+
+- `NewNeuronHub` reads `PRODIGY_NEURON_LISTENER_FD`, the listening unix socket a restarted Neuron connects to. Unset or empty means no re-attach; a set value that is not a listening `AF_UNIX` stream socket fails hub creation. `NeuronListenerFDFromEnvironment()` exposes the same check for borrowed transports.
+- `SignalReady` and `SignalRuntimeReady` latch. When the stream ends (EOF, reset or broken pipe) before a `stop` frame, `Run` and the `Reactor` reader call `Reattach()`: it accepts the next connection on the listener, drops any partially read frame, writes the ready frames (with the latest pending resize answer) if ready was signalled, then `runtimeReady` if it was signalled, and reading continues. Callers driving `RunOnce` themselves call `Reattach()` when it returns an end-of-stream error. While the Neuron is gone, sends are dropped rather than failed.
+- After `stop`, the reader keeps reading until the end of the stream; the reactor reports `NeuronEventShutdown` once, then `NeuronEventClosed`.
+
 For ergonomic goroutine-based integration, the module now also includes:
 
-- `Reactor[T]` for generic app/neuron event multiplexing
+- `Reactor[T]` for generic app/neuron event multiplexing; its queue is unbounded, so `Emit` and the Neuron reader never wait for the consumer
 - `Reactor.Sink()` for feeding app events back into the same reactor from pairing callbacks or other goroutines
 - `AttachNeuron(...)` for treating an initialized `NeuronHub` as one reactor source; its handle's `RuntimeReady(ctx)` / `SignalRuntimeReady()` sends `runtimeReady` once (the Brain pairs the container only after it: an advertiser calls it after binding its listener, a subscriber before waiting for its first pairing), and `Ready(ctx)` / `SignalReady()` sends `healthy` once the application can serve
 - `SubscriptionPairing.Target()` and `AdvertisementPairing.PeerAddr()` for turning pairing payloads into `netip` addresses

@@ -184,6 +184,9 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		// A restarted Neuron is re-attached inside the reactor, so a Neuron
+		// event here means stop (NeuronEventShutdown) or the end of the
+		// stream after it.
 		if event.Neuron != nil {
 			return nil
 		}

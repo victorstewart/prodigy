@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"os"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf8"
 )
@@ -526,7 +529,8 @@ type NeuronHub struct {
 	Dispatch                  Dispatch
 	Parameters                ContainerParameters
 	autoCredentialsRefreshAck bool
-	shutdownRequested         bool
+	shutdownRequested         atomic.Bool
+	closed                    atomic.Bool
 	singleHolderStates        map[singleHolderKey]SingleHolderState
 	// Set by DeclareResizeAdoption; zero declares that this container does
 	// not answer resizes.
@@ -536,6 +540,15 @@ type NeuronHub struct {
 	// an adoption finished while disconnected is still heard.
 	pendingResourceDelta      *ResourceDelta
 	pendingResourceDeltaReply []byte
+	// connection guards FD, file and the two latches: the reader re-attaches
+	// while other goroutines send.
+	connection sync.Mutex
+	// The listening socket a restarted Neuron connects to, from
+	// PRODIGY_NEURON_LISTENER_FD, valid only when hasListener is set.
+	listenerFD          int
+	hasListener         bool
+	readyLatched        bool
+	runtimeReadyLatched bool
 }
 
 type singleHolderKey struct {
@@ -591,17 +604,50 @@ func NewNeuronHubFromParameters(dispatch Dispatch, params ContainerParameters) (
 		return nil, fmt.Errorf("prodigy: set blocking on neuron fd %d: %w", params.NeuronFD, err)
 	}
 
+	listenerFD, err := NeuronListenerFDFromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+
 	file := os.NewFile(uintptr(params.NeuronFD), "prodigy-neuron")
 	if file == nil {
 		return nil, fmt.Errorf("prodigy: failed to wrap neuron fd %d", params.NeuronFD)
 	}
 
 	return &NeuronHub{
-		FD:         int(params.NeuronFD),
-		file:       file,
-		Dispatch:   dispatch,
-		Parameters: params,
+		FD:          int(params.NeuronFD),
+		file:        file,
+		listenerFD:  listenerFD,
+		hasListener: listenerFD >= 0,
+		Dispatch:    dispatch,
+		Parameters:  params,
 	}, nil
+}
+
+// ErrNoNeuronListener reports a re-attach without PRODIGY_NEURON_LISTENER_FD.
+var ErrNoNeuronListener = errors.New("prodigy: no neuron listener to re-attach on")
+
+// NeuronListenerFDFromEnvironment returns the listening socket a restarted
+// Neuron connects to, named by PRODIGY_NEURON_LISTENER_FD, or -1 when the
+// variable is unset or empty. A set value must be decimal digits naming an
+// open, listening AF_UNIX stream socket; anything else is an error, as the
+// native hub refuses to start without a valid listener.
+func NeuronListenerFDFromEnvironment() (int, error) {
+	text := os.Getenv("PRODIGY_NEURON_LISTENER_FD")
+	if text == "" {
+		return -1, nil
+	}
+	fd := 0
+	for _, digit := range []byte(text) {
+		if digit < '0' || digit > '9' || fd > (math.MaxInt32-int(digit-'0'))/10 {
+			return -1, fmt.Errorf("prodigy: invalid PRODIGY_NEURON_LISTENER_FD %q", text)
+		}
+		fd = fd*10 + int(digit-'0')
+	}
+	if !validNeuronListenerFD(fd) {
+		return -1, fmt.Errorf("prodigy: PRODIGY_NEURON_LISTENER_FD %d is not a listening unix stream socket", fd)
+	}
+	return fd, nil
 }
 
 func NewEventLoopNeuronHubFromParameters(dispatch Dispatch, params ContainerParameters) (*NeuronHub, error) {
@@ -676,11 +722,17 @@ func (hub *NeuronHub) ShutdownRequested() bool {
 		return false
 	}
 
-	return hub.shutdownRequested
+	return hub.shutdownRequested.Load()
 }
 
 func (hub *NeuronHub) Close() error {
-	if hub == nil || hub.file == nil {
+	if hub == nil {
+		return nil
+	}
+	hub.closed.Store(true)
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	if hub.file == nil {
 		return nil
 	}
 
@@ -689,20 +741,38 @@ func (hub *NeuronHub) Close() error {
 	return err
 }
 
+// Run reads frames until the stream ends. When the Neuron connection is lost
+// before a stop frame and PRODIGY_NEURON_LISTENER_FD names a listener, it
+// re-attaches (see Reattach) and keeps reading; otherwise it returns the
+// error, io.EOF for a clean end of stream.
 func (hub *NeuronHub) Run() error {
 	for {
-		if err := hub.RunOnce(); err != nil {
+		err := hub.RunOnce()
+		for err != nil && hub.canReattachAfter(err) {
+			err = hub.Reattach()
+		}
+		if err != nil {
 			return err
 		}
 	}
 }
 
+func (hub *NeuronHub) currentFile() *os.File {
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	return hub.file
+}
+
 func (hub *NeuronHub) RunOnce() error {
-	if hub == nil || hub.file == nil {
+	if hub == nil {
+		return errors.New("prodigy: hub is not initialized")
+	}
+	file := hub.currentFile()
+	if file == nil {
 		return errors.New("prodigy: hub is not initialized")
 	}
 
-	frame, err := ReadMessageFrame(hub.file)
+	frame, err := ReadMessageFrame(file)
 	if err != nil {
 		return err
 	}
@@ -737,7 +807,7 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		ContainerTopicConditionalHandoff:
 		return outbound, nil
 	case ContainerTopicStop:
-		hub.shutdownRequested = true
+		hub.shutdownRequested.Store(true)
 		hub.Dispatch.BeginShutdown(hub)
 		return outbound, nil
 	case ContainerTopicAdvertisementPairing:
@@ -881,21 +951,104 @@ func (hub *NeuronHub) ReadyFrames() ([]MessageFrame, error) {
 	return frames, nil
 }
 
+// SignalReady latches readiness, so every Neuron connection re-attached later
+// receives the ready frames again, then sends them.
 func (hub *NeuronHub) SignalReady() error {
 	frames, err := hub.ReadyFrames()
 	if err != nil {
 		return err
 	}
-	for _, frame := range frames {
-		if err := hub.sendFrame(frame.Topic, frame.Payload); err != nil {
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	hub.readyLatched = true
+	return hub.writeFramesLocked(frames)
+}
+
+// SignalRuntimeReady latches runtime readiness, so every Neuron connection
+// re-attached later receives runtimeReady again, then sends it.
+func (hub *NeuronHub) SignalRuntimeReady() error {
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	hub.runtimeReadyLatched = true
+	return hub.writeFramesLocked([]MessageFrame{{Topic: ContainerTopicRuntimeReady}})
+}
+
+// NeuronListenerFD returns the listener from PRODIGY_NEURON_LISTENER_FD, or -1.
+func (hub *NeuronHub) NeuronListenerFD() int {
+	if hub == nil || !hub.hasListener {
+		return -1
+	}
+	return hub.listenerFD
+}
+
+// isNeuronConnectionLoss reports an end of the Neuron stream: EOF, a reset
+// or broken connection, or a stream already closed by a re-attach.
+func isNeuronConnectionLoss(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ENOTCONN) || errors.Is(err, os.ErrClosed)
+}
+
+func (hub *NeuronHub) canReattachAfter(err error) bool {
+	return hub.hasListener && !hub.shutdownRequested.Load() && !hub.closed.Load() && isNeuronConnectionLoss(err)
+}
+
+// Reattach waits for the next Neuron connection on the listener from
+// PRODIGY_NEURON_LISTENER_FD and makes it the hub's stream, as the native hub
+// does after a Neuron restart: the old stream is closed, a partially read
+// frame is dropped, and the new stream first receives the ready frames (with
+// the latest pending resize answer) if SignalReady was called, then
+// runtimeReady if SignalRuntimeReady was called. Run and the Reactor call it
+// on connection loss; callers driving RunOnce themselves call it when RunOnce
+// returns an end-of-stream error before a stop frame.
+func (hub *NeuronHub) Reattach() error {
+	if hub == nil {
+		return errors.New("prodigy: hub is not initialized")
+	}
+	if !hub.hasListener {
+		return ErrNoNeuronListener
+	}
+
+	fd, err := acceptNeuronConnection(hub.listenerFD)
+	if err != nil {
+		return fmt.Errorf("prodigy: accept neuron connection: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), "prodigy-neuron")
+	if file == nil {
+		_ = syscall.Close(fd)
+		return fmt.Errorf("prodigy: failed to wrap neuron fd %d", fd)
+	}
+
+	readyFrames, err := hub.ReadyFrames()
+	if err != nil {
+		_ = file.Close()
+		return err
+	}
+
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	if hub.file != nil {
+		_ = hub.file.Close()
+	}
+	hub.file = file
+	hub.FD = fd
+	var replay []MessageFrame
+	if hub.readyLatched {
+		replay = append(replay, readyFrames...)
+	}
+	if hub.runtimeReadyLatched {
+		replay = append(replay, MessageFrame{Topic: ContainerTopicRuntimeReady})
+	}
+	for _, frame := range replay {
+		encoded := BuildMessageFrame(frame.Topic, frame.Payload)
+		if encoded == nil {
+			return fmt.Errorf("prodigy: frame payload of %d bytes exceeds limit", len(frame.Payload))
+		}
+		if err := writeAll(file, encoded); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-func (hub *NeuronHub) SignalRuntimeReady() error {
-	return hub.sendEmpty(ContainerTopicRuntimeReady)
 }
 
 func (hub *NeuronHub) Healthy() error {
@@ -1026,22 +1179,42 @@ func (hub *NeuronHub) sendEmpty(topic ContainerTopic) error {
 }
 
 func (hub *NeuronHub) SendFrame(frame MessageFrame) error {
-	if hub == nil || hub.file == nil {
+	if hub == nil || hub.currentFile() == nil {
 		return errors.New("prodigy: hub has no owned transport")
 	}
 	return hub.sendFrame(frame.Topic, frame.Payload)
 }
 
 func (hub *NeuronHub) sendFrame(topic ContainerTopic, payload []byte) error {
-	if hub == nil || hub.file == nil {
+	if hub == nil {
 		return errors.New("prodigy: hub is not initialized")
 	}
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	return hub.writeFramesLocked([]MessageFrame{{Topic: topic, Payload: payload}})
+}
 
-	frame := BuildMessageFrame(topic, payload)
-	if frame == nil {
-		return fmt.Errorf("prodigy: frame payload of %d bytes exceeds limit", len(payload))
+// writeFramesLocked writes frames to the current stream. While the Neuron is
+// gone and a re-attach will follow, a frame is dropped rather than failed:
+// the re-attached stream receives the latched ready and runtimeReady frames,
+// and nothing else the native hub would have kept is lost.
+func (hub *NeuronHub) writeFramesLocked(frames []MessageFrame) error {
+	if hub.file == nil {
+		return errors.New("prodigy: hub is not initialized")
 	}
-	return writeAll(hub.file, frame)
+	for _, frame := range frames {
+		encoded := BuildMessageFrame(frame.Topic, frame.Payload)
+		if encoded == nil {
+			return fmt.Errorf("prodigy: frame payload of %d bytes exceeds limit", len(frame.Payload))
+		}
+		if err := writeAll(hub.file, encoded); err != nil {
+			if hub.canReattachAfter(err) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func LoadContainerParametersFromFD(fd int) (ContainerParameters, error) {
