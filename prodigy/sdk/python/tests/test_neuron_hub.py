@@ -790,6 +790,58 @@ async def test_reactor(params: prodigy.ContainerParameters) -> None:
       neuron_b.close()
 
 
+async def _recv_frames(sock: socket.socket, count: int, timeout: float = 2.0) -> list[prodigy.MessageFrame]:
+   """Read until count whole frames arrived on a non-blocking peer socket."""
+   loop = asyncio.get_running_loop()
+   decoder = prodigy.FrameDecoder()
+   frames: list[prodigy.MessageFrame] = []
+   while len(frames) < count:
+      data = await asyncio.wait_for(loop.sock_recv(sock, 65536), timeout=timeout)
+      if not data:
+         raise AssertionError(f"peer closed after {len(frames)} of {count} frames")
+      frames.extend(decoder.feed(data))
+   return frames
+
+
+class _CredentialApplyDispatch(prodigy.DefaultDispatch):
+   """Records whether the Neuron side already held an ack when the
+   application was asked to apply the delta."""
+
+   def __init__(self, peer: socket.socket):
+      self.peer = peer
+      self.acked_before_apply: bool | None = None
+
+   def credentials_refresh(self, hub: prodigy.NeuronHub, delta: prodigy.CredentialDelta) -> None:
+      del hub, delta
+      try:
+         self.acked_before_apply = bool(self.peer.recv(65536, socket.MSG_PEEK))
+      except BlockingIOError:
+         self.acked_before_apply = False
+
+
+# CONTRACT.md: apply the delta first, ACK after. The auto-ack must follow the
+# application's credentials_refresh callback, never precede it.
+async def test_reactor_credentials_ack_after_apply(params: prodigy.ContainerParameters) -> None:
+   reactor = prodigy.AsyncioReactor()
+   neuron_a, neuron_b = socket.socketpair()
+   try:
+      neuron_b.setblocking(False)
+      dispatch = _CredentialApplyDispatch(neuron_b)
+      reactor.attach_neuron(prodigy.AsyncioNeuron(dispatch, params, fd=neuron_a.detach()).with_auto_acks())
+      neuron_b.sendall(prodigy.build_message_frame(
+         prodigy.ContainerTopic.CREDENTIALS_REFRESH,
+         fixture_bytes("payload.credentials_refresh.full.bin"),
+      ))
+      [ack] = await _recv_frames(neuron_b, 1)
+      assert ack.topic == prodigy.ContainerTopic.CREDENTIALS_REFRESH and ack.payload == b""
+      assert dispatch.acked_before_apply is False, "credentials ack was sent before the delta was applied"
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      event = await reactor.next()
+      assert event.neuron == prodigy.NeuronEvent.SHUTDOWN
+   finally:
+      neuron_b.close()
+
+
 def resource_delta_frame(name: str) -> prodigy.MessageFrame:
    return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
 
@@ -1065,6 +1117,7 @@ def main() -> None:
    test_aegis_vectors()
    test_container_cpu_range()
    asyncio.run(test_reactor(params))
+   asyncio.run(test_reactor_credentials_ack_after_apply(params))
    print("python prodigy-sdk tests passed")
 
 

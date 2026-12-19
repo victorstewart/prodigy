@@ -1837,9 +1837,11 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
       self._inner.resource_delta(hub, delta)
 
    def credentials_refresh(self, hub: NeuronHub, delta: CredentialDelta) -> None:
+      # Apply first, ACK after: the ACK tells the Brain this container now
+      # uses the delta, so it is sent only once the callback has returned.
+      self._inner.credentials_refresh(hub, delta)
       if self.owner is not None and self.owner._auto_ack_credentials_refresh:
          hub.acknowledge_credentials_refresh()
-      self._inner.credentials_refresh(hub, delta)
 
    def wormholes_refresh(self, hub: NeuronHub, payload: bytes) -> None:
       self._inner.wormholes_refresh(hub, payload)
