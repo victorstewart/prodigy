@@ -2590,6 +2590,8 @@ export class AsyncNeuron
    // A connection accepted while the current stream was still open; it is
    // adopted when that stream closes.
    private pendingSocket: net.Socket | null = null
+   // Whole frames written while no Neuron stream was open, in order.
+   private heldFrames: Buffer[] = []
    shutdownRequested = false
    autoAckCredentialsRefresh = false
 
@@ -2660,11 +2662,11 @@ export class AsyncNeuron
          return
       }
 
-      // Between a lost stream and the re-attached one the frame is dropped:
-      // the new stream starts with the latched ready, resize answer and
-      // runtimeReady frames instead.
+      // Between a lost stream and the re-attached one the frame is held for
+      // the next Neuron, which hears it after the replay (see adopt).
       if (this.reattachable())
       {
+         this.heldFrames.push(Buffer.from(frame))
          return
       }
 
@@ -2691,6 +2693,7 @@ export class AsyncNeuron
       this.listener?.unref()
       this.pendingSocket?.destroy()
       this.pendingSocket = null
+      this.heldFrames = []
       deliver()
    }
 
@@ -2794,9 +2797,26 @@ export class AsyncNeuron
       this.socket = socket
       this.connected = true
       this.bindSocket(socket)
-      for (const frame of this.hub.reattachFrames())
+      const replay = this.hub.reattachFrames()
+      for (const frame of replay)
       {
          this.hub.sendFrame(frame)
+      }
+      // Then what was written while disconnected, minus what the replay
+      // already carries: ready and runtimeReady, and the latest resize
+      // answer when ready was replayed.
+      const readyReplayed = replay.some((frame) => frame.topic === ContainerTopic.Healthy)
+      const held = this.heldFrames
+      this.heldFrames = []
+      for (const frame of held)
+      {
+         const topic = frame.readUInt16LE(4)
+         if (topic === ContainerTopic.Healthy || topic === ContainerTopic.RuntimeReady ||
+             (readyReplayed && topic === ContainerTopic.ResourceDelta))
+         {
+            continue
+         }
+         this.socket.write(frame)
       }
       socket.resume()
    }

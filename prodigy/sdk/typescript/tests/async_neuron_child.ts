@@ -168,6 +168,27 @@ async function main(): Promise<void>
          report({ listenerOpen })
          return
       }
+      case "reattach-queued":
+      {
+         // Frames written while no Neuron stream is open go to the next
+         // Neuron after its replay; a ready or runtimeReady written meanwhile
+         // is not repeated, since the replay carries it.
+         const handle = reactor.attachNeuron(neuron.withResizeAdoption(45))
+         await handle.ready()
+         await handle.runtimeReady()
+         report({ signalled: true })
+         const lost = path.join(process.argv[3]!, "stream-lost")
+         while (!fs.existsSync(lost))
+         {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+         }
+         neuron.hub.signalReady()
+         neuron.hub.signalRuntimeReady()
+         neuron.hub.publishStatistic({ key: 9n, value: 10n })
+         report({ queued: true })
+         report({ event: await nextNeuronEvent(reactor) })
+         return
+      }
       default:
       {
          throw new Error(`unknown mode ${mode}`)

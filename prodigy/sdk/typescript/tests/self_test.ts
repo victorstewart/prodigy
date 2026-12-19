@@ -1117,6 +1117,42 @@ async function testAsyncNeuronReattach(dir: string): Promise<void>
    await assert.rejects(connectUnix(reachablePath))
 }
 
+async function testAsyncNeuronReattachQueued(dir: string): Promise<void>
+{
+   const listenerPath = path.join(dir, "queued.listener.sock")
+   const listener = await listenUnix(listenerPath)
+   const run = await startContainerChild(dir, "reattach-queued", listener, [dir])
+   const reachablePath = `${listenerPath}.reachable`
+   fs.renameSync(listenerPath, reachablePath)
+   listener.close()
+
+   assert.deepEqual(await run.lines.next(), { signalled: true })
+   const declared = fixtureBytes("payload.healthy.declared.bin")
+   assert.deepEqual(await run.neuron.next(), { topic: sdk.ContainerTopic.Healthy, payload: declared })
+   assert.deepEqual(await run.neuron.next(), { topic: sdk.ContainerTopic.RuntimeReady, payload: Buffer.alloc(0) })
+
+   // The Neuron goes away; the container writes while no stream is open.
+   run.neuron.socket.end()
+   await new Promise((resolve) => setTimeout(resolve, 100))
+   fs.writeFileSync(path.join(dir, "stream-lost"), "")
+   assert.deepEqual(await run.lines.next(), { queued: true })
+
+   // The replay comes first, then what was written meanwhile, once.
+   const restarted = new NeuronEnd(await connectUnix(reachablePath))
+   assert.deepEqual(await restarted.next(), { topic: sdk.ContainerTopic.Healthy, payload: declared })
+   assert.deepEqual(await restarted.next(), { topic: sdk.ContainerTopic.RuntimeReady, payload: Buffer.alloc(0) })
+   const statistics = await restarted.next()
+   assert.equal(statistics.topic, sdk.ContainerTopic.Statistics)
+   assert.deepEqual(sdk.decodeMetricPairs(statistics.payload), [{ key: 9n, value: 10n }])
+   restarted.send(sdk.ContainerTopic.Ping)
+   assert.deepEqual(await restarted.next(), { topic: sdk.ContainerTopic.Ping, payload: Buffer.alloc(0) })
+
+   restarted.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   restarted.socket.end()
+   assert.equal(await run.exit, 0)
+}
+
 function testNeuronListenerDiscovery(dir: string, parameters: sdk.ContainerParameters): Promise<void>
 {
    assert.equal(sdk.neuronListenerFDFromEnvironment({}), null)
@@ -1165,6 +1201,7 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronRuntimeReady(dir)
       await testNeuronListenerDiscovery(dir, sdk.decodeContainerParameters(fixtureBytes("startup.container_parameters.full.bin")))
       await testAsyncNeuronReattach(dir)
+      await testAsyncNeuronReattachQueued(dir)
    }
    finally
    {
