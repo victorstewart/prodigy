@@ -295,6 +295,27 @@ static void testVultrPagination(TestSuite& suite)
     }
     stack.reset();
   }
+
+  // A page with malformed pagination or no machine array is not the last
+  // page: cluster destroy must fail instead of reporting the cluster empty.
+  for (const char *page : {R"json({"instances":[],"meta":{"links":null}})json",
+                           R"json({"instances":[],"meta":{"total":3}})json",
+                           R"json({"meta":{"total":0,"links":{"next":""}}})json"})
+  {
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    http.ok(String(page));
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false && destroyed == 0 &&
+                     http.requests.size() == 1,
+                 "vultr_truncated_list_page_is_not_proof_of_empty_cluster");
+    stack.reset();
+  }
+
 }
 
 // ---------------------------------------------------------------- Azure

@@ -825,6 +825,22 @@ static inline uint32_t vultrRequestedBlockStorageMB(const MachineConfig& config)
   return config.nStorageMB > 0 ? config.nStorageMB : vultrDefaultBlockStorageMB();
 }
 
+// Whether a list page's pagination can be trusted: either no meta at all (an
+// unpaged listing) or meta.links carrying a string next cursor, empty on the
+// last page. Anything else is malformed and must not read as the last page.
+static inline bool vultrPaginationLinksPresent(simdjson::dom::element doc)
+{
+  simdjson::dom::element meta = {};
+  if (doc["meta"].get(meta) == simdjson::NO_SUCH_FIELD)
+  {
+    return true;
+  }
+  simdjson::dom::element links = {};
+  std::string_view next = {};
+  return meta.is_object() && meta["links"].get(links) == simdjson::SUCCESS && links.is_object() &&
+         links["next"].get(next) == simdjson::SUCCESS;
+}
+
 static inline bool vultrExtractPaginationNextCursor(simdjson::dom::element doc, String& nextCursor)
 {
   nextCursor.clear();
@@ -1677,6 +1693,19 @@ private:
       simdjson::dom::parser parser;
       simdjson::dom::element doc = {};
       if (parser.parse(response.body.c_str(), response.body.size()).get(doc))
+      {
+        error.assign(parseFailure);
+        co_return false;
+      }
+      // A page proves the listing only when it carries the resource array
+      // and well-formed pagination links. A page missing the array or with
+      // malformed meta is never the last page: treating it as the end would
+      // let a partial listing pass for proof that nothing more exists.
+      std::string arrayKey(reinterpret_cast<const char *>(resource.data()), resource.size());
+      for (char& c : arrayKey)
+        if (c == '-') c = '_';
+      if (doc[arrayKey].is_array() == false ||
+          vultrPaginationLinksPresent(doc) == false)
       {
         error.assign(parseFailure);
         co_return false;
