@@ -6,6 +6,7 @@
 #include <prodigy/brain/base.h>
 #include <prodigy/brain/machine.h>
 #include <prodigy/cluster.machine.helpers.h>
+#include <prodigy/iaas/ssh.probe.h>
 #include <prodigy/command.capture.h>
 #include <prodigy/netdev.detect.h>
 #include <services/base64.h>
@@ -2793,6 +2794,31 @@ private:
     co_return true;
   }
 
+protected:
+
+  // Probes a launched instance's SSH port with a non-blocking connect that is
+  // checked between asynchronous delays. The Brain thread runs this loop, so
+  // a filtered or slow port must never park it in poll(2) for the timeout.
+  virtual ProdigyHostTask<bool> machineAcceptsSSH(CoroutineStack *coro,
+                                                  const Machine& machine,
+                                                  const AwsHttpTransport& transport,
+                                                  uint32_t timeoutMs)
+  {
+    ProdigyAsyncSSHProbe probe;
+    ProdigyAsyncSSHProbe::State state = probe.begin(machine);
+    for (uint32_t waitedMs = 0;
+         state == ProdigyAsyncSSHProbe::State::connecting && waitedMs < timeoutMs;
+         waitedMs += ProdigyAsyncSSHProbe::checkIntervalMs)
+    {
+      if (!co_await transport.wait(coro, uint64_t(ProdigyAsyncSSHProbe::checkIntervalMs) * 1000))
+      {
+        co_return false;
+      }
+      state = probe.check();
+    }
+    co_return state == ProdigyAsyncSSHProbe::State::accepted;
+  }
+
 public:
 
   void boot(void) override
@@ -3491,7 +3517,11 @@ public:
           MachineProvisioningProgress& progress = provisioningProgress.upsert(config.slug, config.providerMachineType, machine->cloudID, machine->cloudID);
           prodigyPopulateMachineProvisioningProgressFromMachine(progress, *machine);
           bool addressesReady = prodigyMachineProvisioningReady(*machine);
-          bool sshReady = addressesReady && prodigyMachineSSHSocketAcceptingConnections(*machine, 2000);
+          bool sshReady = false;
+          if (addressesReady)
+          {
+            sshReady = co_await machineAcceptsSSH(coro, *machine, transport, 2000);
+          }
           if (awsExtractInstanceStateName(instanceBlocks[i], stateName) == false || stateName != "running"_ctv || sshReady == false)
           {
             if (stateName != "running"_ctv)

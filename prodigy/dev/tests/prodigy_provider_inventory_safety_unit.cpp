@@ -881,6 +881,121 @@ static void testAwsPurchaseWait(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- SSH readiness
+
+class SSHScriptedAws : public ScriptedAws {
+public:
+
+  uint32_t sshProbes = 0;
+  bool sshAccepts = true;
+
+protected:
+
+  ProdigyHostTask<bool> machineAcceptsSSH(CoroutineStack *, const Machine&, const AwsHttpTransport&, uint32_t) override
+  {
+    sshProbes += 1;
+    co_return sshAccepts;
+  }
+};
+
+static int loopbackListener(uint16_t& port)
+{
+  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  socklen_t length = sizeof(address);
+  if (fd < 0 || ::bind(fd, reinterpret_cast<struct sockaddr *>(&address), sizeof(address)) != 0 ||
+      ::listen(fd, 4) != 0 || ::getsockname(fd, reinterpret_cast<struct sockaddr *>(&address), &length) != 0)
+  {
+    if (fd >= 0) ::close(fd);
+    return -1;
+  }
+  port = ntohs(address.sin_port);
+  return fd;
+}
+
+static void testSSHReadiness(TestSuite& suite)
+{
+  // The probe never blocks: begin() and check() return at once and the
+  // caller waits between checks on its own asynchronous delay.
+  {
+    uint16_t port = 0;
+    const int listener = loopbackListener(port);
+    if (suite.expect(listener >= 0, "ssh_probe_loopback_listener_available"))
+    {
+      Machine machine = {};
+      machine.sshAddress = "127.0.0.1"_ctv;
+      machine.sshPort = port;
+      ProdigyAsyncSSHProbe probe;
+      ProdigyAsyncSSHProbe::State state = probe.begin(machine);
+      for (uint32_t check = 0; check < 200 && state == ProdigyAsyncSSHProbe::State::connecting; ++check)
+      {
+        ::usleep(1000);
+        state = probe.check();
+      }
+      suite.expect(state == ProdigyAsyncSSHProbe::State::accepted, "ssh_probe_accepts_listening_port");
+      ::close(listener);
+
+      ProdigyAsyncSSHProbe closedProbe;
+      state = closedProbe.begin(machine);
+      for (uint32_t check = 0; check < 200 && state == ProdigyAsyncSSHProbe::State::connecting; ++check)
+      {
+        ::usleep(1000);
+        state = closedProbe.check();
+      }
+      suite.expect(state == ProdigyAsyncSSHProbe::State::refused, "ssh_probe_reports_closed_port");
+    }
+  }
+
+  // The AWS purchase wait reaches readiness through the asynchronous probe
+  // hook instead of a blocking connect on the Brain thread.
+  {
+    SSHScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAwsLaunch(provider, delay);
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, "us-east-1"_ctv, machines, failure);
+    scriptAwsLaunchPreamble(provider);
+
+    CountingProgressSink sink = {};
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &sink};
+    call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
+      const String token = attempts.front().requestIdentity;
+      String launch = {};
+      launch.append("<RunInstancesResponse><instancesSet>"_ctv);
+      launch.append(awsLaunchInstance("i-a", token, "pending"));
+      launch.append("</instancesSet></RunInstancesResponse>"_ctv);
+      provider.script("RunInstances", launch);
+      String running = awsLaunchInstance("i-a", token, "running");
+      String addressed = {};
+      addressed.assign(running.substr(0, running.size() - 7, Copy::yes));
+      addressed.append("<privateIpAddress>10.0.0.5</privateIpAddress><ipAddress>192.0.2.10</ipAddress></item>"_ctv);
+      provider.script("DescribeInstances", awsLaunchInventory(addressed));
+      receipt(true);
+    }, [] { return true; });
+
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.vmImageURI = "ami-123"_ctv;
+    config.providerMachineType = "t3.micro"_ctv;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    for (uint32_t step = 0; step < 100 && stack.hasSuspendedCoroutines(); ++step)
+    {
+      if (!delay.complete()) break;
+    }
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && machines.size() == 1 &&
+                     provider.sshProbes == 1 && sink.provisioned.size() == 1 && call.settled(),
+                 "aws_purchase_wait_probes_ssh_through_async_hook");
+    for (Machine *machine : machines) delete machine;
+    stack.reset();
+  }
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -892,6 +1007,7 @@ int main(void)
   testAzureClusterScoping(suite);
   testGcpClusterScoping(suite);
   testAwsPurchaseWait(suite);
+  testSSHReadiness(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }

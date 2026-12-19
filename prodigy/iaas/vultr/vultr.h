@@ -6,6 +6,7 @@
 #include <prodigy/iaas/bootstrap.ssh.h>
 #include <prodigy/brain/base.h>
 #include <prodigy/cluster.machine.helpers.h>
+#include <prodigy/iaas/ssh.probe.h>
 #include <prodigy/json.h>
 #include <prodigy/sha256.digest.h>
 #include <prodigy/netdev.detect.h>
@@ -2075,6 +2076,31 @@ private:
     co_return true;
   }
 
+protected:
+
+  // Probes a created machine's SSH port with a non-blocking connect that is
+  // checked between asynchronous delays, so readiness polling never parks the
+  // Brain thread in poll(2) for the connect timeout.
+  virtual ProdigyHostTask<bool> machineAcceptsSSH(CoroutineStack *coro, const Machine& machine, uint32_t timeoutMs)
+  {
+    VultrHttpTransport client = transport();
+    ProdigyAsyncSSHProbe probe;
+    ProdigyAsyncSSHProbe::State state = probe.begin(machine);
+    for (uint32_t waitedMs = 0;
+         state == ProdigyAsyncSSHProbe::State::connecting && waitedMs < timeoutMs;
+         waitedMs += ProdigyAsyncSSHProbe::checkIntervalMs)
+    {
+      if (!co_await client.wait(coro, std::chrono::milliseconds(ProdigyAsyncSSHProbe::checkIntervalMs)))
+      {
+        co_return false;
+      }
+      state = probe.check();
+    }
+    co_return state == ProdigyAsyncSSHProbe::State::accepted;
+  }
+
+private:
+
   ProdigyHostTask<bool> waitForMachine(CoroutineStack *coro, BrainIaaSMachineProvisioningProgressReporter& provisioningProgress,
                                       const String& id,
                                       const String& schema,
@@ -2222,7 +2248,11 @@ private:
       }
 
       bool machineAddressesReady = prodigyMachineProvisioningReady(*machine);
-      bool machineSSHReady = machineAddressesReady && prodigyMachineProvisioningSSHReady(*machine);
+      bool machineSSHReady = false;
+      if (machineAddressesReady)
+      {
+        machineSSHReady = co_await machineAcceptsSSH(coro, *machine, prodigyBrainControlPlaneConnectTimeoutMs);
+      }
       if (machineSSHReady)
       {
         lastStatus.assign("active"_ctv);
