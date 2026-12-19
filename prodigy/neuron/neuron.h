@@ -306,6 +306,11 @@ protected:
     // The last current attempt failed to restore the network of a live
     // retained process: the runner watches the process and retries.
     bool networkRestoreFailed = false;
+    // Failed restore attempts under the admitting upload. Bounded: once the
+    // retries are spent the candidate waits for the next authoritative
+    // upload and no longer holds this upload's reply.
+    uint32_t restoreFailures = 0;
+    bool awaitingAuthoritativeRetry = false;
     std::unique_ptr<CoroutineGenerator<uint8_t>> runner;
 
     ~StateUploadRestoreOperation()
@@ -2007,7 +2012,7 @@ protected:
       withheldInventoryStream = nullptr;
       return;
     }
-    if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending())
+    if (!stateUploadRestoresPending() && !stateUploadReplyHeldByCandidates())
       queueNeuronStateUpload();
   }
 
@@ -9562,7 +9567,7 @@ protected:
     Ring::queueConnect(container);
     operation.settled = true;
     if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() &&
-        !retainedStateUploadCandidatesPending() && epoch == stateUploadRestoreEpoch)
+        !stateUploadReplyHeldByCandidates() && epoch == stateUploadRestoreEpoch)
     {
       stateUploadRestoreReplyPending = false;
       queueNeuronStateUpload();
@@ -9621,18 +9626,25 @@ protected:
       // launches a second process with this UUID while the original survives.
       // Keep the wrapper and pending-launch fence until matching authoritative
       // state can retry the restore.
-      String retainedIdentity;
-      retainedIdentity.snprintf<"{itoh}"_ctv>(containerUUID);
-      std::fprintf(stderr,
-                   "restoreContainer retained network restore failed uuid=%s pid=%d reason=%s; preserving retained process for authoritative retry\n",
-                   retainedIdentity.c_str(),
-                   container ? int(container->pid) : -1,
-                   failure.c_str());
-      std::fflush(stderr);
+      operation->restoreFailures += 1;
+      // Retries repeat the same failure: report the first one only. The
+      // runner reports once more if it stops retrying.
+      if (operation->restoreFailures == 1)
+      {
+        String retainedIdentity;
+        retainedIdentity.snprintf<"{itoh}"_ctv>(containerUUID);
+        std::fprintf(stderr,
+                     "restoreContainer retained network restore failed uuid=%s pid=%d reason=%s; preserving retained process and retrying\n",
+                     retainedIdentity.c_str(),
+                     container ? int(container->pid) : -1,
+                     failure.c_str());
+        std::fflush(stderr);
+      }
       if (stateUploadRestoreRemaining > 0) --stateUploadRestoreRemaining;
-      // The reply stays pending: the runner watches this process, retries
-      // the restore, and the reply is sent once every candidate is either
-      // published or handed to the ordinary waitid owner after it exits.
+      // The reply stays pending while the runner watches this process and
+      // retries the restore. Every way the runner stops retrying releases
+      // it (releaseUnrestoredStateUploadCandidate) or hands the exited
+      // process to the waitid owner, which releases it too.
       operation->networkRestoreFailed = true;
       operation->settled = true;
       return false;
@@ -9659,6 +9671,7 @@ protected:
     // The map can rehash while suspended. Its individually owned operation
     // stays at a stable address until this runner is retired.
     StateUploadRestoreOperation *operation = it->second.get();
+    uint64_t backoffMs = stateUploadRestoreRetryInitialMs;
     for (;;)
     {
       String failure = {};
@@ -9679,20 +9692,24 @@ protected:
       if (operation->networkRestoreFailed == false || operation->container == nullptr) break;
 
       // The network of a live retained process could not be restored. Nothing
-      // else watches this unpublished process and the state-upload reply waits
-      // for it, so watch its pidfd here: an exit hands it to the ordinary
-      // waitid owner, and a quiet interval retries the restore while the
-      // admitting upload is still current. A newer upload resumes this
-      // operation itself, which destroys this frame.
-      uint64_t backoffMs = stateUploadRestoreRetryInitialMs;
+      // else watches this unpublished process, so watch its pidfd here: an
+      // exit hands it to the ordinary waitid owner, and a quiet interval
+      // retries the restore, with growing delays and a bounded number of
+      // times, while the admitting upload is still current. A newer upload
+      // resumes this operation itself, which destroys this frame.
       bool retry = false;
       while (retry == false)
       {
+        const bool retriesLeft = operation->restoreFailures <= stateUploadRestoreRetryLimit &&
+                                 stateUploadRestoreCurrent(*operation, containerUUID);
+        // Spent retries, or a newer intent: the reply no longer waits here.
+        if (!retriesLeft) releaseUnrestoredStateUploadCandidate(containerUUID);
         // Without a pidfd the process identity is unproven: leave the
         // candidate to the next authoritative upload.
         const int pidfd = operation->container->pidfd;
         if (pidfd < 0) break;
-        const ProdigyRingReadableWait::Outcome outcome = co_await awaitStateUploadCandidateExit(pidfd, backoffMs);
+        const ProdigyRingReadableWait::Outcome outcome =
+            co_await awaitStateUploadCandidateExit(pidfd, retriesLeft ? backoffMs : stateUploadRestoreRetryMaximumMs);
         if (lifetime.expired()) co_return;
         if (operation->container == nullptr || operation->settled == false) break;
         if (outcome == ProdigyRingReadableWait::Outcome::readable)
@@ -9703,23 +9720,52 @@ protected:
         // A wait that could not be armed proves nothing and must not spin:
         // leave the candidate to the next authoritative upload.
         if (outcome != ProdigyRingReadableWait::Outcome::timedOut) break;
+        if (!retriesLeft || stateUploadRestoreCurrent(*operation, containerUUID) == false) continue;
         backoffMs = std::min<uint64_t>(backoffMs * 2, stateUploadRestoreRetryMaximumMs);
-        if (stateUploadRestoreCurrent(*operation, containerUUID) == false) continue;
         // Retry under the same authoritative upload.
         operation->settled = false;
         stateUploadRestoreRemaining += 1;
         epoch = operation->epoch;
         retry = true;
       }
-      if (retry == false) break;
+      if (retry == false)
+      {
+        if (operation->container != nullptr && operation->settled) releaseUnrestoredStateUploadCandidate(containerUUID);
+        break;
+      }
     }
     // The owning operation retains this frame until a later Ring turn retires
     // it. A void fire-and-forget coroutine has no owner to cancel safely.
     co_yield uint8_t(0);
   }
 
-  constexpr static uint64_t stateUploadRestoreRetryInitialMs = 250;
-  constexpr static uint64_t stateUploadRestoreRetryMaximumMs = 10'000;
+  // Delays between restore retries double from the initial one up to the
+  // maximum; the maximum is also how often a candidate whose retries are
+  // spent is checked for exit. Members so tests can shorten them.
+  uint64_t stateUploadRestoreRetryInitialMs = 250;
+  uint64_t stateUploadRestoreRetryMaximumMs = 10'000;
+  constexpr static uint32_t stateUploadRestoreRetryLimit = 6;
+
+  // The candidate stays retained and watched for exit, but it no longer holds
+  // the state-upload reply: the reply lists it as a pending launch, and the
+  // next authoritative upload (or a kill) decides its fate.
+  void releaseUnrestoredStateUploadCandidate(uint128_t containerUUID)
+  {
+    auto found = pendingStateUploadRestores.find(containerUUID);
+    if (found == pendingStateUploadRestores.end() || found->second == nullptr ||
+        found->second->container == nullptr || found->second->awaitingAuthoritativeRetry) return;
+    StateUploadRestoreOperation *operation = found->second.get();
+    operation->awaitingAuthoritativeRetry = true;
+    std::fprintf(stderr,
+                 "restoreContainer retained network restore not retried further uuid=%llu pid=%d failures=%u; awaiting authoritative retry\n",
+                 (unsigned long long)containerUUID, int(operation->container->pid), operation->restoreFailures);
+    if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() &&
+        !stateUploadReplyHeldByCandidates() && operation->epoch == stateUploadRestoreEpoch)
+    {
+      stateUploadRestoreReplyPending = false;
+      queueNeuronStateUpload();
+    }
+  }
 
   // A retained candidate's process exited before its network was restored.
   // Move it under the ordinary waitid/destroy owner, exactly as an explicit
@@ -9741,7 +9787,7 @@ protected:
     bindContainerProcessID(container, container->pid);
     RingDispatcher::installMultiplexee(container, this);
     queueRestoredStateUploadContainerWaitid(container);
-    if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() && !retainedStateUploadCandidatesPending())
+    if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() && !stateUploadReplyHeldByCandidates())
     {
       stateUploadRestoreReplyPending = false;
       queueNeuronStateUpload();
@@ -9759,6 +9805,8 @@ protected:
     operation.requestedGeneration = operation.streamGeneration;
     operation.epoch = epoch;
     operation.settled = false;
+    operation.restoreFailures = 0;
+    operation.awaitingAuthoritativeRetry = false;
     stateUploadRestoreRemaining += 1;
     operation.runner = std::make_unique<CoroutineGenerator<uint8_t>>(
         restoreStateUploadContainer(asyncOperationLifetime, containerUUID, epoch));
@@ -9888,6 +9936,15 @@ protected:
   {
     for (const auto& [uuid, operation] : pendingStateUploadRestores)
       if (operation != nullptr && operation->container != nullptr) return true;
+    return false;
+  }
+
+  // Retained candidates the state-upload reply still waits for. A candidate
+  // whose restore retries are spent stays retained but no longer holds it.
+  bool stateUploadReplyHeldByCandidates(void) const
+  {
+    for (const auto& [uuid, operation] : pendingStateUploadRestores)
+      if (operation != nullptr && operation->container != nullptr && !operation->awaitingAuthoritativeRetry) return true;
     return false;
   }
 
@@ -10766,7 +10823,7 @@ public:
             // in-place root of any other UUID is an orphan.
             ContainerManager::sweepOrphanContainerInPlaceStaging();
             stateUploadRestoreReplyPending = true;
-            if (!stateUploadRestoresPending() && !retainedStateUploadCandidatesPending() &&
+            if (!stateUploadRestoresPending() && !stateUploadReplyHeldByCandidates() &&
                 stateUploadRestoreReplyPending)
             {
               stateUploadRestoreReplyPending = false;

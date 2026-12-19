@@ -263,6 +263,27 @@ public:
 
   static bool leafMember(int cgroup, pid_t pid) { return stateUploadProcessIsMember(cgroup, pid); }
 
+  void shortenRestoreRetries(uint64_t initialMs, uint64_t maximumMs)
+  {
+    stateUploadRestoreRetryInitialMs = initialMs;
+    stateUploadRestoreRetryMaximumMs = maximumMs;
+  }
+  static uint32_t restoreRetryLimit(void) { return stateUploadRestoreRetryLimit; }
+  bool sentStateUpload(void) const
+  {
+    if (brain == nullptr) return false;
+    const uint8_t *cursor = brain->wBuffer.data();
+    const uint8_t *end = cursor + brain->wBuffer.size();
+    while (cursor + sizeof(Message) <= end)
+    {
+      const Message *message = reinterpret_cast<const Message *>(cursor);
+      if (message->size == 0) break;
+      if (NeuronTopic(message->topic) == NeuronTopic::stateUpload) return true;
+      cursor += message->size;
+    }
+    return false;
+  }
+
   uint32_t queuedAdvertisementPairings(uint128_t uuid) const
   {
     auto found = pendingAdvertisementPairings.find(uuid);
@@ -748,6 +769,50 @@ static void testAdoptionRereadsLeafMembership(TestSuite& suite)
   if (leaf >= 0) ::close(leaf);
 }
 
+// A retained candidate whose network restore keeps failing must not retry
+// at a fixed short interval forever: the delays grow, the retries are
+// bounded, and once they are spent the state-upload reply is sent while the
+// candidate stays retained and watched for exit.
+static void testUnrestoredCandidateReleasesReply(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "unrestored candidate scratch created") == false) return;
+  pid_t child = ::fork();
+  if (child == 0)
+  {
+    for (;;) ::pause();
+  }
+  if (suite.require(child > 0, "unrestored candidate process forked") == false) return;
+  const uint128_t uuid = uint128_t(0x6203'0001u);
+  suite.require(writeRetainedCgroup(scratch.root, uuid, child), "unrestored candidate cgroup written");
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.shortenRestoreRetries(5, 40);
+    neuron.restore = false;
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrap(uuid, 1));
+    neuron.receiveUpload(bootstraps);
+    const bool released = runRingUntil([&] { return neuron.replyPending() == false; }, 5000);
+    suite.expect(released, "an unrestorable candidate releases the state-upload reply");
+    suite.expect(neuron.sentStateUpload(), "the state-upload reply is sent with the candidate unrestored");
+    const uint32_t attempts = neuron.restoreAttempts;
+    suite.expect(attempts == 1 + RetainedRestoreNeuron::restoreRetryLimit(), "restore retries stop at their bound");
+    (void)runRingUntil([] { return false; }, 300);
+    suite.expect(neuron.restoreAttempts == attempts, "no restore is attempted once the retries are spent");
+    suite.expect(neuron.candidateRetained(uuid) && neuron.published(uuid) == false,
+                 "the unrestored candidate stays retained");
+    ::kill(child, SIGKILL);
+    const bool handedOff = runRingUntil([&] { return neuron.waitidQueuedFor(uuid) && neuron.published(uuid); }, 5000);
+    suite.expect(handedOff, "an unrestored candidate's exit is still handed to the waitid owner");
+    neuron.forgetContainers();
+  }
+  int status = 0;
+  (void)::waitpid(child, &status, 0);
+  Ring::shutdownForExec();
+}
+
 // A grant created on one device and grown in place keeps that one device.
 // Its later restart, adoption or replacement must plan the devices it has,
 // not a fresh device count derived from its grown size.
@@ -807,6 +872,7 @@ int main()
   testStalledImageReceiverHonoursTimeBound(suite);
   testAdoptedStorageProofAwaitsInventory(suite);
   testAdoptionRereadsLeafMembership(suite);
+  testUnrestoredCandidateReleasesReply(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
