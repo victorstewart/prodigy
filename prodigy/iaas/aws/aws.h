@@ -642,6 +642,12 @@ static inline bool awsIsLaunchTemplateMissingFailure(const String& failure)
   return awsContainsCString(failure, "InvalidLaunchTemplateName") || awsContainsCString(failure, "does not exist");
 }
 
+// EC2 reports a missing or long-reclaimed instance only through this code.
+static inline bool awsIsInstanceNotFoundCode(const String& code)
+{
+  return code == "InvalidInstanceID.NotFound"_ctv;
+}
+
 static inline bool awsIsDryRunSuccessFailure(const String& failure)
 {
   return awsContainsCString(failure, "DryRunOperation") || awsContainsCString(failure, "Request would have succeeded");
@@ -1609,15 +1615,22 @@ private:
     return machine;
   }
 
+  // errorCode and httpCode, when given, receive the EC2 error code and HTTP
+  // status of a failed page so callers can tell absence and throttling apart
+  // from other failures.
   ProdigyHostTask<bool> requestPages(CoroutineStack *coro,
                                      const String& baseBody,
                                      const char *setTag,
                                      const char *fallbackSetTag,
                                      Vector<String>& blocks,
                                      String& failure,
-                                     AwsInstanceInventory *inventory = nullptr)
+                                     AwsInstanceInventory *inventory = nullptr,
+                                     String *errorCode = nullptr,
+                                     long *httpCode = nullptr)
   {
     blocks.clear();
+    if (errorCode) errorCode->clear();
+    if (httpCode) *httpCode = 0;
     String nextToken;
     bytell_hash_set<String> requestedTokens;
     for (uint32_t page = 0; page < AwsHttpTransport::maximumPages; ++page)
@@ -1635,8 +1648,9 @@ private:
         awsAppendQueryParam(body, "NextToken"_ctv, nextToken, first);
       }
       String response;
-      if (co_await request(coro, body, response, failure) == false)
+      if (co_await request(coro, body, response, failure, httpCode) == false)
       {
+        if (errorCode) (void)awsExtractXMLValue(response, "Code", *errorCode);
         co_return false;
       }
 
@@ -1669,7 +1683,8 @@ private:
   }
 
   ProdigyHostTask<bool> describeInstances(CoroutineStack *coro, const String& filterBody, Vector<String>& instanceBlocks, String& failure,
-                                           AwsInstanceInventory *inventory = nullptr)
+                                           AwsInstanceInventory *inventory = nullptr, String *errorCode = nullptr,
+                                           long *httpCode = nullptr)
   {
     instanceBlocks.clear();
     String body = {};
@@ -1680,7 +1695,7 @@ private:
       body.append(filterBody);
     }
 
-    if (!co_await requestPages(coro, body, "instancesSet", nullptr, instanceBlocks, failure, inventory))
+    if (!co_await requestPages(coro, body, "instancesSet", nullptr, instanceBlocks, failure, inventory, errorCode, httpCode))
     {
       if (inventory)
       {
@@ -3648,6 +3663,14 @@ public:
     String response;
     if (co_await request(coro, body, response, failure) == false)
     {
+      // EC2 forgets a terminated instance about an hour after reclaiming it,
+      // as it does a reclaimed spot instance. Its absence is the outcome a
+      // destroy wants, so a late destroy must not retry forever.
+      String code;
+      if (awsExtractXMLValue(response, "Code", code) && awsIsInstanceNotFoundCode(code))
+      {
+        failure.clear();
+      }
       co_return;
     }
 
@@ -3661,9 +3684,14 @@ public:
       awsAppendQueryParam(describeFilters, "InstanceId.1"_ctv, cloudID, describeFirst);
 
       Vector<String> instanceBlocks;
-      co_await describeInstances(coro, describeFilters, instanceBlocks, failure);
+      String describeCode;
+      co_await describeInstances(coro, describeFilters, instanceBlocks, failure, nullptr, &describeCode);
       if (failure.size() > 0)
       {
+        if (awsIsInstanceNotFoundCode(describeCode))
+        {
+          failure.clear();
+        }
         co_return;
       }
 

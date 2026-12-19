@@ -438,12 +438,148 @@ static void testAzurePagination(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- AWS
+
+// EC2 Query calls through sendElasticEC2Request answer from a script; anything
+// unscripted fails closed. A reply may be keyed by its Action.
+class ScriptedAws : public AwsBrainIaaS {
+public:
+
+  struct Reply {
+    String action = {};
+    long httpCode = 200;
+    String body = {};
+    bool transportFailure = false;
+  };
+
+  Vector<String> bodies = {};
+  Vector<Reply> replies = {};
+
+  void script(const char *action, const String& body, long httpCode = 200, bool transportFailure = false)
+  {
+    replies.push_back({String(action), httpCode, body, transportFailure});
+  }
+
+  uint32_t count(const char *action) const
+  {
+    uint32_t total = 0;
+    String needle = {};
+    needle.snprintf<"Action={}"_ctv>(String(action));
+    for (const String& body : bodies)
+      if (stringContains(body, needle.c_str())) total += 1;
+    return total;
+  }
+
+protected:
+
+  ProdigyHostTask<bool> sendElasticEC2Request(CoroutineStack *,
+                                              const String& actionBody,
+                                              String& response,
+                                              String& failure,
+                                              long *httpCode = nullptr,
+                                              const PurchaseFence *purchase = nullptr) override
+  {
+    bodies.push_back(actionBody);
+    if (purchase && !purchase->consume(purchase->scope, purchase->region))
+    {
+      failure.assign("aws purchase authority changed"_ctv);
+      co_return false;
+    }
+    for (uint64_t index = 0; index < replies.size(); ++index)
+    {
+      String needle = {};
+      needle.snprintf<"Action={}&"_ctv>(replies[index].action);
+      if (!stringContains(actionBody, needle.c_str())) continue;
+      Reply reply = replies[index];
+      replies.erase(replies.begin() + index);
+      response = reply.body;
+      if (httpCode) *httpCode = reply.transportFailure ? 0 : reply.httpCode;
+      if (reply.transportFailure)
+      {
+        failure.assign("aws transport failed"_ctv);
+        co_return false;
+      }
+      if (reply.httpCode < 200 || reply.httpCode >= 300)
+      {
+        String message = {};
+        if (!awsExtractXMLValue(response, "Message", message)) message = response;
+        AwsHttpTransport::assignHttpFailure("aws request failed"_ctv, reply.httpCode, message, failure);
+        co_return false;
+      }
+      failure.clear();
+      co_return true;
+    }
+    if (httpCode) *httpCode = 0;
+    failure.assign("unscripted aws request"_ctv);
+    co_return false;
+  }
+};
+
+static void configureAws(AwsBrainIaaS& provider, ScriptedHttp *http = nullptr, ScriptedDelay *delay = nullptr,
+                         std::chrono::milliseconds deadline = std::chrono::minutes(30))
+{
+  ProdigyProviderServices services = {};
+  if (http != nullptr) services.http = http->submission();
+  if (delay != nullptr) services.delay = delay->submission();
+  services.operationDeadline = MultiCurlClient::Clock::now() + deadline;
+  provider.configureProviderServices(services);
+  ProdigyRuntimeEnvironmentConfig runtime = {};
+  runtime.kind = ProdigyEnvironmentKind::aws;
+  runtime.providerScope = "us-east-1"_ctv;
+  provider.configureRuntimeEnvironment(runtime);
+}
+
+static String awsError(const char *code)
+{
+  String body = {};
+  body.snprintf<"<Response><Errors><Error><Code>{}</Code><Message>failure for {}</Message></Error></Errors><RequestID>req</RequestID></Response>"_ctv>(
+      String(code), String(code));
+  return body;
+}
+
+static const char *awsTerminateOK = "<TerminateInstancesResponse><requestId>req</requestId><instancesSet><item><instanceId>i-gone</instanceId></item></instancesSet></TerminateInstancesResponse>";
+
+static void testAwsDestroyNotFound(TestSuite& suite)
+{
+  {
+    ScriptedAws provider = {};
+    configureAws(provider);
+    provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, "i-gone"_ctv, failure);
+    suite.expect(failure.empty() && provider.count("TerminateInstances") == 1,
+                 "aws_destroy_of_reclaimed_instance_is_idempotent");
+  }
+
+  {
+    ScriptedAws provider = {};
+    configureAws(provider);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, "i-gone"_ctv, failure);
+    suite.expect(failure.empty(), "aws_destroy_verification_accepts_vanished_instance");
+  }
+
+  {
+    ScriptedAws provider = {};
+    configureAws(provider);
+    provider.script("TerminateInstances", awsError("UnauthorizedOperation"), 403);
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, "i-kept"_ctv, failure);
+    suite.expect(failure.empty() == false, "aws_destroy_other_rejection_still_fails");
+  }
+}
 
 int main(void)
 {
   TestSuite suite;
   testVultrPagination(suite);
   testAzurePagination(suite);
+  testAwsDestroyNotFound(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }
