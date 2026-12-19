@@ -1600,17 +1600,18 @@ impl<D: Dispatch> NeuronHub<D> {
       Ok(true)
    }
 
-   /// Reads and handles frames until the Neuron stream ends. When the
-   /// Neuron goes away before sending `stop` and the hub has a listener, the
-   /// hub re-attaches: it waits for the restarted Neuron to connect and
-   /// replays the ready frames and runtimeReady it had signalled. Otherwise
-   /// the end of the stream ends the loop.
+   /// Reads and handles frames until `stop` arrives, then returns `Ok(())`.
+   /// When the Neuron goes away before sending `stop` and the hub has a
+   /// listener, the hub re-attaches: it waits for the restarted Neuron to
+   /// connect and replays the ready frames and runtimeReady it had
+   /// signalled. Without a listener the end of the stream ends the loop.
    pub fn run_forever(&mut self) -> io::Result<()>
    {
       loop
       {
          let lost = match self.run_once()
          {
+            Ok(true) if self.shutdown_requested => return Ok(()),
             Ok(true) => continue,
             Ok(false) => None,
             Err(error) if neuron_connection_lost(&error) => Some(error),
@@ -4694,13 +4695,43 @@ mod tests {
       restarted.write_all(&ping).unwrap();
       assert_eq!(read_exactly(&mut restarted, ping.len()), ping);
 
-      // After stop, the end of the stream is the end of the loop.
+      // The loop ends at stop.
       restarted.write_all(&build_message_frame(ContainerTopic::Stop, &[]).unwrap()).unwrap();
       drop(restarted);
       let (hub, result) = runner.join().unwrap();
       result.unwrap();
       assert!(hub.shutdown_requested());
       std::fs::remove_file(&path).unwrap();
+   }
+
+   #[test]
+   fn run_forever_returns_at_stop_while_the_stream_stays_open()
+   {
+      use std::os::fd::IntoRawFd;
+      use std::os::unix::net::UnixStream;
+      use std::time::Duration;
+
+      let (container_end, mut neuron_end) = UnixStream::pair().unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+      let mut hub = NeuronHub::new(parameters, DefaultDispatch).unwrap();
+      let (done_tx, done_rx) = std::sync::mpsc::channel();
+      std::thread::spawn(move || {
+         let result = hub.run_forever();
+         let _ = done_tx.send((result.map_err(|error| error.kind()), hub.shutdown_requested()));
+      });
+
+      // The Neuron sends stop and keeps the stream open: the loop ends at
+      // stop, as an application written as run_forever(); cleanup() expects.
+      neuron_end.write_all(&build_message_frame(ContainerTopic::Stop, &[]).unwrap()).unwrap();
+      let (result, shutdown) = done_rx
+         .recv_timeout(Duration::from_secs(5))
+         .expect("run_forever did not return at stop");
+      assert_eq!(result, Ok(()));
+      assert!(shutdown);
+      drop(neuron_end);
    }
 
    #[test]
