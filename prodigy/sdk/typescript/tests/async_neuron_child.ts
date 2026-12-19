@@ -154,6 +154,18 @@ async function main(): Promise<void>
          await handle.runtimeReady()
          report({ signalled: true })
          report({ event: await nextNeuronEvent(reactor) })
+         // The SDK never closes the inherited listener descriptor.
+         await new Promise((resolve) => setImmediate(resolve))
+         let listenerOpen = true
+         try
+         {
+            fs.fstatSync(neuron.hub.listenerFD!)
+         }
+         catch
+         {
+            listenerOpen = false
+         }
+         report({ listenerOpen })
          return
       }
       default:

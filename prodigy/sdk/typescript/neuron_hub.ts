@@ -2684,10 +2684,11 @@ export class AsyncNeuron
       }
 
       this.finished = true
-      // No re-attach after Shutdown, Closed or an error: stop accepting, so
-      // the listener no longer keeps the process alive.
-      this.listener?.close()
-      this.listener = null
+      // No re-attach after Shutdown, Closed or an error. Closing the server
+      // would close the inherited PRODIGY_NEURON_LISTENER_FD, which the SDK
+      // never closes: unref it so it no longer keeps the process alive, and
+      // accepted() destroys any connection that still arrives.
+      this.listener?.unref()
       this.pendingSocket?.destroy()
       this.pendingSocket = null
       deliver()

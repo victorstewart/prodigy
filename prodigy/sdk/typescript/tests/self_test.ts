@@ -1111,6 +1111,7 @@ async function testAsyncNeuronReattach(dir: string): Promise<void>
    // After stop, the end of the stream ends the container: no re-attach.
    restarted.send(sdk.ContainerTopic.Stop)
    assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   assert.deepEqual(await run.lines.next(), { listenerOpen: true })
    restarted.socket.end()
    assert.equal(await run.exit, 0)
    await assert.rejects(connectUnix(reachablePath))
