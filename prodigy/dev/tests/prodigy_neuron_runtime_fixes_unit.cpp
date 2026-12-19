@@ -376,6 +376,31 @@ static void testFailedCreateReapsPopulatedCgroupTree(TestSuite& suite)
   Ring::shutdownForExec();
 }
 
+// A removal retrying an old incarnation's tree must not remove the fresh,
+// empty tree a restart of the same UUID creates at the same path.
+static void testCgroupTreeRemovalSparesReplacementTree(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "replacement tree scratch created") == false) return;
+  const std::filesystem::path slice = std::filesystem::path(scratch.root) / "64.slice";
+  std::filesystem::create_directories(slice / "leaf");
+  std::ofstream(slice / "leaf" / "still-populated") << "1";
+  const uint32_t liveBefore = ContainerCgroupTreeRemoval::live();
+  ContainerCgroupTreeRemoval::start(String(slice.c_str()), 0, uint128_t(64));
+  // The old tree empties and is removed by its owner; a restart recreates it.
+  // The replacement is made while the old one exists so the two never share
+  // an inode, as two cgroups never share an ID.
+  const std::filesystem::path replacement = std::filesystem::path(scratch.root) / "64.slice.next";
+  std::filesystem::create_directories(replacement / "leaf");
+  std::filesystem::remove_all(slice);
+  std::filesystem::rename(replacement, slice);
+  const bool settled = runRingUntil([&] { return ContainerCgroupTreeRemoval::live() == liveBefore; }, 5000);
+  suite.expect(settled, "removal of a replaced tree settles");
+  suite.expect(std::filesystem::exists(slice / "leaf"), "removal leaves the replacement incarnation's tree in place");
+  Ring::shutdownForExec();
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -384,6 +409,7 @@ int main()
   testStateUploadAdoptsEveryRetainedContainer(suite);
   testFailedRetainedNetworkRestoreIsWatched(suite);
   testFailedCreateReapsPopulatedCgroupTree(suite);
+  testCgroupTreeRemovalSparesReplacementTree(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

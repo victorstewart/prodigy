@@ -4088,6 +4088,16 @@ public:
     removal->path.assign(path);
     removal->isolatedChildren = isolatedChildren;
     removal->uuid = uuid;
+    // The tree this removal owns is the slice directory that exists now. A
+    // restart of the same UUID recreates the slice at the same path once
+    // this one is gone; its fresh, empty tree is not ours to remove.
+    struct stat slice = {};
+    if (::stat(removal->path.c_str(), &slice) == 0)
+    {
+      removal->sliceDevice = slice.st_dev;
+      removal->sliceInode = slice.st_ino;
+      removal->sliceIdentityKnown = true;
+    }
     live() += 1;
     removal->arm();
   }
@@ -4106,6 +4116,19 @@ private:
   uint128_t uuid = 0;
   uint32_t attempts = 0;
   TimeoutPacket timer = {};
+  dev_t sliceDevice = 0;
+  ino_t sliceInode = 0;
+  bool sliceIdentityKnown = false;
+
+  // False once the slice this removal was started for is gone: removed, or
+  // replaced at the same path by a later incarnation.
+  bool ownTreeRemains(void) const
+  {
+    if (sliceIdentityKnown == false) return true;
+    struct stat slice = {};
+    if (::stat(const_cast<String&>(path).c_str(), &slice) != 0) return errno != ENOENT;
+    return slice.st_dev == sliceDevice && slice.st_ino == sliceInode;
+  }
 
   void arm(void)
   {
@@ -4133,6 +4156,12 @@ private:
       return;
     }
     attempts += 1;
+    if (ownTreeRemains() == false)
+    {
+      std::fprintf(stderr, "neuron container cgroup tree gone or replaced uuid=%llu\n", (unsigned long long)uuid);
+      finish();
+      return;
+    }
     if (attempts <= retryLimit)
     {
       if (removeTree(path, isolatedChildren))
