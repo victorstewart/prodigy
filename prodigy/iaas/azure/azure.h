@@ -3662,6 +3662,59 @@ public:
     call.settle();
   }
 
+private:
+
+  constexpr static uint32_t maximumVMListPages = 1'000;
+
+  // Reads every page of the resource group's VM list. ARM pages large lists
+  // through nextLink; acting on the first page alone would hide machines from
+  // inventory and from cluster destroy. Any failed, unparsable, cyclic or
+  // off-origin page fails the whole read.
+  ProdigyHostTask<bool> listResourceGroupVMPages(CoroutineStack *coro, Vector<String>& pages, String& failure)
+  {
+    pages.clear();
+    String url = {};
+    url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines?api-version=2025-04-01"_ctv>(subscriptionID, resourceGroup);
+    bytell_hash_set<String> requested = {};
+    for (uint32_t page = 0; page < maximumVMListPages; ++page)
+    {
+      if (!azureHasPrefix(url, "https://management.azure.com/"_ctv) || !requested.insert(url).second)
+      {
+        failure.assign("azure vm list pagination is invalid"_ctv);
+        co_return false;
+      }
+      String response = {};
+      if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure) == false)
+      {
+        co_return false;
+      }
+      simdjson::dom::parser parser;
+      simdjson::dom::element doc;
+      if (azureParseVMListDocument(response, parser, doc, &failure) == false)
+      {
+        co_return false;
+      }
+      auto nextField = doc["nextLink"];
+      std::string_view nextLink = {};
+      const bool lastPage = nextField.error() == simdjson::NO_SUCH_FIELD || nextField.is_null();
+      if (!lastPage && nextField.get(nextLink) != simdjson::SUCCESS)
+      {
+        failure.assign("azure vm list nextLink malformed"_ctv);
+        co_return false;
+      }
+      pages.push_back(std::move(response));
+      if (lastPage || nextLink.empty())
+      {
+        co_return true;
+      }
+      url.assign(nextLink);
+    }
+    failure.assign("azure vm list pagination limit exceeded"_ctv);
+    co_return false;
+  }
+
+public:
+
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
   {
     failure.clear();
@@ -3670,38 +3723,39 @@ public:
       co_return;
     }
 
-    String url = {};
-    url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines?api-version=2025-04-01"_ctv>(subscriptionID, resourceGroup);
-    String response;
-    if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure) == false)
+    Vector<String> pages = {};
+    if (co_await listResourceGroupVMPages(coro, pages, failure) == false)
     {
       co_return;
     }
 
-    simdjson::dom::parser parser;
-    simdjson::dom::element doc;
-    if (azureParseVMListDocument(response, parser, doc, &failure) == false)
+    for (const String& page : pages)
     {
-      co_return;
-    }
-
-    if (auto values = doc["value"]; values.is_array())
-    {
-      for (auto vm : values.get_array())
+      simdjson::dom::parser parser;
+      simdjson::dom::element doc;
+      if (azureParseVMListDocument(page, parser, doc, &failure) == false)
       {
-        std::string_view appTag;
-        if (vm["tags"]["app"].get(appTag) || appTag != "prodigy")
-        {
-          continue;
-        }
+        co_return;
+      }
 
-        std::string_view vmLocation;
-        if (!vm["location"].get(vmLocation) && metro.size() > 0 && metro != String(vmLocation))
+      if (auto values = doc["value"]; values.is_array())
+      {
+        for (auto vm : values.get_array())
         {
-          continue;
-        }
+          std::string_view appTag;
+          if (vm["tags"]["app"].get(appTag) || appTag != "prodigy")
+          {
+            continue;
+          }
 
-        machines.insert(co_await buildMachineFromVM(coro, vm));
+          std::string_view vmLocation;
+          if (!vm["location"].get(vmLocation) && metro.size() > 0 && metro != String(vmLocation))
+          {
+            continue;
+          }
+
+          machines.insert(co_await buildMachineFromVM(coro, vm));
+        }
       }
     }
   }
@@ -3808,46 +3862,46 @@ private:
       co_return false;
     }
 
-    String listURL = {};
-    listURL.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines?api-version=2025-04-01"_ctv>(subscriptionID, resourceGroup);
-
     Vector<String> cloudIDs = {};
     auto collectCloudIDs = [&](String& failure) -> ProdigyHostTask<bool> {
       cloudIDs.clear();
 
-      String response = {};
-      if (co_await sendARM(coro, MultiCurlClient::Method::get, listURL, nullptr, response, failure) == false)
+      Vector<String> pages = {};
+      if (co_await listResourceGroupVMPages(coro, pages, failure) == false)
       {
         co_return false;
       }
 
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc;
-      if (azureParseJSONDocument(response, parser, doc, &failure, "azure vm list json parse failed"_ctv) == false)
+      for (const String& page : pages)
       {
-        co_return false;
-      }
-
-      if (auto values = doc["value"]; values.is_array())
-      {
-        for (auto vm : values.get_array())
+        simdjson::dom::parser parser;
+        simdjson::dom::element doc;
+        if (azureParseVMListDocument(page, parser, doc, &failure) == false)
         {
-          std::string_view appValue = {};
-          if (vm["tags"]["app"].get(appValue) || appValue != "prodigy")
-          {
-            continue;
-          }
+          co_return false;
+        }
 
-          std::string_view clusterValue = {};
-          if (vm["tags"]["prodigy_cluster_uuid"].get(clusterValue) || clusterValue != std::string_view(reinterpret_cast<const char *>(clusterUUID.data()), size_t(clusterUUID.size())))
+        if (auto values = doc["value"]; values.is_array())
+        {
+          for (auto vm : values.get_array())
           {
-            continue;
-          }
+            std::string_view appValue = {};
+            if (vm["tags"]["app"].get(appValue) || appValue != "prodigy")
+            {
+              continue;
+            }
 
-          std::string_view cloudIDView = {};
-          if (!vm["id"].get(cloudIDView) && cloudIDView.size() > 0)
-          {
-            cloudIDs.push_back(String(cloudIDView));
+            std::string_view clusterValue = {};
+            if (vm["tags"]["prodigy_cluster_uuid"].get(clusterValue) || clusterValue != std::string_view(reinterpret_cast<const char *>(clusterUUID.data()), size_t(clusterUUID.size())))
+            {
+              continue;
+            }
+
+            std::string_view cloudIDView = {};
+            if (!vm["id"].get(cloudIDView) && cloudIDView.size() > 0)
+            {
+              cloudIDs.push_back(String(cloudIDView));
+            }
           }
         }
       }

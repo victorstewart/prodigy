@@ -289,11 +289,161 @@ static void testVultrPagination(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- Azure
+
+// ARM calls through sendARMRaw complete synchronously from a script; anything
+// unscripted fails closed.
+class ScriptedAzure : public AzureBrainIaaS {
+public:
+
+  struct Reply {
+    long httpCode = 200;
+    String body = {};
+  };
+
+  Vector<String> urls = {};
+  Vector<MultiCurlClient::Method> methods = {};
+  Vector<Reply> replies = {};
+  uint32_t nextReply = 0;
+
+  void script(const String& body, long httpCode = 200)
+  {
+    replies.push_back({httpCode, body});
+  }
+
+  uint32_t count(MultiCurlClient::Method method) const
+  {
+    uint32_t total = 0;
+    for (MultiCurlClient::Method candidate : methods)
+      if (candidate == method) total += 1;
+    return total;
+  }
+
+protected:
+
+  ProdigyHostTask<bool> sendARMRaw(CoroutineStack *,
+                                  MultiCurlClient::Method method,
+                                  const String& url,
+                                  const String *,
+                                  String& response,
+                                  long *httpCode,
+                                  String& failure) override
+  {
+    urls.push_back(url);
+    methods.push_back(method);
+    if (nextReply >= replies.size())
+    {
+      if (httpCode) *httpCode = 0;
+      failure.assign("unscripted azure request"_ctv);
+      co_return false;
+    }
+    const Reply& reply = replies[nextReply++];
+    response = reply.body;
+    if (httpCode) *httpCode = reply.httpCode;
+    failure.clear();
+    co_return true;
+  }
+};
+
+static void configureAzure(AzureBrainIaaS& provider, ScriptedHttp *http = nullptr, ScriptedDelay *delay = nullptr,
+                           const String& credential = "static-unit-token"_ctv)
+{
+  ProdigyProviderServices services = {};
+  if (http != nullptr) services.http = http->submission();
+  if (delay != nullptr) services.delay = delay->submission();
+  services.operationDeadline = MultiCurlClient::Clock::now() + std::chrono::minutes(30);
+  provider.configureProviderServices(services);
+  ProdigyRuntimeEnvironmentConfig runtime = {};
+  runtime.kind = ProdigyEnvironmentKind::azure;
+  runtime.providerCredentialMaterial = credential;
+  runtime.providerScope = "subscriptions/sub/resourceGroups/rg/locations/eastus"_ctv;
+  provider.configureRuntimeEnvironment(runtime);
+}
+
+static const char *azureNextLink = "https://management.azure.com/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines?api-version=2025-04-01&$skiptoken=page2";
+
+static String azureVM(const char *name, const char *cluster, const char *extraProperties = "")
+{
+  String vm = {};
+  vm.snprintf<"{\"id\":\"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/{}\",\"name\":\"{}\",\"location\":\"eastus\",\"tags\":{\"app\":\"prodigy\",\"prodigy_cluster_uuid\":\"{}\"},\"properties\":{\"provisioningState\":\"Succeeded\"{}}}"_ctv>(
+      String(name), String(name), String(cluster), String(extraProperties));
+  return vm;
+}
+
+static String azurePage(const Vector<String>& vms, const char *nextLink = nullptr)
+{
+  String page = {};
+  page.append("{\"value\":["_ctv);
+  for (uint32_t index = 0; index < vms.size(); ++index)
+  {
+    if (index) page.append(","_ctv);
+    page.append(vms[index]);
+  }
+  page.append("]"_ctv);
+  if (nextLink)
+  {
+    page.append(",\"nextLink\":"_ctv);
+    prodigyAppendEscapedJSONStringLiteral(page, String(nextLink));
+  }
+  page.append("}"_ctv);
+  return page;
+}
+
+static void testAzurePagination(TestSuite& suite)
+{
+  {
+    ScriptedAzure provider = {};
+    configureAzure(provider);
+    provider.script(azurePage({azureVM("vm-a", "0x1234")}, azureNextLink));
+    provider.script(azurePage({azureVM("vm-b", "0x1234")}));
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, {}, machines, failure);
+    suite.expect(failure.empty() && machines.size() == 2 && provider.urls.size() == 2 &&
+                     provider.urls[1] == String(azureNextLink),
+                 "azure_inventory_follows_next_link");
+    for (Machine *machine : machines) delete machine;
+  }
+
+  {
+    ScriptedAzure provider = {};
+    configureAzure(provider);
+    provider.script(azurePage({}, azureNextLink));
+    provider.script("{\"error\":{\"message\":\"throttled\"}}"_ctv, 429);
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, {}, machines, failure);
+    suite.expect(failure.empty() == false && machines.empty(),
+                 "azure_inventory_later_page_failure_fails_whole_inventory");
+  }
+
+  {
+    ScriptedAzure provider = {};
+    configureAzure(provider);
+    provider.script(azurePage({}, azureNextLink));
+    provider.script(azurePage({azureVM("vm-b", "0x1234")}));
+    provider.script({}, 202);
+    provider.script(azurePage({}));
+    CoroutineStack stack = {};
+    uint32_t destroyed = 0;
+    String failure = {};
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    suite.expect(destroyed == 1 && provider.count(MultiCurlClient::Method::delete_) == 1 &&
+                     stringContains(provider.urls[2], "/virtualMachines/vm-b"),
+                 "azure_cluster_destroy_deletes_machines_from_later_pages");
+    suite.expect(failure.empty() && stack.hasSuspendedCoroutines() == false,
+                 "azure_cluster_destroy_completes_after_paged_verification");
+  }
+}
+
 
 int main(void)
 {
   TestSuite suite;
   testVultrPagination(suite);
+  testAzurePagination(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }
