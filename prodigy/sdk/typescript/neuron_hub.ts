@@ -2374,9 +2374,12 @@ export class NeuronHub
       return frame.topic
    }
 
-   runForever(): never
+   // Serves the Neuron until it sends stop, then returns; the application
+   // shuts down from there. A lost stream throws (Node has no blocking
+   // accept: see adoptNeuronFD).
+   runForever(): void
    {
-      for (;;)
+      while (!this.stopReceived)
       {
          this.runOnce()
       }

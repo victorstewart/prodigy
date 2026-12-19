@@ -1186,6 +1186,20 @@ function testNeuronListenerDiscovery(dir: string, parameters: sdk.ContainerParam
       hub.handleFrame({ topic: sdk.ContainerTopic.Stop, payload: Buffer.alloc(0) })
       assert.equal(hub.stopReceived, true)
       hub.close()
+
+      // runForever returns at stop, leaving the frames after it unread.
+      const stopThenPing = path.join(dir, "stop-then-ping")
+      const ping = sdk.buildMessageFrame(sdk.ContainerTopic.Ping)
+      fs.writeFileSync(stopThenPing, Buffer.concat([sdk.buildMessageFrame(sdk.ContainerTopic.Stop), ping]))
+      const stopFD = fs.openSync(stopThenPing, "r")
+      const stopping = new sdk.NeuronHub(new sdk.DefaultDispatch(), parameters, stopFD, false, { listenerFD: null })
+      const returned: void = stopping.runForever()
+      assert.equal(returned, undefined)
+      assert.equal(stopping.stopReceived, true)
+      const rest = Buffer.alloc(ping.length + 1)
+      assert.equal(fs.readSync(stopFD, rest), ping.length)
+      assert.deepEqual(rest.subarray(0, ping.length), ping)
+      fs.closeSync(stopFD)
    })
 }
 
