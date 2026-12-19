@@ -202,7 +202,7 @@ def test_malformed_fixtures() -> None:
       "statefulMemberRetiredNotice": prodigy.decode_stateful_member_retirement_payload,
    }
    manifest = json.loads(fixture_bytes("manifest.json"))
-   assert manifest["manifestVersion"] == 2 and manifest["fixtureCorpusVersion"] == 8
+   assert manifest["manifestVersion"] == 2 and manifest["fixtureCorpusVersion"] == 9
    assert manifest["wireSeries"] == prodigy.WIRE_SERIES
    assert manifest["wireProtocolVersion"] == prodigy.WIRE_PROTOCOL_VERSION
    malformed = manifest["malformed"]

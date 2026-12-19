@@ -688,6 +688,19 @@ function writeMalformedFixtures(
    assert.deepEqual(withChildren([7]), containerParametersBytes)
    const atLimit = Array.from({ length: 64 }, (_, index) => index + 3)
    assert.deepEqual(decodeContainerParameters(withChildren(atLimit, 68, 69)).isolatedChildCgroups, atLimit)
+   // A string inside the startup credential bundle, located by its unique text.
+   const stringOffset = (text: string): number => {
+      const offset = containerParametersBytes.indexOf(Buffer.from(text, "utf8"))
+      assert.ok(offset >= 4 && containerParametersBytes.indexOf(Buffer.from(text, "utf8"), offset + 1) < 0)
+      assert.equal(containerParametersBytes.readUInt32LE(offset - 4), Buffer.byteLength(text, "utf8"))
+      return offset
+   }
+   // The second DNS SAN claims more bytes than remain: the array count has
+   // been read and its first element decoded when the second one fails.
+   const sanOverrun = Buffer.from(containerParametersBytes)
+   sanOverrun.writeUInt32LE(0x7FFFFFF0, stringOffset("demo.prodigy.invalid") - 4)
+   const keyPEMInvalid = withByte(containerParametersBytes, stringOffset(fixtureTLSIdentity().keyPEM) + 28, 0xFF)
+   const materialInvalid = withByte(containerParametersBytes, stringOffset("token-material-123"), 0xC0)
    const renamed = (peerApplicationName: string): Buffer =>
       encodePairingPayload({ ...SUBSCRIPTION_PAIRING_FIXTURE, peerApplicationName })
    const defects: Array<[string, MalformedDecoder, string, Buffer]> = [
@@ -710,6 +723,9 @@ function writeMalformedFixtures(
       ["startup.background_child_cgroup_minus_2", "containerParameters", "background child descriptor is below -1", withChildren([7], -2)],
       ["startup.background_child_cgroup_2", "containerParameters", "background_child_cgroup is 2, neither -1 nor at least 3", withChildren([7], 2)],
       ["startup.pairing_role_6", "containerParameters", "subscription pairing tail role is 6", withByte(containerParametersBytes, startupTailOffset, 6)],
+      ["startup.tls_dns_san_length_overrun", "containerParameters", "second TLS DNS SAN length exceeds the remaining bytes", sanOverrun],
+      ["startup.tls_key_pem_invalid_utf8", "containerParameters", "TLS key_pem holds byte 0xFF, which is not UTF-8", keyPEMInvalid],
+      ["startup.api_material_invalid_utf8", "containerParameters", "API credential material starts with byte 0xC0, which is not UTF-8", materialInvalid],
       ["startup.truncated", "containerParameters", "one byte short of task_attempt_number", containerParametersBytes.subarray(0, containerParametersBytes.length - 1)],
       ["startup.trailing_byte", "containerParameters", "one byte follows task_attempt_number", Buffer.concat([containerParametersBytes, Buffer.from([0])])],
       ["single_holder.version_1", "singleHolderNotice", "version is 1, not 2", withByte(singleHolderPayload, 0, 1)],

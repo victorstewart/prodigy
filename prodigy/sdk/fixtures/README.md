@@ -18,7 +18,7 @@ The corpus currently includes:
 - control-topic payloads
 - full outer frames with deterministic zero-filled padding
 - deterministic Aegis vectors for paired-service SDK layers
-- `malformed/*.bin`: invalid pairing payloads, `PRDPAR04` startup records, single-holder notices and stateful-member-retired notices, each derived from a valid fixture with one defect; every SDK's tests iterate the manifest's `malformed` list and assert the named decoder (`pairingPayload`, `containerParameters`, `singleHolderNotice` or `statefulMemberRetiredNotice`) rejects each file
+- `malformed/*.bin`: invalid pairing payloads, `PRDPAR04` startup records (including credential-bundle defects: a DNS SAN whose length overruns the record after its array count was read, and `key_pem` or API `material` bytes that are not UTF-8), single-holder notices and stateful-member-retired notices, each derived from a valid fixture with one defect; every SDK's tests iterate the manifest's `malformed` list and assert the named decoder (`pairingPayload`, `containerParameters`, `singleHolderNotice` or `statefulMemberRetiredNotice`) rejects each file
 
 ## Canonical Values
 

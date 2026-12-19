@@ -54,6 +54,23 @@ export class ProtocolError extends Error
    }
 }
 
+// Wire strings are UTF-8. Invalid bytes are a malformed payload, rejected like
+// any other defect, never replaced with U+FFFD: a silently altered key PEM or
+// credential would reach the application as if it were genuine.
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+
+function decodeStrictUTF8(bytes: Uint8Array, what: string): string
+{
+   try
+   {
+      return STRICT_UTF8.decode(bytes)
+   }
+   catch
+   {
+      throw new ProtocolError(`${what} is not valid UTF-8`)
+   }
+}
+
 export class U128
 {
    readonly bytes: Uint8Array
@@ -654,7 +671,7 @@ class Reader
 
    string(): string
    {
-      return this.raw(this.u32()).toString("utf8")
+      return decodeStrictUTF8(this.raw(this.u32()), "wire string")
    }
 }
 
@@ -1697,7 +1714,7 @@ export function decodeResourceDeltaPayload(payload: Uint8Array): ResourceDelta
       isDownscale,
       graceSeconds,
       reasonCode: reasonCode as ResourceDeltaReasonCode,
-      reason: reason.toString("utf8")
+      reason: decodeStrictUTF8(reason, "resource delta reason")
    }
    if ((!resourceDeltaReasoned(delta.phase) && (reasonBytes > 0 || reasonCode !== ResourceDeltaReasonCode.Unspecified)) ||
       !resourceDeltaCPURangeValid(delta))

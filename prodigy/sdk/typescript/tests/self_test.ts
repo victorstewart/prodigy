@@ -849,7 +849,7 @@ function testMalformedFixtures(): void
       statefulMemberRetiredNotice: sdk.decodeStatefulMemberRetirementPayload,
    }
    assert.equal(manifest.manifestVersion, 2)
-   assert.equal(manifest.fixtureCorpusVersion, 8)
+   assert.equal(manifest.fixtureCorpusVersion, 9)
    assert.equal(manifest.wireSeries, sdk.WIRE_SERIES)
    assert.equal(manifest.wireProtocolVersion, sdk.WIRE_PROTOCOL_VERSION)
    assert.ok(manifest.malformed.length > 0)

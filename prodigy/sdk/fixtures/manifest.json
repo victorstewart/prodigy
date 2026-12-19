@@ -2,7 +2,7 @@
    "manifestVersion": 2,
    "wireSeries": "WIRE_V3",
    "wireProtocolVersion": 6,
-   "fixtureCorpusVersion": 8,
+   "fixtureCorpusVersion": 9,
    "containerParametersMagic": "PRDPAR04",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
@@ -460,6 +460,14 @@
       },
       {
          "decoder": "containerParameters",
+         "file": "malformed/startup.api_material_invalid_utf8.bin",
+         "name": "startup.api_material_invalid_utf8",
+         "reason": "API credential material starts with byte 0xC0, which is not UTF-8",
+         "sha256": "77285c8c5ba17de95f8011e11e345698c8030d1080b5de5bba93b68b3615bb8e",
+         "size": 836
+      },
+      {
+         "decoder": "containerParameters",
          "file": "malformed/startup.background_child_cgroup_2.bin",
          "name": "startup.background_child_cgroup_2",
          "reason": "background_child_cgroup is 2, neither -1 nor at least 3",
@@ -520,6 +528,22 @@
          "name": "startup.pairing_role_6",
          "reason": "subscription pairing tail role is 6",
          "sha256": "46c8e7bb0037598e3e0abd958b29d5b3d3520d09002d5852add457cda5e7c4db",
+         "size": 836
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.tls_dns_san_length_overrun.bin",
+         "name": "startup.tls_dns_san_length_overrun",
+         "reason": "second TLS DNS SAN length exceeds the remaining bytes",
+         "sha256": "7f6fbdfebb2415d8f94bb4dbdff99e02ce8334f6ab7732442793235b9efeb937",
+         "size": 836
+      },
+      {
+         "decoder": "containerParameters",
+         "file": "malformed/startup.tls_key_pem_invalid_utf8.bin",
+         "name": "startup.tls_key_pem_invalid_utf8",
+         "reason": "TLS key_pem holds byte 0xFF, which is not UTF-8",
+         "sha256": "cc5591aba8db393eb7bf6c6b581b4ee0e5a5a91e512b8fc352e7dfe76b76c867",
          "size": 836
       },
       {
