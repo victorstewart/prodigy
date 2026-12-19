@@ -7,6 +7,7 @@ import (
 	"io"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type reactorEvent uint8
@@ -87,5 +88,77 @@ func TestReactorSinkEmitsAppEvent(t *testing.T) {
 	}
 	if event.App == nil || *event.App != reactorProbeReady {
 		t.Fatalf("unexpected app event: %+v", event)
+	}
+}
+
+type replayDispatch struct {
+	DispatchBase
+	sink ReactorSink[reactorEvent]
+}
+
+func (dispatch replayDispatch) SubscriptionPairing(*NeuronHub, SubscriptionPairing) {
+	dispatch.sink.Emit(reactorProbeReady)
+}
+
+// The Neuron replays every startup pairing as a live frame right after
+// connect, while the application seeds the same pairings from its startup
+// parameters before it starts to consume events. Neither side may block the
+// other however many events are queued.
+func TestReactorDoesNotDeadlockWhenManyEventsQueueBeforeConsumption(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+	defer syscall.Close(peer)
+
+	const replayed = 64
+	frame := fixtureBytes(t, "frame.subscription_pairing.activate.bin")
+	var replay []byte
+	for index := 0; index < replayed; index++ {
+		replay = append(replay, frame...)
+	}
+	if _, err := syscall.Write(peer, replay); err != nil {
+		t.Fatalf("write replay: %v", err)
+	}
+
+	reactor := NewReactor[reactorEvent]()
+	hub, err := NewNeuronHubFromParameters(replayDispatch{sink: reactor.Sink()}, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	defer hub.Close()
+	if _, err := reactor.AttachNeuron(hub); err != nil {
+		t.Fatalf("attach neuron: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		// Give the reader time to fill any bounded queue first.
+		time.Sleep(100 * time.Millisecond)
+		sink := reactor.Sink()
+		for index := 0; index < replayed; index++ {
+			sink.Emit(reactorProbeReady)
+		}
+		for index := 0; index < 2*replayed; index++ {
+			event, err := reactor.Wait()
+			if err != nil {
+				done <- err
+				return
+			}
+			if event.App == nil {
+				index--
+			}
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("consume: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("reactor deadlocked with queued events")
 	}
 }

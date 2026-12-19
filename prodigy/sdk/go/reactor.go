@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync"
 )
 
 type NeuronEvent uint8
@@ -26,12 +27,51 @@ type ReactorResult[T any] struct {
 	Err   error
 }
 
+// Reactor multiplexes application and Neuron events. Its queue is unbounded:
+// Emit, EmitError and the Neuron reader never block on the consumer. A bounded
+// channel deadlocked once it filled, because the Neuron replays every startup
+// pairing as a live frame right after connect while the consumer may itself be
+// emitting (seeding startup pairings) before it starts to read.
 type Reactor[T any] struct {
+	queue  *reactorQueue[T]
 	events chan ReactorResult[T]
 }
 
 type ReactorSink[T any] struct {
-	events chan<- ReactorResult[T]
+	queue *reactorQueue[T]
+}
+
+type reactorQueue[T any] struct {
+	mutex   sync.Mutex
+	pending []ReactorResult[T]
+	wake    chan struct{}
+}
+
+func (queue *reactorQueue[T]) push(result ReactorResult[T]) {
+	queue.mutex.Lock()
+	queue.pending = append(queue.pending, result)
+	queue.mutex.Unlock()
+	select {
+	case queue.wake <- struct{}{}:
+	default:
+	}
+}
+
+// pump moves queued results, in order, to the consumer channel.
+func (queue *reactorQueue[T]) pump(events chan<- ReactorResult[T]) {
+	for {
+		queue.mutex.Lock()
+		if len(queue.pending) == 0 {
+			queue.mutex.Unlock()
+			<-queue.wake
+			continue
+		}
+		result := queue.pending[0]
+		queue.pending[0] = ReactorResult[T]{}
+		queue.pending = queue.pending[1:]
+		queue.mutex.Unlock()
+		events <- result
+	}
 }
 
 type NeuronHandle struct {
@@ -41,9 +81,12 @@ type NeuronHandle struct {
 }
 
 func NewReactor[T any]() *Reactor[T] {
-	return &Reactor[T]{
-		events: make(chan ReactorResult[T], 16),
+	reactor := &Reactor[T]{
+		queue:  &reactorQueue[T]{wake: make(chan struct{}, 1)},
+		events: make(chan ReactorResult[T]),
 	}
+	go reactor.queue.pump(reactor.events)
+	return reactor
 }
 
 func (reactor *Reactor[T]) Next(ctx context.Context) (ReactorEvent[T], error) {
@@ -71,7 +114,7 @@ func (reactor *Reactor[T]) Events() <-chan ReactorResult[T] {
 
 func (reactor *Reactor[T]) Sink() ReactorSink[T] {
 	return ReactorSink[T]{
-		events: reactor.events,
+		queue: reactor.queue,
 	}
 }
 
@@ -103,24 +146,24 @@ func (reactor *Reactor[T]) AttachNeuron(hub *NeuronHub) (*NeuronHandle, error) {
 			if err != nil {
 				if err == io.EOF {
 					closed := NeuronEventClosed
-					reactor.events <- ReactorResult[T]{
+					reactor.queue.push(ReactorResult[T]{
 						Event: ReactorEvent[T]{
 							Neuron: &closed,
 						},
-					}
+					})
 				} else {
-					reactor.events <- ReactorResult[T]{Err: err}
+					reactor.queue.push(ReactorResult[T]{Err: err})
 				}
 				return
 			}
 
 			if hub.ShutdownRequested() {
 				shutdown := NeuronEventShutdown
-				reactor.events <- ReactorResult[T]{
+				reactor.queue.push(ReactorResult[T]{
 					Event: ReactorEvent[T]{
 						Neuron: &shutdown,
 					},
-				}
+				})
 				return
 			}
 		}
@@ -155,13 +198,13 @@ func (handle *NeuronHandle) SignalReady() error {
 
 func (sink ReactorSink[T]) Emit(event T) {
 	eventCopy := event
-	sink.events <- ReactorResult[T]{
+	sink.queue.push(ReactorResult[T]{
 		Event: ReactorEvent[T]{
 			App: &eventCopy,
 		},
-	}
+	})
 }
 
 func (sink ReactorSink[T]) EmitError(err error) {
-	sink.events <- ReactorResult[T]{Err: err}
+	sink.queue.push(ReactorResult[T]{Err: err})
 }
