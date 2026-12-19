@@ -1274,14 +1274,19 @@ func LoadContainerParametersFromEnv() (ContainerParameters, error) {
 		return ContainerParameters{}, fmt.Errorf("prodigy: invalid PRODIGY_PARAMS_FD %q: %w", fdText, err)
 	}
 
-	// The descriptor belongs to this load: it holds the credential bundle's
-	// private keys, so close it once read rather than leave it open (and
-	// inheritable) for the life of the process.
+	// Once it has yielded valid parameters the descriptor is known to be the
+	// one they came in: it holds the credential bundle's private keys, so
+	// close it rather than leave it open (and inheritable) for the life of
+	// the process, and unset the variable, whose number the next descriptor
+	// opened may reuse. A failed load leaves both alone: the number may not
+	// be the parameters' descriptor.
 	params, err := LoadContainerParametersFromFD(fd)
-	if fd >= 0 {
-		_ = syscall.Close(fd)
+	if err != nil {
+		return ContainerParameters{}, err
 	}
-	return params, err
+	_ = syscall.Close(fd)
+	_ = os.Unsetenv("PRODIGY_PARAMS_FD")
+	return params, nil
 }
 
 func LoadContainerParametersFromEnvOrArgs(args []string) (ContainerParameters, error) {

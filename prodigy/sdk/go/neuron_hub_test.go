@@ -334,6 +334,57 @@ func TestLoadContainerParametersFromEnvClosesParamsFD(t *testing.T) {
 		_ = syscall.Close(fd)
 		t.Fatalf("params fd %d still open after load (errno %v)", fd, errno)
 	}
+	// The closed number may be reused (by the next accepted connection), so
+	// the variable naming it goes too.
+	if text, set := os.LookupEnv("PRODIGY_PARAMS_FD"); set {
+		t.Fatalf("PRODIGY_PARAMS_FD still set to %q after load", text)
+	}
+}
+
+// A load that fails leaves PRODIGY_PARAMS_FD and its descriptor alone: the
+// number may not name a descriptor the parameters came in.
+func TestLoadContainerParametersFromEnvLeavesTheFDOnFailure(t *testing.T) {
+	cases := map[string]func(t *testing.T) int{
+		"decode": func(t *testing.T) int {
+			file, err := os.CreateTemp(t.TempDir(), "params")
+			if err != nil {
+				t.Fatalf("temp file: %v", err)
+			}
+			defer file.Close()
+			if _, err := file.Write([]byte("not startup parameters")); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			fd, err := syscall.Dup(int(file.Fd()))
+			if err != nil {
+				t.Fatalf("dup: %v", err)
+			}
+			return fd
+		},
+		"read": func(t *testing.T) int {
+			fd, err := syscall.Open(t.TempDir(), syscall.O_RDONLY, 0)
+			if err != nil {
+				t.Fatalf("open directory: %v", err)
+			}
+			return fd
+		},
+	}
+	for name, open := range cases {
+		t.Run(name, func(t *testing.T) {
+			fd := open(t)
+			defer syscall.Close(fd)
+			text := strconv.Itoa(fd)
+			t.Setenv("PRODIGY_PARAMS_FD", text)
+			if _, err := LoadContainerParametersFromEnv(); err == nil {
+				t.Fatal("load succeeded")
+			}
+			if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); errno != 0 {
+				t.Fatalf("params fd %d closed by a failed load (errno %v)", fd, errno)
+			}
+			if got := os.Getenv("PRODIGY_PARAMS_FD"); got != text {
+				t.Fatalf("PRODIGY_PARAMS_FD = %q after a failed load, want %q", got, text)
+			}
+		})
+	}
 }
 
 // Every shared malformed fixture must be rejected by the decoder it targets.
