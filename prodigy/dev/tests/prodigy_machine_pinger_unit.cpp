@@ -1,6 +1,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 
 class MachineBase {
 public:
@@ -185,6 +186,87 @@ static void testDestructionDoesNotRecancel(TestSuite& suite)
   suite.expect(outcome.failures == 0, "machine_pinger_pending_cancel_never_reports_to_owner");
 }
 
+
+static void testEchoRequestIsCompleteAndValid(TestSuite& suite)
+{
+  using Message = MachinePinger::ICMPMessage;
+  Message message;
+  // A recycled pool message keeps whatever the last user left behind.
+  memset(message.payload(), 0xA5, sizeof(struct iphdr) + sizeof(struct icmphdr));
+  message.setAddrLen(0);
+
+  const uint32_t source = htonl(0x0A000001);
+  const uint32_t destination = htonl(0x0A000002);
+  MachinePinger::buildEchoRequest(message, source, destination, 0x1234, 7);
+
+  const uint8_t *packet = message.payload();
+  const struct iphdr *ip = reinterpret_cast<const struct iphdr *>(packet);
+  const struct icmphdr *icmp = reinterpret_cast<const struct icmphdr *>(packet + sizeof(struct iphdr));
+  suite.expect(message.payloadLen() == sizeof(struct iphdr) + sizeof(struct icmphdr),
+               "machine_pinger_echo_request_payload_length");
+  suite.expect(ip->version == 4 && ip->ihl == 5 && ip->protocol == IPPROTO_ICMP &&
+                   ip->saddr == source && ip->daddr == destination,
+               "machine_pinger_echo_request_ip_header");
+  suite.expect(MachinePinger::internetChecksum(packet, sizeof(struct iphdr)) == 0,
+               "machine_pinger_echo_request_ip_checksum_verifies");
+  suite.expect(icmp->type == ICMP_ECHO && icmp->code == 0 && ntohs(icmp->un.echo.id) == 0x1234 &&
+                   ntohs(icmp->un.echo.sequence) == 7,
+               "machine_pinger_echo_request_icmp_fields_set_on_recycled_message");
+  suite.expect(MachinePinger::internetChecksum(packet + sizeof(struct iphdr), sizeof(struct icmphdr)) == 0,
+               "machine_pinger_echo_request_icmp_checksum_verifies");
+  const struct sockaddr_in *address = message.address<struct sockaddr_in>();
+  suite.expect(message.addressLen() == sizeof(struct sockaddr_in) && message.hdr.msg_name == &message.addr &&
+                   address->sin_family == AF_INET && address->sin_addr.s_addr == destination,
+               "machine_pinger_echo_request_sets_destination_address");
+
+  // A known vector: RFC 1071's example words sum to 0xddf2 (complement 0x220d).
+  const uint8_t words[] = {0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7};
+  const uint16_t checksum = MachinePinger::internetChecksum(words, sizeof(words));
+  const uint8_t *checksumBytes = reinterpret_cast<const uint8_t *>(&checksum);
+  suite.expect(checksumBytes[0] == 0x22 && checksumBytes[1] == 0x0d,
+               "machine_pinger_checksum_is_stored_in_network_order");
+}
+
+static void testOnlyOurEchoRepliesCount(TestSuite& suite)
+{
+  uint8_t packet[sizeof(struct iphdr) + sizeof(struct icmphdr)] = {};
+  struct iphdr *ip = reinterpret_cast<struct iphdr *>(packet);
+  struct icmphdr *icmp = reinterpret_cast<struct icmphdr *>(packet + sizeof(struct iphdr));
+  ip->version = 4;
+  ip->ihl = 5;
+  ip->protocol = IPPROTO_ICMP;
+  ip->saddr = htonl(0x0A000002);
+  icmp->type = ICMP_ECHOREPLY;
+  icmp->code = 0;
+  icmp->un.echo.id = htons(0x1234);
+
+  uint32_t source = 0;
+  suite.expect(MachinePinger::parseEchoReply(packet, sizeof(packet), 0x1234, source) && source == htonl(0x0A000002),
+               "machine_pinger_accepts_own_echo_reply");
+  suite.expect(MachinePinger::parseEchoReply(packet, sizeof(packet), 0x4321, source) == false,
+               "machine_pinger_rejects_foreign_echo_identifier");
+  icmp->type = ICMP_DEST_UNREACH;
+  suite.expect(MachinePinger::parseEchoReply(packet, sizeof(packet), 0x1234, source) == false,
+               "machine_pinger_rejects_non_echo_reply_icmp");
+  icmp->type = ICMP_ECHO;
+  suite.expect(MachinePinger::parseEchoReply(packet, sizeof(packet), 0x1234, source) == false,
+               "machine_pinger_rejects_echo_request");
+  icmp->type = ICMP_ECHOREPLY;
+  suite.expect(MachinePinger::parseEchoReply(packet, sizeof(struct iphdr) + 4, 0x1234, source) == false,
+               "machine_pinger_rejects_truncated_reply");
+}
+
+static void testRawSocketCarriesHeaderInclude(TestSuite& suite)
+{
+  MachinePinger pinger;
+  if (pinger.fd < 0)
+  {
+    basics_log("SKIP: machine_pinger_raw_socket_sets_ip_hdrincl (no raw socket permission errno=%d)\n", errno);
+    return;
+  }
+  suite.expect(pinger.enableHeaderInclude(), "machine_pinger_raw_socket_sets_ip_hdrincl");
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -193,6 +275,9 @@ int main(void)
   testUnexpectedTerminalFailsClosed(suite);
   testDestructionKeepsCompletionAlive(suite);
   testDestructionDoesNotRecancel(suite);
+  testEchoRequestIsCompleteAndValid(suite);
+  testOnlyOurEchoRepliesCount(suite);
+  testRawSocketCarriesHeaderInclude(suite);
 
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

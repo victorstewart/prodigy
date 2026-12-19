@@ -45,13 +45,23 @@ private:
 
   constexpr static inline uint32_t ping_interval_ms = 250;
 
+public:
+
   using ICMPMessage = msg<0, sizeof(struct iphdr) + sizeof(struct icmphdr)>;
+
+private:
 
   Pool<ICMPMessage, true> pool {256};
   bytell_hash_map<uint32_t, Pingee *> pingeesByPrivate4;
 
   PingSubscriber *subscriber = nullptr;
   uint32_t src = 0;
+  // Replies are matched on this identifier, so another process's echo
+  // traffic on the same raw socket never counts as our pong.
+  uint16_t echoID = 0;
+  uint16_t nextEchoSequence = 0;
+  bool ringConfigured = false;
+  bool loggedSendFailure = false;
   MachinePingerTimer timer;
 
   static void timerTick(void *context)
@@ -62,27 +72,6 @@ private:
   static void timerFailure(void *context, int result)
   {
     static_cast<MachinePinger *>(context)->timerFailed(result);
-  }
-
-  uint16_t calculate_checksum(const uint8_t *data, size_t length)
-  {
-    uint32_t sum = 0;
-
-    // Sum up all 16-bit words
-    for (size_t i = 0; i < length; i += 2)
-    {
-      uint16_t word = (data[i] << 8) + (i + 1 < length ? data[i + 1] : 0);
-      sum += word;
-    }
-
-    // Add the carry bits back to the sum
-    while (sum >> 16)
-    {
-      sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    // Return the one's complement of the sum
-    return ~sum;
   }
 
   Pingee *createPingee(MachineBase *machine)
@@ -117,7 +106,8 @@ private:
 public:
 
   MachinePinger()
-      : timer(this, timerTick, timerFailure, ping_interval_ms)
+      : echoID(uint16_t(Random::generateNumberWithNBits<16, uint32_t>())),
+        timer(this, timerTick, timerFailure, ping_interval_ms)
   {}
 
   ~MachinePinger()
@@ -145,13 +135,30 @@ public:
     pingeesByPrivate4.clear();
   }
 
-  void sendPing(Pingee *pingee)
+  // RFC 1071 internet checksum. Sums the bytes as big-endian 16-bit words and
+  // returns the complement in network byte order, ready to store in a header.
+  // Summing a header that already holds its correct checksum returns 0.
+  static uint16_t internetChecksum(const uint8_t *data, size_t length)
   {
-    pingee->nOutstanding += 1;
+    uint32_t sum = 0;
+    for (size_t i = 0; i < length; i += 2)
+    {
+      sum += (uint32_t(data[i]) << 8) | (i + 1 < length ? uint32_t(data[i + 1]) : 0u);
+    }
+    while (sum >> 16)
+    {
+      sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return htons(uint16_t(~sum));
+  }
 
-    ICMPMessage *message = pool.get();
+  // Builds a complete echo request in a (possibly recycled) pool message:
+  // every header field, the destination address and the payload length.
+  static void buildEchoRequest(ICMPMessage& message, uint32_t source, uint32_t destination, uint16_t id, uint16_t sequence)
+  {
+    message.reset();
 
-    struct iphdr *ip_hdr = (struct iphdr *)message->payload();
+    struct iphdr *ip_hdr = (struct iphdr *)message.payload();
     ip_hdr->ihl = 5; // Header length (5 words, 20 bytes)
     ip_hdr->version = 4;
     ip_hdr->tos = 0;
@@ -161,17 +168,87 @@ public:
     ip_hdr->ttl = 64;
     ip_hdr->protocol = IPPROTO_ICMP;
     ip_hdr->check = 0;
-    ip_hdr->saddr = src;
-    ip_hdr->daddr = pingee->machine->private4;
-    ip_hdr->check = calculate_checksum((uint8_t *)ip_hdr, sizeof(*ip_hdr));
+    ip_hdr->saddr = source;
+    ip_hdr->daddr = destination;
+    ip_hdr->check = internetChecksum((const uint8_t *)ip_hdr, sizeof(*ip_hdr));
 
-    struct icmphdr *icmp_hdr = (struct icmphdr *)(message->payload() + sizeof(struct iphdr));
+    struct icmphdr *icmp_hdr = (struct icmphdr *)(message.payload() + sizeof(struct iphdr));
     icmp_hdr->type = ICMP_ECHO;
-    icmp_hdr->checksum = calculate_checksum((uint8_t *)icmp_hdr, sizeof(struct icmphdr));
+    icmp_hdr->code = 0;
+    icmp_hdr->checksum = 0;
+    icmp_hdr->un.echo.id = htons(id);
+    icmp_hdr->un.echo.sequence = htons(sequence);
+    icmp_hdr->checksum = internetChecksum((const uint8_t *)icmp_hdr, sizeof(struct icmphdr));
 
-    message->setPayloadLen(sizeof(struct iphdr) + sizeof(struct icmphdr));
+    // A raw socket needs the destination even though the IP header names it.
+    struct sockaddr_in *destinationAddress = message.address<struct sockaddr_in>();
+    destinationAddress->sin_family = AF_INET;
+    destinationAddress->sin_port = 0;
+    destinationAddress->sin_addr.s_addr = destination;
+    message.setAddrLen(sizeof(struct sockaddr_in));
 
-    Ring::queueSendmsg(this, reinterpret_cast<msghdr *>(message));
+    message.setPayloadLen(sizeof(struct iphdr) + sizeof(struct icmphdr));
+  }
+
+  // Accepts only a well-formed IPv4 ICMP echo reply carrying our identifier.
+  // The raw socket receives every ICMP packet addressed to this host, including
+  // unreachable errors and other processes' traffic from the same source.
+  static bool parseEchoReply(const uint8_t *packet, size_t length, uint16_t id, uint32_t& source)
+  {
+    source = 0;
+    if (packet == nullptr || length < sizeof(struct iphdr))
+    {
+      return false;
+    }
+    const struct iphdr *ip_hdr = reinterpret_cast<const struct iphdr *>(packet);
+    const size_t headerBytes = size_t(ip_hdr->ihl) * 4;
+    if (ip_hdr->version != 4 || headerBytes < sizeof(struct iphdr) || ip_hdr->protocol != IPPROTO_ICMP ||
+        length < headerBytes + sizeof(struct icmphdr))
+    {
+      return false;
+    }
+    const struct icmphdr *icmp_hdr = reinterpret_cast<const struct icmphdr *>(packet + headerBytes);
+    if (icmp_hdr->type != ICMP_ECHOREPLY || icmp_hdr->code != 0 || icmp_hdr->un.echo.id != htons(id))
+    {
+      return false;
+    }
+    source = ip_hdr->saddr;
+    return true;
+  }
+
+  uint16_t echoIdentifier(void) const
+  {
+    return echoID;
+  }
+
+  // The IP header is built by hand, so the socket must carry IP_HDRINCL.
+  // ICMPSocket::configure() sets it; this pinger's own configure() hides that
+  // overload, so call it explicitly and confirm the option took effect.
+  bool enableHeaderInclude(void)
+  {
+    if (isFixedFile || fd < 0)
+    {
+      return false;
+    }
+    ICMPSocket::configure();
+    int on = 0;
+    socklen_t length = sizeof(on);
+    return getsockopt(fd, IPPROTO_IP, IP_HDRINCL, &on, &length) == 0 && on != 0;
+  }
+
+  void sendPing(Pingee *pingee)
+  {
+    pingee->nOutstanding += 1;
+
+    ICMPMessage *message = pool.get();
+    buildEchoRequest(*message, src, pingee->machine->private4, echoID, nextEchoSequence++);
+
+    if (Ring::queueSendmsg(this, reinterpret_cast<msghdr *>(message)) == 0)
+    {
+      // Nothing was queued, so no completion will return the message.
+      pool.relinquish(message);
+      noteSendFailure(-EBADF);
+    }
 
     if (pingee->finiteCount && pingee->nRemaining > 0)
     {
@@ -182,9 +259,23 @@ public:
     pingee->nextMs = Time::now<TimeResolution::ms>() + ping_interval_ms + jitter;
   }
 
+  void noteSendFailure(int result)
+  {
+    // A failed send leaves the ping outstanding, so the pingee is reported
+    // unpingable when its attempts run out. Log the first failure only.
+    if (loggedSendFailure == false)
+    {
+      loggedSendFailure = true;
+      basics_log("MachinePinger echo send failed result=%d\n", result);
+    }
+  }
+
   void pingSent(struct msghdr *msg, int result)
   {
-    // check the result?
+    if (result < 0)
+    {
+      noteSendFailure(result);
+    }
 
     ICMPMessage *message = reinterpret_cast<ICMPMessage *>(msg);
 
@@ -349,16 +440,33 @@ public:
     }
   }
 
-  void configure(PingSubscriber *_subscriber, uint32_t ourPrivate4)
+  // Returns false when the raw socket is unusable; probes then expire and are
+  // reported unpingable, which never justifies a failover.
+  bool configure(PingSubscriber *_subscriber, uint32_t ourPrivate4)
   {
     subscriber = _subscriber;
     src = ourPrivate4;
+    if (ringConfigured)
+    {
+      return true;
+    }
+
+    // Set before the fixed-file install relinquishes the process fd.
+    if (enableHeaderInclude() == false)
+    {
+      basics_log("MachinePinger raw socket unavailable or IP_HDRINCL refused fd=%d errno=%d\n", fd, errno);
+      return false;
+    }
+
     RingDispatcher::installMultiplexee(this, this);
     Ring::installFDIntoFixedFileSlot(this);
 
-    bgid = Ring::createBufferRing(sizeof(struct io_uring_recvmsg_out) + sizeof(struct iphdr) + sizeof(struct icmphdr), 256);
+    // Room for IP options on a reply; longer packets are truncated and
+    // rejected by parseEchoReply.
+    bgid = Ring::createBufferRing(sizeof(struct io_uring_recvmsg_out) + 60 + sizeof(struct icmphdr), 256);
     Ring::queueRecvmsgMultishot(this);
-
+    ringConfigured = true;
+    return true;
   }
 
   void recvmsgMultishotHandler(void *socket, struct io_uring_recvmsg_out *package, int result, bool mustRefresh)
@@ -367,9 +475,9 @@ public:
     bool received = false;
     if (result > 0 && package)
     {
-      uint8_t *payload = reinterpret_cast<uint8_t *>(io_uring_recvmsg_payload(package, &msgh));
-      source = reinterpret_cast<struct iphdr *>(payload)->saddr;
-      received = true;
+      const uint8_t *payload = reinterpret_cast<const uint8_t *>(io_uring_recvmsg_payload(package, &msgh));
+      const size_t length = io_uring_recvmsg_payload_length(package, result, &msgh);
+      received = parseEchoReply(payload, length, echoID, source);
     }
 
     if (package)
