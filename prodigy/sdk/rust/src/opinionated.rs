@@ -17,7 +17,10 @@ use crate::{AdvertisementPairing, ContainerParameters, SubscriptionPairing, U128
 const INBOUND_COMPACT_THRESHOLD: usize = 4096;
 
 /// One specific pairing. Prodigy draws a fresh secret for every pairing, so
-/// the secret alone identifies it.
+/// the secret alone identifies it. While the pairing lives its endpoint can
+/// move: the Brain then revokes the old address and activates the new one
+/// under the same secret, and `PairingBook` ignores a revoke for an address
+/// it no longer holds.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct PairingKey
 {
@@ -119,11 +122,24 @@ impl PairingBook
       let key = PairingKey::from_advertisement(&pairing);
       if pairing.activate
       {
+         // The Neuron replays held pairings after it (re)connects; only a new
+         // or changed pairing is an action.
+         if self.advertisements.get(&key) == Some(&pairing)
+         {
+            return None;
+         }
          self.advertisements.insert(key, pairing.clone());
          return Some(ActivationAction::RegisterAdvertiser(pairing));
       }
 
-      self.advertisements.remove(&key)?;
+      // A revoke names the endpoint it withdraws. One for an address this
+      // book no longer holds is stale: the Brain withdraws a moved peer's
+      // old address under the same secret and activates the new one.
+      if self.advertisements.get(&key)?.address != pairing.address
+      {
+         return None;
+      }
+      self.advertisements.remove(&key);
       Some(ActivationAction::DeactivateAdvertiser(key))
    }
 
@@ -135,11 +151,19 @@ impl PairingBook
       let key = PairingKey::from_subscription(&pairing);
       if pairing.activate
       {
+         if self.subscriptions.get(&key) == Some(&pairing)
+         {
+            return None;
+         }
          self.subscriptions.insert(key, pairing.clone());
          return Some(ActivationAction::ConnectSubscriber(pairing));
       }
 
-      self.subscriptions.remove(&key)?;
+      if self.subscriptions.get(&key)?.address != pairing.address
+      {
+         return None;
+      }
+      self.subscriptions.remove(&key);
       Some(ActivationAction::DeactivateSubscriber(key))
    }
 }
@@ -433,6 +457,74 @@ mod tests
          book.apply_subscription_pairing(removed_subscription),
          Some(ActivationAction::DeactivateSubscriber(PairingKey::from_subscription(&subscription))),
       );
+   }
+
+   #[test]
+   fn pairing_book_ignores_a_replayed_activation()
+   {
+      // The Neuron replays every startup pairing as a live frame after it
+      // connects, and again after it restarts: one peer, one action.
+      let advertisement = advertisement_pairing();
+      let subscription = subscription_pairing();
+      let parameters = ContainerParameters {
+         advertisement_pairings: vec![advertisement.clone()],
+         subscription_pairings: vec![subscription.clone()],
+         ..ContainerParameters::default()
+      };
+      let mut book = PairingBook::default();
+      assert_eq!(book.seed_from_parameters(&parameters).len(), 2);
+      assert_eq!(book.apply_advertisement_pairing(advertisement.clone()), None);
+      assert_eq!(book.apply_subscription_pairing(subscription.clone()), None);
+
+      // A changed endpoint under the same secret replaces the entry.
+      let mut moved = subscription.clone();
+      moved.address = U128 { bytes: [0x62; 16] };
+      assert_eq!(
+         book.apply_subscription_pairing(moved.clone()),
+         Some(ActivationAction::ConnectSubscriber(moved.clone())),
+      );
+      assert_eq!(book.subscriptions()[&PairingKey::from_subscription(&moved)], moved);
+      let mut moved_port = advertisement.clone();
+      moved_port.port = 3211;
+      assert_eq!(
+         book.apply_advertisement_pairing(moved_port.clone()),
+         Some(ActivationAction::RegisterAdvertiser(moved_port)),
+      );
+   }
+
+   #[test]
+   fn pairing_book_ignores_a_revoke_for_an_old_endpoint()
+   {
+      // The Brain withdraws a re-attested container's old address with the
+      // same secret, then activates the new one. A peer that already holds
+      // the new endpoint (from its readiness replay) keeps it.
+      let mut book = PairingBook::default();
+      let subscription = subscription_pairing();
+      let mut moved = subscription.clone();
+      moved.address = U128 { bytes: [0x62; 16] };
+      book.apply_subscription_pairing(moved.clone());
+      let mut stale = subscription.clone();
+      stale.activate = false;
+      assert_eq!(book.apply_subscription_pairing(stale), None);
+      assert_eq!(book.apply_subscription_pairing(moved.clone()), None);
+      assert_eq!(book.subscriptions().len(), 1);
+
+      let advertisement = advertisement_pairing();
+      let mut moved_advertisement = advertisement.clone();
+      moved_advertisement.address = U128 { bytes: [0x42; 16] };
+      book.apply_advertisement_pairing(moved_advertisement.clone());
+      let mut stale_advertisement = advertisement.clone();
+      stale_advertisement.activate = false;
+      assert_eq!(book.apply_advertisement_pairing(stale_advertisement), None);
+      assert_eq!(book.advertisements().len(), 1);
+
+      // The revoke for the held endpoint still removes it.
+      moved.activate = false;
+      assert_eq!(
+         book.apply_subscription_pairing(moved.clone()),
+         Some(ActivationAction::DeactivateSubscriber(PairingKey::from_subscription(&moved))),
+      );
+      assert!(book.subscriptions().is_empty());
    }
 
    #[test]
