@@ -198,6 +198,20 @@ if (PRODIGY_SDK_ENABLE_TESTS)
    )
 
    add_executable(
+      prodigy_sdk_cpp_pairing_book
+      cpp/tests/pairing_book.cpp
+   )
+   target_link_libraries(
+      prodigy_sdk_cpp_pairing_book
+      PRIVATE
+         Prodigy::SdkCpp
+   )
+   add_test(
+      NAME prodigy_sdk_cpp_pairing_book
+      COMMAND prodigy_sdk_cpp_pairing_book
+   )
+
+   add_executable(
       prodigy_sdk_cpp_malformed_fixtures
       cpp/tests/malformed_fixtures.cpp
    )

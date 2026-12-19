@@ -16,7 +16,16 @@ namespace ProdigySDK::Opinionated {
 // One pairing is identified by its secret, which Prodigy draws fresh for each
 // (advertiser, subscriber, service) edge and never shares between live
 // pairings. To find the pairings to a peer service, match
-// (peerApplicationName, role, serviceShardGroup) instead.
+// (peerApplicationName, role, serviceShardGroup) instead; that tuple is not
+// unique per peer (every member of a shard group shares it).
+//
+// The Brain may move one edge to a new endpoint address under the same
+// secret: it revokes the old address and activates the new one. The book
+// therefore treats an activate for a held secret as a replacement, and a
+// revoke as applying only to the address it names, so the two frames agree
+// in either order. An activate identical to the held pairing (startup seeding
+// followed by the Neuron's live replay, or a replay after a Neuron restart)
+// yields no action.
 struct PairingKey {
   U128 secret {};
 
@@ -149,11 +158,15 @@ public:
     const PairingKey key = PairingKey::fromAdvertisement(pairing);
     if (pairing.activate)
     {
-      advertisements_[key] = pairing;
+      if (storeActivation(advertisements_, key, pairing) == false)
+      {
+        return std::nullopt;
+      }
+
       return ActivationAction::registerAdvertiser(pairing);
     }
 
-    if (advertisements_.erase(key) == 0)
+    if (eraseRevocation(advertisements_, key, pairing) == false)
     {
       return std::nullopt;
     }
@@ -166,11 +179,15 @@ public:
     const PairingKey key = PairingKey::fromSubscription(pairing);
     if (pairing.activate)
     {
-      subscriptions_[key] = pairing;
+      if (storeActivation(subscriptions_, key, pairing) == false)
+      {
+        return std::nullopt;
+      }
+
       return ActivationAction::connectSubscriber(pairing);
     }
 
-    if (subscriptions_.erase(key) == 0)
+    if (eraseRevocation(subscriptions_, key, pairing) == false)
     {
       return std::nullopt;
     }
@@ -179,6 +196,38 @@ public:
   }
 
 private:
+
+  // False when the book already holds exactly this pairing.
+  static bool storeActivation(std::map<PairingKey, Pairing>& pairings, const PairingKey& key, const Pairing& pairing)
+  {
+    auto [it, inserted] = pairings.try_emplace(key, pairing);
+    if (inserted)
+    {
+      return true;
+    }
+
+    if (it->second == pairing)
+    {
+      return false;
+    }
+
+    it->second = pairing;
+    return true;
+  }
+
+  // A revoke names the endpoint it withdraws; one for an address the book no
+  // longer holds was superseded by a later activate and changes nothing.
+  static bool eraseRevocation(std::map<PairingKey, Pairing>& pairings, const PairingKey& key, const Pairing& pairing)
+  {
+    auto it = pairings.find(key);
+    if (it == pairings.end() || it->second.address != pairing.address)
+    {
+      return false;
+    }
+
+    pairings.erase(it);
+    return true;
+  }
 
   std::map<PairingKey, AdvertisementPairing> advertisements_;
   std::map<PairingKey, SubscriptionPairing> subscriptions_;
