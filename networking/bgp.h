@@ -630,8 +630,12 @@ private:
     }
     else
     {
+      // RFC 4271 section 4.3: Withdrawn Routes Length (2 octets) precedes the
+      // IPv4 withdrawn routes.
+      const uint8_t prefixBytes = nBytesForCIDR(prefix.cidr);
+      wBuffer.append(reverseByteOrder(uint16_t(1 + prefixBytes)));
       wBuffer.append(uint8_t(prefix.cidr));
-      wBuffer.append(prefix.network.v6, nBytesForCIDR(prefix.cidr));
+      wBuffer.append(prefix.network.v6, prefixBytes);
     }
 
     uint32_t total_attributes_len_idx = wBuffer.size();

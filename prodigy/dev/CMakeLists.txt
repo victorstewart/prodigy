@@ -717,6 +717,7 @@ add_executable(prodigy_brain_async_authority_unit ${CMAKE_CURRENT_SOURCE_DIR}/te
 add_executable(prodigy_brain_retirement_authority_ack_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_retirement_authority_ack_unit.cpp)
 add_executable(prodigy_runtime_persistence_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_persistence_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_runtime_environment_bgp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_runtime_environment_bgp_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
+add_executable(prodigy_bgp_session_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_bgp_session_unit.cpp ${PRODIGY_IAAS_RUNTIME_PROVIDER_SOURCES})
 add_executable(prodigy_transport_tls_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_tls_unit.cpp)
 add_executable(prodigy_transport_bulk_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_bulk_unit.cpp)
 add_executable(prodigy_artifact_io_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_artifact_io_unit.cpp)
@@ -871,6 +872,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_brain_async_authority_unit
    prodigy_brain_retirement_authority_ack_unit
    prodigy_runtime_environment_bgp_unit
+   prodigy_bgp_session_unit
    prodigy_runtime_persistence_unit
    prodigy_transport_tls_unit
    prodigy_transport_bulk_unit
@@ -1217,6 +1219,7 @@ target_compile_options(prodigy_async_persistence_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_async_authority_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_retirement_authority_ack_unit PUBLIC -O2)
 target_compile_options(prodigy_runtime_environment_bgp_unit PUBLIC -O2)
+target_compile_options(prodigy_bgp_session_unit PUBLIC -O2)
 target_compile_options(prodigy_runtime_persistence_unit PUBLIC -O2)
 target_compile_options(prodigy_transport_tls_unit PUBLIC -O2)
 target_compile_options(prodigy_transport_bulk_unit PUBLIC -O2)
@@ -2490,6 +2493,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_runtime_environment_bgp_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_runtime_environment_bgp_unit
+   )
+
+   add_test(
+      NAME prodigy_bgp_session_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_bgp_session_unit
    )
 
    add_test(
