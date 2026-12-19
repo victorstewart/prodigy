@@ -2740,6 +2740,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   // One install at a time per machine: an install whose SSH session timed
   // out or dropped keeps running there, and a retry must not race it on the
   // fixed install paths below. It waits for that install's lock instead.
+  // Nothing is stopped or changed before the prerequisites are known.
   plan.installCommand.assign(plan.stageCommand);
   plan.installCommand.append("; command -v flock >/dev/null 2>&1 || { echo 'missing flock on remote host' >&2; exit 1; }; exec 8>"_ctv);
   plan.installCommand.append(prodigyRemoteBootstrapStageDirectory);
@@ -2749,9 +2750,14 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   plan.installCommand.append(lockWaitSeconds);
   plan.installCommand.append(" 8 || { echo 'another Prodigy install still runs on this machine' >&2; exit 1; }; find "_ctv);
   plan.installCommand.append(prodigyRemoteBootstrapStageDirectory);
-  plan.installCommand.append(" -maxdepth 1 -name 'payload.*.tar' -mmin +1440 -delete 2>/dev/null || true; systemctl stop prodigy || true; "_ctv);
+  plan.installCommand.append(" -maxdepth 1 -name 'payload.*.tar' -mmin +1440 -delete 2>/dev/null || true; "_ctv);
   // A package installation only, never a system upgrade (pacman -Syu).
   plan.installCommand.append("if ! command -v zstd >/dev/null 2>&1 || ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1 || ! command -v modprobe >/dev/null 2>&1; then if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends zstd btrfs-progs kmod; elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm --needed zstd btrfs-progs kmod; else echo 'missing zstd, btrfs-progs, or kmod on remote host' >&2; exit 1; fi; fi; "_ctv);
+  if (prodigyRemoteBootstrapShouldAwaitControlSocket(clusterMachine, bootState))
+  {
+    // The control socket wait below runs python3.
+    plan.installCommand.append("command -v python3 >/dev/null 2>&1 || { echo 'missing python3 on remote host' >&2; exit 1; }; "_ctv);
+  }
   plan.installCommand.append(plan.mkdirCommand);
   // Staged parents such as /root, /var, and /var/lib already exist remotely;
   // their archived modes must never rewrite the host's directory modes.
@@ -2767,6 +2773,10 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   }
   plan.installCommand.append("; rm -f "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteStagePayloadPath);
+  // An install interrupted between its two renames left only ROOT.prev:
+  // restore it before ROOT.prev is deleted below.
+  plan.installCommand.append("; "_ctv);
+  prodigyAppendInstallRootRecoveryCommand(plan.installPaths.installRoot, plan.installCommand);
   plan.installCommand.append("; rm -rf "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.installRootTemp);
   plan.installCommand.append(" "_ctv);
@@ -2795,7 +2805,9 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   prodigyBuildInstallRootPaths(plan.installPaths.installRootTemp, candidate);
   plan.installCommand.append("; "_ctv);
   prodigyAppendRemoteContainerRootCommand(plan.installCommand, candidate.binaryPath, candidate.libraryDirectory);
-  plan.installCommand.append("; mv "_ctv);
+  // The running Prodigy is stopped only now, once the candidate is
+  // validated, right before the unit and install root are replaced.
+  plan.installCommand.append("; systemctl stop prodigy || true; mv "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteUnitTempPath);
   plan.installCommand.append(" "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteUnitPath);

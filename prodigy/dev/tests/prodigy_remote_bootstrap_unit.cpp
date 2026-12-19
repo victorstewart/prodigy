@@ -2337,8 +2337,11 @@ int main(void)
                    !stringContains(singleSeedPlan.installCommand, "pacman -Sy"),
                "plan_install_command_arch_installs_packages_without_a_system_upgrade");
   {
-    // Ordering inside the install: the lock first, and a fresh invocation
-    // lineage after the stop and before the restart.
+    // Ordering inside the install: the lock first, prerequisites (python3 for
+    // a seed's control socket wait) before anything is stopped, the
+    // interrupted-install recovery before ROOT.prev is removed, the stop only
+    // after the candidate is validated, and a fresh invocation lineage right
+    // before the restart.
     std::string install(reinterpret_cast<const char *>(singleSeedPlan.installCommand.data()), singleSeedPlan.installCommand.size());
     auto at = [&](const std::string& needle) { return install.find(needle); };
     String recovery = {};
@@ -2357,6 +2360,11 @@ int main(void)
     std::printf("REMOTE_INSTALL order lock=%zu python=%zu preflight=%zu stop=%zu recovery=%zu removeOld=%zu lineage=%zu\n",
                 lock, python, preflight, stop, recovered, removed, lineage);
     suite.expect(lock != std::string::npos && lock < at("command -v zstd") && lock < stop, "plan_install_command_holds_the_machine_install_lock");
+    suite.expect(python != std::string::npos && python < stop, "plan_install_command_checks_python3_before_stopping_prodigy");
+    suite.expect(recovered != std::string::npos && removed != std::string::npos && recovered < removed,
+                 "plan_install_command_recovers_an_interrupted_install_before_removing_root_prev");
+    suite.expect(preflight != std::string::npos && stop != std::string::npos && preflight < stop && install.find("systemctl stop prodigy", stop + 1) == std::string::npos,
+                 "plan_install_command_stops_prodigy_only_after_validating_the_candidate");
     suite.expect(lineage != std::string::npos && stop != std::string::npos && restart != std::string::npos &&
                      stop < lineage && lineage < restart,
                  "plan_install_command_starts_a_new_invocation_lineage");
