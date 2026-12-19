@@ -537,6 +537,53 @@ fn app_build_rejects_survivor_sets_that_match_nothing() {
 }
 
 #[test]
+fn literal_survive_paths_absent_from_the_workspace_are_skipped() {
+    // Generated specs list every library directory a distro might use
+    // (prodigy_dev_sdk_mesh_e2e_matrix.sh writes /usr/lib, /usr/lib64, /lib
+    // and /lib64) although each staged tree holds only some of them.
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let source_dir = project.join("srcctx");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(source_dir.join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(source_dir.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(source_dir.join("libpresent.so"), "lib\n").unwrap();
+
+    let discombobulator_file = project.join("SurviveAbsentLiteral.DiscombobuFile");
+    fs::write(
+        &discombobulator_file,
+        r#"
+      FROM scratch for x86_64
+      COPY {src} ./run.sh /app/run.sh
+      COPY {src} ./libpresent.so /usr/lib/libpresent.so
+      SURVIVE /app/run.sh
+      SURVIVE /usr/lib
+      SURVIVE /usr/lib64
+      SURVIVE /lib
+      SURVIVE /lib64
+      EXECUTE ["/app/run.sh"]
+      "#,
+    )
+    .unwrap();
+
+    let output_blob = project.join("survive-absent-literal.blob.zst");
+    build_blob_with_contexts(
+        project,
+        &discombobulator_file,
+        &output_blob,
+        "app",
+        &[format!("src={}", source_dir.display())],
+    );
+    let mounted = MountedBlob::receive(&output_blob);
+    let rootfs = mounted.artifact_root().join("rootfs");
+    assert!(rootfs.join("app/run.sh").is_file());
+    assert!(rootfs.join("usr/lib").is_dir());
+    assert!(fs::symlink_metadata(rootfs.join("usr/lib64")).is_err());
+    assert!(fs::symlink_metadata(rootfs.join("lib")).is_err());
+    assert!(fs::symlink_metadata(rootfs.join("lib64")).is_err());
+}
+
+#[test]
 fn app_build_rejects_execute_targets_outside_the_survivor_set() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
@@ -6597,12 +6644,6 @@ fn app_build_rejects_launch_targets_the_neuron_would_reject() {
             "COPY {src} ./run.sh /app/run.sh\nCOPY {src} ./data.txt /srv/data.txt\nWORKDIR /srv\nSURVIVE /app/run.sh\nEXECUTE [\"/app/run.sh\"]\n"
                 .to_string(),
             "WORKDIR /srv is not present in the declared survivor set",
-        ),
-        (
-            "literal-survive-miss",
-            "COPY {src} ./run.sh /app/run.sh\nSURVIVE /app/run.sh\nSURVIVE /app/missing\nEXECUTE [\"/app/run.sh\"]\n"
-                .to_string(),
-            "SURVIVE /app/missing matched nothing",
         ),
     ];
     for (name, body, expected) in cases {

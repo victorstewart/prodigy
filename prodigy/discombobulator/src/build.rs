@@ -3350,7 +3350,11 @@ fn resolve_survivors(workspace_root: &Path, patterns: &[String]) -> Result<Vec<P
             }
         } else {
             // Inspect the workspace entry itself: `.exists()` would follow an
-            // absolute symlink to the builder host's `/` and drop it.
+            // absolute symlink to the builder host's `/` and drop it. A
+            // literal path absent from the workspace is skipped, as before:
+            // generated specs list every library directory a distro might
+            // use. Parents are checked first so the lstat below never
+            // resolves through a symlink against the builder host.
             let source = workspace_root.join(relative_pattern);
             for parent in Path::new(relative_pattern)
                 .ancestors()
@@ -3367,9 +3371,7 @@ fn resolve_survivors(workspace_root: &Path, patterns: &[String]) -> Result<Vec<P
                 Ok(_) => {
                     results.insert(source);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    bail!("SURVIVE {pattern} matched nothing");
-                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
         }
