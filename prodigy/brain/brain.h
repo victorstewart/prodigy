@@ -11220,12 +11220,78 @@ public:
     // An admitted write still owns the store. Bar re-election until it
     // drains, as an indeterminate withdrawal does.
     if (masterAuthorityPersistencePending) authorityWriterFence = AuthorityWriterFence::draining;
+    // Until this Brain proves a durable write again it may not be elected;
+    // driveNonDurableStepDownRecovery owns that proof and the re-election.
+    nonDurableStepDownPending = true;
+    nonDurableStepDownRetryAtMs = 0;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     forfeitMasterStatus();
     if (lifetime.expired()) return true;
     settleMasterAuthorityGenerationWaiters();
     if (!lifetime.expired()) expireMasterAuthorityCommits(nowMs);
     return true;
+  }
+
+  // A Brain that stepped down because it could not make its authority
+  // durable is not eligible for election, so it cannot be re-elected while
+  // its storage still fails. Nothing else would ever persist the revision it
+  // held as master, and an election needs that revision durable (it is this
+  // Brain's election frontier), so without this owner a single Brain would
+  // stay masterless and a larger cluster would wait on it until a restart.
+  // From the maintenance tick it rewrites its runtime state until one write
+  // is durable, then clears the bar and re-enters the ordinary election: a
+  // single Brain elects itself, a member of a larger cluster derives the
+  // master with its peers.
+  static constexpr int64_t nonDurableStepDownRetryMs = 5'000;
+  bool nonDurableStepDownPending = false;
+  bool nonDurableStepDownProbeInFlight = false;
+  int64_t nonDurableStepDownRetryAtMs = 0;
+
+  bool localAuthorityRevisionDurable() const
+  {
+    return masterAuthorityRuntimeStateDurable && !pendingReplicatedMasterAuthorityTransition &&
+        durableMasterAuthorityRuntimeStateGeneration == masterAuthorityRuntimeState.generation;
+  }
+
+  void finishNonDurableStepDownRecovery(void)
+  {
+    nonDurableStepDownPending = false;
+    std::fprintf(stderr, "ProdigyBrain authority writer durable again generation=%llu; eligible for election\n",
+                 (unsigned long long)masterAuthorityRuntimeState.generation);
+    std::fflush(stderr);
+    if (weAreMaster || !noMasterYet || pendingDesignatedMasterPeerKey != 0) return;
+    if (nBrains <= 1) (void)selfElectAsMaster("non-durable-step-down:writer-recovered");
+    else deriveMasterBrain();
+  }
+
+  void driveNonDurableStepDownRecovery(int64_t nowMs)
+  {
+    if (!nonDurableStepDownPending || nonDurableStepDownProbeInFlight) return;
+    if (localAuthorityRevisionDurable())
+    {
+      finishNonDurableStepDownRecovery();
+      return;
+    }
+    if (weAreMaster || authorityWriterFenced() || masterAuthorityPersistencePending ||
+        pendingReplicatedMasterAuthorityTransition || nowMs < nonDurableStepDownRetryAtMs) return;
+    nonDurableStepDownProbeInFlight = true;
+    nonDurableStepDownRetryAtMs = nowMs + nonDurableStepDownRetryMs;
+    const uint64_t generation = masterAuthorityRuntimeState.generation;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    persistLocalRuntimeStateWithResultAsync([this, lifetime, generation](RuntimePersistenceResult result) {
+      if (lifetime.expired()) return;
+      nonDurableStepDownProbeInFlight = false;
+      if (!nonDurableStepDownPending) return;
+      // The write captured this revision; a replicated revision that arrived
+      // meanwhile has its own persistence owner.
+      if (result == RuntimePersistenceResult::durable && !weAreMaster &&
+          !pendingReplicatedMasterAuthorityTransition && masterAuthorityRuntimeState.generation == generation)
+      {
+        masterAuthorityRuntimeStateDurable = true;
+        durableMasterAuthorityRuntimeStateGeneration = generation;
+      }
+      if (localAuthorityRevisionDurable()) finishNonDurableStepDownRecovery();
+    });
   }
 
   // A latched snapshot writer refuses every later write. Its owner reopens
@@ -26321,6 +26387,7 @@ public:
     if (!authorityCommitWaiters.empty()) observeAuthorityCommits();
     driveMasterFailoverReachabilityCheck(Time::msSinceBoot());
     recoverPersistenceWriterAfterFailure();
+    driveNonDurableStepDownRecovery(Time::msSinceBoot());
     renewLocalTransportCertificateIfDue(Time::now<TimeResolution::ms>());
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
@@ -32119,7 +32186,7 @@ public:
 
   bool localBrainEligibleForMasterElection(void) const
   {
-    if (authorityWriterFenced() || !localInternalTransportCredentialCurrent()) return false;
+    if (authorityWriterFenced() || nonDurableStepDownPending || !localInternalTransportCredentialCurrent()) return false;
     for (const auto& operation : masterAuthorityRuntimeState.transportCredentialEnrollmentOperations)
       if (operation.lifecycle() && operation.valid() && operation.predecessor.nodeUUID == selfBrainUUID() &&
           operation.predecessor.role == ProdigyTransportCredentialNodeRole::brain &&

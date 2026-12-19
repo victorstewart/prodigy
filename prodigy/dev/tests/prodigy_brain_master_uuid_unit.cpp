@@ -8468,6 +8468,83 @@ int main(void)
                  "legacy_authority_durable_master_keeps_authority");
   }
 
+  // A single Brain that stepped down for non-durable authority is not
+  // re-elected while its writer still fails, and once a write is durable
+  // again it regains mastership without a restart.
+  withUniqueMothershipSocket("legacy_step_down_single_brain_socket_dir_created", [&] {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.nBrains = 1;
+    brain.boottimens = 10;
+    brain.authorityCommitTimeoutMs = 0;
+    brain.hasCompletedInitialMasterElection = true;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.masterAuthorityRuntimeState.generation = 5;
+    brain.masterAuthorityRuntimeStateDurable = false;
+    const int64_t start = Time::msSinceBoot();
+    const int64_t limit = Brain::legacyAuthorityDurabilityLimitMs;
+    (void)brain.stepDownForNonDurableLegacyAuthority(start);
+    suite.expect(brain.stepDownForNonDurableLegacyAuthority(start + limit + 1) && !brain.weAreMaster && brain.noMasterYet,
+                  "legacy_step_down_single_brain_steps_down");
+    brain.failRuntimeStatePersist = true;
+    suite.expect(!brain.testSelfElectAsMaster("writer-still-failing") && !brain.weAreMaster,
+                 "legacy_step_down_single_brain_not_reelected_while_writer_fails");
+    const uint32_t persistsBefore = brain.persistCalls;
+    brain.driveNonDurableStepDownRecovery(start + limit + 2);
+    suite.expect(brain.persistCalls == persistsBefore + 1 && !brain.weAreMaster && brain.noMasterYet,
+                 "legacy_step_down_single_brain_failed_probe_stays_masterless");
+    brain.failRuntimeStatePersist = false;
+    brain.driveNonDurableStepDownRecovery(start + limit + 3);
+    suite.expect(brain.persistCalls == persistsBefore + 1 && !brain.weAreMaster,
+                 "legacy_step_down_single_brain_probe_retry_is_paced");
+    brain.driveNonDurableStepDownRecovery(start + limit + 2 + Brain::nonDurableStepDownRetryMs);
+    suite.expect(brain.weAreMaster && !brain.noMasterYet && brain.masterAuthorityRuntimeStateDurable &&
+                     brain.durableMasterAuthorityRuntimeStateGeneration == brain.masterAuthorityRuntimeState.generation,
+                 "legacy_step_down_single_brain_regains_master_after_writer_recovers");
+  });
+
+  // In a larger cluster the stepped-down Brain must not win the address
+  // order again while its writer fails; once durable it rejoins the election.
+  withUniqueMothershipSocket("legacy_step_down_three_brains_socket_dir_created", [&] {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+    brain.nBrains = 3;
+    brain.boottimens = 10;
+    brain.authorityCommitTimeoutMs = 0;
+    brain.brainConfig.clusterUUID = uint128_t(0x7901);
+    brain.hasCompletedInitialMasterElection = true;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.masterAuthorityRuntimeState.generation = 5;
+    brain.masterAuthorityRuntimeStateDurable = false;
+
+    BrainView *peer = makePeer(uint128_t(0x200), 20, IPAddress("10.0.0.12", false).v4);
+    peer->connected = true;
+    peer->isFixedFile = true;
+    peer->fslot = 37;
+    brain.brains.insert(peer);
+
+    const int64_t start = Time::msSinceBoot();
+    const int64_t limit = Brain::legacyAuthorityDurabilityLimitMs;
+    (void)brain.stepDownForNonDurableLegacyAuthority(start);
+    suite.expect(brain.stepDownForNonDurableLegacyAuthority(start + limit + 1) && !brain.weAreMaster && brain.noMasterYet,
+                  "legacy_step_down_three_brains_steps_down");
+    brain.failRuntimeStatePersist = true;
+    brain.testDeriveMasterBrain(false);
+    suite.expect(!brain.weAreMaster, "legacy_step_down_three_brains_address_order_does_not_reelect_failing_writer");
+    brain.driveNonDurableStepDownRecovery(start + limit + 2);
+    suite.expect(!brain.weAreMaster && brain.nonDurableStepDownPending,
+                 "legacy_step_down_three_brains_failed_probe_keeps_bar");
+    brain.failRuntimeStatePersist = false;
+    brain.driveNonDurableStepDownRecovery(start + limit + 2 + Brain::nonDurableStepDownRetryMs);
+    suite.expect(!brain.nonDurableStepDownPending && brain.weAreMaster,
+                 "legacy_step_down_three_brains_recovered_writer_rejoins_election");
+
+    brain.brains.erase(peer);
+    delete peer;
+  });
+
   // Without peer heartbeats the maintenance tick is the only retry owner of a
   // failed authority commit, with or without pending acknowledgements.
   {
