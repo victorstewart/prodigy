@@ -2590,6 +2590,8 @@ export class AsyncNeuron
    private finished = false
    private sink: ReactorSink<unknown> | null = null
    private listener: net.Server | null = null
+   // A listener error before attach, delivered once there is a sink.
+   private listenerError: Error | null = null
    // A connection accepted while the current stream was still open; it is
    // adopted when that stream closes.
    private pendingSocket: net.Socket | null = null
@@ -2612,6 +2614,7 @@ export class AsyncNeuron
          write: (frame) => { this.write(frame) },
       })
       this.dispatch.owner = this
+      this.listener = this.listenOnNeuronListener()
       this.socket = new net.Socket({
          fd: this.hub.fd,
          readable: true,
@@ -2824,21 +2827,60 @@ export class AsyncNeuron
       socket.resume()
    }
 
+   // Listens on PRODIGY_NEURON_LISTENER_FD at construction, so an invalid
+   // descriptor fails here. Node cannot query SO_ACCEPTCONN or SO_DOMAIN:
+   // listen() fails at once on a socket that is not listening (Node then
+   // closes that descriptor itself), and a non-null address() is a TCP
+   // socket, not AF_UNIX. The server stays unreferenced until attach.
+   private listenOnNeuronListener(): net.Server | null
+   {
+      const listenerFD = this.hub.listenerFD
+      if (listenerFD === null)
+      {
+         return null
+      }
+
+      // Accepted sockets stay paused until adopted, so nothing is read from
+      // a stream before it becomes the current one.
+      const listener = net.createServer({ pauseOnConnect: true }, (socket) => this.accepted(socket))
+      listener.on("error", (error) => {
+         if (this.sink === null)
+         {
+            this.listenerError ??= error
+            return
+         }
+         const sink = this.sink
+         this.finish(() => sink.error(error))
+      })
+      listener.listen({ fd: listenerFD })
+      listener.unref()
+      if (!listener.listening)
+      {
+         throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${listenerFD} is not a listening socket`)
+      }
+      if (listener.address() !== null)
+      {
+         // Never closed (that would close the inherited descriptor): refuse
+         // whatever it accepts.
+         listener.removeAllListeners("connection")
+         listener.on("connection", (socket: net.Socket) => { socket.destroy() })
+         throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${listenerFD} is not an AF_UNIX socket`)
+      }
+      return listener
+   }
+
    attach<E>(sink: ReactorSink<E>): AsyncNeuronHandle
    {
       this.sink = sink as ReactorSink<unknown>
       this.bindSocket(this.socket)
-      const listenerFD = this.hub.listenerFD
-      if (listenerFD !== null)
+      if (this.listener !== null)
       {
-         // Accepted sockets stay paused until adopted, so nothing is read
-         // from a stream before it becomes the current one.
-         const listener = net.createServer({ pauseOnConnect: true }, (socket) => this.accepted(socket))
-         listener.on("error", (error) => {
+         this.listener.ref()
+         const error = this.listenerError
+         if (error !== null)
+         {
             this.finish(() => sink.error(error))
-         })
-         listener.listen({ fd: listenerFD })
-         this.listener = listener
+         }
       }
 
       return new AsyncNeuronHandle(this.hub.parameters, this.hub)

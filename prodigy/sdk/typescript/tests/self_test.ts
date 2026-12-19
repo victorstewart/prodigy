@@ -988,7 +988,7 @@ interface ContainerChild
 async function startContainerChild(
    dir: string,
    mode: string,
-   listener: net.Server | null = null,
+   listener: net.Server | net.Socket | null = null,
    extraArgs: string[] = []): Promise<ContainerChild>
 {
    const pairPath = path.join(dir, `${mode}.pair.sock`)
@@ -1153,6 +1153,36 @@ async function testAsyncNeuronReattachQueued(dir: string): Promise<void>
    assert.equal(await run.exit, 0)
 }
 
+// AsyncNeuron construction listens on PRODIGY_NEURON_LISTENER_FD and fails
+// for a socket that is not listening or not AF_UNIX (Node cannot getsockopt).
+async function testAsyncNeuronListenerValidation(dir: string): Promise<void>
+{
+   const unixListener = await listenUnix(path.join(dir, "validation.sock"))
+   const valid = await startContainerChild(dir, "construct", unixListener)
+   assert.deepEqual(await valid.lines.next(), { constructed: true })
+   assert.equal(await valid.exit, 0)
+
+   // A connected AF_UNIX stream socket, not a listener.
+   const accepted = new Promise<net.Socket>((resolve) => { unixListener.once("connection", resolve) })
+   const connected = await connectUnix(path.join(dir, "validation.sock"))
+   const notListening = await startContainerChild(dir, "construct", connected)
+   const notListeningLine = await notListening.lines.next() as { error?: string }
+   assert.match(notListeningLine.error ?? "", /^ProtocolError: .*PRODIGY_NEURON_LISTENER_FD/)
+   assert.equal(await notListening.exit, 1)
+   connected.destroy()
+   ;(await accepted).destroy()
+   unixListener.close()
+
+   // A listening TCP socket, not AF_UNIX.
+   const tcpListener = net.createServer()
+   await new Promise<void>((resolve) => { tcpListener.listen(0, "127.0.0.1", () => resolve()) })
+   const tcp = await startContainerChild(dir, "construct", tcpListener)
+   const tcpLine = await tcp.lines.next() as { error?: string }
+   assert.match(tcpLine.error ?? "", /^ProtocolError: .*PRODIGY_NEURON_LISTENER_FD/)
+   assert.equal(await tcp.exit, 1)
+   tcpListener.close()
+}
+
 function testNeuronListenerDiscovery(dir: string, parameters: sdk.ContainerParameters): Promise<void>
 {
    assert.equal(sdk.neuronListenerFDFromEnvironment({}), null)
@@ -1216,6 +1246,7 @@ async function testAsyncNeuron(): Promise<void>
       await testNeuronListenerDiscovery(dir, sdk.decodeContainerParameters(fixtureBytes("startup.container_parameters.full.bin")))
       await testAsyncNeuronReattach(dir)
       await testAsyncNeuronReattachQueued(dir)
+      await testAsyncNeuronListenerValidation(dir)
    }
    finally
    {

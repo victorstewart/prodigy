@@ -189,6 +189,13 @@ async function main(): Promise<void>
          report({ event: await nextNeuronEvent(reactor) })
          return
       }
+      case "construct":
+      {
+         // Construction alone: an invalid listener must already have failed.
+         report({ constructed: true })
+         // The unattached Neuron stream would keep the process alive.
+         process.exit(0)
+      }
       default:
       {
          throw new Error(`unknown mode ${mode}`)
