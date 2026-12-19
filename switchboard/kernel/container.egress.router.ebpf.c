@@ -213,7 +213,9 @@ int ct_egress(struct __sk_buff *skb)
   else if (protocol == BE_ETH_P_IP)
   {
     struct iphdr *iph = (struct iphdr *)l3_data;
-    if ((void *)(iph + 1) > data_end || switchboardIPProtocolCarriesTunnel(iph->protocol))
+    if ((void *)(iph + 1) > data_end || iph->ihl < 5 ||
+        switchboardClassifyIPv4PayloadSKB(skb, (__u32)((const __u8 *)l3_data - (const __u8 *)data) + ((__u32)iph->ihl * 4u),
+                                          iph->protocol) != SWITCHBOARD_IPV6_PAYLOAD_PLAIN)
     {
       return NETKIT_DROP;
     }
