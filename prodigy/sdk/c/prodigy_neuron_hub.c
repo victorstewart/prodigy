@@ -1086,6 +1086,7 @@ static prodigy_result prodigy_read_string_array(prodigy_reader *reader, prodigy_
   buffer = (prodigy_bytes *)prodigy_calloc_array(*count, sizeof(*buffer));
   if (buffer == NULL)
   {
+    *count = 0;
     return PRODIGY_RESULT_MEMORY;
   }
 
@@ -1099,6 +1100,8 @@ static prodigy_result prodigy_read_string_array(prodigy_reader *reader, prodigy_
         prodigy_bytes_free(&buffer[index]);
       }
       free(buffer);
+      /* The owner frees `count` elements of `*values`: leave neither behind. */
+      *count = 0;
       return result;
     }
   }
@@ -1127,6 +1130,7 @@ static prodigy_result prodigy_read_ip_address_array(prodigy_reader *reader, prod
   *values = (prodigy_ip_address *)prodigy_calloc_array(*count, sizeof(**values));
   if (*values == NULL)
   {
+    *count = 0;
     return PRODIGY_RESULT_MEMORY;
   }
 
@@ -1258,6 +1262,7 @@ static prodigy_result prodigy_read_api_credential(prodigy_reader *reader, prodig
   credential->metadata = (prodigy_string_pair *)prodigy_calloc_array(credential->metadata_count, sizeof(*credential->metadata));
   if (credential->metadata == NULL)
   {
+    credential->metadata_count = 0;
     return PRODIGY_RESULT_MEMORY;
   }
 
@@ -1333,6 +1338,7 @@ static prodigy_result prodigy_read_tls_resumption_snapshot(prodigy_reader *reade
     snapshot->key_ring = (prodigy_tls_resumption_key_epoch *)prodigy_calloc_array(snapshot->key_ring_count, sizeof(*snapshot->key_ring));
     if (snapshot->key_ring == NULL)
     {
+      snapshot->key_ring_count = 0;
       return PRODIGY_RESULT_MEMORY;
     }
   }
@@ -1366,6 +1372,7 @@ static prodigy_result prodigy_read_tls_resumption_snapshot_array(
     *snapshots = (prodigy_tls_resumption_snapshot *)prodigy_calloc_array(*count, sizeof(**snapshots));
     if (*snapshots == NULL)
     {
+      *count = 0;
       return PRODIGY_RESULT_MEMORY;
     }
   }
@@ -1402,6 +1409,7 @@ static prodigy_result prodigy_decode_credential_bundle_fields(
     bundle->tls_identities = (prodigy_tls_identity *)prodigy_calloc_array(bundle->tls_identity_count, sizeof(*bundle->tls_identities));
     if (bundle->tls_identities == NULL)
     {
+      bundle->tls_identity_count = 0;
       return PRODIGY_RESULT_MEMORY;
     }
 
@@ -1426,6 +1434,7 @@ static prodigy_result prodigy_decode_credential_bundle_fields(
     bundle->api_credentials = (prodigy_api_credential *)prodigy_calloc_array(bundle->api_credential_count, sizeof(*bundle->api_credentials));
     if (bundle->api_credentials == NULL)
     {
+      bundle->api_credential_count = 0;
       return PRODIGY_RESULT_MEMORY;
     }
 
