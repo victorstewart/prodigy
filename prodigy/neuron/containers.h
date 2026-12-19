@@ -13575,11 +13575,24 @@ public:
     }
 #endif
 
-    ProdigyBundleArtifactFD published;
-    published = open(finalArtifactRootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    if (published < 0 || syncfs(published) || ProdigyStorageOwnership::subvolumeID(published) != imageID ||
-        !enforceArtifactQuota(finalArtifactRootPath, plan.filesystemMB(), false, failure))
+    bool verified = false;
+    {
+      ProdigyBundleArtifactFD published;
+      published = open(finalArtifactRootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+      verified = published >= 0 && syncfs(published) == 0 && ProdigyStorageOwnership::subvolumeID(published) == imageID &&
+                 enforceArtifactQuota(finalArtifactRootPath, plan.filesystemMB(), false, failure);
+    }
+    if (!verified)
+    {
+      // The move already published the root under the container's name and
+      // the failed create records no artifact root: withdraw it here or it
+      // outlives the container.
+      String withdrawFailure = {};
+      if (!deleteContainerArtifactTree(finalArtifactRootPath, &withdrawFailure))
+        basics_log("createContainer unverified artifact root not withdrawn path=%s reason=%s\n",
+                   finalArtifactRootPath.c_str(), withdrawFailure.c_str());
       return ProdigyStorageOwnership::fail(failure, "could not verify published image identity or quota");
+    }
 
     container->artifactRootPath.assign(finalArtifactRootPath);
     container->rootfsPath.assign(finalArtifactRootPath);
