@@ -809,6 +809,61 @@ static void testPersistentStateKeepsValuesInline(TestSuite& suite)
   std::filesystem::remove_all(created, ignored);
 }
 
+static std::vector<std::string> *inlineStoreSyncedDirectories = nullptr;
+static std::string inlineStoreFailingDirectory;
+
+static bool inlineStoreFsyncOverride(const std::string& path, bool directory)
+{
+  if (!directory) return true;
+  if (inlineStoreSyncedDirectories) inlineStoreSyncedDirectories->push_back(path);
+  if (!inlineStoreFailingDirectory.empty() && path == inlineStoreFailingDirectory)
+  {
+    errno = EIO;
+    return false;
+  }
+  return true;
+}
+
+// A rewrite whose final directory sync failed leaves nothing to rewrite, so
+// only a sync on every later open can make the exchanged binding durable. An
+// open therefore syncs the directory holding the store, and fails while that
+// sync fails.
+static void testInlineStoreOpenSyncsParentDirectory(TestSuite& suite)
+{
+  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-inline-dirsync-XXXXXX");
+  char *scratch = scratchTemplate.data();
+  char *created = ::mkdtemp(scratch);
+  suite.expect(created != nullptr, "inline_dirsync_scratch_created");
+  if (created == nullptr) return;
+  const std::string parent = created;
+  const std::string path = parent + "/state";
+  const std::vector<std::string> declared = {"brain"};
+  ProdigyInlineTidesDBReport report = {};
+  String failure = {};
+  suite.expect(ProdigyInlineTidesDBStore::prepare(path, declared, false, report, &failure, "test", ""),
+               "inline_dirsync_creates_store");
+
+  std::vector<std::string> synced;
+  inlineStoreSyncedDirectories = &synced;
+  ProdigyInlineTidesDBStore::fsyncPathOverride = inlineStoreFsyncOverride;
+  suite.expect(ProdigyInlineTidesDBStore::prepare(path, declared, false, report, &failure, "test", "") &&
+                   !report.rewritten && std::find(synced.begin(), synced.end(), parent) != synced.end(),
+               "inline_dirsync_open_without_rewrite_syncs_parent_directory");
+  inlineStoreFailingDirectory = parent;
+  failure.clear();
+  suite.expect(!ProdigyInlineTidesDBStore::prepare(path, declared, false, report, &failure, "test", "") &&
+                   failure.size() > 0,
+               "inline_dirsync_open_fails_while_parent_directory_sync_fails");
+  inlineStoreFailingDirectory.clear();
+  suite.expect(ProdigyInlineTidesDBStore::prepare(path, declared, false, report, &failure, "test", ""),
+               "inline_dirsync_open_succeeds_once_parent_directory_syncs");
+  ProdigyInlineTidesDBStore::fsyncPathOverride = nullptr;
+  inlineStoreSyncedDirectories = nullptr;
+
+  std::error_code ignored = {};
+  std::filesystem::remove_all(created, ignored);
+}
+
 // A store written before families were kept inline still reads back: its
 // separated values stay readable and its families are converted in place.
 static void testPersistentStateConvertsSeparatingStore(TestSuite& suite)
@@ -3704,6 +3759,7 @@ int main(void)
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "inline-values") == 0)
   {
     testPersistentStateKeepsValuesInline(suite);
+    testInlineStoreOpenSyncsParentDirectory(suite);
     testPersistentStateConvertsSeparatingStore(suite);
     std::printf("PERSISTENT_INLINE_VALUES failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -3735,6 +3791,7 @@ int main(void)
   testFailedDeploymentRecordCompatibilityAndRoundtrip(suite);
   testPersistentBrainSnapshotLargeMetricSampleRoundtrip(suite);
   testPersistentStateKeepsValuesInline(suite);
+  testInlineStoreOpenSyncsParentDirectory(suite);
   testPersistentStateConvertsSeparatingStore(suite);
 
   std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-prodigy-persistent-state-XXXXXX");

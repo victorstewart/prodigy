@@ -502,8 +502,12 @@ inline bool blockManagerEnd(const std::string& bytes, size_t& end)
   return true;
 }
 
+// Tests only: replaces fsyncPath so a failed sync can be injected.
+inline bool (*fsyncPathOverride)(const std::string& path, bool directory) = nullptr;
+
 inline bool fsyncPath(const std::string& path, bool directory)
 {
+  if (fsyncPathOverride) return fsyncPathOverride(path, directory);
   const int fd = ::open(path.c_str(), (directory ? (O_RDONLY | O_DIRECTORY) : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) return false;
   const bool ok = ::fsync(fd) == 0;
@@ -773,6 +777,14 @@ inline bool prepare(const std::string& path, const std::vector<std::string>& dec
   std::string why;
   if (path.empty()) return fail(failure, "tidesdb path required");
   if (!ensureDirectoryHierarchy(path)) return fail(failure, "failed to create tidesdb directory");
+  // Sync the directory entry that names the store on every open. A rewrite
+  // whose final sync failed left the exchanged entry in memory with nothing
+  // left to rewrite, and Linux reports a failed fsync only once, so nothing
+  // else would ever prove that binding durable. On a journaled filesystem a
+  // later successful sync of the parent commits that in-memory entry; one
+  // whose journal aborted keeps failing, so the open keeps failing too.
+  if (!fsyncPath(parentOf(path), true))
+    return fail(failure, std::string("cannot fsync the directory holding the TidesDB store: ") + std::strerror(errno));
 
   std::vector<Segment> segments;
   if (!listSegments(path, segments, why)) return fail(failure, why);
