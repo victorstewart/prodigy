@@ -183,7 +183,15 @@ pub fn resolve_build_spec(
                 let resolved_context = interpolate(context, build_args)?;
                 let resolved_source = interpolate(source, build_args)?;
                 let resolved_destination = interpolate(destination, build_args)?;
-                let destination = resolve_container_path(&workdir, &resolved_destination)?;
+                let mut destination = resolve_container_path(&workdir, &resolved_destination)?;
+                // Normalization drops a trailing `/` (or `/.`), but that suffix
+                // is what declares the destination a directory.  Keep it in the
+                // resolved form, which also keys the step cache.
+                if copy_destination_names_directory(&resolved_destination)
+                    && destination.ends_with('/') == false
+                {
+                    destination.push('/');
+                }
                 let copy = ResolvedCopy {
                     context: resolved_context,
                     source: normalize_relative_pattern(&resolved_source)?,
@@ -403,6 +411,10 @@ fn parse_copy(rest: &str) -> Result<Instruction> {
         source: source.to_string(),
         destination: destination.to_string(),
     })
+}
+
+fn copy_destination_names_directory(raw: &str) -> bool {
+    raw.ends_with('/') || raw.ends_with("/.") || raw == "."
 }
 
 pub fn resolve_container_path(workdir: &str, raw: &str) -> Result<String> {

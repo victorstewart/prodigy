@@ -237,3 +237,28 @@ fn rejects_execute_paths_the_neuron_would_reject() {
         );
     }
 }
+
+#[test]
+fn copy_destination_keeps_the_trailing_directory_marker() {
+    let spec = parse_build_spec(
+        r#"
+      FROM scratch for x86_64
+      WORKDIR /app
+      COPY {src} ./*.so /app/lib/
+      COPY {src} ./one.so lib/.
+      COPY {src} ./two.so /app/lib/two.so
+      COPY {src} ./* /
+      "#,
+    )
+    .unwrap();
+    let resolved = resolve_build_spec(&spec, OutputKind::Base, &BTreeMap::new()).unwrap();
+    let destinations = resolved
+        .copies
+        .iter()
+        .map(|copy| copy.destination.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        destinations,
+        ["/app/lib/", "/app/lib/", "/app/lib/two.so", "/"]
+    );
+}

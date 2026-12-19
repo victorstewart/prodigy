@@ -6513,6 +6513,42 @@ fn republished_local_base_replaces_the_named_tag() {
 }
 
 #[test]
+fn copy_trailing_slash_names_a_directory_for_a_single_match() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let source_dir = project.join("srcctx");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(source_dir.join("libone.so"), "one\n").unwrap();
+    fs::write(source_dir.join("notes.txt"), "notes\n").unwrap();
+    let file = project.join("TrailingSlash.DiscombobuFile");
+    fs::write(
+        &file,
+        "FROM scratch for x86_64\nCOPY {src} ./*.so /app/lib/\nCOPY {src} ./notes.txt /app/doc/\n",
+    )
+    .unwrap();
+
+    let output_blob = project.join("trailing-slash.blob.zst");
+    build_blob_with_contexts(
+        project,
+        &file,
+        &output_blob,
+        "base",
+        &[format!("src={}", source_dir.display())],
+    );
+    let mounted = MountedBlob::receive(&output_blob);
+    let root = mounted.artifact_root();
+    assert!(fs::symlink_metadata(root.join("app/lib")).unwrap().is_dir());
+    assert_eq!(
+        fs::read_to_string(root.join("app/lib/libone.so")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("app/doc/notes.txt")).unwrap(),
+        "notes\n"
+    );
+}
+
+#[test]
 fn app_build_rejects_launch_targets_the_neuron_would_reject() {
     let temp = tempfile::tempdir().unwrap();
     let project = temp.path();
