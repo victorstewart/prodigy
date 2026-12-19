@@ -12266,7 +12266,7 @@ private:
 
     String persistFailure;
     const bool persisted = scope == ClusterPersistScope::wholeRecord
-        ? clusterRegistry.upsertCluster(cluster, nullptr, &persistFailure)
+        ? clusterRegistry.persistClusterMutation(cluster, nullptr, &persistFailure)
         : clusterRegistry.persistClusterObservation(cluster, false, nullptr, &persistFailure);
     if (persisted == false)
     {
@@ -12298,7 +12298,7 @@ private:
     String persistFailure;
     MothershipClusterRegistry clusterRegistry = openClusterRegistry();
     if ((scope == ClusterPersistScope::wholeRecord
-             ? clusterRegistry.upsertCluster(cluster, &cluster, &persistFailure)
+             ? clusterRegistry.persistClusterMutation(cluster, &cluster, &persistFailure)
              : clusterRegistry.persistClusterObservation(cluster, true, &cluster, &persistFailure)) == false)
     {
       basics_log("failed to persist cluster topology for %s: %s\n", cluster.name.c_str(), persistFailure.c_str());
@@ -15156,6 +15156,47 @@ private:
     exit(EXIT_SUCCESS);
   }
 
+  // A scoped cluster mutation (and removal) holds the cluster's mutation lock
+  // from before it reads the record until the process exits, so overlapping
+  // commands on one cluster run one after another and each reads what the
+  // previous one wrote.  Commands are one per process, so nothing releases it
+  // early.
+  struct HeldClusterMutationLock {
+    uint128_t clusterUUID = 0;
+    MothershipClusterRegistry::ClusterMutationLock lock;
+  };
+  std::vector<std::unique_ptr<HeldClusterMutationLock>> heldClusterMutationLocks;
+
+  // Locks cluster's mutation lock and replaces cluster with the record as it
+  // is under the lock.  Fails if the cluster was removed or replaced while
+  // the command waited.
+  bool lockClusterForMutation(MothershipProdigyCluster& cluster, String& failure)
+  {
+    for (const auto& held : heldClusterMutationLocks)
+    {
+      if (held->clusterUUID == cluster.clusterUUID) return true;
+    }
+    auto held = std::make_unique<HeldClusterMutationLock>();
+    held->clusterUUID = cluster.clusterUUID;
+    MothershipClusterRegistry clusterRegistry = openClusterRegistry();
+    if (clusterRegistry.lockClusterMutation(cluster.clusterUUID, held->lock, &failure) == false) return false;
+    MothershipProdigyCluster current = {};
+    if (clusterRegistry.getCluster(cluster.name, current, &failure) == false)
+    {
+      if (failure.equal("record not found"_ctv)) failure.assign("cluster was removed while the command waited for its mutation lock"_ctv);
+      return false;
+    }
+    if (current.clusterUUID != cluster.clusterUUID)
+    {
+      failure.assign("cluster identity changed while the command waited for its mutation lock"_ctv);
+      return false;
+    }
+    cluster = std::move(current);
+    heldClusterMutationLocks.push_back(std::move(held));
+    failure.clear();
+    return true;
+  }
+
   bool loadClusterForScopedMutation(const char *operationName, const String& clusterIdentity, MothershipProdigyCluster& controlCluster, String& failure)
   {
     failure.clear();
@@ -15175,7 +15216,7 @@ private:
       return false;
     }
 
-    return true;
+    return lockClusterForMutation(controlCluster, failure);
   }
 
   bool applyAndPersistScopedClusterMutation(
@@ -15216,7 +15257,7 @@ private:
     normalizedDesiredCluster.lastRefreshMs = Time::now<TimeResolution::ms>();
     normalizedDesiredCluster.lastRefreshFailure.clear();
 
-    if (clusterRegistry.upsertCluster(normalizedDesiredCluster, &normalizedDesiredCluster, &failure) == false)
+    if (clusterRegistry.persistClusterMutation(normalizedDesiredCluster, &normalizedDesiredCluster, &failure) == false)
     {
       return false;
     }
@@ -21952,7 +21993,7 @@ LOCAL_RUNTIME
       return false;
     }
 
-    return true;
+    return lockClusterForMutation(controlCluster, failure);
   }
 
   void runUpsertMachineSchemas(int argc, char *argv[])
@@ -22076,7 +22117,7 @@ LOCAL_RUNTIME
 
     {
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-      if (clusterRegistry.upsertCluster(desiredCluster, &desiredCluster, &failure) == false)
+      if (clusterRegistry.persistClusterMutation(desiredCluster, &desiredCluster, &failure) == false)
       {
         basics_log("upsertMachineSchemas success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
         exit(EXIT_FAILURE);
@@ -22421,7 +22462,7 @@ LOCAL_RUNTIME
 
     {
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-      if (clusterRegistry.upsertCluster(desiredCluster, &desiredCluster, &failure) == false)
+      if (clusterRegistry.persistClusterMutation(desiredCluster, &desiredCluster, &failure) == false)
       {
         basics_log("deltaMachineBudget success=0 name=%s operationID=%s budget=%u confirmed but registry update failed. Read back the budget and do not retry the delta. failure=%s\n",
                    controlCluster.name.c_str(), operationID.empty() ? "legacy" : operationID.c_str(), unsigned(response.budget), failure.c_str());
@@ -22505,7 +22546,7 @@ LOCAL_RUNTIME
 
     {
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-      if (clusterRegistry.upsertCluster(desiredCluster, &desiredCluster, &failure) == false)
+      if (clusterRegistry.persistClusterMutation(desiredCluster, &desiredCluster, &failure) == false)
       {
         basics_log("deleteMachineSchema success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
         exit(EXIT_FAILURE);
@@ -29748,21 +29789,21 @@ LOCAL_RUNTIME
     bool persisted = false;
     if (delivered)
     {
-      MothershipProdigyCluster current = {};
+      // Check the pinned endpoint and write in one registry section, so a
+      // command that changed or removed the cluster meanwhile is never
+      // overwritten or recreated.
       auto registry = openClusterRegistry();
-      if (!registry.getClusterByIdentity(identity, current, &failure) || current.clusterUUID != requestedUUID ||
-          !(current.managementEndpoint == pinned))
-      {
-        if (failure.empty()) failure.assign("management endpoint record changed during resume"_ctv);
-      }
-      else
-      {
+      persisted = registry.mutateCluster(requestedUUID, cluster.name, [&](MothershipProdigyCluster& current, String *mutationFailure) {
+        if (!(current.managementEndpoint == pinned))
+        {
+          if (mutationFailure) mutationFailure->assign("management endpoint record changed during resume"_ctv);
+          return false;
+        }
         OPENSSL_cleanse(current.managementEndpoint.pendingClusterStaticPrivateKey.data(), 32);
         current.lastRefreshMs = Time::now<TimeResolution::ms>();
         current.lastRefreshFailure.clear();
-        persisted = registry.upsertCluster(current, &cluster, &failure);
-      }
-      current.managementEndpoint.clear();
+        return true;
+      }, &cluster, &failure);
     }
     pinned.clear();
     if (!delivered) persistClusterRefreshFailure(cluster, failure, ClusterPersistScope::observation);
@@ -29790,6 +29831,12 @@ LOCAL_RUNTIME
     if (prodigyParseCanonicalHex128(identity, requestedUUID) && found &&
         mothershipCanResumeManagementEndpointDelivery(cluster, requestedUUID))
     {
+      if (!lockClusterForMutation(cluster, failure) || !mothershipCanResumeManagementEndpointDelivery(cluster, requestedUUID))
+      {
+        if (failure.empty()) failure.assign("management endpoint record changed while waiting for the cluster mutation lock"_ctv);
+        basics_log("resumeClusterCreation success=0 managementEndpoint=1 failure=%s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
       resumeManagementEndpointDelivery(identity, requestedUUID, cluster);
       return;
     }
@@ -30318,6 +30365,14 @@ LOCAL_RUNTIME
         basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
       }
+    }
+    // Removal waits for a scoped mutation already running on this cluster
+    // and holds its lock to the end, so no mutation reads the record before
+    // removal and writes it back after.
+    if (!lockClusterForMutation(cluster, failure))
+    {
+      basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
     }
     if (cluster.deploymentMode == MothershipClusterDeploymentMode::test)
     {

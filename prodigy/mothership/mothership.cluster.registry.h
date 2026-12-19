@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -5808,6 +5809,86 @@ public:
     }
 
     return upsertClusterWithBGPOriginPolicyMode(cluster, false, &policyLock, storedCluster, failure);
+  }
+
+  // Serializes one cluster's scoped mutations (read the record, a Brain round
+  // trip, write it back) and its removal across Mothership processes, so an
+  // overlapping command never writes back a record read before another
+  // command's write. Taken before the record is read, outside any store
+  // section; it waits for the holder.
+  struct ClusterMutationLock {
+    int fd = -1;
+    ClusterMutationLock() = default;
+    ClusterMutationLock(const ClusterMutationLock&) = delete;
+    ClusterMutationLock& operator=(const ClusterMutationLock&) = delete;
+    ~ClusterMutationLock() { if (fd >= 0) ::close(fd); }
+  };
+
+  bool lockClusterMutation(uint128_t clusterUUID, ClusterMutationLock& lock, String *failure = nullptr) const
+  {
+    if (clusterUUID == 0)
+    {
+      if (failure) failure->assign("cluster mutation lock requires a cluster UUID"_ctv);
+      return false;
+    }
+    if (!fileLockOutsideSection("cluster mutation lock", failure)) return false;
+    String key = {};
+    renderClusterUUIDKey(clusterUUID, key);
+    String suffix = {};
+    suffix.snprintf<".cluster-mutation.{}.lock"_ctv>(key);
+    lock.fd = openRegistryLockFile(suffix.c_str());
+    if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
+    {
+      if (lock.fd >= 0) { ::close(lock.fd); lock.fd = -1; }
+      if (failure) failure->assign("cluster mutation lock unavailable"_ctv);
+      return false;
+    }
+    if (failure) failure->clear();
+    return true;
+  }
+
+  // A scoped mutation's write-back. apply edits the record as it is now, so
+  // it can keep fields it does not own; the record must still exist under
+  // the cluster's name and UUID. It never recreates a removed cluster.
+  bool mutateCluster(uint128_t clusterUUID, const String& name,
+                     const std::function<bool(MothershipProdigyCluster& record, String *failure)>& apply,
+                     MothershipProdigyCluster *storedCluster = nullptr, String *failure = nullptr)
+  {
+    BGPOriginPolicyLock policyLock = {};
+    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    auto section = db.section();
+    MothershipProdigyCluster current = {};
+    String readFailure = {};
+    if (!getCluster(name, current, &readFailure))
+    {
+      if (failure)
+      {
+        if (readFailure.equal("record not found"_ctv)) failure->assign("cluster was removed while the command ran"_ctv);
+        else *failure = readFailure;
+      }
+      return false;
+    }
+    if (clusterUUID == 0 || current.clusterUUID != clusterUUID)
+    {
+      if (failure) failure->assign("cluster identity changed while the command ran"_ctv);
+      return false;
+    }
+    if (!apply(current, failure)) return false;
+    if (current.clusterUUID != clusterUUID || !current.name.equals(name))
+    {
+      if (failure) failure->assign("a cluster mutation cannot change the cluster's name or UUID"_ctv);
+      return false;
+    }
+    return upsertClusterWithBGPOriginPolicyMode(current, false, &policyLock, storedCluster, failure);
+  }
+
+  // Writes back a scoped mutation's whole desired record.
+  bool persistClusterMutation(const MothershipProdigyCluster& desired, MothershipProdigyCluster *storedCluster = nullptr, String *failure = nullptr)
+  {
+    return mutateCluster(desired.clusterUUID, desired.name, [&](MothershipProdigyCluster& record, String *) {
+      record = desired;
+      return true;
+    }, storedCluster, failure);
   }
 
   // A refresh observation (clusterReport, a topology fetch, a failed Brain

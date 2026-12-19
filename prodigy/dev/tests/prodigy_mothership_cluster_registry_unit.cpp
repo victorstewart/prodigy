@@ -9,6 +9,7 @@
 #include <cstring>
 #include <algorithm>
 #include <filesystem>
+#include <sys/wait.h>
 
 class TestSuite {
 public:
@@ -619,6 +620,99 @@ static void assignFixtureBootstrapSSHKeyPackage(MothershipProdigyCluster& cluste
   }
 }
 
+// A scoped mutation reads the cluster, waits on a Brain round trip, then
+// writes the record back.  The write-back must never recreate a cluster that
+// was removed meanwhile, nor overwrite a different cluster that took its name,
+// and the per-cluster mutation lock must make a second command wait.
+static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& directory)
+{
+  String path = {};
+  path.snprintf<"{}/scoped-mutation"_ctv>(directory);
+  String failure = {};
+  MothershipClusterRegistry registry(path);
+
+  MothershipProdigyCluster local = {};
+  local.name = "scoped-local"_ctv;
+  local.deploymentMode = MothershipClusterDeploymentMode::local;
+  local.controls.push_back(MothershipProdigyClusterControl {
+      .kind = MothershipClusterControlKind::unixSocket,
+      .path = "/tmp/prodigy-scoped.sock"_ctv});
+  appendClusterMachineConfig(local, MachineConfig {
+                                        .kind = MachineConfig::MachineKind::bareMetal,
+                                        .slug = "local-dev"_ctv,
+                                        .nLogicalCores = 8,
+                                        .nMemoryMB = 16'384,
+                                        .nStorageMB = 131'072});
+  local.bgp.specified = true;
+  local.desiredEnvironment = ProdigyEnvironmentKind::dev;
+
+  MothershipProdigyCluster stored = {};
+  const bool created = registry.createCluster(local, &stored, &failure);
+  if (!created) basics_log("detail scoped_mutation_create: %s\n", failure.c_str());
+  suite.expect(created && stored.clusterUUID != 0, "scoped_mutation_cluster_created");
+  if (!created) return;
+
+  // Two commands read the same record; each persists only what it changed.
+  MothershipProdigyCluster first = stored;
+  first.lastRefreshFailure = "first"_ctv;
+  MothershipProdigyCluster afterFirst = {};
+  suite.expect(registry.persistClusterMutation(first, &afterFirst, &failure) &&
+                   afterFirst.lastRefreshFailure.equals("first"_ctv),
+               "scoped_mutation_write_back_persists");
+
+  int ready[2] = {-1, -1};
+  suite.expect(::pipe(ready) == 0, "scoped_mutation_lock_pipe");
+  const pid_t holder = ::fork();
+  if (holder == 0)
+  {
+    ::close(ready[0]);
+    MothershipClusterRegistry::ClusterMutationLock lock;
+    const char byte = registry.lockClusterMutation(stored.clusterUUID, lock, nullptr) ? 'y' : 'n';
+    (void)!::write(ready[1], &byte, 1);
+    ::usleep(1'500'000);
+    ::_exit(0);
+  }
+  ::close(ready[1]);
+  char byte = 0;
+  const bool childLocked = holder > 0 && ::read(ready[0], &byte, 1) == 1 && byte == 'y';
+  ::close(ready[0]);
+  const int64_t before = Time::now<TimeResolution::ms>();
+  MothershipClusterRegistry::ClusterMutationLock parentLock;
+  const bool parentLocked = registry.lockClusterMutation(stored.clusterUUID, parentLock, &failure);
+  const int64_t waited = Time::now<TimeResolution::ms>() - before;
+  int status = 0;
+  if (holder > 0) (void)::waitpid(holder, &status, 0);
+  suite.expect(childLocked && parentLocked && waited >= 1'000,
+               "scoped_mutation_lock_makes_a_second_command_wait_for_the_first");
+  if (parentLock.fd >= 0) { ::close(parentLock.fd); parentLock.fd = -1; }
+
+  // A command that read the record before removal must not recreate it.
+  MothershipProdigyCluster staleRead = afterFirst;
+  staleRead.lastRefreshFailure = "stale"_ctv;
+  suite.expect(registry.removeCluster(local.name, &failure), "scoped_mutation_cluster_removed");
+  failure.clear();
+  const bool resurrected = registry.persistClusterMutation(staleRead, nullptr, &failure);
+  MothershipProdigyCluster probe = {};
+  String probeFailure = {};
+  suite.expect(!resurrected && failure.equals("cluster was removed while the command ran"_ctv) &&
+                   !registry.getCluster(local.name, probe, &probeFailure),
+               "scoped_mutation_write_back_never_recreates_a_removed_cluster");
+
+  // Nor may it overwrite a new cluster that took the same name.
+  MothershipProdigyCluster replacement = {};
+  suite.expect(registry.createCluster(local, &replacement, &failure) && replacement.clusterUUID != stored.clusterUUID,
+               "scoped_mutation_replacement_created");
+  failure.clear();
+  const bool overwrote = registry.persistClusterMutation(staleRead, nullptr, &failure);
+  MothershipProdigyCluster current = {};
+  suite.expect(!overwrote && failure.equals("cluster identity changed while the command ran"_ctv) &&
+                   registry.getCluster(local.name, current, &probeFailure) &&
+                   current.clusterUUID == replacement.clusterUUID &&
+                   current.lastRefreshFailure.equals(replacement.lastRefreshFailure),
+               "scoped_mutation_write_back_never_overwrites_a_replacement_cluster");
+  (void)registry.removeCluster(local.name, &failure);
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -645,6 +739,7 @@ int main(void)
   String dbPath;
   dbPath.assign(created);
   testPlanBoundRecoveryRegressions(suite, dbPath);
+  testScopedClusterMutationWriteBack(suite, dbPath);
   MothershipProdigyCluster local = {};
   local.name = "local-alpha"_ctv;
   local.deploymentMode = MothershipClusterDeploymentMode::local;
