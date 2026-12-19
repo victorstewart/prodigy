@@ -32,9 +32,15 @@ type ReactorResult[T any] struct {
 // channel deadlocked once it filled, because the Neuron replays every startup
 // pairing as a live frame right after connect while the consumer may itself be
 // emitting (seeding startup pairings) before it starts to read.
+//
+// Next and Wait take results from the queue directly. Events starts one
+// goroutine that moves results to a channel; Close stops it.
 type Reactor[T any] struct {
-	queue  *reactorQueue[T]
-	events chan ReactorResult[T]
+	queue     *reactorQueue[T]
+	eventsSet sync.Once
+	events    chan ReactorResult[T]
+	closeSet  sync.Once
+	done      chan struct{}
 }
 
 type ReactorSink[T any] struct {
@@ -51,26 +57,50 @@ func (queue *reactorQueue[T]) push(result ReactorResult[T]) {
 	queue.mutex.Lock()
 	queue.pending = append(queue.pending, result)
 	queue.mutex.Unlock()
+	queue.signal()
+}
+
+func (queue *reactorQueue[T]) signal() {
 	select {
 	case queue.wake <- struct{}{}:
 	default:
 	}
 }
 
-// pump moves queued results, in order, to the consumer channel.
-func (queue *reactorQueue[T]) pump(events chan<- ReactorResult[T]) {
+// pop removes the oldest result. A waiter woken for a result another waiter
+// took re-checks here; one left behind by the wake token is woken again.
+func (queue *reactorQueue[T]) pop() (ReactorResult[T], bool) {
+	queue.mutex.Lock()
+	defer queue.mutex.Unlock()
+	if len(queue.pending) == 0 {
+		return ReactorResult[T]{}, false
+	}
+	result := queue.pending[0]
+	queue.pending[0] = ReactorResult[T]{}
+	queue.pending = queue.pending[1:]
+	if len(queue.pending) > 0 {
+		queue.signal()
+	}
+	return result, true
+}
+
+// pump moves queued results, in order, to the consumer channel until done.
+func (queue *reactorQueue[T]) pump(events chan<- ReactorResult[T], done <-chan struct{}) {
 	for {
-		queue.mutex.Lock()
-		if len(queue.pending) == 0 {
-			queue.mutex.Unlock()
-			<-queue.wake
-			continue
+		result, ok := queue.pop()
+		if !ok {
+			select {
+			case <-queue.wake:
+				continue
+			case <-done:
+				return
+			}
 		}
-		result := queue.pending[0]
-		queue.pending[0] = ReactorResult[T]{}
-		queue.pending = queue.pending[1:]
-		queue.mutex.Unlock()
-		events <- result
+		select {
+		case events <- result:
+		case <-done:
+			return
+		}
 	}
 }
 
@@ -82,26 +112,29 @@ type NeuronHandle struct {
 }
 
 func NewReactor[T any]() *Reactor[T] {
-	reactor := &Reactor[T]{
-		queue:  &reactorQueue[T]{wake: make(chan struct{}, 1)},
-		events: make(chan ReactorResult[T]),
+	return &Reactor[T]{
+		queue: &reactorQueue[T]{wake: make(chan struct{}, 1)},
+		done:  make(chan struct{}),
 	}
-	go reactor.queue.pump(reactor.events)
-	return reactor
 }
 
+// Next returns the next result in order. After Close it returns io.EOF once
+// the queue is empty.
 func (reactor *Reactor[T]) Next(ctx context.Context) (ReactorEvent[T], error) {
-	select {
-	case <-ctx.Done():
-		return ReactorEvent[T]{}, ctx.Err()
-	case result, ok := <-reactor.events:
-		if !ok {
+	for {
+		if result, ok := reactor.queue.pop(); ok {
+			return result.Event, result.Err
+		}
+		select {
+		case <-ctx.Done():
+			return ReactorEvent[T]{}, ctx.Err()
+		case <-reactor.queue.wake:
+		case <-reactor.done:
+			if result, ok := reactor.queue.pop(); ok {
+				return result.Event, result.Err
+			}
 			return ReactorEvent[T]{}, io.EOF
 		}
-		if result.Err != nil {
-			return ReactorEvent[T]{}, result.Err
-		}
-		return result.Event, nil
 	}
 }
 
@@ -109,8 +142,20 @@ func (reactor *Reactor[T]) Wait() (ReactorEvent[T], error) {
 	return reactor.Next(context.Background())
 }
 
+// Events returns a channel of the results, fed by a goroutine started on the
+// first call and stopped by Close. Use either Events or Next, not both.
 func (reactor *Reactor[T]) Events() <-chan ReactorResult[T] {
+	reactor.eventsSet.Do(func() {
+		reactor.events = make(chan ReactorResult[T])
+		go reactor.queue.pump(reactor.events, reactor.done)
+	})
 	return reactor.events
+}
+
+// Close stops the goroutine Events started and ends Next once the queue is
+// empty. It does not close an attached hub.
+func (reactor *Reactor[T]) Close() {
+	reactor.closeSet.Do(func() { close(reactor.done) })
 }
 
 func (reactor *Reactor[T]) Sink() ReactorSink[T] {

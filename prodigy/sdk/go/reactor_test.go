@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -235,7 +236,7 @@ func (fd fdReader) Read(buffer []byte) (int, error) {
 func attachedReactor(t *testing.T) (*Reactor[reactorEvent], *NeuronHub, int) {
 	t.Helper()
 	t.Setenv("PRODIGY_NEURON_LISTENER_FD", "")
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		t.Fatalf("socketpair: %v", err)
 	}
@@ -283,5 +284,46 @@ func TestReactorReportsATruncatedStreamAsAnError(t *testing.T) {
 	event, err := reactor.Wait()
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("truncated stream: err=%v event=%+v, want ErrUnexpectedEOF", err, event)
+	}
+}
+
+// A reactor starts no goroutine of its own until Events is used.
+func TestNewReactorStartsNoGoroutine(t *testing.T) {
+	before := runtime.NumGoroutine()
+	reactors := make([]*Reactor[reactorEvent], 0, 200)
+	for range 200 {
+		reactors = append(reactors, NewReactor[reactorEvent]())
+	}
+	if after := runtime.NumGoroutine(); after > before+5 {
+		t.Fatalf("goroutines %d -> %d after 200 reactors", before, after)
+	}
+	runtime.KeepAlive(reactors)
+}
+
+// Events delivers in order through its goroutine, and Close stops it.
+func TestReactorEventsGoroutineStopsAtClose(t *testing.T) {
+	before := runtime.NumGoroutine()
+	reactor := NewReactor[reactorEvent]()
+	sink := reactor.Sink()
+	for value := range 5 {
+		sink.Emit(reactorEvent(value))
+	}
+	events := reactor.Events()
+	for value := range 5 {
+		result := <-events
+		if result.Err != nil || result.Event.App == nil || *result.Event.App != reactorEvent(value) {
+			t.Fatalf("event %d = %+v", value, result)
+		}
+	}
+	reactor.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for runtime.NumGoroutine() > before {
+		if time.Now().After(deadline) {
+			t.Fatalf("goroutines %d after Close, %d before", runtime.NumGoroutine(), before)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := reactor.Wait(); err != io.EOF {
+		t.Fatalf("wait after close = %v, want EOF", err)
 	}
 }
