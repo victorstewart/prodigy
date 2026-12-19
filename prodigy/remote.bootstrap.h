@@ -2057,6 +2057,28 @@ static inline void prodigyAppendRemoteContainerRootCommand(String& command, cons
   command.append(ContainerStoreRoot::productionApp);
 }
 
+// Every start of the unit since the last install, one InvocationID a line:
+// systemd's own restarts (Restart=always) and an operator's. An install
+// removes it before it starts its Prodigy, so an instance listed here and
+// the one running now were started by the same install.
+static constexpr auto prodigyRemoteBootstrapInstanceLineagePath = "/var/lib/prodigy/prodigy.invocations"_ctv;
+// The lineage keeps its newest lines only; RestartSec=1 and the default start
+// limit make this hours of a crash loop.
+static constexpr uint32_t prodigyRemoteBootstrapInstanceLineageLines = 65'536;
+
+// For the unit's ExecStartPre, where systemd exports INVOCATION_ID. No '%'
+// or backslash: systemd would read either as a specifier or an escape.
+static inline void prodigyAppendRecordInstanceLineageCommand(String& command, const String& lineagePath = prodigyRemoteBootstrapInstanceLineagePath)
+{
+  command.append("f="_ctv);
+  prodigyAppendShellSingleQuoted(command, lineagePath);
+  command.append("; { tail -n "_ctv);
+  String keep = {};
+  keep.assignItoa(uint64_t(prodigyRemoteBootstrapInstanceLineageLines - 1));
+  command.append(keep);
+  command.append(" \"$f\" 2>/dev/null || true; echo \"$INVOCATION_ID\"; } > \"$f.new\" && mv -f \"$f.new\" \"$f\""_ctv);
+}
+
 static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, const String& remoteLibraryDirectory, const String& controlSocketDirectory, String& unit)
 {
   String containerRootCommand = {};
@@ -2093,6 +2115,14 @@ static inline void renderProdigySystemdUnit(const String& remoteBinaryPath, cons
   prodigyAppendShellSingleQuoted(unit, containerRootCommand);
   unit.append("\n"_ctv);
   unit.append("ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/prodigy\n"_ctv);
+  // Record this start in the install's invocation lineage (see
+  // prodigyBuildInstanceConditionalStopCommand). A failure to record must
+  // not keep Prodigy down, hence "-".
+  String lineageCommand = {};
+  prodigyAppendRecordInstanceLineageCommand(lineageCommand);
+  unit.append("ExecStartPre=-/bin/sh -c "_ctv);
+  prodigyAppendShellSingleQuoted(unit, lineageCommand);
+  unit.append("\n"_ctv);
   unit.append("ExecStartPre=/usr/bin/mkdir -p "_ctv);
   unit.append(controlSocketDirectory);
   unit.append(" "_ctv);
@@ -2420,16 +2450,25 @@ static inline bool prodigyParseRemoteBootstrapInstance(const String& output, Str
   return true;
 }
 
-// Runs stop only while query still prints instance, so a stop decided for
-// one Prodigy is a no-op on a Prodigy started after the decision.
+// Runs stop only while query still prints instance, or while the running
+// Prodigy belongs to the same install as instance (the install's invocation
+// lineage lists instance), so a stop decided for one Prodigy is a no-op on a
+// Prodigy a later bootstrap started. systemd's own restart of a crashing
+// Prodigy changes the InvocationID too, but not the install: that Prodigy is
+// still stopped.
 static inline void prodigyBuildInstanceConditionalStopCommand(const String& query, const String& instance,
-                                                              const String& stop, String& command)
+                                                              const String& stop, String& command,
+                                                              const String& lineagePath = prodigyRemoteBootstrapInstanceLineagePath)
 {
   command.assign("if [ \"$("_ctv);
   command.append(query);
   command.append(")\" = "_ctv);
   prodigyAppendShellSingleQuoted(command, instance);
-  command.append(" ]; then "_ctv);
+  command.append(" ] || grep -qxF "_ctv);
+  prodigyAppendShellSingleQuoted(command, instance);
+  command.append(" "_ctv);
+  prodigyAppendShellSingleQuoted(command, lineagePath);
+  command.append(" 2>/dev/null; then "_ctv);
   command.append(stop);
   command.append("; else echo 'prodigy instance changed; stop skipped'; fi"_ctv);
 }
@@ -2749,6 +2788,9 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteBootJSONPath);
   plan.installCommand.append(" "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteTransportTLSJSONPath);
+  // This install starts a new invocation lineage.
+  plan.installCommand.append(" && rm -f "_ctv);
+  prodigyAppendShellSingleQuoted(plan.installCommand, prodigyRemoteBootstrapInstanceLineagePath);
   plan.installCommand.append(" && if command -v ufw >/dev/null 2>&1 && ufw status | grep -F 'Status: active' >/dev/null 2>&1; then ufw allow 312/tcp >/dev/null 2>&1 || true; ufw allow 313/tcp >/dev/null 2>&1 || true; ufw default allow routed >/dev/null; fi && systemctl daemon-reload && systemctl enable prodigy"_ctv);
   // Credentials, boot state, hook links, and the enabled unit can reside on
   // different filesystems. A failed durability barrier must prevent launch.

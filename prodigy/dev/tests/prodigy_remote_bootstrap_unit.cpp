@@ -1070,6 +1070,59 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
     suite.expect(!guardHit && settled && stopped && exists(stopRan), "remote_bootstrap_stop_stops_the_instance_it_was_decided_for");
   }
 
+  // systemd restarted a crashing Prodigy (Restart=always): a new InvocationID
+  // in the same install's lineage, so the stop still stops it. A later
+  // bootstrap starts a new lineage, and then the stop is skipped.
+  {
+    const String instanceFile = markerPath("lineage-instance");
+    const String lineageFile = markerPath("lineage");
+    const String stopRan = markerPath("lineage-stop-ran");
+    auto write = [&](const String& path, const char *value) {
+      String text = {};
+      text.assign(path);
+      FILE *file = std::fopen(text.c_str(), "w");
+      if (file) { std::fputs(value, file); std::fclose(file); }
+    };
+    auto runStop = [&](const String& command) -> bool {
+      String text = {};
+      text.assign(stopRan);
+      ::unlink(text.c_str());
+      int status = 0;
+      return runShellCommand(command, status) && status == 0 && exists(stopRan);
+    };
+    String query = {};
+    query.snprintf<"cat {}"_ctv>(instanceFile);
+    String stop = {};
+    stop.snprintf<"touch {}"_ctv>(stopRan);
+    String command = {};
+    prodigyBuildInstanceConditionalStopCommand(query, "instance-a"_ctv, stop, command, lineageFile);
+
+    // Recorded by the unit's ExecStartPre on each start of one install.
+    String record = {};
+    prodigyAppendRecordInstanceLineageCommand(record, lineageFile);
+    auto recordStart = [&](const char *invocation) {
+      String withEnvironment = {};
+      withEnvironment.snprintf<"INVOCATION_ID={} sh -c "_ctv>(String(invocation));
+      prodigyAppendShellSingleQuoted(withEnvironment, record);
+      int status = 0;
+      return runShellCommand(withEnvironment, status) && status == 0;
+    };
+    String lineageText = {};
+    lineageText.assign(lineageFile);
+    ::unlink(lineageText.c_str());
+    const bool recorded = recordStart("instance-a") && recordStart("instance-c");
+    write(instanceFile, "instance-c");
+    const bool restartedStopped = recorded && runStop(command);
+    // A later bootstrap removed the lineage and started instance-b.
+    ::unlink(lineageText.c_str());
+    const bool rebootstrapped = recordStart("instance-b");
+    write(instanceFile, "instance-b");
+    const bool laterSkipped = rebootstrapped && !runStop(command);
+    std::fprintf(stderr, "REMOTE_STOP lineage recorded=%d restartedStopped=%d laterSkipped=%d\n", int(recorded), int(restartedStopped), int(laterSkipped));
+    suite.expect(restartedStopped, "remote_bootstrap_stop_stops_a_prodigy_systemd_restarted_after_the_decision");
+    suite.expect(laterSkipped, "remote_bootstrap_stop_skips_a_prodigy_a_later_bootstrap_started");
+  }
+
   // A stop that cannot name an instance asks stillWanted right before its
   // command is sent (the Brain: still the same master, machine still not
   // registered). A no there sends nothing.
