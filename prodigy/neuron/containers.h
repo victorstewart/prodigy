@@ -17898,6 +17898,13 @@ public:
       receipt(ContainerInPlaceUpdateResult::refused, failure);
       co_return;
     }
+    // The reservation ran on the artifact worker: a kill or crash meanwhile
+    // may have retired the member, so re-check it before touching it.
+    if (stillServing() == false)
+    {
+      (void)co_await deleteContainerArtifactTreeAsync(stagingPath);
+      co_return;
+    }
 
     // Record both roots before anything is exchanged, so a Neuron restarted
     // at any later point can tell which artifact is live.
