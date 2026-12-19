@@ -6782,3 +6782,100 @@ fn workspace_copies_preserve_run_metadata_through_the_step_cache() {
         assert_workspace_metadata_preserved(&blob);
     }
 }
+
+#[test]
+fn app_closure_finds_the_loader_under_a_translated_builder_locale() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let locales = project.join("locales");
+    fs::create_dir_all(&locales).unwrap();
+    let generated = Command::new("localedef")
+        .args(["-i", "ru_RU", "-f", "UTF-8"])
+        .arg(locales.join("ru_RU.UTF-8"))
+        .output();
+    let probe = Command::new("readelf")
+        .env("LOCPATH", &locales)
+        .env("LC_ALL", "ru_RU.UTF-8")
+        .arg("-l")
+        .arg("/bin/sh")
+        .output();
+    let translated = matches!(&generated, Ok(output) if output.status.success())
+        && matches!(&probe, Ok(output)
+            if !String::from_utf8_lossy(&output.stdout).contains("Requesting program interpreter"));
+    if !translated {
+        eprintln!("skipping: this host cannot produce a translated readelf");
+        return;
+    }
+
+    // glibc's libc.so.6 also names its loader in DT_NEEDED, which would hide a
+    // missed PT_INTERP.  Give the app a loader path only PT_INTERP names.
+    let source_dir = project.join("srcctx");
+    fs::create_dir_all(source_dir.join("loader")).unwrap();
+    let source = project.join("hello.c");
+    fs::write(&source, "int main(void) { return 0; }\n").unwrap();
+    let twin = source_dir.join("twin");
+    let binary = source_dir.join("hello");
+    for (output, extra) in [
+        (&twin, None),
+        (&binary, Some("-Wl,--dynamic-linker=/opt/loader/ld.so")),
+    ] {
+        let mut command = Command::new("clang");
+        command.arg(&source).arg("-o").arg(output);
+        if let Some(flag) = extra {
+            command.arg(flag);
+        }
+        let compiled = command.output().unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+    }
+    let host_loader = read_elf_interpreter(&twin).expect("dynamic test binary");
+    fs::copy(
+        fs::canonicalize(&host_loader).unwrap(),
+        source_dir.join("loader/ld.so"),
+    )
+    .unwrap();
+    let interpreter = read_elf_interpreter(&binary).expect("dynamic test binary");
+    assert_eq!(interpreter, "/opt/loader/ld.so");
+    let runtime = stage_host_runtime_closure_for_scratch(&twin, &source_dir, "src");
+    let file = project.join("Locale.DiscombobuFile");
+    fs::write(
+        &file,
+        recipe_with_runtime_closure(
+            "FROM scratch for x86_64\nCOPY {src} ./loader /opt/loader\nCOPY {src} ./hello /app/hello\nSURVIVE /app/hello\nEXECUTE [\"/app/hello\"]\n",
+            &runtime,
+        ),
+    )
+    .unwrap();
+
+    let output_blob = project.join("locale.blob.zst");
+    let build = build_with_contexts_and_env(
+        project,
+        &file,
+        &output_blob,
+        "app",
+        &[format!("src={}", source_dir.display())],
+        &[
+            ("LOCPATH", locales.to_str().unwrap()),
+            ("LC_ALL", "ru_RU.UTF-8"),
+        ],
+    );
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let mounted = MountedBlob::receive(&output_blob);
+    assert!(
+        fs::symlink_metadata(
+            mounted
+                .artifact_root()
+                .join("rootfs")
+                .join(interpreter.trim_start_matches('/'))
+        )
+        .is_ok(),
+        "missing interpreter {interpreter} in rootfs"
+    );
+}

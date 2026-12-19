@@ -3753,7 +3753,12 @@ fn ensure_elf_matches_target_architecture(path: &Path, target_arch: Architecture
 }
 
 fn read_elf_interpreter(path: &Path) -> Result<Option<String>> {
-    let output = Command::new("readelf").arg("-l").arg(path).output()?;
+    // readelf translates its labels; parse the untranslated C-locale text.
+    let output = Command::new("readelf")
+        .env("LC_ALL", "C")
+        .arg("-l")
+        .arg(path)
+        .output()?;
     if output.status.success() == false {
         return Ok(None);
     }
@@ -3773,7 +3778,7 @@ fn read_elf_interpreter(path: &Path) -> Result<Option<String>> {
 // Flat host bundles intentionally package the current builder's tools.  App
 // artifacts must not call this: their closure is target-workspace-only below.
 fn read_bundle_ldd_dependencies(path: &Path) -> Result<Vec<PathBuf>> {
-    let output = Command::new("ldd").arg(path).output()?;
+    let output = Command::new("ldd").env("LC_ALL", "C").arg(path).output()?;
     if output.status.success() == false {
         return Ok(Vec::new());
     }
@@ -3797,7 +3802,11 @@ fn read_bundle_ldd_dependencies(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn read_elf_needed_libraries(path: &Path) -> Result<Vec<String>> {
-    let output = Command::new("readelf").arg("-d").arg(path).output()?;
+    let output = Command::new("readelf")
+        .env("LC_ALL", "C")
+        .arg("-d")
+        .arg(path)
+        .output()?;
     if output.status.success() == false {
         return Ok(Vec::new());
     }
@@ -3822,7 +3831,11 @@ fn read_elf_needed_libraries(path: &Path) -> Result<Vec<String>> {
 }
 
 fn read_elf_dynamic_search_paths(path: &Path) -> Result<(Vec<String>, Vec<String>)> {
-    let output = Command::new("readelf").arg("-d").arg(path).output()?;
+    let output = Command::new("readelf")
+        .env("LC_ALL", "C")
+        .arg("-d")
+        .arg(path)
+        .output()?;
     if !output.status.success() {
         bail!("unable to read ELF dynamic section {}", path.display());
     }
