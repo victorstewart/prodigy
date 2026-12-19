@@ -4,6 +4,7 @@
 package neuronhub
 
 import (
+	"context"
 	"io"
 	"syscall"
 	"testing"
@@ -161,4 +162,71 @@ func TestReactorDoesNotDeadlockWhenManyEventsQueueBeforeConsumption(t *testing.T
 	case <-time.After(10 * time.Second):
 		t.Fatal("reactor deadlocked with queued events")
 	}
+}
+
+// The Brain pairs a container only after its runtimeReady frame, so the
+// reactor handle must offer it, once, like the C++ and Rust reactors.
+func TestReactorHandleSendsRuntimeReadyOnce(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+
+	hub, err := NewNeuronHubFromParameters(DispatchBase{}, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("new hub: %v", err)
+	}
+	reactor := NewReactor[reactorEvent]()
+	handle, err := reactor.AttachNeuron(hub)
+	if err != nil {
+		t.Fatalf("attach neuron: %v", err)
+	}
+
+	if err := handle.RuntimeReady(context.Background()); err != nil {
+		t.Fatalf("runtime ready: %v", err)
+	}
+	if err := handle.RuntimeReady(context.Background()); err != nil {
+		t.Fatalf("second runtime ready: %v", err)
+	}
+	if err := handle.SignalReady(); err != nil {
+		t.Fatalf("ready: %v", err)
+	}
+
+	want := append(BuildRuntimeReadyFrame(), BuildMessageFrame(ContainerTopicHealthy, mustReadyPayload(t))...)
+	got := make([]byte, len(want))
+	if _, err := io.ReadFull(fdReader(peer), got); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("frames = %x, want runtimeReady then healthy %x", got, want)
+	}
+
+	_ = syscall.Close(peer)
+	if event, err := reactor.Wait(); err != nil || event.Neuron == nil || *event.Neuron != NeuronEventClosed {
+		t.Fatalf("unexpected close event: err=%v event=%+v", err, event)
+	}
+	_ = hub.Close()
+}
+
+func mustReadyPayload(t *testing.T) []byte {
+	t.Helper()
+	payload, err := EncodeResizeAdoptionDeclaration(ResizeAdoptionDeclaration{AdoptionTimeoutSeconds: ResizeAdoptionDefaultTimeoutSeconds})
+	if err != nil {
+		t.Fatalf("declaration: %v", err)
+	}
+	return payload
+}
+
+type fdReader int
+
+func (fd fdReader) Read(buffer []byte) (int, error) {
+	count, err := syscall.Read(int(fd), buffer)
+	if count < 0 {
+		count = 0
+	}
+	if err == nil && count == 0 && len(buffer) > 0 {
+		return 0, io.EOF
+	}
+	return count, err
 }

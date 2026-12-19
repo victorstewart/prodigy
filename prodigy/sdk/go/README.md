@@ -23,7 +23,7 @@ For ergonomic goroutine-based integration, the module now also includes:
 
 - `Reactor[T]` for generic app/neuron event multiplexing
 - `Reactor.Sink()` for feeding app events back into the same reactor from pairing callbacks or other goroutines
-- `AttachNeuron(...)` for treating an initialized `NeuronHub` as one reactor source
+- `AttachNeuron(...)` for treating an initialized `NeuronHub` as one reactor source; its handle's `RuntimeReady(ctx)` / `SignalRuntimeReady()` sends `runtimeReady` once (the Brain pairs the container only after it: an advertiser calls it after binding its listener, a subscriber before waiting for its first pairing), and `Ready(ctx)` / `SignalReady()` sends `healthy` once the application can serve
 - `SubscriptionPairing.Target()` and `AdvertisementPairing.PeerAddr()` for turning pairing payloads into `netip` addresses
 - `AegisSession` (built from a `Pairing`; its side is an `AegisRole`) for transport-neutral paired-service encrypt/decrypt, pairing hash derivation, and TFO payload construction
 - `examples/aegis_roundtrip/main.go` for the minimal pairing-driven secure exchange example
@@ -35,7 +35,7 @@ Recommended example order:
 1. `examples/aegis_roundtrip/main.go`
    Standalone Aegis quickstart with pairing hash, TFO bytes, and one encrypt/decrypt cycle.
 2. `examples/mesh_pingpong/main.go`
-   Current control-plane reference example with startup pairings, live updates, ACK policy, and ready signaling. The subscriber recognizes its pairing by the advertiser's application name and the `clients` role. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
+   Current control-plane reference example with startup pairings, live updates, ACK policy, `runtimeReady` (the advertiser after binding its listener, the subscriber before waiting for a pairing), and ready signaling. The subscriber recognizes its pairing by the advertiser's application name and the `clients` role. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
 
 Example shape:
 
@@ -44,6 +44,7 @@ reactor := neuronhub.NewReactor[meshEvent]()
 dispatch := &meshDispatch{sink: reactor.Sink()}
 hub, _ := neuronhub.NewNeuronHub(dispatch, nil)
 neuron, _ := reactor.AttachNeuron(hub.WithAutoAcks())
+_ = neuron.RuntimeReady(ctx) // before waiting for a pairing
 
 reactor.Once(meshEvent{Kind: eventSubscriberPong}, func() error {
    return runSubscriberPing(pairing)

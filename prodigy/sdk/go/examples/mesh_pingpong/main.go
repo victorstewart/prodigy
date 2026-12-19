@@ -165,8 +165,17 @@ func run() error {
 		}
 		defer listener.Close()
 		servePingPong(listener, dispatch.sink)
+		// The Brain pairs this container only after runtimeReady; the
+		// listener is bound, so subscribers can be sent here.
+		if err := handle.SignalRuntimeReady(); err != nil {
+			return err
+		}
 		seedAdvertisements(dispatch.sink, params.AdvertisementPairings)
 	} else {
+		// A subscriber signals runtimeReady before it waits for a pairing.
+		if err := handle.SignalRuntimeReady(); err != nil {
+			return err
+		}
 		seedSubscriptions(dispatch.sink, params.SubscriptionPairings)
 	}
 

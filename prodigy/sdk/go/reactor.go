@@ -75,9 +75,10 @@ func (queue *reactorQueue[T]) pump(events chan<- ReactorResult[T]) {
 }
 
 type NeuronHandle struct {
-	parameters ContainerParameters
-	hub        *NeuronHub
-	readySent  bool
+	parameters       ContainerParameters
+	hub              *NeuronHub
+	readySent        bool
+	runtimeReadySent bool
 }
 
 func NewReactor[T any]() *Reactor[T] {
@@ -193,6 +194,29 @@ func (handle *NeuronHandle) SignalReady() error {
 	}
 
 	handle.readySent = true
+	return nil
+}
+
+// RuntimeReady sends the empty runtimeReady frame once: the Brain pairs this
+// container only after it, so an advertiser calls it after binding its
+// listener and a subscriber before waiting for its first pairing.
+func (handle *NeuronHandle) RuntimeReady(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return handle.SignalRuntimeReady()
+}
+
+func (handle *NeuronHandle) SignalRuntimeReady() error {
+	if handle.runtimeReadySent {
+		return nil
+	}
+
+	if err := handle.hub.SignalRuntimeReady(); err != nil {
+		return err
+	}
+
+	handle.runtimeReadySent = true
 	return nil
 }
 
