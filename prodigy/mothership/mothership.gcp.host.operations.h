@@ -10,9 +10,9 @@
 // lifecycle coroutine on that Ring.  GCP additionally prepares a short-lived
 // credential environment before its specialized jobs; callers retain that
 // preparation and use this adapter for providers such as Vultr.
-template <typename Operation>
+template <typename Runtime, typename Operation>
 static inline bool mothershipRunProviderHostJob(
-    MothershipHostRingRuntime& runtime,
+    Runtime& runtime,
     const ProdigyRuntimeEnvironmentConfig& environment,
     MultiCurlClient::TimePoint deadline,
     const char *operationName,
@@ -50,8 +50,9 @@ static inline bool mothershipRunProviderHostJob(
   return ran && providerCreated && completed && failure.empty();
 }
 
+template <typename Runtime>
 static inline bool mothershipRunGcpMachineDestroyJob(
-    MothershipHostRingRuntime& runtime,
+    Runtime& runtime,
     const MothershipProviderCredential& credential,
     const ProdigyRuntimeEnvironmentConfig& sourceEnvironment,
     const Vector<String>& cloudIDs,
@@ -102,8 +103,9 @@ static inline bool mothershipRunGcpMachineDestroyJob(
   return ran && providerCreated && destroyed && failure.empty();
 }
 
+template <typename Runtime>
 static inline bool mothershipRunGcpClusterDestroyJob(
-    MothershipHostRingRuntime& runtime,
+    Runtime& runtime,
     const MothershipProviderCredential& credential,
     const ProdigyRuntimeEnvironmentConfig& sourceEnvironment,
     const String& clusterUUID,
@@ -228,4 +230,68 @@ static inline bool mothershipRunGcpMachineTagJob(
     failure.assign("GCP machine tag host Ring unavailable"_ctv);
   }
   return ran && providerCreated && tagged && failure.empty();
+}
+
+// Destroys exactly cloudIDs, for every provider.  Every provider runs its
+// job on the host Ring, so its API transport has the Ring's HTTP and delay
+// services: a provider built without them (AWS, Azure) cannot send a
+// request.
+template <typename Runtime>
+static inline bool mothershipRunProviderMachineDestroyJob(
+    Runtime& runtime,
+    const MothershipProviderCredential& credential,
+    const ProdigyRuntimeEnvironmentConfig& environment,
+    const Vector<String>& cloudIDs,
+    String& failure,
+    MultiCurlClient::TimePoint deadline)
+{
+  failure.clear();
+  if (cloudIDs.empty())
+  {
+    return true;
+  }
+  if (environment.kind == ProdigyEnvironmentKind::gcp)
+  {
+    return mothershipRunGcpMachineDestroyJob(runtime, credential, environment, cloudIDs, failure, deadline);
+  }
+  return mothershipRunProviderHostJob(
+      runtime, environment, deadline, "exact cluster machine destroy", failure,
+      [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+        if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+              mothershipDestroyProviderMachines(coro, provider, cloudIDs, completed, &jobFailure);
+            }))
+        {
+          co_await coro->suspendAtIndex(suspendIndex);
+        }
+      });
+}
+
+// Destroys every provider machine tagged with clusterUUID, for every
+// provider, on the host Ring like mothershipRunProviderMachineDestroyJob.
+template <typename Runtime>
+static inline bool mothershipRunProviderClusterSweepJob(
+    Runtime& runtime,
+    const MothershipProviderCredential& credential,
+    const ProdigyRuntimeEnvironmentConfig& environment,
+    const String& clusterUUID,
+    uint32_t& destroyed,
+    String& failure,
+    MultiCurlClient::TimePoint deadline)
+{
+  destroyed = 0;
+  failure.clear();
+  if (environment.kind == ProdigyEnvironmentKind::gcp)
+  {
+    return mothershipRunGcpClusterDestroyJob(runtime, credential, environment, clusterUUID, destroyed, failure, deadline);
+  }
+  return mothershipRunProviderHostJob(
+      runtime, environment, deadline, "cluster destroy", failure,
+      [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+        if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+              mothershipDestroyProviderClusterMachines(coro, provider, clusterUUID, destroyed, completed, &jobFailure);
+            }))
+        {
+          co_await coro->suspendAtIndex(suspendIndex);
+        }
+      });
 }

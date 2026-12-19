@@ -10867,47 +10867,9 @@ private:
     // A tag sweep cannot prove that every registered writer is gone: a
     // missing tag can hide an otherwise live machine. The exact durable
     // roster goes through the provider's verified-deletion owner first.
-    bool destroyed = false;
-    if (runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
-    {
-      destroyed = cloudIDs.empty() || mothershipRunGcpMachineDestroyJob(
-          hostRuntime,
-          credential,
-          runtimeEnvironment,
-          cloudIDs,
-          failure,
-          MultiCurlClient::Clock::now() + std::chrono::minutes(10));
-    }
-    else if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-    {
-      destroyed = cloudIDs.empty() || mothershipRunProviderHostJob(
-          hostRuntime, runtimeEnvironment,
-          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
-          "exact cluster machine destroy", failure,
-          [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                  mothershipDestroyProviderMachines(coro, provider, cloudIDs, completed, &jobFailure);
-                }))
-            {
-              co_await coro->suspendAtIndex(suspendIndex);
-            }
-          });
-    }
-    else if (cloudIDs.empty())
-    {
-      destroyed = true;
-    }
-    else
-    {
-      std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-      if (provider == nullptr)
-      {
-        failure.assign("failed to construct runtime provider for cluster destroy"_ctv);
-        return false;
-      }
-      provider->configureRuntimeEnvironment(runtimeEnvironment);
-      destroyed = mothershipDestroyProviderMachinesInline(*provider, cloudIDs, &failure);
-    }
+    const bool destroyed = mothershipRunProviderMachineDestroyJob(
+        hostRuntime, credential, runtimeEnvironment, cloudIDs, failure,
+        MultiCurlClient::Clock::now() + std::chrono::minutes(10));
     if (!destroyed) return false;
     destroyedCloudMachines = uint32_t(createdMachines.size());
 
@@ -10946,35 +10908,9 @@ private:
     }
     String clusterUUID = {};
     clusterUUID.assignItoh(clusterUUIDValue);
-    if (runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
-    {
-      return mothershipRunGcpClusterDestroyJob(
-          hostRuntime, credential, runtimeEnvironment, clusterUUID, destroyed, failure,
-          MultiCurlClient::Clock::now() + std::chrono::minutes(10));
-    }
-    if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-    {
-      return mothershipRunProviderHostJob(
-          hostRuntime, runtimeEnvironment,
-          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
-          "cluster destroy", failure,
-          [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                  mothershipDestroyProviderClusterMachines(coro, provider, clusterUUID, destroyed, completed, &jobFailure);
-                }))
-            {
-              co_await coro->suspendAtIndex(suspendIndex);
-            }
-          });
-    }
-    std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-    if (provider == nullptr)
-    {
-      failure.assign("failed to construct runtime provider for cluster tag sweep"_ctv);
-      return false;
-    }
-    provider->configureRuntimeEnvironment(runtimeEnvironment);
-    return mothershipDestroyProviderClusterMachinesInline(*provider, clusterUUID, destroyed, &failure);
+    return mothershipRunProviderClusterSweepJob(
+        hostRuntime, credential, runtimeEnvironment, clusterUUID, destroyed, failure,
+        MultiCurlClient::Clock::now() + std::chrono::minutes(10));
   }
 
   bool clearReleasedAdoptedVultrMachineTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String& failure)

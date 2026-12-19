@@ -211,9 +211,100 @@ static bool runActualRuntimeScenario(void)
   return waitForChild(child);
 }
 
+// A host runtime whose HTTP service records each request and fails it at
+// once, so a provider job runs to completion without the network.
+class RecordingHostRuntime final
+{
+public:
+
+  Vector<String> urls;
+  uint64_t nextTicket = 0;
+
+  static MultiCurlClient::Ticket submit(void *context, MultiCurlClient::Request&& request, MultiCurlClient::Callback callback)
+  {
+    RecordingHostRuntime *runtime = static_cast<RecordingHostRuntime *>(context);
+    runtime->urls.push_back(request.url);
+    MultiCurlClient::Ticket ticket = {};
+    ticket.identifier = ++runtime->nextTicket;
+    ticket.generation = 1;
+    MultiCurlClient::Result result = {};
+    result.status = MultiCurlClient::Status::transportFailure;
+    callback.function(callback.context, ticket, std::move(result));
+    return ticket;
+  }
+
+  static bool cancel(void *, MultiCurlClient::Ticket)
+  {
+    return false;
+  }
+
+  template <typename Function>
+  bool run(Function&& function)
+  {
+    ProdigyProviderServices services = {};
+    services.http = {this, submit, cancel};
+    CoroutineStack coro;
+    function(services, &coro);
+    // Every request completes inline, so nothing may stay suspended.
+    return coro.hasSuspendedCoroutines() == false;
+  }
+};
+
+static ProdigyRuntimeEnvironmentConfig awsUnitEnvironment(void)
+{
+  ProdigyRuntimeEnvironmentConfig environment = {};
+  environment.kind = ProdigyEnvironmentKind::aws;
+  environment.providerScope.assign("123456789012/us-east-1"_ctv);
+  environment.providerCredentialMaterial.assign(R"({"accessKeyId":"AKIDUNITTEST","secretAccessKey":"unit-test-secret"})"_ctv);
+  return environment;
+}
+
+// Cluster removal's exact destroy and tag sweep give every provider the
+// host Ring's services.  An AWS provider built without them cannot send a
+// request, so its destroy failed before reaching AWS.
+static void testProviderJobsCarryHostServices(TestSuite& suite)
+{
+  const MothershipProviderCredential credential = {};
+  {
+    RecordingHostRuntime runtime;
+    Vector<String> cloudIDs;
+    cloudIDs.push_back("i-0123456789abcdef0"_ctv);
+    String failure = {};
+    const bool destroyed = mothershipRunProviderMachineDestroyJob(
+        runtime, credential, awsUnitEnvironment(), cloudIDs, failure,
+        MultiCurlClient::Clock::now() + std::chrono::seconds(5));
+    std::printf("AWS exact destroy requests=%u destroyed=%d failure=%s\n",
+                unsigned(runtime.urls.size()), int(destroyed), failure.c_str());
+    suite.expect(runtime.urls.empty() == false && destroyed == false,
+                 "aws_exact_destroy_reaches_the_provider_api_through_host_services");
+  }
+  {
+    RecordingHostRuntime runtime;
+    uint32_t destroyed = 7;
+    String failure = {};
+    const bool swept = mothershipRunProviderClusterSweepJob(
+        runtime, credential, awsUnitEnvironment(), "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure,
+        MultiCurlClient::Clock::now() + std::chrono::seconds(5));
+    std::printf("AWS sweep requests=%u swept=%d failure=%s\n",
+                unsigned(runtime.urls.size()), int(swept), failure.c_str());
+    suite.expect(runtime.urls.empty() == false && swept == false && destroyed == 0,
+                 "aws_cluster_sweep_reaches_the_provider_api_through_host_services");
+  }
+  {
+    RecordingHostRuntime runtime;
+    String failure = {};
+    const bool destroyed = mothershipRunProviderMachineDestroyJob(
+        runtime, credential, awsUnitEnvironment(), Vector<String>(), failure,
+        MultiCurlClient::Clock::now() + std::chrono::seconds(5));
+    suite.expect(destroyed && runtime.urls.empty() && failure.empty(),
+                 "exact_destroy_of_no_machines_sends_nothing");
+  }
+}
+
 int main(void)
 {
   TestSuite suite = {};
+  testProviderJobsCarryHostServices(suite);
 
   {
     ScriptedJob job(ScriptedJob::Mode::inlineSuccess);
