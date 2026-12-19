@@ -863,14 +863,38 @@ static bool prodigySyncOverlayValueMap(BPFProgram *program,
     }
 
     const bool mirrorTrusted = mapInfoAvailable && installed.mapID != 0 && installed.mapID == mapID;
-    const bool mapRecreated = mapInfoAvailable && installed.mapID != 0 && installed.mapID != mapID;
+    // An untrusted mirror (first sync, a failed sync, a recreated map) says
+    // nothing of what the map holds. Diff against the map's own keys, as the
+    // presence maps do, or an entry no longer desired is never deleted.
+    Vector<std::pair<Key, Value>> actualEntries = {};
+    if (mirrorTrusted == false)
+    {
+      Key current = {};
+      Key next = {};
+      bool haveCurrent = false;
+      int nextResult = 0;
+      while ((nextResult = bpf_map_get_next_key(map_fd, haveCurrent ? &current : nullptr, &next)) == 0)
+      {
+        actualEntries.push_back({next, Value {}});
+        current = next;
+        haveCurrent = true;
+      }
+      if (errno != ENOENT)
+      {
+        basics_log("Prodigy overlay value enumerate failed map=%s errno=%d\n", mapName.c_str(), errno);
+        return;
+      }
+      std::sort(actualEntries.begin(), actualEntries.end(),
+                [&](const auto& left, const auto& right) { return less(left.first, right.first); });
+    }
+    const Vector<std::pair<Key, Value>>& actual = mirrorTrusted ? installed.entries : actualEntries;
     bool operationsSucceeded = true;
-    auto installedIt = installed.entries.begin();
+    auto installedIt = actual.begin();
     auto desiredIt = desiredEntries.begin();
 
-    while (installedIt != installed.entries.end() || desiredIt != desiredEntries.end())
+    while (installedIt != actual.end() || desiredIt != desiredEntries.end())
     {
-      if (installedIt == installed.entries.end())
+      if (installedIt == actual.end())
       {
         if (bpf_map_update_elem(map_fd, &desiredIt->first, &desiredIt->second, BPF_ANY) != 0)
         {
@@ -883,7 +907,7 @@ static bool prodigySyncOverlayValueMap(BPFProgram *program,
 
       if (desiredIt == desiredEntries.end())
       {
-        if (mapRecreated == false && bpf_map_delete_elem(map_fd, &installedIt->first) != 0 && errno != ENOENT)
+        if (bpf_map_delete_elem(map_fd, &installedIt->first) != 0 && errno != ENOENT)
         {
           basics_log("Prodigy overlay value delete failed map=%s errno=%d\n", mapName.c_str(), errno);
           operationsSucceeded = false;
@@ -894,7 +918,7 @@ static bool prodigySyncOverlayValueMap(BPFProgram *program,
 
       if (less(installedIt->first, desiredIt->first))
       {
-        if (mapRecreated == false && bpf_map_delete_elem(map_fd, &installedIt->first) != 0 && errno != ENOENT)
+        if (bpf_map_delete_elem(map_fd, &installedIt->first) != 0 && errno != ENOENT)
         {
           basics_log("Prodigy overlay value delete failed map=%s errno=%d\n", mapName.c_str(), errno);
           operationsSucceeded = false;
