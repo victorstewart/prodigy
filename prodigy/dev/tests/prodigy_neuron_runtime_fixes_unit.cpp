@@ -206,6 +206,14 @@ public:
     admitLocalIngress(container);
   }
 
+  void deferPairing(uint128_t uuid, const String& payload) { deferStartupPairing(uuid, true, payload); }
+
+  uint32_t queuedAdvertisementPairings(uint128_t uuid) const
+  {
+    auto found = pendingAdvertisementPairings.find(uuid);
+    return found == pendingAdvertisementPairings.end() ? 0u : uint32_t(found->second.size());
+  }
+
   void forgetContainers(void)
   {
     // The published wrappers name test-owned processes; drop them without
@@ -467,6 +475,24 @@ static void testStoppingContainerIngressStaysWithdrawn(TestSuite& suite)
   suite.expect(container.ingressAdmittedPid == container.pid, "a serving container is admitted to ingress");
 }
 
+// seedDynamicData defers every pairing whose forwarding is not ready. The
+// queue must hold all the pairings a plan may carry, or the overflow closes
+// the Brain stream and the replayed snapshot overflows again.
+static void testStartupPairingQueueHoldsEveryHeldPairing(TestSuite& suite)
+{
+  RetainedRestoreNeuron neuron = {};
+  constexpr uint128_t uuid = 67;
+  constexpr uint32_t pairings = 300;
+  for (uint32_t index = 0; index < pairings; ++index)
+  {
+    String payload = {};
+    payload.snprintf<"deferred-pairing-{itoa}"_ctv>(uint64_t(index));
+    neuron.deferPairing(uuid, payload);
+  }
+  suite.expect(neuron.queuedAdvertisementPairings(uuid) == pairings,
+               "every deferred startup pairing stays queued");
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -478,6 +504,7 @@ int main()
   testCgroupTreeRemovalSparesReplacementTree(suite);
   testZeroStorageResizeReachesCPUAndMemory(suite);
   testStoppingContainerIngressStaysWithdrawn(suite);
+  testStartupPairingQueueHoldsEveryHeldPairing(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

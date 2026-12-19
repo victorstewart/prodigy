@@ -730,7 +730,11 @@ protected:
     if (queued && streamIsActive(container)) Ring::queueSend(container);
   }
   bytell_hash_map<uint128_t, TaskAttemptJournalRecord> taskAttemptJournal;
-  constexpr static uint32_t pendingPairingLimitPerContainer = 128;
+  // Each direction's queue must hold every pairing the plan may hold
+  // (seedDynamicData defers all of them until forwarding is ready) plus one
+  // revocation for each. A smaller bound closes the Brain stream on every
+  // replay of the same snapshot and never converges.
+  constexpr static uint32_t pendingPairingLimitPerContainer = 2u * prodigyContainerPairingsMax;
   constexpr static uint32_t pendingCredentialRefreshLimitPerContainer = 128;
   uint32_t brainControlKeepaliveSeconds = 15;
   TimeoutPacket metricsTick;
@@ -11605,6 +11609,15 @@ public:
                 if (ProdigyWire::serializeNeuronPairingControlPayload(identified, control))
                   queuePendingPairing(pendingPairings, containerUUID, identified.data(), identified.data() + identified.size());
               }
+            }
+            else if (control.activate && streamIsActive(container) == false)
+            {
+              // An authoritative replay re-sends pairings the plan already
+              // holds. One whose queued frame was lost must be queued again or
+              // the container is never told of it.
+              String identified = {};
+              if (ProdigyWire::serializeNeuronPairingControlPayload(identified, control))
+                queuePendingPairing(pendingPairings, containerUUID, identified.data(), identified.data() + identified.size());
             }
             if (!control.activate && container->plan.networkAccess == ContainerNetworkAccess::declaredOnly && container->peer_program != nullptr)
               container->syncPeerOverlayRoutingProgram();
