@@ -7110,6 +7110,9 @@ public:
     // Only now may this machine's Switchboard route new public flows to it;
     // its egress bindings have been installed since launch.
     admitLocalIngress(container);
+    // Serving healthy from storage whose ownership was converted for it
+    // proves the converted copy; the original it kept can go.
+    ContainerManager::retireStorageOwnershipSourceAsync(container);
     basics_log("neuron containerHealthy uuid=%llu deploymentID=%llu appID=%u\n",
                (unsigned long long)container->plan.uuid,
                (unsigned long long)container->plan.config.deploymentID(),

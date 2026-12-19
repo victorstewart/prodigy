@@ -296,6 +296,21 @@ static void ownershipTransferTests(TestSuite& suite, const char *fixture)
     suite.expect(!ProdigyStorageOwnership::transfer(owner, rootPath, uuid, 666, 131070,
                   String("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"_ctv), 1234,
                   ownershipSnapshot, &error), "ownership receipt rejects changed artifact identity");
+    // Once the converted copy is proven live the original is retired, never
+    // the live data, and the member still restarts on its converted data.
+    const auto source = root / (".ownership-" + std::to_string(123 + phase) + ".source");
+    const auto receipt = root / (".ownership-" + std::to_string(123 + phase) + ".v1");
+    suite.expect(ProdigyStorageOwnership::retireSource(owner, uuid, &error) &&
+                     !std::filesystem::exists(source) && !std::filesystem::exists(receipt),
+                 "ownership retires the kept original after the copy is proven live");
+    std::ifstream retainedValue(data / "kvdb/value");
+    std::string firstLine;
+    std::getline(retainedValue, firstLine);
+    suite.expect(firstLine == "retained account fixture", "ownership retirement keeps the live data");
+    suite.expect(ProdigyStorageOwnership::retireSource(owner, uuid, &error) &&
+                     ProdigyStorageOwnership::transfer(owner, rootPath, uuid, 666, 131070, artifact, 1234,
+                                                       ownershipSnapshot, &error),
+                 "ownership retirement is idempotent and the member restarts on its data");
     close(owner);
   }
 }

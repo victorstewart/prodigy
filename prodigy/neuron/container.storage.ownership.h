@@ -335,4 +335,47 @@ static bool transfer(int root, const String& rootPath, uint128_t container, uint
   close(data); close(copy);
   return ready || fail(error, "storage ownership atomic publication failed");
 }
+
+// Retires the original subvolume a completed transfer kept, once the copy it
+// published is proven live: the caller runs this only after the container
+// that published it reported healthy from that copy. Only a completed
+// exchange qualifies (phase 3, data is the recorded copy and the kept path is
+// the recorded source), so the live data subvolume is never the one removed.
+// The receipt goes first: a crash then leaves an unreferenced source, which a
+// later call removes. A transfer always writes its receipt before it creates
+// the source, so a source without a receipt is such a leftover. True when
+// nothing is left to retire.
+static bool retireSource(int root, uint128_t container, String *error) {
+  if (!container) return fail(error, "storage ownership authority is invalid");
+  String suffix; suffix.assignItoa(container);
+  std::string receiptName = ".ownership-" + std::string(suffix.c_str()) + ".v1";
+  std::string copyName = ".ownership-" + std::string(suffix.c_str()) + ".source";
+  Receipt receipt;
+  bool exists = false;
+  if (!readReceipt(root, receiptName, receipt, exists, error)) return false;
+  if (exists && receipt.phase != 3) return true; // A transfer is still in progress.
+  int data = openat(root, "data", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (data < 0) return fail(error, "storage ownership data subvolume is unavailable");
+  const uint64_t dataID = subvolumeID(data);
+  close(data);
+  int source = openat(root, copyName.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (source < 0) {
+    if (errno != ENOENT) return fail(error, "storage ownership source path is unsafe");
+    if (exists) return fail(error, "storage ownership receipt names a missing source");
+    return true;
+  }
+  const uint64_t sourceID = subvolumeID(source);
+  close(source);
+  if (!dataID || !sourceID || dataID == sourceID) return fail(error, "storage ownership source identity differs");
+  if (exists) {
+    if (receipt.version != 1 || receipt.container != container || receipt.copy != dataID || receipt.source != sourceID)
+      return fail(error, "storage ownership receipt authority differs");
+    if (unlinkat(root, receiptName.c_str(), 0) || fsync(root)) return fail(error, "storage ownership receipt retirement failed");
+  }
+  struct btrfs_ioctl_vol_args_v2 args = {};
+  args.flags = BTRFS_SUBVOL_SPEC_BY_ID;
+  args.subvolid = sourceID;
+  if (ioctl(root, BTRFS_IOC_SNAP_DESTROY_V2, &args) || fsync(root)) return fail(error, "storage ownership source retirement failed");
+  return true;
+}
 } // namespace ProdigyStorageOwnership

@@ -10587,6 +10587,34 @@ public:
     return imported;
   }
 
+  // A UID-rotating replacement keeps its dataset's original subvolume beside
+  // the converted one until the converted copy is proven live. A healthy
+  // report from the container running on it is that proof: retire the
+  // original then, on the artifact worker under the storage turn.
+  static void retireStorageOwnershipSourceAsync(Container *container)
+  {
+    if (container == nullptr || !container->storageUsesLoopFilesystem || !container->plan.isStateful ||
+        container->storageRootPath.empty()) co_return;
+    StorageTurn turn(container);
+    if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
+    String root = container->storageRootPath;
+    const uint128_t uuid = container->plan.uuid;
+    String failure;
+    const bool retired = co_await runStorageStepOnWorker(
+        [root, uuid](String *stepFailure) mutable {
+          const int storage = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+          if (storage < 0) return ProdigyStorageOwnership::fail(stepFailure, "storage root is unavailable");
+          const bool ok = ProdigyStorageOwnership::retireSource(storage, uuid, stepFailure);
+          close(storage);
+          return ok;
+        }, &failure);
+    if (!turn.alive()) co_return;
+    if (!retired)
+      basics_log("neuron storage ownership source not retired uuid=%llu reason=%s\n",
+                 (unsigned long long)uuid, failure.c_str());
+    turn.release();
+  }
+
   // A replacement suspends across shutdown and artifact preparation. Pin the
   // actual inodes through both waits, including the rename to the new UUID.
   struct RetainedStorage {
