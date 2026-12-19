@@ -1301,6 +1301,40 @@ static void testAzureTokenRefresh(TestSuite& suite)
   waitStack.reset();
 }
 
+// ---------------------------------------------------------------- Azure spot terminations
+
+static String azureSpotVM(const char *name, const char *cluster, const char *priority, const char *state)
+{
+  String vm = {};
+  vm.snprintf<"{\"id\":\"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/{}\",\"name\":\"{}\",\"location\":\"eastus\",\"tags\":{\"app\":\"prodigy\",\"prodigy_cluster_uuid\":\"{}\"},\"properties\":{\"priority\":\"{}\",\"provisioningState\":\"{}\"}}"_ctv>(
+      String(name), String(name), String(cluster), String(priority), String(state));
+  return vm;
+}
+
+static bool reportsOnly(const Vector<String>& ids, const char *name)
+{
+  return ids.size() == 1 && stringContains(ids[0], name);
+}
+
+static void testAzureSpotTerminations(TestSuite& suite)
+{
+  ScriptedAzure provider = {};
+  configureAzure(provider);
+  provider.configureClusterIdentity(0x1234);
+  provider.script(azurePage({azureSpotVM("vm-a", "0x1234", "Spot", "Succeeded"),
+                             azureSpotVM("vm-b", "0x1234", "Spot", "Deleting"),
+                             azureSpotVM("vm-c", "0x1234", "Regular", "Deleting"),
+                             azureSpotVM("vm-d", "0x9999", "Spot", "Deleting")}));
+  provider.script(azurePage({azureSpotVM("vm-b", "0x1234", "Spot", "Deleting")}));
+  CoroutineStack stack = {};
+  Vector<String> first = {};
+  provider.checkForSpotTerminations(&stack, first);
+  suite.expect(reportsOnly(first, "/virtualMachines/vm-b"), "azure_spot_check_reports_deleting_spot_vm");
+  Vector<String> second = {};
+  provider.checkForSpotTerminations(&stack, second);
+  suite.expect(reportsOnly(second, "/virtualMachines/vm-a"), "azure_spot_check_reports_vanished_spot_vm_once");
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -1316,6 +1350,7 @@ int main(void)
   testRollbackKeepsReportedMachines(suite);
   testVultrCreateRejection(suite);
   testAzureTokenRefresh(suite);
+  testAzureSpotTerminations(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }

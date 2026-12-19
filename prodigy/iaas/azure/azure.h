@@ -802,6 +802,9 @@ private:
   bool credentialLoaded = false;
   String bearerToken;
   int64_t bearerTokenExpiryMs = 0;
+  // Spot VM IDs from the last complete listing, and evictions already reported.
+  bytell_hash_set<String> observedSpotVMs;
+  bytell_hash_set<String> reportedSpotEvictions;
   String subnetID;
   String networkSecurityGroupID;
   String bootstrapSSHUser;
@@ -3904,10 +3907,78 @@ public:
     (void)report;
   }
 
+  // Spot VMs are created with evictionPolicy Delete, so an eviction shows up
+  // as a Spot VM in provisioningState Deleting and then as a Spot VM that a
+  // previous complete listing held and this one does not. Both are reported
+  // once; a failed or partial listing reports nothing and keeps the baseline.
   void checkForSpotTerminations(CoroutineStack *coro, Vector<String>& decommissionedIDs) override
   {
-    (void)coro;
-    (void)decommissionedIDs;
+    String failure = {};
+    if (coro == nullptr || ensureScope(failure) == false)
+    {
+      co_return;
+    }
+
+    Vector<String> pages = {};
+    if (co_await listResourceGroupVMPages(coro, pages, failure) == false)
+    {
+      co_return;
+    }
+
+    bytell_hash_set<String> present = {};
+    Vector<String> deleting = {};
+    for (const String& page : pages)
+    {
+      simdjson::dom::parser parser;
+      simdjson::dom::element doc;
+      if (azureParseVMListDocument(page, parser, doc, &failure) == false)
+      {
+        co_return;
+      }
+      if (auto values = doc["value"]; values.is_array())
+      {
+        for (auto vm : values.get_array())
+        {
+          std::string_view appTag, priority, state, id;
+          if (vm["tags"]["app"].get(appTag) || appTag != "prodigy" || carriesClusterMembership(vm) == false ||
+              vm["properties"]["priority"].get(priority) || priority != "Spot" || vm["id"].get(id) || id.empty())
+          {
+            continue;
+          }
+          String cloudID = {};
+          cloudID.assign(id);
+          if (!vm["properties"]["provisioningState"].get(state) && state == "Deleting")
+          {
+            deleting.push_back(cloudID);
+          }
+          present.insert(cloudID);
+        }
+      }
+    }
+
+    for (const String& cloudID : deleting)
+    {
+      if (reportedSpotEvictions.contains(cloudID) == false)
+      {
+        reportedSpotEvictions.insert(cloudID);
+        decommissionedIDs.push_back(cloudID);
+      }
+    }
+    for (const String& cloudID : observedSpotVMs)
+    {
+      if (present.contains(cloudID) == false && reportedSpotEvictions.contains(cloudID) == false)
+      {
+        decommissionedIDs.push_back(cloudID);
+      }
+    }
+    // Forget reported IDs once they leave the listing so the set stays bounded.
+    bytell_hash_set<String> stillReported = {};
+    for (const String& cloudID : reportedSpotEvictions)
+    {
+      if (present.contains(cloudID)) stillReported.insert(cloudID);
+    }
+    reportedSpotEvictions = std::move(stillReported);
+    observedSpotVMs = std::move(present);
   }
 
   void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
