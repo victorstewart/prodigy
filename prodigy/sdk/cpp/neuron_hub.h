@@ -700,6 +700,67 @@ static inline void appendBool(Bytes& output, bool value)
   appendU8(output, value ? 1u : 0u);
 }
 
+// Wire strings are UTF-8 (RFC 3629: no overlong forms, no surrogates, nothing
+// above U+10FFFF). Invalid bytes make the payload malformed: every SDK rejects
+// them rather than replacing or passing them through.
+static inline bool validUTF8(const std::uint8_t *bytes, std::size_t size)
+{
+  std::size_t index = 0;
+  while (index < size)
+  {
+    const std::uint8_t lead = bytes[index];
+    if (lead < 0x80u)
+    {
+      index += 1;
+      continue;
+    }
+
+    std::size_t continuation = 0;
+    std::uint8_t low = 0x80u;
+    std::uint8_t high = 0xBFu;
+    if (lead >= 0xC2u && lead <= 0xDFu)
+    {
+      continuation = 1;
+    }
+    else if (lead >= 0xE0u && lead <= 0xEFu)
+    {
+      continuation = 2;
+      if (lead == 0xE0u) low = 0xA0u;
+      if (lead == 0xEDu) high = 0x9Fu;
+    }
+    else if (lead >= 0xF0u && lead <= 0xF4u)
+    {
+      continuation = 3;
+      if (lead == 0xF0u) low = 0x90u;
+      if (lead == 0xF4u) high = 0x8Fu;
+    }
+    else
+    {
+      return false;
+    }
+
+    if (continuation > size - index - 1)
+    {
+      return false;
+    }
+
+    for (std::size_t offset = 1; offset <= continuation; ++offset)
+    {
+      const std::uint8_t byte = bytes[index + offset];
+      if (byte < low || byte > high)
+      {
+        return false;
+      }
+      low = 0x80u;
+      high = 0xBFu;
+    }
+
+    index += continuation + 1;
+  }
+
+  return true;
+}
+
 static inline bool appendString(Bytes& output, const std::string& value)
 {
   if (value.size() > std::numeric_limits<std::uint32_t>::max())
@@ -899,7 +960,7 @@ public:
     }
 
     const std::uint8_t *bytes = nullptr;
-    if (raw(length, bytes) == false)
+    if (raw(length, bytes) == false || validUTF8(bytes, length) == false)
     {
       return false;
     }
@@ -1353,7 +1414,7 @@ static inline bool decodeResourceDeltaPayload(Reader& reader, ResourceDelta& del
       reader.u32(delta.graceSeconds) == false ||
       reader.u8(reasonCode) == false || reasonCode > static_cast<std::uint8_t>(ResourceDeltaReasonCode::belowAllocated) ||
       reader.u16(reasonBytes) == false || reasonBytes > ResourceDelta::maxReasonBytes ||
-      reader.raw(reasonBytes, reason) == false ||
+      reader.raw(reasonBytes, reason) == false || validUTF8(reason, reasonBytes) == false ||
       reader.done() == false)
   {
     return false;

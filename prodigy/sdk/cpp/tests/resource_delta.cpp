@@ -196,6 +196,27 @@ void testCodec(void)
   Bytes encoded;
   expect(buildResourceDeltaPayload(encoded, tooLong) == Result::argument, "a reason over 256 bytes is refused");
 
+  // A reason is a wire string: bytes that are not UTF-8 make the answer
+  // malformed, as in every other SDK.
+  for (const Bytes& invalid : {Bytes {0xFF}, Bytes {0xC0, 0x80}, Bytes {0xED, 0xA0, 0x80}, Bytes {0xE2, 0x82}})
+  {
+    Bytes answer = readFixture("payload.resource_delta.rejected_below_allocated.bin");
+    ResourceDelta valid;
+    const std::size_t reasonOffset = answer.size() - belowAllocated.reason.size();
+    expect(decodeResourceDeltaPayload(answer, valid) == Result::ok, "the reasoned fixture decodes");
+    std::copy(invalid.begin(), invalid.end(), answer.begin() + reasonOffset);
+    ResourceDelta delta;
+    expect(decodeResourceDeltaPayload(answer, delta) == Result::protocol, "a reason that is not UTF-8 is refused");
+  }
+  {
+    Bytes answer = readFixture("payload.resource_delta.rejected_below_allocated.bin");
+    const std::size_t reasonOffset = answer.size() - belowAllocated.reason.size();
+    const Bytes accented {0xC3, 0xA9, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80};
+    std::copy(accented.begin(), accented.end(), answer.begin() + reasonOffset);
+    ResourceDelta delta;
+    expect(decodeResourceDeltaPayload(answer, delta) == Result::ok, "a multi-byte UTF-8 reason decodes");
+  }
+
   // Topic 11 carried the retired ack; the hub refuses it.
   RecordingDispatch dispatch;
   NeuronHub hub(&dispatch, ContainerParameters {});
