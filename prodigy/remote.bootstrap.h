@@ -1596,6 +1596,9 @@ public:
   String bootJSON;
   String remoteBootJSONPath;
   String mkdirCommand;
+  // Creates the root-owned 0700 staging directory the payload is uploaded
+  // into; it runs before the upload.
+  String stageCommand;
   String installCommand;
   String recoveryFreshGuestCommand;
   String stopCommand;
@@ -2421,6 +2424,9 @@ static inline bool prodigyRemoteBootstrapAbsolutePathCanonical(const String& pat
   return true;
 }
 
+// The root-owned 0700 directory remote bootstrap stages its payload in.
+static constexpr auto prodigyRemoteBootstrapStageDirectory = "/var/lib/prodigy/remote-bootstrap"_ctv;
+
 // The running Prodigy on a machine is identified by its systemd unit's
 // InvocationID, which changes on every start of the unit.
 static constexpr auto prodigyRemoteBootstrapInstanceQuery = "systemctl show -p InvocationID --value prodigy"_ctv;
@@ -2647,7 +2653,30 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
     plan.remoteUnitTempPath.append("/"_ctv);
   }
   plan.remoteUnitTempPath.append("prodigy.service.tmp"_ctv);
-  plan.remoteStagePayloadPath.assign("/tmp/prodigy.remote-bootstrap.payload.tar"_ctv);
+  // The payload carries the cluster's SSH private key and boot and TLS
+  // state. It is staged in a root-owned 0700 directory, never a shared one,
+  // under a name of its own, so an earlier attempt still running on the
+  // machine never reads this attempt's upload.
+  {
+    uint8_t token[16] = {};
+    if (RAND_bytes(token, sizeof(token)) != 1)
+    {
+      if (failure)
+      {
+        failure->assign("failed to generate a remote bootstrap staging name"_ctv);
+      }
+      return false;
+    }
+    plan.remoteStagePayloadPath.assign(prodigyRemoteBootstrapStageDirectory);
+    plan.remoteStagePayloadPath.append("/payload."_ctv);
+    for (uint8_t byte : token)
+    {
+      static constexpr char digits[] = "0123456789abcdef";
+      plan.remoteStagePayloadPath.append(digits[byte >> 4]);
+      plan.remoteStagePayloadPath.append(digits[byte & 0x0F]);
+    }
+    plan.remoteStagePayloadPath.append(".tar"_ctv);
+  }
   plan.remoteBootJSONPath.assign("/var/lib/prodigy/boot.json"_ctv);
   plan.remoteTransportTLSJSONPath.assign("/var/lib/prodigy/transport.tls.json"_ctv);
 
@@ -2701,7 +2730,11 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   String tempBundleSHA256Path = {};
   prodigyResolveBundleSHA256Path(tempBundlePath, tempBundleSHA256Path);
 
-  plan.installCommand.assign("set -eu; systemctl stop prodigy || true; if ! command -v zstd >/dev/null 2>&1 || ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1 || ! command -v modprobe >/dev/null 2>&1; then if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends zstd btrfs-progs kmod; elif command -v pacman >/dev/null 2>&1; then pacman -Syu --noconfirm --needed zstd btrfs-progs kmod; else echo 'missing zstd, btrfs-progs, or kmod on remote host' >&2; exit 1; fi; fi; "_ctv);
+  plan.stageCommand.assign("set -eu; install -d -m 0700 -o 0 -g 0 /var/lib/prodigy "_ctv);
+  plan.stageCommand.append(prodigyRemoteBootstrapStageDirectory);
+
+  plan.installCommand.assign(plan.stageCommand);
+  plan.installCommand.append("; systemctl stop prodigy || true; if ! command -v zstd >/dev/null 2>&1 || ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1 || ! command -v modprobe >/dev/null 2>&1; then if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends zstd btrfs-progs kmod; elif command -v pacman >/dev/null 2>&1; then pacman -Syu --noconfirm --needed zstd btrfs-progs kmod; else echo 'missing zstd, btrfs-progs, or kmod on remote host' >&2; exit 1; fi; fi; "_ctv);
   plan.installCommand.append(plan.mkdirCommand);
   // Staged parents such as /root, /var, and /var/lib already exist remotely;
   // their archived modes must never rewrite the host's directory modes.
@@ -3589,6 +3622,13 @@ public:
         if (suspendIndex < nextSuspendIndex()) co_await suspendAtIndex(suspendIndex);
         if (done) co_return;
       }
+      if (!prepared.plan.stageCommand.empty())
+      {
+        suspendIndex = nextSuspendIndex();
+        runCommandStep("stage", prepared.plan.stageCommand);
+        if (suspendIndex < nextSuspendIndex()) co_await suspendAtIndex(suspendIndex);
+        if (done) co_return;
+      }
       suspendIndex = nextSuspendIndex();
       uploadFileStep("upload-stage-payload", prepared.localStagePayloadPath, prepared.plan.remoteStagePayloadPath, 0600);
       if (suspendIndex < nextSuspendIndex())
@@ -4231,6 +4271,12 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPrep
       !prodigyRunBlockingSSHCommand(session, fd, prepared.plan.recoveryFreshGuestCommand, failure, 120'000))
   {
     return fail("recovery-fresh-guest", session, fd);
+  }
+
+  if (!prepared.plan.stageCommand.empty() &&
+      !prodigyRunBlockingSSHCommand(session, fd, prepared.plan.stageCommand, failure, 120'000))
+  {
+    return fail("stage", session, fd);
   }
 
   String uploadDetail = {};

@@ -1869,7 +1869,17 @@ int main(void)
   expectStringEqual(suite, plan.installPaths.bundleSHA256Path, "/opt/prodigy-root/prodigy.bundle.tar.zst.sha256"_ctv, "plan_remote_bundle_sha256_path");
   expectStringEqual(suite, plan.installPaths.bundleTempPath, "/opt/prodigy.bundle.tar.zst.tmp"_ctv, "plan_remote_bundle_temp_path");
   expectStringEqual(suite, plan.installPaths.bundleSHA256TempPath, "/root/prodigy.bundle.new.tar.zst.sha256"_ctv, "plan_remote_bundle_sha256_temp_path");
-  expectStringEqual(suite, plan.remoteStagePayloadPath, "/tmp/prodigy.remote-bootstrap.payload.tar"_ctv, "plan_remote_stage_payload_path");
+  // The payload holds the cluster SSH private key and boot/TLS state: it is
+  // staged in a root-owned 0700 directory, under a name of its own per plan.
+  {
+    std::string staged(reinterpret_cast<const char *>(plan.remoteStagePayloadPath.data()), plan.remoteStagePayloadPath.size());
+    suite.expect(staged.rfind("/var/lib/prodigy/remote-bootstrap/payload.", 0) == 0 && staged.size() == 42 + 32 + 4 &&
+                     staged.compare(staged.size() - 4, 4, ".tar") == 0,
+                 "plan_remote_stage_payload_path_is_private_and_unique");
+    suite.expect(stringContains(plan.stageCommand, "install -d -m 0700 -o 0 -g 0 /var/lib/prodigy /var/lib/prodigy/remote-bootstrap") &&
+                     shellSyntaxValid(plan.stageCommand),
+                 "plan_stage_command_creates_root_owned_private_directory");
+  }
   expectStringEqual(suite, plan.remoteUnitPath, "/etc/systemd/system/prodigy.service"_ctv, "plan_remote_unit_path");
   expectStringEqual(suite, plan.remoteUnitTempPath, "/opt/prodigy.service.tmp"_ctv, "plan_remote_unit_temp_path");
   suite.expect(plan.controlSocketDirectory == "/run/prodigy"_ctv, "plan_control_socket_directory");
@@ -2310,8 +2320,15 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "mkdir -p /var/lib/prodigy") == false &&
                    stringContains(singleSeedPlan.installCommand, " /var/lib/prodigy /containers") == false,
                "plan_install_command_never_creates_public_state_directory");
-  suite.expect(stringContains(singleSeedPlan.installCommand, "/tmp/prodigy.remote-bootstrap.payload.tar"), "plan_install_command_stage_payload_path");
-  suite.expect(stringContains(singleSeedPlan.installCommand, "rm -f '/tmp/prodigy.remote-bootstrap.payload.tar'"), "plan_install_command_removes_stage_payload");
+  {
+    String removePayload = {};
+    removePayload.assign("rm -f "_ctv);
+    prodigyAppendShellSingleQuoted(removePayload, singleSeedPlan.remoteStagePayloadPath);
+    suite.expect(stringContains(singleSeedPlan.installCommand, singleSeedPlan.remoteStagePayloadPath.c_str()) &&
+                     !stringContains(singleSeedPlan.installCommand, "/tmp/prodigy.remote-bootstrap"),
+                 "plan_install_command_stage_payload_path");
+    suite.expect(stringContains(singleSeedPlan.installCommand, removePayload.c_str()), "plan_install_command_removes_stage_payload");
+  }
   suite.expect(stringContains(singleSeedPlan.installCommand, "command -v zstd"), "plan_install_command_zstd_preflight");
   suite.expect(stringContains(singleSeedPlan.installCommand, "command -v btrfs"), "plan_install_command_btrfs_preflight");
   suite.expect(stringContains(singleSeedPlan.installCommand, "command -v modprobe"), "plan_install_command_kmod_preflight");
@@ -2374,9 +2391,13 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "ufw default allow routed"), "plan_install_command_ufw_allows_bpf_validated_container_routing");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl daemon-reload"), "plan_install_command_daemon_reload");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl enable prodigy"), "plan_install_command_enable");
-  suite.expect(stringContains(singleSeedPlan.installCommand,
-      "'/tmp/prodigy.remote-bootstrap.payload.tar' -C /; sync -f '/opt'; sync -f /var/lib/prodigy"),
-      "plan_install_flushes_staged_boot_material_before_consuming_it");
+  {
+    String stagedExtract = {};
+    prodigyAppendShellSingleQuoted(stagedExtract, singleSeedPlan.remoteStagePayloadPath);
+    stagedExtract.append(" -C /; sync -f '/opt'; sync -f /var/lib/prodigy"_ctv);
+    suite.expect(stringContains(singleSeedPlan.installCommand, stagedExtract.c_str()),
+        "plan_install_flushes_staged_boot_material_before_consuming_it");
+  }
   {
     // Check the first publication of either path. A second, correctly ordered
     // publication must not hide an earlier one before the verified preflight.
