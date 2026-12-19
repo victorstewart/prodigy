@@ -15,7 +15,7 @@ The eight-byte Aegis pairing hash uses only the 16 secret bytes. Live pairings u
 For ergonomic `asyncio` integration, the package now also includes:
 
 - `AsyncioReactor` for generic app/neuron event multiplexing
-- `AsyncioNeuron` for treating the neuron socket as one reactor source
+- `AsyncioNeuron` for treating the neuron socket as one reactor source; its handle's `runtime_ready()` sends `runtimeReady` once (the Brain pairs a container only after it) and `ready()` sends `healthy` once. Every frame goes through the event loop in call order. With `with_auto_acks()`, the credentials-refresh ACK is sent after the application's `credentials_refresh` callback returns, never before
 - `AegisSession` for transport-neutral paired-service encrypt/decrypt, pairing hash derivation, and TFO payload construction
 - `examples/aegis_roundtrip.py` for a minimal pairing-driven secure exchange example
 - `examples/async_mesh_pingpong.py` for a single-binary advertiser/subscriber mesh pairing example that reacts to pairing callbacks and exchanges IPv6 ping/pong traffic before signaling ready
@@ -25,7 +25,7 @@ Recommended example order:
 1. `examples/aegis_roundtrip.py`
    Standalone Aegis quickstart with pairing hash, TFO bytes, and one encrypt/decrypt cycle.
 2. `examples/async_mesh_pingpong.py`
-   Current control-plane reference example with startup pairings, live updates, ACK policy, and ready signaling. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
+   Current control-plane reference example with startup pairings, live updates, ACK policy, and ready signaling. The advertiser calls `runtime_ready()` after binding its listener; the subscriber calls it before waiting for its first pairing, then calls `ready()` after three successful exchanges. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
 
 Verification:
 

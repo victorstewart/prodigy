@@ -1970,6 +1970,8 @@ class AsyncioNeuron:
                command_task = None
                if command == "ready":
                   self.hub.signal_ready()
+               elif command == "runtime_ready":
+                  self.hub.signal_runtime_ready()
 
             if recv_task in done:
                data = recv_task.result()
@@ -2006,6 +2008,7 @@ class AsyncioNeuronHandle:
       self._parameters = parameters
       self._commands = commands
       self._ready_sent = False
+      self._runtime_ready_sent = False
 
    def parameters(self) -> ContainerParameters:
       return self._parameters
@@ -2015,3 +2018,13 @@ class AsyncioNeuronHandle:
          return
       await self._commands.put("ready")
       self._ready_sent = True
+
+   async def runtime_ready(self) -> None:
+      """Send runtimeReady once: the process can handle live pairings. The
+      Brain pairs this container only after it. An advertiser calls it once
+      its listener is bound; a subscriber before waiting for its first
+      pairing."""
+      if self._runtime_ready_sent:
+         return
+      await self._commands.put("runtime_ready")
+      self._runtime_ready_sent = True

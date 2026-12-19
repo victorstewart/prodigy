@@ -243,11 +243,15 @@ async def main() -> None:
          parameters.own_services[0].port,
          dispatch,
       )
+      # The listener is bound: the Brain may now pair subscribers with us.
+      await neuron.runtime_ready()
       await neuron.ready()
       ready_sent = True
       reactor.source(next_active_pairing(dispatch.advertisements))
       reactor.source(run_advertiser_server(server, completed))
    else:
+      # The Brain sends no pairing until this container is runtime-ready.
+      await neuron.runtime_ready()
       reactor.source(next_active_pairing(dispatch.subscriptions, is_advertiser_clients))
 
    while True:

@@ -911,6 +911,30 @@ async def test_reactor_command_never_cancels_read(params: prodigy.ContainerParam
       neuron_b.close()
 
 
+# The Brain pairs a container only after its runtimeReady frame; the asyncio
+# handle must be able to send it, once, like ready().
+async def test_reactor_runtime_ready(params: prodigy.ContainerParameters) -> None:
+   reactor = prodigy.AsyncioReactor()
+   neuron_a, neuron_b = socket.socketpair()
+   try:
+      neuron_b.setblocking(False)
+      handle = reactor.attach_neuron(prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=neuron_a.detach()))
+      await handle.runtime_ready()
+      await handle.runtime_ready()
+      await handle.ready()
+      frames = await _recv_frames(neuron_b, 2)
+      assert [frame.topic for frame in frames] == [prodigy.ContainerTopic.RUNTIME_READY, prodigy.ContainerTopic.HEALTHY]
+      assert frames[0].payload == b""
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+      [pong] = await _recv_frames(neuron_b, 1)
+      assert pong.topic == prodigy.ContainerTopic.PING, "runtimeReady was sent twice"
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      event = await reactor.next()
+      assert event.neuron == prodigy.NeuronEvent.SHUTDOWN
+   finally:
+      neuron_b.close()
+
+
 def resource_delta_frame(name: str) -> prodigy.MessageFrame:
    return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
 
@@ -1189,6 +1213,7 @@ def main() -> None:
    asyncio.run(test_reactor_credentials_ack_after_apply(params))
    asyncio.run(test_reactor_writes_survive_backpressure(params))
    asyncio.run(test_reactor_command_never_cancels_read(params))
+   asyncio.run(test_reactor_runtime_ready(params))
    print("python prodigy-sdk tests passed")
 
 
