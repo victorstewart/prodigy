@@ -170,6 +170,39 @@ static void testKeepaliveRestartsHoldTimerWithoutEcho(void)
          "bgp_established_keepalive_restarts_hold_timer_without_echo");
 }
 
+#ifdef __linux__
+static void testMD5FailureBlocksReconnect(void)
+{
+  BGPPeer peer = {};
+  peer.is6 = false;
+  peer.setIPVersion(AF_INET);
+  peer.setDaddr(IPAddress("127.0.0.1", false), 179);
+  expect(peer.fd >= 0 && peer.socketReadyToConnect(), "bgp_peer_without_md5_is_ready_to_connect");
+
+  // A destination of the wrong family makes the kernel reject TCP_MD5SIG,
+  // standing in for any key-installation failure.
+  String key;
+  key.assign("secret");
+  (void)peer.setMD5Password(key);
+  peer.daddr_storage.ss_family = AF_INET6;
+  peer.recreateSocket();
+  expect(peer.fd >= 0 && peer.md5ConfigurationFailed && !peer.socketReadyToConnect(),
+         "bgp_md5_failure_on_socket_recreation_blocks_connect");
+
+  BGPPeer fresh = {};
+  fresh.is6 = false;
+  fresh.setIPVersion(AF_INET);
+  fresh.setDaddr(IPAddress("127.0.0.1", false), 179);
+  fresh.daddr_storage.ss_family = AF_INET6;
+  expect(!fresh.setMD5Password(key) && !fresh.socketReadyToConnect(),
+         "bgp_md5_failure_on_first_socket_blocks_connect");
+  if (peer.fd >= 0) ::close(peer.fd);
+  peer.fd = -1;
+  if (fresh.fd >= 0) ::close(fresh.fd);
+  fresh.fd = -1;
+}
+#endif
+
 int main(void)
 {
   Ring::interfacer = &dispatcher;
@@ -182,5 +215,8 @@ int main(void)
   testOpenNegotiatesHoldTime();
   testSessionTimers();
   testKeepaliveRestartsHoldTimerWithoutEcho();
+  #ifdef __linux__
+  testMD5FailureBlocksReconnect();
+#endif
   return failed == 0 ? 0 : 1;
 }

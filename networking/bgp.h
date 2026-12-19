@@ -809,6 +809,10 @@ public:
   // TCP-MD5 authentication (RFC 2385) support
   String md5Key; // stored in-memory only; do not log
   bool hasMD5 = false;
+  // Set when the key could not be applied to the current socket. Such a
+  // socket must never connect: the session would run unauthenticated or be
+  // dropped silently by the peer.
+  bool md5ConfigurationFailed = false;
 
   // The hub's close completion has run (or no socket could be connected) and
   // the bounded reconnect owner will retry; no socket operation is in flight.
@@ -816,7 +820,7 @@ public:
 
   bool socketReadyToConnect(void) const
   {
-    return fd >= 0;
+    return fd >= 0 && md5ConfigurationFailed == false;
   }
 
 #ifdef __linux__
@@ -859,7 +863,8 @@ public:
   {
     md5Key = key;
     hasMD5 = (md5Key.size() > 0);
-    return applyMD5ToSocket(); // if socket and daddr are ready, apply immediately
+    md5ConfigurationFailed = applyMD5ToSocket() == false; // if socket and daddr are ready, apply immediately
+    return md5ConfigurationFailed == false;
   }
 
   void setHopLimit(uint8_t ttl)
@@ -1122,7 +1127,7 @@ public:
   void configureSocket(void) override
   {
     TCPSocket::configureSocket();
-    (void)applyMD5ToSocket();
+    md5ConfigurationFailed = applyMD5ToSocket() == false;
     if (hopLimit > 0)
     {
       int v = hopLimit;
@@ -1169,8 +1174,8 @@ private:
     Ring::queueTimeout(&sessionTimer);
   }
 
-  // Connect only a socket that exists; otherwise leave the peer failed for
-  // the bounded reconnect owner.
+  // Connect only a socket that exists and carries its configured MD5 key;
+  // otherwise leave the peer failed for the bounded reconnect owner.
   void connectOrRetry(BGPPeer *peer)
   {
     if (!peer->socketReadyToConnect())
@@ -1323,7 +1328,9 @@ public:
 
     peer->setSaddr(srcAddress);
     peer->setDatacenterCongestion();
-    peer->setMD5Password(md5Password);
+    // A failed key leaves md5ConfigurationFailed set; registerPeer then
+    // retries through the reconnect owner instead of connecting unsigned.
+    (void)peer->setMD5Password(md5Password);
 
     registerPeer(peer);
   }
@@ -1358,7 +1365,7 @@ public:
       return;
     }
     peer->setDatacenterCongestion();
-    peer->setMD5Password(md5Password);
+    (void)peer->setMD5Password(md5Password);
     peer->setHopLimit(hopLimit);
 
     registerPeer(peer);
@@ -1603,9 +1610,10 @@ public:
         // The closed TCP session may have left a partial frame or unsent data.
         peer->clearSessionBuffers();
         peer->recreateSocket();
-        // Socket recreation can fail. No close CQE exists in that case, so
-        // re-arm the existing bounded reconnect owner instead of submitting
-        // fd=-1.
+        // Socket recreation can fail, and so can re-applying the MD5 key to
+        // the new socket. No close CQE exists in either case, so re-arm the
+        // existing bounded reconnect owner instead of submitting fd=-1 or
+        // connecting without authentication.
         connectOrRetry(peer);
       }
     }
