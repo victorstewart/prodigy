@@ -50344,6 +50344,28 @@ static void testBoundedOperatorDeploymentCancellation(TestSuite& suite)
     follower.authorityCommitTimeoutMs = 0;
     masterPeer.wBuffer.clear();
   }
+  // A phase write that fails after authority moved is still withdrawn: the
+  // record was applied before the write and never reached storage.
+  {
+    FailedDeploymentRecord accepted = failedIt->second;
+    accepted.cancellationPhase = CancelDeploymentPhase::accepted;
+    accepted.cancellationCompletedAtMs = 0;
+    String payload, frame;
+    BitseryEngine::serialize(payload, accepted);
+    follower.brains.insert(&masterPeer);
+    follower.holdRuntimePersistence = true;
+    follower.brainHandler(&masterPeer, buildBrainMessage(frame, BrainTopic::replicateDeploymentCancellation, payload));
+    suite.expect(follower.failedDeployments.contains(activeDeploymentID) && follower.pendingRuntimePersistence.size() == 1,
+                 "operator_cancellation_epoch_change_fixture_applies_before_write");
+    follower.advanceMasterAuthorityEpoch();
+    follower.finishRuntimePersistence(false);
+    suite.expect(!follower.failedDeployments.contains(activeDeploymentID) && masterPeer.wBuffer.empty(),
+                 "operator_cancellation_failed_phase_rolls_back_after_epoch_change");
+    follower.brains.erase(&masterPeer);
+    follower.failedDeployments.erase(activeDeploymentID);
+    follower.holdRuntimePersistence = false;
+    masterPeer.wBuffer.clear();
+  }
   FailedDeploymentRecord replicatedRecord = failedIt->second;
   String serializedRecord = {};
   BitseryEngine::serialize(serializedRecord, replicatedRecord);

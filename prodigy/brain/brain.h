@@ -50063,7 +50063,7 @@ public:
               [this, lifetime, authorityEpoch, peerUUID, peerBootTime, peerGeneration, peerFileSlot,
                transportEpoch = bv->transportEpoch, deploymentID, cancellationGeneration, operationID = std::move(operationID), hadExisting,
                previous = std::move(previous)](bool durable) mutable {
-                if (lifetime.expired() || masterAuthorityEpoch != authorityEpoch || weAreMaster) return;
+                if (lifetime.expired()) return;
                 auto current = failedDeployments.find(deploymentID);
                 const bool candidateCurrent = current != failedDeployments.end() &&
                                               current->second.hasOperatorCancellation &&
@@ -50071,6 +50071,10 @@ public:
                                               current->second.operationID.equals(operationID);
                 if (durable == false)
                 {
+                  // The record was applied before the write. Withdraw it even
+                  // when authority moved meanwhile, or this Brain would keep
+                  // (and, as a later master, act on) a cancellation that never
+                  // reached its storage.
                   if (candidateCurrent)
                   {
                     if (hadExisting) failedDeployments.insert_or_assign(deploymentID, std::move(previous));
@@ -50078,6 +50082,9 @@ public:
                   }
                   return;
                 }
+                // A durable record stays. The acknowledgement belongs to the
+                // authority that sent it; a successor resends its own phases.
+                if (masterAuthorityEpoch != authorityEpoch || weAreMaster) return;
                 if (candidateCurrent == false) return;
                 BrainView *peer = findBrainViewByUUID(peerUUID);
                 if (peer == nullptr || peer->boottimens != peerBootTime || peer->ioGeneration != peerGeneration ||
