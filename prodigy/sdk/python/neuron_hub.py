@@ -540,7 +540,12 @@ class _Reader:
       return U128(self.raw(16))
 
    def string(self) -> str:
-      return self.raw(self.u32()).decode("utf-8")
+      # Wire strings are UTF-8; other bytes are a malformed payload like any
+      # other defect, not a UnicodeDecodeError escaping the decoder.
+      try:
+         return self.raw(self.u32()).decode("utf-8")
+      except UnicodeDecodeError as exc:
+         raise ProtocolError("wire string is not valid UTF-8") from exc
 
 
 class _Writer:
