@@ -8,6 +8,7 @@
 #include <switchboard/kernel/container.egress.policy.h>
 #include <switchboard/kernel/overlay.egress.device.h>
 #include <switchboard/kernel/packet.too.big.h>
+#include <switchboard/kernel/tunnel.policy.h>
 #include <switchboard/kernel/wormhole.local.h>
 
 __attribute__((__always_inline__)) static inline bool switchboardPrivateDirectLinkLocalRouteMatches(
@@ -196,6 +197,26 @@ int ct_egress(struct __sk_buff *skb)
       containerIPv4SourceAuthorized((struct iphdr *)l3_data, data_end) == false)
   {
     return NETKIT_DROP;
+  }
+
+  // Source authorization covers only the outer header. A container never
+  // originates a tunnel: its inner source would reach a sibling unchecked, or
+  // leave the machine unencapsulated, since host egress forwards an existing
+  // tunnel on its outer route. Refuse it before any delivery path.
+  if (protocol == BE_ETH_P_IPV6)
+  {
+    if (switchboardClassifyIPv6PayloadSKB(skb, (__u32)((const __u8 *)l3_data - (const __u8 *)data)) != SWITCHBOARD_IPV6_PAYLOAD_PLAIN)
+    {
+      return NETKIT_DROP;
+    }
+  }
+  else if (protocol == BE_ETH_P_IP)
+  {
+    struct iphdr *iph = (struct iphdr *)l3_data;
+    if ((void *)(iph + 1) > data_end || switchboardIPProtocolCarriesTunnel(iph->protocol))
+    {
+      return NETKIT_DROP;
+    }
   }
 
   // The container/netkit MTU protects private overlay delivery.  Public

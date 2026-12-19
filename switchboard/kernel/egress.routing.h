@@ -353,6 +353,13 @@ __attribute__((__always_inline__)) static inline int switchboardMaybeEncapOverla
 
   if (ip6h->nexthdr == IPPROTO_IPIP || ip6h->nexthdr == IPPROTO_IPV6)
   {
+    // An envelope Switchboard built leaves on its outer route toward a
+    // machine. No container address terminates a tunnel (container ingress
+    // drops them), so one addressed to a container has no eligible mapping.
+    if (containsContainerNetworkIPv6(ip6h->daddr.s6_addr32) && ip6h->daddr.s6_addr[15] != 0)
+    {
+      return TC_ACT_SHOT;
+    }
     return TC_ACT_OK;
   }
 

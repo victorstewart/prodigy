@@ -7,6 +7,7 @@
 #include <switchboard/common/local_container_subnet.h>
 #include <switchboard/kernel/l4.ports.h>
 #include <switchboard/kernel/container.ingress.policy.h>
+#include <switchboard/kernel/tunnel.policy.h>
 #include <switchboard/kernel/wormhole.flow.h>
 
 // This program is attached as BPF_NETKIT_PRIMARY on the host-side primary
@@ -14,8 +15,13 @@
 // endpoint, so this is the host -> container hook after host routing redirects
 // traffic toward the pair. netkit_xmit() has already classified skb->pkt_type
 // for the destination peer before this program runs, so this hook must not try
-// to repair peer packet-type classification. It only preserves the Ethernet
-// header and decapsulates outer IP headers when needed.
+// to repair peer packet-type classification. It preserves the Ethernet header.
+//
+// Host ingress decapsulates every authorized Switchboard envelope before it
+// redirects into this pair, so a packet that still carries a tunnel here was
+// routed by the host stack from a sibling container or host process. Its inner
+// source was never checked against its sender, so it is dropped, never
+// decapsulated.
 
 SEC("netkit/primary")
 int ct_ingress(struct __sk_buff *skb)
@@ -41,52 +47,19 @@ int ct_ingress(struct __sk_buff *skb)
   {
     struct ipv6hdr *ipv6h = (struct ipv6hdr *)l3_data;
 
-    if ((void *)(ipv6h + 1) > data_end)
+    if ((void *)(ipv6h + 1) > data_end ||
+        switchboardClassifyIPv6PayloadSKB(skb, has_host_ethernet ? sizeof(struct ethhdr) : 0u) != SWITCHBOARD_IPV6_PAYLOAD_PLAIN)
     {
       return NETKIT_DROP;
     }
+  }
+  else if (protocol == BE_ETH_P_IP)
+  {
+    struct iphdr *iph = (struct iphdr *)l3_data;
 
-    if (ipv6h->nexthdr == IPPROTO_IPIP || ipv6h->nexthdr == IPPROTO_IPV6) // we encapsulated 4 in 6 || 6 in 6
+    if ((void *)(iph + 1) > data_end || switchboardIPProtocolCarriesTunnel(iph->protocol))
     {
-      __u64 decap_flags = switchboardAdjustRoomPreserveOffloadFlags() | (ipv6h->nexthdr == IPPROTO_IPV6
-                                                                             ? BPF_F_ADJ_ROOM_DECAP_L3_IPV6
-                                                                             : BPF_F_ADJ_ROOM_DECAP_L3_IPV4);
-
-      // strip the encapsulation header
-      if (bpf_skb_adjust_room(skb,
-                              -(__s32)sizeof(struct ipv6hdr),
-                              BPF_ADJ_ROOM_MAC,
-                              decap_flags))
-      {
-        return NETKIT_DROP;
-      }
-
-      // bpf_skb_adjust_room invalidates the packet, need to reauthorize.
-      data = (void *)(long)skb->data;
-      data_end = (void *)(long)skb->data_end;
-      protocol = skb->protocol;
-      l3_data = data;
-
-      if (has_host_ethernet)
-      {
-        eth = (struct ethhdr *)data;
-        if ((void *)(eth + 1) > data_end)
-        {
-          return NETKIT_DROP;
-        }
-
-        eth->h_proto = switchboardHostIngressEffectiveProtocol(eth->h_proto, protocol, true);
-        l3_data = (void *)(eth + 1);
-      }
-
-      if (protocol == BE_ETH_P_IPV6)
-      {
-        ipv6h = (struct ipv6hdr *)l3_data;
-        if ((void *)(ipv6h + 1) > data_end)
-        {
-          return NETKIT_DROP;
-        }
-      }
+      return NETKIT_DROP;
     }
   }
 
