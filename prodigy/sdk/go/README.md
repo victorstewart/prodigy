@@ -23,11 +23,12 @@ Neuron restarts:
 
 - `NewNeuronHub` reads `PRODIGY_NEURON_LISTENER_FD`, the listening unix socket a restarted Neuron connects to. Unset or empty means no re-attach; a set value that is not a listening `AF_UNIX` stream socket fails hub creation. `NeuronListenerFDFromEnvironment()` exposes the same check for borrowed transports.
 - `SignalReady` and `SignalRuntimeReady` latch. When the stream ends (EOF, reset or broken pipe) before a `stop` frame, `Run` and the `Reactor` reader call `Reattach()`: it accepts the next connection on the listener, drops any partially read frame, writes the ready frames (with the latest pending resize answer) if ready was signalled, then `runtimeReady` if it was signalled, and reading continues. Callers driving `RunOnce` themselves call `Reattach()` when it returns an end-of-stream error. While the Neuron is gone, sends are dropped rather than failed.
-- After `stop`, the reader keeps reading until the end of the stream; the reactor reports `NeuronEventShutdown` once, then `NeuronEventClosed`.
+- `stop` ends both loops and is never re-attached: `Run` returns nil once it has handled `stop`, and the reactor reports `NeuronEventShutdown` as its last Neuron event and stops reading. Without a listener, a clean end of stream before `stop` is `io.EOF` from `Run` and `NeuronEventClosed` from the reactor; any other read error (a truncated frame, a reset) is returned as an error.
+- `Close` ends a `Reattach` waiting on the listener with `os.ErrClosed`; a closed hub never adopts a new connection.
 
 For ergonomic goroutine-based integration, the module now also includes:
 
-- `Reactor[T]` for generic app/neuron event multiplexing; its queue is unbounded, so `Emit` and the Neuron reader never wait for the consumer
+- `Reactor[T]` for generic app/neuron event multiplexing; its queue is unbounded, so `Emit` and the Neuron reader never wait for the consumer. `Next`/`Wait` read the queue directly; `Events()` starts one goroutine that feeds a channel, and `Reactor.Close()` stops it
 - `Reactor.Sink()` for feeding app events back into the same reactor from pairing callbacks or other goroutines
 - `AttachNeuron(...)` for treating an initialized `NeuronHub` as one reactor source; its handle's `RuntimeReady(ctx)` / `SignalRuntimeReady()` sends `runtimeReady` once (the Brain pairs the container only after it: an advertiser calls it after binding its listener, a subscriber before waiting for its first pairing), and `Ready(ctx)` / `SignalReady()` sends `healthy` once the application can serve
 - `SubscriptionPairing.Target()` and `AdvertisementPairing.PeerAddr()` for turning pairing payloads into `netip` addresses
