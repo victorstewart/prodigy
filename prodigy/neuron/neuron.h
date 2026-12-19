@@ -4434,6 +4434,10 @@ protected:
   void admitLocalIngress(Container *container)
   {
     if (container == nullptr || container->pid <= 0 || container->ingressAdmittedPid == container->pid) return;
+    // A stop withdrew this container's ingress (killContainer) and marks it
+    // killed on purpose until its process exits; a healthy frame it sends
+    // meanwhile must not route new public flows back to it.
+    if (container->killedOnPurpose || container->pendingDestroy) return;
     container->ingressRequalifyPid = -1;
     container->ingressAdmittedPid = container->pid;
     persistIngressAdmissionRecord(container);

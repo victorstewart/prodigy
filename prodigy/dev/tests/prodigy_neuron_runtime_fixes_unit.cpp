@@ -449,6 +449,24 @@ static void testZeroStorageResizeReachesCPUAndMemory(TestSuite& suite)
   ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
 }
 
+// A container being stopped had its ingress withdrawn by the kill. A healthy
+// frame it sends before it exits must not admit new public flows again.
+static void testStoppingContainerIngressStaysWithdrawn(TestSuite& suite)
+{
+  RetainedRestoreNeuron neuron = {};
+  Container container = {};
+  container.plan.uuid = uint128_t(66);
+  container.plan.fragment = 66;
+  container.pid = ::getpid();
+  container.ingressAdmittedPid = -1;
+  container.killedOnPurpose = true;
+  neuron.admitIngress(&container);
+  suite.expect(container.ingressAdmittedPid == -1, "a stopping container is not re-admitted to ingress");
+  container.killedOnPurpose = false;
+  neuron.admitIngress(&container);
+  suite.expect(container.ingressAdmittedPid == container.pid, "a serving container is admitted to ingress");
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -459,6 +477,7 @@ int main()
   testFailedCreateReapsPopulatedCgroupTree(suite);
   testCgroupTreeRemovalSparesReplacementTree(suite);
   testZeroStorageResizeReachesCPUAndMemory(suite);
+  testStoppingContainerIngressStaysWithdrawn(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
