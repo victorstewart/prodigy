@@ -22716,6 +22716,12 @@ LOCAL_RUNTIME
       {
         reason.snprintf<"application {} could not be reserved: {}"_ctv>(declared.applicationName, response.failure);
       }
+      else if (response.applicationName.equals(declared.applicationName) == false)
+      {
+        // An ID reserved for another application would bind this plan's
+        // subscription to that application's role.
+        reason.snprintf<"application {} lookup answered for application {}"_ctv>(declared.applicationName, response.applicationName);
+      }
       uint64_t service = 0;
       if (reason.empty() &&
           mothershipResolveRoleService(declared.serviceName, declared.hasGroup, declared.group, response.applicationID, service, reason))

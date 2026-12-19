@@ -350,6 +350,23 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
   }
 
   {
+    // A lookup answered for another application must not bind the reference
+    // to that application's ID.
+    auto honest = mothership.unitTestReserveApplicationID;
+    mothership.unitTestReserveApplicationID = [&](ApplicationIDReserveRequest& request, ApplicationIDReserveResponse& response) {
+      const bool exchanged = honest(request, response);
+      if (request.applicationName.equals("RoleMisanswered"_ctv)) response.applicationName.assign("RoleStore"_ctv);
+      return exchanged;
+    };
+    DeploymentPlan plan = {};
+    String failure = {};
+    const bool parsed = mothership.unitTestPrepareDeploymentPlan("local",
+        roleReferencePlan("RoleClient", {"${service:RoleMisanswered/clients}"}).c_str(), plan, failure);
+    mothership.unitTestReserveApplicationID = honest;
+    suite.expect(!parsed, "deploy_refuses_a_service_reference_lookup_answered_for_another_application");
+  }
+
+  {
     auto refused = [&](std::initializer_list<const char *> references) {
       DeploymentPlan plan = {};
       String failure = {};
