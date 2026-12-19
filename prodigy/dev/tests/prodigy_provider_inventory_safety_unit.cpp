@@ -785,6 +785,102 @@ static void testGcpClusterScoping(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- AWS purchase wait
+
+static void scriptAwsLaunchPreamble(ScriptedAws& provider)
+{
+  provider.script("DescribeVpcs", "<DescribeVpcsResponse><vpcSet><item><vpcId>vpc-1</vpcId><isDefault>true</isDefault></item></vpcSet></DescribeVpcsResponse>"_ctv);
+  provider.script("DescribeSubnets", "<DescribeSubnetsResponse><subnetSet><item><subnetId>subnet-1</subnetId><availabilityZone>us-east-1a</availabilityZone><defaultForAz>true</defaultForAz></item></subnetSet></DescribeSubnetsResponse>"_ctv);
+  provider.script("DescribeSecurityGroups", "<DescribeSecurityGroupsResponse><securityGroupInfo><item><groupId>sg-1</groupId></item></securityGroupInfo></DescribeSecurityGroupsResponse>"_ctv);
+  provider.script("AuthorizeSecurityGroupIngress", {});
+  provider.script("AuthorizeSecurityGroupIngress", {});
+  provider.script("DescribeLaunchTemplates", "<launchTemplateSet><item><launchTemplateId>lt-1</launchTemplateId></item></launchTemplateSet>"_ctv);
+}
+
+static void configureAwsLaunch(ScriptedAws& provider, ScriptedDelay& delay)
+{
+  ProdigyProviderServices services = {};
+  services.delay = delay.submission();
+  services.operationDeadline = MultiCurlClient::Clock::now() + std::chrono::minutes(30);
+  provider.configureProviderServices(services);
+  ProdigyRuntimeEnvironmentConfig runtime = {};
+  runtime.kind = ProdigyEnvironmentKind::aws;
+  runtime.providerScope = "us-east-1"_ctv;
+  runtime.aws.bootstrapLaunchTemplateName = "fixture"_ctv;
+  runtime.aws.bootstrapLaunchTemplateVersion = "1"_ctv;
+  provider.configureRuntimeEnvironment(runtime);
+}
+
+static String awsLaunchInstance(const char *id, const String& token, const char *state)
+{
+  String item = {};
+  item.snprintf<"<item><instanceId>{}</instanceId><clientToken>{}</clientToken><instanceType>t3.micro</instanceType><instanceState><name>{}</name></instanceState><placement><availabilityZone>us-east-1a</availabilityZone></placement></item>"_ctv>(
+      String(id), token, String(state));
+  return item;
+}
+
+static String awsLaunchInventory(const String& items)
+{
+  String body = {};
+  body.snprintf<"<DescribeInstancesResponse><reservationSet><item><instancesSet>{}</instancesSet></item></reservationSet></DescribeInstancesResponse>"_ctv>(items);
+  return body;
+}
+
+static void testAwsPurchaseWait(TestSuite& suite)
+{
+  // A throttled poll, then one instance of the batch is reclaimed by EC2.
+  // The wait must outlive the throttle, then compensate and settle.
+  {
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAwsLaunch(provider, delay);
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, "us-east-1"_ctv, machines, failure);
+    scriptAwsLaunchPreamble(provider);
+
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    String token = {};
+    call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
+      token = attempts.front().requestIdentity;
+      String launch = {};
+      launch.append("<RunInstancesResponse><instancesSet>"_ctv);
+      launch.append(awsLaunchInstance("i-a", token, "pending"));
+      launch.append(awsLaunchInstance("i-b", token, "pending"));
+      launch.append("</instancesSet></RunInstancesResponse>"_ctv);
+      provider.script("RunInstances", launch);
+      provider.script("DescribeInstances", awsError("RequestLimitExceeded"), 503);
+      String reclaimed = awsLaunchInstance("i-a", token, "pending");
+      reclaimed.append(awsLaunchInstance("i-b", token, "terminated"));
+      provider.script("DescribeInstances", awsLaunchInventory(reclaimed));
+      provider.script("TerminateInstances", "<TerminateInstancesResponse><instancesSet><item><instanceId>i-a</instanceId></item><item><instanceId>i-b</instanceId></item></instancesSet></TerminateInstancesResponse>"_ctv);
+      String gone = awsLaunchInstance("i-a", token, "terminated");
+      gone.append(awsLaunchInstance("i-b", token, "terminated"));
+      provider.script("DescribeInstances", awsLaunchInventory(gone));
+      receipt(true);
+    }, [] { return true; });
+
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.vmImageURI = "ami-123"_ctv;
+    config.providerMachineType = "t3.micro"_ctv;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 2, false, machines, failure);
+    for (uint32_t step = 0; step < 100 && stack.hasSuspendedCoroutines(); ++step)
+    {
+      if (!delay.complete()) break;
+    }
+    suite.expect(provider.count("DescribeInstances") >= 3,
+                 "aws_purchase_wait_retries_throttled_describe");
+    suite.expect(stack.hasSuspendedCoroutines() == false && machines.empty() && failure.empty() == false &&
+                     provider.count("TerminateInstances") == 1 && call.settled(),
+                 "aws_purchase_wait_compensates_and_settles_reclaimed_batch");
+    stack.reset();
+  }
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -795,6 +891,7 @@ int main(void)
   testVultrClusterScoping(suite);
   testAzureClusterScoping(suite);
   testGcpClusterScoping(suite);
+  testAwsPurchaseWait(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }

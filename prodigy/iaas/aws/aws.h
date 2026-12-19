@@ -384,6 +384,9 @@ struct AwsInstanceInventory
   // also includes older instances created without a ClientToken.
   const String *expectedToken = nullptr;
   bool launchResponse = false;
+  // A purchase wait must see an instance that EC2 is reclaiming, so it can
+  // fail fast and compensate instead of rejecting the whole inventory.
+  bool acceptTerminalStates = false;
   bytell_hash_set<String> ids;
   Vector<AwsInventoryIdentity> identities;
   String nextToken;
@@ -536,7 +539,9 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
         }
         else
         {
-          if (state || (value != "running" && value != "pending" && value != "stopping" && value != "stopped")) return false;
+          const bool terminal = value == "shutting-down" || value == "terminated";
+          if (state || (value != "running" && value != "pending" && value != "stopping" && value != "stopped" &&
+                        !(terminal && inventory->acceptTerminalStates))) return false;
           state = true;
         }
         cursor = close;
@@ -646,6 +651,15 @@ static inline bool awsIsLaunchTemplateMissingFailure(const String& failure)
 static inline bool awsIsInstanceNotFoundCode(const String& code)
 {
   return code == "InvalidInstanceID.NotFound"_ctv;
+}
+
+// A DescribeInstances failure that a later poll can outlive: no HTTP reply,
+// a server-side error or EC2 request throttling.
+static inline bool awsIsTransientDescribeFailure(long httpCode, const String& code)
+{
+  return httpCode == 0 || httpCode == 429 || httpCode >= 500 || code == "RequestLimitExceeded"_ctv ||
+         code == "Throttling"_ctv || code == "InternalError"_ctv || code == "ServiceUnavailable"_ctv ||
+         code == "Unavailable"_ctv;
 }
 
 static inline bool awsIsDryRunSuccessFailure(const String& failure)
@@ -3375,8 +3389,12 @@ public:
       {
         inventory = {};
         inventory.expectedToken = &launchToken;
+        inventory.acceptTerminalStates = true;
       }
-      co_await describeInstances(coro, describeFilters, instanceBlocks, error, bound ? &inventory : nullptr);
+      String describeCode = {};
+      long describeHTTP = 0;
+      co_await describeInstances(coro, describeFilters, instanceBlocks, error, bound ? &inventory : nullptr,
+                                 &describeCode, &describeHTTP);
       if (bound && (region != fence.region || runtimeEnvironment.providerScope != fence.scope))
       {
         error.secureReset();
@@ -3385,7 +3403,12 @@ public:
       }
       if (error.size() > 0)
       {
-        if (awsContainsCString(error, "InvalidInstanceID.NotFound") || awsContainsCString(error, "does not exist") || awsContainsCString(error, "do not exist"))
+        // A just-launched ID can be briefly invisible, and a throttled or
+        // failed poll proves nothing about the batch: poll again until the
+        // deadline instead of abandoning instances that are still launching.
+        if (awsIsInstanceNotFoundCode(describeCode) || awsContainsCString(error, "InvalidInstanceID.NotFound") ||
+            awsContainsCString(error, "does not exist") || awsContainsCString(error, "do not exist") ||
+            awsIsTransientDescribeFailure(describeHTTP, describeCode))
         {
           error.clear();
           if (!co_await transport.wait(coro,
@@ -3425,6 +3448,30 @@ public:
           }
         }
         ownedInstanceIDs = createdInstanceIDs;
+      }
+
+      // EC2 reclaimed or refused an instance of this batch (capacity, Spot
+      // interruption, a failed volume). It can never become ready, so stop
+      // waiting and compensate the batch while every ID is known.
+      String terminalInstanceID = {};
+      String terminalState = {};
+      for (const String& block : instanceBlocks)
+      {
+        String stateName = {};
+        if (awsExtractInstanceStateName(block, stateName) &&
+            (stateName == "shutting-down"_ctv || stateName == "terminated"_ctv))
+        {
+          (void)awsExtractXMLValue(block, "instanceId", terminalInstanceID);
+          terminalState = stateName;
+          break;
+        }
+      }
+      if (terminalState.size() > 0)
+      {
+        error.snprintf<"aws instance {} entered {} before provisioning completed"_ctv>(terminalInstanceID, terminalState);
+        (void)co_await compensateFailedLaunch(
+            call, coro, ownedInstanceIDs, count, launchToken, error);
+        co_return;
       }
 
       for (const String& instanceID : createdInstanceIDs)
