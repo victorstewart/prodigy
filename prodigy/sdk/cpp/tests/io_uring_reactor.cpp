@@ -1,0 +1,396 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+// The io_uring reactor against real AF_UNIX streams: re-attach through the
+// Neuron listener after the stream is lost, frames after stop in one read,
+// large sends written whole and in order, and a submission queue that fills.
+// Uses only unprivileged sockets and pipes; exits 77 where io_uring is off.
+
+#include "../io_uring_reactor.h"
+
+#include <atomic>
+#include <csignal>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+using namespace ProdigySDK;
+using ProdigySDK::IOUring::AttachedNeuron;
+using ProdigySDK::IOUring::NeuronEvent;
+using TestReactor = ProdigySDK::IOUring::Reactor<int>;
+
+int failures = 0;
+
+void expect(bool condition, const std::string& label)
+{
+  if (condition == false)
+  {
+    std::cerr << "FAIL: " << label << "\n";
+    failures += 1;
+  }
+}
+
+struct Listener {
+  int fd = -1;
+  sockaddr_un address {};
+  socklen_t length = 0;
+};
+
+Listener makeListener(const char *name)
+{
+  Listener listener;
+  listener.fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  listener.address.sun_family = AF_UNIX;
+  const std::string path = std::string(name) + "-" + std::to_string(::getpid());
+  // Abstract namespace: nothing on disk to clean up.
+  std::memcpy(listener.address.sun_path + 1, path.data(), path.size());
+  listener.length = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + path.size());
+  if (::bind(listener.fd, reinterpret_cast<sockaddr *>(&listener.address), listener.length) != 0 ||
+      ::listen(listener.fd, 4) != 0)
+  {
+    std::cerr << "listener setup failed: " << std::strerror(errno) << "\n";
+    std::exit(1);
+  }
+  return listener;
+}
+
+int connectTo(const Listener& listener)
+{
+  const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (::connect(fd, reinterpret_cast<const sockaddr *>(&listener.address), listener.length) != 0)
+  {
+    std::cerr << "connect failed: " << std::strerror(errno) << "\n";
+    std::exit(1);
+  }
+  return fd;
+}
+
+bool readExact(int fd, std::uint8_t *data, std::size_t size)
+{
+  std::size_t done = 0;
+  while (done < size)
+  {
+    pollfd waitFor {fd, POLLIN, 0};
+    if (::poll(&waitFor, 1, 5000) <= 0)
+    {
+      return false;
+    }
+    const ssize_t got = ::read(fd, data + done, size - done);
+    if (got <= 0)
+    {
+      return false;
+    }
+    done += static_cast<std::size_t>(got);
+  }
+  return true;
+}
+
+bool readFrame(int fd, MessageFrame& frame)
+{
+  std::uint8_t header[8] {};
+  if (readExact(fd, header, sizeof(header)) == false)
+  {
+    return false;
+  }
+  const std::uint32_t size = static_cast<std::uint32_t>(header[0]) | (static_cast<std::uint32_t>(header[1]) << 8u) |
+                             (static_cast<std::uint32_t>(header[2]) << 16u) | (static_cast<std::uint32_t>(header[3]) << 24u);
+  Bytes bytes(header, header + sizeof(header));
+  bytes.resize(size);
+  return size >= sizeof(header) && readExact(fd, bytes.data() + sizeof(header), size - sizeof(header)) &&
+         parseMessageFrame(bytes, frame) == Result::ok;
+}
+
+bool expectTopic(int fd, ContainerTopic topic)
+{
+  MessageFrame frame;
+  return readFrame(fd, frame) && frame.topic == topic;
+}
+
+void writeFrames(int fd, std::initializer_list<ContainerTopic> topics)
+{
+  Bytes all;
+  for (ContainerTopic topic : topics)
+  {
+    Bytes frame;
+    (void)buildMessageFrame(frame, topic, Bytes {});
+    all.insert(all.end(), frame.begin(), frame.end());
+  }
+  if (::write(fd, all.data(), all.size()) != static_cast<ssize_t>(all.size()))
+  {
+    std::exit(1);
+  }
+}
+
+// Runs the reactor until an application event fires on a readable pipe, so
+// every queued submission has reached the kernel. Neuron events seen on the
+// way are returned through `seen`.
+void pump(TestReactor& reactor, std::vector<NeuronEvent>& seen)
+{
+  int pipeFDs[2] {};
+  (void)::pipe(pipeFDs);
+  (void)::write(pipeFDs[1], "x", 1);
+  (void)reactor.onceReadable(pipeFDs[0], 7);
+  while (true)
+  {
+    IOUring::ReactorEvent<int> event;
+    if (reactor.next(event) != Result::ok)
+    {
+      std::cerr << "FAIL: reactor error while pumping\n";
+      failures += 1;
+      break;
+    }
+    if (const int *app = std::get_if<int>(&event); app != nullptr && *app == 7)
+    {
+      break;
+    }
+    if (const auto *neuron = std::get_if<NeuronEvent>(&event))
+    {
+      seen.push_back(*neuron);
+    }
+  }
+  (void)::close(pipeFDs[0]);
+  (void)::close(pipeFDs[1]);
+}
+
+NeuronEvent nextNeuronEvent(TestReactor& reactor)
+{
+  IOUring::ReactorEvent<int> event;
+  if (reactor.next(event) != Result::ok || std::holds_alternative<NeuronEvent>(event) == false)
+  {
+    return static_cast<NeuronEvent>(0);
+  }
+  return std::get<NeuronEvent>(event);
+}
+
+void reattachAfterNeuronRestart(void)
+{
+  Listener listener = makeListener("prodigy-sdk-reattach");
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  AttachedNeuron neuron(NeuronHub(nullptr, ContainerParameters {}), pair[0], listener.fd);
+  TestReactor reactor;
+  TestReactor::NeuronHandle handle;
+  expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach");
+  expect(handle.ready() == Result::ok && handle.runtimeReady() == Result::ok, "signal ready and runtime ready");
+  std::vector<NeuronEvent> seen;
+  pump(reactor, seen);
+  expect(expectTopic(pair[1], ContainerTopic::healthy), "first stream gets healthy");
+  expect(expectTopic(pair[1], ContainerTopic::runtimeReady), "first stream gets runtimeReady");
+
+  // The Neuron dies, restarts and connects to the listener.
+  (void)::close(pair[1]);
+  const int restarted = connectTo(listener);
+  expect(nextNeuronEvent(reactor) == NeuronEvent::reattached, "a lost stream re-attaches through the listener");
+  // The fd number may be reused; the accepted stream carries the listener's
+  // name where the socketpair half had none.
+  sockaddr_un local {};
+  socklen_t localLength = sizeof(local);
+  expect(neuron.fd >= 0 && ::getsockname(neuron.fd, reinterpret_cast<sockaddr *>(&local), &localLength) == 0 &&
+             localLength == listener.length,
+         "the accepted stream replaces the lost one");
+  seen.clear();
+  pump(reactor, seen);
+  expect(expectTopic(restarted, ContainerTopic::healthy), "new stream gets the latched healthy first");
+  expect(expectTopic(restarted, ContainerTopic::runtimeReady), "then the latched runtimeReady");
+
+  writeFrames(restarted, {ContainerTopic::ping});
+  expect(nextNeuronEvent(reactor) == NeuronEvent::activity, "the new stream is read");
+  pump(reactor, seen);
+  expect(expectTopic(restarted, ContainerTopic::ping), "ping answered on the new stream");
+
+  // Frames after stop in the same read are still handled, and the end of the
+  // stream after stop closes instead of re-attaching.
+  writeFrames(restarted, {ContainerTopic::ping, ContainerTopic::stop, ContainerTopic::ping});
+  expect(nextNeuronEvent(reactor) == NeuronEvent::shutdown, "stop reports shutdown");
+  expect(nextNeuronEvent(reactor) == NeuronEvent::activity, "the frame after stop is handled");
+  pump(reactor, seen);
+  expect(expectTopic(restarted, ContainerTopic::ping) && expectTopic(restarted, ContainerTopic::ping),
+         "both pings around stop are answered");
+  (void)::close(restarted);
+  expect(nextNeuronEvent(reactor) == NeuronEvent::closed, "after stop the stream end closes");
+  (void)::close(listener.fd);
+}
+
+void closeWithoutListener(void)
+{
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  AttachedNeuron neuron(NeuronHub(nullptr, ContainerParameters {}), pair[0]);
+  TestReactor reactor;
+  TestReactor::NeuronHandle handle;
+  expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach without listener");
+  (void)::close(pair[1]);
+  expect(nextNeuronEvent(reactor) == NeuronEvent::closed, "without a listener the stream end closes");
+  (void)::close(pair[0]);
+}
+
+void largeSendsAreWholeAndOrdered(void)
+{
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  const int small = 4096;
+  (void)::setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+  AttachedNeuron neuron(NeuronHub(nullptr, ContainerParameters {}), pair[0]);
+  TestReactor reactor;
+  TestReactor::NeuronHandle handle;
+  expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach for large sends");
+
+  std::vector<MetricPair> metrics;
+  for (std::uint64_t index = 0; index < 20000; ++index)
+  {
+    metrics.push_back(MetricPair {index, index * 3});
+  }
+  neuron.hub.queueStatistics(metrics);
+  expect(handle.ready() == Result::ok, "queue statistics then ready");
+
+  int done[2] {};
+  (void)::pipe(done);
+  std::atomic<bool> intact {false};
+  std::thread reader([&] {
+    MessageFrame statistics;
+    std::vector<MetricPair> decoded;
+    const bool first = readFrame(pair[1], statistics) && statistics.topic == ContainerTopic::statistics &&
+                       decodeMetricPairs(statistics.payload, decoded) == Result::ok && decoded.size() == 20000 &&
+                       decoded.back().key == 19999 && decoded.back().value == 19999 * 3;
+    intact = first && expectTopic(pair[1], ContainerTopic::healthy);
+    (void)::write(done[1], "x", 1);
+  });
+  (void)reactor.onceReadable(done[0], 9);
+  while (true)
+  {
+    IOUring::ReactorEvent<int> event;
+    if (reactor.next(event) != Result::ok)
+    {
+      expect(false, "reactor error during a large send");
+      break;
+    }
+    if (const int *app = std::get_if<int>(&event); app != nullptr && *app == 9)
+    {
+      break;
+    }
+  }
+  reader.join();
+  expect(intact, "a 320 KB frame and the frame after it arrive whole and in order");
+  (void)::close(pair[0]);
+  (void)::close(pair[1]);
+  (void)::close(done[0]);
+  (void)::close(done[1]);
+}
+
+void fullSubmissionQueue(void)
+{
+  TestReactor reactor;
+  int pipeFDs[2] {};
+  (void)::pipe(pipeFDs);
+  (void)::write(pipeFDs[1], "x", 1);
+  for (int round = 0; round < 2; ++round)
+  {
+    bool armed = true;
+    for (int index = 0; index < 100; ++index)
+    {
+      armed = armed && reactor.onceReadable(pipeFDs[0], index) == Result::ok;
+    }
+    expect(armed, "100 watches fit a 64-entry submission queue");
+    int fired = 0;
+    while (armed && fired < 100)
+    {
+      IOUring::ReactorEvent<int> event;
+      if (reactor.next(event) != Result::ok)
+      {
+        expect(false, "reactor error delivering watches");
+        break;
+      }
+      fired += std::holds_alternative<int>(event) ? 1 : 0;
+    }
+    expect(fired == 100, "every watch fires");
+  }
+  expect(reactor.watchTableSize() == 100, "completed watch slots are reused");
+  (void)::close(pipeFDs[0]);
+  (void)::close(pipeFDs[1]);
+}
+
+void listenerFromEnvironment(void)
+{
+  int fd = 0;
+  ::unsetenv("PRODIGY_NEURON_LISTENER_FD");
+  expect(IOUring::neuronListenerFDFromEnvironment(fd) == Result::ok && fd == -1, "unset: no listener");
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", "", 1);
+  expect(IOUring::neuronListenerFDFromEnvironment(fd) == Result::ok && fd == -1, "empty: no listener");
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", "3x", 1);
+  expect(IOUring::neuronListenerFDFromEnvironment(fd) == Result::argument, "not a number fails closed");
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", "99999999999", 1);
+  expect(IOUring::neuronListenerFDFromEnvironment(fd) == Result::argument, "out of range fails closed");
+  int pipeFDs[2] {};
+  (void)::pipe(pipeFDs);
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", std::to_string(pipeFDs[0]).c_str(), 1);
+  expect(IOUring::neuronListenerFDFromEnvironment(fd) == Result::argument, "a pipe fails closed");
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", std::to_string(pair[0]).c_str(), 1);
+  expect(IOUring::neuronListenerFDFromEnvironment(fd) == Result::argument, "a connected socket fails closed");
+  Listener listener = makeListener("prodigy-sdk-env");
+  ::setenv("PRODIGY_NEURON_LISTENER_FD", std::to_string(listener.fd).c_str(), 1);
+  expect(IOUring::neuronListenerFDFromEnvironment(fd) == Result::ok && fd == listener.fd, "a listening unix socket is used");
+  ::unsetenv("PRODIGY_NEURON_LISTENER_FD");
+
+  // The blocking re-attach replays only what was signaled.
+  AttachedNeuron neuron(NeuronHub(nullptr, ContainerParameters {}), pair[1], listener.fd);
+  neuron.hub.queueReady();
+  std::vector<Bytes> drained;
+  (void)neuron.hub.drainQueuedResponseBytes(drained);
+  neuron.hub.queueStatistics(std::vector<MetricPair> {{1, 2}});
+  const int restarted = connectTo(listener);
+  sockaddr_un local {};
+  socklen_t localLength = sizeof(local);
+  expect(neuron.reattach() == Result::ok && neuron.fd >= 0 &&
+             ::getsockname(neuron.fd, reinterpret_cast<sockaddr *>(&local), &localLength) == 0 && localLength == listener.length,
+         "blocking re-attach accepts");
+  drained.clear();
+  MessageFrame frame;
+  expect(neuron.hub.drainQueuedResponseBytes(drained) == Result::ok && drained.size() == 1 &&
+             parseMessageFrame(drained[0], frame) == Result::ok && frame.topic == ContainerTopic::healthy,
+         "re-attach drops stale responses and replays healthy only");
+  (void)::close(restarted);
+  (void)::close(neuron.fd);
+  (void)::close(listener.fd);
+  (void)::close(pair[0]);
+  (void)::close(pipeFDs[0]);
+  (void)::close(pipeFDs[1]);
+}
+} // namespace
+
+int main(void)
+{
+  // A hang (a frame never answered, a lost re-attach) fails the test.
+  ::alarm(30);
+  {
+    TestReactor probe;
+    if (probe.valid() == false)
+    {
+      std::cout << "SKIP: io_uring unavailable\n";
+      return 77;
+    }
+  }
+
+  listenerFromEnvironment();
+  closeWithoutListener();
+  fullSubmissionQueue();
+  largeSendsAreWholeAndOrdered();
+  reattachAfterNeuronRestart();
+
+  if (failures != 0)
+  {
+    return 1;
+  }
+
+  std::cout << "cpp io_uring reactor test passed\n";
+  return 0;
+}

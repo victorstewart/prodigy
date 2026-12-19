@@ -12,6 +12,8 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <limits>
+#include <map>
 #include <memory>
 #include <poll.h>
 #include <sys/socket.h>
@@ -23,7 +25,12 @@ namespace ProdigySDK::IOUring {
 enum class NeuronEvent : std::uint8_t {
   activity = 1,
   shutdown = 2,
+  // The stream ended after stop, or ended with no listener to re-attach on.
   closed = 3,
+  // The Neuron restarted and connected to PRODIGY_NEURON_LISTENER_FD: the
+  // new stream replaced the lost one and the latched ready/runtimeReady
+  // frames were queued on it first.
+  reattached = 4,
 };
 
 enum class Interest : std::uint16_t {
@@ -39,11 +46,16 @@ enum class Operation : std::uint8_t {
   neuronRecv = 1,
   neuronSend = 2,
   watchFD = 3,
+  neuronAccept = 4,
 };
 
-inline std::uint64_t packUserData(Operation operation, std::size_t index)
+// operation in bits 0-7, source index in bits 8-31, stream generation in
+// bits 32-63, so a completion for a replaced Neuron stream is recognised.
+inline std::uint64_t packUserData(Operation operation, std::size_t index, std::uint32_t generation = 0)
 {
-  return (static_cast<std::uint64_t>(index) << 8u) | static_cast<std::uint64_t>(operation);
+  return (static_cast<std::uint64_t>(generation) << 32u) |
+         ((static_cast<std::uint64_t>(index) & 0xffffffu) << 8u) |
+         static_cast<std::uint64_t>(operation);
 }
 
 inline Operation unpackOperation(std::uint64_t userData)
@@ -53,7 +65,46 @@ inline Operation unpackOperation(std::uint64_t userData)
 
 inline std::size_t unpackIndex(std::uint64_t userData)
 {
-  return static_cast<std::size_t>(userData >> 8u);
+  return static_cast<std::size_t>((userData >> 8u) & 0xffffffu);
+}
+
+inline std::uint32_t unpackGeneration(std::uint64_t userData)
+{
+  return static_cast<std::uint32_t>(userData >> 32u);
+}
+
+inline bool streamLost(int error)
+{
+  return error == ECONNRESET || error == EPIPE || error == ENOTCONN;
+}
+
+inline bool validNeuronListenerFD(int fd)
+{
+  if (fd < 0 || ::fcntl(fd, F_GETFD) < 0)
+  {
+    return false;
+  }
+
+  int domain = 0;
+  int type = 0;
+  int accepting = 0;
+  socklen_t length = sizeof(int);
+  if (::getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &length) != 0 || length != sizeof(int))
+  {
+    return false;
+  }
+  length = sizeof(int);
+  if (::getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) != 0 || length != sizeof(int))
+  {
+    return false;
+  }
+  length = sizeof(int);
+  if (::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &length) != 0 || length != sizeof(int))
+  {
+    return false;
+  }
+
+  return domain == AF_UNIX && type == SOCK_STREAM && accepting == 1;
 }
 
 inline Result setNonBlocking(int fd)
@@ -119,6 +170,81 @@ inline short interestMask(Interest interest)
 }
 } // namespace Detail
 
+// The listener the Neuron reconnects to after a restart, as the native hub
+// reads it. Unset or empty: fd is -1 and a lost stream cannot be re-attached.
+// Set: it must be the decimal number of an open, listening AF_UNIX stream
+// socket, or the result is Result::argument (fail closed).
+inline Result neuronListenerFDFromEnvironment(int& fd)
+{
+  fd = -1;
+  const char *value = std::getenv("PRODIGY_NEURON_LISTENER_FD");
+  if (value == nullptr || *value == '\0')
+  {
+    return Result::ok;
+  }
+
+  std::int64_t parsed = 0;
+  for (const char *cursor = value; *cursor != '\0'; ++cursor)
+  {
+    if (*cursor < '0' || *cursor > '9')
+    {
+      return Result::argument;
+    }
+
+    parsed = parsed * 10 + (*cursor - '0');
+    if (parsed > std::numeric_limits<int>::max())
+    {
+      return Result::argument;
+    }
+  }
+
+  if (Detail::validNeuronListenerFD(static_cast<int>(parsed)) == false)
+  {
+    return Result::argument;
+  }
+
+  fd = static_cast<int>(parsed);
+  return Result::ok;
+}
+
+// Blocks until the Neuron connects to the listener; the new stream is
+// close-on-exec.
+inline Result acceptNeuronConnection(int listenerFD, int& fd)
+{
+  fd = -1;
+  if (listenerFD < 0)
+  {
+    return Result::argument;
+  }
+
+  while (true)
+  {
+    const int accepted = ::accept4(listenerFD, nullptr, nullptr, SOCK_CLOEXEC);
+    if (accepted >= 0)
+    {
+      fd = accepted;
+      return Result::ok;
+    }
+
+    if (errno == EINTR || errno == ECONNABORTED)
+    {
+      continue;
+    }
+
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+    {
+      pollfd waitFor {listenerFD, POLLIN, 0};
+      if (::poll(&waitFor, 1, -1) < 0 && errno != EINTR)
+      {
+        return Result::io;
+      }
+      continue;
+    }
+
+    return Result::io;
+  }
+}
+
 inline Result loadContainerParametersFromProcess(
     int argc,
     char *argv[],
@@ -131,11 +257,14 @@ struct AttachedNeuron {
   NeuronHub hub;
   FrameDecoder decoder;
   int fd = -1;
+  // PRODIGY_NEURON_LISTENER_FD, or -1 when the Neuron cannot reconnect.
+  int listenerFD = -1;
   std::array<std::uint8_t, 4096> readBuffer {};
 
-  AttachedNeuron(NeuronHub inputHub, int inputFD = -1)
+  AttachedNeuron(NeuronHub inputHub, int inputFD = -1, int inputListenerFD = -1)
       : hub(std::move(inputHub)),
-        fd(inputFD >= 0 ? inputFD : hub.parameters.neuronFD)
+        fd(inputFD >= 0 ? inputFD : hub.parameters.neuronFD),
+        listenerFD(inputListenerFD)
   {
   }
 
@@ -145,14 +274,45 @@ struct AttachedNeuron {
       char *argv[],
       AttachedNeuron& output)
   {
-    ContainerParameters parameters;
-    Result result = loadContainerParametersFromProcess(argc, argv, parameters);
+    int listener = -1;
+    Result result = neuronListenerFDFromEnvironment(listener);
     if (result != Result::ok)
     {
       return result;
     }
 
-    output = AttachedNeuron(NeuronHub(dispatch, std::move(parameters)));
+    ContainerParameters parameters;
+    result = loadContainerParametersFromProcess(argc, argv, parameters);
+    if (result != Result::ok)
+    {
+      return result;
+    }
+
+    output = AttachedNeuron(NeuronHub(dispatch, std::move(parameters)), -1, listener);
+    return Result::ok;
+  }
+
+  // Blocking re-attach for callers that drive the stream themselves: wait
+  // for the restarted Neuron on the listener, replace the lost stream, drop
+  // its partial inbound bytes, and queue the latched ready/runtimeReady
+  // replay on the hub. Write hub.drainQueuedResponseBytes() before anything
+  // else. The Reactor does this asynchronously on its own.
+  Result reattach(void)
+  {
+    int accepted = -1;
+    Result result = acceptNeuronConnection(listenerFD, accepted);
+    if (result != Result::ok)
+    {
+      return result;
+    }
+
+    if (fd >= 0)
+    {
+      (void)::close(fd);
+    }
+    fd = accepted;
+    decoder.clear();
+    hub.queueReplayForNewConnection();
     return Result::ok;
   }
 
@@ -171,13 +331,21 @@ template <typename AppEvent>
 class Reactor {
 private:
 
+  // One attached Neuron stream. Sends to it go out one at a time in FIFO
+  // order, each resubmitted until every byte is written. Decoded frames wait
+  // here so an early return (shutdown) never drops the rest of a batch.
   struct NeuronSource {
     AttachedNeuron *neuron = nullptr;
-  };
-
-  struct SendOperation {
-    int fd = -1;
-    Bytes bytes;
+    std::uint32_t generation = 0;
+    bool connected = true;
+    bool shutdownReported = false;
+    std::deque<Bytes> sendQueue;
+    std::size_t sendOffset = 0;
+    bool sendInFlight = false;
+    // A send still in flight on a replaced stream keeps its buffer until its
+    // completion arrives.
+    std::map<std::uint32_t, Bytes> retiredSends;
+    std::deque<MessageFrame> pendingFrames;
   };
 
   struct WatchOperation {
@@ -190,58 +358,79 @@ private:
   io_uring ring {};
   bool initialized = false;
   std::deque<AppEvent> immediateEvents;
-  std::vector<NeuronSource> neurons;
-  std::vector<std::unique_ptr<SendOperation>> sends;
+  std::vector<std::unique_ptr<NeuronSource>> neurons;
   std::vector<std::unique_ptr<WatchOperation>> watches;
+  std::vector<std::size_t> freeWatchSlots;
+
+  // The submission queue holds 64 entries; when it is full, hand what it
+  // holds to the kernel and take the freed entry.
+  io_uring_sqe *getSQE(void)
+  {
+    io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    if (sqe == nullptr && io_uring_submit(&ring) >= 0)
+    {
+      sqe = io_uring_get_sqe(&ring);
+    }
+
+    return sqe;
+  }
 
   Result queueReady(std::size_t neuronIndex)
   {
-    neurons[neuronIndex].neuron->hub.queueReady();
+    neurons[neuronIndex]->neuron->hub.queueReady();
     return drainQueuedResponses(neuronIndex);
   }
 
   Result queueRuntimeReady(std::size_t neuronIndex)
   {
-    neurons[neuronIndex].neuron->hub.queueRuntimeReady();
+    neurons[neuronIndex]->neuron->hub.queueRuntimeReady();
     return drainQueuedResponses(neuronIndex);
   }
 
-  Result queueSend(int fd, Bytes bytes)
+  Result submitSend(std::size_t neuronIndex)
   {
-    auto operation = std::make_unique<SendOperation>();
-    operation->fd = fd;
-    operation->bytes = std::move(bytes);
-    const std::size_t index = sends.size();
-    sends.push_back(std::move(operation));
-
-    io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    NeuronSource& source = *neurons[neuronIndex];
+    io_uring_sqe *sqe = getSQE();
     if (sqe == nullptr)
     {
       return Result::io;
     }
 
+    const Bytes& frame = source.sendQueue.front();
     io_uring_prep_send(
         sqe,
-        sends[index]->fd,
-        sends[index]->bytes.data(),
-        static_cast<unsigned>(sends[index]->bytes.size()),
-        0);
-    io_uring_sqe_set_data64(sqe, Detail::packUserData(Detail::Operation::neuronSend, index));
+        source.neuron->fd,
+        frame.data() + source.sendOffset,
+        static_cast<unsigned>(frame.size() - source.sendOffset),
+        MSG_NOSIGNAL);
+    io_uring_sqe_set_data64(sqe, Detail::packUserData(Detail::Operation::neuronSend, neuronIndex, source.generation));
+    source.sendInFlight = true;
     return Result::ok;
   }
 
-  Result queueFrames(int fd, std::vector<Bytes>& frames)
+  Result queueFrames(std::size_t neuronIndex, std::vector<Bytes>& frames)
   {
+    NeuronSource& source = *neurons[neuronIndex];
+    if (source.connected == false)
+    {
+      // No stream: the latched frames are replayed once the Neuron is back.
+      return Result::ok;
+    }
+
     for (Bytes& frame : frames)
     {
-      Result result = queueSend(fd, std::move(frame));
-      if (result != Result::ok)
+      if (frame.empty() == false)
       {
-        return result;
+        source.sendQueue.push_back(std::move(frame));
       }
     }
 
-    return Result::ok;
+    if (source.sendInFlight || source.sendQueue.empty())
+    {
+      return Result::ok;
+    }
+
+    return submitSend(neuronIndex);
   }
 
   Result queueAutomaticResponses(std::size_t neuronIndex, std::vector<MessageFrame>& frames)
@@ -253,19 +442,19 @@ private:
       return result;
     }
 
-    return queueFrames(neurons[neuronIndex].neuron->fd, encoded);
+    return queueFrames(neuronIndex, encoded);
   }
 
   Result drainQueuedResponses(std::size_t neuronIndex)
   {
     std::vector<Bytes> encoded;
-    Result result = neurons[neuronIndex].neuron->hub.drainQueuedResponseBytes(encoded);
+    Result result = neurons[neuronIndex]->neuron->hub.drainQueuedResponseBytes(encoded);
     if (result != Result::ok)
     {
       return result;
     }
 
-    return queueFrames(neurons[neuronIndex].neuron->fd, encoded);
+    return queueFrames(neuronIndex, encoded);
   }
 
   Result armWatch(std::size_t watchIndex)
@@ -275,7 +464,7 @@ private:
       return Result::argument;
     }
 
-    io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    io_uring_sqe *sqe = getSQE();
     if (sqe == nullptr)
     {
       return Result::io;
@@ -287,23 +476,165 @@ private:
     return Result::ok;
   }
 
+  void releaseWatch(std::size_t watchIndex)
+  {
+    watches[watchIndex].reset();
+    freeWatchSlots.push_back(watchIndex);
+  }
+
   Result armNeuronRecv(std::size_t neuronIndex)
   {
-    io_uring_sqe *sqe = io_uring_get_sqe(&ring);
+    io_uring_sqe *sqe = getSQE();
     if (sqe == nullptr)
     {
       return Result::io;
     }
 
-    AttachedNeuron& neuron = *neurons[neuronIndex].neuron;
+    NeuronSource& source = *neurons[neuronIndex];
+    AttachedNeuron& neuron = *source.neuron;
     io_uring_prep_recv(
         sqe,
         neuron.fd,
         neuron.readBuffer.data(),
         static_cast<unsigned>(neuron.readBuffer.size()),
         0);
-    io_uring_sqe_set_data64(sqe, Detail::packUserData(Detail::Operation::neuronRecv, neuronIndex));
+    io_uring_sqe_set_data64(sqe, Detail::packUserData(Detail::Operation::neuronRecv, neuronIndex, source.generation));
     return Result::ok;
+  }
+
+  Result armNeuronAccept(std::size_t neuronIndex)
+  {
+    io_uring_sqe *sqe = getSQE();
+    if (sqe == nullptr)
+    {
+      return Result::io;
+    }
+
+    NeuronSource& source = *neurons[neuronIndex];
+    io_uring_prep_accept(sqe, source.neuron->listenerFD, nullptr, nullptr, SOCK_CLOEXEC);
+    io_uring_sqe_set_data64(sqe, Detail::packUserData(Detail::Operation::neuronAccept, neuronIndex, source.generation));
+    return Result::ok;
+  }
+
+  // The Neuron stream is gone and the Neuron will reconnect to the listener.
+  // Drop what was queued for the old stream, close it, and wait for the next
+  // connection; the latched frames are replayed on it.
+  Result beginReattach(std::size_t neuronIndex)
+  {
+    NeuronSource& source = *neurons[neuronIndex];
+    AttachedNeuron& neuron = *source.neuron;
+    if (source.sendInFlight)
+    {
+      source.retiredSends[source.generation] = std::move(source.sendQueue.front());
+    }
+
+    source.sendQueue.clear();
+    source.sendOffset = 0;
+    source.sendInFlight = false;
+    source.connected = false;
+    source.generation += 1;
+    if (neuron.fd >= 0)
+    {
+      (void)::close(neuron.fd);
+      neuron.fd = -1;
+    }
+    neuron.decoder.clear();
+    return armNeuronAccept(neuronIndex);
+  }
+
+  // Runs decoded frames through the hub. True with event set when one should
+  // be returned; frames after a shutdown stay queued for the next call.
+  Result processPendingFrames(std::size_t neuronIndex, ReactorEvent<AppEvent>& event, bool& produced)
+  {
+    produced = false;
+    NeuronSource& source = *neurons[neuronIndex];
+    AttachedNeuron& neuron = *source.neuron;
+    bool processedFrame = false;
+    while (source.pendingFrames.empty() == false)
+    {
+      MessageFrame frame = std::move(source.pendingFrames.front());
+      source.pendingFrames.pop_front();
+      processedFrame = true;
+      std::vector<MessageFrame> automaticResponses;
+      Result result = neuron.hub.handleFrame(frame, automaticResponses);
+      if (result != Result::ok)
+      {
+        return result;
+      }
+
+      result = queueAutomaticResponses(neuronIndex, automaticResponses);
+      if (result != Result::ok)
+      {
+        return result;
+      }
+
+      result = drainQueuedResponses(neuronIndex);
+      if (result != Result::ok)
+      {
+        return result;
+      }
+
+      if (neuron.hub.shutdownRequested() && source.shutdownReported == false)
+      {
+        source.shutdownReported = true;
+        event = NeuronEvent::shutdown;
+        produced = true;
+        return Result::ok;
+      }
+    }
+
+    if (processedFrame)
+    {
+      event = NeuronEvent::activity;
+      produced = true;
+    }
+
+    return Result::ok;
+  }
+
+  Result handleSendCompletion(std::size_t neuronIndex, std::uint32_t generation, std::int32_t result)
+  {
+    NeuronSource& source = *neurons[neuronIndex];
+    if (generation != source.generation)
+    {
+      source.retiredSends.erase(generation);
+      return Result::ok;
+    }
+
+    source.sendInFlight = false;
+    if (result == -EINTR || result == -EAGAIN)
+    {
+      return submitSend(neuronIndex);
+    }
+
+    if ((result < 0 && Detail::streamLost(-result)) || result == 0)
+    {
+      // The receive side sees the same loss and re-attaches or closes.
+      source.sendQueue.clear();
+      source.sendOffset = 0;
+      source.connected = false;
+      return Result::ok;
+    }
+
+    if (result < 0)
+    {
+      return Result::io;
+    }
+
+    source.sendOffset += static_cast<std::size_t>(result);
+    if (source.sendOffset < source.sendQueue.front().size())
+    {
+      return submitSend(neuronIndex);
+    }
+
+    source.sendQueue.pop_front();
+    source.sendOffset = 0;
+    if (source.sendQueue.empty())
+    {
+      return Result::ok;
+    }
+
+    return submitSend(neuronIndex);
   }
 
 public:
@@ -328,7 +659,7 @@ public:
 
     Result ready(void)
     {
-      if (reactor == nullptr || index >= reactor->neurons.size() || reactor->neurons[index].neuron == nullptr)
+      if (reactor == nullptr || index >= reactor->neurons.size() || reactor->neurons[index]->neuron == nullptr)
       {
         return Result::argument;
       }
@@ -338,7 +669,7 @@ public:
 
     Result runtimeReady(void)
     {
-      if (reactor == nullptr || index >= reactor->neurons.size() || reactor->neurons[index].neuron == nullptr)
+      if (reactor == nullptr || index >= reactor->neurons.size() || reactor->neurons[index]->neuron == nullptr)
       {
         return Result::argument;
       }
@@ -393,7 +724,9 @@ public:
     }
 
     const std::size_t index = neurons.size();
-    neurons.push_back(NeuronSource {&neuron});
+    auto source = std::make_unique<NeuronSource>();
+    source->neuron = &neuron;
+    neurons.push_back(std::move(source));
     handle = NeuronHandle(this, index);
     return armNeuronRecv(index);
   }
@@ -410,9 +743,30 @@ public:
     operation->mask = Detail::interestMask(interest);
     operation->checkConnect = checkConnect;
     operation->event = std::move(event);
-    const std::size_t index = watches.size();
-    watches.push_back(std::move(operation));
-    return armWatch(index);
+    std::size_t index = watches.size();
+    if (freeWatchSlots.empty() == false)
+    {
+      index = freeWatchSlots.back();
+      freeWatchSlots.pop_back();
+      watches[index] = std::move(operation);
+    }
+    else
+    {
+      watches.push_back(std::move(operation));
+    }
+
+    Result result = armWatch(index);
+    if (result != Result::ok)
+    {
+      releaseWatch(index);
+    }
+    return result;
+  }
+
+  // Slots in use plus free slots; a completed watch's slot is reused.
+  std::size_t watchTableSize(void) const
+  {
+    return watches.size();
   }
 
   Result onceReadable(int fd, AppEvent event)
@@ -439,6 +793,21 @@ public:
 
     while (true)
     {
+      for (std::size_t index = 0; index < neurons.size(); ++index)
+      {
+        bool produced = false;
+        Result result = processPendingFrames(index, event, produced);
+        if (result != Result::ok)
+        {
+          return result;
+        }
+
+        if (produced)
+        {
+          return Result::ok;
+        }
+      }
+
       if (immediateEvents.empty() == false)
       {
         event = std::move(immediateEvents.front());
@@ -463,36 +832,60 @@ public:
 
       const Detail::Operation operation = Detail::unpackOperation(userData);
       const std::size_t index = Detail::unpackIndex(userData);
+      const std::uint32_t generation = Detail::unpackGeneration(userData);
 
       switch (operation)
       {
         case Detail::Operation::neuronRecv:
           {
-            if (index >= neurons.size() || neurons[index].neuron == nullptr)
+            if (index >= neurons.size() || neurons[index]->neuron == nullptr)
             {
               return Result::protocol;
             }
 
-            AttachedNeuron& neuron = *neurons[index].neuron;
-            if (result == 0)
+            NeuronSource& source = *neurons[index];
+            AttachedNeuron& neuron = *source.neuron;
+            if (generation != source.generation)
             {
-              event = NeuronEvent::closed;
-              return Result::ok;
+              break;
+            }
+
+            if (result == -EAGAIN || result == -EINTR)
+            {
+              Result rearm = armNeuronRecv(index);
+              if (rearm != Result::ok)
+              {
+                return rearm;
+              }
+
+              continue;
+            }
+
+            if (result == 0 || (result < 0 && Detail::streamLost(-result)))
+            {
+              source.connected = false;
+              if (neuron.hub.shutdownRequested() || neuron.listenerFD < 0)
+              {
+                if (result < 0 && neuron.hub.shutdownRequested() == false)
+                {
+                  return Result::io;
+                }
+
+                event = NeuronEvent::closed;
+                return Result::ok;
+              }
+
+              Result reattach = beginReattach(index);
+              if (reattach != Result::ok)
+              {
+                return reattach;
+              }
+
+              continue;
             }
 
             if (result < 0)
             {
-              if (result == -EAGAIN || result == -EINTR)
-              {
-                Result rearm = armNeuronRecv(index);
-                if (rearm != Result::ok)
-                {
-                  return rearm;
-                }
-
-                continue;
-              }
-
               return Result::io;
             }
 
@@ -506,61 +899,83 @@ public:
               return feedResult;
             }
 
-            bool processedFrame = false;
-            for (const MessageFrame& frame : frames)
+            for (MessageFrame& frame : frames)
             {
-              processedFrame = true;
-              std::vector<MessageFrame> automaticResponses;
-              Result handleResult = neuron.hub.handleFrame(frame, automaticResponses);
-              if (handleResult != Result::ok)
-              {
-                return handleResult;
-              }
-
-              handleResult = queueAutomaticResponses(index, automaticResponses);
-              if (handleResult != Result::ok)
-              {
-                return handleResult;
-              }
-
-              handleResult = drainQueuedResponses(index);
-              if (handleResult != Result::ok)
-              {
-                return handleResult;
-              }
-
-              if (neuron.hub.shutdownRequested())
-              {
-                event = NeuronEvent::shutdown;
-                return Result::ok;
-              }
+              source.pendingFrames.push_back(std::move(frame));
             }
 
+            // The bytes are in the decoder: the buffer is free for the next read.
             Result rearm = armNeuronRecv(index);
             if (rearm != Result::ok)
             {
               return rearm;
             }
-
-            if (processedFrame)
-            {
-              event = NeuronEvent::activity;
-              return Result::ok;
-            }
             break;
           }
         case Detail::Operation::neuronSend:
           {
-            if (index < sends.size())
+            if (index >= neurons.size())
             {
-              sends[index].reset();
+              return Result::protocol;
+            }
+
+            Result sendResult = handleSendCompletion(index, generation, result);
+            if (sendResult != Result::ok)
+            {
+              return sendResult;
+            }
+            break;
+          }
+        case Detail::Operation::neuronAccept:
+          {
+            if (index >= neurons.size())
+            {
+              return Result::protocol;
+            }
+
+            NeuronSource& source = *neurons[index];
+            AttachedNeuron& neuron = *source.neuron;
+            if (generation != source.generation)
+            {
+              if (result >= 0)
+              {
+                (void)::close(result);
+              }
+              break;
+            }
+
+            if (result == -EINTR || result == -EAGAIN || result == -ECONNABORTED)
+            {
+              Result rearm = armNeuronAccept(index);
+              if (rearm != Result::ok)
+              {
+                return rearm;
+              }
+              break;
             }
 
             if (result < 0)
             {
               return Result::io;
             }
-            break;
+
+            neuron.fd = result;
+            source.connected = true;
+            neuron.hub.queueReplayForNewConnection();
+            Result replay = drainQueuedResponses(index);
+            if (replay != Result::ok)
+            {
+              return replay;
+            }
+
+            replay = armNeuronRecv(index);
+            if (replay != Result::ok)
+            {
+              return replay;
+            }
+
+            event = NeuronEvent::reattached;
+            return Result::ok;
           }
         case Detail::Operation::watchFD:
           {
@@ -570,6 +985,7 @@ public:
             }
 
             std::unique_ptr<WatchOperation> watch = std::move(watches[index]);
+            releaseWatch(index);
             if (result < 0)
             {
               return Result::io;

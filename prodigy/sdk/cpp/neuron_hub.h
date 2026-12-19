@@ -2271,6 +2271,10 @@ private:
   Dispatch *dispatch = nullptr;
   ControlPolicy controlPolicy;
   bool shutdown = false;
+  // Latched by queueReady / queueRuntimeReady and replayed on every new
+  // Neuron connection, as the native hub does after a Neuron restart.
+  bool readyLatched = false;
+  bool runtimeReadyLatched = false;
   std::vector<MessageFrame> queuedResponses;
   // The latest single-holder notice per own service (role, shard group).
   std::map<std::pair<ServiceRole, std::uint32_t>, SingleHolderState> singleHolderStates;
@@ -2584,7 +2588,51 @@ public:
   }
 
   // Queues the ready frame, then the latest answer to the pending resize.
+  // Latched: every later Neuron connection gets it again.
   void queueReady(void)
+  {
+    readyLatched = true;
+    queueReadyFrames();
+  }
+
+  void queueRuntimeReady(void)
+  {
+    runtimeReadyLatched = true;
+    queuedResponses.push_back(MessageFrame {ContainerTopic::runtimeReady, {}});
+  }
+
+  bool readySignaled(void) const
+  {
+    return readyLatched;
+  }
+
+  bool runtimeReadySignaled(void) const
+  {
+    return runtimeReadyLatched;
+  }
+
+  // Call once a new Neuron stream replaces a lost one (the Neuron restarted
+  // and connected to PRODIGY_NEURON_LISTENER_FD). Responses still queued for
+  // the lost stream are dropped; the queue then holds, in order, the ready
+  // frame and the pending resize answer if ready was signaled, then
+  // runtimeReady if it was signaled. Write them before anything else.
+  void queueReplayForNewConnection(void)
+  {
+    queuedResponses.clear();
+    if (readyLatched)
+    {
+      queueReadyFrames();
+    }
+
+    if (runtimeReadyLatched)
+    {
+      queuedResponses.push_back(MessageFrame {ContainerTopic::runtimeReady, {}});
+    }
+  }
+
+private:
+
+  void queueReadyFrames(void)
   {
     Bytes declaration;
     (void)buildResizeAdoptionDeclarationPayload(declaration, resizeAdoption);
@@ -2595,10 +2643,7 @@ public:
     }
   }
 
-  void queueRuntimeReady(void)
-  {
-    queuedResponses.push_back(MessageFrame {ContainerTopic::runtimeReady, {}});
-  }
+public:
 
   Result queueTaskResult(Bytes result)
   {

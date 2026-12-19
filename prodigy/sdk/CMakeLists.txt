@@ -230,6 +230,28 @@ if (PRODIGY_SDK_ENABLE_TESTS)
       COMMAND prodigy_sdk_cpp_malformed_fixtures
    )
 
+   # The io_uring reactor needs liburing; hosts without it skip this target.
+   find_path(PRODIGY_SDK_LIBURING_INCLUDE_DIR liburing.h)
+   find_library(PRODIGY_SDK_LIBURING_LIBRARY uring)
+   if (PRODIGY_SDK_LIBURING_INCLUDE_DIR AND PRODIGY_SDK_LIBURING_LIBRARY)
+      add_executable(
+         prodigy_sdk_cpp_io_uring_reactor
+         cpp/tests/io_uring_reactor.cpp
+      )
+      target_include_directories(prodigy_sdk_cpp_io_uring_reactor PRIVATE "${PRODIGY_SDK_LIBURING_INCLUDE_DIR}")
+      target_link_libraries(
+         prodigy_sdk_cpp_io_uring_reactor
+         PRIVATE
+            Prodigy::SdkCpp
+            "${PRODIGY_SDK_LIBURING_LIBRARY}"
+      )
+      add_test(
+         NAME prodigy_sdk_cpp_io_uring_reactor
+         COMMAND prodigy_sdk_cpp_io_uring_reactor
+      )
+      set_tests_properties(prodigy_sdk_cpp_io_uring_reactor PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+   endif()
+
    # A release refuses a Depos version crates.io does not have (no network).
    add_test(
       NAME prodigy_sdk_release_depos_check

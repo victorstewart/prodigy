@@ -641,9 +641,18 @@ int main(int argc, char *argv[])
     return 1;
   }
 
+  // The Neuron reconnects here after it restarts; the reactor re-attaches
+  // and replays runtimeReady/ready on the new stream.
+  int listenerFD = -1;
+  result = ProdigySDK::IOUring::neuronListenerFDFromEnvironment(listenerFD);
+  if (result != Result::ok)
+  {
+    return 1;
+  }
+
   State state {parameters};
   MeshDispatch dispatch {state};
-  AttachedNeuron neuron {ProdigySDK::NeuronHub(&dispatch, std::move(parameters)), -1};
+  AttachedNeuron neuron {ProdigySDK::NeuronHub(&dispatch, std::move(parameters)), -1, listenerFD};
 
   Reactor<Event> reactor;
   if (reactor.valid() == false)
@@ -682,6 +691,9 @@ int main(int argc, char *argv[])
 
     if (const auto *neuronEvent = std::get_if<NeuronEvent>(&event))
     {
+      // closed: the stream ended after stop, or with no listener to
+      // re-attach on. reattached falls through: the restarted Neuron
+      // replays the pairings, which reconcile treats as already known.
       if (*neuronEvent == NeuronEvent::shutdown || *neuronEvent == NeuronEvent::closed)
       {
         result = Result::ok;
