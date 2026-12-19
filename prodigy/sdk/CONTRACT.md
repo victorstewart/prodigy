@@ -42,7 +42,7 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
   - note: the Neuron sends it empty; every SDK ignores any payload
 - `stop`
   - callback: `beginShutdown`
-  - note: set local shutdown state before or alongside callback delivery; any payload is ignored. Owned blocking and reactor loops keep reading until EOF and never re-attach after `stop`
+  - note: set local shutdown state before or alongside callback delivery; any payload is ignored. Owned blocking loops keep reading until EOF; a reactor may end its event stream at `stop`. Neither re-attaches after `stop`
 - `advertisementPairing`
   - callback: `advertisementPairing`
 - `subscriptionPairing`
@@ -118,7 +118,8 @@ Ack behavior is policy-driven:
 Every SDK should provide helpers for:
 
 - `signalRuntimeReady`
-  - Send an empty `runtimeReady` frame when the process can handle live pairings. Subscribers must signal before waiting for their first pairing.
+  - Send an empty `runtimeReady` frame when the process can handle live pairings. Subscribers must signal before waiting for their first pairing. The Brain pairs no advertiser that has not sent it.
+  - Every owned reactor exposes it next to its ready operation, sent once and latched for re-attach: C `prodigy_io_uring_neuron_runtime_ready`, C++ `NeuronHandle::runtimeReady`, Rust `runtime_ready()`, Go `NeuronHandle.RuntimeReady`, Python `runtime_ready()`, TypeScript `runtimeReady()`.
 - `declareResizeAdoption(timeoutSeconds)`
   - Register the resize handler before the first `healthy` frame to declare `acknowledgesResize = 1` with that timeout.
 - `signalReady`
@@ -142,8 +143,9 @@ The Neuron reconnects to a live container through `PRODIGY_NEURON_LISTENER_FD` a
 - Connection loss is EOF, or a reset, broken-pipe or not-connected error on a read or write. After `stop`, or without a listener, loss ends the owned loop as before.
 - Otherwise the SDK closes the old stream, discards buffered partial inbound bytes, accepts one connection on the listener and makes it the current stream. It then writes, in order, the ready frames if ready is latched (`healthy` with the resize adoption declaration, then the latest answer to the pending resize, if any) and an empty `runtimeReady` if runtime-ready is latched, and resumes reading.
 - Outbound bytes not yet written to the lost stream are dropped; the replay above restores the Neuron's view of readiness and the pending resize answer.
-- Blocking SDKs also expose an explicit re-attach operation for callers that drive single reads themselves.
+- Blocking SDKs also expose an explicit re-attach operation for callers that drive single reads themselves: C `prodigy_neuron_hub_reattach`, Rust `NeuronHub::reattach`, Go `NeuronHub.Reattach`, Python `NeuronHub.reattach`. C++ has no blocking loop: its io_uring reactor accepts and reports `NeuronEvent::reattached`, and `AttachedNeuron::reattach()` is the blocking form. Node has no blocking accept: TypeScript `AsyncNeuron` re-attaches itself, and a caller driving `runOnce` accepts on its own and passes the stream to `adoptNeuronFD`.
 - The new Neuron replays the current pairings as live frames. An activate for a pairing the application already holds, with the same secret, address and port, needs no new connection.
+- The address is part of a pairing's identity. When the Brain re-attests a container's address it sends a revoke for the old address, then an activate for the new one, under the same secret. A pairing table must therefore ignore a revoke whose address differs from the entry it holds for that secret; the C++ and Rust `PairingBook` do this, and return no action for an activate identical to the held entry.
 
 ## Transport Model
 

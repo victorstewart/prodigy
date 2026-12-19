@@ -475,6 +475,7 @@ Identifying a peer:
 
 - one specific pairing is identified by its `secret`: key pairing tables and connection pools by `secret`
 - `(peer_application_name, role, service_shard_group)` names a peer service, not one peer: every member of a 3-member shard group shares it. Use it to select the pairings to a peer service, such as the DNS resolver, never as a table key
+- the address is part of a pairing's identity: when a peer's address is re-attested, the Brain sends a revoke for the old address and then an activate for the new one under the same secret. Ignore a revoke whose address differs from the held entry, and treat an activate identical to the held entry as a no-op, since the Neuron replays pairings on every connect
 - the DNS resolver is the peer named `"DNS"` with role `clients`
 - applications must not compute or compare internal service numbers
 
