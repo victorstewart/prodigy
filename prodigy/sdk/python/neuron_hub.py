@@ -1879,10 +1879,10 @@ class NeuronHub:
       return frame.topic
 
    def run_forever(self) -> None:
-      """Serve the Neuron until its stream ends. A lost connection (a Neuron
-      restart) is re-attached through the listener; after stop, or without a
-      listener, the EOFError or connection error propagates."""
-      while True:
+      """Serve the Neuron until it sends stop, then return. A connection lost
+      before stop (a Neuron restart) is re-attached through the listener;
+      without a listener the EOFError or connection error propagates."""
+      while not self._stop_received:
          try:
             self.run_once()
          except (EOFError, OSError) as error:

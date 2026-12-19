@@ -987,7 +987,7 @@ def test_neuron_listener_discovery(params: prodigy.ContainerParameters) -> None:
 
 
 # A restarted Neuron connects to the listener. The blocking hub accepts it,
-# re-sends healthy and runtimeReady and keeps serving; after stop, EOF ends.
+# re-sends healthy and runtimeReady and keeps serving until stop.
 def test_blocking_reattach(params: prodigy.ContainerParameters) -> None:
    with tempfile.TemporaryDirectory() as directory:
       listener, path = _neuron_listener(directory)
@@ -1023,14 +1023,41 @@ def test_blocking_reattach(params: prodigy.ContainerParameters) -> None:
          [pong] = _recv_frames_blocking(restarted, 1)
          assert pong.topic == prodigy.ContainerTopic.PING
          assert hub.fd != first_fd
+         # stop ends run_forever at once; the Neuron keeps the stream open.
          restarted.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+         thread.join(5.0)
+         assert not thread.is_alive(), "run_forever did not return at stop"
       finally:
          restarted.close()
-      thread.join(5.0)
-      assert not thread.is_alive(), "run_forever did not end at EOF after stop"
-      assert len(outcome) == 1 and isinstance(outcome[0], EOFError), outcome
+      assert outcome == [None], outcome
       hub.close()
       listener.close()
+
+
+# Without a listener, stop also ends run_forever without waiting for EOF.
+def test_blocking_run_forever_returns_at_stop(params: prodigy.ContainerParameters) -> None:
+   hub_end, neuron_end = socket.socketpair()
+   hub = prodigy.NeuronHub(prodigy.DefaultDispatch(), params, fd=hub_end.detach(), env={})
+   outcome: list[BaseException | None] = []
+
+   def serve() -> None:
+      try:
+         hub.run_forever()
+         outcome.append(None)
+      except BaseException as error:
+         outcome.append(error)
+
+   thread = threading.Thread(target=serve, daemon=True)
+   thread.start()
+   try:
+      neuron_end.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      thread.join(5.0)
+      assert not thread.is_alive(), "run_forever did not return at stop"
+   finally:
+      neuron_end.close()
+   thread.join(5.0)
+   assert outcome == [None], outcome
+   hub.close()
 
 
 async def test_reactor_reattach(params: prodigy.ContainerParameters) -> None:
@@ -1350,6 +1377,7 @@ def main() -> None:
    asyncio.run(test_reactor_runtime_ready(params))
    test_neuron_listener_discovery(params)
    test_blocking_reattach(params)
+   test_blocking_run_forever_returns_at_stop(params)
    asyncio.run(test_reactor_reattach(params))
    print("python prodigy-sdk tests passed")
 
