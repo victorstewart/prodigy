@@ -668,8 +668,49 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
     const prodigy_message_frame *frame,
     prodigy_message_frame *automatic_response);
 
+/* Reads, handles and answers one frame. PRODIGY_RESULT_EOF at the end of the
+ * stream; a caller driving this loop itself re-attaches with
+ * prodigy_neuron_hub_reattach after a lost stream. */
 prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub);
+
+/* Runs until the Neuron stream ends. `stop` calls begin_shutdown but does not
+ * end the loop: after `stop`, the end of the stream returns
+ * PRODIGY_RESULT_OK. A stream lost before `stop` (end of stream, reset or
+ * broken socket) is re-attached with prodigy_neuron_hub_reattach when the
+ * process has a listener; without one the loss is returned. Any other error
+ * is returned as is. */
 prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub);
+
+/* A restarted Neuron reconnects to the container through the listening
+ * AF_UNIX socket named by PRODIGY_NEURON_LISTENER_FD. The hub reads it at
+ * creation: when unset the hub has no listener (-1) and cannot re-attach;
+ * when set to anything but a listening AF_UNIX stream socket, creation fails.
+ * The hub never closes the listener. */
+int prodigy_neuron_hub_listener_fd(const prodigy_neuron_hub *hub);
+
+/* Nonzero once a `stop` frame was handled: a lost stream is then the end of
+ * the process's control session, not something to re-attach. */
+uint8_t prodigy_neuron_hub_stop_requested(const prodigy_neuron_hub *hub);
+
+/* Blocks until the Neuron connects to the listener, makes that connection
+ * the hub's stream (closing the previous one unless it was preserved), and
+ * writes prodigy_neuron_hub_build_reattach_frames on it, as the native hub
+ * does on every new Neuron connection. PRODIGY_RESULT_ARGUMENT without a
+ * listener. */
+prodigy_result prodigy_neuron_hub_reattach(prodigy_neuron_hub *hub);
+
+/* For reactors and borrowed transports that accept on the listener and send
+ * frames themselves. _latch_ marks ready / runtimeReady as signalled (the
+ * signal_ calls do this before sending); _build_reattach_frames returns the
+ * ready frames (with the latest resize answer) when ready is latched, then an
+ * empty runtimeReady frame when runtimeReady is latched, possibly nothing;
+ * _adopt_neuron_fd makes `fd` the hub's stream, owned by the hub. */
+void prodigy_neuron_hub_latch_ready(prodigy_neuron_hub *hub);
+void prodigy_neuron_hub_latch_runtime_ready(prodigy_neuron_hub *hub);
+prodigy_result prodigy_neuron_hub_build_reattach_frames(
+    const prodigy_neuron_hub *hub,
+    prodigy_bytes *frames);
+prodigy_result prodigy_neuron_hub_adopt_neuron_fd(prodigy_neuron_hub *hub, int fd);
 
 /* Declare that this container answers resizes. Call before signalling ready;
  * the timeout (1..600 s) bounds how long the Neuron waits for an answer that
@@ -685,6 +726,8 @@ prodigy_result prodigy_neuron_hub_build_ready_frames(
     const prodigy_neuron_hub *hub,
     prodigy_bytes *frames);
 
+/* Both latch the signal before sending it, so it is replayed on every new
+ * Neuron connection even when this send fails. */
 prodigy_result prodigy_neuron_hub_signal_ready(prodigy_neuron_hub *hub);
 prodigy_result prodigy_neuron_hub_signal_runtime_ready(prodigy_neuron_hub *hub);
 

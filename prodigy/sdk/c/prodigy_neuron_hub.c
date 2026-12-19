@@ -16,10 +16,17 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+#include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 struct prodigy_neuron_hub {
   int fd;
@@ -41,6 +48,16 @@ struct prodigy_neuron_hub {
   prodigy_bytes pending_resource_delta_reply;
   uint8_t preserve_fd;
   uint8_t stop_requested;
+  /* The listener a restarted Neuron connects to (PRODIGY_NEURON_LISTENER_FD),
+   * or -1 when the process has none and cannot be re-attached. Never closed
+   * by the hub: it belongs to the process for its whole life. */
+  int listener_fd;
+  /* Latched by signal_ready / signal_runtime_ready (or the _latch_ calls of a
+   * reactor) and replayed on every new Neuron connection. */
+  uint8_t ready_latched;
+  uint8_t runtime_ready_latched;
+  /* Set when a read or write on fd found the Neuron stream gone. */
+  uint8_t connection_lost;
 };
 
 typedef struct prodigy_reader {
@@ -2010,7 +2027,13 @@ static prodigy_result prodigy_read_exact_fd(int fd, uint8_t *buffer, size_t size
     ssize_t rc = read(fd, buffer + offset, size - offset);
     if (rc == 0)
     {
-      return (offset == 0) ? PRODIGY_RESULT_EOF : PRODIGY_RESULT_IO;
+      if (offset == 0)
+      {
+        return PRODIGY_RESULT_EOF;
+      }
+      /* The peer closed mid-frame: the stream is gone. */
+      errno = ECONNRESET;
+      return PRODIGY_RESULT_IO;
     }
 
     if (rc < 0)
@@ -2035,11 +2058,26 @@ static prodigy_result prodigy_write_all_fd(int fd, const uint8_t *buffer, size_t
 
   while (offset < size)
   {
-    ssize_t rc = write(fd, buffer + offset, size - offset);
+    /* send(MSG_NOSIGNAL): a closed Neuron stream reports EPIPE instead of
+     * raising SIGPIPE; write() remains for a descriptor that is no socket. */
+    ssize_t rc = send(fd, buffer + offset, size - offset, MSG_NOSIGNAL);
+    if (rc < 0 && errno == ENOTSOCK)
+    {
+      rc = write(fd, buffer + offset, size - offset);
+    }
     if (rc < 0)
     {
       if (errno == EINTR)
       {
+        continue;
+      }
+      if (errno == EAGAIN || errno == EWOULDBLOCK)
+      {
+        struct pollfd writable;
+        writable.fd = fd;
+        writable.events = POLLOUT;
+        writable.revents = 0;
+        (void)poll(&writable, 1, -1);
         continue;
       }
 
@@ -2835,6 +2873,38 @@ prodigy_result prodigy_frame_decoder_next(
   return PRODIGY_RESULT_OK;
 }
 
+/* Nonzero for a result that means the Neuron stream itself is gone: end of
+ * stream, or a reset, broken or unconnected socket. */
+static int prodigy_neuron_hub_result_is_connection_loss(prodigy_result result, int error)
+{
+  return result == PRODIGY_RESULT_EOF ||
+         (result == PRODIGY_RESULT_IO && (error == ECONNRESET || error == EPIPE || error == ENOTCONN));
+}
+
+static void prodigy_neuron_hub_note_io_result(prodigy_neuron_hub *hub, prodigy_result result)
+{
+  if (prodigy_neuron_hub_result_is_connection_loss(result, errno))
+  {
+    hub->connection_lost = 1u;
+  }
+}
+
+static prodigy_result prodigy_neuron_hub_write(prodigy_neuron_hub *hub, const uint8_t *data, size_t size)
+{
+  prodigy_result result = PRODIGY_RESULT_OK;
+  int saved_errno = 0;
+
+  if (hub->fd < 0)
+  {
+    return PRODIGY_RESULT_IO;
+  }
+  result = prodigy_write_all_fd(hub->fd, data, size);
+  saved_errno = errno;
+  prodigy_neuron_hub_note_io_result(hub, result);
+  errno = saved_errno;
+  return result;
+}
+
 static prodigy_result prodigy_send_frame(
     prodigy_neuron_hub *hub,
     prodigy_container_topic topic,
@@ -2857,7 +2927,7 @@ static prodigy_result prodigy_send_frame(
     return result;
   }
 
-  result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
+  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -3152,6 +3222,66 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
   }
 }
 
+static int prodigy_listener_fd_valid(int fd)
+{
+  struct sockaddr_storage address;
+  socklen_t address_size = sizeof(address);
+  int type = 0;
+  socklen_t option_size = sizeof(type);
+
+  if (fd < 0 || fcntl(fd, F_GETFD) < 0)
+  {
+    return 0;
+  }
+  memset(&address, 0, sizeof(address));
+  if (getsockname(fd, (struct sockaddr *)&address, &address_size) != 0 || address.ss_family != AF_UNIX)
+  {
+    return 0;
+  }
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &option_size) != 0 || type != SOCK_STREAM)
+  {
+    return 0;
+  }
+#if defined(SO_ACCEPTCONN)
+  {
+    int accepting = 0;
+    option_size = sizeof(accepting);
+    if (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &option_size) != 0 || accepting == 0)
+    {
+      return 0;
+    }
+  }
+#endif
+  return 1;
+}
+
+static prodigy_result prodigy_listener_fd_from_environment(int *listener_fd)
+{
+  const char *value = getenv("PRODIGY_NEURON_LISTENER_FD");
+  const char *cursor = NULL;
+  long parsed = 0;
+
+  *listener_fd = -1;
+  if (value == NULL || value[0] == '\0')
+  {
+    return PRODIGY_RESULT_OK;
+  }
+  for (cursor = value; *cursor != '\0'; cursor += 1)
+  {
+    if (*cursor < '0' || *cursor > '9' || parsed > (INT_MAX - (*cursor - '0')) / 10)
+    {
+      return PRODIGY_RESULT_ARGUMENT;
+    }
+    parsed = parsed * 10 + (*cursor - '0');
+  }
+  if (prodigy_listener_fd_valid((int)parsed) == 0)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  *listener_fd = (int)parsed;
+  return PRODIGY_RESULT_OK;
+}
+
 prodigy_neuron_hub *prodigy_neuron_hub_create(
     const prodigy_neuron_hub_callbacks *callbacks,
     void *context,
@@ -3171,6 +3301,15 @@ prodigy_neuron_hub *prodigy_neuron_hub_create(
     return NULL;
   }
   hub->fd = -1;
+  hub->listener_fd = -1;
+
+  /* Unset: no re-attach. Set but not a listening AF_UNIX stream socket: fail
+   * closed, as the native hub does. */
+  if (prodigy_listener_fd_from_environment(&hub->listener_fd) != PRODIGY_RESULT_OK)
+  {
+    free(hub);
+    return NULL;
+  }
 
   hub->context = context;
   hub->preserve_fd = options->preserve_neuron_fd;
@@ -3286,6 +3425,7 @@ prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub)
   result = prodigy_read_exact_fd(hub->fd, header, sizeof(header));
   if (result != PRODIGY_RESULT_OK)
   {
+    prodigy_neuron_hub_note_io_result(hub, result);
     return result;
   }
 
@@ -3314,6 +3454,7 @@ prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub)
   result = prodigy_read_exact_fd(hub->fd, frame_bytes + 8u, payload_and_padding);
   if (result != PRODIGY_RESULT_OK)
   {
+    prodigy_neuron_hub_note_io_result(hub, result);
     free(frame_bytes);
     return result;
   }
@@ -3354,17 +3495,198 @@ prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub)
     return PRODIGY_RESULT_ARGUMENT;
   }
 
-  hub->stop_requested = 0;
-  while (hub->stop_requested == 0)
+  /* Read until the stream ends: `stop` starts shutdown but the Neuron may
+   * still send frames before it closes the stream. A stream lost before
+   * `stop` is re-attached when the process has a listener. */
+  while (1)
   {
     result = prodigy_neuron_hub_run_once(hub);
+    if (result == PRODIGY_RESULT_OK)
+    {
+      continue;
+    }
+    if (hub->connection_lost == 0u)
+    {
+      return result;
+    }
+    if (hub->stop_requested)
+    {
+      return PRODIGY_RESULT_OK;
+    }
+    if (hub->listener_fd < 0)
+    {
+      return result;
+    }
+    result = prodigy_neuron_hub_reattach(hub);
     if (result != PRODIGY_RESULT_OK)
     {
       return result;
     }
   }
+}
 
+int prodigy_neuron_hub_listener_fd(const prodigy_neuron_hub *hub)
+{
+  return (hub == NULL) ? -1 : hub->listener_fd;
+}
+
+uint8_t prodigy_neuron_hub_stop_requested(const prodigy_neuron_hub *hub)
+{
+  return (hub == NULL) ? 0u : hub->stop_requested;
+}
+
+void prodigy_neuron_hub_latch_ready(prodigy_neuron_hub *hub)
+{
+  if (hub != NULL)
+  {
+    hub->ready_latched = 1u;
+  }
+}
+
+void prodigy_neuron_hub_latch_runtime_ready(prodigy_neuron_hub *hub)
+{
+  if (hub != NULL)
+  {
+    hub->runtime_ready_latched = 1u;
+  }
+}
+
+prodigy_result prodigy_neuron_hub_build_reattach_frames(
+    const prodigy_neuron_hub *hub,
+    prodigy_bytes *frames)
+{
+  prodigy_bytes ready;
+  prodigy_bytes runtime_ready;
+  uint8_t *combined = NULL;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (frames == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  frames->data = NULL;
+  frames->size = 0;
+  if (hub == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  memset(&ready, 0, sizeof(ready));
+  memset(&runtime_ready, 0, sizeof(runtime_ready));
+  if (hub->ready_latched)
+  {
+    result = prodigy_neuron_hub_build_ready_frames(hub, &ready);
+    if (result != PRODIGY_RESULT_OK)
+    {
+      return result;
+    }
+  }
+  if (hub->runtime_ready_latched)
+  {
+    result = prodigy_build_runtime_ready_frame(&runtime_ready);
+    if (result != PRODIGY_RESULT_OK)
+    {
+      prodigy_bytes_free(&ready);
+      return result;
+    }
+  }
+  if (ready.size + runtime_ready.size == 0u)
+  {
+    return PRODIGY_RESULT_OK;
+  }
+
+  combined = (uint8_t *)malloc(ready.size + runtime_ready.size);
+  if (combined == NULL)
+  {
+    prodigy_bytes_free(&ready);
+    prodigy_bytes_free(&runtime_ready);
+    return PRODIGY_RESULT_MEMORY;
+  }
+  if (ready.size != 0u)
+  {
+    memcpy(combined, ready.data, ready.size);
+  }
+  if (runtime_ready.size != 0u)
+  {
+    memcpy(combined + ready.size, runtime_ready.data, runtime_ready.size);
+  }
+  frames->data = combined;
+  frames->size = ready.size + runtime_ready.size;
+  prodigy_bytes_free(&ready);
+  prodigy_bytes_free(&runtime_ready);
   return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_neuron_hub_adopt_neuron_fd(prodigy_neuron_hub *hub, int fd)
+{
+  if (hub == NULL || fd < 0)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  if (hub->fd >= 0 && hub->fd != fd && hub->preserve_fd == 0u)
+  {
+    prodigy_close_fd(hub->fd);
+  }
+  /* The hub owns every stream it accepted, whatever the first one was. */
+  hub->fd = fd;
+  hub->preserve_fd = 0u;
+  hub->connection_lost = 0u;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_neuron_hub_reattach(prodigy_neuron_hub *hub)
+{
+  prodigy_bytes frames;
+  prodigy_result result = PRODIGY_RESULT_OK;
+  int fd = -1;
+
+  if (hub == NULL || hub->listener_fd < 0)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  while (fd < 0)
+  {
+    fd = accept(hub->listener_fd, NULL, NULL);
+    if (fd >= 0)
+    {
+      break;
+    }
+    if (errno == EINTR || errno == ECONNABORTED)
+    {
+      continue;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+    {
+      struct pollfd readable;
+      readable.fd = hub->listener_fd;
+      readable.events = POLLIN;
+      readable.revents = 0;
+      (void)poll(&readable, 1, -1);
+      continue;
+    }
+    return PRODIGY_RESULT_IO;
+  }
+  (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+  result = prodigy_neuron_hub_adopt_neuron_fd(hub, fd);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    prodigy_close_fd(fd);
+    return result;
+  }
+
+  /* Like the native hub: the ready frame (with the latest resize answer),
+   * then runtimeReady, on every new Neuron connection. */
+  memset(&frames, 0, sizeof(frames));
+  result = prodigy_neuron_hub_build_reattach_frames(hub, &frames);
+  if (result == PRODIGY_RESULT_OK && frames.size != 0u)
+  {
+    result = prodigy_neuron_hub_write(hub, frames.data, frames.size);
+  }
+  prodigy_bytes_free(&frames);
+  return result;
 }
 
 prodigy_result prodigy_neuron_hub_declare_resize_adoption(
@@ -3457,6 +3779,9 @@ prodigy_result prodigy_neuron_hub_signal_ready(prodigy_neuron_hub *hub)
     return PRODIGY_RESULT_ARGUMENT;
   }
 
+  /* Latched first, so a Neuron that reconnects hears it even if this send
+   * fails. */
+  hub->ready_latched = 1u;
   memset(&frame, 0, sizeof(frame));
   result = prodigy_neuron_hub_build_ready_frames(hub, &frame);
   if (result != PRODIGY_RESULT_OK)
@@ -3464,7 +3789,7 @@ prodigy_result prodigy_neuron_hub_signal_ready(prodigy_neuron_hub *hub)
     return result;
   }
 
-  result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
+  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -3479,6 +3804,7 @@ prodigy_result prodigy_neuron_hub_signal_runtime_ready(prodigy_neuron_hub *hub)
     return PRODIGY_RESULT_ARGUMENT;
   }
 
+  hub->runtime_ready_latched = 1u;
   memset(&frame, 0, sizeof(frame));
   result = prodigy_build_runtime_ready_frame(&frame);
   if (result != PRODIGY_RESULT_OK)
@@ -3486,7 +3812,7 @@ prodigy_result prodigy_neuron_hub_signal_runtime_ready(prodigy_neuron_hub *hub)
     return result;
   }
 
-  result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
+  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -3522,7 +3848,7 @@ prodigy_result prodigy_neuron_hub_publish_statistics(
     return result;
   }
 
-  result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
+  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -3562,7 +3888,7 @@ static prodigy_result prodigy_neuron_hub_answer_resource_delta(
   }
   prodigy_bytes_free(&hub->pending_resource_delta_reply);
   hub->pending_resource_delta_reply = payload;
-  result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
+  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -3702,7 +4028,7 @@ prodigy_result prodigy_neuron_hub_acknowledge_credentials_refresh_payload(
     return result;
   }
 
-  result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
+  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
 }
@@ -3726,7 +4052,7 @@ prodigy_result prodigy_neuron_hub_acknowledge_stateful_member_retired(
     return result;
   }
 
-  result = prodigy_write_all_fd(hub->fd, frame.data, frame.size);
+  result = prodigy_neuron_hub_write(hub, frame.data, frame.size);
   prodigy_bytes_free(&frame);
   return result;
 }

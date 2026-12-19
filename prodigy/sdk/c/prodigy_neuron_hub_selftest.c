@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <pthread.h>
@@ -1181,6 +1182,110 @@ static prodigy_neuron_hub *create_resize_hub(callback_state *state, int neuron_f
   prodigy_neuron_hub *hub = create_parameters_hub(state, neuron_fd, NULL);
   expect_true(hub != NULL, "resize hub creation failed");
   return hub;
+}
+
+static void append_empty_frame(test_buffer *buffer, uint16_t topic)
+{
+  append_frame(buffer, topic, NULL, 0);
+}
+
+/* A restarted Neuron connects to the listener named by
+ * PRODIGY_NEURON_LISTENER_FD. run_forever must accept it, replay ready and
+ * runtimeReady on it, and keep reading until the end of the stream, past
+ * `stop`. */
+static void test_reattach(void)
+{
+  callback_state state;
+  prodigy_neuron_hub_callbacks callbacks;
+  prodigy_neuron_hub *hub = NULL;
+  struct sockaddr_un address;
+  char directory[] = "/tmp/prodigy-c-reattach-XXXXXX";
+  char fd_text[32];
+  test_buffer frames = {{0}, 0};
+  int sockets[2] = {-1, -1};
+  int pipe_fds[2] = {-1, -1};
+  int listener = -1;
+  int neuron = -1;
+
+  memset(&state, 0, sizeof(state));
+  memset(&callbacks, 0, sizeof(callbacks));
+  callbacks.begin_shutdown = begin_shutdown;
+  expect_true(mkdtemp(directory) != NULL, "reattach mkdtemp failed");
+  memset(&address, 0, sizeof(address));
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "%s/neuron.sock", directory);
+  listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(listener >= 0, "reattach listener socket failed");
+  expect_true(bind(listener, (const struct sockaddr *)&address, sizeof(address)) == 0, "reattach bind failed");
+  expect_true(listen(listener, 4) == 0, "reattach listen failed");
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "reattach socketpair failed");
+  expect_true(pipe(pipe_fds) == 0, "reattach pipe failed");
+
+  /* Set but invalid fails closed; unset means no listener. */
+  {
+    char text[3][32];
+    size_t index = 0;
+    snprintf(text[0], sizeof(text[0]), "%s", "3x");
+    snprintf(text[1], sizeof(text[1]), "%d", sockets[1]);
+    snprintf(text[2], sizeof(text[2]), "%d", pipe_fds[0]);
+    for (index = 0; index < 3u; index += 1u)
+    {
+      expect_true(setenv("PRODIGY_NEURON_LISTENER_FD", text[index], 1) == 0, "reattach setenv failed");
+      expect_true(create_parameters_hub(&state, sockets[0], &callbacks) == NULL, "invalid neuron listener accepted");
+    }
+    expect_true(unsetenv("PRODIGY_NEURON_LISTENER_FD") == 0, "reattach unsetenv failed");
+    hub = create_parameters_hub(&state, sockets[0], &callbacks);
+    expect_true(hub != NULL && prodigy_neuron_hub_listener_fd(hub) == -1, "hub without a listener failed");
+    expect_true(shutdown(sockets[1], SHUT_WR) == 0, "reattach shutdown failed");
+    expect_true(prodigy_neuron_hub_run_forever(hub) == PRODIGY_RESULT_EOF, "lost stream without a listener did not end the loop");
+    expect_true(prodigy_neuron_hub_reattach(hub) == PRODIGY_RESULT_ARGUMENT, "reattach without a listener accepted");
+    prodigy_neuron_hub_destroy(hub);
+    expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "reattach close failed");
+    expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "reattach socketpair failed");
+  }
+
+  snprintf(fd_text, sizeof(fd_text), "%d", listener);
+  expect_true(setenv("PRODIGY_NEURON_LISTENER_FD", fd_text, 1) == 0, "reattach setenv failed");
+  hub = create_parameters_hub(&state, sockets[0], &callbacks);
+  expect_true(unsetenv("PRODIGY_NEURON_LISTENER_FD") == 0, "reattach unsetenv failed");
+  expect_true(hub != NULL, "reattach hub creation failed");
+  expect_true(prodigy_neuron_hub_listener_fd(hub) == listener, "hub did not adopt the neuron listener");
+
+  expect_true(prodigy_neuron_hub_signal_ready(hub) == PRODIGY_RESULT_OK, "reattach signal_ready failed");
+  read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_HEALTHY, PRODIGY_RESIZE_ADOPTION_DECLARATION_VERSION, 1);
+  expect_true(prodigy_neuron_hub_signal_runtime_ready(hub) == PRODIGY_RESULT_OK, "reattach signal_runtime_ready failed");
+  read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, 0, 0);
+
+  /* The Neuron restarts: its old stream closes and the new Neuron connects
+   * to the listener, then sends ping, stop, ping and closes. */
+  expect_true(close(sockets[1]) == 0, "reattach close peer failed");
+  sockets[1] = -1;
+  neuron = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(neuron >= 0, "reattach neuron socket failed");
+  expect_true(connect(neuron, (const struct sockaddr *)&address, sizeof(address)) == 0, "reattach connect failed");
+  append_empty_frame(&frames, PRODIGY_CONTAINER_TOPIC_PING);
+  append_empty_frame(&frames, PRODIGY_CONTAINER_TOPIC_STOP);
+  append_empty_frame(&frames, PRODIGY_CONTAINER_TOPIC_PING);
+  write_all(neuron, frames.bytes, frames.size);
+  expect_true(shutdown(neuron, SHUT_WR) == 0, "reattach neuron shutdown failed");
+
+  expect_true(prodigy_neuron_hub_run_forever(hub) == PRODIGY_RESULT_OK, "run_forever did not re-attach and read to the end");
+  expect_true(state.shutdown_count == 1, "re-attached stop missing");
+  expect_true(prodigy_neuron_hub_fd(hub) != sockets[0], "hub kept the lost stream");
+  read_and_expect_topic(neuron, PRODIGY_CONTAINER_TOPIC_HEALTHY, PRODIGY_RESIZE_ADOPTION_DECLARATION_VERSION, 1);
+  read_and_expect_topic(neuron, PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, 0, 0);
+  read_and_expect_topic(neuron, PRODIGY_CONTAINER_TOPIC_PING, 0, 0);
+  read_and_expect_topic(neuron, PRODIGY_CONTAINER_TOPIC_PING, 0, 0);
+
+  prodigy_neuron_hub_destroy(hub);
+  {
+    uint8_t byte = 0;
+    expect_true(read(neuron, &byte, 1) == 0, "destroy did not close the accepted stream");
+  }
+  expect_true(fcntl(listener, F_GETFD) >= 0, "destroy closed the neuron listener");
+  expect_true(close(neuron) == 0 && close(sockets[0]) == 0 && close(listener) == 0, "reattach cleanup failed");
+  expect_true(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0, "reattach pipe cleanup failed");
+  expect_true(unlink(address.sun_path) == 0 && rmdir(directory) == 0, "reattach path cleanup failed");
 }
 
 /* none, ping, pong and stop ignore payload bytes; an empty credentialsRefresh
@@ -2433,6 +2538,7 @@ int main(void)
   test_collection_limits();
   test_application_name_rule();
   test_malformed_fixtures();
+  test_reattach();
   test_control_payload_tolerance();
   test_utf8_reasons();
   test_frame_size_limit();
