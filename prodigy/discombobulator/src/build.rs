@@ -30,7 +30,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -39,8 +39,8 @@ use tempfile::TempDir;
 use walkdir::WalkDir;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-const STEP_CACHE_VERSION: &str = "discombobulator-step-cache-v1";
-const ARTIFACT_CACHE_VERSION: &str = "discombobulator-artifact-cache-v4";
+const STEP_CACHE_VERSION: &str = "discombobulator-step-cache-v2";
+const ARTIFACT_CACHE_VERSION: &str = "discombobulator-artifact-cache-v5";
 const METALOR_RUNTIME_DIR_NAME: &str = ".metalor-runtime";
 const SESSION_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 const LOCK_EXCLUSIVE: i32 = 2;
@@ -3478,6 +3478,7 @@ fn compute_artifact_cache_key(root: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(ARTIFACT_CACHE_VERSION.as_bytes());
     hasher.update((fs::metadata(root)?.permissions().mode() & 0o7777).to_le_bytes());
+    let mut linked = BTreeMap::<(u64, u64), String>::new();
     for entry in entries {
         let relative = entry.path().strip_prefix(root)?;
         let relative = path_to_unix(relative);
@@ -3486,6 +3487,44 @@ fn compute_artifact_cache_key(root: &Path) -> Result<String> {
         hasher.update(relative.as_bytes());
         hasher.update(b"\nmode\n");
         hasher.update((metadata.permissions().mode() & 0o7777).to_le_bytes());
+        // The blob carries owner, extended attributes and hardlinks too, so
+        // trees that differ only in those must not share a cached blob.
+        hasher.update(b"\nowner\n");
+        hasher.update(metadata.uid().to_le_bytes());
+        hasher.update(metadata.gid().to_le_bytes());
+        let path_c = path_cstring(entry.path())?;
+        let names = read_xattr_buffer(entry.path(), |buffer, size| unsafe {
+            llistxattr(path_c.as_ptr(), buffer.cast(), size)
+        })?;
+        let mut names = names
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .collect::<Vec<_>>();
+        names.sort();
+        for name in names {
+            let name_c = std::ffi::CString::new(name)?;
+            let value = read_xattr_buffer(entry.path(), |buffer, size| unsafe {
+                lgetxattr(path_c.as_ptr(), name_c.as_ptr(), buffer.cast(), size)
+            })?;
+            hasher.update(b"\nxattr\n");
+            hasher.update(name);
+            hasher.update((value.len() as u64).to_le_bytes());
+            hasher.update(&value);
+        }
+        if !metadata.is_dir() && metadata.nlink() > 1 {
+            let identity = (metadata.dev(), metadata.ino());
+            if let Some(first) = linked.get(&identity) {
+                hasher.update(b"\nhardlink\n");
+                hasher.update(first.as_bytes());
+                continue;
+            }
+            linked.insert(identity, relative.clone());
+        }
+
+        if metadata.file_type().is_fifo() {
+            hasher.update(b"\ntype\nfifo\n");
+            continue;
+        }
 
         if metadata.file_type().is_symlink() {
             hasher.update(b"\ntype\nsymlink\n");
@@ -4778,48 +4817,150 @@ fn copy_context_entry(
     Ok(())
 }
 
+// Copies one workspace entry with what RUN may have set on it: owner, mode
+// (including set-id bits) and extended attributes such as file capabilities.
+// A FIFO is recreated, never opened; sockets and device nodes are rejected.
 fn copy_internal_entry(source: &Path, destination: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(source)?;
-    if metadata.file_type().is_symlink() {
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
         let target = fs::read_link(source)?;
         remove_existing_path(destination)?;
         symlink(target, destination)?;
-        return Ok(());
+        std::os::unix::fs::lchown(destination, Some(metadata.uid()), Some(metadata.gid()))?;
+        return copy_xattrs(source, destination);
+    }
+
+    if file_type.is_socket() || file_type.is_block_device() || file_type.is_char_device() {
+        bail!(
+            "workspace copy rejects sockets and device nodes: {}",
+            source.display()
+        );
     }
 
     if metadata.is_dir() {
         fs::create_dir_all(destination)?;
-        fs::set_permissions(
-            destination,
-            fs::Permissions::from_mode(metadata.permissions().mode()),
-        )?;
-        return Ok(());
+    } else {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        remove_existing_path(destination)?;
+        if file_type.is_fifo() {
+            make_fifo(destination)?;
+        } else {
+            fs::copy(source, destination)?;
+        }
     }
-
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    remove_existing_path(destination)?;
-    fs::copy(source, destination)?;
+    // chown clears set-id bits and security.capability, so it goes first.
+    std::os::unix::fs::lchown(destination, Some(metadata.uid()), Some(metadata.gid()))?;
     fs::set_permissions(
         destination,
         fs::Permissions::from_mode(metadata.permissions().mode()),
     )?;
-    Ok(())
+    copy_xattrs(source, destination)
 }
 
+// Preserves hardlinks within the copied tree in addition to what
+// copy_internal_entry preserves per entry.
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination)?;
+    let mut linked = BTreeMap::<(u64, u64), PathBuf>::new();
     for entry in WalkDir::new(source).follow_links(false).min_depth(1) {
         let entry = entry?;
         let relative = entry.path().strip_prefix(source)?;
         let target = destination.join(relative);
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !metadata.is_dir() && metadata.nlink() > 1 {
+            let identity = (metadata.dev(), metadata.ino());
+            if let Some(first) = linked.get(&identity) {
+                remove_existing_path(&target)?;
+                fs::hard_link(first, &target)?;
+                continue;
+            }
+            linked.insert(identity, target.clone());
+        }
         copy_internal_entry(entry.path(), &target)?;
     }
     Ok(())
+}
+
+fn path_cstring(path: &Path) -> Result<std::ffi::CString> {
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("path contains a NUL byte: {}", path.display()))
+}
+
+fn make_fifo(path: &Path) -> Result<()> {
+    let path_c = path_cstring(path)?;
+    if unsafe { mkfifo(path_c.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("failed to create FIFO {}", path.display()));
+    }
+    Ok(())
+}
+
+fn copy_xattrs(source: &Path, destination: &Path) -> Result<()> {
+    let source_c = path_cstring(source)?;
+    let destination_c = path_cstring(destination)?;
+    let names = read_xattr_buffer(source, |buffer, size| unsafe {
+        llistxattr(source_c.as_ptr(), buffer.cast(), size)
+    })?;
+    for name in names.split(|byte| *byte == 0).filter(|name| !name.is_empty()) {
+        let name_c = std::ffi::CString::new(name)?;
+        let value = read_xattr_buffer(source, |buffer, size| unsafe {
+            lgetxattr(source_c.as_ptr(), name_c.as_ptr(), buffer.cast(), size)
+        })?;
+        if unsafe {
+            lsetxattr(
+                destination_c.as_ptr(),
+                name_c.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!(
+                    "failed to copy extended attribute {} to {}",
+                    String::from_utf8_lossy(name),
+                    destination.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+// Calls `read` with a growing buffer until the value fits.  A filesystem
+// without extended attribute support has none to copy.
+fn read_xattr_buffer(
+    path: &Path,
+    read: impl Fn(*mut u8, usize) -> isize,
+) -> Result<Vec<u8>> {
+    let mut buffer = vec![0u8; 256];
+    loop {
+        let size = read(buffer.as_mut_ptr(), buffer.len());
+        if size >= 0 {
+            buffer.truncate(size as usize);
+            return Ok(buffer);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(ERANGE) if buffer.len() < 64 * 1024 * 1024 => {
+                let needed = read(std::ptr::null_mut(), 0);
+                buffer.resize((needed.max(0) as usize).max(buffer.len() * 2), 0);
+            }
+            Some(ENOTSUP) => return Ok(Vec::new()),
+            _ => {
+                return Err(error).with_context(|| {
+                    format!("failed to read extended attributes of {}", path.display())
+                })
+            }
+        }
+    }
 }
 
 fn clear_directory(path: &Path) -> Result<()> {
@@ -5094,8 +5235,27 @@ impl FileTypeExt for std::fs::FileType {
     }
 }
 
+const ERANGE: i32 = 34;
+const ENOTSUP: i32 = 95;
+
 unsafe extern "C" {
     fn flock(fd: i32, operation: i32) -> i32;
+    fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+    fn llistxattr(path: *const std::ffi::c_char, list: *mut std::ffi::c_char, size: usize)
+        -> isize;
+    fn lgetxattr(
+        path: *const std::ffi::c_char,
+        name: *const std::ffi::c_char,
+        value: *mut std::ffi::c_void,
+        size: usize,
+    ) -> isize;
+    fn lsetxattr(
+        path: *const std::ffi::c_char,
+        name: *const std::ffi::c_char,
+        value: *const std::ffi::c_void,
+        size: usize,
+        flags: i32,
+    ) -> i32;
 }
 
 unsafe fn libc_flock(fd: i32, operation: i32) -> i32 {

@@ -6639,3 +6639,146 @@ fn app_build_rejects_launch_targets_the_neuron_would_reject() {
         ghost
     );
 }
+
+const WORKSPACE_METADATA_MUTATOR_SOURCE: &str = r#"
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+int main(void)
+{
+   if (mkdir("/data", 0755) != 0)
+   {
+      return 2;
+   }
+   FILE *file = fopen("/data/owned", "w");
+   if (file == NULL)
+   {
+      return 3;
+   }
+   fputs("owned\n", file);
+   fclose(file);
+   if (chown("/data/owned", 1234, 5678) != 0 || chmod("/data/owned", 04755) != 0)
+   {
+      return 4;
+   }
+   if (setxattr("/data/owned", "user.discombobulator", "kept", 4, 0) != 0)
+   {
+      return 5;
+   }
+   if (link("/data/owned", "/data/owned.hard") != 0 || mkfifo("/data/pipe", 0640) != 0)
+   {
+      return 6;
+   }
+   return 0;
+}
+"#;
+
+unsafe extern "C" {
+    fn lgetxattr(
+        path: *const std::ffi::c_char,
+        name: *const std::ffi::c_char,
+        value: *mut std::ffi::c_void,
+        size: usize,
+    ) -> isize;
+}
+
+fn read_user_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    let name = std::ffi::CString::new(name).unwrap();
+    let mut value = vec![0u8; 256];
+    let size = unsafe {
+        lgetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+        )
+    };
+    if size < 0 {
+        return None;
+    }
+    value.truncate(size as usize);
+    Some(value)
+}
+
+fn assert_workspace_metadata_preserved(blob: &Path) {
+    let mounted = MountedBlob::receive(blob);
+    let data = mounted.artifact_root().join("data");
+    let owned = fs::symlink_metadata(data.join("owned")).unwrap();
+    assert_eq!((owned.uid(), owned.gid()), (1234, 5678));
+    assert_eq!(owned.permissions().mode() & 0o7777, 0o4755);
+    assert_eq!(
+        read_user_xattr(&data.join("owned"), "user.discombobulator").as_deref(),
+        Some(&b"kept"[..])
+    );
+    let hard = fs::symlink_metadata(data.join("owned.hard")).unwrap();
+    assert_eq!(hard.ino(), owned.ino());
+    let pipe = fs::symlink_metadata(data.join("pipe")).unwrap();
+    assert!(std::os::unix::fs::FileTypeExt::is_fifo(&pipe.file_type()));
+    assert_eq!(pipe.permissions().mode() & 0o777, 0o640);
+}
+
+#[test]
+fn workspace_copies_preserve_run_metadata_through_the_step_cache() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let arch = current_build_architecture();
+    let rootfs_context = project.join("rootfs");
+    fs::create_dir_all(&rootfs_context).unwrap();
+    fs::write(rootfs_context.join("marker.txt"), "marker\n").unwrap();
+    let mut recipe = format!("FROM scratch for {arch}\n");
+    recipe.push_str(&stage_tool_in_rootfs_context(
+        project,
+        &rootfs_context,
+        "mutator",
+        WORKSPACE_METADATA_MUTATOR_SOURCE,
+    ));
+    recipe.push_str("RUN [\"/tool/mutator\"]\n");
+    let cold_file = project.join("Cold.DiscombobuFile");
+    fs::write(&cold_file, &recipe).unwrap();
+    // The second recipe restores the RUN step from the step cache before its
+    // extra COPY.
+    let restored_file = project.join("Restored.DiscombobuFile");
+    fs::write(
+        &restored_file,
+        format!("{recipe}COPY {{root}} ./marker.txt /marker.txt\n"),
+    )
+    .unwrap();
+
+    let binary = env!("CARGO_BIN_EXE_discombobulator");
+    let context = format!("root={}", rootfs_context.display());
+    for (file, blob) in [
+        (&cold_file, project.join("cold.blob.zst")),
+        (&restored_file, project.join("restored.blob.zst")),
+    ] {
+        // A FIFO left by RUN used to block the workspace copy forever.
+        let build = Command::new("timeout")
+            .arg("300")
+            .arg(binary)
+            .current_dir(project)
+            .args([
+                "build",
+                "--file",
+                file.to_str().unwrap(),
+                "--context",
+                &context,
+                "--output",
+                blob.to_str().unwrap(),
+                "--kind",
+                "base",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}: {:?} {}",
+            file.display(),
+            build.status,
+            String::from_utf8_lossy(&build.stderr)
+        );
+        assert_workspace_metadata_preserved(&blob);
+    }
+}
