@@ -996,6 +996,163 @@ static void testSSHReadiness(TestSuite& suite)
   }
 }
 
+// ---------------------------------------------------------------- Rollback of reported machines
+
+class SSHVultr : public VultrBrainIaaS {
+protected:
+
+  ProdigyHostTask<bool> machineAcceptsSSH(CoroutineStack *, const Machine&, uint32_t) override
+  {
+    co_return true;
+  }
+};
+
+struct ScriptedReply {
+  long statusCode = 200;
+  String body = {};
+};
+
+// Answers every outstanding request through responder(request), completing
+// delays whenever no request is pending.
+template <typename Responder>
+static void serve(ScriptedHttp& http, ScriptedDelay& delay, Responder responder, uint32_t maximumSteps = 500)
+{
+  for (uint32_t step = 0; step < maximumSteps; ++step)
+  {
+    if (!http.pending.empty())
+    {
+      const MultiCurlClient::Request& request = http.requests[http.pending[0].ticket.identifier - 1];
+      ScriptedReply reply = responder(request);
+      http.complete(MultiCurlClient::Status::success, reply.statusCode, reply.body);
+      continue;
+    }
+    if (!delay.complete()) return;
+  }
+}
+
+static void testRollbackKeepsReportedMachines(TestSuite& suite)
+{
+  // AWS: i-a is reported provisioned, then EC2 reclaims i-b. Compensation
+  // terminates only i-b and still settles the purchase.
+  {
+    SSHScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAwsLaunch(provider, delay);
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, "us-east-1"_ctv, machines, failure);
+    scriptAwsLaunchPreamble(provider);
+
+    CountingProgressSink sink = {};
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &sink};
+    call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
+      const String token = attempts.front().requestIdentity;
+      String launch = {};
+      launch.append("<RunInstancesResponse><instancesSet>"_ctv);
+      launch.append(awsLaunchInstance("i-a", token, "pending"));
+      launch.append(awsLaunchInstance("i-b", token, "pending"));
+      launch.append("</instancesSet></RunInstancesResponse>"_ctv);
+      provider.script("RunInstances", launch);
+      String running = awsLaunchInstance("i-a", token, "running");
+      String addressed = {};
+      addressed.assign(running.substr(0, running.size() - 7, Copy::yes));
+      addressed.append("<privateIpAddress>10.0.0.5</privateIpAddress><ipAddress>192.0.2.10</ipAddress></item>"_ctv);
+      String first = addressed;
+      first.append(awsLaunchInstance("i-b", token, "pending"));
+      provider.script("DescribeInstances", awsLaunchInventory(first));
+      String second = addressed;
+      second.append(awsLaunchInstance("i-b", token, "terminated"));
+      provider.script("DescribeInstances", awsLaunchInventory(second));
+      provider.script("TerminateInstances", "<TerminateInstancesResponse><instancesSet><item><instanceId>i-b</instanceId></item></instancesSet></TerminateInstancesResponse>"_ctv);
+      provider.script("DescribeInstances", awsLaunchInventory(awsLaunchInstance("i-b", token, "terminated")));
+      receipt(true);
+    }, [] { return true; });
+
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.vmImageURI = "ami-123"_ctv;
+    config.providerMachineType = "t3.micro"_ctv;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 2, false, machines, failure);
+    for (uint32_t step = 0; step < 100 && stack.hasSuspendedCoroutines(); ++step)
+    {
+      if (!delay.complete()) break;
+    }
+    bool terminatedReported = false;
+    for (const String& body : provider.bodies)
+      if (stringContains(body, "Action=TerminateInstances") && stringContains(body, "=i-a")) terminatedReported = true;
+    suite.expect(sink.provisioned.size() == 1 && sink.provisioned[0] == "i-a"_ctv &&
+                     provider.count("TerminateInstances") == 1 && terminatedReported == false,
+                 "aws_rollback_keeps_machine_reported_provisioned");
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false && call.settled(),
+                 "aws_rollback_with_reported_machine_settles_once_rest_terminated");
+    for (Machine *machine : machines) delete machine;
+    stack.reset();
+  }
+
+  // Vultr: bm-1 is reported provisioned, then bm-2 fails readiness. The
+  // rollback deletes bm-2 only.
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    SSHVultr provider = {};
+    configureVultr(provider, http, &delay);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    CountingProgressSink sink = {};
+    call.progress.configureSink(&sink);
+    uint32_t creates = 0;
+    Vector<String> deleted = {};
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 2, false, machines, failure);
+    serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+      if (request.method == MultiCurlClient::Method::post && stringContains(request.url, "/bare-metals"))
+      {
+        creates += 1;
+        String body = {};
+        body.snprintf<"{\"bare_metal\":{\"id\":\"bm-{itoa}\"}}"_ctv>(creates);
+        return {202, body};
+      }
+      if (request.method == MultiCurlClient::Method::delete_)
+      {
+        deleted.push_back(request.url);
+        return {204, {}};
+      }
+      if (stringContains(request.url, "/vpcs?")) return {200, String(vultrScopedVPCPage)};
+      if (stringContains(request.url, "/bare-metals?"))
+        return {200, R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":"","prev":""}}})json"_ctv};
+      if (stringContains(request.url, "/instances?"))
+        return {200, R"json({"instances":[],"meta":{"total":0,"links":{"next":"","prev":""}}})json"_ctv};
+      if (stringContains(request.url, "/bare-metals/bm-1"))
+        return {200, R"json({"bare_metal":{"id":"bm-1","status":"active","region":"ewr","plan":"vbm-4c-32gb","main_ip":"192.0.2.11","internal_ip":"10.214.32.5","default_gateway":"10.214.32.1","tags":["prodigy","prodigy-cluster-0x1234"]}})json"_ctv};
+      if (stringContains(request.url, "/bare-metals/bm-2")) return {200, "not json"_ctv};
+      std::fprintf(stderr, "unscripted vultr request %s\n", String(request.url).c_str());
+      return {404, {}};
+    });
+    bool deletedReported = false, deletedFailed = false;
+    for (const String& url : deleted)
+    {
+      if (stringContains(url, "/bm-1")) deletedReported = true;
+      if (stringContains(url, "/bm-2")) deletedFailed = true;
+    }
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
+                     sink.provisioned.size() == 1 && sink.provisioned[0] == "bm-1"_ctv,
+                 "vultr_rollback_fixture_reports_first_machine");
+    suite.expect(deletedReported == false && deletedFailed,
+                 "vultr_rollback_keeps_machine_reported_provisioned");
+    call.progress.configureSink(nullptr);
+    stack.reset();
+  }
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -1008,6 +1165,7 @@ int main(void)
   testGcpClusterScoping(suite);
   testAwsPurchaseWait(suite);
   testSSHReadiness(suite);
+  testRollbackKeepsReportedMachines(suite);
   std::fprintf(stdout, "SUMMARY: failed=%d\n", suite.failed);
   return suite.failed == 0 ? 0 : 1;
 }

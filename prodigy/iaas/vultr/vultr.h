@@ -3039,8 +3039,12 @@ public:
 
     if (error.empty() == false)
     {
+      // A ready machine was already reported provisioned: the Brain journals
+      // and bootstraps it, so the rollback must never delete it.
+      bytell_hash_set<String> reportedIDs;
       for (Machine *machine : readyMachines)
       {
+        reportedIDs.insert(machine->cloudID);
         delete machine;
       }
       readyMachines.clear();
@@ -3056,7 +3060,7 @@ public:
       Vector<String> labels;
       for (const PendingMachineProvisioning& pending : pendingMachines)
       {
-        if (claims[pending.createdID] != 1) continue;
+        if (claims[pending.createdID] != 1 || reportedIDs.contains(pending.createdID)) continue;
         labels.push_back(pending.hostname);
         String destroyURL;
         destroyURL.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(
