@@ -79,6 +79,12 @@ static void prodigyRuntimeTrace(const char *format, Args&&...args)
   basics_log(format, std::forward<Args>(args)...);
 }
 
+// Production (PRODIGY_DEV_MODE not 1) deliberately runs in the host network
+// namespace. Every dev/test start (PRODIGY_DEV_MODE=1, as Mothership's
+// test provider and the dev harnesses do) must prove it is in a namespace
+// other than the host's before any eBPF load, and fails closed when that
+// proof is missing or malformed. Dev mode means exactly PRODIGY_DEV_MODE=1,
+// the same test every other dev-mode switch in Prodigy uses.
 static bool prodigyEnforceDevHostNetnsIsolation(String& failure)
 {
   failure.clear();
@@ -92,7 +98,8 @@ static bool prodigyEnforceDevHostNetnsIsolation(String& failure)
   const char *hostNetnsInodeText = getenv("PRODIGY_HOST_NETNS_INO");
   if (hostNetnsInodeText == nullptr || hostNetnsInodeText[0] == '\0')
   {
-    return true;
+    failure.assign("refusing dev run: PRODIGY_HOST_NETNS_INO is required to prove network namespace isolation"_ctv);
+    return false;
   }
 
   errno = 0;

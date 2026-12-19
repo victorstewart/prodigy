@@ -3227,6 +3227,43 @@ static void testLegacyReplicatedCandidateFencesOrdinarySnapshots(TestSuite& suit
   (void)network.shutdown();
   store.close();
 }
+
+// Non-production starts must prove namespace isolation; production does not.
+static void testDevHostNetnsIsolationFailsClosed(TestSuite& suite)
+{
+  const char *savedDevMode = std::getenv("PRODIGY_DEV_MODE");
+  const char *savedInode = std::getenv("PRODIGY_HOST_NETNS_INO");
+  const std::string devModeText = savedDevMode ? savedDevMode : "";
+  const std::string inodeText = savedInode ? savedInode : "";
+  String failure;
+
+  ::unsetenv("PRODIGY_DEV_MODE");
+  ::unsetenv("PRODIGY_HOST_NETNS_INO");
+  suite.expect(prodigyEnforceDevHostNetnsIsolation(failure), "netns_guard_production_runs_in_host_namespace");
+
+  ::setenv("PRODIGY_DEV_MODE", "1", 1);
+  suite.expect(!prodigyEnforceDevHostNetnsIsolation(failure) && failure.size() > 0,
+               "netns_guard_dev_without_host_inode_fails_closed");
+  ::setenv("PRODIGY_HOST_NETNS_INO", "", 1);
+  suite.expect(!prodigyEnforceDevHostNetnsIsolation(failure), "netns_guard_dev_with_empty_host_inode_fails_closed");
+  ::setenv("PRODIGY_HOST_NETNS_INO", "not-a-number", 1);
+  suite.expect(!prodigyEnforceDevHostNetnsIsolation(failure), "netns_guard_dev_with_malformed_host_inode_fails_closed");
+  struct stat current = {};
+  if (::stat("/proc/self/ns/net", &current) == 0)
+  {
+    const std::string same = std::to_string(static_cast<unsigned long long>(current.st_ino));
+    ::setenv("PRODIGY_HOST_NETNS_INO", same.c_str(), 1);
+    suite.expect(!prodigyEnforceDevHostNetnsIsolation(failure), "netns_guard_dev_in_host_namespace_fails_closed");
+    const std::string other = std::to_string(static_cast<unsigned long long>(current.st_ino) + 1);
+    ::setenv("PRODIGY_HOST_NETNS_INO", other.c_str(), 1);
+    suite.expect(prodigyEnforceDevHostNetnsIsolation(failure), "netns_guard_dev_in_isolated_namespace_runs");
+  }
+
+  if (savedDevMode) ::setenv("PRODIGY_DEV_MODE", devModeText.c_str(), 1);
+  else ::unsetenv("PRODIGY_DEV_MODE");
+  if (savedInode) ::setenv("PRODIGY_HOST_NETNS_INO", inodeText.c_str(), 1);
+  else ::unsetenv("PRODIGY_HOST_NETNS_INO");
+}
 static void testLargeMetricHistoryUsesImmutableAsyncCapture(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -4766,6 +4803,7 @@ int main(void)
   testVolatileStatelessPlannerReservationRecoveryBarrier(suite);
   testFollowerMetricIngestionTrimsBeforePersistence(suite);
   testLegacyReplicatedCandidateFencesOrdinarySnapshots(suite);
+  testDevHostNetnsIsolationFailsClosed(suite);
   testLargeMetricHistoryUsesImmutableAsyncCapture(suite);
   testMetricCheckpointPersistence(suite);
   testProductionPersistenceAPI(suite);
