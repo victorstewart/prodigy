@@ -35,8 +35,11 @@ typedef struct prodigy_io_uring_reactor_event {
  * before `stop` and the hub has a listener (PRODIGY_NEURON_LISTENER_FD), the
  * reactor accepts the restarted Neuron's connection, replays the latched
  * ready and runtimeReady frames on it and keeps going without an event;
- * after `stop`, or without a listener, the end of the stream is reported as
- * PRODIGY_IO_URING_NEURON_EVENT_CLOSED. */
+ * without a listener the end of the stream is reported as
+ * PRODIGY_IO_URING_NEURON_EVENT_CLOSED. `stop` is reported as
+ * PRODIGY_IO_URING_NEURON_EVENT_SHUTDOWN, the stream's last event: frames
+ * behind it are not read and its end is not reported, while frames queued
+ * before it are still sent by later calls to prodigy_io_uring_reactor_next. */
 typedef struct prodigy_io_uring_reactor prodigy_io_uring_reactor;
 
 typedef struct prodigy_io_uring_neuron_handle {

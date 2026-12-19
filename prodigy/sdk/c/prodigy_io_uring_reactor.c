@@ -55,6 +55,9 @@ typedef struct prodigy_io_uring_neuron_source {
   uint8_t accepting;
   /* The stream ended for good (after stop, or without a listener). */
   uint8_t closed;
+  /* SHUTDOWN was reported: the stream is no longer read and reports nothing
+   * more; what was queued before it is still sent. */
+  uint8_t stopped;
   /* The decoder may still hold complete frames not yet handled. */
   uint8_t frames_pending;
   uint8_t ready_sent;
@@ -651,6 +654,10 @@ static prodigy_result prodigy_io_uring_handle_frame(
 
   if (frame->topic == PRODIGY_CONTAINER_TOPIC_STOP)
   {
+    /* SHUTDOWN is the last Neuron event: frames behind stop are not handled
+     * and the recv is not re-armed. */
+    source->stopped = 1u;
+    source->frames_pending = 0u;
     event->kind = PRODIGY_IO_URING_REACTOR_EVENT_NEURON;
     event->neuron_event = PRODIGY_IO_URING_NEURON_EVENT_SHUTDOWN;
     return PRODIGY_RESULT_OK;
@@ -933,7 +940,7 @@ prodigy_result prodigy_io_uring_reactor_next(
           }
 
           source = reactor->neurons[index];
-          if (generation != source->generation || source->closed)
+          if (generation != source->generation || source->closed || source->stopped)
           {
             break;
           }
