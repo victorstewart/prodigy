@@ -2430,11 +2430,14 @@ class NodeNeuronDispatch extends NeuronHubDispatch
 
    override credentialsRefresh(hub: NeuronHub, delta: CredentialDelta): void
    {
+      // Apply first: the ack tells the Neuron this container now uses the
+      // delta, so it follows the application's callback and is not sent if
+      // that callback throws.
+      this.inner.credentialsRefresh(hub, delta)
       if (this.owner?.autoAckCredentialsRefresh === true)
       {
          hub.acknowledgeCredentialsRefresh()
       }
-      this.inner.credentialsRefresh(hub, delta)
    }
 
    override wormholesRefresh(hub: NeuronHub, payload: Buffer): void

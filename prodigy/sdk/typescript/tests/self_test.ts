@@ -1052,6 +1052,23 @@ async function testAsyncNeuronClosedWrite(dir: string): Promise<void>
    assert.equal(await run.exit, 0)
 }
 
+async function testAsyncNeuronCredentialsAckOrder(dir: string): Promise<void>
+{
+   const run = await startContainerChild(dir, "credentials")
+   assert.deepEqual(await run.lines.next(), { attached: true })
+   const refresh = fixtureBytes("payload.credentials_refresh.full.bin")
+   run.neuron.send(sdk.ContainerTopic.CredentialsRefresh, refresh)
+   const applied = await run.neuron.next()
+   assert.equal(applied.topic, sdk.ContainerTopic.Statistics)
+   assert.deepEqual(sdk.decodeMetricPairs(applied.payload), [{ key: 77n, value: 1n }])
+   assert.deepEqual(await run.neuron.next(), { topic: sdk.ContainerTopic.CredentialsRefresh, payload: Buffer.alloc(0) })
+   run.neuron.send(sdk.ContainerTopic.CredentialsRefresh, refresh)
+   assert.deepEqual(await run.lines.next(), { error: "apply failed" })
+   assert.equal(await run.exit, 0)
+   // The stream ends with no ack for the refresh the application failed to apply.
+   await assert.rejects(run.neuron.next())
+}
+
 async function testAsyncNeuron(): Promise<void>
 {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-async-"))
@@ -1060,6 +1077,7 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronBackpressure(dir)
       await testAsyncNeuronShutdownReset(dir)
       await testAsyncNeuronClosedWrite(dir)
+      await testAsyncNeuronCredentialsAckOrder(dir)
    }
    finally
    {

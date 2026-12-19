@@ -105,6 +105,31 @@ async function main(): Promise<void>
          report({ threw, fileBytes: fs.statSync(file).size })
          return
       }
+      case "credentials":
+      {
+         // The automatic ack follows the application's apply: the marker the
+         // callback publishes must precede it, and a failed apply sends none.
+         let deliveries = 0
+         dispatch.onCredentialsRefresh = (hub) => {
+            deliveries += 1
+            if (deliveries === 2)
+            {
+               throw new Error("apply failed")
+            }
+            hub.publishStatistic({ key: 77n, value: 1n })
+         }
+         reactor.attachNeuron(neuron.withCredentialsRefreshAck())
+         report({ attached: true })
+         try
+         {
+            await reactor.next()
+         }
+         catch (error)
+         {
+            report({ error: error instanceof Error ? error.message : String(error) })
+         }
+         return
+      }
       default:
       {
          throw new Error(`unknown mode ${mode}`)
