@@ -254,12 +254,15 @@ static inline bool prodigyDNSRemoveProviderValue(const ProdigyDNSRecordBinding& 
   return false;
 }
 
-static inline void prodigyDNSAppendGcpRRSet(String& body, const ProdigyDNSRecordBinding& record, const Vector<String>& values)
+// Cloud DNS applies a deletion only when it matches the live rrset exactly,
+// TTL included, so a deletion carries the TTL that was read back and an
+// addition carries the binding's.
+static inline void prodigyDNSAppendGcpRRSet(String& body, const ProdigyDNSRecordBinding& record, uint32_t ttl, const Vector<String>& values)
 {
   body.append("{\"name\":"_ctv);
   prodigyAppendEscapedJSONStringLiteral(body, record.name);
   prodigyDNSAppendJSONKV(body, "type", record.type);
-  body.snprintf_add<",\"ttl\":{itoa},\"rrdatas\":["_ctv>(record.ttl);
+  body.snprintf_add<",\"ttl\":{itoa},\"rrdatas\":["_ctv>(ttl);
   for (uint64_t index = 0; index < values.size(); ++index)
   {
     if (index > 0)
@@ -368,10 +371,14 @@ static inline bool prodigyDNSFindJSONRecord(
   return true;
 }
 
-static inline bool prodigyDNSCollectGcpRecordValues(const String& response, const ProdigyDNSRecordBinding& record, Vector<String>& values, bool& found, String& failure)
+static inline bool prodigyDNSCollectGcpRecordValues(const String& response, const ProdigyDNSRecordBinding& record, Vector<String>& values, bool& found, String& failure, uint32_t *ttl = nullptr)
 {
   values.clear();
   found = false;
+  if (ttl)
+  {
+    *ttl = 0;
+  }
 
   String text = {};
   text.assign(response);
@@ -402,6 +409,16 @@ static inline bool prodigyDNSCollectGcpRecordValues(const String& response, cons
         routableResourceDNSPartEquals(String(rowName), record.name, true) &&
         routableResourceDNSPartEquals(String(rowType), record.type, false))
     {
+      if (ttl)
+      {
+        int64_t rowTTL = 0;
+        if (row["ttl"].get(rowTTL) != simdjson::SUCCESS || rowTTL < 0 || rowTTL > int64_t(UINT32_MAX))
+        {
+          failure.assign("gcp cloud dns rrset ttl missing or invalid"_ctv);
+          return false;
+        }
+        *ttl = uint32_t(rowTTL);
+      }
       found = true;
       values.clear();
       for (simdjson::dom::element item : rrdatas)
@@ -422,7 +439,7 @@ static inline bool prodigyDNSCollectGcpRecordValues(const String& response, cons
   return true;
 }
 
-static inline bool prodigyDNSFindGcpRecord(const String& response, const ProdigyDNSRecordBinding& record, ProdigyDNSRecordPresence& presence, String& failure)
+static inline bool prodigyDNSFindGcpRecord(const String& response, const ProdigyDNSRecordBinding& record, ProdigyDNSRecordPresence& presence, String& failure, uint32_t *liveTTL = nullptr)
 {
   presence = ProdigyDNSRecordPresence::missing;
   String recordValue = {};
@@ -433,7 +450,7 @@ static inline bool prodigyDNSFindGcpRecord(const String& response, const Prodigy
 
   Vector<String> values = {};
   bool found = false;
-  if (prodigyDNSCollectGcpRecordValues(response, record, values, found, failure) == false)
+  if (prodigyDNSCollectGcpRecordValues(response, record, values, found, failure, liveTTL) == false)
   {
     return false;
   }

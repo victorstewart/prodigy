@@ -61,7 +61,8 @@ private:
       co_return false;
     }
     ProdigyDNSRecordPresence presence = {};
-    if (co_await findRecord(coro, record, credential, projectPath, zonePath, presence, failure) == false)
+    uint32_t liveTTL = 0;
+    if (co_await findRecord(coro, record, credential, projectPath, zonePath, presence, liveTTL, failure) == false)
     {
       co_return false;
     }
@@ -97,7 +98,8 @@ private:
     request.body.append("\":[{\"name\":"_ctv);
     prodigyAppendEscapedJSONStringLiteral(request.body, record.name);
     prodigyDNSAppendJSONKV(request.body, "type", record.type);
-    request.body.snprintf_add<",\"ttl\":{itoa},\"rrdatas\":["_ctv>(record.ttl);
+    // A deletion must name the live TTL or Cloud DNS rejects it.
+    request.body.snprintf_add<",\"ttl\":{itoa},\"rrdatas\":["_ctv>(removing ? liveTTL : record.ttl);
     prodigyAppendEscapedJSONStringLiteral(request.body, value);
     request.body.append("]}]}"_ctv);
     String response = {};
@@ -126,7 +128,8 @@ private:
     }
     Vector<String> oldValues = {};
     bool found = false;
-    if (prodigyDNSCollectGcpRecordValues(response, record, oldValues, found, failure) == false)
+    uint32_t oldTTL = 0;
+    if (prodigyDNSCollectGcpRecordValues(response, record, oldValues, found, failure, &oldTTL) == false)
     {
       co_return false;
     }
@@ -150,7 +153,7 @@ private:
       prodigyDNSQuoteTXTValue(value, quoted);
       newValues.push_back(quoted);
     }
-    co_return co_await changeRRSet(coro, record, credential, projectPath, zonePath, found ? &oldValues : nullptr, newValues.size() == 0 ? nullptr : &newValues, failure);
+    co_return co_await changeRRSet(coro, record, credential, projectPath, zonePath, found ? &oldValues : nullptr, oldTTL, newValues.size() == 0 ? nullptr : &newValues, failure);
   }
 
   ProdigyHostTask<bool> changeRRSet(
@@ -160,6 +163,7 @@ private:
       const String& projectPath,
       const String& zonePath,
       const Vector<String> *deletions,
+      uint32_t deletionTTL,
       const Vector<String> *additions,
       String& failure)
   {
@@ -175,7 +179,7 @@ private:
     if (deletions)
     {
       request.body.append("\"deletions\":["_ctv);
-      prodigyDNSAppendGcpRRSet(request.body, record, *deletions);
+      prodigyDNSAppendGcpRRSet(request.body, record, deletionTTL, *deletions);
       request.body.append(']');
     }
     if (additions)
@@ -185,7 +189,7 @@ private:
         request.body.append(',');
       }
       request.body.append("\"additions\":["_ctv);
-      prodigyDNSAppendGcpRRSet(request.body, record, *additions);
+      prodigyDNSAppendGcpRRSet(request.body, record, record.ttl, *additions);
       request.body.append(']');
     }
     request.body.append('}');
@@ -194,14 +198,14 @@ private:
     co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "gcp cloud dns change failed");
   }
 
-  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& projectPath, const String& zonePath, ProdigyDNSRecordPresence& presence, String& failure)
+  ProdigyHostTask<bool> findRecord(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& projectPath, const String& zonePath, ProdigyDNSRecordPresence& presence, uint32_t& liveTTL, String& failure)
   {
     String response = {};
     if (co_await listRecordSets(coro, record, credential, projectPath, zonePath, response, failure) == false)
     {
       co_return false;
     }
-    co_return prodigyDNSFindGcpRecord(response, record, presence, failure);
+    co_return prodigyDNSFindGcpRecord(response, record, presence, failure, &liveTTL);
   }
 
   ProdigyHostTask<bool> listRecordSets(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, const String& projectPath, const String& zonePath, String& response, String& failure)

@@ -197,10 +197,45 @@ static void testRoute53DecodesXMLText(TestSuite& suite)
                 "dns_provider_route53_rejects_unknown_entity");
 }
 
+// Cloud DNS applies a deletion only when it matches the live rrset exactly,
+// TTL included.
+static void testGcpDeletionsUseLiveTTL(TestSuite& suite)
+{
+   ProdigyDNSRecordBinding record = txtRecord("gcp-cloud-dns", "prod-zone");
+   ApiCredential credential = {};
+   credential.material = "token"_ctv;
+   credential.metadata["project"_ctv] = "proj"_ctv;
+   String failure;
+
+   RecordingHTTPProvider<GcpCloudDNSProvider> present = {};
+   present.responses.push_back("{\"rrsets\":[{\"name\":\"_acme-challenge.api.example.com.\",\"type\":\"TXT\",\"ttl\":300,\"rrdatas\":[\"\\\"old-token\\\"\"]}]}"_ctv);
+   present.responses.push_back("{\"id\":\"change-1\"}"_ctv);
+   const bool presented = run(present, Op::presentTXT, record, credential, failure);
+   const String presentBody = present.requests.size() == 2 ? present.requests[1].body : String();
+   suite.expect(presented && contains(presentBody, "\"deletions\":[{\"name\":\"_acme-challenge.api.example.com.\",\"type\":\"TXT\",\"ttl\":300,") &&
+                    contains(presentBody, "\"additions\":[{\"name\":\"_acme-challenge.api.example.com.\",\"type\":\"TXT\",\"ttl\":60,"),
+                "dns_provider_gcp_txt_deletion_names_live_ttl");
+
+   RecordingHTTPProvider<GcpCloudDNSProvider> removeA = {};
+   ProdigyDNSRecordBinding address = record;
+   address.name = "api.example.com."_ctv;
+   address.type = "A"_ctv;
+   address.values.clear();
+   address.values.push_back("203.0.113.10"_ctv);
+   removeA.responses.push_back("{\"rrsets\":[{\"name\":\"api.example.com.\",\"type\":\"A\",\"ttl\":300,\"rrdatas\":[\"203.0.113.10\"]}]}"_ctv);
+   removeA.responses.push_back("{\"id\":\"change-2\"}"_ctv);
+   const bool removed = run(removeA, Op::remove, address, credential, failure);
+   suite.expect(removed && removeA.requests.size() == 2 &&
+                    contains(removeA.requests[1].body, "\"deletions\"") &&
+                    contains(removeA.requests[1].body, "\"ttl\":300,"),
+                "dns_provider_gcp_remove_names_live_ttl");
+}
+
 int main(void)
 {
    TestSuite suite;
    testRoute53DeleteUsesLiveTTL(suite);
    testRoute53DecodesXMLText(suite);
+   testGcpDeletionsUseLiveTTL(suite);
    return suite.failed == 0 ? 0 : 1;
 }
