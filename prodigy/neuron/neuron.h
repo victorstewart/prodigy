@@ -342,7 +342,13 @@ protected:
   uint32_t bgpIPv6ReadinessRetryAttempts = 0;
   uint64_t bgpIPv6ReadinessRetryPendingGeneration = 0;
   bytell_hash_map<uint128_t, std::unique_ptr<StateUploadRestoreOperation>> pendingStateUploadRestores;
-  constexpr static uint32_t maximumPendingStateUploadRestores = 64;
+  // Every retained container with its own network namespace holds one
+  // container fragment (ContainerPlan::fragment), so a machine can hold at
+  // most this many restore candidates. A smaller bound rejected the whole
+  // upload of a fuller machine, and the candidates it had already admitted
+  // stayed owned, so every retry was rejected again.
+  constexpr static uint32_t maximumPendingStateUploadRestores =
+      uint32_t(std::numeric_limits<decltype(ContainerPlan::fragment)>::max()) + 1;
   // An authenticated state upload may arrive while the prior control
   // generation still owns artifact/cgroup cleanup for this UUID. Keep its
   // canonical replay beside the existing pending-launch owner until that

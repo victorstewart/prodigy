@@ -275,11 +275,42 @@ static String retainedBootstrap(uint128_t uuid, uint8_t fragment)
   return serialized;
 }
 
+// A machine can hold one retained container per container fragment. Every
+// one of them must be re-adopted from a single state upload after a Neuron
+// restart; a fixed queue of 64 rejected the whole upload of a fuller machine.
+static void testStateUploadAdoptsEveryRetainedContainer(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "state upload scratch created") == false) return;
+  constexpr uint32_t count = 200;
+  Vector<String> bootstraps = {};
+  bool wrote = true;
+  for (uint32_t index = 0; index < count; ++index)
+  {
+    const uint128_t uuid = uint128_t(0x6201'0000u + index);
+    wrote = wrote && writeRetainedCgroup(scratch.root, uuid, ::getpid());
+    bootstraps.push_back(retainedBootstrap(uuid, uint8_t(index + 1)));
+  }
+  suite.require(wrote, "state upload retained cgroups written");
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.restore = true;
+    neuron.receiveUpload(bootstraps);
+    suite.expect(neuron.commandsRejected() == false, "state upload of 200 retained containers is not rejected");
+    suite.expect(neuron.publishedCount() == count, "state upload re-adopts all 200 retained containers");
+    neuron.forgetContainers();
+  }
+  Ring::shutdownForExec();
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   testContainerLogFifoDoesNotBlock(suite);
+  testStateUploadAdoptsEveryRetainedContainer(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
