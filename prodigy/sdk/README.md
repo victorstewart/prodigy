@@ -25,7 +25,7 @@ boundary](WIRE.md#containerparameters) before choosing an integration path.
 ## Startup compatibility
 
 Build the launcher and every container with the same [wire definitions](./versioning.json).
-This tree uses `WIRE_V3`, protocol 6, fixture corpus 8 and C ABI 12.
+This tree uses `WIRE_V3`, protocol 6, fixture corpus 9 and C ABI 12.
 Public SDKs read `PRDPAR04`. The native full format is `PRDPBF04`.
 Replace older binaries together. Earlier startup records are rejected.
 
