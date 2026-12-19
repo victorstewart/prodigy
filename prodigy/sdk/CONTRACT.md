@@ -31,7 +31,7 @@ Before processing live control frames, runtimes should seed local state from sta
 
 Every wire `string`, including credential material such as `key_pem` and API `material`, must be valid UTF-8. Every SDK rejects invalid bytes as a malformed payload; none replaces or passes them through.
 
-The Neuron also passes `PRODIGY_NEURON_LISTENER_FD`, the container's listening `AF_UNIX` stream socket. When it is unset or empty, the SDK has no listener and cannot re-attach. When it is set, it must name such a socket; otherwise hub construction fails. See [Neuron Reconnect](#neuron-reconnect).
+The Neuron also passes `PRODIGY_NEURON_LISTENER_FD`, the container's listening `AF_UNIX` stream socket. When it is unset or empty, the SDK has no listener and cannot re-attach. When it is set, it must name such a socket; otherwise hub construction fails. The descriptor belongs to the process, not to a hub: an SDK never closes it and closes only duplicates it made. Node cannot query socket options, so TypeScript checks less: the blocking `NeuronHub` checks only that the value names an open socket (not its family, type or listening state), and `AsyncNeuron` listens on it at construction and fails when that listen fails (a socket that is not listening; Node then closes that descriptor itself) or when the socket has an address (a TCP socket); it does not check the socket type directly. See [Neuron Reconnect](#neuron-reconnect).
 
 ## Inbound Callback Mapping
 
@@ -42,7 +42,7 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
   - note: the Neuron sends it empty; every SDK ignores any payload
 - `stop`
   - callback: `beginShutdown`
-  - note: set local shutdown state before or alongside callback delivery; any payload is ignored. Owned blocking loops keep reading until EOF; a reactor may end its event stream at `stop`. Neither re-attaches after `stop`
+  - note: set local shutdown state before or alongside callback delivery; any payload is ignored. `stop` ends serving: an owned blocking loop returns success once it has handled `stop`, without waiting for EOF, and a reactor reports its shutdown event as its last Neuron event and stops reading the stream. Neither re-attaches after `stop`. A caller driving single reads itself sees EOF and stream errors as its SDK reports them
 - `advertisementPairing`
   - callback: `advertisementPairing`
 - `subscriptionPairing`
@@ -140,9 +140,10 @@ If an SDK offers queueing helpers, queued responses should preserve caller order
 The Neuron reconnects to a live container through `PRODIGY_NEURON_LISTENER_FD` after it restarts or loses the control stream. The startup `neuron_fd` is one end of a socketpair and is never reused. Every SDK follows the native hub ([`../neuron.hub.h`](../neuron.hub.h)):
 
 - `signalReady` and `signalRuntimeReady`, and their reactor equivalents, latch their state before sending, so a frame that could not be written is still replayed.
-- Connection loss is EOF, or a reset, broken-pipe or not-connected error on a read or write. After `stop`, or without a listener, loss ends the owned loop as before.
+- Connection loss is EOF, or a reset, broken-pipe or not-connected error on a read or write. Without a listener, loss ends the owned loop with the same result it had before re-attach existed: C `PRODIGY_RESULT_EOF` or the I/O error, Rust `Ok(())` at a clean EOF or the error, Go `io.EOF` or the error, Python `EOFError` or the `OSError`, TypeScript a thrown error; a reactor reports its closed event at a clean EOF and an error otherwise. Loss after `stop` cannot reach an owned loop, which has already returned.
 - Otherwise the SDK closes the old stream, discards buffered partial inbound bytes, accepts one connection on the listener and makes it the current stream. It then writes, in order, the ready frames if ready is latched (`healthy` with the resize adoption declaration, then the latest answer to the pending resize, if any) and an empty `runtimeReady` if runtime-ready is latched, and resumes reading.
 - Outbound bytes not yet written to the lost stream are dropped; the replay above restores the Neuron's view of readiness and the pending resize answer.
+- A frame the application or the hub produces while no stream is open is kept by the C, C++, Rust, Python and TypeScript reactors and written to the next Neuron after the replay, as the native hub keeps it in its write buffer; `healthy` and `runtimeReady` are not written twice, since the replay carries them. The blocking hubs, and the Go reactor, which sends through its hub, have no queue: a frame sent while no stream is open is never delivered (the Go hub drops it without an error; the others report the write error).
 - Blocking SDKs also expose an explicit re-attach operation for callers that drive single reads themselves: C `prodigy_neuron_hub_reattach`, Rust `NeuronHub::reattach`, Go `NeuronHub.Reattach`, Python `NeuronHub.reattach`. C++ has no blocking loop: its io_uring reactor accepts and reports `NeuronEvent::reattached`, and `AttachedNeuron::reattach()` is the blocking form. Node has no blocking accept: TypeScript `AsyncNeuron` re-attaches itself, and a caller driving `runOnce` accepts on its own and passes the stream to `adoptNeuronFD`.
 - The new Neuron replays the current pairings as live frames. An activate for a pairing the application already holds, with the same secret, address and port, needs no new connection.
 - The address is part of a pairing's identity. When the Brain re-attests a container's address it sends a revoke for the old address, then an activate for the new one, under the same secret. A pairing table must therefore ignore a revoke whose address differs from the entry it holds for that secret; the C++ and Rust `PairingBook` do this, and return no action for an activate identical to the held entry.

@@ -308,7 +308,7 @@ Inbound semantics for the shared frame handler:
 - `stop`
   - payload: empty (every SDK ignores any payload)
   - meaning: begin shutdown; for a stateless container whose TCP wormholes are being withdrawn behind a successor, also the drain signal, sent after every router has stopped admitting new flows
-  - handler behavior: mark local shutdown state and notify the `beginShutdown`-style callback; owned blocking and reactor loops keep reading until EOF and do not re-attach after `stop`
+  - handler behavior: mark local shutdown state and notify the `beginShutdown`-style callback; an owned blocking loop returns once it has handled `stop`; a reactor reports shutdown as its last Neuron event and stops reading; neither re-attaches after `stop`
   - bound: a stateless container still running 15 seconds after `stop` (or its shorter `sTilKillable`) is killed with every process in its cgroup, so an application that ignores `stop` or leaves `beginShutdown` at its no-op default only delays its own exit to that bound
   - topic `36` (a retired single-application graceful-drain capability and receipt) is reserved and rejected; there is no separate drain topic or opt-in
 - `advertisementPairing`
