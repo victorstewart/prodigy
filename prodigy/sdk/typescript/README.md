@@ -56,6 +56,10 @@ for await (const event of reactor)
 }
 ```
 
+Neuron restarts: the Neuron passes a listening socket as `PRODIGY_NEURON_LISTENER_FD`, and a restarted Neuron (or one that lost the stream) connects to it. `AsyncNeuron` accepts that connection, drops any partial inbound frame, and writes the latched signals first: the ready frames if `ready()` was called (`healthy` with the resize declaration, then the pending resize answer), then `runtimeReady` if `runtimeReady()` was called. Frames written while no stream is open are dropped. `NeuronEvent.Closed` is delivered only when the stream ends and there is no listener; after `stop`, `NeuronEvent.Shutdown` is the last event and the end of the stream is not re-attached. A set but invalid `PRODIGY_NEURON_LISTENER_FD` fails construction. The blocking `NeuronHub.runOnce` cannot accept (Node has no blocking accept): it throws on the lost stream, and a caller that accepts on `hub.listenerFD` itself calls `hub.adoptNeuronFD(fd)` to adopt the new stream and replay the same frames.
+
+`AsyncNeuron` writes every frame through its `net.Socket`, so frames queue whole while the Neuron is not reading. With `withCredentialsRefreshAck()`, the ack is sent after the `credentialsRefresh` callback returns, and not at all if it throws.
+
 Example files:
 
 - `examples/aegis_roundtrip.ts`

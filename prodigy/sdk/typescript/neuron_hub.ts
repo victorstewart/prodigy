@@ -1863,8 +1863,49 @@ export class DefaultDispatch extends NeuronHubDispatch
 {
 }
 
+// The listening socket a restarted Neuron connects to, which the Neuron
+// passes as PRODIGY_NEURON_LISTENER_FD. Unset or empty: none, so a lost
+// Neuron stream cannot be re-attached. Set: it must be a decimal descriptor
+// number naming an open socket (Node cannot query SO_ACCEPTCONN, so the
+// listening state is checked when AsyncNeuron starts accepting); anything
+// else fails closed.
+export function neuronListenerFDFromEnvironment(env: NodeJS.ProcessEnv = process.env): number | null
+{
+   const text = env.PRODIGY_NEURON_LISTENER_FD
+   if (text === undefined || text === "")
+   {
+      return null
+   }
+
+   const fd = /^[0-9]+$/.test(text) ? Number(text) : Number.NaN
+   if (!Number.isSafeInteger(fd) || fd > 0x7FFFFFFF)
+   {
+      throw new ProtocolError(`invalid PRODIGY_NEURON_LISTENER_FD ${text}`)
+   }
+
+   let stat: fs.Stats
+   try
+   {
+      stat = fs.fstatSync(fd)
+   }
+   catch
+   {
+      throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${text} is not open`)
+   }
+   if (!stat.isSocket())
+   {
+      throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${text} is not a socket`)
+   }
+
+   return fd
+}
+
 export interface NeuronHubOptions
 {
+   // The Neuron listener; undefined reads PRODIGY_NEURON_LISTENER_FD from
+   // process.env, null declares there is none.
+   listenerFD?: number | null
+
    // Writes one whole encoded frame to the Neuron stream instead of a
    // blocking fs.writeSync on the fd. An event-loop transport (a net.Socket
    // owns a non-blocking fd) must use this: a synchronous write there can
@@ -1875,9 +1916,15 @@ export interface NeuronHubOptions
 export class NeuronHub
 {
    readonly dispatch: NeuronHubDispatch
-   readonly fd: number
    readonly ownsTransport: boolean
+   readonly listenerFD: number | null
+   private currentFD: number
    private readonly transportWrite: ((frame: Buffer) => void) | null
+   // Latched by signalReady and signalRuntimeReady and replayed, in that
+   // order, on every re-attached Neuron stream.
+   private readyLatched = false
+   private runtimeReadyLatched = false
+   private stopReceivedValue = false
    parameters: ContainerParameters
    // The latest single-holder notice per (role, shard group).
    private readonly singleHolderStates = new Map<string, SingleHolderState>()
@@ -1899,12 +1946,68 @@ export class NeuronHub
    {
       this.dispatch = dispatch
       this.parameters = parameters
-      this.fd = fd ?? parameters.neuronFD
+      this.currentFD = fd ?? parameters.neuronFD
       this.ownsTransport = ownsTransport
       this.transportWrite = options.write ?? null
-      if (this.fd < 0)
+      if (this.currentFD < 0)
       {
          throw new ProtocolError("invalid neuron fd")
+      }
+      this.listenerFD = options.listenerFD === undefined ? neuronListenerFDFromEnvironment() : options.listenerFD
+   }
+
+   // The current Neuron stream descriptor; adoptNeuronFD replaces it.
+   get fd(): number
+   {
+      return this.currentFD
+   }
+
+   // True once a stop frame arrived: a lost stream is then the end, never
+   // re-attached.
+   get stopReceived(): boolean
+   {
+      return this.stopReceivedValue
+   }
+
+   // What a new Neuron connection must hear first: the ready frames if
+   // signalReady was called (healthy, then the pending resize answer), then
+   // runtimeReady if signalRuntimeReady was called.
+   reattachFrames(): MessageFrame[]
+   {
+      const frames = this.readyLatched ? this.readyFrames() : []
+      if (this.runtimeReadyLatched)
+      {
+         frames.push({ topic: ContainerTopic.RuntimeReady, payload: Buffer.alloc(0) })
+      }
+      return frames
+   }
+
+   // Re-attaches a blocking hub to a Neuron stream accepted on listenerFD
+   // after the old one ended: closes the old descriptor if this hub owns its
+   // transport, adopts fd and replays reattachFrames. Node has no blocking
+   // accept, so runOnce reports the lost stream and the caller accepts; an
+   // AsyncNeuron does all of this itself.
+   adoptNeuronFD(fd: number): void
+   {
+      if (fd < 0)
+      {
+         throw new ProtocolError("invalid neuron fd")
+      }
+      if (this.ownsTransport && fd !== this.currentFD)
+      {
+         try
+         {
+            fs.closeSync(this.currentFD)
+         }
+         catch
+         {
+            // Already closed with the lost stream.
+         }
+      }
+      this.currentFD = fd
+      for (const frame of this.reattachFrames())
+      {
+         this.sendFrame(frame)
       }
    }
 
@@ -1914,7 +2017,9 @@ export class NeuronHub
       env: NodeJS.ProcessEnv = process.env,
       fd: number | null = null): NeuronHub
    {
-      return new NeuronHub(dispatch, loadContainerParametersFromEnvOrArgv(argv, env), fd)
+      return new NeuronHub(dispatch, loadContainerParametersFromEnvOrArgv(argv, env), fd, true, {
+         listenerFD: neuronListenerFDFromEnvironment(env),
+      })
    }
 
    static forEventLoop(
@@ -1948,7 +2053,9 @@ export class NeuronHub
       env: NodeJS.ProcessEnv = process.env,
       fd: number | null = null): NeuronHub
    {
-      return NeuronHub.borrowedTransport(dispatch, loadContainerParametersFromEnvOrArgv(argv, env), fd)
+      return new NeuronHub(dispatch, loadContainerParametersFromEnvOrArgv(argv, env), fd, false, {
+         listenerFD: neuronListenerFDFromEnvironment(env),
+      })
    }
 
    close(): void
@@ -2012,6 +2119,7 @@ export class NeuronHub
 
    signalReady(): void
    {
+      this.readyLatched = true
       for (const frame of this.readyFrames())
       {
          this.sendFrame(frame)
@@ -2020,6 +2128,7 @@ export class NeuronHub
 
    signalRuntimeReady(): void
    {
+      this.runtimeReadyLatched = true
       this.sendEncoded(buildRuntimeReadyFrame())
    }
 
@@ -2149,6 +2258,7 @@ export class NeuronHub
          }
          case ContainerTopic.Stop:
          {
+            this.stopReceivedValue = true
             this.dispatch.beginShutdown(this)
             break
          }
@@ -2465,22 +2575,35 @@ export class AsyncNeuron
 {
    readonly hub: NeuronHub
    private readonly dispatch: NodeNeuronDispatch
-   private readonly decoder = new FrameDecoder()
-   private readonly socket: net.Socket
-   // False once the socket closed: frames are refused, never written to a
-   // descriptor number the process may have reused.
+   private decoder = new FrameDecoder()
+   // The current Neuron stream. A Neuron that restarts, or that lost the
+   // stream, connects to the listener again and the accepted socket
+   // replaces this one.
+   private socket: net.Socket
+   // False while no Neuron stream is open: frames are refused, never written
+   // to a descriptor number the process may have reused.
    private connected = true
    // Set once Shutdown, Closed or an error has been delivered to the sink.
    private finished = false
+   private sink: ReactorSink<unknown> | null = null
+   private listener: net.Server | null = null
+   // A connection accepted while the current stream was still open; it is
+   // adopted when that stream closes.
+   private pendingSocket: net.Socket | null = null
    shutdownRequested = false
    autoAckCredentialsRefresh = false
 
-   constructor(dispatch: NeuronHubDispatch, parameters: ContainerParameters, fd: number | null = null)
+   constructor(
+      dispatch: NeuronHubDispatch,
+      parameters: ContainerParameters,
+      fd: number | null = null,
+      options: { listenerFD?: number | null } = {})
    {
       this.dispatch = new NodeNeuronDispatch(dispatch)
       // Every frame goes through the socket, which queues whole frames in
       // order while the Neuron is not reading.
       this.hub = new NeuronHub(this.dispatch, parameters, fd, false, {
+         listenerFD: options.listenerFD,
          write: (frame) => { this.write(frame) },
       })
       this.dispatch.owner = this
@@ -2497,7 +2620,9 @@ export class AsyncNeuron
       env: NodeJS.ProcessEnv = process.env,
       fd: number | null = null): AsyncNeuron
    {
-      return new AsyncNeuron(dispatch, loadContainerParametersFromEnvOrArgv(argv, env), fd)
+      return new AsyncNeuron(dispatch, loadContainerParametersFromEnvOrArgv(argv, env), fd, {
+         listenerFD: neuronListenerFDFromEnvironment(env),
+      })
    }
 
    static fromProcess(
@@ -2529,29 +2654,52 @@ export class AsyncNeuron
 
    private write(frame: Buffer): void
    {
-      if (!this.connected || this.socket.destroyed)
+      if (this.connected && !this.socket.destroyed)
       {
-         throw new ProtocolError("neuron stream is closed")
+         this.socket.write(frame)
+         return
       }
 
-      this.socket.write(frame)
+      // Between a lost stream and the re-attached one the frame is dropped:
+      // the new stream starts with the latched ready, resize answer and
+      // runtimeReady frames instead.
+      if (this.reattachable())
+      {
+         return
+      }
+
+      throw new ProtocolError("neuron stream is closed")
    }
 
-   attach<E>(sink: ReactorSink<E>): AsyncNeuronHandle
+   private reattachable(): boolean
    {
-      const finish = (deliver: () => void): void =>
+      return this.hub.listenerFD !== null && !this.finished && !this.shutdownRequested
+   }
+
+   private finish(deliver: () => void): void
+   {
+      if (this.finished)
       {
-         if (!this.finished)
-         {
-            this.finished = true
-            deliver()
-         }
+         return
       }
 
-      this.socket.on("data", (chunk: Buffer) => {
+      this.finished = true
+      // No re-attach after Shutdown, Closed or an error: stop accepting, so
+      // the listener no longer keeps the process alive.
+      this.listener?.close()
+      this.listener = null
+      this.pendingSocket?.destroy()
+      this.pendingSocket = null
+      deliver()
+   }
+
+   private bindSocket(socket: net.Socket): void
+   {
+      const sink = this.sink!
+      socket.on("data", (chunk: Buffer) => {
          // After Shutdown, keep reading to the end of the stream without
          // dispatching, so the stream still drains and reports its end.
-         if (this.finished)
+         if (this.finished || socket !== this.socket)
          {
             return
          }
@@ -2567,13 +2715,13 @@ export class AsyncNeuron
             }
             if (this.shutdownRequested)
             {
-               finish(() => sink.neuron(NeuronEvent.Shutdown))
+               this.finish(() => sink.neuron(NeuronEvent.Shutdown))
             }
          }
          catch (error)
          {
-            finish(() => sink.error(error))
-            this.socket.destroy()
+            this.finish(() => sink.error(error))
+            socket.destroy()
          }
       })
 
@@ -2581,16 +2729,93 @@ export class AsyncNeuron
       // Shutdown (a reset while bytes are unread) must not become an
       // unhandled 'error' event that kills the process.
       let streamError: Error | null = null
-      this.socket.on("error", (error) => {
+      socket.on("error", (error) => {
          streamError ??= error
       })
-      this.socket.once("close", () => {
-         this.connected = false
-         finish(() => {
-            if (streamError !== null) sink.error(streamError)
+      socket.once("close", () => {
+         if (socket === this.socket)
+         {
+            this.streamLost(streamError)
+         }
+      })
+   }
+
+   private streamLost(error: Error | null): void
+   {
+      this.connected = false
+      const sink = this.sink!
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      const lost = error === null || code === "ECONNRESET" || code === "EPIPE" || code === "ENOTCONN"
+      if (!lost || !this.reattachable())
+      {
+         this.finish(() => {
+            if (error !== null) sink.error(error)
             else sink.neuron(NeuronEvent.Closed)
          })
-      })
+         return
+      }
+
+      // Bytes of a frame the old stream cut short must not prefix the new one.
+      this.decoder = new FrameDecoder()
+      const pending = this.pendingSocket
+      this.pendingSocket = null
+      if (pending !== null)
+      {
+         this.adopt(pending)
+      }
+   }
+
+   private accepted(socket: net.Socket): void
+   {
+      // A waiting connection may fail before it is adopted; that is its end,
+      // not an unhandled 'error' event.
+      socket.on("error", () => {})
+      if (this.finished)
+      {
+         socket.destroy()
+         return
+      }
+
+      if (this.connected)
+      {
+         // The Neuron connects again only once it has given up the current
+         // stream; adopt this one when that stream's close arrives.
+         this.pendingSocket?.destroy()
+         this.pendingSocket = socket
+         return
+      }
+
+      this.adopt(socket)
+   }
+
+   private adopt(socket: net.Socket): void
+   {
+      this.socket = socket
+      this.connected = true
+      this.bindSocket(socket)
+      for (const frame of this.hub.reattachFrames())
+      {
+         this.hub.sendFrame(frame)
+      }
+      socket.resume()
+   }
+
+   attach<E>(sink: ReactorSink<E>): AsyncNeuronHandle
+   {
+      this.sink = sink as ReactorSink<unknown>
+      this.bindSocket(this.socket)
+      const listenerFD = this.hub.listenerFD
+      if (listenerFD !== null)
+      {
+         // Accepted sockets stay paused until adopted, so nothing is read
+         // from a stream before it becomes the current one.
+         const listener = net.createServer({ pauseOnConnect: true }, (socket) => this.accepted(socket))
+         listener.on("error", (error) => {
+            this.finish(() => sink.error(error))
+         })
+         listener.listen({ fd: listenerFD })
+         this.listener = listener
+      }
 
       return new AsyncNeuronHandle(this.hub.parameters, this.hub)
    }

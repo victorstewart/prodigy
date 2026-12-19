@@ -46,7 +46,10 @@ async function main(): Promise<void>
 {
    const mode = process.argv[2]
    const dispatch = new Dispatch()
-   const neuron = new sdk.AsyncNeuron(dispatch, fixtureParameters(), NEURON_FD)
+   // The listener, if any, comes from PRODIGY_NEURON_LISTENER_FD like in a container.
+   const neuron = new sdk.AsyncNeuron(dispatch, fixtureParameters(), NEURON_FD, {
+      listenerFD: sdk.neuronListenerFDFromEnvironment(process.env),
+   })
    const reactor = new sdk.Reactor<string>()
 
    switch (mode)
@@ -137,6 +140,18 @@ async function main(): Promise<void>
          await handle.runtimeReady()
          await handle.runtimeReady()
          await handle.ready()
+         report({ signalled: true })
+         report({ event: await nextNeuronEvent(reactor) })
+         return
+      }
+      case "reattach":
+      {
+         // The Neuron restarts: the stream ends and a new Neuron connects to
+         // the listener. The container must stay attached and replay its
+         // ready and runtimeReady signals; Shutdown ends it.
+         const handle = reactor.attachNeuron(neuron.withResizeAdoption(45))
+         await handle.ready()
+         await handle.runtimeReady()
          report({ signalled: true })
          report({ event: await nextNeuronEvent(reactor) })
          return

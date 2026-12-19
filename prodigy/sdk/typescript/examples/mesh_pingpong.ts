@@ -378,6 +378,10 @@ async function main(): Promise<void>
    {
       if (event.neuron !== undefined)
       {
+         // A Neuron restart is not Closed: AsyncNeuron accepts the restarted
+         // Neuron on PRODIGY_NEURON_LISTENER_FD and replays ready and
+         // runtimeReady itself. Closed means the stream ended with no way
+         // back (no listener, or after stop).
          if (event.neuron === NeuronEvent.Shutdown || event.neuron === NeuronEvent.Closed)
          {
             await mesh.close()

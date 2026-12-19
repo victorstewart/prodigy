@@ -1081,6 +1081,77 @@ async function testAsyncNeuronRuntimeReady(dir: string): Promise<void>
    await assert.rejects(run.neuron.next())
 }
 
+async function testAsyncNeuronReattach(dir: string): Promise<void>
+{
+   const listenerPath = path.join(dir, "neuron.listener.sock")
+   const listener = await listenUnix(listenerPath)
+   const run = await startContainerChild(dir, "reattach", listener)
+   // Closing a Node unix server unlinks the path it bound: move the bound
+   // socket aside first, so the child's inherited listener stays reachable.
+   const reachablePath = `${listenerPath}.reachable`
+   fs.renameSync(listenerPath, reachablePath)
+   listener.close()
+
+   assert.deepEqual(await run.lines.next(), { signalled: true })
+   const declared = fixtureBytes("payload.healthy.declared.bin")
+   assert.deepEqual(await run.neuron.next(), { topic: sdk.ContainerTopic.Healthy, payload: declared })
+   assert.deepEqual(await run.neuron.next(), { topic: sdk.ContainerTopic.RuntimeReady, payload: Buffer.alloc(0) })
+
+   // The old Neuron dies mid-frame: half a ping, then the end of its stream.
+   const ping = sdk.buildMessageFrame(sdk.ContainerTopic.Ping)
+   run.neuron.socket.end(ping.subarray(0, 5))
+   await new Promise((resolve) => setTimeout(resolve, 100))
+
+   const restarted = new NeuronEnd(await connectUnix(reachablePath))
+   assert.deepEqual(await restarted.next(), { topic: sdk.ContainerTopic.Healthy, payload: declared })
+   assert.deepEqual(await restarted.next(), { topic: sdk.ContainerTopic.RuntimeReady, payload: Buffer.alloc(0) })
+   restarted.send(sdk.ContainerTopic.Ping)
+   assert.deepEqual(await restarted.next(), { topic: sdk.ContainerTopic.Ping, payload: Buffer.alloc(0) })
+
+   // After stop, the end of the stream ends the container: no re-attach.
+   restarted.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   restarted.socket.end()
+   assert.equal(await run.exit, 0)
+   await assert.rejects(connectUnix(reachablePath))
+}
+
+function testNeuronListenerDiscovery(dir: string, parameters: sdk.ContainerParameters): Promise<void>
+{
+   assert.equal(sdk.neuronListenerFDFromEnvironment({}), null)
+   assert.equal(sdk.neuronListenerFDFromEnvironment({ PRODIGY_NEURON_LISTENER_FD: "" }), null)
+   for (const text of ["abc", "-1", "3x", "99999999999"])
+   {
+      assert.throws(() => sdk.neuronListenerFDFromEnvironment({ PRODIGY_NEURON_LISTENER_FD: text }), sdk.ProtocolError, text)
+   }
+   const file = fs.openSync(path.join(dir, "not-a-socket"), "w")
+   assert.throws(() => sdk.neuronListenerFDFromEnvironment({ PRODIGY_NEURON_LISTENER_FD: String(file) }), sdk.ProtocolError)
+   fs.closeSync(file)
+   assert.throws(() => sdk.neuronListenerFDFromEnvironment({ PRODIGY_NEURON_LISTENER_FD: String(file) }), sdk.ProtocolError)
+
+   return listenUnix(path.join(dir, "discovery.sock")).then((server) => {
+      const fd = handleFD(server)
+      assert.equal(sdk.neuronListenerFDFromEnvironment({ PRODIGY_NEURON_LISTENER_FD: String(fd) }), fd)
+      server.close()
+
+      // A blocking hub latches ready and runtimeReady and replays both, in
+      // order, on the stream it adopts after the old one ended.
+      const first = path.join(dir, "first-stream")
+      const second = path.join(dir, "second-stream")
+      const hub = new sdk.NeuronHub(new sdk.DefaultDispatch(), parameters, fs.openSync(first, "w"), true, { listenerFD: null })
+      assert.equal(hub.listenerFD, null)
+      assert.deepEqual(hub.reattachFrames(), [])
+      hub.signalRuntimeReady()
+      hub.signalReady()
+      hub.adoptNeuronFD(fs.openSync(second, "w"))
+      assert.deepEqual(writtenFrames(second).map((frame) => frame.topic), [sdk.ContainerTopic.Healthy, sdk.ContainerTopic.RuntimeReady])
+      assert.equal(hub.stopReceived, false)
+      hub.handleFrame({ topic: sdk.ContainerTopic.Stop, payload: Buffer.alloc(0) })
+      assert.equal(hub.stopReceived, true)
+      hub.close()
+   })
+}
+
 async function testAsyncNeuron(): Promise<void>
 {
    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "prodigy-sdk-async-"))
@@ -1091,6 +1162,8 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronClosedWrite(dir)
       await testAsyncNeuronCredentialsAckOrder(dir)
       await testAsyncNeuronRuntimeReady(dir)
+      await testNeuronListenerDiscovery(dir, sdk.decodeContainerParameters(fixtureBytes("startup.container_parameters.full.bin")))
+      await testAsyncNeuronReattach(dir)
    }
    finally
    {
