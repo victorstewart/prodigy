@@ -58,6 +58,7 @@ typedef struct prodigy_io_uring_neuron_source {
   /* The decoder may still hold complete frames not yet handled. */
   uint8_t frames_pending;
   uint8_t ready_sent;
+  uint8_t runtime_ready_sent;
   uint8_t read_buffer[4096];
 } prodigy_io_uring_neuron_source;
 
@@ -459,6 +460,28 @@ static prodigy_result prodigy_io_uring_queue_ready(
   memset(&frame, 0, sizeof(frame));
   /* The ready frame, then the latest answer to a pending resize. */
   result = prodigy_neuron_hub_build_ready_frames(source->hub, &frame);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+  return prodigy_io_uring_queue_send_bytes(reactor, neuron_index, &frame, 0u);
+}
+
+static prodigy_result prodigy_io_uring_queue_runtime_ready(
+    prodigy_io_uring_reactor *reactor,
+    size_t neuron_index)
+{
+  prodigy_io_uring_neuron_source *source = reactor->neurons[neuron_index];
+  prodigy_bytes frame;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  prodigy_neuron_hub_latch_runtime_ready(source->hub);
+  if (source->accepting)
+  {
+    return PRODIGY_RESULT_OK;
+  }
+  memset(&frame, 0, sizeof(frame));
+  result = prodigy_build_runtime_ready_frame(&frame);
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
@@ -1162,5 +1185,31 @@ prodigy_result prodigy_io_uring_neuron_ready(
 
   source->ready_sent = 1u;
   handle->ready_sent = 1u;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_io_uring_neuron_runtime_ready(
+    prodigy_io_uring_neuron_handle *handle)
+{
+  prodigy_io_uring_neuron_source *source = prodigy_io_uring_handle_source(handle);
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (source == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  if (source->runtime_ready_sent)
+  {
+    return PRODIGY_RESULT_OK;
+  }
+
+  result = prodigy_io_uring_queue_runtime_ready(handle->reactor, handle->index);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  source->runtime_ready_sent = 1u;
   return PRODIGY_RESULT_OK;
 }

@@ -8,12 +8,16 @@ Rebuild the application and library together for C ABI 12. Pairing bodies use ve
 - pairings by name and role: each `prodigy_pairing` names the peer application
   (`peer_application_name`), the paired service's role
   (`prodigy_service_role`: clients, siblings, cousins, seeding, sharding) and
-  its shard groups, then the port, secret and address; key a pairing by
-  `(peer_application_name, role, service_shard_group)`, or by `secret` for one
-  pairing, with `prodigy_pairing_peer_is` for the common check
+  its shard groups, then the port, secret and address; key pairing tables by
+  `secret`, which identifies one pairing; `(peer_application_name, role,
+  service_shard_group)` selects the pairings to one peer service (several
+  members of a shard group share it), with `prodigy_pairing_peer_is` for the
+  common check
 - the container's own identity at startup: `application_name`, `own_roles`,
   `shard_group`, `shard_groups` and `own_services`
-- outbound ACK, ready (with the resize adoption declaration), resize answer (`prodigy_neuron_hub_adopt_resource_delta`, `_reject_`, `_defer_`), and statistics helpers
+- outbound ACK, runtimeReady (`prodigy_neuron_hub_signal_runtime_ready`: the Brain pairs the container only after it), ready (with the resize adoption declaration), resize answer (`prodigy_neuron_hub_adopt_resource_delta`, `_reject_`, `_defer_`), and statistics helpers
+- re-attach after a Neuron restart: the hub reads the listening socket named by `PRODIGY_NEURON_LISTENER_FD` (creation fails if it is set to anything else); `prodigy_neuron_hub_run_forever` and the io_uring reactor accept the restarted Neuron's connection and replay the latched ready (with the latest resize answer) and runtimeReady frames, as the native hub does; a caller driving `prodigy_neuron_hub_run_once` itself calls `prodigy_neuron_hub_reattach`. `stop` calls `begin_shutdown` but does not end `run_forever`: it reads until the stream ends
+- strict decoding: wire strings that are not UTF-8 are `PRODIGY_RESULT_PROTOCOL`; payload bytes on none/ping/pong/stop are ignored; an empty `credentialsRefresh` is an ACK echo and never reaches the `credentials_refresh` callback
 - portable paired-service Aegis helpers for pairing hash, TFO bytes, and frame encrypt/decrypt
 
 Start here:
@@ -21,7 +25,7 @@ Start here:
 1. [`examples/aegis_roundtrip.c`](./examples/aegis_roundtrip.c)
    Small standalone paired-service example using `prodigy_aegis_session`, deterministic TFO bytes, and one encrypt/decrypt cycle.
 2. [`examples/mesh_pingpong.c`](./examples/mesh_pingpong.c)
-   Current control-plane reference example that loads startup state, reacts to live pairings (dialling only the advertiser's `clients` service, matched by name and role), counts `resourceDelta` requests (it declares no resize adoption, so the Neuron applies each grant itself), ACKs `credentialsRefresh`, and only signals ready after the IPv6 mesh exchange succeeds. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
+   Current control-plane reference example on `prodigy_io_uring_reactor.h` that loads startup state, sends runtimeReady (the advertiser after it starts listening, the subscriber before it waits for a pairing), reacts to live pairings (dialling only the advertiser's `clients` service, matched by name and role), counts `resourceDelta` requests (it declares no resize adoption, so the Neuron applies each grant itself), ACKs `credentialsRefresh`, and only signals ready after the IPv6 mesh exchange succeeds. This example expects Prodigy runtime startup state or a deployment-plan-driven bring-up.
 
 Installed-package boundary:
 

@@ -179,8 +179,8 @@ static void *run_reactor(void *argument)
 }
 
 /* Thousands of replies through a tiny socket buffer arrive whole and in
- * order; a restarted Neuron is accepted on the listener and hears ready
- * again; after stop the end of the stream is CLOSED. */
+ * order; a restarted Neuron is accepted on the listener and hears ready and
+ * runtimeReady again; after stop the end of the stream is CLOSED. */
 static void test_neuron_stream(void)
 {
   enum { ping_count = 4000 };
@@ -218,10 +218,13 @@ static void test_neuron_stream(void)
   state.reactor = prodigy_io_uring_reactor_create();
   expect_true(state.reactor != NULL, "reactor creation failed");
   expect_true(prodigy_io_uring_reactor_attach_neuron(state.reactor, hub, 0u, &handle) == PRODIGY_RESULT_OK, "attach failed");
+  expect_true(prodigy_io_uring_neuron_runtime_ready(&handle) == PRODIGY_RESULT_OK, "runtime ready failed");
   expect_true(prodigy_io_uring_neuron_ready(&handle) == PRODIGY_RESULT_OK, "ready failed");
+  expect_true(prodigy_io_uring_neuron_runtime_ready(&handle) == PRODIGY_RESULT_OK, "repeated runtime ready failed");
   expect_true(pthread_create(&thread, NULL, run_reactor, &state) == 0, "reactor thread failed");
 
-  expect_frame(sockets[1], PRODIGY_CONTAINER_TOPIC_HEALTHY, "ready not sent");
+  expect_frame(sockets[1], PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, "runtimeReady not sent");
+  expect_frame(sockets[1], PRODIGY_CONTAINER_TOPIC_HEALTHY, "ready not sent after runtimeReady");
 
   for (index = 0; index < ping_count; index += 1u)
   {
@@ -242,6 +245,7 @@ static void test_neuron_stream(void)
   neuron = socket(AF_UNIX, SOCK_STREAM, 0);
   expect_true(neuron >= 0 && connect(neuron, (const struct sockaddr *)&address, sizeof(address)) == 0, "reconnect failed");
   expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_HEALTHY, "ready not replayed on the new Neuron");
+  expect_frame(neuron, PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, "runtimeReady not replayed on the new Neuron");
 
   append_frame(&stream, PRODIGY_CONTAINER_TOPIC_PING);
   append_frame(&stream, PRODIGY_CONTAINER_TOPIC_STOP);

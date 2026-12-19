@@ -34,7 +34,7 @@ typedef struct prodigy_io_uring_reactor_event {
  * whole and in order, one send in flight per stream. When the stream ends
  * before `stop` and the hub has a listener (PRODIGY_NEURON_LISTENER_FD), the
  * reactor accepts the restarted Neuron's connection, replays the latched
- * ready frames on it and keeps going without an event;
+ * ready and runtimeReady frames on it and keeps going without an event;
  * after `stop`, or without a listener, the end of the stream is reported as
  * PRODIGY_IO_URING_NEURON_EVENT_CLOSED. */
 typedef struct prodigy_io_uring_reactor prodigy_io_uring_reactor;
@@ -76,6 +76,13 @@ prodigy_result prodigy_io_uring_reactor_next(
 /* Queues the ready frame (healthy with the resize declaration, then the
  * latest resize answer). Once per handle; latched in the hub. */
 prodigy_result prodigy_io_uring_neuron_ready(
+    prodigy_io_uring_neuron_handle *handle);
+
+/* Queues an empty runtimeReady frame: the Brain pairs this container only
+ * after it. Call when the process can handle live pairings: an advertiser
+ * once it listens, a subscriber before it waits for its first pairing. Once
+ * per handle; latched in the hub. */
+prodigy_result prodigy_io_uring_neuron_runtime_ready(
     prodigy_io_uring_neuron_handle *handle);
 
 prodigy_result prodigy_io_uring_parse_ipv6_socket_address(

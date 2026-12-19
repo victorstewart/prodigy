@@ -746,7 +746,20 @@ static int run(int argc, char **argv)
     return 1;
   }
 
-  result = mesh_pingpong_apply_initial_pairings(&state);
+  /* The Brain pairs this container only after runtimeReady: the advertiser
+   * listens first, the subscriber signals before it waits for a pairing. */
+  if (state.role == MESH_PINGPONG_ROLE_ADVERTISER)
+  {
+    result = mesh_pingpong_open_listener(&state);
+  }
+  if (result == PRODIGY_RESULT_OK)
+  {
+    result = prodigy_io_uring_neuron_runtime_ready(&state.neuron);
+  }
+  if (result == PRODIGY_RESULT_OK)
+  {
+    result = mesh_pingpong_apply_initial_pairings(&state);
+  }
   if (result != PRODIGY_RESULT_OK)
   {
     mesh_pingpong_close_fd(&state.listener_fd);
