@@ -14555,7 +14555,15 @@ public:
       return fail(ContainerStartupStep::mount, "pivot_root", pivotErrno);
     }
 
-    umount2("/oldroot", MNT_DETACH);
+    // A failed detach would leave the host's root reachable at /oldroot
+    // inside the container: never start the workload past it.
+    if (umount2("/oldroot", MNT_DETACH) != 0)
+    {
+      const int detachErrno = errno;
+      basics_log("mountRootFS detach /oldroot failed uuid=%llu errno=%d(%s)\n",
+                 (unsigned long long)container->plan.uuid, detachErrno, strerror(detachErrno));
+      return fail(ContainerStartupStep::mount, "oldroot detach", detachErrno);
+    }
     rmdir("/oldroot");
 
     return true;
