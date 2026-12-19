@@ -99,6 +99,19 @@ static inline bool azureParseJSONDocument(const String& json, simdjson::dom::par
   return azureParseJSONDocument(json, parser, doc, failure, ""_ctv);
 }
 
+// ARM resource IDs compare case-insensitively.
+static inline String azureVMKey(const String& cloudID)
+{
+  String key = {};
+  (void)key.reserve(cloudID.size());
+  for (uint64_t index = 0; index < cloudID.size(); ++index)
+  {
+    const uint8_t c = cloudID[index];
+    key.append(char((c >= 'A' && c <= 'Z') ? c + 32 : c));
+  }
+  return key;
+}
+
 static inline bool azureParseVMListDocument(const String& json, simdjson::dom::parser& parser, simdjson::dom::element& doc, String *failure = nullptr)
 {
   return azureParseJSONDocument(json, parser, doc, failure, "azure vm list json parse failed"_ctv);
@@ -805,6 +818,11 @@ private:
   // Spot VM IDs from the last complete listing, and evictions already reported.
   bytell_hash_set<String> observedSpotVMs;
   bytell_hash_set<String> reportedSpotEvictions;
+  // The cluster identity observedSpotVMs was listed under.
+  String observedSpotScope;
+  // VMs this provider deleted itself (lowercased IDs): their disappearance
+  // is not an eviction.
+  bytell_hash_set<String> selfDeletedVMs;
   String subnetID;
   String networkSecurityGroupID;
   String bootstrapSSHUser;
@@ -3498,6 +3516,9 @@ public:
         {
           String url = {};
           url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}?api-version=2025-04-01"_ctv>(subscriptionID, resourceGroup, submission.vmName);
+          String vmID = {};
+          vmID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}"_ctv>(subscriptionID, resourceGroup, submission.vmName);
+          selfDeletedVMs.insert(azureVMKey(vmID));
           String response = {};
           String destroyFailure = {};
           (void)co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, destroyFailure);
@@ -3938,6 +3959,14 @@ public:
     {
       co_return;
     }
+    if (observedSpotScope != clusterMembershipValue)
+    {
+      // A baseline listed under another cluster identity (or none) holds
+      // other clusters' VMs: their absence now says nothing about evictions.
+      observedSpotVMs.clear();
+      reportedSpotEvictions.clear();
+      observedSpotScope = clusterMembershipValue;
+    }
 
     Vector<String> pages = {};
     if (co_await listResourceGroupVMPages(coro, pages, failure) == false)
@@ -3978,7 +4007,7 @@ public:
 
     for (const String& cloudID : deleting)
     {
-      if (reportedSpotEvictions.contains(cloudID) == false)
+      if (reportedSpotEvictions.contains(cloudID) == false && selfDeletedVMs.contains(azureVMKey(cloudID)) == false)
       {
         reportedSpotEvictions.insert(cloudID);
         decommissionedIDs.push_back(cloudID);
@@ -3986,11 +4015,20 @@ public:
     }
     for (const String& cloudID : observedSpotVMs)
     {
-      if (present.contains(cloudID) == false && reportedSpotEvictions.contains(cloudID) == false)
+      if (present.contains(cloudID) == false && reportedSpotEvictions.contains(cloudID) == false &&
+          selfDeletedVMs.contains(azureVMKey(cloudID)) == false)
       {
         decommissionedIDs.push_back(cloudID);
       }
     }
+    // A self-deleted VM is forgotten once it has left the listing.
+    bytell_hash_set<String> stillDeleting = {};
+    for (const String& cloudID : present)
+    {
+      String key = azureVMKey(cloudID);
+      if (selfDeletedVMs.contains(key)) stillDeleting.insert(std::move(key));
+    }
+    selfDeletedVMs = std::move(stillDeleting);
     // Forget reported IDs once they leave the listing so the set stays bounded.
     bytell_hash_set<String> stillReported = {};
     for (const String& cloudID : reportedSpotEvictions)
@@ -4028,6 +4066,7 @@ public:
     String url = {};
     url.snprintf<"https://management.azure.com{}?api-version=2025-04-01"_ctv>(cloudID);
     String response;
+    selfDeletedVMs.insert(azureVMKey(cloudID));
     (void)co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, failure);
   }
 

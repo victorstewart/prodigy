@@ -1535,6 +1535,51 @@ static void testAzureSpotTerminations(TestSuite& suite)
   Vector<String> second = {};
   provider.checkForSpotTerminations(&stack, second);
   suite.expect(reportsOnly(second, "/virtualMachines/vm-a"), "azure_spot_check_reports_vanished_spot_vm_once");
+
+  // A Spot VM the Brain destroyed itself is not an eviction, while it is
+  // being deleted or after it is gone.
+  {
+    ScriptedAzure self = {};
+    configureAzure(self);
+    self.configureClusterIdentity(0x1234);
+    self.script(azurePage({azureSpotVM("vm-a", "0x1234", "Spot", "Succeeded")}));
+    self.script(azureSpotVM("vm-a", "0x1234", "Spot", "Succeeded"));
+    self.script({}, 202);
+    self.script(azurePage({azureSpotVM("vm-a", "0x1234", "Spot", "Deleting")}));
+    self.script(azurePage({}));
+    CoroutineStack selfStack = {};
+    Vector<String> baseline = {};
+    self.checkForSpotTerminations(&selfStack, baseline);
+    String failure = {};
+    self.destroyMachine(&selfStack, "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-a"_ctv, failure);
+    Vector<String> deleting = {};
+    self.checkForSpotTerminations(&selfStack, deleting);
+    Vector<String> gone = {};
+    self.checkForSpotTerminations(&selfStack, gone);
+    suite.expect(failure.empty() && self.count(MultiCurlClient::Method::delete_) == 1 && baseline.empty() &&
+                     deleting.empty() && gone.empty(),
+                 "azure_spot_check_ignores_vm_this_brain_destroyed");
+  }
+
+  // A baseline taken before the cluster identity was set holds every
+  // cluster's Spot VMs. Their absence from the first scoped listing is not
+  // an eviction.
+  {
+    ScriptedAzure scoped = {};
+    configureAzure(scoped);
+    scoped.script(azurePage({azureSpotVM("vm-own", "0x1234", "Spot", "Succeeded"),
+                             azureSpotVM("vm-peer", "0x9999", "Spot", "Succeeded")}));
+    scoped.script(azurePage({azureSpotVM("vm-own", "0x1234", "Spot", "Succeeded"),
+                             azureSpotVM("vm-peer", "0x9999", "Spot", "Succeeded")}));
+    CoroutineStack scopedStack = {};
+    Vector<String> unscoped = {};
+    scoped.checkForSpotTerminations(&scopedStack, unscoped);
+    scoped.configureClusterIdentity(0x1234);
+    Vector<String> firstScoped = {};
+    scoped.checkForSpotTerminations(&scopedStack, firstScoped);
+    suite.expect(unscoped.empty() && firstScoped.empty(),
+                 "azure_spot_check_does_not_report_peer_vms_after_identity_is_set");
+  }
 }
 
 int main(void)
