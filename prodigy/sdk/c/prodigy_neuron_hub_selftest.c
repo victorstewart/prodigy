@@ -6,6 +6,7 @@
 
 #include "prodigy_neuron_hub.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdio.h>
@@ -1191,8 +1192,8 @@ static void append_empty_frame(test_buffer *buffer, uint16_t topic)
 
 /* A restarted Neuron connects to the listener named by
  * PRODIGY_NEURON_LISTENER_FD. run_forever must accept it, replay ready and
- * runtimeReady on it, and keep reading until the end of the stream, past
- * `stop`. */
+ * runtimeReady on it, and keep reading until `stop`, where it returns OK
+ * without waiting for the end of the stream. */
 static void test_reattach(void)
 {
   callback_state state;
@@ -1242,6 +1243,22 @@ static void test_reattach(void)
     prodigy_neuron_hub_destroy(hub);
     expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "reattach close failed");
     expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "reattach socketpair failed");
+
+    /* Without a listener, `stop` ends run_forever with OK while the stream
+     * is still open, as at base. */
+    hub = create_parameters_hub(&state, sockets[0], &callbacks);
+    expect_true(hub != NULL, "stop hub creation failed");
+    frames.size = 0;
+    append_empty_frame(&frames, PRODIGY_CONTAINER_TOPIC_STOP);
+    write_all(sockets[1], frames.bytes, frames.size);
+    frames.size = 0;
+    state.shutdown_count = 0;
+    expect_true(prodigy_neuron_hub_run_forever(hub) == PRODIGY_RESULT_OK, "run_forever did not return at stop without a listener");
+    expect_true(state.shutdown_count == 1, "stop without a listener missing");
+    prodigy_neuron_hub_destroy(hub);
+    expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "reattach close failed");
+    expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "reattach socketpair failed");
+    state.shutdown_count = 0;
   }
 
   snprintf(fd_text, sizeof(fd_text), "%d", listener);
@@ -1257,7 +1274,8 @@ static void test_reattach(void)
   read_and_expect_topic(sockets[1], PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, 0, 0);
 
   /* The Neuron restarts: its old stream closes and the new Neuron connects
-   * to the listener, then sends ping, stop, ping and closes. */
+   * to the listener, then sends ping, stop, ping and keeps the stream
+   * open: run_forever returns at stop and leaves the last ping unread. */
   expect_true(close(sockets[1]) == 0, "reattach close peer failed");
   sockets[1] = -1;
   neuron = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1267,20 +1285,25 @@ static void test_reattach(void)
   append_empty_frame(&frames, PRODIGY_CONTAINER_TOPIC_STOP);
   append_empty_frame(&frames, PRODIGY_CONTAINER_TOPIC_PING);
   write_all(neuron, frames.bytes, frames.size);
-  expect_true(shutdown(neuron, SHUT_WR) == 0, "reattach neuron shutdown failed");
 
-  expect_true(prodigy_neuron_hub_run_forever(hub) == PRODIGY_RESULT_OK, "run_forever did not re-attach and read to the end");
+  expect_true(prodigy_neuron_hub_run_forever(hub) == PRODIGY_RESULT_OK, "run_forever did not re-attach and return at stop");
   expect_true(state.shutdown_count == 1, "re-attached stop missing");
   expect_true(prodigy_neuron_hub_fd(hub) != sockets[0], "hub kept the lost stream");
   read_and_expect_topic(neuron, PRODIGY_CONTAINER_TOPIC_HEALTHY, PRODIGY_RESIZE_ADOPTION_DECLARATION_VERSION, 1);
   read_and_expect_topic(neuron, PRODIGY_CONTAINER_TOPIC_RUNTIME_READY, 0, 0);
   read_and_expect_topic(neuron, PRODIGY_CONTAINER_TOPIC_PING, 0, 0);
-  read_and_expect_topic(neuron, PRODIGY_CONTAINER_TOPIC_PING, 0, 0);
+  {
+    /* Nothing after the first ping's reply: the ping behind stop was never read. */
+    uint8_t byte = 0;
+    expect_true(recv(neuron, &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN, "run_forever read past stop");
+  }
 
   prodigy_neuron_hub_destroy(hub);
   {
+    /* The hub closed with the ping behind stop unread: a reset, or EOF. */
     uint8_t byte = 0;
-    expect_true(read(neuron, &byte, 1) == 0, "destroy did not close the accepted stream");
+    ssize_t received = read(neuron, &byte, 1);
+    expect_true(received == 0 || (received < 0 && errno == ECONNRESET), "destroy did not close the accepted stream");
   }
   expect_true(fcntl(listener, F_GETFD) >= 0, "destroy closed the neuron listener");
   expect_true(close(neuron) == 0 && close(sockets[0]) == 0 && close(listener) == 0, "reattach cleanup failed");

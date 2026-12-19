@@ -673,12 +673,12 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
  * prodigy_neuron_hub_reattach after a lost stream. */
 prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub);
 
-/* Runs until the Neuron stream ends. `stop` calls begin_shutdown but does not
- * end the loop: after `stop`, the end of the stream returns
- * PRODIGY_RESULT_OK. A stream lost before `stop` (end of stream, reset or
- * broken socket) is re-attached with prodigy_neuron_hub_reattach when the
- * process has a listener; without one the loss is returned. Any other error
- * is returned as is. */
+/* Runs until `stop`: once a `stop` frame has been handled (begin_shutdown
+ * called) it returns PRODIGY_RESULT_OK without reading further. A stream lost
+ * before `stop` (end of stream, reset or broken socket) is re-attached with
+ * prodigy_neuron_hub_reattach when the process has a listener; without one
+ * the loss is returned (PRODIGY_RESULT_EOF at the end of the stream). Any
+ * other error is returned as is. */
 prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub);
 
 /* A restarted Neuron reconnects to the container through the listening

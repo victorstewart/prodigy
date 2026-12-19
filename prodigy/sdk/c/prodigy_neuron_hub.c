@@ -3495,25 +3495,18 @@ prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub)
     return PRODIGY_RESULT_ARGUMENT;
   }
 
-  /* Read until the stream ends: `stop` starts shutdown but the Neuron may
-   * still send frames before it closes the stream. A stream lost before
-   * `stop` is re-attached when the process has a listener. */
-  while (1)
+  /* `stop` ends the loop with OK. A stream lost before `stop` is
+   * re-attached when the process has a listener; without one the loss is
+   * returned. */
+  hub->stop_requested = 0;
+  while (hub->stop_requested == 0)
   {
     result = prodigy_neuron_hub_run_once(hub);
     if (result == PRODIGY_RESULT_OK)
     {
       continue;
     }
-    if (hub->connection_lost == 0u)
-    {
-      return result;
-    }
-    if (hub->stop_requested)
-    {
-      return PRODIGY_RESULT_OK;
-    }
-    if (hub->listener_fd < 0)
+    if (hub->connection_lost == 0u || hub->listener_fd < 0)
     {
       return result;
     }
@@ -3523,6 +3516,8 @@ prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub)
       return result;
     }
   }
+
+  return PRODIGY_RESULT_OK;
 }
 
 int prodigy_neuron_hub_listener_fd(const prodigy_neuron_hub *hub)
