@@ -2425,7 +2425,8 @@ pub fn neuron_connection_lost(error: &io::Error) -> bool
 /// The listener `PRODIGY_NEURON_LISTENER_FD` names: a restarted Neuron
 /// connects to it. `None` when the variable is unset or empty (outside
 /// Prodigy); an error, failing closed, when it is set but does not name a
-/// listening unix stream socket.
+/// listening unix stream socket. The listener returned is a close-on-exec
+/// duplicate: the inherited descriptor itself is never closed.
 pub fn neuron_listener_from_environment() -> io::Result<Option<UnixListener>>
 {
    neuron_listener_from_value(env::var_os(NEURON_LISTENER_FD_ENV))
@@ -2458,7 +2459,29 @@ fn neuron_listener_from_value(value: Option<OsString>) -> io::Result<Option<Unix
    {
       return Err(invalid());
    }
-   Ok(Some(unsafe { UnixListener::from_raw_fd(fd) }))
+   // The inherited descriptor is never closed: the hub owns a duplicate, so
+   // dropping it (or a second hub built from the same environment) leaves
+   // the Neuron's listener in place.
+   let duplicate = duplicate_fd_cloexec(fd)?;
+   Ok(Some(UnixListener::from(duplicate)))
+}
+
+fn duplicate_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd>
+{
+   extern "C" {
+      fn fcntl(fd: i32, command: i32, ...) -> i32;
+   }
+   #[cfg(target_os = "linux")]
+   const F_DUPFD_CLOEXEC: i32 = 1030;
+   #[cfg(not(target_os = "linux"))]
+   const F_DUPFD_CLOEXEC: i32 = 67;
+
+   let duplicate = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 0) };
+   if duplicate < 0
+   {
+      return Err(io::Error::last_os_error());
+   }
+   Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
 #[cfg(target_os = "linux")]
@@ -4601,7 +4624,29 @@ mod tests {
       let path = temporary_socket_path("env");
       let fd = UnixListener::bind(&path).unwrap().into_raw_fd();
       let adopted = neuron_listener_from_value(Some(fd.to_string().into())).unwrap().unwrap();
-      assert_eq!(adopted.as_raw_fd(), fd);
+      assert!(listening_unix_stream_socket(adopted.as_raw_fd()));
+      drop(adopted);
+      drop(unsafe { UnixListener::from_raw_fd(fd) });
+      std::fs::remove_file(&path).unwrap();
+   }
+
+   #[test]
+   fn neuron_listener_from_the_environment_never_closes_the_inherited_fd()
+   {
+      use std::os::fd::IntoRawFd;
+
+      // Two hubs built from the same environment value each own a listener;
+      // dropping both must leave the inherited descriptor open and listening.
+      let path = temporary_socket_path("inherited");
+      let fd = UnixListener::bind(&path).unwrap().into_raw_fd();
+      let first = neuron_listener_from_value(Some(fd.to_string().into())).unwrap().unwrap();
+      let second = neuron_listener_from_value(Some(fd.to_string().into())).unwrap().unwrap();
+      assert_ne!(first.as_raw_fd(), fd);
+      assert_ne!(second.as_raw_fd(), fd);
+      drop(first);
+      drop(second);
+      assert!(listening_unix_stream_socket(fd));
+      drop(unsafe { UnixListener::from_raw_fd(fd) });
       std::fs::remove_file(&path).unwrap();
    }
 
