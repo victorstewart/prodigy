@@ -3216,9 +3216,32 @@ static void testLegacyReplicatedCandidateFencesOrdinarySnapshots(TestSuite& suit
     });
     suite.expect(results == 1 && observed == BrainBase::RuntimePersistenceResult::backpressured && !writer->hasPending(),
                  "legacy_ordinary_persist_reports_backpressure_behind_pending_candidate");
+    // A replicated topology held back by the candidate waits for capacity:
+    // its handler acknowledges only a durable receipt and never retries.
+    const ClusterTopology topology = runtimePersistenceTopology(7, 0x7b01);
+    bool topologyReceipt = false, topologyDurable = false;
+    brain.persistAuthoritativeClusterTopologyAsync(topology, [&](bool durable) {
+      topologyReceipt = true;
+      topologyDurable = durable;
+    });
+    suite.expect(!topologyReceipt && !writer->hasPending(),
+                 "legacy_topology_waits_behind_pending_candidate_instead_of_failing");
     brain.pendingReplicatedMasterAuthorityTransition.reset();
     suite.expect(brain.snapshotProjectionAdmission(snapshot) == BrainBase::UpdateSelfPersistenceAdmission::admitted,
                  "legacy_snapshot_admitted_after_candidate_receipt");
+    brain.retryDeferredPersistenceBackpressureContinuations();
+    ring.tickAction = [&] {
+      if (topologyReceipt) { Ring::exit = true; return; }
+      ring.armTick(1);
+    };
+    ring.armTick(1);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
+    Ring::start();
+    ProdigyPersistentBrainSnapshot stored = {};
+    String failure;
+    suite.expect(!ring.timedOut && topologyReceipt && topologyDurable &&
+                     store.loadBrainSnapshot(stored, &failure) && stored.topology == topology,
+                 "legacy_topology_held_behind_candidate_lands_after_receipt");
   }
   writer.reset();
   io->stop();

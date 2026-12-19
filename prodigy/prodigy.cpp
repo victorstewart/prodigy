@@ -2184,6 +2184,14 @@ public:
   void persistAuthoritativeClusterTopologyAsync(ClusterTopology topology,
                                                  PersistenceCompletion completion = {}) override
   {
+    persistAuthoritativeClusterTopologyWaitingForCapacity(std::move(topology), std::move(completion), 0);
+  }
+
+  // firstRefusalMs is when the snapshot projection first held this topology
+  // back (0 before any refusal); see the capacity wait below.
+  void persistAuthoritativeClusterTopologyWaitingForCapacity(ClusterTopology topology,
+                                                             PersistenceCompletion completion, int64_t firstRefusalMs)
+  {
     prodigyNormalizeClusterTopologyPeerAddresses(topology);
     prodigyStripMachineHardwareCapturesFromClusterTopology(topology);
     if (!ProdigyPersistentStateWriter::detach(topology))
@@ -2240,7 +2248,32 @@ public:
     }
 
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot(&topology);
-    if (snapshotProjectionAdmission(snapshot) != UpdateSelfPersistenceAdmission::admitted)
+    const auto projection = snapshotProjectionAdmission(snapshot);
+    if (projection == UpdateSelfPersistenceAdmission::backpressured)
+    {
+      // A pending authority or application-ID candidate holds every other
+      // snapshot until its receipt. That is a wait, not a failure: the
+      // replicated topology handler acknowledges only a durable receipt and
+      // has no retry of its own, so reporting failure here would drop the
+      // update. Retry on the writer's next capacity edge, bounded like every
+      // other persistence capacity wait; the retry rebuilds the snapshot and
+      // repeats the version checks above against the state at that time.
+      auto shared = std::make_shared<std::pair<ClusterTopology, PersistenceCompletion>>(
+          std::move(topology), std::move(completion));
+      const int64_t first = firstRefusalMs ? firstRefusalMs : Time::msSinceBoot();
+      if (waitForPersistenceCapacity(first,
+              [this, first, shared] {
+                persistAuthoritativeClusterTopologyWaitingForCapacity(std::move(shared->first),
+                                                                      std::move(shared->second), first);
+              },
+              [this, shared](int64_t waitedMs) {
+                reportStalledPersistence("authoritative topology", shared->first.version, waitedMs);
+                if (shared->second) shared->second(false);
+              })) return;
+      if (shared->second) shared->second(false);
+      return;
+    }
+    if (projection != UpdateSelfPersistenceAdmission::admitted)
     {
       if (completion) completion(false);
       return;
