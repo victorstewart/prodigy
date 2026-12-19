@@ -1570,10 +1570,8 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::updateBundle:
       {
-        if (cursor == terminal)
-        {
-          return true; // staging acknowledgement
-        }
+        // bundle{4} expectedDigest{4}. The staging acknowledgement travels
+        // Neuron to Brain only; an empty frame here would be read past its end.
         return consumeVariable(cursor, terminal) && consumeVariable(cursor, terminal) && cursor == terminal;
       }
     case NeuronTopic::transitionToNewBundle:

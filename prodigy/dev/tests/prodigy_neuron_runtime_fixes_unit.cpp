@@ -630,6 +630,15 @@ static void testRuntimeBPFJournalRecordsItsBoot(TestSuite& suite)
                "removing the journal removes its boot record");
 }
 
+// Neuron reads bundle{4} and expectedDigest{4} from every updateBundle frame.
+static void testEmptyBundleUpdateIsRefused(TestSuite& suite)
+{
+  uint8_t args[1] = {};
+  suite.expect(ProdigyIngressValidation::validateNeuronPayloadForNeuron(
+                   uint16_t(NeuronTopic::updateBundle), args, args) == false,
+               "an empty updateBundle frame is refused before Neuron reads it");
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -646,6 +655,7 @@ int main()
   testOversizedContainerFrameIsRefused(suite);
   testUnauthenticatedAcceptKeepsBrainStream(suite);
   testRuntimeBPFJournalRecordsItsBoot(suite);
+  testEmptyBundleUpdateIsRefused(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
