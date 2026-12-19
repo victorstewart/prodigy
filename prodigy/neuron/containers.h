@@ -9549,6 +9549,15 @@ public:
       return true;
     }
 
+    // A grant that already exists is planned on the devices it has. Growth
+    // never adds a device, so recomputing the count from the grown size
+    // would name devices it never had and refuse its restart or adoption.
+    if (prodigyBuildExistingContainerStorageDevicePlan(configuredMountPaths, containerName, targetStorageMB,
+            [](const String& backing) { return pathExists(backing); }, devices))
+    {
+      return true;
+    }
+
     dev_t containersDevice = 0;
     bool haveContainersDevice = statDeviceID(ContainerStoreRoot::containers(), containersDevice);
 
@@ -10828,8 +10837,14 @@ public:
         failureReport->assign("replacement storage root already exists or is uncertain"_ctv);
         return false;
       }
+      // The successor takes over the owner's grant on the devices it has:
+      // a grant grown in place keeps its original device count.
+      Vector<String> ownerMountPaths;
+      for (const auto& device : owner->storageLoopDevices) ownerMountPaths.push_back(device.mountPath);
       Vector<ProdigyContainerStorageDevicePlan> devices;
-      if (!collectEligibleStorageDevicePlans(name, target, devices) || devices.size() != owner->storageLoopDevices.size())
+      (void)prodigyBuildExistingContainerStorageDevicePlan(ownerMountPaths, name, target,
+          [](const String&) { return true; }, devices);
+      if (devices.empty() || devices.size() != owner->storageLoopDevices.size())
       {
         failureReport->assign("replacement would change the mounted storage layout"_ctv);
         return false;

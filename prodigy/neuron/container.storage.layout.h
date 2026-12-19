@@ -149,6 +149,35 @@ static inline void prodigyContainerStorageBackingFilePathForMount(const String& 
   path.snprintf<"{}/.prodigy/container-storage/{}.btrfs.loop"_ctv>(mountPath, containerName);
 }
 
+// An existing grant keeps the devices it was created with: a grant created
+// with one device and grown in place stays on that device, so its layout is
+// the backing files it already has, never a fresh count derived from its
+// current size. True when any backing file of this container exists; the
+// plan then names exactly those devices, sized from the grant's backing.
+template <typename Exists>
+static inline bool prodigyBuildExistingContainerStorageDevicePlan(const Vector<String>& mountPaths, const String& containerName,
+                                                                  uint32_t targetStorageMB, Exists&& backingExists,
+                                                                  Vector<ProdigyContainerStorageDevicePlan>& devices)
+{
+  devices.clear();
+  for (const String& mountPath : mountPaths)
+  {
+    ProdigyContainerStorageDevicePlan plan = {};
+    plan.mountPath = mountPath;
+    prodigyContainerStorageBackingFilePathForMount(plan.mountPath, containerName, plan.backingFilePath);
+    if (backingExists(plan.backingFilePath)) devices.push_back(std::move(plan));
+  }
+  if (devices.empty()) return false;
+  Vector<uint64_t> perDeviceMB;
+  if (prodigySplitContainerStorageBacking(targetStorageMB, uint32_t(devices.size()), perDeviceMB) == false)
+  {
+    devices.clear();
+    return true;
+  }
+  for (uint32_t index = 0; index < devices.size(); ++index) devices[index].sizeMB = perDeviceMB[index];
+  return true;
+}
+
 static inline void prodigyBuildContainerStorageDevicePlan(const Vector<String>& mountPaths, const String& containerName, uint32_t targetStorageMB, Vector<ProdigyContainerStorageDevicePlan>& devices)
 {
   devices.clear();

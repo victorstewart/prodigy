@@ -710,6 +710,43 @@ static void testStalledImageReceiverHonoursTimeBound(TestSuite& suite)
   suite.expect(bounded, "a stalled image receiver is stopped within the relay's time bound");
 }
 
+// A grant created on one device and grown in place keeps that one device.
+// Its later restart, adoption or replacement must plan the devices it has,
+// not a fresh device count derived from its grown size.
+static void testGrownStorageKeepsItsDeviceLayout(TestSuite& suite)
+{
+  char first[] = "/dev/shm/prodigy-storage-a-XXXXXX";
+  char second[] = "/dev/shm/prodigy-storage-b-XXXXXX";
+  if (suite.require(::mkdtemp(first) != nullptr && ::mkdtemp(second) != nullptr, "storage mount scratch created") == false) return;
+  std::string mounts = std::string(first) + ":" + second;
+  // Configured storage mounts are read only through a live Neuron.
+  RetainedRestoreNeuron neuron = {};
+  NeuronBase *previousNeuron = std::exchange(thisNeuron, &neuron);
+  ::setenv("PRODIGY_DEV_MODE", "1", 1);
+  ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", mounts.c_str(), 1);
+  const String name = "6711"_ctv;
+  constexpr uint32_t grownStorageMB = 3 * prodigyContainerStorageLoopMinimumDeviceMB;
+  Vector<ProdigyContainerStorageDevicePlan> fresh;
+  suite.require(ContainerManager::collectEligibleStorageDevicePlans(name, grownStorageMB, fresh) && fresh.size() == 2,
+                "a fresh grant of this size is planned on two devices");
+  // The existing grant was created on the first device only.
+  String backing;
+  prodigyContainerStorageBackingFilePathForMount(String(first), name, backing);
+  std::filesystem::create_directories(std::filesystem::path(backing.c_str()).parent_path());
+  std::ofstream(backing.c_str()) << "";
+  Vector<ProdigyContainerStorageDevicePlan> existing;
+  const bool planned = ContainerManager::collectEligibleStorageDevicePlans(name, grownStorageMB, existing);
+  suite.expect(planned && existing.size() == 1 && existing[0].backingFilePath.equals(backing) &&
+                   existing[0].sizeMB == prodigyContainerStorageBackingMB(grownStorageMB),
+               "an existing grant is planned on exactly the devices it has");
+  ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+  ::unsetenv("PRODIGY_DEV_MODE");
+  thisNeuron = previousNeuron;
+  std::error_code error = {};
+  std::filesystem::remove_all(first, error);
+  std::filesystem::remove_all(second, error);
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -721,6 +758,7 @@ int main()
   testCgroupTreeRemovalSparesReplacementTree(suite);
   testZeroStorageResizeReachesCPUAndMemory(suite);
   testStoppingContainerIngressStaysWithdrawn(suite);
+  testGrownStorageKeepsItsDeviceLayout(suite);
   testStartupPairingQueueHoldsEveryHeldPairing(suite);
   testHardwareFailureReportCarriesPayload(suite);
   testOversizedContainerFrameIsRefused(suite);
