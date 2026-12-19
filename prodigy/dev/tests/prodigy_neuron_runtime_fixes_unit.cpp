@@ -33,6 +33,11 @@ public:
   {
     return ContainerManager::readContainerLogAt(rootFD, relativePath, maximumBytes, output, truncated, failure);
   }
+  static bool receiveCappedImageStream(int payload, const String& workspace, uint64_t cap, int store, String *failure,
+                                       int64_t idleMs, int64_t overallMs)
+  {
+    return ContainerManager::receiveCappedImageStream(payload, workspace, cap, store, failure, idleMs, overallMs);
+  }
   static bool copyFailureArtifact(const std::filesystem::path& root, const char *relative,
                                   const std::filesystem::path& destination, String *failure)
   {
@@ -671,6 +676,40 @@ static void testFailureArtifactCopyRefusesDirectoryLink(TestSuite& suite)
                "an absent artifact is skipped");
 }
 
+// The image relay is bounded in time. A receiver that stops reading must not
+// hold a relay write past the idle bound.
+static void testStalledImageReceiverHonoursTimeBound(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "image relay scratch created") == false) return;
+  const std::filesystem::path bin = std::filesystem::path(scratch.root) / "bin";
+  std::filesystem::create_directories(bin);
+  // A decompressor that emits the payload as is, and a receiver that never reads.
+  std::ofstream(bin / "zstd") << "#!/bin/sh\nexec cat\n";
+  std::ofstream(bin / "btrfs") << "#!/bin/sh\nexec sleep 20\n";
+  std::filesystem::permissions(bin / "zstd", std::filesystem::perms::owner_all);
+  std::filesystem::permissions(bin / "btrfs", std::filesystem::perms::owner_all);
+  const std::filesystem::path payloadPath = std::filesystem::path(scratch.root) / "payload";
+  {
+    std::ofstream payload(payloadPath, std::ios::binary);
+    std::string chunk(1 << 20, 'x');
+    for (int index = 0; index < 4; ++index) payload << chunk;
+  }
+  const std::string path = bin.string() + ":/usr/bin:/bin";
+  const bool bounded = runBoundedChild([&] {
+    ::setenv("PATH", path.c_str(), 1);
+    const int payload = ::open(payloadPath.c_str(), O_RDONLY | O_CLOEXEC);
+    const int store = ::open(scratch.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    String workspace = {};
+    workspace.assign(scratch.root.c_str());
+    String failure = {};
+    const bool received = ContainerManagerStorageTestAccess::receiveCappedImageStream(
+        payload, workspace, 64ull << 20, store, &failure, 500, 2'000);
+    return received == false;
+  }, 8'000);
+  suite.expect(bounded, "a stalled image receiver is stopped within the relay's time bound");
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -689,6 +728,7 @@ int main()
   testRuntimeBPFJournalRecordsItsBoot(suite);
   testEmptyBundleUpdateIsRefused(suite);
   testFailureArtifactCopyRefusesDirectoryLink(suite);
+  testStalledImageReceiverHonoursTimeBound(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

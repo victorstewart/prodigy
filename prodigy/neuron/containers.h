@@ -13122,6 +13122,10 @@ public:
                          spawn(decompressor, "zstd", zstdArgs, payload, decompressed[1]);
     close(received[0]);
     close(decompressed[1]);
+    // The relay's own ends must never block: a 1 MiB write to a stalled
+    // receiver would otherwise wait past both time bounds.
+    const bool relayNonBlocking = fcntl(received[1], F_SETFL, fcntl(received[1], F_GETFL) | O_NONBLOCK) == 0 &&
+                                  fcntl(decompressed[0], F_SETFL, fcntl(decompressed[0], F_GETFL) | O_NONBLOCK) == 0;
 
     // A receiver that exits early must surface as EPIPE, never SIGPIPE.
     sigset_t pipeSignal, previousMask;
@@ -13132,6 +13136,7 @@ public:
     int64_t progressed = started;
     uint64_t total = 0;
     const char *problem = spawned ? nullptr : "could not start the image receive pipeline";
+    if (!problem && !relayNonBlocking) problem = "could not make the image relay non-blocking";
     std::vector<uint8_t> buffer(1 << 20);
     size_t pending = 0, offset = 0;
     bool eof = false;
