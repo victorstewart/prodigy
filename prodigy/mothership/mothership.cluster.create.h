@@ -1048,6 +1048,11 @@ public:
   virtual bool bootstrapLocalSeed(const ProdigyPersistentBootState& bootState, const ProdigyPersistentLocalBrainState *initialLocalState = nullptr, String *failure = nullptr) = 0;
   virtual bool createSeedMachine(const MothershipProdigyCluster& cluster, const CreateMachinesInstruction& instruction, ClusterMachine& seedMachine, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) = 0;
   virtual bool destroyCreatedSeedMachine(const MothershipProdigyCluster& cluster, const ClusterMachine& seedMachine, String *failure = nullptr) = 0;
+  // After a failed creation destroyed its seed (and so its Brain), destroys
+  // the machines that Brain bought: the created machines the topology names
+  // and, for a cluster without adopted machines, every machine still tagged
+  // with the cluster's UUID.
+  virtual bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr) = 0;
   virtual bool bootstrapRemoteSeed(const MothershipProdigyCluster& cluster, const ClusterMachine& seedMachine, const AddMachines& request, const ClusterTopology& topology, const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, const ProdigyInitialTransportCredentialProjection *initialTransportProjection = nullptr, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) = 0;
   virtual bool configureSeedCluster(const MothershipProdigyCluster& cluster, const BrainConfig& config, String *failure = nullptr) = 0;
   // Test providers receive canonical follower bootstrap material only after
@@ -1365,12 +1370,35 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
     }
 
     String cleanupFailure = {};
-    if (destroyCreatedSeedOnFailure && !preserveCreatedSeedOnFailure && hooks.destroyCreatedSeedMachine(cluster, seedPlan.seedMachine, &cleanupFailure) == false && cleanupFailure.size() > 0)
+    const bool cleanUpSeed = destroyCreatedSeedOnFailure && !preserveCreatedSeedOnFailure;
+    const bool seedDestroyed = cleanUpSeed && hooks.destroyCreatedSeedMachine(cluster, seedPlan.seedMachine, &cleanupFailure);
+    if (cleanUpSeed && seedDestroyed == false && cleanupFailure.size() > 0)
     {
       if (failure)
       {
         failure->append(" | cleanup failure: "_ctv);
         failure->append(cleanupFailure);
+      }
+    }
+    else if (seedDestroyed && cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+    {
+      // The seed's Brain may already have bought more machines.  With the
+      // seed gone nothing buys more, so destroy what it bought.
+      Vector<ClusterMachine> boughtMachines = {};
+      for (const ClusterMachine& machine : cluster.topology.machines)
+      {
+        if (machine.source != ClusterMachineSource::created || machine.backing != ClusterMachineBacking::cloud ||
+            machine.cloud.cloudID.empty() || machine.cloud.cloudID.equals(seedPlan.seedMachine.cloud.cloudID))
+        {
+          continue;
+        }
+        boughtMachines.push_back(machine);
+      }
+      cleanupFailure.clear();
+      if (hooks.destroyCreatedClusterMachines(cluster, boughtMachines, &cleanupFailure) == false && failure)
+      {
+        failure->append(" | cleanup failure: "_ctv);
+        failure->append(cleanupFailure.empty() ? String("created cluster machine cleanup failed"_ctv) : cleanupFailure);
       }
     }
 

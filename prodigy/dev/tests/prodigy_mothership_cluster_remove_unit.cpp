@@ -96,6 +96,27 @@ public:
   Vector<String> destroyedCreatedCloudIDs = {};
   Vector<String> callOrder = {};
 
+  // Recorded apart from callOrder so the existing orderings stay as written.
+  uint32_t freezeCalls = 0;
+  bool frozeBeforeAnyTeardown = false;
+  bool failFreeze = false;
+  bool hasLiveTopology = false;
+  ClusterTopology liveTopology = {};
+
+  bool freezeClusterProvisioning(const MothershipProdigyCluster& cluster, ClusterTopology& topology, String *failure = nullptr) override
+  {
+    freezeCalls += 1;
+    frozeBeforeAnyTeardown = callOrder.empty();
+    if (failFreeze)
+    {
+      if (failure) failure->assign("brain unreachable"_ctv);
+      return false;
+    }
+    topology = hasLiveTopology ? liveTopology : cluster.topology;
+    if (failure) failure->clear();
+    return true;
+  }
+
   bool removeDNSBindings(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) override
   {
     (void)cluster;
@@ -1161,6 +1182,61 @@ int main(void)
     suite.expect(equalStrings(hooks.stoppedAdoptedSSHAddresses, {"10.0.1.10", "10.0.1.11"}), "remove_remote_mixed_cluster_adopted_targets");
     suite.expect(equalStrings(hooks.destroyedCreatedCloudIDs, {"i-created-1", "i-created-2"}), "remove_remote_mixed_cluster_created_targets");
     suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "adopted", "destroy"}), "remove_remote_mixed_cluster_call_order");
+  }
+
+  // Removal stops Brain provisioning before any teardown and destroys the
+  // machines Brain holds now, including ones bought after the registry's
+  // snapshot.  Every provider's cluster runs the tag sweep owner when it has
+  // no adopted machine, and a Brain that cannot be reached does not block
+  // removal.
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::aws;
+    cluster.clusterUUID = 0x4321;
+    ClusterMachine recorded = makeTopologyMachine("i-recorded"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    recorded.cloud.cloudID = "i-recorded"_ctv;
+    cluster.topology.machines.push_back(recorded);
+
+    FakeRemoveHooks hooks = {};
+    hooks.hasLiveTopology = true;
+    hooks.liveTopology.machines.push_back(recorded);
+    ClusterMachine bought = makeTopologyMachine("i-bought-after-snapshot"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    bought.cloud.cloudID = "i-bought-after-snapshot"_ctv;
+    hooks.liveTopology.machines.push_back(bought);
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) &&
+                     hooks.freezeCalls == 1 && hooks.frozeBeforeAnyTeardown && summary.provisioningFrozen,
+                 "remove_remote_cluster_freezes_provisioning_before_teardown");
+    suite.expect(equalStrings(hooks.destroyedCreatedCloudIDs, {"i-recorded", "i-bought-after-snapshot"}),
+                 "remove_remote_cluster_destroys_machines_bought_after_the_registry_snapshot");
+  }
+
+  for (const MothershipClusterProvider provider : {MothershipClusterProvider::aws, MothershipClusterProvider::gcp, MothershipClusterProvider::azure})
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = provider;
+    cluster.clusterUUID = 0x4322;
+    FakeRemoveHooks hooks = {};
+    hooks.failFreeze = true;
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) &&
+                     summary.provisioningFrozen == false && summary.provisioningFreezeFailure == "brain unreachable"_ctv &&
+                     hooks.destroyCreatedCalls == 1 && hooks.destroyedCreatedCloudIDs.empty(),
+                 "remove_cluster_without_recorded_machines_runs_the_tag_sweep_for_every_provider");
+  }
+
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+    FakeRemoveHooks hooks = {};
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && hooks.freezeCalls == 0,
+                 "remove_test_cluster_needs_no_provisioning_freeze");
   }
 
   {

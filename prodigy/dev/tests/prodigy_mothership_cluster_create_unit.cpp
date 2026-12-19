@@ -369,6 +369,9 @@ public:
   uint32_t addMachinesCalls = 0;
   uint32_t upsertMachineSchemasCalls = 0;
   uint32_t destroyCreatedSeedCalls = 0;
+  uint32_t destroyCreatedClusterMachinesCalls = 0;
+  bool destroyedClusterMachinesAfterSeed = false;
+  Vector<String> destroyedClusterMachineCloudIDs = {};
 
   ProdigyPersistentBootState lastLocalBootState = {};
   ProdigyPersistentLocalBrainState lastInitialLocalState = {};
@@ -478,6 +481,16 @@ public:
     {
       failure->clear();
     }
+    return true;
+  }
+
+  bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr) override
+  {
+    (void)cluster;
+    destroyCreatedClusterMachinesCalls += 1;
+    destroyedClusterMachinesAfterSeed = destroyCreatedSeedCalls > 0;
+    for (const ClusterMachine& machine : machines) destroyedClusterMachineCloudIDs.push_back(machine.cloud.cloudID);
+    if (failure) failure->clear();
     return true;
   }
 
@@ -3045,6 +3058,68 @@ int main(void)
                                                         ClusterCreateCall::upsertMachineSchemas,
                                                         ClusterCreateCall::destroyCreatedSeed}),
                  "create_remote_managed_upsert_failure_call_sequence");
+  }
+
+  // A failed creation must destroy what the seed's Brain bought, not only
+  // the seed: after the seed (and so its Brain) is gone, the created
+  // machines the topology names and the cluster tag sweep.  A seed that
+  // could not be destroyed keeps its Brain, so nothing more is destroyed.
+  for (const bool seedDestroyFails : {false, true})
+  {
+    MothershipProviderCredential credential = {};
+    credential.provider = MothershipClusterProvider::aws;
+    credential.material = "aws-secret"_ctv;
+
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "remote-created-bought-cleanup"_ctv;
+    cluster.clusterUUID = 0x1105;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::aws;
+    cluster.providerScope = "acct/us-east-1"_ctv;
+    cluster.providerCredentialName = "aws-prod"_ctv;
+    cluster.aws.instanceProfileName = "prodigy-controller-profile"_ctv;
+    cluster.controls.push_back(makeUnixControl("/run/prodigy/control.sock"_ctv));
+    appendClusterMachineConfig(cluster, makeMachineConfig("aws-brain-vm"_ctv, MachineConfig::MachineKind::vm, 4, 16'384, 131'072));
+    cluster.nBrains = 1;
+    cluster.bootstrapSshUser = "root"_ctv;
+    cluster.bootstrapSshPrivateKeyPath = prodigyTestBootstrapSeedSSHPrivateKeyPath();
+    cluster.remoteProdigyPath = "/root/prodigy"_ctv;
+    appendMachineSchema(cluster, MothershipProdigyClusterMachineSchema {
+                                     .schema = "aws-brain-vm"_ctv,
+                                     .kind = MachineConfig::MachineKind::vm,
+                                     .lifetime = MachineLifetime::ondemand,
+                                     .providerMachineType = "c7i.large"_ctv,
+                                     .budget = 3});
+
+    FakeClusterCreateHooks hooks;
+    hooks.createdSeedMachine = makeTopologyMachine(
+        "aws-brain-vm"_ctv,
+        "10.5.0.14"_ctv,
+        true,
+        ClusterMachineSource::created,
+        ClusterMachineBacking::cloud,
+        "c7i.large"_ctv);
+    hooks.createdSeedMachine.cloud.cloudID = "i-seed"_ctv;
+    hooks.fetchedTopology.machines.push_back(hooks.createdSeedMachine);
+    hooks.failUpsertMachineSchemas = true;
+    hooks.failDestroyCreatedSeed = seedDestroyFails;
+
+    String failure;
+    const bool ok = mothershipStandUpCluster(cluster, &credential, hooks, nullptr, &failure);
+    if (seedDestroyFails)
+    {
+      suite.expect(!ok && hooks.destroyCreatedSeedCalls == 1 && hooks.destroyCreatedClusterMachinesCalls == 0,
+                   "create_failure_keeps_bought_machines_while_the_seed_brain_survives");
+    }
+    else
+    {
+      suite.expect(!ok && hooks.destroyCreatedSeedCalls == 1 && hooks.destroyCreatedClusterMachinesCalls == 1 &&
+                       hooks.destroyedClusterMachinesAfterSeed &&
+                       // The seed is destroyed on its own; the topology
+                       // names nothing else yet, so the tag sweep does the rest.
+                       hooks.destroyedClusterMachineCloudIDs.empty(),
+                   "create_failure_destroys_what_the_seed_brain_bought_after_the_seed");
+    }
   }
 
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION

@@ -15,6 +15,8 @@ public:
   uint32_t wipedAdoptedMachines = 0;
   uint32_t clearedAdoptedProviderTags = 0;
   uint32_t destroyedCreatedCloudMachines = 0;
+  bool provisioningFrozen = false;
+  String provisioningFreezeFailure = {};
 };
 
 class MothershipClusterRemoveHooks {
@@ -28,6 +30,10 @@ public:
   virtual bool stopAndWipeAdoptedMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
   virtual bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
   virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) = 0;
+  // Stops the cluster's Brain from buying more machines and answers the
+  // topology Brain holds now, which can include machines bought after the
+  // registry's snapshot.
+  virtual bool freezeClusterProvisioning(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String *failure = nullptr) = 0;
 };
 
 // `sync -f` is the portable syncfs front end. Every supplied path is a
@@ -1073,7 +1079,27 @@ static inline void mothershipCollectCreatedCloudClusterRemoveMachines(const Moth
   }
 }
 
-static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& cluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr)
+// Adds the live machines the stored topology does not hold, matched by
+// machine UUID or cloud ID.
+static inline void mothershipMergeLiveClusterRemoveTopology(ClusterTopology& stored, const ClusterTopology& live)
+{
+  for (const ClusterMachine& machine : live.machines)
+  {
+    bool known = false;
+    for (const ClusterMachine& existing : stored.machines)
+    {
+      if ((machine.uuid != 0 && existing.uuid == machine.uuid) ||
+          (machine.cloud.cloudID.size() > 0 && existing.cloud.cloudID.equals(machine.cloud.cloudID)))
+      {
+        known = true;
+        break;
+      }
+    }
+    if (known == false) stored.machines.push_back(machine);
+  }
+}
+
+static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr)
 {
   summary = {};
   if (failure)
@@ -1081,9 +1107,25 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     failure->clear();
   }
 
-  if (mothershipValidateClusterRemovalPaths(cluster, failure) == false)
+  if (mothershipValidateClusterRemovalPaths(storedCluster, failure) == false)
   {
     return false;
+  }
+
+  // A remote cluster's Brain buys machines on its own.  Stop it first and
+  // remove what it holds now, not only the registry's snapshot.  A Brain
+  // Mothership cannot reach cannot be stopped here; removal then proceeds
+  // from the snapshot, wiping and destroying the machines Brain runs on, and
+  // the cluster tag sweep finds what it bought.
+  MothershipProdigyCluster cluster = storedCluster;
+  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+  {
+    ClusterTopology liveTopology = {};
+    if (hooks.freezeClusterProvisioning(storedCluster, liveTopology, &summary.provisioningFreezeFailure))
+    {
+      summary.provisioningFrozen = true;
+      mothershipMergeLiveClusterRemoveTopology(cluster.topology, liveTopology);
+    }
   }
 
   if (completedDNSClusterUUID != nullptr)
@@ -1156,17 +1198,18 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
 
   Vector<ClusterMachine> createdCloudMachines = {};
   mothershipCollectCreatedCloudClusterRemoveMachines(cluster, createdCloudMachines);
-  const bool canSweepVultrCluster =
-      cluster.provider == MothershipClusterProvider::vultr && adoptedMachines.empty();
-  if (createdCloudMachines.empty() && canSweepVultrCluster == false)
+  const bool canSweepCluster = adoptedMachines.empty();
+  if (createdCloudMachines.empty() && canSweepCluster == false)
   {
     return true;
   }
 
-  // A fully Mothership-created Vultr cluster can own scoped resources that
-  // outlive every recorded machine (for example, a VPC created before a
-  // partial provisioning failure).  Invoke its cluster cleanup owner even for
-  // an empty durable machine set.  An adopted machine keeps removal on the
-  // exact-machine path so a shared cluster tag can never authorize deletion.
+  // A fully Mothership-created cluster can own provider machines and scoped
+  // resources that outlive every recorded machine (a machine Brain bought
+  // after the last snapshot, or a Vultr VPC created before a partial
+  // provisioning failure).  Invoke its cluster cleanup owner, which sweeps
+  // the cluster UUID tag for every provider, even for an empty durable
+  // machine set.  An adopted machine keeps removal on the exact-machine path
+  // so a shared cluster tag can never authorize deletion.
   return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, summary.destroyedCreatedCloudMachines, failure);
 }
