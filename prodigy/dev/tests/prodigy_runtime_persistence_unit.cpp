@@ -3228,6 +3228,87 @@ static void testLegacyReplicatedCandidateFencesOrdinarySnapshots(TestSuite& suit
   store.close();
 }
 
+// A Brain renews its own transport certificate before the certificate expires,
+// makes the renewal durable, and only then serves it.
+static void testBrainRenewsTransportCertificateBeforeExpiry(TestSuite& suite)
+{
+  PersistenceRing ring;
+  ScopedPersistentRoot root;
+  ProdigyPersistentStateStore store(root.path);
+  auto io = ProdigyArtifactIO::startOwned();
+  suite.expect(io != nullptr, "transport_renewal_worker_starts");
+  if (!io) return;
+  auto writer = std::make_shared<ProdigyPersistentStateWriter>(store, *io);
+
+  String failure;
+  ProdigyPersistentLocalBrainState local = {};
+  local.uuid = 0xC3A70001ULL;
+  local.transportTLS.generation = 7;
+  Vector<String> addresses;
+  const bool minted =
+      prodigyGenerateTransportRootCertificateEd25519(local.transportTLS.clusterRootCertPem, local.transportTLS.clusterRootKeyPem, &failure) &&
+      prodigyGenerateTransportNodeCertificateEd25519(local.transportTLS.clusterRootCertPem, local.transportTLS.clusterRootKeyPem, local.uuid,
+                                                     addresses, local.transportTLS.localCertPem, local.transportTLS.localKeyPem, &failure);
+  suite.expect(minted, "transport_renewal_fixture_mints_material");
+  if (!minted) return;
+  int64_t notBeforeMs = 0, notAfterMs = 0;
+  suite.expect(prodigyTransportCertificateValidityMs(local.transportTLS.localCertPem, notBeforeMs, notAfterMs),
+               "transport_renewal_reads_certificate_lifetime");
+  const String originalCert = local.transportTLS.localCertPem;
+  persistentLocalBrainState = local;
+  ProdigyTransportTLSBootstrap bootstrap = {};
+  prodigyBuildTransportTLSBootstrap(local, bootstrap);
+  suite.expect(ProdigyTransportTLSRuntime::configure(bootstrap, &failure), "transport_renewal_fixture_configures_runtime");
+
+  ProdigyHostControlNetwork network;
+  {
+    ProdigyBrain brain(network, writer);
+    brain.renewLocalTransportCertificateIfDue(notBeforeMs + 60'000);
+    suite.expect(!brain.transportCertificateRenewalPending &&
+                     persistentLocalBrainState.transportTLS.localCertPem.equals(originalCert),
+                 "transport_renewal_fresh_certificate_is_kept");
+
+    const int64_t nearExpiryMs = notAfterMs - 24LL * 60 * 60 * 1000;
+    brain.renewLocalTransportCertificateIfDue(nearExpiryMs);
+    suite.expect(brain.transportCertificateRenewalPending &&
+                     ProdigyTransportTLSRuntime::state().transport.localCertPem.equals(originalCert),
+                 "transport_renewal_waits_for_durable_state_before_serving");
+    ring.tickAction = [&] {
+      if (!brain.transportCertificateRenewalPending) { Ring::exit = true; return; }
+      ring.armTick(1);
+    };
+    ring.armTick(1);
+    ring.armDeadline(runtimePersistenceHangGuardMs);
+    Ring::start();
+
+    const String renewedCert = persistentLocalBrainState.transportTLS.localCertPem;
+    int64_t renewedNotBeforeMs = 0, renewedNotAfterMs = 0;
+    X509 *renewed = VaultPem::x509FromPem(renewedCert);
+    uint128_t renewedUUID = 0;
+    const bool sameIdentity = renewed && Vault::extractTransportCertificateUUID(renewed, renewedUUID) && renewedUUID == local.uuid;
+    if (renewed) X509_free(renewed);
+    ProdigyPersistentLocalBrainState stored = {};
+    suite.expect(!ring.timedOut && !brain.transportCertificateRenewalPending && !renewedCert.equals(originalCert) && sameIdentity &&
+                     prodigyTransportCertificateValidityMs(renewedCert, renewedNotBeforeMs, renewedNotAfterMs) &&
+                     renewedNotAfterMs >= notAfterMs &&
+                     persistentLocalBrainState.transportTLS.generation == local.transportTLS.generation &&
+                     persistentLocalBrainState.transportTLS.clusterRootCertPem.equals(local.transportTLS.clusterRootCertPem),
+                 "transport_renewal_mints_same_identity_under_same_root");
+    suite.expect(store.loadLocalBrainState(stored, &failure) && stored.transportTLS.localCertPem.equals(renewedCert),
+                 "transport_renewal_is_durable");
+    suite.expect(ProdigyTransportTLSRuntime::state().transport.localCertPem.equals(renewedCert),
+                 "transport_renewal_serves_durable_certificate");
+  }
+  writer.reset();
+  io->stop();
+  ring.drainStoppedIO();
+  io.reset();
+  (void)network.shutdown();
+  store.close();
+  ProdigyTransportTLSRuntime::clear();
+  persistentLocalBrainState = {};
+}
+
 // Non-production starts must prove namespace isolation; production does not.
 static void testDevHostNetnsIsolationFailsClosed(TestSuite& suite)
 {
@@ -3264,6 +3345,7 @@ static void testDevHostNetnsIsolationFailsClosed(TestSuite& suite)
   if (savedInode) ::setenv("PRODIGY_HOST_NETNS_INO", inodeText.c_str(), 1);
   else ::unsetenv("PRODIGY_HOST_NETNS_INO");
 }
+
 static void testLargeMetricHistoryUsesImmutableAsyncCapture(TestSuite& suite)
 {
   PersistenceRing ring;
@@ -4804,6 +4886,7 @@ int main(void)
   testFollowerMetricIngestionTrimsBeforePersistence(suite);
   testLegacyReplicatedCandidateFencesOrdinarySnapshots(suite);
   testDevHostNetnsIsolationFailsClosed(suite);
+  testBrainRenewsTransportCertificateBeforeExpiry(suite);
   testLargeMetricHistoryUsesImmutableAsyncCapture(suite);
   testMetricCheckpointPersistence(suite);
   testProductionPersistenceAPI(suite);

@@ -221,6 +221,28 @@ static inline bool prodigyGenerateTransportNodeCertificateEd25519(
   return true;
 }
 
+// Reads a transport certificate's validity window as Unix epoch milliseconds,
+// so its owner can renew it before peers start rejecting it.
+static inline bool prodigyTransportCertificateValidityMs(const String& certPem, int64_t& notBeforeMs, int64_t& notAfterMs)
+{
+  notBeforeMs = 0;
+  notAfterMs = 0;
+  X509 *cert = VaultPem::x509FromPem(certPem);
+  if (cert == nullptr) return false;
+  auto epochMs = [](const ASN1_TIME *time, int64_t& ms) -> bool {
+    std::tm tm = {};
+    if (time == nullptr || ASN1_TIME_to_tm(time, &tm) != 1) return false;
+    const time_t seconds = timegm(&tm);
+    if (seconds < 0 || seconds > INT64_MAX / 1000) return false;
+    ms = int64_t(seconds) * 1000;
+    return true;
+  };
+  const bool ok = epochMs(X509_get0_notBefore(cert), notBeforeMs) && epochMs(X509_get0_notAfter(cert), notAfterMs) &&
+                  notAfterMs > notBeforeMs;
+  X509_free(cert);
+  return ok;
+}
+
 template <typename S>
 static void serialize(S&& serializer, ProdigyTransportTLSMaterial& material)
 {

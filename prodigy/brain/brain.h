@@ -11231,6 +11231,10 @@ public:
   // A latched snapshot writer refuses every later write. Its owner reopens
   // it once the failed writes have drained; see recoverAfterFailure.
   virtual void recoverPersistenceWriterAfterFailure(void) {}
+  // Renews this Brain's own transport certificate before it expires. The
+  // persistent runtime owns the local state and implements it.
+  virtual void renewLocalTransportCertificateIfDue(int64_t nowUnixMs) { (void)nowUnixMs; }
+
   bool stepDownForStalledAuthorityWriter(int64_t nowMs)
   {
     if (!authorityWriterStallLimitMs || !ownsAuthorityReplication() || authorityWriterFenced() ||
@@ -26317,6 +26321,7 @@ public:
     if (!authorityCommitWaiters.empty()) observeAuthorityCommits();
     driveMasterFailoverReachabilityCheck(Time::msSinceBoot());
     recoverPersistenceWriterAfterFailure();
+    renewLocalTransportCertificateIfDue(Time::now<TimeResolution::ms>());
     if (brainPeerHeartbeatIntervalMs == 0 || brainPeerHeartbeatTimeoutMs == 0)
     {
       // Without peer heartbeats this tick is the only retry owner of a

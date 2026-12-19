@@ -1095,6 +1095,49 @@ static inline bool prodigyApplyTransportTLSAuthorityToLocalState(
   return true;
 }
 
+// A node certificate lasts nodeValidityDays (825). A machine that can mint
+// for its cluster renews its own certificate once it is past the shared
+// renewal point of its lifetime, keeping its uuid and the cluster root, so the
+// certificate never expires under a long-running cluster. An unreadable
+// certificate is due too: minting a fresh one repairs it.
+static inline bool prodigyLocalTransportCertificateRenewalDue(const ProdigyPersistentLocalBrainState& localState, int64_t nowMs)
+{
+  if (localState.canMintTransportTLS() == false) return false;
+  int64_t notBeforeMs = 0;
+  int64_t notAfterMs = 0;
+  if (prodigyTransportCertificateValidityMs(localState.transportTLS.localCertPem, notBeforeMs, notAfterMs) == false) return true;
+  return nowMs >= prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, prodigyDefaultCertificateRenewAfterLifetimePermille);
+}
+
+static inline bool prodigyRenewLocalTransportCertificate(ProdigyPersistentLocalBrainState& localState, String *failure = nullptr)
+{
+  if (failure) failure->clear();
+  if (localState.canMintTransportTLS() == false)
+  {
+    if (failure) failure->assign("transport tls renewal requires the cluster root key"_ctv);
+    return false;
+  }
+
+  String localCertPem = {};
+  String localKeyPem = {};
+  Vector<String> addresses;
+  if (prodigyGenerateTransportNodeCertificateEd25519(
+          localState.transportTLS.clusterRootCertPem,
+          localState.transportTLS.clusterRootKeyPem,
+          localState.uuid,
+          addresses,
+          localCertPem,
+          localKeyPem,
+          failure) == false)
+  {
+    return false;
+  }
+
+  localState.transportTLS.localCertPem = localCertPem;
+  localState.transportTLS.localKeyPem = localKeyPem;
+  return true;
+}
+
 static inline bool parseProdigyPersistentLocalBrainStateJSON(const String& json, ProdigyPersistentLocalBrainState& state, String *failure = nullptr)
 {
   simdjson::dom::parser parser;

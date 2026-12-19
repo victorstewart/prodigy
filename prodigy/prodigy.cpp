@@ -1032,6 +1032,71 @@ class ProdigyBrain : public Brain {
 
 public:
 
+  // Node transport certificates expire after nodeValidityDays. Nothing else
+  // reissues a running Brain's own certificate, so a cluster that outlives
+  // one would lose every internal TLS link at once. A Brain holding the
+  // cluster root renews its certificate once it passes the shared renewal
+  // point, makes the new one durable, and then serves it on new handshakes.
+  bool transportCertificateRenewalPending = false;
+  int64_t transportCertificateRenewalRetryAtMs = 0;
+  constexpr static int64_t transportCertificateRenewalRetryMs = 60'000;
+
+  void renewLocalTransportCertificateIfDue(int64_t nowUnixMs) override
+  {
+    if (transportCertificateRenewalPending || nowUnixMs < transportCertificateRenewalRetryAtMs) return;
+    // Only a runtime that serves this material renews it; AEGIS-only
+    // clusters never configure it.
+    if (!ProdigyTransportTLSRuntime::configured()) return;
+    const ProdigyTransportTLSMaterial& served = ProdigyTransportTLSRuntime::state().transport;
+    const ProdigyTransportTLSMaterial& durable = persistentLocalBrainState.transportTLS;
+    if (served.generation == durable.generation && served.clusterRootCertPem.equals(durable.clusterRootCertPem) &&
+        !served.localCertPem.equals(durable.localCertPem))
+    {
+      // A durable renewal whose runtime configure failed: serve it now.
+      String failure;
+      ProdigyTransportTLSBootstrap bootstrap = {};
+      prodigyBuildTransportTLSBootstrap(persistentLocalBrainState, bootstrap);
+      if (!ProdigyTransportTLSRuntime::configure(bootstrap, &failure))
+      {
+        basics_log("ProdigyBrain transport tls runtime configure failed after renewal: %s\n", failure.c_str());
+        transportCertificateRenewalRetryAtMs = nowUnixMs + transportCertificateRenewalRetryMs;
+      }
+      return;
+    }
+    if (!prodigyLocalTransportCertificateRenewalDue(persistentLocalBrainState, nowUnixMs)) return;
+    if (!ensurePersistentWriter()) return;
+    transportCertificateRenewalPending = true;
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    const bool admitted = persistentWriter->submitLocalBrainMutation(persistentLocalBrainState,
+        [](auto& latest, String& failure) { return prodigyRenewLocalTransportCertificate(latest, &failure); },
+        [this, lifetime, nowUnixMs](auto&& result) {
+          if (lifetime.expired()) return;
+          transportCertificateRenewalPending = false;
+          if (!result.durable)
+          {
+            basics_log("ProdigyBrain transport tls certificate renewal not durable: %s\n", result.failure.c_str());
+            transportCertificateRenewalRetryAtMs = nowUnixMs + transportCertificateRenewalRetryMs;
+            return;
+          }
+          String failure;
+          ProdigyTransportTLSBootstrap bootstrap = {};
+          prodigyBuildTransportTLSBootstrap(persistentLocalBrainState, bootstrap);
+          if (!ProdigyTransportTLSRuntime::configure(bootstrap, &failure))
+          {
+            basics_log("ProdigyBrain transport tls runtime configure failed after renewal: %s\n", failure.c_str());
+            transportCertificateRenewalRetryAtMs = nowUnixMs + transportCertificateRenewalRetryMs;
+          }
+        });
+    if (!admitted)
+    {
+      // Writer contention retries on a later tick; a transform failure
+      // (minting failed) would repeat, so it waits the retry interval.
+      transportCertificateRenewalPending = false;
+      transportCertificateRenewalRetryAtMs = nowUnixMs + transportCertificateRenewalRetryMs;
+    }
+  }
+
+
   bool claimLocalClusterOwnership(uint128_t clusterUUID, String *failure = nullptr) override
   {
     // Live callers must use the asynchronous hook below. This compatibility
