@@ -4911,14 +4911,16 @@ protected:
 
   // we don't run this until after the brain sends us our fragment and any container plans, because we use
   // haveFragments as a test of whether it was a spurious connection break or a neuron crash/update or machine crash/update
-  void setupNetworking(String *failureReport = nullptr)
+  // True only once host networking is fully set up. Every early return
+  // fails closed, possibly with programs from an earlier call still loaded.
+  bool setupNetworking(String *failureReport = nullptr)
   {
     String balancerRecoveryFailure;
     if (!recoverPrimaryBalancerHandoffOnStart(balancerRecoveryFailure))
     {
       if (failureReport) failureReport->assign(balancerRecoveryFailure);
       basics_log("runtime BPF handoff recovery blocked networking: %s\n", balancerRecoveryFailure.c_str());
-      return;
+      return false;
     }
     IPPrefix containerSubnet6 = generateAddress(container_network_subnet6, 0, 120);
     Vector<IPPrefix> localPrefixes;
@@ -4946,7 +4948,7 @@ protected:
       {
         std::fprintf(stderr, "setupNetworking rejected invalid retained host TCX pins ifidx=%d\n", eth.ifidx);
         if (failureReport) failureReport->assign("invalid retained host TCX pins"_ctv);
-        return;
+        return false;
       }
       if (retainedHostTCXPresent)
         basics_log("setupNetworking retained TCX admitted ifidx=%d ingressLink=%u egressLink=%u\n",
@@ -4960,7 +4962,7 @@ protected:
       else if (errno != ENOENT) {
         if (failureReport) failureReport->assign("cannot open pinned whitehole reply flow map"_ctv);
         std::fprintf(stderr, "setupNetworking cannot open pinned whitehole reply flow map ifidx=%d errno=%d\n", eth.ifidx, errno);
-        return;
+        return false;
       }
       tcx_egress_program = eth.loadPreattachedProgram(BPF_TCX_EGRESS, hostEgressPath);
       if (tcx_egress_program)
@@ -4982,7 +4984,7 @@ protected:
           {
             std::fprintf(stderr, "setupNetworking retained host egress TCX link is stale ifidx=%d errno=%d\n", eth.ifidx, errno);
             if (failureReport) failureReport->assign("retained host egress TCX link is stale"_ctv);
-            return;
+            return false;
           }
           eth.detachBPF(BPF_TCX_EGRESS);
           tcx_egress_program = nullptr;
@@ -4996,7 +4998,7 @@ protected:
           std::fprintf(stderr, "setupNetworking retained host egress TCX link could not be adopted ifidx=%d errno=%d\n",
                        eth.ifidx, errno);
           if (failureReport) failureReport->assign("retained host egress TCX link could not be adopted"_ctv);
-          return;
+          return false;
         }
         bool mapsReused = reuseWormholeFlowMaps == false;
         bool whiteholeMapReused = !reuseWhiteholeReplyMap;
@@ -5068,7 +5070,7 @@ protected:
         std::fprintf(stderr, "setupNetworking shared flow map pinning failed ifidx=%d whiteholeReply=%d wormhole=%d\n",
                      eth.ifidx, int(whiteholeReplyFlowPinned), int(wormholeFlowPinned));
         if (failureReport) failureReport->assign("host router shared flow map pinning failed"_ctv);
-        return;
+        return false;
       }
       else
       {
@@ -5089,7 +5091,7 @@ protected:
             {
               std::fprintf(stderr, "setupNetworking retained host ingress TCX link is stale ifidx=%d errno=%d\n", eth.ifidx, errno);
               if (failureReport) failureReport->assign("retained host ingress TCX link is stale"_ctv);
-              return;
+              return false;
             }
             eth.detachBPF(BPF_TCX_INGRESS);
             tcx_ingress_program = nullptr;
@@ -5112,7 +5114,7 @@ protected:
           {
             std::fprintf(stderr, "setupNetworking retained host ingress TCX link could not be adopted ifidx=%d errno=%d\n", eth.ifidx, errno);
             if (failureReport) failureReport->assign("retained host ingress TCX link could not be adopted"_ctv);
-            return;
+            return false;
           }
           eth.addIP(containerSubnet6);
 
@@ -5133,7 +5135,7 @@ protected:
             {
               std::fprintf(stderr, "setupNetworking retained host ingress TCX link is stale ifidx=%d errno=%d\n", eth.ifidx, errno);
               if (failureReport) failureReport->assign("retained host ingress TCX link is stale"_ctv);
-              return;
+              return false;
             }
             eth.detachBPF(BPF_TCX_INGRESS);
             tcx_ingress_program = nullptr;
@@ -5195,7 +5197,7 @@ protected:
     {
       std::fprintf(stderr, "setupNetworking retained host TCX identity changed ifidx=%d\n", eth.ifidx);
       if (failureReport) failureReport->assign("retained host TCX identity changed"_ctv);
-      return;
+      return false;
     }
 
     if (retainedHostTCXPresent)
@@ -5219,7 +5221,7 @@ protected:
     {
       if (failureReport && failureReport->empty()) failureReport->assign(privateOverlayFailure);
       std::fprintf(stderr, "neuron private overlay host routing setup failed reason=%s\n", privateOverlayFailure.c_str());
-      return;
+      return false;
     }
 
     // Retained recovery invokes setupNetworking directly before it restores any
@@ -5243,8 +5245,9 @@ protected:
     {
       std::fprintf(stderr, "neuron host TCX retention setup failed reason=%s ifidx=%d\n",
                    failureReport ? failureReport->c_str() : "retention rejected", eth.ifidx);
-      return;
+      return false;
     }
+    return additionalIngressReady;
   }
 
   void publishOrdinaryPublicForwardingPrefixes(void)
@@ -5466,7 +5469,17 @@ protected:
       return false;
     }
 
-    setupNetworking(failureReport);
+    if (setupNetworking(failureReport) == false)
+    {
+      // setupNetworking failed closed. Programs loaded by an earlier call may
+      // still be present, so their presence below does not prove readiness.
+      if (failureReport && failureReport->size() == 0)
+      {
+        failureReport->assign("host networking setup failed"_ctv);
+      }
+      basics_log("ensureHostNetworkingReady failed reason=setup ifidx=%d\n", eth.ifidx);
+      return false;
+    }
 
     if (hostRouterBPFEnabled == false)
     {
