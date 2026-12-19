@@ -170,7 +170,7 @@ public:
       MultiCurlClient::Result labelsResult;
       bool labelsComplete = false;
       if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-            compute.fetchInstance(coro, name, "labels"_ctv, labelsResult, labelsComplete, failure);
+            compute.fetchInstance(coro, name, "id,labels"_ctv, labelsResult, labelsComplete, failure);
           }))
       {
         co_await coro->suspendAtIndex(suspendIndex);
@@ -194,9 +194,17 @@ public:
       simdjson::dom::parser parser;
       simdjson::dom::element document;
       String text = labelsResult.body;
+      String labelledID;
       String cluster;
+      // The labels are read by name: the name may now belong to another
+      // instance, so they count only for the revalidated provider ID.
       if (parser.parse(text.c_str(), text.size()).get(document) ||
-          prodigyJSONString(document["labels"]["prodigy_cluster_uuid"], cluster) != simdjson::SUCCESS ||
+          prodigyJSONString(document["id"], labelledID) != simdjson::SUCCESS || labelledID != targetCloudID)
+      {
+        failure.assign("gcp machine lifecycle target identity changed before mutation"_ctv);
+        co_return;
+      }
+      if (prodigyJSONString(document["labels"]["prodigy_cluster_uuid"], cluster) != simdjson::SUCCESS ||
           cluster != requiredClusterLabel)
       {
         failure.assign("gcp machine is not a member of this cluster"_ctv);

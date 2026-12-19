@@ -898,6 +898,34 @@ static void testGcpClusterScoping(TestSuite& suite)
                  destroy ? "gcp_destroy_refuses_peer_cluster_machine" : "gcp_reset_refuses_peer_cluster_machine");
     stack.reset();
   }
+
+  // The membership labels are fetched by name. If the name now belongs to a
+  // different instance, its labels must not authorize mutating it; the
+  // revalidated instance itself still proceeds.
+  for (bool replaced : {true, false})
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    GcpMachineLifecycleTransaction transaction(http.submission(), delay.submission(), "project"_ctv, "zone"_ctv,
+                                               "token"_ctv, MultiCurlClient::Clock::now() + std::chrono::minutes(1));
+    transaction.requireClusterLabel("0x1234"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    transaction.run(&stack, GcpMachineLifecycleTransaction::Action::destroy, "123"_ctv, failure);
+    http.ok(R"json({"items":[{"id":"123","name":"node"}]})json"_ctv);
+    http.ok(R"json({"id":"123"})json"_ctv);
+    http.ok(replaced ? String(R"json({"id":"456","labels":{"app":"prodigy","prodigy_cluster_uuid":"0x1234"}})json"_ctv)
+                     : String(R"json({"id":"123","labels":{"app":"prodigy","prodigy_cluster_uuid":"0x1234"}})json"_ctv));
+    if (replaced)
+      suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
+                       http.count(MultiCurlClient::Method::delete_) == 0,
+                   "gcp_destroy_refuses_labels_of_a_replaced_instance");
+    else
+      suite.expect(http.count(MultiCurlClient::Method::delete_) == 1 &&
+                       stringContains(http.requests[2].url, "fields=id,labels"),
+                   "gcp_destroy_proceeds_for_revalidated_own_instance");
+    stack.reset();
+  }
 }
 
 // ---------------------------------------------------------------- AWS purchase wait
