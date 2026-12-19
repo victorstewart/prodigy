@@ -1815,8 +1815,10 @@ static void runPendingDesignatedMasterRecoveryFixtures(TestSuite& suite)
     brain.noMasterYet = false;
     brain.weAreMaster = false;
 
+    // The relinquishing peer is the master this Brain recognizes.
     BrainView *commandPeer = makePeer(uint128_t(0x620), 50, IPAddress("10.0.0.41", false).v4, "10.0.0.41");
     commandPeer->connected = true;
+    commandPeer->isMasterBrain = true;
     const int commandPeerFD = installFixturePeerSocket(commandPeer);
     brain.brains.insert(commandPeer);
 

@@ -3936,12 +3936,17 @@ int main(void)
     incomingService.serviceSlot = 2;
     incomingService.kind = ApplicationServiceIdentity::Kind::stateful;
 
+    // Reservations are master authority: the follower applies them only
+    // from the master it recognizes.
     BrainView peer = {};
+    peer.isMasterBrain = true;
+    followerBrain.brains.insert(&peer);
     String messageBuffer = {};
     String serialized = {};
     BitseryEngine::serialize(serialized, incomingService);
     Message *message = buildBrainMessage(messageBuffer, BrainTopic::replicateApplicationServiceReservation, serialized);
     followerBrain.brainHandler(&peer, message);
+    followerBrain.brains.erase(&peer);
 
     ApplicationServiceIdentity restoredReplicaService = {};
     suite.expect(

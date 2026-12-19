@@ -22793,6 +22793,27 @@ public:
     return peerClaimsCurrentMasterIdentity(peer);
   }
 
+  // The sender of an authority order (a cull, a relinquish, a legacy
+  // replication of credentials or reservations) must be the master this
+  // follower currently recognizes. A master never takes such orders.
+  bool peerIsCurrentMasterAuthority(const BrainView *peer) const
+  {
+    if (peer == nullptr || weAreMaster || promotionPending || peer->quarantined)
+    {
+      return false;
+    }
+    bool known = false;
+    for (BrainView *candidate : brains)
+    {
+      if (candidate == peer)
+      {
+        known = true;
+        break;
+      }
+    }
+    return known && peerRepresentsCurrentMaster(peer);
+  }
+
   bool peerRepresentsCurrentMasterForLiveness(const BrainView *peer) const
   {
     if (peer == nullptr)
@@ -48859,6 +48880,10 @@ public:
           uint64_t deploymentID;
           Message::extractArg<ArgumentNature::fixed>(args, deploymentID);
 
+          // A cull destroys the plan, its leases and its stored image. Only
+          // the current master may order one, in either authority mode.
+          if (!peerIsCurrentMasterAuthority(bv)) break;
+
           deploymentPlans.erase(deploymentID);
           releaseRoutableResourceLeasesForDeployment(deploymentID);
           if (removeTlsResumptionStateForDeployment(deploymentID, false) > 0)
@@ -48879,9 +48904,13 @@ public:
           String serializedRequest = {};
           Message::extractToStringView(args, serializedRequest);
           BrainReconcileStateRequest request = {};
+          // Only the active master answers: the reply culls every deployment
+          // ID the requester holds that is absent from this Brain's map, and a
+          // Brain that is not master (or no longer is) has an empty or stale
+          // map. Legacy mode keeps its looser transport admission only.
           if (BitseryEngine::deserializeSafe(serializedRequest, request) == false ||
-              (authorityCommitTimeoutMs && (args != message->terminal() || !isActiveMaster() ||
-               !brains.contains(bv) || !peerCanExchangeMasterAuthorityState(bv) || bv->isMasterBrain)))
+              !isActiveMaster() || bv == nullptr || !brains.contains(bv) || bv->isMasterBrain ||
+              (authorityCommitTimeoutMs && (args != message->terminal() || !peerCanExchangeMasterAuthorityState(bv))))
           {
             break;
           }
@@ -49556,6 +49585,18 @@ public:
               acknowledgeDurableRelinquish(bv, formerMasterExecs && updateSelfPeerKeyMatchesLocal(designatedMasterPeerKey, bv) ? designatedMasterPeerKey : 0);
               break;
             }
+            // Once this Brain recognizes a master, only that master can
+            // relinquish. The old master retries the command every heartbeat
+            // until echoed, so a retry can arrive after a newer election; from
+            // a peer that is not the current master it must not reset the
+            // assignment again. A Brain that knows no master yet still takes
+            // the handoff, as it would take an election.
+            if (bv == nullptr || weAreMaster || (!noMasterYet && !peerIsCurrentMasterAuthority(bv)))
+            {
+              basics_log("relinquishMasterStatus ignored: sender private4=%u is not the current master\n",
+                         bv ? unsigned(bv->private4) : 0u);
+              break;
+            }
 
             PendingHandoffAuthoritySource handoffSource = {};
             if (updateSelfPeerKeyMatchesLocal(designatedMasterPeerKey, bv) &&
@@ -49672,6 +49713,7 @@ public:
         {
           // A one-way legacy update cannot authorize an opt-in mapping.
           if (authorityCommitTimeoutMs) break;
+          if (!peerIsCurrentMasterAuthority(bv)) break;
           // applicationID(2) applicationName{4}
           uint16_t applicationID = 0;
           Message::extractArg<ArgumentNature::fixed>(args, applicationID);
@@ -49696,6 +49738,8 @@ public:
         }
       case BrainTopic::replicateApplicationServiceReservation:
         {
+          // Reservations are master authority; accept them only from it.
+          if (!peerIsCurrentMasterAuthority(bv)) break;
           // identity{4}
           String serializedIdentity;
           Message::extractToStringView(args, serializedIdentity);
@@ -49723,6 +49767,9 @@ public:
         }
       case BrainTopic::replicateTlsVaultFactory:
         {
+          // A TLS vault factory carries signing material; accept it only
+          // from the current master.
+          if (!peerIsCurrentMasterAuthority(bv)) break;
           // factory{4}
           String serializedFactory;
           Message::extractToStringView(args, serializedFactory);
@@ -49759,6 +49806,8 @@ public:
         }
       case BrainTopic::replicateApiCredentialSet:
         {
+          // Credentials are master authority; accept them only from it.
+          if (!peerIsCurrentMasterAuthority(bv)) break;
           // set{4}
           String serializedSet;
           Message::extractToStringView(args, serializedSet);

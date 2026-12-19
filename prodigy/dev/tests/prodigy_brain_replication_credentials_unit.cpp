@@ -9737,11 +9737,130 @@ static void testBrainHandlerReplicationPaths(TestSuite& suite)
   suite.expect(brain.persistCalls == 9, "replicate_metrics_snapshot_persists_on_apply");
 }
 
+
+// Authority orders that legacy mode used to accept from any authenticated
+// peer: each must come from the master this follower recognizes, and only
+// the active master answers an inventory request.
+static void testLegacyAuthorityOrdersRequireCurrentMaster(TestSuite& suite)
+{
+  TestBrain brain;
+  NoopBrainIaaS iaas;
+  BrainView master;
+  BrainView rogue;
+  brain.iaas = &iaas;
+  authorizeMasterPeerForTest(brain, master, 71, uint128_t(0x7101), 7101);
+  brain.brains.insert(&master);
+  rogue.connected = true;
+  rogue.isFixedFile = true;
+  rogue.fslot = 72;
+  rogue.registrationFresh = true;
+  rogue.uuid = uint128_t(0x7201);
+  rogue.boottimens = 7201;
+  rogue.existingMasterUUID = master.uuid;
+  brain.brains.insert(&rogue);
+  String messageBuffer;
+  String failure;
+
+  DeploymentPlan plan = makeDeploymentPlan(40'011, 101);
+  brain.deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
+  const uint32_t persistBefore = brain.persistCalls;
+
+  brain.brainHandler(&rogue, buildBrainMessage(messageBuffer, BrainTopic::cullDeployment, plan.config.deploymentID()));
+  suite.expect(brain.deploymentPlans.contains(plan.config.deploymentID()) && brain.persistCalls == persistBefore,
+               "legacy_cull_from_non_master_is_ignored");
+
+  ApplicationApiCredentialSet api = {};
+  api.applicationID = 9;
+  api.setGeneration = 3;
+  api.updatedAtMs = 10;
+  {
+    String serialized;
+    BitseryEngine::serialize(serialized, api);
+    brain.brainHandler(&rogue, buildBrainMessage(messageBuffer, BrainTopic::replicateApiCredentialSet, serialized));
+  }
+  suite.expect(!brain.apiCredentialSetsByApp.contains(9), "legacy_api_credential_set_from_non_master_is_ignored");
+
+  ApplicationTlsVaultFactory tls = {};
+  tls.applicationID = 9;
+  tls.factoryGeneration = 2;
+  tls.updatedAtMs = 10;
+  tls.defaultLeafValidityDays = 15;
+  tls.keySourceMode = 1;
+  tls.scheme = uint8_t(CryptoScheme::ed25519);
+  suite.expect(generateApplicationTlsFactory(tls, failure), "legacy_authority_generate_tls_factory");
+  {
+    String serialized;
+    BitseryEngine::serialize(serialized, tls);
+    brain.brainHandler(&rogue, buildBrainMessage(messageBuffer, BrainTopic::replicateTlsVaultFactory, serialized));
+  }
+  suite.expect(!brain.tlsVaultFactoriesByApp.contains(9), "legacy_tls_vault_factory_from_non_master_is_ignored");
+
+  brain.brainHandler(&rogue, buildBrainMessage(messageBuffer, BrainTopic::replicateApplicationIDReservation,
+                                               uint16_t(40'012), "RogueApp"_ctv));
+  suite.expect(!brain.reservedApplicationIDsByName.contains("RogueApp"_ctv),
+               "legacy_application_id_reservation_from_non_master_is_ignored");
+
+  String reserveFailure;
+  suite.expect(brain.reserveApplicationIDMapping("RogueServiceApp"_ctv, 40'013, &reserveFailure),
+               "legacy_authority_reserve_service_app");
+  ApplicationServiceIdentity service;
+  service.applicationID = 40'013;
+  service.serviceName.assign("rogue"_ctv);
+  service.serviceSlot = 1;
+  service.kind = ApplicationServiceIdentity::Kind::stateful;
+  {
+    String serialized;
+    BitseryEngine::serialize(serialized, service);
+    brain.brainHandler(&rogue, buildBrainMessage(messageBuffer, BrainTopic::replicateApplicationServiceReservation, serialized));
+  }
+  ApplicationServiceIdentity resolved;
+  suite.expect(!brain.resolveReservedApplicationService(40'013, "rogue"_ctv, resolved),
+               "legacy_service_reservation_from_non_master_is_ignored");
+
+  // A relinquish (or a late retry of one) from a peer that is not the
+  // current master leaves the assignment alone.
+  {
+    String command;
+    Message::construct(command, BrainTopic::relinquishMasterStatus, uint8_t(1), rogue.uuid);
+    brain.brainHandler(&rogue, reinterpret_cast<Message *>(command.data()));
+  }
+  suite.expect(master.isMasterBrain && brain.noMasterYet == false && brain.pendingDesignatedMasterPeerKey == 0 &&
+                   rogue.isMasterBrain == false,
+               "legacy_relinquish_from_non_master_is_ignored");
+
+  // The same orders from the master still apply.
+  brain.brainHandler(&master, buildBrainMessage(messageBuffer, BrainTopic::cullDeployment, plan.config.deploymentID()));
+  suite.expect(!brain.deploymentPlans.contains(plan.config.deploymentID()), "legacy_cull_from_master_applies");
+
+  // A follower (never master, empty deployment map) must not answer an
+  // inventory request: its reply would cull every deployment the requester
+  // holds.
+  TestBrain follower;
+  BrainView requester;
+  follower.noMasterYet = false;
+  follower.brains.insert(&requester);
+  BrainReconcileStateRequest request = {};
+  request.deploymentIDs.push_back(plan.config.deploymentID());
+  String serializedRequest;
+  BitseryEngine::serialize(serializedRequest, request);
+  follower.brainHandler(&requester, buildBrainMessage(messageBuffer, BrainTopic::reconcileState, serializedRequest));
+  suite.expect(countTopicFrames(requester.wBuffer, BrainTopic::cullDeployment) == 0 && requester.wBuffer.empty(),
+               "legacy_reconcile_state_not_answered_by_non_master");
+  follower.brains.erase(&requester);
+
+  brain.brains.erase(&master);
+  brain.brains.erase(&rogue);
+}
+
 static void testReconcileStateReplicatesCredentialAndTlsState(TestSuite& suite)
 {
   TestBrain brain;
   BrainView follower;
   brain.brainConfig.clusterUUID = 0x2201;
+  // Only the active master answers a peer's inventory request.
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brains.insert(&follower);
 
   const uint16_t appID = 45'000;
   String applicationName;
@@ -9915,6 +10034,10 @@ static void testReconcileStateReplicatesWideMetricsSnapshot(TestSuite& suite)
 
   TestBrain source;
   BrainView follower;
+  // Only the active master answers a peer's inventory request.
+  source.weAreMaster = true;
+  source.noMasterYet = false;
+  source.brains.insert(&follower);
   for (uint32_t index = 0; index < sampleCount; ++index)
   {
     source.metrics.record(deploymentID, uint128_t(0x6600 + index / samplesPerSeries), metricKey,
@@ -56172,6 +56295,7 @@ int main(void)
   {
     ScopedRing ring = {};
     testBrainHandlerReplicationPaths(suite);
+    testLegacyAuthorityOrdersRequireCurrentMaster(suite);
     testReconcileStateReplicatesCredentialAndTlsState(suite);
     testReconcileStateReplicatesWideMetricsSnapshot(suite);
     testMothershipConfigureAppliesClusterUUID(suite);
@@ -57073,6 +57197,7 @@ int main(void)
   testTlsResumptionRotationAckCoverage(suite);
   testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutBrainStream(suite);
   testBrainHandlerReplicationPaths(suite);
+  testLegacyAuthorityOrdersRequireCurrentMaster(suite);
   testReconcileStateReplicatesCredentialAndTlsState(suite);
   testReconcileStateReplicatesWideMetricsSnapshot(suite);
   testRetiredMultiClusterTopicsRejectedAtIngress(suite);
