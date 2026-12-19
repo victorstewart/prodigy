@@ -686,6 +686,46 @@ static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& d
                "scoped_mutation_lock_makes_a_second_command_wait_for_the_first");
   if (parentLock.fd >= 0) { ::close(parentLock.fd); parentLock.fd = -1; }
 
+  // A waiter gives up after its bound and names the holder, instead of
+  // blocking for as long as the holder (a long or hung command) runs.
+  {
+    int held[2] = {-1, -1};
+    suite.expect(::pipe(held) == 0, "scoped_mutation_bounded_lock_pipe");
+    const pid_t longHolder = ::fork();
+    if (longHolder == 0)
+    {
+      ::close(held[0]);
+      MothershipClusterRegistry::ClusterMutationLock lock;
+      const char locked = registry.lockClusterMutation(stored.clusterUUID, lock, nullptr) ? 'y' : 'n';
+      (void)!::write(held[1], &locked, 1);
+      ::usleep(4'000'000);
+      ::_exit(0);
+    }
+    ::close(held[1]);
+    char locked = 0;
+    const bool longHolderLocked = longHolder > 0 && ::read(held[0], &locked, 1) == 1 && locked == 'y';
+    ::close(held[0]);
+    const int64_t started = Time::now<TimeResolution::ms>();
+    MothershipClusterRegistry::ClusterMutationLock waiter;
+    String busy = {};
+    const bool waiterLocked = registry.lockClusterMutation(stored.clusterUUID, waiter, &busy, 500);
+    const int64_t gaveUpAfter = Time::now<TimeResolution::ms>() - started;
+    String holderPID = {};
+    holderPID.assignItoa(uint64_t(longHolder));
+    const std::string busyText(reinterpret_cast<const char *>(busy.data()), busy.size());
+    std::printf("bounded lock waited=%lld failure=%s\n", static_cast<long long>(gaveUpAfter), busyText.c_str());
+    suite.expect(longHolderLocked && waiterLocked == false && gaveUpAfter >= 400 && gaveUpAfter < 3'000 &&
+                     busyText.find("cluster is busy") != std::string::npos &&
+                     busyText.find(std::string(reinterpret_cast<const char *>(holderPID.data()), holderPID.size())) != std::string::npos,
+                 "scoped_mutation_lock_wait_is_bounded_and_names_the_holder");
+    if (longHolder > 0)
+    {
+      ::kill(longHolder, SIGKILL);
+      int longStatus = 0;
+      (void)::waitpid(longHolder, &longStatus, 0);
+    }
+  }
+
   // A command that read the record before removal must not recreate it.
   MothershipProdigyCluster staleRead = afterFirst;
   staleRead.lastRefreshFailure = "stale"_ctv;
@@ -711,6 +751,22 @@ static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& d
                    current.lastRefreshFailure.equals(replacement.lastRefreshFailure),
                "scoped_mutation_write_back_never_overwrites_a_replacement_cluster");
   (void)registry.removeCluster(local.name, &failure);
+
+  // A removed cluster's lock file goes with it, so lock files do not
+  // accumulate one per cluster ever created.
+  {
+    String suffix = {};
+    MothershipClusterRegistry::renderClusterMutationLockSuffix(stored.clusterUUID, suffix);
+    String lockPath = registry.path();
+    lockPath.append(suffix);
+    struct stat before = {};
+    const bool existed = ::stat(lockPath.c_str(), &before) == 0;
+    struct stat after = {};
+    suite.expect(existed && registry.removeClusterMutationLockFile(stored.clusterUUID, &failure) &&
+                     ::stat(lockPath.c_str(), &after) != 0 && errno == ENOENT &&
+                     registry.removeClusterMutationLockFile(stored.clusterUUID, &failure),
+                 "removed_cluster_mutation_lock_file_is_deleted");
+  }
 }
 
 int main(void)

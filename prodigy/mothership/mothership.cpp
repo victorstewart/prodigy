@@ -15264,6 +15264,33 @@ private:
     return true;
   }
 
+  // A removed cluster's lock file goes with it; failing to delete it leaves
+  // only a stale empty file.
+  void removeClusterMutationLockFile(MothershipClusterRegistry& clusterRegistry, uint128_t clusterUUID)
+  {
+    String lockFailure = {};
+    if (clusterRegistry.removeClusterMutationLockFile(clusterUUID, &lockFailure) == false)
+    {
+      basics_log("removeCluster kept its mutation lock file: %s\n", lockFailure.c_str());
+    }
+  }
+
+  // Loads a cluster for a command that only reads it and the cluster's
+  // runtime and never writes the record back: it does not wait for, or
+  // block, a mutation of that cluster.
+  bool loadClusterForObservation(const char *operationName, const String& clusterIdentity, MothershipProdigyCluster& cluster, String& failure)
+  {
+    failure.clear();
+    cluster = {};
+    if (clusterIdentity.size() == 0)
+    {
+      failure.snprintf<"{}.identity required"_ctv>(String(operationName));
+      return false;
+    }
+    MothershipClusterRegistry clusterRegistry = openClusterRegistry();
+    return clusterRegistry.getClusterByIdentity(clusterIdentity, cluster, &failure);
+  }
+
   bool loadClusterForScopedMutation(const char *operationName, const String& clusterIdentity, MothershipProdigyCluster& controlCluster, String& failure)
   {
     failure.clear();
@@ -17355,7 +17382,7 @@ REMOTE_RUNTIME
 
     MothershipProdigyCluster cluster = {};
     ClusterStatusReport before = {};
-    if (!loadClusterForScopedMutation("captureBrainState", clusterIdentity, cluster, failure) ||
+    if (!loadClusterForObservation("captureBrainState", clusterIdentity, cluster, failure) ||
         cluster.deploymentMode != MothershipClusterDeploymentMode::remote ||
         cluster.nBrains != 3 || cluster.topology.machines.size() != 3 ||
         cluster.remoteProdigyPath.empty() || cluster.remoteProdigyPath[0] != '/' ||
@@ -21941,7 +21968,7 @@ LOCAL_RUNTIME
     identity.assign(argv[0]);
     String failure = {};
     MothershipProdigyCluster cluster = {};
-    if (loadClusterForScopedMutation("probeTestCluster", identity, cluster, failure) == false || cluster.deploymentMode != MothershipClusterDeploymentMode::test)
+    if (loadClusterForObservation("probeTestCluster", identity, cluster, failure) == false || cluster.deploymentMode != MothershipClusterDeploymentMode::test)
     {
       basics_log("probeTestCluster success=0 identity=%s failure=%s\n", identity.c_str(), failure.size() ? failure.c_str() : "probeTestCluster requires deploymentMode=test");
       exit(EXIT_FAILURE);
@@ -21994,7 +22021,7 @@ LOCAL_RUNTIME
     String identity = {}; identity.assign(argv[0]);
     String failure = {}, address = {}, payload = {}, expected = {}, output = {};
     MothershipProdigyCluster cluster = {};
-    if (loadClusterForScopedMutation("probeTestClusterTraffic", identity, cluster, failure) == false ||
+    if (loadClusterForObservation("probeTestClusterTraffic", identity, cluster, failure) == false ||
         cluster.deploymentMode != MothershipClusterDeploymentMode::test)
     {
       basics_log("probeTestClusterTraffic success=0 identity=%s failure=%s\n", identity.c_str(), failure.size() ? failure.c_str() : "probeTestClusterTraffic requires deploymentMode=test");
@@ -30433,9 +30460,9 @@ LOCAL_RUNTIME
         exit(EXIT_FAILURE);
       }
     }
-    // Removal waits for a scoped mutation already running on this cluster
-    // and holds its lock to the end, so no mutation reads the record before
-    // removal and writes it back after.
+    // Removal waits, for a bounded time, for a scoped mutation already
+    // running on this cluster and holds its lock to the end, so no mutation
+    // reads the record before removal and writes it back after.
     if (!lockClusterForMutation(cluster, failure))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
@@ -30543,6 +30570,7 @@ LOCAL_RUNTIME
         basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 failure=%s\n", name.c_str(), failure.c_str());
         exit(EXIT_FAILURE);
       }
+      removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
       basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedAdoptedMachines=%u offlineDNSRecovery=1\n", name.c_str(), unsigned(summary.removedDNSRecords), unsigned(summary.wipedAdoptedMachines));
       return;
     }
@@ -30575,6 +30603,7 @@ LOCAL_RUNTIME
         basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
       }
+      removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
     }
 
     basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u provisioningFrozen=%u\n",

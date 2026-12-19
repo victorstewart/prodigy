@@ -1,8 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -5815,7 +5818,9 @@ public:
   // trip, write it back) and its removal across Mothership processes, so an
   // overlapping command never writes back a record read before another
   // command's write. Taken before the record is read, outside any store
-  // section; it waits for the holder.
+  // section. A command waits at most waitMs for the holder, which can be a
+  // long network-bound command or a hung one, then fails naming the
+  // holder's process ID, which the holder writes into the lock file.
   struct ClusterMutationLock {
     int fd = -1;
     ClusterMutationLock() = default;
@@ -5824,7 +5829,17 @@ public:
     ~ClusterMutationLock() { if (fd >= 0) ::close(fd); }
   };
 
-  bool lockClusterMutation(uint128_t clusterUUID, ClusterMutationLock& lock, String *failure = nullptr) const
+  static constexpr uint32_t clusterMutationLockWaitMs = 120'000;
+
+  static void renderClusterMutationLockSuffix(uint128_t clusterUUID, String& suffix)
+  {
+    String key = {};
+    renderClusterUUIDKey(clusterUUID, key);
+    suffix.snprintf<".cluster-mutation.{}.lock"_ctv>(key);
+  }
+
+  bool lockClusterMutation(uint128_t clusterUUID, ClusterMutationLock& lock, String *failure = nullptr,
+                           uint32_t waitMs = clusterMutationLockWaitMs) const
   {
     if (clusterUUID == 0)
     {
@@ -5832,15 +5847,66 @@ public:
       return false;
     }
     if (!fileLockOutsideSection("cluster mutation lock", failure)) return false;
-    String key = {};
-    renderClusterUUIDKey(clusterUUID, key);
     String suffix = {};
-    suffix.snprintf<".cluster-mutation.{}.lock"_ctv>(key);
+    renderClusterMutationLockSuffix(clusterUUID, suffix);
     lock.fd = openRegistryLockFile(suffix.c_str());
-    if (lock.fd < 0 || ::flock(lock.fd, LOCK_EX) != 0)
+    if (lock.fd < 0)
     {
-      if (lock.fd >= 0) { ::close(lock.fd); lock.fd = -1; }
       if (failure) failure->assign("cluster mutation lock unavailable"_ctv);
+      return false;
+    }
+    const int64_t deadline = Time::now<TimeResolution::ms>() + int64_t(waitMs);
+    while (::flock(lock.fd, LOCK_EX | LOCK_NB) != 0)
+    {
+      if (errno != EWOULDBLOCK && errno != EINTR)
+      {
+        ::close(lock.fd); lock.fd = -1;
+        if (failure) failure->assign("cluster mutation lock unavailable"_ctv);
+        return false;
+      }
+      if (Time::now<TimeResolution::ms>() >= deadline)
+      {
+        char holder[32] = {};
+        const ssize_t got = ::pread(lock.fd, holder, sizeof(holder) - 1, 0);
+        size_t length = got > 0 ? size_t(got) : 0;
+        while (length > 0 && (holder[length - 1] < '0' || holder[length - 1] > '9')) holder[--length] = '\0';
+        ::close(lock.fd); lock.fd = -1;
+        if (failure)
+        {
+          failure->snprintf<"cluster is busy: Mothership process {} holds its mutation lock"_ctv>(
+              String(length > 0 ? holder : "unknown"));
+        }
+        return false;
+      }
+      ::usleep(50'000);
+    }
+    char holder[32] = {};
+    const int length = std::snprintf(holder, sizeof(holder), "%lld\n", static_cast<long long>(::getpid()));
+    if (::ftruncate(lock.fd, 0) != 0 || ::pwrite(lock.fd, holder, size_t(length), 0) != length)
+    {
+      // The holder's ID only improves a waiter's message.
+    }
+    if (failure) failure->clear();
+    return true;
+  }
+
+  // Deletes a removed cluster's mutation lock file.  The remover still
+  // holds the lock; a command that waits on the old file finds the cluster
+  // gone once it gets the lock, as one that opens a new file does.
+  bool removeClusterMutationLockFile(uint128_t clusterUUID, String *failure = nullptr) const
+  {
+    if (clusterUUID == 0)
+    {
+      if (failure) failure->assign("cluster mutation lock requires a cluster UUID"_ctv);
+      return false;
+    }
+    String suffix = {};
+    renderClusterMutationLockSuffix(clusterUUID, suffix);
+    String path = db.path();
+    path.append(suffix);
+    if (::unlink(path.c_str()) != 0 && errno != ENOENT)
+    {
+      if (failure) failure->snprintf<"failed to remove cluster mutation lock file: {}"_ctv>(String(std::strerror(errno)));
       return false;
     }
     if (failure) failure->clear();
