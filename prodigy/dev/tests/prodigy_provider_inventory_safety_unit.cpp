@@ -547,17 +547,73 @@ static String awsError(const char *code)
 
 static const char *awsTerminateOK = "<TerminateInstancesResponse><requestId>req</requestId><instancesSet><item><instanceId>i-gone</instanceId></item></instancesSet></TerminateInstancesResponse>";
 
+static String awsLaunchInventoryState(const char *instanceID, const char *state)
+{
+  String body = {};
+  body.snprintf<"<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceState><name>{}</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>"_ctv>(
+      String(instanceID), String(state));
+  return body;
+}
+
+static String awsMembershipReplyState(const char *instanceID, const char *cluster)
+{
+  String body = {};
+  body.snprintf<"<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceState><name>pending</name></instanceState><tagSet><item><key>app</key><value>prodigy</value></item><item><key>prodigy_cluster_uuid</key><value>{}</value></item></tagSet></item></instancesSet></item></reservationSet></DescribeInstancesResponse>"_ctv>(
+      String(instanceID), String(cluster));
+  return body;
+}
+
 static void testAwsDestroyNotFound(TestSuite& suite)
 {
   {
+    // A reclaimed instance stays absent across the confirmation window.
     ScriptedAws provider = {};
-    configureAws(provider);
-    provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    ScriptedDelay delay = {};
+    configureAws(provider, nullptr, &delay);
+    for (uint32_t i = 0; i < awsDestroyAbsenceObservations; ++i)
+      provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
     CoroutineStack stack = {};
     String failure = {};
     provider.destroyMachine(&stack, "i-gone"_ctv, failure);
-    suite.expect(failure.empty() && provider.count("TerminateInstances") == 1,
+    for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
+    suite.expect(failure.empty() && provider.count("TerminateInstances") == awsDestroyAbsenceObservations &&
+                     stack.hasSuspendedCoroutines() == false,
                  "aws_destroy_of_reclaimed_instance_is_idempotent");
+  }
+
+  {
+    // EC2 hides a just-launched instance for a moment. The destroy must keep
+    // looking and terminate it once it becomes visible.
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAws(provider, nullptr, &delay);
+    provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-new", "shutting-down"));
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, "i-new"_ctv, failure);
+    for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
+    suite.expect(failure.empty() && provider.count("TerminateInstances") == 2 && provider.count("DescribeInstances") == 1,
+                 "aws_destroy_terminates_instance_briefly_invisible_after_launch");
+  }
+
+  {
+    // The same holds when cluster scoping resolves membership first.
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAws(provider, nullptr, &delay);
+    provider.configureClusterIdentity(0x1234);
+    provider.script("DescribeInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    provider.script("DescribeInstances", awsMembershipReplyState("i-new", "0x1234"));
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-new", "shutting-down"));
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, "i-new"_ctv, failure);
+    for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
+    suite.expect(failure.empty() && provider.count("TerminateInstances") == 1,
+                 "aws_scoped_destroy_terminates_instance_briefly_invisible_after_launch");
   }
 
   {

@@ -654,6 +654,11 @@ static inline bool awsIsInstanceNotFoundCode(const String& code)
   return code == "InvalidInstanceID.NotFound"_ctv;
 }
 
+// A destroy treats NotFound as absence only after this many observations,
+// this far apart, all agree (EC2 can hide a just-launched instance briefly).
+constexpr static inline uint32_t awsDestroyAbsenceObservations = 5;
+constexpr static inline uint64_t awsDestroyAbsenceIntervalUs = 3'000'000;
+
 // A DescribeInstances failure that a later poll can outlive: no HTTP reply,
 // a server-side error or EC2 request throttling.
 static inline bool awsIsTransientDescribeFailure(long httpCode, const String& code)
@@ -3831,43 +3836,61 @@ public:
       co_return;
     }
 
-    ClusterMembership membership = ClusterMembership::member;
-    if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
-    {
-      co_return;
-    }
-    if (membership == ClusterMembership::absent)
-    {
-      co_return;
-    }
-    if (membership == ClusterMembership::foreign)
-    {
-      failure.assign("aws machine is not a member of this cluster"_ctv);
-      co_return;
-    }
-
-    bool first = true;
-    String body = {};
-    awsAppendQueryParam(body, "Action"_ctv, "TerminateInstances"_ctv, first);
-    awsAppendQueryParam(body, "Version"_ctv, "2016-11-15"_ctv, first);
-    awsAppendQueryParam(body, "InstanceId.1"_ctv, cloudID, first);
-    String response;
-    if (co_await request(coro, body, response, failure) == false)
-    {
-      // EC2 forgets a terminated instance about an hour after reclaiming it,
-      // as it does a reclaimed spot instance. Its absence is the outcome a
-      // destroy wants, so a late destroy must not retry forever.
-      String code;
-      if (awsExtractXMLValue(response, "Code", code) && awsIsInstanceNotFoundCode(code))
-      {
-        failure.clear();
-      }
-      co_return;
-    }
-
     AwsHttpTransport transport(providerServices.http,
                                providerServices.delay,
                                providerServices.operationDeadline);
+    // EC2 is eventually consistent: an instance launched seconds ago can read
+    // as InvalidInstanceID.NotFound. Absence ends a destroy only once it has
+    // persisted across a short window; an instance that appears meanwhile is
+    // checked and terminated as usual.
+    for (uint32_t observation = 0;; ++observation)
+    {
+      bool absent = false;
+      ClusterMembership membership = ClusterMembership::member;
+      if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
+      {
+        co_return;
+      }
+      if (membership == ClusterMembership::foreign)
+      {
+        failure.assign("aws machine is not a member of this cluster"_ctv);
+        co_return;
+      }
+      absent = membership == ClusterMembership::absent;
+      if (absent == false)
+      {
+        bool first = true;
+        String body = {};
+        awsAppendQueryParam(body, "Action"_ctv, "TerminateInstances"_ctv, first);
+        awsAppendQueryParam(body, "Version"_ctv, "2016-11-15"_ctv, first);
+        awsAppendQueryParam(body, "InstanceId.1"_ctv, cloudID, first);
+        String response;
+        if (co_await request(coro, body, response, failure))
+        {
+          break;
+        }
+        // EC2 forgets a terminated instance about an hour after reclaiming
+        // it, as it does a reclaimed spot instance. Its lasting absence is
+        // the outcome a destroy wants, so a late destroy must not fail.
+        String code;
+        if (awsExtractXMLValue(response, "Code", code) == false || awsIsInstanceNotFoundCode(code) == false)
+        {
+          co_return;
+        }
+        absent = true;
+      }
+      if (observation + 1 >= awsDestroyAbsenceObservations)
+      {
+        failure.clear();
+        co_return;
+      }
+      if (!co_await transport.wait(coro, awsDestroyAbsenceIntervalUs))
+      {
+        failure.assign("aws machine absence confirmation canceled"_ctv);
+        co_return;
+      }
+    }
+
     for (uint32_t attempt = 0; attempt < 30; ++attempt)
     {
       String describeFilters = {};
