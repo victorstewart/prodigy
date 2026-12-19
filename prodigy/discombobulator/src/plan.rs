@@ -228,6 +228,16 @@ pub fn resolve_build_spec(
                 if resolved[0].starts_with('/') == false {
                     bail!("EXECUTE requires an absolute executable path");
                 }
+                // The Neuron accepts only a normalized execute_path: no `.`,
+                // `..` or empty components and no trailing `/`.
+                if resolved[0] == "/"
+                    || normalize_absolute_path(Path::new(&resolved[0]))? != resolved[0]
+                {
+                    bail!(
+                        "EXECUTE requires a normalized absolute executable path, not {}",
+                        resolved[0]
+                    );
+                }
                 execute = Some(resolved);
             }
         }

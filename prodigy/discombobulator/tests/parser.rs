@@ -222,3 +222,18 @@ fn legacy_resolved_spec_serialization_omits_generation_protocol_bytes() {
         r#"{"from":{"source":"Scratch","arch":"X86_64"},"declared_args":[],"env":[],"workdir":"/","steps":[],"copies":[],"runs":[],"survives":[],"execute":["/app/server"]}"#
     );
 }
+
+#[test]
+fn rejects_execute_paths_the_neuron_would_reject() {
+    for path in ["/app/./server", "/app//server", "/app/server/", "/app/../server", "/"] {
+        let spec = parse_build_spec(&format!(
+            "FROM scratch for x86_64\nEXECUTE [\"{path}\"]\n"
+        ))
+        .unwrap();
+        let error = resolve_build_spec(&spec, OutputKind::App, &BTreeMap::new()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("normalized absolute executable path"),
+            "{path}: {error:#}"
+        );
+    }
+}

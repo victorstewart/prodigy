@@ -3236,13 +3236,6 @@ fn assemble_app_tree(
         .execute
         .as_ref()
         .context("app builds require EXECUTE")?;
-    let execute_path = final_tree.join(execute[0].trim_start_matches('/'));
-    if execute_path.exists() == false {
-        bail!(
-            "EXECUTE target {} is not present in the declared survivor set",
-            execute[0]
-        );
-    }
 
     copy_elf_runtime_closure(
         workspace_root,
@@ -3251,7 +3244,92 @@ fn assemble_app_tree(
         &resolved.env,
         resolved.from.arch,
     )?;
+    validate_launch_targets(final_tree, &execute[0], &resolved.workdir)
+}
+
+// Reject at build time every launch target the Neuron rejects at launch.  It
+// opens both with RESOLVE_BENEATH beneath the projected rootfs: EXECUTE must be
+// an executable regular file and WORKDIR a directory.
+fn validate_launch_targets(final_tree: &Path, execute: &str, workdir: &str) -> Result<()> {
+    let Some(execute_path) = resolve_beneath(final_tree, execute)
+        .with_context(|| format!("EXECUTE target {execute} does not resolve beneath the rootfs"))?
+    else {
+        bail!("EXECUTE target {execute} is not present in the declared survivor set");
+    };
+    let metadata = fs::metadata(&execute_path)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        bail!("EXECUTE target {execute} must be an executable regular file");
+    }
+
+    let Some(workdir_path) = resolve_beneath(final_tree, workdir)
+        .with_context(|| format!("WORKDIR {workdir} does not resolve beneath the rootfs"))?
+    else {
+        bail!("WORKDIR {workdir} is not present in the declared survivor set");
+    };
+    if !fs::metadata(&workdir_path)?.is_dir() {
+        bail!("WORKDIR {workdir} must be a directory");
+    }
     Ok(())
+}
+
+// Resolve a normalized absolute container path beneath `root` as
+// openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS) does: an absolute symlink
+// or a `..` above the root is an error, the leaf symlink is followed, and an
+// absent component yields None.
+fn resolve_beneath(root: &Path, path: &str) -> Result<Option<PathBuf>> {
+    if !path.starts_with('/') || normalize_absolute_path(Path::new(path))? != path {
+        bail!("{path} is not a normalized absolute path");
+    }
+    let mut remaining = Path::new(path)
+        .strip_prefix("/")?
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect::<VecDeque<_>>();
+    let mut resolved = Vec::<OsString>::new();
+    let mut links = 0usize;
+    while let Some(component) = remaining.pop_front() {
+        if component == ".." {
+            if resolved.pop().is_none() {
+                bail!("{path} resolves above the rootfs");
+            }
+            continue;
+        }
+        let candidate = root
+            .join(resolved.iter().collect::<PathBuf>())
+            .join(&component);
+        let metadata = match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            links += 1;
+            if links > 40 {
+                bail!("{path} has too many symlink links");
+            }
+            let target = fs::read_link(&candidate)?;
+            if target.is_absolute() {
+                bail!(
+                    "{path} traverses absolute symlink {} -> {}",
+                    candidate.strip_prefix(root)?.display(),
+                    target.display()
+                );
+            }
+            for part in target.components().rev() {
+                match part {
+                    Component::Normal(value) => remaining.push_front(value.to_os_string()),
+                    Component::ParentDir => remaining.push_front(OsString::from("..")),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if !remaining.is_empty() && !metadata.is_dir() {
+            return Ok(None);
+        }
+        resolved.push(component);
+    }
+    Ok(Some(root.join(resolved.iter().collect::<PathBuf>())))
 }
 
 fn resolve_survivors(workspace_root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
@@ -3271,9 +3349,28 @@ fn resolve_survivors(workspace_root: &Path, patterns: &[String]) -> Result<Vec<P
                 }
             }
         } else {
+            // Inspect the workspace entry itself: `.exists()` would follow an
+            // absolute symlink to the builder host's `/` and drop it.
             let source = workspace_root.join(relative_pattern);
-            if source.exists() {
-                results.insert(source);
+            for parent in Path::new(relative_pattern)
+                .ancestors()
+                .skip(1)
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                if fs::symlink_metadata(workspace_root.join(parent))
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    bail!("SURVIVE {pattern} traverses symlinked parent /{}", parent.display());
+                }
+            }
+            match fs::symlink_metadata(&source) {
+                Ok(_) => {
+                    results.insert(source);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    bail!("SURVIVE {pattern} matched nothing");
+                }
+                Err(error) => return Err(error.into()),
             }
         }
     }

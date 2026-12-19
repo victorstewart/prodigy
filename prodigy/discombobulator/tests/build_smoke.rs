@@ -6511,3 +6511,95 @@ fn republished_local_base_replaces_the_named_tag() {
         .unwrap();
     assert_eq!(named_rows, 1);
 }
+
+#[test]
+fn app_build_rejects_launch_targets_the_neuron_would_reject() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let source_dir = project.join("srcctx");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(source_dir.join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(
+        source_dir.join("run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(source_dir.join("data.txt"), "data\n").unwrap();
+    fs::set_permissions(
+        source_dir.join("data.txt"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    // Absolute symlinks whose targets name paths under the context directory,
+    // the only absolute targets COPY accepts.  `present.sh` exists on the
+    // builder host; `ghost.sh` exists only inside the image.
+    let present = source_dir.join("present.sh");
+    fs::write(&present, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&present, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&present, source_dir.join("present-link")).unwrap();
+    let ghost = source_dir.join("ghost.sh");
+    std::os::unix::fs::symlink(&ghost, source_dir.join("ghost-link")).unwrap();
+    let context = format!("src={}", source_dir.display());
+
+    let cases = [
+        (
+            "absolute-symlink",
+            format!(
+                "COPY {{src}} ./present.sh {present}\nCOPY {{src}} ./present-link /app/run\nSURVIVE {present}\nSURVIVE /app/run\nEXECUTE [\"/app/run\"]\n",
+                present = present.display()
+            ),
+            "traverses absolute symlink",
+        ),
+        (
+            "not-executable",
+            "COPY {src} ./data.txt /app/data.txt\nSURVIVE /app/data.txt\nEXECUTE [\"/app/data.txt\"]\n"
+                .to_string(),
+            "EXECUTE target /app/data.txt must be an executable regular file",
+        ),
+        (
+            "workdir-outside-survivors",
+            "COPY {src} ./run.sh /app/run.sh\nCOPY {src} ./data.txt /srv/data.txt\nWORKDIR /srv\nSURVIVE /app/run.sh\nEXECUTE [\"/app/run.sh\"]\n"
+                .to_string(),
+            "WORKDIR /srv is not present in the declared survivor set",
+        ),
+        (
+            "literal-survive-miss",
+            "COPY {src} ./run.sh /app/run.sh\nSURVIVE /app/run.sh\nSURVIVE /app/missing\nEXECUTE [\"/app/run.sh\"]\n"
+                .to_string(),
+            "SURVIVE /app/missing matched nothing",
+        ),
+    ];
+    for (name, body, expected) in cases {
+        let file = project.join(format!("{name}.DiscombobuFile"));
+        fs::write(&file, format!("FROM scratch for x86_64\n{body}")).unwrap();
+        let output_blob = project.join(format!("{name}.blob.zst"));
+        let stderr = build_failure_with_contexts(
+            project,
+            &file,
+            &output_blob,
+            "app",
+            &[context.clone()],
+        );
+        assert!(stderr.contains(expected), "{name}: {stderr}");
+        assert!(!output_blob.exists(), "{name}");
+    }
+
+    // A literal SURVIVE of an absolute symlink is kept even though its target
+    // is absent on the builder host.
+    let file = project.join("survive-absolute-link.DiscombobuFile");
+    fs::write(
+        &file,
+        format!(
+            "FROM scratch for x86_64\nCOPY {{src}} ./run.sh /app/run.sh\nCOPY {{src}} ./run.sh {ghost}\nCOPY {{src}} ./ghost-lin* /app/current\nSURVIVE /app/run.sh\nSURVIVE /app/current\nEXECUTE [\"/app/run.sh\"]\n",
+            ghost = ghost.display()
+        ),
+    )
+    .unwrap();
+    let output_blob = project.join("survive-absolute-link.blob.zst");
+    build_blob_with_contexts(project, &file, &output_blob, "app", &[context]);
+    let mounted = MountedBlob::receive(&output_blob);
+    assert_eq!(
+        fs::read_link(mounted.artifact_root().join("rootfs/app/current")).unwrap(),
+        ghost
+    );
+}
