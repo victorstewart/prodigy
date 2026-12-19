@@ -117,6 +117,22 @@ public:
     return true;
   }
 
+  uint32_t restoreCalls = 0;
+  bool failRestore = false;
+
+  bool restoreClusterProvisioning(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
+  {
+    (void)cluster;
+    restoreCalls += 1;
+    if (failRestore)
+    {
+      if (failure) failure->assign("brain unreachable for restore"_ctv);
+      return false;
+    }
+    if (failure) failure->clear();
+    return true;
+  }
+
   bool removeDNSBindings(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) override
   {
     (void)cluster;
@@ -1211,6 +1227,104 @@ int main(void)
                  "remove_remote_cluster_freezes_provisioning_before_teardown");
     suite.expect(equalStrings(hooks.destroyedCreatedCloudIDs, {"i-recorded", "i-bought-after-snapshot"}),
                  "remove_remote_cluster_destroys_machines_bought_after_the_registry_snapshot");
+  }
+
+  // A removal that fails after the freeze puts the frozen budgets back; one
+  // that succeeds, or never froze, does not.
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::aws;
+    cluster.clusterUUID = 0x4323;
+    cluster.dnsProvider = MothershipClusterProvider::cloudflare;
+    FakeRemoveHooks hooks = {};
+    hooks.failDNSCleanup = true;
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) == false && summary.provisioningFrozen &&
+                     hooks.restoreCalls == 1 && summary.provisioningRestoreFailure.empty(),
+                 "remove_cluster_failure_after_the_freeze_restores_the_budgets");
+
+    FakeRemoveHooks unrestorable = {};
+    unrestorable.failDNSCleanup = true;
+    unrestorable.failRestore = true;
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, unrestorable, summary, &failure) == false &&
+                     unrestorable.restoreCalls == 1 && summary.provisioningRestoreFailure == "brain unreachable for restore"_ctv,
+                 "remove_cluster_reports_budgets_it_could_not_restore");
+
+    FakeRemoveHooks unfrozen = {};
+    unfrozen.failDNSCleanup = true;
+    unfrozen.failFreeze = true;
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, unfrozen, summary, &failure) == false && unfrozen.restoreCalls == 0,
+                 "remove_cluster_failure_without_a_freeze_restores_nothing");
+
+    FakeRemoveHooks removed = {};
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, removed, summary, &failure) && removed.restoreCalls == 0,
+                 "remove_cluster_success_keeps_the_freeze");
+  }
+
+  // Brain refuses a budget below what a schema holds (brain.h
+  // managedMachineSchemaUsage), so a zero budget is refused whenever the
+  // seed is charged to its schema.  The freeze settles on the least budget
+  // Brain accepts.
+  {
+    MothershipProdigyClusterMachineSchema schema = {};
+    schema.schema = "brain-vm"_ctv;
+    schema.budget = 10;
+    Vector<MothershipProdigyClusterMachineSchema> schemas;
+    schemas.push_back(schema);
+    ClusterTopology live = {};
+    for (const char *cloudID : {"i-seed", "i-brain-2"})
+    {
+      ClusterMachine machine = makeTopologyMachine(String(cloudID), ClusterMachineSource::created, ClusterMachineBacking::cloud);
+      machine.cloud.cloudID.assign(cloudID);
+      machine.cloud.schema = "brain-vm"_ctv;
+      live.machines.push_back(machine);
+    }
+    // Two live machines and one purchase in flight: Brain charges three.
+    uint32_t brainBudget = 10;
+    uint32_t calls = 0;
+    auto brain = [&](uint32_t charged) {
+      return [&, charged](const String& name, uint32_t budget, ClusterTopology& topology, String& setFailure) -> bool {
+        calls += 1;
+        if (!name.equals("brain-vm"_ctv)) { setFailure.assign("unknown schema"_ctv); return false; }
+        if (budget < charged)
+        {
+          setFailure.assign("machine schema conflicts with existing machines or reservations"_ctv);
+          return false;
+        }
+        brainBudget = budget;
+        topology = live;
+        return true;
+      };
+    };
+    Vector<MothershipMachineSchemaFreeze> frozen;
+    ClusterTopology topology = {};
+    String failure = {};
+    const bool ok = mothershipFreezeManagedMachineSchemas(schemas, live, brain(3), frozen, topology, failure);
+    std::printf("freeze ok=%d brainBudget=%u calls=%u failure=%s\n", int(ok), brainBudget, calls, failure.c_str());
+    suite.expect(ok && brainBudget == 3 && frozen.size() == 1 && frozen[0].previousBudget == 10 && frozen[0].frozenBudget == 3 &&
+                     topology.machines.size() == 2 && calls <= 5,
+                 "freeze_settles_on_the_least_budget_brain_accepts");
+
+    brainBudget = 10;
+    calls = 0;
+    suite.expect(mothershipFreezeManagedMachineSchemas(schemas, live, brain(10), frozen, topology, failure) == false &&
+                     brainBudget == 10 && frozen.empty() && failure.size() > 0,
+                 "freeze_reports_a_brain_that_accepts_no_lower_budget");
+
+    calls = 0;
+    auto unreachable = [&](const String&, uint32_t, ClusterTopology&, String& setFailure) -> bool {
+      calls += 1;
+      setFailure.assign("connect failed"_ctv);
+      return false;
+    };
+    suite.expect(mothershipFreezeManagedMachineSchemas(schemas, live, unreachable, frozen, topology, failure) == false &&
+                     calls == 1 && frozen.empty(),
+                 "freeze_stops_on_a_failure_other_than_a_refused_budget");
   }
 
   for (const MothershipClusterProvider provider : {MothershipClusterProvider::aws, MothershipClusterProvider::gcp, MothershipClusterProvider::azure})

@@ -11294,7 +11294,18 @@ private:
     bool freezeClusterProvisioning(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String *failure = nullptr) override
     {
       String localFailure = {};
-      bool ok = mothership->freezeClusterProvisioning(cluster, liveTopology, localFailure);
+      bool ok = mothership->freezeClusterProvisioning(cluster, liveTopology, frozenSchemas, localFailure);
+      if (failure != nullptr)
+      {
+        *failure = localFailure;
+      }
+      return ok;
+    }
+
+    bool restoreClusterProvisioning(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
+    {
+      String localFailure = {};
+      bool ok = mothership->restoreClusterProvisioning(cluster, frozenSchemas, localFailure);
       if (failure != nullptr)
       {
         *failure = localFailure;
@@ -11303,6 +11314,8 @@ private:
     }
 
   private:
+
+    Vector<MothershipMachineSchemaFreeze> frozenSchemas;
 
     Mothership *mothership = nullptr;
   };
@@ -12018,49 +12031,72 @@ private:
     return true;
   }
 
-  // Sets every managed machine schema's budget to zero so the cluster's
-  // Brain buys no more machines, and answers the topology Brain holds after
-  // that.  A cluster without managed schemas answers its topology.  Brain
-  // has no topic that also cancels a purchase already in flight; a machine
-  // that lands after this carries the cluster tag that removal sweeps.
-  bool freezeClusterProvisioning(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String& failure)
+  // Lowers every managed machine schema's budget to the least the cluster's
+  // Brain accepts, so it buys no more machines, and answers the topology
+  // Brain holds after that.  A cluster without managed schemas answers its
+  // topology.  Brain has no topic that also cancels a purchase already in
+  // flight; a machine that lands after this carries the cluster tag that
+  // removal sweeps.  frozen lists the schemas lowered, also on failure, for
+  // restoreClusterProvisioning.
+  bool freezeClusterProvisioning(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology,
+                                 Vector<MothershipMachineSchemaFreeze>& frozen, String& failure)
   {
     liveTopology = {};
+    frozen.clear();
     failure.clear();
     if (socket.configureCluster(cluster, &failure) == false)
     {
       return false;
     }
-    if (cluster.machineSchemas.empty())
+    AddMachines response = {};
+    if (requestAddMachines(AddMachines {}, response, failure) == false) return false;
+    if (response.hasTopology == false)
     {
-      AddMachines response = {};
-      if (requestAddMachines(AddMachines {}, response, failure) == false) return false;
-      if (response.hasTopology == false)
-      {
-        failure.assign("cluster did not return topology"_ctv);
-        return false;
-      }
-      liveTopology = response.topology;
-      return true;
+      failure.assign("cluster did not return topology"_ctv);
+      return false;
+    }
+    return mothershipFreezeManagedMachineSchemas(
+        cluster.machineSchemas, response.topology,
+        [&](const String& schema, uint32_t budget, ClusterTopology& topology, String& setFailure) -> bool {
+          UpsertMachineSchemas request = {};
+          ProdigyManagedMachineSchemaPatch patch = {};
+          patch.schema = schema;
+          patch.hasBudget = true;
+          patch.budget = budget;
+          request.patches.push_back(std::move(patch));
+          UpsertMachineSchemas upserted = {};
+          if (requestUpsertMachineSchemas(request, upserted, setFailure) == false) return false;
+          if (upserted.hasTopology == false)
+          {
+            setFailure.assign("cluster did not return topology after freezing provisioning"_ctv);
+            return false;
+          }
+          topology = std::move(upserted.topology);
+          return true;
+        },
+        frozen, liveTopology, failure);
+  }
+
+  // Puts back the budgets freezeClusterProvisioning lowered.
+  bool restoreClusterProvisioning(const MothershipProdigyCluster& cluster, const Vector<MothershipMachineSchemaFreeze>& frozen, String& failure)
+  {
+    failure.clear();
+    if (frozen.empty()) return true;
+    if (socket.configureCluster(cluster, &failure) == false)
+    {
+      return false;
     }
     UpsertMachineSchemas request = {};
-    for (const MothershipProdigyClusterMachineSchema& schema : cluster.machineSchemas)
+    for (const MothershipMachineSchemaFreeze& freeze : frozen)
     {
       ProdigyManagedMachineSchemaPatch patch = {};
-      patch.schema = schema.schema;
+      patch.schema = freeze.schema;
       patch.hasBudget = true;
-      patch.budget = 0;
+      patch.budget = freeze.previousBudget;
       request.patches.push_back(std::move(patch));
     }
     UpsertMachineSchemas response = {};
-    if (requestUpsertMachineSchemas(request, response, failure) == false) return false;
-    if (response.hasTopology == false)
-    {
-      failure.assign("cluster did not return topology after freezing provisioning"_ctv);
-      return false;
-    }
-    liveTopology = response.topology;
-    return true;
+    return requestUpsertMachineSchemas(request, response, failure);
   }
 
   bool requestAddMachines(const AddMachines& request, AddMachines& response, String& failure)
@@ -30515,8 +30551,9 @@ LOCAL_RUNTIME
     RemoveClusterHooks hooks(this);
     if (mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr) == false)
     {
-      basics_log("removeCluster success=0 removed=0 identity=%s dnsTeardownCompleted=%u resumedAfterDNS=%u failure=%s\n",
-                 name.c_str(), unsigned(summary.dnsTeardownCompleted), unsigned(resumeAfterDNS), (failure.size() ? failure.c_str() : ""));
+      basics_log("removeCluster success=0 removed=0 identity=%s dnsTeardownCompleted=%u resumedAfterDNS=%u provisioningFrozen=%u provisioningFreezeFailure=%s provisioningRestoreFailure=%s failure=%s\n",
+                 name.c_str(), unsigned(summary.dnsTeardownCompleted), unsigned(resumeAfterDNS), unsigned(summary.provisioningFrozen),
+                 summary.provisioningFreezeFailure.c_str(), summary.provisioningRestoreFailure.c_str(), (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);
     }
     if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && summary.provisioningFrozen == false)
@@ -30540,13 +30577,14 @@ LOCAL_RUNTIME
       }
     }
 
-    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u\n",
+    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u provisioningFrozen=%u\n",
                name.c_str(),
                unsigned(summary.removedDNSRecords),
                unsigned(summary.stoppedLocalMachine),
                unsigned(summary.wipedAdoptedMachines),
                unsigned(summary.destroyedCreatedCloudMachines),
-               unsigned(resumeAfterDNS));
+               unsigned(resumeAfterDNS),
+               unsigned(summary.provisioningFrozen));
   }
 
   // Normal rollout and recovery share the same fresh typed admission owner.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <string_view>
 #include <prodigy/bundle.artifact.h>
 #include <prodigy/container.store.root.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
@@ -17,6 +18,9 @@ public:
   uint32_t destroyedCreatedCloudMachines = 0;
   bool provisioningFrozen = false;
   String provisioningFreezeFailure = {};
+  // Set when removal failed after the freeze and the frozen budgets could
+  // not be put back.
+  String provisioningRestoreFailure = {};
 };
 
 class MothershipClusterRemoveHooks {
@@ -34,7 +38,101 @@ public:
   // topology Brain holds now, which can include machines bought after the
   // registry's snapshot.
   virtual bool freezeClusterProvisioning(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String *failure = nullptr) = 0;
+  // Puts back the budgets a successful freezeClusterProvisioning lowered,
+  // when removal fails after it.
+  virtual bool restoreClusterProvisioning(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
 };
+
+// A managed machine schema's budget as freezeClusterProvisioning set it.
+class MothershipMachineSchemaFreeze {
+public:
+
+  String schema;
+  uint32_t previousBudget = 0;
+  uint32_t frozenBudget = 0;
+};
+
+// Brain's reasons for refusing a budget below what a schema holds or below
+// what its required Brain count needs (brain.h,
+// buildManagedMachineSchemaRequest).  A refused change leaves Brain's
+// schemas as they were.
+static inline bool mothershipMachineSchemaBudgetTooLow(const String& failure)
+{
+  const std::string_view text(reinterpret_cast<const char *>(failure.data()), failure.size());
+  return text.find("machine schema conflicts with existing machines or reservations") != std::string_view::npos ||
+         text.find("cluster machineSchemas cannot satisfy nBrains") != std::string_view::npos;
+}
+
+// Freezes each managed machine schema at the least budget Brain accepts.
+// Brain refuses a budget below what the schema holds, counting live,
+// pending and in-flight purchases, so zero is refused whenever any machine
+// (the seed included) is charged to the schema.  At the least accepted
+// budget nothing is left to buy.  Acceptance only grows with the budget, so
+// the least is found by bisection between the schema's machines in the live
+// topology and its current budget.  setBudget(schema, budget, topology,
+// failure) asks Brain for one budget and answers the topology Brain holds
+// after it.  Fails if Brain refuses every lower budget for a schema, or
+// refuses one for another reason; frozen then lists the schemas already
+// lowered, for restoring.
+template <typename SetBudget>
+static inline bool mothershipFreezeManagedMachineSchemas(
+    const Vector<MothershipProdigyClusterMachineSchema>& schemas, const ClusterTopology& liveTopology,
+    SetBudget&& setBudget, Vector<MothershipMachineSchemaFreeze>& frozen, ClusterTopology& topology, String& failure)
+{
+  frozen.clear();
+  topology = liveTopology;
+  failure.clear();
+  for (const MothershipProdigyClusterMachineSchema& schema : schemas)
+  {
+    uint32_t held = 0;
+    for (const ClusterMachine& machine : liveTopology.machines)
+    {
+      if (machine.source == ClusterMachineSource::created && machine.backing == ClusterMachineBacking::cloud &&
+          machine.cloud.schema.equals(schema.schema))
+      {
+        held += 1;
+      }
+    }
+    uint32_t low = std::min(held, schema.budget);
+    uint32_t high = schema.budget;
+    bool lowered = false;
+    while (low < high)
+    {
+      const uint32_t budget = low + (high - low) / 2;
+      ClusterTopology answered = {};
+      String setFailure = {};
+      if (setBudget(schema.schema, budget, answered, setFailure))
+      {
+        high = budget;
+        lowered = true;
+        topology = std::move(answered);
+      }
+      else if (mothershipMachineSchemaBudgetTooLow(setFailure))
+      {
+        low = budget + 1;
+      }
+      else
+      {
+        failure.snprintf<"freezing machine schema {} failed: {}"_ctv>(schema.schema, setFailure);
+        return false;
+      }
+    }
+    if (lowered)
+    {
+      MothershipMachineSchemaFreeze freeze = {};
+      freeze.schema = schema.schema;
+      freeze.previousBudget = schema.budget;
+      freeze.frozenBudget = high;
+      frozen.push_back(std::move(freeze));
+    }
+    else if (high > held)
+    {
+      failure.snprintf<"Brain accepts no budget below {itoa} for machine schema {}"_ctv>(uint64_t(high), schema.schema);
+      return false;
+    }
+  }
+  return true;
+}
 
 // `sync -f` is the portable syncfs front end. Every supplied path is a
 // surviving parent of a removed Prodigy object, validated before the barrier.
@@ -1099,6 +1197,8 @@ static inline void mothershipMergeLiveClusterRemoveTopology(ClusterTopology& sto
   }
 }
 
+static inline bool mothershipRemoveFrozenClusterRuntime(const MothershipProdigyCluster& cluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure, const String *completedDNSClusterUUID);
+
 static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr)
 {
   summary = {};
@@ -1128,6 +1228,22 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     }
   }
 
+  // A removal that fails leaves the cluster registered: give its Brain back
+  // the budgets the freeze lowered.
+  if (mothershipRemoveFrozenClusterRuntime(cluster, hooks, summary, failure, completedDNSClusterUUID))
+  {
+    return true;
+  }
+  if (summary.provisioningFrozen && hooks.restoreClusterProvisioning(storedCluster, &summary.provisioningRestoreFailure) == false &&
+      summary.provisioningRestoreFailure.empty())
+  {
+    summary.provisioningRestoreFailure.assign("failed to restore machine schema budgets"_ctv);
+  }
+  return false;
+}
+
+static inline bool mothershipRemoveFrozenClusterRuntime(const MothershipProdigyCluster& cluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure, const String *completedDNSClusterUUID)
+{
   if (completedDNSClusterUUID != nullptr)
   {
     // Explicit operator recovery for an interrupted removal whose DNS teardown
