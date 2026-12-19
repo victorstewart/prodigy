@@ -813,6 +813,46 @@ static void testUnrestoredCandidateReleasesReply(TestSuite& suite)
   Ring::shutdownForExec();
 }
 
+// A value map retained from a previous Neuron holds entries of retained
+// containers that this Neuron does not desire yet. Its first sync must leave
+// them; only entries this Neuron installed, or may have installed in a failed
+// sync, are deleted once no longer desired.
+static void testOverlayValueSyncDeletesOnlyItsOwnEntries(TestSuite& suite)
+{
+  using Entry = std::pair<uint32_t, uint32_t>;
+  auto less = [](uint32_t left, uint32_t right) { return left < right; };
+  auto equals = [](uint32_t left, uint32_t right) { return left == right; };
+  Vector<uint32_t> deletes = {};
+  Vector<Entry> updates = {};
+
+  Vector<Entry> mirror = {};
+  Vector<Entry> desired = {};
+  desired.push_back({2, 20});
+  prodigyPlanOverlayValueSync(mirror, desired, false, less, equals, deletes, updates);
+  suite.expect(deletes.empty() && updates.size() == 1 && updates[0].first == 2,
+               "a first sync installs what it desires and deletes nothing it did not install");
+
+  // A failed sync remembers what it tried to install beside what it held.
+  mirror.push_back({1, 10});
+  prodigyMergeOverlayValueCandidates(mirror, desired, less);
+  suite.expect(mirror.size() == 2 && mirror[0].first == 1 && mirror[1].first == 2,
+               "a failed sync keeps every entry it may have installed");
+  desired.clear();
+  desired.push_back({3, 30});
+  prodigyPlanOverlayValueSync(mirror, desired, false, less, equals, deletes, updates);
+  suite.expect(deletes.size() == 2 && deletes[0] == 1 && deletes[1] == 2 && updates.size() == 1 && updates[0].first == 3,
+               "the next sync deletes what a failed sync may have left");
+
+  Vector<Entry> trusted = {};
+  trusted.push_back({3, 30});
+  trusted.push_back({4, 40});
+  desired.clear();
+  desired.push_back({3, 31});
+  prodigyPlanOverlayValueSync(trusted, desired, true, less, equals, deletes, updates);
+  suite.expect(deletes.size() == 1 && deletes[0] == 4 && updates.size() == 1 && updates[0].second == 31,
+               "a trusted mirror deletes its stale entry and rewrites only a changed value");
+}
+
 // A grant created on one device and grown in place keeps that one device.
 // Its later restart, adoption or replacement must plan the devices it has,
 // not a fresh device count derived from its grown size.
@@ -873,6 +913,7 @@ int main()
   testAdoptedStorageProofAwaitsInventory(suite);
   testAdoptionRereadsLeafMembership(suite);
   testUnrestoredCandidateReleasesReply(suite);
+  testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

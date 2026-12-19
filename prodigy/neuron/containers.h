@@ -825,6 +825,62 @@ static bool prodigySyncOverlayPresenceMap(BPFProgram *program,
   return mapInfoAvailable && converged;
 }
 
+// Plans one overlay value-map sync against this Neuron's mirror. Only keys
+// this Neuron installed, or may have installed in a failed sync, are ever
+// deleted: a map retained from a previous Neuron holds entries of retained
+// containers that are not yet desired again, and the first sync (an empty
+// mirror) must leave them. An untrusted mirror rewrites every desired entry.
+template <typename Key, typename Value, typename Less, typename ValueEquals>
+static void prodigyPlanOverlayValueSync(const Vector<std::pair<Key, Value>>& installed,
+                                        const Vector<std::pair<Key, Value>>& desired,
+                                        bool mirrorTrusted, Less&& less, ValueEquals&& valueEquals,
+                                        Vector<Key>& deletes, Vector<std::pair<Key, Value>>& updates)
+{
+  deletes.clear();
+  updates.clear();
+  auto installedIt = installed.begin();
+  auto desiredIt = desired.begin();
+  while (installedIt != installed.end() || desiredIt != desired.end())
+  {
+    if (desiredIt == desired.end() || (installedIt != installed.end() && less(installedIt->first, desiredIt->first)))
+    {
+      deletes.push_back(installedIt->first);
+      ++installedIt;
+    }
+    else if (installedIt == installed.end() || less(desiredIt->first, installedIt->first))
+    {
+      updates.push_back(*desiredIt);
+      ++desiredIt;
+    }
+    else
+    {
+      if (mirrorTrusted == false || valueEquals(installedIt->second, desiredIt->second) == false)
+        updates.push_back(*desiredIt);
+      ++installedIt;
+      ++desiredIt;
+    }
+  }
+}
+
+// After a failed sync: the union of the previous candidates and the entries
+// that sync tried to install, keyed and sorted, desired values winning.
+template <typename Key, typename Value, typename Less>
+static void prodigyMergeOverlayValueCandidates(Vector<std::pair<Key, Value>>& candidates,
+                                               const Vector<std::pair<Key, Value>>& desired, Less&& less)
+{
+  Vector<std::pair<Key, Value>> merged = desired;
+  for (const auto& entry : candidates) merged.push_back(entry);
+  // Stable sort keeps a desired entry ahead of an older candidate with the
+  // same key; keep the first of each key.
+  std::stable_sort(merged.begin(), merged.end(),
+                   [&](const auto& lhs, const auto& rhs) -> bool { return less(lhs.first, rhs.first); });
+  Vector<std::pair<Key, Value>> unique = {};
+  for (const auto& entry : merged)
+    if (unique.empty() || prodigyOverlayKeyEquivalent(unique.back().first, entry.first, less) == false)
+      unique.push_back(entry);
+  candidates = std::move(unique);
+}
+
 template <typename Key, typename Value, StringType MapName, typename Less, typename ValueEquals>
 static bool prodigySyncOverlayValueMap(BPFProgram *program,
                                        MapName&& mapName,
@@ -862,90 +918,26 @@ static bool prodigySyncOverlayValueMap(BPFProgram *program,
       return;
     }
 
-    const bool mirrorTrusted = mapInfoAvailable && installed.mapID != 0 && installed.mapID == mapID;
-    // An untrusted mirror (first sync, a failed sync, a recreated map) says
-    // nothing of what the map holds. Diff against the map's own keys, as the
-    // presence maps do, or an entry no longer desired is never deleted.
-    Vector<std::pair<Key, Value>> actualEntries = {};
-    if (mirrorTrusted == false)
-    {
-      Key current = {};
-      Key next = {};
-      bool haveCurrent = false;
-      int nextResult = 0;
-      while ((nextResult = bpf_map_get_next_key(map_fd, haveCurrent ? &current : nullptr, &next)) == 0)
-      {
-        actualEntries.push_back({next, Value {}});
-        current = next;
-        haveCurrent = true;
-      }
-      if (errno != ENOENT)
-      {
-        basics_log("Prodigy overlay value enumerate failed map=%s errno=%d\n", mapName.c_str(), errno);
-        return;
-      }
-      std::sort(actualEntries.begin(), actualEntries.end(),
-                [&](const auto& left, const auto& right) { return less(left.first, right.first); });
-    }
-    const Vector<std::pair<Key, Value>>& actual = mirrorTrusted ? installed.entries : actualEntries;
+    const bool mirrorTrusted = installed.mapID != 0 && installed.mapID == mapID;
+    Vector<Key> deletes = {};
+    Vector<std::pair<Key, Value>> updates = {};
+    prodigyPlanOverlayValueSync(installed.entries, desiredEntries, mirrorTrusted, less, valueEquals, deletes, updates);
     bool operationsSucceeded = true;
-    auto installedIt = actual.begin();
-    auto desiredIt = desiredEntries.begin();
-
-    while (installedIt != actual.end() || desiredIt != desiredEntries.end())
+    for (const Key& key : deletes)
     {
-      if (installedIt == actual.end())
+      if (bpf_map_delete_elem(map_fd, &key) != 0 && errno != ENOENT)
       {
-        if (bpf_map_update_elem(map_fd, &desiredIt->first, &desiredIt->second, BPF_ANY) != 0)
-        {
-          basics_log("Prodigy overlay value update failed map=%s errno=%d\n", mapName.c_str(), errno);
-          operationsSucceeded = false;
-        }
-        ++desiredIt;
-        continue;
+        basics_log("Prodigy overlay value delete failed map=%s errno=%d\n", mapName.c_str(), errno);
+        operationsSucceeded = false;
       }
-
-      if (desiredIt == desiredEntries.end())
-      {
-        if (bpf_map_delete_elem(map_fd, &installedIt->first) != 0 && errno != ENOENT)
-        {
-          basics_log("Prodigy overlay value delete failed map=%s errno=%d\n", mapName.c_str(), errno);
-          operationsSucceeded = false;
-        }
-        ++installedIt;
-        continue;
-      }
-
-      if (less(installedIt->first, desiredIt->first))
-      {
-        if (bpf_map_delete_elem(map_fd, &installedIt->first) != 0 && errno != ENOENT)
-        {
-          basics_log("Prodigy overlay value delete failed map=%s errno=%d\n", mapName.c_str(), errno);
-          operationsSucceeded = false;
-        }
-        ++installedIt;
-        continue;
-      }
-
-      if (less(desiredIt->first, installedIt->first))
-      {
-        if (bpf_map_update_elem(map_fd, &desiredIt->first, &desiredIt->second, BPF_ANY) != 0)
-        {
-          basics_log("Prodigy overlay value update failed map=%s errno=%d\n", mapName.c_str(), errno);
-          operationsSucceeded = false;
-        }
-        ++desiredIt;
-        continue;
-      }
-
-      if ((mirrorTrusted == false || valueEquals(installedIt->second, desiredIt->second) == false) &&
-          bpf_map_update_elem(map_fd, &desiredIt->first, &desiredIt->second, BPF_ANY) != 0)
+    }
+    for (const auto& [key, value] : updates)
+    {
+      if (bpf_map_update_elem(map_fd, &key, &value, BPF_ANY) != 0)
       {
         basics_log("Prodigy overlay value update failed map=%s errno=%d\n", mapName.c_str(), errno);
         operationsSucceeded = false;
       }
-      ++installedIt;
-      ++desiredIt;
     }
     converged = operationsSucceeded;
   });
@@ -957,7 +949,10 @@ static bool prodigySyncOverlayValueMap(BPFProgram *program,
   }
   else
   {
-    installed.entries.clear();
+    // A failed sync may have installed any desired entry and kept any entry
+    // it meant to delete: remember both, untrusted, so the next sync deletes
+    // whatever of them is no longer desired.
+    prodigyMergeOverlayValueCandidates(installed.entries, desiredEntries, less);
     installed.mapID = 0;
   }
   return mapInfoAvailable && converged;
