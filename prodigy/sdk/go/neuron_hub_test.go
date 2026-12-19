@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -301,6 +302,37 @@ func TestPairingFramesMatchTheSpecAndFixtures(t *testing.T) {
 	}
 	if len(recorder.advertisements) != 1 || recorder.advertisements[0] != advertisement {
 		t.Fatalf("advertisements = %#v", recorder.advertisements)
+	}
+}
+
+// The PRODIGY_PARAMS_FD descriptor carries TLS private keys: loading the
+// parameters from it must close it, as the C and Rust SDKs do.
+func TestLoadContainerParametersFromEnvClosesParamsFD(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "params")
+	if err != nil {
+		t.Fatalf("temp file: %v", err)
+	}
+	defer file.Close()
+	if _, err := file.Write(fixtureBytes(t, "startup.container_parameters.full.bin")); err != nil {
+		t.Fatalf("write params: %v", err)
+	}
+	fd, err := syscall.Dup(int(file.Fd()))
+	if err != nil {
+		t.Fatalf("dup: %v", err)
+	}
+	t.Setenv("PRODIGY_PARAMS_FD", strconv.Itoa(fd))
+
+	params, err := LoadContainerParametersFromEnv()
+	if err != nil {
+		_ = syscall.Close(fd)
+		t.Fatalf("load: %v", err)
+	}
+	if params.ApplicationName != "Inventory" {
+		t.Fatalf("application name = %q", params.ApplicationName)
+	}
+	if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); errno != syscall.EBADF {
+		_ = syscall.Close(fd)
+		t.Fatalf("params fd %d still open after load (errno %v)", fd, errno)
 	}
 }
 
