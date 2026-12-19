@@ -1051,8 +1051,8 @@ public:
   // After a failed creation destroyed its seed (and so its Brain), destroys
   // the machines that Brain bought: the created machines the topology names
   // and, for a cluster without adopted machines, every machine still tagged
-  // with the cluster's UUID.
-  virtual bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr) = 0;
+  // with the cluster's UUID.  destroyed counts the machines destroyed.
+  virtual bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) = 0;
   virtual bool bootstrapRemoteSeed(const MothershipProdigyCluster& cluster, const ClusterMachine& seedMachine, const AddMachines& request, const ClusterTopology& topology, const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, const ProdigyInitialTransportCredentialProjection *initialTransportProjection = nullptr, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) = 0;
   virtual bool configureSeedCluster(const MothershipProdigyCluster& cluster, const BrainConfig& config, String *failure = nullptr) = 0;
   // Test providers receive canonical follower bootstrap material only after
@@ -1382,8 +1382,11 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
     }
     else if (seedDestroyed && cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
     {
-      // The seed's Brain may already have bought more machines.  With the
-      // seed gone nothing buys more, so destroy what it bought.
+      // The seed's Brain may already have bought more machines, Brains
+      // among them, and a surviving Brain can keep buying while they are
+      // destroyed.  Destroy what the topology names, then sweep the cluster
+      // tag again until a sweep finds nothing: every Brain runs on a tagged
+      // machine, so then no Brain is left to buy.
       Vector<ClusterMachine> boughtMachines = {};
       for (const ClusterMachine& machine : cluster.topology.machines)
       {
@@ -1394,11 +1397,29 @@ static inline bool mothershipStandUpCluster(MothershipProdigyCluster& cluster, c
         }
         boughtMachines.push_back(machine);
       }
-      cleanupFailure.clear();
-      if (hooks.destroyCreatedClusterMachines(cluster, boughtMachines, &cleanupFailure) == false && failure)
+      constexpr uint32_t maximumCleanupRounds = 4;
+      bool settled = false;
+      for (uint32_t round = 0; round < maximumCleanupRounds && settled == false; ++round)
+      {
+        cleanupFailure.clear();
+        uint32_t destroyed = 0;
+        if (hooks.destroyCreatedClusterMachines(cluster, round == 0 ? boughtMachines : Vector<ClusterMachine>(), destroyed, &cleanupFailure) == false)
+        {
+          if (cleanupFailure.empty()) cleanupFailure.assign("created cluster machine cleanup failed"_ctv);
+          break;
+        }
+        // Settled once the sweep destroyed nothing beyond the round's own
+        // named machines.
+        settled = destroyed <= (round == 0 ? uint32_t(boughtMachines.size()) : 0u);
+      }
+      if (settled == false && cleanupFailure.empty())
+      {
+        cleanupFailure.assign("cluster machines were still being bought after cleanup"_ctv);
+      }
+      if (cleanupFailure.size() > 0 && failure)
       {
         failure->append(" | cleanup failure: "_ctv);
-        failure->append(cleanupFailure.empty() ? String("created cluster machine cleanup failed"_ctv) : cleanupFailure);
+        failure->append(cleanupFailure);
       }
     }
 

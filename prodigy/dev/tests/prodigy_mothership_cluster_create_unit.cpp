@@ -484,12 +484,17 @@ public:
     return true;
   }
 
-  bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr) override
+  // Machines each cleanup call's tag sweep finds, by call; none past the end.
+  Vector<uint32_t> sweptClusterMachinesByCall = {};
+
+  bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
   {
     (void)cluster;
+    const uint32_t call = destroyCreatedClusterMachinesCalls;
     destroyCreatedClusterMachinesCalls += 1;
     destroyedClusterMachinesAfterSeed = destroyCreatedSeedCalls > 0;
     for (const ClusterMachine& machine : machines) destroyedClusterMachineCloudIDs.push_back(machine.cloud.cloudID);
+    destroyed = uint32_t(machines.size()) + (call < sweptClusterMachinesByCall.size() ? sweptClusterMachinesByCall[call] : 0u);
     if (failure) failure->clear();
     return true;
   }
@@ -3119,6 +3124,71 @@ int main(void)
                        // names nothing else yet, so the tag sweep does the rest.
                        hooks.destroyedClusterMachineCloudIDs.empty(),
                    "create_failure_destroys_what_the_seed_brain_bought_after_the_seed");
+    }
+  }
+
+  // A Brain the seed bought keeps buying after the seed is gone: cleanup
+  // sweeps again until a sweep finds nothing, and reports a cluster that
+  // never stops growing.
+  for (const bool endless : {false, true})
+  {
+    MothershipProviderCredential credential = {};
+    credential.provider = MothershipClusterProvider::aws;
+    credential.material = "aws-secret"_ctv;
+
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "remote-created-surviving-brain-cleanup"_ctv;
+    cluster.clusterUUID = 0x1106;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::aws;
+    cluster.providerScope = "acct/us-east-1"_ctv;
+    cluster.providerCredentialName = "aws-prod"_ctv;
+    cluster.aws.instanceProfileName = "prodigy-controller-profile"_ctv;
+    cluster.controls.push_back(makeUnixControl("/run/prodigy/control.sock"_ctv));
+    appendClusterMachineConfig(cluster, makeMachineConfig("aws-brain-vm"_ctv, MachineConfig::MachineKind::vm, 4, 16'384, 131'072));
+    cluster.nBrains = 1;
+    cluster.bootstrapSshUser = "root"_ctv;
+    cluster.bootstrapSshPrivateKeyPath = prodigyTestBootstrapSeedSSHPrivateKeyPath();
+    cluster.remoteProdigyPath = "/root/prodigy"_ctv;
+    appendMachineSchema(cluster, MothershipProdigyClusterMachineSchema {
+                                     .schema = "aws-brain-vm"_ctv,
+                                     .kind = MachineConfig::MachineKind::vm,
+                                     .lifetime = MachineLifetime::ondemand,
+                                     .providerMachineType = "c7i.large"_ctv,
+                                     .budget = 3});
+
+    FakeClusterCreateHooks hooks;
+    hooks.createdSeedMachine = makeTopologyMachine(
+        "aws-brain-vm"_ctv,
+        "10.5.0.15"_ctv,
+        true,
+        ClusterMachineSource::created,
+        ClusterMachineBacking::cloud,
+        "c7i.large"_ctv);
+    hooks.createdSeedMachine.cloud.cloudID = "i-seed"_ctv;
+    hooks.fetchedTopology.machines.push_back(hooks.createdSeedMachine);
+    hooks.failUpsertMachineSchemas = true;
+    // The first sweep finds a Brain the seed bought, which bought one more
+    // before it died; the second finds that one; the third finds nothing.
+    for (uint32_t call = 0; call < (endless ? 6u : 2u); ++call)
+    {
+      hooks.sweptClusterMachinesByCall.push_back(1);
+    }
+
+    String failure;
+    const bool ok = mothershipStandUpCluster(cluster, &credential, hooks, nullptr, &failure);
+    const std::string text(reinterpret_cast<const char *>(failure.data()), failure.size());
+    std::printf("surviving brain cleanup endless=%d calls=%u failure=%s\n", int(endless), hooks.destroyCreatedClusterMachinesCalls, text.c_str());
+    if (endless)
+    {
+      suite.expect(!ok && hooks.destroyCreatedClusterMachinesCalls == 4 &&
+                       text.find("cluster machines were still being bought after cleanup") != std::string::npos,
+                   "create_failure_reports_a_cluster_that_keeps_buying");
+    }
+    else
+    {
+      suite.expect(!ok && hooks.destroyCreatedClusterMachinesCalls == 3 && text.find("cleanup failure") == std::string::npos,
+                   "create_failure_sweeps_until_no_brain_is_left_to_buy");
     }
   }
 

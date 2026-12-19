@@ -13055,10 +13055,10 @@ private:
       }
       return true;
     }
-    bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr) override
+    bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
     {
       String localFailure = {};
-      uint32_t destroyed = 0;
+      destroyed = 0;
       const bool ok = owner->destroyCloudClusterMachines(cluster, machines, destroyed, localFailure);
       if (failure) *failure = localFailure;
       return ok;
