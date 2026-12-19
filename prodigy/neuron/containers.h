@@ -15156,9 +15156,11 @@ public:
   // storage turn, then CPU, then memory, both inline on Ring; Ring never
   // waits on the storage step. done runs on Ring, unless the container is
   // destroyed first. Nothing is booked across the storage step, so a destroy
-  // meanwhile releases exactly what the plan names. A failed step puts the
-  // earlier steps back, and the plan always records what the cgroup and the
-  // grant hold, including a step whose rollback failed.
+  // meanwhile releases exactly what the plan names. A failed CPU or memory
+  // step puts CPU back; storage never shrinks (the member may already have
+  // written into the grown space), so a grown grant stays grown. The plan
+  // always records what the cgroup and the grant hold, including a step
+  // whose rollback failed.
   static void applyContainerResizeGrant(Container *container, uint16_t targetCores, uint32_t targetMemoryMB,
                                         uint32_t targetStorageMB, std::function<void(bool, const String&)> done)
   {
@@ -15219,19 +15221,9 @@ public:
         basics_log("neuron resize CPU rollback failed uuid=%llu cores=%u reason=%s\n",
                    (unsigned long long)container->plan.uuid, unsigned(targetCores), rollbackFailure.c_str());
     }
-    if (container->plan.config.storageMB != oldStorageMB)
-    {
-      // Loop devices never shrink; the quota returns to the earlier grant.
-      String rollbackFailure;
-      const bool restored = co_await runStorageStepOnWorker(
-          [container, oldStorageMB](String *stepFailure) { return resizeContainerStorage(container, oldStorageMB, stepFailure); },
-          &rollbackFailure);
-      if (!turn.alive()) co_return;
-      if (restored) container->plan.config.storageMB = oldStorageMB;
-      else
-        basics_log("neuron resize storage rollback failed uuid=%llu storageMB=%u reason=%s\n",
-                   (unsigned long long)container->plan.uuid, unsigned(targetStorageMB), rollbackFailure.c_str());
-    }
+    // A grown storage grant is kept: shrinking the quota under a running
+    // member could fail its writes. The plan already records it, and the
+    // resize reply reports what the grant holds.
     turn.release();
     done(false, failure);
   }
