@@ -458,6 +458,8 @@ public:
     long httpCode = 200;
     String body = {};
     bool transportFailure = false;
+    // Send through the real EC2 client (region, credential, signing).
+    bool passThrough = false;
   };
 
   Vector<String> bodies = {};
@@ -466,6 +468,11 @@ public:
   void script(const char *action, const String& body, long httpCode = 200, bool transportFailure = false)
   {
     replies.push_back({String(action), httpCode, body, transportFailure});
+  }
+
+  void scriptPassThrough(const char *action)
+  {
+    replies.push_back({String(action), 0, {}, false, true});
   }
 
   uint32_t count(const char *action) const
@@ -480,7 +487,7 @@ public:
 
 protected:
 
-  ProdigyHostTask<bool> sendElasticEC2Request(CoroutineStack *,
+  ProdigyHostTask<bool> sendElasticEC2Request(CoroutineStack *coro,
                                               const String& actionBody,
                                               String& response,
                                               String& failure,
@@ -500,6 +507,10 @@ protected:
       if (!stringContains(actionBody, needle.c_str())) continue;
       Reply reply = replies[index];
       replies.erase(replies.begin() + index);
+      if (reply.passThrough)
+      {
+        co_return co_await AwsBrainIaaS::sendElasticEC2Request(coro, actionBody, response, failure, httpCode, purchase);
+      }
       response = reply.body;
       if (httpCode) *httpCode = reply.transportFailure ? 0 : reply.httpCode;
       if (reply.transportFailure)
@@ -941,6 +952,55 @@ static void testAwsPurchaseWait(TestSuite& suite)
     suite.expect(stack.hasSuspendedCoroutines() == false && machines.empty() && failure.empty() == false &&
                      provider.count("TerminateInstances") == 1 && call.settled(),
                  "aws_purchase_wait_compensates_and_settles_reclaimed_batch");
+    stack.reset();
+  }
+
+  // A poll that fails before any request leaves (here: the credential
+  // material cannot be parsed) is not a network outage. The wait must stop
+  // instead of polling the same local failure until the deadline.
+  {
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAwsLaunch(provider, delay);
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::aws;
+    runtime.providerScope = "us-east-1"_ctv;
+    runtime.providerCredentialMaterial = "not-a-credential"_ctv;
+    runtime.aws.bootstrapLaunchTemplateName = "fixture"_ctv;
+    runtime.aws.bootstrapLaunchTemplateVersion = "1"_ctv;
+    provider.configureRuntimeEnvironment(runtime);
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, "us-east-1"_ctv, machines, failure);
+    scriptAwsLaunchPreamble(provider);
+
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
+      const String token = attempts.front().requestIdentity;
+      String launch = {};
+      launch.append("<RunInstancesResponse><instancesSet>"_ctv);
+      launch.append(awsLaunchInstance("i-a", token, "pending"));
+      launch.append("</instancesSet></RunInstancesResponse>"_ctv);
+      provider.script("RunInstances", launch);
+      for (uint32_t i = 0; i < 50; ++i) provider.scriptPassThrough("DescribeInstances");
+      receipt(true);
+    }, [] { return true; });
+
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.vmImageURI = "ami-123"_ctv;
+    config.providerMachineType = "t3.micro"_ctv;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    for (uint32_t step = 0; step < 40 && stack.hasSuspendedCoroutines(); ++step)
+    {
+      if (!delay.complete()) break;
+    }
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
+                     provider.count("DescribeInstances") <= 3,
+                 "aws_purchase_wait_stops_on_local_request_failure");
     stack.reset();
   }
 }

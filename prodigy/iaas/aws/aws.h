@@ -659,8 +659,31 @@ static inline bool awsIsInstanceNotFoundCode(const String& code)
 constexpr static inline uint32_t awsDestroyAbsenceObservations = 5;
 constexpr static inline uint64_t awsDestroyAbsenceIntervalUs = 3'000'000;
 
-// A DescribeInstances failure that a later poll can outlive: no HTTP reply,
-// a server-side error or EC2 request throttling.
+// The httpCode an EC2 request reports when it failed before any request
+// left (region, credential, signing, purchase authority) or failed in a way
+// a retry cannot fix. Zero is kept for a network failure worth retrying.
+constexpr static inline long awsLocalRequestFailure = -1;
+
+// A transport failure a later request can outlive.
+static inline bool awsIsTransientTransportStatus(MultiCurlClient::Status status)
+{
+  switch (status)
+  {
+    case MultiCurlClient::Status::deadlineExceeded:
+    case MultiCurlClient::Status::overloaded:
+    case MultiCurlClient::Status::dnsFailure:
+    case MultiCurlClient::Status::addressRejected:
+    case MultiCurlClient::Status::transportFailure:
+    case MultiCurlClient::Status::invalidResponse:
+    case MultiCurlClient::Status::reset:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// A DescribeInstances failure that a later poll can outlive: no HTTP reply
+// over the network, a server-side error or EC2 request throttling.
 static inline bool awsIsTransientDescribeFailure(long httpCode, const String& code)
 {
   return httpCode == 0 || httpCode == 429 || httpCode >= 500 || code == "RequestLimitExceeded"_ctv ||
@@ -1160,6 +1183,11 @@ protected:
                                                       long *httpCode = nullptr,
                                                       const PurchaseFence *purchase = nullptr)
   {
+    if (httpCode)
+    {
+      *httpCode = awsLocalRequestFailure;
+    }
+
     if (!co_await ensureRegion(coro))
     {
       failure.assign("aws region missing"_ctv);
@@ -1203,6 +1231,10 @@ protected:
 
     if (result.status != MultiCurlClient::Status::success)
     {
+      if (httpCode)
+      {
+        *httpCode = awsIsTransientTransportStatus(result.status) ? 0 : awsLocalRequestFailure;
+      }
       AwsHttpTransport::assignTransportFailure(result, failure);
       co_return false;
     }
