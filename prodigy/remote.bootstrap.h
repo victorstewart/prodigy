@@ -2424,8 +2424,12 @@ static inline bool prodigyRemoteBootstrapAbsolutePathCanonical(const String& pat
   return true;
 }
 
-// The root-owned 0700 directory remote bootstrap stages its payload in.
+// The root-owned 0700 directory remote bootstrap stages its payload in, and
+// holds its install lock in.
 static constexpr auto prodigyRemoteBootstrapStageDirectory = "/var/lib/prodigy/remote-bootstrap"_ctv;
+// How long an install waits for an earlier one on the machine to finish:
+// longer than an install's own 600 s timeout.
+static constexpr uint32_t prodigyRemoteBootstrapInstallLockWaitSeconds = 900;
 
 // The running Prodigy on a machine is identified by its systemd unit's
 // InvocationID, which changes on every start of the unit.
@@ -2733,8 +2737,21 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   plan.stageCommand.assign("set -eu; install -d -m 0700 -o 0 -g 0 /var/lib/prodigy "_ctv);
   plan.stageCommand.append(prodigyRemoteBootstrapStageDirectory);
 
+  // One install at a time per machine: an install whose SSH session timed
+  // out or dropped keeps running there, and a retry must not race it on the
+  // fixed install paths below. It waits for that install's lock instead.
   plan.installCommand.assign(plan.stageCommand);
-  plan.installCommand.append("; systemctl stop prodigy || true; if ! command -v zstd >/dev/null 2>&1 || ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1 || ! command -v modprobe >/dev/null 2>&1; then if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends zstd btrfs-progs kmod; elif command -v pacman >/dev/null 2>&1; then pacman -Syu --noconfirm --needed zstd btrfs-progs kmod; else echo 'missing zstd, btrfs-progs, or kmod on remote host' >&2; exit 1; fi; fi; "_ctv);
+  plan.installCommand.append("; command -v flock >/dev/null 2>&1 || { echo 'missing flock on remote host' >&2; exit 1; }; exec 8>"_ctv);
+  plan.installCommand.append(prodigyRemoteBootstrapStageDirectory);
+  plan.installCommand.append("/install.lock; flock -w "_ctv);
+  String lockWaitSeconds = {};
+  lockWaitSeconds.assignItoa(uint64_t(prodigyRemoteBootstrapInstallLockWaitSeconds));
+  plan.installCommand.append(lockWaitSeconds);
+  plan.installCommand.append(" 8 || { echo 'another Prodigy install still runs on this machine' >&2; exit 1; }; find "_ctv);
+  plan.installCommand.append(prodigyRemoteBootstrapStageDirectory);
+  plan.installCommand.append(" -maxdepth 1 -name 'payload.*.tar' -mmin +1440 -delete 2>/dev/null || true; systemctl stop prodigy || true; "_ctv);
+  // A package installation only, never a system upgrade (pacman -Syu).
+  plan.installCommand.append("if ! command -v zstd >/dev/null 2>&1 || ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1 || ! command -v modprobe >/dev/null 2>&1; then if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends zstd btrfs-progs kmod; elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm --needed zstd btrfs-progs kmod; else echo 'missing zstd, btrfs-progs, or kmod on remote host' >&2; exit 1; fi; fi; "_ctv);
   plan.installCommand.append(plan.mkdirCommand);
   // Staged parents such as /root, /var, and /var/lib already exist remotely;
   // their archived modes must never rewrite the host's directory modes.

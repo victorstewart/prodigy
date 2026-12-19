@@ -2333,7 +2333,37 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "command -v btrfs"), "plan_install_command_btrfs_preflight");
   suite.expect(stringContains(singleSeedPlan.installCommand, "command -v modprobe"), "plan_install_command_kmod_preflight");
   suite.expect(stringContains(singleSeedPlan.installCommand, "apt-get install -y --no-install-recommends zstd"), "plan_install_command_zstd_install_fallback");
-  suite.expect(stringContains(singleSeedPlan.installCommand, "pacman -Syu --noconfirm --needed zstd btrfs-progs"), "plan_install_command_arch_zstd_btrfs_install_fallback");
+  suite.expect(stringContains(singleSeedPlan.installCommand, "pacman -S --noconfirm --needed zstd btrfs-progs kmod") &&
+                   !stringContains(singleSeedPlan.installCommand, "pacman -Sy"),
+               "plan_install_command_arch_installs_packages_without_a_system_upgrade");
+  {
+    // Ordering inside the install: the lock first, and a fresh invocation
+    // lineage after the stop and before the restart.
+    std::string install(reinterpret_cast<const char *>(singleSeedPlan.installCommand.data()), singleSeedPlan.installCommand.size());
+    auto at = [&](const std::string& needle) { return install.find(needle); };
+    String recovery = {};
+    prodigyAppendInstallRootRecoveryCommand(singleSeedPlan.installPaths.installRoot, recovery);
+    String removeOld = {};
+    removeOld.assign("rm -rf "_ctv);
+    prodigyAppendShellSingleQuoted(removeOld, singleSeedPlan.installPaths.installRootTemp);
+    const size_t lock = at("flock -w 900 8");
+    const size_t python = at("command -v python3");
+    const size_t stop = at("systemctl stop prodigy");
+    const size_t preflight = at("--container-storage prepare");
+    const size_t recovered = at(std::string(reinterpret_cast<const char *>(recovery.data()), recovery.size()));
+    const size_t removed = at(std::string(reinterpret_cast<const char *>(removeOld.data()), removeOld.size()));
+    const size_t lineage = at("rm -f '/var/lib/prodigy/prodigy.invocations'");
+    const size_t restart = at("systemctl restart prodigy");
+    std::printf("REMOTE_INSTALL order lock=%zu python=%zu preflight=%zu stop=%zu recovery=%zu removeOld=%zu lineage=%zu\n",
+                lock, python, preflight, stop, recovered, removed, lineage);
+    suite.expect(lock != std::string::npos && lock < at("command -v zstd") && lock < stop, "plan_install_command_holds_the_machine_install_lock");
+    suite.expect(lineage != std::string::npos && stop != std::string::npos && restart != std::string::npos &&
+                     stop < lineage && lineage < restart,
+                 "plan_install_command_starts_a_new_invocation_lineage");
+    suite.expect(stringContains(singleSeedPlan.systemdUnit, "ExecStartPre=-/bin/sh -c") && stringContains(singleSeedPlan.systemdUnit, "prodigy.invocations") &&
+                     stringContains(singleSeedPlan.systemdUnit, "$INVOCATION_ID") && !stringContains(singleSeedPlan.systemdUnit, "%s"),
+                 "plan_systemd_unit_records_each_start_in_the_invocation_lineage");
+  }
   suite.expect(shellSyntaxValid(singleSeedPlan.installCommand), "plan_install_command_shell_syntax_valid");
   suite.expect(stringContains(singleSeedPlan.installCommand, "printf 'prodigy-instance=%s\\n' \"$(systemctl show -p InvocationID --value prodigy)\""),
                "plan_install_command_reports_the_started_instance");
