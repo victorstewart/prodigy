@@ -3495,6 +3495,14 @@ public:
       host.detachBPF(prodigyContainerEgressNetkitAttachType());
       peer_program = nullptr;
       if (failureReport) failureReport->assign("failed to attach container netkit ingress handoff"_ctv);
+      if (peernetnsfd >= 0)
+      {
+        ::close(peernetnsfd);
+      }
+      if (hostnetnsfd >= 0)
+      {
+        ::close(hostnetnsfd);
+      }
       co_return false;
     }
 
