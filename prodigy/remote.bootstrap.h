@@ -2435,9 +2435,10 @@ static constexpr uint32_t prodigyRemoteBootstrapInstallTimeoutMs = 600'000;
 // time fails, and its client retries later.
 static constexpr uint32_t prodigyRemoteBootstrapInstallLockWaitSeconds = 120;
 
-// Appends the start of an install command: it takes the machine's install
-// lock in directory, waiting at most
-// prodigyRemoteBootstrapInstallLockWaitSeconds, and, once it holds the lock,
+// Appends the start of an install command: it removes its own staged
+// payload, which holds the cluster's SSH private key, whenever it exits;
+// takes the machine's install lock in directory, waiting at most
+// prodigyRemoteBootstrapInstallLockWaitSeconds; and, once it holds the lock,
 // installs nothing if its SSH client is gone.  sshd does not signal a
 // command whose client disconnected, so a waiter whose client timed out or
 // dropped would otherwise run a stale install later, with nobody reading
@@ -2445,8 +2446,12 @@ static constexpr uint32_t prodigyRemoteBootstrapInstallLockWaitSeconds = 120;
 // the command is reparented.
 static inline void prodigyAppendRemoteBootstrapInstallLock(const String& directory, const String& payloadPath, String& command)
 {
-  (void)payloadPath;
-  command.append("prodigy_install_client=$PPID; command -v flock >/dev/null 2>&1 || { echo 'missing flock on remote host' >&2; exit 1; }; exec 8>"_ctv);
+  String removePayload = {};
+  removePayload.assign("rm -f "_ctv);
+  prodigyAppendShellSingleQuoted(removePayload, payloadPath);
+  command.append("trap "_ctv);
+  prodigyAppendShellSingleQuoted(command, removePayload);
+  command.append(" EXIT; prodigy_install_client=$PPID; command -v flock >/dev/null 2>&1 || { echo 'missing flock on remote host' >&2; exit 1; }; exec 8>"_ctv);
   command.append(directory);
   command.append("/install.lock; flock -w "_ctv);
   String lockWaitSeconds = {};
@@ -2770,9 +2775,11 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   String stageDirectory = {};
   stageDirectory.assign(prodigyRemoteBootstrapStageDirectory);
   prodigyAppendRemoteBootstrapInstallLock(stageDirectory, plan.remoteStagePayloadPath, plan.installCommand);
+  // A payload whose install never ran (its client died after the upload)
+  // is removed by the next install on the machine after an hour.
   plan.installCommand.append("find "_ctv);
   plan.installCommand.append(prodigyRemoteBootstrapStageDirectory);
-  plan.installCommand.append(" -maxdepth 1 -name 'payload.*.tar' -mmin +1440 -delete 2>/dev/null || true; "_ctv);
+  plan.installCommand.append(" -maxdepth 1 -name 'payload.*.tar' -mmin +60 -delete 2>/dev/null || true; "_ctv);
   // A package installation only, never a system upgrade (pacman -Syu).
   plan.installCommand.append("if ! command -v zstd >/dev/null 2>&1 || ! command -v btrfs >/dev/null 2>&1 || ! command -v mkfs.btrfs >/dev/null 2>&1 || ! command -v modprobe >/dev/null 2>&1; then if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y --no-install-recommends zstd btrfs-progs kmod; elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm --needed zstd btrfs-progs kmod; else echo 'missing zstd, btrfs-progs, or kmod on remote host' >&2; exit 1; fi; fi; "_ctv);
   if (prodigyRemoteBootstrapShouldAwaitControlSocket(clusterMachine, bootState))

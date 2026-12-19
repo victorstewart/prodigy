@@ -1279,7 +1279,8 @@ static void testRemoteBootstrapStopRunsOnTheRing(TestSuite& suite, const ScopedS
 }
 
 // An install that waited for the machine's install lock after its SSH
-// client gave up must not install.
+// client gave up must not install, and every install removes its own
+// staged payload, which holds the cluster's SSH private key, when it exits.
 static void testRemoteBootstrapInstallLockGuards(TestSuite& suite)
 {
   suite.expect(uint64_t(prodigyRemoteBootstrapInstallLockWaitSeconds) * 1000 * 2 <= prodigyRemoteBootstrapInstallTimeoutMs,
@@ -1328,6 +1329,8 @@ static void testRemoteBootstrapInstallLockGuards(TestSuite& suite)
   std::printf("install lock abandonedRan=%d abandonedPayload=%d attendedRan=%d attendedPayload=%d\n",
               int(exists("abandoned.ran")), int(exists("abandoned.tar")), int(exists("attended.ran")), int(exists("attended.tar")));
   suite.expect(exists("abandoned.ran") == false, "install_whose_client_is_gone_never_installs");
+  suite.expect(exists("abandoned.tar") == false && exists("attended.tar") == false,
+               "install_removes_its_staged_payload_on_every_exit");
   suite.expect(exists("attended.ran"), "install_whose_client_waits_installs_after_the_lock");
   std::error_code ignored;
   std::filesystem::remove_all(base, ignored);
