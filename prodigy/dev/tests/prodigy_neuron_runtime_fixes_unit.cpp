@@ -305,12 +305,53 @@ static void testStateUploadAdoptsEveryRetainedContainer(TestSuite& suite)
   Ring::shutdownForExec();
 }
 
+// A retained candidate whose network restore failed is still a live process
+// that only this Neuron knows about. Its exit must be observed and handed to
+// the ordinary waitid owner, and the state-upload reply it was holding must
+// be released; a failed restore must also be retried while still current.
+static void testFailedRetainedNetworkRestoreIsWatched(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "failed restore scratch created") == false) return;
+  pid_t child = ::fork();
+  if (child == 0)
+  {
+    for (;;) ::pause();
+  }
+  if (suite.require(child > 0, "failed restore retained process forked") == false) return;
+  const uint128_t uuid = uint128_t(0x6202'0001u);
+  suite.require(writeRetainedCgroup(scratch.root, uuid, child), "failed restore retained cgroup written");
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.restore = false;
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrap(uuid, 1));
+    neuron.receiveUpload(bootstraps);
+    suite.expect(neuron.candidateRetained(uuid) && neuron.published(uuid) == false,
+                 "failed network restore keeps the retained candidate");
+    const bool retried = runRingUntil([&] { return neuron.restoreAttempts >= 2; }, 5000);
+    suite.expect(retried, "failed network restore is retried under the same upload");
+    ::kill(child, SIGKILL);
+    const bool handedOff = runRingUntil([&] { return neuron.waitidQueuedFor(uuid) && neuron.published(uuid); }, 20000);
+    suite.expect(handedOff, "exited retained candidate is handed to the ordinary waitid owner");
+    suite.expect(neuron.candidateRetained(uuid) == false && neuron.replyPending() == false,
+                 "exited retained candidate releases the state-upload reply");
+    neuron.forgetContainers();
+  }
+  int status = 0;
+  (void)::waitpid(child, &status, 0);
+  Ring::shutdownForExec();
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite = {};
   testContainerLogFifoDoesNotBlock(suite);
   testStateUploadAdoptsEveryRetainedContainer(suite);
+  testFailedRetainedNetworkRestoreIsWatched(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

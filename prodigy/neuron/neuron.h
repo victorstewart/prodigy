@@ -303,6 +303,9 @@ protected:
     String planIdentity = {};
     // A retried restore keeps the network it already adopted.
     bool networkRestored = false;
+    // The last current attempt failed to restore the network of a live
+    // retained process: the runner watches the process and retries.
+    bool networkRestoreFailed = false;
     std::unique_ptr<CoroutineGenerator<uint8_t>> runner;
 
     ~StateUploadRestoreOperation()
@@ -9469,16 +9472,26 @@ protected:
                    failure.c_str());
       std::fflush(stderr);
       if (stateUploadRestoreRemaining > 0) --stateUploadRestoreRemaining;
-      stateUploadRestoreReplyPending = false;
+      // The reply stays pending: the runner watches this process, retries
+      // the restore, and the reply is sent once every candidate is either
+      // published or handed to the ordinary waitid owner after it exits.
+      operation->networkRestoreFailed = true;
       operation->settled = true;
       return false;
     }
 
     if (stateUploadRestoreRemaining > 0) --stateUploadRestoreRemaining;
+    operation->networkRestoreFailed = false;
     operation->networkRestored = true;
 
     (void)publishRestoredStateUploadContainer(*operation, containerUUID, epoch);
     return false;
+  }
+
+  // A generator frame awaits host tasks, not bare completions.
+  static ProdigyHostTask<ProdigyRingReadableWait::Outcome> awaitStateUploadCandidateExit(int pidfd, uint64_t timeoutMs)
+  {
+    co_return co_await ProdigyRingReadableWait::await(pidfd, timeoutMs);
   }
 
   CoroutineGenerator<uint8_t> restoreStateUploadContainer(std::weak_ptr<uint8_t> lifetime, uint128_t containerUUID, uint64_t epoch)
@@ -9500,12 +9513,81 @@ protected:
       const bool restored = operation->networkRestored || co_await restoreStateUploadNetworkAsync(
           operation->container.get(), &operation->coro, &failure, std::move(current));
       if (lifetime.expired()) co_return;
-      if (!finishStateUploadRestore(containerUUID, epoch, restored, std::move(failure))) break;
-      epoch = operation->epoch;
+      if (finishStateUploadRestore(containerUUID, epoch, restored, std::move(failure)))
+      {
+        epoch = operation->epoch;
+        continue;
+      }
+      if (operation->networkRestoreFailed == false || operation->container == nullptr) break;
+
+      // The network of a live retained process could not be restored. Nothing
+      // else watches this unpublished process and the state-upload reply waits
+      // for it, so watch its pidfd here: an exit hands it to the ordinary
+      // waitid owner, and a quiet interval retries the restore while the
+      // admitting upload is still current. A newer upload resumes this
+      // operation itself, which destroys this frame.
+      uint64_t backoffMs = stateUploadRestoreRetryInitialMs;
+      bool retry = false;
+      while (retry == false)
+      {
+        // Without a pidfd the process identity is unproven: leave the
+        // candidate to the next authoritative upload.
+        const int pidfd = operation->container->pidfd;
+        if (pidfd < 0) break;
+        const ProdigyRingReadableWait::Outcome outcome = co_await awaitStateUploadCandidateExit(pidfd, backoffMs);
+        if (lifetime.expired()) co_return;
+        if (operation->container == nullptr || operation->settled == false) break;
+        if (outcome == ProdigyRingReadableWait::Outcome::readable)
+        {
+          handOffExitedStateUploadCandidate(containerUUID);
+          co_return;
+        }
+        // A wait that could not be armed proves nothing and must not spin:
+        // leave the candidate to the next authoritative upload.
+        if (outcome != ProdigyRingReadableWait::Outcome::timedOut) break;
+        backoffMs = std::min<uint64_t>(backoffMs * 2, stateUploadRestoreRetryMaximumMs);
+        if (stateUploadRestoreCurrent(*operation, containerUUID) == false) continue;
+        // Retry under the same authoritative upload.
+        operation->settled = false;
+        stateUploadRestoreRemaining += 1;
+        epoch = operation->epoch;
+        retry = true;
+      }
+      if (retry == false) break;
     }
     // The owning operation retains this frame until a later Ring turn retires
     // it. A void fire-and-forget coroutine has no owner to cancel safely.
     co_yield uint8_t(0);
+  }
+
+  constexpr static uint64_t stateUploadRestoreRetryInitialMs = 250;
+  constexpr static uint64_t stateUploadRestoreRetryMaximumMs = 10'000;
+
+  // A retained candidate's process exited before its network was restored.
+  // Move it under the ordinary waitid/destroy owner, exactly as an explicit
+  // kill of a candidate does, so its exit is reported and its resources are
+  // retired; then release the state-upload reply it was holding.
+  void handOffExitedStateUploadCandidate(uint128_t containerUUID)
+  {
+    auto found = pendingStateUploadRestores.find(containerUUID);
+    if (found == pendingStateUploadRestores.end() || found->second == nullptr ||
+        found->second->container == nullptr || containers.contains(containerUUID)) return;
+    StateUploadRestoreOperation *operation = found->second.get();
+    finishPendingContainerLaunch(containerUUID, operation->launchAdmissionGeneration);
+    Container *container = operation->container.release();
+    operation->settled = true;
+    std::fprintf(stderr,
+                 "restoreContainer retained process exited before its network was restored uuid=%llu pid=%d\n",
+                 (unsigned long long)containerUUID, int(container->pid));
+    containers.insert_or_assign(containerUUID, container);
+    bindContainerProcessID(container, container->pid);
+    RingDispatcher::installMultiplexee(container, this);
+    queueRestoredStateUploadContainerWaitid(container);
+    if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() && !retainedStateUploadCandidatesPending())
+    {
+      stateUploadRestoreReplyPending = false;
+      queueNeuronStateUpload();
+    }
   }
 
   void resumeStateUploadRestore(StateUploadRestoreOperation& operation, uint128_t containerUUID, uint64_t epoch)
