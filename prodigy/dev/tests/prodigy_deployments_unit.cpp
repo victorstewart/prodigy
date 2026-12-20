@@ -5761,9 +5761,9 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     f.brain.iaas = &fixedFleet;
     f.deployment.plan.moveConstructively = true;
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
-    // The members' machines cannot take the step; each spare holds exactly
+    // The members' machines cannot take any step; each spare holds exactly
     // one member of the current size.
-    for (uint32_t index = 0; index < 3; ++index) f.machines[index].memoryMB_available = 64;
+    for (uint32_t index = 0; index < 3; ++index) f.machines[index].memoryMB_available = 0;
     for (uint32_t index = 3; index < 6; ++index)
       f.machines[index].memoryMB_available = int32_t(f.deployment.plan.config.totalMemoryMB());
     const bool belowCeiling = !f.deployment.statefulVerticalAtCeiling(D::memory);
@@ -5773,6 +5773,45 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.plan.config.memoryMB == 512 && f.brain.relocationPreparations == 0 &&
                      f.brain.scaleRequests == 0,
                  "fixed_fleet_co_tenants_saturate_memory_and_add_a_group");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // The same fleet with half a step free on every member's machine: memory
+    // is not saturated, it grows by the step that fits.
+    Fixture f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.moveConstructively = true;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    for (uint32_t index = 0; index < 3; ++index) f.machines[index].memoryMB_available = 64;
+    for (uint32_t index = 3; index < 6; ++index)
+      f.machines[index].memoryMB_available = int32_t(f.deployment.plan.config.totalMemoryMB());
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.deployment.nShardGroups == 1 && !f.deployment.deployingNewShardGroup &&
+                     f.deployment.plan.config.memoryMB == 512 + 64 && f.brain.servingResourceCalls == 1,
+                 "fixed_fleet_takes_a_smaller_step_that_fits_before_adding_a_group");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // An overcommitted member machine leaves the fit unknown, not saturated:
+    // the store waits and adds no group.
+    Fixture f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.moveConstructively = true;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.machines[0].memoryMB_available = -1;
+    for (uint32_t index = 1; index < 3; ++index) f.machines[index].memoryMB_available = 0;
+    for (uint32_t index = 3; index < 6; ++index)
+      f.machines[index].memoryMB_available = int32_t(f.deployment.plan.config.totalMemoryMB());
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.deployment.nShardGroups == 1 && !f.deployment.deployingNewShardGroup &&
+                     f.deployment.plan.config.memoryMB == 512,
+                 "fixed_fleet_with_an_unknown_fit_adds_no_group");
     f.brain.iaas = nullptr;
   }
 
