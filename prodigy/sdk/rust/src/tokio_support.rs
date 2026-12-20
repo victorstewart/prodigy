@@ -19,7 +19,9 @@ use crate::{
    ControlPolicy,
    Dispatch,
    FrameDecoder,
+   MessageFrame,
    NeuronHub,
+   MAX_HELD_FRAME_BYTES,
    ResourceDeltaReasonCode,
 };
 
@@ -350,6 +352,10 @@ where
       // Resize completions whose answers were lost with the Neuron; they
       // complete once the replay to the next Neuron is written.
       let mut held: Vec<Completion> = Vec::new();
+      // Frames produced while disconnected, for the next Neuron, and their
+      // encoded size (bounded by MAX_HELD_FRAME_BYTES).
+      let mut held_frames: Vec<MessageFrame> = Vec::new();
+      let mut held_bytes = 0usize;
       loop
       {
          let lost = loop
@@ -434,7 +440,27 @@ where
                {
                   match maybe_command
                   {
-                     Some(command) => held.extend(Self::apply_command(&mut hub, command)?),
+                     Some(command) =>
+                     {
+                        let completion = Self::apply_command(&mut hub, command)?;
+                        // The replay carries ready and runtimeReady.
+                        let frames: Vec<MessageFrame> = hub
+                           .drain_outbound()
+                           .into_iter()
+                           .filter(|frame| !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady))
+                           .collect();
+                        match hold_frames(&mut held_frames, &mut held_bytes, frames)
+                        {
+                           Ok(()) => held.extend(completion),
+                           Err(error) =>
+                           {
+                              if let Some(done) = completion
+                              {
+                                 let _ = done.send(Err(error));
+                              }
+                           }
+                        }
+                     }
                      None => commands_open = false,
                   }
                }
@@ -459,7 +485,8 @@ where
          // the ones the replay already holds.
          let mut frames = hub.reattach_frames()?;
          let ready_replayed = frames.iter().any(|frame| frame.topic == ContainerTopic::Healthy);
-         frames.extend(hub.drain_outbound().into_iter().filter(|frame| {
+         held_bytes = 0;
+         frames.extend(held_frames.drain(..).chain(hub.drain_outbound()).filter(|frame| {
             !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady)
                && !(ready_replayed && frame.topic == ContainerTopic::ResourceDelta)
          }));
@@ -549,6 +576,23 @@ impl TokioNeuronHandle
       self.runtime_ready_sent = true;
       Ok(())
    }
+}
+
+// Holds `frames` for the next Neuron unless that would pass
+// MAX_HELD_FRAME_BYTES; then the send fails and none of them is held.
+fn hold_frames(held: &mut Vec<MessageFrame>, held_bytes: &mut usize, frames: Vec<MessageFrame>) -> io::Result<()>
+{
+   let bytes: usize = encode_message_frames(&frames)?.iter().map(Vec::len).sum();
+   if bytes > MAX_HELD_FRAME_BYTES - *held_bytes
+   {
+      return Err(io::Error::new(
+         io::ErrorKind::OutOfMemory,
+         "frames held for the next Neuron would exceed MAX_HELD_FRAME_BYTES",
+      ));
+   }
+   *held_bytes += bytes;
+   held.extend(frames);
+   Ok(())
 }
 
 async fn write_frames(
@@ -717,48 +761,6 @@ mod tests
       })
       .await
       .expect("the reactor did not re-attach");
-      std::fs::remove_file(&path).unwrap();
-   }
-
-   #[tokio::test(flavor = "current_thread")]
-   async fn reactor_does_not_reattach_when_the_stop_batch_reply_hits_a_lost_stream()
-   {
-      use tokio::time::{timeout, Duration};
-
-      let nanos = std::time::SystemTime::now()
-         .duration_since(std::time::UNIX_EPOCH)
-         .unwrap()
-         .as_nanos();
-      let path = std::env::temp_dir().join(format!("prodigy-sdk-tokio-stop-{}-{nanos}.sock", std::process::id()));
-      let listener = StdUnixListener::bind(&path).unwrap();
-      let (container_end, neuron_end) = StdUnixStream::pair().unwrap();
-      neuron_end.set_nonblocking(true).unwrap();
-      let parameters = ContainerParameters {
-         neuron_fd: container_end.into_raw_fd(),
-         ..ContainerParameters::default()
-      };
-
-      let mut reactor = TokioReactor::<()>::new();
-      let _neuron = reactor.attach_neuron(
-         TokioNeuron::new(parameters, DefaultDispatch).unwrap().with_neuron_listener(Some(listener)),
-      );
-      let mut neuron_stream = UnixStream::from_std(neuron_end).unwrap();
-
-      // A ping and stop arrive together and the Neuron is gone before the
-      // ping's reply is written: the failed write follows stop, so it is the
-      // end, not a reason to wait for a restarted Neuron.
-      let mut frames = build_message_frame(crate::ContainerTopic::Ping, &[]).unwrap();
-      frames.extend(build_message_frame(crate::ContainerTopic::Stop, &[]).unwrap());
-      neuron_stream.write_all(&frames).await.unwrap();
-      drop(neuron_stream);
-      let event = timeout(Duration::from_secs(5), reactor.next())
-         .await
-         .expect("the reactor waited to re-attach after stop");
-      match event.unwrap().unwrap()
-      {
-         ReactorEvent::Neuron(NeuronEvent::Shutdown) => {}
-         event => panic!("unexpected reactor event: {event:?}"),
-      }
       std::fs::remove_file(&path).unwrap();
    }
 

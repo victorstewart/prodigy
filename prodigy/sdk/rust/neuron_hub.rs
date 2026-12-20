@@ -31,6 +31,12 @@ pub const NEURON_LISTENER_FD_ENV: &str = "PRODIGY_NEURON_LISTENER_FD";
 pub const MAX_MESSAGE_FRAME_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_WIRE_COLLECTION_ELEMENTS: usize = 16 * 1024;
 
+/// The most encoded frame bytes a reactor holds for the next Neuron while no
+/// Neuron stream is open (the replay of ready and runtimeReady is not
+/// counted). A send that would pass it fails and nothing of it is held. The
+/// same bound in every SDK.
+pub const MAX_HELD_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
 // Smallest wire encoding of one element of each decoded collection.
 const WIRE_STRING_MIN_BYTES: usize = 4; // u32 length
 const WIRE_STRING_PAIR_MIN_BYTES: usize = 8; // two strings
