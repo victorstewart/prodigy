@@ -919,8 +919,9 @@ static int adoptSocketForAccept(int peers[2])
 }
 
 // A Brain stream still within its handshake is not displaced by arrivals,
-// held arrivals that are handshaking are not evicted by newer ones, and a
-// held arrival that does not authenticate in time is closed.
+// every arrival is held (so a genuine Brain always gets a slot), at the bound
+// the held stream with the least handshake progress yields, oldest first, and
+// a held arrival that does not authenticate in time is closed.
 static void testHandshakingBrainControlIsNotEvicted(TestSuite& suite)
 {
   createFreshTestRing();
@@ -941,16 +942,33 @@ static void testHandshakingBrainControlIsNotEvicted(TestSuite& suite)
   suite.expect(neuron.currentBrain() == current, "a Brain stream within its handshake is not displaced by an arrival");
   suite.expect(neuron.pendingBrainCount() == RetainedRestoreNeuron::pendingBrainLimit(), "arrivals are held until they authenticate");
 
-  for (uint32_t index = 0; index < neuron.pendingBrainCount(); ++index) neuron.pendingBrainAt(index)->receivedFromPeer = true;
-  NeuronBrainControlStream *oldest = neuron.pendingBrainCount() ? neuron.pendingBrainAt(0) : nullptr;
+  // The oldest held stream has proven its handshake; the others have not.
+  // Bytes a peer sends prove nothing, so slots filled by any peers can never
+  // refuse a later arrival.
+  const bool bounded = neuron.pendingBrainCount() == RetainedRestoreNeuron::pendingBrainLimit();
+  NeuronBrainControlStream *progressed = bounded ? neuron.pendingBrainAt(0) : nullptr;
+  NeuronBrainControlStream *oldestIdle = bounded ? neuron.pendingBrainAt(1) : nullptr;
+  if (progressed) progressed->tlsPeerVerified = true;
+  for (uint32_t round = 0; round < 2; ++round)
   {
+    uint64_t lastID = 0;
+    for (uint32_t index = 0; index < neuron.pendingBrainCount(); ++index)
+      lastID = std::max(lastID, neuron.pendingBrainAt(index)->pendingControlID);
     int pair[2] = {-1, -1};
     const int fslot = adoptSocketForAccept(pair);
     if (pair[1] >= 0) peers.push_back(pair[1]);
     if (fslot >= 0) neuron.acceptBrainControl(fslot);
+    const uint32_t count = neuron.pendingBrainCount();
+    bool oldestIdleHeld = false;
+    for (uint32_t index = 0; index < count; ++index) oldestIdleHeld = oldestIdleHeld || neuron.pendingBrainAt(index) == oldestIdle;
+    NeuronBrainControlStream *newest = count ? neuron.pendingBrainAt(count - 1) : nullptr;
+    suite.expect(count == RetainedRestoreNeuron::pendingBrainLimit() && newest != nullptr && newest->pendingControlID > lastID &&
+                     neuron.pendingBrainAt(0) == progressed && oldestIdleHeld == false,
+                 round == 0 ? "an arrival at the bound is held and displaces the oldest least-progressed stream"
+                            : "a further arrival is held too, never refused");
+    oldestIdle = count > 1 ? neuron.pendingBrainAt(1) : nullptr;
   }
-  suite.expect(neuron.pendingBrainCount() == RetainedRestoreNeuron::pendingBrainLimit() && neuron.pendingBrainAt(0) == oldest,
-               "an arrival at the bound does not evict a handshaking stream");
+  if (progressed) progressed->tlsPeerVerified = false;
 
   if (neuron.pendingBrainCount() > 1)
   {
