@@ -1734,6 +1734,33 @@ private:
   TimeoutPacket canaryTimer;
   TimeoutPacket shardTimer;
   TimeoutPacket autoscaleTimer;
+  // The autoscale timer is one-shot: set while an expiry is queued, cleared
+  // when it fires or is cancelled.
+  bool autoscaleTimerArmed = false;
+
+  void armAutoscaleTimer(void)
+  {
+    autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
+    autoscaleTimer.dispatcher = this;
+    autoscaleTimer.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
+    Ring::queueTimeout(&autoscaleTimer);
+    autoscaleTimerArmed = true;
+  }
+
+  void cancelAutoscaleTimer(void)
+  {
+    Ring::queueCancelTimeout(&autoscaleTimer);
+    autoscaleTimerArmed = false;
+  }
+
+  // A deployment that regains control after its successor fails or its
+  // canaries roll back may have let its timer lapse while it deferred to that
+  // successor (loadStress does not re-arm while decommissioning).
+  void ensureAutoscaleTimerArmed(void)
+  {
+    if (state == DeploymentState::running && plan.config.type != ApplicationType::task && !autoscaleTimerArmed)
+      armAutoscaleTimer();
+  }
   TimeoutPacket statefulWorkerTopologyRollbackTimer;
   TimeoutPacket statefulWorkerTopologyGreenBootstrapTimer;
   bool durableContainerLaunchPersistenceContinuationQueued = false;
@@ -4276,6 +4303,7 @@ private:
       {
         previous->setDeploymentRunning();
       }
+      previous->ensureAutoscaleTimerArmed();
     }
     else
     {
@@ -4289,7 +4317,7 @@ private:
   {
     state = DeploymentState::decommissioning;
     stateChangedAtMs = Time::now<TimeResolution::ms>();
-    Ring::queueCancelTimeout(&autoscaleTimer);
+    cancelAutoscaleTimer();
   }
 
   // A stateless successor that fails before any of its containers became
@@ -4373,10 +4401,7 @@ private:
       return true;
     }
     if (thisBrain != nullptr) thisBrain->noteDeploymentServed(plan.config.deploymentID());
-    autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
-    autoscaleTimer.dispatcher = this;
-    autoscaleTimer.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    Ring::queueTimeout(&autoscaleTimer);
+    armAutoscaleTimer();
     autoscaleTrace("autoscale arm deploymentID=%llu seconds=%llu\n",
                    (unsigned long long)plan.config.deploymentID(),
                    (unsigned long long)configuredAutoscalePeriodSeconds());
@@ -8611,8 +8636,7 @@ private:
     }
     // This timeout is one-shot. A temporary cohort or relocation hold
     // must still wake up to evaluate fresh samples when it clears.
-    autoscaleTimer.setTimeoutSeconds(configuredAutoscalePeriodSeconds());
-    Ring::queueTimeout(&autoscaleTimer);
+    armAutoscaleTimer();
     if (plan.isStateful)
     {
       // Samples from an unsteady cohort describe members that are gone or
@@ -9599,6 +9623,7 @@ public:
     Ring::abandonTimeout(&canaryTimer);
     Ring::abandonTimeout(&shardTimer);
     Ring::abandonTimeout(&autoscaleTimer);
+    autoscaleTimerArmed = false;
     Ring::abandonTimeout(&statefulWorkerTopologyRollbackTimer);
     Ring::abandonTimeout(&statefulWorkerTopologyGreenBootstrapTimer);
     Ring::abandonTimeout(&inPlaceUpdateOutcomeTimer);
@@ -12809,6 +12834,7 @@ public:
         }
       case DeploymentTimeoutFlags::autoscale:
         {
+          autoscaleTimerArmed = false;
           loadStress(Time::now<TimeResolution::ms>());
           break;
         }
@@ -18805,7 +18831,7 @@ public:
     operatorCancellationOwnsTransition = true;
     state = DeploymentState::failed;
     stateChangedAtMs = Time::now<TimeResolution::ms>();
-    Ring::queueCancelTimeout(&autoscaleTimer);
+    cancelAutoscaleTimer();
     Ring::queueCancelTimeout(&canaryTimer);
 
     // The acceptance predicate proves that this is the sole suspension: a
@@ -19611,6 +19637,7 @@ public:
       {
         previous->setDeploymentRunning();
       }
+      previous->ensureAutoscaleTimerArmed();
     }
     else if (auto appIt = thisBrain->deploymentsByApp.find(plan.config.applicationID);
              appIt != thisBrain->deploymentsByApp.end() && appIt->second == this)

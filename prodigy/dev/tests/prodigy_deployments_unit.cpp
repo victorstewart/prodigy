@@ -2471,6 +2471,9 @@ struct ProdigyDeploymentTargetTestAccess {
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
   static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
   static void growShardGroupsAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.growStatefulShardGroups(nowMs); }
+  static bool autoscaleArmed(const ApplicationDeployment& deployment) { return deployment.autoscaleTimerArmed; }
+  static void fireAutoscale(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.autoscaleTimer); }
+  static void rollbackCanaries(ApplicationDeployment& deployment) { deployment.rollbackFailedCanaries(); }
   static bool cpuStepRefusalReported(const ApplicationDeployment& deployment) { return deployment.statefulCPUStepRefusalReported; }
   static int64_t shardGrowthObservation(const ApplicationDeployment& deployment) { return deployment.lastShardGrowthObservationMs; }
   static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
@@ -14984,9 +14987,54 @@ static void testStatefulShardGroupLimitIsReported(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// A running deployment whose successor is deploying canaries skips its
+// autoscale ticks (it is about to be replaced) and lets the one-shot timer
+// lapse. When the canaries fail and it takes control back, its autoscaler
+// must run again.
+static void testCanaryRollbackRearmsPredecessorAutoscale(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  ApplicationDeployment *previous = new ApplicationDeployment();
+  seedCommonPlan(*previous, false);
+  previous->plan.config.type = ApplicationType::stateless;
+  ApplicationDeployment *next = new ApplicationDeployment();
+  next->plan = previous->plan;
+  next->plan.config.versionID = 2;
+  next->plan.canaryCount = 1;
+  brain.deployments.insert_or_assign(previous->plan.config.deploymentID(), previous);
+  brain.deployments.insert_or_assign(next->plan.config.deploymentID(), next);
+  brain.deploymentsByApp.insert_or_assign(next->plan.config.applicationID, next);
+
+  suite.expect(ProdigyDeploymentTargetTestAccess::setDeploymentRunning(*previous) &&
+                   ProdigyDeploymentTargetTestAccess::autoscaleArmed(*previous),
+               "canary_rollback_fixture_predecessor_autoscales");
+  previous->next = next;
+  next->previous = previous;
+  next->state = DeploymentState::canaries;
+  ProdigyDeploymentTargetTestAccess::fireAutoscale(*previous);
+  suite.expect(previous->state == DeploymentState::running && !ProdigyDeploymentTargetTestAccess::autoscaleArmed(*previous),
+               "canary_rollback_predecessor_skips_ticks_while_canaries_run");
+
+  next->state = DeploymentState::failed;
+  ProdigyDeploymentTargetTestAccess::rollbackCanaries(*next);
+  suite.expect(brain.deploymentsByApp[previous->plan.config.applicationID] == previous && previous->next == nullptr &&
+                   previous->state == DeploymentState::running && ProdigyDeploymentTargetTestAccess::autoscaleArmed(*previous),
+               "canary_rollback_rearms_the_predecessor_autoscaler");
+
+  ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(*previous);
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+  delete previous;
+  thisBrain = savedBrain;
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
+  testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);
 }
