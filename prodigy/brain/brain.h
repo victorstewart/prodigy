@@ -18377,6 +18377,29 @@ public:
     return true;
   }
 
+  // A stateful successor starts from what its live predecessors have grown
+  // to, not from the plan's initial values: vertical scaling only ever moved
+  // them up from the plan, and a routine new version must neither shrink a
+  // grown store nor, by changing its core count, lose the in-place update the
+  // plan allows. A plan that asks for more keeps its own values. The plan's
+  // own request stays the vertical floor (recorded before this is applied).
+  void inheritStatefulVerticalGrowth(DeploymentPlan& plan) const
+  {
+    if (plan.isStateful == false) return;
+    auto head = deploymentsByApp.find(plan.config.applicationID);
+    if (head == deploymentsByApp.end()) return;
+    for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
+    {
+      if (!live->plan.isStateful || live->plan.config.applicationID != plan.config.applicationID) continue;
+      const ApplicationConfig& grown = live->plan.config;
+      if (applicationUsesSharedCPUs(grown) == applicationUsesSharedCPUs(plan.config) &&
+          grown.nLogicalCores > plan.config.nLogicalCores)
+        applicationApplyCPUCoreTarget(plan.config, grown.nLogicalCores);
+      plan.config.memoryMB = std::max(plan.config.memoryMB, grown.memoryMB);
+      plan.config.storageMB = std::max(plan.config.storageMB, grown.storageMB);
+    }
+  }
+
   // A stateful successor inherits its predecessor's data, so it can never
   // be granted less storage than a live predecessor holds (which includes
   // any storage a vertical scaler added). A smaller size needs a new store.
@@ -58573,6 +58596,7 @@ public:
             return;
           }
 
+          inheritStatefulVerticalGrowth(deployment->plan);
           if (statefulSuccessorKeepsStorage(deployment->plan, planFailure) == false)
           {
             rejectInvalidPlan(planFailure);

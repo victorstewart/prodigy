@@ -4140,10 +4140,11 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
     brain.deploymentsByApp.erase(uint16_t(62'023));
   }
 
-  // A stateful successor inherits its predecessor's data: a smaller storage
-  // grant than the live deployment holds (here grown by a vertical scaler)
-  // is refused with a reason before admission. The same storage passes this
-  // check and is refused later, here for its omitted credential policy.
+  // A stateful successor inherits its predecessor's data and starts from
+  // what it has grown to: a plan that still names the initial storage (the
+  // live deployment grew it with a vertical scaler) is raised to the live
+  // grant, so it passes the storage check and is refused later, here for its
+  // omitted credential policy.
   {
     ApplicationDeployment live = {};
     seedStatefulDeployRequestPlan(live.plan, 62'024);
@@ -4156,9 +4157,8 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
     smaller.hasApiCredentialPolicy = false;
     smaller.apiCredentialPolicy = {};
     suite.expect(submit(smaller, "StatefulStorageShrink"_ctv) ==
-                     "invalid plan: a stateful successor cannot lower storageMB below its live predecessor's "
-                     "(512 < 1024); stored data never shrinks in place"_ctv,
-                 "spin_application_refuses_a_stateful_successor_with_less_storage");
+                     "invalid plan: api credential policy declaration required"_ctv,
+                 "spin_application_raises_a_stateful_successor_to_its_grown_storage");
     DeploymentPlan same = smaller;
     same.config.versionID = 3;
     same.config.storageMB = 1024;
@@ -4166,6 +4166,32 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
                      "invalid plan: api credential policy declaration required"_ctv,
                  "spin_application_admits_a_stateful_successor_keeping_storage_past_the_storage_check");
     brain.deploymentsByApp.erase(uint16_t(62'024));
+  }
+
+  // The successor takes every resource the live deployment grew to, keeps
+  // any value its own plan raises further, and records its own request as
+  // the vertical floor.
+  {
+    ApplicationDeployment live = {};
+    seedStatefulDeployRequestPlan(live.plan, 62'025);
+    DeploymentPlan successor = {};
+    seedStatefulDeployRequestPlan(successor, 62'025);
+    successor.config.versionID = 2;
+    live.plan.config.nLogicalCores = successor.config.nLogicalCores + 2;
+    live.plan.config.memoryMB = successor.config.memoryMB + 256;
+    live.plan.config.storageMB = successor.config.storageMB + 512;
+    successor.config.storageMB += 1024;
+    const ApplicationConfig requested = successor.config;
+    brain.deploymentsByApp.insert_or_assign(uint16_t(62'025), &live);
+    successor.verticalFloor.record(successor.config);
+    brain.inheritStatefulVerticalGrowth(successor);
+    suite.expect(successor.config.nLogicalCores == live.plan.config.nLogicalCores &&
+                     successor.config.memoryMB == live.plan.config.memoryMB &&
+                     successor.config.storageMB == requested.storageMB &&
+                     successor.verticalFloor.nLogicalCores == requested.nLogicalCores &&
+                     successor.verticalFloor.memoryMB == requested.memoryMB,
+                 "stateful_successor_starts_from_the_grown_resources");
+    brain.deploymentsByApp.erase(uint16_t(62'025));
   }
 
   DeploymentPlan unavailable = {};
