@@ -50497,13 +50497,40 @@ public:
               break;
             }
 
-            if (previous->previous)
+            // The failed head is gone for good: unlink it from both sides and
+            // from the deployment index, so neither its predecessor's `next`
+            // nor the failed-deployment cleaner can reach the freed object.
+            ApplicationDeployment *predecessor = previous->previous;
+            if (auto it = deployments.find(previous->plan.config.deploymentID()); it != deployments.end() && it->second == previous)
             {
-              deployment->previous = previous->previous;
+              deployments.erase(it);
             }
-
             delete previous;
-            deployment->deploy();
+            previous = nullptr;
+
+            deployment->previous = predecessor;
+            if (predecessor == nullptr)
+            {
+              deployment->deploy();
+            }
+            else
+            {
+              predecessor->next = deployment;
+              // A predecessor that took control back after its successor
+              // failed is running again: roll it forward as any running head.
+              if (predecessor->state == DeploymentState::running && predecessor->nSuspended > 0)
+              {
+                deployment->state = DeploymentState::waitingToDeploy;
+              }
+              else if (predecessor->state == DeploymentState::running)
+              {
+                predecessor->rollForward();
+              }
+              else
+              {
+                deployment->deploy();
+              }
+            }
 
             break;
           }

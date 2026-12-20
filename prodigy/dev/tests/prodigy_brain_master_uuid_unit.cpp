@@ -11339,6 +11339,48 @@ int main(void)
     delete baseline;
   });
 
+  // A new plan replaces an empty failed head. The failed deployment is freed,
+  // so its predecessor must point at the new head and the deployment index
+  // must no longer name it.
+  withUniqueMothershipSocket("spin_application_replaces_empty_failed_head_socket_dir_created", [&] {
+    TestBrain brain = {};
+    brain.iaas = new NoopBrainIaaS();
+
+    DeploymentPlan baselinePlan = makeDeploymentPlan(61'015, 1);
+    DeploymentPlan failedPlan = makeDeploymentPlan(61'015, 2);
+    DeploymentPlan nextPlan = makeDeploymentPlan(61'015, 3);
+    nextPlan.canaryCount = 1;
+
+    ApplicationDeployment *baseline = new ApplicationDeployment();
+    baseline->plan = baselinePlan;
+    baseline->state = DeploymentState::running;
+    ApplicationDeployment *failed = new ApplicationDeployment();
+    failed->plan = failedPlan;
+    failed->state = DeploymentState::failed;
+    ApplicationDeployment *next = new ApplicationDeployment();
+    next->plan = nextPlan;
+
+    baseline->next = failed;
+    failed->previous = baseline;
+    brain.deployments.insert_or_assign(baselinePlan.config.deploymentID(), baseline);
+    brain.deployments.insert_or_assign(failedPlan.config.deploymentID(), failed);
+    brain.deploymentsByApp.insert_or_assign(failedPlan.config.applicationID, failed);
+
+    brain.testSpinApplication(next);
+
+    suite.expect(baseline->next == next && next->previous == baseline,
+                 "spin_application_replacing_failed_head_relinks_its_predecessor");
+    suite.expect(brain.deployments.contains(failedPlan.config.deploymentID()) == false &&
+                     brain.deployments.contains(baselinePlan.config.deploymentID()) &&
+                     brain.deploymentsByApp[nextPlan.config.applicationID] == next,
+                 "spin_application_replacing_failed_head_drops_it_from_the_index");
+
+    baseline->next = nullptr;
+    next->previous = nullptr;
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+  });
+
   runCollapsedUnstartedSuccessorFixture();
   runRecoveredQueuedIntermediatesFixture();
 
