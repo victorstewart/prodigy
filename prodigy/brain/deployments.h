@@ -9427,6 +9427,23 @@ private:
         "a CPU rule fired, but the plan neither allows in-place updates nor moves constructively; cores stay as they are"_ctv);
   }
 
+  bool statefulShardGroupLimitReported = false;
+
+  // A store at the group limit can add no group: say so in its report on
+  // every evaluation, and tell the operator once.
+  void reportStatefulShardGroupLimit(int64_t nowMs)
+  {
+    String name;
+    name.assign("stateful.shardGroupLimit"_ctv);
+    lastScalerStates.emplace_back(name, 1.0, nowMs);
+    if (statefulShardGroupLimitReported) return;
+    statefulShardGroupLimitReported = true;
+    String message = {};
+    message.snprintf<"a resource is at the largest machine shape and the store already has the maximum of {itoa} shard groups; no further group can be added"_ctv>(
+        uint64_t(maxStatefulShardGroups));
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+  }
+
   void growStatefulShardGroups(int64_t nowMs)
   {
     if (statefulHorizontalGrowthRefused())
@@ -9440,7 +9457,11 @@ private:
     }
     // The mesh service encoding has no further group to give.
     String reason;
-    if (!statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscale")) return;
+    if (!statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscale"))
+    {
+      reportStatefulShardGroupLimit(nowMs);
+      return;
+    }
     if (!statefulShardGroupGrowthReady(&reason))
     {
       holdStatefulShardGroupGrowth(reason, nowMs);

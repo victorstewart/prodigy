@@ -2470,6 +2470,7 @@ struct ProdigyDeploymentTargetTestAccess {
   }
   static void calculate(ApplicationDeployment& deployment) { deployment.calculateTargets(); }
   static void evaluateAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.loadStress(nowMs); }
+  static void growShardGroupsAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.growStatefulShardGroups(nowMs); }
   static bool cpuStepRefusalReported(const ApplicationDeployment& deployment) { return deployment.statefulCPUStepRefusalReported; }
   static int64_t shardGrowthObservation(const ApplicationDeployment& deployment) { return deployment.lastShardGrowthObservationMs; }
   static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
@@ -14961,9 +14962,32 @@ static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// A store that needs another shard group at the group limit reports the
+// limit in its deployment report and tells the operator once.
+static void testStatefulShardGroupLimitIsReported(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = maxStatefulShardGroups;
+  ProdigyDeploymentTargetTestAccess::growShardGroupsAt(deployment, 1'000);
+  ProdigyDeploymentTargetTestAccess::growShardGroupsAt(deployment, 2'000);
+  bool reported = false;
+  for (const ScalerState& state : ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment))
+    reported = reported || stringContains(state.name, "stateful.shardGroupLimit");
+  suite.expect(deployment.nShardGroups == maxStatefulShardGroups && reported &&
+                   brain.progressContaining("maximum of 1022 shard groups") == 1,
+               "stateful_shard_group_limit_is_reported_to_the_operator");
+  thisBrain = savedBrain;
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
+  testStatefulShardGroupLimitIsReported(suite);
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);
 }
 
