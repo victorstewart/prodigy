@@ -3697,13 +3697,14 @@ private:
 
 protected:
 
-  // Launch times of instances this provider launched recently.
+  // Launch times, on the boot clock, of instances this provider launched
+  // recently. A wall-clock step must not stretch or shorten the window.
   bytell_hash_map<String, int64_t> recentLaunchMs;
   int64_t launchVisibilityWindowMs = awsLaunchVisibilityWindowMs;
 
   void noteRecentLaunches(const Vector<String>& instanceIDs)
   {
-    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    const int64_t nowMs = Time::msSinceBoot();
     bytell_hash_map<String, int64_t> kept = {};
     for (const auto& [instanceID, launchedMs] : recentLaunchMs)
       if (nowMs - launchedMs < launchVisibilityWindowMs) kept.insert_or_assign(instanceID, launchedMs);
@@ -3715,7 +3716,7 @@ protected:
   {
     auto launched = recentLaunchMs.find(instanceID);
     return launched != recentLaunchMs.end() &&
-           Time::now<TimeResolution::ms>() - launched->second < launchVisibilityWindowMs;
+           Time::msSinceBoot() - launched->second < launchVisibilityWindowMs;
   }
 
 private:

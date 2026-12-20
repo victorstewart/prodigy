@@ -548,6 +548,17 @@ public:
     noteRecentLaunches(ids);
   }
 
+  // Launch stamp recorded for instanceID, or -1 when there is none.
+  int64_t launchStampMs(const String& instanceID) const
+  {
+    auto it = recentLaunchMs.find(instanceID);
+    return it == recentLaunchMs.end() ? -1 : it->second;
+  }
+
+  void setLaunchStampMs(const String& instanceID, int64_t stampMs) { recentLaunchMs.insert_or_assign(instanceID, stampMs); }
+
+  bool mayStillBeInvisible(const String& instanceID) const { return launchMayStillBeInvisible(instanceID); }
+
   void scriptPassThrough(const char *action)
   {
     replies.push_back({String(action), 0, {}, false, true});
@@ -688,6 +699,23 @@ static void testAwsDestroyNotFound(TestSuite& suite)
     }
     suite.expect(failure.empty() && stack.hasSuspendedCoroutines() == false && provider.count("TerminateInstances") >= 2,
                  "aws_destroy_of_just_launched_instance_waits_out_visibility_window");
+  }
+
+  {
+    // The launch window is measured on the boot clock, so a wall-clock step
+    // can neither end it early nor keep it open.
+    ScriptedAws clock;
+    const int64_t before = Time::msSinceBoot();
+    clock.markLaunched("i-clock"_ctv);
+    const int64_t stamp = clock.launchStampMs("i-clock"_ctv);
+    const int64_t after = Time::msSinceBoot();
+    const bool stampedOnBootClock = stamp >= before && stamp <= after;
+    clock.setLaunchStampMs("i-clock"_ctv, Time::msSinceBoot() - 10);
+    const bool recentOnBootClock = clock.mayStillBeInvisible("i-clock"_ctv);
+    clock.setLaunchStampMs("i-clock"_ctv, Time::msSinceBoot() - awsLaunchVisibilityWindowMs - 1);
+    const bool expiredOnBootClock = clock.mayStillBeInvisible("i-clock"_ctv) == false;
+    suite.expect(stampedOnBootClock && recentOnBootClock && expiredOnBootClock,
+                 "aws_launch_visibility_window_uses_boot_clock");
   }
 
   {
