@@ -50514,6 +50514,34 @@ public:
             // safely preserves it if a replicated plan arrives out of order.
             if (previous->lifecycleIsUnmaterialized() == false)
             {
+              if (deployment->plan.isStateful && previous->failedStatefulVersionTakeoverRefusal().empty())
+              {
+                // A failed stateful version change still serves the members
+                // it took over, beside its running predecessor. The new
+                // version replaces the predecessor's members first, then
+                // takes the failed version over as its previous.
+                ApplicationDeployment *predecessor = previous->previous;
+                previous->previous = nullptr;
+                previous->next = nullptr;
+                deployment->failedRemnant = previous;
+                predecessor->next = deployment;
+                deployment->previous = predecessor;
+                if (predecessor->state != DeploymentState::running)
+                {
+                  // The predecessor is a failed version too: nothing serves
+                  // to roll forward from.
+                  deployment->deploy();
+                }
+                else if (predecessor->nSuspended > 0)
+                {
+                  deployment->state = DeploymentState::waitingToDeploy;
+                }
+                else
+                {
+                  predecessor->rollForward();
+                }
+                break;
+              }
               previous->next = deployment;
               deployment->previous = previous;
               deployment->state = DeploymentState::waitingToDeploy;
@@ -58614,8 +58642,20 @@ public:
               existing->second->state == DeploymentState::failed &&
               existing->second->lifecycleIsUnmaterialized() == false)
           {
-            rejectInvalidPlan("invalid plan: previous failed deployment retains materialized containers"_ctv);
-            return;
+            // A failed stateful version change keeps the members it already
+            // took over; a corrected plan takes them over with the
+            // predecessor's (spinApplication). Anything else stays refused.
+            String takeoverRefusal = existing->second->failedStatefulVersionTakeoverRefusal();
+            if (deployment->plan.isStateful == false || takeoverRefusal.size() > 0)
+            {
+              String reason = {};
+              if (takeoverRefusal.size() > 0)
+                reason.snprintf<"invalid plan: previous failed deployment retains materialized containers: {}"_ctv>(takeoverRefusal);
+              else
+                reason.assign("invalid plan: previous failed deployment retains materialized containers"_ctv);
+              rejectInvalidPlan(reason);
+              return;
+            }
           }
 
           if (deployment->plan.hasTlsIssuancePolicy)

@@ -2474,6 +2474,11 @@ struct ProdigyDeploymentTargetTestAccess {
   static bool autoscaleArmed(const ApplicationDeployment& deployment) { return deployment.autoscaleTimerArmed; }
   static void fireAutoscale(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.autoscaleTimer); }
   static void rollbackCanaries(ApplicationDeployment& deployment) { deployment.rollbackFailedCanaries(); }
+  static void fireFailedVersionTakeover(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.failedVersionTakeoverTimer); }
+  static uint32_t desiredReplicas(const ApplicationDeployment& deployment, uint32_t group) { return deployment.desiredReplicaCountForShardGroup(group); }
+  static String takeoverRefusal(const ApplicationDeployment& deployment) { return deployment.failedStatefulVersionTakeoverRefusal(); }
+  static void setFailedRemnant(ApplicationDeployment& deployment, ApplicationDeployment *remnant) { deployment.failedRemnant = remnant; }
+  static ApplicationDeployment *failedRemnant(const ApplicationDeployment& deployment) { return deployment.failedRemnant; }
   static bool cpuStepRefusalReported(const ApplicationDeployment& deployment) { return deployment.statefulCPUStepRefusalReported; }
   static int64_t shardGrowthObservation(const ApplicationDeployment& deployment) { return deployment.lastShardGrowthObservationMs; }
   static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
@@ -8661,6 +8666,97 @@ static void testRoutineStatefulInPlaceSurplusMemberHasNoSlot(TestSuite& suite)
   inPlace += routineStatefulPendingInPlaceMember(successor) != nullptr ? 1 : 0;
   suite.expect(inPlace == 3 && fixture.brain.failureCount == 0 && successor->state == DeploymentState::deploying,
                "inplace_surplus_member_updates_only_the_group_slots");
+  fixture.source = nullptr;
+}
+
+// A stateful rollout that fails after its first member: the failed version
+// keeps the member it updated, the predecessor serves and autoscales again
+// with the two it still owns, and a corrected version takes over all three,
+// the predecessor's first and then the failed version's, without recreating
+// any container.
+static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  suite.expect(fixture.ready, "failed_stateful_rollout_fixture_ready");
+  if (!fixture.ready) return;
+  ApplicationDeployment *source = fixture.source;
+  ApplicationDeployment *failed = fixture.successor;
+  const size_t viewsBefore = fixture.brain.containers.size();
+  RoutineStatefulMemberIdentity identities[3] = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView *member = fixture.members[index];
+    identities[index] = {member, member->uuid, member->fragment, member->meshAddress, member->machine, member->shardGroup};
+  }
+  auto keptAll = [&]() -> bool {
+    bool kept = fixture.brain.containers.size() == viewsBefore;
+    for (const auto& identity : identities) kept = kept && routineStatefulMemberKeptIdentity(identity, fixture.brain);
+    return kept;
+  };
+  auto settle = [&](ApplicationDeployment *owner, ContainerView *member) {
+    owner->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    owner->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+    owner->containerIsHealthy(member);
+    owner->containerIsRuntimeReady(member);
+  };
+
+  source->rollForward();
+  ContainerView *updated = routineStatefulPendingInPlaceMember(failed);
+  if (updated) settle(failed, updated);
+  ContainerView *refused = routineStatefulPendingInPlaceMember(failed);
+  suite.expect(updated && refused && refused != updated && failed->containers.contains(updated) &&
+                   updated->state == ContainerState::healthy && updated->runtimeReady,
+               "failed_stateful_rollout_first_member_serves_the_new_version");
+  if (!updated || !refused) return;
+  failed->containerInPlaceUpdateReceipt(refused, ContainerInPlaceUpdateResult::refused, "neuron refused"_ctv);
+
+  // The halted version keeps its member; the predecessor serves the other
+  // two again and autoscales, counting the updated member as holding its slot.
+  suite.expect(failed->state == DeploymentState::failed && failed->containers.size() == 1 &&
+                   source->containers.size() == 2 && source->state == DeploymentState::running &&
+                   ProdigyDeploymentTargetTestAccess::autoscaleArmed(*source) &&
+                   ProdigyDeploymentTargetTestAccess::desiredReplicas(*source, 0) == 2 && keptAll(),
+               "failed_stateful_rollout_returns_the_predecessor_to_running_with_its_autoscaler");
+  suite.expect(ProdigyDeploymentTargetTestAccess::takeoverRefusal(*failed).empty(),
+               "failed_stateful_rollout_accepts_a_corrected_plan");
+
+  // The corrected plan, linked as spinApplication links it.
+  ApplicationDeployment *corrected = new ApplicationDeployment();
+  corrected->plan = failed->plan;
+  corrected->plan.config.versionID = 3;
+  const uint64_t correctedID = corrected->plan.config.deploymentID();
+  fixture.brain.deployments.insert_or_assign(correctedID, corrected);
+  fixture.brain.deploymentsByApp.insert_or_assign(corrected->plan.config.applicationID, corrected);
+  failed->previous = nullptr;
+  failed->next = nullptr;
+  ProdigyDeploymentTargetTestAccess::setFailedRemnant(*corrected, failed);
+  source->next = corrected;
+  corrected->previous = source;
+  source->rollForward();
+
+  // First the predecessor's two members, one at a time.
+  for (uint32_t round = 0; round < 2; ++round)
+  {
+    ContainerView *member = routineStatefulPendingInPlaceMember(corrected);
+    suite.expect(member != nullptr && member != updated && corrected->state == DeploymentState::deploying,
+                 "corrected_plan_updates_a_predecessor_member");
+    if (!member) return;
+    settle(corrected, member);
+  }
+  // The predecessor is retired; the failed version is the previous now.
+  suite.expect(corrected->previous == failed && ProdigyDeploymentTargetTestAccess::failedRemnant(*corrected) == nullptr &&
+                   corrected->state == DeploymentState::deploying && corrected->containers.size() == 2 && keptAll(),
+               "corrected_plan_takes_the_failed_version_over_after_the_predecessor");
+  ProdigyDeploymentTargetTestAccess::fireFailedVersionTakeover(*corrected);
+  ContainerView *last = routineStatefulPendingInPlaceMember(corrected);
+  suite.expect(last == updated, "corrected_plan_updates_the_failed_versions_member_last");
+  if (last) settle(corrected, last);
+  bool allCorrected = corrected->containers.size() == 3;
+  for (const auto& identity : identities) allCorrected = allCorrected && identity.view->deploymentID == correctedID;
+  suite.expect(allCorrected && corrected->state == DeploymentState::running && corrected->previous == nullptr &&
+                   keptAll() && fixture.brain.statefulRetirements.empty(),
+               "corrected_plan_runs_with_all_three_members_and_destroys_none");
   fixture.source = nullptr;
 }
 
@@ -15034,6 +15130,7 @@ static void testCanaryRollbackRearmsPredecessorAutoscale(TestSuite& suite)
 // Regression tests for the deployment, rollout and scaling audit fixes.
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
+  testFailedStatefulRolloutRecoversWithACorrectedPlan(suite);
   testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);

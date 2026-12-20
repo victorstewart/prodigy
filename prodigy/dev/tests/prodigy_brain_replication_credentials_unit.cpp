@@ -4323,7 +4323,11 @@ static void testSpinApplicationRejectsMaterializedFailedPredecessor(TestSuite& s
 
   suite.expect(responseCount == 1 && responseCode == SpinApplicationResponseCode::invalidPlan,
                "materialized_failed_head_rejects_successor_before_admission");
-  suite.expect(responseReason == "invalid plan: previous failed deployment retains materialized containers"_ctv,
+  // A stateful head is refused only when a corrected plan cannot take it
+  // over, and the reason says why.
+  const std::string_view reasonText(reinterpret_cast<const char *>(responseReason.data()), responseReason.size());
+  suite.expect(reasonText.starts_with("invalid plan: previous failed deployment retains materialized containers: ") &&
+                   reasonText.find("no serving predecessor") != std::string_view::npos,
                "materialized_failed_head_reports_preservation_reason");
   const auto retainedDeployment = brain.deployments.find(failedPlan.config.deploymentID());
   const auto applicationHead = brain.deploymentsByApp.find(failedPlan.config.applicationID);

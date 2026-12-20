@@ -1306,7 +1306,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   inPlaceHealthDeadline,
   lateLaunchHealthDeadline,
   servedReplacementBackoff,
-  statefulTopologyGreenBootstrapStall
+  statefulTopologyGreenBootstrapStall,
+  failedVersionTakeover
 };
 
 enum class LifecycleOp {
@@ -4328,12 +4329,107 @@ private:
   // it, reported as failed, until retention retires it
   // (retireFailedDeploymentAfterRetention); isDecommissioning() never treats
   // a failed successor as one to roll forward to.
+  //
+  // A stateful successor that fails part way keeps the members it already
+  // took over (updated in place, or constructed and seeded); its halted
+  // rollout takes no further member down. The predecessor goes back to
+  // running and autoscaling with the members it still owns, counting the
+  // failed successor's healthy members as holding their slots
+  // (membersHeldByFailedVersions), and a corrected plan takes both over
+  // (failedStatefulVersionTakeoverRefusal).
   void restorePredecessorAfterFailedSuccessor(void)
   {
-    if (plan.config.type != ApplicationType::stateless || state != DeploymentState::failed || previous == nullptr ||
-        previous->next != this || previous->state != DeploymentState::decommissioning || nHealthy() != 0 ||
+    if (state != DeploymentState::failed || previous == nullptr || previous->next != this ||
+        previous->state != DeploymentState::decommissioning ||
         previous->plan.config.deploymentID() == plan.config.deploymentID()) return;
-    if (previous->setDeploymentRunning()) previous->replaceReplicasLostWhileDecommissioning();
+    if (plan.config.type == ApplicationType::stateless)
+    {
+      if (nHealthy() != 0) return;
+      if (previous->setDeploymentRunning()) previous->replaceReplicasLostWhileDecommissioning();
+      return;
+    }
+    if (!plan.isStateful || !previous->plan.isStateful || operatorCancellationOwnsTransition) return;
+    (void)previous->setDeploymentRunning();
+  }
+
+public:
+  // Empty when a new plan may take over this failed stateful version and the
+  // predecessor it failed to replace. Its halted rollout must have settled:
+  // nothing queued, executing or awaited, no member mid-update, and every
+  // member it still owns healthy and ready, so the corrected rollout starts
+  // from serving members and takes them over one at a time. The predecessor
+  // is running, or is itself a settled failed version (a corrected
+  // successor that failed while taking it over).
+  String failedStatefulVersionTakeoverRefusal(void) const
+  {
+    String reason = {};
+    if (state != DeploymentState::failed || !plan.isStateful || operatorCancellationOwnsTransition)
+    {
+      reason.assign("the failed deployment is not a stateful version change"_ctv);
+      return reason;
+    }
+    if (previous == nullptr || previous->next != this || !previous->plan.isStateful ||
+        previous->plan.config.applicationID != plan.config.applicationID ||
+        (previous->state != DeploymentState::running &&
+         (previous->state != DeploymentState::failed || previous->previous != nullptr)))
+    {
+      reason.assign("the failed stateful deployment has no serving predecessor to take over with it"_ctv);
+      return reason;
+    }
+    if (previous->state == DeploymentState::failed) reason = previous->failedStatefulVersionSettledRefusal();
+    if (reason.size() == 0) reason = failedStatefulVersionSettledRefusal();
+    return reason;
+  }
+
+  String failedStatefulVersionSettledRefusal(void) const
+  {
+    String reason = {};
+    if (!toSchedule.empty() || !waitingOnContainers.empty() || currentlyExecutingWork != nullptr ||
+        schedulingStack.execution != nullptr || retiredSchedulingExecution != nullptr ||
+        !schedulingStack.waiters.empty() || canaryStack != nullptr || waitingOnCompactions || nSuspended != 0 ||
+        consumingSchedulingExecution || !inPlaceRollbacks.empty())
+    {
+      reason.snprintf<"failed deployment {itoa} is still settling its halted rollout; submit again once it has"_ctv>(
+          uint64_t(plan.config.deploymentID()));
+      return reason;
+    }
+    for (const ContainerView *member : containers)
+    {
+      if (member == nullptr || member->deploymentID != plan.config.deploymentID() || member->state != ContainerState::healthy ||
+          !member->runtimeReady || member->inPlaceUpdateReceiptPending || member->plannedWork != nullptr)
+      {
+        String uuid = {};
+        if (member) uuid.assignItoh(member->uuid);
+        reason.snprintf<"failed deployment {itoa} holds member {} that is not healthy and ready"_ctv>(
+            uint64_t(plan.config.deploymentID()), uuid);
+        return reason;
+      }
+    }
+    return reason;
+  }
+
+private:
+  // The corrected successor has replaced every member its predecessor owned
+  // and retired that predecessor. The failed version it took over becomes its
+  // previous, and an ordinary routine version change replaces that version's
+  // members. Started from the Ring, never from inside the scheduler that just
+  // finished.
+  void beginFailedVersionTakeover(ApplicationDeployment *remnant)
+  {
+    failedRemnant = remnant->failedRemnant;
+    remnant->failedRemnant = nullptr;
+    remnant->previous = nullptr;
+    remnant->next = this;
+    previous = remnant;
+    state = DeploymentState::deploying;
+    stateChangedAtMs = Time::now<TimeResolution::ms>();
+    String message = {};
+    message.snprintf<"taking over the members of failed version {itoa}"_ctv>(uint64_t(remnant->plan.config.versionID));
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    failedVersionTakeoverTimer.setTimeoutMs(1);
+    failedVersionTakeoverTimer.dispatcher = this;
+    failedVersionTakeoverTimer.flags = uint64_t(DeploymentTimeoutFlags::failedVersionTakeover);
+    Ring::queueTimeout(&failedVersionTakeoverTimer);
   }
 
   // A decommissioning stateless deployment neither replaces a replica that
@@ -4393,6 +4489,20 @@ private:
                    unsigned(waitingForPredecessor));
         return false;
       }
+    }
+    if (failedRemnant != nullptr && previous != nullptr)
+    {
+      // The predecessor's members are all replaced: retire it as completion
+      // would, then take over the failed version still holding members.
+      ApplicationDeployment *remnant = failedRemnant;
+      previous->clearDeferredStatefulScaleIntent();
+      thisBrain->releaseRoutableResourceLeasesForDeployment(previous->plan.config.deploymentID());
+      thisBrain->queueBrainReplication(BrainTopic::cullDeployment, previous->plan.config.deploymentID());
+      ContainerStore::destroy(previous->plan.config.deploymentID());
+      delete previous;
+      previous = nullptr;
+      beginFailedVersionTakeover(remnant);
+      return false;
     }
     state = DeploymentState::running;
     stateChangedAtMs = Time::now<TimeResolution::ms>();
@@ -5160,9 +5270,45 @@ public:
   uint32_t desiredReplicaCountForShardGroup(uint32_t shardGroup) const
   {
     uint32_t replicas = 0;
-    if (thisBrain && thisBrain->desiredStatefulReplicaCount(plan.config.deploymentID(), shardGroup, replicas)) return replicas;
-    bool keepBlueAndGreen = (statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) && statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap);
-    return statefulShardGroupReplicaCount * (keepBlueAndGreen ? 2u : 1u);
+    if (!thisBrain || !thisBrain->desiredStatefulReplicaCount(plan.config.deploymentID(), shardGroup, replicas))
+    {
+      bool keepBlueAndGreen = (statefulWorkerTopologyUpgradeLocksShardGroup(shardGroup) && statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap);
+      replicas = statefulShardGroupReplicaCount * (keepBlueAndGreen ? 2u : 1u);
+    }
+    const uint32_t held = membersHeldByFailedVersions(shardGroup);
+    return replicas > held ? replicas - held : 0;
+  }
+
+  // The failed stateful versions whose healthy members still serve beside
+  // this deployment's: the successor this deployment took control back from,
+  // or the failed versions a corrected successor is taking over, each with
+  // the failed versions it had itself taken over.
+  template <typename Visit>
+  void forEachFailedVersionHoldingMembers(Visit&& visit) const
+  {
+    if (!plan.isStateful) return;
+    const ApplicationDeployment *holder = failedRemnant;
+    if (holder == nullptr && next != nullptr && next->state == DeploymentState::failed &&
+        next->plan.isStateful && next->plan.config.applicationID == plan.config.applicationID)
+      holder = next;
+    for (uint32_t depth = 0; holder != nullptr && depth < 64; ++depth)
+    {
+      visit(holder);
+      holder = holder->failedRemnant;
+    }
+  }
+
+  // Healthy members of `shardGroup` that such a failed version holds. They
+  // keep their group slots: this deployment neither replaces nor recounts
+  // them until it takes that version over.
+  uint32_t membersHeldByFailedVersions(uint32_t shardGroup) const
+  {
+    uint32_t held = 0;
+    forEachFailedVersionHoldingMembers([&](const ApplicationDeployment *holder) {
+      for (const ContainerView *member : holder->containers)
+        if (member && member->shardGroup == shardGroup && member->state == ContainerState::healthy) ++held;
+    });
+    return held;
   }
 
   uint32_t maxReplicasPerRackForShardGroup(uint32_t shardGroup, bool greenBootstrap = false) const
@@ -9630,9 +9776,28 @@ public:
     Ring::abandonTimeout(&inPlaceHealthTimer);
     Ring::abandonTimeout(&lateLaunchHealthTimer);
     Ring::abandonTimeout(&servedReplacementTimer);
+    Ring::abandonTimeout(&failedVersionTakeoverTimer);
     if (thisBrain == nullptr)
     {
       return;
+    }
+
+    // A failed version a corrected successor is still taking over can be
+    // retired early (retention, once it holds no member): the successor stops
+    // counting its slots.
+    if (auto head = thisBrain->deploymentsByApp.find(plan.config.applicationID); head != thisBrain->deploymentsByApp.end())
+    {
+      for (ApplicationDeployment *link = head->second; link != nullptr && link != this; link = link->previous)
+      {
+        for (ApplicationDeployment **slot = &link->failedRemnant; *slot != nullptr; slot = &(*slot)->failedRemnant)
+        {
+          if (*slot == this)
+          {
+            *slot = failedRemnant;
+            break;
+          }
+        }
+      }
     }
 
     if (auto deploymentIt = thisBrain->deployments.find(plan.config.deploymentID());
@@ -12324,6 +12489,13 @@ public:
 
   ApplicationDeployment *previous = nullptr;
   ApplicationDeployment *next = nullptr;
+  // A failed stateful version a corrected successor took over, detached from
+  // the chain while it still owns healthy members. The successor first
+  // replaces the members its predecessor owns, counting these as holding
+  // their slots, then takes this version as its previous and replaces its
+  // members the same way (beginFailedVersionTakeover).
+  ApplicationDeployment *failedRemnant = nullptr;
+  TimeoutPacket failedVersionTakeoverTimer;
   // A durable operator cancellation, not normal roll-forward, owns unlinking
   // this deployment and starting its specifically named successor.
   bool operatorCancellationOwnsTransition = false;
@@ -12841,6 +13013,13 @@ public:
       case DeploymentTimeoutFlags::statefulTopologyRollbackWindow:
         {
           statefulWorkerTopologyUpgradeRollbackWindowExpired();
+          break;
+        }
+      case DeploymentTimeoutFlags::failedVersionTakeover:
+        {
+          if (state == DeploymentState::deploying && previous != nullptr && previous->state == DeploymentState::failed &&
+              previous->next == this)
+            deploy();
           break;
         }
       case DeploymentTimeoutFlags::statefulTopologyGreenBootstrapStall:
@@ -15590,6 +15769,7 @@ public:
     stateChangedAtMs = Time::now<TimeResolution::ms>();
     thisBrain->deploymentFailed(this, plan.config.applicationID, plan.config.deploymentID(),
                                 reason, generateReport());
+    restorePredecessorAfterFailedSuccessor();
   }
 
   bool rejectRefusedRoutineStatefulVersionChange()
