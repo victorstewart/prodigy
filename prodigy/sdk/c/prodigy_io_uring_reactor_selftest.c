@@ -373,11 +373,77 @@ static void test_disconnected_frames_follow_replay(void)
   expect_true(unlink(address.sun_path) == 0 && rmdir(directory) == 0, "path cleanup failed");
 }
 
+/* Without a listener a lost stream is final, and only a clean end of stream
+ * is CLOSED: a reset on the read side, or a send that hits a gone Neuron,
+ * is PRODIGY_RESULT_IO, as it was before re-attach existed. */
+static void test_lost_stream_without_listener_is_an_error(void)
+{
+  prodigy_io_uring_reactor *reactor = NULL;
+  prodigy_io_uring_neuron_handle handle;
+  prodigy_io_uring_reactor_event event;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_result result = PRODIGY_RESULT_OK;
+  uint8_t unread[16] = {0};
+  uint8_t byte = 1u;
+  int sockets[2] = {-1, -1};
+  int pipe_fds[2] = {-1, -1};
+  int saw_io = 0;
+  int round = 0;
+
+  expect_true(unsetenv("PRODIGY_NEURON_LISTENER_FD") == 0, "listener unsetenv failed");
+
+  /* A reset: the Neuron closes with bytes it never read. */
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+  hub = create_hub(sockets[0]);
+  reactor = prodigy_io_uring_reactor_create();
+  expect_true(reactor != NULL, "reactor creation failed");
+  expect_true(prodigy_io_uring_reactor_attach_neuron(reactor, hub, 0u, &handle) == PRODIGY_RESULT_OK, "attach failed");
+  write_all(sockets[0], unread, sizeof(unread));
+  expect_true(close(sockets[1]) == 0, "close neuron failed");
+  memset(&event, 0, sizeof(event));
+  result = prodigy_io_uring_reactor_next(reactor, &event);
+  expect_true(result == PRODIGY_RESULT_IO, "a reset without a listener was not an I/O error");
+  prodigy_io_uring_reactor_destroy(reactor);
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0, "close failed");
+
+  /* A failed send: the Neuron stops reading, so the ready frame hits EPIPE
+   * while the read side stays open. */
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+  expect_true(pipe(pipe_fds) == 0, "pipe failed");
+  write_all(pipe_fds[1], &byte, 1u);
+  hub = create_hub(sockets[0]);
+  reactor = prodigy_io_uring_reactor_create();
+  expect_true(reactor != NULL, "reactor creation failed");
+  expect_true(prodigy_io_uring_reactor_attach_neuron(reactor, hub, 0u, &handle) == PRODIGY_RESULT_OK, "attach failed");
+  expect_true(shutdown(sockets[1], SHUT_RD) == 0, "neuron shutdown failed");
+  expect_true(prodigy_io_uring_neuron_ready(&handle) == PRODIGY_RESULT_OK, "ready failed");
+  for (round = 0; round < 3 && saw_io == 0; round += 1)
+  {
+    usleep(20000);
+    expect_true(prodigy_io_uring_reactor_once_readable(reactor, pipe_fds[0], 9u) == PRODIGY_RESULT_OK, "watch failed");
+    memset(&event, 0, sizeof(event));
+    result = prodigy_io_uring_reactor_next(reactor, &event);
+    if (result == PRODIGY_RESULT_IO)
+    {
+      saw_io = 1;
+      break;
+    }
+    expect_true(result == PRODIGY_RESULT_OK && event.kind == PRODIGY_IO_URING_REACTOR_EVENT_APP, "unexpected event while the send failed");
+  }
+  expect_true(saw_io, "a failed send without a listener was not an I/O error");
+  prodigy_io_uring_reactor_destroy(reactor);
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "close failed");
+  expect_true(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0, "pipe close failed");
+}
+
 int main(void)
 {
   test_watch_slots();
   test_neuron_stream();
   test_disconnected_frames_follow_replay();
+  test_lost_stream_without_listener_is_an_error();
   puts("c io_uring reactor self-test passed");
   return 0;
 }

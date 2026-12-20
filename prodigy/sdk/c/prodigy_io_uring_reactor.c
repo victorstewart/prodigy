@@ -944,6 +944,15 @@ prodigy_result prodigy_io_uring_reactor_next(
           {
             break;
           }
+          /* Without a listener a lost stream is final and only a clean
+           * end of stream is CLOSED; a reset is an I/O error, as before
+           * re-attach existed. */
+          if (result < 0 && prodigy_io_uring_connection_lost(result) &&
+              prodigy_neuron_hub_listener_fd(source->hub) < 0)
+          {
+            errno = -result;
+            return PRODIGY_RESULT_IO;
+          }
           if (prodigy_io_uring_connection_lost(result))
           {
             feed_result = prodigy_io_uring_neuron_lost(reactor, index, event);
@@ -1076,6 +1085,14 @@ prodigy_result prodigy_io_uring_reactor_next(
                 return PRODIGY_RESULT_IO;
               }
               break;
+            }
+            /* Without a listener the stream cannot come back: the failed
+             * send is an I/O error, as before re-attach existed. After
+             * SHUTDOWN nothing more is reported. */
+            if (prodigy_neuron_hub_listener_fd(source->hub) < 0 && source->stopped == 0u)
+            {
+              errno = -result;
+              return PRODIGY_RESULT_IO;
             }
             if (prodigy_io_uring_connection_lost(result))
             {
