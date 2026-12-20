@@ -4356,9 +4356,9 @@ private:
 public:
   // Empty when a new plan may take over this failed stateful version and the
   // predecessor it failed to replace. Its halted rollout must have settled:
-  // nothing queued, executing or awaited, no member mid-update, and every
-  // member it still owns healthy and ready, so the corrected rollout starts
-  // from serving members and takes them over one at a time. The predecessor
+  // nothing queued, executing or scheduled, and no member mid-update. A
+  // member that is down is the corrected rollout's to replace; the others
+  // are taken over one at a time. The predecessor
   // is running, or is itself a settled failed version (a corrected
   // successor that failed while taking it over).
   String failedStatefulVersionTakeoverRefusal(void) const
@@ -4449,14 +4449,17 @@ public:
           uint64_t(plan.config.deploymentID()));
       return reason;
     }
+    // A member that is down (restarting, or held by recovery) is the one a
+    // corrected version should replace: it is no reason to wait. A member in
+    // the middle of an update or of planned work is.
     for (const ContainerView *member : containers)
     {
-      if (member == nullptr || member->deploymentID != plan.config.deploymentID() || member->state != ContainerState::healthy ||
-          !member->runtimeReady || member->inPlaceUpdateReceiptPending || member->plannedWork != nullptr)
+      if (member == nullptr || member->deploymentID != plan.config.deploymentID() ||
+          member->inPlaceUpdateReceiptPending || member->plannedWork != nullptr)
       {
         String uuid = {};
         if (member) uuid.assignItoh(member->uuid);
-        reason.snprintf<"failed deployment {itoa} holds member {} that is not healthy and ready"_ctv>(
+        reason.snprintf<"failed deployment {itoa} holds member {} that is still being changed"_ctv>(
             uint64_t(plan.config.deploymentID()), uuid);
         return reason;
       }
@@ -5376,7 +5379,7 @@ public:
     if (scalingHeldByFailedVersionReported) return;
     scalingHeldByFailedVersionReported = true;
     thisBrain->pushSpinApplicationProgressToMothership(this,
-        "a failed version still serves members of this store; vertical steps and new shard groups wait until a corrected version takes them over"_ctv);
+        "a failed version still serves members of this store; members grow in place, but no member moves and no shard group is added until a corrected version takes them over"_ctv);
   }
 
   // Healthy members of `shardGroup` that such a failed version holds. They
@@ -6791,6 +6794,9 @@ public:
     });
     if (statefulResizeRefusals.empty() || !statefulRefusalMovesMember() || thisBrain == nullptr) return false;
     if (thisBrain->memberRelocation(plan.config.deploymentID())) return true;
+    // No member moves while a failed successor's member shares its group;
+    // the refused member stays on its grant and growth is not blocked.
+    if (failedVersionsHoldMembers()) return false;
     std::sort(statefulResizeRefusals.begin(), statefulResizeRefusals.end(), [](const auto& a, const auto& b) {
       return a.containerUUID < b.containerUUID;
     });
@@ -9423,16 +9429,7 @@ private:
     };
 
     reportInertScalers();
-    // Members of a failed successor still serve in this store's shard groups
-    // and never receive a grant or group count from this deployment. A step
-    // or a new group now would leave them on the old size and still claiming
-    // the keys a new group takes. Hold every resize and group until the
-    // corrected version has taken them over.
-    if (plan.isStateful && failedVersionsHoldMembers())
-    {
-      reportScalingHeldByFailedVersion(queryTimeMs);
-      co_return;
-    }
+    if (plan.isStateful && !failedVersionsHoldMembers()) scalingHeldByFailedVersionReported = false;
     // The serving authority heartbeat owns a pending constructive move, and a
     // growing group owns the cohort until its sharding pairings are culled.
     // Retirement can finish before slot activation. Keep the timer live but
@@ -9687,9 +9684,20 @@ private:
       // resize. When no group can be added (a never-sharded store, or the
       // group limit reached), that resource no longer blocks the others:
       // report it and keep growing every fired resource that has room.
-      const bool groupPossible = !statefulHorizontalGrowthRefused() && nShardGroups < maxStatefulShardGroups;
-      growStatefulShardGroups(nowMs);
-      if (groupPossible) return;
+      // Members of a failed successor still serve in this store's groups and
+      // never learn a count from this deployment: they would keep claiming
+      // the keys a new group takes. No group is added while they serve, and
+      // the other resources keep growing in place.
+      if (failedVersionsHoldMembers())
+      {
+        reportScalingHeldByFailedVersion(nowMs);
+      }
+      else
+      {
+        const bool groupPossible = !statefulHorizontalGrowthRefused() && nShardGroups < maxStatefulShardGroups;
+        growStatefulShardGroups(nowMs);
+        if (groupPossible) return;
+      }
     }
     statefulShardGrowthHeldSinceMs = 0;
 
@@ -9764,6 +9772,13 @@ private:
 
     // Moving a member seeds its replacement before the source retires: only a
     // plan that moves constructively allows it.
+    // A moved member would seed from a group that a failed successor's
+    // member shares: wait until the corrected version owns that member.
+    if (failedVersionsHoldMembers())
+    {
+      reportScalingHeldByFailedVersion(nowMs);
+      return;
+    }
     if (!plan.moveConstructively || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
         applicationRequiredWholeGPUs(live) || statefulDeferredScaleIntentPending())
     {

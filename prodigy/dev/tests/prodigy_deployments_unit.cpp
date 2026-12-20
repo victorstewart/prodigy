@@ -5550,34 +5550,100 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
-    // A failed successor still serves a member of group 0. It would keep the
-    // old grant, so the store neither resizes nor adds a group until a
-    // corrected version takes that member over.
+    // A failed successor still serves a member of group 0. Members still grow
+    // in place, storage and memory alike: nothing moves and no group count
+    // changes.
     Fixture f(suite);
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::storage));
     ApplicationDeployment failed;
     failed.plan = f.deployment.plan;
     failed.plan.config.versionID += 1;
     failed.state = DeploymentState::failed;
     ContainerView held;
     held.uuid = 0x19609280; held.deploymentID = failed.plan.config.deploymentID(); held.isStateful = true;
-    held.shardGroup = 0; held.state = ContainerState::healthy; held.runtimeReady = true; held.machine = &f.machines[3];
+    held.shardGroup = 0; held.state = ContainerState::crashedRestarting; held.machine = &f.machines[3];
     failed.containers.insert(&held);
     f.deployment.next = &failed;
     failed.previous = &f.deployment;
     f.high(memory);
     f.tick();
-    suite.expect(f.ready && f.deployment.plan.config.memoryMB == 512 && f.brain.servingResourceCalls == 0 &&
-                     f.deployment.nShardGroups == 1 && f.reported("stateful.heldByFailedVersion") &&
-                     stringContains(f.brain.lastProgressMessage, "a failed version still serves"),
-                 "stateful_store_holds_its_scaling_while_a_failed_version_serves_members");
-    // Once the corrected version owns that member, the store grows again.
+    suite.expect(f.ready && f.deployment.plan.config.memoryMB == 640 &&
+                     f.deployment.plan.config.storageMB == prodigyContainerStorageLoopMinimumDeviceMB + 128 &&
+                     f.brain.servingResourceCalls == 1 && f.deployment.nShardGroups == 1,
+                 "stateful_store_grows_in_place_while_a_failed_version_serves_members");
+    f.deployment.next = nullptr;
+    failed.previous = nullptr;
+  }
+
+  {
+    // Memory at the largest machine shape would add a group. It does not
+    // while a failed successor serves a member; storage still grows in
+    // place, and the hold is reported again after it once cleared.
+    Fixture f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.deployment.plan.verticalScalers.push_back(f.rule(storage, D::storage));
+    fillLargestMachineMemory(f.brain, f.deployment);
+    ApplicationDeployment failed;
+    failed.plan = f.deployment.plan;
+    failed.plan.config.versionID += 1;
+    failed.state = DeploymentState::failed;
+    ContainerView held;
+    held.uuid = 0x19609281; held.deploymentID = failed.plan.config.deploymentID(); held.isStateful = true;
+    held.shardGroup = 0; held.state = ContainerState::healthy; held.runtimeReady = true; held.machine = &f.machines[3];
+    failed.containers.insert(&held);
+    f.deployment.next = &failed;
+    failed.previous = &f.deployment;
+    const uint32_t storageBefore = f.deployment.plan.config.storageMB;
+    f.high(memory);
+    f.high(storage);
+    f.tick();
+    suite.expect(f.ready && f.deployment.nShardGroups == 1 && !f.deployment.deployingNewShardGroup &&
+                     f.brain.relocationPreparations == 0 && f.deployment.plan.config.storageMB > storageBefore &&
+                     f.reported("stateful.heldByFailedVersion") &&
+                     f.brain.progressContaining("a failed version still serves") == 1,
+                 "stateful_store_adds_no_group_but_grows_storage_while_a_failed_version_serves");
     failed.containers.clear();
+    f.tickMs += 1000;
+    f.tick();
+    failed.containers.insert(&held);
     f.tickMs += 1000;
     f.high(memory);
     f.tick();
-    suite.expect(f.deployment.plan.config.memoryMB == 640 && f.brain.servingResourceCalls == 1,
-                 "stateful_store_scales_again_once_no_failed_version_holds_members");
+    suite.expect(f.brain.progressContaining("a failed version still serves") == 2,
+                 "stateful_store_reports_a_later_hold_again");
+    failed.containers.clear();
+    f.deployment.next = nullptr;
+    failed.previous = nullptr;
+  }
+
+  {
+    // A member refused its grant under a plan that moves members: it does
+    // not move while a failed successor's member shares its group.
+    Fixture f(suite);
+    f.deployment.plan.moveConstructively = true;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    ContainerView *refusing = f.existing[0];
+    const auto& grant = f.deployment.plan.config;
+    ProdigyDeploymentTargetTestAccess::expectResize(f.deployment, refusing->uuid);
+    f.deployment.refuseVerticalResize(refusing, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
+                                      grant.storageMB, true, f.tickMs);
+    f.brain.relocationSpare = &f.machines[3];
+    ApplicationDeployment failed;
+    failed.plan = f.deployment.plan;
+    failed.plan.config.versionID += 1;
+    failed.state = DeploymentState::failed;
+    ContainerView held;
+    held.uuid = 0x19609282; held.deploymentID = failed.plan.config.deploymentID(); held.isStateful = true;
+    held.shardGroup = 0; held.state = ContainerState::healthy; held.runtimeReady = true; held.machine = &f.machines[4];
+    failed.containers.insert(&held);
+    f.deployment.next = &failed;
+    failed.previous = &f.deployment;
+    f.tickMs += 1000;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.brain.relocationPreparations == 0, "refused_member_does_not_move_while_a_failed_version_serves");
+    failed.containers.clear();
     f.deployment.next = nullptr;
     failed.previous = nullptr;
   }
@@ -8846,6 +8912,17 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
                "failed_stateful_rollout_returns_the_predecessor_to_running_with_its_autoscaler");
   suite.expect(ProdigyDeploymentTargetTestAccess::takeoverRefusal(*failed).empty(),
                "failed_stateful_rollout_accepts_a_corrected_plan");
+  if (!rebuiltByElection)
+  {
+    // A failed version's member that is down is the corrected plan's to
+    // replace, not a reason to refuse it.
+    updated->state = ContainerState::crashedRestarting;
+    updated->runtimeReady = false;
+    suite.expect(ProdigyDeploymentTargetTestAccess::takeoverRefusal(*failed).empty(),
+                 "failed_stateful_rollout_accepts_a_corrected_plan_while_its_member_is_down");
+    updated->state = ContainerState::healthy;
+    updated->runtimeReady = true;
+  }
 
   // The corrected plan, linked as spinApplication links it.
   ApplicationDeployment *corrected = new ApplicationDeployment();
