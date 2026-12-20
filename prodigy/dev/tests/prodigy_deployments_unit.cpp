@@ -5862,9 +5862,14 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     f.high(memory);
     f.tick();
     ApplicationConfig reserved = {};
+    // The new group's members may be placed on that machine too; only they
+    // are charged there.
+    int32_t placed = 0;
+    for (const ContainerView *member : f.deployment.containers)
+      if (member->shardGroup != 0 && member->machine == &f.machines[0]) placed += int32_t(f.deployment.plan.config.totalMemoryMB());
     suite.expect(f.ready && released == before + 128 && f.deployment.statefulVerticalAtCeiling(D::memory) &&
                      f.deployment.nShardGroups == 2 && f.deployment.deployingNewShardGroup &&
-                     f.deployment.plan.config.memoryMB == 512 && f.machines[0].memoryMB_available == released &&
+                     f.deployment.plan.config.memoryMB == 512 && f.machines[0].memoryMB_available == released - placed &&
                      f.deployment.refusedResizeReservation(refusing, reserved),
                  "saturated_store_does_not_recharge_a_refused_members_machine");
   }
