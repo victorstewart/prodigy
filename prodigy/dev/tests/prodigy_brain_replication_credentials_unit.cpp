@@ -40154,12 +40154,13 @@ static void testStatelessAutoscaleProviderFailureResumesTicket(TestSuite& suite)
   suite.expect(shortfall(1, 2) && held(),
                "stateless_provider_failure_next_tick_retries_only_placement");
 
-  // Promotion cannot reissue the instruction, even once fresh load raises the target.
+  // Promotion cannot reissue the instruction under fresh load; the unplaced
+  // instance holds the target.
   ++brain.masterAuthorityEpoch;
   brain.resumePendingAddMachinesOperations();
   highLoadTick(retryTickMs);
-  suite.expect(shortfall(2, 3) && held(),
-               "stateless_provider_failure_promoted_master_keeps_hold_as_target_grows");
+  suite.expect(shortfall(1, 3) && held(),
+               "stateless_provider_failure_promoted_master_keeps_hold_and_target");
 
   Vector<ContainerView *> remaining = {};
   for (ContainerView *container : deployment.containers) remaining.push_back(container);

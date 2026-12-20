@@ -14053,9 +14053,14 @@ static void testStatelessAutoscaleUpscaleRequestsMachines(TestSuite& suite)
                    h.deployment.containers.size() == 1 && h.deployment.statelessAutoscaleSpinOutstanding,
                "stateless_autoscale_upscale_requests_machine_when_nothing_fits");
 
+  // The unplaced instance holds the target: the next tick neither grows it
+  // nor requests another machine.
   h.tick();
-  suite.expect(h.deployment.nTargetSurge == 2 && h.brain.requestMachinesCount == 1,
+  suite.expect(h.deployment.nTargetSurge == 1 && h.brain.requestMachinesCount == 1,
                "stateless_autoscale_outstanding_request_is_not_duplicated");
+  h.tick();
+  suite.expect(h.deployment.nTargetSurge == 1 && h.brain.requestMachinesCount == 1,
+               "stateless_autoscale_unplaced_step_holds_the_target");
 
   Machine *arrived = h.addMachine(MachineLifetime::spot, 4);
   if (ticket != nullptr && arrived != nullptr && h.ready)

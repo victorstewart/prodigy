@@ -9931,6 +9931,18 @@ public:
     const uint32_t beforeBase = nTargetBase;
     const uint32_t beforeSurge = nTargetSurge;
 
+    // An upscale step the cluster has not placed yet still stands. Stepping
+    // again would grow a target nothing can realize, one instance per
+    // evaluation for as long as capacity is short, and every unplaced
+    // instance becomes a machine request once capacity returns.
+    if ((baseUp || surgeUp) && nUnplaced() > 0)
+    {
+      autoscaleTrace("autoscale stateless upscale held deploymentID=%llu unplaced=%u\n",
+                     (unsigned long long)plan.config.deploymentID(), unsigned(nUnplaced()));
+      baseUp = false;
+      surgeUp = false;
+    }
+
     if (baseUp)
     {
       nTargetBase += 1;
