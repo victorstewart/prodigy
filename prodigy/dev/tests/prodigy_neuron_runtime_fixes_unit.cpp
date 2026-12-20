@@ -320,6 +320,7 @@ public:
   static uint32_t restoreRetryLimit(void) { return stateUploadRestoreRetryLimit; }
   void shortenContainerFailureWindow(uint64_t ms) { stateUploadRestoreContainerFailureMs = ms; }
   void retryUnpinnedNow(void) { retryUnpinnedStateUploadMembers(unpinnedStateUploadRetryGeneration); }
+  void holdInPlace(uint128_t uuid) { inPlaceHeldStateUploadMembers.insert(uuid); }
   bool unpinnedHeld(uint128_t uuid) const { return unpinnedStateUploadMembers.contains(uuid); }
   void holdUnpinned(uint128_t uuid, const String& leafPath, int error) { holdUnpinnedStateUploadMember(uuid, leafPath, error); }
   void shortenUnpinnedRetry(uint64_t ms) { unpinnedStateUploadRetryInitialMs = ms; }
@@ -1187,6 +1188,71 @@ static void testPinPathExhaustionHoldsTheMember(TestSuite& suite)
   reapSleeper(sleeper);
 }
 
+// A held member (unpinned, or held for in-place recovery) may own a live
+// process whose whitehole bindings nothing else records: recovery is not
+// settled, and retained whiteholes are not swept, while one is held.
+static void testHeldMembersKeepRecoveryOpen(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "held member scratch created") == false) return;
+  const pid_t unpinnable = forkSleeper();
+  const pid_t pinnable = forkSleeper();
+  if (suite.require(unpinnable > 0 && pinnable > 0, "held member processes forked") == false) return;
+  const uint128_t heldUUID = uint128_t(0x620a'0001u);
+  const uint128_t adoptedUUID = uint128_t(0x620a'0002u);
+  suite.require(writeRetainedCgroup(scratch.root, heldUUID, unpinnable) &&
+                    writeRetainedCgroup(scratch.root, adoptedUUID, pinnable),
+                "held member cgroups written");
+  const bool keptOpen = runBoundedChild([&] {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_open, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, uint32_t(unpinnable), 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EMFILE & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {uint16_t(sizeof(filter) / sizeof(filter[0])), filter};
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+        ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) return false;
+    createFreshTestRing();
+    bool ok = false;
+    {
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      neuron.restore = true;
+      Vector<String> bootstraps = {};
+      bootstraps.push_back(retainedBootstrap(heldUUID, 1));
+      bootstraps.push_back(retainedBootstrap(adoptedUUID, 2));
+      neuron.receiveUpload(bootstraps);
+      const bool published = runRingUntil([&] { return neuron.published(adoptedUUID); }, 2000);
+      ok = published && neuron.unpinnedHeld(heldUUID) && neuron.recoverySettled() == false &&
+           neuron.whiteholeSweepPending();
+      neuron.forgetContainers();
+    }
+    return ok;
+  }, 10000);
+  suite.expect(keptOpen, "an unpinned held member keeps retained recovery open and whiteholes unswept");
+  reapSleeper(unpinnable);
+  reapSleeper(pinnable);
+
+  createFreshTestRing();
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.holdInPlace(uint128_t(0x620a'0003u));
+    Vector<String> none = {};
+    neuron.forgetFragment();
+    // The upload clears what an older one held; hold again after it.
+    neuron.receiveUpload(none);
+    const bool settledEmpty = neuron.recoverySettled();
+    neuron.holdInPlace(uint128_t(0x620a'0003u));
+    suite.expect(settledEmpty && neuron.recoverySettled() == false,
+                 "a member held for in-place recovery keeps retained recovery open");
+  }
+  Ring::shutdownForExec();
+}
+
 // Whitehole maps retained from a previous Neuron are swept of keys nobody
 // installed, but only once retained recovery has settled: before the state
 // upload, while it sets up networking ahead of admitting its plans, and while
@@ -1491,6 +1557,7 @@ int main()
   testAdoptionPinsOnlyALiveMember(suite);
   testUnpinnableMemberIsHeldAlone(suite);
   testPinPathExhaustionHoldsTheMember(suite);
+  testHeldMembersKeepRecoveryOpen(suite);
   testHandshakingBrainControlIsNotEvicted(suite);
   testKnownBrainSourcesKeepTheirSlots(suite);
   testRetainedWhiteholesSweptOnceRecoverySettles(suite);

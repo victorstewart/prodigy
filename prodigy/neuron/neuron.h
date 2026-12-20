@@ -385,6 +385,10 @@ protected:
   // carried. Its networking is set up before any candidate is admitted, so
   // "no candidate pending" proves nothing until this is set.
   bool stateUploadPlansAdmitted = false;
+  // Members of the latest state upload held for in-place recovery: not
+  // adopted, their roots and any process untouched until the next
+  // authoritative upload re-evaluates them.
+  bytell_hash_set<uint128_t> inPlaceHeldStateUploadMembers;
   uint32_t stateUploadRestoreRemaining = 0;
   bool stateUploadRestoreReplyPending = false;
   NeuronBrainControlStream *withheldInventoryStream = nullptr;
@@ -1631,10 +1635,13 @@ protected:
 
   // Settled: the latest state upload admitted all of its plans, and each
   // retained candidate among them has since been restored, handed to its
-  // waitid owner or retired.
+  // waitid owner or retired, and it held no member back (unpinned, or held
+  // for in-place recovery). A held member may still own a live process
+  // whose whitehole bindings nothing else records.
   bool retainedRecoverySettled(void) const override
   {
-    return stateUploadPlansAdmitted && !stateUploadRestoresPending() && !retainedStateUploadCandidatesPending();
+    return stateUploadPlansAdmitted && unpinnedStateUploadMembers.empty() && inPlaceHeldStateUploadMembers.empty() &&
+           !stateUploadRestoresPending() && !retainedStateUploadCandidatesPending();
   }
 
   // Whitehole maps retained from a previous Neuron are synced without a
@@ -9662,6 +9669,8 @@ protected:
     }
     std::fprintf(stderr, "neuron held retained member can be pinned again; requesting a fresh state upload\n");
     clearUnpinnedStateUploadMembers();
+    // Recovery stays open until the fresh upload has admitted the member.
+    stateUploadPlansAdmitted = false;
     // The reply is withheld while the member was unaccounted for; the
     // ordinary reconnect obtains the authoritative upload that adopts it.
     rejectStateUpload();
@@ -10792,6 +10801,7 @@ public:
           withheldInventoryStream = nullptr;
           stateUploadRestoreReplyPending = false;
           stateUploadPlansAdmitted = false;
+          inPlaceHeldStateUploadMembers.clear();
           clearUnpinnedStateUploadMembers();
           retireCompletedStateUploadRestores();
           // fragment(4, 1) containerPlan{4}...
@@ -11017,6 +11027,7 @@ public:
               // both roots and any process stay untouched. The Brain learns
               // why; the next authoritative upload re-evaluates it.
               const uint128_t heldUUID = container->plan.uuid;
+              inPlaceHeldStateUploadMembers.insert(heldUUID);
               if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
               delete container;
               String report;
