@@ -43,6 +43,12 @@ typedef struct prodigy_io_uring_reactor_event {
  * before it are still sent by later calls to prodigy_io_uring_reactor_next. */
 typedef struct prodigy_io_uring_reactor prodigy_io_uring_reactor;
 
+/* The most encoded frame bytes a reactor holds for the next Neuron while no
+ * stream is open, not counting the replay; the same in every SDK. A frame
+ * that would pass it is refused whole with PRODIGY_RESULT_IO and errno
+ * ENOBUFS. */
+#define PRODIGY_HELD_FRAME_BYTES_MAX (16u * 1024u * 1024u)
+
 typedef struct prodigy_io_uring_neuron_handle {
   prodigy_io_uring_reactor *reactor;
   size_t index;

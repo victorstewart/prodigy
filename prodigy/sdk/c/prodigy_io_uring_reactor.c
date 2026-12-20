@@ -53,6 +53,9 @@ typedef struct prodigy_io_uring_neuron_source {
   prodigy_io_uring_send_item *orphans;
   /* Waiting on the listener for a restarted Neuron. */
   uint8_t accepting;
+  /* Bytes of the frames queued while accepting, held for the next Neuron;
+   * at most PRODIGY_HELD_FRAME_BYTES_MAX. */
+  size_t held_bytes;
   /* The stream ended for good (after stop, or without a listener). */
   uint8_t closed;
   /* SHUTDOWN was reported: the stream is no longer read and reports nothing
@@ -411,11 +414,25 @@ static prodigy_result prodigy_io_uring_queue_send_bytes(
     return PRODIGY_RESULT_IO;
   }
 
+  if (source->accepting)
+  {
+    if (frame->size > (size_t)PRODIGY_HELD_FRAME_BYTES_MAX - source->held_bytes)
+    {
+      prodigy_bytes_free(frame);
+      errno = ENOBUFS;
+      return PRODIGY_RESULT_IO;
+    }
+  }
+
   item = (prodigy_io_uring_send_item *)calloc(1, sizeof(*item));
   if (item == NULL)
   {
     prodigy_bytes_free(frame);
     return PRODIGY_RESULT_MEMORY;
+  }
+  if (source->accepting)
+  {
+    source->held_bytes += frame->size;
   }
   item->frame = *frame;
   frame->data = NULL;
@@ -529,6 +546,7 @@ static prodigy_result prodigy_io_uring_neuron_lost(
   source->send_tail = NULL;
   source->send_in_flight = 0u;
   source->frames_pending = 0u;
+  source->held_bytes = 0u;
   prodigy_frame_decoder_free(&source->decoder);
   prodigy_frame_decoder_init(&source->decoder);
   source->generation += 1u;
@@ -564,6 +582,8 @@ static prodigy_result prodigy_io_uring_neuron_accepted(
   }
   source->fd = fd;
   source->accepting = 0u;
+  /* What was held now goes to this Neuron. */
+  source->held_bytes = 0u;
 
   /* The ready frame (with the latest resize answer) and runtimeReady go
    * first, ahead of anything queued while disconnected. */
