@@ -2871,7 +2871,8 @@ protected:
 
   // Probes a launched instance's SSH port with a non-blocking connect that is
   // checked between asynchronous delays. The Brain thread runs this loop, so
-  // a filtered or slow port must never park it in poll(2) for the timeout.
+  // a filtered or slow port must never park it in a blocking wait for the
+  // whole timeout.
   virtual ProdigyHostTask<bool> machineAcceptsSSH(CoroutineStack *coro,
                                                   const Machine& machine,
                                                   const AwsHttpTransport& transport,
