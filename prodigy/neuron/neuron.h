@@ -374,6 +374,10 @@ protected:
   };
   bytell_hash_map<uint128_t, PendingContainerLaunchReplay> pendingContainerLaunchReplays;
   uint64_t stateUploadRestoreEpoch = 0;
+  // True once the latest accepted state upload has admitted every plan it
+  // carried. Its networking is set up before any candidate is admitted, so
+  // "no candidate pending" proves nothing until this is set.
+  bool stateUploadPlansAdmitted = false;
   uint32_t stateUploadRestoreRemaining = 0;
   bool stateUploadRestoreReplyPending = false;
   NeuronBrainControlStream *withheldInventoryStream = nullptr;
@@ -1618,9 +1622,12 @@ protected:
                                sweep);
   }
 
+  // Settled: the latest state upload admitted all of its plans, and each
+  // retained candidate among them has since been restored, handed to its
+  // waitid owner or retired.
   bool retainedRecoverySettled(void) const override
   {
-    return stateUploadRestoreEpoch != 0 && !stateUploadRestoresPending() && !retainedStateUploadCandidatesPending();
+    return stateUploadPlansAdmitted && !stateUploadRestoresPending() && !retainedStateUploadCandidatesPending();
   }
 
   // Whitehole maps retained from a previous Neuron are synced without a
@@ -4965,7 +4972,7 @@ protected:
   // haveFragments as a test of whether it was a spurious connection break or a neuron crash/update or machine crash/update
   // True only once host networking is fully set up. Every early return
   // fails closed, possibly with programs from an earlier call still loaded.
-  bool setupNetworking(String *failureReport = nullptr)
+  virtual bool setupNetworking(String *failureReport = nullptr)
   {
     String balancerRecoveryFailure;
     if (!recoverPrimaryBalancerHandoffOnStart(balancerRecoveryFailure))
@@ -10492,6 +10499,7 @@ public:
           // Even a rejected replacement batch supersedes an unsent reply.
           withheldInventoryStream = nullptr;
           stateUploadRestoreReplyPending = false;
+          stateUploadPlansAdmitted = false;
           retireCompletedStateUploadRestores();
           // fragment(4, 1) containerPlan{4}...
           struct local_container_subnet6 uploadedFragment = {};
@@ -10987,6 +10995,7 @@ public:
             // Every container this Neuron owns is now known; a staged
             // in-place root of any other UUID is an orphan.
             ContainerManager::sweepOrphanContainerInPlaceStaging();
+            stateUploadPlansAdmitted = true;
             stateUploadRestoreReplyPending = true;
             if (!stateUploadRestoresPending() && !stateUploadReplyHeldByCandidates() &&
                 stateUploadRestoreReplyPending)
@@ -10994,6 +11003,7 @@ public:
               stateUploadRestoreReplyPending = false;
               queueNeuronStateUpload();
             }
+            sweepRetainedWhiteholesOnceSettled();
           }
 
           break;

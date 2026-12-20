@@ -182,12 +182,19 @@ public:
   uint32_t restoreAttempts = 0;
   Vector<uint128_t> waitidQueued = {};
 
+  struct local_container_subnet6 uploadFragment = {};
+  // Host networking is never set up here: record what its whitehole sync
+  // would have been told instead.
+  uint32_t networkingRuns = 0;
+  bool settledAtNetworking = false;
+
   void seed(const String& cgroupRoot)
   {
     root = cgroupRoot;
     lcsubnet6 = {};
     lcsubnet6.dpfx = 1;
     lcsubnet6.mpfx[2] = 7;
+    uploadFragment = lcsubnet6;
     brain = new NeuronBrainControlStream();
     brain->isFixedFile = true;
     brain->fslot = 1;
@@ -199,12 +206,15 @@ public:
   {
     String frame = {};
     uint32_t header = Message::appendHeader(frame, NeuronTopic::stateUpload);
-    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t*>(&lcsubnet6), sizeof(lcsubnet6));
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t*>(&uploadFragment), sizeof(uploadFragment));
     for (const String& bootstrap : bootstraps) Message::appendValue(frame, bootstrap);
     Message::finish(frame, header);
     neuronHandler(reinterpret_cast<Message*>(frame.data()));
   }
 
+  // A restarted Neuron has no fragment until its first state upload, which
+  // then sets up host networking before admitting any plan.
+  void forgetFragment(void) { lcsubnet6 = {}; }
   bool published(uint128_t uuid) const { return containers.contains(uuid); }
   bool recoverySettled(void) const { return retainedRecoverySettled(); }
   bool whiteholeSweepPending(void) const { return retainedWhiteholeSweepPending; }
@@ -335,6 +345,13 @@ public:
 
 protected:
   String containerCgroupInventoryRoot(void) const override { return root; }
+
+  bool setupNetworking(String * = nullptr) override
+  {
+    networkingRuns += 1;
+    settledAtNetworking = retainedRecoverySettled();
+    return true;
+  }
 
   bool brainControlRequiresAuthentication(void) const override { return authenticateBrainControl; }
   bool beginAcceptedBrainTransportTLS(NeuronBrainControlStream *) override { return true; }
@@ -909,7 +926,10 @@ static void testOverlayValueSyncDeletesOnlyItsOwnEntries(TestSuite& suite)
 
 // Whitehole maps retained from a previous Neuron are swept of keys nobody
 // installed, but only once retained recovery has settled: before the state
-// upload and while a candidate may still be restored, its bindings must stay.
+// upload, while it sets up networking ahead of admitting its plans, and while
+// a candidate may still be restored, its bindings must stay. The upload is
+// delivered to a Neuron with no fragment, as after a restart, so the handler
+// runs its real order.
 static void testRetainedWhiteholesSweptOnceRecoverySettles(TestSuite& suite)
 {
   createFreshTestRing();
@@ -928,10 +948,13 @@ static void testRetainedWhiteholesSweptOnceRecoverySettles(TestSuite& suite)
     RetainedRestoreNeuron neuron = {};
     neuron.seed(String(scratch.root.c_str()));
     neuron.restore = false;
+    neuron.forgetFragment();
     suite.expect(neuron.recoverySettled() == false, "retained recovery is open before the state upload");
     Vector<String> bootstraps = {};
     bootstraps.push_back(retainedBootstrap(uuid, 1));
     neuron.receiveUpload(bootstraps);
+    suite.expect(neuron.networkingRuns == 1 && neuron.settledAtNetworking == false,
+                 "the upload's networking setup does not sweep retained whiteholes");
     suite.expect(neuron.recoverySettled() == false && neuron.whiteholeSweepPending(),
                  "retained whiteholes are not swept while a candidate may still be restored");
     ::kill(child, SIGKILL);
