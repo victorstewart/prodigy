@@ -1616,6 +1616,7 @@ static void testProviderTeardownSurvivesSignalsAndKills(TestSuite& suite)
   std::string sourcePath = __FILE__;
   const size_t root = sourcePath.rfind("/dev/tests/");
   if (root == std::string::npos) { suite.expect(false, "provider_teardown_fixture_locates_provider_owner"); return; }
+  const std::string signalHelper = sourcePath.substr(0, root) + "/dev/tests/prodigy_test_signal.sh";
   sourcePath.resize(root); sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
   String source = {};
   if (!mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024))
@@ -1632,11 +1633,12 @@ static void testProviderTeardownSurvivesSignalsAndKills(TestSuite& suite)
   if (setupBegin != std::string::npos && setupEnd != std::string::npos)
   {
     const std::string setup = text.substr(setupBegin, setupEnd - setupBegin);
-    const std::string script = "set -Eeuo pipefail\ncleaned=0\ncleanup()\n{\n   local status=\"$?\"\n"
+    // Signals go through the shared test helper, which refuses a pid at or below 1.
+    const std::string script = "set -Eeuo pipefail\nsource '" + signalHelper + "'\ncleaned=0\ncleanup()\n{\n   local status=\"$?\"\n"
                                "   if [[ \"${cleaned}\" -eq 1 ]]; then return; fi\n" + setup + R"TEST(
-   kill -TERM "$$"
-   kill -HUP "$$"
-   kill -INT "$$"
+   prodigy_test_signal TERM "$$"
+   prodigy_test_signal HUP "$$"
+   prodigy_test_signal INT "$$"
    printf 'finished\n' > finished
    exit "${status}"
 }
@@ -1644,7 +1646,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 129' HUP
 trap 'exit 143' TERM
-kill -TERM "$$"
+prodigy_test_signal TERM "$$"
 sleep 5
 )TEST";
     // The probe runs in its own directory, so check the marker from inside.

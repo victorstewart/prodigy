@@ -1,4 +1,5 @@
 #include <prodigy/dev/tests/test_scratch.h>
+#include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.acme.account.rollout.h>
 #include <services/debug.h>
@@ -720,7 +721,7 @@ static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& d
                  "scoped_mutation_lock_wait_is_bounded_and_names_the_holder");
     if (longHolder > 0)
     {
-      ::kill(longHolder, SIGKILL);
+      (void)prodigyTestKill(longHolder, SIGKILL);
       int longStatus = 0;
       (void)::waitpid(longHolder, &longStatus, 0);
     }
