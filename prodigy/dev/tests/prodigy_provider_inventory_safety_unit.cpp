@@ -1358,6 +1358,84 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     call.progress.configureSink(nullptr);
     stack.reset();
   }
+
+  // Azure: the first VM is reported ready, then the second fails. The
+  // rollback keeps the first only if the caller adopted it.
+  for (bool adopts : {true, false})
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    AzureBrainIaaS provider = {};
+    configureAzure(provider, &http, &delay);
+    BrainLikeProgressSink sink = {};
+    sink.incremental = adopts;
+    BrainIaaSProvisioningCall call{0x1234, 7, 0, &sink};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.providerMachineType = "Standard_D2s_v5"_ctv;
+    config.vmImageURI = "Canonical:ubuntu:24_04-lts:latest"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    Vector<String> vmNames = {};
+    Vector<String> deleted = {};
+    auto vmNameOf = [](const String& url) -> String {
+      const char *marker = "/virtualMachines/";
+      String text = url;
+      const char *start = std::strstr(text.c_str(), marker);
+      if (start == nullptr) return {};
+      start += std::strlen(marker);
+      const char *end = std::strchr(start, '?');
+      String name = {};
+      name.assign(std::string_view(start, end ? size_t(end - start) : std::strlen(start)));
+      return name;
+    };
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 2, false, machines, failure);
+    serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+      if (stringContains(request.url, "/virtualNetworks/") || stringContains(request.url, "/networkSecurityGroups/"))
+        return {200, R"json({"properties":{"provisioningState":"Succeeded"}})json"_ctv};
+      if (stringContains(request.url, "/skus"))
+        return {200, R"json({"value":[{"resourceType":"virtualMachines","name":"Standard_D2s_v5","capabilities":[{"name":"vCPUs","value":"2"},{"name":"MemoryGB","value":"8"}]}]})json"_ctv};
+      if (stringContains(request.url, "/networkInterfaces/"))
+        return {200, R"json({"properties":{"ipConfigurations":[{"properties":{"privateIPAddress":"10.250.0.4"}}]}})json"_ctv};
+      if (stringContains(request.url, "/virtualMachines/"))
+      {
+        const String name = vmNameOf(request.url);
+        if (request.method == MultiCurlClient::Method::put)
+        {
+          vmNames.push_back(name);
+          return {201, "{}"_ctv};
+        }
+        if (request.method == MultiCurlClient::Method::delete_)
+        {
+          deleted.push_back(name);
+          return {202, {}};
+        }
+        const bool first = vmNames.size() > 0 && name == vmNames[0];
+        String vm = {};
+        vm.snprintf<"{\"id\":\"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/{}\",\"name\":\"{}\",\"location\":\"eastus\",\"properties\":{\"provisioningState\":\"{}\",\"hardwareProfile\":{\"vmSize\":\"Standard_D2s_v5\"},\"networkProfile\":{\"networkInterfaces\":[{\"id\":\"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/networkInterfaces/{}-nic\"}]}}}"_ctv>(
+            name, name, first ? String("Succeeded"_ctv) : String("Failed"_ctv), name);
+        return {200, vm};
+      }
+      std::fprintf(stderr, "unscripted azure request %s\n", String(request.url).c_str());
+      return {404, {}};
+    });
+    bool deletedReported = false, deletedFailed = false;
+    for (const String& name : deleted)
+    {
+      if (vmNames.size() > 0 && name == vmNames[0]) deletedReported = true;
+      if (vmNames.size() > 1 && name == vmNames[1]) deletedFailed = true;
+    }
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false && vmNames.size() == 2 &&
+                     sink.provisioned.size() == 1,
+                 "azure_rollback_fixture_reports_first_machine");
+    suite.expect(deletedReported == !adopts && deletedFailed && sink.journaled.size() == (adopts ? 1u : 0u),
+                 adopts ? "azure_rollback_keeps_machine_the_caller_adopted"
+                        : "azure_rollback_deletes_machine_reported_but_not_adopted");
+    for (Machine *machine : machines) delete machine;
+    stack.reset();
+  }
 }
 
 // ---------------------------------------------------------------- Vultr create rejection

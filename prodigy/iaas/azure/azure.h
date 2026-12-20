@@ -1506,6 +1506,8 @@ protected:
     String vmName = {};
     String providerMachineType = {};
     bool ready = false;
+    // The caller journaled this machine when it was reported ready.
+    bool adopted = false;
   };
 
 protected:
@@ -2756,7 +2758,7 @@ protected:
             --remaining;
             progress.status.assign("Succeeded"_ctv);
             progress.ready = true;
-            provisioningProgress.notifyMachineProvisioned(*machine);
+            pending.adopted = provisioningProgress.notifyMachineProvisioned(*machine);
             provisioningProgress.emitNow();
             readyMachines.push_back(machine);
           }
@@ -3510,9 +3512,16 @@ public:
       }
 
       readyMachines.clear();
+      // A VM the caller adopted when it was reported ready is a journaled
+      // cluster member: the rollback must leave it running.
+      bytell_hash_set<String> adoptedVMNames = {};
+      for (const PendingMachineProvisioning& pending : pendingMachines)
+      {
+        if (pending.adopted) adoptedVMNames.insert(pending.vmName);
+      }
       for (const PendingCreateSubmission& submission : createRequests)
       {
-        if (submission.vmName.size() > 0)
+        if (submission.vmName.size() > 0 && adoptedVMNames.contains(submission.vmName) == false)
         {
           String url = {};
           url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/{}?api-version=2025-04-01"_ctv>(subscriptionID, resourceGroup, submission.vmName);
