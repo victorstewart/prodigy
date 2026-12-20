@@ -34,6 +34,11 @@ const METRIC_PAIR_SIZE = 16
 export const MAX_MESSAGE_FRAME_BYTES = 256 * 1024 * 1024
 export const MAX_WIRE_COLLECTION_ELEMENTS = 16 * 1024
 
+// The encoded frames a reactor holds for the next Neuron while no stream is
+// open, in bytes (the replay is not counted). A write that would hold more
+// throws and holds nothing. Shared by every Prodigy SDK.
+export const MAX_HELD_FRAME_BYTES = 16 * 1024 * 1024
+
 // Smallest wire encoding of one element of each decoded collection.
 const WIRE_STRING_MIN_BYTES = 4 // u32 length
 const WIRE_STRING_PAIR_MIN_BYTES = 8 // two strings
@@ -2617,6 +2622,7 @@ export class AsyncNeuron
    private pendingSocket: net.Socket | null = null
    // Whole frames written while no Neuron stream was open, in order.
    private heldFrames: Buffer[] = []
+   private heldBytes = 0
    shutdownRequested = false
    autoAckCredentialsRefresh = false
 
@@ -2692,7 +2698,12 @@ export class AsyncNeuron
       // the next Neuron, which hears it after the replay (see adopt).
       if (this.reattachable())
       {
+         if (this.heldBytes + frame.length > MAX_HELD_FRAME_BYTES)
+         {
+            throw new ProtocolError(`frames held for the next Neuron would exceed ${MAX_HELD_FRAME_BYTES} bytes`)
+         }
          this.heldFrames.push(Buffer.from(frame))
+         this.heldBytes += frame.length
          return
       }
 
@@ -2733,6 +2744,7 @@ export class AsyncNeuron
       }
       this.pendingSocket = null
       this.heldFrames = []
+      this.heldBytes = 0
       deliver()
    }
 
@@ -2847,6 +2859,7 @@ export class AsyncNeuron
       const readyReplayed = replay.some((frame) => frame.topic === ContainerTopic.Healthy)
       const held = this.heldFrames
       this.heldFrames = []
+      this.heldBytes = 0
       for (const frame of held)
       {
          const topic = frame.readUInt16LE(4)

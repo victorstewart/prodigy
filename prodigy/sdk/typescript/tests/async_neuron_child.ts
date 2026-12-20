@@ -204,6 +204,37 @@ async function main(): Promise<void>
          report({ event: await nextNeuronEvent(reactor) })
          return
       }
+      case "held-bound":
+      {
+         // While no Neuron stream is open, write 16 KiB statistics frames
+         // until the held-frame bound refuses one.
+         reactor.attachNeuron(neuron)
+         report({ attached: true })
+         const lost = path.join(process.argv[3]!, "stream-lost")
+         while (!fs.existsSync(lost))
+         {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+         }
+         const metrics = Array.from({ length: 1024 }, (_, index) => ({ key: BigInt(index), value: 1n }))
+         let accepted = 0
+         let threw = "none"
+         while (accepted < 4096)
+         {
+            try
+            {
+               neuron.hub.publishStatistics(metrics)
+            }
+            catch (error)
+            {
+               threw = error instanceof Error ? error.name : String(error)
+               break
+            }
+            accepted += 1
+         }
+         report({ accepted, threw })
+         report({ event: await nextNeuronEvent(reactor) })
+         return
+      }
       case "sequential":
       {
          // A first AsyncNeuron finishes at stop; a second one, on its own

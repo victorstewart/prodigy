@@ -1204,6 +1204,42 @@ async function testAsyncNeuronListenerValidation(dir: string): Promise<void>
    tcpListener.close()
 }
 
+// Frames held while no Neuron stream is open are bounded: once
+// MAX_HELD_FRAME_BYTES of them are held, a write throws and holds nothing.
+async function testAsyncNeuronHeldFrameBound(dir: string): Promise<void>
+{
+   const heldBound = 16 * 1024 * 1024
+   const listenerPath = path.join(dir, "bound.listener.sock")
+   const listener = await listenUnix(listenerPath)
+   const boundDir = fs.mkdtempSync(path.join(dir, "bound-"))
+   const run = await startContainerChild(dir, "held-bound", listener, [boundDir])
+   const reachablePath = `${listenerPath}.reachable`
+   fs.renameSync(listenerPath, reachablePath)
+   listener.close()
+
+   assert.deepEqual(await run.lines.next(), { attached: true })
+   run.neuron.socket.end()
+   await new Promise((resolve) => setTimeout(resolve, 100))
+   fs.writeFileSync(path.join(boundDir, "stream-lost"), "")
+   const frameBytes = sdk.buildMessageFrame(sdk.ContainerTopic.Statistics, Buffer.alloc(16 * 1024)).length
+   const expected = Math.floor(heldBound / frameBytes)
+   assert.deepEqual(await run.lines.next(), { accepted: expected, threw: "ProtocolError" })
+   assert.equal(sdk.MAX_HELD_FRAME_BYTES, heldBound)
+
+   // The next Neuron receives exactly the frames that were held.
+   const restarted = new NeuronEnd(await connectUnix(reachablePath))
+   for (let frame = 0; frame < expected; frame += 1)
+   {
+      assert.equal((await restarted.next()).topic, sdk.ContainerTopic.Statistics)
+   }
+   restarted.send(sdk.ContainerTopic.Ping)
+   assert.deepEqual(await restarted.next(), { topic: sdk.ContainerTopic.Ping, payload: Buffer.alloc(0) })
+   restarted.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   restarted.socket.end()
+   assert.equal(await run.exit, 0)
+}
+
 // Two AsyncNeurons in turn on one listener: after the first finishes, a
 // restarted Neuron's connection reaches the second, never the first.
 async function testAsyncNeuronSequentialListener(dir: string): Promise<void>
@@ -1311,6 +1347,7 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronListenerValidation(dir)
       await testAsyncNeuronClusterWorker(dir)
       await testAsyncNeuronSequentialListener(dir)
+      await testAsyncNeuronHeldFrameBound(dir)
    }
    finally
    {
