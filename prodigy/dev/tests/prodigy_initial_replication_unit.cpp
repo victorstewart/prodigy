@@ -1,7 +1,9 @@
 #include <prodigy/prodigy.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 
 #include <cstdio>
+#include <cstdlib>
 
 class ScopedRing final {
 public:
@@ -40,6 +42,9 @@ public:
 
 int main()
 {
+  // Move the container store roots off the host's /containers before the
+  // Ring or any Brain exists.
+  if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   ScopedRing ring;
   LocalNeuron self = {};
   self.uuid = 1;
