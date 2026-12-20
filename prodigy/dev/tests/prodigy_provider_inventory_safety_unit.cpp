@@ -986,6 +986,26 @@ static void testGcpClusterScoping(TestSuite& suite)
                    "gcp_destroy_proceeds_for_revalidated_own_instance");
     stack.reset();
   }
+
+  // A refused labels request is reported as such, not as a changed target.
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    GcpMachineLifecycleTransaction transaction(http.submission(), delay.submission(), "project"_ctv, "zone"_ctv,
+                                               "token"_ctv, MultiCurlClient::Clock::now() + std::chrono::minutes(1));
+    transaction.requireClusterLabel("0x1234"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    transaction.run(&stack, GcpMachineLifecycleTransaction::Action::destroy, "123"_ctv, failure);
+    http.ok(R"json({"items":[{"id":"123","name":"node"}]})json"_ctv);
+    http.ok(R"json({"id":"123"})json"_ctv);
+    http.ok(R"json({"error":{"code":403,"message":"forbidden"}})json"_ctv, 403);
+    suite.expect(stack.hasSuspendedCoroutines() == false && stringContains(failure, "forbidden") &&
+                     stringContains(failure, "identity changed") == false &&
+                     http.count(MultiCurlClient::Method::delete_) == 0,
+                 "gcp_membership_fetch_failure_reports_http_status");
+    stack.reset();
+  }
 }
 
 struct ScriptedReply {
