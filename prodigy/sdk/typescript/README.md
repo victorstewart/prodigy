@@ -60,7 +60,7 @@ Neuron restarts: the Neuron passes a listening socket as `PRODIGY_NEURON_LISTENE
 
 Listener checks: Node cannot read `SO_ACCEPTCONN` or the socket family. Every constructor fails when `PRODIGY_NEURON_LISTENER_FD` is set to anything but a decimal descriptor naming an open socket. `AsyncNeuron` also listens on it at construction and fails there for a socket that is not listening (Node closes that descriptor while failing) or that is TCP rather than `AF_UNIX`. The blocking `NeuronHub` checks only that the descriptor is an open socket.
 
-The blocking `NeuronHub.runForever` returns once it has handled `stop`; frames after it stay unread. `runOnce` cannot accept (Node has no blocking accept): it throws on the lost stream, and a caller that accepts on `hub.listenerFD` itself calls `hub.adoptNeuronFD(fd)` to adopt the new stream and replay the same frames.
+The blocking `NeuronHub.runForever` returns once it has handled `stop`; frames after it stay unread. This is a behaviour change: before re-attach existed, `runForever` (typed `never`) never returned at `stop`, kept answering pings after it, and ended only by throwing when the stream ended. It now returns `void` at `stop` whether or not `PRODIGY_NEURON_LISTENER_FD` is set. `runOnce` cannot accept (Node has no blocking accept): it throws on the lost stream, and a caller that accepts on `hub.listenerFD` itself calls `hub.adoptNeuronFD(fd)` to adopt the new stream and replay the same frames.
 
 `AsyncNeuron` writes every frame through its `net.Socket`, so frames queue whole while the Neuron is not reading. With `withCredentialsRefreshAck()`, the ack is sent after the `credentialsRefresh` callback returns, and not at all if it throws.
 
