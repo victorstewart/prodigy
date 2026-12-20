@@ -97,17 +97,17 @@ public:
   Vector<String> callOrder = {};
 
   // Recorded apart from callOrder so the existing orderings stay as written.
-  uint32_t freezeCalls = 0;
-  bool frozeBeforeAnyTeardown = false;
-  bool failFreeze = false;
+  uint32_t liveTopologyReads = 0;
+  bool readLiveTopologyBeforeAnyTeardown = false;
+  bool failLiveTopologyRead = false;
   bool hasLiveTopology = false;
   ClusterTopology liveTopology = {};
 
-  bool freezeClusterProvisioning(const MothershipProdigyCluster& cluster, ClusterTopology& topology, String *failure = nullptr) override
+  bool readLiveClusterTopology(const MothershipProdigyCluster& cluster, ClusterTopology& topology, String *failure = nullptr) override
   {
-    freezeCalls += 1;
-    frozeBeforeAnyTeardown = callOrder.empty();
-    if (failFreeze)
+    liveTopologyReads += 1;
+    readLiveTopologyBeforeAnyTeardown = callOrder.empty();
+    if (failLiveTopologyRead)
     {
       if (failure) failure->assign("brain unreachable"_ctv);
       return false;
@@ -117,21 +117,11 @@ public:
     return true;
   }
 
-  uint32_t restoreCalls = 0;
-  bool failRestore = false;
-
-  bool restoreClusterProvisioning(const MothershipProdigyCluster& cluster, String *failure = nullptr) override
-  {
-    (void)cluster;
-    restoreCalls += 1;
-    if (failRestore)
-    {
-      if (failure) failure->assign("brain unreachable for restore"_ctv);
-      return false;
-    }
-    if (failure) failure->clear();
-    return true;
-  }
+  // Machines each destroy call's cluster tag sweep finds beyond the named
+  // ones, by call; past the end, 0, or sweepAlwaysFinds when set.
+  Vector<uint32_t> sweepFindsByCall = {};
+  uint32_t sweepAlwaysFinds = 0;
+  Vector<uint32_t> namedMachinesByCall = {};
 
   bool removeDNSBindings(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) override
   {
@@ -219,9 +209,11 @@ public:
   bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
   {
     (void)cluster;
+    namedMachinesByCall.push_back(uint32_t(machines.size()));
+    const uint32_t swept = destroyCreatedCalls < sweepFindsByCall.size() ? sweepFindsByCall[destroyCreatedCalls] : sweepAlwaysFinds;
     destroyCreatedCalls += 1;
     callOrder.push_back("destroy"_ctv);
-    destroyed = uint32_t(machines.size());
+    destroyed = uint32_t(machines.size()) + swept;
     for (const ClusterMachine& machine : machines)
     {
       destroyedCreatedCloudIDs.push_back(machine.cloud.cloudID);
@@ -1200,10 +1192,12 @@ int main(void)
     suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "adopted", "destroy"}), "remove_remote_mixed_cluster_call_order");
   }
 
-  // Removal stops Brain provisioning before any teardown and destroys the
-  // machines Brain holds now, including ones bought after the registry's
-  // snapshot.  Every provider's cluster runs the tag sweep owner when it has
-  // no adopted machine, and a Brain that cannot be reached does not block
+  // Removal reads the topology Brain holds before any teardown and destroys
+  // the machines it names, including ones bought after the registry's
+  // snapshot.  It never changes Brain's machine schema budgets (the hooks
+  // offer no way to), so a removal that fails leaves nothing to restore.
+  // Every provider's cluster runs the tag sweep owner when it has no
+  // adopted machine, and a Brain that cannot be reached does not block
   // removal.
   {
     MothershipProdigyCluster cluster = {};
@@ -1223,108 +1217,67 @@ int main(void)
     MothershipClusterRemoveSummary summary = {};
     String failure = {};
     suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) &&
-                     hooks.freezeCalls == 1 && hooks.frozeBeforeAnyTeardown && summary.provisioningFrozen,
-                 "remove_remote_cluster_freezes_provisioning_before_teardown");
+                     hooks.liveTopologyReads == 1 && hooks.readLiveTopologyBeforeAnyTeardown && summary.liveTopologyRead,
+                 "remove_remote_cluster_reads_the_live_topology_before_teardown");
     suite.expect(equalStrings(hooks.destroyedCreatedCloudIDs, {"i-recorded", "i-bought-after-snapshot"}),
                  "remove_remote_cluster_destroys_machines_bought_after_the_registry_snapshot");
+    suite.expect(summary.convergedBySweep && summary.cleanupSweeps == 1 && hooks.destroyCreatedCalls == 1,
+                 "remove_remote_cluster_whose_first_sweep_finds_nothing_more_converges_at_once");
   }
 
-  // A removal that fails after the freeze puts the frozen budgets back; one
-  // that succeeds, or never froze, does not.
+  // Removal does not freeze provisioning.  Only a Brain buys, and every
+  // Brain runs on a machine tagged with the cluster's UUID: the first round
+  // destroys the named machines and sweeps the tag, and removal repeats the
+  // sweep until one finds nothing, so no Brain is left to buy and nothing
+  // bought is still landing.
   {
     MothershipProdigyCluster cluster = {};
     cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
     cluster.provider = MothershipClusterProvider::aws;
-    cluster.clusterUUID = 0x4323;
-    cluster.dnsProvider = MothershipClusterProvider::cloudflare;
+    cluster.clusterUUID = 0x4324;
+    ClusterMachine brain = makeTopologyMachine("i-brain"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    brain.cloud.cloudID = "i-brain"_ctv;
+    cluster.topology.machines.push_back(brain);
+
+    // The first sweep finds two machines a surviving Brain bought, the
+    // second one more that was still landing, the third nothing.
     FakeRemoveHooks hooks = {};
-    hooks.failDNSCleanup = true;
+    hooks.sweepFindsByCall.push_back(2);
+    hooks.sweepFindsByCall.push_back(1);
     MothershipClusterRemoveSummary summary = {};
     String failure = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) == false && summary.provisioningFrozen &&
-                     hooks.restoreCalls == 1 && summary.provisioningRestoreFailure.empty(),
-                 "remove_cluster_failure_after_the_freeze_restores_the_budgets");
+    const bool ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
+    std::printf("remove sweeps ok=%d calls=%u sweeps=%u destroyed=%u converged=%d failure=%s\n", int(ok), hooks.destroyCreatedCalls,
+                summary.cleanupSweeps, summary.destroyedCreatedCloudMachines, int(summary.convergedBySweep), failure.c_str());
+    suite.expect(ok && hooks.destroyCreatedCalls == 3 && summary.cleanupSweeps == 3 && summary.convergedBySweep &&
+                     summary.destroyedCreatedCloudMachines == 4 &&
+                     hooks.namedMachinesByCall.size() == 3 && hooks.namedMachinesByCall[0] == 1 &&
+                     hooks.namedMachinesByCall[1] == 0 && hooks.namedMachinesByCall[2] == 0,
+                 "remove_cluster_sweeps_until_no_brain_is_left_to_buy");
 
-    FakeRemoveHooks unrestorable = {};
-    unrestorable.failDNSCleanup = true;
-    unrestorable.failRestore = true;
+    // A cluster still growing after the last sweep fails removal, so it
+    // stays registered for another removal.
+    FakeRemoveHooks growing = {};
+    growing.sweepAlwaysFinds = 1;
     summary = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, unrestorable, summary, &failure) == false &&
-                     unrestorable.restoreCalls == 1 && summary.provisioningRestoreFailure == "brain unreachable for restore"_ctv,
-                 "remove_cluster_reports_budgets_it_could_not_restore");
+    failure.clear();
+    const bool grew = mothershipRemoveClusterRuntime(cluster, growing, summary, &failure);
+    std::printf("remove growing ok=%d calls=%u converged=%d failure=%s\n", int(grew), growing.destroyCreatedCalls,
+                int(summary.convergedBySweep), failure.c_str());
+    suite.expect(grew == false && growing.destroyCreatedCalls == 4 && summary.convergedBySweep == false &&
+                     summary.lastSweepDestroyed == 1 && stringContains(failure, "still being bought"),
+                 "remove_cluster_reports_a_cluster_that_keeps_buying");
 
-    FakeRemoveHooks unfrozen = {};
-    unfrozen.failDNSCleanup = true;
-    unfrozen.failFreeze = true;
+    // A cluster with an adopted machine is never swept, so it is never
+    // swept again either.
+    MothershipProdigyCluster mixed = cluster;
+    mixed.machines.push_back(makeAdoptedMachine("10.0.2.10"_ctv, true));
+    FakeRemoveHooks adopted = {};
+    adopted.sweepAlwaysFinds = 1;
     summary = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, unfrozen, summary, &failure) == false && unfrozen.restoreCalls == 0,
-                 "remove_cluster_failure_without_a_freeze_restores_nothing");
-
-    FakeRemoveHooks removed = {};
-    summary = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, removed, summary, &failure) && removed.restoreCalls == 0,
-                 "remove_cluster_success_keeps_the_freeze");
-  }
-
-  // Brain refuses a budget below what a schema holds (brain.h
-  // managedMachineSchemaUsage), so a zero budget is refused whenever the
-  // seed is charged to its schema.  The freeze settles on the least budget
-  // Brain accepts.
-  {
-    MothershipProdigyClusterMachineSchema schema = {};
-    schema.schema = "brain-vm"_ctv;
-    schema.budget = 10;
-    Vector<MothershipProdigyClusterMachineSchema> schemas;
-    schemas.push_back(schema);
-    ClusterTopology live = {};
-    for (const char *cloudID : {"i-seed", "i-brain-2"})
-    {
-      ClusterMachine machine = makeTopologyMachine(String(cloudID), ClusterMachineSource::created, ClusterMachineBacking::cloud);
-      machine.cloud.cloudID.assign(cloudID);
-      machine.cloud.schema = "brain-vm"_ctv;
-      live.machines.push_back(machine);
-    }
-    // Two live machines and one purchase in flight: Brain charges three.
-    uint32_t brainBudget = 10;
-    uint32_t calls = 0;
-    auto brain = [&](uint32_t charged) {
-      return [&, charged](const String& name, uint32_t budget, ClusterTopology& topology, String& setFailure) -> bool {
-        calls += 1;
-        if (!name.equals("brain-vm"_ctv)) { setFailure.assign("unknown schema"_ctv); return false; }
-        if (budget < charged)
-        {
-          setFailure.assign("machine schema conflicts with existing machines or reservations"_ctv);
-          return false;
-        }
-        brainBudget = budget;
-        topology = live;
-        return true;
-      };
-    };
-    Vector<MothershipMachineSchemaFreeze> frozen;
-    ClusterTopology topology = {};
-    String failure = {};
-    const bool ok = mothershipFreezeManagedMachineSchemas(schemas, live, brain(3), frozen, topology, failure);
-    std::printf("freeze ok=%d brainBudget=%u calls=%u failure=%s\n", int(ok), brainBudget, calls, failure.c_str());
-    suite.expect(ok && brainBudget == 3 && frozen.size() == 1 && frozen[0].previousBudget == 10 && frozen[0].frozenBudget == 3 &&
-                     topology.machines.size() == 2 && calls <= 5,
-                 "freeze_settles_on_the_least_budget_brain_accepts");
-
-    brainBudget = 10;
-    calls = 0;
-    suite.expect(mothershipFreezeManagedMachineSchemas(schemas, live, brain(10), frozen, topology, failure) == false &&
-                     brainBudget == 10 && frozen.empty() && failure.size() > 0,
-                 "freeze_reports_a_brain_that_accepts_no_lower_budget");
-
-    calls = 0;
-    auto unreachable = [&](const String&, uint32_t, ClusterTopology&, String& setFailure) -> bool {
-      calls += 1;
-      setFailure.assign("connect failed"_ctv);
-      return false;
-    };
-    suite.expect(mothershipFreezeManagedMachineSchemas(schemas, live, unreachable, frozen, topology, failure) == false &&
-                     calls == 1 && frozen.empty(),
-                 "freeze_stops_on_a_failure_other_than_a_refused_budget");
+    suite.expect(mothershipRemoveClusterRuntime(mixed, adopted, summary, &failure) && adopted.destroyCreatedCalls == 1 &&
+                     summary.convergedBySweep == false && summary.cleanupSweeps == 0,
+                 "remove_cluster_with_adopted_machines_runs_only_the_exact_destroy");
   }
 
   for (const MothershipClusterProvider provider : {MothershipClusterProvider::aws, MothershipClusterProvider::gcp, MothershipClusterProvider::azure})
@@ -1334,12 +1287,12 @@ int main(void)
     cluster.provider = provider;
     cluster.clusterUUID = 0x4322;
     FakeRemoveHooks hooks = {};
-    hooks.failFreeze = true;
+    hooks.failLiveTopologyRead = true;
     MothershipClusterRemoveSummary summary = {};
     String failure = {};
     suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) &&
-                     summary.provisioningFrozen == false && summary.provisioningFreezeFailure == "brain unreachable"_ctv &&
-                     hooks.destroyCreatedCalls == 1 && hooks.destroyedCreatedCloudIDs.empty(),
+                     summary.liveTopologyRead == false && summary.liveTopologyFailure == "brain unreachable"_ctv &&
+                     hooks.destroyCreatedCalls == 1 && hooks.destroyedCreatedCloudIDs.empty() && summary.convergedBySweep,
                  "remove_cluster_without_recorded_machines_runs_the_tag_sweep_for_every_provider");
   }
 
@@ -1349,8 +1302,8 @@ int main(void)
     FakeRemoveHooks hooks = {};
     MothershipClusterRemoveSummary summary = {};
     String failure = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && hooks.freezeCalls == 0,
-                 "remove_test_cluster_needs_no_provisioning_freeze");
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && hooks.liveTopologyReads == 0,
+                 "remove_test_cluster_needs_no_live_topology");
   }
 
   {
