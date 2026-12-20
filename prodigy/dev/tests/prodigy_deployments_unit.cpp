@@ -14218,14 +14218,18 @@ static void testStatelessAutoscaleUpscaleRequestsMachines(TestSuite& suite)
                    h.deployment.containers.size() == 1 && h.deployment.statelessAutoscaleSpinOutstanding,
                "stateless_autoscale_upscale_requests_machine_when_nothing_fits");
 
-  // The unplaced instance holds the target: the next tick neither grows it
-  // nor requests another machine.
-  h.tick();
-  suite.expect(h.deployment.nTargetSurge == 1 && h.brain.requestMachinesCount == 1,
-               "stateless_autoscale_outstanding_request_is_not_duplicated");
-  h.tick();
-  suite.expect(h.deployment.nTargetSurge == 1 && h.brain.requestMachinesCount == 1,
-               "stateless_autoscale_unplaced_step_holds_the_target");
+  // The unplaced instance holds the target. Each of the next two ticks
+  // still finds that instance unplaced and tries to place it again while
+  // its machine request is outstanding; neither requests another machine.
+  for (uint32_t evaluation = 0; evaluation < 2; ++evaluation)
+  {
+    h.tick();
+    suite.expect(h.deployment.nTargetSurge == 1 && h.deployment.nUnplaced() == 1 &&
+                     h.deployment.statelessAutoscaleSpinOutstanding && h.brain.requestMachinesCount == 1 &&
+                     h.brain.lastMachineTicket == ticket,
+                 evaluation == 0 ? "stateless_autoscale_outstanding_request_is_not_duplicated"
+                                 : "stateless_autoscale_unplaced_step_holds_the_target");
+  }
 
   Machine *arrived = h.addMachine(MachineLifetime::spot, 4);
   if (ticket != nullptr && arrived != nullptr && h.ready)
