@@ -322,21 +322,44 @@ static void testVultrPagination(TestSuite& suite)
   }
 
   // Brain discovery must report a page it could not read rather than size
-  // the cluster from the brains it happened to see.
+  // the cluster from the brains it happened to see, but it runs once at
+  // startup, so a transient failure is retried with backoff first.
+  for (bool persistent : {false, true})
   {
     ScriptedHttp http = {};
+    ScriptedDelay delay = {};
     VultrBrainIaaS provider = {};
-    configureVultr(provider, http);
+    configureVultr(provider, http, &delay);
     CoroutineStack stack = {};
     String failure = {};
     bool selfIsBrain = false;
     bytell_hash_set<BrainView *> brains = {};
+    uint32_t failedPages = 0;
     provider.getBrains(&stack, 0, selfIsBrain, brains, failure);
-    http.complete(MultiCurlClient::Status::success, 500, R"json({"error":"internal"})json"_ctv);
-    for (uint32_t guard = 0; guard < 8 && stack.hasSuspendedCoroutines() && http.pending.size() > 0; ++guard)
-      http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
-    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false,
-                 "vultr_brain_discovery_reports_unreadable_page");
+    for (uint32_t step = 0; step < 40 && stack.hasSuspendedCoroutines(); ++step)
+    {
+      if (!http.pending.empty())
+      {
+        const MultiCurlClient::Request& request = http.requests[http.pending[0].ticket.identifier - 1];
+        if (stringContains(request.url, "/bare-metals?") && (persistent || failedPages == 0))
+        {
+          failedPages += 1;
+          http.complete(MultiCurlClient::Status::success, 503, R"json({"error":"unavailable"})json"_ctv);
+        }
+        else if (stringContains(request.url, "/bare-metals?"))
+          http.ok(R"json({"bare_metals":[],"meta":{"links":{"next":""}}})json"_ctv);
+        else
+          http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
+        continue;
+      }
+      if (!delay.complete()) break;
+    }
+    if (persistent)
+      suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false && failedPages > 1,
+                   "vultr_brain_discovery_reports_unreadable_page");
+    else
+      suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && failedPages == 1,
+                   "vultr_brain_discovery_retries_transient_page_failure");
     for (BrainView *brain : brains) delete brain;
     stack.reset();
   }

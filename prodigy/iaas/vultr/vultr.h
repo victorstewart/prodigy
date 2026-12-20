@@ -825,6 +825,20 @@ static inline uint32_t vultrRequestedBlockStorageMB(const MachineConfig& config)
   return config.nStorageMB > 0 ? config.nStorageMB : vultrDefaultBlockStorageMB();
 }
 
+// A list request that failed in a way a later attempt can outlive.
+static inline bool vultrListFailureIsTransient(const MultiCurlClient::Result& response)
+{
+  if (response.status != MultiCurlClient::Status::success)
+  {
+    return response.status != MultiCurlClient::Status::canceled &&
+           response.status != MultiCurlClient::Status::shutdown;
+  }
+  return response.statusCode == 429 || response.statusCode >= 500;
+}
+
+constexpr static inline uint32_t vultrBrainListTransientRetries = 5;
+constexpr static inline uint64_t vultrListRetryBaseMs = 1'000;
+
 // Whether a list page's pagination can be trusted: either no meta at all (an
 // unpaged listing) or meta.links carrying a string next cursor, empty on the
 // last page. Anything else is malformed and must not read as the last page.
@@ -1668,7 +1682,8 @@ private:
                                        const String& listFailure,
                                        const String& parseFailure,
                                        Visitor& visit,
-                                       String& error)
+                                       String& error,
+                                       uint32_t transientRetries = 0)
   {
     VultrHttpTransport client = transport();
     String cursor = {};
@@ -1685,6 +1700,20 @@ private:
       MultiCurlClient::Result response = co_await client.send(
           coro, client.request(MultiCurlClient::Method::get, url, nullptr,
                                VultrHttpTransport::getTimeout));
+      // A caller that cannot simply try later may ask for a few retries of a
+      // page that failed transiently (no reply, 429 or 5xx), backing off.
+      for (uint32_t retry = 0; retry < transientRetries && !VultrHttpTransport::succeeded(response) &&
+                               vultrListFailureIsTransient(response);
+           ++retry)
+      {
+        if (!co_await client.wait(coro, std::chrono::milliseconds(vultrListRetryBaseMs << retry)))
+        {
+          break;
+        }
+        response = co_await client.send(
+            coro, client.request(MultiCurlClient::Method::get, url, nullptr,
+                                 VultrHttpTransport::getTimeout));
+      }
       if (!VultrHttpTransport::succeeded(response))
       {
         error.assign(listFailure);
@@ -3372,8 +3401,11 @@ public:
         return true;
       };
       String listFailure = {};
+      // Brain discovery runs once at startup and fails closed, so a single
+      // transient page failure must not stall cluster formation.
       if (co_await visitListPages(coro, String(resourcePath(kind)), "vultr brain list failed"_ctv,
-                                  "vultr brain list parse failed"_ctv, collect, listFailure) == false)
+                                  "vultr brain list parse failed"_ctv, collect, listFailure,
+                                  vultrBrainListTransientRetries) == false)
       {
         // An unreadable page hides brains: the caller must not size the
         // cluster from what was read so far.
