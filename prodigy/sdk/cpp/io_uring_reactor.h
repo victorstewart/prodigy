@@ -572,7 +572,7 @@ private:
   }
 
   // Runs decoded frames through the hub. True with event set when one should
-  // be returned; frames after a shutdown stay queued for the next call.
+  // be returned; frames decoded after a stop are dropped.
   Result processPendingFrames(std::size_t neuronIndex, ReactorEvent<AppEvent>& event, bool& produced)
   {
     produced = false;
@@ -581,6 +581,14 @@ private:
     bool processedFrame = false;
     while (source.pendingFrames.empty() == false)
     {
+      if (neuron.hub.shutdownRequested())
+      {
+        // Frames decoded after stop are dropped unhandled, as the C reactor
+        // does: no dispatch and no automatic response.
+        source.pendingFrames.clear();
+        break;
+      }
+
       MessageFrame frame = std::move(source.pendingFrames.front());
       source.pendingFrames.pop_front();
       processedFrame = true;
@@ -612,8 +620,7 @@ private:
       }
     }
 
-    // Shutdown is the last Neuron event: frames decoded after stop are still
-    // answered, silently.
+    // Shutdown is the last Neuron event.
     if (processedFrame && source.shutdownReported == false)
     {
       event = NeuronEvent::activity;

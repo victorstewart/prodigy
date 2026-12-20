@@ -206,16 +206,19 @@ void reattachAfterNeuronRestart(void)
   pump(reactor, seen);
   expect(expectTopic(restarted, ContainerTopic::ping), "ping answered on the new stream");
 
-  // Frames after stop in the same read are still handled, but shutdown is
-  // the last Neuron event: the stream is not read after it, and its end
-  // neither closes nor re-attaches.
+  // Frames after stop in the same read are dropped, as on base and in C:
+  // shutdown is the last Neuron event, the stream is not read after it, and
+  // its end neither closes nor re-attaches.
   writeFrames(restarted, {ContainerTopic::ping, ContainerTopic::stop, ContainerTopic::ping});
   expect(nextNeuronEvent(reactor) == NeuronEvent::shutdown, "stop reports shutdown");
   seen.clear();
   pump(reactor, seen);
   expect(seen.empty(), "no Neuron event follows shutdown");
-  expect(expectTopic(restarted, ContainerTopic::ping) && expectTopic(restarted, ContainerTopic::ping),
-         "both pings around stop are answered");
+  expect(expectTopic(restarted, ContainerTopic::ping), "the ping ahead of stop is answered");
+  {
+    pollfd waitFor {restarted, POLLIN, 0};
+    expect(::poll(&waitFor, 1, 200) == 0, "a frame behind stop in the same read is not dispatched");
+  }
   writeFrames(restarted, {ContainerTopic::ping});
   (void)::close(restarted);
   const int late = connectTo(listener);
