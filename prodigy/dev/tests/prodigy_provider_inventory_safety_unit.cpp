@@ -13,6 +13,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
 #include <simdjson.h>
 
 class TestSuite {
@@ -514,6 +515,16 @@ public:
     replies.push_back({String(action), httpCode, body, transportFailure});
   }
 
+  // Record an instance as launched by this provider just now. A window in
+  // milliseconds shortens how long it may stay invisible.
+  void markLaunched(const String& instanceID, int64_t windowMs = awsLaunchVisibilityWindowMs)
+  {
+    launchVisibilityWindowMs = windowMs;
+    Vector<String> ids = {};
+    ids.push_back(instanceID);
+    noteRecentLaunches(ids);
+  }
+
   void scriptPassThrough(const char *action)
   {
     replies.push_back({String(action), 0, {}, false, true});
@@ -621,19 +632,39 @@ static String awsMembershipReplyState(const char *instanceID, const char *cluste
 static void testAwsDestroyNotFound(TestSuite& suite)
 {
   {
-    // A reclaimed instance stays absent across the confirmation window.
+    // A reclaimed instance this provider did not just launch is gone for
+    // good: one NotFound ends the destroy, with no confirmation wait.
     ScriptedAws provider = {};
     ScriptedDelay delay = {};
     configureAws(provider, nullptr, &delay);
-    for (uint32_t i = 0; i < awsDestroyAbsenceObservations; ++i)
+    provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, "i-gone"_ctv, failure);
+    suite.expect(failure.empty() && provider.count("TerminateInstances") == 1 && delay.scheduled == 0 &&
+                     stack.hasSuspendedCoroutines() == false,
+                 "aws_destroy_of_reclaimed_instance_is_idempotent");
+  }
+
+  {
+    // A just-launched instance that never appears is accepted as gone once
+    // the visibility window has passed.
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAws(provider, nullptr, &delay);
+    provider.markLaunched("i-gone"_ctv, 1);
+    for (uint32_t i = 0; i < 4; ++i)
       provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
     CoroutineStack stack = {};
     String failure = {};
     provider.destroyMachine(&stack, "i-gone"_ctv, failure);
-    for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
-    suite.expect(failure.empty() && provider.count("TerminateInstances") == awsDestroyAbsenceObservations &&
-                     stack.hasSuspendedCoroutines() == false,
-                 "aws_destroy_of_reclaimed_instance_is_idempotent");
+    for (uint32_t guard = 0; guard < 20 && stack.hasSuspendedCoroutines(); ++guard)
+    {
+      usleep(2'000);
+      if (!delay.complete()) break;
+    }
+    suite.expect(failure.empty() && stack.hasSuspendedCoroutines() == false && provider.count("TerminateInstances") >= 2,
+                 "aws_destroy_of_just_launched_instance_waits_out_visibility_window");
   }
 
   {
@@ -642,6 +673,7 @@ static void testAwsDestroyNotFound(TestSuite& suite)
     ScriptedAws provider = {};
     ScriptedDelay delay = {};
     configureAws(provider, nullptr, &delay);
+    provider.markLaunched("i-new"_ctv);
     provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
     provider.script("TerminateInstances", String(awsTerminateOK));
     provider.script("DescribeInstances", awsLaunchInventoryState("i-new", "shutting-down"));
@@ -658,6 +690,7 @@ static void testAwsDestroyNotFound(TestSuite& suite)
     ScriptedAws provider = {};
     ScriptedDelay delay = {};
     configureAws(provider, nullptr, &delay);
+    provider.markLaunched("i-new"_ctv);
     provider.configureClusterIdentity(0x1234);
     provider.script("DescribeInstances", awsError("InvalidInstanceID.NotFound"), 400);
     provider.script("DescribeInstances", awsMembershipReplyState("i-new", "0x1234"));

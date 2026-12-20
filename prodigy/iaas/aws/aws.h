@@ -654,9 +654,10 @@ static inline bool awsIsInstanceNotFoundCode(const String& code)
   return code == "InvalidInstanceID.NotFound"_ctv;
 }
 
-// A destroy treats NotFound as absence only after this many observations,
-// this far apart, all agree (EC2 can hide a just-launched instance briefly).
-constexpr static inline uint32_t awsDestroyAbsenceObservations = 5;
+// EC2 can hide an instance for a short while after RunInstances returns it.
+// A destroy of an instance this provider launched within the window treats
+// NotFound as absence only once the window has passed, rechecking meanwhile.
+constexpr static inline int64_t awsLaunchVisibilityWindowMs = 30'000;
 constexpr static inline uint64_t awsDestroyAbsenceIntervalUs = 3'000'000;
 
 // The httpCode an EC2 request reports when it failed before any request
@@ -3432,6 +3433,7 @@ public:
         }
       }
 
+      noteRecentLaunches(createdInstanceIDs);
       for (const String& instanceID : createdInstanceIDs)
       {
         MachineProvisioningProgress& progress = provisioningProgress.upsert(config.slug, config.providerMachineType, instanceID, instanceID);
@@ -3673,6 +3675,31 @@ private:
 
   enum class ClusterMembership : uint8_t { member, foreign, absent };
 
+protected:
+
+  // Launch times of instances this provider launched recently.
+  bytell_hash_map<String, int64_t> recentLaunchMs;
+  int64_t launchVisibilityWindowMs = awsLaunchVisibilityWindowMs;
+
+  void noteRecentLaunches(const Vector<String>& instanceIDs)
+  {
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    bytell_hash_map<String, int64_t> kept = {};
+    for (const auto& [instanceID, launchedMs] : recentLaunchMs)
+      if (nowMs - launchedMs < launchVisibilityWindowMs) kept.insert_or_assign(instanceID, launchedMs);
+    for (const String& instanceID : instanceIDs) kept.insert_or_assign(instanceID, nowMs);
+    recentLaunchMs = std::move(kept);
+  }
+
+  bool launchMayStillBeInvisible(const String& instanceID) const
+  {
+    auto launched = recentLaunchMs.find(instanceID);
+    return launched != recentLaunchMs.end() &&
+           Time::now<TimeResolution::ms>() - launched->second < launchVisibilityWindowMs;
+  }
+
+private:
+
   // Proves a machine belongs to this cluster before a reboot or destroy acts
   // on it. Without a configured identity every machine is accepted.
   ProdigyHostTask<bool> resolveClusterMembership(CoroutineStack *coro, const String& cloudID,
@@ -3872,10 +3899,11 @@ public:
                                providerServices.delay,
                                providerServices.operationDeadline);
     // EC2 is eventually consistent: an instance launched seconds ago can read
-    // as InvalidInstanceID.NotFound. Absence ends a destroy only once it has
-    // persisted across a short window; an instance that appears meanwhile is
-    // checked and terminated as usual.
-    for (uint32_t observation = 0;; ++observation)
+    // as InvalidInstanceID.NotFound. For an instance this provider launched
+    // within the visibility window, absence ends a destroy only once the
+    // window has passed; an instance that appears meanwhile is terminated as
+    // usual. Any other NotFound (a reclaimed or long-gone instance) is final.
+    for (;;)
     {
       bool absent = false;
       ClusterMembership membership = ClusterMembership::member;
@@ -3911,7 +3939,7 @@ public:
         }
         absent = true;
       }
-      if (observation + 1 >= awsDestroyAbsenceObservations)
+      if (launchMayStillBeInvisible(cloudID) == false)
       {
         failure.clear();
         co_return;
