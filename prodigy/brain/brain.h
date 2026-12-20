@@ -51314,6 +51314,8 @@ public:
         PurchaseDispatch *dispatch = nullptr;
         uint32_t pendingReceipts = 0;
         bool persistenceFailed = false;
+        // Set by journalCreatedMachine when it journals a provisioned machine.
+        String journaledProvisionedCloudID;
         std::function<void(bool)> persistenceCompletion = {};
         // Provider progress can outlive the surrounding addMachines frame
         // while persistence is completing.  Completion callbacks hold only a
@@ -51459,6 +51461,7 @@ public:
 
           (void)owner->upsertPendingAddMachinesOperationMachine(
               *pendingOperationID, createdMachine, queueForBootstrap, false, false);
+          if (queueForBootstrap) journaledProvisionedCloudID = createdMachine.cloud.cloudID;
           if (!queueForBootstrap)
           {
             // Only reportMachineProvisioningAccepted creates a confirmation.
@@ -51729,6 +51732,19 @@ public:
 #endif
 
           journalCreatedMachine(std::move(createdMachine), true, true);
+        }
+
+        // The provider rolls back every machine whose offer returns false. A
+        // machine journaled here is a planned cluster member that the failure
+        // path keeps, so only that machine is claimed; every early return
+        // (incremental bootstrap off included) leaves it to the provider.
+        bool adoptProvisionedMachine(const Machine& machine) override
+        {
+          journaledProvisionedCloudID.clear();
+          reportMachineProvisioned(machine);
+          const bool journaled = machine.cloudID.size() > 0 && journaledProvisionedCloudID.equals(machine.cloudID);
+          journaledProvisionedCloudID.clear();
+          return journaled;
         }
 
         void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>& progress) override

@@ -1193,6 +1193,9 @@ public:
   uint32_t destroyCalls = 0;
   uint32_t acceptedCallbacks = 0;
   uint32_t provisionedCallbacks = 0;
+  // What the Brain answered each time a ready machine was offered to it.
+  Vector<bool> adoptionAnswers;
+  bool incrementalCallbacks = true;
   Vector<Machine *> snapshotsToReturn;
   std::deque<Vector<Machine *>> snapshotBatchesToReturn;
   Vector<Machine *> inventorySnapshots;
@@ -1311,7 +1314,7 @@ public:
           sawPendingOperationDuringSpin = true;
         }
 
-        call.progress.notifyMachineProvisioned(*snapshot);
+        adoptionAnswers.push_back(call.progress.notifyMachineProvisioned(*snapshot));
         provisionedCallbacks += 1;
         if ((observedBrain != nullptr && observedBrain->bootstrappedMachines.empty() == false) || (observedAsyncQueuedMachines != nullptr && observedAsyncQueuedMachines->empty() == false))
         {
@@ -1404,7 +1407,7 @@ public:
 
   bool supportsIncrementalProvisioningCallbacks() const override
   {
-    return true;
+    return incrementalCallbacks;
   }
 };
 
@@ -20554,10 +20557,42 @@ static void testSuspendableAddMachinesStreamsCreatedBootstrapDuringSpin(TestSuit
                  "ambiguous_fresh_add_keeps_original_operation_and_reservation");
   }
 
+  // Without incremental bootstrap the Brain journals nothing when a machine
+  // is reported, so it must not claim it: a failed batch rolls it back.
+  {
+    ResumableAddMachinesBrain plain;
+    AutoProvisionBrainIaaS provider;
+    provider.incrementalCallbacks = false;
+    plain.iaas = &provider;
+    plain.weAreMaster = true;
+    plain.noMasterYet = false;
+    plain.nBrains = 1;
+    plain.brainConfig.clusterUUID = request.clusterUUID;
+    plain.brainConfig.configBySlug.insert_or_assign(workerConfig.slug, workerConfig);
+    plain.authoritativeTopology = brain.authoritativeTopology;
+    authorize(plain, provider);
+    provider.snapshotsToReturn.push_back(makeMachineSnapshot("worker-vm"_ctv, "10.4.0.21"_ctv, "worker-plain"_ctv, 0x4003));
+    AddMachines response = {};
+    plain.addMachines(nullptr, request, work, &response);
+    suite.expect(provider.provisionedCallbacks == 1 && provider.adoptionAnswers.size() == 1 &&
+                     provider.adoptionAnswers.front() == false,
+                 "addmachines_without_incremental_bootstrap_does_not_adopt_reported_machine");
+    thisBrain = &brain;
+  }
+
   iaas.snapshotsToReturn.push_back(makeMachineSnapshot("worker-vm"_ctv, "10.4.0.20"_ctv, "worker-1"_ctv, 0x4002));
 
   authorize(brain, iaas);
   brain.addMachines(nullptr, request, work, nullptr);
+
+  // With incremental bootstrap the Brain journals the reported machine, so it
+  // claims it and the provider must keep it even if the batch later fails.
+  suite.expect(iaas.adoptionAnswers.size() == 1 && iaas.adoptionAnswers.front() &&
+                   brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() == false &&
+                   std::any_of(brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.front().plannedTopology.machines.begin(),
+                               brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.front().plannedTopology.machines.end(),
+                               [](const ClusterMachine& machine) { return machine.cloud.cloudID.equals("worker-1"_ctv); }),
+               "addmachines_incremental_bootstrap_adopts_journaled_machine");
 
   suite.expect(iaas.sawPendingOperationDuringSpin, "suspendable_addmachines_streams_pending_operation_before_spin_returns");
   suite.expect(iaas.sawBootstrapDuringSpin, "suspendable_addmachines_streams_bootstrap_before_spin_returns");
