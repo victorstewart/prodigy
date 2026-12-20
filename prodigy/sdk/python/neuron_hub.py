@@ -37,6 +37,9 @@ AEGIS_TAG_BYTES = 16
 # allocation when it exceeds MAX_WIRE_COLLECTION_ELEMENTS or when the remaining
 # payload is too short to encode that many elements.
 MAX_MESSAGE_FRAME_BYTES = 256 * 1024 * 1024
+# The most encoded frame bytes a reactor holds for the next Neuron while no
+# stream is open (CONTRACT.md, Neuron Reconnect); a send past it fails.
+MAX_HELD_FRAME_BYTES = 16 * 1024 * 1024
 MAX_WIRE_COLLECTION_ELEMENTS = 16 * 1024
 
 
@@ -2036,6 +2039,7 @@ class AsyncioNeuron:
       # True while waiting on the listener for the next Neuron: frames sent
       # then are held for it.
       self._accepting = False
+      self._held_bytes = 0
       self.hub._frame_sink = self._queue_frame
       self._decoder = FrameDecoder()
       self._shutdown_requested = False
@@ -2069,6 +2073,10 @@ class AsyncioNeuron:
    def _queue_frame(self, frame: bytes) -> None:
       if self._ended:
          raise BrokenPipeError(errno.EPIPE, "Neuron stream is closed and will not be re-attached")
+      if self._accepting:
+         if self._held_bytes + len(frame) > MAX_HELD_FRAME_BYTES:
+            raise OSError(errno.ENOBUFS, f"held Neuron frames would exceed {MAX_HELD_FRAME_BYTES} bytes")
+         self._held_bytes += len(frame)
       self._outbound.append(frame)
       self._outbound_ready.set()
 
@@ -2118,6 +2126,7 @@ class AsyncioNeuron:
       # stream.
       self._decoder = FrameDecoder()
       self._outbound.clear()
+      self._held_bytes = 0
       self._accepting = True
       while True:
          try:
@@ -2142,6 +2151,7 @@ class AsyncioNeuron:
       self._outbound.extend(_build_frame(frame.topic, frame.payload) for frame in replay_frames)
       self._outbound.extend(held)
       self._accepting = False
+      self._held_bytes = 0
       self._outbound_ready.set()
       self._writer = asyncio.create_task(self._write_queued())
 

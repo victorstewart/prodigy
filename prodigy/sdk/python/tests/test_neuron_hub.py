@@ -1198,6 +1198,54 @@ async def test_reactor_held_frames_skip_what_the_replay_carries(params: prodigy.
          listener.close()
 
 
+# Held frames are bounded by MAX_HELD_FRAME_BYTES: a send past it fails and
+# holds nothing; what was held still reaches the next Neuron.
+async def test_reactor_held_frames_are_bounded(params: prodigy.ContainerParameters) -> None:
+   loop = asyncio.get_running_loop()
+   assert prodigy.MAX_HELD_FRAME_BYTES == 16 * 1024 * 1024
+   chunk = b"\0" * (6 * 1024 * 1024)
+   with tempfile.TemporaryDirectory() as directory:
+      listener, path = _neuron_listener(directory)
+      reactor = prodigy.AsyncioReactor()
+      neuron_a, neuron_b = socket.socketpair()
+      restarted = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+      neuron = prodigy.AsyncioNeuron(
+         prodigy.DefaultDispatch(), params, fd=neuron_a.detach(), env={prodigy.NEURON_LISTENER_FD_ENV: str(listener.fileno())}
+      )
+      try:
+         restarted.setblocking(False)
+         reactor.attach_neuron(neuron)
+         neuron_b.close()
+         await _await_reattach_wait(neuron)
+         statistics = prodigy.MessageFrame(prodigy.ContainerTopic.STATISTICS, chunk)
+         neuron.hub.send_frame(statistics)
+         neuron.hub.send_frame(statistics)
+         try:
+            neuron.hub.send_frame(statistics)
+         except OSError:
+            pass
+         else:
+            raise AssertionError("held frames grew past MAX_HELD_FRAME_BYTES")
+         await loop.sock_connect(restarted, path)
+         restarted.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+         frames = await _recv_frames(restarted, 3, timeout=10.0)
+         assert [frame.topic for frame in frames] == [
+            prodigy.ContainerTopic.STATISTICS,
+            prodigy.ContainerTopic.STATISTICS,
+            prodigy.ContainerTopic.PING,
+         ], [frame.topic for frame in frames]
+         # Connected again: sends are not held, so the bound does not apply.
+         neuron.hub.send_frame(statistics)
+         neuron.hub.send_frame(statistics)
+         neuron.hub.send_frame(statistics)
+         frames = await _recv_frames(restarted, 3, timeout=10.0)
+         assert [frame.topic for frame in frames] == [prodigy.ContainerTopic.STATISTICS] * 3
+      finally:
+         restarted.close()
+         neuron_b.close()
+         listener.close()
+
+
 def resource_delta_frame(name: str) -> prodigy.MessageFrame:
    return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
 
@@ -1483,6 +1531,7 @@ def main() -> None:
    asyncio.run(test_reactor_reattach(params))
    asyncio.run(test_reactor_send_fails_once_the_stream_is_final(params))
    asyncio.run(test_reactor_held_frames_skip_what_the_replay_carries(params))
+   asyncio.run(test_reactor_held_frames_are_bounded(params))
    print("python prodigy-sdk tests passed")
 
 
