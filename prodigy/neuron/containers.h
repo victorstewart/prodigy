@@ -1715,9 +1715,10 @@ public:
   // in host-wide state (udev, the MTU source, BPF programs) or in exhausted
   // host resources, which say nothing against this container.
   bool networkRestoreFailureContainerSpecific = false;
-  // The step at which a restoreNetworkAsync failed (none once it returns
-  // true). Steps run in this order, so a failure at one proves every
-  // earlier step passed in that attempt.
+  // The step at which a restoreNetworkAsync failed; read only after it
+  // returns false (a successful restore leaves the last step recorded).
+  // Steps run in this order, so a failure at one proves every earlier step
+  // passed in that attempt.
   enum class NetworkRestoreStep : uint8_t {
     none = 0,
     owner,
@@ -3267,11 +3268,10 @@ public:
       co_return false;
     }
     if (!isCurrent()) co_return false;
-    if (applyHostNetkitIPv4SourceValidationValues(failureReport) == false)
-    {
-      failAt(NetworkRestoreStep::sourceValidation);
-      co_return false;
-    }
+    // Recorded before the step: its guard returns at once on failure, and
+    // every later step records its own failure.
+    failAt(NetworkRestoreStep::sourceValidation);
+    if (applyHostNetkitIPv4SourceValidationValues(failureReport) == false) co_return false;
     // A retained namespace may predate host-scope IPv4 whitehole addresses.
     // Converting one can flush and replace the IPv4 default route, so the
     // default-route MTU below is applied after it.
@@ -3303,9 +3303,8 @@ public:
       if (failureReport) failureReport->snprintf<"failed to restore public default-route mtu for container {itoa}"_ctv>(plan.uuid);
       co_return false;
     }
-    const bool finished = finishNetworkRestore(failureReport);
-    if (!finished) failAt(NetworkRestoreStep::finish);
-    co_return finished;
+    failAt(NetworkRestoreStep::finish);
+    co_return finishNetworkRestore(failureReport);
   }
 
   // Suspends once, for the host peer's udev initialization (see
