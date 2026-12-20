@@ -5382,17 +5382,78 @@ public:
         "a failed version still serves members of this store; members grow in place, but no member moves and no shard group is added until a corrected version takes them over"_ctv);
   }
 
-  // Healthy members of `shardGroup` that such a failed version holds. They
-  // keep their group slots: this deployment neither replaces nor recounts
-  // them until it takes that version over.
+  static bool statefulMemberLive(const ContainerView *member)
+  {
+    if (member == nullptr) return false;
+    switch (member->state)
+    {
+      case ContainerState::none:
+      case ContainerState::planned:
+      case ContainerState::aboutToDestroy:
+      case ContainerState::destroying:
+      case ContainerState::destroyed: return false;
+      default: return true;
+    }
+  }
+
+  // Members of `shardGroup` that such a failed version holds, healthy or
+  // down (a restarting member keeps its data and its place). They keep their
+  // group slots: this deployment neither replaces nor recounts them until it
+  // takes that version over, so a group never gains a member beside them.
   uint32_t membersHeldByFailedVersions(uint32_t shardGroup) const
   {
     uint32_t held = 0;
     forEachFailedVersionHoldingMembers([&](const ApplicationDeployment *holder) {
       for (const ContainerView *member : holder->containers)
-        if (member && member->shardGroup == shardGroup && member->state == ContainerState::healthy) ++held;
+        if (member && member->shardGroup == shardGroup && statefulMemberLive(member)) ++held;
     });
     return held;
+  }
+
+  // A member of a failed version this corrected successor takes over that is
+  // not serving (restarting, or held by recovery).
+  const ContainerView *failedVersionMemberDown(void) const
+  {
+    const ContainerView *down = nullptr;
+    forEachFailedVersionHoldingMembers([&](const ApplicationDeployment *holder) {
+      for (const ContainerView *member : holder->containers)
+        if (down == nullptr && statefulMemberLive(member) &&
+            (member->state != ContainerState::healthy || member->recoveryHeld)) down = member;
+    });
+    return down;
+  }
+
+  // Every live member of `shardGroup`, of this deployment, its predecessor
+  // and the failed versions beside them: what a step that takes one down
+  // leaves serving.
+  template <typename Visit>
+  void forEachStatefulGroupMember(uint32_t shardGroup, Visit&& visit) const
+  {
+    bytell_hash_set<const ContainerView *> seen;
+    auto from = [&](const ApplicationDeployment *owner) {
+      for (const ContainerView *member : owner->containers)
+        if (member && member->shardGroup == shardGroup && statefulMemberLive(member) && seen.insert(member).second)
+          visit(member);
+    };
+    from(this);
+    if (previous && previous->plan.isStateful && previous->plan.config.applicationID == plan.config.applicationID) from(previous);
+    forEachFailedVersionHoldingMembers([&](const ApplicationDeployment *holder) { from(holder); });
+  }
+
+  // Empty unless taking `goingDown` out of service would leave its group
+  // without a healthy majority, counting every version's members.
+  String statefulGroupMajorityRefusal(const ContainerView *goingDown) const
+  {
+    String reason = {};
+    if (goingDown == nullptr || goingDown->state != ContainerState::healthy) return reason;
+    uint32_t healthy = 0;
+    forEachStatefulGroupMember(goingDown->shardGroup, [&](const ContainerView *member) {
+      if (member != goingDown && member->state == ContainerState::healthy && !member->recoveryHeld) ++healthy;
+    });
+    if (healthy * 2 > statefulShardGroupReplicaCount) return reason;
+    reason.snprintf<"stateful version change refused: taking member {itoa} down would leave shard group {itoa} with {itoa} healthy of {itoa} members, no majority"_ctv>(
+        uint64_t(goingDown->uuid), uint64_t(goingDown->shardGroup), uint64_t(healthy), uint64_t(statefulShardGroupReplicaCount));
+    return reason;
   }
 
   uint32_t maxReplicasPerRackForShardGroup(uint32_t shardGroup, bool greenBootstrap = false) const
@@ -13854,6 +13915,7 @@ public:
     {
       return;
     }
+    FailedMemberChangeResume resume{this};
     if (container->deploymentID == plan.config.deploymentID())
     {
       servedReplacementsWithoutHealth = 0;
@@ -14290,6 +14352,7 @@ public:
   {
     // Prevent double-destroy; out-of-band confirmations after a forced local destroy should not re-enter.
     assert(container->state != ContainerState::destroyed && "containerDestroyed called on an already-destroyed container");
+    FailedMemberChangeResume resume{this};
     retainedStatefulWhiteholeTransfers.erase(container);
     rejectedStatefulWhiteholeTransfers.erase(container);
     releaseInPlaceUpdateForPermanentDestruction(container);
@@ -15708,6 +15771,8 @@ public:
             if (state == DeploymentState::failed) break;
             routineRefusal = routineStatefulVersionChangeRefusal();
           }
+          if (routineRefusal.empty() && work->lifecycle == LifecycleOp::destruct)
+            routineRefusal = statefulGroupMajorityRefusal(work->oldContainer);
         }
 
         if (routineRefusal.size() > 0)
@@ -15966,7 +16031,7 @@ public:
         return reason;
       }
     }
-    return reason;
+    return statefulGroupMajorityRefusal(replacing);
   }
 
   // After a placement pass: `unplaced` are the members it could not place on
@@ -16927,6 +16992,29 @@ public:
   // the total time it takes; a held member is never judged at all.
   bool deployWaitingOnHeldMember = false;
   bytell_hash_set<uint128_t> heldMemberBlockReported;
+  bool deployWaitingOnFailedVersionMember = false;
+  uint128_t failedVersionMemberWaitReported = 0;
+
+  // On a failed version: a member of it served again or went away, so a
+  // corrected successor waiting on it may start.
+  void resumeSuccessorWaitingOnFailedMember(void)
+  {
+    if (state != DeploymentState::failed || thisBrain == nullptr) return;
+    auto head = thisBrain->deploymentsByApp.find(plan.config.applicationID);
+    if (head == thisBrain->deploymentsByApp.end()) return;
+    for (ApplicationDeployment *version = head->second; version != nullptr; version = version->previous)
+    {
+      if (!version->deployWaitingOnFailedVersionMember || version->failedVersionMemberDown() != nullptr) continue;
+      version->deployWaitingOnFailedVersionMember = false;
+      version->deploy();
+      return;
+    }
+  }
+
+  struct FailedMemberChangeResume {
+    ApplicationDeployment *owner;
+    ~FailedMemberChangeResume() { owner->resumeSuccessorWaitingOnFailedMember(); }
+  };
 
   static ContainerView *firstRecoveryHeldMember(const bytell_hash_set<ContainerView *>& members)
   {
@@ -17014,6 +17102,7 @@ public:
     retryReplacementsWithSource(container);
     if (statefulWorkerTopologyUpgradePending) resumeStatefulTopologyRetirement();
     // A rollout that waited on this member resumes.
+    resumeSuccessorWaitingOnFailedMember();
     for (ApplicationDeployment *version = this; version != nullptr; version = version->next)
     {
       if (version->deployWaitingOnHeldMember && version->recoveryHeldMember() == nullptr)
@@ -18523,6 +18612,8 @@ public:
       }
     }
 
+    if (plan.isStateful && onlyMeasure == false) fillShortShardGroupsFirst();
+
     if (plan.isStateful)
     {
       prodigyLogDeployHeapSnapshot(
@@ -18539,6 +18630,24 @@ public:
           uint64_t(onlyMeasure),
           uint64_t(waitingOnCompactions));
     }
+  }
+
+  // A version change replaces serving members one at a time, each step
+  // leaving a healthy majority. A group already short of a member (one of a
+  // failed version that went away) gets that member first: its construction
+  // runs, and becomes healthy, before any member of the group goes down.
+  void fillShortShardGroupsFirst(void)
+  {
+    if (!routineStatefulVersionChange() || toSchedule.size() < 2 || inPlaceRecoveredFirstMember != 0) return;
+    auto shortConstruction = [&](DeploymentWork *anon) {
+      const StatefulWork *work = anon ? std::get_if<StatefulWork>(anon) : nullptr;
+      if (work == nullptr || work->lifecycle != LifecycleOp::construct || work->prev || work->next || !work->container)
+        return false;
+      uint32_t live = 0;
+      forEachStatefulGroupMember(work->container->shardGroup, [&](const ContainerView *) { ++live; });
+      return live < statefulShardGroupReplicaCount;
+    };
+    std::stable_partition(toSchedule.begin(), toSchedule.end(), shortConstruction);
   }
 
   // called on the head deployment after new master
@@ -19364,6 +19473,30 @@ public:
     {
       deployWaitingOnHeldMember = true;
       co_return;
+    }
+    // A corrected successor starts once every member of the failed versions
+    // it takes over serves, or is gone: a down member there leaves its group
+    // short, and the predecessor members this rollout replaces first are what
+    // keeps a majority serving. A gone member's slot is filled first
+    // (fillShortShardGroupsFirst).
+    if (plan.isStateful && previous != nullptr && failedRemnant != nullptr)
+    {
+      if (const ContainerView *down = failedVersionMemberDown())
+      {
+        deployWaitingOnFailedVersionMember = true;
+        if (failedVersionMemberWaitReported != down->uuid && thisBrain != nullptr)
+        {
+          failedVersionMemberWaitReported = down->uuid;
+          String uuid = {};
+          uuid.assignItoh(down->uuid);
+          String message = {};
+          message.snprintf<"the stateful version change waits: member {} of a failed version is not serving; it starts when that member serves again or is gone"_ctv>(uuid);
+          thisBrain->pushSpinApplicationProgressToMothership(this, message);
+        }
+        co_return;
+      }
+      deployWaitingOnFailedVersionMember = false;
+      failedVersionMemberWaitReported = 0;
     }
     if (plan.isStateful)
     {
