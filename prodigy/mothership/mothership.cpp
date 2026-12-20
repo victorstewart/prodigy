@@ -11299,13 +11299,10 @@ private:
     {
       String command = {};
       mothershipBuildProdigyStopAndDrainCommand(command);
-      // A created machine's topology entry often carries no SSH address.
-      MothershipProdigyClusterMachine target = machine;
-      mothershipHydrateTopologyRemoteCandidateSSH(cluster, target);
       LIBSSH2_SESSION *session = nullptr;
       int fd = -1;
       String localFailure = {};
-      const bool ok = mothershipConnectSSHSession(target, session, fd, &localFailure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) &&
+      const bool ok = mothershipConnectSSHSession(machine, session, fd, &localFailure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) &&
                       prodigyRunBlockingSSHCommand(session, fd, command, &localFailure, 120'000);
       mothershipCloseSSHSession(session, fd);
       if (failure != nullptr)
@@ -11319,17 +11316,6 @@ private:
     {
       String localFailure = {};
       bool ok = mothership->readLiveClusterTopology(cluster, liveTopology, localFailure);
-      if (failure != nullptr)
-      {
-        *failure = localFailure;
-      }
-      return ok;
-    }
-
-    bool readLiveClusterState(const MothershipProdigyCluster& cluster, ClusterTopology& topology, ListMachinePurchases& purchases, String *failure = nullptr) override
-    {
-      String localFailure = {};
-      bool ok = mothership->readLiveClusterState(cluster, topology, purchases, localFailure);
       if (failure != nullptr)
       {
         *failure = localFailure;
@@ -12071,25 +12057,6 @@ private:
       return false;
     }
     liveTopology = std::move(response.topology);
-    return true;
-  }
-
-  // Reads the master's topology and machine purchase journal.  Changes
-  // nothing.
-  bool readLiveClusterState(const MothershipProdigyCluster& cluster, ClusterTopology& topology, ListMachinePurchases& purchases, String& failure)
-  {
-    topology = {};
-    purchases = {};
-    if (readLiveClusterTopology(cluster, topology, failure) == false) return false;
-    if (socket.configureCluster(cluster, &failure) == false) return false;
-    ListMachinePurchases request = {};
-    request.clusterUUID = cluster.clusterUUID;
-    if (requestTopicRoundTrip(MothershipTopic::listMachinePurchases, request, purchases, failure) == false) return false;
-    if (prodigyMachinePurchaseReportValid(purchases, cluster.clusterUUID) == false)
-    {
-      failure.assign("machine purchase journal report invalid or too large"_ctv);
-      return false;
-    }
     return true;
   }
 
@@ -30624,7 +30591,7 @@ LOCAL_RUNTIME
       removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
     }
 
-    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u provenByPreflightRead=%u\n",
+    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u\n",
                name.c_str(),
                unsigned(summary.removedDNSRecords),
                unsigned(summary.stoppedLocalMachine),
@@ -30635,8 +30602,12 @@ LOCAL_RUNTIME
                unsigned(summary.unconfirmedBrainStops),
                unsigned(summary.cleanupSweeps),
                unsigned(summary.convergedBySweep),
-               unsigned(summary.sweepUnavailable),
-               unsigned(summary.provenByPreflightRead));
+               unsigned(summary.sweepUnavailable));
+    if (summary.sweepUnavailable)
+    {
+      basics_log("removeCluster sweepUnavailable=1 identity=%s: an adopted machine may carry the cluster tag, so only the recorded created machines were destroyed; a machine Brain bought after the topology was read and before it stopped would remain\n",
+                 name.c_str());
+    }
   }
 
   // Normal rollout and recovery share the same fresh typed admission owner.
