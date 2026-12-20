@@ -8700,8 +8700,9 @@ static void testRoutineStatefulInPlaceSurplusMemberHasNoSlot(TestSuite& suite)
 // keeps the member it updated, the predecessor serves and autoscales again
 // with the two it still owns, and a corrected version takes over all three,
 // the predecessor's first and then the failed version's, without recreating
-// any container.
-static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite)
+// any container. A master elected mid-takeover rebuilds the chain in version
+// order; the durable failure record lets it detach the failed version again.
+static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite, bool rebuiltByElection)
 {
   ScopedFreshRing ring;
   RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
@@ -8760,6 +8761,25 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
   ProdigyDeploymentTargetTestAccess::setFailedRemnant(*corrected, failed);
   source->next = corrected;
   corrected->previous = source;
+  if (rebuiltByElection)
+  {
+    // What a newly elected master rebuilds: every version linked in version
+    // order, each materialized with no lifecycle state.
+    ProdigyDeploymentTargetTestAccess::setFailedRemnant(*corrected, nullptr);
+    source->next = failed;
+    failed->previous = source;
+    failed->next = corrected;
+    corrected->previous = failed;
+    failed->state = DeploymentState::none;
+    const bool recorded = fixture.brain.failedDeployments.contains(failed->plan.config.deploymentID());
+    ApplicationDeployment::relinkRecoveredFailedVersionTakeover(corrected);
+    suite.expect(recorded && corrected->previous == source && source->next == corrected &&
+                     ProdigyDeploymentTargetTestAccess::failedRemnant(*corrected) == failed &&
+                     failed->previous == nullptr && failed->next == nullptr && failed->state == DeploymentState::failed &&
+                     ProdigyDeploymentTargetTestAccess::desiredReplicas(*source, 0) == 2 &&
+                     ProdigyDeploymentTargetTestAccess::desiredReplicas(*corrected, 0) == 2,
+                 "elected_master_detaches_the_failed_version_a_corrected_plan_is_taking_over");
+  }
   source->rollForward();
 
   // First the predecessor's two members, one at a time.
@@ -8775,6 +8795,14 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
   suite.expect(corrected->previous == failed && ProdigyDeploymentTargetTestAccess::failedRemnant(*corrected) == nullptr &&
                    corrected->state == DeploymentState::deploying && corrected->containers.size() == 2 && keptAll(),
                "corrected_plan_takes_the_failed_version_over_after_the_predecessor");
+  if (rebuiltByElection)
+  {
+    // The second phase rebuilds as it stands.
+    ApplicationDeployment::relinkRecoveredFailedVersionTakeover(corrected);
+    suite.expect(corrected->previous == failed && failed->next == corrected && failed->previous == nullptr &&
+                     ProdigyDeploymentTargetTestAccess::failedRemnant(*corrected) == nullptr,
+                 "elected_master_keeps_the_takeover_of_the_failed_version");
+  }
   ProdigyDeploymentTargetTestAccess::fireFailedVersionTakeover(*corrected);
   ContainerView *last = routineStatefulPendingInPlaceMember(corrected);
   suite.expect(last == updated, "corrected_plan_updates_the_failed_versions_member_last");
@@ -15267,7 +15295,8 @@ static void testDeploymentAuditFixes(TestSuite& suite)
 {
   testGrownShardGroupCountWaitsForDurability(suite);
   testShardGroupCullRechecksAfterLostHealth(suite);
-  testFailedStatefulRolloutRecoversWithACorrectedPlan(suite);
+  testFailedStatefulRolloutRecoversWithACorrectedPlan(suite, false);
+  testFailedStatefulRolloutRecoversWithACorrectedPlan(suite, true);
   testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);

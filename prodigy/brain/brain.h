@@ -24521,6 +24521,9 @@ public:
       {
         continue;
       }
+      // The election rebuilt the chain in version order; a corrected
+      // successor taking failed versions over needs them detached again.
+      ApplicationDeployment::relinkRecoveredFailedVersionTakeover(head);
       // A successor admitted before a cold recovery is already the indexed
       // head, so the normal peer-echo starter deliberately cannot spin it
       // again.  Once the complete inventory, its authoritative peer copies,

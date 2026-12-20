@@ -4382,6 +4382,61 @@ public:
     return reason;
   }
 
+  // A master rebuilds each application's chain in version order: a corrected
+  // successor taking failed versions over comes back linked behind them, as
+  // if it were rolling forward from the newest. Their durable failure records
+  // say which they are. Detach them again as the successor's failed
+  // remnants, newest first, and relink the successor to the serving version
+  // it replaces; with no serving version left, it is taking the oldest of
+  // them over. A takeover the chain already shows is left as it is.
+  static void relinkRecoveredFailedVersionTakeover(ApplicationDeployment *head)
+  {
+    if (head == nullptr || !head->plan.isStateful || thisBrain == nullptr) return;
+    auto recordedFailed = [&](const ApplicationDeployment *version) {
+      if (version->state == DeploymentState::failed) return true;
+      auto record = thisBrain->failedDeployments.find(version->plan.config.deploymentID());
+      return record != thisBrain->failedDeployments.end() && !record->second.hasOperatorCancellation;
+    };
+    Vector<ApplicationDeployment *> failed = {};
+    ApplicationDeployment *serving = head->previous;
+    while (serving != nullptr && failed.size() < 64 && serving->plan.isStateful &&
+           serving->plan.config.applicationID == head->plan.config.applicationID && recordedFailed(serving))
+    {
+      failed.push_back(serving);
+      serving = serving->previous;
+    }
+    if (failed.empty() || (serving == nullptr && failed.size() == 1)) return;
+    for (ApplicationDeployment *version : failed)
+    {
+      if (version->state != DeploymentState::failed)
+      {
+        version->state = DeploymentState::failed;
+        version->stateChangedAtMs = Time::now<TimeResolution::ms>();
+      }
+    }
+    ApplicationDeployment *replaced = serving;
+    if (replaced == nullptr)
+    {
+      replaced = failed.back();
+      failed.pop_back();
+    }
+    // A successor that survived the handoff may still name some of them.
+    for (ApplicationDeployment *kept = head->failedRemnant; kept != nullptr && failed.size() < 128; kept = kept->failedRemnant)
+      if (kept != replaced && std::find(failed.begin(), failed.end(), kept) == failed.end()) failed.push_back(kept);
+    ApplicationDeployment **slot = &head->failedRemnant;
+    for (ApplicationDeployment *version : failed)
+    {
+      version->previous = nullptr;
+      version->next = nullptr;
+      *slot = version;
+      slot = &version->failedRemnant;
+    }
+    *slot = nullptr;
+    if (serving == nullptr) replaced->previous = nullptr;
+    replaced->next = head;
+    head->previous = replaced;
+  }
+
   String failedStatefulVersionSettledRefusal(void) const
   {
     String reason = {};
@@ -5289,9 +5344,11 @@ public:
   {
     if (!plan.isStateful) return;
     const ApplicationDeployment *holder = failedRemnant;
-    if (holder == nullptr && next != nullptr && next->state == DeploymentState::failed &&
-        next->plan.isStateful && next->plan.config.applicationID == plan.config.applicationID)
-      holder = next;
+    // A predecessor counts the failed successor ahead of it, or the failed
+    // versions the successor replacing it has taken over.
+    if (holder == nullptr && next != nullptr && next->plan.isStateful &&
+        next->plan.config.applicationID == plan.config.applicationID)
+      holder = next->state == DeploymentState::failed ? next : next->failedRemnant;
     for (uint32_t depth = 0; holder != nullptr && depth < 64; ++depth)
     {
       visit(holder);
