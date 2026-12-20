@@ -1777,14 +1777,23 @@ protected:
       return;
     }
 
-    // One accept is armed at a time; its peer address lands here and is
-    // read by acceptHandler before the next accept is armed.
+    // Exactly one accept is armed at a time: its peer address lands in the
+    // single buffer below, which acceptHandler reads before arming the next.
+    // A second armed accept would write the same buffer.
+    if (brainAcceptArmed) return;
+    brainAcceptArmed = true;
     brainAcceptAddress = {};
     brainAcceptAddressLength = sizeof(brainAcceptAddress);
+    submitBrainAccept();
+  }
+
+  virtual void submitBrainAccept(void)
+  {
     Ring::queueAccept(&brainListener, reinterpret_cast<struct sockaddr *>(&brainAcceptAddress),
                       &brainAcceptAddressLength, SOCK_NONBLOCK | SOCK_CLOEXEC);
   }
 
+  bool brainAcceptArmed = false;
   struct sockaddr_storage brainAcceptAddress = {};
   socklen_t brainAcceptAddressLength = 0;
 
@@ -12934,6 +12943,8 @@ public:
   void acceptHandler(void *socket, int fslot) override
   {
     verboseNeuronSocketLog("neuron acceptHandler listener=%p fslot=%d\n", socket, fslot);
+    // This completion consumed the one armed accept.
+    if (socket == &brainListener) brainAcceptArmed = false;
     if (fslot >= 0)
     {
       // Keep one brain-control accept armed even while a current control

@@ -335,6 +335,15 @@ public:
   }
   void retryUnpinnedNow(void) { retryUnpinnedStateUploadMembers(unpinnedStateUploadRetryGeneration); }
   void holdInPlace(uint128_t uuid) { inPlaceHeldStateUploadMembers.insert(uuid); }
+  // Accept arming, counted instead of submitted.
+  uint32_t acceptSubmissions = 0;
+  void fakeFixedListener(bool on)
+  {
+    brainListener.isFixedFile = on;
+    brainListener.fslot = on ? 0 : -1;
+  }
+  void armBrainAccept(void) { queueBrainAccept(); }
+  void completeBrainAcceptWithError(void) { acceptHandler(&brainListener, -ECANCELED); }
   bool unpinnedHeld(uint128_t uuid) const { return unpinnedStateUploadMembers.contains(uuid); }
   void holdUnpinned(uint128_t uuid, const String& leafPath, int error) { holdUnpinnedStateUploadMember(uuid, leafPath, error); }
   void shortenUnpinnedRetry(uint64_t ms) { unpinnedStateUploadRetryInitialMs = ms; }
@@ -397,6 +406,12 @@ protected:
     failed.report.assign(crashReport);
     failedReports.push_back(std::move(failed));
     Neuron::reportContainerFailed(containerUUID, failureTimeMs, terminalSignal, crashReport, restart);
+  }
+
+  void submitBrainAccept(void) override
+  {
+    if (brainListener.fslot == 0 && brainListener.isFixedFile) acceptSubmissions += 1;
+    else Neuron::submitBrainAccept();
   }
 
   bool setupNetworking(String * = nullptr) override
@@ -1536,6 +1551,22 @@ static void testKnownBrainSourcesKeepTheirSlots(TestSuite& suite)
   for (int peer : peers) ::close(peer);
 }
 
+// Exactly one Brain accept is armed at a time: every armed accept writes
+// the one peer-address buffer, so a second (a live stream's close arming
+// another) would hand one accept's address to the other.
+static void testOneBrainAcceptArmed(TestSuite& suite)
+{
+  createFreshTestRing();
+  RetainedRestoreNeuron neuron = {};
+  neuron.fakeFixedListener(true);
+  neuron.armBrainAccept();
+  neuron.armBrainAccept(); // a live control stream closes meanwhile
+  suite.expect(neuron.acceptSubmissions == 1, "a second accept is not armed while one is");
+  neuron.completeBrainAcceptWithError();
+  suite.expect(neuron.acceptSubmissions == 2, "a completed accept is replaced by exactly one");
+  neuron.fakeFixedListener(false);
+}
+
 // A grant created on one device and grown in place keeps that one device.
 // Its later restart, adoption or replacement must plan the devices it has,
 // not a fresh device count derived from its grown size.
@@ -1603,6 +1634,7 @@ int main()
   testHeldMembersKeepRecoveryOpen(suite);
   testHandshakingBrainControlIsNotEvicted(suite);
   testKnownBrainSourcesKeepTheirSlots(suite);
+  testOneBrainAcceptArmed(suite);
   testRetainedWhiteholesSweptOnceRecoverySettles(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
