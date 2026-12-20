@@ -2474,6 +2474,7 @@ struct ProdigyDeploymentTargetTestAccess {
   static bool autoscaleArmed(const ApplicationDeployment& deployment) { return deployment.autoscaleTimerArmed; }
   static void fireAutoscale(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.autoscaleTimer); }
   static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
+  static bool admitShardGroup(ApplicationDeployment& deployment) { return deployment.admitNextStatefulShardGroup(); }
   static void rollbackCanaries(ApplicationDeployment& deployment) { deployment.rollbackFailedCanaries(); }
   static void fireFailedVersionTakeover(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.failedVersionTakeoverTimer); }
   static uint32_t desiredReplicas(const ApplicationDeployment& deployment, uint32_t group) { return deployment.desiredReplicaCountForShardGroup(group); }
@@ -15193,8 +15194,48 @@ static void testShardGroupCullRechecksAfterLostHealth(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// A member's Neuron keeps the largest shard-group count it was told and
+// never takes a smaller one. A grown count reaches the existing members only
+// once a Brain could recover it: with the new group's first durable launch.
+static void testGrownShardGroupCountWaitsForDurability(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, 3);
+  suite.expect(fixture.ready, "grown_shard_count_fixture_ready");
+  if (!fixture.ready) return;
+  ApplicationDeployment *source = fixture.source;
+  source->plan.stateful.neverShard = false;
+  source->next = nullptr;
+  fixture.successor->previous = nullptr;
+  fixture.brain.deploymentsByApp.insert_or_assign(source->plan.config.applicationID, source);
+  fixture.brain.deployments.erase(fixture.successor->plan.config.deploymentID());
+  auto countsSent = [&]() -> uint32_t {
+    uint32_t sent = 0;
+    for (uint32_t index = 0; index < 3; ++index) sent += countQueuedNeuronTopic(fixture.machines[index], NeuronTopic::statefulShardGroups);
+    return sent;
+  };
+  auto spinsSent = [&]() -> uint32_t {
+    uint32_t sent = 0;
+    for (uint32_t index = 0; index < 6; ++index) sent += countQueuedNeuronTopic(fixture.machines[index], NeuronTopic::spinContainer);
+    return sent;
+  };
+
+  fixture.brain.holdRuntimePersistence = true;
+  const bool admitted = ProdigyDeploymentTargetTestAccess::admitShardGroup(*source);
+  suite.expect(admitted && source->nShardGroups == 2 && !fixture.brain.pendingRuntimePersistence.empty() &&
+                   spinsSent() == 0 && countsSent() == 0,
+               "grown_shard_count_is_not_sent_before_it_is_durable");
+  fixture.brain.finishRuntimePersistence(true);
+  suite.expect(spinsSent() == 1 && countsSent() == 3, "grown_shard_count_is_sent_with_the_first_durable_launch");
+  while (!fixture.brain.pendingRuntimePersistence.empty()) fixture.brain.finishRuntimePersistence(true);
+  suite.expect(spinsSent() == 3 && countsSent() == 3, "grown_shard_count_is_sent_once");
+  fixture.successor = nullptr;
+  fixture.source = nullptr;
+}
+
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
+  testGrownShardGroupCountWaitsForDurability(suite);
   testShardGroupCullRechecksAfterLostHealth(suite);
   testFailedStatefulRolloutRecoversWithACorrectedPlan(suite);
   testCanaryRollbackRearmsPredecessorAutoscale(suite);

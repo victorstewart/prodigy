@@ -7531,6 +7531,25 @@ public:
     return true;
   }
 
+  // A member's Neuron keeps the largest count it was told and never takes a
+  // smaller one, so a count no Brain could recover must never reach it. The
+  // grown count becomes recoverable with the first new member's durable
+  // launch record; existing members learn it then, still before the new
+  // group can pair with them.
+  bool shardGroupCountAnnouncementPending = false;
+
+  void announceDurableShardGroupCount(const ContainerView *launched)
+  {
+    if (!shardGroupCountAnnouncementPending || launched == nullptr || !launched->isStateful || nShardGroups < 2 ||
+        launched->shardGroup + 1 != nShardGroups) return;
+    shardGroupCountAnnouncementPending = false;
+    for (ContainerView *member : containers)
+    {
+      if (member && member->shardGroup + 1 < nShardGroups && member->state != ContainerState::destroying &&
+          member->state != ContainerState::destroyed) sendStatefulShardGroups(member, nShardGroups);
+    }
+  }
+
   // Tell one member the deployment's current group count. Prodigy plans no
   // slot ranges; what the count means for ownership belongs to the database.
   void sendStatefulShardGroups(ContainerView *member, uint32_t groups)
@@ -7563,12 +7582,9 @@ public:
     deployingNewShardGroup = true;
     statefulShardGrowthHeldSinceMs = 0;
     nShardGroups += 1;
-    // Existing members learn the new count before the new group pairs with them.
-    for (ContainerView *member : containers)
-    {
-      if (member && member->shardGroup + 1 < nShardGroups && member->state != ContainerState::destroying &&
-          member->state != ContainerState::destroyed) sendStatefulShardGroups(member, nShardGroups);
-    }
+    // Existing members learn the new count once it is durable: with the
+    // first new member's launch record (announceDurableShardGroupCount).
+    shardGroupCountAnnouncementPending = true;
     recomputeStatefulBaseTargetFromShardGroups();
     autoscaleTrace("autoscale shardGrowthAdmitted deploymentID=%llu shardGroups=%u base=%u\n",
                    (unsigned long long)plan.config.deploymentID(),
@@ -8624,6 +8640,7 @@ private:
             }
           }
           brain->replicateContainerRuntimeStateToFollowers(container);
+          announceDurableShardGroupCount(container);
           prodigyTraceContainerStage("brain-launch-dispatch", deferred.deploymentID, deferred.containerUUID);
           container->initialDispatchOperation = deferred.initialOperationID;
           container->initialDispatchEpoch = deferred.initialOperationID ? deferred.authorityEpoch : 0;
@@ -13855,8 +13872,11 @@ public:
     noteInPlaceMemberProgress(container);
     container->noteStatefulInPlaceUpdateSettled();
     if (container->isStateful) thisBrain->deliverStatefulMemberRetirementsTo(container);
-    // A restarted or reconnected member relearns a count that grew after its launch.
-    if (container->isStateful && nShardGroups > 1) sendStatefulShardGroups(container, nShardGroups);
+    // A restarted or reconnected member relearns a count that grew after its
+    // launch; an existing member learns a grown count only once it is durable.
+    if (container->isStateful && nShardGroups > 1 &&
+        !(shardGroupCountAnnouncementPending && container->shardGroup + 1 < nShardGroups))
+      sendStatefulShardGroups(container, nShardGroups);
     // A routine constructive predecessor waits for its successor's readiness,
     // not only its health; health alone does not fire this wait again.
     if (routineStatefulReadyWaiter != 0 && container->uuid == routineStatefulReadyWaiter)
