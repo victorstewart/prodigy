@@ -26,6 +26,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -318,6 +319,7 @@ public:
   }
   static uint32_t restoreRetryLimit(void) { return stateUploadRestoreRetryLimit; }
   void shortenContainerFailureWindow(uint64_t ms) { stateUploadRestoreContainerFailureMs = ms; }
+  void retryUnpinnedNow(void) { retryUnpinnedStateUploadMembers(unpinnedStateUploadRetryGeneration); }
   bool unpinnedHeld(uint128_t uuid) const { return unpinnedStateUploadMembers.contains(uuid); }
   void holdUnpinned(uint128_t uuid, const String& leafPath, int error) { holdUnpinnedStateUploadMember(uuid, leafPath, error); }
   void shortenUnpinnedRetry(uint64_t ms) { unpinnedStateUploadRetryInitialMs = ms; }
@@ -1114,6 +1116,77 @@ static void testUnpinnableMemberIsHeldAlone(TestSuite& suite)
   reapSleeper(pinnable);
 }
 
+// Leaves this process unable to open another descriptor: EMFILE for every
+// open until the returned descriptors are closed.
+static Vector<int> exhaustDescriptors(void)
+{
+  Vector<int> held = {};
+  struct rlimit limit = {};
+  if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) return held;
+  limit.rlim_cur = std::min<rlim_t>(limit.rlim_max, 1024);
+  if (::setrlimit(RLIMIT_NOFILE, &limit) != 0) return held;
+  for (;;)
+  {
+    const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) break;
+    held.push_back(fd);
+  }
+  return held;
+}
+
+// Descriptor exhaustion anywhere on the pin path (opening the leaf, opening
+// or reading cgroup.procs) holds that one member and retries; it never
+// rejects the upload, neither at adoption nor when the held pin is retried.
+static void testPinPathExhaustionHoldsTheMember(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "exhausted pin scratch created") == false) return;
+  const pid_t sleeper = forkSleeper();
+  if (suite.require(sleeper > 0, "exhausted pin process forked") == false) return;
+  const uint128_t uuid = uint128_t(0x6209'0001u);
+  suite.require(writeRetainedCgroup(scratch.root, uuid, sleeper), "exhausted pin cgroup written");
+  const bool adoptionHeld = runBoundedChild([&] {
+    createFreshTestRing();
+    bool ok = false;
+    {
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      neuron.restore = false;
+      Vector<String> bootstraps = {};
+      bootstraps.push_back(retainedBootstrap(uuid, 1));
+      Vector<int> exhausted = exhaustDescriptors();
+      neuron.receiveUpload(bootstraps);
+      for (int fd : exhausted) ::close(fd);
+      ok = exhausted.empty() == false && neuron.commandsRejected() == false && neuron.unpinnedHeld(uuid) &&
+           neuron.candidateRetained(uuid) == false;
+      neuron.forgetContainers();
+    }
+    return ok;
+  }, 10000);
+  suite.expect(adoptionHeld, "descriptor exhaustion opening a member's leaf holds that member, not the upload");
+
+  const bool retryHeld = runBoundedChild([&] {
+    createFreshTestRing();
+    bool ok = false;
+    {
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      String name = {};
+      name.assignItoa(uuid);
+      String leaf = {};
+      leaf.snprintf<"{}/{}.slice/leaf"_ctv>(String(scratch.root.c_str()), name);
+      neuron.holdUnpinned(uuid, leaf, EMFILE);
+      Vector<int> exhausted = exhaustDescriptors();
+      neuron.retryUnpinnedNow();
+      for (int fd : exhausted) ::close(fd);
+      ok = exhausted.empty() == false && neuron.commandsRejected() == false && neuron.unpinnedHeld(uuid);
+    }
+    return ok;
+  }, 10000);
+  suite.expect(retryHeld, "descriptor exhaustion while retrying a held pin keeps holding it");
+  reapSleeper(sleeper);
+}
+
 // Whitehole maps retained from a previous Neuron are swept of keys nobody
 // installed, but only once retained recovery has settled: before the state
 // upload, while it sets up networking ahead of admitting its plans, and while
@@ -1417,6 +1490,7 @@ int main()
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
   testUnpinnableMemberIsHeldAlone(suite);
+  testPinPathExhaustionHoldsTheMember(suite);
   testHandshakingBrainControlIsNotEvicted(suite);
   testKnownBrainSourcesKeepTheirSlots(suite);
   testRetainedWhiteholesSweptOnceRecoverySettles(suite);

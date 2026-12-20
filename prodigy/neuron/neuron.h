@@ -9439,18 +9439,37 @@ public:
 
 protected:
 
-  static bool readStateUploadProcess(int cgroup, int lookupError, pid_t& pid, bool sole = false)
+  // Errors that say the host is out of descriptors or memory, never anything
+  // about the member being read.
+  static bool stateUploadResourceExhausted(int error)
+  {
+    return error == EMFILE || error == ENFILE || error == ENOMEM || error == ENOBUFS;
+  }
+
+  // readError, when given, receives the errno of a failed open or read
+  // (0 when the read failed for its content).
+  static bool readStateUploadProcess(int cgroup, int lookupError, pid_t& pid, bool sole = false, int *readError = nullptr)
   {
     pid = -1;
-    if (cgroup < 0) return lookupError == ENOENT;
+    if (readError) *readError = 0;
+    if (cgroup < 0)
+    {
+      if (readError && lookupError != ENOENT) *readError = lookupError;
+      return lookupError == ENOENT;
+    }
     ProdigyBundleArtifactFD procs;
     procs = ::openat(cgroup, "cgroup.procs", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (procs < 0) return false;
+    if (procs < 0)
+    {
+      if (readError) *readError = errno;
+      return false;
+    }
 
     // Only a successful empty read proves absence in an existing leaf.
     char buffer[32];
     ssize_t bytes;
     do { bytes = ::read(procs, buffer, sizeof(buffer)); } while (bytes < 0 && errno == EINTR);
+    if (bytes < 0 && readError) *readError = errno;
     if (bytes <= 0) return bytes == 0;
     const void *newline = std::memchr(buffer, '\n', size_t(bytes));
     if (!newline) return false;
@@ -9464,19 +9483,28 @@ protected:
   // True when pid is listed in the leaf's cgroup.procs now. Read after the
   // pidfd is opened, it proves that pidfd names a member and not a process
   // that reused the PID after the first read.
-  static bool stateUploadProcessIsMember(int cgroup, pid_t pid)
+  static bool stateUploadProcessIsMember(int cgroup, pid_t pid, int *readError = nullptr)
   {
+    if (readError) *readError = 0;
     if (cgroup < 0 || pid <= 0) return false;
     ProdigyBundleArtifactFD procs;
     procs = ::openat(cgroup, "cgroup.procs", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (procs < 0) return false;
+    if (procs < 0)
+    {
+      if (readError) *readError = errno;
+      return false;
+    }
     String listed = {};
     char buffer[4096];
     while (listed.size() < 1024 * 1024)
     {
       ssize_t bytes;
       do { bytes = ::read(procs, buffer, sizeof(buffer)); } while (bytes < 0 && errno == EINTR);
-      if (bytes < 0) return false;
+      if (bytes < 0)
+      {
+        if (readError) *readError = errno;
+        return false;
+      }
       if (bytes == 0) break;
       listed.append(buffer, uint64_t(bytes));
     }
@@ -9507,25 +9535,42 @@ protected:
   // the reads is read again; an empty leaf is an absent process (pid -1).
   // A present member is never returned without its pidfd: nothing may
   // signal or wait on a bare PID. False (fail closed, pid -1) when the leaf
-  // cannot be read, never holds still, or its member cannot be pinned; in
-  // the last case pinError names why (EMFILE, ENFILE, ENOMEM...), and only
-  // that member is held, while the leaf itself was readable.
+  // cannot be read, never holds still, or its member cannot be pinned.
+  // pinError then names a cause that says nothing about the member: any
+  // failure of pidfd_open but ESRCH, or the host running out of descriptors
+  // or memory at any step of the path (opening the leaf, opening or reading
+  // cgroup.procs). Only that member is held for it; a zero pinError means
+  // the leaf itself is unreadable or never held still.
   static bool pinStateUploadProcess(int cgroup, int lookupError, pid_t& pid, int& pidfd, int *pinError = nullptr)
   {
     pidfd = -1;
     if (pinError) *pinError = 0;
     for (uint32_t attempt = 0; attempt < 8; ++attempt)
     {
-      if (!readStateUploadProcess(cgroup, lookupError, pid)) break;
+      int readError = 0;
+      if (!readStateUploadProcess(cgroup, lookupError, pid, false, &readError))
+      {
+        if (pinError && stateUploadResourceExhausted(readError)) *pinError = readError;
+        break;
+      }
       if (pid <= 0) return true;
       const int candidate = int(::syscall(SYS_pidfd_open, pid, 0));
       const int openError = errno;
-      if (candidate >= 0 && stateUploadProcessIsMember(cgroup, pid))
+      int memberError = 0;
+      if (candidate >= 0 && stateUploadProcessIsMember(cgroup, pid, &memberError))
       {
         pidfd = candidate;
         return true;
       }
-      if (candidate >= 0) ::close(candidate);
+      if (candidate >= 0)
+      {
+        ::close(candidate);
+        if (stateUploadResourceExhausted(memberError))
+        {
+          if (pinError) *pinError = memberError;
+          break;
+        }
+      }
       else if (openError != ESRCH)
       {
         if (pinError) *pinError = openError;
@@ -9603,10 +9648,12 @@ protected:
       const bool known = pinStateUploadProcess(cgroup, lookupError, pid, pidfd, &pinError);
       if (pidfd >= 0) ::close(pidfd);
       if (cgroup >= 0) ::close(cgroup);
-      // Pinned, or its state changed (exited, or the leaf went away):
-      // either way only an authoritative upload may decide it now.
-      if (known || pinError == 0) pinnable = true;
-      else held.pinError = pinError;
+      // Pinned, or proven gone (an empty or removed leaf): only an
+      // authoritative upload may decide it now. Any failure, including the
+      // host's own descriptor or memory exhaustion while reopening the
+      // leaf, keeps holding it; nothing here rejects the upload.
+      if (known) pinnable = true;
+      else if (pinError != 0) held.pinError = pinError;
     }
     if (!pinnable)
     {
