@@ -315,6 +315,11 @@ public:
     stateUploadRestoreRetryMaximumMs = maximumMs;
   }
   static uint32_t restoreRetryLimit(void) { return stateUploadRestoreRetryLimit; }
+  bool unpinnedHeld(uint128_t uuid) const { return unpinnedStateUploadMembers.contains(uuid); }
+  void holdUnpinned(uint128_t uuid, const String& leafPath, int error) { holdUnpinnedStateUploadMember(uuid, leafPath, error); }
+  void shortenUnpinnedRetry(uint64_t ms) { unpinnedStateUploadRetryInitialMs = ms; }
+  // Deliver this Neuron's own timers to it, as its boot does.
+  void routeOwnTimers(void) { RingDispatcher::installMultiplexee(this, this); }
   bool sentStateUpload(void) const
   {
     if (brain == nullptr) return false;
@@ -833,6 +838,32 @@ static void testAdoptionRereadsLeafMembership(TestSuite& suite)
   if (leaf >= 0) ::close(leaf);
 }
 
+static pid_t forkSleeper(void)
+{
+  pid_t child = ::fork();
+  if (child == 0)
+  {
+    for (;;) ::pause();
+  }
+  return child;
+}
+
+static bool sleeperAlive(pid_t child)
+{
+  int status = 0;
+  return ::waitpid(child, &status, WNOHANG) == 0;
+}
+
+static void reapSleeper(pid_t child)
+{
+  int status = 0;
+  if (::waitpid(child, &status, WNOHANG) == 0)
+  {
+    ::kill(child, SIGKILL);
+    (void)::waitpid(child, &status, 0);
+  }
+}
+
 // A retained candidate whose network restore keeps failing must not retry
 // at a fixed short interval forever: the delays grow, the retries are
 // bounded, and once they are spent the candidate ends in a definite outcome:
@@ -940,6 +971,73 @@ static void testOverlayValueSyncDeletesOnlyItsOwnEntries(TestSuite& suite)
   suite.expect(deletes.size() == 3 && deletes[0] == 1 && deletes[1] == 5 && deletes[2] == 7 &&
                    updates.size() == 1 && updates[0].first == 3 && updates[0].second == 30,
                "a sweep deletes every undesired key the map holds and rewrites what is desired");
+}
+
+// A retained member whose live process cannot be pinned (pidfd_open fails
+// with EMFILE for it alone) is held by itself: the rest of the upload is
+// adopted and the Brain stream stays open. Its pin is retried; once it can
+// be taken the Neuron asks for a fresh authoritative upload.
+static void testUnpinnableMemberIsHeldAlone(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "unpinnable member scratch created") == false) return;
+  const pid_t unpinnable = forkSleeper();
+  const pid_t pinnable = forkSleeper();
+  if (suite.require(unpinnable > 0 && pinnable > 0, "unpinnable member processes forked") == false) return;
+  const uint128_t heldUUID = uint128_t(0x6208'0001u);
+  const uint128_t adoptedUUID = uint128_t(0x6208'0002u);
+  suite.require(writeRetainedCgroup(scratch.root, heldUUID, unpinnable) &&
+                    writeRetainedCgroup(scratch.root, adoptedUUID, pinnable),
+                "unpinnable member cgroups written");
+  const bool heldAlone = runBoundedChild([&] {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_open, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, uint32_t(unpinnable), 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EMFILE & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {uint16_t(sizeof(filter) / sizeof(filter[0])), filter};
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+        ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) return false;
+    createFreshTestRing();
+    bool ok = false;
+    {
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      neuron.restore = false;
+      Vector<String> bootstraps = {};
+      bootstraps.push_back(retainedBootstrap(heldUUID, 1));
+      bootstraps.push_back(retainedBootstrap(adoptedUUID, 2));
+      neuron.receiveUpload(bootstraps);
+      ok = neuron.commandsRejected() == false && neuron.candidateRetained(adoptedUUID) &&
+           neuron.unpinnedHeld(heldUUID) && neuron.published(heldUUID) == false &&
+           neuron.candidateRetained(heldUUID) == false;
+      neuron.forgetContainers();
+    }
+    return ok;
+  }, 10000);
+  suite.expect(heldAlone, "an unpinnable member is held alone and the rest of the upload is adopted");
+
+  createFreshTestRing();
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.shortenUnpinnedRetry(10);
+    neuron.routeOwnTimers();
+    String name = {};
+    name.assignItoa(heldUUID);
+    String leaf = {};
+    leaf.snprintf<"{}/{}.slice/leaf"_ctv>(String(scratch.root.c_str()), name);
+    neuron.holdUnpinned(heldUUID, leaf, EMFILE);
+    const bool requested = runRingUntil([&] { return neuron.commandsRejected(); }, 2000);
+    suite.expect(requested && neuron.unpinnedHeld(heldUUID) == false,
+                 "once the member can be pinned a fresh authoritative upload is requested");
+  }
+  Ring::shutdownForExec();
+  reapSleeper(unpinnable);
+  reapSleeper(pinnable);
 }
 
 // Whitehole maps retained from a previous Neuron are swept of keys nobody
@@ -1244,6 +1342,7 @@ int main()
   testUnrestoredCandidateReleasesReply(suite);
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
+  testUnpinnableMemberIsHeldAlone(suite);
   testHandshakingBrainControlIsNotEvicted(suite);
   testKnownBrainSourcesKeepTheirSlots(suite);
   testRetainedWhiteholesSweptOnceRecoverySettles(suite);

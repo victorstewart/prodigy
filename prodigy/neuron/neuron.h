@@ -9505,10 +9505,13 @@ protected:
   // the reads is read again; an empty leaf is an absent process (pid -1).
   // A present member is never returned without its pidfd: nothing may
   // signal or wait on a bare PID. False (fail closed, pid -1) when the leaf
-  // cannot be read, never holds still, or its member cannot be pinned.
-  static bool pinStateUploadProcess(int cgroup, int lookupError, pid_t& pid, int& pidfd)
+  // cannot be read, never holds still, or its member cannot be pinned; in
+  // the last case pinError names why (EMFILE, ENFILE, ENOMEM...), and only
+  // that member is held, while the leaf itself was readable.
+  static bool pinStateUploadProcess(int cgroup, int lookupError, pid_t& pid, int& pidfd, int *pinError = nullptr)
   {
     pidfd = -1;
+    if (pinError) *pinError = 0;
     for (uint32_t attempt = 0; attempt < 8; ++attempt)
     {
       if (!readStateUploadProcess(cgroup, lookupError, pid)) break;
@@ -9521,10 +9524,98 @@ protected:
         return true;
       }
       if (candidate >= 0) ::close(candidate);
-      else if (openError != ESRCH) break;
+      else if (openError != ESRCH)
+      {
+        if (pinError) *pinError = openError;
+        break;
+      }
     }
     pid = -1;
     return false;
+  }
+
+  // Retained members of the latest state upload whose live process could not
+  // be pinned. Each is held: not adopted, never signalled or waited on, and
+  // its live cgroup withholds the state-upload reply (the inventory cannot
+  // account for it) while the rest of the upload is adopted as usual. The
+  // pin is retried with growing delays; once it can be taken, the Neuron
+  // asks for a fresh authoritative upload, which adopts the member.
+  struct UnpinnedStateUploadMember {
+    String leafPath;
+    int pinError = 0;
+  };
+  bytell_hash_map<uint128_t, UnpinnedStateUploadMember> unpinnedStateUploadMembers;
+  uint64_t unpinnedStateUploadRetryGeneration = 0;
+  uint64_t unpinnedStateUploadRetryMs = 0;
+  uint64_t unpinnedStateUploadRetryInitialMs = 250;
+  uint64_t unpinnedStateUploadRetryMaximumMs = 10'000;
+
+  void armUnpinnedStateUploadRetry(void)
+  {
+    unpinnedStateUploadRetryMs = unpinnedStateUploadRetryMs == 0
+        ? unpinnedStateUploadRetryInitialMs
+        : std::min<uint64_t>(unpinnedStateUploadRetryMs * 2, unpinnedStateUploadRetryMaximumMs);
+    TimeoutPacket *retry = new TimeoutPacket();
+    retry->identifier = ++unpinnedStateUploadRetryGeneration;
+    retry->flags = uint64_t(NeuronTimeoutFlags::unpinnedStateUploadMemberRetry);
+    retry->originator = this;
+    retry->setTimeoutMs(unpinnedStateUploadRetryMs);
+    Ring::queueTimeout(retry);
+  }
+
+  void holdUnpinnedStateUploadMember(uint128_t containerUUID, const String& leafPath, int pinError)
+  {
+    const bool first = unpinnedStateUploadMembers.empty();
+    UnpinnedStateUploadMember& held = unpinnedStateUploadMembers[containerUUID];
+    held.leafPath = leafPath;
+    held.pinError = pinError;
+    std::fprintf(stderr,
+                 "neuron stateUpload held unpinned retained member uuid=%llu errno=%d(%s); retrying its pin\n",
+                 (unsigned long long)containerUUID, pinError, strerror(pinError));
+    if (first)
+    {
+      unpinnedStateUploadRetryMs = 0;
+      armUnpinnedStateUploadRetry();
+    }
+  }
+
+  // Forget the held members; a new authoritative upload re-evaluates them.
+  void clearUnpinnedStateUploadMembers(void)
+  {
+    unpinnedStateUploadMembers.clear();
+    unpinnedStateUploadRetryGeneration += 1; // retires an armed retry
+    unpinnedStateUploadRetryMs = 0;
+  }
+
+  void retryUnpinnedStateUploadMembers(uint64_t generation)
+  {
+    if (generation != unpinnedStateUploadRetryGeneration || unpinnedStateUploadMembers.empty()) return;
+    bool pinnable = false;
+    for (auto& [uuid, held] : unpinnedStateUploadMembers)
+    {
+      const int cgroup = Filesystem::openDirectoryAt(-1, held.leafPath);
+      const int lookupError = cgroup < 0 ? errno : 0;
+      pid_t pid = -1;
+      int pidfd = -1;
+      int pinError = 0;
+      const bool known = pinStateUploadProcess(cgroup, lookupError, pid, pidfd, &pinError);
+      if (pidfd >= 0) ::close(pidfd);
+      if (cgroup >= 0) ::close(cgroup);
+      // Pinned, or its state changed (exited, or the leaf went away):
+      // either way only an authoritative upload may decide it now.
+      if (known || pinError == 0) pinnable = true;
+      else held.pinError = pinError;
+    }
+    if (!pinnable)
+    {
+      armUnpinnedStateUploadRetry();
+      return;
+    }
+    std::fprintf(stderr, "neuron held retained member can be pinned again; requesting a fresh state upload\n");
+    clearUnpinnedStateUploadMembers();
+    // The reply is withheld while the member was unaccounted for; the
+    // ordinary reconnect obtains the authoritative upload that adopts it.
+    rejectStateUpload();
   }
 
   // Owns the pinned pidfd until adoption takes it.
@@ -10594,6 +10685,7 @@ public:
           withheldInventoryStream = nullptr;
           stateUploadRestoreReplyPending = false;
           stateUploadPlansAdmitted = false;
+          clearUnpinnedStateUploadMembers();
           retireCompletedStateUploadRestores();
           // fragment(4, 1) containerPlan{4}...
           struct local_container_subnet6 uploadedFragment = {};
@@ -10782,8 +10874,21 @@ public:
             // The pidfd pins the exact member read here: a PID reused after
             // the member exited is never adopted, signalled or waited on.
             StateUploadPinnedPidfd observedPID;
-            const bool known = pinStateUploadProcess(container->cgroup, cgroupLookupErrno, restoredPID, observedPID.fd);
+            int pinError = 0;
+            const bool known = pinStateUploadProcess(container->cgroup, cgroupLookupErrno, restoredPID, observedPID.fd, &pinError);
             const bool processPresent = restoredPID > 0;
+            if (!known && pinError != 0)
+            {
+              // Only this member is held; the rest of the upload proceeds.
+              const uint128_t heldUUID = container->plan.uuid;
+              holdUnpinnedStateUploadMember(heldUUID, path, pinError);
+              if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
+              delete container;
+              String report;
+              report.snprintf<"retained process could not be pinned: {}"_ctv>(String(strerror(pinError)));
+              reportContainerFailed(heldUUID, Time::now<TimeResolution::ms>(), prodigyContainerRecoveryHeldSignal, report, false);
+              continue;
+            }
             if (!known)
             {
               stateUploadRejection = "restore-cgroup-read";
@@ -13267,6 +13372,12 @@ public:
       case NeuronTimeoutFlags::brainControlHandshakeDeadline:
         {
           expirePendingBrainControl(uint64_t(packet->identifier));
+          delete packet;
+          break;
+        }
+      case NeuronTimeoutFlags::unpinnedStateUploadMemberRetry:
+        {
+          retryUnpinnedStateUploadMembers(uint64_t(packet->identifier));
           delete packet;
           break;
         }
