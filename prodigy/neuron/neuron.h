@@ -320,9 +320,15 @@ protected:
     // Failed restore attempts under the admitting upload. A candidate that
     // has failed once no longer holds this upload's reply.
     uint32_t restoreFailures = 0;
-    // When failures specific to this container began (0: none, or the
-    // latest failure was host-wide). Only these can end its process.
+    // When failures specific to this container began (0: none). Kept across
+    // interleaved host-wide failures; only a restore or a new authoritative
+    // upload clears it. Only these failures can end its process.
     int64_t containerSpecificFailureSinceMs = 0;
+    bool lastFailureContainerSpecific = false;
+    // When the current run of host-wide failures began (0: none), and
+    // whether the Brain has been told this run outlasted its bound.
+    int64_t hostWideFailureSinceMs = 0;
+    bool hostWideFailureReported = false;
     bool awaitingAuthoritativeRetry = false;
     std::unique_ptr<CoroutineGenerator<uint8_t>> runner;
 
@@ -10004,17 +10010,19 @@ protected:
       // Keep the wrapper and pending-launch fence until matching authoritative
       // state can retry the restore.
       operation->restoreFailures += 1;
-      // A failure of host-wide state (udev, the MTU source, BPF programs,
-      // descriptors or memory), or one that every failing candidate shares,
-      // says nothing against this container: keep it retained and retrying.
+      // The failing step decides: one on this container's own objects (its
+      // namespace, interfaces, addresses or kernel configuration) is
+      // specific to it however many candidates fail; one on shared host
+      // state (udev, the MTU source, BPF programs) or on exhausted
+      // descriptors or memory is host-wide and says nothing against it.
       // Only a failure specific to this container, persisting well past a
       // transient, may end its process.
       const int64_t failedAtMs = Time::now<TimeResolution::ms>();
-      const bool containerSpecific = container != nullptr && container->networkRestoreFailureContainerSpecific &&
-                                     anotherStateUploadCandidateFailing(containerUUID) == false;
+      const bool containerSpecific = container != nullptr && container->networkRestoreFailureContainerSpecific;
+      operation->lastFailureContainerSpecific = containerSpecific;
       if (containerSpecific == false)
       {
-        operation->containerSpecificFailureSinceMs = 0;
+        if (operation->hostWideFailureSinceMs == 0) operation->hostWideFailureSinceMs = failedAtMs;
         if (lastHostWideRestoreFailureLogMs == 0 ||
             failedAtMs - lastHostWideRestoreFailureLogMs >= int64_t(hostWideRestoreFailureLogIntervalMs))
         {
@@ -10024,14 +10032,27 @@ protected:
                        failure.c_str());
           std::fflush(stderr);
         }
+        // A host-wide condition past its bound is not left silent: the
+        // Brain holds the member out of service (never killing or
+        // replacing it) and tells the operator, while the restore retries.
+        if (operation->hostWideFailureReported == false &&
+            failedAtMs - operation->hostWideFailureSinceMs >= int64_t(stateUploadRestoreHostWideReportMs))
+        {
+          operation->hostWideFailureReported = true;
+          String report;
+          report.snprintf<"recovery stalled: retained network restore failing host-wide: {}"_ctv>(failure);
+          reportContainerFailed(containerUUID, failedAtMs, prodigyContainerRecoveryHeldSignal, report, false);
+        }
       }
-      else if (operation->containerSpecificFailureSinceMs == 0)
+      else
       {
-        operation->containerSpecificFailureSinceMs = failedAtMs;
+        operation->hostWideFailureSinceMs = 0;
+        operation->hostWideFailureReported = false;
+        if (operation->containerSpecificFailureSinceMs == 0) operation->containerSpecificFailureSinceMs = failedAtMs;
       }
       // Retries repeat the same failure: report the first one only. The
       // runner reports once more if it stops retrying.
-      if (operation->restoreFailures == 1 && containerSpecific)
+      if (containerSpecific && operation->containerSpecificFailureSinceMs == failedAtMs)
       {
         String retainedIdentity;
         retainedIdentity.snprintf<"{itoh}"_ctv>(containerUUID);
@@ -10167,22 +10188,15 @@ protected:
   uint64_t stateUploadRestoreContainerFailureMs = 300'000;
   int64_t lastHostWideRestoreFailureLogMs = 0;
   uint64_t hostWideRestoreFailureLogIntervalMs = 300'000;
+  // How long a host-wide failure may persist before the Brain is told.
+  uint64_t stateUploadRestoreHostWideReportMs = 300'000;
 
   bool stateUploadRestoreFailureIsTerminal(const StateUploadRestoreOperation& operation) const
   {
-    return operation.containerSpecificFailureSinceMs != 0 &&
+    return operation.lastFailureContainerSpecific && operation.containerSpecificFailureSinceMs != 0 &&
            operation.restoreFailures > stateUploadRestoreRetryLimit &&
            Time::now<TimeResolution::ms>() - operation.containerSpecificFailureSinceMs >=
                int64_t(stateUploadRestoreContainerFailureMs);
-  }
-
-  // Another retained candidate's restore is failing too: a shared cause.
-  bool anotherStateUploadCandidateFailing(uint128_t containerUUID) const
-  {
-    for (const auto& [uuid, operation] : pendingStateUploadRestores)
-      if (uuid != containerUUID && operation != nullptr && operation->container != nullptr &&
-          operation->networkRestoreFailed && operation->restoreFailures > 0) return true;
-    return false;
   }
 
   // A candidate whose restore keeps failing for a reason specific to it,
@@ -10281,6 +10295,9 @@ protected:
     operation.settled = false;
     operation.restoreFailures = 0;
     operation.containerSpecificFailureSinceMs = 0;
+    operation.lastFailureContainerSpecific = false;
+    operation.hostWideFailureSinceMs = 0;
+    operation.hostWideFailureReported = false;
     operation.awaitingAuthoritativeRetry = false;
     stateUploadRestoreRemaining += 1;
     operation.runner = std::make_unique<CoroutineGenerator<uint8_t>>(
