@@ -19,6 +19,7 @@
 #include <ebpf/program.h>
 #include <networking/netlink.h>
 #include <prodigy/neuron/neuron.h>
+#include <prodigy/dev/tests/container_store_test_root.h>
 #include <switchboard/runtime.bpf.attach.h>
 #include <switchboard/runtime.bpf.successor.h>
 
@@ -447,6 +448,13 @@ int main(void)
   if (!isolatedAppleGuest())
   {
     std::fprintf(stderr, "FAIL: run prodigy_runtime_bpf_attach_unit.sh in the verified Apple guest\n");
+    return 1;
+  }
+  // It links the Neuron: move the container store roots off the guest's
+  // /containers before anything can reach them.
+  if (ContainerStoreTestRoot::install() == false)
+  {
+    std::printf("FAIL: container store test root\n");
     return 1;
   }
   if (std::system("set -e; ip link set lo up; ip link add rb0 type veth peer name rb1; ip link set rb0 up; ip link set rb1 up; "
