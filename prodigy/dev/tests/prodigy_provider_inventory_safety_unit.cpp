@@ -155,22 +155,26 @@ public:
   }
 };
 
-class CountingProgressSink final : public BrainIaaSMachineProvisioningProgressSink {
+// Behaves like the Brain's addMachines sink: with incremental bootstrap on,
+// it journals each machine it is offered and takes ownership; with it off,
+// it ignores the offer and the machine stays the provider's to roll back.
+class BrainLikeProgressSink final : public BrainIaaSMachineProvisioningProgressSink {
 public:
 
+  bool incremental = false;
   Vector<String> provisioned = {};
-  // Whether this sink journals what it is offered (takes ownership).
-  bool adopts = false;
+  Vector<String> journaled = {};
 
   void reportMachineProvisioned(const Machine& machine) override
   {
     provisioned.push_back(machine.cloudID);
+    if (incremental) journaled.push_back(machine.cloudID);
   }
 
   bool adoptProvisionedMachine(const Machine& machine) override
   {
     reportMachineProvisioned(machine);
-    return adopts;
+    return incremental;
   }
 
   void reportMachineProvisioningProgress(const Vector<MachineProvisioningProgress>&) override
@@ -1153,7 +1157,7 @@ static void testSSHReadiness(TestSuite& suite)
     provider.getMachines(&stack, "us-east-1"_ctv, machines, failure);
     scriptAwsLaunchPreamble(provider);
 
-    CountingProgressSink sink = {};
+    BrainLikeProgressSink sink = {};
     BrainIaaSProvisioningCall call{0x1234, 7, 0, &sink};
     call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
       const String token = attempts.front().requestIdentity;
@@ -1239,8 +1243,8 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     provider.getMachines(&stack, "us-east-1"_ctv, machines, failure);
     scriptAwsLaunchPreamble(provider);
 
-    CountingProgressSink sink = {};
-    sink.adopts = adopts;
+    BrainLikeProgressSink sink = {};
+    sink.incremental = adopts;
     BrainIaaSProvisioningCall call{0x1234, 7, 0, &sink};
     call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
       const String token = attempts.front().requestIdentity;
@@ -1281,6 +1285,7 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     for (const String& body : provider.bodies)
       if (stringContains(body, "Action=TerminateInstances") && stringContains(body, "=i-a")) terminatedReported = true;
     suite.expect(sink.provisioned.size() == 1 && sink.provisioned[0] == "i-a"_ctv &&
+                     sink.journaled.size() == (adopts ? 1u : 0u) &&
                      provider.count("TerminateInstances") == 1 && terminatedReported == !adopts,
                  adopts ? "aws_rollback_keeps_machine_the_caller_adopted"
                         : "aws_rollback_terminates_machine_reported_but_not_adopted");
@@ -1308,8 +1313,8 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     CoroutineStack stack = {};
     bytell_hash_set<Machine *> machines = {};
     String failure = {};
-    CountingProgressSink sink = {};
-    sink.adopts = adopts;
+    BrainLikeProgressSink sink = {};
+    sink.incremental = adopts;
     call.progress.configureSink(&sink);
     uint32_t creates = 0;
     Vector<String> deleted = {};
@@ -1347,7 +1352,7 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
                      sink.provisioned.size() == 1 && sink.provisioned[0] == "bm-1"_ctv,
                  "vultr_rollback_fixture_reports_first_machine");
-    suite.expect(deletedReported == !adopts && deletedFailed,
+    suite.expect(deletedReported == !adopts && deletedFailed && sink.journaled.size() == (adopts ? 1u : 0u),
                  adopts ? "vultr_rollback_keeps_machine_the_caller_adopted"
                         : "vultr_rollback_deletes_machine_reported_but_not_adopted");
     call.progress.configureSink(nullptr);
