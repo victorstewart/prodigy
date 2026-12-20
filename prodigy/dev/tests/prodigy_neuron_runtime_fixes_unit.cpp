@@ -334,7 +334,7 @@ public:
     return false;
   }
   void retryUnpinnedNow(void) { retryUnpinnedStateUploadMembers(unpinnedStateUploadRetryGeneration); }
-  void holdInPlace(uint128_t uuid) { inPlaceHeldStateUploadMembers.insert(uuid); }
+  bool whiteholeWanted(uint8_t fragment) { return whiteholeBindingsByContainer.contains(generateLocalContainerID(fragment)); }
   // Accept arming, counted instead of submitted.
   uint32_t acceptSubmissions = 0;
   void fakeFixedListener(bool on)
@@ -458,9 +458,21 @@ static bool writeRetainedCgroup(const std::string& root, uint128_t uuid, pid_t p
   return bool(std::ifstream(leaf / "cgroup.procs"));
 }
 
-static String retainedBootstrap(uint128_t uuid, uint8_t fragment)
+static String retainedBootstrap(uint128_t uuid, uint8_t fragment, bool withWhitehole = false)
 {
   NeuronContainerBootstrap bootstrap = {};
+  if (withWhitehole)
+  {
+    Whitehole whitehole = {};
+    whitehole.hasAddress = true;
+    whitehole.address.is6 = true;
+    whitehole.address.v6[0] = 0x20;
+    whitehole.address.v6[1] = 0x01;
+    whitehole.address.v6[15] = fragment;
+    whitehole.sourcePort = 4000;
+    whitehole.bindingNonce = 7;
+    bootstrap.plan.whiteholes.push_back(whitehole);
+  }
   bootstrap.plan.uuid = uuid;
   bootstrap.plan.config.applicationID = 0x6201;
   bootstrap.plan.config.versionID = 1;
@@ -1246,10 +1258,11 @@ static void testPinPathExhaustionHoldsTheMember(TestSuite& suite)
   reapSleeper(sleeper);
 }
 
-// A held member (unpinned, or held for in-place recovery) may own a live
-// process whose whitehole bindings nothing else records: recovery is not
-// settled, and retained whiteholes are not swept, while one is held.
-static void testHeldMembersKeepRecoveryOpen(TestSuite& suite)
+// A held member does not keep retained recovery open (a hold may need an
+// operator): recovery settles and the retained whitehole sweep runs, while
+// the whitehole bindings of a held member whose process may be live stay
+// wanted. A later upload that no longer holds it releases them.
+static void testHeldMembersKeepTheirWhiteholes(TestSuite& suite)
 {
   ScopedScratch scratch;
   if (suite.require(scratch.root.empty() == false, "held member scratch created") == false) return;
@@ -1261,7 +1274,8 @@ static void testHeldMembersKeepRecoveryOpen(TestSuite& suite)
   suite.require(writeRetainedCgroup(scratch.root, heldUUID, unpinnable) &&
                     writeRetainedCgroup(scratch.root, adoptedUUID, pinnable),
                 "held member cgroups written");
-  const bool keptOpen = runBoundedChild([&] {
+  uint32_t outcome = 0;
+  const bool ran = runBoundedChild([&] {
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_open, 0, 3),
@@ -1280,35 +1294,27 @@ static void testHeldMembersKeepRecoveryOpen(TestSuite& suite)
       neuron.seed(String(scratch.root.c_str()));
       neuron.restore = true;
       Vector<String> bootstraps = {};
-      bootstraps.push_back(retainedBootstrap(heldUUID, 1));
+      bootstraps.push_back(retainedBootstrap(heldUUID, 1, true));
       bootstraps.push_back(retainedBootstrap(adoptedUUID, 2));
       neuron.receiveUpload(bootstraps);
       const bool published = runRingUntil([&] { return neuron.published(adoptedUUID); }, 2000);
-      ok = published && neuron.unpinnedHeld(heldUUID) && neuron.recoverySettled() == false &&
-           neuron.whiteholeSweepPending();
+      const bool settled = published && neuron.unpinnedHeld(heldUUID) && neuron.recoverySettled() &&
+                           neuron.whiteholeSweepPending() == false;
+      const bool kept = neuron.whiteholeWanted(1);
+      // The next upload no longer carries the held member.
+      Vector<String> later = {};
+      later.push_back(retainedBootstrap(adoptedUUID, 2));
+      neuron.receiveUpload(later);
+      const bool released = neuron.whiteholeWanted(1) == false;
+      ok = settled && kept && released;
       neuron.forgetContainers();
     }
     return ok;
   }, 10000);
-  suite.expect(keptOpen, "an unpinned held member keeps retained recovery open and whiteholes unswept");
+  (void)outcome;
+  suite.expect(ran, "a held member lets recovery settle and sweep, keeps its whiteholes, and a later upload releases them");
   reapSleeper(unpinnable);
   reapSleeper(pinnable);
-
-  createFreshTestRing();
-  {
-    RetainedRestoreNeuron neuron = {};
-    neuron.seed(String(scratch.root.c_str()));
-    neuron.holdInPlace(uint128_t(0x620a'0003u));
-    Vector<String> none = {};
-    neuron.forgetFragment();
-    // The upload clears what an older one held; hold again after it.
-    neuron.receiveUpload(none);
-    const bool settledEmpty = neuron.recoverySettled();
-    neuron.holdInPlace(uint128_t(0x620a'0003u));
-    suite.expect(settledEmpty && neuron.recoverySettled() == false,
-                 "a member held for in-place recovery keeps retained recovery open");
-  }
-  Ring::shutdownForExec();
 }
 
 // Whitehole maps retained from a previous Neuron are swept of keys nobody
@@ -1631,7 +1637,7 @@ int main()
   testAdoptionPinsOnlyALiveMember(suite);
   testUnpinnableMemberIsHeldAlone(suite);
   testPinPathExhaustionHoldsTheMember(suite);
-  testHeldMembersKeepRecoveryOpen(suite);
+  testHeldMembersKeepTheirWhiteholes(suite);
   testHandshakingBrainControlIsNotEvicted(suite);
   testKnownBrainSourcesKeepTheirSlots(suite);
   testOneBrainAcceptArmed(suite);
