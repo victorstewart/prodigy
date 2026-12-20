@@ -18392,8 +18392,8 @@ public:
   // memory come from the grant of the newest version that serves (running,
   // or decommissioning behind a rollout), never from a failed version whose
   // request may be what could not be placed, and only where the plan still
-  // names that version's own request: a value the operator changed, lower
-  // included, is a deliberate choice and stands (cores go down through the
+  // names that version's own recorded request (or it recorded none): a value
+  // the operator changed, lower included, is a deliberate choice and stands (cores go down through the
   // version change, memory in place). Storage never shrinks: it is raised to
   // the largest any version holding members has, and `note` says so.
   void inheritStatefulVerticalGrowth(DeploymentPlan& plan, String *note = nullptr) const
@@ -18422,14 +18422,16 @@ public:
     if (serving != nullptr)
     {
       const ApplicationConfig& grant = serving->plan.config;
+      // A version admitted before requests were recorded gives no way to
+      // tell a deliberate cut from an unchanged plan: never go below its
+      // grant.
       const VerticalScalingFloor& asked = serving->plan.verticalFloor;
-      if (asked.recorded())
-      {
-        if (applicationUsesSharedCPUs(grant) == applicationUsesSharedCPUs(plan.config) &&
-            requestedCores == asked.nLogicalCores && grant.nLogicalCores > requestedCores)
-          applicationApplyCPUCoreTarget(plan.config, grant.nLogicalCores);
-        if (requestedMemoryMB == asked.memoryMB && grant.memoryMB > requestedMemoryMB) plan.config.memoryMB = grant.memoryMB;
-      }
+      const bool keepsCores = !asked.recorded() || requestedCores == asked.nLogicalCores;
+      const bool keepsMemory = !asked.recorded() || requestedMemoryMB == asked.memoryMB;
+      if (applicationUsesSharedCPUs(grant) == applicationUsesSharedCPUs(plan.config) &&
+          keepsCores && grant.nLogicalCores > requestedCores)
+        applicationApplyCPUCoreTarget(plan.config, grant.nLogicalCores);
+      if (keepsMemory && grant.memoryMB > requestedMemoryMB) plan.config.memoryMB = grant.memoryMB;
       heldStorageMB = std::max(heldStorageMB, grant.storageMB);
     }
     plan.config.storageMB = std::max(plan.config.storageMB, heldStorageMB);

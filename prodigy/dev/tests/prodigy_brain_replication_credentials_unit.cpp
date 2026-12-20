@@ -4214,6 +4214,26 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
                      contains(note, "storageMB is raised") && !contains(note, "starts from"),
                  "stateful_successor_keeps_a_deliberate_cut_and_raises_only_storage");
 
+    // A serving version admitted before requests were recorded: the plan's
+    // values may be the ones it was first admitted with, so cores and memory
+    // never go below its grant.
+    {
+      ApplicationDeployment older = {};
+      older.plan = live.plan;
+      older.plan.verticalFloor = {};
+      older.state = DeploymentState::running;
+      brain.deploymentsByApp.insert_or_assign(uint16_t(62'025), &older);
+      DeploymentPlan unrecorded = {};
+      seedStatefulDeployRequestPlan(unrecorded, 62'025);
+      unrecorded.config.versionID = 5;
+      brain.inheritStatefulVerticalGrowth(unrecorded, &note);
+      suite.expect(unrecorded.config.memoryMB == older.plan.config.memoryMB &&
+                       unrecorded.config.nLogicalCores == older.plan.config.nLogicalCores &&
+                       contains(note, "starts from what the store grew to"),
+                   "stateful_successor_of_a_version_without_a_recorded_request_keeps_the_grant");
+      brain.deploymentsByApp.insert_or_assign(uint16_t(62'025), &live);
+    }
+
     // A failed head asked for more than could be placed: the corrected plan
     // starts from the serving version's grant, not from the failed request.
     ApplicationDeployment failedHead = {};
