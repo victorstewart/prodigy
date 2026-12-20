@@ -216,6 +216,28 @@ public:
 
   Vector<uint32_t> waitsBeforeSweep = {};
 
+  // The read from the last running Brain, after every other Brain stopped.
+  bool failFinalStateRead = false;
+  Vector<String> finalStateReadSSHAddresses = {};
+  ListMachinePurchases purchasesToReport = {};
+  bool hasFinalTopology = false;
+  ClusterTopology finalTopology = {};
+
+  bool readLiveClusterStateFromMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, ClusterTopology& topology, ListMachinePurchases& purchases, String *failure = nullptr) override
+  {
+    fullOrder.push_back("read"_ctv);
+    finalStateReadSSHAddresses.push_back(machine.ssh.address);
+    if (failFinalStateRead)
+    {
+      if (failure) failure->assign("brain no longer master"_ctv);
+      return false;
+    }
+    topology = hasFinalTopology ? finalTopology : (hasLiveTopology ? liveTopology : cluster.topology);
+    purchases = purchasesToReport;
+    if (failure) failure->clear();
+    return true;
+  }
+
   void waitBeforeNextSweep(uint32_t milliseconds) override
   {
     waitsBeforeSweep.push_back(milliseconds);
@@ -1319,38 +1341,112 @@ int main(void)
                      summary.lastSweepDestroyed == 1 && stringContains(failure, "still being bought"),
                  "remove_cluster_reports_a_cluster_that_keeps_buying");
 
-    // A mixed cluster stops Prodigy on every Brain, adopted or created,
-    // before wiping or destroying anything.  Its adopted machine may carry
-    // the cluster tag, which an AWS sweep cannot exclude, so it is not
-    // swept, and the result says so.
+    // A mixed cluster whose adopted machine may carry the cluster tag cannot
+    // be swept.  It is removed only when the last Brain, read after every
+    // other Brain stopped, shows every machine and no purchase in flight;
+    // only then is it stopped too, and only then is anything wiped or
+    // destroyed.
     MothershipProdigyCluster mixed = cluster;
     mixed.machines.push_back(makeAdoptedMachine("10.0.2.10"_ctv, true));
     FakeRemoveHooks adopted = {};
     adopted.sweepAlwaysFinds = 1;
     summary = {};
     const bool mixedOk = mothershipRemoveClusterRuntime(mixed, adopted, summary, &failure);
-    suite.expect(mixedOk && equalStrings(adopted.fullOrder, {"stop", "stop", "wipe", "destroy"}) &&
-                     equalStrings(adopted.stoppedSSHAddresses, {"10.0.2.10", "i-brain"}) && summary.stoppedBrainMachines == 2,
-                 "remove_mixed_cluster_stops_every_brain_before_any_wipe_or_destroy");
+    suite.expect(mixedOk && equalStrings(adopted.fullOrder, {"stop", "read", "stop", "wipe", "destroy"}) &&
+                     equalStrings(adopted.stoppedSSHAddresses, {"10.0.2.10", "i-brain"}) &&
+                     equalStrings(adopted.finalStateReadSSHAddresses, {"i-brain"}) && summary.stoppedBrainMachines == 2,
+                 "remove_mixed_cluster_reads_the_last_brain_after_every_other_brain_stopped");
     suite.expect(adopted.destroyCreatedCalls == 1 && adopted.sweepRequestedByCall.size() == 1 && adopted.sweepRequestedByCall[0] == false &&
-                     summary.sweepUnavailable && summary.convergedBySweep == false,
+                     summary.sweepUnavailable && summary.provenByFinalRead && summary.convergedBySweep == false,
                  "remove_mixed_cluster_whose_adopted_machine_keeps_its_tag_is_never_swept");
 
+    // The last Brain's topology names a machine bought after the first read;
+    // it is destroyed too.
+    FakeRemoveHooks lateBuy = {};
+    lateBuy.hasFinalTopology = true;
+    lateBuy.finalTopology = mixed.topology;
+    ClusterMachine bought = makeTopologyMachine("i-late"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    bought.isBrain = false;
+    summary = {};
+    lateBuy.finalTopology.machines.push_back(bought);
+    suite.expect(mothershipRemoveClusterRuntime(mixed, lateBuy, summary, &failure) &&
+                     equalStrings(lateBuy.destroyedCreatedCloudIDs, {"i-brain", "i-late"}),
+                 "remove_mixed_cluster_destroys_what_the_last_brain_holds");
+
+    // An unsweepable cluster whose last Brain cannot be read fails, keeping
+    // its registry entry, before anything is wiped or destroyed, and names
+    // what it knows.
+    FakeRemoveHooks unread = {};
+    unread.failFinalStateRead = true;
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(mixed, unread, summary, &failure) == false &&
+                     equalStrings(unread.fullOrder, {"stop", "read"}) && unread.destroyCreatedCalls == 0 &&
+                     stringContains(failure, "cannot prove") && stringContains(failure, "i-brain") &&
+                     stringContains(failure, "brain no longer master"),
+                 "remove_unsweepable_cluster_fails_when_the_last_brain_cannot_be_read");
+
+    // A purchase still in the last Brain's journal is a machine nobody can
+    // name yet: removal fails.
+    FakeRemoveHooks buying = {};
+    ListMachinePurchases::Row pendingRow = {};
+    pendingRow.operationID = 7;
+    pendingRow.count = 1;
+    pendingRow.reason = ListMachinePurchases::pending;
+    buying.purchasesToReport.rows.push_back(pendingRow);
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(mixed, buying, summary, &failure) == false &&
+                     buying.stopAdoptedCalls == 0 && buying.destroyCreatedCalls == 0 && stringContains(failure, "purchase"),
+                 "remove_unsweepable_cluster_fails_while_the_last_brain_holds_a_purchase");
+
     // An adopted Brain that cannot be confirmed stopped fails removal
-    // before anything is wiped or destroyed; a created one is destroyed.
+    // before anything is wiped or destroyed.
     FakeRemoveHooks unreachableAdopted = {};
     unreachableAdopted.unreachableSSHAddresses.push_back("10.0.2.10"_ctv);
     summary = {};
     suite.expect(mothershipRemoveClusterRuntime(mixed, unreachableAdopted, summary, &failure) == false &&
                      equalStrings(unreachableAdopted.fullOrder, {"stop"}) && stringContains(failure, "cannot confirm Prodigy stopped"),
                  "remove_cluster_fails_before_teardown_when_an_adopted_brain_keeps_running");
+
+    // A created Brain that cannot be confirmed stopped is destroyed at once,
+    // before any wipe, and in a swept cluster removal goes on.
     FakeRemoveHooks unreachableCreated = {};
     unreachableCreated.unreachableSSHAddresses.push_back("i-brain"_ctv);
     summary = {};
     suite.expect(mothershipRemoveClusterRuntime(cluster, unreachableCreated, summary, &failure) &&
-                     summary.unconfirmedBrainStops == 1 && unreachableCreated.namedMachinesByCall.size() > 0 &&
+                     summary.unconfirmedBrainStops == 1 && unreachableCreated.fullOrder.size() > 1 &&
+                     unreachableCreated.fullOrder[1] == "destroy"_ctv && unreachableCreated.sweepRequestedByCall[0] == false &&
                      unreachableCreated.namedMachinesByCall[0] == 1,
-                 "remove_cluster_destroys_a_created_brain_it_cannot_reach");
+                 "remove_cluster_destroys_a_created_brain_it_cannot_reach_at_once");
+
+    // In a cluster that cannot be swept the same Brain proves nothing about
+    // what it bought: it is destroyed at once, and removal fails.
+    MothershipProdigyCluster mixedTwoCreated = mixed;
+    ClusterMachine secondBrain = makeTopologyMachine("i-brain-2"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    secondBrain.cloud.cloudID = "i-brain-2"_ctv;
+    mixedTwoCreated.topology.machines.push_back(secondBrain);
+    FakeRemoveHooks unconfirmedMixed = {};
+    unconfirmedMixed.unreachableSSHAddresses.push_back("i-brain"_ctv);
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(mixedTwoCreated, unconfirmedMixed, summary, &failure) == false &&
+                     equalStrings(unconfirmedMixed.fullOrder, {"stop", "stop", "destroy", "read"}) &&
+                     equalStrings(unconfirmedMixed.destroyedCreatedCloudIDs, {"i-brain"}) && unconfirmedMixed.stopAdoptedCalls == 0 &&
+                     stringContains(failure, "cannot prove") && stringContains(failure, "i-brain-2"),
+                 "remove_unsweepable_cluster_fails_after_destroying_an_unconfirmed_created_brain");
+
+    // A created Brain with no cloud ID that cannot be stopped can be neither
+    // stopped nor destroyed: removal fails.
+    MothershipProdigyCluster mixedNoID = mixed;
+    ClusterMachine unnamed = makeTopologyMachine("10.0.9.9"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    unnamed.cloud.cloudID.clear();
+    mixedNoID.topology.machines.clear();
+    mixedNoID.topology.machines.push_back(unnamed);
+    for (const ClusterMachine& machine : mixed.topology.machines) mixedNoID.topology.machines.push_back(machine);
+    FakeRemoveHooks noID = {};
+    noID.unreachableSSHAddresses.push_back("10.0.9.9"_ctv);
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(mixedNoID, noID, summary, &failure) == false && noID.stopAdoptedCalls == 0 &&
+                     stringContains(failure, "no cloud ID"),
+                 "remove_cluster_fails_on_an_unstopped_created_brain_without_a_cloud_id");
 
     // A Vultr mixed cluster whose adopted VMs had the cluster tag cleared is
     // swept, and one that keeps buying fails removal.
