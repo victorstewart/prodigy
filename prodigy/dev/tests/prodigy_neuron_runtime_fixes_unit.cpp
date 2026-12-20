@@ -188,6 +188,8 @@ public:
   Container::NetworkRestoreStep failStep = Container::NetworkRestoreStep::kernelConfiguration;
   bool interleave = false;
   Container::NetworkRestoreStep hostWideStep = Container::NetworkRestoreStep::udev;
+  // Members the in-place staging decision holds.
+  Vector<uint128_t> inPlaceHolds = {};
   uint32_t restoreAttempts = 0;
   Vector<uint128_t> waitidQueued = {};
 
@@ -415,6 +417,20 @@ protected:
     Neuron::reportContainerFailed(containerUUID, failureTimeMs, terminalSignal, crashReport, restart);
   }
 
+  ContainerManager::InPlaceRecovery resolveStateUploadInPlaceStaging(
+      const ContainerPlan& plan, bool processPresent, const std::function<bool(int)>& verifyProcessRoot, String& reason) override
+  {
+    for (uint128_t held : inPlaceHolds)
+    {
+      if (held == plan.uuid)
+      {
+        reason.assign("test hold"_ctv);
+        return ContainerManager::InPlaceRecovery::hold;
+      }
+    }
+    return Neuron::resolveStateUploadInPlaceStaging(plan, processPresent, verifyProcessRoot, reason);
+  }
+
   void submitBrainAccept(void) override
   {
     if (brainListener.fslot == 0 && brainListener.isFixedFile) acceptSubmissions += 1;
@@ -467,6 +483,20 @@ static bool writeRetainedCgroup(const std::string& root, uint128_t uuid, pid_t p
   if (error) return false;
   std::ofstream(leaf.parent_path() / "cgroup.events") << "populated 1\nfrozen 0\n";
   std::ofstream(leaf / "cgroup.procs") << pid << "\n";
+  return bool(std::ifstream(leaf / "cgroup.procs"));
+}
+
+// A retained leaf whose process is gone: an empty cgroup.procs.
+static bool writeEmptyRetainedCgroup(const std::string& root, uint128_t uuid)
+{
+  String name = {};
+  name.assignItoa(uuid);
+  const auto leaf = std::filesystem::path(root) / (std::string(name.c_str()) + ".slice") / "leaf";
+  std::error_code error = {};
+  std::filesystem::create_directories(leaf, error);
+  if (error) return false;
+  std::ofstream(leaf.parent_path() / "cgroup.events") << "populated 0\nfrozen 0\n";
+  std::ofstream(leaf / "cgroup.procs");
   return bool(std::ifstream(leaf / "cgroup.procs"));
 }
 
@@ -1072,6 +1102,44 @@ static void testInterleavedRestoreFailures(TestSuite& suite)
     reapSleeper(child);
     Ring::shutdownForExec();
   }
+}
+
+// A member held for in-place recovery keeps its whitehole bindings while
+// its process is present and keeps nothing without one; recovery settles,
+// and a later upload that no longer holds it releases them.
+static void testInPlaceHeldMemberWhiteholes(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "in-place hold scratch created") == false) return;
+  const pid_t live = forkSleeper();
+  if (suite.require(live > 0, "in-place hold process forked") == false) return;
+  const uint128_t liveUUID = uint128_t(0x620d'0001u);
+  const uint128_t goneUUID = uint128_t(0x620d'0002u);
+  suite.require(writeRetainedCgroup(scratch.root, liveUUID, live) && writeEmptyRetainedCgroup(scratch.root, goneUUID),
+                "in-place hold cgroups written");
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.inPlaceHolds.push_back(liveUUID);
+    neuron.inPlaceHolds.push_back(goneUUID);
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrap(liveUUID, 1, true));
+    bootstraps.push_back(retainedBootstrap(goneUUID, 3, true));
+    neuron.receiveUpload(bootstraps);
+    suite.expect(neuron.commandsRejected() == false && neuron.published(liveUUID) == false &&
+                     neuron.candidateRetained(liveUUID) == false && neuron.recoverySettled() &&
+                     neuron.whiteholeSweepPending() == false,
+                 "in-place held members let recovery settle and sweep");
+    suite.expect(neuron.whiteholeWanted(1), "an in-place held member with its process present keeps its whiteholes");
+    suite.expect(neuron.whiteholeWanted(3) == false, "an in-place held member without a process keeps none");
+    Vector<String> later = {};
+    neuron.receiveUpload(later);
+    suite.expect(neuron.whiteholeWanted(1) == false, "a later upload that no longer holds it releases its whiteholes");
+    neuron.forgetContainers();
+  }
+  reapSleeper(live);
+  Ring::shutdownForExec();
 }
 
 static void testUnrestoredCandidateOutcomeByFailureScope(TestSuite& suite)
@@ -1778,6 +1846,7 @@ int main()
   testUnrestoredCandidateOutcomeByFailureScope(suite);
   testIsolatedContainerFailuresDoNotEnd(suite);
   testInterleavedRestoreFailures(suite);
+  testInPlaceHeldMemberWhiteholes(suite);
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
   testUnpinnableMemberIsHeldAlone(suite);

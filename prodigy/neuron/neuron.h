@@ -1668,6 +1668,16 @@ protected:
     return stateUploadPlansAdmitted && !stateUploadRestoresPending() && !retainedStateUploadCandidatesPending();
   }
 
+  // Decides an upload member's in-place staging (see
+  // ContainerManager::resolveContainerInPlaceStaging). Virtual only so a
+  // unit test can hold a member without staging a real in-place root.
+  virtual ContainerManager::InPlaceRecovery resolveStateUploadInPlaceStaging(
+      const ContainerPlan& plan, bool processPresent, const std::function<bool(int)>& verifyProcessRoot, String& reason)
+  {
+    return ContainerManager::resolveContainerInPlaceStaging(plan.uuid, plan.config.deploymentID(), processPresent,
+                                                            verifyProcessRoot, reason);
+  }
+
   // A held member whose process may be live keeps its whitehole bindings.
   void keepHeldMemberWhiteholes(const ContainerPlan& plan)
   {
@@ -11117,8 +11127,8 @@ public:
               break;
             }
             String heldReason;
-            if (ContainerManager::resolveContainerInPlaceStaging(
-                    container->plan.uuid, container->plan.config.deploymentID(), processPresent,
+            if (resolveStateUploadInPlaceStaging(
+                    container->plan, processPresent,
                     [&](int liveArtifactFD) {
                       ProdigyBundleArtifactFD root;
                       root = ::openat(liveArtifactFD, "rootfs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
