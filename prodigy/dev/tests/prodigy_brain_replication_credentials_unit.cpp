@@ -4149,6 +4149,7 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
     ApplicationDeployment live = {};
     seedStatefulDeployRequestPlan(live.plan, 62'024);
     live.plan.config.storageMB = 1024;
+    live.state = DeploymentState::running;
     brain.deploymentsByApp.insert_or_assign(uint16_t(62'024), &live);
     DeploymentPlan smaller = {};
     seedStatefulDeployRequestPlan(smaller, 62'024);
@@ -4168,12 +4169,17 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
     brain.deploymentsByApp.erase(uint16_t(62'024));
   }
 
-  // The successor takes every resource the live deployment grew to, keeps
-  // any value its own plan raises further, and records its own request as
-  // the vertical floor.
+  // The successor takes every resource the serving deployment grew to when
+  // its plan still names that deployment's request, keeps any value its own
+  // plan raises further, and records its own request as the vertical floor.
   {
+    auto contains = [](const String& text, const char *needle) {
+      return std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(needle) != std::string_view::npos;
+    };
     ApplicationDeployment live = {};
     seedStatefulDeployRequestPlan(live.plan, 62'025);
+    live.state = DeploymentState::running;
+    live.plan.verticalFloor.record(live.plan.config);
     DeploymentPlan successor = {};
     seedStatefulDeployRequestPlan(successor, 62'025);
     successor.config.versionID = 2;
@@ -4184,13 +4190,62 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
     const ApplicationConfig requested = successor.config;
     brain.deploymentsByApp.insert_or_assign(uint16_t(62'025), &live);
     successor.verticalFloor.record(successor.config);
-    brain.inheritStatefulVerticalGrowth(successor);
+    String note = {};
+    brain.inheritStatefulVerticalGrowth(successor, &note);
     suite.expect(successor.config.nLogicalCores == live.plan.config.nLogicalCores &&
                      successor.config.memoryMB == live.plan.config.memoryMB &&
                      successor.config.storageMB == requested.storageMB &&
                      successor.verticalFloor.nLogicalCores == requested.nLogicalCores &&
-                     successor.verticalFloor.memoryMB == requested.memoryMB,
+                     successor.verticalFloor.memoryMB == requested.memoryMB &&
+                     contains(note, "starts from what the store grew to") && !contains(note, "storageMB"),
                  "stateful_successor_starts_from_the_grown_resources");
+
+    // A value the operator changed stands, lower than the grant included;
+    // storage still never goes below what the members hold, and says so.
+    DeploymentPlan cut = {};
+    seedStatefulDeployRequestPlan(cut, 62'025);
+    cut.config.versionID = 3;
+    cut.config.memoryMB -= 128;
+    applicationApplyCPUCoreTarget(cut.config, cut.config.nLogicalCores + 1);
+    const ApplicationConfig asked = cut.config;
+    brain.inheritStatefulVerticalGrowth(cut, &note);
+    suite.expect(cut.config.memoryMB == asked.memoryMB && cut.config.nLogicalCores == asked.nLogicalCores &&
+                     cut.config.storageMB == live.plan.config.storageMB &&
+                     contains(note, "storageMB is raised") && !contains(note, "starts from"),
+                 "stateful_successor_keeps_a_deliberate_cut_and_raises_only_storage");
+
+    // A failed head asked for more than could be placed: the corrected plan
+    // starts from the serving version's grant, not from the failed request.
+    ApplicationDeployment failedHead = {};
+    seedStatefulDeployRequestPlan(failedHead.plan, 62'025);
+    failedHead.plan.config.versionID = 2;
+    failedHead.state = DeploymentState::failed;
+    failedHead.plan.config.memoryMB = live.plan.config.memoryMB + 4096;
+    applicationApplyCPUCoreTarget(failedHead.plan.config, live.plan.config.nLogicalCores + 4);
+    failedHead.plan.config.storageMB = live.plan.config.storageMB + 4096;
+    failedHead.previous = &live;
+    live.next = &failedHead;
+    brain.deploymentsByApp.insert_or_assign(uint16_t(62'025), &failedHead);
+    DeploymentPlan corrected = {};
+    seedStatefulDeployRequestPlan(corrected, 62'025);
+    corrected.config.versionID = 4;
+    brain.inheritStatefulVerticalGrowth(corrected);
+    String storageFailure = {};
+    suite.expect(corrected.config.memoryMB == live.plan.config.memoryMB &&
+                     corrected.config.nLogicalCores == live.plan.config.nLogicalCores &&
+                     corrected.config.storageMB == live.plan.config.storageMB &&
+                     brain.statefulSuccessorKeepsStorage(corrected, storageFailure),
+                 "stateful_successor_never_inherits_a_failed_versions_request");
+
+    // Storage below what a version's members hold is refused outright.
+    ContainerView member = {};
+    failedHead.containers.insert(&member);
+    suite.expect(brain.statefulSuccessorKeepsStorage(corrected, storageFailure) == false &&
+                     contains(storageFailure, "stored data never shrinks in place"),
+                 "stateful_successor_below_the_storage_its_members_hold_is_refused");
+    failedHead.containers.clear();
+    live.next = nullptr;
+    failedHead.previous = nullptr;
     brain.deploymentsByApp.erase(uint16_t(62'025));
   }
 

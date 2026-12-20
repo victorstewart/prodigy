@@ -12717,6 +12717,8 @@ public:
   // members the same way (beginFailedVersionTakeover).
   ApplicationDeployment *failedRemnant = nullptr;
   TimeoutPacket failedVersionTakeoverTimer;
+  // What admission raised above the plan's own request, for the operator.
+  String inheritedResourceNote;
   // A durable operator cancellation, not normal roll-forward, owns unlinking
   // this deployment and starting its specifically named successor.
   bool operatorCancellationOwnsTransition = false;

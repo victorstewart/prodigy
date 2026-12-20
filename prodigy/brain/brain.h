@@ -18383,26 +18383,64 @@ public:
   // grown store nor, by changing its core count, lose the in-place update the
   // plan allows. A plan that asks for more keeps its own values. The plan's
   // own request stays the vertical floor (recorded before this is applied).
-  void inheritStatefulVerticalGrowth(DeploymentPlan& plan) const
+  // A stateful successor starts from what its store has grown to. Cores and
+  // memory come from the grant of the newest version that serves (running,
+  // or decommissioning behind a rollout), never from a failed version whose
+  // request may be what could not be placed, and only where the plan still
+  // names that version's own request: a value the operator changed, lower
+  // included, is a deliberate choice and stands (cores go down through the
+  // version change, memory in place). Storage never shrinks: it is raised to
+  // the largest any version holding members has, and `note` says so.
+  void inheritStatefulVerticalGrowth(DeploymentPlan& plan, String *note = nullptr) const
   {
+    if (note) note->clear();
     if (plan.isStateful == false) return;
     auto head = deploymentsByApp.find(plan.config.applicationID);
     if (head == deploymentsByApp.end()) return;
+    auto sameStore = [&](const ApplicationDeployment *version) {
+      return version->plan.isStateful && version->plan.config.applicationID == plan.config.applicationID;
+    };
+    const ApplicationDeployment *serving = nullptr;
+    uint32_t heldStorageMB = 0;
     for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
     {
-      if (!live->plan.isStateful || live->plan.config.applicationID != plan.config.applicationID) continue;
-      const ApplicationConfig& grown = live->plan.config;
-      if (applicationUsesSharedCPUs(grown) == applicationUsesSharedCPUs(plan.config) &&
-          grown.nLogicalCores > plan.config.nLogicalCores)
-        applicationApplyCPUCoreTarget(plan.config, grown.nLogicalCores);
-      plan.config.memoryMB = std::max(plan.config.memoryMB, grown.memoryMB);
-      plan.config.storageMB = std::max(plan.config.storageMB, grown.storageMB);
+      if (!sameStore(live)) continue;
+      if (serving == nullptr && (live->state == DeploymentState::running || live->state == DeploymentState::decommissioning))
+        serving = live;
+      if (live->lifecycleIsUnmaterialized() == false) heldStorageMB = std::max(heldStorageMB, live->plan.config.storageMB);
+      for (const ApplicationDeployment *remnant = live->failedRemnant; remnant != nullptr; remnant = remnant->failedRemnant)
+        if (sameStore(remnant) && remnant->lifecycleIsUnmaterialized() == false)
+          heldStorageMB = std::max(heldStorageMB, remnant->plan.config.storageMB);
     }
+    const uint32_t requestedCores = plan.config.nLogicalCores, requestedMemoryMB = plan.config.memoryMB,
+                   requestedStorageMB = plan.config.storageMB;
+    if (serving != nullptr)
+    {
+      const ApplicationConfig& grant = serving->plan.config;
+      const VerticalScalingFloor& asked = serving->plan.verticalFloor;
+      if (asked.recorded())
+      {
+        if (applicationUsesSharedCPUs(grant) == applicationUsesSharedCPUs(plan.config) &&
+            requestedCores == asked.nLogicalCores && grant.nLogicalCores > requestedCores)
+          applicationApplyCPUCoreTarget(plan.config, grant.nLogicalCores);
+        if (requestedMemoryMB == asked.memoryMB && grant.memoryMB > requestedMemoryMB) plan.config.memoryMB = grant.memoryMB;
+      }
+      heldStorageMB = std::max(heldStorageMB, grant.storageMB);
+    }
+    plan.config.storageMB = std::max(plan.config.storageMB, heldStorageMB);
+    if (note == nullptr) return;
+    if (plan.config.nLogicalCores != requestedCores || plan.config.memoryMB != requestedMemoryMB)
+      note->snprintf<"the plan keeps its previous request, so the new version starts from what the store grew to: {itoa} cores, {itoa} MB memory; "_ctv>(
+          uint64_t(plan.config.nLogicalCores), uint64_t(plan.config.memoryMB));
+    if (plan.config.storageMB != requestedStorageMB)
+      note->snprintf_add<"storageMB is raised from {itoa} to {itoa}: the store's members hold that much and stored data never shrinks in place"_ctv>(
+          uint64_t(requestedStorageMB), uint64_t(plan.config.storageMB));
   }
 
   // A stateful successor inherits its predecessor's data, so it can never
-  // be granted less storage than a live predecessor holds (which includes
-  // any storage a vertical scaler added). A smaller size needs a new store.
+  // be granted less storage than a version whose members hold that data
+  // (which includes any storage a vertical scaler added). A smaller size
+  // needs a new store.
   bool statefulSuccessorKeepsStorage(const DeploymentPlan& plan, String& failure) const
   {
     failure.clear();
@@ -18411,7 +18449,7 @@ public:
     if (head == deploymentsByApp.end()) return true;
     for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
     {
-      if (!live->plan.isStateful || plan.config.storageMB >= live->plan.config.storageMB) continue;
+      if (!live->plan.isStateful || live->lifecycleIsUnmaterialized() || plan.config.storageMB >= live->plan.config.storageMB) continue;
       failure.snprintf<"invalid plan: a stateful successor cannot lower storageMB below its live predecessor's ({itoa} < {itoa}); stored data never shrinks in place"_ctv>(
           uint64_t(plan.config.storageMB), uint64_t(live->plan.config.storageMB));
       return false;
@@ -21841,6 +21879,7 @@ public:
             bindSpinApplicationMothership(deployment, pending->stream);
             Message::construct(pending->stream->wBuffer, MothershipTopic::spinApplication,
                                uint8_t(SpinApplicationResponseCode::okay));
+            reportInheritedResources(deployment);
             (void)flushActiveMothershipSendBuffer(pending->stream, "deployment-committed");
           }
           (void)startDeploymentAfterAuthoritativeReplication(deployment);
@@ -50639,6 +50678,17 @@ public:
     spinApplication(deployment);
   }
 
+  // Tell the operator, after the admission okay, what the new version took
+  // from the store rather than from its plan.
+  void reportInheritedResources(ApplicationDeployment *deployment)
+  {
+    if (deployment == nullptr || deployment->inheritedResourceNote.size() == 0) return;
+    basics_log("stateful successor resources deploymentID=%llu %.*s\n", (unsigned long long)deployment->plan.config.deploymentID(),
+               int(deployment->inheritedResourceNote.size()), reinterpret_cast<const char *>(deployment->inheritedResourceNote.data()));
+    pushSpinApplicationProgressToMothership(deployment, deployment->inheritedResourceNote);
+    deployment->inheritedResourceNote.clear();
+  }
+
   void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, StringType auto&& message)
   {
     Mothership *stream = spinApplicationMothershipFor(deployment);
@@ -58627,7 +58677,7 @@ public:
             return;
           }
 
-          inheritStatefulVerticalGrowth(deployment->plan);
+          inheritStatefulVerticalGrowth(deployment->plan, &deployment->inheritedResourceNote);
           if (statefulSuccessorKeepsStorage(deployment->plan, planFailure) == false)
           {
             rejectInvalidPlan(planFailure);
@@ -59238,6 +59288,7 @@ public:
           }
           bindSpinApplicationMothership(deployment, mothership);
           Message::construct(mothership->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay));
+          reportInheritedResources(deployment);
 
           // The deploy CLI waits for the initial okay/invalidPlan frame before it starts
           // consuming streamed progress on the same topic.
