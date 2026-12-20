@@ -798,8 +798,9 @@ static void testAdoptionRereadsLeafMembership(TestSuite& suite)
 
 // A retained candidate whose network restore keeps failing must not retry
 // at a fixed short interval forever: the delays grow, the retries are
-// bounded, and once they are spent the state-upload reply is sent while the
-// candidate stays retained and watched for exit.
+// bounded, and once they are spent the candidate ends in a definite outcome:
+// its process is killed and handed to the ordinary waitid owner (which
+// reports it failed to the Brain), and the state-upload reply is sent.
 static void testUnrestoredCandidateReleasesReply(TestSuite& suite)
 {
   createFreshTestRing();
@@ -813,6 +814,7 @@ static void testUnrestoredCandidateReleasesReply(TestSuite& suite)
   if (suite.require(child > 0, "unrestored candidate process forked") == false) return;
   const uint128_t uuid = uint128_t(0x6203'0001u);
   suite.require(writeRetainedCgroup(scratch.root, uuid, child), "unrestored candidate cgroup written");
+  int status = 0;
   {
     RetainedRestoreNeuron neuron = {};
     neuron.seed(String(scratch.root.c_str()));
@@ -821,22 +823,30 @@ static void testUnrestoredCandidateReleasesReply(TestSuite& suite)
     Vector<String> bootstraps = {};
     bootstraps.push_back(retainedBootstrap(uuid, 1));
     neuron.receiveUpload(bootstraps);
-    const bool released = runRingUntil([&] { return neuron.replyPending() == false; }, 5000);
-    suite.expect(released, "an unrestorable candidate releases the state-upload reply");
-    suite.expect(neuron.sentStateUpload(), "the state-upload reply is sent with the candidate unrestored");
+    const bool settled = runRingUntil([&] { return neuron.replyPending() == false && neuron.waitidQueuedFor(uuid); }, 5000);
+    suite.expect(settled, "an unrestorable candidate is handed to the waitid owner and releases the reply");
+    suite.expect(neuron.sentStateUpload(), "the state-upload reply is sent");
     const uint32_t attempts = neuron.restoreAttempts;
     suite.expect(attempts == 1 + RetainedRestoreNeuron::restoreRetryLimit(), "restore retries stop at their bound");
-    (void)runRingUntil([] { return false; }, 300);
+    suite.expect(neuron.candidateRetained(uuid) == false && neuron.published(uuid),
+                 "the spent candidate leaves the restore queue for its lifecycle owner");
+    pid_t reaped = 0;
+    for (int waited = 0; waited < 2000 && reaped == 0; waited += 10)
+    {
+      reaped = ::waitpid(child, &status, WNOHANG);
+      if (reaped == 0) ::usleep(10 * 1000);
+    }
+    suite.expect(reaped == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+                 "the spent candidate's process is killed");
+    (void)runRingUntil([] { return false; }, 200);
     suite.expect(neuron.restoreAttempts == attempts, "no restore is attempted once the retries are spent");
-    suite.expect(neuron.candidateRetained(uuid) && neuron.published(uuid) == false,
-                 "the unrestored candidate stays retained");
-    ::kill(child, SIGKILL);
-    const bool handedOff = runRingUntil([&] { return neuron.waitidQueuedFor(uuid) && neuron.published(uuid); }, 5000);
-    suite.expect(handedOff, "an unrestored candidate's exit is still handed to the waitid owner");
     neuron.forgetContainers();
   }
-  int status = 0;
-  (void)::waitpid(child, &status, 0);
+  if (::waitpid(child, &status, WNOHANG) == 0)
+  {
+    ::kill(child, SIGKILL);
+    (void)::waitpid(child, &status, 0);
+  }
   Ring::shutdownForExec();
 }
 

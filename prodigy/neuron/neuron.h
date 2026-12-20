@@ -9794,12 +9794,18 @@ protected:
       bool retry = false;
       while (retry == false)
       {
-        const bool retriesLeft = operation->restoreFailures <= stateUploadRestoreRetryLimit &&
-                                 stateUploadRestoreCurrent(*operation, containerUUID);
-        // Spent retries, or a newer intent: the reply no longer waits here.
+        if (operation->restoreFailures > stateUploadRestoreRetryLimit)
+        {
+          // Retries are spent under this upload: end in a definite outcome.
+          failUnrestoredStateUploadCandidate(containerUUID);
+          break;
+        }
+        const bool retriesLeft = stateUploadRestoreCurrent(*operation, containerUUID);
+        // A newer intent decides this candidate: the reply no longer waits here.
         if (!retriesLeft) releaseUnrestoredStateUploadCandidate(containerUUID);
-        // Without a pidfd the process identity is unproven: leave the
-        // candidate to the next authoritative upload.
+        // Adoption never retains a present process without its pidfd, and
+        // nothing may wait on or signal a bare PID. Should one appear, the
+        // candidate stays fenced for the next authoritative upload.
         const int pidfd = operation->container->pidfd;
         if (pidfd < 0) break;
         const ProdigyRingReadableWait::Outcome outcome =
@@ -9811,8 +9817,11 @@ protected:
           handOffExitedStateUploadCandidate(containerUUID);
           co_return;
         }
-        // A wait that could not be armed proves nothing and must not spin:
-        // leave the candidate to the next authoritative upload.
+        // A wait that could not be armed proves nothing about the process,
+        // and must not spin. The Ring could not take the submission, so the
+        // waitid owner could not watch the process either: leave the fenced
+        // candidate to the next authoritative upload, which the released
+        // reply asks for by listing it as a pending launch.
         if (outcome != ProdigyRingReadableWait::Outcome::timedOut) break;
         if (!retriesLeft || stateUploadRestoreCurrent(*operation, containerUUID) == false) continue;
         backoffMs = std::min<uint64_t>(backoffMs * 2, stateUploadRestoreRetryMaximumMs);
@@ -9834,15 +9843,46 @@ protected:
   }
 
   // Delays between restore retries double from the initial one up to the
-  // maximum; the maximum is also how often a candidate whose retries are
-  // spent is checked for exit. Members so tests can shorten them.
+  // maximum; the maximum is also how often a candidate left to a newer
+  // upload is checked for exit. Members so tests can shorten them.
   uint64_t stateUploadRestoreRetryInitialMs = 250;
   uint64_t stateUploadRestoreRetryMaximumMs = 10'000;
   constexpr static uint32_t stateUploadRestoreRetryLimit = 6;
 
-  // The candidate stays retained and watched for exit, but it no longer holds
-  // the state-upload reply: the reply lists it as a pending launch, and the
-  // next authoritative upload (or a kill) decides its fate.
+  // A candidate whose restore retries are spent: its process keeps no
+  // working network and nothing else would ever settle it. Kill the exact
+  // process by its pidfd and hand it to the ordinary waitid owner, as an exit
+  // of a candidate is handed: that owner reports the failure to the Brain and
+  // restarts the container with a fresh network or retires it, as its plan
+  // says, and retires its cgroup and network. The hand-off also releases the
+  // state-upload reply. Runs from the candidate's own runner, so the operation
+  // (which owns that frame) stays; only its container leaves.
+  void failUnrestoredStateUploadCandidate(uint128_t containerUUID)
+  {
+    auto found = pendingStateUploadRestores.find(containerUUID);
+    if (found == pendingStateUploadRestores.end() || found->second == nullptr ||
+        found->second->container == nullptr || containers.contains(containerUUID)) return;
+    const Container *container = found->second->container.get();
+    std::fprintf(stderr,
+                 "restoreContainer retained network restore failed %u times uuid=%llu pid=%d; killing it for its lifecycle owner\n",
+                 found->second->restoreFailures, (unsigned long long)containerUUID, int(container->pid));
+    int signalResult = -1;
+#ifdef SYS_pidfd_send_signal
+    if (container->pidfd >= 0) signalResult = int(syscall(SYS_pidfd_send_signal, container->pidfd, SIGKILL, nullptr, 0));
+    else errno = EBADF;
+#else
+    errno = ENOSYS;
+#endif
+    if (signalResult != 0 && errno != ESRCH)
+      basics_log("neuron unrestored candidate kill failed uuid=%llu pid=%d errno=%d(%s); its lifecycle owner waits for its exit\n",
+                 (unsigned long long)containerUUID, int(container->pid), errno, strerror(errno));
+    handOffExitedStateUploadCandidate(containerUUID);
+  }
+
+  // A candidate whose admitting upload is no longer current, or whose exit
+  // can no longer be watched here, stays retained for the next authoritative
+  // upload (or a kill), but it no longer holds the state-upload reply: the
+  // reply lists it as a pending launch.
   void releaseUnrestoredStateUploadCandidate(uint128_t containerUUID)
   {
     auto found = pendingStateUploadRestores.find(containerUUID);
@@ -9851,7 +9891,7 @@ protected:
     StateUploadRestoreOperation *operation = found->second.get();
     operation->awaitingAuthoritativeRetry = true;
     std::fprintf(stderr,
-                 "restoreContainer retained network restore not retried further uuid=%llu pid=%d failures=%u; awaiting authoritative retry\n",
+                 "restoreContainer retained network restore left to a newer upload uuid=%llu pid=%d failures=%u; awaiting authoritative retry\n",
                  (unsigned long long)containerUUID, int(operation->container->pid), operation->restoreFailures);
     if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() &&
         !stateUploadReplyHeldByCandidates() && operation->epoch == stateUploadRestoreEpoch)
@@ -9861,10 +9901,11 @@ protected:
     }
   }
 
-  // A retained candidate's process exited before its network was restored.
-  // Move it under the ordinary waitid/destroy owner, exactly as an explicit
-  // kill of a candidate does, so its exit is reported and its resources are
-  // retired; then release the state-upload reply it was holding.
+  // A retained candidate's process exited, or was killed once its restore
+  // retries were spent, before its network was restored. Move it under the
+  // ordinary waitid/destroy owner, exactly as an explicit kill of a
+  // candidate does, so its exit is reported and its resources are retired;
+  // then release the state-upload reply it was holding.
   void handOffExitedStateUploadCandidate(uint128_t containerUUID)
   {
     auto found = pendingStateUploadRestores.find(containerUUID);
@@ -9875,7 +9916,7 @@ protected:
     Container *container = operation->container.release();
     operation->settled = true;
     std::fprintf(stderr,
-                 "restoreContainer retained process exited before its network was restored uuid=%llu pid=%d\n",
+                 "restoreContainer retained process handed to its waitid owner before its network was restored uuid=%llu pid=%d\n",
                  (unsigned long long)containerUUID, int(container->pid));
     containers.insert_or_assign(containerUUID, container);
     bindContainerProcessID(container, container->pid);
@@ -10034,7 +10075,7 @@ protected:
   }
 
   // Retained candidates the state-upload reply still waits for. A candidate
-  // whose restore retries are spent stays retained but no longer holds it.
+  // left to a newer upload stays retained but no longer holds it.
   bool stateUploadReplyHeldByCandidates(void) const
   {
     for (const auto& [uuid, operation] : pendingStateUploadRestores)
