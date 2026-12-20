@@ -980,6 +980,8 @@ interface ContainerChild
    child: ChildProcess
    lines: ChildLines
    neuron: NeuronEnd
+   // The Neuron end of a second container stream (fd 5), when asked for.
+   second: NeuronEnd | null
    exit: Promise<number | null>
 }
 
@@ -989,24 +991,43 @@ async function startContainerChild(
    dir: string,
    mode: string,
    listener: net.Server | net.Socket | null = null,
-   extraArgs: string[] = []): Promise<ContainerChild>
+   extraArgs: string[] = [],
+   secondStream = false): Promise<ContainerChild>
 {
-   const pairPath = path.join(dir, `${mode}.pair.sock`)
+   const [neuronSocket, containerSocket] = await streamPair(dir, `${mode}.pair.sock`)
+   const second = secondStream ? await streamPair(dir, `${mode}.second.sock`) : null
+   const env = { ...process.env }
+   delete env.PRODIGY_NEURON_LISTENER_FD
+   if (listener !== null) env.PRODIGY_NEURON_LISTENER_FD = "3"
+   const stdio: ("ignore" | "pipe" | "inherit" | number)[] =
+      ["ignore", "pipe", "inherit", listener === null ? "ignore" : handleFD(listener), handleFD(containerSocket)]
+   if (second !== null) stdio.push(handleFD(second[1]))
+   const child = spawn(process.execPath, ["--experimental-strip-types", path.join(TEST_DIR, "async_neuron_child.ts"), mode, ...extraArgs], {
+      env,
+      stdio,
+   })
+   containerSocket.destroy()
+   second?.[1].destroy()
+   const exit = new Promise<number | null>((resolve) => { child.once("exit", (code) => resolve(code)) })
+   return {
+      child,
+      lines: new ChildLines(child),
+      neuron: new NeuronEnd(neuronSocket),
+      second: second === null ? null : new NeuronEnd(second[0]),
+      exit,
+   }
+}
+
+// A connected unix stream: [the Neuron's end, the container's end].
+async function streamPair(dir: string, name: string): Promise<[net.Socket, net.Socket]>
+{
+   const pairPath = path.join(dir, name)
    const pairServer = await listenUnix(pairPath, true)
    const accepted = new Promise<net.Socket>((resolve) => { pairServer.once("connection", resolve) })
    const neuronSocket = await connectUnix(pairPath)
    const containerSocket = await accepted
-   const env = { ...process.env }
-   delete env.PRODIGY_NEURON_LISTENER_FD
-   if (listener !== null) env.PRODIGY_NEURON_LISTENER_FD = "3"
-   const child = spawn(process.execPath, ["--experimental-strip-types", path.join(TEST_DIR, "async_neuron_child.ts"), mode, ...extraArgs], {
-      env,
-      stdio: ["ignore", "pipe", "inherit", listener === null ? "ignore" : handleFD(listener), handleFD(containerSocket)],
-   })
-   containerSocket.destroy()
    pairServer.close()
-   const exit = new Promise<number | null>((resolve) => { child.once("exit", (code) => resolve(code)) })
-   return { child, lines: new ChildLines(child), neuron: new NeuronEnd(neuronSocket), exit }
+   return [neuronSocket, containerSocket]
 }
 
 async function testAsyncNeuronBackpressure(dir: string): Promise<void>
@@ -1183,6 +1204,47 @@ async function testAsyncNeuronListenerValidation(dir: string): Promise<void>
    tcpListener.close()
 }
 
+// Two AsyncNeurons in turn on one listener: after the first finishes, a
+// restarted Neuron's connection reaches the second, never the first.
+async function testAsyncNeuronSequentialListener(dir: string): Promise<void>
+{
+   const listenerPath = path.join(dir, "sequential.listener.sock")
+   const listener = await listenUnix(listenerPath)
+   const run = await startContainerChild(dir, "sequential", listener, [], true)
+   const reachablePath = `${listenerPath}.reachable`
+   fs.renameSync(listenerPath, reachablePath)
+   listener.close()
+
+   assert.deepEqual(await run.lines.next(), { attached: true })
+   run.neuron.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { first: sdk.NeuronEvent.Shutdown })
+   run.neuron.socket.end()
+   assert.deepEqual(await run.lines.next(), { second: true })
+   assert.equal((await run.second!.next()).topic, sdk.ContainerTopic.Healthy)
+   run.second!.socket.end()
+   await new Promise((resolve) => setTimeout(resolve, 100))
+
+   const restarted = new NeuronEnd(await connectUnix(reachablePath))
+   const replay = await restarted.next().catch(() => null)
+   assert.ok(replay !== null, "the restarted Neuron's connection did not reach the live AsyncNeuron")
+   assert.equal(replay.topic, sdk.ContainerTopic.Healthy)
+   restarted.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   restarted.socket.end()
+   assert.equal(await run.exit, 0)
+}
+
+// Inside a node:cluster worker a valid listener is accepted: the listen on
+// the inherited descriptor is local and synchronous, not routed to the primary.
+async function testAsyncNeuronClusterWorker(dir: string): Promise<void>
+{
+   const unixListener = await listenUnix(path.join(dir, "cluster.sock"))
+   const run = await startContainerChild(dir, "cluster", unixListener)
+   assert.deepEqual(await run.lines.next(), { constructed: true })
+   assert.equal(await run.exit, 0)
+   unixListener.close()
+}
+
 function testNeuronListenerDiscovery(dir: string, parameters: sdk.ContainerParameters): Promise<void>
 {
    assert.equal(sdk.neuronListenerFDFromEnvironment({}), null)
@@ -1247,6 +1309,8 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronReattach(dir)
       await testAsyncNeuronReattachQueued(dir)
       await testAsyncNeuronListenerValidation(dir)
+      await testAsyncNeuronClusterWorker(dir)
+      await testAsyncNeuronSequentialListener(dir)
    }
    finally
    {

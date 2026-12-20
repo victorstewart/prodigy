@@ -1,6 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 
+import cluster from "node:cluster"
 import * as fs from "node:fs"
 import * as net from "node:net"
 import { randomBytes } from "node:crypto"
@@ -2574,6 +2575,27 @@ class NodeNeuronDispatch extends NeuronHubDispatch
    }
 }
 
+// One server per inherited listener descriptor in this process. Listening
+// twice on one descriptor would let two servers race for each connection, so
+// AsyncNeurons share this entry: the live one receives connections, and one
+// that arrives while none is live waits for the next.
+interface NeuronListenerEntry
+{
+   server: net.Server
+   // The AsyncNeuron that receives connections, until it finishes.
+   owner: AsyncNeuron | null
+   // The latest connection that arrived while no AsyncNeuron was live.
+   waiting: net.Socket | null
+   // A server error while no AsyncNeuron was attached, for the next attach.
+   error: Error | null
+   // Set when the descriptor is not an AF_UNIX listener: it is never closed
+   // (that would close the inherited descriptor), so it stays registered and
+   // refuses every connection and every later AsyncNeuron.
+   invalid: ProtocolError | null
+}
+
+const neuronListeners = new Map<number, NeuronListenerEntry>()
+
 export class AsyncNeuron
 {
    readonly hub: NeuronHub
@@ -2589,9 +2611,7 @@ export class AsyncNeuron
    // Set once Shutdown, Closed or an error has been delivered to the sink.
    private finished = false
    private sink: ReactorSink<unknown> | null = null
-   private listener: net.Server | null = null
-   // A listener error before attach, delivered once there is a sink.
-   private listenerError: Error | null = null
+   private listener: NeuronListenerEntry | null = null
    // A connection accepted while the current stream was still open; it is
    // adopted when that stream closes.
    private pendingSocket: net.Socket | null = null
@@ -2614,7 +2634,7 @@ export class AsyncNeuron
          write: (frame) => { this.write(frame) },
       })
       this.dispatch.owner = this
-      this.listener = this.listenOnNeuronListener()
+      this.listener = this.claimNeuronListener()
       this.socket = new net.Socket({
          fd: this.hub.fd,
          readable: true,
@@ -2694,10 +2714,23 @@ export class AsyncNeuron
       this.finished = true
       // No re-attach after Shutdown, Closed or an error. Closing the server
       // would close the inherited PRODIGY_NEURON_LISTENER_FD, which the SDK
-      // never closes: unref it so it no longer keeps the process alive, and
-      // accepted() destroys any connection that still arrives.
-      this.listener?.unref()
-      this.pendingSocket?.destroy()
+      // never closes: give the listener up, so it no longer keeps the process
+      // alive and a later AsyncNeuron receives its connections.
+      const entry = this.listener
+      if (entry !== null && entry.owner === this)
+      {
+         entry.owner = null
+         entry.server.unref()
+         if (this.pendingSocket !== null)
+         {
+            entry.waiting?.destroy()
+            entry.waiting = this.pendingSocket
+         }
+      }
+      else
+      {
+         this.pendingSocket?.destroy()
+      }
       this.pendingSocket = null
       this.heldFrames = []
       deliver()
@@ -2827,12 +2860,9 @@ export class AsyncNeuron
       socket.resume()
    }
 
-   // Listens on PRODIGY_NEURON_LISTENER_FD at construction, so an invalid
-   // descriptor fails here. Node cannot query SO_ACCEPTCONN or SO_DOMAIN:
-   // listen() fails at once on a socket that is not listening (Node then
-   // closes that descriptor itself), and a non-null address() is a TCP
-   // socket, not AF_UNIX. The server stays unreferenced until attach.
-   private listenOnNeuronListener(): net.Server | null
+   // Takes the process's server for PRODIGY_NEURON_LISTENER_FD, listening on
+   // the descriptor the first time, so an invalid descriptor fails here.
+   private claimNeuronListener(): NeuronListenerEntry | null
    {
       const listenerFD = this.hub.listenerFD
       if (listenerFD === null)
@@ -2840,46 +2870,111 @@ export class AsyncNeuron
          return null
       }
 
-      // Accepted sockets stay paused until adopted, so nothing is read from
-      // a stream before it becomes the current one.
-      const listener = net.createServer({ pauseOnConnect: true }, (socket) => this.accepted(socket))
-      listener.on("error", (error) => {
-         if (this.sink === null)
+      const entry = neuronListeners.get(listenerFD) ?? AsyncNeuron.listenOnNeuronListener(listenerFD)
+      if (entry.invalid !== null)
+      {
+         throw entry.invalid
+      }
+      if (entry.owner !== null)
+      {
+         throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${listenerFD} belongs to a live AsyncNeuron`)
+      }
+      entry.owner = this
+      return entry
+   }
+
+   // Node cannot query SO_ACCEPTCONN or SO_DOMAIN: listen() fails at once on
+   // a socket that is not listening (Node then closes that descriptor
+   // itself), and a non-null address() is a TCP socket, not AF_UNIX. In a
+   // node:cluster worker, listen({ fd }) is sent to the primary and finishes
+   // later (Node ignores `exclusive` for a descriptor), so a worker listens
+   // through Server._listen2, the step listen() itself runs in the primary:
+   // local and synchronous. The server stays unreferenced until an
+   // AsyncNeuron attaches.
+   private static listenOnNeuronListener(listenerFD: number): NeuronListenerEntry
+   {
+      // Accepted sockets stay paused until adopted, so nothing is read from a
+      // stream before it becomes the current one.
+      const entry: NeuronListenerEntry = {
+         server: net.createServer({ pauseOnConnect: true }, (socket) => {
+            // A waiting connection may fail before it is adopted; that is its
+            // end, not an unhandled 'error' event.
+            socket.on("error", () => {})
+            if (entry.invalid !== null)
+            {
+               socket.destroy()
+               return
+            }
+            const owner = entry.owner
+            if (owner !== null)
+            {
+               owner.accepted(socket)
+               return
+            }
+            entry.waiting?.destroy()
+            entry.waiting = socket
+            socket.once("close", () => {
+               if (entry.waiting === socket) entry.waiting = null
+            })
+         }),
+         owner: null,
+         waiting: null,
+         error: null,
+         invalid: null,
+      }
+      entry.server.on("error", (error) => {
+         const owner = entry.owner
+         if (owner !== null && owner.sink !== null)
          {
-            this.listenerError ??= error
+            const sink = owner.sink
+            owner.finish(() => sink.error(error))
             return
          }
-         const sink = this.sink
-         this.finish(() => sink.error(error))
+         entry.error ??= error
       })
-      listener.listen({ fd: listenerFD })
-      listener.unref()
-      if (!listener.listening)
+      if (cluster.isWorker)
+      {
+         const server = entry.server as net.Server & {
+            _listen2(address: null, port: null, addressType: null, backlog: undefined, fd: number): void
+         }
+         server._listen2(null, null, null, undefined, listenerFD)
+      }
+      else
+      {
+         entry.server.listen({ fd: listenerFD })
+      }
+      entry.server.unref()
+      if (!entry.server.listening)
       {
          throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${listenerFD} is not a listening socket`)
       }
-      if (listener.address() !== null)
+      neuronListeners.set(listenerFD, entry)
+      if (entry.server.address() !== null)
       {
-         // Never closed (that would close the inherited descriptor): refuse
-         // whatever it accepts.
-         listener.removeAllListeners("connection")
-         listener.on("connection", (socket: net.Socket) => { socket.destroy() })
-         throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${listenerFD} is not an AF_UNIX socket`)
+         entry.invalid = new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${listenerFD} is not an AF_UNIX socket`)
       }
-      return listener
+      return entry
    }
 
    attach<E>(sink: ReactorSink<E>): AsyncNeuronHandle
    {
       this.sink = sink as ReactorSink<unknown>
       this.bindSocket(this.socket)
-      if (this.listener !== null)
+      const entry = this.listener
+      if (entry !== null && entry.owner === this)
       {
-         this.listener.ref()
-         const error = this.listenerError
+         entry.server.ref()
+         const error = entry.error
+         entry.error = null
          if (error !== null)
          {
             this.finish(() => sink.error(error))
+         }
+         else if (entry.waiting !== null)
+         {
+            const waiting = entry.waiting
+            entry.waiting = null
+            this.accepted(waiting)
          }
       }
 

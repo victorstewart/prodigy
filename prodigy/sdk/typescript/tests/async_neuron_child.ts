@@ -6,6 +6,7 @@
 // for re-attach, the listener in PRODIGY_NEURON_LISTENER_FD), drives frames
 // and reads what the SDK writes. Progress lines go to stdout as JSON.
 
+import cluster from "node:cluster"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import process from "node:process"
@@ -45,6 +46,20 @@ async function nextNeuronEvent(reactor: sdk.Reactor<string>): Promise<sdk.Neuron
 async function main(): Promise<void>
 {
    const mode = process.argv[2]
+   if (mode === "cluster")
+   {
+      // The primary only forks: its worker inherits the listener (fd 3) and
+      // the Neuron stream (fd 4) and constructs an AsyncNeuron there.
+      cluster.setupPrimary({
+         exec: fileURLToPath(import.meta.url),
+         args: ["construct"],
+         execArgv: ["--experimental-strip-types"],
+         stdio: ["ignore", "inherit", "inherit", 3, 4, "ipc"],
+      })
+      const worker = cluster.fork()
+      const code = await new Promise<number>((resolve) => { worker.once("exit", (exitCode) => resolve(exitCode)) })
+      process.exit(code)
+   }
    const dispatch = new Dispatch()
    // The listener, if any, comes from PRODIGY_NEURON_LISTENER_FD like in a container.
    const neuron = new sdk.AsyncNeuron(dispatch, fixtureParameters(), NEURON_FD, {
@@ -187,6 +202,23 @@ async function main(): Promise<void>
          neuron.hub.publishStatistic({ key: 9n, value: 10n })
          report({ queued: true })
          report({ event: await nextNeuronEvent(reactor) })
+         return
+      }
+      case "sequential":
+      {
+         // A first AsyncNeuron finishes at stop; a second one, on its own
+         // stream (fd 5), uses the same listener afterwards.
+         reactor.attachNeuron(neuron)
+         report({ attached: true })
+         report({ first: await nextNeuronEvent(reactor) })
+         const second = new sdk.AsyncNeuron(new Dispatch(), fixtureParameters(), 5, {
+            listenerFD: sdk.neuronListenerFDFromEnvironment(process.env),
+         })
+         const secondReactor = new sdk.Reactor<string>()
+         const handle = secondReactor.attachNeuron(second)
+         await handle.ready()
+         report({ second: true })
+         report({ event: await nextNeuronEvent(secondReactor) })
          return
       }
       case "construct":
