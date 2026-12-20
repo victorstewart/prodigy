@@ -11349,11 +11349,13 @@ int main(void)
     DeploymentPlan baselinePlan = makeDeploymentPlan(61'015, 1);
     DeploymentPlan failedPlan = makeDeploymentPlan(61'015, 2);
     DeploymentPlan nextPlan = makeDeploymentPlan(61'015, 3);
-    nextPlan.canaryCount = 1;
 
+    // The running baseline is mid-scheduling, so the new head waits rather
+    // than deploying in this fixture.
     ApplicationDeployment *baseline = new ApplicationDeployment();
     baseline->plan = baselinePlan;
     baseline->state = DeploymentState::running;
+    baseline->nSuspended = 1;
     ApplicationDeployment *failed = new ApplicationDeployment();
     failed->plan = failedPlan;
     failed->state = DeploymentState::failed;
@@ -11368,7 +11370,8 @@ int main(void)
 
     brain.testSpinApplication(next);
 
-    suite.expect(baseline->next == next && next->previous == baseline,
+    suite.expect(baseline->next == next && next->previous == baseline &&
+                     next->state == DeploymentState::waitingToDeploy,
                  "spin_application_replacing_failed_head_relinks_its_predecessor");
     suite.expect(brain.deployments.contains(failedPlan.config.deploymentID()) == false &&
                      brain.deployments.contains(baselinePlan.config.deploymentID()) &&
@@ -11376,9 +11379,12 @@ int main(void)
                  "spin_application_replacing_failed_head_drops_it_from_the_index");
 
     baseline->next = nullptr;
+    baseline->nSuspended = 0;
     next->previous = nullptr;
     brain.deployments.clear();
     brain.deploymentsByApp.clear();
+    delete next;
+    delete baseline;
   });
 
   runCollapsedUnstartedSuccessorFixture();
