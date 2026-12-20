@@ -17,11 +17,16 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <cstddef>
 #include <functional>
 #include <iterator>
 #include <string>
 #include <fcntl.h>
 #include <signal.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -267,9 +272,10 @@ public:
   // was held for it.
   static bool pinLeafMember(int cgroup, pid_t& pid, bool& pinned)
   {
-    ProdigyBundleArtifactFD pidfd;
+    int pidfd = -1;
     const bool known = pinStateUploadProcess(cgroup, 0, pid, pidfd);
-    pinned = int(pidfd) >= 0;
+    pinned = pidfd >= 0;
+    if (pidfd >= 0) ::close(pidfd);
     return known;
   }
 
@@ -899,13 +905,34 @@ static void testAdoptionPinsOnlyALiveMember(TestSuite& suite)
 
   std::ofstream(leafPath + "/cgroup.procs", std::ios::trunc) << child << "\n";
   const bool liveKnown = RetainedRestoreNeuron::pinLeafMember(leaf, pid, pinned);
-  suite.expect(liveKnown && pid == child && pinned, "a live member is pinned");
+  suite.expect(liveKnown && pid == child && pinned, "a live member is pinned and known");
 
   std::ofstream(leafPath + "/cgroup.procs", std::ios::trunc) << gone << "\n";
   pid = 1;
   pinned = true;
-  (void)RetainedRestoreNeuron::pinLeafMember(leaf, pid, pinned);
-  suite.expect(pid <= 0 && pinned == false, "a PID with no live member is never adopted");
+  const bool goneKnown = RetainedRestoreNeuron::pinLeafMember(leaf, pid, pinned);
+  suite.expect(goneKnown == false && pid <= 0 && pinned == false,
+               "a PID with no live member is never adopted and fails the read closed");
+
+  // A member whose pidfd cannot be opened (here pidfd_open fails with
+  // EMFILE) fails closed rather than handing back a bare PID.
+  std::ofstream(leafPath + "/cgroup.procs", std::ios::trunc) << child << "\n";
+  const bool exhaustedClosed = runBoundedChild([&] {
+    struct sock_filter filter[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pidfd_open, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (EMFILE & SECCOMP_RET_DATA)),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {uint16_t(sizeof(filter) / sizeof(filter[0])), filter};
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+        ::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) return false;
+    pid_t probe = -1;
+    bool probePinned = true;
+    const bool probeKnown = RetainedRestoreNeuron::pinLeafMember(leaf, probe, probePinned);
+    return probeKnown == false && probe <= 0 && probePinned == false;
+  }, 5000);
+  suite.expect(exhaustedClosed, "a member whose pidfd cannot be held fails closed without a bare PID");
 
   if (leaf >= 0) ::close(leaf);
   ::kill(child, SIGKILL);

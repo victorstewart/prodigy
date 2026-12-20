@@ -9371,14 +9371,15 @@ protected:
   // second read of cgroup.procs, to name that member rather than a process
   // that reused its PID after the member exited. A member that exits between
   // the reads is read again; an empty leaf is an absent process (pid -1).
-  // pidfd stays -1 when the member is present but cannot be pinned. False
-  // when the leaf cannot be read or never holds still.
-  static bool pinStateUploadProcess(int cgroup, int lookupError, pid_t& pid, ProdigyBundleArtifactFD& pidfd)
+  // A present member is never returned without its pidfd: nothing may
+  // signal or wait on a bare PID. False (fail closed, pid -1) when the leaf
+  // cannot be read, never holds still, or its member cannot be pinned.
+  static bool pinStateUploadProcess(int cgroup, int lookupError, pid_t& pid, int& pidfd)
   {
     pidfd = -1;
     for (uint32_t attempt = 0; attempt < 8; ++attempt)
     {
-      if (!readStateUploadProcess(cgroup, lookupError, pid)) return false;
+      if (!readStateUploadProcess(cgroup, lookupError, pid)) break;
       if (pid <= 0) return true;
       const int candidate = int(::syscall(SYS_pidfd_open, pid, 0));
       const int openError = errno;
@@ -9388,11 +9389,21 @@ protected:
         return true;
       }
       if (candidate >= 0) ::close(candidate);
-      else if (openError != ESRCH) return true;
+      else if (openError != ESRCH) break;
     }
     pid = -1;
     return false;
   }
+
+  // Owns the pinned pidfd until adoption takes it.
+  struct StateUploadPinnedPidfd {
+    int fd = -1;
+    StateUploadPinnedPidfd() = default;
+    StateUploadPinnedPidfd(const StateUploadPinnedPidfd&) = delete;
+    StateUploadPinnedPidfd& operator=(const StateUploadPinnedPidfd&) = delete;
+    ~StateUploadPinnedPidfd() { if (fd >= 0) ::close(fd); }
+    int release(void) { return std::exchange(fd, -1); }
+  };
 
   static bool stateUploadProcessUsesRoot(int root, int cgroup, pid_t pid, int pidfd)
   {
@@ -10592,8 +10603,8 @@ public:
             pid_t restoredPID = -1;
             // The pidfd pins the exact member read here: a PID reused after
             // the member exited is never adopted, signalled or waited on.
-            ProdigyBundleArtifactFD observedPID;
-            const bool known = pinStateUploadProcess(container->cgroup, cgroupLookupErrno, restoredPID, observedPID);
+            StateUploadPinnedPidfd observedPID;
+            const bool known = pinStateUploadProcess(container->cgroup, cgroupLookupErrno, restoredPID, observedPID.fd);
             const bool processPresent = restoredPID > 0;
             if (!known)
             {
@@ -10609,7 +10620,7 @@ public:
                     [&](int liveArtifactFD) {
                       ProdigyBundleArtifactFD root;
                       root = ::openat(liveArtifactFD, "rootfs", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-                      return stateUploadProcessUsesRoot(root, container->cgroup, restoredPID, observedPID);
+                      return stateUploadProcessUsesRoot(root, container->cgroup, restoredPID, observedPID.fd);
                     }, heldReason) == ContainerManager::InPlaceRecovery::hold)
             {
               // Only this member is held: no lifecycle owner is adopted and
@@ -10725,7 +10736,7 @@ public:
               ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
               // The member pinned when the leaf was read, not a fresh open of
               // a PID that may have been reused since.
-              container->pidfd = int(observedPID) >= 0 ? ::fcntl(int(observedPID), F_DUPFD_CLOEXEC, 0) : -1;
+              container->pidfd = observedPID.release();
               container->nonChildPidfdLiveness = false;
               if (container->pidfd >= 0)
               {
