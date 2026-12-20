@@ -263,13 +263,94 @@ static inline bool mothershipInstallClusterBootstrapKey(const MothershipFirstCon
   return true;
 }
 
+// installed, when given, counts the leading contacts that now accept the
+// cluster key, also when a later one fails.
 static inline bool mothershipInstallClusterBootstrapKeys(const Vector<MothershipFirstContactKey>& firstContacts,
                                                          const Vault::SSHKeyPackage& clusterKey,
-                                                         String *failure)
+                                                         String *failure,
+                                                         uint32_t *installed = nullptr)
 {
+  if (installed) *installed = 0;
   for (const MothershipFirstContactKey& contact : firstContacts)
   {
     if (mothershipInstallClusterBootstrapKey(contact, clusterKey, {}, nullptr, failure) == false) return false;
+    if (installed) *installed += 1;
   }
   return true;
+}
+
+static inline void mothershipRenderRemoveClusterBootstrapKeyCommand(const String& publicKey, const String& authorizedKeysPath, String& command)
+{
+  command.clear();
+  command.append("set -eu; umask 077; KEY="_ctv);
+  prodigyAppendSingleQuotedShellLiteral(command, publicKey);
+  if (authorizedKeysPath.size() > 0)
+  {
+    command.append("; AUTH="_ctv);
+    prodigyAppendSingleQuotedShellLiteral(command, authorizedKeysPath);
+  }
+  else
+  {
+    command.append("; AUTH=\"$HOME/.ssh/authorized_keys\""_ctv);
+  }
+  // grep -v exits 1 when it keeps no line, which is not an error here.
+  command.append("; [ -f \"$AUTH\" ] || exit 0; TMP=$(mktemp \"$AUTH.XXXXXX\"); trap 'rm -f \"$TMP\"' EXIT; { grep -vxF \"$KEY\" \"$AUTH\" || [ $? -eq 1 ]; } > \"$TMP\"; chmod 600 \"$TMP\"; mv -f \"$TMP\" \"$AUTH\""_ctv);
+}
+
+// Takes the cluster's public key back out of an adopted machine's
+// authorized_keys, logging in with the cluster key itself.  For a creation
+// that installed the key and then failed before the cluster was stored: the
+// key belongs to no cluster then.  authorizedKeysPath as for install.
+static inline bool mothershipRemoveClusterBootstrapKey(const MothershipFirstContactKey& contact,
+                                                       const Vault::SSHKeyPackage& clusterKey,
+                                                       const String& authorizedKeysPath,
+                                                       String *failure)
+{
+  LIBSSH2_SESSION *session = nullptr;
+  int fd = -1;
+  String connectFailure = {};
+  if (mothershipConnectWithClusterBootstrapKey(contact, clusterKey, session, fd, &connectFailure) == false)
+  {
+    if (failure) failure->snprintf<"cannot reach {} with the cluster bootstrap key to remove it: {}"_ctv>(contact.ssh.address, connectFailure);
+    return false;
+  }
+  String publicKey = {};
+  publicKey.assign(clusterKey.publicKeyOpenSSH);
+  while (publicKey.size() > 0 && (publicKey[publicKey.size() - 1] == '\n' || publicKey[publicKey.size() - 1] == '\r' || publicKey[publicKey.size() - 1] == ' '))
+  {
+    publicKey.trim(1);
+  }
+  String command = {};
+  mothershipRenderRemoveClusterBootstrapKeyCommand(publicKey, authorizedKeysPath, command);
+  String commandFailure = {};
+  const bool removed = prodigyRunBlockingSSHCommand(session, fd, command, &commandFailure);
+  mothershipCloseSSHSession(session, fd);
+  if (removed == false)
+  {
+    if (failure) failure->snprintf<"failed to remove the cluster bootstrap key from {}: {}"_ctv>(contact.ssh.address, commandFailure);
+    return false;
+  }
+  if (failure) failure->clear();
+  return true;
+}
+
+// Removes the cluster key from the first count contacts, all of them even
+// when one fails; failure names the first that did.
+static inline bool mothershipRemoveClusterBootstrapKeys(const Vector<MothershipFirstContactKey>& firstContacts,
+                                                        uint32_t count,
+                                                        const Vault::SSHKeyPackage& clusterKey,
+                                                        String *failure)
+{
+  if (failure) failure->clear();
+  bool removedAll = true;
+  for (uint32_t index = 0; index < count && index < firstContacts.size(); ++index)
+  {
+    String removeFailure = {};
+    if (mothershipRemoveClusterBootstrapKey(firstContacts[index], clusterKey, {}, &removeFailure) == false)
+    {
+      if (removedAll && failure) *failure = removeFailure;
+      removedAll = false;
+    }
+  }
+  return removedAll;
 }

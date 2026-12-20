@@ -892,6 +892,22 @@ static void testPerClusterBootstrapSSHKey(TestSuite& suite)
                    usedOperatorKey == false,
                "bootstrap_key_installed_cluster_key_needs_no_operator_key");
 
+  // A creation that fails after installing the key, before the cluster is
+  // stored, takes it back out: the cluster key logs in once more to remove
+  // its own line, and the operator's line stays.  (No failing login is
+  // tried here: sshd's per-source penalties would refuse the cases below.
+  // The next case writes the cluster key back.)
+  {
+    String operatorPublicKey = {};
+    const bool readOperatorKey = prodigyReadBootstrapSSHPublicKey(prodigyTestClientSSHPrivateKeyPath(), operatorPublicKey, &failure);
+    suite.expect(mothershipRemoveClusterBootstrapKey(contacts[0], local.bootstrapSshKeyPackage, authorizedKeysPath, &failure) &&
+                     fileContainsLine(authorizedKeysPath, local.bootstrapSshKeyPackage.publicKeyOpenSSH) == false,
+                 "bootstrap_key_failed_creation_removes_the_cluster_key");
+    if (failure.size() > 0) std::fprintf(stderr, "DETAIL: bootstrap_key_remove_failure='%s'\n", failure.c_str());
+    suite.expect(readOperatorKey && fileContainsLine(authorizedKeysPath, operatorPublicKey),
+                 "bootstrap_key_removal_keeps_the_operators_key");
+  }
+
   // Withdraw the operator key: the cluster key alone still reaches the
   // machine through the cluster's normal connect path.
   (void)Filesystem::openWriteAtClose(-1, authorizedKeysPath, local.bootstrapSshKeyPackage.publicKeyOpenSSH);

@@ -29715,10 +29715,22 @@ LOCAL_RUNTIME
         }
       }
     };
+    // The cluster key belongs to no cluster until the cluster is stored: a
+    // creation that fails before then takes it back out of the adopted
+    // machines that accepted it.
+    uint32_t installedBootstrapKeys = 0;
+    auto removeInstalledBootstrapKeys = [&](void) -> void {
+      String removeFailure = {};
+      if (mothershipRemoveClusterBootstrapKeys(firstContacts, installedBootstrapKeys, request.bootstrapSshKeyPackage, &removeFailure) == false)
+      {
+        basics_log("createCluster left the cluster bootstrap key on an adopted machine: %s\n", removeFailure.c_str());
+      }
+    };
     // The slow SSH key installation runs before any credential is stored,
     // so a command killed during it leaves no credential without a cluster.
-    if (mothershipInstallClusterBootstrapKeys(firstContacts, request.bootstrapSshKeyPackage, &failure) == false)
+    if (mothershipInstallClusterBootstrapKeys(firstContacts, request.bootstrapSshKeyPackage, &failure, &installedBootstrapKeys) == false)
     {
+      removeInstalledBootstrapKeys();
       basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);
     }
@@ -29732,6 +29744,7 @@ LOCAL_RUNTIME
       if (providerCredentialRegistry.commitCredentialUpsert(pending->stored, pending->existed, pending->previous, pending->committed, &failure) == false)
       {
         restorePendingCredentials();
+        removeInstalledBootstrapKeys();
         basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
       }
@@ -29744,6 +29757,7 @@ LOCAL_RUNTIME
       if (clusterRegistry.createCluster(request, &stored, &failure) == false)
       {
         restorePendingCredentials();
+        removeInstalledBootstrapKeys();
         basics_log("createCluster success=0 failure=%s\n", (failure.size() ? failure.c_str() : ""));
         exit(EXIT_FAILURE);
       }
