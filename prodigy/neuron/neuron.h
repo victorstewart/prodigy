@@ -98,9 +98,12 @@ public:
   bool transportLifecycleCandidate = false;
   bool closeAfterTransportLifecycleAck = false;
   bool commandsRejected = false;
-  // Accepted control streams: when this one was accepted, and its identity
-  // while it waits to authenticate.
+  // Accepted control streams: when this one was accepted, its peer's
+  // address (IPv6, IPv4 mapped; sourceKnown once read from the accept), and
+  // its identity while it waits to authenticate.
   int64_t acceptedAtMs = 0;
+  uint8_t sourceAddress[16] = {};
+  bool sourceKnown = false;
   uint64_t pendingControlID = 0;
   std::shared_ptr<uint8_t> connectionLifetime = std::make_shared<uint8_t>(0);
 
@@ -128,6 +131,8 @@ public:
     closeAfterTransportLifecycleAck = false;
     commandsRejected = false;
     acceptedAtMs = 0;
+    memset(sourceAddress, 0, sizeof(sourceAddress));
+    sourceKnown = false;
     pendingControlID = 0;
   }
 };
@@ -1757,7 +1762,34 @@ protected:
       return;
     }
 
-    Ring::queueAccept(&brainListener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    // One accept is armed at a time; its peer address lands here and is
+    // read by acceptHandler before the next accept is armed.
+    brainAcceptAddress = {};
+    brainAcceptAddressLength = sizeof(brainAcceptAddress);
+    Ring::queueAccept(&brainListener, reinterpret_cast<struct sockaddr *>(&brainAcceptAddress),
+                      &brainAcceptAddressLength, SOCK_NONBLOCK | SOCK_CLOEXEC);
+  }
+
+  struct sockaddr_storage brainAcceptAddress = {};
+  socklen_t brainAcceptAddressLength = 0;
+
+  // The peer address of the accept that just completed, as IPv6 (IPv4 as
+  // ::ffff:a.b.c.d). False when the accept reported none.
+  bool takeBrainAcceptAddress(uint8_t address[16]) const
+  {
+    memset(address, 0, 16);
+    if (brainAcceptAddress.ss_family == AF_INET6 && brainAcceptAddressLength >= socklen_t(sizeof(sockaddr_in6)))
+    {
+      memcpy(address, &reinterpret_cast<const sockaddr_in6 *>(&brainAcceptAddress)->sin6_addr, 16);
+      return true;
+    }
+    if (brainAcceptAddress.ss_family == AF_INET && brainAcceptAddressLength >= socklen_t(sizeof(sockaddr_in)))
+    {
+      address[10] = address[11] = 0xff;
+      memcpy(address + 12, &reinterpret_cast<const sockaddr_in *>(&brainAcceptAddress)->sin_addr, 4);
+      return true;
+    }
+    return false;
   }
 
   bool verifyBrainTransportTLSPeer(void)
@@ -1771,6 +1803,7 @@ protected:
   {
     if (stream != nullptr && stream->transportAEGISEnabled() && stream->tlsPeerVerified)
     {
+      noteAuthenticatedBrainSource(stream);
       // The stream has just published the mutual proof. Preserve the same
       // post-authentication hardware-profile kick as the TLS path.
       if (stream == brain && !stream->transportLifecycleCandidate)
@@ -1804,6 +1837,7 @@ protected:
 
     stream->tlsPeerUUID = peerUUID;
     stream->tlsPeerVerified = true;
+    noteAuthenticatedBrainSource(stream);
     basics_log("neuron brain transport tls peer verified fd=%d fslot=%d\n", stream->fd, stream->fslot);
     PRODIGY_DEBUG_LOG(
                  "neuron brain tls-verify ok peerUUID=%llu fd=%d fslot=%d pendingSend=%d pendingRecv=%d queued=%llu\n",
@@ -6211,20 +6245,78 @@ public:
     return stream->isTransportNegotiated() ? 1 : 0;
   }
 
-  // Holds an accepted stream until it authenticates, for at most the
-  // handshake deadline. Every arrival is held, so a genuine Brain always
-  // gets a slot: at the bound, the held stream with the least handshake
-  // progress yields, the oldest first among equals.
-  void admitPendingBrainControl(NeuronBrainControlStream *stream)
+  // Addresses from which a Brain has authenticated to this Neuron process.
+  // Nothing configures them on a Neuron: they are learned, so they are empty
+  // after a Neuron start until the first Brain stream authenticates, and a
+  // Brain machine that never controlled this Neuron process is not in them.
+  // Bounded; the oldest is forgotten first.
+  Vector<std::array<uint8_t, 16>> authenticatedBrainSources;
+  constexpr static uint32_t authenticatedBrainSourceLimit = 16;
+
+  void noteAuthenticatedBrainSource(const NeuronBrainControlStream *stream)
   {
+    if (stream == nullptr || stream->sourceKnown == false || stream->tlsPeerVerified == false) return;
+    std::array<uint8_t, 16> address = {};
+    memcpy(address.data(), stream->sourceAddress, address.size());
+    for (const auto& known : authenticatedBrainSources) if (known == address) return;
+    if (authenticatedBrainSources.size() >= authenticatedBrainSourceLimit)
+      authenticatedBrainSources.erase(authenticatedBrainSources.begin());
+    authenticatedBrainSources.push_back(address);
+  }
+
+  bool fromKnownBrainSource(const NeuronBrainControlStream *stream) const
+  {
+    if (stream == nullptr || stream->sourceKnown == false) return false;
+    for (const auto& known : authenticatedBrainSources)
+      if (memcmp(known.data(), stream->sourceAddress, known.size()) == 0) return true;
+    return false;
+  }
+
+  static bool sameBrainControlSource(const NeuronBrainControlStream *a, const NeuronBrainControlStream *b)
+  {
+    return a->sourceKnown && b->sourceKnown && memcmp(a->sourceAddress, b->sourceAddress, sizeof(a->sourceAddress)) == 0;
+  }
+
+  // Holds an accepted stream until it authenticates, for at most the
+  // handshake deadline. At most one stream per source address is held: a
+  // newer one from the same address replaces the older. At the bound, a
+  // held stream from an address no Brain has authenticated from yields
+  // first, the least progressed and then the oldest; a stream from a known
+  // Brain address is never displaced by one from an unknown address, which
+  // is refused instead (returns false; the caller discards it once its
+  // socket is set up). Until a Brain has authenticated to this Neuron
+  // process every address is unknown, and the rule is least progress, then
+  // oldest.
+  bool admitPendingBrainControl(NeuronBrainControlStream *stream)
+  {
+    for (NeuronBrainControlStream *held : pendingBrainControls)
+    {
+      if (sameBrainControlSource(held, stream))
+      {
+        discardPendingBrainControl(held, "pending-replaced-same-source");
+        break;
+      }
+    }
     if (pendingBrainControls.size() >= pendingBrainControlLimit)
     {
       // The list is in admission order, so the first of the least
       // progressed is the oldest of them.
-      NeuronBrainControlStream *yielding = nullptr;
-      for (NeuronBrainControlStream *held : pendingBrainControls)
-        if (yielding == nullptr || brainControlHandshakeProgress(held) < brainControlHandshakeProgress(yielding))
-          yielding = held;
+      auto leastProgressed = [&](bool knownSource) -> NeuronBrainControlStream * {
+        NeuronBrainControlStream *yielding = nullptr;
+        for (NeuronBrainControlStream *held : pendingBrainControls)
+          if (fromKnownBrainSource(held) == knownSource &&
+              (yielding == nullptr || brainControlHandshakeProgress(held) < brainControlHandshakeProgress(yielding)))
+            yielding = held;
+        return yielding;
+      };
+      NeuronBrainControlStream *yielding = leastProgressed(false);
+      if (yielding == nullptr && fromKnownBrainSource(stream)) yielding = leastProgressed(true);
+      if (yielding == nullptr)
+      {
+        stream->pendingControlID = ++nextPendingBrainControlID;
+        pendingBrainControls.push_back(stream);
+        return false;
+      }
       discardPendingBrainControl(yielding, "pending-limit");
     }
     stream->pendingControlID = ++nextPendingBrainControlID;
@@ -6235,6 +6327,7 @@ public:
     deadline->originator = this;
     deadline->setTimeoutMs(brainControlHandshakeDeadlineMs);
     Ring::queueTimeout(deadline);
+    return true;
   }
 
   // The handshake deadline of a held stream: one still unproven is closed.
@@ -6263,6 +6356,7 @@ public:
       retireBrainControlStream(brain, streamIsActive(brain) ? "accept-preempt-active" : "accept-replace");
     }
     brain = stream;
+    noteAuthenticatedBrainSource(stream);
     basics_log("neuron brain control authenticated stream=%p fd=%d fslot=%d\n",
                static_cast<void *>(brain), brain->fd, brain->fslot);
     queueInstalledBundleDigestAttestation(brain);
@@ -12606,6 +12700,8 @@ public:
       // stream is live. Reboots and master handoffs can leave the old
       // stream half-open; the next accepted stream must be able to
       // preempt it without waiting for kernel EOF on the stale socket.
+      uint8_t acceptedSource[16] = {};
+      const bool acceptedSourceKnown = takeBrainAcceptAddress(acceptedSource);
       queueBrainAccept();
       // Only one controlling brain stream is valid at a time. Where the
       // control transport authenticates its peer, an authenticated current
@@ -12619,9 +12715,12 @@ public:
                                           Ring::socketIsClosing(brain) == false;
       NeuronBrainControlStream *accepted = new NeuronBrainControlStream();
       accepted->acceptedAtMs = Time::now<TimeResolution::ms>();
+      memcpy(accepted->sourceAddress, acceptedSource, sizeof(acceptedSource));
+      accepted->sourceKnown = acceptedSourceKnown;
+      bool refused = false;
       if (holdUntilAuthenticated)
       {
-        admitPendingBrainControl(accepted);
+        refused = admitPendingBrainControl(accepted) == false;
       }
       else
       {
@@ -12671,6 +12770,11 @@ public:
       }
 
       RingDispatcher::installMultiplexee(accepted, this);
+      if (refused)
+      {
+        discardPendingBrainControl(accepted, "pending-limit-known-brains");
+        return;
+      }
       if (accepted->needsTransportTLSSendKick()) Ring::queueSend(accepted);
       const uint8_t recvGenerationBefore = accepted->ioGeneration;
       Ring::queueRecv(accepted);

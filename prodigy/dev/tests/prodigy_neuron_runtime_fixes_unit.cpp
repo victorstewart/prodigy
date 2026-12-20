@@ -276,6 +276,24 @@ public:
     return pendingBrainControls.empty() ? nullptr : pendingBrainControls[0];
   }
   void acceptBrainControl(int fslot) { acceptHandler(&brainListener, fslot); }
+  // An accept whose peer is the IPv6 address ::source.
+  void acceptBrainControlFrom(int fslot, uint8_t source)
+  {
+    brainAcceptAddress = {};
+    auto *address = reinterpret_cast<sockaddr_in6 *>(&brainAcceptAddress);
+    address->sin6_family = AF_INET6;
+    address->sin6_addr.s6_addr[15] = source;
+    brainAcceptAddressLength = sizeof(sockaddr_in6);
+    acceptHandler(&brainListener, fslot);
+  }
+  // A Brain at ::source authenticated to this Neuron process earlier.
+  void learnBrainSource(uint8_t source)
+  {
+    std::array<uint8_t, 16> address = {};
+    address[15] = source;
+    authenticatedBrainSources.push_back(address);
+  }
+  static uint8_t sourceOf(const NeuronBrainControlStream *stream) { return stream->sourceAddress[15]; }
   bool promote(NeuronBrainControlStream *stream) { return promotePendingBrainControlIfAuthenticated(stream); }
 
   static bool leafMember(int cgroup, pid_t pid) { return stateUploadProcessIsMember(cgroup, pid); }
@@ -1096,6 +1114,74 @@ static void testHandshakingBrainControlIsNotEvicted(TestSuite& suite)
   for (int peer : peers) ::close(peer);
 }
 
+// Held control streams are keyed by source address: a newer stream from an
+// address replaces the older one, so one host cannot fill the slots. A stream
+// from an address a Brain has authenticated from is never displaced by one
+// from an unknown address; an unknown arrival is refused instead.
+static void testKnownBrainSourcesKeepTheirSlots(TestSuite& suite)
+{
+  createFreshTestRing();
+  Vector<int> peers = {};
+  auto accept = [&](RetainedRestoreNeuron& neuron, uint8_t source) {
+    int pair[2] = {-1, -1};
+    const int fslot = adoptSocketForAccept(pair);
+    if (pair[1] >= 0) peers.push_back(pair[1]);
+    if (fslot >= 0) neuron.acceptBrainControlFrom(fslot, source);
+    return fslot >= 0;
+  };
+  auto held = [](RetainedRestoreNeuron& neuron, uint8_t source) {
+    uint32_t count = 0;
+    for (uint32_t index = 0; index < neuron.pendingBrainCount(); ++index)
+      if (RetainedRestoreNeuron::sourceOf(neuron.pendingBrainAt(index)) == source) count += 1;
+    return count;
+  };
+  const uint32_t limit = RetainedRestoreNeuron::pendingBrainLimit();
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.authenticateBrainControl = true;
+    (void)neuron.seedAuthenticatedBrain();
+    bool adopted = true;
+    for (uint32_t index = 0; index < limit + 2; ++index) adopted = accept(neuron, 0x20) && adopted;
+    suite.require(adopted, "same-source sockets installed");
+    suite.expect(neuron.pendingBrainCount() == 1 && held(neuron, 0x20) == 1,
+                 "a newer stream from one address replaces the older one");
+  }
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.authenticateBrainControl = true;
+    (void)neuron.seedAuthenticatedBrain();
+    neuron.learnBrainSource(0x01);
+    bool adopted = accept(neuron, 0x01);
+    for (uint8_t source = 0x40; source < 0x40 + limit + 3; ++source) adopted = accept(neuron, source) && adopted;
+    suite.require(adopted, "mixed-source sockets installed");
+    suite.expect(neuron.pendingBrainCount() == limit && held(neuron, 0x01) == 1,
+                 "unknown arrivals never displace a stream from a known Brain address");
+    suite.expect(held(neuron, uint8_t(0x40 + limit + 2)) == 1,
+                 "unknown arrivals displace the oldest unknown stream");
+  }
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.authenticateBrainControl = true;
+    (void)neuron.seedAuthenticatedBrain();
+    bool adopted = true;
+    for (uint8_t source = 1; source <= limit; ++source)
+    {
+      neuron.learnBrainSource(source);
+      adopted = accept(neuron, source) && adopted;
+    }
+    adopted = accept(neuron, 0x7f) && adopted;
+    suite.require(adopted, "known-source sockets installed");
+    bool allKnown = neuron.pendingBrainCount() == limit;
+    for (uint8_t source = 1; source <= limit; ++source) allKnown = allKnown && held(neuron, source) == 1;
+    suite.expect(allKnown && held(neuron, 0x7f) == 0, "an unknown arrival is refused when every held stream is from a known Brain");
+    neuron.learnBrainSource(0x30);
+    adopted = accept(neuron, 0x30);
+    suite.expect(adopted && held(neuron, 0x30) == 1 && held(neuron, 1) == 0 && neuron.pendingBrainCount() == limit,
+                 "a known arrival displaces the oldest known stream");
+  }
+  for (int peer : peers) ::close(peer);
+}
+
 // A grant created on one device and grown in place keeps that one device.
 // Its later restart, adoption or replacement must plan the devices it has,
 // not a fresh device count derived from its grown size.
@@ -1159,6 +1245,7 @@ int main()
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
   testHandshakingBrainControlIsNotEvicted(suite);
+  testKnownBrainSourcesKeepTheirSlots(suite);
   testRetainedWhiteholesSweptOnceRecoverySettles(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
