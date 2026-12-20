@@ -393,6 +393,65 @@ public:
   }
 };
 
+// The master's ordinary failure records reach every follower so a master
+// elected from any of them knows which versions failed. They ride the
+// cancellation-record topic behind this envelope: its leading zero byte is
+// never the start of a FailedDeploymentRecord frame. One master sends them on
+// each follower's ordered stream, so a follower's set follows the master's:
+// a record, the erasure of one (a same-ID retry, or a cull), and on reconcile
+// every record followed by the IDs it keeps, dropping any it does not list.
+class OrdinaryFailedDeploymentSync {
+public:
+
+  enum class Kind : uint8_t {
+    record = 1,
+    erase = 2,
+    retainOnly = 3
+  };
+
+  constexpr static char envelope[] = "\0PRODIGY_ORDINARY_FAILED_DEPLOYMENT_SYNC_V1";
+  constexpr static uint64_t envelopeBytes = sizeof(envelope) - 1;
+
+  Kind kind = Kind::record;
+  FailedDeploymentRecord record;
+  Vector<uint64_t> deploymentIDs;
+
+  void encode(String& out)
+  {
+    String body = {};
+    BitseryEngine::serialize(body, *this);
+    out.clear();
+    out.append(envelope, envelopeBytes);
+    out.append(body);
+  }
+
+  static bool enveloped(const String& in)
+  {
+    return in.size() > envelopeBytes && std::memcmp(in.data(), envelope, envelopeBytes) == 0;
+  }
+
+  bool decode(const String& in)
+  {
+    if (!enveloped(in)) return false;
+    String body = {};
+    const uint64_t bytes = in.size() - envelopeBytes;
+    if (!body.reserve(bytes)) return false;
+    body.append(in.data() + envelopeBytes, bytes);
+    return BitseryEngine::deserializeSafe(body, *this) &&
+           (kind == Kind::record || kind == Kind::erase || kind == Kind::retainOnly);
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, OrdinaryFailedDeploymentSync& sync)
+{
+  uint8_t kind = uint8_t(sync.kind);
+  serializer.value1b(kind);
+  sync.kind = OrdinaryFailedDeploymentSync::Kind(kind);
+  serializer.object(sync.record);
+  serializer.object(sync.deploymentIDs);
+}
+
 class BrainBase : public RingMultiplexer {
 public:
 
@@ -1363,6 +1422,30 @@ public:
     }
   }
 
+  void replicateOrdinaryFailedDeployment(const FailedDeploymentRecord& record)
+  {
+    OrdinaryFailedDeploymentSync sync = {};
+    sync.kind = OrdinaryFailedDeploymentSync::Kind::record;
+    sync.record = record;
+    String serialized = {};
+    sync.encode(serialized);
+    queueBrainReplication(BrainTopic::replicateDeploymentCancellation, serialized);
+  }
+
+  // Erase an ordinary failure record here and on every follower.
+  void eraseOrdinaryFailedDeployment(uint64_t deploymentID)
+  {
+    auto failed = failedDeployments.find(deploymentID);
+    if (failed == failedDeployments.end() || failed->second.hasOperatorCancellation) return;
+    failedDeployments.erase(failed);
+    OrdinaryFailedDeploymentSync sync = {};
+    sync.kind = OrdinaryFailedDeploymentSync::Kind::erase;
+    sync.deploymentIDs.push_back(deploymentID);
+    String serialized = {};
+    sync.encode(serialized);
+    queueBrainReplication(BrainTopic::replicateDeploymentCancellation, serialized);
+  }
+
   void restoreFailedDeploymentCleaner(void)
   {
     armFailedDeploymentCleaner();
@@ -1387,12 +1470,8 @@ public:
     failed.terminalReport = std::move(terminalReport);
     // Every Brain learns which version failed, so whichever becomes master
     // can rebuild a takeover of it (relinkRecoveredFailedVersionTakeover).
-    {
-      String serialized = {};
-      BitseryEngine::serialize(serialized, failed);
-      failedDeployments.insert_or_assign(deploymentID, std::move(failed));
-      queueBrainReplication(BrainTopic::replicateDeploymentCancellation, serialized);
-    }
+    replicateOrdinaryFailedDeployment(failed);
+    failedDeployments.insert_or_assign(deploymentID, std::move(failed));
     if (preserveRoutableResourceLeases == false)
     {
       releaseRoutableResourceLeasesForDeployment(deploymentID);

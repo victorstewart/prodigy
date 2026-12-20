@@ -55953,6 +55953,156 @@ static void testOrdinaryFailureRecordReachesANewMaster(TestSuite& suite)
   thisBrain = saved;
 }
 
+// A follower's ordinary failure records follow the master's: a same-ID retry
+// the master admits erases the follower's copy, a reconcile drops any record
+// the master no longer holds, only the current master can change them, and
+// an operator cancellation replaces an ordinary record. A Brain elected after
+// a retry therefore never takes the retried version for a failed one.
+static void testOrdinaryFailureRecordsFollowTheMaster(TestSuite& suite)
+{
+  constexpr uint16_t app = 62'032;
+  BrainBase *saved = thisBrain;
+  auto framesFrom = [](BrainView& peer) {
+    Vector<String> frames = {};
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+      if (BrainTopic(message->topic) != BrainTopic::replicateDeploymentCancellation) return;
+      uint8_t *args = message->args;
+      String view = {};
+      Message::extractToStringView(args, view);
+      String copy = {};
+      copy.assign(view);
+      frames.push_back(std::move(copy));
+    });
+    peer.wBuffer.clear();
+    return frames;
+  };
+
+  TestBrain master = {};
+  BrainView followerPeer = {};
+  followerPeer.connected = true;
+  followerPeer.isFixedFile = true;
+  followerPeer.fslot = 45;
+  followerPeer.pendingSend = true;
+  master.brains.insert(&followerPeer);
+  thisBrain = &master;
+  ApplicationDeployment failedOnMaster = {};
+  seedStatefulDeployRequestPlan(failedOnMaster.plan, app);
+  failedOnMaster.plan.config.versionID = 2;
+  const uint64_t retriedID = failedOnMaster.plan.config.deploymentID();
+  master.deploymentFailed(&failedOnMaster, app, retriedID, String("stateful version change halted"_ctv), DeploymentStatusReport{});
+  // The operator retries the same version: admission erases the record.
+  master.eraseOrdinaryFailedDeployment(retriedID);
+  Vector<String> frames = framesFrom(followerPeer);
+  master.brains.erase(&followerPeer);
+  suite.expect(frames.size() == 2 && !master.failedDeployments.contains(retriedID),
+               "master_replicates_an_ordinary_record_and_its_erasure");
+
+  TestBrain follower = {};
+  BrainView masterPeer = {};
+  authorizeMasterPeerForTest(follower, masterPeer, 46, uint128_t(0xabc4), 704);
+  follower.brains.insert(&masterPeer);
+  masterPeer.pendingSend = true;
+  thisBrain = &follower;
+  auto receive = [&](BrainView& from, const String& payload) {
+    String frame = {};
+    follower.brainHandler(&from, buildBrainMessage(frame, BrainTopic::replicateDeploymentCancellation, payload));
+  };
+  if (frames.size() == 2)
+  {
+    receive(masterPeer, frames[0]);
+    const bool learned = follower.failedDeployments.contains(retriedID);
+    receive(masterPeer, frames[1]);
+    suite.expect(learned && !follower.failedDeployments.contains(retriedID),
+                 "follower_drops_its_record_when_the_master_admits_a_same_id_retry");
+  }
+
+  // A peer that is not the current master changes nothing.
+  BrainView stranger = {};
+  stranger.connected = true;
+  stranger.isFixedFile = true;
+  stranger.fslot = 47;
+  stranger.uuid = uint128_t(0xabc5);
+  follower.brains.insert(&stranger);
+  {
+    OrdinaryFailedDeploymentSync forged = {};
+    forged.kind = OrdinaryFailedDeploymentSync::Kind::record;
+    forged.record.applicationID = app;
+    forged.record.deploymentID = retriedID;
+    forged.record.hasTerminalReport = true;
+    String payload = {};
+    forged.encode(payload);
+    receive(stranger, payload);
+  }
+  follower.brains.erase(&stranger);
+  suite.expect(!follower.failedDeployments.contains(retriedID), "ordinary_record_from_a_peer_that_is_not_master_is_ignored");
+
+  // A reconcile is authoritative: a record the master no longer lists goes,
+  // one it lists stays.
+  ApplicationDeployment other = {};
+  seedStatefulDeployRequestPlan(other.plan, app);
+  other.plan.config.versionID = 3;
+  const uint64_t keptID = other.plan.config.deploymentID();
+  FailedDeploymentRecord stale = {};
+  stale.applicationID = app;
+  stale.deploymentID = retriedID;
+  stale.hasTerminalReport = true;
+  follower.failedDeployments.insert_or_assign(retriedID, stale);
+  FailedDeploymentRecord kept = stale;
+  kept.deploymentID = keptID;
+  follower.failedDeployments.insert_or_assign(keptID, kept);
+  {
+    OrdinaryFailedDeploymentSync retain = {};
+    retain.kind = OrdinaryFailedDeploymentSync::Kind::retainOnly;
+    retain.deploymentIDs.push_back(keptID);
+    String payload = {};
+    retain.encode(payload);
+    receive(masterPeer, payload);
+  }
+  suite.expect(!follower.failedDeployments.contains(retriedID) && follower.failedDeployments.contains(keptID),
+               "reconcile_drops_ordinary_records_the_master_does_not_list");
+
+  // An operator cancellation of a version this Brain holds an ordinary
+  // record for replaces that record.
+  {
+    FailedDeploymentRecord cancellation = kept;
+    cancellation.successorDeploymentID = keptID + 1;
+    cancellation.hasOperatorCancellation = true;
+    cancellation.operationID.assign("123e4567-e89b-42d3-a456-426614174032"_ctv);
+    cancellation.cancellationPhase = CancelDeploymentPhase::accepted;
+    cancellation.cancellationGeneration = 1;
+    String payload = {};
+    BitseryEngine::serialize(payload, cancellation);
+    follower.holdRuntimePersistence = true;
+    follower.authorityCommitTimeoutMs = 5000;
+    receive(masterPeer, payload);
+    auto held = follower.failedDeployments.find(keptID);
+    suite.expect(held != follower.failedDeployments.end() && held->second.hasOperatorCancellation,
+                 "operator_cancellation_replaces_an_ordinary_record");
+    follower.finishRuntimePersistence(false);
+    follower.holdRuntimePersistence = false;
+  }
+
+  // The follower is elected after the retry: the retried version serves and
+  // its successor rolls out from it, nothing failed.
+  follower.brains.erase(&masterPeer);
+  follower.weAreMaster = true;
+  ApplicationDeployment predecessor = {}, retried = {}, successor = {};
+  seedStatefulDeployRequestPlan(predecessor.plan, app);
+  predecessor.plan.config.versionID = 1;
+  retried.plan = failedOnMaster.plan;
+  seedStatefulDeployRequestPlan(successor.plan, app);
+  successor.plan.config.versionID = 4;
+  predecessor.next = &retried; retried.previous = &predecessor;
+  retried.next = &successor; successor.previous = &retried;
+  ApplicationDeployment::relinkRecoveredFailedVersionTakeover(&successor);
+  suite.expect(retried.state != DeploymentState::failed && successor.previous == &retried &&
+                   successor.failedRemnant == nullptr,
+               "brain_elected_after_a_same_id_retry_keeps_the_retried_version");
+  predecessor.next = nullptr; retried.previous = nullptr; retried.next = nullptr; successor.previous = nullptr;
+  follower.weAreMaster = false;
+  thisBrain = saved;
+}
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -57801,6 +57951,7 @@ int main(void)
   testGetMachinesPreservesTopologyIPv6ControlAddressOverSparseSnapshot(suite);
   testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(suite);
   testOrdinaryFailureRecordReachesANewMaster(suite);
+  testOrdinaryFailureRecordsFollowTheMaster(suite);
 
   if (createdRing)
   {

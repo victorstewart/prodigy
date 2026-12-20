@@ -20298,7 +20298,7 @@ inline uint32_t BrainBase::expireFailedDeployments(int64_t nowMs)
       {
         // A same-ID retry now owns this plan and image. Its deploy path normally
         // removes the stale failure record; fail closed if cleanup races it.
-        failedDeployments.erase(deploymentID);
+        eraseOrdinaryFailedDeployment(deploymentID);
         continue;
       }
 

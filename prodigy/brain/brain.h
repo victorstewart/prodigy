@@ -49124,17 +49124,27 @@ public:
           {
             Message::construct(bv->wBuffer, BrainTopic::cullDeployment, deploymentID);
           }
-          // Ordinary failure records ride the cancellation-record topic: a
-          // peer that missed one when it was written still learns which
-          // versions failed before it can become master.
-          for (const auto& [deploymentID, record] : failedDeployments)
+          // The master's ordinary failure records are authoritative for the
+          // peer's: every record, then the IDs kept, so a record the peer
+          // holds and this master does not (a retry or cull it missed, or a
+          // former master's) is dropped before the peer can become master.
           {
-            (void)deploymentID;
-            if (record.hasOperatorCancellation) continue;
-            String serializedRecord;
-            FailedDeploymentRecord copy = record;
-            BitseryEngine::serialize(serializedRecord, copy);
-            Message::construct(bv->wBuffer, BrainTopic::replicateDeploymentCancellation, serializedRecord);
+            OrdinaryFailedDeploymentSync retain = {};
+            retain.kind = OrdinaryFailedDeploymentSync::Kind::retainOnly;
+            for (const auto& [deploymentID, record] : failedDeployments)
+            {
+              if (record.hasOperatorCancellation) continue;
+              OrdinaryFailedDeploymentSync one = {};
+              one.kind = OrdinaryFailedDeploymentSync::Kind::record;
+              one.record = record;
+              String serializedRecord;
+              one.encode(serializedRecord);
+              Message::construct(bv->wBuffer, BrainTopic::replicateDeploymentCancellation, serializedRecord);
+              retain.deploymentIDs.push_back(deploymentID);
+            }
+            String serializedRetain;
+            retain.encode(serializedRetain);
+            Message::construct(bv->wBuffer, BrainTopic::replicateDeploymentCancellation, serializedRetain);
           }
           refreshMasterAuthorityRuntimeStateFromLiveFields();
           if (!authorityCommitTimeoutMs)
@@ -50141,29 +50151,58 @@ public:
         {
           String serialized = {};
           Message::extractToStringView(args, serialized);
+          if (OrdinaryFailedDeploymentSync::enveloped(serialized))
+          {
+            // The current master's ordinary failure records, so a master
+            // elected from this Brain can tell a failed stateful version
+            // still serving members from one rolling out
+            // (relinkRecoveredFailedVersionTakeover). They follow the
+            // master's set; an operator cancellation record is never touched.
+            OrdinaryFailedDeploymentSync sync = {};
+            if (!peerIsCurrentMasterAuthority(bv) || !sync.decode(serialized)) break;
+            bool changed = false;
+            if (sync.kind == OrdinaryFailedDeploymentSync::Kind::record)
+            {
+              FailedDeploymentRecord& incoming = sync.record;
+              if (incoming.hasOperatorCancellation || incoming.applicationID == 0 || incoming.deploymentID == 0 ||
+                  uint16_t(incoming.deploymentID >> 48) != incoming.applicationID) break;
+              auto existing = failedDeployments.find(incoming.deploymentID);
+              if (existing != failedDeployments.end() && existing->second.hasOperatorCancellation) break;
+              failedDeployments.insert_or_assign(incoming.deploymentID, std::move(incoming));
+              changed = true;
+            }
+            else if (sync.kind == OrdinaryFailedDeploymentSync::Kind::erase)
+            {
+              for (uint64_t deploymentID : sync.deploymentIDs)
+              {
+                auto existing = failedDeployments.find(deploymentID);
+                if (existing == failedDeployments.end() || existing->second.hasOperatorCancellation) continue;
+                failedDeployments.erase(existing);
+                changed = true;
+              }
+            }
+            else
+            {
+              std::sort(sync.deploymentIDs.begin(), sync.deploymentIDs.end());
+              Vector<uint64_t> dropped = {};
+              for (const auto& [deploymentID, record] : failedDeployments)
+                if (!record.hasOperatorCancellation &&
+                    !std::binary_search(sync.deploymentIDs.begin(), sync.deploymentIDs.end(), deploymentID))
+                  dropped.push_back(deploymentID);
+              for (uint64_t deploymentID : dropped) failedDeployments.erase(deploymentID);
+              changed = !dropped.empty();
+            }
+            if (changed) persistLocalRuntimeStateAsync();
+            break;
+          }
           if (weAreMaster || peerCanReplicateMasterAuthorityState(bv) == false)
           {
             break;
           }
 
           FailedDeploymentRecord incoming = {};
-          if (BitseryEngine::deserializeSafe(serialized, incoming) && incoming.hasOperatorCancellation == false)
-          {
-            // An ordinary failure record: which version failed, so a master
-            // elected from this Brain can tell a failed stateful version
-            // still serving members from one rolling out
-            // (relinkRecoveredFailedVersionTakeover). It never replaces a
-            // record this Brain already holds.
-            if (incoming.applicationID != 0 && incoming.deploymentID != 0 &&
-                uint16_t(incoming.deploymentID >> 48) == incoming.applicationID &&
-                failedDeployments.contains(incoming.deploymentID) == false)
-            {
-              failedDeployments.insert_or_assign(incoming.deploymentID, std::move(incoming));
-              persistLocalRuntimeStateAsync();
-            }
-            break;
-          }
-          if (incoming.hasOperatorCancellation == false ||
+          if (BitseryEngine::deserializeSafe(serialized, incoming) == false ||
+              incoming.hasOperatorCancellation == false ||
               prodigyCanonicalOperationUUID(incoming.operationID) == false ||
               incoming.applicationID == 0 || incoming.deploymentID == 0 ||
               incoming.successorDeploymentID == 0 ||
@@ -50186,7 +50225,9 @@ public:
           }
 
           auto existingIt = failedDeployments.find(incoming.deploymentID);
-          if (existingIt != failedDeployments.end())
+          // An operator cancellation supersedes an ordinary failure record
+          // the master replicated for the same deployment.
+          if (existingIt != failedDeployments.end() && existingIt->second.hasOperatorCancellation)
           {
             const FailedDeploymentRecord& existing = existingIt->second;
             const bool sameCancellation =
@@ -59207,7 +59248,10 @@ public:
           // published and adopted by this authoritative Ring owner.
           if (auto it = failedDeployments.find(deployment->plan.config.deploymentID()); it != failedDeployments.end())
           {
-            failedDeployments.erase(it);
+            // Followers drop their copy of an ordinary record before this
+            // retry's plan reaches them on the same stream.
+            if (it->second.hasOperatorCancellation) failedDeployments.erase(it);
+            else eraseOrdinaryFailedDeployment(deployment->plan.config.deploymentID());
           }
 
           deployment->plan.config.containerBlobSHA256 = trustedContainerBlobSHA256;
