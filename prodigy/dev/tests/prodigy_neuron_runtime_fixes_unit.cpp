@@ -109,7 +109,7 @@ static bool runBoundedChild(Body&& body, int timeoutMs)
     if (done == child) return WIFEXITED(status) && WEXITSTATUS(status) == 0;
     ::usleep(10 * 1000);
   }
-  ::kill(child, SIGKILL);
+  prodigyTestKill(child, SIGKILL);
   (void)::waitpid(child, &status, 0);
   return false;
 }
@@ -589,7 +589,7 @@ static void testFailedRetainedNetworkRestoreIsWatched(TestSuite& suite)
                  "failed network restore keeps the retained candidate");
     const bool retried = runRingUntil([&] { return neuron.restoreAttempts >= 2; }, 5000);
     suite.expect(retried, "failed network restore is retried under the same upload");
-    ::kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     const bool handedOff = runRingUntil([&] { return neuron.waitidQueuedFor(uuid) && neuron.published(uuid); }, 20000);
     suite.expect(handedOff, "exited retained candidate is handed to the ordinary waitid owner");
     suite.expect(neuron.candidateRetained(uuid) == false && neuron.replyPending() == false,
@@ -959,7 +959,7 @@ static void reapSleeper(pid_t child)
   int status = 0;
   if (::waitpid(child, &status, WNOHANG) == 0)
   {
-    ::kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     (void)::waitpid(child, &status, 0);
   }
 }
@@ -1009,7 +1009,7 @@ static void testIsolatedContainerFailuresDoNotEnd(TestSuite& suite)
     suite.expect(neuron.restoreAttempts > attempts && neuron.candidateRetained(uuid) &&
                      neuron.waitidQueuedFor(uuid) == false && sleeperAlive(child),
                  "isolated container-specific failures separated by cleared attempts do not end the container");
-    ::kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
     neuron.forgetContainers();
   }
@@ -1095,7 +1095,7 @@ static void testInterleavedRestoreFailures(TestSuite& suite)
                                          3 * windowMs);
       suite.expect(reported && neuron.candidateRetained(uuid) && sleeperAlive(child),
                    "a candidate unrestored past the overall bound is reported and stays alive and retrying");
-      ::kill(child, SIGKILL);
+      prodigyTestKill(child, SIGKILL);
       (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
       neuron.forgetContainers();
     }
@@ -1176,7 +1176,7 @@ static void testUnrestoredCandidateOutcomeByFailureScope(TestSuite& suite)
                        neuron.candidateRetained(uuid) && neuron.waitidQueuedFor(uuid) == false && sleeperAlive(child),
                    "a host-wide restore failure keeps the retained process and keeps retrying");
       // Retire the candidate's exit watch before the Ring shuts down.
-      ::kill(child, SIGKILL);
+      prodigyTestKill(child, SIGKILL);
       (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
       neuron.forgetContainers();
     }
@@ -1561,7 +1561,7 @@ static void testRetainedWhiteholesSweptOnceRecoverySettles(TestSuite& suite)
                  "the upload's networking setup does not sweep retained whiteholes");
     suite.expect(neuron.recoverySettled() == false && neuron.whiteholeSweepPending(),
                  "retained whiteholes are not swept while a candidate may still be restored");
-    ::kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     const bool retired = runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
     suite.expect(retired && neuron.recoverySettled() && neuron.whiteholeSweepPending() == false,
                  "retained whiteholes are swept once the last candidate is retired");
@@ -1626,7 +1626,7 @@ static void testAdoptionPinsOnlyALiveMember(TestSuite& suite)
   suite.expect(exhaustedClosed, "a member whose pidfd cannot be held fails closed without a bare PID");
 
   if (leaf >= 0) ::close(leaf);
-  ::kill(child, SIGKILL);
+  prodigyTestKill(child, SIGKILL);
   (void)::waitpid(child, &status, 0);
 }
 
