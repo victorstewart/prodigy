@@ -214,6 +214,14 @@ public:
   Vector<String> unreachableSSHAddresses = {};
   Vector<bool> sweepRequestedByCall = {};
 
+  Vector<uint32_t> waitsBeforeSweep = {};
+
+  void waitBeforeNextSweep(uint32_t milliseconds) override
+  {
+    waitsBeforeSweep.push_back(milliseconds);
+    fullOrder.push_back("wait"_ctv);
+  }
+
   bool stopProdigyOnMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
   {
     (void)cluster;
@@ -1249,15 +1257,20 @@ int main(void)
                  "remove_remote_cluster_reads_the_live_topology_before_teardown");
     suite.expect(equalStrings(hooks.destroyedCreatedCloudIDs, {"i-recorded", "i-bought-after-snapshot"}),
                  "remove_remote_cluster_destroys_machines_bought_after_the_registry_snapshot");
-    suite.expect(summary.convergedBySweep && summary.cleanupSweeps == 1 && hooks.destroyCreatedCalls == 1,
-                 "remove_remote_cluster_whose_first_sweep_finds_nothing_more_converges_at_once");
+    // An empty first sweep proves nothing (on AWS a machine just destroyed
+    // is no longer listed once shutting-down): converged only after a wait
+    // and a second empty sweep.
+    suite.expect(summary.convergedBySweep && summary.cleanupSweeps == 2 && hooks.destroyCreatedCalls == 2 &&
+                     equalStrings(hooks.fullOrder, {"stop", "stop", "destroy", "wait", "destroy"}) &&
+                     hooks.waitsBeforeSweep.size() == 1 && hooks.waitsBeforeSweep[0] == mothershipRemovalSweepQuietMs &&
+                     mothershipRemovalSweepQuietMs >= 60'000,
+                 "remove_remote_cluster_converges_only_after_two_empty_sweeps_a_wait_apart");
   }
 
-  // Removal does not freeze provisioning.  Only a Brain buys, and every
-  // Brain runs on a machine tagged with the cluster's UUID: the first round
-  // destroys the named machines and sweeps the tag, and removal repeats the
-  // sweep until one finds nothing, so no Brain is left to buy and nothing
-  // bought is still landing.
+  // Removal does not freeze provisioning.  Only a Brain buys: removal
+  // stops every Brain first, then the first round destroys the named
+  // machines and sweeps the tag, and removal repeats the sweep until two in
+  // a row find nothing, so nothing bought is still landing.
   {
     MothershipProdigyCluster cluster = {};
     cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
@@ -1267,8 +1280,8 @@ int main(void)
     brain.cloud.cloudID = "i-brain"_ctv;
     cluster.topology.machines.push_back(brain);
 
-    // The first sweep finds two machines a surviving Brain bought, the
-    // second one more that was still landing, the third nothing.
+    // The first sweep finds two machines bought before the Brains stopped,
+    // the second one more that was still landing, then two find nothing.
     FakeRemoveHooks hooks = {};
     hooks.sweepFindsByCall.push_back(2);
     hooks.sweepFindsByCall.push_back(1);
@@ -1277,11 +1290,21 @@ int main(void)
     const bool ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
     std::printf("remove sweeps ok=%d calls=%u sweeps=%u destroyed=%u converged=%d failure=%s\n", int(ok), hooks.destroyCreatedCalls,
                 summary.cleanupSweeps, summary.destroyedCreatedCloudMachines, int(summary.convergedBySweep), failure.c_str());
-    suite.expect(ok && hooks.destroyCreatedCalls == 3 && summary.cleanupSweeps == 3 && summary.convergedBySweep &&
-                     summary.destroyedCreatedCloudMachines == 4 &&
-                     hooks.namedMachinesByCall.size() == 3 && hooks.namedMachinesByCall[0] == 1 &&
-                     hooks.namedMachinesByCall[1] == 0 && hooks.namedMachinesByCall[2] == 0,
+    suite.expect(ok && hooks.destroyCreatedCalls == 4 && summary.cleanupSweeps == 4 && summary.convergedBySweep &&
+                     summary.destroyedCreatedCloudMachines == 4 && hooks.waitsBeforeSweep.size() == 3 &&
+                     hooks.namedMachinesByCall.size() == 4 && hooks.namedMachinesByCall[0] == 1 &&
+                     hooks.namedMachinesByCall[1] == 0 && hooks.namedMachinesByCall[2] == 0 && hooks.namedMachinesByCall[3] == 0,
                  "remove_cluster_sweeps_until_no_brain_is_left_to_buy");
+
+    // An empty sweep followed by one that finds a machine starts the count
+    // again.
+    FakeRemoveHooks late = {};
+    late.sweepFindsByCall.push_back(0);
+    late.sweepFindsByCall.push_back(1);
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, late, summary, &failure) && late.destroyCreatedCalls == 4 &&
+                     summary.convergedBySweep,
+                 "remove_cluster_restarts_the_empty_sweep_count_when_a_late_machine_lands");
 
     // A cluster still growing after the last sweep fails removal, so it
     // stays registered for another removal.
@@ -1292,7 +1315,7 @@ int main(void)
     const bool grew = mothershipRemoveClusterRuntime(cluster, growing, summary, &failure);
     std::printf("remove growing ok=%d calls=%u converged=%d failure=%s\n", int(grew), growing.destroyCreatedCalls,
                 int(summary.convergedBySweep), failure.c_str());
-    suite.expect(grew == false && growing.destroyCreatedCalls == 4 && summary.convergedBySweep == false &&
+    suite.expect(grew == false && growing.destroyCreatedCalls == 6 && summary.convergedBySweep == false &&
                      summary.lastSweepDestroyed == 1 && stringContains(failure, "still being bought"),
                  "remove_cluster_reports_a_cluster_that_keeps_buying");
 
@@ -1356,7 +1379,7 @@ int main(void)
     String failure = {};
     suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) &&
                      summary.liveTopologyRead == false && summary.liveTopologyFailure == "brain unreachable"_ctv &&
-                     hooks.destroyCreatedCalls == 1 && hooks.destroyedCreatedCloudIDs.empty() && summary.convergedBySweep,
+                     hooks.destroyCreatedCalls == 2 && hooks.destroyedCreatedCloudIDs.empty() && summary.convergedBySweep,
                  "remove_cluster_without_recorded_machines_runs_the_tag_sweep_for_every_provider");
   }
 
@@ -1387,8 +1410,8 @@ int main(void)
     bool ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
     suite.expect(ok, "remove_cluster_reports_dns_cleanup_ok");
     suite.expect(summary.removedDNSRecords == 1, "remove_cluster_reports_aaaa_dns_cleanup_count");
-    suite.expect(hooks.destroyCreatedCalls == 1, "remove_cluster_destroys_after_dns_cleanup");
-    suite.expect(equalStrings(hooks.callOrder, {"dns", "destroy"}), "remove_cluster_dns_cleanup_before_destroy");
+    suite.expect(hooks.destroyCreatedCalls == 2, "remove_cluster_destroys_after_dns_cleanup");
+    suite.expect(equalStrings(hooks.callOrder, {"dns", "destroy", "destroy"}), "remove_cluster_dns_cleanup_before_destroy");
   }
 
   {
@@ -1402,11 +1425,11 @@ int main(void)
     bool ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
     suite.expect(ok, "remove_vultr_cluster_without_recorded_machines_ok");
     suite.expect(failure.empty(), "remove_vultr_cluster_without_recorded_machines_no_failure");
-    suite.expect(hooks.destroyCreatedCalls == 1,
+    suite.expect(hooks.destroyCreatedCalls == 2,
                  "remove_vultr_cluster_without_recorded_machines_runs_provider_sweep");
     suite.expect(hooks.destroyedCreatedCloudIDs.empty(),
                  "remove_vultr_cluster_without_recorded_machines_passes_empty_durable_set");
-    suite.expect(equalStrings(hooks.callOrder, {"dns", "destroy"}),
+    suite.expect(equalStrings(hooks.callOrder, {"dns", "destroy", "destroy"}),
                  "remove_vultr_cluster_without_recorded_machines_cleanup_order");
   }
 

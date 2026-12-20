@@ -11289,6 +11289,12 @@ private:
       return ok;
     }
 
+    void waitBeforeNextSweep(uint32_t milliseconds) override
+    {
+      struct timespec wait = {time_t(milliseconds / 1000), long(milliseconds % 1000) * 1'000'000L};
+      while (::nanosleep(&wait, &wait) != 0 && errno == EINTR) {}
+    }
+
     bool stopProdigyOnMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
     {
       String command = {};

@@ -49,6 +49,9 @@ public:
   // Destroys the named machines, then, when sweepClusterTag, every provider
   // machine still tagged with the cluster's UUID.
   virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, bool sweepClusterTag, uint32_t& destroyed, String *failure = nullptr) = 0;
+  // Waits between two tag sweeps, so a purchase accepted before the Brains
+  // stopped is listed by the provider before the next sweep.
+  virtual void waitBeforeNextSweep(uint32_t milliseconds) = 0;
   // Stops Prodigy on one machine and confirms it stopped (no main process,
   // unit inactive), without wiping anything.
   virtual bool stopProdigyOnMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
@@ -1120,6 +1123,12 @@ static inline void mothershipMergeLiveClusterRemoveTopology(ClusterTopology& sto
   }
 }
 
+// The wait between removal's tag sweeps.  Brains are stopped before the
+// sweeps, so only a purchase the provider accepted before then can still
+// appear, and providers list an accepted machine within seconds; 90 s
+// leaves a wide margin.
+static constexpr uint32_t mothershipRemovalSweepQuietMs = 90'000;
+
 // The machines removal stops Prodigy on before it wipes or destroys
 // anything: every machine that may run a Brain, adopted or created.  With
 // no live topology the stored Brain flags may be stale, so every machine.
@@ -1303,12 +1312,21 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   // machine set.
   // Every Brain was stopped above, or is a created machine destroyed in the
   // first round.  That round destroys the named machines and sweeps the
-  // tag; a purchase Brain made before it stopped can land later.  Sweep
-  // again until a sweep finds nothing.  A cluster still growing after the
-  // last round fails removal and stays registered.
-  constexpr uint32_t maximumCleanupSweeps = 4;
+  // tag; a purchase Brain made before it stopped can land later.  Converged
+  // only after two sweeps in a row find nothing, with a wait before each
+  // later sweep long enough for an accepted purchase to be listed.  A
+  // destroy or an empty sweep returning proves nothing on its own: on AWS a
+  // destroyed machine is not listed once it is shutting-down.  A cluster
+  // still growing after the last round fails removal and stays registered.
+  constexpr uint32_t maximumCleanupSweeps = 6;
+  constexpr uint32_t emptySweepsToConverge = 2;
+  uint32_t emptySweeps = 0;
   for (uint32_t round = 0; round < maximumCleanupSweeps; ++round)
   {
+    if (round > 0)
+    {
+      hooks.waitBeforeNextSweep(mothershipRemovalSweepQuietMs);
+    }
     uint32_t destroyed = 0;
     if (hooks.destroyCreatedCloudMachines(cluster, round == 0 ? createdCloudMachines : Vector<ClusterMachine>(), true, destroyed, failure) == false)
     {
@@ -1318,7 +1336,8 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     summary.destroyedCreatedCloudMachines += destroyed;
     summary.cleanupSweeps += 1;
     summary.lastSweepDestroyed = destroyed > named ? destroyed - named : 0u;
-    if (destroyed <= named)
+    emptySweeps = destroyed <= named ? emptySweeps + 1 : 0u;
+    if (emptySweeps == emptySweepsToConverge)
     {
       summary.convergedBySweep = true;
       return true;
