@@ -26,6 +26,14 @@ public:
   uint32_t cleanupSweeps = 0;
   bool convergedBySweep = false;
   uint32_t lastSweepDestroyed = 0;
+  // Machines that may run a Brain on which Prodigy was confirmed stopped
+  // before anything was wiped or destroyed, and created ones it could not
+  // be confirmed on (they are destroyed by ID).
+  uint32_t stoppedBrainMachines = 0;
+  uint32_t unconfirmedBrainStops = 0;
+  // Set when an adopted machine may still carry the cluster tag, so the
+  // tag sweep, which cannot exclude a machine, never ran.
+  bool sweepUnavailable = false;
 };
 
 class MothershipClusterRemoveHooks {
@@ -38,7 +46,12 @@ public:
   virtual bool stopAndWipeLocalMachine(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   virtual bool stopAndWipeAdoptedMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
   virtual bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
-  virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) = 0;
+  // Destroys the named machines, then, when sweepClusterTag, every provider
+  // machine still tagged with the cluster's UUID.
+  virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, bool sweepClusterTag, uint32_t& destroyed, String *failure = nullptr) = 0;
+  // Stops Prodigy on one machine and confirms it stopped (no main process,
+  // unit inactive), without wiping anything.
+  virtual bool stopProdigyOnMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
   // Answers the topology the cluster's Brain holds now, which can include
   // machines bought after the registry's snapshot.  Changes nothing.
   virtual bool readLiveClusterTopology(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String *failure = nullptr) = 0;
@@ -1107,6 +1120,29 @@ static inline void mothershipMergeLiveClusterRemoveTopology(ClusterTopology& sto
   }
 }
 
+// The machines removal stops Prodigy on before it wipes or destroys
+// anything: every machine that may run a Brain, adopted or created.  With
+// no live topology the stored Brain flags may be stale, so every machine.
+static inline void mothershipCollectClusterRemoveBrainMachines(const MothershipProdigyCluster& cluster,
+                                                               const Vector<MothershipProdigyClusterMachine>& adoptedMachines,
+                                                               bool everyMachine,
+                                                               Vector<MothershipProdigyClusterMachine>& machines)
+{
+  machines.clear();
+  for (const MothershipProdigyClusterMachine& machine : adoptedMachines)
+  {
+    if (everyMachine || machine.isBrain) machines.push_back(machine);
+  }
+  for (const ClusterMachine& topologyMachine : cluster.topology.machines)
+  {
+    if (topologyMachine.source != ClusterMachineSource::created) continue;
+    if (everyMachine == false && topologyMachine.isBrain == false) continue;
+    MothershipProdigyClusterMachine machine = {};
+    mothershipPopulateRemoveMachineFromTopology(topologyMachine, machine);
+    (void)mothershipAppendUniqueClusterRemoveMachine(machines, machine);
+  }
+}
+
 static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr)
 {
   summary = {};
@@ -1173,6 +1209,34 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
 
   Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
   mothershipCollectAdoptedClusterRemoveMachines(cluster, adoptedMachines);
+
+  // Only a Brain buys machines.  Stop Prodigy on every machine that may run
+  // one, adopted or created, and confirm it stopped, before anything is
+  // wiped or destroyed: a Brain left running while its peers go would buy
+  // replacements.  An adopted machine that cannot be confirmed stopped
+  // fails removal, since nothing else would stop it.  A created one is
+  // destroyed by ID below, which stops it.
+  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+  {
+    Vector<MothershipProdigyClusterMachine> brainMachines = {};
+    mothershipCollectClusterRemoveBrainMachines(cluster, adoptedMachines, summary.liveTopologyRead == false, brainMachines);
+    for (const MothershipProdigyClusterMachine& machine : brainMachines)
+    {
+      String stopFailure = {};
+      if (hooks.stopProdigyOnMachine(cluster, machine, &stopFailure))
+      {
+        summary.stoppedBrainMachines += 1;
+        continue;
+      }
+      if (machine.source == MothershipClusterMachineSource::adopted)
+      {
+        if (failure) failure->snprintf<"cannot confirm Prodigy stopped on adopted machine {}: {}"_ctv>(machine.ssh.address, stopFailure);
+        return false;
+      }
+      summary.unconfirmedBrainStops += 1;
+    }
+  }
+
   for (const MothershipProdigyClusterMachine& machine : adoptedMachines)
   {
     if (hooks.stopAndWipeAdoptedMachine(cluster, machine, failure) == false)
@@ -1207,10 +1271,28 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
 
   Vector<ClusterMachine> createdCloudMachines = {};
   mothershipCollectCreatedCloudClusterRemoveMachines(cluster, createdCloudMachines);
-  const bool canSweepCluster = adoptedMachines.empty();
-  if (createdCloudMachines.empty() && canSweepCluster == false)
+
+  // The tag sweep destroys every provider machine carrying the cluster's
+  // UUID and cannot exclude one (BrainIaaS::destroyClusterMachines takes
+  // only the UUID), so it runs only when no adopted machine can still carry
+  // the tag: none was adopted, or every adopted one is a Vultr VM whose tag
+  // this removal cleared above (the only provider that can clear it).
+  // Otherwise only the named machines are destroyed; a purchase Brain made
+  // after the topology was read and before it stopped is then not found.
+  const bool adoptedTagsCleared = cluster.provider == MothershipClusterProvider::vultr &&
+                                  summary.clearedAdoptedProviderTags == adoptedMachines.size();
+  if (createdCloudMachines.empty() && adoptedMachines.empty() == false)
   {
+    // A cluster of adopted machines only keeps removal on the exact-machine
+    // path, swept or not.
+    summary.sweepUnavailable = adoptedTagsCleared == false;
     return true;
+  }
+  const bool canSweepCluster = adoptedMachines.empty() || adoptedTagsCleared;
+  if (canSweepCluster == false)
+  {
+    summary.sweepUnavailable = true;
+    return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, summary.destroyedCreatedCloudMachines, failure);
   }
 
   // A fully Mothership-created cluster can own provider machines and scoped
@@ -1218,25 +1300,17 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   // after the last snapshot, or a Vultr VPC created before a partial
   // provisioning failure).  Invoke its cluster cleanup owner, which sweeps
   // the cluster UUID tag for every provider, even for an empty durable
-  // machine set.  An adopted machine keeps removal on the exact-machine path
-  // so a shared cluster tag can never authorize deletion.
-  if (canSweepCluster == false)
-  {
-    return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, summary.destroyedCreatedCloudMachines, failure);
-  }
-
-  // Only a Brain buys, and every Brain runs on a machine tagged with the
-  // cluster's UUID.  The first round destroys the named machines and sweeps
-  // the tag, which takes every Brain; a surviving Brain may have bought
-  // more meanwhile, and a purchase in flight lands later.  Sweep again until
-  // a sweep finds nothing: then no Brain is left to buy and nothing bought
-  // is still landing.  A cluster still growing after the last round fails
-  // removal and stays registered.
+  // machine set.
+  // Every Brain was stopped above, or is a created machine destroyed in the
+  // first round.  That round destroys the named machines and sweeps the
+  // tag; a purchase Brain made before it stopped can land later.  Sweep
+  // again until a sweep finds nothing.  A cluster still growing after the
+  // last round fails removal and stays registered.
   constexpr uint32_t maximumCleanupSweeps = 4;
   for (uint32_t round = 0; round < maximumCleanupSweeps; ++round)
   {
     uint32_t destroyed = 0;
-    if (hooks.destroyCreatedCloudMachines(cluster, round == 0 ? createdCloudMachines : Vector<ClusterMachine>(), destroyed, failure) == false)
+    if (hooks.destroyCreatedCloudMachines(cluster, round == 0 ? createdCloudMachines : Vector<ClusterMachine>(), true, destroyed, failure) == false)
     {
       return false;
     }

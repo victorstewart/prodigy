@@ -10835,7 +10835,7 @@ private:
     return preflightClusterProviderCreate(cluster, credential, failure);
   }
 
-  bool destroyCloudClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& createdMachines, uint32_t& destroyedCloudMachines, String& failure)
+  bool destroyCloudClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& createdMachines, bool sweepClusterTag, uint32_t& destroyedCloudMachines, String& failure)
   {
     failure.clear();
     destroyedCloudMachines = 0;
@@ -10873,14 +10873,12 @@ private:
     if (!destroyed) return false;
     destroyedCloudMachines = uint32_t(createdMachines.size());
 
-    // Then sweep every machine the provider still tags with this cluster's
-    // UUID: a machine Brain bought after the roster Mothership holds was
-    // read.  An adopted machine keeps removal on the exact-machine path, so
-    // a cluster with adopted machines is never swept: a shared cluster tag
-    // must never authorize deleting an operator's machine.
-    Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
-    mothershipCollectAdoptedClusterRemoveMachines(cluster, adoptedMachines);
-    if (adoptedMachines.empty() == false)
+    // Then, when the caller asks, sweep every machine the provider still
+    // tags with this cluster's UUID: a machine Brain bought after the roster
+    // Mothership holds was read.  The caller asks only when no adopted
+    // machine can still carry the tag: a shared cluster tag must never
+    // authorize deleting an operator's machine.
+    if (sweepClusterTag == false)
     {
       return true;
     }
@@ -11280,10 +11278,27 @@ private:
       return ok;
     }
 
-    bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
+    bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, bool sweepClusterTag, uint32_t& destroyed, String *failure = nullptr) override
     {
       String localFailure = {};
-      bool ok = mothership->destroyCloudClusterMachines(cluster, machines, destroyed, localFailure);
+      bool ok = mothership->destroyCloudClusterMachines(cluster, machines, sweepClusterTag, destroyed, localFailure);
+      if (failure != nullptr)
+      {
+        *failure = localFailure;
+      }
+      return ok;
+    }
+
+    bool stopProdigyOnMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
+    {
+      String command = {};
+      mothershipBuildProdigyStopAndDrainCommand(command);
+      LIBSSH2_SESSION *session = nullptr;
+      int fd = -1;
+      String localFailure = {};
+      const bool ok = mothershipConnectSSHSession(machine, session, fd, &localFailure, &cluster.bootstrapSshKeyPackage, &cluster.bootstrapSshPrivateKeyPath) &&
+                      prodigyRunBlockingSSHCommand(session, fd, command, &localFailure, 120'000);
+      mothershipCloseSSHSession(session, fd);
       if (failure != nullptr)
       {
         *failure = localFailure;
@@ -12999,7 +13014,11 @@ private:
     {
       String localFailure = {};
       destroyed = 0;
-      const bool ok = owner->destroyCloudClusterMachines(cluster, machines, destroyed, localFailure);
+      // A cluster with an adopted machine is never swept: a shared cluster
+      // tag must never authorize deleting an operator's machine.
+      Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
+      mothershipCollectAdoptedClusterRemoveMachines(cluster, adoptedMachines);
+      const bool ok = owner->destroyCloudClusterMachines(cluster, machines, adoptedMachines.empty(), destroyed, localFailure);
       if (failure) *failure = localFailure;
       return ok;
     }
@@ -30537,9 +30556,10 @@ LOCAL_RUNTIME
     RemoveClusterHooks hooks(this);
     if (mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr) == false)
     {
-      basics_log("removeCluster success=0 removed=0 identity=%s dnsTeardownCompleted=%u resumedAfterDNS=%u provisioningFrozen=0 liveTopologyRead=%u liveTopologyFailure=%s cleanupSweeps=%u convergedBySweep=%u lastSweepDestroyed=%u failure=%s\n",
+      basics_log("removeCluster success=0 removed=0 identity=%s dnsTeardownCompleted=%u resumedAfterDNS=%u liveTopologyRead=%u liveTopologyFailure=%s stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u lastSweepDestroyed=%u failure=%s\n",
                  name.c_str(), unsigned(summary.dnsTeardownCompleted), unsigned(resumeAfterDNS), unsigned(summary.liveTopologyRead),
-                 summary.liveTopologyFailure.c_str(), unsigned(summary.cleanupSweeps), unsigned(summary.convergedBySweep),
+                 summary.liveTopologyFailure.c_str(), unsigned(summary.stoppedBrainMachines), unsigned(summary.unconfirmedBrainStops),
+                 unsigned(summary.cleanupSweeps), unsigned(summary.convergedBySweep), unsigned(summary.sweepUnavailable),
                  unsigned(summary.lastSweepDestroyed), (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);
     }
@@ -30565,15 +30585,23 @@ LOCAL_RUNTIME
       removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
     }
 
-    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u provisioningFrozen=0 cleanupSweeps=%u convergedBySweep=%u\n",
+    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u\n",
                name.c_str(),
                unsigned(summary.removedDNSRecords),
                unsigned(summary.stoppedLocalMachine),
                unsigned(summary.wipedAdoptedMachines),
                unsigned(summary.destroyedCreatedCloudMachines),
                unsigned(resumeAfterDNS),
+               unsigned(summary.stoppedBrainMachines),
+               unsigned(summary.unconfirmedBrainStops),
                unsigned(summary.cleanupSweeps),
-               unsigned(summary.convergedBySweep));
+               unsigned(summary.convergedBySweep),
+               unsigned(summary.sweepUnavailable));
+    if (summary.sweepUnavailable)
+    {
+      basics_log("removeCluster sweepUnavailable=1 identity=%s: an adopted machine may carry the cluster tag, so only the recorded created machines were destroyed; a machine Brain bought after the topology was read and before it stopped would remain\n",
+                 name.c_str());
+    }
   }
 
   // Normal rollout and recovery share the same fresh typed admission owner.

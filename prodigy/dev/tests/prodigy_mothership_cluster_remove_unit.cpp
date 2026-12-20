@@ -175,6 +175,7 @@ public:
     stopAdoptedCalls += 1;
     stoppedAdoptedSSHAddresses.push_back(machine.ssh.address);
     callOrder.push_back("adopted"_ctv);
+    fullOrder.push_back("wipe"_ctv);
     if (failAdoptedWipe)
     {
       if (failure)
@@ -206,11 +207,38 @@ public:
     return true;
   }
 
-  bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
+  // Every stop, wipe and destroy in order, apart from callOrder so the
+  // existing orderings stay as written.
+  Vector<String> fullOrder = {};
+  Vector<String> stoppedSSHAddresses = {};
+  Vector<String> unreachableSSHAddresses = {};
+  Vector<bool> sweepRequestedByCall = {};
+
+  bool stopProdigyOnMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) override
+  {
+    (void)cluster;
+    fullOrder.push_back("stop"_ctv);
+    for (const String& unreachable : unreachableSSHAddresses)
+    {
+      if (unreachable.equals(machine.ssh.address))
+      {
+        if (failure) failure->assign("ssh unreachable"_ctv);
+        return false;
+      }
+    }
+    stoppedSSHAddresses.push_back(machine.ssh.address);
+    if (failure) failure->clear();
+    return true;
+  }
+
+  bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, bool sweepClusterTag, uint32_t& destroyed, String *failure = nullptr) override
   {
     (void)cluster;
     namedMachinesByCall.push_back(uint32_t(machines.size()));
-    const uint32_t swept = destroyCreatedCalls < sweepFindsByCall.size() ? sweepFindsByCall[destroyCreatedCalls] : sweepAlwaysFinds;
+    sweepRequestedByCall.push_back(sweepClusterTag);
+    fullOrder.push_back("destroy"_ctv);
+    uint32_t swept = destroyCreatedCalls < sweepFindsByCall.size() ? sweepFindsByCall[destroyCreatedCalls] : sweepAlwaysFinds;
+    if (sweepClusterTag == false) swept = 0;
     destroyCreatedCalls += 1;
     callOrder.push_back("destroy"_ctv);
     destroyed = uint32_t(machines.size()) + swept;
@@ -1268,16 +1296,52 @@ int main(void)
                      summary.lastSweepDestroyed == 1 && stringContains(failure, "still being bought"),
                  "remove_cluster_reports_a_cluster_that_keeps_buying");
 
-    // A cluster with an adopted machine is never swept, so it is never
-    // swept again either.
+    // A mixed cluster stops Prodigy on every Brain, adopted or created,
+    // before wiping or destroying anything.  Its adopted machine may carry
+    // the cluster tag, which an AWS sweep cannot exclude, so it is not
+    // swept, and the result says so.
     MothershipProdigyCluster mixed = cluster;
     mixed.machines.push_back(makeAdoptedMachine("10.0.2.10"_ctv, true));
     FakeRemoveHooks adopted = {};
     adopted.sweepAlwaysFinds = 1;
     summary = {};
-    suite.expect(mothershipRemoveClusterRuntime(mixed, adopted, summary, &failure) && adopted.destroyCreatedCalls == 1 &&
-                     summary.convergedBySweep == false && summary.cleanupSweeps == 0,
-                 "remove_cluster_with_adopted_machines_runs_only_the_exact_destroy");
+    const bool mixedOk = mothershipRemoveClusterRuntime(mixed, adopted, summary, &failure);
+    suite.expect(mixedOk && equalStrings(adopted.fullOrder, {"stop", "stop", "wipe", "destroy"}) &&
+                     equalStrings(adopted.stoppedSSHAddresses, {"10.0.2.10", "i-brain"}) && summary.stoppedBrainMachines == 2,
+                 "remove_mixed_cluster_stops_every_brain_before_any_wipe_or_destroy");
+    suite.expect(adopted.destroyCreatedCalls == 1 && adopted.sweepRequestedByCall.size() == 1 && adopted.sweepRequestedByCall[0] == false &&
+                     summary.sweepUnavailable && summary.convergedBySweep == false,
+                 "remove_mixed_cluster_whose_adopted_machine_keeps_its_tag_is_never_swept");
+
+    // An adopted Brain that cannot be confirmed stopped fails removal
+    // before anything is wiped or destroyed; a created one is destroyed.
+    FakeRemoveHooks unreachableAdopted = {};
+    unreachableAdopted.unreachableSSHAddresses.push_back("10.0.2.10"_ctv);
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(mixed, unreachableAdopted, summary, &failure) == false &&
+                     equalStrings(unreachableAdopted.fullOrder, {"stop"}) && stringContains(failure, "cannot confirm Prodigy stopped"),
+                 "remove_cluster_fails_before_teardown_when_an_adopted_brain_keeps_running");
+    FakeRemoveHooks unreachableCreated = {};
+    unreachableCreated.unreachableSSHAddresses.push_back("i-brain"_ctv);
+    summary = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, unreachableCreated, summary, &failure) &&
+                     summary.unconfirmedBrainStops == 1 && unreachableCreated.namedMachinesByCall.size() > 0 &&
+                     unreachableCreated.namedMachinesByCall[0] == 1,
+                 "remove_cluster_destroys_a_created_brain_it_cannot_reach");
+
+    // A Vultr mixed cluster whose adopted VMs had the cluster tag cleared is
+    // swept, and one that keeps buying fails removal.
+    MothershipProdigyCluster vultrMixed = cluster;
+    vultrMixed.provider = MothershipClusterProvider::vultr;
+    vultrMixed.machines.push_back(makeAdoptedMachine("10.0.3.10"_ctv, true, ClusterMachineBacking::cloud));
+    FakeRemoveHooks vultrGrowing = {};
+    vultrGrowing.sweepAlwaysFinds = 1;
+    summary = {};
+    failure.clear();
+    suite.expect(mothershipRemoveClusterRuntime(vultrMixed, vultrGrowing, summary, &failure) == false &&
+                     vultrGrowing.clearAdoptedProviderTagsCalls == 1 && vultrGrowing.sweepRequestedByCall.size() > 1 &&
+                     vultrGrowing.sweepRequestedByCall[0] && stringContains(failure, "still being bought"),
+                 "remove_vultr_mixed_cluster_with_cleared_tags_is_swept_and_fails_while_growing");
   }
 
   for (const MothershipClusterProvider provider : {MothershipClusterProvider::aws, MothershipClusterProvider::gcp, MothershipClusterProvider::azure})
