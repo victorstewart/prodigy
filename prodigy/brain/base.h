@@ -429,8 +429,8 @@ public:
     return false;
   }
 
-  // Only the master expires ordinary failure records. A follower holds the
-  // copies the master replicated until the master culls the deployment.
+  // A follower never expires ordinary failure records: it holds the copies
+  // the master replicated until the master culls the deployment.
   virtual bool expiresOrdinaryFailedDeployments(void) const
   {
     return true;

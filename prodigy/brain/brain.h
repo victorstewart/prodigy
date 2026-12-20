@@ -2801,7 +2801,7 @@ public:
 
   bool expiresOrdinaryFailedDeployments(void) const override
   {
-    return weAreMaster;
+    return weAreMaster || noMasterYet;
   }
 
   bool failedDeploymentRetentionWaitsForCanonicalRuntime(uint64_t deploymentID) const override
