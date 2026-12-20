@@ -19984,6 +19984,15 @@ public:
     return report;
   }
 
+  // A successor that has started is taking this failed version over as its
+  // previous (beginFailedVersionTakeover): it retires this version when it
+  // completes, and must not be started again or lose its previous.
+  bool failedVersionTakenOver(void) const
+  {
+    return state == DeploymentState::failed && next != nullptr && next->previous == this &&
+           next->state != DeploymentState::none && next->state != DeploymentState::waitingToDeploy;
+  }
+
   void retireFailedDeploymentAfterRetention(void)
   {
     if (state != DeploymentState::failed)
@@ -20176,11 +20185,12 @@ inline uint32_t BrainBase::expireFailedDeployments(int64_t nowMs)
       auto live = deployments.find(deploymentID);
       if (live != deployments.end() && live->second != nullptr &&
           live->second->state == DeploymentState::failed &&
-          live->second->lifecycleIsUnmaterialized() == false)
+          (live->second->lifecycleIsUnmaterialized() == false || live->second->failedVersionTakenOver()))
       {
         // A partially failed deployment can still own live container runtime.
         // Retain its durable plan and image until a lifecycle owner resolves
-        // that materialized head. Move the next bounded cleaner attempt out
+        // that materialized head. A version a started successor is taking
+        // over is retired by that successor, even once it holds no member. Move the next bounded cleaner attempt out
         // one interval so a fail-closed record cannot spin at zero delay.
         failed.failedAtMs = nowMs;
         continue;

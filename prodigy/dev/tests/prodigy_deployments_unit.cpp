@@ -8839,6 +8839,17 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
   ProdigyDeploymentTargetTestAccess::fireFailedVersionTakeover(*corrected);
   ContainerView *last = routineStatefulPendingInPlaceMember(corrected);
   suite.expect(last == updated, "corrected_plan_updates_the_failed_versions_member_last");
+  // The failed version now holds no member. Its retention ends while the
+  // corrected plan is still taking it over: it stays, and the corrected
+  // rollout is neither restarted nor unlinked from it.
+  const uint64_t failedID = failed->plan.config.deploymentID();
+  const bool emptied = failed->lifecycleIsUnmaterialized() && fixture.brain.failedDeployments.contains(failedID);
+  (void)fixture.brain.expireFailedDeployments(Time::now<TimeResolution::ms>() + 365LL * 86'400'000LL);
+  const bool kept = fixture.brain.deployments.contains(failedID) && corrected->previous == failed &&
+                    failed->next == corrected && corrected->state == DeploymentState::deploying &&
+                    routineStatefulPendingInPlaceMember(corrected) == updated;
+  suite.expect(emptied && kept, "failed_version_being_taken_over_outlives_its_retention");
+  if (!kept) return;
   if (last) settle(corrected, last);
   bool allCorrected = corrected->containers.size() == 3;
   for (const auto& identity : identities) allCorrected = allCorrected && identity.view->deploymentID == correctedID;
