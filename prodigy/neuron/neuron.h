@@ -1599,18 +1599,49 @@ protected:
     Vector<std::pair<portal_definition, switchboard_whitehole_binding>> desiredBindings = {};
     collectWhiteholeBindings(desiredBindings);
 
+    // Retained containers' bindings may not be desired again until their
+    // recovery settles, so unknown keys are swept only then.
+    const bool sweep = retainedRecoverySettled();
     prodigySyncOverlayValueMap(tcx_ingress_program,
                                "whiteholes"_ctv,
                                installedIngressWhiteholeBindingKeys,
                                desiredBindings,
                                prodigyPortalDefinitionLess,
-                               switchboardWhiteholeBindingEquals);
+                               switchboardWhiteholeBindingEquals,
+                               sweep);
     prodigySyncOverlayValueMap(tcx_egress_program,
                                "whiteholes"_ctv,
                                installedEgressWhiteholeBindingKeys,
                                desiredBindings,
                                prodigyPortalDefinitionLess,
-                               switchboardWhiteholeBindingEquals);
+                               switchboardWhiteholeBindingEquals,
+                               sweep);
+  }
+
+  bool retainedRecoverySettled(void) const override
+  {
+    return stateUploadRestoreEpoch != 0 && !stateUploadRestoresPending() && !retainedStateUploadCandidatesPending();
+  }
+
+  // Whitehole maps retained from a previous Neuron are synced without a
+  // sweep while retained recovery is open. Once it settles, sweep them once:
+  // a binding of a container that died while no Neuron ran, or of a
+  // candidate that was never restored, is no longer desired by anything.
+  bool retainedWhiteholeSweepPending = true;
+
+  void sweepRetainedWhiteholesOnceSettled(void)
+  {
+    if (retainedWhiteholeSweepPending == false || retainedRecoverySettled() == false) return;
+    retainedWhiteholeSweepPending = false;
+    installedIngressWhiteholeBindingKeys.mapID = 0;
+    installedEgressWhiteholeBindingKeys.mapID = 0;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container != nullptr) container->installedPeerWhiteholeBindingKeys.mapID = 0;
+    }
+    syncWhiteholeBindingsProgram();
+    syncTrackedContainerPeerWhiteholeBindings();
   }
 
   void openLocalWhiteholes(uint32_t containerID, const Vector<Whitehole>& whiteholes)
@@ -9435,6 +9466,7 @@ protected:
 
   void queueNeuronStateUpload(void)
   {
+    sweepRetainedWhiteholesOnceSettled();
     if (brain == nullptr || brain->commandsRejected)
     {
       return;
@@ -9666,6 +9698,7 @@ protected:
       stateUploadRestoreReplyPending = false;
       queueNeuronStateUpload();
     }
+    sweepRetainedWhiteholesOnceSettled();
     return true;
   }
 
@@ -9927,6 +9960,7 @@ protected:
       stateUploadRestoreReplyPending = false;
       queueNeuronStateUpload();
     }
+    sweepRetainedWhiteholesOnceSettled();
   }
 
   void resumeStateUploadRestore(StateUploadRestoreOperation& operation, uint128_t containerUUID, uint64_t epoch)
@@ -10220,6 +10254,7 @@ protected:
       stateUploadRestoreReplyPending = false;
       queueNeuronStateUpload();
     }
+    sweepRetainedWhiteholesOnceSettled();
     return true;
   }
 

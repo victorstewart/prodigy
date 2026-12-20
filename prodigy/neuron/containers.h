@@ -826,10 +826,12 @@ static bool prodigySyncOverlayPresenceMap(BPFProgram *program,
 }
 
 // Plans one overlay value-map sync against this Neuron's mirror. Only keys
-// this Neuron installed, or may have installed in a failed sync, are ever
-// deleted: a map retained from a previous Neuron holds entries of retained
-// containers that are not yet desired again, and the first sync (an empty
-// mirror) must leave them. An untrusted mirror rewrites every desired entry.
+// this Neuron installed, or may have installed in a failed sync, are deleted
+// here: a map retained from a previous Neuron may hold entries of retained
+// containers that are not yet desired again, and a first sync that must
+// leave them deletes nothing else. prodigyPlanOverlayValueSweep adds the
+// map's own keys where they may all go. An untrusted mirror rewrites every
+// desired entry.
 template <typename Key, typename Value, typename Less, typename ValueEquals>
 static void prodigyPlanOverlayValueSync(const Vector<std::pair<Key, Value>>& installed,
                                         const Vector<std::pair<Key, Value>>& desired,
@@ -881,13 +883,37 @@ static void prodigyMergeOverlayValueCandidates(Vector<std::pair<Key, Value>>& ca
   candidates = std::move(unique);
 }
 
+// Plans an untrusted sync that also sweeps: every key the map holds now
+// (presentKeys) is deleted unless desired, as well as every key this Neuron
+// may have installed, so entries left by containers that died while no
+// Neuron ran are retired.
+template <typename Key, typename Value, typename Less, typename ValueEquals>
+static void prodigyPlanOverlayValueSweep(const Vector<std::pair<Key, Value>>& installed,
+                                         const Vector<Key>& presentKeys,
+                                         const Vector<std::pair<Key, Value>>& desired,
+                                         Less&& less, ValueEquals&& valueEquals,
+                                         Vector<Key>& deletes, Vector<std::pair<Key, Value>>& updates)
+{
+  Vector<std::pair<Key, Value>> present = {};
+  for (const Key& key : presentKeys) present.push_back({key, Value {}});
+  Vector<std::pair<Key, Value>> candidates = installed;
+  prodigyMergeOverlayValueCandidates(candidates, present, less);
+  prodigyPlanOverlayValueSync(candidates, desired, false, less, valueEquals, deletes, updates);
+}
+
+// sweepUnknownKeys: an untrusted sync (the first one after a Neuron restart,
+// or one after a failed sync) also deletes keys this Neuron never installed.
+// Pass false only for a map that holds entries of retained containers which
+// may not be desired again yet; such a map is swept once their recovery has
+// settled.
 template <typename Key, typename Value, StringType MapName, typename Less, typename ValueEquals>
 static bool prodigySyncOverlayValueMap(BPFProgram *program,
                                        MapName&& mapName,
                                        ProdigyOverlayValueMirror<Key, Value>& installed,
                                        Vector<std::pair<Key, Value>>& desiredEntries,
                                        Less&& less,
-                                       ValueEquals&& valueEquals)
+                                       ValueEquals&& valueEquals,
+                                       bool sweepUnknownKeys = true)
 {
   prodigySortUniqueOverlayEntries(desiredEntries, less);
 
@@ -921,7 +947,30 @@ static bool prodigySyncOverlayValueMap(BPFProgram *program,
     const bool mirrorTrusted = installed.mapID != 0 && installed.mapID == mapID;
     Vector<Key> deletes = {};
     Vector<std::pair<Key, Value>> updates = {};
-    prodigyPlanOverlayValueSync(installed.entries, desiredEntries, mirrorTrusted, less, valueEquals, deletes, updates);
+    if (mirrorTrusted == false && sweepUnknownKeys)
+    {
+      Vector<Key> presentKeys = {};
+      Key current = {};
+      Key next = {};
+      bool haveCurrent = false;
+      while (bpf_map_get_next_key(map_fd, haveCurrent ? &current : nullptr, &next) == 0)
+      {
+        presentKeys.push_back(next);
+        current = next;
+        haveCurrent = true;
+      }
+      if (errno != ENOENT)
+      {
+        basics_log("Prodigy overlay value enumerate failed map=%s errno=%d\n", mapName.c_str(), errno);
+        return;
+      }
+      std::sort(presentKeys.begin(), presentKeys.end(), [&](const Key& left, const Key& right) { return less(left, right); });
+      prodigyPlanOverlayValueSweep(installed.entries, presentKeys, desiredEntries, less, valueEquals, deletes, updates);
+    }
+    else
+    {
+      prodigyPlanOverlayValueSync(installed.entries, desiredEntries, mirrorTrusted, less, valueEquals, deletes, updates);
+    }
     bool operationsSucceeded = true;
     for (const Key& key : deletes)
     {
@@ -2115,6 +2164,8 @@ public:
   // peer must receive that set as well as its own entries so a co-located
   // server can return an authenticated reply to another container's
   // whitehole.
+  // Retained containers' bindings may not be desired again until their
+  // recovery settles, so unknown keys are swept only then.
   void syncPeerWhiteholeBindingEntries(Vector<std::pair<portal_definition, switchboard_whitehole_binding>>& desiredBindings)
   {
     prodigySyncOverlayValueMap(peer_program,
@@ -2122,7 +2173,8 @@ public:
                                installedPeerWhiteholeBindingKeys,
                                desiredBindings,
                                prodigyPortalDefinitionLess,
-                               switchboardWhiteholeBindingEquals);
+                               switchboardWhiteholeBindingEquals,
+                               thisNeuron == nullptr || thisNeuron->retainedRecoverySettled());
   }
 
   void syncPeerWhiteholeBindings(void)

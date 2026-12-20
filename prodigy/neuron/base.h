@@ -408,6 +408,13 @@ public:
     (void)plan;
   }
 
+  // True once retained containers can no longer return: their state upload
+  // has been applied and every retained candidate restored or retired.
+  virtual bool retainedRecoverySettled(void) const
+  {
+    return true;
+  }
+
   virtual bool noteTaskAttemptTerminal(const ContainerPlan& plan, const TaskTermination& termination)
   {
     (void)plan;

@@ -206,6 +206,8 @@ public:
   }
 
   bool published(uint128_t uuid) const { return containers.contains(uuid); }
+  bool recoverySettled(void) const { return retainedRecoverySettled(); }
+  bool whiteholeSweepPending(void) const { return retainedWhiteholeSweepPending; }
   uint32_t publishedCount(void) const { return uint32_t(containers.size()); }
   bool candidateRetained(uint128_t uuid) const
   {
@@ -888,6 +890,58 @@ static void testOverlayValueSyncDeletesOnlyItsOwnEntries(TestSuite& suite)
   prodigyPlanOverlayValueSync(trusted, desired, true, less, equals, deletes, updates);
   suite.expect(deletes.size() == 1 && deletes[0] == 4 && updates.size() == 1 && updates[0].second == 31,
                "a trusted mirror deletes its stale entry and rewrites only a changed value");
+
+  // A sweep also deletes keys the map holds that this Neuron never
+  // installed: entries of containers that died while no Neuron ran.
+  Vector<Entry> candidates = {};
+  candidates.push_back({5, 50});
+  Vector<uint32_t> present = {};
+  present.push_back(1);
+  present.push_back(3);
+  present.push_back(7);
+  desired.clear();
+  desired.push_back({3, 30});
+  prodigyPlanOverlayValueSweep(candidates, present, desired, less, equals, deletes, updates);
+  suite.expect(deletes.size() == 3 && deletes[0] == 1 && deletes[1] == 5 && deletes[2] == 7 &&
+                   updates.size() == 1 && updates[0].first == 3 && updates[0].second == 30,
+               "a sweep deletes every undesired key the map holds and rewrites what is desired");
+}
+
+// Whitehole maps retained from a previous Neuron are swept of keys nobody
+// installed, but only once retained recovery has settled: before the state
+// upload and while a candidate may still be restored, its bindings must stay.
+static void testRetainedWhiteholesSweptOnceRecoverySettles(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "whitehole sweep scratch created") == false) return;
+  pid_t child = ::fork();
+  if (child == 0)
+  {
+    for (;;) ::pause();
+  }
+  if (suite.require(child > 0, "whitehole sweep candidate forked") == false) return;
+  const uint128_t uuid = uint128_t(0x6205'0001u);
+  suite.require(writeRetainedCgroup(scratch.root, uuid, child), "whitehole sweep candidate cgroup written");
+  int status = 0;
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.restore = false;
+    suite.expect(neuron.recoverySettled() == false, "retained recovery is open before the state upload");
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrap(uuid, 1));
+    neuron.receiveUpload(bootstraps);
+    suite.expect(neuron.recoverySettled() == false && neuron.whiteholeSweepPending(),
+                 "retained whiteholes are not swept while a candidate may still be restored");
+    ::kill(child, SIGKILL);
+    const bool retired = runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
+    suite.expect(retired && neuron.recoverySettled() && neuron.whiteholeSweepPending() == false,
+                 "retained whiteholes are swept once the last candidate is retired");
+    neuron.forgetContainers();
+  }
+  (void)::waitpid(child, &status, 0);
+  Ring::shutdownForExec();
 }
 
 // Adoption pins the leaf's member with a pidfd it proves by a second read.
@@ -1082,6 +1136,7 @@ int main()
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
   testHandshakingBrainControlIsNotEvicted(suite);
+  testRetainedWhiteholesSweptOnceRecoverySettles(suite);
   dprintf(STDOUT_FILENO, "passed=%d failed=%d\n", suite.passed, suite.failed);
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
