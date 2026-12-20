@@ -4716,21 +4716,35 @@ mod tests {
          neuron_fd: container_end.into_raw_fd(),
          ..ContainerParameters::default()
       };
-      let mut hub = NeuronHub::new(parameters, DefaultDispatch).unwrap();
+      // No listener (PRODIGY_NEURON_LISTENER_FD unset): the rule holds
+      // without re-attach.
+      let mut hub = NeuronHub::new(parameters, DefaultDispatch).unwrap().with_neuron_listener(None);
+      assert!(!hub.has_neuron_listener());
       let (done_tx, done_rx) = std::sync::mpsc::channel();
       std::thread::spawn(move || {
          let result = hub.run_forever();
          let _ = done_tx.send((result.map_err(|error| error.kind()), hub.shutdown_requested()));
       });
 
-      // The Neuron sends stop and keeps the stream open: the loop ends at
-      // stop, as an application written as run_forever(); cleanup() expects.
-      neuron_end.write_all(&build_message_frame(ContainerTopic::Stop, &[]).unwrap()).unwrap();
+      // The Neuron sends stop and a ping, and keeps the stream open: the loop
+      // ends at stop, as an application written as run_forever(); cleanup()
+      // expects. Earlier releases read on to EOF and answered the ping.
+      let mut frames = build_message_frame(ContainerTopic::Stop, &[]).unwrap();
+      frames.extend(build_message_frame(ContainerTopic::Ping, &[]).unwrap());
+      neuron_end.write_all(&frames).unwrap();
       let (result, shutdown) = done_rx
          .recv_timeout(Duration::from_secs(5))
          .expect("run_forever did not return at stop");
       assert_eq!(result, Ok(()));
       assert!(shutdown);
+      neuron_end.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+      let mut byte = [0u8; 1];
+      // The thread has dropped the hub, closing its end with the ping
+      // unread: a reset or EOF, or nothing yet; never a reply.
+      if let Ok(count @ 1..) = neuron_end.read(&mut byte)
+      {
+         panic!("the ping after stop was answered ({count} bytes)");
+      }
       drop(neuron_end);
    }
 
