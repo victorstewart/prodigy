@@ -317,10 +317,12 @@ protected:
     // The last current attempt failed to restore the network of a live
     // retained process: the runner watches the process and retries.
     bool networkRestoreFailed = false;
-    // Failed restore attempts under the admitting upload. Bounded: once the
-    // retries are spent the candidate waits for the next authoritative
-    // upload and no longer holds this upload's reply.
+    // Failed restore attempts under the admitting upload. A candidate that
+    // has failed once no longer holds this upload's reply.
     uint32_t restoreFailures = 0;
+    // When failures specific to this container began (0: none, or the
+    // latest failure was host-wide). Only these can end its process.
+    int64_t containerSpecificFailureSinceMs = 0;
     bool awaitingAuthoritativeRetry = false;
     std::unique_ptr<CoroutineGenerator<uint8_t>> runner;
 
@@ -9946,9 +9948,34 @@ protected:
       // Keep the wrapper and pending-launch fence until matching authoritative
       // state can retry the restore.
       operation->restoreFailures += 1;
+      // A failure of host-wide state (udev, the MTU source, BPF programs,
+      // descriptors or memory), or one that every failing candidate shares,
+      // says nothing against this container: keep it retained and retrying.
+      // Only a failure specific to this container, persisting well past a
+      // transient, may end its process.
+      const int64_t failedAtMs = Time::now<TimeResolution::ms>();
+      const bool containerSpecific = container != nullptr && container->networkRestoreFailureContainerSpecific &&
+                                     anotherStateUploadCandidateFailing(containerUUID) == false;
+      if (containerSpecific == false)
+      {
+        operation->containerSpecificFailureSinceMs = 0;
+        if (lastHostWideRestoreFailureLogMs == 0 ||
+            failedAtMs - lastHostWideRestoreFailureLogMs >= int64_t(hostWideRestoreFailureLogIntervalMs))
+        {
+          lastHostWideRestoreFailureLogMs = failedAtMs;
+          std::fprintf(stderr,
+                       "restoreContainer retained network restore failing host-wide reason=%s; keeping every retained candidate and retrying\n",
+                       failure.c_str());
+          std::fflush(stderr);
+        }
+      }
+      else if (operation->containerSpecificFailureSinceMs == 0)
+      {
+        operation->containerSpecificFailureSinceMs = failedAtMs;
+      }
       // Retries repeat the same failure: report the first one only. The
       // runner reports once more if it stops retrying.
-      if (operation->restoreFailures == 1)
+      if (operation->restoreFailures == 1 && containerSpecific)
       {
         String retainedIdentity;
         retainedIdentity.snprintf<"{itoh}"_ctv>(containerUUID);
@@ -9960,12 +9987,17 @@ protected:
         std::fflush(stderr);
       }
       if (stateUploadRestoreRemaining > 0) --stateUploadRestoreRemaining;
-      // The reply stays pending while the runner watches this process and
-      // retries the restore. Every way the runner stops retrying releases
-      // it (releaseUnrestoredStateUploadCandidate) or hands the exited
-      // process to the waitid owner, which releases it too.
+      // The runner watches this process and retries the restore, but the
+      // reply no longer waits for it: it lists the candidate as a pending
+      // launch.
       operation->networkRestoreFailed = true;
       operation->settled = true;
+      if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() &&
+          !stateUploadReplyHeldByCandidates() && epoch == stateUploadRestoreEpoch)
+      {
+        stateUploadRestoreReplyPending = false;
+        queueNeuronStateUpload();
+      }
       return false;
     }
 
@@ -10019,9 +10051,10 @@ protected:
       bool retry = false;
       while (retry == false)
       {
-        if (operation->restoreFailures > stateUploadRestoreRetryLimit)
+        if (stateUploadRestoreFailureIsTerminal(*operation))
         {
-          // Retries are spent under this upload: end in a definite outcome.
+          // A failure specific to this container outlasted any transient:
+          // end in a definite outcome.
           failUnrestoredStateUploadCandidate(containerUUID);
           break;
         }
@@ -10073,9 +10106,33 @@ protected:
   uint64_t stateUploadRestoreRetryInitialMs = 250;
   uint64_t stateUploadRestoreRetryMaximumMs = 10'000;
   constexpr static uint32_t stateUploadRestoreRetryLimit = 6;
+  // How long a failure specific to one container must persist, over at
+  // least stateUploadRestoreRetryLimit retries, before its process is ended.
+  uint64_t stateUploadRestoreContainerFailureMs = 300'000;
+  int64_t lastHostWideRestoreFailureLogMs = 0;
+  uint64_t hostWideRestoreFailureLogIntervalMs = 300'000;
 
-  // A candidate whose restore retries are spent: its process keeps no
-  // working network and nothing else would ever settle it. Kill the exact
+  bool stateUploadRestoreFailureIsTerminal(const StateUploadRestoreOperation& operation) const
+  {
+    return operation.containerSpecificFailureSinceMs != 0 &&
+           operation.restoreFailures > stateUploadRestoreRetryLimit &&
+           Time::now<TimeResolution::ms>() - operation.containerSpecificFailureSinceMs >=
+               int64_t(stateUploadRestoreContainerFailureMs);
+  }
+
+  // Another retained candidate's restore is failing too: a shared cause.
+  bool anotherStateUploadCandidateFailing(uint128_t containerUUID) const
+  {
+    for (const auto& [uuid, operation] : pendingStateUploadRestores)
+      if (uuid != containerUUID && operation != nullptr && operation->container != nullptr &&
+          operation->networkRestoreFailed && operation->restoreFailures > 0) return true;
+    return false;
+  }
+
+  // A candidate whose restore keeps failing for a reason specific to it,
+  // well past any transient (stateUploadRestoreFailureIsTerminal): its
+  // process keeps no working network and nothing else would ever settle
+  // it. A host-wide failure never ends here. Kill the exact
   // process by its pidfd and hand it to the ordinary waitid owner, as an exit
   // of a candidate is handed: that owner reports the failure to the Brain and
   // restarts the container with a fresh network or retires it, as its plan
@@ -10167,6 +10224,7 @@ protected:
     operation.epoch = epoch;
     operation.settled = false;
     operation.restoreFailures = 0;
+    operation.containerSpecificFailureSinceMs = 0;
     operation.awaitingAuthoritativeRetry = false;
     stateUploadRestoreRemaining += 1;
     operation.runner = std::make_unique<CoroutineGenerator<uint8_t>>(
@@ -10301,11 +10359,13 @@ protected:
   }
 
   // Retained candidates the state-upload reply still waits for. A candidate
-  // left to a newer upload stays retained but no longer holds it.
+  // whose restore has failed, or one left to a newer upload, stays retained
+  // but no longer holds it.
   bool stateUploadReplyHeldByCandidates(void) const
   {
     for (const auto& [uuid, operation] : pendingStateUploadRestores)
-      if (operation != nullptr && operation->container != nullptr && !operation->awaitingAuthoritativeRetry) return true;
+      if (operation != nullptr && operation->container != nullptr && !operation->awaitingAuthoritativeRetry &&
+          operation->restoreFailures == 0) return true;
     return false;
   }
 

@@ -1710,6 +1710,11 @@ public:
   ProdigyOverlayValueMirror<switchboard_overlay_prefix4_key, switchboard_overlay_hosted_ingress_route4> installedPeerHostedIngressRouteKeys4 = {};
   ProdigyOverlayValueMirror<switchboard_overlay_prefix6_key, switchboard_overlay_hosted_ingress_route6> installedPeerHostedIngressRouteKeys6 = {};
   ProdigyOverlayValueMirror<portal_definition, switchboard_whitehole_binding> installedPeerWhiteholeBindingKeys = {};
+  // Set by a failed restoreNetworkAsync: true when the failure lies in this
+  // container's own namespace, interfaces or addresses, false when it lies
+  // in host-wide state (udev, the MTU source, BPF programs) or in exhausted
+  // host resources, which say nothing against this container.
+  bool networkRestoreFailureContainerSpecific = false;
   bool syncDeclaredNetworkPairingPolicy(bool invalidateAuthorizedFlows,
                                         uint128_t address, uint16_t port, bool advertisement)
   {
@@ -3126,6 +3131,12 @@ public:
   ProdigyHostTask<bool> restoreNetworkAsync(CoroutineStack *coro, String *failureReport = nullptr,
       std::function<bool()> current = {})
   {
+    networkRestoreFailureContainerSpecific = false;
+    // Exhausted host resources are never this container's fault.
+    auto blameContainerUnless = [this](int error) {
+      networkRestoreFailureContainerSpecific = !(error == EMFILE || error == ENFILE || error == ENOMEM ||
+                                                 error == ENOBUFS || error == EAGAIN || error == EINTR);
+    };
     if (coro == nullptr)
     {
       if (failureReport) failureReport->assign("network restore requires a coroutine owner"_ctv);
@@ -3147,8 +3158,11 @@ public:
     String path;
     path.snprintf<"/proc/{itoa}/ns/net"_ctv>(pid);
     namespaces.peer = Filesystem::openFileAt(-1, path, O_RDONLY | O_CLOEXEC);
+    const int peerOpenError = namespaces.peer < 0 ? errno : 0;
     if (namespaces.host < 0 || namespaces.peer < 0)
     {
+      // Only the container's own namespace can be its fault.
+      if (namespaces.host >= 0) blameContainerUnless(peerOpenError);
       if (failureReport) failureReport->assign("failed to open retained container network namespace"_ctv);
       co_return false;
     }
@@ -3186,6 +3200,7 @@ public:
     if (!isCurrent()) co_return false;
     if (resolved < 0 || loopback.ifidx == 0 || netdevs.host.ifidx == 0 || netdevs.peer.ifidx == 0)
     {
+      blameContainerUnless(resolved < 0 ? -resolved : 0);
       if (failureReport) failureReport->snprintf<"failed to resolve retained container network interfaces: result={itoa} loopback={itoa} host={itoa} peer={itoa}"_ctv>(
           resolved, loopback.ifidx, netdevs.host.ifidx, netdevs.peer.ifidx);
       co_return false;
@@ -3210,6 +3225,7 @@ public:
     if (!isCurrent()) co_return false;
     if (configured < 0)
     {
+      blameContainerUnless(-configured);
       if (failureReport) failureReport->snprintf<"kernel rejected retained container network configuration: result={itoa}"_ctv>(configured);
       co_return false;
     }
@@ -3224,6 +3240,7 @@ public:
     bool convertedIPv4Whiteholes = false;
     if (installContainerWhiteholeIPv4Addresses(netdevs.peer, plan.whiteholes, convertedIPv4Whiteholes) == false)
     {
+      blameContainerUnless(0);
       if (failureReport) failureReport->snprintf<"failed to restore host-scope ipv4 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
       co_return false;
     }
@@ -3236,6 +3253,7 @@ public:
     // them in place so an unbound socket keeps the container source.
     if (installContainerWhiteholeIPv6Addresses(netdevs.peer, plan.whiteholes) == false)
     {
+      blameContainerUnless(0);
       if (failureReport) failureReport->snprintf<"failed to restore deprecated ipv6 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
       co_return false;
     }

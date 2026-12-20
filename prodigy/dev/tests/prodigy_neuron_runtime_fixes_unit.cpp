@@ -179,6 +179,8 @@ class RetainedRestoreNeuron final : public Neuron {
 public:
   String root = {};
   bool restore = false;
+  // Whether a failed restore blames the container itself (else the host).
+  bool failContainerSpecific = false;
   uint32_t restoreAttempts = 0;
   Vector<uint128_t> waitidQueued = {};
 
@@ -315,6 +317,7 @@ public:
     stateUploadRestoreRetryMaximumMs = maximumMs;
   }
   static uint32_t restoreRetryLimit(void) { return stateUploadRestoreRetryLimit; }
+  void shortenContainerFailureWindow(uint64_t ms) { stateUploadRestoreContainerFailureMs = ms; }
   bool unpinnedHeld(uint128_t uuid) const { return unpinnedStateUploadMembers.contains(uuid); }
   void holdUnpinned(uint128_t uuid, const String& leafPath, int error) { holdUnpinnedStateUploadMember(uuid, leafPath, error); }
   void shortenUnpinnedRetry(uint64_t ms) { unpinnedStateUploadRetryInitialMs = ms; }
@@ -380,9 +383,10 @@ protected:
   bool beginAcceptedBrainTransportTLS(NeuronBrainControlStream *) override { return true; }
 
   ProdigyHostTask<bool> restoreStateUploadNetworkAsync(
-      Container *, CoroutineStack *, String *, std::function<bool()> current) override
+      Container *container, CoroutineStack *, String *, std::function<bool()> current) override
   {
     restoreAttempts += 1;
+    if (container) container->networkRestoreFailureContainerSpecific = failContainerSpecific;
     co_return restore && current();
   }
 
@@ -864,58 +868,128 @@ static void reapSleeper(pid_t child)
   }
 }
 
-// A retained candidate whose network restore keeps failing must not retry
-// at a fixed short interval forever: the delays grow, the retries are
-// bounded, and once they are spent the candidate ends in a definite outcome:
-// its process is killed and handed to the ordinary waitid owner (which
-// reports it failed to the Brain), and the state-upload reply is sent.
-static void testUnrestoredCandidateReleasesReply(TestSuite& suite)
+// A retained candidate whose network restore keeps failing retries with
+// growing, capped delays and no longer holds the state-upload reply. A
+// host-wide failure, or one that every failing candidate shares, never ends
+// a retained process. Only a failure specific to one container, persisting
+// well past a transient, ends in a definite outcome: its process is killed
+// and handed to the ordinary waitid owner, which reports it to the Brain.
+static void testUnrestoredCandidateOutcomeByFailureScope(TestSuite& suite)
 {
-  createFreshTestRing();
-  ScopedScratch scratch;
-  if (suite.require(scratch.root.empty() == false, "unrestored candidate scratch created") == false) return;
-  pid_t child = ::fork();
-  if (child == 0)
+  constexpr uint64_t windowMs = 600;
+  // Host-wide failure: kept and retried, the reply released.
   {
-    for (;;) ::pause();
-  }
-  if (suite.require(child > 0, "unrestored candidate process forked") == false) return;
-  const uint128_t uuid = uint128_t(0x6203'0001u);
-  suite.require(writeRetainedCgroup(scratch.root, uuid, child), "unrestored candidate cgroup written");
-  int status = 0;
-  {
-    RetainedRestoreNeuron neuron = {};
-    neuron.seed(String(scratch.root.c_str()));
-    neuron.shortenRestoreRetries(5, 40);
-    neuron.restore = false;
-    Vector<String> bootstraps = {};
-    bootstraps.push_back(retainedBootstrap(uuid, 1));
-    neuron.receiveUpload(bootstraps);
-    const bool settled = runRingUntil([&] { return neuron.replyPending() == false && neuron.waitidQueuedFor(uuid); }, 5000);
-    suite.expect(settled, "an unrestorable candidate is handed to the waitid owner and releases the reply");
-    suite.expect(neuron.sentStateUpload(), "the state-upload reply is sent");
-    const uint32_t attempts = neuron.restoreAttempts;
-    suite.expect(attempts == 1 + RetainedRestoreNeuron::restoreRetryLimit(), "restore retries stop at their bound");
-    suite.expect(neuron.candidateRetained(uuid) == false && neuron.published(uuid),
-                 "the spent candidate leaves the restore queue for its lifecycle owner");
-    pid_t reaped = 0;
-    for (int waited = 0; waited < 2000 && reaped == 0; waited += 10)
+    createFreshTestRing();
+    ScopedScratch scratch;
+    if (suite.require(scratch.root.empty() == false, "host-wide failure scratch created") == false) return;
+    const pid_t child = forkSleeper();
+    if (suite.require(child > 0, "host-wide failure process forked") == false) return;
+    const uint128_t uuid = uint128_t(0x6203'0001u);
+    suite.require(writeRetainedCgroup(scratch.root, uuid, child), "host-wide failure cgroup written");
     {
-      reaped = ::waitpid(child, &status, WNOHANG);
-      if (reaped == 0) ::usleep(10 * 1000);
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      neuron.shortenRestoreRetries(5, 40);
+      neuron.shortenContainerFailureWindow(windowMs);
+      neuron.restore = false;
+      Vector<String> bootstraps = {};
+      bootstraps.push_back(retainedBootstrap(uuid, 1));
+      neuron.receiveUpload(bootstraps);
+      suite.expect(neuron.replyPending() == false && neuron.sentStateUpload(),
+                   "a failed restore releases the state-upload reply");
+      (void)runRingUntil([] { return false; }, 3 * windowMs);
+      suite.expect(neuron.restoreAttempts > 2 + RetainedRestoreNeuron::restoreRetryLimit() &&
+                       neuron.candidateRetained(uuid) && neuron.waitidQueuedFor(uuid) == false && sleeperAlive(child),
+                   "a host-wide restore failure keeps the retained process and keeps retrying");
+      // Retire the candidate's exit watch before the Ring shuts down.
+      ::kill(child, SIGKILL);
+      (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
+      neuron.forgetContainers();
     }
-    suite.expect(reaped == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
-                 "the spent candidate's process is killed");
-    (void)runRingUntil([] { return false; }, 200);
-    suite.expect(neuron.restoreAttempts == attempts, "no restore is attempted once the retries are spent");
-    neuron.forgetContainers();
+    reapSleeper(child);
+    Ring::shutdownForExec();
   }
-  if (::waitpid(child, &status, WNOHANG) == 0)
+
+  // The same failure on every failing candidate: a shared cause.
   {
-    ::kill(child, SIGKILL);
-    (void)::waitpid(child, &status, 0);
+    createFreshTestRing();
+    ScopedScratch scratch;
+    if (suite.require(scratch.root.empty() == false, "shared failure scratch created") == false) return;
+    const pid_t first = forkSleeper();
+    const pid_t second = forkSleeper();
+    if (suite.require(first > 0 && second > 0, "shared failure processes forked") == false) return;
+    const uint128_t firstUUID = uint128_t(0x6206'0001u);
+    const uint128_t secondUUID = uint128_t(0x6206'0002u);
+    suite.require(writeRetainedCgroup(scratch.root, firstUUID, first) && writeRetainedCgroup(scratch.root, secondUUID, second),
+                  "shared failure cgroups written");
+    {
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      neuron.shortenRestoreRetries(5, 40);
+      neuron.shortenContainerFailureWindow(windowMs);
+      neuron.restore = false;
+      neuron.failContainerSpecific = true;
+      Vector<String> bootstraps = {};
+      bootstraps.push_back(retainedBootstrap(firstUUID, 1));
+      bootstraps.push_back(retainedBootstrap(secondUUID, 2));
+      neuron.receiveUpload(bootstraps);
+      (void)runRingUntil([] { return false; }, 3 * windowMs);
+      suite.expect(neuron.candidateRetained(firstUUID) && neuron.candidateRetained(secondUUID) &&
+                       sleeperAlive(first) && sleeperAlive(second),
+                   "a failure every failing candidate shares keeps every retained process");
+      ::kill(first, SIGKILL);
+      ::kill(second, SIGKILL);
+      (void)runRingUntil([&] { return neuron.waitidQueuedFor(firstUUID) && neuron.waitidQueuedFor(secondUUID); }, 5000);
+      neuron.forgetContainers();
+    }
+    reapSleeper(first);
+    reapSleeper(second);
+    Ring::shutdownForExec();
   }
-  Ring::shutdownForExec();
+
+  // A failure specific to one container: ended only after the window.
+  {
+    createFreshTestRing();
+    ScopedScratch scratch;
+    if (suite.require(scratch.root.empty() == false, "container failure scratch created") == false) return;
+    const pid_t child = forkSleeper();
+    if (suite.require(child > 0, "container failure process forked") == false) return;
+    const uint128_t uuid = uint128_t(0x6207'0001u);
+    suite.require(writeRetainedCgroup(scratch.root, uuid, child), "container failure cgroup written");
+    int status = 0;
+    {
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      neuron.shortenRestoreRetries(5, 40);
+      neuron.shortenContainerFailureWindow(windowMs);
+      neuron.restore = false;
+      neuron.failContainerSpecific = true;
+      Vector<String> bootstraps = {};
+      bootstraps.push_back(retainedBootstrap(uuid, 1));
+      neuron.receiveUpload(bootstraps);
+      (void)runRingUntil([] { return false; }, windowMs / 2);
+      suite.expect(neuron.restoreAttempts > 1 + RetainedRestoreNeuron::restoreRetryLimit() &&
+                       neuron.candidateRetained(uuid) && sleeperAlive(child),
+                   "a container's own failure is retried, not ended, before it outlasts a transient");
+      const bool ended = runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
+      suite.expect(ended && neuron.candidateRetained(uuid) == false && neuron.published(uuid),
+                   "a persistent container failure hands the candidate to its waitid owner");
+      pid_t reaped = 0;
+      for (int waited = 0; waited < 2000 && reaped == 0; waited += 10)
+      {
+        reaped = ::waitpid(child, &status, WNOHANG);
+        if (reaped == 0) ::usleep(10 * 1000);
+      }
+      suite.expect(reaped == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+                   "the persistently failing candidate's process is killed");
+      const uint32_t attempts = neuron.restoreAttempts;
+      (void)runRingUntil([] { return false; }, 200);
+      suite.expect(neuron.restoreAttempts == attempts, "no restore is attempted once the candidate is ended");
+      neuron.forgetContainers();
+    }
+    reapSleeper(child);
+    Ring::shutdownForExec();
+  }
 }
 
 // A value map retained from a previous Neuron holds entries of retained
@@ -1339,7 +1413,7 @@ int main()
   testStalledImageReceiverHonoursTimeBound(suite);
   testAdoptedStorageProofAwaitsInventory(suite);
   testAdoptionRereadsLeafMembership(suite);
-  testUnrestoredCandidateReleasesReply(suite);
+  testUnrestoredCandidateOutcomeByFailureScope(suite);
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
   testUnpinnableMemberIsHeldAlone(suite);
