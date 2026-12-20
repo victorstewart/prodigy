@@ -1096,6 +1096,49 @@ async def test_reactor_reattach(params: prodigy.ContainerParameters) -> None:
          listener.close()
 
 
+# Frames are held only for a stream that will be re-attached. With no
+# listener, or once the reactor ended at stop, a send fails as the write
+# to a gone stream did.
+async def test_reactor_send_fails_once_the_stream_is_final(params: prodigy.ContainerParameters) -> None:
+   metric = [prodigy.MetricPair(1, 2)]
+   reactor = prodigy.AsyncioReactor()
+   neuron_a, neuron_b = socket.socketpair()
+   neuron = prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=neuron_a.detach(), env={})
+   try:
+      reactor.attach_neuron(neuron)
+      neuron_b.close()
+      event = await asyncio.wait_for(reactor.next(), timeout=2.0)
+      assert event.neuron == prodigy.NeuronEvent.CLOSED, event
+      await asyncio.sleep(0.05)
+      try:
+         neuron.hub.publish_statistics(metric)
+      except OSError:
+         pass
+      else:
+         raise AssertionError("a send after the stream closed with no listener was held")
+   finally:
+      neuron_b.close()
+
+   reactor = prodigy.AsyncioReactor()
+   neuron_a, neuron_b = socket.socketpair()
+   neuron = prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=neuron_a.detach(), env={})
+   try:
+      neuron_b.setblocking(False)
+      reactor.attach_neuron(neuron)
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      event = await asyncio.wait_for(reactor.next(), timeout=2.0)
+      assert event.neuron == prodigy.NeuronEvent.SHUTDOWN, event
+      await asyncio.sleep(0.05)
+      try:
+         neuron.hub.publish_statistics(metric)
+      except OSError:
+         pass
+      else:
+         raise AssertionError("a send after the reactor ended at stop was held")
+   finally:
+      neuron_b.close()
+
+
 def resource_delta_frame(name: str) -> prodigy.MessageFrame:
    return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
 
@@ -1379,6 +1422,7 @@ def main() -> None:
    test_blocking_reattach(params)
    test_blocking_run_forever_returns_at_stop(params)
    asyncio.run(test_reactor_reattach(params))
+   asyncio.run(test_reactor_send_fails_once_the_stream_is_final(params))
    print("python prodigy-sdk tests passed")
 
 

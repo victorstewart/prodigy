@@ -2025,6 +2025,9 @@ class AsyncioNeuron:
       self._outbound: deque[bytes] = deque()
       self._outbound_ready = asyncio.Event()
       self._writer_closing = False
+      # Set once the stream is gone for good (no re-attach follows) or the
+      # reactor has ended: a send then fails instead of being held forever.
+      self._ended = False
       self.hub._frame_sink = self._queue_frame
       self._decoder = FrameDecoder()
       self._shutdown_requested = False
@@ -2056,6 +2059,8 @@ class AsyncioNeuron:
       return self.hub.parameters
 
    def _queue_frame(self, frame: bytes) -> None:
+      if self._ended:
+         raise BrokenPipeError(errno.EPIPE, "Neuron stream is closed and will not be re-attached")
       self._outbound.append(frame)
       self._outbound_ready.set()
 
@@ -2082,6 +2087,8 @@ class AsyncioNeuron:
          except OSError:
             pass
       finally:
+         self._ended = True
+         self._outbound.clear()
          self._writer.cancel()
          # The inherited listener fd itself stays open; only this copy goes.
          if self._listener is not None:
@@ -2172,6 +2179,7 @@ class AsyncioNeuron:
 
             if lost:
                if self._listener is None or not self.hub.can_reattach():
+                  self._ended = True
                   await sink._neuron(NeuronEvent.CLOSED)
                   return
                if recv_task is not None:
