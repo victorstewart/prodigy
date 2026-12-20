@@ -182,6 +182,8 @@ public:
   bool restore = false;
   // Whether a failed restore blames the container itself (else the host).
   bool failContainerSpecific = false;
+  // Whether a failed restore got through the container's own steps.
+  bool failPassedContainerSteps = false;
   uint32_t restoreAttempts = 0;
   Vector<uint128_t> waitidQueued = {};
 
@@ -428,7 +430,11 @@ protected:
       Container *container, CoroutineStack *, String *, std::function<bool()> current) override
   {
     restoreAttempts += 1;
-    if (container) container->networkRestoreFailureContainerSpecific = failContainerSpecific;
+    if (container)
+    {
+      container->networkRestoreFailureContainerSpecific = failContainerSpecific;
+      container->networkRestorePassedContainerSteps = failPassedContainerSteps;
+    }
     co_return restore && current();
   }
 
@@ -931,6 +937,50 @@ static void reapSleeper(pid_t child)
 // transient, ends that container: its process is killed and handed to the
 // ordinary waitid owner, which reports it to the Brain, even when every
 // failing candidate fails the same way.
+// A container-specific blip, then host-wide failures from attempts that got
+// through the container's own steps, then one more container-specific
+// failure: the first condition cleared, so the container is not ended.
+// Only a run of container-specific failures counts toward ending it.
+static void testIsolatedContainerFailuresDoNotEnd(TestSuite& suite)
+{
+  constexpr uint64_t windowMs = 600;
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "isolated failure scratch created") == false) return;
+  const pid_t child = forkSleeper();
+  if (suite.require(child > 0, "isolated failure process forked") == false) return;
+  const uint128_t uuid = uint128_t(0x620b'0001u);
+  suite.require(writeRetainedCgroup(scratch.root, uuid, child), "isolated failure cgroup written");
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.shortenRestoreRetries(5, 40);
+    neuron.shortenContainerFailureWindow(windowMs);
+    neuron.shortenHostWideReport(60'000);
+    neuron.restore = false;
+    neuron.failContainerSpecific = true;
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrap(uuid, 1));
+    neuron.receiveUpload(bootstraps);
+    (void)runRingUntil([&] { return neuron.restoreAttempts >= 1; }, 2000);
+    neuron.failContainerSpecific = false;
+    neuron.failPassedContainerSteps = true;
+    (void)runRingUntil([] { return false; }, 2 * windowMs);
+    neuron.failContainerSpecific = true;
+    neuron.failPassedContainerSteps = false;
+    const uint32_t attempts = neuron.restoreAttempts;
+    (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, windowMs / 2);
+    suite.expect(neuron.restoreAttempts > attempts && neuron.candidateRetained(uuid) &&
+                     neuron.waitidQueuedFor(uuid) == false && sleeperAlive(child),
+                 "isolated container-specific failures separated by cleared attempts do not end the container");
+    ::kill(child, SIGKILL);
+    (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
+    neuron.forgetContainers();
+  }
+  reapSleeper(child);
+  Ring::shutdownForExec();
+}
+
 static void testUnrestoredCandidateOutcomeByFailureScope(TestSuite& suite)
 {
   constexpr uint64_t windowMs = 600;
@@ -1633,6 +1683,7 @@ int main()
   testAdoptedStorageProofAwaitsInventory(suite);
   testAdoptionRereadsLeafMembership(suite);
   testUnrestoredCandidateOutcomeByFailureScope(suite);
+  testIsolatedContainerFailuresDoNotEnd(suite);
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
   testUnpinnableMemberIsHeldAlone(suite);

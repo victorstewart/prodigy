@@ -1715,6 +1715,10 @@ public:
   // in host-wide state (udev, the MTU source, BPF programs) or in exhausted
   // host resources, which say nothing against this container.
   bool networkRestoreFailureContainerSpecific = false;
+  // Set once a restoreNetworkAsync got through this container's own
+  // namespace, interface resolution and kernel configuration: a later
+  // host-wide failure then proves those steps work again.
+  bool networkRestorePassedContainerSteps = false;
   bool syncDeclaredNetworkPairingPolicy(bool invalidateAuthorizedFlows,
                                         uint128_t address, uint16_t port, bool advertisement)
   {
@@ -3132,6 +3136,7 @@ public:
       std::function<bool()> current = {})
   {
     networkRestoreFailureContainerSpecific = false;
+    networkRestorePassedContainerSteps = false;
     // Exhausted host resources are never this container's fault.
     auto blameContainerUnless = [this](int error) {
       networkRestoreFailureContainerSpecific = !(error == EMFILE || error == ENFILE || error == ENOMEM ||
@@ -3230,6 +3235,7 @@ public:
       co_return false;
     }
     netdevs.host.mtu = netdevs.peer.mtu = desiredMTU;
+    networkRestorePassedContainerSteps = true;
 
     if (co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport) == false) co_return false;
     if (!isCurrent()) co_return false;

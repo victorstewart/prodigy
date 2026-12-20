@@ -320,10 +320,15 @@ protected:
     // Failed restore attempts under the admitting upload. A candidate that
     // has failed once no longer holds this upload's reply.
     uint32_t restoreFailures = 0;
-    // When failures specific to this container began (0: none). Kept across
-    // interleaved host-wide failures; only a restore or a new authoritative
-    // upload clears it. Only these failures can end its process.
+    // When the current run of failures specific to this container began
+    // (0: none). A host-wide failure that came after this container's own
+    // steps succeeded proves the condition cleared and ends the run; one
+    // that came before them proves nothing and keeps it. A restore or a new
+    // authoritative upload also ends it. Only this run can end the process.
     int64_t containerSpecificFailureSinceMs = 0;
+    // Consecutive container-specific failures, the only ones that count
+    // toward ending the process.
+    uint32_t containerSpecificFailures = 0;
     bool lastFailureContainerSpecific = false;
     // When the current run of host-wide failures began (0: none), and
     // whether the Brain has been told this run outlasted its bound.
@@ -10092,6 +10097,14 @@ protected:
         operation->hostWideFailureSinceMs = 0;
         operation->hostWideFailureReported = false;
         if (operation->containerSpecificFailureSinceMs == 0) operation->containerSpecificFailureSinceMs = failedAtMs;
+        operation->containerSpecificFailures += 1;
+      }
+      // This attempt got through the container's own steps before a host
+      // step failed: whatever failed there before has cleared.
+      if (containerSpecific == false && container != nullptr && container->networkRestorePassedContainerSteps)
+      {
+        operation->containerSpecificFailureSinceMs = 0;
+        operation->containerSpecificFailures = 0;
       }
       // Retries repeat the same failure: report the first one only. The
       // runner reports once more if it stops retrying.
@@ -10237,7 +10250,7 @@ protected:
   bool stateUploadRestoreFailureIsTerminal(const StateUploadRestoreOperation& operation) const
   {
     return operation.lastFailureContainerSpecific && operation.containerSpecificFailureSinceMs != 0 &&
-           operation.restoreFailures > stateUploadRestoreRetryLimit &&
+           operation.containerSpecificFailures > stateUploadRestoreRetryLimit &&
            Time::now<TimeResolution::ms>() - operation.containerSpecificFailureSinceMs >=
                int64_t(stateUploadRestoreContainerFailureMs);
   }
@@ -10339,6 +10352,7 @@ protected:
     operation.restoreFailures = 0;
     operation.containerSpecificFailureSinceMs = 0;
     operation.lastFailureContainerSpecific = false;
+    operation.containerSpecificFailures = 0;
     operation.hostWideFailureSinceMs = 0;
     operation.hostWideFailureReported = false;
     operation.awaitingAuthoritativeRetry = false;
