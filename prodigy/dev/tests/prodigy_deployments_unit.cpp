@@ -5652,6 +5652,23 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
+    // No group can relieve a never-sharded store's saturated memory, so it
+    // must not block a storage rule that fired with room to grow.
+    Fixture f(suite);
+    f.deployment.plan.stateful.neverShard = true;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    f.deployment.plan.verticalScalers.push_back(f.rule(storage, D::storage));
+    fillLargestMachineMemory(f.brain, f.deployment);
+    f.high(memory);
+    f.high(storage);
+    f.tick();
+    suite.expect(f.ready && f.deployment.nShardGroups == 1 && f.deployment.plan.config.memoryMB == 512 &&
+                     f.deployment.plan.config.storageMB == prodigyContainerStorageLoopMinimumDeviceMB + 128 &&
+                     f.reported("stateful.verticalCeiling") && f.brain.servingResourceCalls == 1,
+                 "saturated_resource_without_a_possible_group_does_not_block_the_others");
+  }
+
+  {
     // No room in place: one member moves to a machine where the step fits,
     // only when the plan moves constructively.
     Fixture f(suite);

@@ -9294,12 +9294,24 @@ private:
   void growStatefulStore(uint64_t fired, int64_t cpuDiff, int64_t memoryDiff, int64_t storageDiff, int64_t nowMs)
   {
     if (heldMemberBlocks(std::string_view("a vertical step or shard growth"))) return;
+    bool ceilingFired = false;
     for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
-      if (ProdigyMetrics::maskHasScalingDimension(fired, resource) && statefulVerticalAtCeiling(resource))
-      {
-        growStatefulShardGroups(nowMs);
-        return;
-      }
+    {
+      if (!ProdigyMetrics::maskHasScalingDimension(fired, resource) || !statefulVerticalAtCeiling(resource)) continue;
+      ceilingFired = true;
+      int64_t& diff = resource == ScalingDimension::cpu ? cpuDiff : resource == ScalingDimension::memory ? memoryDiff : storageDiff;
+      if (diff > 0) diff = 0;
+    }
+    if (ceilingFired)
+    {
+      // A saturated resource adds a shard group ahead of any competing
+      // resize. When no group can be added (a never-sharded store, or the
+      // group limit reached), that resource no longer blocks the others:
+      // report it and keep growing every fired resource that has room.
+      const bool groupPossible = !statefulHorizontalGrowthRefused() && nShardGroups < maxStatefulShardGroups;
+      growStatefulShardGroups(nowMs);
+      if (groupPossible) return;
+    }
     statefulShardGrowthHeldSinceMs = 0;
 
     const auto& live = plan.config;
