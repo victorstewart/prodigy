@@ -180,6 +180,10 @@ inline ContainerTopic frameTopic(const Bytes& frame)
 }
 } // namespace Detail
 
+// The most encoded frame bytes a reactor holds for the next Neuron while no
+// stream is open (the replay is not counted); a send past it fails.
+constexpr std::size_t maxHeldFrameBytes = 16777216;
+
 // The listener the Neuron reconnects to after a restart, as the native hub
 // reads it. Unset or empty: fd is -1 and a lost stream cannot be re-attached.
 // Set: it must be the decimal number of an open, listening AF_UNIX stream
@@ -353,6 +357,7 @@ private:
     // Frames produced while no stream is open; they follow the replay on the
     // next stream.
     std::deque<Bytes> heldFrames;
+    std::size_t heldBytes = 0;
     std::size_t sendOffset = 0;
     bool sendInFlight = false;
     // A send still in flight on a replaced stream keeps its buffer until its
@@ -421,7 +426,7 @@ private:
     return Result::ok;
   }
 
-  Result queueFrames(std::size_t neuronIndex, std::vector<Bytes>& frames)
+  Result queueFrames(std::size_t neuronIndex, std::vector<Bytes>& frames, bool bounded = true)
   {
     NeuronSource& source = *neurons[neuronIndex];
     if (source.connected == false)
@@ -435,14 +440,31 @@ private:
 
       // No stream yet: keep the frames for the next Neuron, as the native
       // hub does. Healthy and runtimeReady are latched and replayed instead.
+      // Past maxHeldFrameBytes the send fails and holds none of them.
+      auto held = [](const Bytes& frame) {
+        const ContainerTopic topic = Detail::frameTopic(frame);
+        return frame.empty() == false && topic != ContainerTopic::healthy && topic != ContainerTopic::runtimeReady;
+      };
+      std::size_t adding = 0;
+      for (const Bytes& frame : frames)
+      {
+        if (held(frame))
+        {
+          adding += frame.size();
+        }
+      }
+      if (bounded && adding > maxHeldFrameBytes - source.heldBytes)
+      {
+        return Result::io;
+      }
       for (Bytes& frame : frames)
       {
-        const ContainerTopic topic = Detail::frameTopic(frame);
-        if (frame.empty() == false && topic != ContainerTopic::healthy && topic != ContainerTopic::runtimeReady)
+        if (held(frame))
         {
           source.heldFrames.push_back(std::move(frame));
         }
       }
+      source.heldBytes += adding;
       return Result::ok;
     }
 
@@ -474,7 +496,7 @@ private:
     return queueFrames(neuronIndex, encoded);
   }
 
-  Result drainQueuedResponses(std::size_t neuronIndex)
+  Result drainQueuedResponses(std::size_t neuronIndex, bool bounded = true)
   {
     std::vector<Bytes> encoded;
     Result result = neurons[neuronIndex]->neuron->hub.drainQueuedResponseBytes(encoded);
@@ -483,7 +505,7 @@ private:
       return result;
     }
 
-    return queueFrames(neuronIndex, encoded);
+    return queueFrames(neuronIndex, encoded, bounded);
   }
 
   Result armWatch(std::size_t watchIndex)
@@ -1005,8 +1027,9 @@ public:
             }
 
             // Responses still on the hub are held too: the replay below
-            // replaces the hub's queue.
-            Result replay = drainQueuedResponses(index);
+            // replaces the hub's queue. They go out on this stream at once,
+            // so the bound does not apply to them.
+            Result replay = drainQueuedResponses(index, false);
             if (replay != Result::ok)
             {
               (void)::close(result);
@@ -1035,6 +1058,7 @@ public:
               }
               source.sendQueue.push_back(std::move(frame));
             }
+            source.heldBytes = 0;
 
             if (source.sendInFlight == false && source.sendQueue.empty() == false)
             {

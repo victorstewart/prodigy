@@ -348,6 +348,80 @@ void sendAfterStopOnLostStreamFails(void)
   (void)::close(listener.fd);
 }
 
+// Frames held while disconnected are bounded: a send that would pass
+// maxHeldFrameBytes fails and holds nothing; what was held still follows the
+// replay.
+void heldFramesAreBounded(void)
+{
+  Listener listener = makeListener("prodigy-sdk-bound");
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  AttachedNeuron neuron(NeuronHub(nullptr, ContainerParameters {}), pair[0], listener.fd);
+  TestReactor reactor;
+  TestReactor::NeuronHandle handle;
+  expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach for the bound");
+  std::vector<NeuronEvent> seen;
+  (void)::close(pair[1]);
+  for (int round = 0; round < 10 && neuron.fd >= 0; ++round)
+  {
+    pump(reactor, seen);
+  }
+  expect(neuron.fd < 0, "waiting for the Neuron before the bound");
+
+  // 600000 pairs is a 9.6 MB frame: one fits under 16 MiB, two do not.
+  std::vector<MetricPair> metrics;
+  for (std::uint64_t index = 0; index < 600000; ++index)
+  {
+    metrics.push_back(MetricPair {index, index});
+  }
+  neuron.hub.queueStatistics(metrics);
+  expect(handle.ready() == Result::ok, "a frame under the bound is held");
+  neuron.hub.queueStatistics(metrics);
+  expect(handle.runtimeReady() == Result::io, "a frame past the bound fails");
+
+  const int restarted = connectTo(listener);
+  expect(nextNeuronEvent(reactor) == NeuronEvent::reattached, "re-attach after the bound");
+  int done[2] {};
+  (void)::pipe(done);
+  bool healthyFirst = false;
+  bool runtimeReadySecond = false;
+  bool oneStatistics = false;
+  bool nothingElse = false;
+  std::thread reader([&] {
+    MessageFrame statistics;
+    healthyFirst = expectTopic(restarted, ContainerTopic::healthy);
+    runtimeReadySecond = expectTopic(restarted, ContainerTopic::runtimeReady);
+    oneStatistics = readFrame(restarted, statistics) && statistics.topic == ContainerTopic::statistics &&
+                    statistics.payload.size() == 600000u * 16u;
+    pollfd waitFor {restarted, POLLIN, 0};
+    nothingElse = ::poll(&waitFor, 1, 200) == 0;
+    (void)::write(done[1], "x", 1);
+  });
+  (void)reactor.onceReadable(done[0], 13);
+  while (true)
+  {
+    IOUring::ReactorEvent<int> event;
+    if (reactor.next(event) != Result::ok)
+    {
+      expect(false, "reactor error while sending bounded held frames");
+      break;
+    }
+    if (const int *app = std::get_if<int>(&event); app != nullptr && *app == 13)
+    {
+      break;
+    }
+  }
+  reader.join();
+  expect(healthyFirst && runtimeReadySecond, "the replay comes first after the bound");
+  expect(oneStatistics, "the held frame under the bound follows the replay");
+  expect(nothingElse, "the frame past the bound was not held");
+  (void)::close(done[0]);
+  (void)::close(done[1]);
+  (void)::close(restarted);
+  (void)::close(neuron.fd);
+  (void)::close(listener.fd);
+}
+
 void largeSendsAreWholeAndOrdered(void)
 {
   int pair[2] {};
@@ -503,6 +577,7 @@ int main(void)
   reattachAfterNeuronRestart();
   framesWhileDisconnectedFollowReplay();
   sendAfterStopOnLostStreamFails();
+  heldFramesAreBounded();
 
   if (failures != 0)
   {
