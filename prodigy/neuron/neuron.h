@@ -321,15 +321,22 @@ protected:
     // has failed once no longer holds this upload's reply.
     uint32_t restoreFailures = 0;
     // When the current run of failures specific to this container began
-    // (0: none). A host-wide failure that came after this container's own
-    // steps succeeded proves the condition cleared and ends the run; one
-    // that came before them proves nothing and keeps it. A restore or a new
-    // authoritative upload also ends it. Only this run can end the process.
+    // (0: none). A host-wide failure ends the run only when its attempt got
+    // past the step at which this container last failed (steps run in a
+    // fixed order), proving that condition cleared; one at or before that
+    // step proves nothing and keeps it. A restore or a new authoritative
+    // upload also ends it. Only this run can end the process.
     int64_t containerSpecificFailureSinceMs = 0;
     // Consecutive container-specific failures, the only ones that count
     // toward ending the process.
     uint32_t containerSpecificFailures = 0;
+    Container::NetworkRestoreStep lastContainerFailedStep = Container::NetworkRestoreStep::none;
     bool lastFailureContainerSpecific = false;
+    // When this candidate was admitted, and whether the Brain has been told
+    // it is still not restored after stateUploadRestoreOverallReportMs.
+    // Neither kind of failure resets these.
+    int64_t admittedAtMs = 0;
+    bool overallStallReported = false;
     // When the current run of host-wide failures began (0: none), and
     // whether the Brain has been told this run outlasted its bound.
     int64_t hostWideFailureSinceMs = 0;
@@ -10098,13 +10105,28 @@ protected:
         operation->hostWideFailureReported = false;
         if (operation->containerSpecificFailureSinceMs == 0) operation->containerSpecificFailureSinceMs = failedAtMs;
         operation->containerSpecificFailures += 1;
+        operation->lastContainerFailedStep = container->networkRestoreFailedStep;
       }
-      // This attempt got through the container's own steps before a host
-      // step failed: whatever failed there before has cleared.
-      if (containerSpecific == false && container != nullptr && container->networkRestorePassedContainerSteps)
+      // This attempt passed the step at which the container last failed
+      // before a host step failed: that condition has cleared.
+      if (containerSpecific == false && container != nullptr &&
+          operation->lastContainerFailedStep != Container::NetworkRestoreStep::none &&
+          container->networkRestoreFailedStep > operation->lastContainerFailedStep)
       {
         operation->containerSpecificFailureSinceMs = 0;
         operation->containerSpecificFailures = 0;
+        operation->lastContainerFailedStep = Container::NetworkRestoreStep::none;
+      }
+      // However failures interleave, a candidate still not restored after
+      // the overall bound is reported once; it stays alive and retrying.
+      if (operation->overallStallReported == false && operation->admittedAtMs != 0 &&
+          failedAtMs - operation->admittedAtMs >= int64_t(stateUploadRestoreOverallReportMs))
+      {
+        operation->overallStallReported = true;
+        String report;
+        report.snprintf<"recovery stalled: retained candidate not restored after {itoa} s: {}"_ctv>(
+            uint64_t((failedAtMs - operation->admittedAtMs) / 1000), failure);
+        reportContainerFailed(containerUUID, failedAtMs, prodigyContainerRecoveryHeldSignal, report, false);
       }
       // Retries repeat the same failure: report the first one only. The
       // runner reports once more if it stops retrying.
@@ -10246,6 +10268,8 @@ protected:
   uint64_t hostWideRestoreFailureLogIntervalMs = 300'000;
   // How long a host-wide failure may persist before the Brain is told.
   uint64_t stateUploadRestoreHostWideReportMs = 300'000;
+  // How long any candidate may stay unrestored before the Brain is told.
+  uint64_t stateUploadRestoreOverallReportMs = 1'800'000;
 
   bool stateUploadRestoreFailureIsTerminal(const StateUploadRestoreOperation& operation) const
   {
@@ -10353,6 +10377,7 @@ protected:
     operation.containerSpecificFailureSinceMs = 0;
     operation.lastFailureContainerSpecific = false;
     operation.containerSpecificFailures = 0;
+    operation.lastContainerFailedStep = Container::NetworkRestoreStep::none;
     operation.hostWideFailureSinceMs = 0;
     operation.hostWideFailureReported = false;
     operation.awaitingAuthoritativeRetry = false;
@@ -10543,6 +10568,7 @@ protected:
     // mistaken for a cross-fragment stateUpload.
     operation->fragment = lcsubnet6;
     operation->epoch = epoch;
+    operation->admittedAtMs = Time::now<TimeResolution::ms>();
     if (!BitseryEngine::serialize(operation->planIdentity, operation->container->plan))
     {
       finishPendingContainerLaunch(containerUUID, launchAdmissionGeneration);

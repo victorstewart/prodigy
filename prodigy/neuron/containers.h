@@ -1715,10 +1715,25 @@ public:
   // in host-wide state (udev, the MTU source, BPF programs) or in exhausted
   // host resources, which say nothing against this container.
   bool networkRestoreFailureContainerSpecific = false;
-  // Set once a restoreNetworkAsync got through this container's own
-  // namespace, interface resolution and kernel configuration: a later
-  // host-wide failure then proves those steps work again.
-  bool networkRestorePassedContainerSteps = false;
+  // The step at which a restoreNetworkAsync failed (none once it returns
+  // true). Steps run in this order, so a failure at one proves every
+  // earlier step passed in that attempt.
+  enum class NetworkRestoreStep : uint8_t {
+    none = 0,
+    owner,
+    namespaces,
+    sockets,
+    interfaces,
+    hostMTU,
+    kernelConfiguration,
+    udev,
+    sourceValidation,
+    whiteholeIPv4,
+    whiteholeIPv6,
+    defaultRouteMTU,
+    finish,
+  };
+  NetworkRestoreStep networkRestoreFailedStep = NetworkRestoreStep::none;
   bool syncDeclaredNetworkPairingPolicy(bool invalidateAuthorizedFlows,
                                         uint128_t address, uint16_t port, bool advertisement)
   {
@@ -3136,7 +3151,8 @@ public:
       std::function<bool()> current = {})
   {
     networkRestoreFailureContainerSpecific = false;
-    networkRestorePassedContainerSteps = false;
+    networkRestoreFailedStep = NetworkRestoreStep::none;
+    auto failAt = [this](NetworkRestoreStep step) { networkRestoreFailedStep = step; };
     // Exhausted host resources are never this container's fault.
     auto blameContainerUnless = [this](int error) {
       networkRestoreFailureContainerSpecific = !(error == EMFILE || error == ENFILE || error == ENOMEM ||
@@ -3144,6 +3160,7 @@ public:
     };
     if (coro == nullptr)
     {
+      failAt(NetworkRestoreStep::owner);
       if (failureReport) failureReport->assign("network restore requires a coroutine owner"_ctv);
       co_return false;
     }
@@ -3167,6 +3184,7 @@ public:
     if (namespaces.host < 0 || namespaces.peer < 0)
     {
       // Only the container's own namespace can be its fault.
+      failAt(NetworkRestoreStep::namespaces);
       if (namespaces.host >= 0) blameContainerUnless(peerOpenError);
       if (failureReport) failureReport->assign("failed to open retained container network namespace"_ctv);
       co_return false;
@@ -3178,6 +3196,7 @@ public:
     if (!netdevs.peer.moveSocketToNamespace(namespaces.peer, namespaces.host) ||
         !loopback.moveSocketToNamespace(namespaces.peer, namespaces.host))
     {
+      failAt(NetworkRestoreStep::sockets);
       if (failureReport) failureReport->assign("failed to create retained network namespace sockets"_ctv);
       co_return false;
     }
@@ -3205,6 +3224,7 @@ public:
     if (!isCurrent()) co_return false;
     if (resolved < 0 || loopback.ifidx == 0 || netdevs.host.ifidx == 0 || netdevs.peer.ifidx == 0)
     {
+      failAt(NetworkRestoreStep::interfaces);
       blameContainerUnless(resolved < 0 ? -resolved : 0);
       if (failureReport) failureReport->snprintf<"failed to resolve retained container network interfaces: result={itoa} loopback={itoa} host={itoa} peer={itoa}"_ctv>(
           resolved, loopback.ifidx, netdevs.host.ifidx, netdevs.peer.ifidx);
@@ -3212,7 +3232,11 @@ public:
     }
 
     const uint32_t desiredMTU = desiredInterContainerMTU(failureReport);
-    if (desiredMTU == 0) co_return false;
+    if (desiredMTU == 0)
+    {
+      failAt(NetworkRestoreStep::hostMTU);
+      co_return false;
+    }
     // One peer-namespace batch applies loopback state and the peer packet
     // budget; the independent host budget is submitted in the same Ring turn.
     netdevs.peer.generateRequest([&](NetlinkMessage *request) {
@@ -3230,22 +3254,31 @@ public:
     if (!isCurrent()) co_return false;
     if (configured < 0)
     {
+      failAt(NetworkRestoreStep::kernelConfiguration);
       blameContainerUnless(-configured);
       if (failureReport) failureReport->snprintf<"kernel rejected retained container network configuration: result={itoa}"_ctv>(configured);
       co_return false;
     }
     netdevs.host.mtu = netdevs.peer.mtu = desiredMTU;
-    networkRestorePassedContainerSteps = true;
 
-    if (co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport) == false) co_return false;
+    if (co_await waitForHostNetkitUdevInitializationAsync(coro, failureReport) == false)
+    {
+      failAt(NetworkRestoreStep::udev);
+      co_return false;
+    }
     if (!isCurrent()) co_return false;
-    if (applyHostNetkitIPv4SourceValidationValues(failureReport) == false) co_return false;
+    if (applyHostNetkitIPv4SourceValidationValues(failureReport) == false)
+    {
+      failAt(NetworkRestoreStep::sourceValidation);
+      co_return false;
+    }
     // A retained namespace may predate host-scope IPv4 whitehole addresses.
     // Converting one can flush and replace the IPv4 default route, so the
     // default-route MTU below is applied after it.
     bool convertedIPv4Whiteholes = false;
     if (installContainerWhiteholeIPv4Addresses(netdevs.peer, plan.whiteholes, convertedIPv4Whiteholes) == false)
     {
+      failAt(NetworkRestoreStep::whiteholeIPv4);
       blameContainerUnless(0);
       if (failureReport) failureReport->snprintf<"failed to restore host-scope ipv4 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
       co_return false;
@@ -3259,16 +3292,20 @@ public:
     // them in place so an unbound socket keeps the container source.
     if (installContainerWhiteholeIPv6Addresses(netdevs.peer, plan.whiteholes) == false)
     {
+      failAt(NetworkRestoreStep::whiteholeIPv6);
       blameContainerUnless(0);
       if (failureReport) failureReport->snprintf<"failed to restore deprecated ipv6 whitehole addresses for container {itoa}"_ctv>(plan.uuid);
       co_return false;
     }
     if (installContainerPublicDefaultRouteMTU(netdevs.peer, desiredInterContainerMTU(failureReport), plan.wormholes.empty() == false) == false)
     {
+      failAt(NetworkRestoreStep::defaultRouteMTU);
       if (failureReport) failureReport->snprintf<"failed to restore public default-route mtu for container {itoa}"_ctv>(plan.uuid);
       co_return false;
     }
-    co_return finishNetworkRestore(failureReport);
+    const bool finished = finishNetworkRestore(failureReport);
+    if (!finished) failAt(NetworkRestoreStep::finish);
+    co_return finished;
   }
 
   // Suspends once, for the host peer's udev initialization (see

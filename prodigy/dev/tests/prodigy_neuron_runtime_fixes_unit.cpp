@@ -182,8 +182,12 @@ public:
   bool restore = false;
   // Whether a failed restore blames the container itself (else the host).
   bool failContainerSpecific = false;
-  // Whether a failed restore got through the container's own steps.
-  bool failPassedContainerSteps = false;
+  // The step at which a failed restore stops; with interleave, even
+  // attempts fail host-wide at hostWideStep and odd ones fail the
+  // container's own step.
+  Container::NetworkRestoreStep failStep = Container::NetworkRestoreStep::kernelConfiguration;
+  bool interleave = false;
+  Container::NetworkRestoreStep hostWideStep = Container::NetworkRestoreStep::udev;
   uint32_t restoreAttempts = 0;
   Vector<uint128_t> waitidQueued = {};
 
@@ -322,6 +326,7 @@ public:
   static uint32_t restoreRetryLimit(void) { return stateUploadRestoreRetryLimit; }
   void shortenContainerFailureWindow(uint64_t ms) { stateUploadRestoreContainerFailureMs = ms; }
   void shortenHostWideReport(uint64_t ms) { stateUploadRestoreHostWideReportMs = ms; }
+  void shortenOverallReport(uint64_t ms) { stateUploadRestoreOverallReportMs = ms; }
   struct FailedReport {
     uint128_t uuid = 0;
     int signal = 0;
@@ -432,8 +437,9 @@ protected:
     restoreAttempts += 1;
     if (container)
     {
-      container->networkRestoreFailureContainerSpecific = failContainerSpecific;
-      container->networkRestorePassedContainerSteps = failPassedContainerSteps;
+      const bool hostTurn = interleave && restoreAttempts % 2 == 0;
+      container->networkRestoreFailureContainerSpecific = hostTurn ? false : failContainerSpecific;
+      container->networkRestoreFailedStep = restore ? Container::NetworkRestoreStep::none : (hostTurn ? hostWideStep : failStep);
     }
     co_return restore && current();
   }
@@ -964,10 +970,10 @@ static void testIsolatedContainerFailuresDoNotEnd(TestSuite& suite)
     neuron.receiveUpload(bootstraps);
     (void)runRingUntil([&] { return neuron.restoreAttempts >= 1; }, 2000);
     neuron.failContainerSpecific = false;
-    neuron.failPassedContainerSteps = true;
+    neuron.failStep = Container::NetworkRestoreStep::udev; // after kernel configuration
     (void)runRingUntil([] { return false; }, 2 * windowMs);
     neuron.failContainerSpecific = true;
-    neuron.failPassedContainerSteps = false;
+    neuron.failStep = Container::NetworkRestoreStep::kernelConfiguration;
     const uint32_t attempts = neuron.restoreAttempts;
     (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, windowMs / 2);
     suite.expect(neuron.restoreAttempts > attempts && neuron.candidateRetained(uuid) &&
@@ -979,6 +985,93 @@ static void testIsolatedContainerFailuresDoNotEnd(TestSuite& suite)
   }
   reapSleeper(child);
   Ring::shutdownForExec();
+}
+
+// Steps run in a fixed order. A host-wide failure resets the container's
+// own failure run only when its attempt passed the step at which the
+// container last failed. Here the container keeps failing at its whitehole
+// address step while udev, an earlier host step, fails in between: those
+// attempts never reached the failing step, so the run continues and the
+// container is ended. Independently, a candidate still unrestored after the
+// overall bound is reported however its failures interleave.
+static void testInterleavedRestoreFailures(TestSuite& suite)
+{
+  constexpr uint64_t windowMs = 600;
+  {
+    createFreshTestRing();
+    ScopedScratch scratch;
+    if (suite.require(scratch.root.empty() == false, "interleaved failure scratch created") == false) return;
+    const pid_t child = forkSleeper();
+    if (suite.require(child > 0, "interleaved failure process forked") == false) return;
+    const uint128_t uuid = uint128_t(0x620c'0001u);
+    suite.require(writeRetainedCgroup(scratch.root, uuid, child), "interleaved failure cgroup written");
+    int status = 0;
+    {
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      neuron.shortenRestoreRetries(5, 40);
+      neuron.shortenContainerFailureWindow(windowMs);
+      neuron.shortenHostWideReport(60'000);
+      neuron.restore = false;
+      neuron.failContainerSpecific = true;
+      neuron.failStep = Container::NetworkRestoreStep::whiteholeIPv4;
+      neuron.interleave = true;
+      neuron.hostWideStep = Container::NetworkRestoreStep::udev;
+      Vector<String> bootstraps = {};
+      bootstraps.push_back(retainedBootstrap(uuid, 1));
+      neuron.receiveUpload(bootstraps);
+      const bool ended = runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000 + 3 * windowMs);
+      pid_t reaped = 0;
+      for (int waited = 0; waited < 2000 && reaped == 0; waited += 10)
+      {
+        reaped = ::waitpid(child, &status, WNOHANG);
+        if (reaped == 0) ::usleep(10 * 1000);
+      }
+      suite.expect(ended && reaped == child && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
+                   "host failures before the container's failing step do not reset its failure run");
+      neuron.forgetContainers();
+    }
+    reapSleeper(child);
+    Ring::shutdownForExec();
+  }
+  {
+    createFreshTestRing();
+    ScopedScratch scratch;
+    if (suite.require(scratch.root.empty() == false, "overall bound scratch created") == false) return;
+    const pid_t child = forkSleeper();
+    if (suite.require(child > 0, "overall bound process forked") == false) return;
+    const uint128_t uuid = uint128_t(0x620c'0002u);
+    suite.require(writeRetainedCgroup(scratch.root, uuid, child), "overall bound cgroup written");
+    {
+      RetainedRestoreNeuron neuron = {};
+      neuron.seed(String(scratch.root.c_str()));
+      neuron.shortenRestoreRetries(5, 40);
+      neuron.shortenContainerFailureWindow(60'000);
+      neuron.shortenHostWideReport(60'000);
+      neuron.shortenOverallReport(windowMs);
+      neuron.restore = false;
+      // Each kind of failure resets the other's run: neither bound is met.
+      neuron.failContainerSpecific = true;
+      neuron.failStep = Container::NetworkRestoreStep::kernelConfiguration;
+      neuron.interleave = true;
+      neuron.hostWideStep = Container::NetworkRestoreStep::udev;
+      Vector<String> bootstraps = {};
+      bootstraps.push_back(retainedBootstrap(uuid, 1));
+      neuron.receiveUpload(bootstraps);
+      (void)runRingUntil([] { return false; }, windowMs / 2);
+      suite.expect(neuron.heldReportFor(uuid, "recovery stalled: retained candidate not restored") == false,
+                   "an unrestored candidate within the overall bound is not reported");
+      const bool reported = runRingUntil([&] { return neuron.heldReportFor(uuid, "recovery stalled: retained candidate not restored"); },
+                                         3 * windowMs);
+      suite.expect(reported && neuron.candidateRetained(uuid) && sleeperAlive(child),
+                   "a candidate unrestored past the overall bound is reported and stays alive and retrying");
+      ::kill(child, SIGKILL);
+      (void)runRingUntil([&] { return neuron.waitidQueuedFor(uuid); }, 5000);
+      neuron.forgetContainers();
+    }
+    reapSleeper(child);
+    Ring::shutdownForExec();
+  }
 }
 
 static void testUnrestoredCandidateOutcomeByFailureScope(TestSuite& suite)
@@ -1684,6 +1777,7 @@ int main()
   testAdoptionRereadsLeafMembership(suite);
   testUnrestoredCandidateOutcomeByFailureScope(suite);
   testIsolatedContainerFailuresDoNotEnd(suite);
+  testInterleavedRestoreFailures(suite);
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);
   testUnpinnableMemberIsHeldAlone(suite);
