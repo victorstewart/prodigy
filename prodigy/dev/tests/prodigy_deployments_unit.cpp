@@ -15254,7 +15254,8 @@ static void testStatefulShardGroupLimitIsReported(TestSuite& suite)
   for (const ScalerState& state : ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment))
     reported = reported || stringContains(state.name, "stateful.shardGroupLimit");
   suite.expect(deployment.nShardGroups == maxStatefulShardGroups && reported &&
-                   brain.progressContaining("maximum of 1022 shard groups") == 1,
+                   brain.progressContaining("maximum of 1022 shard groups") == 1 &&
+                   brain.progressContaining("can grow no further") == 1,
                "stateful_shard_group_limit_is_reported_to_the_operator");
   thisBrain = savedBrain;
 }

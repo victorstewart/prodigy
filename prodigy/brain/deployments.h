@@ -9654,7 +9654,7 @@ private:
       if (scalerActs(scaler)) return;
       const char *reason = scaler.minEvaluationIntervalSeconds == 0 ? "it has no minEvaluationIntervalSeconds"
           : !plan.isStateful || std::is_same_v<std::decay_t<decltype(scaler)>, HorizontalScaler>
-          ? "stateful plans scale only vertically; a shard group is added when a vertical rule fires at the largest machine shape"
+          ? "stateful plans scale only vertically; a shard group is added when a vertical rule fires on a resource that can grow no further"
           : "a stateful deployment never lowers memory or storage";
       basics_log("autoscale rule disabled deploymentID=%llu %sScalers name=%.*s: %s\n",
                  (unsigned long long)plan.config.deploymentID(), kind, int(scaler.name.size()),
@@ -9818,7 +9818,7 @@ private:
     if (statefulShardGroupLimitReported) return;
     statefulShardGroupLimitReported = true;
     String message = {};
-    message.snprintf<"a resource is at the largest machine shape and the store already has the maximum of {itoa} shard groups; no further group can be added"_ctv>(
+    message.snprintf<"a resource can grow no further (it is at the largest machine shape, or no machine in a fleet that cannot grow holds the next step) and the store already has the maximum of {itoa} shard groups; no further group can be added"_ctv>(
         uint64_t(maxStatefulShardGroups));
     thisBrain->pushSpinApplicationProgressToMothership(this, message);
   }
