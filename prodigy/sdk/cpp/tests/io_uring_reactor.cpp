@@ -315,7 +315,34 @@ void closeWithoutListener(void)
   expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach without listener");
   (void)::close(pair[1]);
   expect(nextNeuronEvent(reactor) == NeuronEvent::closed, "without a listener the stream end closes");
+  // Nothing will re-attach: a send fails, as on base, and nothing is held.
+  neuron.hub.queueStatistics(std::vector<MetricPair> {{1, 2}});
+  expect(handle.ready() == Result::io, "without a listener a send after the stream ends fails");
   (void)::close(pair[0]);
+}
+
+// After stop nothing re-attaches either: a send on a lost stream fails.
+void sendAfterStopOnLostStreamFails(void)
+{
+  Listener listener = makeListener("prodigy-sdk-stopped");
+  int pair[2] {};
+  (void)::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair);
+  AttachedNeuron neuron(NeuronHub(nullptr, ContainerParameters {}), pair[0], listener.fd);
+  TestReactor reactor;
+  TestReactor::NeuronHandle handle;
+  expect(reactor.attachNeuron(neuron, handle) == Result::ok, "attach for send after stop");
+  writeFrames(pair[1], {ContainerTopic::stop});
+  expect(nextNeuronEvent(reactor) == NeuronEvent::shutdown, "stop before the lost stream");
+  (void)::close(pair[1]);
+  // This send finds the stream gone.
+  expect(handle.ready() == Result::ok, "a send on the open stream is queued");
+  std::vector<NeuronEvent> seen;
+  pump(reactor, seen);
+  pump(reactor, seen);
+  neuron.hub.queueStatistics(std::vector<MetricPair> {{3, 4}});
+  expect(handle.runtimeReady() == Result::io, "after stop a send on a lost stream fails");
+  (void)::close(pair[0]);
+  (void)::close(listener.fd);
 }
 
 void largeSendsAreWholeAndOrdered(void)
@@ -472,6 +499,7 @@ int main(void)
   largeSendsAreWholeAndOrdered();
   reattachAfterNeuronRestart();
   framesWhileDisconnectedFollowReplay();
+  sendAfterStopOnLostStreamFails();
 
   if (failures != 0)
   {

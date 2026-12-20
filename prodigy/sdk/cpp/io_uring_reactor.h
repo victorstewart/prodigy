@@ -426,8 +426,15 @@ private:
     NeuronSource& source = *neurons[neuronIndex];
     if (source.connected == false)
     {
-      // No stream: keep the frames for the next Neuron, as the native hub
-      // does. Healthy and runtimeReady are latched and replayed instead.
+      // Without a listener, or after stop, no Neuron will re-attach: the
+      // send fails, as it did before re-attach existed, and nothing is held.
+      if (source.neuron->listenerFD < 0 || source.neuron->hub.shutdownRequested())
+      {
+        return frames.empty() ? Result::ok : Result::io;
+      }
+
+      // No stream yet: keep the frames for the next Neuron, as the native
+      // hub does. Healthy and runtimeReady are latched and replayed instead.
       for (Bytes& frame : frames)
       {
         const ContainerTopic topic = Detail::frameTopic(frame);
