@@ -9429,7 +9429,14 @@ private:
     };
 
     reportInertScalers();
-    if (plan.isStateful && !failedVersionsHoldMembers()) scalingHeldByFailedVersionReported = false;
+    // Members of a failed successor still serve in this store's groups:
+    // they keep growing in place, but no member moves and no group is added
+    // while they serve (growStatefulStore). Say so once per hold.
+    if (plan.isStateful)
+    {
+      if (failedVersionsHoldMembers()) reportScalingHeldByFailedVersion(queryTimeMs);
+      else scalingHeldByFailedVersionReported = false;
+    }
     // The serving authority heartbeat owns a pending constructive move, and a
     // growing group owns the cohort until its sharding pairings are culled.
     // Retirement can finish before slot activation. Keep the timer live but
@@ -9688,11 +9695,7 @@ private:
       // never learn a count from this deployment: they would keep claiming
       // the keys a new group takes. No group is added while they serve, and
       // the other resources keep growing in place.
-      if (failedVersionsHoldMembers())
-      {
-        reportScalingHeldByFailedVersion(nowMs);
-      }
-      else
+      if (!failedVersionsHoldMembers())
       {
         const bool groupPossible = !statefulHorizontalGrowthRefused() && nShardGroups < maxStatefulShardGroups;
         growStatefulShardGroups(nowMs);
@@ -9770,15 +9773,11 @@ private:
       return;
     }
 
-    // Moving a member seeds its replacement before the source retires: only a
-    // plan that moves constructively allows it.
     // A moved member would seed from a group that a failed successor's
     // member shares: wait until the corrected version owns that member.
-    if (failedVersionsHoldMembers())
-    {
-      reportScalingHeldByFailedVersion(nowMs);
-      return;
-    }
+    if (failedVersionsHoldMembers()) return;
+    // Moving a member seeds its replacement before the source retires: only a
+    // plan that moves constructively allows it.
     if (!plan.moveConstructively || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
         applicationRequiredWholeGPUs(live) || statefulDeferredScaleIntentPending())
     {

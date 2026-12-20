@@ -5572,6 +5572,7 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.plan.config.storageMB == prodigyContainerStorageLoopMinimumDeviceMB + 128 &&
                      f.brain.servingResourceCalls == 1 && f.deployment.nShardGroups == 1,
                  "stateful_store_grows_in_place_while_a_failed_version_serves_members");
+    failed.containers.clear();
     f.deployment.next = nullptr;
     failed.previous = nullptr;
   }
