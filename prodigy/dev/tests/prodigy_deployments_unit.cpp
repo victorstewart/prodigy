@@ -10,6 +10,7 @@
 #include <prodigy/dns.providers.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/neuron/containers.h>
+#include <prodigy/iaas/dev/dev.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/dev/tests/test_selector.h>
 #include <prodigy/dev/tests/test_mesh_applications.h>
@@ -5716,6 +5717,30 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.nShardGroups == 1 && f.deployment.plan.config.memoryMB == 512 &&
                      !f.deployment.deployingNewShardGroup,
                  "stateful_vertical_rule_without_room_waits_for_a_larger_machine");
+  }
+
+  {
+    // A fixed fleet whose co-tenants leave no machine room for the next step,
+    // below the largest machine: memory can no longer grow, so the store adds
+    // a shard group.
+    Fixture f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.moveConstructively = true;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    // The members' machines cannot take the step; each spare holds exactly
+    // one member of the current size.
+    for (uint32_t index = 0; index < 3; ++index) f.machines[index].memoryMB_available = 64;
+    for (uint32_t index = 3; index < 6; ++index)
+      f.machines[index].memoryMB_available = int32_t(f.deployment.plan.config.totalMemoryMB());
+    const bool belowCeiling = !f.deployment.statefulVerticalAtCeiling(D::memory);
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && belowCeiling && f.deployment.nShardGroups == 2 && f.deployment.deployingNewShardGroup &&
+                     f.deployment.plan.config.memoryMB == 512 && f.brain.relocationPreparations == 0 &&
+                     f.brain.scaleRequests == 0,
+                 "fixed_fleet_co_tenants_saturate_memory_and_add_a_group");
+    f.brain.iaas = nullptr;
   }
 
   {

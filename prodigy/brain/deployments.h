@@ -7340,6 +7340,47 @@ public:
     }
   }
 
+  // When the provider cannot supply machines the fleet is all there is, and co-tenants can keep
+  // every machine from offering a member its whole size. For a plan that
+  // moves members constructively, a resource whose next step fits neither on
+  // the members' machines nor on another machine can no longer grow: it is
+  // saturated like one at the ceiling.
+  bool statefulVerticalStepFitsNowhere(ScalingDimension resource, int64_t diff)
+  {
+    if (!plan.isStateful || diff <= 0 || !thisBrain || !thisBrain->iaas || thisBrain->iaas->supportsAutoProvision()) return false;
+    const auto& live = plan.config;
+    auto next = live;
+    switch (resource)
+    {
+      case ScalingDimension::cpu:
+        {
+          const uint32_t cores = statefulVerticalTarget(resource, live.nLogicalCores, diff, 0);
+          // A wider worker topology is built as a new cohort; its fit is
+          // decided there.
+          if (cores == live.nLogicalCores ||
+              prodigyStatefulCPUStepRequiresTopologyUpgrade(live, cores, plan.stateful.allowUpdateInPlace)) return false;
+          applicationApplyCPUCoreTarget(next, cores);
+          break;
+        }
+      case ScalingDimension::memory: next.memoryMB = statefulVerticalTarget(resource, live.memoryMB, diff, 0); break;
+      case ScalingDimension::storage: next.storageMB = statefulVerticalTarget(resource, live.storageMB, diff, 0); break;
+      default: return false;
+    }
+    if ((next.nLogicalCores == live.nLogicalCores && next.memoryMB == live.memoryMB && next.storageMB == live.storageMB) ||
+        !statefulVerticalTargetFitsCounters(next.nLogicalCores, next.memoryMB, next.storageMB)) return false;
+    bytell_hash_map<Machine *, uint32_t> containersPerMachine;
+    if (verticalHeadroom(next, containersPerMachine)) return false;
+    // A plan that may not move a member waits on its own terms, not the
+    // fleet's.
+    if (!plan.moveConstructively || plan.stateful.writerMode != StatefulWriterMode::allMasters ||
+        applicationRequiredWholeGPUs(live)) return false;
+    ContainerView *source = nullptr;
+    Machine *destination = nullptr;
+    Vector<ProdigyMemberRelocationReservation> pending;
+    bool shortfall = false;
+    return !selectMemberRelocations(next, source, destination, pending, &shortfall);
+  }
+
   // The base is the plan's recorded floor, never the config a master first
   // happened to see: after a takeover the store may have grown, and the
   // adjustment then starts from what it holds.
@@ -9483,11 +9524,13 @@ private:
   {
     if (heldMemberBlocks(std::string_view("a vertical step or shard growth"))) return;
     bool ceilingFired = false;
+    restoreRefusedResizeReservations();
     for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
     {
-      if (!ProdigyMetrics::maskHasScalingDimension(fired, resource) || !statefulVerticalAtCeiling(resource)) continue;
-      ceilingFired = true;
+      if (!ProdigyMetrics::maskHasScalingDimension(fired, resource)) continue;
       int64_t& diff = resource == ScalingDimension::cpu ? cpuDiff : resource == ScalingDimension::memory ? memoryDiff : storageDiff;
+      if (!statefulVerticalAtCeiling(resource) && !statefulVerticalStepFitsNowhere(resource, diff)) continue;
+      ceilingFired = true;
       if (diff > 0) diff = 0;
     }
     if (ceilingFired)
