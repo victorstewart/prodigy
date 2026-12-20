@@ -2479,6 +2479,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=routine-stateful-rollout $<TARGET_FILE:prodigy_deployments_unit>)
    add_test(NAME prodigy_dev_single_holder_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=single-holder $<TARGET_FILE:prodigy_deployments_unit>)
+   add_test(NAME prodigy_dev_deployment_audit_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=deployment-audit $<TARGET_FILE:prodigy_deployments_unit>)
 
    add_test(
       NAME prodigy_brain_config_ssh_replication_unit

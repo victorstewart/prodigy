@@ -17540,6 +17540,17 @@ public:
               continue;
             }
 
+            // The member takes its group's creation slot. A group can hold
+            // more predecessor members than slots (a relocation's
+            // replacement beside its source); a surplus member is not
+            // updated in place and retires with the predecessor.
+            auto slot = std::find(shardsForCreation.begin(), shardsForCreation.end(), container->shardGroup);
+            if (slot == shardsForCreation.end())
+            {
+              it++;
+              continue;
+            }
+
             if (fit > 0)
             {
               // The member keeps its GPU devices: credit only the
@@ -17560,7 +17571,7 @@ public:
 
               // we don't need to change countPerMachine, countPerRack or racksByShardGroup because they remain the same with an in-place update
 
-              shardsForCreation.erase(std::find(shardsForCreation.begin(), shardsForCreation.end(), container->shardGroup));
+              shardsForCreation.erase(slot);
 
               scheduleStatefulUpdateInPlace(container, true, funded ? machine->uuid : 0);
 

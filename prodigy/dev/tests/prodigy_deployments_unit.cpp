@@ -8598,6 +8598,51 @@ static void testRoutineStatefulUpdateInPlaceOneMemberAtATime(TestSuite& suite)
   fixture.source = nullptr;
 }
 
+// A predecessor can briefly hold more members of a shard group than the
+// group's target (a relocation's replacement beside its source). Only as many
+// members as the group has slots are updated in place; the surplus member is
+// not, and placement never erases a slot it does not have.
+static void testRoutineStatefulInPlaceSurplusMemberHasNoSlot(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, 1);
+  suite.expect(fixture.ready, "inplace_surplus_fixture_ready");
+  if (!fixture.ready) return;
+  ApplicationDeployment *source = fixture.source;
+  Machine& spare = fixture.machines[3];
+  ContainerView *surplus = new ContainerView();
+  surplus->uuid = uint128_t(0x19870199);
+  surplus->deploymentID = source->plan.config.deploymentID();
+  surplus->applicationID = source->plan.config.applicationID;
+  surplus->isStateful = true;
+  surplus->lifetime = ApplicationLifetime::base;
+  surplus->shardGroup = 0;
+  surplus->fragment = 29;
+  surplus->machine = &spare;
+  surplus->meshAddress = uint128_t(0x19870199);
+  surplus->state = ContainerState::healthy;
+  surplus->runtimeReady = true;
+  spare.usedContainerFragments.insert(surplus->fragment);
+  spare.upsertContainerIndexEntry(surplus->deploymentID, surplus);
+  prodigyDebitMachineScalarResources(&spare, source->plan.config, 1);
+  source->containers.insert(surplus);
+  source->containersByShardGroup.insert(0, surplus);
+  source->countPerMachine[&spare] = 1;
+  source->countPerRack[&fixture.racks[3]] = 1;
+  source->racksByShardGroup[0].insert(&fixture.racks[3]);
+  fixture.brain.containers.insert_or_assign(surplus->uuid, surplus);
+
+  ApplicationDeployment *successor = fixture.successor;
+  successor->deploy();
+  uint32_t inPlace = 0;
+  for (DeploymentWork *meta : successor->toSchedule)
+    if (StatefulWork *work = std::get_if<StatefulWork>(meta); work && work->lifecycle == LifecycleOp::updateInPlace) ++inPlace;
+  inPlace += routineStatefulPendingInPlaceMember(successor) != nullptr ? 1 : 0;
+  suite.expect(inPlace == 3 && fixture.brain.failureCount == 0 && successor->state == DeploymentState::deploying,
+               "inplace_surplus_member_updates_only_the_group_slots");
+  fixture.source = nullptr;
+}
+
 // Every outcome other than `applied` stops the rollout before another member
 // goes down.  A refusal leaves the old binary serving; a rollback restarts it
 // in the same container; a failure leaves the member's storage retained.  None
@@ -14899,11 +14944,18 @@ static void testRuntimeReadyDonorAdvertisementRetry(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// Regression tests for the deployment, rollout and scaling audit fixes.
+static void testDeploymentAuditFixes(TestSuite& suite)
+{
+  testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);
+}
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
         "bootstrap-seeding-subscription",
         "bounded-failure-report",
+        "deployment-audit",
         "destroy-during-restart",
         "drain-machine-index",
         "late-health-promotion",
@@ -14961,6 +15013,12 @@ int main(void)
     testContainerStorageQuotaFailsClosed(suite);
     leavePrivateContainersStorageSandbox();
     dprintf(STDOUT_FILENO, "storage_quota passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (selector != nullptr && std::strcmp(selector, "deployment-audit") == 0)
+  {
+    testDeploymentAuditFixes(suite);
+    dprintf(STDOUT_FILENO, "deployment_audit passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (selector != nullptr && std::strcmp(selector, "destroy-during-restart") == 0)
@@ -27278,6 +27336,7 @@ int main(void)
 
   testRoutineStatefulVersionChangePreservesPredecessor(suite);
   testRoutineStatefulUpdateInPlaceOneMemberAtATime(suite);
+  testDeploymentAuditFixes(suite);
   testQueuedInPlaceReservation(suite);
   testSmallStorageGrantChargesBacking(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
