@@ -935,6 +935,11 @@ def _build_frame(topic: ContainerTopic, payload: bytes = b"") -> bytes:
    return _FRAME_HEADER.pack(size, int(topic), padding, _FRAME_HEADER.size) + payload + (b"\0" * padding)
 
 
+def _frame_topic(frame: bytes) -> int:
+   """The topic of an encoded frame built by _build_frame."""
+   return _FRAME_HEADER.unpack_from(frame)[1]
+
+
 def build_message_frame(topic: ContainerTopic, payload: bytes = b"") -> bytes:
    return _build_frame(topic, payload)
 
@@ -2028,6 +2033,9 @@ class AsyncioNeuron:
       # Set once the stream is gone for good (no re-attach follows) or the
       # reactor has ended: a send then fails instead of being held forever.
       self._ended = False
+      # True while waiting on the listener for the next Neuron: frames sent
+      # then are held for it.
+      self._accepting = False
       self.hub._frame_sink = self._queue_frame
       self._decoder = FrameDecoder()
       self._shutdown_requested = False
@@ -2110,6 +2118,7 @@ class AsyncioNeuron:
       # stream.
       self._decoder = FrameDecoder()
       self._outbound.clear()
+      self._accepting = True
       while True:
          try:
             connection, _ = await loop.sock_accept(self._listener)
@@ -2118,8 +2127,21 @@ class AsyncioNeuron:
             continue
       connection.setblocking(False)
       self._socket = connection
-      replay = [_build_frame(frame.topic, frame.payload) for frame in self.hub.adopt_neuron_fd(connection.fileno())]
-      self._outbound.extendleft(reversed(replay))
+      replay_frames = self.hub.adopt_neuron_fd(connection.fileno())
+      ready_replayed = any(frame.topic == ContainerTopic.HEALTHY for frame in replay_frames)
+      # Held frames follow the replay, minus what it already carries: healthy
+      # and runtimeReady, and the resize answer when ready is replayed (the
+      # replay holds the latest answer).
+      held = [
+         frame
+         for frame in self._outbound
+         if _frame_topic(frame) not in (ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY)
+         and not (ready_replayed and _frame_topic(frame) == ContainerTopic.RESOURCE_DELTA)
+      ]
+      self._outbound.clear()
+      self._outbound.extend(_build_frame(frame.topic, frame.payload) for frame in replay_frames)
+      self._outbound.extend(held)
+      self._accepting = False
       self._outbound_ready.set()
       self._writer = asyncio.create_task(self._write_queued())
 

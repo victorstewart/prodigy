@@ -1139,6 +1139,65 @@ async def test_reactor_send_fails_once_the_stream_is_final(params: prodigy.Conta
       neuron_b.close()
 
 
+async def _await_reattach_wait(neuron: prodigy.AsyncioNeuron) -> None:
+   """Until the reactor waits on the listener for the next Neuron."""
+   for _ in range(200):
+      if getattr(neuron, "_accepting", False):
+         return
+      await asyncio.sleep(0.01)
+   await asyncio.sleep(0.2)
+
+
+# Frames sent during the accept wait follow the replay without repeating it:
+# healthy, runtimeReady and (with ready latched) the resize answer are
+# carried by the replay.
+async def test_reactor_held_frames_skip_what_the_replay_carries(params: prodigy.ContainerParameters) -> None:
+   loop = asyncio.get_running_loop()
+   with tempfile.TemporaryDirectory() as directory:
+      listener, path = _neuron_listener(directory)
+      reactor = prodigy.AsyncioReactor()
+      neuron_a, neuron_b = socket.socketpair()
+      restarted = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+      neuron = prodigy.AsyncioNeuron(
+         prodigy.DefaultDispatch(), params, fd=neuron_a.detach(), env={prodigy.NEURON_LISTENER_FD_ENV: str(listener.fileno())}
+      )
+      try:
+         neuron_b.setblocking(False)
+         restarted.setblocking(False)
+         handle = reactor.attach_neuron(neuron)
+         await handle.ready()
+         await handle.runtime_ready()
+         await _recv_frames(neuron_b, 2)
+         neuron_b.sendall(prodigy.build_message_frame(
+            prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes("payload.resource_delta.request_dedicated.bin")))
+         for _ in range(200):
+            if neuron.hub.pending_resource_delta() is not None:
+               break
+            await asyncio.sleep(0.01)
+         assert neuron.hub.pending_resource_delta() is not None
+         neuron_b.close()
+         await _await_reattach_wait(neuron)
+         neuron.hub.signal_ready()
+         neuron.hub.adopt_resource_delta(41, 6, 6000, 2048, 8192)
+         neuron.hub.signal_runtime_ready()
+         neuron.hub.publish_statistics([prodigy.MetricPair(7, 9)])
+         await loop.sock_connect(restarted, path)
+         restarted.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.PING))
+         frames = await _recv_frames(restarted, 5)
+         assert [frame.topic for frame in frames] == [
+            prodigy.ContainerTopic.HEALTHY,
+            prodigy.ContainerTopic.RESOURCE_DELTA,
+            prodigy.ContainerTopic.RUNTIME_READY,
+            prodigy.ContainerTopic.STATISTICS,
+            prodigy.ContainerTopic.PING,
+         ], [frame.topic for frame in frames]
+         assert prodigy.decode_resource_delta_payload(frames[1].payload).phase == prodigy.ResourceDeltaPhase.ADOPTED
+      finally:
+         restarted.close()
+         neuron_b.close()
+         listener.close()
+
+
 def resource_delta_frame(name: str) -> prodigy.MessageFrame:
    return prodigy.MessageFrame(prodigy.ContainerTopic.RESOURCE_DELTA, fixture_bytes(f"payload.resource_delta.{name}.bin"))
 
@@ -1423,6 +1482,7 @@ def main() -> None:
    test_blocking_run_forever_returns_at_stop(params)
    asyncio.run(test_reactor_reattach(params))
    asyncio.run(test_reactor_send_fails_once_the_stream_is_final(params))
+   asyncio.run(test_reactor_held_frames_skip_what_the_replay_carries(params))
    print("python prodigy-sdk tests passed")
 
 
