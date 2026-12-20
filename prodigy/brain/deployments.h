@@ -5356,6 +5356,29 @@ public:
     }
   }
 
+  bool failedVersionsHoldMembers(void) const
+  {
+    bool held = false;
+    forEachFailedVersionHoldingMembers([&](const ApplicationDeployment *holder) {
+      for (const ContainerView *member : holder->containers)
+        if (member && member->state != ContainerState::destroyed) held = true;
+    });
+    return held;
+  }
+
+  bool scalingHeldByFailedVersionReported = false;
+
+  void reportScalingHeldByFailedVersion(int64_t nowMs)
+  {
+    String name;
+    name.assign("stateful.heldByFailedVersion"_ctv);
+    lastScalerStates.emplace_back(name, 1.0, nowMs);
+    if (scalingHeldByFailedVersionReported) return;
+    scalingHeldByFailedVersionReported = true;
+    thisBrain->pushSpinApplicationProgressToMothership(this,
+        "a failed version still serves members of this store; vertical steps and new shard groups wait until a corrected version takes them over"_ctv);
+  }
+
   // Healthy members of `shardGroup` that such a failed version holds. They
   // keep their group slots: this deployment neither replaces nor recounts
   // them until it takes that version over.
@@ -9341,6 +9364,16 @@ private:
     };
 
     reportInertScalers();
+    // Members of a failed successor still serve in this store's shard groups
+    // and never receive a grant or group count from this deployment. A step
+    // or a new group now would leave them on the old size and still claiming
+    // the keys a new group takes. Hold every resize and group until the
+    // corrected version has taken them over.
+    if (plan.isStateful && failedVersionsHoldMembers())
+    {
+      reportScalingHeldByFailedVersion(queryTimeMs);
+      co_return;
+    }
     // The serving authority heartbeat owns a pending constructive move, and a
     // growing group owns the cohort until its sharding pairings are culled.
     // Retirement can finish before slot activation. Keep the timer live but

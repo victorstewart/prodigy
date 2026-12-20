@@ -5549,6 +5549,39 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
+    // A failed successor still serves a member of group 0. It would keep the
+    // old grant, so the store neither resizes nor adds a group until a
+    // corrected version takes that member over.
+    Fixture f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    ApplicationDeployment failed;
+    failed.plan = f.deployment.plan;
+    failed.plan.config.versionID += 1;
+    failed.state = DeploymentState::failed;
+    ContainerView held;
+    held.uuid = 0x19609280; held.deploymentID = failed.plan.config.deploymentID(); held.isStateful = true;
+    held.shardGroup = 0; held.state = ContainerState::healthy; held.runtimeReady = true; held.machine = &f.machines[3];
+    failed.containers.insert(&held);
+    f.deployment.next = &failed;
+    failed.previous = &f.deployment;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.deployment.plan.config.memoryMB == 512 && f.brain.servingResourceCalls == 0 &&
+                     f.deployment.nShardGroups == 1 && f.reported("stateful.heldByFailedVersion") &&
+                     stringContains(f.brain.lastProgressMessage, "a failed version still serves"),
+                 "stateful_store_holds_its_scaling_while_a_failed_version_serves_members");
+    // Once the corrected version owns that member, the store grows again.
+    failed.containers.clear();
+    f.tickMs += 1000;
+    f.high(memory);
+    f.tick();
+    suite.expect(f.deployment.plan.config.memoryMB == 640 && f.brain.servingResourceCalls == 1,
+                 "stateful_store_scales_again_once_no_failed_version_holds_members");
+    f.deployment.next = nullptr;
+    failed.previous = nullptr;
+  }
+
+  {
     // A second rule sharing the metric grows its own resource in the same step.
     Fixture f(suite);
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
