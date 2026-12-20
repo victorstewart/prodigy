@@ -660,9 +660,10 @@ static inline bool awsIsInstanceNotFoundCode(const String& code)
 constexpr static inline int64_t awsLaunchVisibilityWindowMs = 30'000;
 constexpr static inline uint64_t awsDestroyAbsenceIntervalUs = 3'000'000;
 
-// The httpCode an EC2 request reports when it failed before any request
-// left (region, credential, signing, purchase authority) or failed in a way
-// a retry cannot fix. Zero is kept for a network failure worth retrying.
+// The httpCode an EC2 request reports when it failed in a way no retry can
+// fix: malformed or expired credential material, a signing failure, a lost
+// purchase permit, or a permanent transport status. Zero is kept for any
+// failure worth retrying, including IMDS and credential-refresh hiccups.
 constexpr static inline long awsLocalRequestFailure = -1;
 
 // A transport failure a later request can outlive.
@@ -1056,8 +1057,14 @@ private:
     co_return false;
   }
 
+  // Whether the last ensureCredential failure came from the configured
+  // credential material itself (malformed or expired with no other source),
+  // which no retry can fix. IMDS and refresh-command failures may pass.
+  bool credentialFailurePermanent = false;
+
   ProdigyHostTask<bool> ensureCredential(CoroutineStack *coro, String& failure)
   {
+    credentialFailurePermanent = false;
     if (awsCredentialNeedsRefresh() == false)
     {
       co_return true;
@@ -1073,6 +1080,7 @@ private:
     {
       if (parseAwsCredentialMaterial(runtimeEnvironment.providerCredentialMaterial, credential, &failure) == false)
       {
+        credentialFailurePermanent = true;
         co_return false;
       }
       credentialLoaded = credential.valid();
@@ -1105,6 +1113,7 @@ private:
     if (credentialLoaded == false)
     {
       failure.assign("aws credential material invalid"_ctv);
+      credentialFailurePermanent = true;
     }
 
     co_return credentialLoaded;
@@ -1184,9 +1193,12 @@ protected:
                                                       long *httpCode = nullptr,
                                                       const PurchaseFence *purchase = nullptr)
   {
+    // Region discovery and a credential refresh may reach IMDS or run the
+    // refresh command, so their failures stay retryable (0). Only failures no
+    // retry can fix report awsLocalRequestFailure.
     if (httpCode)
     {
-      *httpCode = awsLocalRequestFailure;
+      *httpCode = 0;
     }
 
     if (!co_await ensureRegion(coro))
@@ -1197,6 +1209,10 @@ protected:
 
     if (!co_await ensureCredential(coro, failure))
     {
+      if (httpCode && credentialFailurePermanent)
+      {
+        *httpCode = awsLocalRequestFailure;
+      }
       co_return false;
     }
 
@@ -1204,6 +1220,10 @@ protected:
     // single batch permit only after both, before synchronous submission.
     if (purchase && !purchase->consume(runtimeEnvironment.providerScope, region))
     {
+      if (httpCode)
+      {
+        *httpCode = awsLocalRequestFailure;
+      }
       failure.assign("aws purchase authority changed"_ctv);
       co_return false;
     }

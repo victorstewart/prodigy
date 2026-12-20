@@ -965,6 +965,29 @@ static void testGcpClusterScoping(TestSuite& suite)
   }
 }
 
+struct ScriptedReply {
+  long statusCode = 200;
+  String body = {};
+};
+
+// Answers every outstanding request through responder(request), completing
+// delays whenever no request is pending.
+template <typename Responder>
+static void serve(ScriptedHttp& http, ScriptedDelay& delay, Responder responder, uint32_t maximumSteps = 500)
+{
+  for (uint32_t step = 0; step < maximumSteps; ++step)
+  {
+    if (!http.pending.empty())
+    {
+      const MultiCurlClient::Request& request = http.requests[http.pending[0].ticket.identifier - 1];
+      ScriptedReply reply = responder(request);
+      http.complete(MultiCurlClient::Status::success, reply.statusCode, reply.body);
+      continue;
+    }
+    if (!delay.complete()) return;
+  }
+}
+
 // ---------------------------------------------------------------- AWS purchase wait
 
 static void scriptAwsLaunchPreamble(ScriptedAws& provider)
@@ -1108,6 +1131,56 @@ static void testAwsPurchaseWait(TestSuite& suite)
                  "aws_purchase_wait_stops_on_local_request_failure");
     stack.reset();
   }
+
+  // A credential refresh that fails on the network (here: IMDS answering
+  // 500) can pass. The wait must keep polling instead of compensating.
+  {
+    ScriptedAws provider = {};
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    ProdigyProviderServices services = {};
+    services.http = http.submission();
+    services.delay = delay.submission();
+    services.operationDeadline = MultiCurlClient::Clock::now() + std::chrono::minutes(30);
+    provider.configureProviderServices(services);
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::aws;
+    runtime.providerScope = "us-east-1"_ctv;
+    runtime.aws.instanceProfileName = "prodigy-controller"_ctv;
+    runtime.aws.bootstrapLaunchTemplateName = "fixture"_ctv;
+    runtime.aws.bootstrapLaunchTemplateVersion = "1"_ctv;
+    provider.configureRuntimeEnvironment(runtime);
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.getMachines(&stack, "us-east-1"_ctv, machines, failure);
+    scriptAwsLaunchPreamble(provider);
+
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    call.bindPurchase(stack, [&](const auto& attempts, auto receipt) {
+      const String token = attempts.front().requestIdentity;
+      String launch = {};
+      launch.append("<RunInstancesResponse><instancesSet>"_ctv);
+      launch.append(awsLaunchInstance("i-a", token, "pending"));
+      launch.append("</instancesSet></RunInstancesResponse>"_ctv);
+      provider.script("RunInstances", launch);
+      for (uint32_t i = 0; i < 50; ++i) provider.scriptPassThrough("DescribeInstances");
+      receipt(true);
+    }, [] { return true; });
+
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.vmImageURI = "ami-123"_ctv;
+    config.providerMachineType = "t3.micro"_ctv;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    serve(http, delay, [](const MultiCurlClient::Request&) -> ScriptedReply { return {500, "unavailable"_ctv}; }, 3000);
+    suite.expect(stack.hasSuspendedCoroutines() && provider.count("DescribeInstances") >= 4 &&
+                     provider.count("TerminateInstances") == 0,
+                 "aws_purchase_wait_outlives_transient_credential_refresh_failure");
+    stack.reset();
+  }
 }
 
 // ---------------------------------------------------------------- SSH readiness
@@ -1236,28 +1309,6 @@ protected:
   }
 };
 
-struct ScriptedReply {
-  long statusCode = 200;
-  String body = {};
-};
-
-// Answers every outstanding request through responder(request), completing
-// delays whenever no request is pending.
-template <typename Responder>
-static void serve(ScriptedHttp& http, ScriptedDelay& delay, Responder responder, uint32_t maximumSteps = 500)
-{
-  for (uint32_t step = 0; step < maximumSteps; ++step)
-  {
-    if (!http.pending.empty())
-    {
-      const MultiCurlClient::Request& request = http.requests[http.pending[0].ticket.identifier - 1];
-      ScriptedReply reply = responder(request);
-      http.complete(MultiCurlClient::Status::success, reply.statusCode, reply.body);
-      continue;
-    }
-    if (!delay.complete()) return;
-  }
-}
 
 static void testRollbackKeepsReportedMachines(TestSuite& suite)
 {
