@@ -2443,13 +2443,17 @@ static constexpr uint32_t prodigyRemoteBootstrapInstallLockWaitSeconds = 120;
 // command whose client disconnected, so a waiter whose client timed out or
 // dropped would otherwise run a stale install later, with nobody reading
 // its output.  The command's parent is its sshd session; when that exits,
-// the command is reparented.
+// the command is reparented.  Once the client is gone, a write to its
+// output pipe raises SIGPIPE, whose default action kills the shell without
+// running the EXIT trap, so the command ignores SIGPIPE first: such a write
+// fails instead, and every exit still removes the payload.  An install
+// whose client is gone writes nothing more.
 static inline void prodigyAppendRemoteBootstrapInstallLock(const String& directory, const String& payloadPath, String& command)
 {
   String removePayload = {};
   removePayload.assign("rm -f "_ctv);
   prodigyAppendShellSingleQuoted(removePayload, payloadPath);
-  command.append("trap "_ctv);
+  command.append("trap '' PIPE; trap "_ctv);
   prodigyAppendShellSingleQuoted(command, removePayload);
   command.append(" EXIT; prodigy_install_client=$PPID; command -v flock >/dev/null 2>&1 || { echo 'missing flock on remote host' >&2; exit 1; }; exec 8>"_ctv);
   command.append(directory);
@@ -2457,7 +2461,7 @@ static inline void prodigyAppendRemoteBootstrapInstallLock(const String& directo
   String lockWaitSeconds = {};
   lockWaitSeconds.assignItoa(uint64_t(prodigyRemoteBootstrapInstallLockWaitSeconds));
   command.append(lockWaitSeconds);
-  command.append(" 8 || { echo 'another Prodigy install still runs on this machine' >&2; exit 1; }; read -r _ _ _ prodigy_install_parent _ < /proc/$$/stat; if [ \"$prodigy_install_parent\" != \"$prodigy_install_client\" ]; then echo 'install client is gone; not installing' >&2; exit 1; fi; "_ctv);
+  command.append(" 8 || { echo 'another Prodigy install still runs on this machine' >&2; exit 1; }; read -r _ _ _ prodigy_install_parent _ < /proc/$$/stat; if [ \"$prodigy_install_parent\" != \"$prodigy_install_client\" ]; then exec >/dev/null 2>&1; exit 1; fi; "_ctv);
 }
 
 // The running Prodigy on a machine is identified by its systemd unit's

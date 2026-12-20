@@ -213,7 +213,10 @@ static bool writeFileWithMode(const String& path, const String& content, mode_t 
   return ::chmod(pathText.c_str(), mode) == 0;
 }
 
-static bool runShellCommand(const String& command, int& exitStatus)
+// defaultSigpipe gives the command SIGPIPE's default action, as sshd gives
+// a session's command; a shell cannot restore a signal ignored when it
+// started, and this process may ignore SIGPIPE.
+static bool runShellCommand(const String& command, int& exitStatus, bool defaultSigpipe = false)
 {
   exitStatus = -1;
   const pid_t pid = ::fork();
@@ -223,6 +226,7 @@ static bool runShellCommand(const String& command, int& exitStatus)
   }
   if (pid == 0)
   {
+    if (defaultSigpipe) ::signal(SIGPIPE, SIG_DFL);
     String commandText = command;
     execl("/bin/sh", "sh", "-c", commandText.c_str(), nullptr);
     _exit(127);
@@ -1286,54 +1290,97 @@ static void testRemoteBootstrapInstallLockGuards(TestSuite& suite)
   suite.expect(uint64_t(prodigyRemoteBootstrapInstallLockWaitSeconds) * 1000 * 2 <= prodigyRemoteBootstrapInstallTimeoutMs,
                "install_lock_wait_ends_well_before_the_install_step_times_out");
 
-  std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-install-lock-XXXXXX");
-  char *root = ::mkdtemp(scratchTemplate.data());
-  suite.expect(root != nullptr, "install_lock_scratch_created");
-  if (root == nullptr) return;
-  const std::string base(root);
-  auto writeInstall = [&](const char *name, const char *marker) -> bool {
-    String directory = {};
-    directory.assign(base.c_str());
-    String payload = {};
-    payload.assign((base + "/" + name + ".tar").c_str());
+  // SIGPIPE is ignored before the command can write anything, and an
+  // install whose client is gone writes nothing at all.
+  {
     String command = {};
-    command.assign("set -eu; "_ctv);
-    prodigyAppendRemoteBootstrapInstallLock(directory, payload, command);
-    command.append("echo installed > "_ctv);
-    command.append((base + "/" + marker).c_str());
-    command.append("\n"_ctv);
-    const std::string path = base + "/" + name + ".sh";
-    FILE *file = ::fopen(path.c_str(), "w");
-    if (file == nullptr) return false;
-    const bool written = ::fwrite(command.data(), 1, command.size(), file) == command.size();
-    FILE *payloadFile = ::fopen((base + "/" + name + ".tar").c_str(), "w");
-    const bool staged = payloadFile != nullptr && ::fclose(payloadFile) == 0;
-    return ::fclose(file) == 0 && written && staged;
-  };
-  auto exists = [&](const char *name) {
-    struct stat info = {};
-    return ::stat((base + "/" + name).c_str(), &info) == 0;
-  };
-  suite.expect(writeInstall("abandoned", "abandoned.ran") && writeInstall("attended", "attended.ran"),
-               "install_lock_scripts_written");
+    prodigyAppendRemoteBootstrapInstallLock("/var/lib/prodigy/remote-bootstrap"_ctv, "/var/lib/prodigy/remote-bootstrap/payload.x.tar"_ctv, command);
+    const std::string text(reinterpret_cast<const char *>(command.data()), command.size());
+    const size_t ignorePipe = text.find("trap '' PIPE;");
+    const size_t firstWrite = text.find(">&2");
+    const size_t gone = text.find("\"$prodigy_install_client\" ]; then ");
+    suite.expect(ignorePipe == 0 && firstWrite != std::string::npos && ignorePipe < firstWrite,
+                 "install_ignores_sigpipe_before_any_write");
+    suite.expect(gone != std::string::npos && text.compare(gone + 34, 26, "exec >/dev/null 2>&1; exit") == 0,
+                 "install_whose_client_is_gone_writes_nothing");
+  }
 
-  // A holder keeps the lock 2 s.  The abandoned install's client (its
-  // parent shell) exits once the install has started waiting; the attended
-  // one's waits for it.
-  String scenario = {};
-  scenario.snprintf<"cd '{}' || exit 1; (exec 8>install.lock; flock 8; sleep 2) & sleep 0.3; "
-                    "sh -c 'bash ./abandoned.sh 2>abandoned.err & sleep 0.3; exit 0'; "
-                    "bash ./attended.sh 2>attended.err; echo $? > attended.rc; sleep 0.5"_ctv>(String(base.c_str()));
-  int status = -1;
-  suite.expect(runShellCommand(scenario, status) && status == 0, "install_lock_scenario_ran");
-  std::printf("install lock abandonedRan=%d abandonedPayload=%d attendedRan=%d attendedPayload=%d\n",
-              int(exists("abandoned.ran")), int(exists("abandoned.tar")), int(exists("attended.ran")), int(exists("attended.tar")));
-  suite.expect(exists("abandoned.ran") == false, "install_whose_client_is_gone_never_installs");
-  suite.expect(exists("abandoned.tar") == false && exists("attended.tar") == false,
-               "install_removes_its_staged_payload_on_every_exit");
-  suite.expect(exists("attended.ran"), "install_whose_client_waits_installs_after_the_lock");
-  std::error_code ignored;
-  std::filesystem::remove_all(base, ignored);
+  // sshd runs the command in the login user's shell.  bash runs an EXIT
+  // trap when a signal such as SIGPIPE kills it; dash and busybox ash do
+  // not, so the install is run under each of them found here too.
+  struct InstallShell {
+    const char *command;
+    const char *probe;
+  };
+  for (const InstallShell shell : {InstallShell {"bash", "bash"}, InstallShell {"dash", "dash"}, InstallShell {"busybox sh", "busybox"}})
+  {
+    String probe = {};
+    probe.snprintf<"command -v {} >/dev/null 2>&1"_ctv>(String(shell.probe));
+    int probeStatus = -1;
+    if (std::string_view(shell.probe) != "bash" && (runShellCommand(probe, probeStatus) == false || probeStatus != 0))
+    {
+      std::printf("install lock shell=%s absent\n", shell.command);
+      continue;
+    }
+
+    std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-install-lock-XXXXXX");
+    char *root = ::mkdtemp(scratchTemplate.data());
+    suite.expect(root != nullptr, "install_lock_scratch_created");
+    if (root == nullptr) return;
+    const std::string base(root);
+    auto writeInstall = [&](const char *name, const char *marker) -> bool {
+      String directory = {};
+      directory.assign(base.c_str());
+      String payload = {};
+      payload.assign((base + "/" + name + ".tar").c_str());
+      String command = {};
+      command.assign("set -eu; "_ctv);
+      prodigyAppendRemoteBootstrapInstallLock(directory, payload, command);
+      command.append("echo installed > "_ctv);
+      command.append((base + "/" + marker).c_str());
+      command.append("\n"_ctv);
+      const std::string path = base + "/" + name + ".sh";
+      FILE *file = ::fopen(path.c_str(), "w");
+      if (file == nullptr) return false;
+      const bool written = ::fwrite(command.data(), 1, command.size(), file) == command.size();
+      FILE *payloadFile = ::fopen((base + "/" + name + ".tar").c_str(), "w");
+      const bool staged = payloadFile != nullptr && ::fclose(payloadFile) == 0;
+      return ::fclose(file) == 0 && written && staged;
+    };
+    auto exists = [&](const char *name) {
+      struct stat info = {};
+      return ::stat((base + "/" + name).c_str(), &info) == 0;
+    };
+    auto named = [&](const char *name) {
+      static std::string text;
+      text = std::string(name) + "_under_" + std::string(shell.probe);
+      return text.c_str();
+    };
+    suite.expect(writeInstall("abandoned", "abandoned.ran") && writeInstall("attended", "attended.ran"),
+                 named("install_lock_scripts_written"));
+
+    // A holder keeps the lock 2 s.  The abandoned install's client (its
+    // parent shell) exits once the install has started waiting, and so does
+    // the reader of its output, as when sshd's session ends: the install's
+    // stdout and stderr are then a pipe with no reader.  The attended one's
+    // client waits for it.
+    String scenario = {};
+    scenario.snprintf<"cd '{}' || exit 1; (exec 8>install.lock; flock 8; sleep 2) & sleep 0.3; "
+                      "bash -c '{} ./abandoned.sh 2>&1 | sleep 0.6 & sleep 0.3; exit 0'; "
+                      "{} ./attended.sh 2>attended.err; echo $? > attended.rc; sleep 0.5"_ctv>(
+        String(base.c_str()), String(shell.command), String(shell.command));
+    int status = -1;
+    suite.expect(runShellCommand(scenario, status, true) && status == 0, named("install_lock_scenario_ran"));
+    std::printf("install lock shell=%s abandonedRan=%d abandonedPayload=%d attendedRan=%d attendedPayload=%d\n", shell.command,
+                int(exists("abandoned.ran")), int(exists("abandoned.tar")), int(exists("attended.ran")), int(exists("attended.tar")));
+    suite.expect(exists("abandoned.ran") == false, named("install_whose_client_is_gone_never_installs"));
+    suite.expect(exists("abandoned.tar") == false && exists("attended.tar") == false,
+                 named("install_removes_its_staged_payload_on_every_exit"));
+    suite.expect(exists("abandoned.tar") == false, named("install_whose_output_pipe_lost_its_reader_still_removes_its_payload"));
+    suite.expect(exists("attended.ran"), named("install_whose_client_waits_installs_after_the_lock"));
+    std::error_code ignored;
+    std::filesystem::remove_all(base, ignored);
+  }
 }
 
 int main(void)
