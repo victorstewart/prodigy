@@ -1307,7 +1307,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   lateLaunchHealthDeadline,
   servedReplacementBackoff,
   statefulTopologyGreenBootstrapStall,
-  failedVersionTakeover
+  failedVersionTakeover,
+  shardGroupReadyRecheck
 };
 
 enum class LifecycleOp {
@@ -12761,9 +12762,24 @@ public:
     // Removing these subscriptions authorizes data deletion. Give clients
     // a full grace period after the new group's last healthy transition.
     // Ring supersedes the old ticket if a recovering target restarts it.
+    queueShardTimer(DeploymentTimeoutFlags::shardGroupReady);
+  }
+
+  // The newest group lost health during its grace period. It can become
+  // whole again without a member's health report (an unhealthy surplus
+  // member leaving), and further growth waits on the cull: look again after
+  // another grace period, and start a full grace once it is healthy.
+  void recheckShardGroupReadyLater(void)
+  {
+    if (!plan.isStateful || !deployingNewShardGroup || !nShardGroups) return;
+    queueShardTimer(DeploymentTimeoutFlags::shardGroupReadyRecheck);
+  }
+
+  void queueShardTimer(DeploymentTimeoutFlags flag)
+  {
     shardTimer.setTimeoutSeconds(15);
     shardTimer.dispatcher = this;
-    shardTimer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+    shardTimer.flags = uint64_t(flag);
     Ring::queueTimeout(&shardTimer);
   }
 
@@ -12994,14 +13010,25 @@ public:
         }
       case DeploymentTimeoutFlags::shardGroupReady:
         {
+          shardTimer.clear();
+          if (deployingNewShardGroup == false) break;
           // Do not release old data if any member has lost health while the
           // grace period was running.
-          if (deployingNewShardGroup == false || newestShardGroupIsHealthy() == false)
+          if (newestShardGroupIsHealthy() == false)
           {
+            recheckShardGroupReadyLater();
             break;
           }
 
           cullShardingServices();
+          break;
+        }
+      case DeploymentTimeoutFlags::shardGroupReadyRecheck:
+        {
+          shardTimer.clear();
+          if (deployingNewShardGroup == false) break;
+          if (newestShardGroupIsHealthy()) armShardGroupReadyWhenNewestHealthy();
+          else recheckShardGroupReadyLater();
           break;
         }
       case DeploymentTimeoutFlags::autoscale:

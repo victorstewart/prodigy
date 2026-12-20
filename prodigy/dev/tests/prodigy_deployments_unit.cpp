@@ -2473,6 +2473,7 @@ struct ProdigyDeploymentTargetTestAccess {
   static void growShardGroupsAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.growStatefulShardGroups(nowMs); }
   static bool autoscaleArmed(const ApplicationDeployment& deployment) { return deployment.autoscaleTimerArmed; }
   static void fireAutoscale(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.autoscaleTimer); }
+  static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
   static void rollbackCanaries(ApplicationDeployment& deployment) { deployment.rollbackFailedCanaries(); }
   static void fireFailedVersionTakeover(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.failedVersionTakeoverTimer); }
   static uint32_t desiredReplicas(const ApplicationDeployment& deployment, uint32_t group) { return deployment.desiredReplicaCountForShardGroup(group); }
@@ -15128,8 +15129,73 @@ static void testCanaryRollbackRearmsPredecessorAutoscale(TestSuite& suite)
 }
 
 // Regression tests for the deployment, rollout and scaling audit fixes.
+// The newest shard group loses a member's health during its grace period.
+// The cull waits, and growth with it; the group can become whole again
+// without a member's health report (an unhealthy surplus member leaving), so
+// the grace timer looks again, starts a full grace once the group is
+// healthy, and then culls.
+static void testShardGroupCullRechecksAfterLostHealth(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  ApplicationDeployment deployment = {};
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.applicationID = 19'880;
+  deployment.plan.stateful.clientPrefix = MeshServices::generateStatefulService(19'880, 1);
+  deployment.plan.stateful.siblingPrefix = MeshServices::generateStatefulService(19'880, 2);
+  deployment.plan.stateful.cousinPrefix = MeshServices::generateStatefulService(19'880, 3);
+  deployment.plan.stateful.seedingPrefix = MeshServices::generateStatefulService(19'880, 4);
+  deployment.plan.stateful.shardingPrefix = MeshServices::generateStatefulService(19'880, 5);
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 2;
+  deployment.deployingNewShardGroup = true;
+  Vector<ContainerView *> members;
+  for (uint32_t index = 0; index < 7; ++index)
+  {
+    ContainerView *member = new ContainerView();
+    member->uuid = uint128_t(0x19880100 + index);
+    member->deploymentID = deployment.plan.config.deploymentID();
+    member->applicationID = 19'880;
+    member->isStateful = true;
+    member->shardGroup = index < 3 ? 0 : 1;
+    member->state = ContainerState::healthy;
+    member->runtimeReady = true;
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(member->shardGroup, member);
+    members.push_back(member);
+  }
+  // A surplus member of the newest group that is not healthy.
+  ContainerView *surplus = members.back();
+  surplus->state = ContainerState::scheduled;
+  TimeoutPacket& timer = ProdigyDeploymentTargetTestAccess::shardTimer(deployment);
+  timer.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+  deployment.dispatchTimeout(&timer);
+  suite.expect(deployment.deployingNewShardGroup && timer.isLive() &&
+                   timer.flags == uint64_t(DeploymentTimeoutFlags::shardGroupReadyRecheck),
+               "shard_group_cull_rechecks_after_the_group_lost_health");
+
+  // The surplus member leaves; no member reports health.
+  deployment.containers.erase(surplus);
+  deployment.containersByShardGroup.eraseEntry(1, surplus);
+  deployment.dispatchTimeout(&timer);
+  suite.expect(deployment.deployingNewShardGroup && timer.isLive() &&
+                   timer.flags == uint64_t(DeploymentTimeoutFlags::shardGroupReady),
+               "shard_group_cull_starts_a_full_grace_once_the_group_is_whole");
+  deployment.dispatchTimeout(&timer);
+  suite.expect(!deployment.deployingNewShardGroup && !timer.isLive(), "shard_group_cull_runs_after_the_grace");
+
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  for (ContainerView *member : members) delete member;
+  thisBrain = savedBrain;
+}
+
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
+  testShardGroupCullRechecksAfterLostHealth(suite);
   testFailedStatefulRolloutRecoversWithACorrectedPlan(suite);
   testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
