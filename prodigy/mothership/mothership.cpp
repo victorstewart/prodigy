@@ -30569,7 +30569,8 @@ LOCAL_RUNTIME
                  unsigned(summary.lastSweepDestroyed), (failure.size() ? failure.c_str() : ""));
       exit(EXIT_FAILURE);
     }
-    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && summary.liveTopologyRead == false)
+    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && summary.liveTopologyRead == false &&
+        summary.liveTopologyFailure.empty() == false)
     {
       basics_log("removeCluster liveTopologyRead=0 identity=%s failure=%s\n", name.c_str(), summary.liveTopologyFailure.c_str());
     }
@@ -30605,8 +30606,13 @@ LOCAL_RUNTIME
                unsigned(summary.sweepUnavailable));
     if (summary.sweepUnavailable)
     {
-      basics_log("removeCluster sweepUnavailable=1 identity=%s: an adopted machine may carry the cluster tag, so only the recorded created machines were destroyed; a machine Brain bought after the topology was read and before it stopped would remain\n",
-                 name.c_str());
+      // The cluster tag sweep could also hit an adopted machine, so only the
+      // recorded created machines were destroyed and no Brain was stopped
+      // first.  Brain cannot yet be told to stop buying.
+      String clusterUUIDText = {};
+      clusterUUIDText.assignItoh(cluster.clusterUUID);
+      basics_log("removeCluster sweepUnavailable=1 identity=%s: an adopted machine may carry the cluster tag, so only the created machines this registry recorded were destroyed; machines a Brain bought after that record or during removal may remain and keep billing. Check the provider for machines tagged app=prodigy and prodigy_cluster_uuid=%s and destroy them with destroyProviderMachines\n",
+                 name.c_str(), clusterUUIDText.c_str());
     }
   }
 

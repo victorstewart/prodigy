@@ -1152,6 +1152,17 @@ static inline void mothershipCollectClusterRemoveBrainMachines(const MothershipP
   }
 }
 
+// Adopted Vultr VMs are the only machines whose cluster membership tag
+// removal can clear.
+static inline bool mothershipAdoptedMachineProviderTagsClearable(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine)
+{
+  return cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
+         cluster.provider == MothershipClusterProvider::vultr &&
+         machine.backing == ClusterMachineBacking::cloud &&
+         machine.kind == MachineConfig::MachineKind::vm &&
+         machine.cloudPresent() && machine.cloud.cloudID.empty() == false;
+}
+
 static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr)
 {
   summary = {};
@@ -1165,6 +1176,23 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     return false;
   }
 
+  // The tag sweep destroys every provider machine carrying the cluster's
+  // UUID and cannot exclude one (BrainIaaS::destroyClusterMachines takes
+  // only the UUID), so a remote cluster is swept only when no adopted
+  // machine can still carry the tag: none was adopted, or every adopted one
+  // is a Vultr VM whose tag this removal clears (the only provider that
+  // can).  Any other cluster is removed exactly as before the sweep
+  // existed: no live read and no Brain stops, so a failed step leaves
+  // nothing a retry cannot finish.  Machines a Brain buys during its
+  // removal can then remain; the result says so.  Closing that needs a
+  // provisioning freeze in Brain.
+  Vector<MothershipProdigyClusterMachine> storedAdoptedMachines = {};
+  mothershipCollectAdoptedClusterRemoveMachines(storedCluster, storedAdoptedMachines);
+  bool sweepableCluster = storedAdoptedMachines.empty() || storedCluster.provider == MothershipClusterProvider::vultr;
+  for (const MothershipProdigyClusterMachine& machine : storedAdoptedMachines)
+  {
+    if (mothershipAdoptedMachineProviderTagsClearable(storedCluster, machine) == false) sweepableCluster = false;
+  }
   // A remote cluster's Brain buys machines on its own.  Remove what it holds
   // now, not only the registry's snapshot.  Removal does not stop it from
   // buying: Brain has no topic for that, and lowering its budgets would
@@ -1172,7 +1200,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   // Mothership cannot reach is not read here; removal then proceeds from
   // the snapshot, and the cluster tag sweeps below find what it bought.
   MothershipProdigyCluster cluster = storedCluster;
-  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && sweepableCluster)
   {
     ClusterTopology liveTopology = {};
     if (hooks.readLiveClusterTopology(storedCluster, liveTopology, &summary.liveTopologyFailure))
@@ -1224,8 +1252,10 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   // wiped or destroyed: a Brain left running while its peers go would buy
   // replacements.  An adopted machine that cannot be confirmed stopped
   // fails removal, since nothing else would stop it.  A created one is
-  // destroyed by ID below, which stops it.
-  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+  // destroyed by ID below, which stops it.  A cluster that cannot be swept
+  // stops none: a stop that left it without a Brain majority would make a
+  // failed removal unrecoverable.
+  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && sweepableCluster)
   {
     Vector<MothershipProdigyClusterMachine> brainMachines = {};
     mothershipCollectClusterRemoveBrainMachines(cluster, adoptedMachines, summary.liveTopologyRead == false, brainMachines);
@@ -1257,11 +1287,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     // membership tag after their local runtime was wiped; the provider owner
     // re-reads the exact machine, removes only the retiring tag, and treats an
     // already-absent tag as idempotent so a reassigned membership is preserved.
-    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote &&
-        cluster.provider == MothershipClusterProvider::vultr &&
-        machine.backing == ClusterMachineBacking::cloud &&
-        machine.kind == MachineConfig::MachineKind::vm &&
-        machine.cloudPresent() && machine.cloud.cloudID.empty() == false)
+    if (mothershipAdoptedMachineProviderTagsClearable(cluster, machine))
     {
       if (hooks.clearReleasedAdoptedMachineProviderTags(cluster, machine, failure) == false)
       {
@@ -1281,27 +1307,18 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   Vector<ClusterMachine> createdCloudMachines = {};
   mothershipCollectCreatedCloudClusterRemoveMachines(cluster, createdCloudMachines);
 
-  // The tag sweep destroys every provider machine carrying the cluster's
-  // UUID and cannot exclude one (BrainIaaS::destroyClusterMachines takes
-  // only the UUID), so it runs only when no adopted machine can still carry
-  // the tag: none was adopted, or every adopted one is a Vultr VM whose tag
-  // this removal cleared above (the only provider that can clear it).
-  // Otherwise only the named machines are destroyed; a purchase Brain made
-  // after the topology was read and before it stopped is then not found.
-  const bool adoptedTagsCleared = cluster.provider == MothershipClusterProvider::vultr &&
-                                  summary.clearedAdoptedProviderTags == adoptedMachines.size();
+  if (sweepableCluster == false)
+  {
+    // As before the sweep existed: the recorded created machines, by ID.
+    summary.sweepUnavailable = true;
+    if (createdCloudMachines.empty()) return true;
+    return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, summary.destroyedCreatedCloudMachines, failure);
+  }
   if (createdCloudMachines.empty() && adoptedMachines.empty() == false)
   {
-    // A cluster of adopted machines only keeps removal on the exact-machine
-    // path, swept or not.
-    summary.sweepUnavailable = adoptedTagsCleared == false;
+    // A cluster of adopted Vultr VMs, their tags cleared above, keeps
+    // removal on the exact-machine path.
     return true;
-  }
-  const bool canSweepCluster = adoptedMachines.empty() || adoptedTagsCleared;
-  if (canSweepCluster == false)
-  {
-    summary.sweepUnavailable = true;
-    return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, summary.destroyedCreatedCloudMachines, failure);
   }
 
   // A fully Mothership-created cluster can own provider machines and scoped
