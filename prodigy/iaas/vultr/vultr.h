@@ -3169,10 +3169,10 @@ public:
       // A ready machine the caller adopted is a journaled cluster member, so
       // the rollback must never delete it. One that was only reported is
       // still this purchase's to roll back.
-      bytell_hash_set<String> reportedIDs;
+      bytell_hash_set<String> adoptedIDs;
       for (const PendingMachineProvisioning& pending : pendingMachines)
       {
-        if (pending.adopted) reportedIDs.insert(pending.createdID);
+        if (pending.adopted) adoptedIDs.insert(pending.createdID);
       }
       for (Machine *machine : readyMachines)
       {
@@ -3192,7 +3192,7 @@ public:
       bool rollbackProven = true;
       for (const PendingMachineProvisioning& pending : pendingMachines)
       {
-        if (reportedIDs.contains(pending.createdID)) continue;
+        if (adoptedIDs.contains(pending.createdID)) continue;
         if (claims[pending.createdID] != 1)
         {
           rollbackProven = false;
@@ -3219,9 +3219,10 @@ public:
         String cleanupFailure;
         (void)(co_await destroyBootBlocksForMachineLabels(coro, labels, cleanupFailure));
       }
-      // Every request is accounted for: rejected outright, reported to the
-      // Brain, or created and then proven deleted. That outcome is known, so
-      // the durable reservation is released.
+      // Every request is accounted for: rejected outright, adopted by the
+      // caller (which journaled it when it was reported ready), or created
+      // and then proven deleted. That outcome is known, so the durable
+      // reservation is released.
       if (bound && rollbackProven)
       {
         call.settle();
