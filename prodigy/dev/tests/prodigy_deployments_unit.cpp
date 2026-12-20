@@ -5779,18 +5779,15 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
 
   {
     // A member refused the current grant and its machine got the difference
-    // back. The saturated store adds a group and sends no step, so that
-    // machine is not charged the refused grant again.
+    // back; the plan does not move members, so it stays on its old grant.
+    // Memory at the largest machine shape adds a group and sends no step, so
+    // that machine is not charged the refused grant again.
     Fixture f(suite);
-    DevBrainIaaS fixedFleet;
-    f.brain.iaas = &fixedFleet;
-    f.deployment.plan.moveConstructively = true;
     f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
-    for (uint32_t index = 0; index < 3; ++index) f.machines[index].memoryMB_available = 0;
-    for (uint32_t index = 3; index < 6; ++index)
-      f.machines[index].memoryMB_available = int32_t(f.deployment.plan.config.totalMemoryMB());
+    fillLargestMachineMemory(f.brain, f.deployment);
     ContainerView *refusing = f.existing[0];
     const auto& grant = f.deployment.plan.config;
+    const int32_t before = f.machines[0].memoryMB_available;
     ProdigyDeploymentTargetTestAccess::expectResize(f.deployment, refusing->uuid);
     f.deployment.refuseVerticalResize(refusing, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
                                       grant.storageMB, true, f.tickMs);
@@ -5798,11 +5795,11 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
     f.high(memory);
     f.tick();
     ApplicationConfig reserved = {};
-    suite.expect(f.ready && released == 128 && f.deployment.nShardGroups == 2 && f.deployment.deployingNewShardGroup &&
+    suite.expect(f.ready && released == before + 128 && f.deployment.statefulVerticalAtCeiling(D::memory) &&
+                     f.deployment.nShardGroups == 2 && f.deployment.deployingNewShardGroup &&
                      f.deployment.plan.config.memoryMB == 512 && f.machines[0].memoryMB_available == released &&
                      f.deployment.refusedResizeReservation(refusing, reserved),
                  "saturated_store_does_not_recharge_a_refused_members_machine");
-    f.brain.iaas = nullptr;
   }
 
   {
