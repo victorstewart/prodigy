@@ -398,6 +398,15 @@ where
             }
          };
 
+         // A reply to the frames read with stop can fail on a stream the
+         // Neuron has already closed: stop still ends the reactor, without
+         // re-attaching.
+         if hub.shutdown_requested() && lost.as_ref().map_or(true, neuron_connection_lost)
+         {
+            let _ = sink.neuron(NeuronEvent::Shutdown);
+            return Ok(());
+         }
+
          // The stream is gone. Without a listener that is the end; an error
          // other than a lost connection is the reactor's.
          let listener = match (&listener, lost)
@@ -709,6 +718,124 @@ mod tests
       .await
       .expect("the reactor did not re-attach");
       std::fs::remove_file(&path).unwrap();
+   }
+
+   #[tokio::test(flavor = "current_thread")]
+   async fn reactor_does_not_reattach_when_the_stop_batch_reply_hits_a_lost_stream()
+   {
+      use tokio::time::{timeout, Duration};
+
+      let nanos = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap()
+         .as_nanos();
+      let path = std::env::temp_dir().join(format!("prodigy-sdk-tokio-stop-{}-{nanos}.sock", std::process::id()));
+      let listener = StdUnixListener::bind(&path).unwrap();
+      let (container_end, neuron_end) = StdUnixStream::pair().unwrap();
+      neuron_end.set_nonblocking(true).unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+
+      let mut reactor = TokioReactor::<()>::new();
+      let _neuron = reactor.attach_neuron(
+         TokioNeuron::new(parameters, DefaultDispatch).unwrap().with_neuron_listener(Some(listener)),
+      );
+      let mut neuron_stream = UnixStream::from_std(neuron_end).unwrap();
+
+      // A ping and stop arrive together and the Neuron is gone before the
+      // ping's reply is written: the failed write follows stop, so it is the
+      // end, not a reason to wait for a restarted Neuron.
+      let mut frames = build_message_frame(crate::ContainerTopic::Ping, &[]).unwrap();
+      frames.extend(build_message_frame(crate::ContainerTopic::Stop, &[]).unwrap());
+      neuron_stream.write_all(&frames).await.unwrap();
+      drop(neuron_stream);
+      let event = timeout(Duration::from_secs(5), reactor.next())
+         .await
+         .expect("the reactor waited to re-attach after stop");
+      match event.unwrap().unwrap()
+      {
+         ReactorEvent::Neuron(NeuronEvent::Shutdown) => {}
+         event => panic!("unexpected reactor event: {event:?}"),
+      }
+      std::fs::remove_file(&path).unwrap();
+   }
+
+   #[tokio::test(flavor = "current_thread")]
+   async fn reactor_does_not_reattach_when_the_stop_batch_reply_hits_a_lost_stream()
+   {
+      use tokio::time::{timeout, Duration};
+
+      let nanos = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap()
+         .as_nanos();
+      let path = std::env::temp_dir().join(format!("prodigy-sdk-tokio-stop-{}-{nanos}.sock", std::process::id()));
+      let listener = StdUnixListener::bind(&path).unwrap();
+      let (container_end, neuron_end) = StdUnixStream::pair().unwrap();
+      neuron_end.set_nonblocking(true).unwrap();
+      let parameters = ContainerParameters {
+         neuron_fd: container_end.into_raw_fd(),
+         ..ContainerParameters::default()
+      };
+
+      let mut reactor = TokioReactor::<()>::new();
+      let _neuron = reactor.attach_neuron(
+         TokioNeuron::new(parameters, DefaultDispatch).unwrap().with_neuron_listener(Some(listener)),
+      );
+      let mut neuron_stream = UnixStream::from_std(neuron_end).unwrap();
+
+      // A ping and stop arrive together and the Neuron is gone before the
+      // ping's reply is written: the failed write follows stop, so it is the
+      // end, not a reason to wait for a restarted Neuron.
+      let mut frames = build_message_frame(crate::ContainerTopic::Ping, &[]).unwrap();
+      frames.extend(build_message_frame(crate::ContainerTopic::Stop, &[]).unwrap());
+      neuron_stream.write_all(&frames).await.unwrap();
+      drop(neuron_stream);
+      let event = timeout(Duration::from_secs(5), reactor.next())
+         .await
+         .expect("the reactor waited to re-attach after stop");
+      match event.unwrap().unwrap()
+      {
+         ReactorEvent::Neuron(NeuronEvent::Shutdown) => {}
+         event => panic!("unexpected reactor event: {event:?}"),
+      }
+      std::fs::remove_file(&path).unwrap();
+   }
+
+   #[test]
+   fn frames_held_while_disconnected_are_bounded()
+   {
+      let frame = |bytes: usize| MessageFrame {
+         topic: crate::ContainerTopic::Statistics,
+         payload: vec![0; bytes],
+      };
+      let encoded = |frame: &MessageFrame| build_message_frame(frame.topic, &frame.payload).unwrap().len();
+      let mut held = Vec::new();
+      let mut held_bytes = 0;
+      let big = frame(MAX_HELD_FRAME_BYTES / 2);
+      let big_bytes = encoded(&big);
+      hold_frames(&mut held, &mut held_bytes, vec![big]).unwrap();
+      assert_eq!(held_bytes, big_bytes);
+
+      // Exactly to the bound is held; one more byte fails and holds nothing.
+      let fill = MAX_HELD_FRAME_BYTES - big_bytes;
+      let mut rest = frame(fill);
+      while encoded(&rest) > fill
+      {
+         rest.payload.pop();
+      }
+      let over = frame(rest.payload.len() + 16);
+      let error = hold_frames(&mut held, &mut held_bytes, vec![over]).unwrap_err();
+      assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+      assert_eq!((held.len(), held_bytes), (1, big_bytes));
+      let rest_bytes = encoded(&rest);
+      hold_frames(&mut held, &mut held_bytes, vec![rest]).unwrap();
+      assert_eq!(held_bytes, big_bytes + rest_bytes);
+      assert!(held_bytes <= MAX_HELD_FRAME_BYTES);
+      assert_eq!(hold_frames(&mut held, &mut held_bytes, vec![frame(64)]).unwrap_err().kind(), io::ErrorKind::OutOfMemory);
+      assert_eq!(held.len(), 2);
    }
 
    #[tokio::test(flavor = "current_thread")]
