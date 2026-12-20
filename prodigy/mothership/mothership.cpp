@@ -11326,10 +11326,10 @@ private:
       return ok;
     }
 
-    bool readLiveClusterStateFromMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, ClusterTopology& topology, ListMachinePurchases& purchases, String *failure = nullptr) override
+    bool readLiveClusterState(const MothershipProdigyCluster& cluster, ClusterTopology& topology, ListMachinePurchases& purchases, String *failure = nullptr) override
     {
       String localFailure = {};
-      bool ok = mothership->readLiveClusterStateFromMachine(cluster, machine, topology, purchases, localFailure);
+      bool ok = mothership->readLiveClusterState(cluster, topology, purchases, localFailure);
       if (failure != nullptr)
       {
         *failure = localFailure;
@@ -12074,23 +12074,14 @@ private:
     return true;
   }
 
-  // Reads the topology and the machine purchase journal from the Brain on
-  // this one machine only.  A Brain answers only while it is master.
-  bool readLiveClusterStateFromMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine,
-                                       ClusterTopology& topology, ListMachinePurchases& purchases, String& failure)
+  // Reads the master's topology and machine purchase journal.  Changes
+  // nothing.
+  bool readLiveClusterState(const MothershipProdigyCluster& cluster, ClusterTopology& topology, ListMachinePurchases& purchases, String& failure)
   {
     topology = {};
     purchases = {};
-    MothershipProdigyCluster target = cluster;
-    target.managementEndpoint.clear();
-    target.topology.machines.clear();
-    target.machines.clear();
-    MothershipProdigyClusterMachine only = machine;
-    only.isBrain = true;
-    mothershipHydrateTopologyRemoteCandidateSSH(cluster, only);
-    target.machines.push_back(only);
-    if (readLiveClusterTopology(target, topology, failure) == false) return false;
-    if (socket.configureCluster(target, &failure) == false) return false;
+    if (readLiveClusterTopology(cluster, topology, failure) == false) return false;
+    if (socket.configureCluster(cluster, &failure) == false) return false;
     ListMachinePurchases request = {};
     request.clusterUUID = cluster.clusterUUID;
     if (requestTopicRoundTrip(MothershipTopic::listMachinePurchases, request, purchases, failure) == false) return false;
@@ -30633,7 +30624,7 @@ LOCAL_RUNTIME
       removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
     }
 
-    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u provenByFinalRead=%u\n",
+    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u provenByPreflightRead=%u\n",
                name.c_str(),
                unsigned(summary.removedDNSRecords),
                unsigned(summary.stoppedLocalMachine),
@@ -30645,7 +30636,7 @@ LOCAL_RUNTIME
                unsigned(summary.cleanupSweeps),
                unsigned(summary.convergedBySweep),
                unsigned(summary.sweepUnavailable),
-               unsigned(summary.provenByFinalRead));
+               unsigned(summary.provenByPreflightRead));
   }
 
   // Normal rollout and recovery share the same fresh typed admission owner.
