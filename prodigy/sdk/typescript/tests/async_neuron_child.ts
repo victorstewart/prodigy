@@ -60,6 +60,28 @@ async function main(): Promise<void>
       const code = await new Promise<number>((resolve) => { worker.once("exit", (exitCode) => resolve(exitCode)) })
       process.exit(code)
    }
+   if (mode === "unclaimed")
+   {
+      // A construction that throws, and one that is never attached, must not
+      // keep the listener from the AsyncNeuron that is attached afterwards.
+      const listenerFD = sdk.neuronListenerFDFromEnvironment(process.env)
+      const fileFD = fs.openSync(fileURLToPath(import.meta.url), "r")
+      try
+      {
+         new sdk.AsyncNeuron(new Dispatch(), fixtureParameters(), fileFD, { listenerFD })
+         report({ fileStream: "constructed" })
+      }
+      catch (error)
+      {
+         report({ fileStream: error instanceof Error ? error.name : String(error) })
+      }
+      new sdk.AsyncNeuron(new Dispatch(), fixtureParameters(), NEURON_FD, { listenerFD })
+      report({ abandoned: true })
+      const live = new sdk.AsyncNeuron(new Dispatch(), fixtureParameters(), 5, { listenerFD })
+      new sdk.Reactor<string>().attachNeuron(live)
+      report({ attached: true })
+      process.exit(0)
+   }
    const dispatch = new Dispatch()
    // The listener, if any, comes from PRODIGY_NEURON_LISTENER_FD like in a container.
    const neuron = new sdk.AsyncNeuron(dispatch, fixtureParameters(), NEURON_FD, {

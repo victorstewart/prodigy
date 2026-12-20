@@ -1270,6 +1270,27 @@ async function testAsyncNeuronSequentialListener(dir: string): Promise<void>
    assert.equal(await run.exit, 0)
 }
 
+// The listener is claimed by the AsyncNeuron that attaches: a construction
+// that throws after the listener was validated, or an AsyncNeuron that is
+// built and never attached, leaves it free for the next one.
+async function testAsyncNeuronUnclaimedListener(dir: string): Promise<void>
+{
+   const unixListener = await listenUnix(path.join(dir, "unclaimed.sock"))
+   const run = await startContainerChild(dir, "unclaimed", unixListener, [], true)
+   const lines: unknown[] = []
+   for (let index = 0; index < 3; index += 1)
+   {
+      const line = await run.lines.next()
+      lines.push(line)
+      if (typeof line === "object" && line !== null && ("error" in line || "stdoutEnded" in line)) break
+   }
+   assert.deepEqual(lines, [{ fileStream: "TypeError" }, { abandoned: true }, { attached: true }])
+   assert.equal(await run.exit, 0)
+   run.second!.socket.destroy()
+   run.neuron.socket.destroy()
+   unixListener.close()
+}
+
 // Inside a node:cluster worker a valid listener is accepted: the listen on
 // the inherited descriptor is local and synchronous, not routed to the primary.
 async function testAsyncNeuronClusterWorker(dir: string): Promise<void>
@@ -1347,6 +1368,7 @@ async function testAsyncNeuron(): Promise<void>
       await testAsyncNeuronListenerValidation(dir)
       await testAsyncNeuronClusterWorker(dir)
       await testAsyncNeuronSequentialListener(dir)
+      await testAsyncNeuronUnclaimedListener(dir)
       await testAsyncNeuronHeldFrameBound(dir)
    }
    finally

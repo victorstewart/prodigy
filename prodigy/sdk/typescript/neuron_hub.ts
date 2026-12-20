@@ -2640,7 +2640,10 @@ export class AsyncNeuron
          write: (frame) => { this.write(frame) },
       })
       this.dispatch.owner = this
-      this.listener = this.claimNeuronListener()
+      // Validate the listener now; it is claimed only by attach, so a
+      // construction that throws below, or an AsyncNeuron that is never
+      // attached, leaves it free for the next AsyncNeuron.
+      this.listener = this.neuronListenerEntry()
       this.socket = new net.Socket({
          fd: this.hub.fd,
          readable: true,
@@ -2873,9 +2876,9 @@ export class AsyncNeuron
       socket.resume()
    }
 
-   // Takes the process's server for PRODIGY_NEURON_LISTENER_FD, listening on
-   // the descriptor the first time, so an invalid descriptor fails here.
-   private claimNeuronListener(): NeuronListenerEntry | null
+   // The process's server for PRODIGY_NEURON_LISTENER_FD, listening on the
+   // descriptor the first time, so an invalid descriptor fails here.
+   private neuronListenerEntry(): NeuronListenerEntry | null
    {
       const listenerFD = this.hub.listenerFD
       if (listenerFD === null)
@@ -2888,11 +2891,6 @@ export class AsyncNeuron
       {
          throw entry.invalid
       }
-      if (entry.owner !== null)
-      {
-         throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${listenerFD} belongs to a live AsyncNeuron`)
-      }
-      entry.owner = this
       return entry
    }
 
@@ -2971,9 +2969,18 @@ export class AsyncNeuron
 
    attach<E>(sink: ReactorSink<E>): AsyncNeuronHandle
    {
+      const entry = this.listener
+      if (entry !== null)
+      {
+         // One live AsyncNeuron per listener: it receives the connections.
+         if (entry.owner !== null && entry.owner !== this)
+         {
+            throw new ProtocolError(`PRODIGY_NEURON_LISTENER_FD ${this.hub.listenerFD} belongs to a live AsyncNeuron`)
+         }
+         entry.owner = this
+      }
       this.sink = sink as ReactorSink<unknown>
       this.bindSocket(this.socket)
-      const entry = this.listener
       if (entry !== null && entry.owner === this)
       {
          entry.server.ref()
