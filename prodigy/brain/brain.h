@@ -2799,6 +2799,11 @@ public:
   ProdigyServingRuntimeStates statefulServingRuntimeStates;
   bytell_hash_map<uint64_t, Vector<BrainReplicatedContainerRuntimeState>> pendingReplicatedContainerRuntimeStates;
 
+  bool expiresOrdinaryFailedDeployments(void) const override
+  {
+    return weAreMaster;
+  }
+
   bool failedDeploymentRetentionWaitsForCanonicalRuntime(uint64_t deploymentID) const override
   {
     auto pending = pendingReplicatedContainerRuntimeStates.find(deploymentID);
@@ -49022,6 +49027,9 @@ public:
           if (!peerIsCurrentMasterAuthority(bv)) break;
 
           deploymentPlans.erase(deploymentID);
+          if (auto failed = failedDeployments.find(deploymentID);
+              failed != failedDeployments.end() && failed->second.hasOperatorCancellation == false)
+            failedDeployments.erase(failed);
           releaseRoutableResourceLeasesForDeployment(deploymentID);
           if (removeTlsResumptionStateForDeployment(deploymentID, false) > 0)
           {
@@ -49113,6 +49121,18 @@ public:
           for (uint64_t deploymentID : deploymentIDs) // all of these are culls
           {
             Message::construct(bv->wBuffer, BrainTopic::cullDeployment, deploymentID);
+          }
+          // Ordinary failure records ride the cancellation-record topic: a
+          // peer that missed one when it was written still learns which
+          // versions failed before it can become master.
+          for (const auto& [deploymentID, record] : failedDeployments)
+          {
+            (void)deploymentID;
+            if (record.hasOperatorCancellation) continue;
+            String serializedRecord;
+            FailedDeploymentRecord copy = record;
+            BitseryEngine::serialize(serializedRecord, copy);
+            Message::construct(bv->wBuffer, BrainTopic::replicateDeploymentCancellation, serializedRecord);
           }
           refreshMasterAuthorityRuntimeStateFromLiveFields();
           if (!authorityCommitTimeoutMs)
@@ -50125,8 +50145,23 @@ public:
           }
 
           FailedDeploymentRecord incoming = {};
-          if (BitseryEngine::deserializeSafe(serialized, incoming) == false ||
-              incoming.hasOperatorCancellation == false ||
+          if (BitseryEngine::deserializeSafe(serialized, incoming) && incoming.hasOperatorCancellation == false)
+          {
+            // An ordinary failure record: which version failed, so a master
+            // elected from this Brain can tell a failed stateful version
+            // still serving members from one rolling out
+            // (relinkRecoveredFailedVersionTakeover). It never replaces a
+            // record this Brain already holds.
+            if (incoming.applicationID != 0 && incoming.deploymentID != 0 &&
+                uint16_t(incoming.deploymentID >> 48) == incoming.applicationID &&
+                failedDeployments.contains(incoming.deploymentID) == false)
+            {
+              failedDeployments.insert_or_assign(incoming.deploymentID, std::move(incoming));
+              persistLocalRuntimeStateAsync();
+            }
+            break;
+          }
+          if (incoming.hasOperatorCancellation == false ||
               prodigyCanonicalOperationUUID(incoming.operationID) == false ||
               incoming.applicationID == 0 || incoming.deploymentID == 0 ||
               incoming.successorDeploymentID == 0 ||

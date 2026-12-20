@@ -55853,6 +55853,86 @@ static void runNewFlowRingWithdrawalTests(TestSuite& suite)
 }
 
 
+// An ordinary failure record reaches every Brain. A different Brain elected
+// in the middle of a corrected plan's takeover rebuilds the chain in version
+// order and still detaches the failed version, which keeps its members'
+// slots; that Brain's copy is not expired while it is a follower, nor while
+// the rebuilt version waits in no state for recovery.
+static void testOrdinaryFailureRecordReachesANewMaster(TestSuite& suite)
+{
+  constexpr uint16_t app = 62'031;
+  BrainBase *saved = thisBrain;
+  TestBrain master = {};
+  BrainView followerPeer = {};
+  followerPeer.connected = true;
+  followerPeer.isFixedFile = true;
+  followerPeer.fslot = 43;
+  followerPeer.pendingSend = true;
+  master.brains.insert(&followerPeer);
+  ApplicationDeployment failedOnMaster = {};
+  seedStatefulDeployRequestPlan(failedOnMaster.plan, app);
+  failedOnMaster.plan.config.versionID = 2;
+  const uint64_t failedID = failedOnMaster.plan.config.deploymentID();
+  thisBrain = &master;
+  master.deploymentFailed(&failedOnMaster, app, failedID, String("stateful version change halted"_ctv), DeploymentStatusReport{});
+  String record = {};
+  forEachMessageInBuffer(followerPeer.wBuffer, [&](Message *message) {
+    if (BrainTopic(message->topic) != BrainTopic::replicateDeploymentCancellation) return;
+    uint8_t *args = message->args;
+    String view = {};
+    Message::extractToStringView(args, view);
+    record.assign(view);
+  });
+  master.brains.erase(&followerPeer);
+  suite.expect(record.size() > 0, "ordinary_failure_record_is_replicated_to_every_brain");
+
+  TestBrain follower = {};
+  BrainView masterPeer = {};
+  authorizeMasterPeerForTest(follower, masterPeer, 44, uint128_t(0xabc3), 703);
+  follower.brains.insert(&masterPeer);
+  String frame = {};
+  follower.brainHandler(&masterPeer, buildBrainMessage(frame, BrainTopic::replicateDeploymentCancellation, record));
+  auto copy = follower.failedDeployments.find(failedID);
+  suite.expect(copy != follower.failedDeployments.end() && copy->second.hasOperatorCancellation == false &&
+                   copy->second.applicationID == app,
+               "follower_keeps_the_ordinary_failure_record");
+  thisBrain = &follower;
+  (void)follower.expireFailedDeployments(Time::now<TimeResolution::ms>() + 365LL * 86'400'000LL);
+  suite.expect(follower.failedDeployments.contains(failedID), "follower_never_expires_an_ordinary_failure_record");
+  follower.brains.erase(&masterPeer);
+
+  // The follower is elected: its chain is rebuilt in version order with
+  // every version in no state, the failed one still holding a member.
+  follower.weAreMaster = true;
+  ApplicationDeployment predecessor = {}, failed = {}, corrected = {};
+  seedStatefulDeployRequestPlan(predecessor.plan, app);
+  predecessor.plan.config.versionID = 1;
+  seedStatefulDeployRequestPlan(failed.plan, app);
+  failed.plan.config.versionID = 2;
+  seedStatefulDeployRequestPlan(corrected.plan, app);
+  corrected.plan.config.versionID = 3;
+  ContainerView held = {};
+  held.uuid = 0x62031001; held.deploymentID = failedID; held.isStateful = true; held.shardGroup = 0;
+  held.state = ContainerState::healthy; held.runtimeReady = true;
+  failed.containers.insert(&held);
+  predecessor.next = &failed; failed.previous = &predecessor;
+  failed.next = &corrected; corrected.previous = &failed;
+  follower.deployments.insert_or_assign(failedID, &failed);
+  (void)follower.expireFailedDeployments(Time::now<TimeResolution::ms>() + 365LL * 86'400'000LL);
+  const bool kept = follower.failedDeployments.contains(failedID);
+  ApplicationDeployment::relinkRecoveredFailedVersionTakeover(&corrected);
+  suite.expect(kept && corrected.previous == &predecessor && predecessor.next == &corrected &&
+                   corrected.failedRemnant == &failed && failed.state == DeploymentState::failed &&
+                   failed.previous == nullptr && failed.next == nullptr,
+               "different_brain_elected_mid_takeover_detaches_the_failed_version");
+  failed.containers.clear();
+  follower.deployments.erase(failedID);
+  corrected.failedRemnant = nullptr;
+  predecessor.next = nullptr; corrected.previous = nullptr;
+  follower.weAreMaster = false;
+  thisBrain = saved;
+}
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -57700,6 +57780,7 @@ int main(void)
   testGetMachinesPreservesTopologySchemaOverBootstrapSnapshot(suite);
   testGetMachinesPreservesTopologyIPv6ControlAddressOverSparseSnapshot(suite);
   testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(suite);
+  testOrdinaryFailureRecordReachesANewMaster(suite);
 
   if (createdRing)
   {

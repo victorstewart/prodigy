@@ -4405,7 +4405,6 @@ public:
       failed.push_back(serving);
       serving = serving->previous;
     }
-    if (failed.empty() || (serving == nullptr && failed.size() == 1)) return;
     for (ApplicationDeployment *version : failed)
     {
       if (version->state != DeploymentState::failed)
@@ -4414,6 +4413,7 @@ public:
         version->stateChangedAtMs = Time::now<TimeResolution::ms>();
       }
     }
+    if (failed.empty() || (serving == nullptr && failed.size() == 1)) return;
     ApplicationDeployment *replaced = serving;
     if (replaced == nullptr)
     {
@@ -20218,6 +20218,10 @@ inline uint32_t BrainBase::expireFailedDeployments(int64_t nowMs)
     {
       continue;
     }
+    if (failed.hasOperatorCancellation == false && expiresOrdinaryFailedDeployments() == false)
+    {
+      continue;
+    }
     if (failed.hasOperatorCancellation == false &&
         failedDeploymentRetentionWaitsForCanonicalRuntime(deploymentID))
     {
@@ -20244,13 +20248,17 @@ inline uint32_t BrainBase::expireFailedDeployments(int64_t nowMs)
     {
       auto live = deployments.find(deploymentID);
       if (live != deployments.end() && live->second != nullptr &&
-          live->second->state == DeploymentState::failed &&
-          (live->second->lifecycleIsUnmaterialized() == false || live->second->failedVersionTakenOver()))
+          ((live->second->state == DeploymentState::failed &&
+            (live->second->lifecycleIsUnmaterialized() == false || live->second->failedVersionTakenOver())) ||
+           (live->second->state == DeploymentState::none && failed.hasOperatorCancellation == false)))
       {
         // A partially failed deployment can still own live container runtime.
         // Retain its durable plan and image until a lifecycle owner resolves
         // that materialized head. A version a started successor is taking
-        // over is retired by that successor, even once it holds no member. Move the next bounded cleaner attempt out
+        // over is retired by that successor, even once it holds no member.
+        // A version a new master rebuilt is in no state until recovery
+        // derives it from this record; a same-ID retry removes the record
+        // itself when it deploys. Move the next bounded cleaner attempt out
         // one interval so a fail-closed record cannot spin at zero delay.
         failed.failedAtMs = nowMs;
         continue;

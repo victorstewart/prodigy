@@ -429,6 +429,13 @@ public:
     return false;
   }
 
+  // Only the master expires ordinary failure records. A follower holds the
+  // copies the master replicated until the master culls the deployment.
+  virtual bool expiresOrdinaryFailedDeployments(void) const
+  {
+    return true;
+  }
+
   std::unique_ptr<ProdigyArtifactIO> artifactIO;
 
   bool ensureArtifactIO(void)
@@ -1378,7 +1385,14 @@ public:
     failed.failedAtMs = Time::now<TimeResolution::ms>();
     failed.hasTerminalReport = true;
     failed.terminalReport = std::move(terminalReport);
-    failedDeployments.insert_or_assign(deploymentID, std::move(failed));
+    // Every Brain learns which version failed, so whichever becomes master
+    // can rebuild a takeover of it (relinkRecoveredFailedVersionTakeover).
+    {
+      String serialized = {};
+      BitseryEngine::serialize(serialized, failed);
+      failedDeployments.insert_or_assign(deploymentID, std::move(failed));
+      queueBrainReplication(BrainTopic::replicateDeploymentCancellation, serialized);
+    }
     if (preserveRoutableResourceLeases == false)
     {
       releaseRoutableResourceLeasesForDeployment(deploymentID);
