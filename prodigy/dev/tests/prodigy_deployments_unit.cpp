@@ -2481,6 +2481,7 @@ struct ProdigyDeploymentTargetTestAccess {
   static uint32_t desiredReplicas(const ApplicationDeployment& deployment, uint32_t group) { return deployment.desiredReplicaCountForShardGroup(group); }
   static String takeoverRefusal(const ApplicationDeployment& deployment) { return deployment.failedStatefulVersionTakeoverRefusal(); }
   static void setFailedRemnant(ApplicationDeployment& deployment, ApplicationDeployment *remnant) { deployment.failedRemnant = remnant; }
+  static void expectResize(ApplicationDeployment& deployment, uint128_t uuid) { deployment.verticalResizeUnobservedMembers.insert(uuid); }
   static ApplicationDeployment *failedRemnant(const ApplicationDeployment& deployment) { return deployment.failedRemnant; }
   static bool cpuStepRefusalReported(const ApplicationDeployment& deployment) { return deployment.statefulCPUStepRefusalReported; }
   static int64_t shardGrowthObservation(const ApplicationDeployment& deployment) { return deployment.lastShardGrowthObservationMs; }
@@ -5773,6 +5774,34 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.plan.config.memoryMB == 512 && f.brain.relocationPreparations == 0 &&
                      f.brain.scaleRequests == 0,
                  "fixed_fleet_co_tenants_saturate_memory_and_add_a_group");
+    f.brain.iaas = nullptr;
+  }
+
+  {
+    // A member refused the current grant and its machine got the difference
+    // back. The saturated store adds a group and sends no step, so that
+    // machine is not charged the refused grant again.
+    Fixture f(suite);
+    DevBrainIaaS fixedFleet;
+    f.brain.iaas = &fixedFleet;
+    f.deployment.plan.moveConstructively = true;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    for (uint32_t index = 0; index < 3; ++index) f.machines[index].memoryMB_available = 0;
+    for (uint32_t index = 3; index < 6; ++index)
+      f.machines[index].memoryMB_available = int32_t(f.deployment.plan.config.totalMemoryMB());
+    ContainerView *refusing = f.existing[0];
+    const auto& grant = f.deployment.plan.config;
+    ProdigyDeploymentTargetTestAccess::expectResize(f.deployment, refusing->uuid);
+    f.deployment.refuseVerticalResize(refusing, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
+                                      grant.storageMB, true, f.tickMs);
+    const int32_t released = f.machines[0].memoryMB_available;
+    f.high(memory);
+    f.tick();
+    ApplicationConfig reserved = {};
+    suite.expect(f.ready && released == 128 && f.deployment.nShardGroups == 2 && f.deployment.deployingNewShardGroup &&
+                     f.deployment.plan.config.memoryMB == 512 && f.machines[0].memoryMB_available == released &&
+                     f.deployment.refusedResizeReservation(refusing, reserved),
+                 "saturated_store_does_not_recharge_a_refused_members_machine");
     f.brain.iaas = nullptr;
   }
 

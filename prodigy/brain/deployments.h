@@ -6666,26 +6666,49 @@ public:
   // A new step sends every member the next grant, a refused one included:
   // its machine is charged the current grant again before the step is priced,
   // so the step's delta applies to it like to every other member.
-  void restoreRefusedResizeReservations(void)
+  // Returns the refusals it charged, so a pricing that sends no step can
+  // release them again (releaseRestoredResizeReservations).
+  Vector<uint128_t> restoreRefusedResizeReservations(void)
   {
+    Vector<uint128_t> restored = {};
     for (auto& refusal : statefulResizeRefusals)
     {
       if (!refusal.releasedCapacity || !statefulResizeRefusalCurrent(refusal)) continue;
       refusal.releasedCapacity = false;
-      ContainerView *member = nullptr;
-      for (ContainerView *candidate : containers)
-        if (candidate && candidate->uuid == refusal.containerUUID) member = candidate;
-      if (member == nullptr || member->machine == nullptr) continue;
-      ApplicationConfig held = {};
-      (void)refusedResizeReservationFor(refusal, held);
-      Machine *machine = member->machine;
-      prodigyAdjustMachineCPUCommitment(machine, held, -1);
-      prodigyAdjustMachineCPUCommitment(machine, plan.config, 1);
-      machine->memoryMB_available -= int32_t(int64_t(plan.config.totalMemoryMB()) - int64_t(held.totalMemoryMB()));
-      machine->storageMB_available -= int32_t(int64_t(plan.config.totalStorageMB()) - int64_t(held.totalStorageMB()));
-      machine->storageReserved.adjust(held, -1);
-      machine->storageReserved.adjust(plan.config, 1);
+      if (chargeRefusedResizeReservation(refusal, 1)) restored.push_back(refusal.containerUUID);
     }
+    return restored;
+  }
+
+  void releaseRestoredResizeReservations(const Vector<uint128_t>& restored)
+  {
+    for (auto& refusal : statefulResizeRefusals)
+    {
+      if (refusal.releasedCapacity || !statefulResizeRefusalCurrent(refusal) ||
+          std::find(restored.begin(), restored.end(), refusal.containerUUID) == restored.end()) continue;
+      refusal.releasedCapacity = true;
+      (void)chargeRefusedResizeReservation(refusal, -1);
+    }
+  }
+
+  // Moves the member's machine between the grant its cgroup holds and the
+  // plan's grant: direction 1 charges the plan's grant, -1 returns it.
+  bool chargeRefusedResizeReservation(const StatefulResizeRefusal& refusal, int32_t direction)
+  {
+    ContainerView *member = nullptr;
+    for (ContainerView *candidate : containers)
+      if (candidate && candidate->uuid == refusal.containerUUID) member = candidate;
+    if (member == nullptr || member->machine == nullptr) return false;
+    ApplicationConfig held = {};
+    (void)refusedResizeReservationFor(refusal, held);
+    Machine *machine = member->machine;
+    prodigyAdjustMachineCPUCommitment(machine, held, -direction);
+    prodigyAdjustMachineCPUCommitment(machine, plan.config, direction);
+    machine->memoryMB_available -= direction * int32_t(int64_t(plan.config.totalMemoryMB()) - int64_t(held.totalMemoryMB()));
+    machine->storageMB_available -= direction * int32_t(int64_t(plan.config.totalStorageMB()) - int64_t(held.totalStorageMB()));
+    machine->storageReserved.adjust(held, -direction);
+    machine->storageReserved.adjust(plan.config, direction);
+    return true;
   }
 
   bool refusedResizeReservationFor(const StatefulResizeRefusal& refusal, ApplicationConfig& held) const
@@ -7445,6 +7468,18 @@ public:
           !member->runtimeReady || member->plannedWork != nullptr ||
           member->machine->memoryMB_available < 0 || member->machine->storageMB_available < 0) return false;
     }
+    // A step would send every member the next grant, a refused one included:
+    // price it with that member's machine charged the current grant, and
+    // return the charge, since this only decides.
+    const Vector<uint128_t> restored = restoreRefusedResizeReservations();
+    const bool saturated = statefulVerticalStepsFitNowhere(resource, diff);
+    releaseRestoredResizeReservations(restored);
+    return saturated;
+  }
+
+  bool statefulVerticalStepsFitNowhere(ScalingDimension resource, int64_t& diff)
+  {
+    const auto& live = plan.config;
     constexpr int64_t smallestUsefulStepMB = 64;
     const int64_t smallest = resource == ScalingDimension::cpu ? 1 : std::min<int64_t>(diff, smallestUsefulStepMB);
     for (int64_t step = diff; step >= smallest; step /= 2)
@@ -9638,7 +9673,6 @@ private:
   {
     if (heldMemberBlocks(std::string_view("a vertical step or shard growth"))) return;
     bool ceilingFired = false;
-    restoreRefusedResizeReservations();
     for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
     {
       if (!ProdigyMetrics::maskHasScalingDimension(fired, resource)) continue;
@@ -9716,7 +9750,7 @@ private:
       if (nextConfig.memoryMB == live.memoryMB && nextConfig.storageMB == live.storageMB) return;
     }
 
-    restoreRefusedResizeReservations();
+    (void)restoreRefusedResizeReservations();
     bytell_hash_map<Machine *, uint32_t> containersPerMachine;
     if (verticalHeadroom(nextConfig, containersPerMachine))
     {
