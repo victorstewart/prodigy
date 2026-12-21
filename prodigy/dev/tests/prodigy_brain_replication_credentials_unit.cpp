@@ -4273,7 +4273,7 @@ static void testSpinApplicationCredentialPolicyAdmission(TestSuite& suite)
   seedDeployRequestPlan(unavailable, 62'018);
   unavailable.apiCredentialPolicy.refreshPushEnabled = true;
   unavailable.apiCredentialPolicy.requiredCredentialNames.push_back("turnstile"_ctv);
-  suite.expect(submit(unavailable, "CredentialAdmissionRequired"_ctv) == "invalid plan: required api credential set is not registered"_ctv,
+  suite.expect(submit(unavailable, "CredentialAdmissionRequired"_ctv) == "invalid plan: required api credential 'turnstile' is not registered (the application has no credential set)"_ctv,
                "spin_application_rejects_unavailable_required_api_credential");
 
   DeploymentPlan refreshDisabled = {};
@@ -9198,7 +9198,7 @@ static void testApiCredentialPolicyAvailability(TestSuite& suite)
   suite.expect(expiredDeployment.state == DeploymentState::failed,
                "api_policy_expired_schedule_marks_deployment_failed");
   suite.expect(failedIt != brain.failedDeployments.end() &&
-                   failedIt->second.reason.equal("required api credential 'turnstile' is unavailable for container delivery"_ctv),
+                   failedIt->second.reason.equal("required api credential 'turnstile' is unavailable for container delivery (expired, not yet active or not deliverable)"_ctv),
                "api_policy_expired_schedule_records_actionable_failure");
   brain.failedDeployments.erase(plan.config.deploymentID());
 
@@ -49098,6 +49098,85 @@ static void testFailoverRestoresLastKnownHardwareWithoutPromotion(TestSuite& sui
   thisBrain = savedBrain;
 }
 
+// A container's credential failure report: capability answer, checks, and the
+// relay to a Brain that asked, repeated for a new one.
+static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(false);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  Container *container = new Container();
+  container->plan = ContainerPlan {};
+  container->plan.uuid = uint128_t(0x5401);
+  container->plan.hasCredentialBundle = true;
+  ApiCredential token = {};
+  token.name.assign("token"_ctv);
+  token.generation = 7;
+  container->plan.credentialBundle.apiCredentials.push_back(token);
+  neuron.containers.insert_or_assign(container->plan.uuid, container);
+
+  String buffer = {};
+  auto send = [&](ContainerTopic topic, const String& payload) {
+    buffer.clear();
+    (void)ProdigyWire::constructPackedFrame(buffer, topic, payload);
+    neuron.containerHandler(container, reinterpret_cast<Message *>(buffer.data()));
+  };
+  auto report = [&](const String& name, uint64_t generation) {
+    ProdigyCredentialFailure failure = {};
+    failure.kind = ProdigyCredentialKind::api;
+    failure.name.assign(name);
+    failure.generation = generation;
+    failure.reason.assign("HTTP 401"_ctv);
+    String payload = {};
+    (void)ProdigyWire::serializeCredentialFailurePayload(payload, failure);
+    send(ContainerTopic::credentialFailing, payload);
+  };
+  auto relayed = [&]() {
+    uint32_t count = 0;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      uint128_t uuid = 0;
+      ProdigyCredentialFailure failure = {};
+      if (NeuronTopic(frame->topic) == NeuronTopic::containerCredentialFailing &&
+          ProdigyWire::deserializeCredentialFailureRelayPayload(frame->args, uint64_t(frame->terminal() - frame->args), uuid, failure) &&
+          uuid == container->plan.uuid && failure.generation == 7 && failure.name.equal("token"_ctv) && failure.reason.equal("HTTP 401"_ctv))
+        count += 1;
+    });
+    return count;
+  };
+
+  send(ContainerTopic::ping, String {});
+  uint64_t capabilities = 0;
+  forEachMessageInBuffer(container->wBuffer, [&](Message *frame) {
+    if (ContainerTopic(frame->topic) == ContainerTopic::pong && frame->terminal() - frame->args == 8) memcpy(&capabilities, frame->args, 8);
+  });
+  suite.expect(capabilities == ProdigyNeuronCapabilityCredentialFailing, "neuron_pong_names_the_credential_failure_capability");
+
+  report("token"_ctv, 7);
+  report("token"_ctv, 7);
+  report("token"_ctv, 8);
+  report("other"_ctv, 7);
+  suite.expect(container->credentialFailures.size() == 1 && relayed() == 0, "neuron_keeps_only_delivered_credentials_failures_and_waits_for_the_brain");
+  neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::containerCredentialFailing));
+  suite.expect(relayed() == 1, "neuron_relays_kept_credential_failures_when_the_brain_asks");
+  report("token"_ctv, 7);
+  suite.expect(relayed() == 1, "neuron_relays_a_repeated_credential_failure_once");
+  neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::containerCredentialFailing));
+  suite.expect(relayed() == 2, "neuron_repeats_credential_failures_to_a_new_master");
+
+  CredentialDelta delta = {};
+  delta.updatedApi.push_back(token);
+  suite.expect(prodigyForgetRedeliveredCredentialFailures(container->credentialFailures, delta, 1) == 1 && container->credentialFailures.empty(),
+               "neuron_forgets_the_failure_of_a_redelivered_generation");
+
+  neuron.containers.erase(container->plan.uuid);
+  delete container;
+  thisNeuron = previousNeuron;
+}
+
 // A failed collection reaches the Brain with its reason: the Neuron keeps
 // retrying, reports only to a Brain that asked, and stops once complete.
 static void testNeuronReportsIncompleteHardwareInventoryWhenAsked(TestSuite& suite)
@@ -50802,8 +50881,9 @@ static void testApiCredentialUpsertPreservesMaterializedRequirements(TestSuite& 
   const auto accepted = brain.apiCredentialSetsByApp.find(plan.config.applicationID);
   suite.expect(response.success && accepted != brain.apiCredentialSetsByApp.end() &&
                    accepted->second.setGeneration == originalSet.setGeneration + 1 &&
-                   accepted->second.credentials.size() == 1 &&
-                   accepted->second.credentials[0].material.equal("replacement-material"_ctv),
+                   accepted->second.credentials.size() == 2 && brain.findApiCredential(accepted->second, "turnstile"_ctv) &&
+                   brain.findApiCredential(accepted->second, "turnstile"_ctv)->material.equal("replacement-material"_ctv) &&
+                   brain.findApiCredential(accepted->second, "turnstile@previous"_ctv),
                "api_credential_upsert_accepts_valid_required_replacement");
   suite.expect(container.hasPendingCredentialBundle && container.pendingCredentialBundle.apiCredentials.size() == 1 &&
                    container.pendingCredentialBundle.apiCredentials[0].material.equal("replacement-material"_ctv),
@@ -51011,12 +51091,16 @@ static void testApiCredentialRotationKeepsPreviousGeneration(TestSuite& suite)
   auto optIn = [&]() { deployment.plan.apiCredentialPolicy.requiredCredentialNames.push_back("cookie@previous"_ctv); };
   optOut();
   response = rotate("fifth-material");
-  suite.expect(response.success && stored(previousName) == nullptr, "api_credential_rotation_without_opt_in_keeps_no_previous_generation");
+  launched.clear();
+  suite.expect(response.success && stored(previousName) != nullptr &&
+                   brain.appendRequiredApiCredentials(deployment.plan, &launched, &failure) && launched.size() == 1,
+               "api_credential_rotation_without_opt_in_keeps_the_previous_generation_undelivered");
   optIn();
   response = rotate("sixth-material");
   optOut();
   response = rotate("seventh-material");
-  suite.expect(response.success && stored(previousName) == nullptr, "api_credential_rotation_without_opt_in_drops_stale_previous_generation");
+  suite.expect(response.success && stored(previousName) != nullptr && stored(previousName)->material.equal("sixth-material"_ctv),
+               "api_credential_rotation_without_opt_in_replaces_the_previous_generation");
   optIn();
 
   // The previous generation survives a Brain restart: persisted, split from
@@ -51088,6 +51172,463 @@ static void testApiCredentialRotationKeepsPreviousGeneration(TestSuite& suite)
   }
 
   brain.deployments.erase(plan.config.deploymentID());
+}
+
+// One application whose two running copies hold the API credential "token",
+// driven through the Brain's Mothership and Neuron handlers.
+struct ApiCredentialLifecycleFixture {
+  constexpr static int64_t dayMs = 24LL * 60 * 60 * 1000;
+  constexpr static uint16_t applicationID = 57'110;
+
+  TestSuite& suite;
+  StreamingTestBrain brain = {};
+  Mothership mothership = {};
+  ApplicationDeployment deployment = {};
+  Machine machine = {};
+  ContainerView copies[2] = {};
+  int64_t startMs = Time::now<TimeResolution::ms>();
+
+  ApiCredentialLifecycleFixture(TestSuite& suite_, int64_t expiresAtMs, bool shared = false)
+      : suite(suite_)
+  {
+    brain.mothership = &mothership;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.brainConfig.clusterUUID = uint128_t(0xE780);
+    mothership.isFixedFile = true;
+    mothership.fslot = 1;
+    (void)brain.activateMothershipConnection(&mothership);
+
+    deployment.plan = makeDeploymentPlan(applicationID, 1);
+    deployment.plan.hasApiCredentialPolicy = true;
+    deployment.plan.apiCredentialPolicy.applicationID = applicationID;
+    deployment.plan.apiCredentialPolicy.refreshPushEnabled = true;
+    deployment.plan.apiCredentialPolicy.requiredCredentialNames.push_back("token"_ctv);
+    if (shared) deployment.plan.apiCredentialPolicy.requiredCredentialNames.push_back("token@previous"_ctv);
+    deployment.state = DeploymentState::running;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+    machine.uuid = uint128_t(0xE781);
+    machine.neuron.machine = &machine;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 6;
+    machine.neuron.connected = true;
+
+    ApplicationApiCredentialSet set = {};
+    set.applicationID = applicationID;
+    set.setGeneration = 1;
+    ApiCredential token = credential("one", expiresAtMs);
+    token.generation = 1;
+    set.credentials.push_back(token);
+    brain.apiCredentialSetsByApp.insert_or_assign(applicationID, set);
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      ContainerView& copy = copies[index];
+      copy.uuid = uint128_t(0xE790 + index);
+      copy.machine = &machine;
+      copy.deploymentID = deployment.plan.config.deploymentID();
+      copy.applicationID = applicationID;
+      copy.state = ContainerState::healthy;
+      copy.hasCredentialBundle = true;
+      (void)brain.appendRequiredApiCredentials(deployment.plan, &copy.credentialBundle.apiCredentials);
+      deployment.containers.insert(&copy);
+      brain.containers.insert_or_assign(copy.uuid, &copy);
+    }
+  }
+
+  ~ApiCredentialLifecycleFixture()
+  {
+    brain.deployments.clear();
+    brain.containers.clear();
+  }
+
+  static ApiCredential credential(const char *material, int64_t expiresAtMs)
+  {
+    ApiCredential value = {};
+    value.name.assign("token"_ctv);
+    value.provider.assign("vendor"_ctv);
+    value.material.assign("material-"_ctv);
+    value.material.append(String(material));
+    value.expiresAtMs = expiresAtMs;
+    return value;
+  }
+
+  ApiCredentialSetUpsertResponse submit(const ApiCredential& value)
+  {
+    ApiCredentialSetUpsertRequest request = {};
+    request.applicationID = applicationID;
+    request.upsertCredentials.push_back(value);
+    String serializedRequest = {};
+    BitseryEngine::serialize(serializedRequest, request);
+    String requestBuffer = {};
+    brain.mothershipHandler(&mothership, buildMothershipMessage(requestBuffer, MothershipTopic::upsertApiCredentialSet, serializedRequest));
+    ApiCredentialSetUpsertResponse response = {};
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *frame) {
+      if (MothershipTopic(frame->topic) != MothershipTopic::upsertApiCredentialSet) return;
+      String serializedResponse = {};
+      uint8_t *args = frame->args;
+      Message::extractToStringView(args, serializedResponse);
+      (void)BitseryEngine::deserializeSafe(serializedResponse, response);
+    });
+    mothership.wBuffer.clear();
+    return response;
+  }
+
+  bool rotate(const char *material, int64_t expiresAtMs, bool pushNow = false)
+  {
+    ApiCredential value = credential(material, expiresAtMs);
+    if (pushNow) value.metadata.insert_or_assign(String(ProdigyApiCredentialPushNowKey), "true"_ctv);
+    return submit(value).success;
+  }
+
+  const ApiCredential *registered(const String& name = "token"_ctv)
+  {
+    return brain.findApiCredential(brain.apiCredentialSetsByApp.find(applicationID)->second, name);
+  }
+
+  bool holds(uint32_t index, const char *material)
+  {
+    const CredentialBundle *bundle = TestBrain::containerHeldCredentialBundle(copies[index], Time::now<TimeResolution::ms>());
+    if (bundle == nullptr) return false;
+    for (const ApiCredential& value : bundle->apiCredentials)
+      if (value.name.equal("token"_ctv)) return value.material.equals(credential(material, 0).material);
+    return false;
+  }
+  bool bothHold(const char *material) { return holds(0, material) && holds(1, material); }
+
+  // Every copy acknowledges what it was sent.
+  void acknowledge()
+  {
+    for (ContainerView& copy : copies) (void)brain.noteContainerCredentialRefreshAck(copy.uuid);
+    machine.neuron.wBuffer.clear();
+  }
+
+  void report(uint32_t index, uint64_t generation, const String& reason = "HTTP 401"_ctv, const String& name = "token"_ctv, NeuronView *from = nullptr)
+  {
+    ProdigyCredentialFailure failure = {};
+    failure.kind = ProdigyCredentialKind::api;
+    failure.name.assign(name);
+    failure.generation = generation;
+    failure.reason.assign(reason);
+    String payload = {};
+    suite.expect(ProdigyWire::serializeCredentialFailureRelayPayload(payload, copies[index].uuid, failure), "credential_failure_relay_serializes");
+    String frame = {};
+    const uint32_t headerOffset = Message::appendHeader(frame, NeuronTopic::containerCredentialFailing);
+    Message::appendAlignedBuffer<Alignment::one>(frame, payload.data(), payload.size());
+    Message::finish(frame, headerOffset);
+    brain.neuronHandler(from == nullptr ? &machine.neuron : from, reinterpret_cast<Message *>(frame.data()));
+  }
+
+  uint32_t advanceNotices() { return brain.advanceApiCredentialExpiryNotices(Time::now<TimeResolution::ms>()); }
+
+  const ApiCredentialExpiryNotice *failingNotice(uint64_t generation)
+  {
+    const ApiCredentialExpiryNotice *found = nullptr;
+    uint32_t count = 0;
+    for (const ApiCredentialExpiryNotice& notice : brain.masterAuthorityRuntimeState.apiCredentialExpiryNotices)
+    {
+      if (notice.severity != ApiCredentialExpirySeverity::failing || notice.generation != generation) continue;
+      found = &notice;
+      count += 1;
+    }
+    return count == 1 ? found : nullptr;
+  }
+};
+
+static bool textContains(const String& text, const char *needle)
+{
+  return memmem(text.data(), text.size(), needle, std::strlen(needle)) != nullptr;
+}
+
+// A replacement registered early waits, in running containers, for the held
+// credential's refresh window.
+static void testApiCredentialReplacementWaitsForRefreshWindow(TestSuite& suite)
+{
+  using Fixture = ApiCredentialLifecycleFixture;
+  constexpr int64_t dayMs = Fixture::dayMs;
+  {
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs);
+    suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.bothHold("one") && app.machine.neuron.wBuffer.empty(),
+                 "api_credential_early_replacement_waits_in_running_containers");
+    suite.expect(app.rotate("three", app.startMs + 90 * dayMs) && app.bothHold("one"), "api_credential_quick_rotations_all_wait");
+    Vector<ApiCredential> launched = {};
+    suite.expect(app.brain.appendRequiredApiCredentials(app.deployment.plan, &launched) && launched.size() == 1 &&
+                     launched[0].material.equal("material-three"_ctv),
+                 "api_credential_new_container_gets_the_registered_generation_at_once");
+  }
+  {
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 4 * dayMs);
+    suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.bothHold("two"), "api_credential_replacement_inside_the_default_window_is_pushed_at_once");
+  }
+  {
+    // The held credential's own lead decides, not the replacement's.
+    Fixture app(suite, 0);
+    ApiCredential lead = Fixture::credential("lead", app.startMs + 30 * dayMs);
+    lead.metadata.insert_or_assign(String(ProdigyApiCredentialRefreshBeforeExpiryMsKey), "3456000000"_ctv); // 40 days
+    suite.expect(app.submit(lead).success && app.bothHold("lead"), "api_credential_held_without_deadline_is_replaced_at_once");
+    app.acknowledge();
+    suite.expect(app.rotate("two", app.startMs + 90 * dayMs) && app.bothHold("two"), "api_credential_refresh_lead_opens_the_window");
+    app.acknowledge();
+    suite.expect(app.rotate("three", app.startMs + 91 * dayMs) && app.bothHold("two"), "api_credential_refresh_lead_belongs_to_one_registration");
+    app.copies[0].credentialBundle.apiCredentials[0].expiresAtMs = app.startMs - 1;
+    suite.expect(app.rotate("four", app.startMs + 92 * dayMs) && app.holds(0, "four") && app.holds(1, "two"),
+                 "api_credential_expired_held_credential_is_replaced_at_once");
+  }
+  {
+    // pushNow reaches everyone, including a copy that missed it and is next
+    // looked at after an ordinary rotation, and withdraws the old generation.
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs);
+    const CredentialBundle leaked = app.copies[1].credentialBundle;
+    suite.expect(app.rotate("two", app.startMs + 60 * dayMs, true) && app.bothHold("two") &&
+                     app.registered("token@previous"_ctv) == nullptr &&
+                     app.registered()->metadata.contains(String(ProdigyApiCredentialPushNowKey)) == false,
+                 "api_credential_push_now_reaches_every_container_and_withdraws_the_old_one");
+    app.acknowledge();
+    app.copies[1].credentialBundle = leaked;
+    suite.expect(app.rotate("three", app.startMs + 90 * dayMs) && app.holds(0, "two") && app.holds(1, "three"),
+                 "api_credential_push_now_still_reaches_a_container_that_missed_it");
+  }
+  {
+    // Copies that verify each other's signatures never wait.
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs, true);
+    suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.bothHold("two") &&
+                     app.copies[0].pendingCredentialBundle.apiCredentials.size() == 2,
+                 "api_credential_shared_by_copies_is_never_deferred");
+  }
+  {
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs);
+    auto refused = [&](const char *key, const char *value, int64_t expiresAtMs, const char *reason) {
+      ApiCredential candidate = Fixture::credential("bad", expiresAtMs);
+      candidate.metadata.insert_or_assign(String(key), String(value));
+      const ApiCredentialSetUpsertResponse response = app.submit(candidate);
+      return response.success == false && textContains(response.failure, reason) && response.updatedNames.empty() &&
+             app.registered()->material.equal("material-one"_ctv) && app.bothHold("one");
+    };
+    const int64_t laterMs = app.startMs + 60 * dayMs;
+    suite.expect(refused("prodigy.refreshBeforeExpiryMs", "-1", laterMs, "from one minute to 365 days") &&
+                     refused("prodigy.refreshBeforeExpiryMs", "59999", laterMs, "from one minute to 365 days") &&
+                     refused("prodigy.refreshBeforeExpiryMs", "31536000001", laterMs, "from one minute to 365 days") &&
+                     refused("prodigy.refreshBeforeExpiryMs", "60000", 0, "requires expiresAtMs or sunsetAtMs"),
+                 "api_credential_refresh_lead_is_bounded_and_needs_a_deadline");
+    suite.expect(refused("prodigy.pushBelowGeneration", "9", laterMs, "reserved metadata") &&
+                     refused("prodigy.pushNow", "yes", laterMs, "reserved metadata") &&
+                     refused("prodigy.other", "1", laterMs, "reserved metadata"),
+                 "api_credential_upsert_refuses_reserved_metadata");
+  }
+  {
+    // The warning comes a week early, or two days before the refresh window.
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 8 * dayMs);
+    suite.expect(app.advanceNotices() == 0, "api_credential_default_warning_waits_for_the_last_week");
+    auto& stored = app.brain.apiCredentialSetsByApp.find(Fixture::applicationID)->second.credentials[0];
+    stored.metadata.insert_or_assign(String(ProdigyApiCredentialRefreshBeforeExpiryMsKey), "604800000"_ctv); // 7 days
+    suite.expect(app.advanceNotices() == 1, "api_credential_long_refresh_lead_warns_two_days_before_the_window");
+    suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.advanceNotices() == 0 &&
+                     app.brain.masterAuthorityRuntimeState.apiCredentialExpiryNotices[0].resolved,
+                 "api_credential_registered_replacement_resolves_the_warning");
+  }
+}
+
+static void testApiCredentialFailureReports(TestSuite& suite)
+{
+  using Fixture = ApiCredentialLifecycleFixture;
+  constexpr int64_t dayMs = Fixture::dayMs;
+  {
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs);
+    suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.bothHold("one"), "credential_failure_fixture_defers");
+
+    // Untrusted: undeclared names, generations never delivered, and reports
+    // relayed by another machine's Neuron change nothing.
+    Machine stranger = {};
+    stranger.neuron.machine = &stranger;
+    app.report(0, 1, "x"_ctv, "other"_ctv);
+    app.report(0, 9);
+    app.report(0, 1, "x"_ctv, "token"_ctv, &stranger.neuron);
+    suite.expect(app.copies[0].credentialFailures.empty() && app.bothHold("one"), "credential_failure_untrusted_report_is_ignored");
+
+    app.report(0, 1);
+    suite.expect(app.bothHold("two"), "credential_failure_pushes_the_newer_generation_to_every_copy_on_the_failing_one");
+    suite.expect(app.advanceNotices() == 0 && app.failingNotice(1) == nullptr, "credential_failure_with_a_newer_generation_needs_no_administrator");
+    app.acknowledge();
+
+    // The newest fails too. Copy 0 has tried both; copy 1 goes back.
+    app.report(0, 2);
+    suite.expect(app.holds(0, "two") && app.advanceNotices() == 1, "credential_failure_with_nothing_left_notifies");
+    const ApiCredentialExpiryNotice *notice = app.failingNotice(2);
+    suite.expect(notice != nullptr && notice->resolved == false && notice->name.equal("token"_ctv) && notice->applicationID == Fixture::applicationID &&
+                     textContains(notice->provider, "generations tried 2,1; failing in 1 of 2 containers; reason: HTTP 401"),
+                 "credential_failure_notice_says_what_was_tried_and_where");
+    String warning = {};
+    app.brain.appendFailingApiCredentialWarning(app.deployment.plan, warning);
+    suite.expect(warning.empty(), "credential_failure_in_one_container_does_not_warn_a_deployment");
+    const uint64_t stableID = notice ? notice->stableID : 0;
+    app.report(0, 2);
+    app.report(1, 2);
+    suite.expect(app.holds(1, "one") && app.advanceNotices() == 0 && (notice = app.failingNotice(2)) != nullptr && notice->stableID == stableID &&
+                     textContains(notice->provider, "failing in 2 of 2 containers"),
+                 "credential_failure_falls_back_to_the_replaced_generation_and_updates_one_notice");
+    app.acknowledge();
+    app.brain.appendFailingApiCredentialWarning(app.deployment.plan, warning);
+    suite.expect(textContains(warning, "api credential 'token' generation 2 was reported failing by every container holding it (2)"),
+                 "credential_failure_in_every_container_warns_a_deployment");
+    app.mothership.wBuffer.clear();
+    app.brain.queueSpinApplicationAccepted(&app.mothership, app.deployment.plan);
+    bool warned = false;
+    forEachMessageInBuffer(app.mothership.wBuffer, [&](Message *frame) {
+      uint8_t *args = frame->args;
+      uint8_t code = 0xff;
+      String text = {};
+      Message::extractArg<ArgumentNature::fixed>(args, code);
+      Message::extractToStringView(args, text);
+      warned = MothershipTopic(frame->topic) == MothershipTopic::spinApplication && code == uint8_t(SpinApplicationResponseCode::okay) && text.equals(warning);
+    });
+    suite.expect(warned, "credential_failure_deployment_is_accepted_with_the_warning");
+
+    // A Mothership that does not name the severity never receives it.
+    auto snapshotFailing = [&](ApiCredentialExpirySeverity severity) {
+      ApiCredentialExpiryNoticePayload request = {};
+      request.clusterUUID = app.brain.brainConfig.clusterUUID;
+      request.requestSnapshot = true;
+      request.includeAcknowledged = true;
+      request.notice.severity = severity;
+      String serialized = {};
+      BitseryEngine::serialize(serialized, request);
+      String buffer = {};
+      app.mothership.wBuffer.clear();
+      app.brain.mothershipHandler(&app.mothership, buildMothershipMessage(buffer, MothershipTopic::credentialExpiryNotices, serialized));
+      uint32_t failing = 0;
+      uint32_t complete = 0;
+      forEachMessageInBuffer(app.mothership.wBuffer, [&](Message *frame) {
+        String view = {};
+        uint8_t *args = frame->args;
+        Message::extractToStringView(args, view);
+        ApiCredentialExpiryNoticePayload payload = {};
+        if (BitseryEngine::deserializeSafe(view, payload) == false) return;
+        failing += payload.notice.severity == ApiCredentialExpirySeverity::failing;
+        complete += payload.snapshotComplete;
+      });
+      return complete == 1 ? int(failing) : -1;
+    };
+    suite.expect(snapshotFailing(ApiCredentialExpirySeverity::warning) == 0, "credential_failure_notice_is_withheld_from_an_older_mothership");
+    suite.expect(snapshotFailing(ApiCredentialExpirySeverity::failing) == 1, "credential_failure_notice_reaches_a_mothership_that_reads_it");
+
+    // A new master that has heard no report keeps the notice open.
+    Vector<ProdigyCredentialFailure> reports[2] = {app.copies[0].credentialFailures, app.copies[1].credentialFailures};
+    for (ContainerView& copy : app.copies) copy.credentialFailures.clear();
+    suite.expect(app.advanceNotices() == 0 && app.failingNotice(2) && app.failingNotice(2)->resolved == false, "credential_failure_notice_survives_a_new_master");
+    for (uint32_t index = 0; index < 2; ++index)
+      for (const ProdigyCredentialFailure& failure : reports[index]) app.report(index, failure.generation, failure.reason);
+    suite.expect(app.copies[0].credentialFailures.size() == 2 && app.holds(1, "one"), "credential_failure_reports_replayed_to_a_new_master_count");
+
+    suite.expect(app.rotate("three", app.startMs + 90 * dayMs) && app.bothHold("three"), "credential_failure_registered_replacement_is_pushed_at_once");
+    suite.expect(app.advanceNotices() == 0 && app.failingNotice(2) && app.failingNotice(2)->resolved, "credential_failure_replacement_resolves_the_notice");
+  }
+  {
+    // Reasons are printable and never the material.
+    Fixture app(suite, 0);
+    app.report(0, 1, "bad\n\"x\""_ctv);
+    app.report(1, 1, "sent material-one"_ctv);
+    suite.expect(app.copies[0].credentialFailures.size() == 1 && app.copies[0].credentialFailures[0].reason.equal("bad??x?"_ctv) &&
+                     app.copies[1].credentialFailures.size() == 1 && textContains(app.copies[1].credentialFailures[0].reason, "material-one") == false,
+                 "credential_failure_reason_is_sanitized");
+    // New material under the same explicit generation starts clean.
+    suite.expect(app.advanceNotices() == 1, "credential_failure_without_deadline_notifies");
+    ApiCredential reused = Fixture::credential("again", 0);
+    reused.generation = 1;
+    suite.expect(app.submit(reused).success && app.bothHold("again") && app.copies[0].credentialFailures.empty() &&
+                     app.failingNotice(1) && app.failingNotice(1)->resolved,
+                 "credential_failure_marks_do_not_outlive_reused_generation_material");
+  }
+  {
+    // Copies sharing a key never diverge: no fallback, only the notice.
+    Fixture app(suite, 0, true);
+    suite.expect(app.rotate("two", 0) && app.bothHold("two"), "credential_failure_shared_fixture_rotates");
+    app.acknowledge();
+    app.report(0, 2);
+    suite.expect(app.bothHold("two") && app.machine.neuron.wBuffer.empty() && app.advanceNotices() == 1,
+                 "credential_failure_of_a_shared_key_notifies_without_divergence");
+  }
+}
+
+// A credential Prodigy issues itself is renewed once for a report; the
+// administrator hears when that renewal fails or its result fails too.
+static void testIssuedCredentialFailureForcesOneRenewal(TestSuite& suite)
+{
+  constexpr uint16_t applicationID = 57'120;
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.clusterUUID = uint128_t(0xE7A0);
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  ApplicationTlsVaultFactory factory = {};
+  factory.applicationID = applicationID;
+  factory.factoryGeneration = 5;
+  factory.keySourceMode = 0;
+  factory.defaultLeafValidityDays = 15;
+  String failure = {};
+  suite.require(generateApplicationTlsFactory(factory, failure, CryptoScheme::p256), "issued_credential_failure_generates_factory");
+  brain.tlsVaultFactoriesByApp.insert_or_assign(applicationID, factory);
+  suite.require(brain.upsertPrivateTlsVaultLifecycleState(factory, nowMs, &failure), "issued_credential_failure_seeds_lifecycle");
+
+  DeploymentPlan plan = makeDeploymentPlan(applicationID, 1);
+  plan.hasTlsIssuancePolicy = true;
+  plan.tlsIssuancePolicy.applicationID = applicationID;
+  plan.tlsIssuancePolicy.enablePerContainerLeafs = true;
+  plan.tlsIssuancePolicy.identityNames.push_back("inbound"_ctv);
+  Machine machine = {};
+  machine.neuron.machine = &machine;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 10;
+  machine.neuron.connected = true;
+  ContainerView container = {};
+  container.uuid = uint128_t(0xE7A1);
+  container.machine = &machine;
+  container.deploymentID = plan.config.deploymentID();
+  container.state = ContainerState::healthy;
+  ApplicationDeployment deployment = {};
+  deployment.plan = plan;
+  deployment.state = DeploymentState::running;
+  deployment.containers.insert(&container);
+  brain.deployments.insert_or_assign(plan.config.deploymentID(), &deployment);
+  brain.containers.insert_or_assign(container.uuid, &container);
+  uint64_t bundleGeneration = 0;
+  suite.require(brain.buildTlsBundleForContainer(plan, container, container.credentialBundle, bundleGeneration), "issued_credential_failure_builds_leaf");
+  container.hasCredentialBundle = true;
+
+  auto report = [&](uint64_t generation) {
+    ProdigyCredentialFailure value = {};
+    value.kind = ProdigyCredentialKind::tlsIdentity;
+    value.name.assign("inbound"_ctv);
+    value.generation = generation;
+    value.reason.assign("handshake refused"_ctv);
+    return brain.noteContainerCredentialFailure(&container, value);
+  };
+  auto& notices = brain.masterAuthorityRuntimeState.apiCredentialExpiryNotices;
+  auto lifecycle = [&]() -> PrivateTlsVaultLifecycleState& { return brain.masterAuthorityRuntimeState.privateTlsVaultLifecycles[0]; };
+  suite.expect(lifecycle().nextRenewAtMs > nowMs && report(5) && report(5) == false && brain.advanceApiCredentialExpiryNotices(nowMs) == 0 &&
+                   lifecycle().nextRenewAtMs == nowMs && notices.size() == 1 && notices[0].resolved,
+               "issued_credential_failure_makes_the_renewal_due_without_notifying");
+  lifecycle().nextRenewAtMs = nowMs + 1'000'000;
+  suite.expect(brain.advanceApiCredentialExpiryNotices(nowMs + 1) == 0 && lifecycle().nextRenewAtMs == nowMs + 1'000'000,
+               "issued_credential_failure_asks_for_one_renewal");
+  lifecycle().nextRenewAtMs = nowMs;
+  suite.expect(brain.advancePrivateTlsVaultLifecycles(nowMs, true) == 1 && brain.noteContainerCredentialRefreshAck(container.uuid) &&
+                   container.credentialBundle.tlsIdentities[0].generation == 6 && brain.advanceApiCredentialExpiryNotices(nowMs + 2) == 0,
+               "issued_credential_failure_renewal_delivers_a_new_leaf");
+  suite.expect(report(6) && brain.advanceApiCredentialExpiryNotices(nowMs + 3) == 1 && notices.back().generation == 6 &&
+                   notices.back().resolved == false && notices.back().name.equal("private-tls-vault"_ctv) &&
+                   textContains(notices.back().provider, "handshake refused") && lifecycle().nextRenewAtMs > nowMs + 3,
+               "issued_credential_failure_of_the_renewed_leaf_notifies_instead_of_renewing_again");
+
+  // The renewal itself fails: the record of it becomes a notice.
+  notices.clear();
+  suite.expect(brain.advanceApiCredentialExpiryNotices(nowMs + 4) == 0 && notices.size() == 1 && notices[0].resolved,
+               "issued_credential_failure_records_the_renewal_it_asked_for");
+  lifecycle().failureCount = 1;
+  suite.expect(brain.advanceApiCredentialExpiryNotices(nowMs + 5) == 1 && notices.size() == 1 && notices[0].resolved == false &&
+                   notices[0].acknowledged == false && brain.advanceApiCredentialExpiryNotices(nowMs + 6) == 0,
+               "issued_credential_failure_notifies_when_the_renewal_fails");
+  brain.deployments.clear();
+  brain.containers.clear();
 }
 
 static void testApiCredentialExpiryNotificationLifecycle(TestSuite& suite)
@@ -57764,6 +58305,9 @@ int main(void)
     testSpinApplicationCredentialPolicyAdmission(suite);
     testApiCredentialUpsertPreservesMaterializedRequirements(suite);
     testApiCredentialRotationKeepsPreviousGeneration(suite);
+    testApiCredentialReplacementWaitsForRefreshWindow(suite);
+    testApiCredentialFailureReports(suite);
+    testIssuedCredentialFailureForcesOneRenewal(suite);
     if (createdRing)
     {
       Ring::shutdownForExec();
@@ -57866,6 +58410,9 @@ int main(void)
   testCredentialBundleBuildAndApply(suite);
   testApiCredentialPolicyAvailability(suite);
   testApiCredentialExpiryNotificationLifecycle(suite);
+  testApiCredentialReplacementWaitsForRefreshWindow(suite);
+  testApiCredentialFailureReports(suite);
+  testIssuedCredentialFailureForcesOneRenewal(suite);
   testTlsResumptionRotationAckCoverage(suite);
   testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutBrainStream(suite);
   testBrainHandlerReplicationPaths(suite);
@@ -58220,6 +58767,7 @@ int main(void)
   testFailoverRestoresLastKnownHardwareWithoutPromotion(suite);
   testTopologyRestoreKeepsLastKnownHardwareProfile(suite);
   testNeuronReportsIncompleteHardwareInventoryWhenAsked(suite);
+  testNeuronRelaysContainerCredentialFailures(suite);
   testBrainRecordsHardwareInventoryFailureWithoutPromotion(suite);
   testTestClusterConfigOverridesCollectedHardwareCapacity(suite);
   testBrainIgnitionAssignsFragmentBeforeHealthyTransition(suite);

@@ -531,7 +531,12 @@ enum class NeuronTopic : uint16_t {
   // told the peer (prodigy/sdk/WIRE.md pairing frame). No reply.
   pairingActivationRefused = 91,
   // Recipient container UUID followed by one encoded ProdigyConditionalHandoff in either direction.
-  conditionalHandoff = 92
+  conditionalHandoff = 92,
+  // Brain -> Neuron, empty: this Brain accepts the topic back; sent only to a
+  // Neuron running the Brain's own bundle. Neuron -> Brain, only once asked on
+  // this connection: containerUUID(16) and the container's
+  // ProdigyCredentialFailure, sent again to every master.
+  containerCredentialFailing = 93
 };
 
 enum class ContainerTopic : uint16_t {

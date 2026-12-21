@@ -1780,6 +1780,26 @@ static bool deserializeCredentialFailurePayload(const uint8_t *input, uint64_t i
   return failure.valid();
 }
 
+// Neuron -> Brain: containerUUID(16) <the container's payload>
+static bool serializeCredentialFailureRelayPayload(String& output, uint128_t containerUUID, const ProdigyCredentialFailure& failure)
+{
+  output.clear();
+  String payload = {};
+  if (containerUUID == 0 || !serializeCredentialFailurePayload(payload, failure)) return false;
+  Writer writer(output);
+  writer.u128(containerUUID);
+  writer.raw(payload.data(), payload.size());
+  return true;
+}
+
+static bool deserializeCredentialFailureRelayPayload(const uint8_t *input, uint64_t inputSize, uint128_t& containerUUID,
+                                                     ProdigyCredentialFailure& failure)
+{
+  Reader reader(input, inputSize);
+  return reader.u128(containerUUID) && containerUUID != 0 &&
+         deserializeCredentialFailurePayload(input + sizeof(containerUUID), inputSize - sizeof(containerUUID), failure);
+}
+
 static bool serializeRecoveryProgressRelayPayload(String& output, uint128_t containerUUID,
                                                   const ProdigyRecoveryProgress& progress, int64_t lastAdvanceMs)
 {

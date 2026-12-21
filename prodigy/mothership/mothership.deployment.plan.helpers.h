@@ -301,6 +301,36 @@ static inline bool mothershipParseStringArray(
   return true;
 }
 
+// upsertCredentials[].refreshBeforeExpiryMs and .pushNow travel as reserved
+// metadata, so the request layout an older Brain reads does not change.
+static inline bool mothershipParseApiCredentialRefreshField(
+    ApiCredential& credential, const String& key, const simdjson::dom::element& value, String& failure)
+{
+  failure.clear();
+  if (key.equal("pushNow"_ctv))
+  {
+    bool pushNow = false;
+    if (value.type() != simdjson::dom::element_type::BOOL || value.get(pushNow) != simdjson::SUCCESS)
+    {
+      failure.assign("pushNow requires a bool"_ctv);
+      return false;
+    }
+    if (pushNow) credential.metadata.insert_or_assign(String(ProdigyApiCredentialPushNowKey), "true"_ctv);
+    return true;
+  }
+  int64_t leadMs = 0;
+  if (value.type() != simdjson::dom::element_type::INT64 || value.get(leadMs) != simdjson::SUCCESS ||
+      leadMs < ProdigyApiCredentialMinimumRefreshBeforeExpiryMs || leadMs > ProdigyApiCredentialMaximumRefreshBeforeExpiryMs)
+  {
+    failure.assign("refreshBeforeExpiryMs requires an integer from 60000 (one minute) to 31536000000 (365 days)"_ctv);
+    return false;
+  }
+  String text = {};
+  text.assignItoa(uint64_t(leadMs));
+  credential.metadata.insert_or_assign(String(ProdigyApiCredentialRefreshBeforeExpiryMsKey), std::move(text));
+  return true;
+}
+
 // apiCredentials names no application: its applicationID is always the ID
 // the plan's top-level "name" resolves to, which Mothership copies in after the
 // whole plan is parsed (mothershipDeriveDeploymentPlanApiCredentialsApplication).

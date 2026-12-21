@@ -1388,6 +1388,7 @@ public:
   const char *closeReason = nullptr;
   uint64_t connectionIncarnation = 0;
   bool apiCredentialExpiryNoticesSubscribed = false;
+  bool apiCredentialFailingNoticesAccepted = false;
   bytell_hash_set<uint64_t> queuedApiCredentialExpiryNoticeIDs;
 
   Mothership()
@@ -11713,7 +11714,8 @@ public:
     return notice.stableID == expected.stableID &&
            notice.applicationID == expected.applicationID &&
            notice.name.equals(expected.name) &&
-           notice.provider.equals(expected.provider) &&
+           // A failing notice's detail is updated in place.
+           (notice.severity == ApiCredentialExpirySeverity::failing || notice.provider.equals(expected.provider)) &&
            notice.generation == expected.generation &&
            notice.deadlineMs == expected.deadlineMs &&
            notice.severity == expected.severity;
@@ -11728,7 +11730,8 @@ public:
       ApiCredentialExpiryNotice& notice) const
   {
     if (brainConfig.clusterUUID == 0 || applicationID == 0 || credential.name.empty() ||
-        credential.provider.empty() || credential.generation == 0 || deadlineMs <= 0)
+        credential.provider.empty() || credential.generation == 0 ||
+        (deadlineMs <= 0 && severity != ApiCredentialExpirySeverity::failing))
     {
       return false;
     }
@@ -11768,6 +11771,7 @@ public:
   {
     if (stream == nullptr || streamIsActive(stream) == false || Ring::socketIsClosing(stream) ||
         stream->apiCredentialExpiryNoticesSubscribed == false ||
+        (notice.severity == ApiCredentialExpirySeverity::failing && stream->apiCredentialFailingNoticesAccepted == false) ||
         (includeAcknowledged == false && (notice.acknowledged || notice.resolved)) ||
         stream->queuedApiCredentialExpiryNoticeIDs.contains(notice.stableID))
     {
@@ -11843,9 +11847,335 @@ public:
     }
   }
 
+  // One credential generation some live deployment uses, and what its
+  // containers said about it.
+  struct CredentialFailureSubject
+  {
+    ProdigyCredentialKind kind = ProdigyCredentialKind::api;
+    uint16_t applicationID = 0;
+    // 0 when every deployment of the application shares the credential.
+    uint64_t deploymentID = 0;
+    // The notice's name, and the names containers know the credential by.
+    String noticeName;
+    Vector<String> names;
+    uint64_t generation = 0;
+    int64_t deadlineMs = 0;
+    uint32_t reported = 0;
+    uint32_t holding = 0;
+    Vector<uint64_t> triedGenerations;
+    String reason;
+    // The renewal owner of a kind Prodigy renews itself.
+    PrivateTlsVaultLifecycleState *vault = nullptr;
+    PublicTlsCertificateState *certificate = nullptr;
+    ApplicationDeployment *deployment = nullptr;
+    const Wormhole *wormhole = nullptr;
+  };
+
+  static bool containerReportedCredentialFailing(const ContainerView& container, ProdigyCredentialKind kind, const String& name, uint64_t generation)
+  {
+    for (const ProdigyCredentialFailure& failure : container.credentialFailures)
+    {
+      if (failure.kind == kind && failure.generation == generation && failure.name.equals(name))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool credentialBundleHoldsGeneration(const CredentialBundle& bundle, ProdigyCredentialKind kind, const String& name, uint64_t generation)
+  {
+    switch (kind)
+    {
+      case ProdigyCredentialKind::api:
+        for (const ApiCredential& credential : bundle.apiCredentials)
+          if (credential.generation == generation && credential.name.equals(name)) return true;
+        break;
+      case ProdigyCredentialKind::tlsIdentity:
+        return credentialBundleHasTlsIdentityGeneration(bundle, name, generation);
+      case ProdigyCredentialKind::tlsResumption:
+        for (const TlsResumptionSnapshot& snapshot : bundle.tlsResumptionSnapshots)
+          if (snapshot.generation == generation && snapshot.wormholeName.equals(name)) return true;
+        break;
+    }
+    return false;
+  }
+
+  static bool containerWasSentCredential(const ContainerView& container, ProdigyCredentialKind kind, const String& name, uint64_t generation)
+  {
+    return (container.hasCredentialBundle && credentialBundleHoldsGeneration(container.credentialBundle, kind, name, generation)) ||
+           (container.hasPendingCredentialBundle && credentialBundleHoldsGeneration(container.pendingCredentialBundle, kind, name, generation));
+  }
+
+  static bool containerReceivesCredentialRefreshes(const ContainerView *container)
+  {
+    return container != nullptr && (container->state == ContainerState::scheduled || container->state == ContainerState::healthy ||
+                                    container->state == ContainerState::crashedRestarting);
+  }
+
+  void collectCredentialFailureSubjects(Vector<CredentialFailureSubject>& subjects)
+  {
+    auto subjectFor = [&](ProdigyCredentialKind kind, uint16_t applicationID, uint64_t deploymentID, const String& noticeName, uint64_t generation, int64_t deadlineMs) -> CredentialFailureSubject * {
+      if (generation == 0)
+      {
+        return nullptr;
+      }
+      for (CredentialFailureSubject& subject : subjects)
+      {
+        if (subject.kind == kind && subject.applicationID == applicationID && subject.deploymentID == deploymentID &&
+            subject.noticeName.equals(noticeName))
+        {
+          return &subject;
+        }
+      }
+      CredentialFailureSubject& subject = subjects.emplace_back();
+      subject.kind = kind;
+      subject.applicationID = applicationID;
+      subject.deploymentID = deploymentID;
+      subject.noticeName.assign(noticeName);
+      subject.generation = generation;
+      subject.deadlineMs = std::max<int64_t>(deadlineMs, 0);
+      return &subject;
+    };
+    auto addName = [](CredentialFailureSubject *subject, const String& name) {
+      if (subject != nullptr && containsCredentialName(subject->names, name) == false) subject->names.push_back(name);
+    };
+
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      if (deployment == nullptr || deployment->lifecycleIsUnmaterialized() ||
+          deployment->state == DeploymentState::failed || deployment->state == DeploymentState::decommissioning)
+      {
+        continue;
+      }
+      const DeploymentPlan& plan = deployment->plan;
+      if (auto setIt = apiCredentialSetsByApp.find(plan.apiCredentialPolicy.applicationID);
+          plan.hasApiCredentialPolicy && setIt != apiCredentialSetsByApp.end())
+      {
+        for (const String& name : plan.apiCredentialPolicy.requiredCredentialNames)
+        {
+          if (const ApiCredential *credential = findApiCredential(setIt->second, name); credential != nullptr)
+          {
+            addName(subjectFor(ProdigyCredentialKind::api, plan.config.applicationID, 0, name, credential->generation,
+                               apiCredentialEffectiveDeadlineMs(*credential)), name);
+          }
+        }
+      }
+      if (auto factoryIt = tlsVaultFactoriesByApp.find(plan.tlsIssuancePolicy.applicationID);
+          plan.hasTlsIssuancePolicy && plan.tlsIssuancePolicy.enablePerContainerLeafs && factoryIt != tlsVaultFactoriesByApp.end())
+      {
+        PrivateTlsVaultLifecycleState *vault = nullptr;
+        for (PrivateTlsVaultLifecycleState& lifecycle : masterAuthorityRuntimeState.privateTlsVaultLifecycles)
+          if (lifecycle.applicationID == factoryIt->first) vault = &lifecycle;
+        CredentialFailureSubject *subject = subjectFor(ProdigyCredentialKind::tlsIdentity, plan.config.applicationID, 0, "private-tls-vault"_ctv,
+                                                       factoryIt->second.factoryGeneration, vault != nullptr ? vault->leafNotAfterMs : 0);
+        if (subject != nullptr) subject->vault = vault;
+        for (const String& name : plan.tlsIssuancePolicy.identityNames) addName(subject, name);
+      }
+      for (PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
+      {
+        if (certificate.releasePending || publicTlsCertificateMatchesDeployment(plan, certificate) == false) continue;
+        String name = {};
+        name.snprintf<"public-tls:{itoa}:{}:{}"_ctv>(deploymentID, certificate.spec.wormholeName, certificate.spec.identityName);
+        CredentialFailureSubject *subject = subjectFor(ProdigyCredentialKind::tlsIdentity, plan.config.applicationID, deploymentID, name,
+                                                       certificate.identity.generation, certificate.identity.notAfterMs);
+        if (subject != nullptr) subject->certificate = &certificate;
+        addName(subject, certificate.identity.name);
+      }
+      for (const Wormhole& wormhole : plan.wormholes)
+      {
+        const TlsResumptionSnapshot *snapshot = wormhole.hasTlsResumptionConfig ? tlsResumptionSnapshotForWormhole(deploymentID, wormhole.name) : nullptr;
+        if (snapshot == nullptr) continue;
+        String name = {};
+        name.snprintf<"tls-resumption:{itoa}:{}"_ctv>(deploymentID, wormhole.name);
+        CredentialFailureSubject *subject = subjectFor(ProdigyCredentialKind::tlsResumption, plan.config.applicationID, deploymentID, name,
+                                                       snapshot->generation, 0);
+        if (subject != nullptr)
+        {
+          subject->deployment = deployment;
+          subject->wormhole = &wormhole;
+        }
+        addName(subject, wormhole.name);
+      }
+    }
+
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      if (deployment == nullptr) continue;
+      for (const ContainerView *container : deployment->containers)
+      {
+        if (containerReceivesCredentialRefreshes(container) == false) continue;
+        for (CredentialFailureSubject& subject : subjects)
+        {
+          if (subject.applicationID != deployment->plan.config.applicationID ||
+              (subject.deploymentID != 0 && subject.deploymentID != deploymentID)) continue;
+          bool reported = false;
+          bool holds = false;
+          for (const String& name : subject.names)
+          {
+            holds |= containerWasSentCredential(*container, subject.kind, name, subject.generation);
+            for (const ProdigyCredentialFailure& failure : container->credentialFailures)
+            {
+              if (failure.kind != subject.kind || failure.name.equals(name) == false) continue;
+              if (failure.generation == subject.generation)
+              {
+                reported = true;
+                if (subject.reason.empty()) subject.reason.assign(failure.reason);
+              }
+              if (std::find(subject.triedGenerations.begin(), subject.triedGenerations.end(), failure.generation) == subject.triedGenerations.end())
+                subject.triedGenerations.push_back(failure.generation);
+            }
+          }
+          subject.reported += reported ? 1 : 0;
+          // A container that went back to an older generation tried this one.
+          subject.holding += holds || reported ? 1 : 0;
+        }
+      }
+    }
+  }
+
+  static void describeCredentialFailure(const CredentialFailureSubject& subject, String& detail)
+  {
+    Vector<uint64_t> tried = subject.triedGenerations;
+    std::sort(tried.begin(), tried.end(), std::greater<uint64_t>());
+    String generations = {};
+    for (uint32_t index = 0; index < tried.size() && index < 8; ++index)
+    {
+      if (index > 0) generations.append(","_ctv);
+      String text = {};
+      text.assignItoa(tried[index]);
+      generations.append(text);
+    }
+    detail.snprintf<"{} credential; generations tried {}; failing in {itoa} of {itoa} containers; reason: {}"_ctv>(
+        String(prodigyCredentialKindName(subject.kind)), generations, subject.reported, subject.holding,
+        subject.reason.size() > 0 ? subject.reason : String("none given"_ctv));
+  }
+
+  // One forced renewal of a credential Prodigy renews itself per this period:
+  // a report about what that renewal issued goes to the administrator.
+  constexpr static int64_t credentialFailureRenewalPeriodMs = 72LL * 60 * 60 * 1000;
+  constexpr static int64_t credentialFailureRenewalGraceMs = 30LL * 60 * 1000;
+
+  // Raises, updates and resolves the notices of severity failing. A notice
+  // stays until its generation is replaced or no deployment uses it, so a new
+  // master that has heard no report yet does not withdraw it. For a kind
+  // Prodigy renews itself, the first report asks its owner for a renewal and
+  // leaves a resolved notice as the durable record of it.
+  bool applyCredentialFailureNotices(int64_t nowMs, Vector<ApiCredentialExpiryNotice>& raised, Vector<CredentialFailureSubject>& resumptionRenewals)
+  {
+    Vector<ApiCredentialExpiryNotice>& notices = masterAuthorityRuntimeState.apiCredentialExpiryNotices;
+    const bool anyReported = std::any_of(containers.begin(), containers.end(), [](const auto& entry) {
+      return entry.second != nullptr && entry.second->credentialFailures.empty() == false;
+    });
+    const bool anyOpen = std::any_of(notices.begin(), notices.end(), [](const ApiCredentialExpiryNotice& notice) {
+      return notice.severity == ApiCredentialExpirySeverity::failing && notice.resolved == false;
+    });
+    if (anyReported == false && anyOpen == false)
+    {
+      return false;
+    }
+
+    Vector<CredentialFailureSubject> subjects = {};
+    collectCredentialFailureSubjects(subjects);
+    bool changed = false;
+    for (ApiCredentialExpiryNotice& notice : notices)
+    {
+      if (notice.severity != ApiCredentialExpirySeverity::failing || notice.resolved) continue;
+      const bool current = std::any_of(subjects.begin(), subjects.end(), [&](const CredentialFailureSubject& subject) {
+        return subject.applicationID == notice.applicationID && subject.generation == notice.generation && subject.noticeName.equals(notice.name);
+      });
+      if (current == false)
+      {
+        notice.resolved = true;
+        changed = true;
+      }
+    }
+
+    for (CredentialFailureSubject& subject : subjects)
+    {
+      if (subject.reported == 0) continue;
+      ApiCredentialExpiryNotice *existing = nullptr;
+      const ApiCredentialExpiryNotice *renewal = nullptr;
+      for (ApiCredentialExpiryNotice& notice : notices)
+      {
+        if (notice.severity != ApiCredentialExpirySeverity::failing || notice.applicationID != subject.applicationID ||
+            notice.name.equals(subject.noticeName) == false) continue;
+        if (notice.generation == subject.generation) existing = &notice;
+        if (nowMs - notice.createdAtMs < credentialFailureRenewalPeriodMs) renewal = &notice;
+      }
+
+      String detail = {};
+      describeCredentialFailure(subject, detail);
+      const bool renews = subject.vault != nullptr || subject.certificate != nullptr || subject.wormhole != nullptr;
+      const bool renew = renews && existing == nullptr && renewal == nullptr;
+      if (existing != nullptr)
+      {
+        bool open = existing->resolved == false;
+        if (open == false)
+        {
+          const uint32_t failures = subject.vault != nullptr ? subject.vault->failureCount :
+                                    subject.certificate != nullptr ? subject.certificate->failureCount : 0;
+          open = renews == false || failures > 0 || nowMs - existing->createdAtMs >= credentialFailureRenewalGraceMs;
+          if (open == false) continue; // The renewal it asked for is still due.
+          existing->resolved = false;
+          existing->acknowledged = false;
+          existing->provider = detail;
+          raised.push_back(*existing);
+          changed = true;
+        }
+        else if (existing->provider.equals(detail) == false)
+        {
+          existing->provider = detail;
+          changed = true;
+        }
+        continue;
+      }
+
+      ApiCredential identity = {};
+      identity.name.assign(subject.noticeName);
+      identity.provider.assign(String(prodigyCredentialKindName(subject.kind)));
+      identity.generation = subject.generation;
+      ApiCredentialExpiryNotice notice = {};
+      if (buildApiCredentialExpiryNotice(subject.applicationID, identity, subject.deadlineMs, nowMs, ApiCredentialExpirySeverity::failing, notice) == false) continue;
+      notice.provider = detail;
+      // One record per credential is enough once it is replaced.
+      for (uint32_t index = 0; index < notices.size();)
+      {
+        const ApiCredentialExpiryNotice& older = notices[index];
+        if (older.severity == ApiCredentialExpirySeverity::failing && older.resolved && older.applicationID == notice.applicationID && older.name.equals(notice.name))
+          notices.erase(notices.begin() + index);
+        else
+          index += 1;
+      }
+      if (renew)
+      {
+        notice.provider.append("; renewing it"_ctv);
+        notice.resolved = true;
+        notice.acknowledged = true;
+        if (subject.vault != nullptr) subject.vault->nextRenewAtMs = nowMs;
+        if (subject.certificate != nullptr) subject.certificate->nextRenewAtMs = nowMs;
+        if (subject.wormhole != nullptr) resumptionRenewals.push_back(subject);
+      }
+      else
+      {
+        raised.push_back(notice);
+      }
+      notices.push_back(std::move(notice));
+      changed = true;
+    }
+    return changed;
+  }
+
+  // Warn this long before a deadline: a week, or two days before containers
+  // still holding the credential would start receiving its replacement.
+  static int64_t apiCredentialExpiryWarningLeadMs(const ApiCredential& credential)
+  {
+    constexpr int64_t dayMs = 24LL * 60 * 60 * 1000;
+    return std::max<int64_t>(7 * dayMs, prodigyApiCredentialRefreshBeforeExpiryMs(credential) + 2 * dayMs);
+  }
+
   uint32_t advanceApiCredentialExpiryNotices(int64_t nowMs)
   {
-    constexpr int64_t warningLeadMs = 7LL * 24 * 60 * 60 * 1000;
     if (weAreMaster == false || brainConfig.clusterUUID == 0)
     {
       return 0;
@@ -11883,7 +12213,7 @@ public:
         }
 
         const int64_t deadlineMs = apiCredentialEffectiveDeadlineMs(*credential);
-        if (deadlineMs == 0 || deadlineMs > nowMs + warningLeadMs)
+        if (deadlineMs == 0 || deadlineMs > nowMs + apiCredentialExpiryWarningLeadMs(*credential))
         {
           continue;
         }
@@ -11906,9 +12236,14 @@ public:
     const bool previousDurable = masterAuthorityRuntimeStateDurable;
     const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
     Vector<ApiCredentialExpiryNotice> newlyCreated = {};
-    bool changed = false;
+    Vector<CredentialFailureSubject> resumptionRenewals = {};
+    bool changed = applyCredentialFailureNotices(nowMs, newlyCreated, resumptionRenewals);
     for (ApiCredentialExpiryNotice& existing : masterAuthorityRuntimeState.apiCredentialExpiryNotices)
     {
+      if (existing.severity == ApiCredentialExpirySeverity::failing)
+      {
+        continue;
+      }
       bool stillRequired = false;
       for (const ApiCredentialExpiryNotice& candidate : desired)
       {
@@ -11967,6 +12302,10 @@ public:
       broadcastApiCredentialExpiryNotices(newlyCreated);
       *count = uint32_t(newlyCreated.size());
     });
+    for (const CredentialFailureSubject& subject : resumptionRenewals)
+    {
+      (void)beginTlsResumptionAcceptOnlyRollout(subject.deployment->plan, *subject.wormhole, nowMs);
+    }
     return *count;
   }
 
@@ -18920,7 +19259,7 @@ public:
       {
         if (failure)
         {
-          failure->assign("required api credential set is not registered"_ctv);
+          failure->snprintf<"required api credential '{}' is not registered (the application has no credential set)"_ctv>(policy.requiredCredentialNames[0]);
         }
         return false;
       }
@@ -18962,7 +19301,7 @@ public:
       {
         if (failure)
         {
-          failure->snprintf<"required api credential '{}' is unavailable for container delivery"_ctv>(requiredName);
+          failure->snprintf<"required api credential '{}' {}"_ctv>(requiredName, credential == nullptr ? String("is not registered"_ctv) : String("is unavailable for container delivery (expired, not yet active or not deliverable)"_ctv));
         }
         return false;
       }
@@ -18997,6 +19336,358 @@ public:
       }
     }
     return true;
+  }
+
+  // Whether some container of the application reported this generation.
+  bool apiCredentialReportedFailing(uint16_t applicationID, const String& name, uint64_t generation) const
+  {
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      (void)deploymentID;
+      if (deployment == nullptr || deployment->plan.config.applicationID != applicationID) continue;
+      for (const ContainerView *container : deployment->containers)
+      {
+        if (container != nullptr && containerReportedCredentialFailing(*container, ProdigyCredentialKind::api, name, generation)) return true;
+      }
+    }
+    return false;
+  }
+
+  static bool apiCredentialsIdentical(const ApiCredential& lhs, const ApiCredential& rhs)
+  {
+    if (lhs.name.equals(rhs.name) == false || lhs.provider.equals(rhs.provider) == false || lhs.generation != rhs.generation ||
+        lhs.expiresAtMs != rhs.expiresAtMs || lhs.activeFromMs != rhs.activeFromMs || lhs.sunsetAtMs != rhs.sunsetAtMs ||
+        lhs.material.equals(rhs.material) == false || lhs.metadata.size() != rhs.metadata.size())
+    {
+      return false;
+    }
+    for (const auto& [key, value] : lhs.metadata)
+    {
+      auto it = rhs.metadata.find(key);
+      if (it == rhs.metadata.end() || it->second.equals(value) == false) return false;
+    }
+    return true;
+  }
+
+  static bool apiCredentialUsable(const ApiCredential& credential, int64_t nowMs)
+  {
+    return credential.provider.empty() == false && credential.material.empty() == false &&
+           (credential.activeFromMs <= 0 || nowMs >= credential.activeFromMs) &&
+           (credential.expiresAtMs <= 0 || nowMs < credential.expiresAtMs) &&
+           (credential.sunsetAtMs <= 0 || nowMs < credential.sunsetAtMs);
+  }
+
+  // Whether a container holding `held` receives `current` now rather than
+  // when held's refresh window opens. Copies that verify each other's
+  // signatures must not diverge, so a credential whose previous generation is
+  // kept never waits; nor does one with no deadline, whose window would never
+  // open.
+  bool apiCredentialReplacementDue(uint16_t applicationID, const ApiCredential& held, const ApiCredential& current, bool shared, int64_t nowMs) const
+  {
+    const int64_t deadlineMs = apiCredentialEffectiveDeadlineMs(held);
+    if (shared || deadlineMs <= 0 || held.material.equals(current.material) ||
+        nowMs >= deadlineMs - prodigyApiCredentialRefreshBeforeExpiryMs(held))
+    {
+      return true;
+    }
+    const uint64_t pushBelow = uint64_t(prodigyApiCredentialMetadataDecimal(current, ProdigyApiCredentialPushBelowGenerationKey));
+    return (pushBelow > 0 && (held.generation < pushBelow || current.generation == pushBelow)) ||
+           apiCredentialReportedFailing(applicationID, held.name, held.generation);
+  }
+
+  // What the container holds, counting a delivery still waiting for its
+  // acknowledgement; nullptr when it holds nothing known.
+  static const CredentialBundle *containerHeldCredentialBundle(const ContainerView& container, int64_t nowMs)
+  {
+    if (container.hasPendingCredentialBundle &&
+        (container.pendingCredentialBundleSinceMs <= 0 || nowMs - container.pendingCredentialBundleSinceMs < credentialDeltaAckTimeoutMs))
+    {
+      return &container.pendingCredentialBundle;
+    }
+    return container.hasCredentialBundle ? &container.credentialBundle : nullptr;
+  }
+
+  // The API credentials `container` should hold now: for each required name
+  // the registered credential once its replacement is due, else the one it
+  // already holds, plus the kept previous generation. appendRequiredApiCredentials
+  // stays the launch view: a new container always starts with the registered
+  // ones. A container that reported the registered generation failing goes
+  // back to the replaced one while that is usable and not reported by it too,
+  // unless copies share the credential.
+  void appendExpectedApiCredentials(const DeploymentPlan& plan, const ContainerView& container, const ApplicationApiCredentialSet& set, int64_t nowMs, Vector<ApiCredential>& expected) const
+  {
+    const CredentialBundle *bundle = containerHeldCredentialBundle(container, nowMs);
+    const uint16_t applicationID = plan.config.applicationID;
+    for (const String& name : plan.apiCredentialPolicy.requiredCredentialNames)
+    {
+      if (prodigyApiCredentialNameIsPreviousGeneration(name)) continue; // With its credential below.
+      const ApiCredential *current = findApiCredential(set, name);
+      if (current == nullptr || apiCredentialMayReachContainer(plan, *current) == false) continue;
+      const ApiCredential *held = nullptr;
+      if (bundle != nullptr)
+      {
+        for (const ApiCredential& credential : bundle->apiCredentials)
+        {
+          if (credential.name.equals(name)) held = &credential;
+        }
+      }
+
+      const bool shared = applicationKeepsPreviousApiCredentialGeneration(applicationID, name);
+      const ApiCredential *previous = findApiCredential(set, prodigyPreviousApiCredentialName(name));
+      const bool previousDeliverable = previous != nullptr && previousApiCredentialDeliverable(plan, *previous, nowMs);
+      if (shared == false && containerReportedCredentialFailing(container, ProdigyCredentialKind::api, name, current->generation))
+      {
+        if (previousDeliverable && containerReportedCredentialFailing(container, ProdigyCredentialKind::api, name, previous->generation) == false)
+        {
+          ApiCredential fallback = *previous;
+          fallback.name = name;
+          fallback.metadata.erase(String(ProdigyApiCredentialRetiredAtMsKey));
+          expected.push_back(std::move(fallback));
+        }
+        else
+        {
+          expected.push_back(held != nullptr ? *held : *current); // Nothing left to try.
+        }
+      }
+      else if (held != nullptr && held->generation != current->generation &&
+               (apiCredentialUsable(*current, nowMs) == false ||
+                apiCredentialReplacementDue(applicationID, *held, *current, shared, nowMs) == false))
+      {
+        expected.push_back(*held);
+      }
+      else
+      {
+        expected.push_back(*current);
+      }
+      if (previousDeliverable && prodigyApiCredentialPolicyKeepsPreviousGeneration(plan.apiCredentialPolicy, name))
+      {
+        expected.push_back(*previous);
+      }
+    }
+  }
+
+  // The difference between what `container` should hold now and what it holds.
+  void collectApiCredentialChanges(const DeploymentPlan& plan, const ContainerView& container, const ApplicationApiCredentialSet& set, int64_t nowMs, CredentialDelta& delta) const
+  {
+    if (plan.hasApiCredentialPolicy == false || plan.apiCredentialPolicy.refreshPushEnabled == false) return;
+    const CredentialBundle *held = containerHeldCredentialBundle(container, nowMs);
+    Vector<ApiCredential> expected = {};
+    appendExpectedApiCredentials(plan, container, set, nowMs, expected);
+    for (const ApiCredential& credential : expected)
+    {
+      if (held == nullptr || std::none_of(held->apiCredentials.begin(), held->apiCredentials.end(), [&](const ApiCredential& other) {
+            return apiCredentialsIdentical(other, credential);
+          }))
+      {
+        delta.updatedApi.push_back(credential);
+      }
+    }
+    if (held != nullptr)
+    {
+      for (const ApiCredential& credential : held->apiCredentials)
+      {
+        if (std::none_of(expected.begin(), expected.end(), [&](const ApiCredential& other) { return other.name.equals(credential.name); }))
+        {
+          delta.removedApiNames.push_back(credential.name);
+        }
+      }
+    }
+    delta.bundleGeneration = std::max(delta.bundleGeneration, set.setGeneration);
+  }
+
+  bool pushApiCredentialChangesToContainer(const DeploymentPlan& plan, ContainerView *container, const ApplicationApiCredentialSet& set, const Vector<String>& removedNames, const String& reason)
+  {
+    if (containerReceivesCredentialRefreshes(container) == false || plan.hasApiCredentialPolicy == false ||
+        plan.apiCredentialPolicy.refreshPushEnabled == false)
+    {
+      return false;
+    }
+    CredentialDelta delta = {};
+    collectApiCredentialChanges(plan, *container, set, Time::now<TimeResolution::ms>(), delta);
+    // Withdraw a removed credential even from a container whose holdings this
+    // Brain has not learned.
+    for (const String& name : removedNames)
+    {
+      if (containsCredentialName(plan.apiCredentialPolicy.requiredCredentialNames, name) && containsCredentialName(delta.removedApiNames, name) == false)
+      {
+        delta.removedApiNames.push_back(name);
+      }
+    }
+    if (delta.updatedApi.empty() && delta.removedApiNames.empty())
+    {
+      return false;
+    }
+    delta.reason.assign(reason);
+    return pushCredentialDeltaToContainer(container, std::move(delta));
+  }
+
+  // NeuronTopic::containerCredentialFailing. The container is untrusted: it
+  // may report only a credential it was delivered (or, after a change of
+  // master, one the Brain would deliver), each generation once.
+  bool noteContainerCredentialFailure(ContainerView *container, ProdigyCredentialFailure& failure)
+  {
+    auto deploymentIt = deployments.find(container->deploymentID);
+    if (weAreMaster == false || deploymentIt == deployments.end() || deploymentIt->second == nullptr ||
+        containerReportedCredentialFailing(*container, failure.kind, failure.name, failure.generation))
+    {
+      return false;
+    }
+    const DeploymentPlan& plan = deploymentIt->second->plan;
+    auto setIt = plan.hasApiCredentialPolicy ? apiCredentialSetsByApp.find(plan.apiCredentialPolicy.applicationID) : apiCredentialSetsByApp.end();
+    const ApiCredential *registered = nullptr;
+    bool known = containerWasSentCredential(*container, failure.kind, failure.name, failure.generation);
+    if (failure.kind == ProdigyCredentialKind::api && setIt != apiCredentialSetsByApp.end() &&
+        containsCredentialName(plan.apiCredentialPolicy.requiredCredentialNames, failure.name))
+    {
+      registered = findApiCredential(setIt->second, failure.name);
+      const ApiCredential *previous = findApiCredential(setIt->second, prodigyPreviousApiCredentialName(failure.name));
+      known |= (registered != nullptr && registered->generation == failure.generation) || (previous != nullptr && previous->generation == failure.generation);
+    }
+    if (known == false)
+    {
+      return false;
+    }
+
+    // The reason reaches logs and, quoted, the administrator: printable, and
+    // never the material itself.
+    for (uint64_t index = 0; index < failure.reason.size(); ++index)
+    {
+      if (failure.reason[index] < 0x20 || failure.reason[index] > 0x7e || failure.reason[index] == '"') failure.reason[index] = '?';
+    }
+    auto quotes = [&](const CredentialBundle& bundle) {
+      return std::any_of(bundle.apiCredentials.begin(), bundle.apiCredentials.end(), [&](const ApiCredential& credential) {
+        return credential.material.size() > 0 && memmem(failure.reason.data(), failure.reason.size(), credential.material.data(), credential.material.size()) != nullptr;
+      });
+    };
+    if (quotes(container->credentialBundle) || quotes(container->pendingCredentialBundle))
+    {
+      failure.reason.assign("withheld: it quoted credential material"_ctv);
+    }
+    if (container->credentialFailures.size() >= ProdigyCredentialFailure::maxPerContainer)
+    {
+      container->credentialFailures.erase(container->credentialFailures.begin());
+    }
+    container->credentialFailures.push_back(failure);
+    basics_log("container reported a failing credential deploymentID=%llu kind=%s name=%.*s generation=%llu\n",
+               (unsigned long long)container->deploymentID, prodigyCredentialKindName(failure.kind),
+               int(failure.name.size()), reinterpret_cast<const char *>(failure.name.data()), (unsigned long long)failure.generation);
+
+    if (failure.kind == ProdigyCredentialKind::api && setIt != apiCredentialSetsByApp.end() &&
+        pendingApiCredentialApplications.contains(plan.config.applicationID) == false)
+    {
+      // Something newer is registered: every copy still on the failing
+      // generation takes it. Otherwise only this container may change.
+      const bool replaced = registered != nullptr && registered->generation != failure.generation;
+      const Vector<String> removed = {};
+      for (const auto& [deploymentID, deployment] : deployments)
+      {
+        (void)deploymentID;
+        if (deployment == nullptr || deployment->plan.config.applicationID != plan.config.applicationID) continue;
+        for (ContainerView *copy : deployment->containers)
+        {
+          if (copy == container || (replaced && copy != nullptr && containerWasSentCredential(*copy, failure.kind, failure.name, failure.generation)))
+          {
+            (void)pushApiCredentialChangesToContainer(deployment->plan, copy, setIt->second, removed, "api-credential-failing"_ctv);
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  // An explicit generation may repeat the replaced one. New material under it
+  // starts without the reports and the notice about the old.
+  void forgetReusedApiCredentialGenerationFailures(const ApplicationApiCredentialSet& previousSet, const ApplicationApiCredentialSet& set, const String& name)
+  {
+    const ApiCredential *old = findApiCredential(previousSet, name);
+    const ApiCredential *current = findApiCredential(set, name);
+    if (old == nullptr || current == nullptr || old->generation != current->generation || old->material.equals(current->material)) return;
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      (void)deploymentID;
+      if (deployment == nullptr || deployment->plan.config.applicationID != set.applicationID) continue;
+      for (ContainerView *container : deployment->containers)
+      {
+        if (container == nullptr) continue;
+        std::erase_if(container->credentialFailures, [&](const ProdigyCredentialFailure& failure) {
+          return failure.kind == ProdigyCredentialKind::api && failure.generation == current->generation && failure.name.equals(name);
+        });
+      }
+    }
+    for (ApiCredentialExpiryNotice& notice : masterAuthorityRuntimeState.apiCredentialExpiryNotices)
+    {
+      if (notice.severity == ApiCredentialExpirySeverity::failing && notice.resolved == false && notice.applicationID == set.applicationID &&
+          notice.generation == current->generation && notice.name.equals(name))
+      {
+        notice.resolved = true;
+        noteMasterAuthorityRuntimeStateChanged();
+      }
+    }
+  }
+
+  // Validates the reserved metadata of one credential of an upsert request
+  // and turns a request-only pushNow into the generation it applies below.
+  // `existing` is the credential it replaces, if any.
+  static bool applyUpsertedApiCredentialRefreshOptions(ApiCredential& credential, const ApiCredential *existing, bool& pushNow, String& failure)
+  {
+    pushNow = false;
+    for (const auto& [key, value] : credential.metadata)
+    {
+      if (prodigyApiCredentialMetadataKeyIsReserved(key) == false) continue;
+      if (key.equal(ProdigyApiCredentialPushNowKey) && value.equal("true"_ctv))
+      {
+        pushNow = true;
+        continue;
+      }
+      if (key.equal(ProdigyApiCredentialRefreshBeforeExpiryMsKey))
+      {
+        const int64_t leadMs = prodigyApiCredentialMetadataDecimal(credential, ProdigyApiCredentialRefreshBeforeExpiryMsKey);
+        if (leadMs < ProdigyApiCredentialMinimumRefreshBeforeExpiryMs || leadMs > ProdigyApiCredentialMaximumRefreshBeforeExpiryMs)
+        {
+          failure.snprintf<"credential '{}' refreshBeforeExpiryMs must be from one minute to 365 days"_ctv>(credential.name);
+          return false;
+        }
+        if (apiCredentialEffectiveDeadlineMs(credential) <= 0)
+        {
+          failure.snprintf<"credential '{}' refreshBeforeExpiryMs requires expiresAtMs or sunsetAtMs"_ctv>(credential.name);
+          return false;
+        }
+        continue;
+      }
+      failure.snprintf<"credential '{}' sets reserved metadata; keys beginning 'prodigy.' belong to Prodigy"_ctv>(credential.name);
+      return false;
+    }
+    credential.metadata.erase(String(ProdigyApiCredentialPushNowKey));
+    uint64_t pushBelow = existing == nullptr ? 0 : uint64_t(prodigyApiCredentialMetadataDecimal(*existing, ProdigyApiCredentialPushBelowGenerationKey));
+    if (pushNow)
+    {
+      pushBelow = std::max(pushBelow, credential.generation);
+    }
+    if (pushBelow > 0)
+    {
+      String text = {};
+      text.assignItoa(pushBelow);
+      credential.metadata.insert_or_assign(String(ProdigyApiCredentialPushBelowGenerationKey), std::move(text));
+    }
+    return true;
+  }
+
+  // Names the registered credentials of `plan` that every container holding
+  // them reported failing; empty when there are none. A deployment may still
+  // proceed: its containers could be reaching a broken provider.
+  void appendFailingApiCredentialWarning(const DeploymentPlan& plan, String& warning)
+  {
+    if (plan.hasApiCredentialPolicy == false) return;
+    Vector<CredentialFailureSubject> subjects = {};
+    collectCredentialFailureSubjects(subjects);
+    for (const CredentialFailureSubject& subject : subjects)
+    {
+      if (subject.kind != ProdigyCredentialKind::api || subject.applicationID != plan.config.applicationID || subject.reported == 0 ||
+          subject.reported < subject.holding || containsCredentialName(plan.apiCredentialPolicy.requiredCredentialNames, subject.noticeName) == false) continue;
+      if (warning.size() > 0) warning.append("; "_ctv);
+      warning.snprintf_add<"warning: api credential '{}' generation {itoa} was reported failing by every container holding it ({itoa})"_ctv>(
+          subject.noticeName, subject.generation, subject.reported);
+    }
   }
 
   bool deploymentApiCredentialsAvailableForLaunch(const DeploymentPlan& deploymentPlan, String *failure = nullptr) const override
@@ -21061,95 +21752,10 @@ public:
         continue;
       }
 
-      const DeploymentApiCredentialPolicy& policy = deployment->plan.apiCredentialPolicy;
-      if (policy.refreshPushEnabled == false)
-      {
-        continue;
-      }
-
-      CredentialDelta delta;
-      delta.bundleGeneration = set.setGeneration;
-      if (reason.size() > 0)
-      {
-        delta.reason.assign(reason);
-      }
-      else
-      {
-        delta.reason.assign("api-credential-set-upsert"_ctv);
-      }
-
-      for (const String& requiredName : policy.requiredCredentialNames)
-      {
-        if (prodigyApiCredentialNameIsPreviousGeneration(requiredName))
-        {
-          continue; // Sent with its credential below.
-        }
-        if (containsCredentialName(updatedNames, requiredName))
-        {
-          if (const ApiCredential *credential = findApiCredential(set, requiredName); credential != nullptr)
-          {
-            if (apiCredentialMayReachContainer(deployment->plan, *credential))
-            {
-              delta.updatedApi.push_back(*credential);
-            }
-            else if (containsCredentialName(delta.removedApiNames, requiredName) == false)
-            {
-              delta.removedApiNames.push_back(requiredName);
-            }
-          }
-        }
-
-        if (containsCredentialName(removedNames, requiredName) && containsCredentialName(delta.removedApiNames, requiredName) == false)
-        {
-          delta.removedApiNames.push_back(requiredName);
-        }
-
-        // Any change to a credential, or to its previous generation, sends
-        // the previous generation's state with it, so a copy holds the same
-        // pair as one launched now.
-        if (prodigyApiCredentialPolicyKeepsPreviousGeneration(policy, requiredName))
-        {
-          String previousName = prodigyPreviousApiCredentialName(requiredName);
-          if (containsCredentialName(updatedNames, requiredName) || containsCredentialName(removedNames, requiredName) ||
-              containsCredentialName(updatedNames, previousName) || containsCredentialName(removedNames, previousName))
-          {
-            const ApiCredential *previous = findApiCredential(set, previousName);
-            if (previous != nullptr && previousApiCredentialDeliverable(deployment->plan, *previous, Time::now<TimeResolution::ms>()))
-            {
-              delta.updatedApi.push_back(*previous);
-            }
-            else
-            {
-              delta.removedApiNames.push_back(previousName);
-            }
-          }
-        }
-      }
-
-      if (delta.updatedApi.size() == 0 && delta.removedApiNames.size() == 0)
-      {
-        continue;
-      }
-
+      const String pushReason = reason.size() > 0 ? reason : String("api-credential-set-upsert"_ctv);
       for (ContainerView *container : deployment->containers)
       {
-        if (container == nullptr)
-        {
-          continue;
-        }
-
-        switch (container->state)
-        {
-          case ContainerState::scheduled:
-          case ContainerState::healthy:
-          case ContainerState::crashedRestarting:
-            {
-              (void)pushCredentialDeltaToContainer(container, delta);
-              break;
-            }
-          default:
-            break;
-        }
+        (void)pushApiCredentialChangesToContainer(deployment->plan, container, set, removedNames, pushReason);
       }
     }
   }
@@ -22001,8 +22607,7 @@ public:
           if (current)
           {
             bindSpinApplicationMothership(deployment, pending->stream);
-            Message::construct(pending->stream->wBuffer, MothershipTopic::spinApplication,
-                               uint8_t(SpinApplicationResponseCode::okay));
+            queueSpinApplicationAccepted(pending->stream, deployment->plan);
             reportInheritedResources(deployment);
             (void)flushActiveMothershipSendBuffer(pending->stream, "deployment-committed");
           }
@@ -50884,6 +51489,17 @@ public:
     deployment->inheritedResourceNote.clear();
   }
 
+  // The okay frame, with a warning text when there is one.
+  void queueSpinApplicationAccepted(Mothership *stream, const DeploymentPlan& plan)
+  {
+    String warning = {};
+    appendFailingApiCredentialWarning(plan, warning);
+    if (warning.size() > 0)
+      Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay), warning);
+    else
+      Message::construct(stream->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay));
+  }
+
   void pushSpinApplicationProgressToMothership(ApplicationDeployment *deployment, StringType auto&& message)
   {
     Mothership *stream = spinApplicationMothershipFor(deployment);
@@ -58208,10 +58824,27 @@ public:
                 {
                   credential.generation = nextSetGeneration;
                 }
+                auto replaced = merged.find(credential.name);
+                bool pushNow = false;
+                if (applyUpsertedApiCredentialRefreshOptions(credential, replaced == merged.end() ? nullptr : &replaced->second, pushNow, response.failure) == false)
+                {
+                  break;
+                }
+                // Kept for containers in which the new one fails, unless the
+                // administrator withdrew it with pushNow; delivered as
+                // @previous only to a deployment that asks for it.
                 mergeUpsertedApiCredential(merged, credential,
-                                           applicationKeepsPreviousApiCredentialGeneration(request.applicationID, credential.name),
+                                           pushNow == false || applicationKeepsPreviousApiCredentialGeneration(request.applicationID, credential.name),
                                            upsertNowMs);
               }
+            }
+
+            if (response.failure.size() > 0)
+            {
+              response.updatedNames.clear();
+            }
+            else
+            {
 
               // Removing a credential withdraws its previous generation too;
               // removing only "<name>@previous" ends that generation early.
@@ -58323,8 +58956,9 @@ public:
                         // Report early retirement only once the replacement is durable.
                         for (const String& name : response.updatedNames)
                         {
+                          forgetReusedApiCredentialGenerationFailures(previousSet, candidate, name);
                           const ApiCredential *older = findApiCredential(previousSet, prodigyPreviousApiCredentialName(name));
-                          if (older == nullptr) continue;
+                          if (older == nullptr || applicationKeepsPreviousApiCredentialGeneration(candidate.applicationID, name) == false) continue;
                           const ApiCredential *old = findApiCredential(previousSet, name);
                           const ApiCredential *currentKey = findApiCredential(candidate, name);
                           if (old && currentKey && old->material.equals(currentKey->material) == false &&
@@ -59518,7 +60152,7 @@ public:
             break;
           }
           bindSpinApplicationMothership(deployment, mothership);
-          Message::construct(mothership->wBuffer, MothershipTopic::spinApplication, uint8_t(SpinApplicationResponseCode::okay));
+          queueSpinApplicationAccepted(mothership, deployment->plan);
           reportInheritedResources(deployment);
 
           // The deploy CLI waits for the initial okay/invalidPlan frame before it starts
@@ -59555,6 +60189,7 @@ public:
               break;
             }
             mothership->apiCredentialExpiryNoticesSubscribed = true;
+            mothership->apiCredentialFailingNoticesAccepted = payload.notice.severity == ApiCredentialExpirySeverity::failing;
             mothership->queuedApiCredentialExpiryNoticeIDs.clear();
             queuePendingApiCredentialExpiryNoticesToMothership(
                 mothership, payload.includeAcknowledged, true);
@@ -59563,9 +60198,10 @@ public:
 
           if (payload.acknowledge == false || payload.includeAcknowledged || payload.requestSnapshot ||
               payload.notice.stableID == 0 || payload.notice.applicationID == 0 || payload.notice.name.empty() ||
-              payload.notice.provider.empty() || payload.notice.generation == 0 || payload.notice.deadlineMs <= 0 ||
+              payload.notice.provider.empty() || payload.notice.generation == 0 ||
+              (payload.notice.deadlineMs <= 0 && payload.notice.severity != ApiCredentialExpirySeverity::failing) ||
               payload.notice.acknowledged || payload.notice.resolved ||
-              uint8_t(payload.notice.severity) > uint8_t(ApiCredentialExpirySeverity::expired))
+              uint8_t(payload.notice.severity) > uint8_t(ApiCredentialExpirySeverity::failing))
           {
             break;
           }
@@ -60968,6 +61604,7 @@ public:
           if (neuronAcceptsHardwareInventoryFailureRequest(installedBundleDigest))
           {
             Message::construct(neuron->wBuffer, NeuronTopic::machineHardwareInventoryFailure);
+            Message::construct(neuron->wBuffer, NeuronTopic::containerCredentialFailing);
             if (neuronControlStreamActive(machine))
             {
               Ring::queueSend(neuron);
@@ -62019,6 +62656,24 @@ public:
           auto deploymentIt = deployments.find(container->deploymentID);
           if (deploymentIt == deployments.end() || deploymentIt->second == nullptr) break;
           deploymentIt->second->noteRecoveryProgress(container, frame, lastAdvanceMs);
+          break;
+        }
+      case NeuronTopic::containerCredentialFailing:
+        {
+          uint128_t containerUUID = 0;
+          ProdigyCredentialFailure failure = {};
+          if (!ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure))
+            break;
+          if (containerRuntimeStateRetired(masterAuthorityRuntimeState, containerUUID)) break;
+          auto it = containers.find(containerUUID);
+          if (it == containers.end() || it->second == nullptr) break;
+          ContainerView *container = it->second;
+          if (!container->machine || !neuron || neuron->machine != container->machine || neuron != &container->machine->neuron)
+          {
+            basics_log("brain rejected a credential failure from a different machine uuid=%llu\n", (unsigned long long)containerUUID);
+            break;
+          }
+          (void)noteContainerCredentialFailure(container, failure);
           break;
         }
       case NeuronTopic::containerRuntimeReady:

@@ -59,14 +59,78 @@ declaring one as an application credential does not authorize its delivery.
 
 Nonempty dependency lists must set `refreshPushEnabled: true`; Prodigy rejects
 plans that disable delivery of required credential rotations. This delivers
-registered rotations; it does not renew credentials. Credential
-expiry notices are durably cataloged and delivered for required credentials at
-the seven-day warning threshold and again when expired; acknowledgement and
-resolution are tracked separately from credential delivery. Managed TLS
+registered rotations; it does not renew credentials. Managed TLS
 certificates use their separate certificate-renewal lifecycle. Recovery and
 queued launches use the same validation as new admission. An older stored plan
 without a declaration remains readable but cannot launch another container;
 submit an explicit dependency policy before resuming that deployment.
+
+### Replacing a credential
+
+A new container always starts with the registered generation. A running one
+keeps what it holds until that credential's refresh window opens, at its
+deadline (the earlier of `expiresAtMs` and `sunsetAtMs`) minus its
+`refreshBeforeExpiryMs`, 5 days by default. Each registration sets its own lead;
+it is not inherited from the replaced one. Register a replacement early and
+running containers receive it when the window opens; register it inside the
+window and they receive it at once. After several rotations they go straight to
+the newest.
+
+These are never deferred:
+
+- the held credential has no deadline, has reached it, or was removed;
+- a container of the application reported the held generation failing;
+- the registration sets `pushNow: true`. Use it for a leaked credential or one
+  the provider has already revoked;
+- a deployment of the application lists the credential in
+  `previousGenerationCredentialNames`.
+
+Copies that verify each other's signatures, cookies or tokens share a key, and
+deferring one copy would leave it unable to verify what a newer copy signs. List
+every such key in `previousGenerationCredentialNames`.
+
+Prodigy keeps the replaced generation of every credential as `<name>@previous`
+in the credential set, for containers in which the new one fails. It is
+delivered under that name only to a deployment that lists it. `pushNow`
+withdraws it, except for a listed key; remove `<name>@previous` to revoke that
+one too.
+
+### Notices for the administrator
+
+`mothership credentialExpiryNotifications <cluster>` lists them. They are durable,
+and acknowledgement and resolution are tracked separately from delivery.
+
+- `warning`: a required credential is within seven days of its deadline, or
+  within `refreshBeforeExpiryMs` plus two days if that is longer. Register a
+  replacement.
+- `expired`: it has reached the deadline.
+- `failing`: containers report a credential failing and Prodigy has nothing else
+  to deliver. The detail gives the kind, the generations tried, how many of the
+  containers that received it report it, and one reason.
+
+Registering a replacement resolves the notice.
+
+### Reporting a failing credential
+
+A container reports any credential Prodigy delivered to it that its provider or
+peer refuses: API credentials, TLS identities and TLS resumption snapshots. In
+C++ that is `NeuronHub::reportCredentialFailing`; every SDK has the same call.
+Report a refusal of the credential itself, such as an HTTP 401 or an expired
+certificate, never a timeout or an outage.
+
+- When a newer generation is registered, Prodigy sends it at once to every
+  container of the application still on the failing one.
+- When the newest fails, that container goes back to the replaced generation if
+  it is still usable and has not failed there too. Copies that share a key never
+  do this, because they would diverge.
+- TLS that Prodigy issues is renewed once per credential in 72 hours. The
+  administrator is told if the renewal fails or its result fails too.
+- Deploying an application whose registered credential every container reports
+  failing succeeds with a warning.
+
+Containers are untrusted: a report counts only for a generation the container was
+delivered, once each, at most 16 per container. Reasons are cut to 128 printable
+bytes, and a reason that quotes the credential is withheld.
 
 ## Bundle update signatures
 

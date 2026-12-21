@@ -3724,13 +3724,37 @@ static inline bool prodigyApiCredentialIsPreviousGenerationOf(const String& cand
          prodigyApiCredentialNameIsPreviousGeneration(candidate);
 }
 
-// The Brain's retirement stamp on a previous generation, or 0 when it is
-// absent or not a positive decimal millisecond count.
-static inline int64_t prodigyApiCredentialRetiredAtMs(const ApiCredential& credential)
+// Metadata keys with this prefix are Prodigy's own. They carry what the
+// ApiCredential layout has no field for, so an older Brain stores, replicates
+// and delivers them unread. An upsert request may hold only the first two.
+constexpr inline auto ProdigyApiCredentialReservedMetadataPrefix = "prodigy."_ctv;
+// How long before this credential's deadline a container still holding it
+// receives its replacement.
+constexpr inline auto ProdigyApiCredentialRefreshBeforeExpiryMsKey = "prodigy.refreshBeforeExpiryMs"_ctv;
+// Request only, "true": deliver this upsert to every container at once.
+constexpr inline auto ProdigyApiCredentialPushNowKey = "prodigy.pushNow"_ctv;
+// Stored by the Brain for pushNow and kept through later rotations: a
+// container holding a generation below this one is refreshed at once.
+constexpr inline auto ProdigyApiCredentialPushBelowGenerationKey = "prodigy.pushBelowGeneration"_ctv;
+
+constexpr inline int64_t ProdigyApiCredentialDefaultRefreshBeforeExpiryMs = 5LL * 24 * 60 * 60 * 1000;
+constexpr inline int64_t ProdigyApiCredentialMinimumRefreshBeforeExpiryMs = 60LL * 1000;
+constexpr inline int64_t ProdigyApiCredentialMaximumRefreshBeforeExpiryMs = 365LL * 24 * 60 * 60 * 1000;
+
+static inline bool prodigyApiCredentialMetadataKeyIsReserved(const String& key)
+{
+  const uint64_t prefixSize = ProdigyApiCredentialReservedMetadataPrefix.size();
+  return key.size() >= prefixSize && memcmp(key.data(), ProdigyApiCredentialReservedMetadataPrefix.data(), prefixSize) == 0;
+}
+
+// A reserved key's decimal value, or 0 when it is absent or not a positive
+// decimal of at most 18 digits.
+template <typename Key>
+static inline int64_t prodigyApiCredentialMetadataDecimal(const ApiCredential& credential, const Key& wanted)
 {
   for (const auto& [key, value] : credential.metadata)
   {
-    if (key.equal(ProdigyApiCredentialRetiredAtMsKey) == false)
+    if (key.equal(wanted) == false)
     {
       continue;
     }
@@ -3751,6 +3775,18 @@ static inline int64_t prodigyApiCredentialRetiredAtMs(const ApiCredential& crede
     return parsed;
   }
   return 0;
+}
+
+// The Brain's retirement stamp on a previous generation, or 0.
+static inline int64_t prodigyApiCredentialRetiredAtMs(const ApiCredential& credential)
+{
+  return prodigyApiCredentialMetadataDecimal(credential, ProdigyApiCredentialRetiredAtMsKey);
+}
+
+static inline int64_t prodigyApiCredentialRefreshBeforeExpiryMs(const ApiCredential& credential)
+{
+  const int64_t leadMs = prodigyApiCredentialMetadataDecimal(credential, ProdigyApiCredentialRefreshBeforeExpiryMsKey);
+  return leadMs > 0 ? leadMs : ProdigyApiCredentialDefaultRefreshBeforeExpiryMs;
 }
 
 class BrainConfig {
@@ -11325,9 +11361,15 @@ static inline bool routableResourceLeasesConflict(const RoutableResourceLease& l
   return routableResourceLeaseOwnersCompatible(lhs.owner, rhs.owner) == false && routableResourceLeaseResourcesIntersect(lhs, rhs);
 }
 
+// failing: containers reported this generation failing and Prodigy has nothing
+// newer to deliver. `provider` then carries the readable detail (kind,
+// generations tried, how many containers, one reason), and deadlineMs may be
+// 0. Prodigy sends it only to a Mothership that names it in its snapshot
+// request, since an older one rejects it.
 enum class ApiCredentialExpirySeverity : uint8_t {
   warning,
   expired,
+  failing,
 };
 
 class ApiCredentialExpiryNotice {

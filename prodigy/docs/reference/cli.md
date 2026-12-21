@@ -33,7 +33,7 @@ An already accepted duplicate can return `duplicate=1 ready=unverified` even wit
 
 ## Other commands
 
-Additional commands manage provider credentials, machine schemas, budgets, application ID reservations, routable subnets, DNS bindings, TLS vault factories, and API credentials. Follow the task pages before invoking those operations.
+Additional commands manage provider credentials, machine schemas, budgets, application ID reservations, routable subnets, DNS bindings, TLS vault factories, and API credentials. `credentialExpiryNotifications` lists API credentials near expiry and credentials that containers report failing; see [Security](../security.md#notices-for-the-administrator). Follow the task pages before invoking those operations.
 
 For a geographic fleet, use `registerPublicIPv6FleetPool <canonical-ipv6-/40>`
 at bootstrap. Use `queryPublicIPv6FleetPool` to read the pool or pass a

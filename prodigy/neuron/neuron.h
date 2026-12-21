@@ -82,6 +82,7 @@ public:
   bool connected = false;
   bool initialMachineHardwareProfileQueued = false;
   bool hardwareInventoryFailureRequested = false;
+  bool credentialFailuresRequested = false;
   String sentHardwareInventoryFailure;
   bool transitionAfterBundleAck = false;
   String durableWorkerBundleStageSHA256;
@@ -114,6 +115,7 @@ public:
     connected = false;
     initialMachineHardwareProfileQueued = false;
     hardwareInventoryFailureRequested = false;
+    credentialFailuresRequested = false;
     sentHardwareInventoryFailure.clear();
     transitionAfterBundleAck = false;
     durableWorkerBundleStageSHA256.clear();
@@ -4287,6 +4289,7 @@ protected:
 
       container->plan.hasCredentialBundle = true;
       applyCredentialDelta(container->plan.credentialBundle, delta);
+      (void)prodigyForgetRedeliveredCredentialFailures(container->credentialFailures, delta);
       if (ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::credentialsRefresh, payload))
       {
         queuedMessages = true;
@@ -7712,7 +7715,9 @@ public:
     {
       case ContainerTopic::ping:
         {
-          Message::construct(container->wBuffer, ContainerTopic::pong);
+          String capabilities = {};
+          ProdigyWire::Writer(capabilities).u64(ProdigyNeuronCapabilityCredentialFailing);
+          (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::pong, capabilities);
           if (streamIsActive(container))
           {
             Ring::queueSend(container);
@@ -7730,6 +7735,13 @@ public:
           ProdigyRecoveryProgress frame = {};
           if (!ProdigyWire::deserializeRecoveryProgressPayload(args, uint64_t(terminal - args), frame)) break;
           noteContainerRecoveryProgress(container, frame, Time::now<TimeResolution::ms>());
+          break;
+        }
+      case ContainerTopic::credentialFailing:
+        {
+          ProdigyCredentialFailure failure = {};
+          if (ProdigyWire::deserializeCredentialFailurePayload(args, uint64_t(terminal - args), failure))
+            noteContainerCredentialFailure(container, std::move(failure));
           break;
         }
       case ContainerTopic::healthy:
@@ -9860,6 +9872,7 @@ protected:
     }
     Message::finish(brain->wBuffer, headerOffset);
     replayRecoveryStateToBrain();
+    replayCredentialFailuresToBrain();
     // After the inventory, so the master already knows these containers.
     pruneRefusedPairingActivations();
     for (const auto& [containerUUID, refused] : refusedPairingActivations)
@@ -9870,6 +9883,61 @@ protected:
       }
     }
     if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
+  static bool containerHoldsCredential(const Container *container, const ProdigyCredentialFailure& failure)
+  {
+    if (container->plan.hasCredentialBundle == false) return false;
+    const CredentialBundle& bundle = container->plan.credentialBundle;
+    auto holds = [&](const auto& credentials, auto nameOf) {
+      for (const auto& credential : credentials)
+        if (credential.generation == failure.generation && nameOf(credential).equals(failure.name)) return true;
+      return false;
+    };
+    switch (failure.kind)
+    {
+      case ProdigyCredentialKind::api: return holds(bundle.apiCredentials, [](const auto& value) -> const String& { return value.name; });
+      case ProdigyCredentialKind::tlsIdentity: return holds(bundle.tlsIdentities, [](const auto& value) -> const String& { return value.name; });
+      case ProdigyCredentialKind::tlsResumption: return holds(bundle.tlsResumptionSnapshots, [](const auto& value) -> const String& { return value.wormholeName; });
+    }
+    return false;
+  }
+
+  // ContainerTopic::credentialFailing: the container is untrusted, so only a
+  // generation it was delivered counts, and each counts once.
+  void noteContainerCredentialFailure(Container *container, ProdigyCredentialFailure&& failure)
+  {
+    if (container->pendingDestroy || containerHoldsCredential(container, failure) == false) return;
+    for (const ProdigyCredentialFailure& reported : container->credentialFailures)
+      if (reported.sameCredential(failure)) return;
+    if (container->credentialFailures.size() >= ProdigyCredentialFailure::maxPerContainer)
+      container->credentialFailures.erase(container->credentialFailures.begin());
+    container->credentialFailures.push_back(std::move(failure));
+    if (brain == nullptr || brain->credentialFailuresRequested == false) return;
+    appendCredentialFailureRelay(container, container->credentialFailures.back());
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
+  void appendCredentialFailureRelay(Container *container, const ProdigyCredentialFailure& failure)
+  {
+    String payload = {};
+    if (!ProdigyWire::serializeCredentialFailureRelayPayload(payload, container->plan.uuid, failure)) return;
+    const uint32_t headerOffset = Message::appendHeader(brain->wBuffer, NeuronTopic::containerCredentialFailing);
+    Message::appendAlignedBuffer<Alignment::one>(brain->wBuffer, payload.data(), payload.size());
+    Message::finish(brain->wBuffer, headerOffset);
+  }
+
+  // Once the Brain asks, and after every state upload to it.
+  void replayCredentialFailuresToBrain(void)
+  {
+    if (brain == nullptr || brain->credentialFailuresRequested == false) return;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->pendingDestroy) continue;
+      for (const ProdigyCredentialFailure& failure : container->credentialFailures)
+        appendCredentialFailureRelay(container, failure);
+    }
   }
 
   // After every state upload (a reconnect or a new master): the latest
@@ -10902,6 +10970,16 @@ public:
           {
             brain->hardwareInventoryFailureRequested = true;
             (void)queueMachineHardwareInventoryFailureToBrainIfReady();
+          }
+          break;
+        }
+      case NeuronTopic::containerCredentialFailing:
+        {
+          if (brain != nullptr)
+          {
+            brain->credentialFailuresRequested = true;
+            replayCredentialFailuresToBrain();
+            if (brain->wBuffer.outstandingBytes() > 0 && streamIsActive(brain)) Ring::queueSend(brain);
           }
           break;
         }
@@ -12488,6 +12566,7 @@ public:
 
             container->plan.hasCredentialBundle = true;
             applyCredentialDelta(container->plan.credentialBundle, delta);
+            (void)prodigyForgetRedeliveredCredentialFailures(container->credentialFailures, delta);
 
             if (streamIsActive(container))
             {

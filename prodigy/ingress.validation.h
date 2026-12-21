@@ -1058,6 +1058,12 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return ProdigyWire::deserializeRecoveryProgressRelayPayload(args, uint64_t(terminal - args), containerUUID,
                                                                    progress, lastAdvanceMs);
       }
+    case NeuronTopic::containerCredentialFailing:
+      {
+        uint128_t containerUUID = 0;
+        ProdigyCredentialFailure failure = {};
+        return ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure);
+      }
     case NeuronTopic::pairingActivationRefused:
       {
         // containerUUID(16) service(8) advertisement(1)
@@ -1696,6 +1702,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return (cursor == terminal);
       }
     case NeuronTopic::machineHardwareInventoryFailure:
+    case NeuronTopic::containerCredentialFailing:
       {
         return (cursor == terminal);
       }
