@@ -171,6 +171,62 @@ inline void Brain::undoRoutableSubnetUnregistration(const BrainConfig& previousC
   }
 }
 
+// A whitehole sends from its prefix's address on the container's own machine,
+// and that machine alone learns which replies to accept. A new owner would drop
+// them, and a running process cannot take another address, so the move waits
+// until no live container would be left away from the owner.
+inline bool Brain::routablePrefixMoveStrandsWhiteholes(const DistributableExternalSubnet& prefix, uint128_t newOwnerUUID) const
+{
+  // Leases are durable, but until recovery ends the containers holding them
+  // may not have reported.
+  if (recoveringPersistedNeuronInventory)
+  {
+    for (const RoutableResourceLease& lease : routableResourceLeaseRuntimeState)
+      if (lease.kind == RoutableResourceLeaseKind::whiteholeAddressPort && lease.registeredPrefixUUID == prefix.uuid) return true;
+  }
+  for (const auto& [uuid, container] : containers)
+  {
+    (void)uuid;
+    if (container == nullptr || container->machine == nullptr || container->processLost ||
+        container->state == ContainerState::none || container->state == ContainerState::destroyed ||
+        container->machine->uuid == newOwnerUUID) continue;
+    // A member still waiting to launch on the owner takes its address there.
+    const Vector<Whitehole> *whiteholes = &container->whiteholes;
+    if (whiteholes->empty() && container->state == ContainerState::planned)
+      if (const auto it = deployments.find(container->deploymentID); it != deployments.end() && it->second)
+        whiteholes = &it->second->plan.whiteholes;
+    for (const Whitehole& whitehole : *whiteholes)
+      if (whitehole.source == ExternalAddressSource::registeredRoutablePrefix &&
+          (whitehole.hasAddress ? distributableExternalSubnetContainsAddress(prefix, whitehole.address)
+                                : container->machine->uuid == prefix.machineUUID &&
+                                      distributableExternalSubnetAllowsWhiteholes(prefix) &&
+                                      distributableExternalSubnetMatchesFamily(prefix, whitehole.family))) return true;
+  }
+  return false;
+}
+
+// Such containers run only on the machine that owns a whitehole prefix. Those
+// lost with a former owner found no home then, and no machine event follows.
+inline void Brain::placeContainersAwaitingWhiteholePrefix()
+{
+  if (!isActiveMaster() || recoveringPersistedNeuronInventory) return;
+  placePendingReplacements();
+  Vector<uint64_t> waiting;
+  for (const auto& [applicationID, head] : deploymentsByApp)
+  {
+    (void)applicationID;
+    if (head == nullptr || head->plan.isStateful) continue;
+    bool egress = false;
+    for (const Whitehole& whitehole : head->plan.whiteholes)
+      egress = egress || whitehole.source == ExternalAddressSource::registeredRoutablePrefix;
+    bool unplaced = head->nDeployed() < head->nTarget();
+    for (ContainerView *container : head->containers) unplaced = unplaced || container->processLost;
+    if (egress && unplaced) waiting.push_back(head->plan.config.deploymentID());
+  }
+  for (uint64_t deploymentID : waiting)
+    if (const auto it = deployments.find(deploymentID); it != deployments.end() && it->second) it->second->recoverAfterReboot();
+}
+
 inline void Brain::commitRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion)
 {
   // The commit owner waits out snapshot writer backpressure itself, so
@@ -2093,8 +2149,8 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
       // operator-declared BGP prefix may be replaced, only under its own
       // identity, and while resources are leased from it only its owning
       // machine may change: a lease names the prefix and an address in it, so
-      // any other change would strand it. A provider prefix is released only by
-      // unregistering it.
+      // any other change would strand it. Even that change waits for live
+      // whiteholes. A provider prefix is released only by unregistering it.
       for (const DistributableExternalSubnet& existing : brainConfig.distributableExternalSubnets)
       {
         if (response.failure.empty() == false)
@@ -2124,6 +2180,12 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
               !prodigyDistributableExternalSubnetsExactlyMatch(moved, request.subnet))
           {
             response.failure.assign("routable prefix has owned resources"_ctv);
+          }
+          else if (existing.ingressScope == RoutableIngressScope::singleMachine &&
+                   existing.machineUUID != request.subnet.machineUUID &&
+                   routablePrefixMoveStrandsWhiteholes(existing, request.subnet.machineUUID))
+          {
+            response.failure.snprintf<"routable prefix '{}' has live whiteholes on its machine; move or stop their containers first"_ctv>(existing.name);
           }
         }
       }
@@ -2196,6 +2258,8 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
                 response.failure.assign("failed to persist routable prefix registry transition"_ctv);
               }
               sendRoutableSubnetRegistrationResponse(reply, response);
+              if (response.success && distributableExternalSubnetAllowsWhiteholes(response.subnet))
+                placeContainersAwaitingWhiteholePrefix();
             });
         return;
       }

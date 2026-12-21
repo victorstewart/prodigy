@@ -22174,6 +22174,8 @@ public:
   void sendRoutableSubnetUnregistrationResponse(const PendingElasticAddressControlOperation& operation,
                                                  const RoutableSubnetUnregistration& response);
   void commitRoutableSubnetRegistryChangeAsync(PersistenceCompletion completion);
+  bool routablePrefixMoveStrandsWhiteholes(const DistributableExternalSubnet& prefix, uint128_t newOwnerUUID) const;
+  void placeContainersAwaitingWhiteholePrefix();
   void undoRoutableSubnetRegistration(const BrainConfig& previousConfig,
                                       const DistributableExternalSubnet& registered,
                                       bool replaced);

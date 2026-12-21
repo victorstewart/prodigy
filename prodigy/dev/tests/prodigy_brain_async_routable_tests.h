@@ -850,3 +850,173 @@ static void testLeasedRoutablePrefixMovesToAnotherMachine(TestSuite& suite)
   prodigyCancelWormholeRuntimeAckDeadline(&container);
   brain.activeMotherships.erase(&mothership);
 }
+
+// A whitehole's replies return through its prefix's owner to the container's
+// own machine, so its prefix moves only once no live container would be left
+// behind. Containers lost with a dead owner are placed on the new one.
+static void testWhiteholePrefixMoveWaitsForItsContainers(TestSuite& suite)
+{
+  ScopedFreshRing ring = {};
+  TestBrain brain;
+  NoopBrainIaaS iaas;
+  Mothership mothership;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.datacenterFragment = 1;
+  mothership.isFixedFile = true;
+  mothership.fslot = 26;
+  (void)brain.activateMothershipConnection(&mothership);
+
+  Rack racks[2] = {};
+  Machine machines[2] = {}; // the old owner and the new owner
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    Machine& machine = machines[index];
+    racks[index].uuid = 0x9051 + index;
+    machine.uuid = uint128_t(0x9061 + index);
+    machine.fragment = 0x000961u + index;
+    machine.private4 = 0x0a000961u + index;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.rack = &racks[index];
+    machine.lifetime = MachineLifetime::reserved;
+    machine.hasInternetAccess = true;
+    machine.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
+    machine.ownedLogicalCores = machine.totalLogicalCores = machine.nLogicalCores_available = 8;
+    machine.memoryMB_available = 8'192;
+    machine.storageMB_available = 8'192;
+    seedPlacementInventory(machine, 4096, 4096);
+    machine.neuron.machine = &machine;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 27 + index;
+    machine.neuron.connected = true;
+    machine.neuron.pendingSend = true;
+    racks[index].machines.insert(&machine);
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  }
+
+  DistributableExternalSubnet prefix = {};
+  prefix.uuid = uint128_t(0x9060);
+  prefix.name.assign("egress-prefix"_ctv);
+  prefix.kind = RoutablePrefixKind::BGP;
+  prefix.subnet = IPPrefix("2001:db8:906::", true, 120);
+  prefix.usage = ExternalSubnetUsage::whiteholes;
+  prefix.ingressScope = RoutableIngressScope::singleMachine;
+  prefix.machineUUID = machines[0].uuid;
+  brain.brainConfig.distributableExternalSubnets.push_back(prefix);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(9'060, 1);
+  deployment.plan.canaryCount = 0;
+  deployment.plan.stateless.nBase = 1;
+  deployment.plan.stateless.maxPerRackRatio = deployment.plan.stateless.maxPerMachineRatio = 1.0f;
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+  Whitehole egress = {};
+  egress.transport = ExternalAddressTransport::tcp;
+  egress.family = ExternalAddressFamily::ipv6;
+  egress.source = ExternalAddressSource::registeredRoutablePrefix;
+  deployment.plan.whiteholes.push_back(egress);
+  deployment.state = DeploymentState::running;
+  deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  ContainerView *container = new ContainerView();
+  const uint128_t originalUUID = uint128_t(0x9069);
+  container->uuid = originalUUID;
+  container->fragment = 7;
+  container->deploymentID = deployment.plan.config.deploymentID();
+  container->applicationID = deployment.plan.config.applicationID;
+  container->machine = &machines[0];
+  container->lifetime = ApplicationLifetime::base;
+  container->state = ContainerState::healthy;
+  container->runtimeReady = true;
+  Whitehole bound = egress;
+  bound.hasAddress = true;
+  bound.address = IPAddress("2001:db8:906::1", true);
+  bound.sourcePort = 49'152;
+  bound.bindingNonce = 0x906;
+  container->whiteholes.push_back(bound);
+  deployment.containers.insert(container);
+  deployment.countPerMachine[&machines[0]] = 1;
+  deployment.countPerRack[&racks[0]] = 1;
+  brain.containers.insert_or_assign(container->uuid, container);
+  machines[0].upsertContainerIndexEntry(container->deploymentID, container);
+  prodigyDebitMachineScalarResources(&machines[0], deployment.plan.config, 1);
+  RoutableResourceLease lease = {};
+  lease.kind = RoutableResourceLeaseKind::whiteholeAddressPort;
+  lease.owner.applicationID = lease.owner.lineageID = container->applicationID;
+  lease.owner.deploymentID = container->deploymentID;
+  lease.address = bound.address;
+  lease.sourcePort = bound.sourcePort;
+  lease.registeredPrefixUUID = prefix.uuid;
+  brain.routableResourceLeaseRuntimeState.push_back(lease);
+
+  auto moveTo = [&](const Machine& owner) {
+    RoutableSubnetRegistration request, response;
+    prodigyOwnDistributableExternalSubnet(prefix, request.subnet);
+    request.subnet.uuid = 0;
+    request.subnet.machineUUID = owner.uuid;
+    String serialized, buffer;
+    BitseryEngine::serialize(serialized, request);
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(buffer, MothershipTopic::registerRoutableSubnet, serialized));
+    suite.require(extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response), "whitehole_prefix_move_answers");
+    return response.success;
+  };
+  auto ownedBy = [&](const Machine& owner) {
+    return brain.brainConfig.distributableExternalSubnets.size() == 1 &&
+           brain.brainConfig.distributableExternalSubnets[0].machineUUID == owner.uuid;
+  };
+
+  const uint64_t generation = brain.masterAuthorityRuntimeState.generation;
+  suite.expect(!moveTo(machines[1]) && ownedBy(machines[0]) && brain.masterAuthorityRuntimeState.generation == generation &&
+                   machines[0].neuron.wBuffer.empty() && machines[1].neuron.wBuffer.empty() &&
+                   container->state == ContainerState::healthy && container->whiteholes[0].address.equals(bound.address),
+               "whitehole_prefix_move_waits_for_a_live_whitehole");
+  suite.expect(moveTo(machines[0]) && ownedBy(machines[0]), "whitehole_prefix_repeats_its_registration");
+
+  container->whiteholes.clear();
+  container->state = ContainerState::planned;
+  suite.expect(!moveTo(machines[1]) && ownedBy(machines[0]), "whitehole_prefix_move_waits_for_a_planned_member");
+  container->state = ContainerState::healthy;
+
+  brain.containers.erase(originalUUID);
+  brain.recoveringPersistedNeuronInventory = true;
+  suite.expect(!moveTo(machines[1]) && ownedBy(machines[0]), "whitehole_prefix_move_waits_for_recovered_containers");
+  brain.recoveringPersistedNeuronInventory = false;
+  brain.containers.insert_or_assign(originalUUID, container);
+  container->whiteholes.push_back(bound);
+
+  // The prefix may follow a container to the machine that already runs it.
+  container->machine = &machines[1];
+  suite.expect(moveTo(machines[1]) && ownedBy(machines[1]) && !moveTo(machines[0]) && ownedBy(machines[1]),
+               "whitehole_prefix_moves_to_its_container");
+  container->machine = &machines[0];
+  suite.expect(moveTo(machines[0]) && ownedBy(machines[0]), "whitehole_prefix_moves_back_to_its_container");
+
+  // The owner dies: nothing else may run its container until the prefix moves.
+  machines[0].state = MachineState::hardwareFailure;
+  machines[0].runtimeReady = false;
+  brain.evacuateFailedMachineContainers(&machines[0]);
+  auto placed = [&]() {
+    uint32_t count = 0;
+    for (ContainerView *member : deployment.containers)
+      if (member->uuid != originalUUID && member->machine == &machines[1] && member->state == ContainerState::scheduled &&
+          member->whiteholes.size() == 1 && member->whiteholes[0].hasAddress &&
+          distributableExternalSubnetContainsAddress(prefix, member->whiteholes[0].address)) ++count;
+    return count;
+  };
+  suite.expect(placed() == 0, "whitehole_container_cannot_run_away_from_its_prefix");
+  suite.expect(moveTo(machines[1]) && ownedBy(machines[1]), "whitehole_prefix_leaves_a_dead_owner");
+  suite.expect(placed() == 1, "whitehole_prefix_move_places_the_waiting_container");
+  suite.expect(moveTo(machines[1]) && placed() == 1, "whitehole_prefix_registration_places_a_container_once");
+
+  brain.activeMotherships.erase(&mothership);
+  thisBrain = previousBrain;
+}
