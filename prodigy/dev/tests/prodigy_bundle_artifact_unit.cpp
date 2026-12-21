@@ -424,6 +424,54 @@ static void testProtectedBundleInstall(TestSuite& suite, const String& bundlePat
                    retiredPrior && !fileExists(selfExecPredecessor) && !fileExists(liveRecordPath),
                "self_exec_later_authority_retires_exact_predecessor_and_record");
 
+  // Every later update of the same worker or Brain must release the
+  // predecessor its last one kept, so a machine can be updated repeatedly.
+  {
+    String previousPredecessor = {};
+    bool repeated = true;
+    for (uint32_t update = 0; update < 3 && repeated; ++update)
+    {
+      ProdigyPreparedBundleInstall next = {};
+      repeated = prodigyPrepareSelfExecBundleInstall(bundlePath, installRoot, bundleDigest,
+                     expectedRuntimeELFDigest, next, &failure, installPaths.binaryPath) &&
+          (previousPredecessor.empty() || !fileExists(previousPredecessor));
+      previousPredecessor.assign(next.stageRoot);
+      repeated = repeated && prodigyPublishPreparedBundleInstall(next, &failure) &&
+          fileExists(previousPredecessor) && fileExists(liveRecordPath);
+    }
+    suite.expect(repeated, "self_exec_same_machine_updates_repeatedly");
+
+    // A device number is not stable across a reboot. Write the record as an
+    // earlier boot would have and prove the same roots still retire.
+    ProdigySelfExecBundleRetirementRecord record = {};
+    struct stat recordIdentity = {};
+    bool present = false;
+    const int rootFD = ::open(installRootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const bool read = rootFD >= 0 && prodigyReadSelfExecBundleRetirementRecord(
+        rootFD, record, recordIdentity, present, &failure) && present;
+    const uint64_t inode = record.targetInode;
+    auto rewrite = [&] {
+      String payload = {};
+      const int fd = ::open(liveRecordPath.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC);
+      const bool written = fd >= 0 && prodigySerializeSelfExecBundleRetirementRecord(record, payload) &&
+          prodigyWriteSelfExecBundleRecordAll(fd, payload);
+      if (fd >= 0) (void)::close(fd);
+      return written;
+    };
+    record.predecessorDevice = record.targetDevice = record.targetDevice + 7;
+    record.targetInode = inode + 1;
+    suite.expect(read && rewrite() && !prodigyRetirePriorSelfExecBundleInstall(
+                     installRoot, installPaths.binaryPath, retiredPrior, &failure) &&
+                     fileExists(previousPredecessor) && fileExists(liveRecordPath),
+                 "self_exec_renumbered_device_still_requires_the_recorded_inode");
+    record.targetInode = inode;
+    suite.expect(rewrite() && prodigyRetirePriorSelfExecBundleInstall(
+                     installRoot, installPaths.binaryPath, retiredPrior, &failure) && retiredPrior &&
+                     !fileExists(previousPredecessor) && !fileExists(liveRecordPath),
+                 "self_exec_retirement_survives_a_device_renumbered_by_reboot");
+    if (rootFD >= 0) (void)::close(rootFD);
+  }
+
   struct stat rollbackSource = {};
   suite.expect(::lstat(installRootPath.c_str(), &rollbackSource) == 0,
                "self_exec_failed_target_source_identity_captured");

@@ -41919,20 +41919,10 @@ public:
               preparation->failure.assign("approved staged bundle digest mismatch"_ctv);
             return;
           }
-          if (!prodigyPrepareBundleInstall(preparation->stagedBundlePath,
-                  preparation->installRoot, approved.bundleSHA256,
-                  approved.contract.prodigySHA256, *preparation->install,
-                  &preparation->failure)) return;
-          bool retiredPrior = false;
-          if (!prodigyRetirePriorSelfExecBundleInstall(preparation->installRoot,
-                  "/proc/self/exe"_ctv, retiredPrior, &preparation->failure) ||
-              !prodigyWriteSelfExecBundleRetirementRecord(
-                  *preparation->install, &preparation->failure))
-          {
-            (void)prodigyDiscardPreparedBundleInstall(*preparation->install, nullptr);
-            return;
-          }
-          preparation->ready = true;
+          preparation->ready = prodigyPrepareSelfExecBundleInstall(
+              preparation->stagedBundlePath, preparation->installRoot, approved.bundleSHA256,
+              approved.contract.prodigySHA256, *preparation->install,
+              &preparation->failure, "/proc/self/exe"_ctv);
         },
         [this, preparation, lifetime] {
           if (lifetime.expired()) return;

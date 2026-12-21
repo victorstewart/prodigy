@@ -8948,6 +8948,15 @@ public:
     std::fprintf(stderr, "neuron protected bundle exec refused before quiescence: %s\n", reason);
   }
 
+  // A new protected transition is bound only after the previous carrier has
+  // retired, so the predecessor that transition kept is released here.
+  static bool prepareWorkerExecInstall(const String& installRoot, const String& expectedBundle,
+      const String& expectedExecutable, ProdigyPreparedBundleInstall& install, String *failure)
+  {
+    return prodigyPrepareSelfExecBundleInstall(prodigyStagedBundlePath(), installRoot,
+        expectedBundle, expectedExecutable, install, failure, "/proc/self/exe"_ctv);
+  }
+
   void prepareProtectedWorkerExec()
   {
     String installRoot;
@@ -8972,8 +8981,8 @@ public:
     preparation->expectedExecutable = brain->durableWorkerBundleStageExecutableSHA256;
     workerExecInstall = preparation->install;
     if (!artifactIO->submitFinal(0, [preparation] {
-          preparation->ready = prodigyPrepareSelfExecBundleInstall(
-              prodigyStagedBundlePath(), preparation->installRoot, preparation->expectedBundle,
+          preparation->ready = prepareWorkerExecInstall(
+              preparation->installRoot, preparation->expectedBundle,
               preparation->expectedExecutable, *preparation->install, &preparation->failure);
         },
         [this, preparation] {

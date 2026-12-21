@@ -209,6 +209,7 @@ public:
   using Neuron::WorkerExecSnapshot;
   using Neuron::WorkerExecFault;
   using Neuron::parseWorkerExecFaultDescriptor;
+  using Neuron::prepareWorkerExecInstall;
   using Neuron::takeWorkerExecFaultDescriptor;
   using Neuron::postExecDigestFaultDescriptorActive;
   using Neuron::readPostExecDigestFaultDescriptor;
@@ -1689,8 +1690,53 @@ static constexpr const char *workerExecFixtureMode = "PRODIGY_TEST_WORKER_EXEC_S
 static constexpr uint128_t workerExecFixtureWorker = 0x7122;
 static constexpr uint128_t workerExecFixtureCluster = 0x7123;
 
+// Runs as the installed binary of a worker that already took one protected
+// update and so still holds that update's record and predecessor.
+static int verifySecondWorkerUpdate(void)
+{
+  String root, bundleDigest, executableDigest, targetDigest, targetExecutable, failure;
+  targetDigest.assign(std::getenv("PRODIGY_TEST_SECOND_UPDATE_BUNDLE"));
+  targetExecutable.assign(std::getenv("PRODIGY_TEST_SECOND_UPDATE_EXECUTABLE"));
+  String target;
+  target.assign(std::getenv("PRODIGY_TEST_WORKER_EXEC_TARGET_ARCHIVE"));
+  prodigySetStagedBundlePathOverride(target);
+  if (!prodigyResolveCurrentInstallRoot(root)) return 21;
+  ProdigyInstallRootPaths paths;
+  prodigyBuildInstallRootPaths(root, paths);
+  struct stat current = {}, kept = {};
+  std::string predecessor = std::string(root.c_str()) + ".incoming.A1b2C3";
+  ProdigySelfExecBundleRetirementRecord record;
+  String payload;
+  if (::mkdir(predecessor.c_str(), 0700) != 0 || ::stat(root.c_str(), &current) != 0 ||
+      ::stat(predecessor.c_str(), &kept) != 0 ||
+      !prodigyComputeFileSHA256Hex(paths.bundlePath, bundleDigest) ||
+      !prodigyComputeFileSHA256Hex(paths.binaryPath, executableDigest)) return 22;
+  record.installRoot = root;
+  record.predecessorStageRoot.assign(predecessor.c_str());
+  record.targetBundleSHA256 = bundleDigest;
+  record.targetExecutableSHA256 = executableDigest;
+  record.predecessorDevice = kept.st_dev;
+  record.predecessorInode = kept.st_ino;
+  record.targetDevice = current.st_dev;
+  record.targetInode = current.st_ino;
+  const std::string recordPath = std::string(root.c_str()) + "/" + prodigySelfExecBundleRetirementRecordName;
+  const int fd = ::open(recordPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0 || !prodigySerializeSelfExecBundleRetirementRecord(record, payload) ||
+      !prodigyWriteSelfExecBundleRecordAll(fd, payload) || ::close(fd) != 0) return 23;
+  ProdigyPreparedBundleInstall install;
+  const bool prepared = TestNeuron::prepareWorkerExecInstall(root, targetDigest, targetExecutable, install, &failure);
+  if (!prepared) std::fprintf(stderr, "second worker update refused: %s\n", failure.c_str());
+  const bool released = ::access(predecessor.c_str(), F_OK) != 0 && ::access(recordPath.c_str(), F_OK) != 0;
+  const bool discarded = prepared && prodigyDiscardPreparedBundleInstall(install, nullptr);
+  std::error_code error;
+  std::filesystem::remove_all(predecessor, error);
+  (void)::unlink(recordPath.c_str());
+  return prepared && released && discarded ? EXIT_SUCCESS : 24;
+}
+
 static int verifyWorkerExecSuccessor(const char *mode)
 {
+  if (std::strcmp(mode, "second-update") == 0) return verifySecondWorkerUpdate();
   const bool claimed = Neuron::claimInheritedWorkerBundleExecCarrier();
   TestNeuron successor;
   successor.controlTransportCredentials.enabled = true;
@@ -1840,6 +1886,14 @@ static void testWorkerExecCarrier(TestSuite& suite)
         }
         if (std::strcmp(mode, "future-version") == 0)
           snapshot.protocolVersion = TestNeuron::WorkerExecSnapshot::version + 1;
+        if (std::strcmp(mode, "second-update") == 0)
+        {
+          if (::setenv("PRODIGY_TEST_SECOND_UPDATE_BUNDLE", targetDigest.c_str(), 1) != 0 ||
+              ::setenv("PRODIGY_TEST_SECOND_UPDATE_EXECUTABLE", targetExecutableDigest.c_str(), 1) != 0 ||
+              ::setenv(workerExecFixtureMode, mode, 1) != 0) _exit(6);
+          ::execl(executable.c_str(), executable.c_str(), static_cast<char *>(nullptr));
+          _exit(7);
+        }
         String encoded;
         if (!BitseryEngine::serialize(encoded, snapshot)) _exit(3);
         int fd = ProdigyWorkerBundleExecCarrier::create(encoded);
@@ -1893,6 +1947,8 @@ static void testWorkerExecCarrier(TestSuite& suite)
     suite.expect(std::distance(std::filesystem::directory_iterator(scratch),
                               std::filesystem::directory_iterator()) == 1,
                  "worker_exec_rollback_removes_only_the_rejected_successor_stage");
+    suite.expect(!targetExecutableDigest.empty() && run("second-update"),
+                 "worker_exec_worker_that_took_one_update_prepares_the_next");
     suite.expect(run("unsealed"), "worker_exec_unsealed_descriptor_is_rejected");
     suite.expect(run("pid"), "worker_exec_changed_process_pid_is_rejected");
     suite.expect(run("start"), "worker_exec_changed_process_starttime_is_rejected");

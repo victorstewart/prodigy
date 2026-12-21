@@ -2215,18 +2215,6 @@ static inline bool prodigyWriteSelfExecBundleRetirementRecord(
   return durable;
 }
 
-static inline bool prodigyPrepareSelfExecBundleInstall(
-    const String& bundlePath, const String& installRoot,
-    const String& expectedBundleDigest, const String& expectedExecutableDigest,
-    ProdigyPreparedBundleInstall& prepared, String *failure = nullptr)
-{
-  if (!prodigyPrepareBundleInstall(bundlePath, installRoot, expectedBundleDigest,
-          expectedExecutableDigest, prepared, failure)) return false;
-  if (prodigyWriteSelfExecBundleRetirementRecord(prepared, failure)) return true;
-  (void)prodigyDiscardPreparedBundleInstall(prepared, nullptr);
-  return false;
-}
-
 static inline bool prodigyReadSelfExecBundleRetirementRecord(
     int installRootFD, ProdigySelfExecBundleRetirementRecord& record,
     struct stat& recordIdentity, bool& present, String *failure = nullptr)
@@ -2308,8 +2296,14 @@ static inline bool prodigyRetirePriorSelfExecBundleInstall(
   prodigyBuildInstallRootPaths(installRoot, paths);
   String expectedBundle, actualBundle, installedExecutable, runningExecutable;
   struct stat namedRoot = {}, installedBinary = {}, runningBinary = {};
+  // The kernel numbers a Btrfs or device-mapper filesystem when it mounts it,
+  // so a reboot can renumber the one that holds both roots. They were siblings
+  // on one device when recorded; their inodes and digests still name them.
+  const bool renumbered = uint64_t(rootIdentity.st_dev) != record.targetDevice &&
+      record.predecessorDevice == record.targetDevice;
+  const uint64_t predecessorDevice = renumbered ? uint64_t(rootIdentity.st_dev) : record.predecessorDevice;
   const bool targetCurrent = record.installRoot == installRoot &&
-      uint64_t(rootIdentity.st_dev) == record.targetDevice &&
+      (renumbered || uint64_t(rootIdentity.st_dev) == record.targetDevice) &&
       uint64_t(rootIdentity.st_ino) == record.targetInode &&
       ::lstat(installRootText.c_str(), &namedRoot) == 0 && S_ISDIR(namedRoot.st_mode) &&
       namedRoot.st_dev == rootIdentity.st_dev && namedRoot.st_ino == rootIdentity.st_ino &&
@@ -2337,11 +2331,11 @@ static inline bool prodigyRetirePriorSelfExecBundleInstall(
   if (::lstat(record.predecessorStageRoot.c_str(), &predecessor) == 0)
   {
     if (!S_ISDIR(predecessor.st_mode) ||
-        uint64_t(predecessor.st_dev) != record.predecessorDevice ||
+        uint64_t(predecessor.st_dev) != predecessorDevice ||
         uint64_t(predecessor.st_ino) != record.predecessorInode ||
         !prodigyRetirePreparedBundleInstallPredecessor(
             installRoot, record.predecessorStageRoot,
-            record.predecessorDevice, record.predecessorInode, failure)) return false;
+            predecessorDevice, record.predecessorInode, failure)) return false;
   }
   else if (errno != ENOENT)
   {
@@ -2364,6 +2358,26 @@ static inline bool prodigyRetirePriorSelfExecBundleInstall(
   }
   retired = true;
   return true;
+}
+
+// The one preparation for a Brain or worker self-exec. The caller proves that
+// the previous update has completed; only then may this running successor
+// release the predecessor that update kept. Without runningExecutablePath an
+// unreleased predecessor refuses the update.
+static inline bool prodigyPrepareSelfExecBundleInstall(
+    const String& bundlePath, const String& installRoot,
+    const String& expectedBundleDigest, const String& expectedExecutableDigest,
+    ProdigyPreparedBundleInstall& prepared, String *failure = nullptr,
+    const String& runningExecutablePath = {})
+{
+  if (!prodigyPrepareBundleInstall(bundlePath, installRoot, expectedBundleDigest,
+          expectedExecutableDigest, prepared, failure)) return false;
+  bool retiredPrior = false;
+  if ((runningExecutablePath.empty() || prodigyRetirePriorSelfExecBundleInstall(
+           installRoot, runningExecutablePath, retiredPrior, failure)) &&
+      prodigyWriteSelfExecBundleRetirementRecord(prepared, failure)) return true;
+  (void)prodigyDiscardPreparedBundleInstall(prepared, nullptr);
+  return false;
 }
 
 static inline bool prodigyInstallBundleToRoot(const String& bundlePath, const String& installRoot, String *failure = nullptr)
