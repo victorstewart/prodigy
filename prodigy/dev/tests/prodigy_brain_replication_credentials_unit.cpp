@@ -37167,6 +37167,133 @@ static void testBrainNeuronStateUploadHealthyContainerClearsWaiters(TestSuite& s
   thisBrain = previousBrain;
 }
 
+// The Brain killed one of two instances and the acknowledgement never came:
+// the Neuron's stream was replaced, or its machine was retired.
+static void testUnacknowledgedKillCompletes(TestSuite& suite)
+{
+  ScopedRing ring = {};
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  Rack rack = {};
+  rack.uuid = 62'045;
+  Machine machine = {};
+  machine.uuid = uint128_t(0x5451);
+  machine.state = MachineState::healthy;
+  machine.fragment = 0x1245;
+  machine.rack = &rack;
+  machine.neuron.machine = &machine;
+  machine.neuron.pendingSend = true; // inspect queued frames without I/O
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(62'045, 1);
+  deployment.state = DeploymentState::running;
+  deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = 1;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  ContainerView *serving = nullptr, *killed = nullptr;
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    ContainerView *container = new ContainerView();
+    container->uuid = uint128_t(0x5452 + index);
+    container->deploymentID = deployment.plan.config.deploymentID();
+    container->applicationID = deployment.plan.config.applicationID;
+    container->machine = &machine;
+    container->lifetime = ApplicationLifetime::base;
+    container->state = ContainerState::healthy;
+    container->fragment = 21 + index;
+    container->createdAtMs = 123'460;
+    container->setMeshAddress(container_network_subnet6, 1, machine.fragment, container->fragment);
+    container->addresses.emplace_back(container->meshAddress, uint8_t(128));
+    brain.containers.insert_or_assign(container->uuid, container);
+    (index == 0 ? serving : killed) = container;
+  }
+  deployment.containers.insert(serving);
+  deployment.countPerMachine[&machine] = 1;
+  machine.upsertContainerIndexEntry(serving->deploymentID, serving);
+  const ContainerPlan servingPlan = serving->generatePlan(deployment.plan);
+  const ContainerPlan killedPlan = killed->generatePlan(deployment.plan);
+  const uint128_t killedUUID = killed->uuid;
+  killed->state = ContainerState::destroying;
+  killed->destructionWaiterDeploymentID = deployment.plan.config.deploymentID();
+  deployment.waitingOnContainers.insert_or_assign(killed, ContainerState::destroyed);
+
+  auto upload = [&](bool reportsKilled) -> uint32_t {
+    machine.neuron.wBuffer.clear();
+    String frame = {};
+    uint32_t headerOffset = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    local_container_subnet6 fragment = {};
+    fragment.dpfx = 1;
+    fragment.mpfx[1] = 0x12;
+    fragment.mpfx[2] = 0x45;
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+    for (const ContainerPlan *plan : {&servingPlan, &killedPlan})
+    {
+      if (plan == &killedPlan && !reportsKilled) continue;
+      String serialized = {};
+      BitseryEngine::serialize(serialized, *plan);
+      Message::appendValue(frame, serialized);
+    }
+    Message::finish(frame, headerOffset);
+    brain.neuronHandler(&machine.neuron, reinterpret_cast<Message *>(frame.data()));
+    uint32_t kills = 0;
+    forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *queued) {
+      if (NeuronTopic(queued->topic) != NeuronTopic::killContainer) return;
+      uint8_t *args = queued->args;
+      uint128_t uuid = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      if (uuid == killedUUID) ++kills;
+    });
+    return kills;
+  };
+  auto awaited = [&]() -> bool {
+    auto current = brain.containers.find(killedUUID);
+    return current != brain.containers.end() && current->second->state == ContainerState::destroying &&
+        !deployment.containers.contains(current->second) && deployment.waitingOnContainers.size() == 1;
+  };
+
+  suite.expect(upload(true) == 1 && awaited() && deployment.nHealthyBase == 1 && deployment.containers.size() == 1,
+               "unacknowledged_kill_is_reissued_for_a_process_still_running");
+  suite.expect(upload(false) == 1 && awaited(), "unacknowledged_kill_is_reissued_for_an_absent_process");
+
+  // The same UUID now names another, live placement.
+  ContainerView *replaced = new ContainerView();
+  replaced->uuid = killedUUID;
+  replaced->deploymentID = killed->deploymentID;
+  replaced->applicationID = killed->applicationID;
+  replaced->machine = &machine;
+  replaced->state = ContainerState::scheduled;
+  replaced->fragment = 23;
+  brain.containers.insert_or_assign(killedUUID, replaced);
+  suite.expect(upload(false) == 0, "unacknowledged_kill_never_hits_a_replaced_uuid");
+  brain.containers.insert_or_assign(killedUUID, killed);
+
+  brain.evacuateFailedMachineContainers(&machine, true);
+  suite.expect(awaited(), "unacknowledged_kill_waits_for_a_missing_machine");
+  machine.state = MachineState::hardwareFailure;
+  brain.evacuateFailedMachineContainers(&machine);
+  suite.expect(!brain.containers.contains(killedUUID) && deployment.waitingOnContainers.empty(),
+               "unacknowledged_kill_completes_with_its_machines_retirement");
+
+  std::fflush(stdout);
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+  brain.deploymentsByApp.clear();
+  brain.deployments.clear();
+  brain.containers.clear();
+  thisBrain = previousBrain;
+}
+
 static void testLateStatefulHealthResumesRecoveredDeployment(TestSuite& suite)
 {
   TransportCredentialCohortTestBrain brain = {};
@@ -58808,6 +58935,7 @@ int main(void)
       only != nullptr && strcmp(only, "neuron-state-upload-health-transition") == 0)
   {
     testBrainNeuronStateUploadHealthyContainerClearsWaiters(suite);
+    testUnacknowledgedKillCompletes(suite);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -59222,6 +59350,7 @@ int main(void)
   testPersistedInventoryAbsentOwnerRace(suite);
   testMissingDeploymentOwnerInventoryObservation(suite);
   testBrainNeuronStateUploadHealthyContainerClearsWaiters(suite);
+  testUnacknowledgedKillCompletes(suite);
   testCanaryRollbackPersistsTerminalApplicationReport(suite);
   testDeployingContainerFailureFailsDeployment(suite);
   runLaunchFailureTests(suite);

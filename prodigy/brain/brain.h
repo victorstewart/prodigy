@@ -13519,6 +13519,39 @@ public:
   // A reconnected Neuron (after its restart, its reconnect or a master
   // takeover) is sent every outstanding resize on it again, with the same
   // deltaID: it coalesces a resize it holds and re-answers one it finished.
+  // Containers on this machine whose kill acknowledgement a deployment still
+  // awaits. They have left the machine's container index, so neither a drain
+  // nor an inventory comparison sees them. A UUID whose current view is a
+  // different or live placement is not one of them, and a journaled
+  // retirement has its own owner (reconcileContainerRetirements).
+  bytell_hash_set<uint128_t> outstandingKills(const Machine *machine) const
+  {
+    bytell_hash_set<uint128_t> kills;
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      (void)deploymentID;
+      if (deployment == nullptr || deployment->lifecycleAwaitingPromotionResume()) continue;
+      for (const auto& [container, waitState] : deployment->waitingOnContainers)
+      {
+        if (container == nullptr || waitState != ContainerState::destroyed || container->machine != machine ||
+            container->state != ContainerState::destroying) continue;
+        auto current = containers.find(container->uuid);
+        if (current == containers.end() || current->second != container ||
+            containerRuntimeStateRetired(masterAuthorityRuntimeState, container->uuid)) continue;
+        kills.insert(container->uuid);
+      }
+    }
+    return kills;
+  }
+
+  // The previous stream can have lost a kill or its acknowledgement. Neuron
+  // owns the outcome: it acknowledges a UUID it no longer has.
+  void resendOutstandingKills(Machine *machine)
+  {
+    if (!weAreMaster || machine == nullptr) return;
+    for (uint128_t uuid : outstandingKills(machine)) machine->queueSend(NeuronTopic::killContainer, uuid);
+  }
+
   void resendOutstandingResizes(Machine *machine)
   {
     if (!weAreMaster || machine == nullptr || !statefulServingResourceObservationSupported(machine)) return;
@@ -37345,6 +37378,12 @@ public:
         }
         it->second->drainMachine(machine, true);
       }
+    }
+    // A retired machine never acknowledges a kill: its processes are gone. A
+    // machine that is only missing can return, and is asked again then.
+    if (holdStatefulMembers == false)
+    {
+      for (uint128_t uuid : outstandingKills(machine)) completeContainerDestructionAcknowledgement(uuid);
     }
     // The deployment drain removes its old entries. A replacement may already
     // own a scheduled entry on this host; retain it for reconnect bootstrap.
@@ -62000,13 +62039,15 @@ public:
             break;
           }
           Vector<ContainerView::PriorPairings> pairingInventories;
+          const bytell_hash_set<uint128_t> awaitedKills = outstandingKills(neuron->machine);
           for (ValidatedStateUploadPlan& validated : validatedStateUploadPlans)
           {
             ContainerPlan& plan = validated.plan;
-            if (prodigyFindContainerRetirementIntentInValidatedJournal(
+            if (awaitedKills.contains(plan.uuid) || prodigyFindContainerRetirementIntentInValidatedJournal(
                     uploadRetirements, plan.uuid) != nullptr)
             {
-              // Observed only: never re-advertise or schedule a journaled UUID.
+              // Observed only: never re-advertise or schedule a journaled UUID
+              // or one whose kill is outstanding (resendOutstandingKills).
               continue;
             }
             const auto deploymentIt = deployments.find(plan.config.deploymentID());
@@ -62592,6 +62633,7 @@ public:
             (void)refreshStatefulServingMachineCapacity({neuron->machine});
           resumeMachineClaimsIfSchedulingReady(neuron->machine);
           resendOutstandingResizes(neuron->machine);
+          resendOutstandingKills(neuron->machine);
           sendNeuronSwitchboardStateSync(neuron->machine, true,
               localBundleCheckpoint ? &reportedMachineContainerUUIDs : nullptr);
           recoverDeploymentsAfterNeuronState();
