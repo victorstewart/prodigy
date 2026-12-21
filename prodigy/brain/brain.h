@@ -33431,10 +33431,6 @@ public:
     }
 
     Vector<Machine *> duplicateSnapshots;
-    auto isGenericBootstrapMachineSnapshot = [](const Machine *machine) -> bool {
-      return machine != nullptr && machine->slug.equals("bootstrap"_ctv) && machine->type.size() == 0 && machine->cloudID.size() == 0;
-    };
-
     auto reconcileCanonicalMachineFromSnapshot = [&](Machine *canonical, Machine *candidate) -> void {
       if (canonical == nullptr || candidate == nullptr)
       {
@@ -33453,11 +33449,20 @@ public:
       {
         canonical->gatewayPrivate4 = candidate->gatewayPrivate4;
       }
-      if (isGenericBootstrapMachineSnapshot(candidate) == false || canonical->slug.size() == 0)
+      // The topology also owns the machine schema and lifetime. An inventory
+      // reports at most the provider's machine type, which need not be the
+      // schema's name, so it only fills what the topology left empty.
+      if (canonical->slug.size() == 0)
       {
         canonical->slug = candidate->slug;
         canonical->lifetime = candidate->lifetime;
+      }
+      if (canonical->type.size() == 0)
+      {
         canonical->type = candidate->type;
+      }
+      if (canonical->cloudID.size() == 0)
+      {
         canonical->cloudID = candidate->cloudID;
       }
       if (candidate->sshAddress.size() > 0)

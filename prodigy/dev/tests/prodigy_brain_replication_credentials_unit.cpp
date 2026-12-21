@@ -50006,6 +50006,96 @@ static void testGetMachinesPreservesTopologySchemaOverBootstrapSnapshot(TestSuit
   thisNeuron = previousNeuron;
 }
 
+// A provider inventory names at most the machine type: GCP reports no slug,
+// the others report their type as the slug. Neither may replace the topology's
+// schema, or autoscaling waits forever for a machine it already has.
+static void testGetMachinesKeepsTopologySchemaOverProviderSnapshots(TestSuite& suite)
+{
+  for (const bool providerTypeSlug : {false, true})
+  {
+    ScopedRing scopedRing = {};
+    ResumableAddMachinesBrain brain = {};
+    AutoProvisionBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+    TestNeuron neuron = {};
+    neuron.uuid = 0x2002;
+    neuron.metro.assign("test-metro"_ctv);
+    BrainBase *previousBrain = thisBrain;
+    NeuronBase *previousNeuron = thisNeuron;
+    thisBrain = &brain;
+    thisNeuron = &neuron;
+
+    MachineConfig machineConfig = {};
+    machineConfig.slug = "worker-small"_ctv;
+    machineConfig.kind = MachineConfig::MachineKind::vm;
+    machineConfig.nLogicalCores = 6;
+    machineConfig.nMemoryMB = 12'288;
+    machineConfig.nStorageMB = 65'536;
+    brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
+
+    ClusterMachine topologyMachine = {};
+    topologyMachine.uuid = 0x2003;
+    topologyMachine.source = ClusterMachineSource::created;
+    topologyMachine.backing = ClusterMachineBacking::cloud;
+    topologyMachine.lifetime = MachineLifetime::spot;
+    topologyMachine.kind = MachineConfig::MachineKind::vm;
+    topologyMachine.hasCloud = true;
+    topologyMachine.cloud.schema = "worker-small"_ctv;
+    topologyMachine.cloud.providerMachineType = "e2-medium"_ctv;
+    // A snapshot may supply the provider ID a sparse topology lacks.
+    if (providerTypeSlug) topologyMachine.cloud.cloudID = "i-2003"_ctv;
+    topologyMachine.rackUUID = 4;
+    topologyMachine.ssh.address = "10.0.0.11"_ctv;
+    topologyMachine.ssh.user = "root"_ctv;
+    topologyMachine.ssh.privateKeyPath = "/tmp/test-key"_ctv;
+    prodigyAppendUniqueClusterMachineAddress(topologyMachine.addresses.privateAddresses, "10.0.0.11"_ctv, 24, "10.0.0.1"_ctv);
+    brain.authoritativeTopology.machines.push_back(topologyMachine);
+
+    Machine *snapshot = new Machine();
+    snapshot->uuid = topologyMachine.uuid;
+    snapshot->private4 = IPAddress("10.0.0.11", false).v4;
+    snapshot->privateAddress = "10.0.0.11"_ctv;
+    if (providerTypeSlug) snapshot->slug = "e2-medium"_ctv;
+    snapshot->type = "zones/z/machineTypes/e2-medium"_ctv;
+    snapshot->cloudID = "i-2003"_ctv;
+    snapshot->lifetime = MachineLifetime::ondemand;
+    snapshot->rackUUID = 4;
+    iaas.inventorySnapshots.push_back(snapshot);
+
+    CoroutineStack coro;
+    brain.getMachines(&coro);
+    coro.co_consume();
+
+    Machine *machine = brain.findMachineByUUIDForTest(topologyMachine.uuid);
+    if (suite.require(machine != nullptr, "brain_get_machines_provider_snapshot_machine_present"))
+    {
+      suite.expect(machine->slug.equals("worker-small"_ctv) && machine->type.equals("e2-medium"_ctv) &&
+                       machine->lifetime == MachineLifetime::spot && machine->cloudID.equals("i-2003"_ctv),
+                   providerTypeSlug ? "brain_get_machines_keeps_schema_over_provider_type_snapshot" : "brain_get_machines_keeps_schema_over_slugless_snapshot");
+      machine->state = MachineState::healthy;
+      machine->runtimeReady = true;
+      // No control stream here: judge the machine by its inventory alone.
+      machine->neuron.machine = nullptr;
+      machine->neuron.connected = false;
+      machine->hardware.inventoryComplete = true;
+      machine->hardware.cpu.logicalCores = 6;
+      machine->hardware.memory.totalMB = 12'288;
+      machine->hardwareRestoredFromTopology = false;
+      machine->hardwareInventoryFailure.clear();
+      ClusterTopology topology = brain.authoritativeTopology;
+      topology.machines[0].cloud.cloudID = "i-2003"_ctv;
+      suite.expect(prodigyMachineReadyForScheduling(machine), "brain_get_machines_provider_snapshot_machine_ready");
+      suite.expect(ApplicationDeployment::currentPlacementInventory(machine), "brain_get_machines_provider_snapshot_machine_inventory");
+      suite.expect(brain.pendingMachineSupply(topology, "worker-small"_ctv) == false,
+                   "brain_get_machines_provider_snapshot_leaves_no_phantom_supply");
+      machine->neuron.machine = machine;
+    }
+    iaas.inventorySnapshots.clear();
+    thisBrain = previousBrain;
+    thisNeuron = previousNeuron;
+  }
+}
+
 static void testScopedEmptyInventoryPreservesUntaggedTopologyMachines(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -57701,6 +57791,7 @@ int main(void)
   {
     TestSuite suite;
     testGetMachinesPreservesTopologySchemaOverBootstrapSnapshot(suite);
+    testGetMachinesKeepsTopologySchemaOverProviderSnapshots(suite);
     testScopedEmptyInventoryPreservesUntaggedTopologyMachines(suite);
     testGetMachinesPreservesTopologyIPv6ControlAddressOverSparseSnapshot(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -59180,6 +59271,7 @@ int main(void)
   testBrainNeuronHandlerKeepsStreamOnIncompleteMachineHardwareProfile(suite);
   testMothershipHandlerReplaysReadyLocalHardwareProfile(suite);
   testGetMachinesPreservesTopologySchemaOverBootstrapSnapshot(suite);
+  testGetMachinesKeepsTopologySchemaOverProviderSnapshots(suite);
   testScopedEmptyInventoryPreservesUntaggedTopologyMachines(suite);
   testGetMachinesPreservesTopologyIPv6ControlAddressOverSparseSnapshot(suite);
   testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(suite);
