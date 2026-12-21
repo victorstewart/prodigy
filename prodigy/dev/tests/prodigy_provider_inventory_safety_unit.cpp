@@ -360,7 +360,8 @@ static void testVultrPagination(TestSuite& suite)
     VultrBrainIaaS provider;
     configureVultr(provider, http);
     CoroutineStack stack;
-    String failure = "prior error"_ctv;
+    String failure;
+    failure.assign("prior error"_ctv);
     bytell_hash_set<Machine *> machines;
     provider.getMachines(&stack, {}, machines, failure);
     http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
@@ -371,7 +372,7 @@ static void testVultrPagination(TestSuite& suite)
                           : "vultr_missing_meta_cannot_clear_machine_inventory_error");
 
     uint32_t destroyed = 0;
-    failure = "prior error"_ctv;
+    failure.assign("prior error"_ctv);
     provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
     http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
     http.ok(R"json({"bare_metals":[],"meta":{"links":{"next":""}}})json"_ctv);
@@ -388,7 +389,8 @@ static void testVultrPagination(TestSuite& suite)
     VultrBrainIaaS provider;
     configureVultr(provider, http);
     CoroutineStack stack;
-    String failure = "prior error"_ctv;
+    String failure;
+    failure.assign("prior error"_ctv);
     MachineConfig config = {};
     config.providerMachineType = "vx1-g-2c-8g"_ctv;
     MachineSchemaCpuCapability capability = {};
