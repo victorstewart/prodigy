@@ -13578,6 +13578,12 @@ public:
     if (sameTarget && (record->outstanding() || record->outcome == uint8_t(ProdigyResizeOutcome::adopted)))
       return record->deltaID;
     if (masterAuthorityRuntimeState.nextResizeDeltaID == UINT64_MAX) return 0;
+    // The first record changes the snapshot version for good. Until every known
+    // Brain can read it, a resize would cost the master its followers.
+    if (masterAuthorityRuntimeState.nextResizeDeltaID == 1 && records.empty() &&
+        std::any_of(brains.begin(), brains.end(), [](const BrainView *peer) {
+          return peer != nullptr && peer->version != 0 && peer->version < ProdigyResizeAdoptionMinimumVersion;
+        })) return 0;
     // Members that are gone keep no record, except while the persisted
     // inventory is still being recovered.
     if (!recoveringPersistedNeuronInventory)

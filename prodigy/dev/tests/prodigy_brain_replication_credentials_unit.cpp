@@ -39897,6 +39897,30 @@ static void testPromotedMasterFinishesUncoveredStatefulResize(TestSuite& suite)
   }
 }
 
+// The first resize record moves the authority snapshot to v45, which a Brain
+// older than 72 rejects. No record is written while such a peer is known.
+static void testResizeAdoptionWaitsForEveryBrainReader(TestSuite& suite)
+{
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  BrainView peer = {};
+  brain.brains.insert(&peer);
+  ContainerView container = {};
+  container.uuid = 0x45001;
+  for (const uint64_t version : {ProdigyResizeAdoptionMinimumVersion - 1, ProdigyResizeAdoptionMinimumVersion})
+  {
+    peer.version = version;
+    const bool readable = version == ProdigyResizeAdoptionMinimumVersion;
+    bool assigned = false;
+    const uint64_t deltaID = brain.resizeDeltaIDFor(&container, 1, 200, 64, false, assigned);
+    suite.expect((deltaID != 0) == readable && assigned == readable &&
+                     brain.masterAuthorityRuntimeState.resizeAdoptions.empty() != readable &&
+                     (brain.masterAuthorityRuntimeState.nextResizeDeltaID == 1) != readable,
+                 readable ? "resize_record_is_written_once_every_brain_reads_it" : "resize_record_waits_for_an_old_brain");
+  }
+  brain.brains.erase(&peer);
+}
+
 // Resize adoption records across a master takeover and a Neuron reconnect.
 // The old master's records are in the replicated authority state:
 // - member 0: a request whose deltaID was durable but never sent;
@@ -58042,6 +58066,7 @@ int main(void)
     testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
     testPromotedMasterFinishesUncoveredStatefulResize(suite);
     testPromotedMasterHonoursResizeAdoptionRecords(suite);
+  testResizeAdoptionWaitsForEveryBrainReader(suite);
     testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(suite);
     testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
     testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);
@@ -59528,6 +59553,7 @@ int main(void)
   testStatefulVerticalMemoryScalerResizesFromNeuronSamples(suite);
   testPromotedMasterFinishesUncoveredStatefulResize(suite);
   testPromotedMasterHonoursResizeAdoptionRecords(suite);
+  testResizeAdoptionWaitsForEveryBrainReader(suite);
   testStatefulSharedCpuScalerGrowsGrantThenShardGroupFromNeuronSamples(suite);
   testStatefulCpuScalerAtCeilingGrowsShardGroupFromNeuronSamples(suite);
   testStatelessQueueWaitAutoscaleEndToEndThroughBrain(suite);

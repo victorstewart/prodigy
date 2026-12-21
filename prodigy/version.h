@@ -21,6 +21,9 @@ constexpr inline uint64_t ProdigyInitialLaunchReceiptMinimumVersion = 71;
 constexpr inline uint64_t ProdigyConditionalHandoffMinimumVersion = 72;
 constexpr inline uint64_t ProdigyShardWithdrawalMinimumVersion = 73;
 constexpr inline uint64_t ProdigyLargeContainerSnapshotMinimumVersion = 74;
+// Version 72 is the first number reserved after the v45 authority snapshot,
+// which records resize adoptions. An older Brain rejects that snapshot.
+constexpr inline uint64_t ProdigyResizeAdoptionMinimumVersion = 72;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is
