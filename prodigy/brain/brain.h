@@ -13862,9 +13862,6 @@ public:
     }
   }
 
-  // A reconnected Neuron (after its restart, its reconnect or a master
-  // takeover) is sent every outstanding resize on it again, with the same
-  // deltaID: it coalesces a resize it holds and re-answers one it finished.
   // Containers on this machine whose kill acknowledgement a deployment still
   // awaits. They have left the machine's container index, so neither a drain
   // nor an inventory comparison sees them. A UUID whose current view is a
@@ -13898,6 +13895,9 @@ public:
     for (uint128_t uuid : outstandingKills(machine)) machine->queueSend(NeuronTopic::killContainer, uuid);
   }
 
+  // A reconnected Neuron (after its restart, its reconnect or a master
+  // takeover) is sent every outstanding resize on it again, with the same
+  // deltaID: it coalesces a resize it holds and re-answers one it finished.
   void resendOutstandingResizes(Machine *machine)
   {
     if (!weAreMaster || machine == nullptr || !statefulServingResourceObservationSupported(machine)) return;
