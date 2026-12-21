@@ -9074,6 +9074,7 @@ private:
                       deferred.bootstrap, deferred.initialOperationID);
           else
             queueSend(deferred.machine, NeuronTopic::spinContainer, deferred.replaceContainerUUID, deferred.bootstrap);
+          brain->sendSingleHolderStatus(container);
           brain->requestContainerLaunchConfirmation(container);
         });
   }
@@ -14481,6 +14482,7 @@ public:
     {
       container->runtimeReady = true;
       prodigyTraceContainerStage("brain-runtime-ready", container->deploymentID, container->uuid);
+      thisBrain->sendSingleHolderStatus(container);
       container->replayRuntimeReadyPairings();
     }
 

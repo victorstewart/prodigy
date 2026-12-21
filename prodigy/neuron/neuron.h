@@ -760,6 +760,25 @@ protected:
     notices.push_back(notice);
   }
 
+  // Brain sends a new member its status right behind its launch, before the
+  // container exists here.  It is kept for a launch that is pending, or whose
+  // spin may be waiting behind a restart, and pushContainer replays it.  The
+  // notices of launches that ended without a container are dropped here.
+  void keepSingleHolderNoticeForLaunch(uint128_t containerUUID, const ProdigySingleHolderNotice& notice)
+  {
+    if (isContainerLaunchRetired(containerUUID)) return;
+    if (framesBehindRestart.empty())
+    {
+      for (auto it = singleHolderNotices.begin(); it != singleHolderNotices.end();)
+      {
+        if (containers.contains(it->first) || isPendingContainerLaunch(it->first)) ++it;
+        else it = singleHolderNotices.erase(it);
+      }
+      if (!isPendingContainerLaunch(containerUUID)) return;
+    }
+    recordSingleHolderNotice(containerUUID, notice);
+  }
+
   // A restarted process starts as a non-holder; Brain moves the role off a
   // member whose process exits and tells it again if it is chosen later.
   void clearSingleHolderStatus(uint128_t containerUUID)
@@ -11950,7 +11969,12 @@ public:
           ProdigySingleHolderNotice notice = {};
           if (prodigyDecodeSingleHolderNotice(body.data(), body.size(), notice) == false) break;
           auto live = containers.find(containerUUID);
-          if (live == containers.end() || live->second == nullptr || live->second->pendingDestroy) break;
+          if (live == containers.end())
+          {
+            keepSingleHolderNoticeForLaunch(containerUUID, notice);
+            break;
+          }
+          if (live->second == nullptr || live->second->pendingDestroy) break;
           recordSingleHolderNotice(containerUUID, notice);
           Container *container = live->second;
           if (streamIsActive(container) && sendSingleHolderNotice(container, notice)) Ring::queueSend(container);

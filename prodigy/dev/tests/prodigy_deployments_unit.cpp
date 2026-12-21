@@ -13693,6 +13693,110 @@ static void testSingleHolderStoredPlanKeepsWriterMode(TestSuite& suite)
                "single_holder_stored_local_single_writer_plan_recovers_under_one_holder");
 }
 
+// Every frame queued for one machine that names a container: where its launch
+// is, and each single-holder notice sent to it.
+struct SingleHolderLaunchFrames {
+  uint128_t launched = 0;
+  uint32_t noticesBeforeLaunch = 0;
+  std::vector<ProdigySingleHolderNotice> noticesAfterLaunch;
+};
+
+static SingleHolderLaunchFrames singleHolderLaunchFrames(Machine& machine)
+{
+  SingleHolderLaunchFrames frames = {};
+  uint8_t *cursor = machine.neuron.wBuffer.data();
+  uint8_t *terminal = cursor + machine.neuron.wBuffer.size();
+  while (cursor < terminal)
+  {
+    Message *message = reinterpret_cast<Message *>(cursor);
+    if (message->size == 0) break;
+    cursor += message->size;
+    uint8_t *args = message->args;
+    uint128_t uuid = 0;
+    Message::extractArg<ArgumentNature::fixed>(args, uuid);
+    if (NeuronTopic(message->topic) == NeuronTopic::spinContainer)
+    {
+      String serialized = {};
+      NeuronContainerBootstrap bootstrap = {};
+      Message::extractToStringView(args, serialized);
+      if (BitseryEngine::deserializeSafe(serialized, bootstrap)) frames.launched = bootstrap.plan.uuid;
+    }
+    else if (NeuronTopic(message->topic) == NeuronTopic::singleHolder)
+    {
+      String body = {};
+      ProdigySingleHolderNotice notice = {};
+      Message::extractToStringView(args, body);
+      if (!prodigyDecodeSingleHolderNotice(body.data(), body.size(), notice)) continue;
+      if (frames.launched != 0 && uuid == frames.launched) frames.noticesAfterLaunch.push_back(notice);
+      else frames.noticesBeforeLaunch += 1;
+    }
+  }
+  return frames;
+}
+
+// A member may need its group's current holder and generation to repair its
+// store before it can report readiness or health. It is told with its launch,
+// not only once it is healthy.
+static void testSingleHolderTellsANewMemberWithItsLaunch(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x1a0c4ULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_launch_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  fx.f.source->next = nullptr;
+  brain.deployments.erase(fx.f.successor->plan.config.deploymentID());
+  brain.deploymentsByApp.insert_or_assign(fx.f.source->plan.config.applicationID, fx.f.source);
+  ContainerView *holder = singleHolderOf(brain, fx.client);
+  ContainerView *moved = fx.f.members[0] == holder ? fx.f.members[1] : fx.f.members[0];
+  Machine& spare = fx.f.machines[3];
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+
+  fx.f.source->drainMachine(moved->machine, false);
+  SingleHolderLaunchFrames frames = singleHolderLaunchFrames(spare);
+  auto launched = brain.containers.find(frames.launched);
+  const bool launching = frames.launched != 0 && launched != brain.containers.end() &&
+      launched->second->state == ContainerState::scheduled && !launched->second->runtimeReady;
+  suite.expect(launching, "single_holder_replacement_is_launching_on_the_spare_machine");
+  if (!launching) return;
+  suite.expect(!frames.noticesAfterLaunch.empty() &&
+                   singleHolderNoticeNames(frames.noticesAfterLaunch.back(), fx.client) &&
+                   frames.noticesAfterLaunch.back().generation == generation && !frames.noticesAfterLaunch.back().isHolder,
+               "single_holder_new_member_is_told_the_current_generation_with_its_launch");
+
+  // A generation decided while it still starts reaches it too.
+  holder->state = ContainerState::crashedRestarting;
+  fx.f.source->handleContainerStateChange(holder, false);
+  frames = singleHolderLaunchFrames(spare);
+  suite.expect(launched->second->state == ContainerState::scheduled && !frames.noticesAfterLaunch.empty() &&
+                   frames.noticesAfterLaunch.back().generation == singleHolderGenerationOf(brain, fx.client) &&
+                   frames.noticesAfterLaunch.back().generation > generation,
+               "single_holder_starting_member_is_told_a_later_generation");
+
+  // So does a reconnected Neuron's accepted upload, and a new master.
+  spare.neuron.wBuffer.clear();
+  brain.noteSingleHolderMachineStateUploaded(&spare);
+  ProdigySingleHolderNotice notice = {};
+  suite.expect(singleHolderLastNotice(spare, frames.launched, notice) &&
+                   notice.generation == singleHolderGenerationOf(brain, fx.client),
+               "single_holder_starting_member_is_told_again_after_its_neuron_reconnects");
+  spare.neuron.wBuffer.clear();
+  fx.failover();
+  notice = {};
+  suite.expect(singleHolderLastNotice(spare, frames.launched, notice) &&
+                   notice.generation == singleHolderGenerationOf(brain, fx.client),
+               "single_holder_starting_member_is_told_by_a_new_master");
+  suite.expect(fx.consistent(), "single_holder_launch_notices_stay_consistent");
+
+  // Readiness repeats the current status, for a Neuron that could not hold a
+  // notice for a container it had not registered yet.
+  spare.neuron.wBuffer.clear();
+  fx.f.source->containerIsRuntimeReady(launched->second);
+  notice = {};
+  suite.expect(launched->second->state == ContainerState::scheduled &&
+                   singleHolderLastNotice(spare, frames.launched, notice) &&
+                   notice.generation == singleHolderGenerationOf(brain, fx.client),
+               "single_holder_runtime_ready_member_is_told_before_it_is_healthy");
+}
+
 static void testSingleHolderSuite(TestSuite& suite)
 {
   testSingleHolderAllMastersPairsEveryMember(suite);
@@ -13711,6 +13815,7 @@ static void testSingleHolderSuite(TestSuite& suite)
   testSingleHolderRevokesSiblingPairingsBeforePromotion(suite);
   testSingleHolderAnnouncesANoHolderGenerationToEveryMember(suite);
   testSingleHolderStreamLossDemotionRevokesSiblingPairings(suite);
+  testSingleHolderTellsANewMemberWithItsLaunch(suite);
 }
 
 // Enters a private mount namespace, mounts a fresh tmpfs on a directory in

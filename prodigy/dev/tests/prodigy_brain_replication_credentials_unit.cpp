@@ -1495,6 +1495,8 @@ public:
 
   using DeferredHardwareInventoryResult = Neuron::DeferredHardwareInventoryResult;
   using ContainerMetricSampleState = Neuron::ContainerMetricSampleState;
+  using Neuron::replaySingleHolderNotices;
+  using Neuron::singleHolderNotices;
 
   // The stall relaunch's kill is never sent from a test: the containers'
   // pids are fake.
@@ -31175,6 +31177,68 @@ static void testNeuronPendingLaunchStateUploadRetainsCanonicalUUID(TestSuite& su
                "neuron_pending_launch_failure_or_completion_releases_claim");
 }
 
+// The Brain sends a new member its single-holder status right behind its
+// launch, long before the container is registered. The Neuron keeps it for
+// the launch and delivers it as soon as the container exists.
+static void testNeuronKeepsSingleHolderNoticeForPendingLaunch(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  neuron.interceptContainerLaunchForTest = true;
+  neuron.seedBrainStreamForTest(false);
+
+  ContainerPlan pending = {};
+  pending.uuid = uint128_t(0x51aa40);
+  pending.config.applicationID = 62'175;
+  pending.config.versionID = 1;
+  pending.config.type = ApplicationType::stateful;
+  pending.isStateful = true;
+  pending.state = ContainerState::scheduled;
+  const uint64_t admission = neuron.beginPendingContainerLaunch(pending);
+  suite.require(admission != 0, "neuron_single_holder_pending_launch_starts");
+
+  auto notify = [&](uint128_t uuid, uint64_t generation) {
+    ProdigySingleHolderNotice notice = {};
+    notice.role = 1;
+    notice.generation = generation;
+    String body = {}, frame = {};
+    prodigyEncodeSingleHolderNotice(notice, body);
+    Message::construct(frame, NeuronTopic::singleHolder, uuid, body);
+    neuron.dispatchBrainMessageForTest(reinterpret_cast<Message *>(frame.data()));
+  };
+  notify(pending.uuid, 7);
+  notify(pending.uuid, 8);
+
+  Container container = {};
+  container.plan = pending;
+  neuron.replaySingleHolderNotices(&container);
+  uint32_t delivered = 0;
+  uint64_t generation = 0;
+  forEachMessageInBuffer(container.wBuffer, [&](Message *message) {
+    if (ContainerTopic(message->topic) != ContainerTopic::singleHolder) return;
+    ProdigySingleHolderNotice notice = {};
+    if (!prodigyDecodeSingleHolderNotice(message->args, uint64_t(message->terminal() - message->args), notice)) return;
+    delivered += 1;
+    generation = notice.generation;
+  });
+  suite.expect(delivered == 1 && generation == 8, "neuron_delivers_the_latest_notice_kept_for_a_pending_launch");
+
+  // A UUID with no launch here is not remembered, nor is one whose launch
+  // ended without a container.
+  notify(uint128_t(0x51aa41), 9);
+  suite.expect(!neuron.singleHolderNotices.contains(uint128_t(0x51aa41)), "neuron_ignores_a_notice_for_an_unknown_container");
+  neuron.finishPendingContainerLaunch(pending.uuid, admission);
+  pending.uuid = uint128_t(0x51aa42);
+  const uint64_t nextAdmission = neuron.beginPendingContainerLaunch(pending);
+  notify(pending.uuid, 10);
+  suite.expect(neuron.singleHolderNotices.contains(pending.uuid) && !neuron.singleHolderNotices.contains(uint128_t(0x51aa40)),
+               "neuron_forgets_the_notices_of_a_launch_that_ended");
+  neuron.retireContainerLaunch(pending.uuid);
+  neuron.singleHolderNotices.erase(pending.uuid);
+  notify(pending.uuid, 11);
+  suite.expect(!neuron.singleHolderNotices.contains(pending.uuid), "neuron_ignores_a_notice_for_a_killed_launch");
+  neuron.finishPendingContainerLaunch(pending.uuid, nextAdmission);
+}
+
 static void testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay(TestSuite& suite)
 {
   TestNeuron neuron = {};
@@ -59115,6 +59179,7 @@ int main(void)
   {
     testNeuronPendingLaunchStateUploadRetainsCanonicalUUID(suite);
     testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay(suite);
+    testNeuronKeepsSingleHolderNoticeForPendingLaunch(suite);
     testNeuronFreshScheduledStateUploadResumesOrdinarySpin(suite);
     testNeuronStateUploadSkipsExistingLiveContainer(suite);
     testNeuronControlClosePreservesExactOwnersUntilFreshInventory(suite);

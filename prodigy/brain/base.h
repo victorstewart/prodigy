@@ -793,6 +793,7 @@ public:
   bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;
   bool singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes = nullptr);
   void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);
+  void sendSingleHolderStatus(ContainerView *member);
   void noteSingleHolderMemberChanged(ContainerView *container);
   void reconcileSingleHolderService(uint64_t service, ContainerView *changedMember = nullptr);
   void reconcileAllSingleHolderServices(void);

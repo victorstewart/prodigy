@@ -57,7 +57,7 @@ For a single forked child that works in the background, such as writing a copy o
   1. It revokes every pairing between the old holder and other applications.
   2. It bumps the group's generation and persists it with the master authority.
   3. It pairs the new holder.
-- **What members see.** Each member receives a `singleHolder` notice for its group's `clients` role with its own status and the generation (see the [SDK wire](../../sdk/WIRE.md)).
+- **What members see.** Each member receives a `singleHolder` notice for its group's `clients` role with its own status and the generation (see the [SDK wire](../../sdk/WIRE.md)). A new member of a group that already has a generation receives it with its launch, before it reports readiness or health, so it can use the notice to repair its store.
 - **Versions.** A successor must keep `allMasters` (or not) like every live version of its application.
 
 `canariesMustLiveForMinutes` must be positive when `canaryCount` is positive. With no canaries it has no effect: omit it, state `0` (the default), or state any positive value.

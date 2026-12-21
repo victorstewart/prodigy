@@ -223,6 +223,28 @@ inline void BrainBase::sendSingleHolderNotice(ContainerView *member, const Prodi
   member->machine->queueSend(NeuronTopic::singleHolder, member->uuid, body);
 }
 
+// The current status of every role `member` declares.  A new member is told
+// right behind its launch, on the same ordered stream: it may need the
+// holder and generation to repair its store before it can report readiness or
+// health, so neither may be the condition for telling it.  It is told again
+// when it becomes runtime-ready, for a Neuron that dropped a notice for a
+// container it had not registered yet.  A record still being committed is
+// announced to every member, this one included, once it is durable.
+inline void BrainBase::sendSingleHolderStatus(ContainerView *member)
+{
+  if (member == nullptr || singleHolderAuthorityActive() == false)
+  {
+    return;
+  }
+  for (const ProdigySingleHolderRecord& record : singleHolderRuntimeState)
+  {
+    if (singleHolderUndurable.contains(record.service) == false && singleHolderDeclared(member, record.service))
+    {
+      sendSingleHolderNotice(member, record);
+    }
+  }
+}
+
 inline void BrainBase::noteSingleHolderMemberChanged(ContainerView *container)
 {
   if (container == nullptr)
@@ -564,17 +586,10 @@ inline void BrainBase::resendSingleHolderNoticesToMachine(const Machine *machine
   {
     return;
   }
-  for (const ProdigySingleHolderRecord& record : singleHolderRuntimeState)
+  for (const auto& [uuid, container] : containers)
   {
-    if (singleHolderUndurable.contains(record.service)) continue;
-    for (const auto& [uuid, container] : containers)
-    {
-      (void)uuid;
-      if (container != nullptr && container->machine == machine && singleHolderDeclared(container, record.service))
-      {
-        sendSingleHolderNotice(container, record);
-      }
-    }
+    (void)uuid;
+    if (container != nullptr && container->machine == machine) sendSingleHolderStatus(container);
   }
 }
 

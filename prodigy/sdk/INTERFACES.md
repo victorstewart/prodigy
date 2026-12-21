@@ -372,6 +372,7 @@ Prodigy tells each member its own status per `(role, shard_group)` with the `sin
 - `generation` is never `0` and grows on every holder change, including a revoke that leaves no holder
 - the member that lost the role receives a notice with `is_holder = 0` and the new generation, so an ex-holder learns it no longer holds the role
 - the other members (siblings) also receive the new generation with `is_holder = 0`
+- a new member receives the current generation as soon as its control stream is up, before it reports readiness or health; in a group that has never had a holder the first notice follows the first assignment
 - the application fences its own writes with the generation: it accepts a write only under the generation it currently holds, and treats a larger generation from anywhere as proof that its hold has ended
 - a later notice for the same `(role, shard_group)` replaces the earlier one; SDKs store the latest notice and do not enforce generation order themselves (Prodigy never sends a member a lower generation)
 
