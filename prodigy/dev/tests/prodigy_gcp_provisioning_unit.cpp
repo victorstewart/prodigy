@@ -1,6 +1,7 @@
 #include <networking/includes.h>
 #include <prodigy/iaas/gcp/gcp.provisioning.h>
 #include <cstdio>
+#include <thread>
 
 class TestSuite
 {
@@ -571,6 +572,98 @@ static void testOperationAndCleanupFailures(TestSuite& suite)
                "gcp_provisioning_reports_cleanup_delete_failure_as_partial_cloud_state");
 }
 
+// A failed poll says nothing about the machine: provisioning keeps polling and
+// never deletes machines that are coming up.
+static void testTransientObservationFailures(TestSuite& suite)
+{
+  for (const auto& [status, code] : {std::pair<MultiCurlClient::Status, long> {MultiCurlClient::Status::success, 503},
+                                     {MultiCurlClient::Status::success, 429},
+                                     {MultiCurlClient::Status::transportFailure, 0},
+                                     {MultiCurlClient::Status::deadlineExceeded, 0}})
+  {
+    ScriptedHttpClient http;
+    http.add(MultiCurlClient::Status::success, 200, R"json({"name":"create"})json"_ctv, true);
+    http.add(status, code, {}, true); // instance
+    http.add(status, code, {}, true); // operation
+    http.add(MultiCurlClient::Status::success, 200, R"json({"id":"1"})json"_ctv, true);
+    ScriptedDelayQueue delay;
+    CoroutineStack stack;
+    Vector<GcpMachineProvisioningTransaction::Spec> specs;
+    specs.push_back(spec("owned"_ctv));
+    String failure;
+    auto provisioning = transaction(http, delay);
+    provisioning.run(&stack, "template"_ctv, specs,
+                     [](uint32_t, const String&, String&) -> bool { return true; },
+                     failure);
+    bool deleted = false;
+    const bool finished = drive(stack, http, delay);
+    for (const auto& request : http.requests) deleted = deleted || request.method == MultiCurlClient::Method::delete_;
+    suite.expect(finished && failure.empty() && deleted == false && http.requests.size() == 4,
+                 "gcp_provisioning_keeps_polling_after_a_transient_observation_failure");
+  }
+
+  ScriptedHttpClient deniedHttp;
+  deniedHttp.add(MultiCurlClient::Status::success, 200, R"json({"name":"create"})json"_ctv, true);
+  deniedHttp.add(MultiCurlClient::Status::success, 403, R"json({"error":{"message":"denied"}})json"_ctv, true);
+  deniedHttp.add(MultiCurlClient::Status::success, 200, R"json({"status":"DONE"})json"_ctv, true);
+  deniedHttp.add(MultiCurlClient::Status::success, 404, {}, true);
+  ScriptedDelayQueue deniedDelay;
+  CoroutineStack deniedStack;
+  Vector<GcpMachineProvisioningTransaction::Spec> specs;
+  specs.push_back(spec("owned"_ctv));
+  String failure;
+  auto denied = transaction(deniedHttp, deniedDelay);
+  denied.run(&deniedStack, "template"_ctv, specs,
+             [](uint32_t, const String&, String&) -> bool { return true; },
+             failure);
+  suite.expect(drive(deniedStack, deniedHttp, deniedDelay) && failure == "denied"_ctv,
+               "gcp_provisioning_still_fails_on_a_refused_observation");
+}
+
+// Time to submit the second wave ran out after the first created machines.
+// Cleanup deletes them and names only those whose fate is unknown.
+static void testLaterWaveFailureCleansUpEarlierWaves(TestSuite& suite)
+{
+  constexpr uint32_t wave = GcpMachineProvisioningTransaction::maximumRequestsPerWave;
+  ScriptedHttpClient http;
+  Vector<GcpMachineProvisioningTransaction::Spec> specs;
+  for (uint32_t index = 0; index < wave + 1; ++index)
+  {
+    String name;
+    name.snprintf<"machine-{itoa}"_ctv>(index);
+    specs.push_back(spec(name));
+    if (index < wave) http.add(MultiCurlClient::Status::success, 200, R"json({"name":"create"})json"_ctv, true);
+  }
+  ScriptedDelayQueue delay;
+  CoroutineStack stack;
+  String failure;
+  for (uint32_t index = 0; index < wave; ++index)
+    http.add(MultiCurlClient::Status::success, 200, R"json({"status":"DONE"})json"_ctv, true);
+  for (uint32_t index = 0; index < wave; ++index) http.add(MultiCurlClient::Status::success, 404, {}, true);
+  // Creation may use three quarters of the budget; cleanup keeps the rest. The
+  // last create of the first wave outlasts the creation share.
+  static MultiCurlClient::TimePoint creationEnds;
+  creationEnds = MultiCurlClient::Clock::now() + std::chrono::milliseconds(3100);
+  ProdigyHostHttpOperation::Submission submission = http.submission();
+  submission.submit = [](void *context, ProdigyHostHttpOperation::Request&& request,
+                         ProdigyHostHttpOperation::Callback callback) -> ProdigyHostHttpOperation::Ticket {
+    if (static_cast<ScriptedHttpClient *>(context)->nextResponse + 1 == wave) std::this_thread::sleep_until(creationEnds);
+    return ScriptedHttpClient::submit(context, std::move(request), callback);
+  };
+  GcpMachineProvisioningTransaction provisioning(submission, delay.submission(), "project"_ctv, "zone"_ctv, "secret"_ctv,
+                                                 creationEnds + std::chrono::milliseconds(900));
+  provisioning.run(&stack, "template"_ctv, specs,
+                   [](uint32_t, const String&, String&) -> bool { return true; },
+                   failure);
+  const bool finished = drive(stack, http, delay);
+  uint32_t deletes = 0;
+  for (const auto& request : http.requests) deletes += request.method == MultiCurlClient::Method::delete_;
+  String expected;
+  expected.snprintf<"gcp provisioning create batch submission failed; gcp provisioning cloud state may be partial for: machine-{itoa}"_ctv>(wave);
+  suite.expect(finished && deletes == wave && failure == expected,
+               "gcp_provisioning_cleans_up_earlier_waves_after_a_later_wave_fails");
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -580,5 +673,7 @@ int main(void)
   testCollisionCleanupOwnership(suite);
   testAmbiguousAndPreflightFailures(suite);
   testOperationAndCleanupFailures(suite);
+  testTransientObservationFailures(suite);
+  testLaterWaveFailureCleansUpEarlierWaves(suite);
   return suite.failed == 0 ? 0 : 1;
 }
