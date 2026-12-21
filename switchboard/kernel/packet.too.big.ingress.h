@@ -57,6 +57,12 @@ __attribute__((__always_inline__)) static inline bool switchboardPTBFlowIPv4(
   return switchboardPTBPorts((void *)(quote + 1), end, flow);
 }
 
+// The tuple of the datagram quoted by the Packet Too Big at `l3`.
+__attribute__((noinline)) static bool switchboardPTBFlow(void *l3, void *end, bool ipv6, struct flow_key *flow)
+{
+  return ipv6 ? switchboardPTBFlowIPv6(l3, end, flow) : switchboardPTBFlowIPv4(l3, end, flow);
+}
+
 // A control message is never proof of reverse traffic.
 __attribute__((__always_inline__)) static inline bool switchboardPTBWormholeLive(
     const struct flow_key *sent, const struct switchboard_wormhole_egress_binding *binding, const __u8 container[5])

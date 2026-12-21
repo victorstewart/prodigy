@@ -1233,6 +1233,8 @@ static bool installWormholeExposure(BPFProgram& program,
          updateProgramMapElement(program, "wh_egress"_ctv, containerKey, binding);
 }
 
+static uint64_t sumPerCPUCounter(BPFProgram& program, StringType auto&& mapName, bool& found);
+
 static void exerciseQuotedPortalReply(TestSuite& suite, BPFProgram& edge, BPFProgram& owner,
                                       const std::vector<uint8_t>& request, const portal_definition& portal,
                                       const uint8_t container[5], __be16 targetPort, __u64 generation)
@@ -1325,6 +1327,36 @@ static void exerciseQuotedPortalReply(TestSuite& suite, BPFProgram& edge, BPFPro
 
   if (&edge != &owner) return;
 
+  // A sibling relays a hosted prefix's traffic in plain IP-in-IP, so the
+  // owner must take the same error out of that envelope, once, and only for a
+  // tuple it declares and from a peer it knows.
+  struct in_addr peer = {}, underlay = {};
+  inet_pton(AF_INET, "10.20.0.2", &peer);
+  inet_pton(AF_INET, "10.20.0.1", &underlay);
+  const auto relayed = [&](const std::vector<uint8_t>& inner) {
+    std::vector<uint8_t> outerFrame(inner.size() + sizeof(iphdr));
+    auto *outerEth = reinterpret_cast<ethhdr *>(outerFrame.data());
+    outerEth->h_proto = htons(ETH_P_IP);
+    auto *outer = reinterpret_cast<iphdr *>(outerEth + 1);
+    outer->version = 4;
+    outer->ihl = 5;
+    outer->ttl = 64;
+    outer->protocol = ipv6 ? IPPROTO_IPV6 : IPPROTO_IPIP;
+    outer->tot_len = htons(outerFrame.size() - sizeof(ethhdr));
+    outer->saddr = peer.s_addr;
+    outer->daddr = underlay.s_addr;
+    std::memcpy(outer + 1, inner.data() + sizeof(ethhdr), inner.size() - sizeof(ethhdr));
+    return outerFrame;
+  };
+  suite.expect(run(owner, relayed(packet), output) == TC_ACT_SHOT, "ptb_relay_requires_an_authorized_peer");
+  suite.expect(installOverlayIngressPeerIPv4(owner, peer.s_addr, underlay.s_addr) &&
+                   run(owner, relayed(packet), output) == TC_ACT_REDIRECT && output.size() == packet.size() &&
+                   reinterpret_cast<const __be16 *>(output.data() + prefix + 8 + network)[0] == targetPort,
+               "ptb_relayed_by_a_sibling_reaches_the_live_owner");
+  std::vector<uint8_t> undeclared = packet;
+  reinterpret_cast<__be16 *>(undeclared.data() + prefix + 8 + network)[0] ^= htons(1);
+  suite.expect(run(owner, relayed(undeclared), output) == TC_ACT_SHOT, "ptb_relay_refuses_an_undeclared_quoted_endpoint");
+
   if (!ipv6)
   {
     // The ring now names another live target. The flow stays with its owner,
@@ -1343,6 +1375,22 @@ static void exerciseQuotedPortalReply(TestSuite& suite, BPFProgram& edge, BPFPro
                      run(owner, packet, output) == TC_ACT_REDIRECT && output.size() == packet.size(),
                  "ptb_follows_the_live_owner_after_the_ring_moves");
     suite.expect(installSingleContainerPortalRing(owner, slot, container), "ptb_restores_the_fixture_ring");
+  }
+  if (portal.proto == IPPROTO_UDP)
+  {
+    // No affinity row names this flow, so a ring that moved to another
+    // machine selects it. A relayed error must not be relayed a second time.
+    const uint32_t slot = uint32_t(generation - 1);
+    uint8_t remote[5] = {};
+    std::memcpy(remote, container, sizeof(remote));
+    remote[1] ^= 0x01;
+    bool counted = false;
+    const uint64_t refusedBefore = sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted);
+    suite.expect(installSingleContainerPortalRing(owner, slot, remote) &&
+                     run(owner, relayed(packet), output) == TC_ACT_SHOT &&
+                     sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted) == refusedBefore + 1 && counted,
+                 "ptb_relayed_for_a_remote_target_is_refused_not_relayed_again");
+    suite.expect(installSingleContainerPortalRing(owner, slot, container), "ptb_restores_the_local_ring");
   }
 
   switchboard_whitehole_binding client = {};

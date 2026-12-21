@@ -158,6 +158,31 @@ __attribute__((__always_inline__)) static inline bool overlay_inner_ipv6_matches
   return whitehole_binding_lookup(portal.proto, true, portal.addr6, portal.port, &binding);
 }
 
+// A router's Packet Too Big about a public service names no port of its own.
+// A sibling relays it by the hosted prefix alone, so admit it only when the
+// datagram it quotes was sent from a portal or whitehole declared here. The
+// management endpoint admits TCP alone.
+__attribute__((noinline)) static bool overlay_inner_ptb_quotes_declared_endpoint(void *inner_l3, void *data_end, bool ipv6)
+{
+  struct flow_key sent = {};
+  if (switchboardPTBFlow(inner_l3, data_end, ipv6, &sent) == false)
+  {
+    return false;
+  }
+  struct portal_definition portal = {};
+  if (ipv6)
+  {
+    bpf_memcpy(portal.addr6, sent.srcv6, sizeof(portal.addr6));
+  }
+  else
+  {
+    portal.addr4 = sent.src;
+  }
+  portal.port = sent.port16[0];
+  portal.proto = sent.proto;
+  return bpf_map_lookup_elem(&ext_portals, &portal) != NULL || bpf_map_lookup_elem(&whiteholes, &portal) != NULL;
+}
+
 __attribute__((__always_inline__)) static inline bool overlay_inner_targets_local(__u8 inner_proto, void *inner_l3, void *data_end)
 {
   if (inner_proto == IPPROTO_IPIP)
@@ -173,7 +198,8 @@ __attribute__((__always_inline__)) static inline bool overlay_inner_targets_loca
       return true;
     }
 
-    return overlay_inner_ipv4_matches_declared_endpoint(inner4, data_end);
+    return inner4->protocol == IPPROTO_ICMP ? overlay_inner_ptb_quotes_declared_endpoint(inner_l3, data_end, false)
+                                            : overlay_inner_ipv4_matches_declared_endpoint(inner4, data_end);
   }
 
   if (inner_proto == IPPROTO_IPV6)
@@ -189,7 +215,8 @@ __attribute__((__always_inline__)) static inline bool overlay_inner_targets_loca
       return true;
     }
 
-    return overlay_inner_ipv6_matches_declared_endpoint(inner6, data_end);
+    return inner6->nexthdr == IPPROTO_ICMPV6 ? overlay_inner_ptb_quotes_declared_endpoint(inner_l3, data_end, true)
+                                             : overlay_inner_ipv6_matches_declared_endpoint(inner6, data_end);
   }
 
   return false;
@@ -316,6 +343,12 @@ __attribute__((__always_inline__)) static inline bool overlay_minimum_linear_byt
   }
 
   *minimum_bytes = switchboardHostIngressOverlayMinimumLinearBytes(wire_protocol, inner_protocol, transport_protocol);
+  if (transport_protocol == (inner_protocol == IPPROTO_IPIP ? IPPROTO_ICMP : IPPROTO_ICMPV6))
+  {
+    // An error is routed by what it quotes. A shorter packet is pulled whole.
+    *minimum_bytes = inner_offset + switchboardPTBPrefixBytes(inner_protocol == IPPROTO_IPIP ? BE_ETH_P_IP : BE_ETH_P_IPV6);
+    if (*minimum_bytes > skb->len) *minimum_bytes = skb->len;
+  }
   return *minimum_bytes != 0u;
 }
 
@@ -448,9 +481,9 @@ __attribute__((__always_inline__)) static inline int switchboardRefuseTunnelledW
   return TC_ACT_SHOT;
 }
 
-__attribute__((__always_inline__)) static inline int switchboardRouteSelectedWormhole(struct __sk_buff *skb,
-                                                                                       const struct container_id *containerID,
-                                                                                       bool isIPv6)
+__attribute__((noinline)) static int switchboardRouteSelectedWormhole(struct __sk_buff *skb,
+                                                                     const struct container_id *containerID,
+                                                                     bool isIPv6)
 {
   if (skb == NULL || containerID == NULL || containerID->hasID == false)
   {
@@ -487,17 +520,32 @@ __attribute__((__always_inline__)) static inline int switchboardRouteSelectedWor
   return bpf_redirect(skb->ifindex, 0);
 }
 
-__attribute__((__always_inline__)) static inline int switchboardRedirectPTB(
-    struct __sk_buff *skb, struct ethhdr *eth, void *end, struct flow_key *sent, const struct container_id *selected)
+// Beyond the TC actions: the caller sends the packet on to *target.
+#define SWITCHBOARD_PTB_ROUTE 0x100
+
+// How a Packet Too Big reached this program.
+enum {
+  SWITCHBOARD_PTB_WIRE = 0,     // as it arrived
+  SWITCHBOARD_PTB_WORMHOLE = 1, // out of a wormhole overlay, which named *target
+  SWITCHBOARD_PTB_RELAYED = 2,  // out of a sibling's plain hosted-ingress relay
+};
+
+// A subprogram, so that its tuple does not add to the frame host_ingress holds
+// while it learns a flow. Routing is left to the caller for the same reason:
+// the encapsulation frame must hang off host_ingress, not off this one.
+// Callers must reload every packet pointer afterwards.
+__attribute__((noinline)) static int switchboardRedirectPTB(struct __sk_buff *skb, struct container_id *target, __u32 arrival)
 {
+  struct ethhdr *eth = (void *)(long)skb->data;
+  void *end = (void *)(long)skb->data_end;
+  if (target == NULL || (void *)(eth + 1) > end) return TC_ACT_SHOT;
   bool ipv6 = eth->h_proto == BE_ETH_P_IPV6;
-  if (ipv6 ? !switchboardPTBFlowIPv6((void *)(eth + 1), end, sent)
-           : !switchboardPTBFlowIPv4((void *)(eth + 1), end, sent))
+  bool selected = arrival == SWITCHBOARD_PTB_WORMHOLE;
+  struct flow_key sent = {};
+  if (!switchboardPTBFlow(eth + 1, end, ipv6, &sent))
     return selected ? TC_ACT_SHOT : TC_ACT_OK;
-  struct container_id target = {};
-  if (selected) target = *selected;
   __u32 slot = 0;
-  int owner = switchboardPTBOwner(sent, ipv6, &target, &slot);
+  int owner = switchboardPTBOwner(&sent, ipv6, target, &slot);
   if (selected && owner != PTB_WORMHOLE) return TC_ACT_SHOT;
   if (owner == PTB_NATIVE) return TC_ACT_OK;
   if (owner == PTB_DROP) return TC_ACT_SHOT;
@@ -506,17 +554,18 @@ __attribute__((__always_inline__)) static inline int switchboardRedirectPTB(
     __u32 zero = 0;
     struct local_container_subnet6 *local = bpf_map_lookup_elem(&lc_subnet, &zero);
     if (!local) return TC_ACT_SHOT;
-    if (!switchboardContainerIDTargetsLocalMachine(&target, local))
+    if (!switchboardContainerIDTargetsLocalMachine(target, local))
     {
       // Never relay a decapsulated packet or emit an error about an error.
+      if (arrival == SWITCHBOARD_PTB_RELAYED) return switchboardRefuseTunnelledWormholeRelay();
       if (selected || skb->len > sizeof(*eth) + WORMHOLE_PUBLIC_INGRESS_L3_MTU) return TC_ACT_SHOT;
-      return switchboardRouteSelectedWormhole(skb, &target, ipv6);
+      return SWITCHBOARD_PTB_ROUTE;
     }
-    if (!switchboardPTBTranslate(sent, ipv6, &target, slot) ||
-        !switchboardRestorePTB(eth, end, sent, ipv6)) return TC_ACT_SHOT;
+    if (!switchboardPTBTranslate(&sent, ipv6, target, slot) ||
+        !switchboardRestorePTB(eth, end, &sent, ipv6)) return TC_ACT_SHOT;
   }
   null_mac_addresses(eth);
-  return redirectContainerFragment(target.value[4], true) ? TC_ACT_REDIRECT : TC_ACT_SHOT;
+  return redirectContainerFragment(target->value[4], true) ? TC_ACT_REDIRECT : TC_ACT_SHOT;
 }
 
 // Public wormhole packets this machine selected a local target for and then
@@ -903,7 +952,7 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_wormhole_ove
   }
   eth->h_proto = wormhole.protocol;
   if (control)
-    return switchboardRedirectPTB(skb, eth, data_end, &packet->flow, &containerID);
+    return switchboardRedirectPTB(skb, &containerID, SWITCHBOARD_PTB_WORMHOLE);
   return switchboardRedirectSelectedWormhole(skb,
                                               &containerID,
                                               wormhole.protocol == BE_ETH_P_IPV6,
@@ -1373,18 +1422,19 @@ int host_ingress(struct __sk_buff *skb)
     return TC_ACT_SHOT;
   }
 
-  struct packet_description portalPacket = {};
   if (eth->h_proto == BE_ETH_P_IPV6 || eth->h_proto == BE_ETH_P_IP)
   {
-    int action = switchboardRedirectPTB(skb, eth, data_end, &portalPacket.flow, NULL);
+    struct container_id target = {};
+    bool ipv6 = eth->h_proto == BE_ETH_P_IPV6;
+    int action = switchboardRedirectPTB(skb, &target, SWITCHBOARD_PTB_WIRE);
+    if (action == SWITCHBOARD_PTB_ROUTE) return switchboardRouteSelectedWormhole(skb, &target, ipv6);
     if (action != TC_ACT_OK) return action;
     data_end = (void *)(long)skb->data_end;
     eth = (void *)(long)skb->data;
     if ((void *)(eth + 1) > data_end) return TC_ACT_SHOT;
   }
 
-  bpf_memset(&portalPacket, 0, sizeof(portalPacket));
-
+  struct packet_description portalPacket = {};
   bool handledWhiteholeReply = false;
   int whiteholeReplyAction = whiteholeClassifierAllowed
                                 ? maybe_redirect_whitehole_reply(eth, data_end, &handledWhiteholeReply)
@@ -1474,6 +1524,16 @@ int host_ingress(struct __sk_buff *skb)
     // type, but the preserved Ethernet placeholder still carries the outer
     // ethertype. Normalize it before parsing or redirecting into netkit.
     eth->h_proto = protocol;
+  }
+
+  if (decapped)
+  {
+    struct container_id target = {};
+    int action = switchboardRedirectPTB(skb, &target, SWITCHBOARD_PTB_RELAYED);
+    if (action != TC_ACT_OK) return action;
+    data_end = (void *)(long)skb->data_end;
+    eth = (void *)(long)skb->data;
+    if ((void *)(eth + 1) > data_end) return TC_ACT_SHOT;
   }
 
   if (protocol == BE_ETH_P_IPV6)
