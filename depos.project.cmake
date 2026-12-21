@@ -438,13 +438,18 @@ function(_prodigy_patch_basics_depofile_for_dependency_versions out_var source_d
 
   set(_prodigy_mimalloc_depends_line "DEPENDS mimalloc VERSION ${PRODIGY_BASICS_MIMALLOC_DEPENDENCY_VERSION}")
   string(REGEX MATCH "DEPENDS mimalloc VERSION [^\n]+" _prodigy_existing_mimalloc_depends_line "${_prodigy_basics_depofile_contents}")
-  if ("${_prodigy_existing_mimalloc_depends_line}" STREQUAL "")
+  # Basics built without mimalloc, as every sanitizer build is, has no such
+  # dependency to retarget.
+  _prodigy_resolve_basics_mimalloc_mode(_prodigy_dependency_mimalloc_mode)
+  if ("${_prodigy_existing_mimalloc_depends_line}" STREQUAL ""
+      AND NOT _prodigy_dependency_mimalloc_mode STREQUAL "NONE")
     message(
       FATAL_ERROR
       "Published Basics release DepoFile at ${source_depofile} no longer exposes the expected mimalloc dependency line."
     )
   endif()
-  if (NOT "${_prodigy_existing_mimalloc_depends_line}" STREQUAL "${_prodigy_mimalloc_depends_line}")
+  if (NOT "${_prodigy_existing_mimalloc_depends_line}" STREQUAL ""
+      AND NOT "${_prodigy_existing_mimalloc_depends_line}" STREQUAL "${_prodigy_mimalloc_depends_line}")
     string(REPLACE
       "${_prodigy_existing_mimalloc_depends_line}"
       "${_prodigy_mimalloc_depends_line}"

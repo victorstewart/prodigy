@@ -54,4 +54,39 @@ foreach(package IN ITEMS zlib nghttp2)
    endif()
 endforeach()
 
+# A Basics built without mimalloc has no mimalloc line. Its other pins are
+# still retargeted, and no mimalloc dependency is added.
+set(plain_basics_depofile "${PRODIGY_TEST_WORK_DIR}/basics-no-mimalloc.DepoFile")
+file(READ "${stale_basics_depofile}" plain_contents)
+string(REPLACE "DEPENDS mimalloc VERSION 0.0.0\n" "" plain_contents "${plain_contents}")
+file(WRITE "${plain_basics_depofile}" "${plain_contents}")
+if (PRODIGY_TEST_MISSING_MIMALLOC_MODE)
+   set(PRODIGY_BASICS_MIMALLOC_MODE "${PRODIGY_TEST_MISSING_MIMALLOC_MODE}")
+   _prodigy_patch_basics_depofile_for_dependency_versions(patched_depofile "${plain_basics_depofile}")
+   return()
+endif()
+set(PRODIGY_BASICS_MIMALLOC_MODE AUTO)
+set(CMAKE_CXX_FLAGS "-fsanitize=address")
+_prodigy_patch_basics_depofile_for_dependency_versions(patched_depofile "${plain_basics_depofile}")
+file(READ "${patched_depofile}" patched_contents)
+file(STRINGS "${PRODIGY_ROOT}/depofiles/openssl.DepoFile" version_line REGEX "^VERSION ")
+string(REGEX REPLACE "^VERSION " "" prodigy_version "${version_line}")
+if (NOT patched_contents MATCHES "DEPENDS openssl VERSION ${prodigy_version}\n" OR patched_contents MATCHES "mimalloc")
+   message(FATAL_ERROR "Basics without mimalloc was not retargeted correctly: ${patched_contents}")
+endif()
+
+# A Basics that must carry mimalloc and lost the line is still refused.
+execute_process(
+   COMMAND "${CMAKE_COMMAND}" "-DPRODIGY_ROOT=${PRODIGY_ROOT}"
+      "-DPRODIGY_TEST_WORK_DIR=${PRODIGY_TEST_WORK_DIR}/missing-mimalloc"
+      -DPRODIGY_TEST_MISSING_MIMALLOC_MODE=OBJECT -P "${CMAKE_CURRENT_LIST_FILE}"
+   RESULT_VARIABLE missing_result
+   ERROR_VARIABLE missing_error
+   OUTPUT_QUIET
+)
+string(REGEX REPLACE "[ \n]+" " " missing_error "${missing_error}")
+if (missing_result EQUAL 0 OR NOT missing_error MATCHES "expected mimalloc dependency line")
+   message(FATAL_ERROR "Basics lost its mimalloc dependency line and was accepted: ${missing_error}")
+endif()
+
 message(STATUS "Basics security dependency override contract passed.")
