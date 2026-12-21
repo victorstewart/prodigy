@@ -8667,37 +8667,11 @@ public:
     return false;
   }
 
-  bool refreshPendingAddMachinesOperationCreatedMachines(ProdigyPendingAddMachinesOperation& operation, String& failure,
-                                                       bool persist = true)
+  // Applies one provider inventory to the journal. The caller persists it.
+  bool refreshPendingAddMachinesOperationCreatedMachines(ProdigyPendingAddMachinesOperation& operation,
+                                                         const bytell_hash_set<Machine *>& providerMachines, String& failure)
   {
     failure.clear();
-    if (pendingAddMachinesOperationHasUnreadyCreatedMachines(operation) == false)
-    {
-      return true;
-    }
-
-    String lookupScope = {};
-    if (thisNeuron != nullptr && thisNeuron->metro.size() > 0)
-    {
-      lookupScope.assign(thisNeuron->metro);
-    }
-    else if (brainConfig.runtimeEnvironment.providerScope.size() > 0)
-    {
-      lookupScope.assign(brainConfig.runtimeEnvironment.providerScope);
-    }
-
-    bytell_hash_set<Machine *> providerMachines = {};
-    if (brainConfig.runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
-    {
-      failure.assign("gcp pending-machine refresh requires asynchronous inventory"_ctv);
-      return false;
-    }
-    iaas->getMachines(nullptr, lookupScope, providerMachines, failure);
-    if (failure.size() > 0)
-    {
-      return false;
-    }
-
     bool changed = false;
     for (ClusterMachine& machine : operation.plannedTopology.machines)
     {
@@ -8736,16 +8710,11 @@ public:
       }
     }
 
-    for (Machine *candidate : providerMachines)
-    {
-      delete candidate;
-    }
-
     if (changed)
     {
       prodigyNormalizeClusterTopologyPeerAddresses(operation.plannedTopology);
       operation.updatedAtMs = Time::now<TimeResolution::ms>();
-      noteMasterAuthorityRuntimeStateChanged(true, persist);
+      noteMasterAuthorityRuntimeStateChanged(true, false);
     }
 
     if (pendingAddMachinesOperationHasUnreadyCreatedMachines(operation))
@@ -9819,12 +9788,39 @@ public:
       }
     }
 
-    if (refreshPendingAddMachinesOperationCreatedMachines(*persistedOperation, failure, false) == false)
+    if (pendingAddMachinesOperationHasUnreadyCreatedMachines(*persistedOperation))
     {
-      (void)co_await persistFailure(failure);
-      if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
-      finish(false);
-      co_return;
+      String lookupScope = {};
+      if (thisNeuron != nullptr && thisNeuron->metro.size() > 0) lookupScope.assign(thisNeuron->metro);
+      else lookupScope.assign(brainConfig.runtimeEnvironment.providerScope);
+      // A provider may read its inventory asynchronously, as GCP does. The
+      // journal, the authority and the provider can all change meanwhile.
+      const ProdigyPendingAddMachinesOperation awaiting = *persistedOperation;
+      const auto inventoryBinding = purchaseBinding();
+      auto *provider = iaas;
+      bytell_hash_set<Machine *> providerMachines = {};
+      failure.clear();
+      BrainProviderCoroutineStack *coro = new BrainProviderCoroutineStack();
+      const uint32_t suspendIndex = coro->nextSuspendIndex();
+      iaas->getMachines(coro, lookupScope, providerMachines, failure);
+      if (suspendIndex < coro->nextSuspendIndex()) co_await coro->suspendAtIndex(suspendIndex);
+      coro->retire();
+      const bool current = !lifetime.expired() && masterAuthorityEpoch == epoch;
+      persistedOperation = current ? findPendingAddMachinesOperation(operationID) : nullptr;
+      const bool unchanged = persistedOperation && weAreMaster && *persistedOperation == awaiting &&
+          !findPendingAddMachinesProvisioningIntent(operationID) && iaas == provider && purchaseBinding() == inventoryBinding;
+      const bool refreshed = unchanged && failure.empty() &&
+          refreshPendingAddMachinesOperationCreatedMachines(*persistedOperation, providerMachines, failure);
+      for (Machine *snapshot : providerMachines) prodigyDestroyMachineSnapshot(snapshot);
+      if (!current) co_return;
+      if (!unchanged) { finish(false); co_return; }
+      if (!refreshed)
+      {
+        (void)co_await persistFailure(failure);
+        if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+        finish(false);
+        co_return;
+      }
     }
 
     if (!assignAdoptedBootstrapMachineUUIDs(persistedOperation->plannedTopology, persistedOperation->machinesToBootstrap))

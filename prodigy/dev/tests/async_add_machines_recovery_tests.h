@@ -377,6 +377,51 @@ static void testAddMachinesRetryAndAbandon(TestSuite& suite)
                      !brain.findPendingAddMachinesOperation(24),
                  "addmachines_abandon_ends_the_stopped_operation");
   }
+  for (bool authorityLost : {false, true})
+  {
+    // GCP reads its inventory asynchronously and refuses a call without a
+    // coroutine. A created machine without its address yet needs that read.
+    ResumableAddMachinesBrain brain = {};
+    AutoProvisionBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+    brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::gcp;
+    auto& operation = seed(brain, 25);
+    ClusterMachine created = operation.machinesToBootstrap.front();
+    created.source = ClusterMachineSource::created;
+    created.backing = ClusterMachineBacking::cloud;
+    created.cloud.schema.assign("gcp-vm"_ctv);
+    created.cloud.cloudID.assign("gcp-created"_ctv);
+    created.ssh.address.clear();
+    created.addresses = {};
+    operation.plannedTopology.machines.clear();
+    operation.plannedTopology.machines.push_back(created);
+    operation.machinesToBootstrap.clear();
+    operation.request.adoptedMachines.push_back(created);
+    std::unique_ptr<Machine> snapshot(makeMachineSnapshot("gcp-vm"_ctv, "10.22.0.40"_ctv, created.cloud.cloudID, created.uuid));
+    iaas.inventorySnapshots.push_back(snapshot.get());
+    iaas.suspendInventory = true;
+    bool completed = false, success = false;
+    brain.resumePendingAddMachinesOperationAsync(25, [&](bool durable) {
+      completed = true;
+      success = durable;
+    });
+    suite.require(iaas.suspendedInventoryStack && !completed && brain.bootstrappedMachines.empty() &&
+                      brain.activeAddMachinesOperations.contains(25),
+                  "addmachines_resume_waits_for_an_asynchronous_inventory");
+    if (!iaas.suspendedInventoryStack) continue;
+    if (authorityLost) brain.advanceMasterAuthorityEpoch();
+    std::exchange(iaas.suspendedInventoryStack, nullptr)->co_consume();
+    if (authorityLost)
+      suite.expect(!completed && brain.bootstrappedMachines.empty() && !brain.activeAddMachinesOperations.contains(25) &&
+                       brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1,
+                   "addmachines_inventory_from_a_lost_authority_is_dropped");
+    else
+      suite.expect(completed && success && brain.bootstrappedMachines.size() == 1 &&
+                       brain.bootstrappedMachines.front().ssh.address.equals("10.22.0.40"_ctv) &&
+                       brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() &&
+                       brain.authoritativeTopology.machines.size() == 1,
+                   "addmachines_resume_finishes_after_an_asynchronous_inventory");
+  }
   {
     // A promoted master inherits both the rollout and the operation.
     ResumableAddMachinesBrain brain = {};

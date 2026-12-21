@@ -1218,6 +1218,8 @@ public:
   bool sawPendingOperationDuringSpin = false;
   mutable uint32_t retryIdentityChecks = 0;
   uint32_t machineReads = 0;
+  bool suspendInventory = false;
+  CoroutineStack *suspendedInventoryStack = nullptr;
   bool sawBootstrapDuringSpin = false;
   bool suspendSpinWithFailure = false;
   bool suspendSpinForResult = false;
@@ -1359,8 +1361,17 @@ public:
   void getMachines(CoroutineStack *coro, const String& metro, bytell_hash_set<Machine *>& machines, String& failure) override
   {
     ++machineReads;
-    (void)coro;
     (void)metro;
+    if (suspendInventory)
+    {
+      if (coro == nullptr)
+      {
+        failure.assign("inventory coroutine required"_ctv);
+        co_return;
+      }
+      suspendedInventoryStack = coro;
+      co_await coro->suspend();
+    }
     failure.assign(inventoryReadFailure);
     for (Machine *snapshot : inventorySnapshots)
     {
