@@ -16144,6 +16144,45 @@ static void testRestartingInstanceIsReplacedWithItsMachine(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// The canary lifetime expires while a lost canary's replacement is not yet
+// healthy. The replacement's health must start the lifetime again.
+static void testCanaryLifetimeRestartsAfterAnIgnoredExpiry(TestSuite& suite)
+{
+  class CountingStack final : public CoroutineStack {
+  public:
+    uint32_t consumed = 0;
+    void co_consume(void) override { ++consumed; }
+  } canaryStack;
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  StatelessAutoscaleHarness h(suite, 31'116);
+  Machine *machine = h.addMachine(MachineLifetime::owned, 4);
+  h.deployment.state = DeploymentState::canaries;
+  h.deployment.canaryStack = &canaryStack;
+  h.deployment.plan.canariesMustLiveForMinutes = 0;
+  h.deployment.nTargetCanary = 1;
+  auto becomeHealthy = [&](void) -> void {
+    ContainerView *canary = h.seedHealthy(machine, ApplicationLifetime::canary);
+    canary->state = ContainerState::scheduled;
+    h.deployment.containerIsHealthy(canary);
+  };
+  auto run = [&](std::function<bool()> done, int64_t maximumMs) -> void {
+    RingRunUntil until(std::move(done), maximumMs);
+    Ring::exit = false;
+    Ring::start();
+  };
+  becomeHealthy();
+  h.deployment.nHealthyCanary = 0; // its machine is lost
+  run([] { return false; }, 100);
+  suite.expect(h.ready && canaryStack.consumed == 0, "canary_lifetime_ignores_an_incomplete_cohort");
+  becomeHealthy();
+  run([&] { return canaryStack.consumed > 0; }, 2'000);
+  suite.expect(canaryStack.consumed == 1, "canary_lifetime_restarts_after_an_ignored_expiry");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 // The newest shard group loses a member's health during its grace period.
 // The cull waits, and growth with it; the group can become whole again
@@ -16285,6 +16324,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   });
   expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
   expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
+  expectChildScenario(suite, "canary_lifetime_restarts", testCanaryLifetimeRestartsAfterAnIgnoredExpiry);
   expectChildScenario(suite, "restarting_instance_is_replaced", testRestartingInstanceIsReplacedWithItsMachine);
   expectChildScenario(suite, "replacements_charge_only_what_they_place", testReplacementsChargeOnlyWhatTheyPlace);
 }

@@ -2235,21 +2235,17 @@ private:
 
   void setCanaryTimeout(void)
   {
-    bool resetting = canaryTimer.isLive(); // a machine with canaries on it could've failed causing us to reschedule some or all of them
+    // A machine with canaries on it could've failed causing us to reschedule
+    // some or all of them. The earlier timeout may have expired or been
+    // canceled since, so always queue a fresh one in its place. The other
+    // canaries get an extended lease.
+    Ring::abandonTimeout(&canaryTimer);
 
     // canary runtime is in minutes now
     canaryTimer.setTimeoutSeconds(plan.canariesMustLiveForMinutes * 60);
-
-    if (resetting)
-    {
-      Ring::queueUpdateTimeout(&canaryTimer);
-    }
-    else
-    {
-      canaryTimer.dispatcher = this;
-      canaryTimer.flags = uint64_t(DeploymentTimeoutFlags::canariesMinimumLifetime);
-      Ring::queueTimeout(&canaryTimer);
-    }
+    canaryTimer.dispatcher = this;
+    canaryTimer.flags = uint64_t(DeploymentTimeoutFlags::canariesMinimumLifetime);
+    Ring::queueTimeout(&canaryTimer);
   }
 
   bool canaryCohortIsHealthy(void) const
@@ -13960,13 +13956,6 @@ public:
     // spinStateful keeps references to both lists across a machine request's
     // suspension, so they live in this coroutine's frame.
     Vector<uint32_t> noGroups;
-    bool setCanaryClockAfter = false;
-
-    if (nTargetCanary < nDeployedCanary)
-    {
-      Ring::queueCancelTimeout(&canaryTimer); // if there are other canaries they get an extended lease
-      setCanaryClockAfter = true;
-    }
 
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
           if (plan.isStateful)
@@ -13982,11 +13971,6 @@ public:
       nSuspended += 1;
       co_await coro->suspendAtIndex(suspendIndex);
       nSuspended -= 1;
-    }
-
-    if (setCanaryClockAfter)
-    {
-      setCanaryTimeout();
     }
 
     coro->finish();
