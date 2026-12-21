@@ -3949,14 +3949,16 @@ static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases&
 // returns the same payload with success or failure once every current Brain
 // holds the result.
 struct ResolveMachinePurchase {
-  enum : uint8_t { release = 1, adopt, retry };
+  // abandon ends an addMachines operation whose purchases are settled. Its
+  // cloudIDs confirm the machines it leaves at the provider.
+  enum : uint8_t { release = 1, adopt, retry, abandon };
   static constexpr uint32_t currentVersion = 1;
   static constexpr uint32_t failureLimit = 1024;
   uint32_t version = currentVersion;
   uint128_t clusterUUID = 0;
   uint64_t operationID = 0;
   uint8_t action = 0;
-  Vector<String> cloudIDs; // adopt only
+  Vector<String> cloudIDs; // adopt and abandon only
   bool success = false;
   String failure;
 };
@@ -3979,8 +3981,9 @@ static inline bool prodigyResolveMachinePurchaseRequestValid(const ResolveMachin
 {
   using Request = ResolveMachinePurchase;
   if (request.version != Request::currentVersion || !request.clusterUUID || !request.operationID ||
-      request.action < Request::release || request.action > Request::retry || request.success ||
-      !request.failure.empty() || (request.action == Request::adopt) == request.cloudIDs.empty()) return false;
+      request.action < Request::release || request.action > Request::abandon || request.success ||
+      !request.failure.empty() ||
+      (request.action != Request::abandon && (request.action == Request::adopt) == request.cloudIDs.empty())) return false;
   bytell_hash_set<String> seen;
   for (const auto& id : request.cloudIDs)
     if (id.empty() || !seen.insert(id).second) return false;

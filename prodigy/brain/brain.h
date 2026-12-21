@@ -2153,6 +2153,8 @@ public:
   Mothership *updateSelfAckMothership = nullptr; // the stream that carries that acknowledgement
   TimeoutPacket bundleExecRetryTick;
   bool bundleExecRetryTickQueued = false;
+  TimeoutPacket addMachinesRetryTick;
+  bool addMachinesRetryTickQueued = false;
   ProdigyUpdateBundle updateSelfBundleBlob;
   bytell_hash_set<uint128_t> updateSelfBundleIssuedPeerKeys;
   bytell_hash_set<uint128_t> updateSelfBundleEchoPeerKeys;
@@ -8491,6 +8493,58 @@ public:
     }
   }
 
+  // A failed resume is retried in the same epoch; promotion alone may never
+  // come. The delay doubles from 5 seconds to 5 minutes. An operator can abandon
+  // an operation that cannot succeed.
+  static constexpr uint64_t addMachinesRetryTickMs = 5'000;
+  static constexpr uint64_t addMachinesRetryMaximumMs = 300'000;
+
+  static uint64_t addMachinesRetryDelayMs(uint32_t attempts)
+  {
+    return std::min(addMachinesRetryMaximumMs, addMachinesRetryTickMs << std::min(attempts ? attempts - 1 : 0u, 6u));
+  }
+
+  // A purchase is never repeated here: an operation with an intent has its own
+  // admission, and one that only purchased has no other work to resume.
+  bool addMachinesOperationRetryable(const ProdigyPendingAddMachinesOperation& operation) const
+  {
+    return !activeAddMachinesOperations.contains(operation.operationID) &&
+        findPendingAddMachinesProvisioningIntent(operation.operationID) == nullptr &&
+        !pendingAddMachinesOperationOnlyPurchases(operation);
+  }
+
+  virtual void armAddMachinesRetry(void)
+  {
+    if (addMachinesRetryTickQueued || Ring::getRingFD() <= 0) return;
+    addMachinesRetryTick.clear();
+    addMachinesRetryTick.originator = this;
+    addMachinesRetryTick.dispatcher = this;
+    addMachinesRetryTick.setTimeoutMs(addMachinesRetryTickMs);
+    Ring::queueTimeout(&addMachinesRetryTick);
+    addMachinesRetryTickQueued = true;
+  }
+
+  void retryPendingAddMachinesOperations(void)
+  {
+    if (!weAreMaster) return;
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    Vector<uint64_t> due = {};
+    bool waiting = false;
+    for (const auto& operation : masterAuthorityRuntimeState.pendingAddMachinesOperations)
+    {
+      if (!addMachinesOperationRetryable(operation)) continue;
+      const int64_t elapsedMs = nowMs - int64_t(operation.updatedAtMs);
+      // A clock step back must not postpone the retry. A bundle update owns
+      // the machine set until it finishes.
+      if (bundleUpdateOwnsMachineSet() ||
+          (elapsedMs >= 0 && uint64_t(elapsedMs) < addMachinesRetryDelayMs(operation.resumeAttempts)))
+        waiting = true;
+      else due.push_back(operation.operationID);
+    }
+    if (waiting) armAddMachinesRetry();
+    for (uint64_t operationID : due) resumePendingAddMachinesOperationAsync(operationID);
+  }
+
   static bool pendingAddMachinesOperationOnlyPurchases(const ProdigyPendingAddMachinesOperation& operation)
   {
     return operation.request.adoptedMachines.empty() && operation.request.readyMachines.empty() &&
@@ -8932,6 +8986,157 @@ public:
     return RingDispatcher::dispatcher != nullptr && Ring::getRingFD() > 0;
   }
 
+  // Preparing the payload copies the bundle with tar and hashes it (B5, B6);
+  // that runs on the artifact worker, not on this Ring. Its result, the
+  // authority check and the start come back here.
+  struct RemoteBootstrapPreparation {
+    // An unrelated commit can overtake a preparation. Each refresh waits for
+    // the cohort to qualify again, so a few suffice on a busy cluster.
+    static constexpr uint32_t refreshLimit = 8;
+    ProdigyRemoteBootstrapCoordinator *owner = nullptr;
+    std::weak_ptr<uint8_t> coordinatorLifetime;
+    std::weak_ptr<uint8_t> brainLifetime;
+    ProdigyRemoteBootstrapBundleApprovalCache *cache = nullptr;
+    uint64_t epoch = 0;
+    uint64_t operationID = 0;
+    ClusterMachine clusterMachine;
+    AddMachines request;
+    ClusterTopology topology;
+    bool hasProjection = false;
+    uint64_t projectedGeneration = 0;
+    uint32_t refreshes = 0;
+    ProdigyRemoteBootstrapPlan plan = {};
+    ProdigyPreparedRemoteBootstrapPlan prepared = {};
+    String failure = {};
+    bool ready = false;
+
+    bool expired(void) const { return brainLifetime.expired() || coordinatorLifetime.expired(); }
+  };
+
+  bool planRemoteBootstrap(RemoteBootstrapPreparation& preparation, String& failure) const
+  {
+    ProdigyInitialTransportCredentialProjection projection = {};
+    preparation.hasProjection = internalTransportAEGISRequired();
+    if (preparation.hasProjection &&
+        !buildAddMachinesTransportProjection(preparation.operationID, preparation.clusterMachine, projection))
+    { failure.assign("missing qualified addMachines transport projection"_ctv); return false; }
+    preparation.projectedGeneration = projection.committedAuthorityGeneration;
+    preparation.plan = {};
+    if (prodigyBuildRemoteBootstrapPlan(preparation.clusterMachine, preparation.request, preparation.topology,
+            brainConfig.runtimeEnvironment, preparation.plan, &failure,
+            preparation.hasProjection ? &projection : nullptr) == false) return false;
+    String internalSSHAddress = {};
+    if (prodigyResolveClusterMachineInternalSSHAddress(preparation.clusterMachine, internalSSHAddress))
+      preparation.plan.ssh.address = internalSSHAddress;
+    return true;
+  }
+
+  void failRemoteBootstrapPreparation(RemoteBootstrapPreparation& preparation, const String& reason)
+  {
+    String label = {}, failure = {};
+    preparation.clusterMachine.renderIdentityLabel(label);
+    failure.snprintf<"failed to bootstrap machine '{}': {}"_ctv>(label, reason);
+    prodigyCleanupPreparedRemoteBootstrapPayload(preparation.prepared);
+    preparation.owner->recordFailedBeforeStart(preparation.clusterMachine, failure);
+    preparation.owner->releasePending();
+  }
+
+  // The projection a payload carries must be the current authority. When only
+  // the generation moved, wait until the cohort qualifies at the new one and
+  // prepare again. A payload is never sent with a stale projection.
+  void refreshRemoteBootstrapPreparation(std::shared_ptr<RemoteBootstrapPreparation> preparation)
+  {
+    prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
+    preparation->prepared = {};
+    preparation->ready = false;
+    preparation->failure.clear();
+    ++preparation->refreshes;
+    (void)ensurePendingAddMachinesTransportCohort(preparation->operationID, [this, preparation](bool qualified) {
+      if (preparation->expired()) return;
+      String failure = {};
+      if (!qualified || masterAuthorityEpoch != preparation->epoch)
+        failure.assign("addMachines transport authority changed during bootstrap preparation"_ctv);
+      else if (planRemoteBootstrap(*preparation, failure) && submitRemoteBootstrapPreparation(preparation, failure)) return;
+      failRemoteBootstrapPreparation(*preparation, failure);
+    });
+  }
+
+  void finishRemoteBootstrapPreparation(std::shared_ptr<RemoteBootstrapPreparation> preparation)
+  {
+    if (preparation->expired())
+    {
+      prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
+      return;
+    }
+    if (preparation->ready == false)
+    {
+      failRemoteBootstrapPreparation(*preparation,
+          preparation->failure.size() > 0 ? preparation->failure : "bootstrap preparation failed"_ctv);
+      return;
+    }
+    if (preparation->hasProjection)
+    {
+      ProdigyInitialTransportCredentialProjection current = {};
+      const bool sameEpoch = masterAuthorityEpoch == preparation->epoch;
+      if (!sameEpoch || !buildAddMachinesTransportProjection(preparation->operationID, preparation->clusterMachine, current) ||
+          current.committedAuthorityGeneration != preparation->projectedGeneration)
+      {
+        if (sameEpoch && preparation->refreshes < RemoteBootstrapPreparation::refreshLimit)
+          refreshRemoteBootstrapPreparation(std::move(preparation));
+        else
+          failRemoteBootstrapPreparation(*preparation, "addMachines transport authority changed during bootstrap preparation"_ctv);
+        return;
+      }
+    }
+    ProdigyPreparedRemoteBootstrapPlan prepared = std::move(preparation->prepared);
+    prepared.instanceKey = remoteBootstrapMachineKey(preparation->clusterMachine);
+    // A stop of an earlier attempt on this machine must not reach the
+    // Prodigy this bootstrap starts: cancel it if unsent, and start only
+    // once it settled.
+    ProdigyRemoteBootstrapStopper::beforeBootstrap(prepared.instanceKey,
+        [owner = preparation->owner, coordinatorLifetime = preparation->coordinatorLifetime, prepared]() mutable {
+      if (coordinatorLifetime.expired())
+      {
+        prodigyCleanupPreparedRemoteBootstrapPayload(prepared);
+        return;
+      }
+      owner->startPreparedPlan(prepared);
+      owner->releasePending();
+    });
+  }
+
+  // The caller holds the coordinator until the bootstrap becomes a Task or
+  // fails as one.
+  bool submitRemoteBootstrapPreparation(std::shared_ptr<RemoteBootstrapPreparation> preparation, String& failure)
+  {
+    auto prepare = [preparation] {
+      preparation->ready = prodigyPrepareRemoteBootstrapPlan(preparation->clusterMachine, preparation->plan,
+          preparation->prepared, preparation->cache, &preparation->failure);
+    };
+    if (artifactIO == nullptr)
+    {
+      // No worker (unit fixtures): prepare here.
+      prepare();
+      finishRemoteBootstrapPreparation(preparation);
+      return true;
+    }
+    auto finish = [this, preparation] {
+      if (preparation->expired())
+      {
+        prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
+        return;
+      }
+      finishRemoteBootstrapPreparation(preparation);
+    };
+    if (artifactIO->submitFinal(0, prepare, finish, [preparation, finish](std::exception_ptr) {
+          preparation->ready = false;
+          preparation->failure.assign("bootstrap preparation threw"_ctv);
+          finish();
+        })) return true;
+    failure.assign("could not queue bootstrap preparation on the artifact worker"_ctv);
+    return false;
+  }
+
   virtual bool queueClusterMachineBootstrapAsync(
       ProdigyRemoteBootstrapCoordinator& coordinator,
       ProdigyRemoteBootstrapBundleApprovalCache& bundleApprovalCache,
@@ -8939,123 +9144,24 @@ public:
       const ClusterMachine& clusterMachine,
       const AddMachines& request,
       const ClusterTopology& topology,
-      String& failure) const
+      String& failure)
   {
-    const uint64_t epoch = masterAuthorityEpoch;
-    ProdigyInitialTransportCredentialProjection projection = {};
-    const ProdigyInitialTransportCredentialProjection *projectionPtr = nullptr;
-    if (internalTransportAEGISRequired())
-    {
-      if (!buildAddMachinesTransportProjection(operationID, clusterMachine, projection))
-      { failure.assign("missing qualified addMachines transport projection"_ctv); return false; }
-      projectionPtr = &projection;
-    }
-    ProdigyRemoteBootstrapPlan plan = {};
-    if (prodigyBuildRemoteBootstrapPlan(clusterMachine, request, topology, brainConfig.runtimeEnvironment, plan, &failure, projectionPtr) == false)
-    {
-      return false;
-    }
-
-    String internalSSHAddress = {};
-    if (prodigyResolveClusterMachineInternalSSHAddress(clusterMachine, internalSSHAddress))
-    {
-      plan.ssh.address = internalSSHAddress;
-    }
-
-    // Preparing the payload copies the bundle with tar and hashes it (B5,
-    // B6); that runs on the artifact worker, not on this Ring. Its result,
-    // the authority check and the start come back here. The coordinator's
-    // waiters are held until the bootstrap becomes a Task or fails as one.
-    struct Preparation {
-      ClusterMachine clusterMachine;
-      ProdigyRemoteBootstrapPlan plan;
-      ProdigyPreparedRemoteBootstrapPlan prepared = {};
-      String failure = {};
-      bool ready = false;
-    };
-    auto preparation = std::make_shared<Preparation>(Preparation {clusterMachine, std::move(plan)});
-    ProdigyRemoteBootstrapCoordinator *owner = &coordinator;
-    const std::weak_ptr<uint8_t> coordinatorLifetime = coordinator.lifetime;
-    const std::weak_ptr<uint8_t> brainLifetime = persistenceLifetime;
-    ProdigyRemoteBootstrapBundleApprovalCache *cache = &bundleApprovalCache;
-    const bool hasProjection = projectionPtr != nullptr;
-    const uint64_t projectedGeneration = projection.committedAuthorityGeneration;
-
-    auto finish = [this, preparation, owner, coordinatorLifetime, brainLifetime, epoch, operationID, hasProjection, projectedGeneration]() {
-      if (brainLifetime.expired() || coordinatorLifetime.expired())
-      {
-        prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
-        return;
-      }
-      String label = {};
-      preparation->clusterMachine.renderIdentityLabel(label);
-      auto fail = [&](const String& reason) {
-        String failure = {};
-        failure.snprintf<"failed to bootstrap machine '{}': {}"_ctv>(label, reason);
-        prodigyCleanupPreparedRemoteBootstrapPayload(preparation->prepared);
-        owner->recordFailedBeforeStart(preparation->clusterMachine, failure);
-        owner->releasePending();
-      };
-      if (preparation->ready == false)
-      {
-        fail(preparation->failure.size() > 0 ? preparation->failure : "bootstrap preparation failed"_ctv);
-        return;
-      }
-      if (hasProjection)
-      {
-        ProdigyInitialTransportCredentialProjection current = {};
-        if (masterAuthorityEpoch != epoch || !buildAddMachinesTransportProjection(operationID, preparation->clusterMachine, current) ||
-            current.committedAuthorityGeneration != projectedGeneration)
-        {
-          fail("addMachines transport authority changed during bootstrap preparation"_ctv);
-          return;
-        }
-      }
-      ProdigyPreparedRemoteBootstrapPlan prepared = std::move(preparation->prepared);
-      prepared.instanceKey = remoteBootstrapMachineKey(preparation->clusterMachine);
-      // A stop of an earlier attempt on this machine must not reach the
-      // Prodigy this bootstrap starts: cancel it if unsent, and start only
-      // once it settled.
-      ProdigyRemoteBootstrapStopper::beforeBootstrap(prepared.instanceKey, [owner, coordinatorLifetime, prepared]() mutable {
-        if (coordinatorLifetime.expired())
-        {
-          prodigyCleanupPreparedRemoteBootstrapPayload(prepared);
-          return;
-        }
-        owner->startPreparedPlan(prepared);
-        owner->releasePending();
-      });
-    };
-
+    auto preparation = std::make_shared<RemoteBootstrapPreparation>();
+    preparation->owner = &coordinator;
+    preparation->coordinatorLifetime = coordinator.lifetime;
+    preparation->brainLifetime = persistenceLifetime;
+    preparation->cache = &bundleApprovalCache;
+    preparation->epoch = masterAuthorityEpoch;
+    preparation->operationID = operationID;
+    preparation->clusterMachine = clusterMachine;
+    preparation->request = request;
+    preparation->topology = topology;
+    if (!planRemoteBootstrap(*preparation, failure)) return false;
     coordinator.holdPending();
-    if (artifactIO == nullptr)
-    {
-      // No worker (unit fixtures): prepare here.
-      preparation->ready = prodigyPrepareRemoteBootstrapPlan(preparation->clusterMachine, preparation->plan,
-          preparation->prepared, cache, &preparation->failure);
-      finish();
-      return true;
-    }
-    if (artifactIO->submitFinal(0,
-            [preparation, cache] {
-              preparation->ready = prodigyPrepareRemoteBootstrapPlan(preparation->clusterMachine, preparation->plan,
-                  preparation->prepared, cache, &preparation->failure);
-            },
-            finish,
-            [preparation, finish](std::exception_ptr) {
-              preparation->ready = false;
-              preparation->failure.assign("bootstrap preparation threw"_ctv);
-              finish();
-            }) == false)
-    {
-      coordinator.releasePending();
-      failure.assign("could not queue bootstrap preparation on the artifact worker"_ctv);
-      return false;
-    }
-    return true;
+    if (submitRemoteBootstrapPreparation(preparation, failure)) return true;
+    coordinator.releasePending();
+    return false;
   }
-
-
 
   virtual bool bootstrapClusterMachineBlocking(
       uint64_t operationID,
@@ -9389,6 +9495,7 @@ public:
     auto finish = [this, lifetime, operationID, completion = std::move(completion)](bool success) mutable {
       if (lifetime.expired()) return;
       activeAddMachinesOperations.erase(operationID);
+      if (!success && weAreMaster) armAddMachinesRetry();
       if (completion) completion(success);
     };
     auto persistFailure = [this, lifetime, epoch, operationID](const String& failure) -> ProdigyHostTask<bool> {
@@ -9688,8 +9795,23 @@ public:
       }
     }
 
-    Vector<ClusterMachine> startedMachines = {};
+    // The topology commits only after every bootstrap succeeded. A machine it
+    // already holds runs Prodigy, so finish its bookkeeping and leave it alone.
+    Vector<ClusterMachine> machinesToInstall = {}, startedMachines = {}, joinedMachines = {};
     if (operation.machinesToBootstrap.empty() == false)
+    {
+      ClusterTopology joinedTopology = {};
+      if (!loadAuthoritativeClusterTopology(joinedTopology))
+      {
+        failure.assign("authoritative cluster topology is unavailable"_ctv);
+        (void)co_await persistFailure(failure);
+        if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
+        finish(false); co_return;
+      }
+      for (const ClusterMachine& machine : operation.machinesToBootstrap)
+        (clusterTopologyContainsMachineIdentity(joinedTopology, machine) ? joinedMachines : machinesToInstall).push_back(machine);
+    }
+    if (machinesToInstall.empty() == false)
     {
       ProdigyRemoteBootstrapBundleApprovalCache bootstrapBundleApprovalCache = {};
       bool bootstrapped = false;
@@ -9700,7 +9822,7 @@ public:
       if (canSuspendRemoteBootstrap())
       {
         ProdigyRemoteBootstrapCoordinator coordinator = {};
-        for (const ClusterMachine& machine : operation.machinesToBootstrap)
+        for (const ClusterMachine& machine : machinesToInstall)
           if (!queueClusterMachineBootstrapAsync(coordinator, bootstrapBundleApprovalCache,
                 operationID, machine, operation.request, operation.plannedTopology, failure)) break;
         while (coordinator.pendingTasks > 0 || coordinator.openSockets > 0)
@@ -9714,7 +9836,7 @@ public:
       else
       {
         bootstrapped = prodigyBootstrapItemsConcurrently<ClusterMachine>(
-            operation.machinesToBootstrap,
+            machinesToInstall,
             [this, operationID, &operation, &bootstrapBundleApprovalCache](const ClusterMachine& clusterMachine,
                                                                String& bootstrapFailure) -> bool {
               return bootstrapClusterMachineBlocking(operationID, clusterMachine, operation.request,
@@ -9738,6 +9860,7 @@ public:
       finish(false);
       co_return;
     }
+    startedMachines.insert(startedMachines.end(), joinedMachines.begin(), joinedMachines.end());
     if (internalTransportAEGISRequired())
     {
       for (const ClusterMachine& machine : startedMachines)
@@ -10124,13 +10247,111 @@ public:
     return prodigyMachinePurchaseReportValid(report, brainConfig.clusterUUID);
   }
 
+  // Ends an addMachines operation whose machines never joined. Its credentials
+  // are revoked in the commit that erases its journal, so an unjoined Brain
+  // cannot become a voter. Nothing is destroyed: the operator must list every
+  // cloud machine that this leaves at the provider.
+  bool applyAddMachinesAbandon(const ProdigyPendingAddMachinesOperation& operation, const Vector<String>& confirmed,
+                               String& failure, Vector<ClusterMachine> *abandoned)
+  {
+    auto& state = masterAuthorityRuntimeState;
+    ClusterTopology topology = {};
+    if (!loadAuthoritativeClusterTopology(topology))
+    {
+      failure.assign("authoritative cluster topology is unavailable"_ctv);
+      return false;
+    }
+    for (const auto& machine : operation.machinesToBootstrap)
+      if (clusterTopologyContainsMachineIdentity(topology, machine))
+      {
+        failure.assign("this operation's machines already joined the cluster; it settles by itself"_ctv);
+        return false;
+      }
+    Vector<String> left = {};
+    for (const auto& machine : operation.plannedTopology.machines)
+      if (machine.source == ClusterMachineSource::created && machine.backing == ClusterMachineBacking::cloud &&
+          !machine.cloud.cloudID.empty() && !clusterTopologyContainsMachineIdentity(topology, machine))
+        left.push_back(machine.cloud.cloudID);
+    const auto lists = [](const Vector<String>& ids, const String& id) {
+      return std::any_of(ids.begin(), ids.end(), [&](const String& candidate) { return candidate.equals(id); });
+    };
+    if (left.size() != confirmed.size() ||
+        std::any_of(left.begin(), left.end(), [&](const String& id) { return !lists(confirmed, id); }))
+    {
+      if (left.empty()) failure.assign("this operation leaves no cloud machines; repeat abandon without cloud IDs"_ctv);
+      else
+      {
+        failure.assign("abandon leaves these cloud machines running and billed; repeat it with their IDs, then destroy them at the provider:"_ctv);
+        for (const String& id : left) { failure.append(" "_ctv); failure.append(id); }
+      }
+      return false;
+    }
+
+    const auto member = [&](const ProdigyTransportCredentialEnrollment& enrollment) {
+      return enrollment.state != ProdigyTransportCredentialEnrollmentState::revoked &&
+          std::any_of(operation.machinesToBootstrap.begin(), operation.machinesToBootstrap.end(),
+                      [&](const ClusterMachine& machine) { return machine.uuid != 0 && machine.uuid == enrollment.nodeUUID; });
+    };
+    auto ledger = state.transportCredentialEnrollments;
+    auto operations = state.transportCredentialEnrollmentOperations;
+    // Once a scoped lifecycle exists, every Brain accepts an active credential's
+    // revocation only with its own lifecycle receipt.
+    const bool receipts = transportCredentialLifecycleOperationsPresent();
+    Vector<uint128_t> electorate = {};
+    for (const auto& enrollment : ledger)
+      if (enrollment.role == ProdigyTransportCredentialNodeRole::brain &&
+          enrollment.state == ProdigyTransportCredentialEnrollmentState::active) electorate.push_back(enrollment.nodeUUID);
+    bool revoked = false;
+    for (auto& enrollment : ledger)
+    {
+      if (!member(enrollment)) continue;
+      const bool active = enrollment.state == ProdigyTransportCredentialEnrollmentState::active;
+      enrollment.state = ProdigyTransportCredentialEnrollmentState::revoked;
+      revoked = true;
+      for (auto& entry : operations)
+        if (!entry.lifecycle() && entry.enrollment.operationUUID == enrollment.operationUUID)
+        {
+          entry.enrollment = enrollment;
+          entry.phase = ProdigyTransportCredentialEnrollmentOperationPhase::revoked;
+          entry.transitionGeneration = state.generation + 1;
+        }
+      if (!active || !receipts) continue;
+      ProdigyTransportCredentialEnrollmentOperation receipt = {};
+      receipt.protocolVersion = 2;
+      if (RAND_priv_bytes(reinterpret_cast<unsigned char *>(&receipt.lifecycleOperationUUID),
+                          sizeof(receipt.lifecycleOperationUUID)) != 1)
+      {
+        failure.assign("could not identify the credential revocation"_ctv);
+        return false;
+      }
+      receipt.lifecycleKind = ProdigyTransportCredentialLifecycleKind::revoke;
+      receipt.lifecyclePhase = ProdigyTransportCredentialLifecyclePhase::complete;
+      receipt.predecessor = enrollment;
+      receipt.electorate = electorate;
+      receipt.pinnedMasterAuthorityEpoch = masterAuthorityEpoch;
+      receipt.frozenAuthorityGeneration = state.generation;
+      receipt.transitionGeneration = receipt.activationGeneration = state.generation + 1;
+      operations.push_back(std::move(receipt));
+    }
+    if (revoked && !prodigyValidatePersistentTransportCredentialEnrollmentOperations(operations, ledger, state.generation + 1, &failure))
+    {
+      if (failure.empty()) failure.assign("the credential revocation does not fit the transport ledger"_ctv);
+      return false;
+    }
+    if (abandoned) *abandoned = operation.machinesToBootstrap;
+    state.transportCredentialEnrollments = std::move(ledger);
+    state.transportCredentialEnrollmentOperations = std::move(operations);
+    return stagePendingAddMachinesOperationRemoval(operation.operationID);
+  }
+
   // Apply one operator resolution of a held purchase in memory. The caller
   // commits it and replies only after every current Brain holds the result.
   // Nothing here contacts the provider: release forgets the reservation,
   // adopt records machines the operator found in the provider console, and
   // retry admits one new dispatch (an identical replay for a recorded EC2
   // request, whose ClientToken deduplicates it at the provider).
-  bool applyMachinePurchaseResolution(const ResolveMachinePurchase& request, String& failure, bool& resume)
+  bool applyMachinePurchaseResolution(const ResolveMachinePurchase& request, String& failure, bool& resume,
+                                      Vector<ClusterMachine> *abandoned = nullptr)
   {
     using Request = ResolveMachinePurchase;
     using Status = ListMachinePurchases;
@@ -10170,6 +10391,16 @@ public:
       return false;
     }
     auto *intent = findPendingAddMachinesProvisioningIntent(id);
+    if (request.action == Request::abandon)
+    {
+      // Without its intent, nothing records what an old purchase may have bought.
+      if (intent || pendingAddMachinesOperationOnlyPurchases(*operation))
+      {
+        failure.assign("settle this operation's purchase with release or adopt before abandoning it"_ctv);
+        return false;
+      }
+      return applyAddMachinesAbandon(*operation, request.cloudIDs, failure, abandoned);
+    }
     if (!intent)
     {
       if (!pendingAddMachinesOperationOnlyPurchases(*operation))
@@ -38655,6 +38886,12 @@ public:
       resumeDeferredUpdateSelfArtifactReceiptContinuations();
       return;
     }
+    if (packet == &addMachinesRetryTick)
+    {
+      addMachinesRetryTickQueued = false;
+      retryPendingAddMachinesOperations();
+      return;
+    }
     if (packet == &bundleExecRetryTick)
     {
       bundleExecRetryTickQueued = false;
@@ -39285,7 +39522,7 @@ public:
     {
       return;
     }
-    if (packet == &bundleExecRetryTick || packet == &updateSelfPersistenceTick)
+    if (packet == &bundleExecRetryTick || packet == &updateSelfPersistenceTick || packet == &addMachinesRetryTick)
     {
       dispatchTimeout(packet);
       return;
@@ -53717,6 +53954,7 @@ public:
               // live machines, and report the incomplete settlement truthfully.
               response.success = false;
               response.failure.assign("machine topology committed but journal settlement failed"_ctv);
+              armAddMachinesRetry();
               cleanupProvisionedSnapshots(false);
               goto addmachines_reply;
             }
@@ -53752,6 +53990,14 @@ public:
             });
           }
           if (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch) co_return;
+          if (!unsettledProvisioning)
+          {
+            armAddMachinesRetry();
+            String guidance = {};
+            guidance.snprintf<"; addMachines operation {itoa} stays pending and is retried, or end it with resolveMachinePurchase [name|clusterUUID] {itoa} abandon"_ctv>(
+                pendingAddMachinesOperationID, pendingAddMachinesOperationID);
+            response.failure.append(guidance);
+          }
         }
         else
         {
@@ -57847,7 +58093,7 @@ public:
               (!masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() || !activeAddMachinesOperations.empty()))
           {
             String failure = {};
-            failure.snprintf<"addMachines operation {itoa} is still pending; let it finish or settle it before updating Prodigy"_ctv>(
+            failure.snprintf<"addMachines operation {itoa} is still pending; let it finish, or end it with resolveMachinePurchase, before updating Prodigy"_ctv>(
                 masterAuthorityRuntimeState.pendingAddMachinesOperations.empty()
                     ? *activeAddMachinesOperations.begin()
                     : masterAuthorityRuntimeState.pendingAddMachinesOperations.front().operationID);
@@ -58643,8 +58889,9 @@ public:
           }
           String failure = {};
           bool resume = false;
+          Vector<ClusterMachine> abandoned = {};
           const uint64_t operationID = response.operationID;
-          if (!applyMachinePurchaseResolution(response, failure, resume))
+          if (!applyMachinePurchaseResolution(response, failure, resume, &abandoned))
           {
             response.success = false;
             response.failure.assign(failure.substr(0, std::min<uint64_t>(failure.size(), ResolveMachinePurchase::failureLimit), Copy::yes));
@@ -58660,7 +58907,9 @@ public:
           {
             commitMasterAuthorityStateChangeAsync({});
             awaitAllAuthorityReplies(std::move(pending), MothershipTopic::resolveMachinePurchase,
-                                     "machine-purchase-resolved", [this, resume, operationID] {
+                                     "machine-purchase-resolved",
+                                     [this, resume, operationID, abandoned = std::move(abandoned)] {
+              for (const auto& machine : abandoned) stopClusterMachineBootstrap(machine);
               if (resume) resumePendingAddMachinesOperationAsync(operationID);
             });
             break;
@@ -58668,10 +58917,12 @@ public:
           pendingMachinePurchaseResolutionReplies.push_back(std::move(pending));
           const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
           const uint64_t epoch = masterAuthorityEpoch;
-          commitMasterAuthorityStateChangeAsync([this, lifetime, epoch, operationID, resume](bool durable) {
+          commitMasterAuthorityStateChangeAsync([this, lifetime, epoch, operationID, resume,
+                                                 abandoned = std::move(abandoned)](bool durable) {
             if (lifetime.expired()) return;
             flushCommittedAuthorityReplies();
             if (lifetime.expired() || !durable || masterAuthorityEpoch != epoch || !isActiveMaster()) return;
+            for (const auto& machine : abandoned) stopClusterMachineBootstrap(machine);
             // A retry dispatches from its admission once every Brain holds it.
             if (resume) resumePendingAddMachinesOperationAsync(operationID);
           });

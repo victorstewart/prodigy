@@ -160,6 +160,9 @@ public:
   }
 
   uint32_t persistCalls = 0;
+  // Tests drive the retry themselves; a queued timer would outlive the Brain.
+  uint32_t addMachinesRetryArmed = 0;
+  void armAddMachinesRetry(void) override { ++addMachinesRetryArmed; }
   bool persistSucceeds = true;
   bool holdRuntimePersistence = false;
   std::deque<PersistenceCompletion> pendingRuntimePersistence;
@@ -884,7 +887,7 @@ public:
       const ClusterMachine& clusterMachine,
       const AddMachines& request,
       const ClusterTopology& topology,
-      String& failure) const override
+      String& failure) override
   {
     (void)operationID;
     (void)bundleApprovalCache;
@@ -55591,6 +55594,87 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
   suite.expect(workerReceiptDurable && workerDelivered == 1 && brainRolesStillActive == 2,
                "transport_credential_add_machines_durable_receipt_marks_only_bootstrapped_machine");
 
+  // An unrelated commit during preparation moves the authority generation. The
+  // payload is prepared again with the current projection, not failed.
+  suite.require(acknowledgeCurrent(cohort, cohortPeer),
+                "transport_credential_add_machines_reacknowledges_before_refresh");
+  for (const bool exhausted : {false, true})
+  {
+    ProdigyRemoteBootstrapCoordinator coordinator = {};
+    ProdigyRemoteBootstrapBundleApprovalCache cache = {};
+    auto preparation = std::make_shared<Brain::RemoteBootstrapPreparation>();
+    preparation->owner = &coordinator;
+    preparation->coordinatorLifetime = coordinator.lifetime;
+    preparation->brainLifetime = cohort.persistenceLifetime;
+    preparation->cache = &cache;
+    preparation->epoch = cohort.masterAuthorityEpoch;
+    preparation->operationID = addMachinesOperationID;
+    preparation->clusterMachine = machine(newBrainUUID, true);
+    preparation->hasProjection = true;
+    preparation->projectedGeneration = cohort.masterAuthorityRuntimeState.generation - 1;
+    preparation->refreshes = exhausted ? Brain::RemoteBootstrapPreparation::refreshLimit : 0;
+    preparation->ready = true;
+    coordinator.holdPending();
+    cohort.finishRemoteBootstrapPreparation(preparation);
+    // This fixture has no bundle, so the second preparation fails on its plan.
+    Vector<ClusterMachine> started = {};
+    String failure = {};
+    const bool completed = coordinator.finalize(&started, [](const ClusterMachine&) {}, failure);
+    const bool stale = std::string(failure.c_str()).find("authority changed during bootstrap preparation") != std::string::npos;
+    suite.expect(!completed && started.empty() && !failure.empty() && stale == exhausted &&
+                     (exhausted || (preparation->refreshes == 1 &&
+                                    preparation->projectedGeneration == cohort.masterAuthorityRuntimeState.generation)),
+                 exhausted ? "transport_credential_add_machines_bounds_projection_refreshes"
+                           : "transport_credential_add_machines_refreshes_a_stale_projection");
+  }
+
+  // Abandoning the operation revokes its cohort and erases its journal in one
+  // change that every Brain accepts, with or without lifecycle history.
+  for (const bool lifecycle : {false, true})
+  {
+    auto before = cohort.masterAuthorityRuntimeState;
+    before.pendingAddMachinesOperations.resize(1);
+    if (lifecycle)
+    {
+      auto retired = enrollment(0x9a70, uint128_t(0x9a71), ProdigyTransportCredentialNodeRole::neuron,
+                                ProdigyTransportCredentialEnrollmentState::revoked, 60);
+      ProdigyTransportCredentialEnrollmentOperation history = {};
+      history.protocolVersion = 2;
+      history.lifecycleOperationUUID = 0x9a72;
+      history.lifecycleKind = ProdigyTransportCredentialLifecycleKind::revoke;
+      history.lifecyclePhase = ProdigyTransportCredentialLifecyclePhase::complete;
+      history.predecessor = retired;
+      history.electorate = voters;
+      history.pinnedMasterAuthorityEpoch = 1;
+      history.frozenAuthorityGeneration = 60;
+      history.transitionGeneration = history.activationGeneration = 61;
+      before.transportCredentialEnrollments.push_back(retired);
+      before.transportCredentialEnrollmentOperations.push_back(history);
+    }
+    auto saved = std::exchange(cohort.masterAuthorityRuntimeState, before);
+    String failure = {};
+    Vector<ClusterMachine> abandoned = {};
+    const bool applied = cohort.applyAddMachinesAbandon(
+        cohort.masterAuthorityRuntimeState.pendingAddMachinesOperations.front(), {}, failure, &abandoned);
+    auto after = cohort.masterAuthorityRuntimeState;
+    after.generation = before.generation + 1;
+    const auto live = [&](uint128_t uuid) {
+      return std::any_of(after.transportCredentialEnrollments.begin(), after.transportCredentialEnrollments.end(),
+          [&](const auto& row) { return row.nodeUUID == uuid && row.state != ProdigyTransportCredentialEnrollmentState::revoked; });
+    };
+    suite.expect(applied && failure.empty() && after.pendingAddMachinesOperations.empty() && abandoned.size() == 2 &&
+                     !live(newBrainUUID) && !live(newWorkerUUID) && live(selfUUID) && live(peerAUUID) && live(peerBUUID) &&
+                     std::none_of(after.transportCredentialEnrollmentOperations.begin(), after.transportCredentialEnrollmentOperations.end(),
+                                  Brain::transportCredentialOperationUnfinished),
+                 lifecycle ? "add_machines_abandon_revokes_with_lifecycle_history" : "add_machines_abandon_revokes_unjoined_cohort");
+    cohort.masterAuthorityRuntimeState = before;
+    suite.expect(cohort.transportCredentialLifecycleHistoryMatches(after) &&
+                     prodigyValidatePersistentTransportCredentialEnrollmentOperations(
+                         after.transportCredentialEnrollmentOperations, after.transportCredentialEnrollments, after.generation),
+                 lifecycle ? "add_machines_abandon_with_history_is_accepted_by_peers" : "add_machines_abandon_is_accepted_by_peers");
+    cohort.masterAuthorityRuntimeState = std::move(saved);
+  }
+
   TransportCredentialCohortTestBrain partial = {};
   configureAuthority(partial, 70, 161);
   partial.authoritativeTopology = cohort.authoritativeTopology;
@@ -58326,6 +58410,7 @@ int main(void)
     testAsyncTopologyCallers(suite);
     runAsyncAddMachinesTests(suite);
     testAsyncAddMachinesRecoveryPersistence(suite);
+    testAddMachinesRetryAndAbandon(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
@@ -58405,6 +58490,7 @@ int main(void)
     testAsyncTopologyCallers(suite);
     runAsyncAddMachinesTests(suite);
     testAsyncAddMachinesRecoveryPersistence(suite);
+    testAddMachinesRetryAndAbandon(suite);
     testAsyncLocalBundleRecoveryWitnessRepair(suite);
     testRecoveryResumesOnFinalRetirementAuthorityReceipt(suite);
     testOwedDeploymentRecoveryIsRedrivenWhenItsGateClears(suite);

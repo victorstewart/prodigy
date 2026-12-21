@@ -22185,6 +22185,7 @@ LOCAL_RUNTIME
     if (std::strcmp(argv[2], "release") == 0) request.action = ResolveMachinePurchase::release;
     else if (std::strcmp(argv[2], "adopt") == 0) request.action = ResolveMachinePurchase::adopt;
     else if (std::strcmp(argv[2], "retry") == 0) request.action = ResolveMachinePurchase::retry;
+    else if (std::strcmp(argv[2], "abandon") == 0) request.action = ResolveMachinePurchase::abandon;
     else return false;
     for (int index = 3; index < argc; ++index)
     {
@@ -22208,7 +22209,7 @@ LOCAL_RUNTIME
     MothershipProdigyCluster cluster = {};
     if (!parseMachinePurchaseResolution(argc, argv, request))
     {
-      basics_log("ex: resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt [cloudID...]\n");
+      basics_log("ex: resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt|abandon [cloudID...]\n");
       exit(EXIT_FAILURE);
     }
     if (loadRemoteClusterMutationTarget("resolveMachinePurchase", argv[0], cluster, failure) &&
@@ -33591,7 +33592,7 @@ int main(int argc, char *argv[])
     message.append("listMachinePurchases [name|clusterUUID] [--provisioning]\n");
     message.append("\tremote and test clusters; read-only list of machine reservations with schema, region, recorded launch tokens and confirmed provider IDs\n");
     message.append("\t--provisioning reads live machine schema budgets, usage and pending retirements from Brain\n");
-    message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt [cloudID...]\n");
+    message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt|abandon [cloudID...]\n");
     message.append("\tremote clusters only; settles one held purchase after you check the provider console. release forgets the reservation\n");
     message.append("\tand never deletes a machine; adopt records the listed provider IDs (all confirmed IDs included) and bootstraps them;\n");
     message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
