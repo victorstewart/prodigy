@@ -19591,7 +19591,7 @@ static void testWorkerStateUploadClearsOnlyValidatedExecFence(TestSuite& suite)
 // before worker completion runs. A Brain peer acknowledges that generation
 // asynchronously, so completion must wait for the receipt rather than fail
 // the rollout with "not durably acknowledged by every registered peer".
-static void testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(TestSuite& suite)
+static void testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(TestSuite& suite, bool clientCloses = false)
 {
   ScopedFreshRing scopedRing = {};
   ScopedSocketPair mothershipSockets = {};
@@ -19646,7 +19646,9 @@ static void testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(TestSuite& su
   peer.existingMasterUUID = masterSelf.uuid;
   brain.brains.insert(&peer);
 
-  Mothership mothership = {};
+  // The Brain owns and deletes the stream when it closes.
+  auto ownedMothership = std::make_unique<Mothership>();
+  Mothership& mothership = *ownedMothership;
   mothership.isFixedFile = true;
   mothership.fslot = mothershipSockets.adoptLeftIntoFixedFileSlot();
   if (!suite.require(peer.fslot >= 0 && mothership.fslot >= 0, "worker_completion_ack_adopts_sockets") ||
@@ -19666,6 +19668,15 @@ static void testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(TestSuite& su
                    brain.updateSelfWorkerFailure.empty() && brain.updateSelfMachineRecoveryWitnesses.empty() &&
                    !brain.updateSelfTransitionAfterMothershipAck,
                "worker_completion_waits_for_peer_authority_ack_instead_of_failing");
+  if (clientCloses)
+  {
+    // The remote CLI gives up after 120 seconds. Its stream is freed while the
+    // rollout it admitted still waits for the last receipt.
+    Mothership *closed = ownedMothership.release();
+    brain.closeHandler(closed);
+    suite.expect(brain.updateSelfWorkerMothership == nullptr && !brain.activeMotherships.contains(closed),
+                 "worker_completion_drops_the_closed_client");
+  }
 
   String serializedTransition = {};
   String transitionDigest = {};
@@ -19678,15 +19689,17 @@ static void testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(TestSuite& su
   ack.peerBootNs = peer.boottimens;
   ack.transitionDigest.assign(transitionDigest);
   brain.acknowledgeMasterAuthorityTransition(&peer, ack);
-  suite.expect(mothership.wBuffer.empty() == false && brain.updateSelfWorkerMothership == nullptr &&
+  suite.expect((clientCloses || mothership.wBuffer.empty() == false) && brain.updateSelfWorkerMothership == nullptr &&
                    brain.updateSelfWorkerFailure.empty() && brain.updateSelfMachineRecoveryWitnesses.size() == 2,
-               "worker_completion_resumes_on_peer_authority_ack");
+               clientCloses ? "worker_completion_resumes_without_its_client"
+                            : "worker_completion_resumes_on_peer_authority_ack");
   // Workers precede the Brains: with a Brain peer the master starts the
   // serial follower phase instead of transitioning itself.
   suite.expect(!brain.updateSelfTransitionAfterMothershipAck && brain.transitionToNewBundleCalls == 0 &&
                    brain.updateSelfState == Brain::UpdateSelfState::waitingForBundleEchos &&
                    brain.updateSelfExpectedEchos == 1 && brain.updateSelfRolloutReceiptsCarryWorkers == false,
-               "worker_completion_starts_follower_phase_with_brain_peers");
+               clientCloses ? "worker_completion_starts_follower_phase_without_its_client"
+                            : "worker_completion_starts_follower_phase_with_brain_peers");
   thisNeuron = previousNeuron;
 }
 
@@ -58717,6 +58730,7 @@ int main(void)
     testBoundWorkerTransitionUsesStagedProofAfterControllerExec(suite);
     testStagedWorkerRegistrationReplaysTargetForFreshGeneration(suite);
     testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
+    testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite, true);
     testInheritedBundleExecDefersFormerMasterRemediation(suite);
     testInheritedBundleExecReplayRetainsWitnessedSwitchboardState(suite);
     testRetainedStatelessHealthRestoresRunning(suite);
@@ -58746,6 +58760,7 @@ int main(void)
     testExactWorkerBundleStageRejectsMissingUpgradeContract(suite);
     testWorkerBundleUpgradeAcknowledgementOrderingAndRecovery(suite);
     testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite);
+    testWorkerCompletionAwaitsPeerAuthorityAcknowledgement(suite, true);
     testInheritedBundleExecDefersFormerMasterRemediation(suite);
     testInheritedBundleExecReplayRetainsWitnessedSwitchboardState(suite);
     testRetainedStatelessHealthRestoresRunning(suite);

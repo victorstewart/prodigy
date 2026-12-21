@@ -2205,6 +2205,9 @@ public:
   bytell_hash_set<uint128_t> updateSelfWorkerRetirementAuthorizedMachineUUIDs;
   String updateSelfWorkerFailure;
   Mothership *updateSelfWorkerMothership = nullptr; // request stream; intentionally not persisted
+  // The authority epoch in which that stream closed before its reply. The
+  // rollout it admitted still completes, without a reply.
+  std::optional<uint64_t> updateSelfWorkerClientGoneEpoch;
   MothershipTopic updateSelfWorkerMothershipResponseTopic = MothershipTopic::updateProdigy;
   bytell_hash_set<uint128_t> updateSelfWorkerMachineUUIDs;
   bytell_hash_set<uint128_t> updateSelfWorkerStagedMachineUUIDs;
@@ -16220,7 +16223,7 @@ public:
     // inventory was retired by this authenticated durable authority. Active
     // update continuations retain their existing owner and are never cleared.
     const bool localContinuationsIdle =
-        !updateSelfTransitionAfterMothershipAck && updateSelfWorkerMothership == nullptr &&
+        !updateSelfTransitionAfterMothershipAck && !updateSelfWorkerCompletionOwed() &&
         !bundleExecRetryTickQueued && !bundlePersistencePreparing && !bundlePersistenceReady &&
         bundleExecExpectedSHA256.empty() && updateSelfPersistencePending == 0 &&
         !updateSelfPersistenceFailed && !updateSelfPersistenceTickQueued && !updateSelfPersistenceBackpressureWakeQueued &&
@@ -27870,6 +27873,7 @@ public:
                  (unsigned long long)activeMothership->connectionIncarnation);
       clearSpinApplicationMothershipsForStream(activeMothership);
       clearContainerLogRequestsForStream(activeMothership);
+      detachUpdateSelfClient(activeMothership);
       activeMotherships.erase(activeMothership);
       if (mothership == activeMothership)
       {
@@ -27892,6 +27896,7 @@ public:
       PRODIGY_DEBUG_FLUSH();
       clearSpinApplicationMothershipsForStream(closingStream);
       clearContainerLogRequestsForStream(closingStream);
+      detachUpdateSelfClient(closingStream);
       RingDispatcher::eraseMultiplexee(closingStream);
       closingMotherships.erase(closingStream);
       delete closingStream;
@@ -39748,6 +39753,7 @@ public:
 
     clearSpinApplicationMothershipsForStream(stream);
     clearContainerLogRequestsForStream(stream);
+    detachUpdateSelfClient(stream);
     closingMotherships.erase(stream);
 
     activeMotherships.erase(stream);
@@ -47185,7 +47191,7 @@ public:
       failure.assign("exact three-machine bundle recovery witness is unavailable"_ctv);
       return false;
     }
-    if (updateSelfTransitionAfterMothershipAck || updateSelfWorkerMothership != nullptr ||
+    if (updateSelfTransitionAfterMothershipAck || updateSelfWorkerCompletionOwed() ||
         bundleExecRetryTickQueued || bundlePersistencePreparing || bundlePersistenceReady ||
         !bundleExecExpectedSHA256.empty() || updateSelfPersistencePending != 0 ||
         updateSelfPersistenceFailed || updateSelfPersistenceTickQueued || updateSelfPersistenceBackpressureWakeQueued || updateSelfPersistenceQueued ||
@@ -47331,7 +47337,7 @@ public:
       failure.assign("superseded local bundle follower progress differs from durable witness cohort"_ctv);
       return false;
     }
-    if (updateSelfTransitionAfterMothershipAck || updateSelfWorkerMothership != nullptr ||
+    if (updateSelfTransitionAfterMothershipAck || updateSelfWorkerCompletionOwed() ||
         bundleExecRetryTickQueued || bundlePersistencePreparing || bundlePersistenceReady ||
         !bundleExecExpectedSHA256.empty() || updateSelfPersistencePending != 0 ||
         updateSelfPersistenceFailed || updateSelfPersistenceTickQueued || updateSelfPersistenceBackpressureWakeQueued || updateSelfPersistenceQueued ||
@@ -47547,7 +47553,7 @@ public:
         !prodigyIsSHA256HexDigest(state.workerExpectedBundleSHA256) || !state.workerFailure.empty() ||
         updateSelfFollowerConcurrency != 0 || !updateSelfTransitionIssuedPeerKeys.empty() ||
         !updateSelfFollowerReadyPeerKeys.empty() || !updateSelfTransitionSentPeerKeys.empty() ||
-        updateSelfWorkerMothership != nullptr || updateSelfPersistencePending ||
+        updateSelfWorkerCompletionOwed() || updateSelfPersistencePending ||
         updateSelfPersistenceQueued || updateSelfPersistenceFailed || !updateSelfDurableContinuations.empty())
       return reject("legacy migration coordinator is not an exact dormant singleton");
     if (!state.bundleBlob.empty())
@@ -48249,6 +48255,28 @@ public:
     return echoes;
   }
 
+  // The Mothership that admitted the worker phase waits for its last worker,
+  // which can outlive the client. Whoever deletes the stream calls this first.
+  void detachUpdateSelfClient(Mothership *stream)
+  {
+    if (stream == nullptr || stream != updateSelfWorkerMothership) return;
+    releaseUpdateSelfWorkerClient();
+    if (weAreMaster) updateSelfWorkerClientGoneEpoch = masterAuthorityEpoch;
+  }
+
+  void releaseUpdateSelfWorkerClient(void)
+  {
+    updateSelfWorkerMothership = nullptr;
+    updateSelfWorkerMothershipResponseTopic = MothershipTopic::updateProdigy;
+    updateSelfWorkerClientGoneEpoch.reset();
+  }
+
+  bool updateSelfWorkerCompletionOwed(void) const
+  {
+    return updateSelfWorkerMothership != nullptr ||
+        (weAreMaster && updateSelfWorkerClientGoneEpoch == masterAuthorityEpoch);
+  }
+
   void completeWorkerBundleUpgradeIfReady(void)
   {
     if (updateSelfPersistencePending || updateSelfPersistenceFailed) return;
@@ -48263,15 +48291,12 @@ public:
     }
     if (updateSelfWorkerMachineUUIDs.empty() ||
         updateSelfWorkerStateUploadedMachineUUIDs.size() != updateSelfWorkerMachineUUIDs.size() ||
-        updateSelfWorkerMothership == nullptr || streamIsActive(updateSelfWorkerMothership) == false)
+        updateSelfWorkerCompletionOwed() == false)
     {
       return;
     }
 
-    Mothership *stream = updateSelfWorkerMothership;
-    const uint64_t incarnation = stream->connectionIncarnation;
     const uint64_t epoch = masterAuthorityEpoch;
-    const MothershipTopic responseTopic = updateSelfWorkerMothershipResponseTopic;
     // The final worker's accepted upload commits a new authority generation
     // before this continuation runs, and Brain peers acknowledge it
     // asynchronously. Wait for every peer's receipt rather than fail a
@@ -48286,27 +48311,34 @@ public:
     }
     updateSelfWorkerAwaitingAuthorityAck = false;
     traceUpdateSelfWorkerStage("all-worker-inventories-accepted");
-    prepareLocalBundleExecRecoveryAsync([this, stream, incarnation, epoch, responseTopic](bool durable) {
-      if (masterAuthorityEpoch != epoch || updateSelfWorkerMothership != stream ||
-          !activeMotherships.contains(stream) || stream->connectionIncarnation != incarnation ||
-          !streamIsActive(stream)) return;
+    prepareLocalBundleExecRecoveryAsync([this, epoch](bool durable) {
+      // The first completion settles the phase. Its client may have closed, or
+      // been replaced by a retry, while the witness committed; only the reply
+      // depends on that.
+      if (masterAuthorityEpoch != epoch || !updateSelfWorkerCompletionOwed()) return;
+      Mothership *stream = updateSelfWorkerMothership != nullptr && streamIsActive(updateSelfWorkerMothership)
+          ? updateSelfWorkerMothership : nullptr;
+      const MothershipTopic responseTopic = updateSelfWorkerMothershipResponseTopic;
+      auto reply = [&](const MothershipResponse& response) {
+        if (stream == nullptr) return;
+        String serializedResponse = {};
+        BitseryEngine::serialize(serializedResponse, response);
+        Message::construct(stream->wBuffer, responseTopic, serializedResponse);
+        Ring::queueSend(stream);
+      };
       if (!durable)
       {
         // A normal fresh stateUpload request is the only retry path.  Do not
         // spin on the same rejected inventory, but return a specific terminal
         // response if no authenticated reply is outstanding to advance it.
-        if (workerBundleUpgradeHasFreshInventoryRequest(stream, incarnation, epoch)) return;
+        if (workerBundleUpgradeHasFreshInventoryRequest(epoch)) return;
         MothershipResponse response = {};
         response.success = false;
         response.failure = updateSelfWorkerFailure;
         if (response.failure.empty())
           response.failure.assign("bundle upgrade recovery witness could not be prepared"_ctv);
-        String serializedResponse = {};
-        BitseryEngine::serialize(serializedResponse, response);
-        Message::construct(stream->wBuffer, responseTopic, serializedResponse);
-        Ring::queueSend(stream);
-        updateSelfWorkerMothership = nullptr;
-        updateSelfWorkerMothershipResponseTopic = MothershipTopic::updateProdigy;
+        reply(response);
+        releaseUpdateSelfWorkerClient();
         updateSelfWorkerFreshInventoryMachineUUID = 0;
         updateSelfWorkerFreshInventoryIOGeneration = 0;
         updateSelfWorkerFreshInventoryAuthorityEpoch = 0;
@@ -48315,17 +48347,13 @@ public:
       }
       MothershipResponse response = {};
       response.success = true;
-      String serializedResponse;
-      BitseryEngine::serialize(serializedResponse, response);
-      Message::construct(stream->wBuffer, responseTopic, serializedResponse);
       // Workers precede the Brains. With Brain peers, the serial follower
       // phase and the master handoff follow on the same receipt log; only a
       // sole Brain transitions itself once this response is sent.
       const uint32_t expectedPeerEchos = activeBrainPeerBundleEchoCount();
-      updateSelfTransitionAfterMothershipAck = expectedPeerEchos == 0;
-      Ring::queueSend(stream);
-      updateSelfWorkerMothership = nullptr;
-      updateSelfWorkerMothershipResponseTopic = MothershipTopic::updateProdigy;
+      updateSelfTransitionAfterMothershipAck = expectedPeerEchos == 0 && stream != nullptr;
+      reply(response);
+      releaseUpdateSelfWorkerClient();
       traceUpdateSelfWorkerStage("update-response-queued");
       beginUpdateSelfBundle(expectedPeerEchos);
     });
@@ -48380,8 +48408,7 @@ public:
         BitseryEngine::serialize(encoded, response);
         Message::construct(stream->wBuffer, topic, encoded);
         Ring::queueSend(stream);
-        updateSelfWorkerMothership = nullptr;
-        updateSelfWorkerMothershipResponseTopic = MothershipTopic::updateProdigy;
+        releaseUpdateSelfWorkerClient();
       });
       return;
     }
@@ -48525,11 +48552,9 @@ public:
            updateSelfWorkerStateUploadedMachineUUIDs.contains(machine->uuid) == false;
   }
 
-  bool workerBundleUpgradeHasFreshInventoryRequest(
-      const Mothership *stream, uint64_t streamIncarnation, uint64_t authorityEpoch) const
+  bool workerBundleUpgradeHasFreshInventoryRequest(uint64_t authorityEpoch) const
   {
-    if (stream == nullptr || stream != updateSelfWorkerMothership ||
-        stream->connectionIncarnation != streamIncarnation || masterAuthorityEpoch != authorityEpoch ||
+    if (!updateSelfWorkerCompletionOwed() || masterAuthorityEpoch != authorityEpoch ||
         updateSelfWorkerFreshInventoryMachineUUID == 0 ||
         updateSelfWorkerFreshInventoryAuthorityEpoch != authorityEpoch)
       return false;
@@ -48725,8 +48750,7 @@ public:
         BitseryEngine::serialize(serializedResponse, response);
         Message::construct(stream->wBuffer, responseTopic, serializedResponse);
         Ring::queueSend(stream);
-        updateSelfWorkerMothership = nullptr;
-        updateSelfWorkerMothershipResponseTopic = MothershipTopic::updateProdigy;
+        releaseUpdateSelfWorkerClient();
       });
       return;
     }
@@ -58256,6 +58280,7 @@ public:
               // a pre-quiescence refusal. Its worker must stage and prove again.
               if (workerBundlePreparationRefused()) updateSelfWorkerFailure.clear();
               updateSelfWorkerMothership = mothership;
+              updateSelfWorkerClientGoneEpoch.reset();
               updateSelfWorkerMothershipResponseTopic = pending->responseTopic;
               persistUpdateSelfProgress([this] {
                 for (Machine *machine : machines)
