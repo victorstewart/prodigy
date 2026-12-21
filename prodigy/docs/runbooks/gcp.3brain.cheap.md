@@ -2,6 +2,11 @@
 
 This runbook creates a cheap 3-machine / 3-brain Prodigy cluster on GCP, polls it, and removes it.
 
+> **Not available yet.** Prodigy cannot safely retry a machine purchase on GCP, so its Brain buys no
+> machines there. `createCluster` refuses the 3-machine configuration below before it buys anything. Until
+> GCP supports retryable purchases, Prodigy can create only the seed machine: use `"nBrains": 1` and
+> `"budget": 1`, or adopt machines you created yourself. The rest of this runbook describes the intended flow.
+
 Validated cheap shape: `e2-medium`
 Validated zone: `us-central1-a`
 Required image contract: Linux kernel 7.0 or newer

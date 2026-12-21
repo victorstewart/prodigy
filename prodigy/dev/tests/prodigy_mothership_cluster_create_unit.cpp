@@ -711,6 +711,7 @@ class FakeProvisionBrainIaaS final : public BrainIaaS {
 public:
 
   bool autoProvision = true;
+  bool retryIdentity = false;
   bool deferSpin = false;
   uint32_t kindsMask = 2u;
   uint32_t spinCalls = 0;
@@ -819,6 +820,11 @@ public:
   uint32_t supportedMachineKindsMask() const override
   {
     return kindsMask;
+  }
+
+  bool supportsDurableProvisioningRetryIdentity(void) const override
+  {
+    return retryIdentity;
   }
 
   bool supportsAutoProvision() const override
@@ -1490,6 +1496,30 @@ int main(void)
     bool ok = mothershipProvisionCreatedSeedMachineInline(cluster, instruction, iaas, seedMachine, nullptr, nullptr, &failure);
     suite.expect(!ok, "seed_provision_rejects_missing_auto_provision");
     suite.expect(failure.equals("current runtime environment does not support automatic machine provisioning"_ctv), "seed_provision_missing_auto_provision_failure");
+  }
+
+  // A provider whose purchases Prodigy cannot retry sells the seed only, so a
+  // cluster that needs more must be refused before the seed is bought.
+  for (const uint32_t shape : {0u, 1u, 2u, 3u})
+  {
+    MothershipProdigyCluster cluster = {};
+    appendClusterMachineConfig(cluster, makeMachineConfig("seed-only-vm"_ctv, MachineConfig::MachineKind::vm, 4, 16'384, 131'072));
+    cluster.machineSchemas[0].budget = shape == 1 ? 3 : 1;
+    cluster.nBrains = shape >= 2 ? 3 : 1;
+    CreateMachinesInstruction instruction = {};
+    instruction.kind = MachineConfig::MachineKind::vm;
+    instruction.lifetime = MachineLifetime::ondemand;
+    instruction.backing = ClusterMachineBacking::cloud;
+    instruction.cloud.schema = "seed-only-vm"_ctv;
+    FakeProvisionBrainIaaS iaas;
+    iaas.retryIdentity = shape == 3;
+    ClusterMachine seedMachine = {};
+    String failure;
+    (void)mothershipProvisionCreatedSeedMachineInline(cluster, instruction, iaas, seedMachine, nullptr, nullptr, &failure);
+    const bool refused = shape == 1 || shape == 2;
+    suite.expect(iaas.spinCalls == (refused ? 0u : 1u) &&
+                     (std::strstr(failure.c_str(), "provider can create only the seed machine") != nullptr) == refused,
+                 "seed_provision_refuses_unbuyable_cluster_before_purchase");
   }
 
   {
