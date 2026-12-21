@@ -52898,6 +52898,7 @@ static void testProvisioningFreezeNeedsEveryBrainReader(TestSuite& suite)
   brain.nBrains = 2;
   auto& member = brain.authoritativeTopology.machines.emplace_back();
   member.uuid = peer.uuid;
+  prodigyAppendUniqueClusterMachineAddress(member.addresses.privateAddresses, "10.37.0.2"_ctv, 24, "10.37.0.1"_ctv);
   member.isBrain = true;
   auto& tracking = brain.authorityReplicationPeer(&peer);
   tracking.acknowledgedGeneration = state.generation;
@@ -52917,7 +52918,7 @@ static void testProvisioningFreezeNeedsEveryBrainReader(TestSuite& suite)
                "freeze_reader_inspect_needs_no_capability");
   request.action = FreezeProvisioning::freeze;
   suite.expect(!brain.applyProvisioningFreeze(request, commit, failure) && !commit && !brain.provisioningFrozen() &&
-                   failure.equals("a Brain cannot read a provisioning freeze, update Prodigy on every Brain before removing the cluster"_ctv),
+                   failure.equals("Brain 10.37.0.2 cannot read a provisioning freeze, update Prodigy on every Brain before removing the cluster"_ctv),
                "freeze_refused_while_a_brain_cannot_read_it");
   brain.masterAuthorityRuntimeState.provisioningFreeze = {};
   acknowledge(brain.prodigyBrainSupportedCapabilities(&peer));

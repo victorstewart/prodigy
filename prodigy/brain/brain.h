@@ -10212,7 +10212,9 @@ public:
     {
       if (!member.isBrain || clusterMachineMatchesThisBrain(member) ||
           provisioningFreezeReaderCurrent(brainPeerForTopologyMember(member))) continue;
-      failure.assign("a Brain cannot read a provisioning freeze, update Prodigy on every Brain before removing the cluster"_ctv);
+      String label = {};
+      member.renderIdentityLabel(label);
+      failure.snprintf<"Brain {} cannot read a provisioning freeze, update Prodigy on every Brain before removing the cluster"_ctv>(label);
       return false;
     }
     if (masterAuthorityGenerationExhaustedInTerm())
