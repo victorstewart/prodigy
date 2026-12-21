@@ -51,9 +51,10 @@ if (IPV6_PORTAL_OFFSET EQUAL -1 OR
 endif()
 
 # The Mothership management endpoint is the one host-stack destination the
-# overlay decapsulates: TCP only, to an exact (address, port) the master's
-# Neuron lists in a four-entry map. Every other public destination stays
-# refused.
+# overlay decapsulates: TCP to an exact (address, port) the master's Neuron
+# lists in a four-entry map, and a Packet Too Big that quotes a TCP segment
+# sent from that same endpoint. Every other public destination, and every
+# other control message, stays refused.
 file(READ "${PRODIGY_ROOT}/switchboard/kernel/overlay.ingress.auth.h" INGRESS_AUTH)
 foreach(REQUIRED IN ITEMS
    "__type(key, struct switchboard_host_management6_key);\n  __type(value, __u8);\n  __uint(max_entries, 4);\n} host_mgmt6 SEC(\".maps\");")
@@ -62,12 +63,30 @@ foreach(REQUIRED IN ITEMS
       message(FATAL_ERROR "host-ingress management endpoint map contract is missing: ${REQUIRED}")
    endif()
 endforeach()
-string(FIND "${HOST_INGRESS}" "portal.proto == IPPROTO_TCP && hostManagementEndpointIPv6(inner6->daddr.s6_addr, l4.dest)" MGMT_OFFSET)
-string(FIND "${HOST_INGRESS}" "hostManagementEndpointIPv6(" MGMT_FIRST)
-string(FIND "${HOST_INGRESS}" "hostManagementEndpointIPv6(" MGMT_LAST REVERSE)
-if (MGMT_OFFSET EQUAL -1 OR NOT MGMT_FIRST EQUAL MGMT_LAST)
-   message(FATAL_ERROR "host-ingress management endpoint admission must be the single TCP-only IPv6 check")
+foreach(REQUIRED IN ITEMS
+   "  if (portal.proto == IPPROTO_TCP && hostManagementEndpointIPv6(inner6->daddr.s6_addr, l4.dest))"
+   "  if (ipv6 && portal.proto == IPPROTO_TCP && hostManagementEndpointIPv6(portal.addr6, portal.port))")
+   string(FIND "${HOST_INGRESS}" "${REQUIRED}" OFFSET)
+   if (OFFSET EQUAL -1)
+      message(FATAL_ERROR "host-ingress management endpoint admission is missing or no longer TCP-only IPv6: ${REQUIRED}")
+   endif()
+endforeach()
+string(REGEX MATCHALL "hostManagementEndpointIPv6\\(" MGMT_USES "${HOST_INGRESS}")
+list(LENGTH MGMT_USES MGMT_USE_COUNT)
+if (NOT MGMT_USE_COUNT EQUAL 2)
+   message(FATAL_ERROR "host-ingress management endpoint must be admitted only as TCP and as the source of a quoted TCP segment, not ${MGMT_USE_COUNT} ways")
 endif()
+# The quote's source is the endpoint only because the parser proves it is a
+# Packet Too Big, addressed to the sender it quotes.
+file(READ "${PRODIGY_ROOT}/switchboard/kernel/packet.too.big.ingress.h" PTB_INGRESS)
+foreach(REQUIRED IN ITEMS
+   "icmp->type != ICMPV6_PKT_TOOBIG || icmp->code != 0"
+   "bpf_memcmp(outer->daddr.s6_addr, quote->saddr.s6_addr, 16) != 0")
+   string(FIND "${PTB_INGRESS}" "${REQUIRED}" OFFSET)
+   if (OFFSET EQUAL -1)
+      message(FATAL_ERROR "Packet Too Big quote contract is missing: ${REQUIRED}")
+   endif()
+endforeach()
 string(FIND "${COMMON}" "struct switchboard_host_management6_key {\n  __u8 address[16];\n  __be16 port;\n  __u8 pad[2];\n};" MGMT_KEY_OFFSET)
 if (MGMT_KEY_OFFSET EQUAL -1)
    message(FATAL_ERROR "host-ingress management endpoint key layout changed")

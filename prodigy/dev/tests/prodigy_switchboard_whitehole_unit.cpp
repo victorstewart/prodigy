@@ -1742,6 +1742,119 @@ static void exerciseHostIngressPlainLocalIPv6(TestSuite& suite, uint8_t proto)
   ingressProgram.close();
 }
 
+// The Mothership management endpoint is a host-stack TCP socket inside a hosted
+// prefix, so a sibling relays its traffic, errors included, in plain
+// IPv6-in-IPv6. The master's machine admits its TCP and a Packet Too Big that
+// quotes one of its own TCP segments, and nothing else about that address.
+static void exerciseHostIngressManagementEndpoint(TestSuite& suite)
+{
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "switchboard_host_ingress_management_%s", suffix);
+    suite.expect(condition, name);
+  };
+
+  String hostPath = {};
+  hostPath.assign(PRODIGY_TEST_BINARY_DIR);
+  hostPath.append("/host.ingress.router.ebpf.o"_ctv);
+  BPFProgram host = {};
+  expectNamed(host.load(hostPath, "host_ingress"_ctv), "loads_program");
+  if (host.prog_fd < 0) return;
+
+  local_container_subnet6 localSubnet = {};
+  localSubnet.dpfx = 0x01;
+  localSubnet.mpfx[0] = 0x07;
+  localSubnet.mpfx[1] = 0x7c;
+  localSubnet.mpfx[2] = 0x1d;
+  host.setArrayElement("lc_subnet"_ctv, 0, localSubnet);
+
+  uint8_t siblingUnderlay[16] = {}, hostUnderlay[16] = {}, endpoint[16] = {}, router[16] = {}, client[16] = {};
+  parseIPv6Bytes("fd00:10::4", siblingUnderlay);
+  parseIPv6Bytes("fd00:10::c", hostUnderlay);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::9", endpoint);
+  parseIPv6Bytes("2001:db8::1", router);
+  parseIPv6Bytes("2001:db8::77", client);
+  constexpr uint16_t managementPort = 312;
+  switchboard_host_management6_key management = {};
+  std::memcpy(management.address, endpoint, sizeof(management.address));
+  management.port = htons(managementPort);
+  __u8 present = 1;
+  expectNamed(updateProgramMapElement(host, "host_mgmt6"_ctv, management, present) &&
+                  installOverlayIngressPeerIPv6(host, siblingUnderlay, hostUnderlay),
+              "installs_endpoint_and_sibling");
+
+  const auto relayed = [&](const std::vector<uint8_t>& inner) {
+    std::vector<uint8_t> frame(inner.size() + sizeof(ipv6hdr));
+    auto *eth = reinterpret_cast<ethhdr *>(frame.data());
+    eth->h_proto = htons(ETH_P_IPV6);
+    auto *outer = reinterpret_cast<ipv6hdr *>(eth + 1);
+    outer->version = 6;
+    outer->hop_limit = 64;
+    outer->nexthdr = IPPROTO_IPV6;
+    outer->payload_len = htons(static_cast<uint16_t>(inner.size() - sizeof(ethhdr)));
+    std::memcpy(outer->saddr.s6_addr, siblingUnderlay, 16);
+    std::memcpy(outer->daddr.s6_addr, hostUnderlay, 16);
+    std::memcpy(outer + 1, inner.data() + sizeof(ethhdr), inner.size() - sizeof(ethhdr));
+    return frame;
+  };
+  // The error a router sends the endpoint about the segment in `quoted`.
+  const auto controlFrame = [&](const std::vector<uint8_t>& quoted, uint8_t type) {
+    const size_t control = sizeof(icmp6_hdr) + quoted.size() - sizeof(ethhdr);
+    std::vector<uint8_t> frame(sizeof(ethhdr) + sizeof(ipv6hdr) + control);
+    auto *eth = reinterpret_cast<ethhdr *>(frame.data());
+    eth->h_proto = htons(ETH_P_IPV6);
+    auto *outer = reinterpret_cast<ipv6hdr *>(eth + 1);
+    outer->version = 6;
+    outer->hop_limit = 64;
+    outer->nexthdr = IPPROTO_ICMPV6;
+    outer->payload_len = htons(static_cast<uint16_t>(control));
+    std::memcpy(outer->saddr.s6_addr, router, 16);
+    std::memcpy(outer->daddr.s6_addr, endpoint, 16);
+    auto *icmp = reinterpret_cast<icmp6_hdr *>(outer + 1);
+    icmp->icmp6_type = type;
+    icmp->icmp6_mtu = htonl(1280);
+    std::memcpy(icmp + 1, quoted.data() + sizeof(ethhdr), quoted.size() - sizeof(ethhdr));
+    icmp->icmp6_cksum = htons(checksumIPv6Transport(router, endpoint, IPPROTO_ICMPV6, icmp, control));
+    return frame;
+  };
+  std::vector<uint8_t> output;
+  const auto run = [&](const std::vector<uint8_t>& inner) {
+    const std::vector<uint8_t> frame = relayed(inner);
+    output.assign(frame.size() + 64, 0);
+    LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = frame.data(), .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(frame.size()), .data_size_out = static_cast<__u32>(output.size()),
+                .repeat = 1, );
+    if (bpf_prog_test_run_opts(host.prog_fd, &opts) != 0) return -1;
+    output.resize(opts.data_size_out);
+    return int(opts.retval);
+  };
+  const auto segment = [&](uint8_t proto, uint16_t port) {
+    return makeIPv6L4EthernetFrame(endpoint, client, proto, port, 49'152);
+  };
+
+  expectNamed(run(makeIPv6L4EthernetFrame(client, endpoint, IPPROTO_TCP, 49'152, managementPort)) == TC_ACT_OK,
+              "tcp_reaches_the_host_stack");
+  const std::vector<uint8_t> tooBig = controlFrame(segment(IPPROTO_TCP, managementPort), ICMP6_PACKET_TOO_BIG);
+  expectNamed(run(tooBig) == TC_ACT_OK && output.size() == tooBig.size() &&
+                  std::memcmp(output.data() + sizeof(ethhdr), tooBig.data() + sizeof(ethhdr), tooBig.size() - sizeof(ethhdr)) == 0,
+              "packet_too_big_about_its_tcp_reaches_the_host_stack_unchanged");
+  expectNamed(run(controlFrame(segment(IPPROTO_UDP, managementPort), ICMP6_PACKET_TOO_BIG)) == TC_ACT_SHOT,
+              "refuses_packet_too_big_about_udp");
+  expectNamed(run(controlFrame(segment(IPPROTO_TCP, managementPort + 1), ICMP6_PACKET_TOO_BIG)) == TC_ACT_SHOT,
+              "refuses_packet_too_big_about_another_port");
+  expectNamed(run(controlFrame(segment(IPPROTO_TCP, managementPort), ICMP6_DST_UNREACH)) == TC_ACT_SHOT,
+              "refuses_other_control_messages");
+  expectNamed(run(controlFrame(makeIPv6L4EthernetFrame(client, endpoint, IPPROTO_TCP, managementPort, 49'152),
+                               ICMP6_PACKET_TOO_BIG)) == TC_ACT_SHOT,
+              "refuses_a_quote_the_endpoint_did_not_send");
+  expectNamed(run(makeIPv6L4EthernetFrame(client, endpoint, IPPROTO_UDP, 49'152, managementPort)) == TC_ACT_SHOT,
+              "refuses_udp");
+  bool withdrawn = false;
+  host.openMap("host_mgmt6"_ctv, [&](int fd) { withdrawn = fd >= 0 && bpf_map_delete_elem(fd, &management) == 0; });
+  expectNamed(withdrawn && run(tooBig) == TC_ACT_SHOT, "refuses_packet_too_big_once_the_endpoint_is_withdrawn");
+  host.close();
+}
+
 static void exerciseHostIngressHostedIngressRoute(TestSuite& suite, bool ipv6, uint8_t proto)
 {
   const char *label = ipv6
@@ -8585,6 +8698,7 @@ int main(int argc, char **argv)
   exerciseHostIngressGenericPortal(suite, true, IPPROTO_UDP);
   exerciseHostIngressGenericPortal(suite, true, IPPROTO_TCP);
   exerciseHostIngressIPv6TCPPortalBrowserSizedPayload(suite);
+  exerciseHostIngressManagementEndpoint(suite);
   exerciseHostIngressHostedIngressRoute(suite, false, IPPROTO_UDP);
   exerciseHostIngressHostedIngressRoute(suite, false, IPPROTO_TCP);
   exerciseHostIngressHostedIngressRoute(suite, true, IPPROTO_UDP);

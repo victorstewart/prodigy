@@ -160,8 +160,9 @@ __attribute__((__always_inline__)) static inline bool overlay_inner_ipv6_matches
 
 // A router's Packet Too Big about a public service names no port of its own.
 // A sibling relays it by the hosted prefix alone, so admit it only when the
-// datagram it quotes was sent from a portal or whitehole declared here. The
-// management endpoint admits TCP alone.
+// datagram it quotes was sent from a portal or whitehole declared here, or was
+// the management endpoint's own TCP segment. The host stack then owns that
+// socket, so it learns the path MTU from the error.
 __attribute__((noinline)) static bool overlay_inner_ptb_quotes_declared_endpoint(void *inner_l3, void *data_end, bool ipv6)
 {
   struct flow_key sent = {};
@@ -180,6 +181,10 @@ __attribute__((noinline)) static bool overlay_inner_ptb_quotes_declared_endpoint
   }
   portal.port = sent.port16[0];
   portal.proto = sent.proto;
+  if (ipv6 && portal.proto == IPPROTO_TCP && hostManagementEndpointIPv6(portal.addr6, portal.port))
+  {
+    return true;
+  }
   return bpf_map_lookup_elem(&ext_portals, &portal) != NULL || bpf_map_lookup_elem(&whiteholes, &portal) != NULL;
 }
 
