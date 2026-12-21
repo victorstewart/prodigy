@@ -15824,7 +15824,7 @@ static void expectChildScenario(TestSuite& suite, const char *name, Scenario&& s
   for (uint32_t attempt = 0; attempt < 6000 && (waited = waitpid(child, &status, WNOHANG)) == 0; ++attempt) usleep(10'000);
   if (waited == 0)
   {
-    kill(child, SIGKILL);
+    prodigyTestKill(child, SIGKILL);
     waited = waitpid(child, &status, 0);
   }
   const bool reaped = waited == child;
