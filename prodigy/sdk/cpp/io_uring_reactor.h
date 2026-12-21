@@ -439,11 +439,13 @@ private:
       }
 
       // No stream yet: keep the frames for the next Neuron, as the native
-      // hub does. Healthy and runtimeReady are latched and replayed instead.
+      // hub does. Healthy, runtimeReady and credential failures are latched
+      // and replayed instead.
       // Past maxHeldFrameBytes the send fails and holds none of them.
       auto held = [](const Bytes& frame) {
         const ContainerTopic topic = Detail::frameTopic(frame);
-        return frame.empty() == false && topic != ContainerTopic::healthy && topic != ContainerTopic::runtimeReady;
+        return frame.empty() == false && topic != ContainerTopic::healthy && topic != ContainerTopic::runtimeReady &&
+               topic != ContainerTopic::credentialFailing;
       };
       std::size_t adding = 0;
       for (const Bytes& frame : frames)
@@ -735,6 +737,18 @@ public:
       }
 
       return reactor->queueRuntimeReady(index);
+    }
+
+    // See NeuronHub::reportCredentialFailing.
+    Result reportCredentialFailing(CredentialKind kind, std::string_view name, std::uint64_t generation, std::string_view reason)
+    {
+      if (reactor == nullptr || index >= reactor->neurons.size() || reactor->neurons[index]->neuron == nullptr)
+      {
+        return Result::argument;
+      }
+
+      Result result = reactor->neurons[index]->neuron->hub.reportCredentialFailing(kind, name, generation, reason);
+      return result == Result::ok ? reactor->drainQueuedResponses(index) : result;
     }
   };
 

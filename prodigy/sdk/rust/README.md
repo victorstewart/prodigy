@@ -4,7 +4,7 @@ Rust SDK for the Prodigy neuron/container control protocol and paired-service Ae
 
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `6`
+- Wire protocol version: `7`
 
 The crate keeps transport ownership with the caller by default. Borrowed-fd integration is the primary model; blocking helpers remain optional convenience paths.
 

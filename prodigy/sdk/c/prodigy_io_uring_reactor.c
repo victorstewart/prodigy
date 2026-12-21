@@ -509,6 +509,27 @@ static prodigy_result prodigy_io_uring_queue_runtime_ready(
   return prodigy_io_uring_queue_send_bytes(reactor, neuron_index, &frame, 0u);
 }
 
+static prodigy_result prodigy_io_uring_queue_credential_failures(
+    prodigy_io_uring_reactor *reactor,
+    size_t neuron_index)
+{
+  prodigy_io_uring_neuron_source *source = reactor->neurons[neuron_index];
+  prodigy_bytes frames;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (source->accepting)
+  {
+    /* The replay on the next connection asks for them. */
+    return PRODIGY_RESULT_OK;
+  }
+  result = prodigy_neuron_hub_take_credential_failure_frames(source->hub, &frames);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+  return prodigy_io_uring_queue_send_bytes(reactor, neuron_index, &frames, 0u);
+}
+
 static prodigy_result prodigy_io_uring_queue_credentials_refresh_ack(
     prodigy_io_uring_reactor *reactor,
     size_t neuron_index)
@@ -658,6 +679,12 @@ static prodigy_result prodigy_io_uring_handle_frame(
   else
   {
     prodigy_message_frame_free(&automatic_response);
+  }
+
+  result = prodigy_io_uring_queue_credential_failures(reactor, neuron_index);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
   }
 
   /* The callback above has applied the delta: only now acknowledge it. */
@@ -1256,4 +1283,36 @@ prodigy_result prodigy_io_uring_neuron_runtime_ready(
 
   source->runtime_ready_sent = 1u;
   return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_io_uring_neuron_report_credential_failing(
+    prodigy_io_uring_neuron_handle *handle,
+    prodigy_credential_kind kind,
+    const uint8_t *name,
+    size_t name_length,
+    uint64_t generation,
+    const uint8_t *reason,
+    size_t reason_length)
+{
+  prodigy_io_uring_neuron_source *source = prodigy_io_uring_handle_source(handle);
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (source == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  result = prodigy_neuron_hub_latch_credential_failure(
+      source->hub,
+      kind,
+      name,
+      name_length,
+      generation,
+      reason,
+      reason_length);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+  return prodigy_io_uring_queue_credential_failures(handle->reactor, handle->index);
 }

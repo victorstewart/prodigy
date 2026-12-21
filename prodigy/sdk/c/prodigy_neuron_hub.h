@@ -16,7 +16,7 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_SDK_VERSION_PATCH 0u
 #define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "2.0.0"
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V3"
-#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 6u
+#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 7u
 #define PRODIGY_NEURON_HUB_ABI_VERSION 12u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
@@ -94,8 +94,26 @@ typedef enum prodigy_container_topic {
   /* 40 is container -> Neuron recovery progress, which no SDK sends yet. */
   /* One encoded conditional handoff, relayed to a member of a group with
    * conditional routing. The SDK accepts it and ignores the body. */
-  PRODIGY_CONTAINER_TOPIC_CONDITIONAL_HANDOFF = 41
+  PRODIGY_CONTAINER_TOPIC_CONDITIONAL_HANDOFF = 41,
+  /* Container -> Neuron only: a delivered credential does not work. */
+  PRODIGY_CONTAINER_TOPIC_CREDENTIAL_FAILING = 42
 } prodigy_container_topic;
+
+/* Which delivered credential a failure report names. The name is, in order:
+ * prodigy_api_credential.name, prodigy_tls_identity.name and
+ * prodigy_tls_resumption_snapshot.wormhole_name. */
+typedef enum prodigy_credential_kind {
+  PRODIGY_CREDENTIAL_KIND_API = 1,
+  PRODIGY_CREDENTIAL_KIND_TLS_IDENTITY = 2,
+  PRODIGY_CREDENTIAL_KIND_TLS_RESUMPTION = 3
+} prodigy_credential_kind;
+
+/* A bit of the 8 little-endian bytes in the Neuron's pong, which name what it
+ * accepts. An older Neuron's pong is empty. */
+#define PRODIGY_NEURON_CAPABILITY_CREDENTIAL_FAILING (UINT64_C(1) << 0)
+#define PRODIGY_CREDENTIAL_FAILURE_MAX_NAME_BYTES 256u
+#define PRODIGY_CREDENTIAL_FAILURE_MAX_REASON_BYTES 128u
+#define PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS 16u
 
 typedef struct prodigy_neuron_hub prodigy_neuron_hub;
 
@@ -594,6 +612,17 @@ prodigy_result prodigy_build_stateful_member_retired_ack_frame(
     const prodigy_stateful_member_retirement *retirement,
     prodigy_bytes *frame);
 
+/* Builds version(1) kind(1) generation(8) nameLength(2) name reasonLength(2)
+ * reason. The reason is cut to 128 bytes. */
+prodigy_result prodigy_build_credential_failing_payload(
+    prodigy_credential_kind kind,
+    const uint8_t *name,
+    size_t name_length,
+    uint64_t generation,
+    const uint8_t *reason,
+    size_t reason_length,
+    prodigy_bytes *payload);
+
 prodigy_result prodigy_decode_container_parameters(
     const uint8_t *data,
     size_t size,
@@ -703,12 +732,14 @@ prodigy_result prodigy_neuron_hub_reattach(prodigy_neuron_hub *hub);
  * frames themselves. _latch_ marks ready / runtimeReady as signalled (the
  * signal_ calls do this before sending); _build_reattach_frames returns the
  * ready frames (with the latest resize answer) when ready is latched, then an
- * empty runtimeReady frame when runtimeReady is latched, possibly nothing;
+ * empty runtimeReady frame when runtimeReady is latched, then a ping when a
+ * credential was reported failing (the reports follow the pong of a Neuron
+ * that accepts them), possibly nothing; call it once per new connection;
  * _adopt_neuron_fd makes `fd` the hub's stream, owned by the hub. */
 void prodigy_neuron_hub_latch_ready(prodigy_neuron_hub *hub);
 void prodigy_neuron_hub_latch_runtime_ready(prodigy_neuron_hub *hub);
 prodigy_result prodigy_neuron_hub_build_reattach_frames(
-    const prodigy_neuron_hub *hub,
+    prodigy_neuron_hub *hub,
     prodigy_bytes *frames);
 prodigy_result prodigy_neuron_hub_adopt_neuron_fd(prodigy_neuron_hub *hub, int fd);
 
@@ -784,6 +815,43 @@ prodigy_result prodigy_neuron_hub_acknowledge_credentials_refresh_payload(
     prodigy_neuron_hub *hub,
     const uint8_t *payload,
     size_t payload_size);
+
+/* Tells Prodigy that a delivered credential does not work: the provider
+ * refused it, or it cannot be loaded. name and generation are the delivered
+ * credential's own; reason is a short text without credential material (cut to
+ * 128 bytes). Call it on every failure: each (kind, name, generation) is sent
+ * once per Neuron connection, and again only after a credentials refresh.
+ * Prodigy answers, when it holds a generation this container has not
+ * reported, with an ordinary credentials refresh; that one may be older than
+ * the failing one. Report only a refusal of the credential itself, never a
+ * timeout or an outage. Under a reactor use
+ * prodigy_io_uring_neuron_report_credential_failing. */
+prodigy_result prodigy_neuron_hub_report_credential_failing(
+    prodigy_neuron_hub *hub,
+    prodigy_credential_kind kind,
+    const uint8_t *name,
+    size_t name_length,
+    uint64_t generation,
+    const uint8_t *reason,
+    size_t reason_length);
+
+/* For reactors and borrowed transports: _latch_ records the report without
+ * sending; _take_ returns the frames to send now, possibly none (a ping that
+ * asks what the Neuron accepts, or the reports once its pong named the
+ * capability). Call _take_ after _latch_ and after every handled frame.
+ * prodigy_neuron_hub_run_once and the io_uring reactor do, so inside a
+ * callback _latch_ is enough. */
+prodigy_result prodigy_neuron_hub_latch_credential_failure(
+    prodigy_neuron_hub *hub,
+    prodigy_credential_kind kind,
+    const uint8_t *name,
+    size_t name_length,
+    uint64_t generation,
+    const uint8_t *reason,
+    size_t reason_length);
+prodigy_result prodigy_neuron_hub_take_credential_failure_frames(
+    prodigy_neuron_hub *hub,
+    prodigy_bytes *frames);
 
 /* Acknowledges a retirement the application has durably applied. Needed only
  * when the stateful_member_retired callback returned zero. */

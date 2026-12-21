@@ -23,7 +23,7 @@ from pyaegis import Aegis128L
 
 SDK_VERSION = "2.0.0"
 WIRE_SERIES = "WIRE_V3"
-WIRE_PROTOCOL_VERSION = 6
+WIRE_PROTOCOL_VERSION = 7
 AEGIS_ALIGNMENT = 16
 AEGIS_HEADER_BYTES = 24
 AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -465,6 +465,25 @@ class ContainerTopic(IntEnum):
    # One encoded conditional handoff, relayed to a member of a group with
    # conditional routing. The SDK accepts it and ignores the body.
    CONDITIONAL_HANDOFF = 41
+   # Container -> Neuron only: a delivered credential does not work.
+   CREDENTIAL_FAILING = 42
+
+
+class CredentialKind(IntEnum):
+   # The reported name is, in order: ApiCredential.name, TlsIdentity.name and
+   # TlsResumptionSnapshot.wormhole_name.
+   API = 1
+   TLS_IDENTITY = 2
+   TLS_RESUMPTION = 3
+
+
+# The Neuron's pong names what it accepts in 8 little-endian bytes. An older
+# Neuron's pong is empty.
+NEURON_CAPABILITY_CREDENTIAL_FAILING = 1 << 0
+_CREDENTIAL_FAILURE_VERSION = 1
+_CREDENTIAL_FAILURE_MAX_NAME_BYTES = 256
+CREDENTIAL_FAILURE_MAX_REASON_BYTES = 128
+CREDENTIAL_FAILURE_MAX_REPORTS = 16
 
 
 _CONTAINER_PARAMETERS_MAGIC = b"PRDPAR04"
@@ -1146,6 +1165,28 @@ def build_stateful_member_retired_ack_frame(retirement: StatefulMemberRetirement
    )
 
 
+def build_credential_failing_payload(kind: CredentialKind, name: str, generation: int, reason: str = "") -> bytes:
+   """Builds version(1) kind(1) generation(8) nameLength(2) name
+   reasonLength(2) reason. The reason is cut to 128 bytes."""
+   name_bytes = name.encode("utf-8")
+   reason_bytes = reason.encode("utf-8")[:CREDENTIAL_FAILURE_MAX_REASON_BYTES]
+   if generation <= 0 or not 0 < len(name_bytes) <= _CREDENTIAL_FAILURE_MAX_NAME_BYTES:
+      raise ValueError("invalid credential failure")
+   return (
+      struct.pack("<BBQH", _CREDENTIAL_FAILURE_VERSION, CredentialKind(kind), generation, len(name_bytes))
+      + name_bytes
+      + struct.pack("<H", len(reason_bytes))
+      + reason_bytes
+   )
+
+
+def build_credential_failing_frame(kind: CredentialKind, name: str, generation: int, reason: str = "") -> bytes:
+   return build_message_frame(
+      ContainerTopic.CREDENTIAL_FAILING,
+      build_credential_failing_payload(kind, name, generation, reason),
+   )
+
+
 def aegis_frame_bytes_for_plaintext(plaintext_bytes: int) -> int:
    return (AEGIS_HEADER_BYTES + plaintext_bytes + AEGIS_TAG_BYTES + (AEGIS_ALIGNMENT - 1)) & ~(AEGIS_ALIGNMENT - 1)
 
@@ -1543,6 +1584,11 @@ class NeuronHub:
       # an adoption finished while disconnected is still heard.
       self._pending_resource_delta: ResourceDelta | None = None
       self._pending_resource_delta_reply: bytes | None = None
+      # Every credential reported failing, oldest first: (kind, name,
+      # generation) and its payload. A new Neuron connection hears all of them
+      # again; the first _credential_failures_sent went out on this one.
+      self._credential_failures: list[tuple[tuple[int, str, int], bytes]] = []
+      self._forget_neuron_capabilities()
       # Set by an event-loop owner of a non-blocking transport: every encoded
       # frame goes to it, in call order, instead of a blocking write.
       self._frame_sink: Callable[[bytes], None] | None = None
@@ -1664,10 +1710,14 @@ class NeuronHub:
 
    def replay_frames(self) -> list[MessageFrame]:
       """What a new Neuron connection hears first: the ready frames if
-      signal_ready was called, then runtimeReady if signal_runtime_ready was."""
+      signal_ready was called, then runtimeReady if signal_runtime_ready was,
+      then a ping if a credential was reported failing."""
       frames = self.ready_frames() if self._ready_latched else []
       if self._runtime_ready_latched:
          frames.append(MessageFrame(ContainerTopic.RUNTIME_READY, b""))
+      # Ask the new Neuron whether it accepts the reports it has not heard.
+      if self._credential_failures:
+         frames.append(MessageFrame(ContainerTopic.PING, b""))
       return frames
 
    def accept_neuron(self) -> int:
@@ -1696,6 +1746,8 @@ class NeuronHub:
       it first (replay_frames). An owned previous stream is closed."""
       previous = self.fd
       self.fd = fd
+      self._forget_neuron_capabilities()
+      self._neuron_capabilities_asked = bool(self._credential_failures)
       if self._owns_transport and previous >= 0 and previous != fd:
          try:
             os.close(previous)
@@ -1709,6 +1761,58 @@ class NeuronHub:
       run_once themselves; run_forever does this on its own."""
       for frame in self.adopt_neuron_fd(self.accept_neuron()):
          self.send_frame(frame)
+
+   def _forget_neuron_capabilities(self) -> None:
+      self._credential_failures_sent = 0
+      self._neuron_capabilities_asked = False
+      self._neuron_accepts_credential_failures = False
+
+   def _credential_failure_frames(self) -> list[MessageFrame]:
+      """The reports this connection has not carried. An older Neuron closes
+      the stream on an unknown topic, so the first report asks with a ping;
+      the reports follow a pong that names the capability."""
+      if self._credential_failures_sent == len(self._credential_failures):
+         return []
+      if not self._neuron_accepts_credential_failures:
+         if self._neuron_capabilities_asked:
+            return []
+         self._neuron_capabilities_asked = True
+         return [MessageFrame(ContainerTopic.PING, b"")]
+      unsent = self._credential_failures[self._credential_failures_sent:]
+      self._credential_failures_sent = len(self._credential_failures)
+      return [MessageFrame(ContainerTopic.CREDENTIAL_FAILING, payload) for _, payload in unsent]
+
+   def report_credential_failing(self, kind: CredentialKind, name: str, generation: int, reason: str = "") -> None:
+      """Tell Prodigy that a delivered credential does not work: the provider
+      refused it, or it cannot be loaded. name and generation are the delivered
+      credential's own; reason is a short text without credential material
+      (cut to 128 bytes). Call it on every failure: each (kind, name,
+      generation) is sent once per Neuron connection. Prodigy answers, when it
+      holds a generation this container has not reported, with an ordinary
+      credentials_refresh; that one may be older than the failing one. Report
+      only a refusal of the credential itself, never a timeout or an outage."""
+      payload = build_credential_failing_payload(kind, name, generation, reason)
+      key = (int(kind), name, generation)
+      if any(reported == key for reported, _ in self._credential_failures):
+         return
+      if len(self._credential_failures) == CREDENTIAL_FAILURE_MAX_REPORTS:
+         del self._credential_failures[0]
+         self._credential_failures_sent = max(0, self._credential_failures_sent - 1)
+      self._credential_failures.append((key, payload))
+      for frame in self._credential_failure_frames():
+         self.send_frame(frame)
+
+   def _forget_redelivered_credential_failures(self, delta: CredentialDelta) -> None:
+      """A credential delivered again may fail again."""
+      delivered = {(int(CredentialKind.API), value.name, value.generation) for value in delta.updated_api}
+      delivered |= {(int(CredentialKind.TLS_IDENTITY), value.name, value.generation) for value in delta.updated_tls}
+      delivered |= {
+         (int(CredentialKind.TLS_RESUMPTION), value.wormhole_name, value.generation)
+         for value in delta.updated_resumption_snapshots
+      }
+      sent = self._credential_failures[: self._credential_failures_sent]
+      self._credential_failures_sent -= sum(key in delivered for key, _ in sent)
+      self._credential_failures = [report for report in self._credential_failures if report[0] not in delivered]
 
    def publish_statistic(self, metric: MetricPair) -> None:
       self.publish_statistics([metric])
@@ -1808,6 +1912,10 @@ class NeuronHub:
          self.dispatch.end_of_dynamic_args(self)
       elif topic == ContainerTopic.PING:
          outbound.append(MessageFrame(ContainerTopic.PING, b""))
+      elif topic == ContainerTopic.PONG:
+         if len(payload) == 8 and int.from_bytes(payload, "little") & NEURON_CAPABILITY_CREDENTIAL_FAILING:
+            self._neuron_accepts_credential_failures = True
+            outbound.extend(self._credential_failure_frames())
       elif topic == ContainerTopic.STOP:
          self._stop_received = True
          self.dispatch.begin_shutdown(self)
@@ -1840,7 +1948,9 @@ class NeuronHub:
          self.dispatch.message_from_prodigy(self, payload)
       elif topic == ContainerTopic.CREDENTIALS_REFRESH:
          if payload:
-            self.dispatch.credentials_refresh(self, decode_credential_delta(payload))
+            delta = decode_credential_delta(payload)
+            self._forget_redelivered_credential_failures(delta)
+            self.dispatch.credentials_refresh(self, delta)
       elif topic == ContainerTopic.WORMHOLES_REFRESH:
          self.dispatch.wormholes_refresh(self, bytes(payload))
       elif topic == ContainerTopic.STATEFUL_MEMBER_RETIRED:
@@ -2007,6 +2117,11 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
       self._inner.single_holder(hub, role, shard_group, generation, is_holder)
 
 
+# "ready", "runtime_ready", or a credential failure's kind, name, generation
+# and reason.
+_NeuronCommand = str | tuple[CredentialKind, str, int, str]
+
+
 class AsyncioNeuron:
    def __init__(
       self,
@@ -2090,7 +2205,7 @@ class AsyncioNeuron:
          await self._outbound_ready.wait()
          self._outbound_ready.clear()
 
-   async def _run(self, commands: "asyncio.Queue[str]", sink: ReactorSink) -> None:
+   async def _run(self, commands: "asyncio.Queue[_NeuronCommand]", sink: ReactorSink) -> None:
       self._writer = asyncio.create_task(self._write_queued())
       try:
          await self._read_commands(commands, sink)
@@ -2140,11 +2255,12 @@ class AsyncioNeuron:
       ready_replayed = any(frame.topic == ContainerTopic.HEALTHY for frame in replay_frames)
       # Held frames follow the replay, minus what it already carries: healthy
       # and runtimeReady, and the resize answer when ready is replayed (the
-      # replay holds the latest answer).
+      # replay holds the latest answer). Credential failures wait for the new
+      # Neuron's pong.
       held = [
          frame
          for frame in self._outbound
-         if _frame_topic(frame) not in (ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY)
+         if _frame_topic(frame) not in (ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.CREDENTIAL_FAILING)
          and not (ready_replayed and _frame_topic(frame) == ContainerTopic.RESOURCE_DELTA)
       ]
       self._outbound.clear()
@@ -2155,13 +2271,13 @@ class AsyncioNeuron:
       self._outbound_ready.set()
       self._writer = asyncio.create_task(self._write_queued())
 
-   async def _read_commands(self, commands: "asyncio.Queue[str]", sink: ReactorSink) -> None:
+   async def _read_commands(self, commands: "asyncio.Queue[_NeuronCommand]", sink: ReactorSink) -> None:
       loop = asyncio.get_running_loop()
       # One read and one command wait stay outstanding across iterations and
       # are replaced only after they complete. Cancelling a pending sock_recv
       # when a command wins the race can discard bytes it already read.
       recv_task: asyncio.Task[bytes] | None = None
-      command_task: asyncio.Task[str] | None = None
+      command_task: asyncio.Task[_NeuronCommand] | None = None
       try:
          while True:
             if recv_task is None:
@@ -2189,6 +2305,8 @@ class AsyncioNeuron:
                   self.hub.signal_ready()
                elif command == "runtime_ready":
                   self.hub.signal_runtime_ready()
+               elif isinstance(command, tuple):
+                  self.hub.report_credential_failing(*command)
 
             if recv_task in done:
                finished = recv_task
@@ -2225,7 +2343,7 @@ class AsyncioNeuron:
                task.cancel()
 
    def _attach(self, sink: ReactorSink) -> "AsyncioNeuronHandle":
-      commands: asyncio.Queue[str] = asyncio.Queue()
+      commands: asyncio.Queue[_NeuronCommand] = asyncio.Queue()
 
       async def _runner() -> None:
          try:
@@ -2238,7 +2356,7 @@ class AsyncioNeuron:
 
 
 class AsyncioNeuronHandle:
-   def __init__(self, parameters: ContainerParameters, commands: "asyncio.Queue[str]"):
+   def __init__(self, parameters: ContainerParameters, commands: "asyncio.Queue[_NeuronCommand]"):
       self._parameters = parameters
       self._commands = commands
       self._ready_sent = False
@@ -2262,3 +2380,9 @@ class AsyncioNeuronHandle:
          return
       await self._commands.put("runtime_ready")
       self._runtime_ready_sent = True
+
+   async def report_credential_failing(self, kind: CredentialKind, name: str, generation: int, reason: str = "") -> None:
+      """See NeuronHub.report_credential_failing."""
+      # A malformed report fails here, not in the reactor.
+      build_credential_failing_payload(kind, name, generation, reason)
+      await self._commands.put((kind, name, generation, reason))

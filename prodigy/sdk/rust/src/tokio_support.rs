@@ -11,12 +11,14 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+   build_credential_failing_payload,
    encode_message_frames,
    neuron_connection_lost,
    neuron_listener_from_environment,
    ContainerParameters,
    ContainerTopic,
    ControlPolicy,
+   CredentialKind,
    Dispatch,
    FrameDecoder,
    MessageFrame,
@@ -72,6 +74,7 @@ enum Command
 {
    Ready,
    RuntimeReady,
+   CredentialFailing(CredentialKind, String, u64, String),
    Resize(ResizeAnswer, oneshot::Sender<io::Result<ContainerParameters>>),
 }
 
@@ -306,6 +309,11 @@ where
             hub.queue_runtime_ready();
             Ok(None)
          }
+         Command::CredentialFailing(kind, name, generation, reason) =>
+         {
+            hub.queue_credential_failing(kind, &name, generation, &reason)?;
+            Ok(None)
+         }
          Command::Resize(answer, done) =>
          {
             let result = match answer
@@ -482,12 +490,13 @@ where
 
          // The replay carries the latest ready frames, resize answer and
          // runtimeReady; frames queued while disconnected follow it, minus
-         // the ones the replay already holds.
+         // the ones the replay already holds. Credential failures wait for the
+         // new Neuron's pong.
          let mut frames = hub.reattach_frames()?;
          let ready_replayed = frames.iter().any(|frame| frame.topic == ContainerTopic::Healthy);
          held_bytes = 0;
          frames.extend(held_frames.drain(..).chain(hub.drain_outbound()).filter(|frame| {
-            !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady)
+            !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady | ContainerTopic::CredentialFailing)
                && !(ready_replayed && frame.topic == ContainerTopic::ResourceDelta)
          }));
          if let Err(error) = write_frames(&mut writer, encode_message_frames(&frames)?).await
@@ -575,6 +584,19 @@ impl TokioNeuronHandle
          .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))?;
       self.runtime_ready_sent = true;
       Ok(())
+   }
+
+   /// See `NeuronHub::report_credential_failing`.
+   pub async fn report_credential_failing(
+      &mut self, kind: CredentialKind, name: &str, generation: u64, reason: &str,
+   ) -> io::Result<()>
+   {
+      // A malformed report fails here, not in the reactor.
+      build_credential_failing_payload(kind, name, generation, reason)?;
+      self.command_tx
+         .send(Command::CredentialFailing(kind, name.to_owned(), generation, reason.to_owned()))
+         .await
+         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))
    }
 }
 

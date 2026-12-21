@@ -208,6 +208,9 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 	if err := hub.SignalRuntimeReady(); err != nil {
 		t.Fatalf("runtime ready while disconnected: %v", err)
 	}
+	if err := hub.ReportCredentialFailing(CredentialKindAPI, "key", 1, ""); err != nil {
+		t.Fatalf("credential failing while disconnected: %v", err)
+	}
 
 	done := make(chan error, 1)
 	go func() { done <- hub.Reattach() }()
@@ -220,7 +223,7 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("reattach: %v", err)
 	}
-	readExactly(t, neuron, latchedReplay(t, hub), "replay")
+	readExactly(t, neuron, append(latchedReplay(t, hub), BuildMessageFrame(ContainerTopicPing, nil)...), "replay, then the capability ping")
 
 	if _, err := neuron.Write(BuildMessageFrame(ContainerTopicPing, nil)); err != nil {
 		t.Fatalf("write ping: %v", err)

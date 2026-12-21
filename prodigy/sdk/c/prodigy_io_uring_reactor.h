@@ -95,6 +95,16 @@ prodigy_result prodigy_io_uring_neuron_ready(
 prodigy_result prodigy_io_uring_neuron_runtime_ready(
     prodigy_io_uring_neuron_handle *handle);
 
+/* prodigy_neuron_hub_report_credential_failing, queued on this reactor. */
+prodigy_result prodigy_io_uring_neuron_report_credential_failing(
+    prodigy_io_uring_neuron_handle *handle,
+    prodigy_credential_kind kind,
+    const uint8_t *name,
+    size_t name_length,
+    uint64_t generation,
+    const uint8_t *reason,
+    size_t reason_length);
+
 prodigy_result prodigy_io_uring_parse_ipv6_socket_address(
     const char *address_text,
     uint16_t port,

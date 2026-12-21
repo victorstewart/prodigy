@@ -26,7 +26,7 @@
 namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "2.0.0";
 constexpr inline char WireSeries[] = "WIRE_V3";
-constexpr inline std::uint32_t WireProtocolVersion = 6;
+constexpr inline std::uint32_t WireProtocolVersion = 7;
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
 // before its body is buffered, and a collection count is rejected before any
@@ -423,7 +423,25 @@ enum class ContainerTopic : std::uint16_t {
   // One encoded conditional handoff, relayed to a member of a group with
   // conditional routing. The SDK accepts it and ignores the body.
   conditionalHandoff = 41,
+  // Container -> Neuron only: a delivered credential does not work.
+  credentialFailing = 42,
 };
+
+// Which delivered credential a failure report names. The name is, in order:
+// ApiCredential::name, TlsIdentity::name and
+// TlsResumptionSnapshot::wormholeName.
+enum class CredentialKind : std::uint8_t {
+  api = 1,
+  tlsIdentity = 2,
+  tlsResumption = 3,
+};
+
+// A bit of the 8 little-endian bytes in the Neuron's pong, which name what it
+// accepts. An older Neuron's pong is empty.
+constexpr inline std::uint64_t NeuronCapabilityCredentialFailing = std::uint64_t(1) << 0;
+constexpr inline std::size_t CredentialFailureMaxNameBytes = 256;
+constexpr inline std::size_t CredentialFailureMaxReasonBytes = 128;
+constexpr inline std::size_t CredentialFailureMaxReports = 16;
 
 // The single-holder notice body: exactly 16 bytes, little-endian, packed:
 // version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
@@ -1470,7 +1488,8 @@ static inline bool validTopic(std::uint16_t rawTopic)
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulMemberRetired) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::singleHolder) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulShardGroups) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::conditionalHandoff);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::conditionalHandoff) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::credentialFailing);
 }
 } // namespace Detail
 
@@ -1872,6 +1891,33 @@ inline Result buildStatefulMemberRetiredAckPayload(Bytes& output, const Stateful
   Detail::appendU8(output, Detail::statefulMemberRetirementAckVersion);
   Detail::appendU64LE(output, retirement.sequence);
   output.insert(output.end(), retirement.containerUUID.begin(), retirement.containerUUID.end());
+  return Result::ok;
+}
+
+// version(1) kind(1) generation(8) nameLength(2) name reasonLength(2) reason.
+// The reason is cut to 128 bytes.
+inline Result buildCredentialFailingPayload(
+    Bytes& output,
+    CredentialKind kind,
+    std::string_view name,
+    std::uint64_t generation,
+    std::string_view reason)
+{
+  if (kind < CredentialKind::api || kind > CredentialKind::tlsResumption || generation == 0 ||
+      name.empty() || name.size() > CredentialFailureMaxNameBytes)
+  {
+    return Result::argument;
+  }
+
+  reason = reason.substr(0, CredentialFailureMaxReasonBytes);
+  output.clear();
+  Detail::appendU8(output, 1);
+  Detail::appendU8(output, static_cast<std::uint8_t>(kind));
+  Detail::appendU64LE(output, generation);
+  Detail::appendU16LE(output, static_cast<std::uint16_t>(name.size()));
+  output.insert(output.end(), name.begin(), name.end());
+  Detail::appendU16LE(output, static_cast<std::uint16_t>(reason.size()));
+  output.insert(output.end(), reason.begin(), reason.end());
   return Result::ok;
 }
 
@@ -2285,6 +2331,84 @@ private:
   std::optional<ResourceDelta> pendingResourceDelta;
   Bytes pendingResourceDeltaReply;
 
+  struct CredentialFailure {
+    CredentialKind kind = CredentialKind::api;
+    std::string name;
+    std::uint64_t generation = 0;
+    Bytes payload;
+  };
+
+  // Every credential reported failing, oldest first. A new Neuron connection
+  // hears all of them again; the first credentialFailuresQueued were queued
+  // for this one.
+  std::vector<CredentialFailure> credentialFailures;
+  std::size_t credentialFailuresQueued = 0;
+  bool neuronCapabilitiesAsked = false;
+  bool neuronAcceptsCredentialFailures = false;
+
+  // An older Neuron closes the stream on an unknown topic, so the first
+  // report asks with a ping; the reports follow a pong that names the
+  // capability.
+  void queueCredentialFailures(void)
+  {
+    if (credentialFailuresQueued == credentialFailures.size())
+    {
+      return;
+    }
+
+    if (neuronAcceptsCredentialFailures == false)
+    {
+      if (neuronCapabilitiesAsked == false)
+      {
+        neuronCapabilitiesAsked = true;
+        queuedResponses.push_back(MessageFrame {ContainerTopic::ping, {}});
+      }
+      return;
+    }
+
+    for (; credentialFailuresQueued < credentialFailures.size(); ++credentialFailuresQueued)
+    {
+      queuedResponses.push_back(MessageFrame {ContainerTopic::credentialFailing, credentialFailures[credentialFailuresQueued].payload});
+    }
+  }
+
+  // A credential delivered again may fail again.
+  void forgetRedeliveredCredentialFailures(const CredentialDelta& delta)
+  {
+    auto delivers = [&](const CredentialFailure& failure) {
+      auto any = [&](const auto& credentials, auto name) {
+        for (const auto& credential : credentials)
+        {
+          if (credential.generation == failure.generation && credential.*name == failure.name)
+          {
+            return true;
+          }
+        }
+        return false;
+      };
+      switch (failure.kind)
+      {
+        case CredentialKind::api: return any(delta.updatedAPI, &ApiCredential::name);
+        case CredentialKind::tlsIdentity: return any(delta.updatedTLS, &TlsIdentity::name);
+        case CredentialKind::tlsResumption: return any(delta.updatedResumptionSnapshots, &TlsResumptionSnapshot::wormholeName);
+      }
+      return false;
+    };
+    for (std::size_t index = 0; index < credentialFailures.size();)
+    {
+      if (delivers(credentialFailures[index]) == false)
+      {
+        ++index;
+        continue;
+      }
+      credentialFailures.erase(credentialFailures.begin() + static_cast<std::ptrdiff_t>(index));
+      if (index < credentialFailuresQueued)
+      {
+        --credentialFailuresQueued;
+      }
+    }
+  }
+
   void applyResourceDelta(const ResourceDelta& delta)
   {
     parameters.logicalCores = delta.logicalCores;
@@ -2615,7 +2739,8 @@ public:
   // and connected to PRODIGY_NEURON_LISTENER_FD). Responses still queued for
   // the lost stream are dropped; the queue then holds, in order, the ready
   // frame and the pending resize answer if ready was signaled, then
-  // runtimeReady if it was signaled. Write them before anything else.
+  // runtimeReady if it was signaled, then a ping if a credential was reported
+  // failing (the reports follow its pong). Write them before anything else.
   void queueReplayForNewConnection(void)
   {
     queuedResponses.clear();
@@ -2628,6 +2753,11 @@ public:
     {
       queuedResponses.push_back(MessageFrame {ContainerTopic::runtimeReady, {}});
     }
+
+    credentialFailuresQueued = 0;
+    neuronCapabilitiesAsked = false;
+    neuronAcceptsCredentialFailures = false;
+    queueCredentialFailures();
   }
 
 private:
@@ -2644,6 +2774,45 @@ private:
   }
 
 public:
+
+  // Queues a report that a delivered credential does not work: the provider
+  // refused it, or it cannot be loaded. name and generation are the delivered
+  // credential's own; reason is a short text without credential material (cut
+  // to 128 bytes). Call it on every failure: each (kind, name, generation) is
+  // sent once per Neuron connection. Prodigy answers, when it holds a
+  // generation this container has not reported, with an ordinary
+  // credentialsRefresh; that one may be older than the failing one. Report
+  // only a refusal of the credential itself, never a timeout or an outage.
+  Result reportCredentialFailing(CredentialKind kind, std::string_view name, std::uint64_t generation, std::string_view reason)
+  {
+    CredentialFailure failure {kind, std::string(name), generation, {}};
+    Result result = buildCredentialFailingPayload(failure.payload, kind, name, generation, reason);
+    if (result != Result::ok)
+    {
+      return result;
+    }
+
+    for (const CredentialFailure& reported : credentialFailures)
+    {
+      if (reported.kind == kind && reported.name == name && reported.generation == generation)
+      {
+        return Result::ok;
+      }
+    }
+
+    if (credentialFailures.size() == CredentialFailureMaxReports)
+    {
+      credentialFailures.erase(credentialFailures.begin());
+      if (credentialFailuresQueued > 0)
+      {
+        --credentialFailuresQueued;
+      }
+    }
+
+    credentialFailures.push_back(std::move(failure));
+    queueCredentialFailures();
+    return Result::ok;
+  }
 
   Result queueTaskResult(Bytes result)
   {
@@ -2734,6 +2903,16 @@ public:
           return Result::ok;
         }
       case ContainerTopic::pong:
+        {
+          std::uint64_t capabilities = 0;
+          Detail::Reader reader(frame.payload.data(), frame.payload.size());
+          if (reader.u64(capabilities) && reader.done() && (capabilities & NeuronCapabilityCredentialFailing) != 0)
+          {
+            neuronAcceptsCredentialFailures = true;
+            queueCredentialFailures();
+          }
+          return Result::ok;
+        }
       case ContainerTopic::healthy:
       case ContainerTopic::runtimeReady:
       case ContainerTopic::statistics:
@@ -2744,6 +2923,7 @@ public:
       case ContainerTopic::statefulStoreSourceCut:
       case ContainerTopic::statefulShardGroups:
       case ContainerTopic::conditionalHandoff:
+      case ContainerTopic::credentialFailing:
         {
           return Result::ok;
         }
@@ -2863,6 +3043,7 @@ public:
             return result;
           }
 
+          forgetRedeliveredCredentialFailures(delta);
           if (dispatch != nullptr)
           {
             dispatch->credentialsRefresh(*this, delta);

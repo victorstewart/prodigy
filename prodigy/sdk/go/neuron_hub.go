@@ -21,7 +21,7 @@ import (
 const (
 	SDKVersion          = "2.0.0"
 	WireSeries          = "WIRE_V3"
-	WireProtocolVersion = uint32(6)
+	WireProtocolVersion = uint32(7)
 	frameHeaderSize     = 8
 	frameAlignment      = 16
 )
@@ -406,6 +406,40 @@ const ContainerTopicStatefulShardGroups ContainerTopic = 39
 // and ignores the body.
 const ContainerTopicConditionalHandoff ContainerTopic = 41
 
+// ContainerTopicCredentialFailing is container -> Neuron only: a delivered
+// credential does not work.
+const ContainerTopicCredentialFailing ContainerTopic = 42
+
+// CredentialKind says which delivered credential a failure report names. The
+// name is, in order: ApiCredential.Name, TlsIdentity.Name and
+// TlsResumptionSnapshot.WormholeName.
+type CredentialKind uint8
+
+const (
+	CredentialKindAPI           CredentialKind = 1
+	CredentialKindTLSIdentity   CredentialKind = 2
+	CredentialKindTLSResumption CredentialKind = 3
+)
+
+// NeuronCapabilityCredentialFailing is a bit of the 8 little-endian bytes in
+// the Neuron's pong, which name what it accepts. An older Neuron's pong is
+// empty.
+const NeuronCapabilityCredentialFailing = uint64(1) << 0
+
+const (
+	credentialFailureVersion        = 1
+	credentialFailureMaxNameBytes   = 256
+	CredentialFailureMaxReasonBytes = 128
+	CredentialFailureMaxReports     = 16
+)
+
+type credentialFailure struct {
+	kind       CredentialKind
+	name       string
+	generation uint64
+	payload    []byte
+}
+
 // The single-holder notice body: exactly 16 bytes, little-endian, packed:
 // version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
 // shard_group u32, generation u64 (never 0).
@@ -553,6 +587,13 @@ type NeuronHub struct {
 	// end that wait.
 	reattaching  bool
 	reattachWake int
+	// Every credential reported failing, oldest first, guarded by connection.
+	// A new Neuron connection hears all of them again; the first
+	// credentialFailuresSent went out on this one.
+	credentialFailures              []credentialFailure
+	credentialFailuresSent          int
+	neuronCapabilitiesAsked         bool
+	neuronAcceptsCredentialFailures bool
 }
 
 type singleHolderKey struct {
@@ -810,6 +851,12 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 	case ContainerTopicPing:
 		return []MessageFrame{{Topic: ContainerTopicPing}}, nil
 	case ContainerTopicPong:
+		if len(frame.Payload) == 8 && binary.LittleEndian.Uint64(frame.Payload)&NeuronCapabilityCredentialFailing != 0 {
+			hub.connection.Lock()
+			defer hub.connection.Unlock()
+			hub.neuronAcceptsCredentialFailures = true
+			outbound = hub.credentialFailureFramesLocked()
+		}
 		return outbound, nil
 	case ContainerTopicRuntimeReady:
 		return outbound, nil
@@ -884,6 +931,7 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		if err != nil {
 			return nil, err
 		}
+		hub.forgetRedeliveredCredentialFailures(delta)
 		hub.Dispatch.CredentialsRefresh(hub, delta)
 		if hub.autoCredentialsRefreshAck {
 			outbound = append(outbound, MessageFrame{
@@ -984,6 +1032,101 @@ func (hub *NeuronHub) SignalRuntimeReady() error {
 	return hub.writeFramesLocked([]MessageFrame{{Topic: ContainerTopicRuntimeReady}})
 }
 
+// ReportCredentialFailing tells Prodigy that a delivered credential does not
+// work: the provider refused it, or it cannot be loaded. name and generation
+// are the delivered credential's own; reason is a short text without
+// credential material (cut to 128 bytes). Call it on every failure: each
+// (kind, name, generation) is sent once per Neuron connection. Prodigy
+// answers, when it holds a generation this container has not reported, with an
+// ordinary CredentialsRefresh; that one may be older than the failing one.
+// Report only a refusal of the credential itself, never a timeout or an
+// outage.
+func (hub *NeuronHub) ReportCredentialFailing(kind CredentialKind, name string, generation uint64, reason string) error {
+	payload, err := BuildCredentialFailingPayload(kind, name, generation, reason)
+	if err != nil {
+		return err
+	}
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	for _, reported := range hub.credentialFailures {
+		if reported.kind == kind && reported.name == name && reported.generation == generation {
+			return nil
+		}
+	}
+	if len(hub.credentialFailures) == CredentialFailureMaxReports {
+		hub.credentialFailures = hub.credentialFailures[1:]
+		hub.credentialFailuresSent = max(0, hub.credentialFailuresSent-1)
+	}
+	hub.credentialFailures = append(hub.credentialFailures, credentialFailure{kind: kind, name: name, generation: generation, payload: payload})
+	return hub.writeFramesLocked(hub.credentialFailureFramesLocked())
+}
+
+// credentialFailureFramesLocked returns the reports this connection has not
+// carried. An older Neuron closes the stream on an unknown topic, so the first
+// report asks with a ping; the reports follow a pong that names the
+// capability.
+func (hub *NeuronHub) credentialFailureFramesLocked() []MessageFrame {
+	if hub.credentialFailuresSent == len(hub.credentialFailures) {
+		return nil
+	}
+	if !hub.neuronAcceptsCredentialFailures {
+		if hub.neuronCapabilitiesAsked {
+			return nil
+		}
+		hub.neuronCapabilitiesAsked = true
+		return []MessageFrame{{Topic: ContainerTopicPing}}
+	}
+	var frames []MessageFrame
+	for _, failure := range hub.credentialFailures[hub.credentialFailuresSent:] {
+		frames = append(frames, MessageFrame{Topic: ContainerTopicCredentialFailing, Payload: failure.payload})
+	}
+	hub.credentialFailuresSent = len(hub.credentialFailures)
+	return frames
+}
+
+// forgetRedeliveredCredentialFailures drops the reports about every generation
+// delta delivers: a credential delivered again may fail again.
+func (hub *NeuronHub) forgetRedeliveredCredentialFailures(delta CredentialDelta) {
+	delivered := func(failure credentialFailure) bool {
+		switch failure.kind {
+		case CredentialKindAPI:
+			for _, value := range delta.UpdatedAPI {
+				if value.Name == failure.name && value.Generation == failure.generation {
+					return true
+				}
+			}
+		case CredentialKindTLSIdentity:
+			for _, value := range delta.UpdatedTLS {
+				if value.Name == failure.name && value.Generation == failure.generation {
+					return true
+				}
+			}
+		case CredentialKindTLSResumption:
+			for _, value := range delta.UpdatedResumptionSnapshots {
+				if value.WormholeName == failure.name && value.Generation == failure.generation {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	var kept []credentialFailure
+	sent := 0
+	for index, failure := range hub.credentialFailures {
+		if delivered(failure) {
+			continue
+		}
+		if index < hub.credentialFailuresSent {
+			sent++
+		}
+		kept = append(kept, failure)
+	}
+	hub.credentialFailures = kept
+	hub.credentialFailuresSent = sent
+}
+
 // NeuronListenerFD returns the listener from PRODIGY_NEURON_LISTENER_FD, or -1.
 func (hub *NeuronHub) NeuronListenerFD() int {
 	if hub == nil || !hub.hasListener {
@@ -1009,7 +1152,8 @@ func (hub *NeuronHub) canReattachAfter(err error) bool {
 // does after a Neuron restart: the old stream is closed, a partially read
 // frame is dropped, and the new stream first receives the ready frames (with
 // the latest pending resize answer) if SignalReady was called, then
-// runtimeReady if SignalRuntimeReady was called. Run and the Reactor call it
+// runtimeReady if SignalRuntimeReady was called, then a ping if a credential
+// was reported failing (the reports follow its pong). Run and the Reactor call it
 // on connection loss; callers driving RunOnce themselves call it when RunOnce
 // returns an end-of-stream error before a stop frame.
 func (hub *NeuronHub) Reattach() error {
@@ -1077,6 +1221,10 @@ func (hub *NeuronHub) Reattach() error {
 	if hub.runtimeReadyLatched {
 		replay = append(replay, MessageFrame{Topic: ContainerTopicRuntimeReady})
 	}
+	hub.credentialFailuresSent = 0
+	hub.neuronCapabilitiesAsked = false
+	hub.neuronAcceptsCredentialFailures = false
+	replay = append(replay, hub.credentialFailureFramesLocked()...)
 	for _, frame := range replay {
 		encoded := BuildMessageFrame(frame.Topic, frame.Payload)
 		if encoded == nil {
@@ -1700,6 +1848,33 @@ func BuildStatefulMemberRetiredAckFrame(retirement StatefulMemberRetirement) ([]
 		return nil, err
 	}
 	return BuildMessageFrame(ContainerTopicStatefulMemberRetired, payload), nil
+}
+
+// BuildCredentialFailingPayload builds version(1) kind(1) generation(8)
+// nameLength(2) name reasonLength(2) reason. The reason is cut to 128 bytes.
+func BuildCredentialFailingPayload(kind CredentialKind, name string, generation uint64, reason string) ([]byte, error) {
+	if kind < CredentialKindAPI || kind > CredentialKindTLSResumption || generation == 0 ||
+		len(name) == 0 || len(name) > credentialFailureMaxNameBytes {
+		return nil, errors.New("prodigy: invalid credential failure")
+	}
+	if len(reason) > CredentialFailureMaxReasonBytes {
+		reason = reason[:CredentialFailureMaxReasonBytes]
+	}
+
+	payload := []byte{credentialFailureVersion, byte(kind)}
+	payload = binary.LittleEndian.AppendUint64(payload, generation)
+	payload = binary.LittleEndian.AppendUint16(payload, uint16(len(name)))
+	payload = append(payload, name...)
+	payload = binary.LittleEndian.AppendUint16(payload, uint16(len(reason)))
+	return append(payload, reason...), nil
+}
+
+func BuildCredentialFailingFrame(kind CredentialKind, name string, generation uint64, reason string) ([]byte, error) {
+	payload, err := BuildCredentialFailingPayload(kind, name, generation, reason)
+	if err != nil {
+		return nil, err
+	}
+	return BuildMessageFrame(ContainerTopicCredentialFailing, payload), nil
 }
 
 // DecodePairingPayload is strict: version 2, activate 0 or 1, a role of 1-5,

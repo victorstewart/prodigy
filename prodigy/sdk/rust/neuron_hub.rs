@@ -12,7 +12,7 @@ use std::os::unix::net::UnixListener;
 
 pub const SDK_VERSION: &str = "2.0.0";
 pub const WIRE_SERIES: &str = "WIRE_V3";
-pub const WIRE_PROTOCOL_VERSION: u32 = 6;
+pub const WIRE_PROTOCOL_VERSION: u32 = 7;
 
 const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR04";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
@@ -967,6 +967,159 @@ pub fn build_stateful_member_retired_ack_frame(
    )
 }
 
+/// Which delivered credential a failure report names. The name is, in order:
+/// `ApiCredential::name`, `TlsIdentity::name` and
+/// `TlsResumptionSnapshot::wormhole_name`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum CredentialKind
+{
+   Api = 1,
+   TlsIdentity = 2,
+   TlsResumption = 3,
+}
+
+/// A bit of the 8 little-endian bytes in the Neuron's pong, which name what it
+/// accepts. An older Neuron's pong is empty.
+pub const NEURON_CAPABILITY_CREDENTIAL_FAILING: u64 = 1 << 0;
+const CREDENTIAL_FAILURE_VERSION: u8 = 1;
+const CREDENTIAL_FAILURE_MAX_NAME_BYTES: usize = 256;
+pub const CREDENTIAL_FAILURE_MAX_REASON_BYTES: usize = 128;
+pub const CREDENTIAL_FAILURE_MAX_REPORTS: usize = 16;
+
+/// Builds version(1) kind(1) generation(8) nameLength(2) name
+/// reasonLength(2) reason. The reason is cut to 128 bytes.
+pub fn build_credential_failing_payload(
+   kind: CredentialKind,
+   name: &str,
+   generation: u64,
+   reason: &str,
+) -> io::Result<Vec<u8>>
+{
+   if generation == 0 || name.is_empty() || name.len() > CREDENTIAL_FAILURE_MAX_NAME_BYTES
+   {
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid credential failure"));
+   }
+
+   let reason = &reason.as_bytes()[..reason.len().min(CREDENTIAL_FAILURE_MAX_REASON_BYTES)];
+   let mut payload = vec![CREDENTIAL_FAILURE_VERSION, kind as u8];
+   payload.extend_from_slice(&generation.to_le_bytes());
+   payload.extend_from_slice(&(name.len() as u16).to_le_bytes());
+   payload.extend_from_slice(name.as_bytes());
+   payload.extend_from_slice(&(reason.len() as u16).to_le_bytes());
+   payload.extend_from_slice(reason);
+   Ok(payload)
+}
+
+pub fn build_credential_failing_frame(
+   kind: CredentialKind,
+   name: &str,
+   generation: u64,
+   reason: &str,
+) -> io::Result<Vec<u8>>
+{
+   build_message_frame(
+      ContainerTopic::CredentialFailing,
+      &build_credential_failing_payload(kind, name, generation, reason)?,
+   )
+}
+
+// The credentials a hub reported failing, oldest first. A new Neuron
+// connection hears all of them again; the first `sent` went out on this one.
+#[derive(Default)]
+struct CredentialFailures
+{
+   reports: Vec<CredentialFailure>,
+   sent: usize,
+   asked: bool,
+   accepted: bool,
+}
+
+struct CredentialFailure
+{
+   kind: CredentialKind,
+   name: String,
+   generation: u64,
+   payload: Vec<u8>,
+}
+
+impl CredentialFailures
+{
+   fn forget_neuron(&mut self)
+   {
+      self.sent = 0;
+      self.asked = false;
+      self.accepted = false;
+   }
+
+   // The reports this connection has not carried. An older Neuron closes the
+   // stream on an unknown topic, so the first report asks with a ping; the
+   // reports follow a pong that names the capability.
+   fn take_frames(&mut self) -> Vec<MessageFrame>
+   {
+      if self.sent == self.reports.len()
+      {
+         return Vec::new();
+      }
+      if !self.accepted
+      {
+         if self.asked
+         {
+            return Vec::new();
+         }
+         self.asked = true;
+         return vec![MessageFrame { topic: ContainerTopic::Ping, payload: Vec::new() }];
+      }
+      let frames = self.reports[self.sent..]
+         .iter()
+         .map(|report| MessageFrame {
+            topic: ContainerTopic::CredentialFailing,
+            payload: report.payload.clone(),
+         })
+         .collect();
+      self.sent = self.reports.len();
+      frames
+   }
+
+   fn report(&mut self, kind: CredentialKind, name: &str, generation: u64, reason: &str) -> io::Result<()>
+   {
+      let payload = build_credential_failing_payload(kind, name, generation, reason)?;
+      if self
+         .reports
+         .iter()
+         .any(|report| report.kind == kind && report.name == name && report.generation == generation)
+      {
+         return Ok(());
+      }
+      if self.reports.len() == CREDENTIAL_FAILURE_MAX_REPORTS
+      {
+         self.reports.remove(0);
+         self.sent = self.sent.saturating_sub(1);
+      }
+      self.reports.push(CredentialFailure { kind, name: name.to_owned(), generation, payload });
+      Ok(())
+   }
+
+   // A credential delivered again may fail again.
+   fn forget_redelivered(&mut self, delta: &CredentialDelta)
+   {
+      let kept = |report: &CredentialFailure| {
+         let same = |name: &str, generation: u64| name == report.name && generation == report.generation;
+         !match report.kind
+         {
+            CredentialKind::Api => delta.updated_api.iter().any(|value| same(&value.name, value.generation)),
+            CredentialKind::TlsIdentity => delta.updated_tls.iter().any(|value| same(&value.name, value.generation)),
+            CredentialKind::TlsResumption => delta
+               .updated_resumption_snapshots
+               .iter()
+               .any(|value| same(&value.wormhole_name, value.generation)),
+         }
+      };
+      self.sent = self.reports[..self.sent].iter().filter(|report| kept(report)).count();
+      self.reports.retain(|report| kept(report));
+   }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MetricPair
 {
@@ -1287,6 +1440,8 @@ pub enum ContainerTopic
    // One encoded conditional handoff, relayed to a member of a group with
    // conditional routing. The SDK accepts it and ignores the body.
    ConditionalHandoff = 41,
+   // Container -> Neuron only: a delivered credential does not work.
+   CredentialFailing = 42,
 }
 
 impl ContainerTopic
@@ -1318,6 +1473,7 @@ impl ContainerTopic
          38 => Ok(Self::SingleHolder),
          39 => Ok(Self::StatefulShardGroups),
          41 => Ok(Self::ConditionalHandoff),
+         42 => Ok(Self::CredentialFailing),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -1509,6 +1665,7 @@ pub struct NeuronHub<D: Dispatch>
    listener: Option<UnixListener>,
    ready_latched: bool,
    runtime_ready_latched: bool,
+   credential_failures: CredentialFailures,
    pub parameters: ContainerParameters,
 }
 
@@ -1535,6 +1692,7 @@ impl<D: Dispatch> NeuronHub<D> {
          listener,
          ready_latched: false,
          runtime_ready_latched: false,
+         credential_failures: CredentialFailures::default(),
          parameters,
       })
    }
@@ -1562,6 +1720,7 @@ impl<D: Dispatch> NeuronHub<D> {
          listener: None,
          ready_latched: false,
          runtime_ready_latched: false,
+         credential_failures: CredentialFailures::default(),
          parameters,
       })
    }
@@ -1664,8 +1823,10 @@ impl<D: Dispatch> NeuronHub<D> {
 
    /// What a new Neuron connection must receive first: the ready frames
    /// (with the latest resize answer) once ready was signalled, then
-   /// runtimeReady once that was signalled.
-   pub fn reattach_frames(&self) -> io::Result<Vec<MessageFrame>>
+   /// runtimeReady once that was signalled, then a ping once a credential was
+   /// reported failing: the reports follow the pong of a Neuron that accepts
+   /// them. Call it once per new connection.
+   pub fn reattach_frames(&mut self) -> io::Result<Vec<MessageFrame>>
    {
       let mut frames = Vec::new();
       if self.ready_latched
@@ -1679,6 +1840,8 @@ impl<D: Dispatch> NeuronHub<D> {
             payload: Vec::new(),
          });
       }
+      self.credential_failures.forget_neuron();
+      frames.extend(self.credential_failures.take_frames());
       Ok(frames)
    }
 
@@ -1966,6 +2129,47 @@ impl<D: Dispatch> NeuronHub<D> {
       self.queue_empty(ContainerTopic::RuntimeReady);
    }
 
+   /// Tell Prodigy that a delivered credential does not work: the provider
+   /// refused it, or it cannot be loaded. `name` and `generation` are the
+   /// delivered credential's own; `reason` is a short text without credential
+   /// material (cut to 128 bytes). Call it on every failure: each (kind, name,
+   /// generation) is sent once per Neuron connection. Prodigy answers, when it
+   /// holds a generation this container has not reported, with an ordinary
+   /// `credentials_refresh`; that one may be older than the failing one.
+   /// Report only a refusal of the credential itself, never a timeout or an
+   /// outage.
+   pub fn report_credential_failing(
+      &mut self,
+      kind: CredentialKind,
+      name: &str,
+      generation: u64,
+      reason: &str,
+   ) -> io::Result<()>
+   {
+      self.credential_failures.report(kind, name, generation, reason)?;
+      for frame in self.credential_failures.take_frames()
+      {
+         self.send_message_frame(&frame)?;
+      }
+      Ok(())
+   }
+
+   /// `report_credential_failing`, queued instead of sent: for dispatch
+   /// callbacks and transports the caller drives.
+   pub fn queue_credential_failing(
+      &mut self,
+      kind: CredentialKind,
+      name: &str,
+      generation: u64,
+      reason: &str,
+   ) -> io::Result<()>
+   {
+      self.credential_failures.report(kind, name, generation, reason)?;
+      let frames = self.credential_failures.take_frames();
+      self.queued_outbound.extend(frames);
+      Ok(())
+   }
+
    pub fn queue_statistics(&mut self, metrics: &[MetricPair])
    {
       self.queue_message_frame(MessageFrame {
@@ -2027,8 +2231,18 @@ impl<D: Dispatch> NeuronHub<D> {
          ContainerTopic::Ping => {
             self.queue_empty(ContainerTopic::Ping);
          }
-         ContainerTopic::Pong
-         | ContainerTopic::Healthy
+         ContainerTopic::Pong => {
+            if let Ok(capabilities) = <[u8; 8]>::try_from(frame.payload.as_slice())
+            {
+               if u64::from_le_bytes(capabilities) & NEURON_CAPABILITY_CREDENTIAL_FAILING != 0
+               {
+                  self.credential_failures.accepted = true;
+                  let frames = self.credential_failures.take_frames();
+                  self.queued_outbound.extend(frames);
+               }
+            }
+         }
+         ContainerTopic::Healthy
          | ContainerTopic::RuntimeReady
          | ContainerTopic::Statistics
          | ContainerTopic::TaskResult => {}
@@ -2037,7 +2251,8 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::StatefulStoreSourceCut
          | ContainerTopic::StatefulStoreProofRecovery
          | ContainerTopic::StatefulShardGroups
-         | ContainerTopic::ConditionalHandoff => {}
+         | ContainerTopic::ConditionalHandoff
+         | ContainerTopic::CredentialFailing => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));
@@ -2094,6 +2309,7 @@ impl<D: Dispatch> NeuronHub<D> {
             if !frame.payload.is_empty()
             {
                let delta = CredentialDelta::decode(&frame.payload)?;
+               self.credential_failures.forget_redelivered(&delta);
                self.with_dispatch(|dispatch, hub| dispatch.credentials_refresh(hub, delta));
                if self.control_policy.credentials_refresh_ack
                {
@@ -3465,6 +3681,50 @@ mod tests {
       }
    }
 
+   // A credential failure is sent once per connection, only after the
+   // Neuron's pong named the capability; a redelivered credential can be
+   // reported again.
+   #[test]
+   fn credential_failing_waits_for_the_capability_and_is_sent_once()
+   {
+      let frame: &[u8] = include_bytes!("../fixtures/frame.credential_failing.api.bin");
+      let payload: &[u8] = include_bytes!("../fixtures/payload.credential_failing.api.bin");
+      let api = CredentialKind::Api;
+      assert_eq!(build_credential_failing_payload(api, "telnyx_bearer", 7, "HTTP 401").unwrap(), payload);
+      assert_eq!(build_credential_failing_frame(api, "telnyx_bearer", 7, "HTTP 401").unwrap(), frame);
+      assert_eq!(build_credential_failing_payload(api, "a", 1, &"r".repeat(200)).unwrap().len(), 15 + 128);
+      assert!(build_credential_failing_payload(api, "", 1, "").is_err());
+      assert!(build_credential_failing_payload(api, "a", 0, "").is_err());
+      assert!(build_credential_failing_payload(api, &"a".repeat(257), 1, "").is_err());
+
+      let mut hub = NeuronHub::new_borrowed_transport(canonical_container_parameters(), DefaultDispatch).unwrap();
+      let ping = MessageFrame { topic: ContainerTopic::Ping, payload: Vec::new() };
+      let failing = parse_message_frame(frame).unwrap();
+      let capable = parse_message_frame(include_bytes!("../fixtures/frame.pong.capabilities.bin")).unwrap();
+      hub.queue_credential_failing(api, "telnyx_bearer", 7, "HTTP 401").unwrap();
+      hub.queue_credential_failing(api, "telnyx_bearer", 7, "again").unwrap();
+      assert_eq!(hub.drain_outbound(), vec![ping.clone()]);
+      let older = MessageFrame { topic: ContainerTopic::Pong, payload: Vec::new() };
+      assert!(hub.handle_message_frame(&older).unwrap().is_empty());
+      assert_eq!(hub.handle_message_frame(&capable).unwrap(), vec![failing.clone()]);
+      assert!(hub.handle_message_frame(&capable).unwrap().is_empty());
+
+      // A new Neuron is asked again, then hears the report again.
+      assert_eq!(hub.reattach_frames().unwrap(), vec![ping]);
+      assert_eq!(hub.handle_message_frame(&capable).unwrap(), vec![failing]);
+
+      let refresh = parse_message_frame(include_bytes!("../fixtures/frame.credentials_refresh.full.bin")).unwrap();
+      let delivered = CredentialDelta::decode(&refresh.payload).unwrap().updated_api.remove(0);
+      let report = |hub: &mut NeuronHub<DefaultDispatch>| {
+         hub.queue_credential_failing(api, &delivered.name, delivered.generation, "").unwrap();
+         hub.drain_outbound().len()
+      };
+      assert_eq!(report(&mut hub), 1);
+      assert_eq!(report(&mut hub), 0);
+      hub.handle_message_frame(&refresh).unwrap();
+      assert_eq!(report(&mut hub), 1);
+   }
+
    #[test]
    fn stateful_member_retired_fixture_decodes_and_acks()
    {
@@ -3803,7 +4063,7 @@ mod tests {
    {
       assert_eq!(SDK_VERSION, "2.0.0");
       assert_eq!(WIRE_SERIES, "WIRE_V3");
-      assert_eq!(WIRE_PROTOCOL_VERSION, 6);
+      assert_eq!(WIRE_PROTOCOL_VERSION, 7);
       let params = ContainerParameters {
          application_name: "Inventory".into(),
          shard_group: NO_SHARD_GROUP,

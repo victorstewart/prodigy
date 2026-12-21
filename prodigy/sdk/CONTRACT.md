@@ -80,7 +80,8 @@ The shared frame handler should behave like this:
 - `ping`
   - return one empty outbound `ping` frame; any inbound payload is ignored
 - `pong`
-  - no-op; any payload is ignored
+  - an 8-byte payload names what the Neuron accepts; with bit 0 set, return every `credentialFailing` report this connection has not carried
+  - any other payload is ignored
 - `runtimeReady` and `healthy`
   - Neither triggers a callback or reply. The C handler rejects nonempty inbound payloads on either topic with `PRODIGY_RESULT_PROTOCOL`. The other five SDK handlers ignore both topics.
 - `statistics`
@@ -100,6 +101,15 @@ The shared frame handler should behave like this:
 - typed inbound `credentialsRefresh`
   - treat as a resumption ACK, not as a credentials-refresh callback
   - resumption entries must identify `wormholeName`, generation, success/failure, and must not carry secret material
+
+Credential failure reports:
+
+- `reportCredentialFailing(kind, name, generation, reason)` tells Prodigy that a delivered credential does not work. An application calls it on every refusal of the credential itself, never for a timeout or an outage
+- the hub keeps the reports, at most 16, oldest dropped, and sends each `(kind, name, generation)` once per Neuron connection
+- the first report on a connection sends an empty `ping`; the reports follow a `pong` that names the capability, and are never sent to a Neuron that does not
+- a new Neuron connection replays that `ping` after `healthy` and `runtimeReady`
+- a `credentialsRefresh` that delivers a reported generation clears its report, so it can be reported again. The C hub, which does not decode the delta, clears every report
+- Prodigy answers, when it holds a usable generation the container has not reported, with an ordinary `credentialsRefresh`. Its generation may be lower than the failing one: apply what is delivered without comparing generations
 
 Ack behavior is policy-driven:
 

@@ -496,7 +496,7 @@ func TestPairingFramesRejectMalformedBodies(t *testing.T) {
 }
 
 func TestCompactStartupMagic(t *testing.T) {
-	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 6 {
+	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 7 {
 		t.Fatal("unexpected startup version")
 	}
 	spec := specContainerParameters(nil)
@@ -739,6 +739,89 @@ type retirementDispatch struct {
 func (dispatch *retirementDispatch) StatefulMemberRetired(_ *NeuronHub, retirement StatefulMemberRetirement) bool {
 	dispatch.applied = append(dispatch.applied, retirement)
 	return dispatch.acknowledge
+}
+
+// A credential failure is sent once per connection, only after the Neuron's
+// pong named the capability; a redelivered credential can be reported again.
+func TestCredentialFailing(t *testing.T) {
+	frame := fixtureBytes(t, "frame.credential_failing.api.bin")
+	if got, err := BuildCredentialFailingPayload(CredentialKindAPI, "telnyx_bearer", 7, "HTTP 401"); err != nil ||
+		!bytes.Equal(got, fixtureBytes(t, "payload.credential_failing.api.bin")) {
+		t.Fatalf("BuildCredentialFailingPayload = %x, %v", got, err)
+	}
+	if got, err := BuildCredentialFailingFrame(CredentialKindAPI, "telnyx_bearer", 7, "HTTP 401"); err != nil || !bytes.Equal(got, frame) {
+		t.Fatalf("BuildCredentialFailingFrame = %x, %v", got, err)
+	}
+	if got, err := BuildCredentialFailingPayload(CredentialKindAPI, "a", 1, strings.Repeat("r", 200)); err != nil || len(got) != 15+128 {
+		t.Fatalf("long reason = %d bytes, %v", len(got), err)
+	}
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+	defer syscall.Close(peer)
+	hub, err := NewNeuronHubFromParameters(DispatchBase{}, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("NewNeuronHubFromParameters: %v", err)
+	}
+	defer hub.Close()
+	report := func(name string, generation uint64, expected []byte) {
+		t.Helper()
+		if err := hub.ReportCredentialFailing(CredentialKindAPI, name, generation, "HTTP 401"); err != nil {
+			t.Fatalf("ReportCredentialFailing: %v", err)
+		}
+		received := make([]byte, 1024)
+		n, _, err := syscall.Recvfrom(peer, received, syscall.MSG_DONTWAIT)
+		if err != nil && err != syscall.EAGAIN {
+			t.Fatalf("recv: %v", err)
+		}
+		if !bytes.Equal(received[:max(n, 0)], expected) {
+			t.Fatalf("report %s/%d sent %x, want %x", name, generation, received[:max(n, 0)], expected)
+		}
+	}
+	handle := func(frame MessageFrame) []MessageFrame {
+		t.Helper()
+		outbound, err := hub.HandleFrame(frame)
+		if err != nil {
+			t.Fatalf("HandleFrame: %v", err)
+		}
+		return outbound
+	}
+	if err := hub.ReportCredentialFailing(CredentialKindAPI, "", 1, ""); err == nil {
+		t.Fatalf("a nameless failure was accepted")
+	}
+	report("telnyx_bearer", 7, BuildMessageFrame(ContainerTopicPing, nil))
+	report("telnyx_bearer", 7, nil)
+	if got := handle(MessageFrame{Topic: ContainerTopicPong}); len(got) != 0 {
+		t.Fatalf("an older Neuron's pong sent %#v", got)
+	}
+	capable, err := ParseMessageFrame(fixtureBytes(t, "frame.pong.capabilities.bin"))
+	if err != nil {
+		t.Fatalf("ParseMessageFrame: %v", err)
+	}
+	if got := handle(capable); len(got) != 1 || !bytes.Equal(BuildMessageFrame(got[0].Topic, got[0].Payload), frame) {
+		t.Fatalf("capable pong sent %#v", got)
+	}
+	if got := handle(capable); len(got) != 0 {
+		t.Fatalf("second pong sent %#v", got)
+	}
+
+	refresh, err := ParseMessageFrame(fixtureBytes(t, "frame.credentials_refresh.full.bin"))
+	if err != nil {
+		t.Fatalf("ParseMessageFrame: %v", err)
+	}
+	delta, err := DecodeCredentialDelta(refresh.Payload)
+	if err != nil {
+		t.Fatalf("DecodeCredentialDelta: %v", err)
+	}
+	delivered := delta.UpdatedAPI[0]
+	expected, _ := BuildCredentialFailingFrame(CredentialKindAPI, delivered.Name, delivered.Generation, "HTTP 401")
+	report(delivered.Name, delivered.Generation, expected)
+	report(delivered.Name, delivered.Generation, nil)
+	handle(refresh)
+	report(delivered.Name, delivered.Generation, expected)
 }
 
 func TestStatefulMemberRetired(t *testing.T) {

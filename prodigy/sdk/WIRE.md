@@ -246,6 +246,10 @@ Payload: empty
 
 Payload: empty
 
+#### `pong`
+
+The answer to a container's `ping`. Payload: empty from an older Neuron, otherwise `capabilities: u64`. Bit 0 says the Neuron accepts `credentialFailing`; readers ignore unknown bits.
+
 #### `stop`
 
 Payload: empty
@@ -453,6 +457,24 @@ Payload:
 
 Packed payload length: 25 bytes
 
+#### `credentialFailing`
+
+Topic value: `42`. The container reports that a credential it was delivered does not work.
+
+Payload, packed:
+
+1. `version: u8`, always `1`
+2. `kind: u8`: `1` API credential, `2` TLS identity, `3` TLS resumption snapshot
+3. `generation: u64` (the delivered credential's, never `0`)
+4. `name_length: u16`, 1 through 256
+5. `name` (the API credential's or TLS identity's name, or the snapshot's wormhole name)
+6. `reason_length: u16`, 0 through 128
+7. `reason` (short text, never credential material)
+
+An older Neuron closes the stream on this topic. Send it only after a `pong` on the same connection carried 8 bytes with bit 0 set.
+
+Fixtures: `payload.credential_failing.api.bin`, `frame.credential_failing.api.bin` and `frame.pong.capabilities.bin`.
+
 ## Validation Requirements
 
 These checks should be enforced even in high-performance implementations.
@@ -480,6 +502,8 @@ These checks should be enforced even in high-performance implementations.
   protocol error
 - `statefulMemberRetired` acknowledgements are exactly 25 bytes; builders reject a `sequence` of `0`
   or `2^64 - 1` and a zero `container_uuid`
+- `credentialFailing` payloads must be exactly 14 + name + reason bytes with `version == 1`, a `kind` of
+  `1`-`3`, a non-zero `generation`, a name of 1-256 bytes and a reason of at most 128 bytes
 - `statistics` payload length must be a multiple of 16 bytes
 - `credentialsRefresh` payload is either:
   - from neuron to container: a full `PRDDEL01` blob
