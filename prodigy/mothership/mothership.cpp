@@ -33845,7 +33845,7 @@ int main(int argc, char *argv[])
     message.append("upsertApiCredentialSet [target: local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\tcreates/updates API credential set for an application\n");
     message.append("\tupsertCredentials[].refreshBeforeExpiryMs: how long before this credential's deadline running containers receive its replacement; default 5 days\n");
-    message.append("\tupsertCredentials[].pushNow: true delivers this credential to every container at once, e.g. after a leak\n");
+    message.append("\tupsertCredentials[].pushNow: true delivers this credential to every container at once and withdraws every older generation, e.g. after a leak\n");
     message.append("mintClientTlsIdentity [target: local|clusterName|clusterUUID] [json]\n");
     message.append("\tmints a client TLS identity from an existing application vault factory\n");
     message.append("acme-present-dns-01 [optional target]\n");

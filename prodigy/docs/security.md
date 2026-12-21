@@ -86,14 +86,27 @@ These are never deferred:
   `previousGenerationCredentialNames`.
 
 Copies that verify each other's signatures, cookies or tokens share a key, and
-deferring one copy would leave it unable to verify what a newer copy signs. List
-every such key in `previousGenerationCredentialNames`.
+deferring one copy would leave it unable to verify what a newer copy signs. A
+shared key registered with `expiresAtMs` or `sunsetAtMs` must therefore be listed
+in `previousGenerationCredentialNames`: Prodigy cannot tell that it is shared, and
+otherwise defers its replacement. List every shared key.
 
-Prodigy keeps the replaced generation of every credential as `<name>@previous`
-in the credential set, for containers in which the new one fails. It is
-delivered under that name only to a deployment that lists it. `pushNow`
-withdraws it, except for a listed key; remove `<name>@previous` to revoke that
-one too.
+Prodigy keeps the replaced generation of a credential that a deployment requires
+as `<name>@previous` in the credential set, until its deadline, for containers in
+which the new one fails. It is delivered under that name only to a deployment that
+lists it.
+
+To stop a leaked credential from being used, register it with `pushNow: true`.
+That is the one way, for shared keys too. It delivers this registration to every
+container at once and withdraws every older generation for good: none is kept as
+`<name>@previous`, delivered or fallen back to. Whatever an old shared key signed
+stops verifying at once. If a new key is already registered, register the same
+material again with `pushNow`. An explicit `generation` must be above the
+registered one. Removing `<name>@previous` only ends verification with it and the
+fallback to it; a container still waiting for its refresh window keeps it.
+
+A delivery that a container does not acknowledge is repeated five times, after 5,
+10, 20, 40 and 80 minutes, and then counts as received.
 
 ### Notices for the administrator
 
@@ -110,6 +123,10 @@ and acknowledgement and resolution are tracked separately from delivery.
 
 Registering a replacement resolves the notice.
 
+Upgrade Mothership before the Brains. A Mothership that predates `failing` rejects
+such a notice; a current master Brain withholds it, but an older Brain that takes
+over during the upgrade does not.
+
 ### Reporting a failing credential
 
 A container reports any credential Prodigy delivered to it that its provider or
@@ -121,16 +138,20 @@ certificate, never a timeout or an outage.
 - When a newer generation is registered, Prodigy sends it at once to every
   container of the application still on the failing one.
 - When the newest fails, that container goes back to the replaced generation if
-  it is still usable and has not failed there too. Copies that share a key never
-  do this, because they would diverge.
+  it is still usable and has not failed there too. With nothing left to try, or
+  once that generation expires or is removed, it gets the registered one again.
+  Copies that share a key never go back, because they would diverge.
 - TLS that Prodigy issues is renewed once per credential in 72 hours. The
   administrator is told if the renewal fails or its result fails too.
 - Deploying an application whose registered credential every container reports
   failing succeeds with a warning.
 
 Containers are untrusted: a report counts only for a generation the container was
-delivered, once each, at most 16 per container. Reasons are cut to 128 printable
-bytes, and a reason that quotes the credential is withheld.
+delivered, once each. Prodigy keeps the last four generations reported of each
+credential, so an old report never makes room for a loop. One container's reports
+cause at most four pushes a minute; further changes follow within two minutes.
+Reasons are cut to 128 printable bytes, and one that quotes 12 or more consecutive
+bytes of a delivered secret, TLS keys included, is withheld.
 
 ## Bundle update signatures
 

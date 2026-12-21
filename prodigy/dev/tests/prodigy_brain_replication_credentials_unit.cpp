@@ -51256,8 +51256,20 @@ struct ApiCredentialLifecycleFixture {
   ApiCredentialSetUpsertResponse submit(const ApiCredential& value)
   {
     ApiCredentialSetUpsertRequest request = {};
-    request.applicationID = applicationID;
     request.upsertCredentials.push_back(value);
+    return submit(request);
+  }
+
+  ApiCredentialSetUpsertResponse remove(const String& name)
+  {
+    ApiCredentialSetUpsertRequest request = {};
+    request.removeCredentialNames.push_back(name);
+    return submit(request);
+  }
+
+  ApiCredentialSetUpsertResponse submit(ApiCredentialSetUpsertRequest& request)
+  {
+    request.applicationID = applicationID;
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
     String requestBuffer = {};
@@ -51389,6 +51401,71 @@ static void testApiCredentialReplacementWaitsForRefreshWindow(TestSuite& suite)
                  "api_credential_push_now_still_reaches_a_container_that_missed_it");
   }
   {
+    // pushNow withdraws every older generation, without new material too, so
+    // a leaked one can come back neither as a fallback nor to a container
+    // that missed it.
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs);
+    suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.bothHold("one") && app.registered("token@previous"_ctv) &&
+                     app.rotate("two", app.startMs + 60 * dayMs, true) && app.bothHold("two") && app.registered("token@previous"_ctv) == nullptr,
+                 "api_credential_push_now_of_the_registered_material_withdraws_the_old_one");
+    app.acknowledge();
+    app.report(0, app.registered()->generation);
+    suite.expect(app.holds(0, "two") && app.machine.neuron.wBuffer.empty(), "api_credential_push_now_leaves_no_fallback");
+
+    // A kept generation below the floor, as an older Brain could leave, is
+    // not deliverable either.
+    auto& set = app.brain.apiCredentialSetsByApp.find(Fixture::applicationID)->second;
+    ApiCredential leaked = Fixture::credential("one", 0);
+    leaked.name.assign("token@previous"_ctv);
+    leaked.generation = 1;
+    leaked.metadata.insert_or_assign(String(ProdigyApiCredentialRetiredAtMsKey), "1"_ctv);
+    set.credentials.push_back(leaked);
+    app.report(1, app.registered()->generation);
+    app.deployment.plan.apiCredentialPolicy.requiredCredentialNames.push_back("token@previous"_ctv);
+    Vector<ApiCredential> launched = {};
+    suite.expect(app.holds(1, "two") && app.brain.appendRequiredApiCredentials(app.deployment.plan, &launched) && launched.size() == 1,
+                 "api_credential_below_the_push_now_floor_is_never_delivered");
+  }
+  {
+    // Shared too: what the leaked key signed must stop verifying.
+    Fixture app(suite, 0, true);
+    suite.expect(app.rotate("two", 0) && app.registered("token@previous"_ctv) && app.rotate("three", 0, true) &&
+                     app.registered("token@previous"_ctv) == nullptr && app.bothHold("three") &&
+                     app.copies[0].pendingCredentialBundle.apiCredentials.size() == 1,
+                 "api_credential_push_now_withdraws_a_shared_previous_generation");
+  }
+  {
+    // Generations order the withdrawal, so pushNow never goes backwards.
+    Fixture app(suite, 0);
+    ApiCredential high = Fixture::credential("high", 0);
+    high.generation = 100;
+    ApiCredential lower = Fixture::credential("lower", 0);
+    lower.generation = 50;
+    lower.metadata.insert_or_assign(String(ProdigyApiCredentialPushNowKey), "true"_ctv);
+    suite.expect(app.submit(high).success && textContains(app.submit(lower).failure, "requires a generation above 100") &&
+                     app.rotate("next", 0, true) && app.registered()->generation == 101,
+                 "api_credential_push_now_needs_a_higher_generation");
+  }
+  {
+    // Nothing is kept that no container may receive, or past its deadline.
+    Fixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs);
+    Wormhole wormhole = {};
+    wormhole.hasDNSConfig = true;
+    wormhole.dns.credentialName.assign("zone"_ctv);
+    app.deployment.plan.wormholes.push_back(wormhole);
+    ApiCredential zone = Fixture::credential("zone-one", 0);
+    zone.name.assign("zone"_ctv);
+    ApiCredential replacement = zone;
+    replacement.material.assign("material-zone-two"_ctv);
+    suite.expect(app.submit(zone).success && app.submit(replacement).success && app.registered("zone@previous"_ctv) == nullptr,
+                 "api_credential_that_reaches_no_container_keeps_no_previous_generation");
+    app.brain.apiCredentialSetsByApp.find(Fixture::applicationID)->second.credentials[0].expiresAtMs = app.startMs + 30 * dayMs;
+    for (ApiCredential& value : app.brain.apiCredentialSetsByApp.find(Fixture::applicationID)->second.credentials)
+      if (value.name.equal("token"_ctv)) value.expiresAtMs = app.startMs - 1;
+    suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.registered("token@previous"_ctv) == nullptr,
+                 "api_credential_expired_generation_is_not_kept");
+  }
+  {
     // Copies that verify each other's signatures never wait.
     Fixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs, true);
     suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.bothHold("two") &&
@@ -51461,6 +51538,42 @@ static void testApiCredentialRefreshWindowOpens(TestSuite& suite)
   suite.expect(app.holds(0, "two") && app.brain.pushDueApiCredentialReplacements() == 0, "credential_failure_fallback_is_stable");
   app.acknowledge();
   suite.expect(app.brain.pushDueApiCredentialReplacements() == 0 && app.holds(0, "two"), "credential_failure_acknowledged_fallback_is_stable");
+
+  // The generation it fell back to expires: dropped, and the registered one
+  // is all that is left.
+  for (ApiCredential& value : app.brain.apiCredentialSetsByApp.find(ApiCredentialLifecycleFixture::applicationID)->second.credentials)
+    if (value.name.equal("token@previous"_ctv)) value.expiresAtMs = app.startMs - 1;
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 1 && app.holds(0, "three") && app.registered("token@previous"_ctv) == nullptr,
+               "credential_failure_expired_fallback_gives_way_to_the_registered_generation");
+  app.acknowledge();
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 0, "credential_failure_without_fallback_is_stable");
+}
+
+// An acknowledgement is optional, so an unacknowledged delivery is repeated a
+// few times, ever more slowly, and then counts as received.
+static void testApiCredentialUnacknowledgedDeliveryIsBounded(TestSuite& suite)
+{
+  ApiCredentialLifecycleFixture app(suite, 0);
+  suite.expect(app.rotate("two", 0) && app.bothHold("two"), "api_credential_unacknowledged_fixture_delivers");
+  (void)app.brain.noteContainerCredentialRefreshAck(app.copies[1].uuid);
+  bool spaced = true;
+  uint32_t repeats = 0;
+  int64_t waitMs = TestBrain::credentialDeltaAckTimeoutMs;
+  auto age = [&](int64_t ms) {
+    app.copies[0].pendingCredentialBundleSinceMs = Time::now<TimeResolution::ms>() - ms;
+    return app.brain.pushDueApiCredentialReplacements();
+  };
+  for (uint32_t round = 0; round < 12; ++round)
+  {
+    if (round < TestBrain::apiCredentialDeliveryMaxRepeats) spaced &= age(waitMs - 10'000) == 0;
+    repeats += age(waitMs + 1);
+    waitMs *= 2;
+  }
+  suite.expect(spaced && repeats == TestBrain::apiCredentialDeliveryMaxRepeats && app.holds(0, "two"),
+               "api_credential_unacknowledged_delivery_backs_off_and_ends");
+  suite.expect(app.rotate("three", 0) && app.holds(0, "three") && app.copies[0].credentialDeliveryRepeats == 0 &&
+                   age(TestBrain::credentialDeltaAckTimeoutMs + 1) == 1,
+               "api_credential_next_rotation_reaches_a_container_that_never_acknowledges");
 }
 
 static void testApiCredentialFailureReports(TestSuite& suite)
@@ -51558,6 +51671,63 @@ static void testApiCredentialFailureReports(TestSuite& suite)
     suite.expect(app.advanceNotices() == 0 && app.failingNotice(2) && app.failingNotice(2)->resolved, "credential_failure_replacement_resolves_the_notice");
   }
   {
+    // The administrator removes the generation a container fell back to.
+    Fixture app(suite, 0);
+    suite.expect(app.rotate("two", 0) && app.bothHold("two"), "credential_failure_removal_fixture_rotates");
+    app.acknowledge();
+    app.report(0, 2);
+    app.acknowledge();
+    suite.expect(app.holds(0, "one") && app.remove("token@previous"_ctv).success && app.holds(0, "two") && app.holds(1, "two"),
+                 "credential_failure_removed_fallback_gives_way_to_the_registered_generation");
+  }
+  {
+    // More failing credentials than the old bound of 16: no report makes room
+    // for another's, repeating them sends nothing, and pushes are limited.
+    Fixture app(suite, 0);
+    ApiCredentialSetUpsertRequest first = {};
+    ApiCredentialSetUpsertRequest second = {};
+    auto name = [](uint32_t index) {
+      String value = {};
+      value.snprintf<"key-{itoa}"_ctv>(index);
+      return value;
+    };
+    for (uint32_t index = 0; index < 20; ++index)
+    {
+      app.deployment.plan.apiCredentialPolicy.requiredCredentialNames.push_back(name(index));
+      ApiCredential value = Fixture::credential("key-one", 0);
+      value.name = name(index);
+      value.generation = 1;
+      first.upsertCredentials.push_back(value);
+      value.material.assign("material-key-two"_ctv);
+      value.generation = 2;
+      second.upsertCredentials.push_back(value);
+    }
+    suite.expect(app.submit(first).success && app.submit(second).success, "credential_failure_many_fixture_rotates");
+    app.acknowledge();
+    auto pushes = [&] {
+      uint32_t count = 0;
+      forEachMessageInBuffer(app.machine.neuron.wBuffer, [&](Message *frame) {
+        count += NeuronTopic(frame->topic) == NeuronTopic::refreshContainerCredentials ? 1 : 0;
+      });
+      return count;
+    };
+    for (uint32_t index = 0; index < 20; ++index) app.report(0, 2, "HTTP 401"_ctv, name(index));
+    suite.expect(app.copies[0].credentialFailures.size() == 20 && pushes() == TestBrain::credentialFailureMaxPushesPerMinute,
+                 "credential_failure_reports_cause_a_limited_number_of_pushes");
+    app.copies[0].credentialFailurePushesSinceMs = 0;
+    for (uint32_t index = 0; index < 20; ++index) app.report(0, 1, "HTTP 401"_ctv, name(index));
+    app.acknowledge();
+    app.copies[0].credentialFailurePushesSinceMs = 0;
+    for (uint32_t round = 0; round < 3; ++round)
+      for (uint32_t index = 0; index < 20; ++index)
+      {
+        app.report(0, 2, "HTTP 401"_ctv, name(index));
+        app.report(0, 1, "HTTP 401"_ctv, name(index));
+      }
+    suite.expect(app.copies[0].credentialFailures.size() == 40 && app.machine.neuron.wBuffer.empty(),
+                 "credential_failure_repeated_reports_never_push_again");
+  }
+  {
     // Reasons are printable and never the material.
     Fixture app(suite, 0);
     app.report(0, 1, "bad\n\"x\""_ctv);
@@ -51565,6 +51735,26 @@ static void testApiCredentialFailureReports(TestSuite& suite)
     suite.expect(app.copies[0].credentialFailures.size() == 1 && app.copies[0].credentialFailures[0].reason.equal("bad??x?"_ctv) &&
                      app.copies[1].credentialFailures.size() == 1 && textContains(app.copies[1].credentialFailures[0].reason, "material-one") == false,
                  "credential_failure_reason_is_sanitized");
+    // A part of a secret is enough, whatever surrounds it, and TLS keys count.
+    CredentialBundle bundle = {};
+    ApiCredential api = {};
+    api.material.assign("long-\"quoted\"-secret-material-value"_ctv);
+    bundle.apiCredentials.push_back(api);
+    TlsIdentity identity = {};
+    identity.keyPem.assign("-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIJ\n"_ctv);
+    bundle.tlsIdentities.push_back(identity);
+    TlsResumptionSnapshot snapshot = {};
+    TlsResumptionKeyEpoch epoch = {};
+    for (uint32_t index = 0; index < sizeof(epoch.masterSecret); ++index) epoch.masterSecret[index] = uint8_t(index + 1);
+    snapshot.keyRing.push_back(epoch);
+    bundle.tlsResumptionSnapshots.push_back(snapshot);
+    String resumption = {};
+    resumption.append(epoch.masterSecret + 4, 16);
+    suite.expect(TestBrain::reasonQuotesCredentialBundle("got \"quoted\"-secret"_ctv, bundle) &&
+                     TestBrain::reasonQuotesCredentialBundle("bad key MC4CAQAwBQYDK2"_ctv, bundle) &&
+                     TestBrain::reasonQuotesCredentialBundle(resumption, bundle) &&
+                     TestBrain::reasonQuotesCredentialBundle("HTTP 401 Unauthorized"_ctv, bundle) == false,
+                 "credential_failure_reason_withholds_part_of_any_secret");
     // New material under the same explicit generation starts clean.
     suite.expect(app.advanceNotices() == 1, "credential_failure_without_deadline_notifies");
     ApiCredential reused = Fixture::credential("again", 0);
@@ -58342,6 +58532,7 @@ int main(void)
     testApiCredentialRotationKeepsPreviousGeneration(suite);
     testApiCredentialReplacementWaitsForRefreshWindow(suite);
     testApiCredentialRefreshWindowOpens(suite);
+  testApiCredentialUnacknowledgedDeliveryIsBounded(suite);
     testApiCredentialFailureReports(suite);
     testIssuedCredentialFailureForcesOneRenewal(suite);
     if (createdRing)
@@ -58448,6 +58639,7 @@ int main(void)
   testApiCredentialExpiryNotificationLifecycle(suite);
   testApiCredentialReplacementWaitsForRefreshWindow(suite);
   testApiCredentialRefreshWindowOpens(suite);
+  testApiCredentialUnacknowledgedDeliveryIsBounded(suite);
   testApiCredentialFailureReports(suite);
   testIssuedCredentialFailureForcesOneRenewal(suite);
   testTlsResumptionRotationAckCoverage(suite);
