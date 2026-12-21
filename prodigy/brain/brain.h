@@ -8602,8 +8602,15 @@ public:
         waiting = true;
       else due.push_back(operation.operationID);
     }
+    if (!pendingProvisioningAcknowledgements.empty() && bundleUpdateOwnsMachineSet()) waiting = true;
     if (waiting) armAddMachinesRetry();
-    for (uint64_t operationID : due) resumePendingAddMachinesOperationAsync(operationID);
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    for (uint64_t operationID : due)
+    {
+      resumePendingAddMachinesOperationAsync(operationID);
+      if (lifetime.expired()) return;
+    }
+    if (!bundleUpdateOwnsMachineSet()) flushProvisioningAcknowledgements();
   }
 
   static bool pendingAddMachinesOperationOnlyPurchases(const ProdigyPendingAddMachinesOperation& operation)
@@ -9480,6 +9487,14 @@ public:
     if (findPendingAddMachinesOperation(operationID) == nullptr)
     {
       if (completion) completion(true);
+      co_return;
+    }
+    // A bundle update owns the machine set until it finishes. The retry timer
+    // resumes the operation then, with its purchase admission still in place.
+    if (bundleUpdateOwnsMachineSet())
+    {
+      armAddMachinesRetry();
+      if (completion) completion(false);
       co_return;
     }
 

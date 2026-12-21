@@ -377,4 +377,46 @@ static void testAddMachinesRetryAndAbandon(TestSuite& suite)
                      !brain.findPendingAddMachinesOperation(24),
                  "addmachines_abandon_ends_the_stopped_operation");
   }
+  {
+    // A promoted master inherits both the rollout and the operation.
+    ResumableAddMachinesBrain brain = {};
+    seed(brain, 26);
+    brain.updateSelfState = Brain::UpdateSelfState::waitingForFollowerReboots;
+    brain.resumePendingAddMachinesOperations();
+    const auto *waiting = brain.findPendingAddMachinesOperation(26);
+    suite.expect(waiting && waiting->resumeAttempts == 0 && waiting->lastFailure.empty() &&
+                     brain.bootstrappedMachines.empty() && brain.activeAddMachinesOperations.empty() &&
+                     brain.addMachinesRetryArmed == 1,
+                 "addmachines_promotion_waits_for_an_inherited_bundle_update");
+    brain.updateSelfState = Brain::UpdateSelfState::idle;
+    brain.retryPendingAddMachinesOperations();
+    suite.expect(brain.bootstrappedMachines.size() == 1 &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
+                 "addmachines_promotion_resumes_after_the_bundle_update");
+  }
+  {
+    // An inherited purchase is not even judged until the update finishes.
+    ProvisioningTicketFixture fixture(62'032);
+    auto& brain = fixture.brain;
+    brain.advanceMasterAuthorityEpoch();
+    auto operation = makeAsyncRecoveryOperation(27);
+    operation.request.clusterUUID = brain.brainConfig.clusterUUID;
+    operation.machinesToBootstrap.clear();
+    auto& state = brain.masterAuthorityRuntimeState;
+    state.pendingAddMachinesOperations.push_back(operation);
+    auto& intent = state.pendingAddMachinesProvisioningIntents.emplace_back();
+    intent.operationID = 27;
+    intent.instructions.emplace_back().count = 1;
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.updateSelfState = Brain::UpdateSelfState::waitingForFollowerReboots;
+    brain.resumePendingAddMachinesOperations();
+    suite.expect(brain.findPendingAddMachinesOperation(27)->lastFailure.empty() &&
+                     brain.pendingProvisioningAcknowledgements.contains(27) && brain.addMachinesRetryArmed,
+                 "addmachines_purchase_waits_for_an_inherited_bundle_update");
+    brain.updateSelfState = Brain::UpdateSelfState::idle;
+    brain.retryPendingAddMachinesOperations();
+    suite.expect(!brain.findPendingAddMachinesOperation(27)->lastFailure.empty() && !fixture.provider.spinCalls &&
+                     !brain.pendingProvisioningAcknowledgements.contains(27),
+                 "addmachines_purchase_is_judged_after_the_bundle_update");
+  }
 }
