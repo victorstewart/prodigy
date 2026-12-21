@@ -40,19 +40,30 @@ private:
     String cloudID;
   };
 
+  // A destroy waits minutes for the provider to confirm the machine is gone,
+  // so reboots of other machines run in their own lane.
+  class Lane
+  {
+  public:
+
+    CoroutineStack coroutine;
+    Vector<Request> requests;
+    uint32_t nextRequest = 0;
+    bool active = false;
+  };
+
   BrainIaaS *provider = nullptr;
   Completion completion;
-  CoroutineStack coroutine;
-  Vector<Request> requests;
-  uint32_t nextRequest = 0;
-  bool active = false;
+  Lane reboots;
+  Lane destroys;
 
-  void run(void)
+  void run(Lane& lane)
   {
-    active = true;
-    while (nextRequest < requests.size())
+    CoroutineStack& coroutine = lane.coroutine;
+    lane.active = true;
+    while (lane.nextRequest < lane.requests.size())
     {
-      Request request = std::move(requests[nextRequest++]);
+      Request request = std::move(lane.requests[lane.nextRequest++]);
       String failure;
       if (request.action == Action::hardReboot)
       {
@@ -82,10 +93,10 @@ private:
                             failure);
       }
     }
-    requests.clear();
-    nextRequest = 0;
-    provider = nullptr;
-    active = false;
+    lane.requests.clear();
+    lane.nextRequest = 0;
+    lane.active = false;
+    if (hasActiveOperation() == false) provider = nullptr;
   }
 
 public:
@@ -106,27 +117,28 @@ public:
                uint128_t uuid,
                const String& cloudID)
   {
-    if (cloudID.empty() || requests.size() - nextRequest >= maximumQueuedOperations ||
+    if (cloudID.empty() || queuedOperations() >= maximumQueuedOperations ||
         (provider != nullptr && provider != &requestedProvider))
     {
       return false;
     }
-    requests.push_back({action, uuid, cloudID});
-    if (active == false)
+    Lane& lane = action == Action::hardReboot ? reboots : destroys;
+    lane.requests.push_back({action, uuid, cloudID});
+    if (lane.active == false)
     {
       provider = &requestedProvider;
-      run();
+      run(lane);
     }
     return true;
   }
 
   bool hasActiveOperation(void) const
   {
-    return active;
+    return reboots.active || destroys.active;
   }
 
   uint32_t queuedOperations(void) const
   {
-    return uint32_t(requests.size() - nextRequest);
+    return uint32_t(reboots.requests.size() - reboots.nextRequest + destroys.requests.size() - destroys.nextRequest);
   }
 };
