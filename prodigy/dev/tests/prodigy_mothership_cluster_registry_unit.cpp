@@ -2209,6 +2209,15 @@ int main(void)
     suite.expect(createRemoteBGP == false, "create_remote_bgp_rejected");
     suite.expect(failure.equals("remote cluster provider does not support bgp"_ctv), "create_remote_bgp_reason");
 
+    // The stored peer record has no scope, so accepting this one would turn it
+    // into an upstream peer on the next load.
+    MothershipProdigyCluster internalPeerBGP = localAdopted;
+    internalPeerBGP.name = "internal-peer-bgp"_ctv;
+    internalPeerBGP.bgp.config.peers[1].scope = NeuronBGPPeerScope::internalMachine;
+    suite.expect(!registry.createCluster(internalPeerBGP, nullptr, &failure) &&
+                     failure.equals("bgp.peers scope internalMachine cannot be stored"_ctv),
+                 "create_rejects_bgp_peer_scope_the_record_cannot_carry");
+
     bool createInvalidACMENoDNS = registry.createCluster(invalidACMENoDNS, nullptr, &failure);
     suite.expect(createInvalidACMENoDNS == false, "create_invalid_acme_no_dns_rejected");
     suite.expect(failure.equals("cluster ACME requires cluster DNS"_ctv), "create_invalid_acme_no_dns_reason");

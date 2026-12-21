@@ -2066,8 +2066,6 @@ private:
       return false;
     }
 
-    IPAddress internalSource4 = {};
-    IPAddress internalSource6 = {};
     for (const NeuronBGPPeerConfig& peer : config.peers)
     {
       if (!neuronBGPPeerScopeValid(peer.scope))
@@ -2115,21 +2113,15 @@ private:
         return false;
       }
 
+      // The stored and transmitted peer record has no scope field, so this
+      // peer would come back as an upstream one and be offered public prefixes.
       if (peer.scope == NeuronBGPPeerScope::internalMachine)
       {
-        IPAddress& internalSource = peer.sourceAddress.is6 ? internalSource6 : internalSource4;
-        if (internalSource.isNull())
+        if (failure)
         {
-          internalSource = peer.sourceAddress;
+          failure->assign("bgp.peers scope internalMachine cannot be stored");
         }
-        else if (internalSource.equals(peer.sourceAddress) == false)
-        {
-          if (failure)
-          {
-            failure->assign("internal bgp peers require one source address per family");
-          }
-          return false;
-        }
+        return false;
       }
     }
 
