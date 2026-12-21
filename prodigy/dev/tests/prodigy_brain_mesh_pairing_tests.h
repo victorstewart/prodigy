@@ -574,16 +574,18 @@ static void testRepeatedMeshInventories(TestSuite& suite)
                    controls[0].secret == secret && controls[1].activate && controls[1].port == newPort &&
                    controls[1].secret == secret,
                "mesh_late_port_report_replaces_only_the_old_endpoint");
-  // A former master can receive replicated runtime state before being
-  // promoted again. Restoring its capacity must account for the old charge.
+  // A master that steps down keeps the pairings its processes hold. It can
+  // then receive replicated runtime state, which resets capacity: the reset
+  // counts the pairings still held, so a later promotion returns each once.
   cluster.machine.neuron.fslot = -1;
   cluster.brain.forfeitMasterStatus();
-  suite.expect(advertiser.remainingSubscriberCapacity == 4 &&
-                   advertiser.advertisingTo.countEntriesFor(meshPairingTestService) == 0 &&
-                   subscriber.subscribedTo.countEntriesFor(meshPairingTestService) == 0 &&
-                   mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == 0,
-               "mesh_step_down_releases_the_old_term_before_replication");
+  suite.expect(advertiser.remainingSubscriberCapacity == 3 &&
+                   mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == secret,
+               "mesh_step_down_keeps_the_pairings_processes_hold");
   cluster.brain.applyReplicatedContainerRuntimeState(cluster.replicated(advertiser));
+  suite.expect(advertiser.remainingSubscriberCapacity == 3,
+               "mesh_replicated_state_after_step_down_counts_held_pairings");
+  mesh->discardPairings();
   mesh->discardPairings();
   suite.expect(advertiser.remainingSubscriberCapacity == 4,
                "mesh_repeat_inventory_discard_returns_capacity_once");
@@ -705,6 +707,186 @@ static void testPromotionInventoryBarrier(TestSuite& suite)
   }
 }
 
+// A master can lose authority and win it back with no other master in between.
+// Its plans became deployments at its first promotion, so no plan is left to
+// start an inventory recovery: the pairings its processes hold must survive.
+// Without them every inventory looked stale, and each live pairing was
+// withdrawn and made again under a new secret.
+enum class MeshReelection { nonDurableSingleBrain, quorumLoss, recoveryBeforeUnification, recoveryAfterUnification };
+
+static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelection cause)
+{
+  const bool recovering = cause == MeshReelection::recoveryBeforeUnification ||
+      cause == MeshReelection::recoveryAfterUnification;
+  ScopedRing scopedRing = {};
+  TestNeuron self = {};
+  self.uuid = 0x100;
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &self;
+  char socketPath[108] = {};
+  std::snprintf(socketPath, sizeof(socketPath), "/tmp/prodigy-mesh-reelection-%d.sock", int(getpid()));
+  const char *oldSocketPath = std::getenv("PRODIGY_MOTHERSHIP_SOCKET");
+  const bool hadSocketPath = oldSocketPath != nullptr;
+  std::string savedSocketPath = oldSocketPath ? oldSocketPath : "";
+  ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath, 1);
+  {
+    MeshPairingTestCluster cluster(true);
+    TestBrain& brain = cluster.brain;
+    Mesh& mesh = *brain.mesh;
+    Machine& machine = cluster.machine;
+    brain.noMasterYet = false;
+    brain.hasCompletedInitialMasterElection = true;
+    brain.brainConfig.clusterUUID = 0x62470;
+    brain.boottimens = 10;
+    // Drive the inventory finalizer directly, without scheduling.
+    brain.ignited = !recovering;
+    brain.persistedMachineInventoryEnumerated = true;
+    machine.neuron.ioGeneration = 1;
+    machine.pairingOverlayStreamGeneration = 1;
+
+    ContainerView advertiser = {}, subscriber = {};
+    cluster.seed(advertiser, 0x62471, 71);
+    cluster.seed(subscriber, 0x62472, 72);
+    advertiser.subscriptions.clear();
+    subscriber.advertisements.clear();
+    for (ContainerView *member : {&advertiser, &subscriber})
+    {
+      cluster.deployment.containers.insert(member);
+      brain.containers.insert_or_assign(member->uuid, member);
+      machine.upsertContainerIndexEntry(member->deploymentID, member);
+    }
+    advertiser.remainingSubscriberCapacity = 4;
+    mesh.logAdvertisement(&advertiser, meshPairingTestService, recovering);
+    mesh.logSubscription(&subscriber, meshPairingTestService, SubscriptionNature::any, recovering);
+    const uint128_t secret = recovering ? uint128_t(0x62470001)
+                                        : mesh.pairingSecretFor(&advertiser, &subscriber, meshPairingTestService);
+    ContainerPlan offer = advertiser.generatePlan(cluster.deployment.plan);
+    ContainerPlan request = subscriber.generatePlan(cluster.deployment.plan);
+    offer.advertisementPairings.clear();
+    request.subscriptionPairings.clear();
+    offer.advertisementPairings.map[meshPairingTestService].push_back(
+        AdvertisementPairing(secret, subscriber.meshAddress, meshPairingTestService));
+    request.subscriptionPairings.map[meshPairingTestService].push_back(
+        SubscriptionPairing(secret, advertiser.meshAddress, meshPairingTestService, meshPairingTestPort));
+    auto durable = [&] {
+      brain.masterAuthorityRuntimeStateDurable = true;
+      brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    };
+    if (recovering)
+    {
+      brain.recoveringPersistedNeuronInventory = true;
+      cluster.upload(Vector<ContainerPlan> {offer, request});
+      if (cause == MeshReelection::recoveryAfterUnification)
+      {
+        // The recovery stays open after the mesh has been rebuilt.
+        durable();
+        advertiser.wormholeRuntimePendingMachines.insert(machine.fragment);
+        (void)brain.finalizePersistedNeuronInventoryRecovery();
+        advertiser.wormholeRuntimePendingMachines.clear();
+      }
+      suite.require(brain.recoveringPersistedNeuronInventory &&
+                        brain.recoveredNeuronPairingsUnified == (cause == MeshReelection::recoveryAfterUnification) &&
+                        advertiser.remainingSubscriberCapacity == 3,
+                    "mesh_reelection_fixture_interrupts_recovery");
+    }
+    else
+      suite.require(secret != 0 && brain.deploymentPlans.empty(), "mesh_reelection_fixture_serves_a_pairing");
+
+    // The forfeit closes the Neuron stream.
+    machine.neuron.fslot = -1;
+    machine.neuron.connected = false;
+    BrainView peers[2] = {};
+    if (cause == MeshReelection::quorumLoss)
+    {
+      brain.nBrains = 3;
+      for (uint32_t index = 0; index < 2; ++index)
+      {
+        peers[index].uuid = 0x200 + index;
+        peers[index].boottimens = 20 + index;
+        peers[index].version = ProdigyBinaryVersion;
+        peers[index].registrationFresh = true;
+        peers[index].connected = true;
+        peers[index].isFixedFile = true;
+        peers[index].fslot = 50 + index;
+        brain.brains.insert(&peers[index]);
+      }
+      for (BrainView& peer : peers) brain.brainMissing(&peer);
+    }
+    else if (cause == MeshReelection::nonDurableSingleBrain)
+    {
+      brain.masterAuthorityRuntimeStateDurable = false;
+      (void)brain.stepDownForNonDurableLegacyAuthority(1'000);
+      (void)brain.stepDownForNonDurableLegacyAuthority(1'000 + Brain::legacyAuthorityDurabilityLimitMs);
+    }
+    else
+      brain.forfeitMasterStatus();
+    suite.require(!brain.weAreMaster && brain.noMasterYet, "mesh_reelection_fixture_steps_down");
+    suite.expect(mesh.bootingPairingCount() == 0 &&
+                     advertiser.remainingSubscriberCapacity == (cause == MeshReelection::recoveryBeforeUnification ? 4 : 3),
+                 "mesh_step_down_releases_only_collected_halves");
+
+    // The stream returns with the election, before any inventory.
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 61;
+    machine.neuron.connected = true;
+    machine.neuron.ioGeneration = 2;
+    machine.pairingOverlayStreamGeneration = 2;
+    if (cause == MeshReelection::quorumLoss)
+    {
+      for (uint32_t index = 0; index < 2; ++index)
+      {
+        peers[index].quarantined = false;
+        peers[index].registrationFresh = true;
+        peers[index].connected = true;
+        peers[index].isFixedFile = true;
+        peers[index].fslot = 50 + index;
+      }
+      brain.deriveMasterBrain(false);
+    }
+    else if (cause == MeshReelection::nonDurableSingleBrain)
+    {
+      durable();
+      brain.driveNonDurableStepDownRecovery(200'000);
+    }
+    else
+      (void)brain.selfElectAsMasterForTest("mesh-reelection");
+    suite.require(brain.weAreMaster, "mesh_reelection_fixture_wins_authority_back");
+    suite.expect(brain.recoveringPersistedNeuronInventory == recovering &&
+                     (!recovering || (!brain.recoveredNeuronPairingsUnified && brain.persistedMachineInventoryUploaded.empty())),
+                 recovering ? "mesh_reelection_restarts_the_interrupted_inventory_collection"
+                            : "mesh_reelection_without_plans_needs_no_inventory_barrier");
+    machine.neuron.wBuffer.clear();
+    cluster.upload(Vector<ContainerPlan> {offer, request});
+    if (recovering)
+    {
+      durable();
+      (void)brain.finalizePersistedNeuronInventoryRecovery();
+      suite.expect(brain.recoveredNeuronPairingsUnified, "mesh_reelection_unifies_the_fresh_inventories");
+    }
+    bool rekeyed = false;
+    for (const auto& control : cluster.queuedPairings(NeuronTopic::advertisementPairing, advertiser.uuid))
+      rekeyed |= !control.activate || control.secret != secret;
+    for (const auto& control : cluster.queuedPairings(NeuronTopic::subscriptionPairing, subscriber.uuid))
+      rekeyed |= !control.activate || control.secret != secret;
+    suite.expect(!rekeyed && mesh.pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == secret &&
+                     advertiser.remainingSubscriberCapacity == 3 && mesh.bootingPairingCount() == 0 &&
+                     brain.containers.contains(advertiser.uuid) && brain.containers.contains(subscriber.uuid) &&
+                     cluster.deployment.containers.size() == 2,
+                 std::string("mesh_reelected_master_keeps_live_pairings_") + std::to_string(int(cause)));
+
+    machine.neuron.fslot = -1;
+    machine.neuron.connected = false;
+    brain.forfeitMasterStatus();
+    for (BrainView& peer : peers) brain.brains.erase(&peer);
+    cluster.forget(&advertiser, false);
+    cluster.forget(&subscriber, false);
+  }
+  thisNeuron = savedNeuron;
+  ::unlink(socketPath);
+  if (hadSocketPath) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", savedSocketPath.c_str(), 1);
+  else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
+}
+
 // A serving master can also restart its own inventory recovery. The pairings it
 // holds are charged already, so they go before the inventories restore them,
 // and the barrier waits for those inventories, not for earlier ones.
@@ -767,6 +949,9 @@ static void testRestartedInventoryRecoveryChargesPairingsOnce(TestSuite& suite)
 static void runMeshPairingAuthorityTests(TestSuite& suite)
 {
   testRestartedInventoryRecoveryChargesPairingsOnce(suite);
+  for (MeshReelection cause : {MeshReelection::nonDurableSingleBrain, MeshReelection::quorumLoss,
+                               MeshReelection::recoveryBeforeUnification, MeshReelection::recoveryAfterUnification})
+    testReelectedMasterKeepsLivePairings(suite, cause);
   testLatePairingInventories(suite, ContainerState::scheduled);
   testLatePairingInventories(suite, ContainerState::healthy);
   testPromotionInventoryBarrier(suite);

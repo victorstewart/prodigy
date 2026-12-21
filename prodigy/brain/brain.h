@@ -17529,7 +17529,7 @@ public:
                                                     container->effectiveStatefulMeshRoles(deployment->plan).seeding);
     container->advertisements = plan.advertisements;
     noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
-    container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
+    container->resetSubscriberCapacity(deployment->plan.minimumSubscriberCapacity);
 
     deployment->restoreShardGrowthSubscriptions(container, plan, plan.state, plan.runtimeReady);
 
@@ -34360,11 +34360,14 @@ public:
   void forfeitMasterStatus(void)
   {
     basics_log("forfeitMasterStatus weAreMaster=%d\n", int(weAreMaster));
+    // The mesh stays: the processes keep these pairings, and this Brain may be
+    // re-elected with no successor in between, when no plan is left to recover
+    // and only the mesh still knows their secrets. A promotion that recovers
+    // from inventories discards them then. Halves gathered so far are dropped
+    // now, with their charges: every Neuron reports again to the next master.
+    if (mesh != nullptr && collectingRecoveredPairingHalves()) mesh->discardPairings();
     advanceMasterAuthorityEpoch();
     weAreMaster = false;
-    // Release this term's charges before a replicated plan resets capacity.
-    // The processes retain their pairings for the next master's inventory.
-    if (mesh != nullptr) mesh->discardPairings();
     Vector<String> publicTlsJobKeys;
     publicTlsJobKeys.reserve(publicTlsCertbotJobs.size());
     for (const auto& [key, job] : publicTlsCertbotJobs)
@@ -34632,6 +34635,12 @@ public:
       restoredContainerInventoryReplayByMachine.clear();
       persistedInventoryConfirmedAbsentContainers.clear();
       recoveredNeuronPairingsUnified = false;
+    }
+    else if (recoveringPersistedNeuronInventory)
+    {
+      // This Brain lost authority inside its own recovery, after its plans
+      // became deployments. Every Neuron stream closed with it.
+      recollectPersistedNeuronInventory();
     }
 
     // Materialize every durable plan before reconstructing app chains.  The
@@ -61987,9 +61996,7 @@ public:
             ApplicationDeployment *deployment = deploymentIt->second;
             deployment->observeVerticalResize(container, observedCores, observedMemoryMB, observedStorageMB,
                                               Time::now<TimeResolution::ms>());
-            container->remainingSubscriberCapacity = deployment->plan.minimumSubscriberCapacity;
-            for (const auto& [service, subscribers] : container->advertisingTo)
-              container->remainingSubscriberCapacity -= int32_t(subscribers.size());
+            container->resetSubscriberCapacity(deployment->plan.minimumSubscriberCapacity);
             deployment->traceStatefulClientDeclaration("neuron-upload-apply", container);
 
             if (container->singleHolderStreamDemoted && !reseedPredecessor)
