@@ -3679,6 +3679,80 @@ static void serialize(S&& serializer, ApiCredential& credential)
   });
 }
 
+// Previous credential generations. When an upsert replaces a credential's
+// material and a deployment of that application lists the name in
+// apiCredentials.previousGenerationCredentialNames, the Brain keeps the
+// replaced credential under "<name>@previous", stamped with the Brain's
+// replacement time in metadata["prodigy.retiredAtMs"]. It delivers that
+// credential with the current one to every container of such a deployment,
+// launched before or after the rotation, until the previous credential's own
+// sunset or expiry. Only the Brain creates these names; an upsert may not.
+// The application decides how long, within that, the previous generation
+// still verifies, anchored on the retirement time.
+// Only one previous generation is kept: a second rotation discards a still
+// live one (the Brain logs an error), and what it signed stops verifying.
+constexpr inline auto ProdigyPreviousApiCredentialSuffix = "@previous"_ctv;
+constexpr inline auto ProdigyApiCredentialRetiredAtMsKey = "prodigy.retiredAtMs"_ctv;
+
+static inline String prodigyPreviousApiCredentialName(const String& name)
+{
+  String previous = {};
+  previous.reserve(name.size() + ProdigyPreviousApiCredentialSuffix.size());
+  previous.append(name.data(), name.size());
+  previous.append(ProdigyPreviousApiCredentialSuffix.data(), ProdigyPreviousApiCredentialSuffix.size());
+  return previous;
+}
+
+static inline bool prodigyApiCredentialNameIsPreviousGeneration(const uint8_t *name, uint64_t size)
+{
+  const uint64_t suffixSize = ProdigyPreviousApiCredentialSuffix.size();
+  return size >= suffixSize &&
+         memcmp(name + size - suffixSize, ProdigyPreviousApiCredentialSuffix.data(), suffixSize) == 0;
+}
+
+static inline bool prodigyApiCredentialNameIsPreviousGeneration(const String& name)
+{
+  return prodigyApiCredentialNameIsPreviousGeneration(name.data(), name.size());
+}
+
+// True when `candidate` names the previous generation of `current`.
+static inline bool prodigyApiCredentialIsPreviousGenerationOf(const String& candidate, const uint8_t *current, uint64_t currentSize)
+{
+  const uint64_t suffixSize = ProdigyPreviousApiCredentialSuffix.size();
+  return candidate.size() == currentSize + suffixSize &&
+         (currentSize == 0 || memcmp(candidate.data(), current, currentSize) == 0) &&
+         prodigyApiCredentialNameIsPreviousGeneration(candidate);
+}
+
+// The Brain's retirement stamp on a previous generation, or 0 when it is
+// absent or not a positive decimal millisecond count.
+static inline int64_t prodigyApiCredentialRetiredAtMs(const ApiCredential& credential)
+{
+  for (const auto& [key, value] : credential.metadata)
+  {
+    if (key.equal(ProdigyApiCredentialRetiredAtMsKey) == false)
+    {
+      continue;
+    }
+    if (value.size() == 0 || value.size() > 18)
+    {
+      return 0;
+    }
+    int64_t parsed = 0;
+    for (uint64_t index = 0; index < value.size(); ++index)
+    {
+      const uint8_t digit = value.data()[index];
+      if (digit < '0' || digit > '9')
+      {
+        return 0;
+      }
+      parsed = parsed * 10 + int64_t(digit - '0');
+    }
+    return parsed;
+  }
+  return 0;
+}
+
 class BrainConfig {
 public:
 
@@ -10203,6 +10277,28 @@ static void serialize(S&& serializer, DeploymentApiCredentialPolicy& policy)
     serializer.text1b(name, UINT32_MAX);
   });
   serializer.value1b(policy.refreshPushEnabled);
+}
+
+// A plan's apiCredentials.previousGenerationCredentialNames is carried as one
+// "<name>@previous" entry in requiredCredentialNames per listed name, so the
+// plan's serialized layout is unchanged and Brains of either version read the
+// same bytes. Such an entry is an opt-in, never a requirement: its absence
+// never blocks a launch. A Brain without this support refuses the plan
+// instead, as an unavailable required credential.
+static inline bool prodigyApiCredentialPolicyKeepsPreviousGeneration(const DeploymentApiCredentialPolicy& policy, const String& name)
+{
+  if (prodigyApiCredentialNameIsPreviousGeneration(name))
+  {
+    return false;
+  }
+  bool required = false;
+  bool keepsPrevious = false;
+  for (const String& entry : policy.requiredCredentialNames)
+  {
+    required = required || entry.equals(name);
+    keepsPrevious = keepsPrevious || prodigyApiCredentialIsPreviousGenerationOf(entry, name.data(), name.size());
+  }
+  return required && keepsPrevious;
 }
 
 class ClientTlsMintRequest {

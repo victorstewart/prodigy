@@ -50812,6 +50812,284 @@ static void testApiCredentialUpsertPreservesMaterializedRequirements(TestSuite& 
   brain.deployments.erase(plan.config.deploymentID());
 }
 
+// A rotation of a credential the plan lists in
+// previousGenerationCredentialNames keeps the replaced one as
+// "<name>@previous", stamped with the Brain's retirement time, and delivers it
+// with the current one: in the delta to running containers and in the bundle
+// of a container launched after the rotation.
+static void testApiCredentialRotationKeepsPreviousGeneration(TestSuite& suite)
+{
+  StreamingTestBrain brain = {};
+  Mothership mothership = {};
+  brain.mothership = &mothership;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  mothership.isFixedFile = true;
+  mothership.fslot = 1;
+  (void)brain.activateMothershipConnection(&mothership);
+
+  DeploymentPlan plan = {};
+  seedDeployRequestPlan(plan, 6);
+  plan.apiCredentialPolicy.requiredCredentialNames.push_back("cookie"_ctv);
+  plan.apiCredentialPolicy.requiredCredentialNames.push_back("cookie@previous"_ctv);
+  plan.apiCredentialPolicy.refreshPushEnabled = true;
+  ApplicationDeployment deployment = {};
+  deployment.plan = plan;
+  deployment.state = DeploymentState::deploying;
+  Machine machine = {};
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 4;
+  ContainerView container = {};
+  container.uuid = uint128_t(0xC0ED'0002);
+  container.deploymentID = plan.config.deploymentID();
+  container.applicationID = plan.config.applicationID;
+  container.machine = &machine;
+  container.state = ContainerState::healthy;
+  deployment.containers.insert(&container);
+  brain.deployments.insert_or_assign(plan.config.deploymentID(), &deployment);
+
+  ApiCredential original = {};
+  original.name.assign("cookie"_ctv);
+  original.provider.assign("nametag"_ctv);
+  original.material.assign("original-material"_ctv);
+  original.generation = 3;
+  ApplicationApiCredentialSet originalSet = {};
+  originalSet.applicationID = plan.config.applicationID;
+  originalSet.setGeneration = 3;
+  originalSet.credentials.push_back(original);
+  brain.apiCredentialSetsByApp.insert_or_assign(plan.config.applicationID, originalSet);
+
+  auto submit = [&](const ApiCredentialSetUpsertRequest& request) {
+    String serializedRequest = {};
+    ApiCredentialSetUpsertRequest copy = request;
+    BitseryEngine::serialize(serializedRequest, copy);
+    String requestBuffer = {};
+    Message *message = buildMothershipMessage(requestBuffer, MothershipTopic::upsertApiCredentialSet, serializedRequest);
+    brain.mothershipHandler(&mothership, message);
+
+    ApiCredentialSetUpsertResponse response = {};
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *frame) {
+      if (MothershipTopic(frame->topic) != MothershipTopic::upsertApiCredentialSet)
+      {
+        return;
+      }
+      String serializedResponse = {};
+      uint8_t *args = frame->args;
+      Message::extractToStringView(args, serializedResponse);
+      (void)BitseryEngine::deserializeSafe(serializedResponse, response);
+    });
+    mothership.wBuffer.clear();
+    return response;
+  };
+  auto rotate = [&](const char *material) {
+    ApiCredentialSetUpsertRequest request = {};
+    request.applicationID = plan.config.applicationID;
+    ApiCredential candidate = original;
+    candidate.material.assign(material);
+    candidate.generation = 0;
+    request.upsertCredentials.push_back(candidate);
+    machine.neuron.wBuffer.clear();
+    return submit(request);
+  };
+  auto stored = [&](const String& name) -> const ApiCredential * {
+    auto it = brain.apiCredentialSetsByApp.find(plan.config.applicationID);
+    return it == brain.apiCredentialSetsByApp.end() ? nullptr : brain.findApiCredential(it->second, name);
+  };
+  const String previousName = prodigyPreviousApiCredentialName("cookie"_ctv);
+  suite.expect(previousName.equal("cookie@previous"_ctv) &&
+                   prodigyApiCredentialIsPreviousGenerationOf(previousName, reinterpret_cast<const uint8_t *>("cookie"), 6) &&
+                   prodigyApiCredentialIsPreviousGenerationOf(previousName, reinterpret_cast<const uint8_t *>("cooki"), 5) == false,
+               "api_credential_previous_generation_name");
+
+  const int64_t beforeMs = Time::now<TimeResolution::ms>();
+  ApiCredentialSetUpsertResponse response = rotate("second-material");
+  const int64_t afterMs = Time::now<TimeResolution::ms>();
+  const ApiCredential *previous = stored(previousName);
+  suite.expect(response.success && stored("cookie"_ctv) != nullptr &&
+                   stored("cookie"_ctv)->material.equal("second-material"_ctv) && previous != nullptr &&
+                   previous->material.equal("original-material"_ctv) &&
+                   prodigyApiCredentialRetiredAtMs(*previous) >= beforeMs &&
+                   prodigyApiCredentialRetiredAtMs(*previous) <= afterMs,
+               "api_credential_rotation_keeps_stamped_previous_generation");
+
+  uint128_t deltaContainer = 0;
+  CredentialDelta delta = {};
+  bool pushedPair = extractQueuedCredentialDelta(machine, deltaContainer, delta) && deltaContainer == container.uuid &&
+                    delta.updatedApi.size() == 2;
+  bool sawCurrent = false;
+  bool sawPrevious = false;
+  for (const ApiCredential& credential : delta.updatedApi)
+  {
+    sawCurrent = sawCurrent || (credential.name.equal("cookie"_ctv) && credential.material.equal("second-material"_ctv));
+    sawPrevious = sawPrevious || (previous && credential.name.equals(previousName) && credential.material.equal("original-material"_ctv) &&
+                                  prodigyApiCredentialRetiredAtMs(credential) == prodigyApiCredentialRetiredAtMs(*previous));
+  }
+  suite.expect(pushedPair && sawCurrent && sawPrevious, "api_credential_rotation_pushes_current_and_previous_to_live_container");
+
+  Vector<ApiCredential> launched = {};
+  String failure = {};
+  suite.expect(brain.appendRequiredApiCredentials(deployment.plan, &launched, &failure) && launched.size() == 2 &&
+                   launched[0].name.equal("cookie"_ctv) && launched[0].material.equal("second-material"_ctv) &&
+                   launched[1].name.equals(previousName) && launched[1].material.equal("original-material"_ctv),
+               "api_credential_container_launched_after_rotation_receives_previous_generation");
+
+  const int64_t firstRetiredAtMs = previous ? prodigyApiCredentialRetiredAtMs(*previous) : 0;
+  ApiCredentialSetUpsertRequest repeated = {};
+  repeated.applicationID = plan.config.applicationID;
+  repeated.upsertCredentials.push_back(original);
+  repeated.upsertCredentials.push_back(original);
+  repeated.upsertCredentials[1].material.assign("intermediate-material"_ctv);
+  response = submit(repeated);
+  previous = stored(previousName);
+  suite.expect(response.success == false && response.updatedNames.empty() &&
+                   stored("cookie"_ctv) && stored("cookie"_ctv)->material.equal("second-material"_ctv) &&
+                   previous && previous->material.equal("original-material"_ctv) &&
+                   prodigyApiCredentialRetiredAtMs(*previous) == firstRetiredAtMs,
+               "api_credential_duplicate_upsert_preserves_committed_pair");
+
+  response = rotate("second-material");
+  previous = stored(previousName);
+  suite.expect(response.success && previous != nullptr && previous->material.equal("original-material"_ctv) &&
+                   prodigyApiCredentialRetiredAtMs(*previous) == firstRetiredAtMs,
+               "api_credential_same_material_upsert_keeps_previous_generation");
+
+  ApiCredentialSetUpsertRequest forged = {};
+  forged.applicationID = plan.config.applicationID;
+  ApiCredential forgedCredential = original;
+  forgedCredential.name = previousName;
+  forgedCredential.material.assign("forged-material"_ctv);
+  forged.upsertCredentials.push_back(forgedCredential);
+  response = submit(forged);
+  previous = stored(previousName);
+  suite.expect(response.success == false && previous != nullptr && previous->material.equal("original-material"_ctv),
+               "api_credential_upsert_refuses_previous_generation_name");
+
+  response = rotate("third-material");
+  previous = stored(previousName);
+  suite.expect(response.success && previous != nullptr && previous->material.equal("second-material"_ctv),
+               "api_credential_second_rotation_replaces_previous_generation");
+
+  auto setIt = brain.apiCredentialSetsByApp.find(plan.config.applicationID);
+  for (ApiCredential& credential : setIt->second.credentials)
+  {
+    if (credential.name.equals(previousName))
+    {
+      credential.sunsetAtMs = Time::now<TimeResolution::ms>() - 1;
+    }
+  }
+  launched.clear();
+  suite.expect(brain.appendRequiredApiCredentials(deployment.plan, &launched, &failure) && launched.size() == 1 &&
+                   launched[0].name.equal("cookie"_ctv),
+               "api_credential_previous_generation_not_delivered_after_its_sunset");
+
+  for (ApiCredential& credential : setIt->second.credentials)
+  {
+    if (credential.name.equals(previousName))
+    {
+      credential.sunsetAtMs = 0;
+      credential.expiresAtMs = Time::now<TimeResolution::ms>();
+    }
+  }
+  launched.clear();
+  suite.expect(brain.appendRequiredApiCredentials(deployment.plan, &launched, &failure) && launched.size() == 1 &&
+                   launched[0].name.equal("cookie"_ctv),
+               "api_credential_previous_generation_not_delivered_at_expiry");
+
+  response = rotate("fourth-material");
+  ApiCredentialSetUpsertRequest revoke = {};
+  revoke.applicationID = plan.config.applicationID;
+  revoke.removeCredentialNames.push_back(previousName);
+  machine.neuron.wBuffer.clear();
+  response = submit(revoke);
+  delta = {};
+  suite.expect(response.success && stored(previousName) == nullptr && stored("cookie"_ctv) != nullptr &&
+                   extractQueuedCredentialDelta(machine, deltaContainer, delta) && delta.updatedApi.empty() &&
+                   delta.removedApiNames.size() == 1 && delta.removedApiNames[0].equals(previousName),
+               "api_credential_removing_previous_generation_withdraws_it_from_live_container");
+
+  auto optOut = [&]() { deployment.plan.apiCredentialPolicy.requiredCredentialNames.pop_back(); };
+  auto optIn = [&]() { deployment.plan.apiCredentialPolicy.requiredCredentialNames.push_back("cookie@previous"_ctv); };
+  optOut();
+  response = rotate("fifth-material");
+  suite.expect(response.success && stored(previousName) == nullptr, "api_credential_rotation_without_opt_in_keeps_no_previous_generation");
+  optIn();
+  response = rotate("sixth-material");
+  optOut();
+  response = rotate("seventh-material");
+  suite.expect(response.success && stored(previousName) == nullptr, "api_credential_rotation_without_opt_in_drops_stale_previous_generation");
+  optIn();
+
+  // The previous generation survives a Brain restart: persisted, split from
+  // its secret material, loaded and merged back by a fresh Brain.
+  response = rotate("eighth-material");
+  const ApiCredential *kept = stored(previousName);
+  const int64_t keptRetiredAtMs = kept ? prodigyApiCredentialRetiredAtMs(*kept) : 0;
+  {
+    ProdigyPersistentBrainSnapshot snapshot = {};
+    brain.capturePersistentMasterAuthorityPackage(snapshot.masterAuthority);
+    ProdigyPersistentBrainSnapshot publicSnapshot = {};
+    ProdigyPersistentBrainSnapshotSecrets secrets = {};
+    String persistFailure = {};
+    String publicBytes = {};
+    String secretBytes = {};
+    const bool extracted = prodigyExtractPersistentBrainSnapshotSecrets(snapshot, publicSnapshot, secrets, &persistFailure);
+    BitseryEngine::serialize(publicBytes, publicSnapshot);
+    BitseryEngine::serialize(secretBytes, secrets);
+    ProdigyPersistentBrainSnapshot restored = {};
+    ProdigyPersistentBrainSnapshotSecrets restoredSecrets = {};
+    const bool loaded = extracted && BitseryEngine::deserializeSafe(publicBytes, restored) &&
+                        BitseryEngine::deserializeSafe(secretBytes, restoredSecrets) &&
+                        prodigyApplyPersistentBrainSnapshotSecrets(restored, restoredSecrets, &persistFailure);
+    TestBrain restarted = {};
+    const bool applied = loaded && restarted.applyPersistentMasterAuthorityPackage(restored.masterAuthority);
+    restarted.deployments.insert_or_assign(plan.config.deploymentID(), &deployment);
+    Vector<ApiCredential> afterRestart = {};
+    suite.expect(kept != nullptr && kept->material.equal("seventh-material"_ctv) && applied &&
+                     restarted.appendRequiredApiCredentials(deployment.plan, &afterRestart, &failure) &&
+                     afterRestart.size() == 2 && afterRestart[1].name.equals(previousName) &&
+                     afterRestart[1].material.equal("seventh-material"_ctv) &&
+                     prodigyApiCredentialRetiredAtMs(afterRestart[1]) == keptRetiredAtMs,
+                 "api_credential_previous_generation_survives_brain_restart");
+    restarted.deployments.erase(plan.config.deploymentID());
+  }
+
+  // ...and reaches a follower Brain through set replication.
+  {
+    TestBrain follower = {};
+    BrainView peer = {};
+    authorizeMasterPeerForTest(follower, peer, 62, uint128_t(0x6201), 6201);
+    follower.brains.insert(&peer);
+    String serialized = {};
+    ApplicationApiCredentialSet replicatedSet = brain.apiCredentialSetsByApp.find(plan.config.applicationID)->second;
+    BitseryEngine::serialize(serialized, replicatedSet);
+    String messageBuffer = {};
+    follower.brainHandler(&peer, buildBrainMessage(messageBuffer, BrainTopic::replicateApiCredentialSet, serialized));
+    follower.deployments.insert_or_assign(plan.config.deploymentID(), &deployment);
+    Vector<ApiCredential> onFollower = {};
+    suite.expect(follower.appendRequiredApiCredentials(deployment.plan, &onFollower, &failure) &&
+                     onFollower.size() == 2 && onFollower[1].name.equals(previousName) &&
+                     onFollower[1].material.equal("seventh-material"_ctv) &&
+                     prodigyApiCredentialRetiredAtMs(onFollower[1]) == keptRetiredAtMs,
+                 "api_credential_previous_generation_reaches_follower_brain_by_replication");
+    follower.deployments.erase(plan.config.deploymentID());
+    follower.brains.erase(&peer);
+  }
+
+  // A DNS credential's previous generation is held back like the credential.
+  {
+    DeploymentPlan dnsPlan = deployment.plan;
+    Wormhole wormhole = {};
+    wormhole.hasDNSConfig = true;
+    wormhole.dns.credentialName.assign("cookie"_ctv);
+    dnsPlan.wormholes.push_back(wormhole);
+    suite.expect(kept != nullptr && TestBrain::apiCredentialMayReachContainer(dnsPlan, *stored(previousName)) == false &&
+                     TestBrain::apiCredentialMayReachContainer(deployment.plan, *stored(previousName)),
+                 "api_credential_dns_credential_previous_generation_never_reaches_container");
+  }
+
+  brain.deployments.erase(plan.config.deploymentID());
+}
+
 static void testApiCredentialExpiryNotificationLifecycle(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -57485,6 +57763,7 @@ int main(void)
     testApiCredentialPolicyAvailability(suite);
     testSpinApplicationCredentialPolicyAdmission(suite);
     testApiCredentialUpsertPreservesMaterializedRequirements(suite);
+    testApiCredentialRotationKeepsPreviousGeneration(suite);
     if (createdRing)
     {
       Ring::shutdownForExec();

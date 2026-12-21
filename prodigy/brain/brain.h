@@ -11872,6 +11872,10 @@ public:
 
       for (const String& requiredName : policy.requiredCredentialNames)
       {
+        if (prodigyApiCredentialNameIsPreviousGeneration(requiredName))
+        {
+          continue; // A previous generation is meant to lapse; no notice.
+        }
         const ApiCredential *credential = findApiCredential(setIt->second, requiredName);
         if (credential == nullptr || apiCredentialMayReachContainer(deployment->plan, *credential) == false)
         {
@@ -18774,6 +18778,62 @@ public:
     return nullptr;
   }
 
+  // Whether a rotation of `name` keeps the replaced credential: some
+  // deployment of the application asks for its previous generation.
+  bool applicationKeepsPreviousApiCredentialGeneration(uint16_t applicationID, const String& name) const
+  {
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      (void)deploymentID;
+      if (deployment != nullptr && deployment->plan.config.applicationID == applicationID &&
+          deployment->plan.hasApiCredentialPolicy &&
+          prodigyApiCredentialPolicyKeepsPreviousGeneration(deployment->plan.apiCredentialPolicy, name))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // A previous generation is delivered until its own sunset or expiry; its
+  // activeFromMs belongs to the rotation it came from and is not checked.
+  static bool previousApiCredentialDeliverable(const DeploymentPlan& plan, const ApiCredential& credential, int64_t nowMs)
+  {
+    return credential.material.empty() == false &&
+           prodigyApiCredentialRetiredAtMs(credential) > 0 &&
+           (credential.expiresAtMs <= 0 || nowMs < credential.expiresAtMs) &&
+           (credential.sunsetAtMs <= 0 || nowMs < credential.sunsetAtMs) &&
+           apiCredentialMayReachContainer(plan, credential);
+  }
+
+  // Applies one upsert of `credential` to `merged`. Replacing the material of
+  // a credential whose previous generation is kept stores the replaced one
+  // under its previous name, stamped with the retirement time; any older
+  // previous generation is dropped either way, since it no longer precedes
+  // the current credential.
+  static void mergeUpsertedApiCredential(bytell_hash_map<String, ApiCredential>& merged, const ApiCredential& credential, bool keepPrevious, int64_t nowMs)
+  {
+    auto existing = merged.find(credential.name);
+    if (existing != merged.end() && existing->second.material.equals(credential.material) == false)
+    {
+      String previousName = prodigyPreviousApiCredentialName(credential.name);
+      if (keepPrevious && existing->second.material.empty() == false)
+      {
+        ApiCredential previous = existing->second;
+        previous.name = previousName;
+        String retiredAt = {};
+        retiredAt.snprintf<"{itoa}"_ctv>(uint64_t(nowMs > 0 ? nowMs : 1));
+        previous.metadata.insert_or_assign(String(ProdigyApiCredentialRetiredAtMsKey), std::move(retiredAt));
+        merged.insert_or_assign(previousName, std::move(previous));
+      }
+      else
+      {
+        merged.erase(previousName);
+      }
+    }
+    merged.insert_or_assign(credential.name, credential);
+  }
+
   const ApiCredential *findDNSCredential(uint16_t applicationID, const String& name) const
   {
     if (brainConfig.dnsCredential.name.size() > 0 && brainConfig.dnsCredential.name.equals(name))
@@ -18795,7 +18855,11 @@ public:
     }
     for (const Wormhole& wormhole : plan.wormholes)
     {
-      if (wormhole.hasDNSConfig && credential.name.equals(wormhole.dns.credentialName))
+      // A DNS credential's previous generation is held back like the
+      // credential itself.
+      if (wormhole.hasDNSConfig &&
+          (credential.name.equals(wormhole.dns.credentialName) ||
+           prodigyApiCredentialIsPreviousGenerationOf(credential.name, wormhole.dns.credentialName.data(), wormhole.dns.credentialName.size())))
       {
         return false;
       }
@@ -18884,6 +18948,10 @@ public:
         return false;
       }
       seenNames.push_back(requiredName);
+      if (prodigyApiCredentialNameIsPreviousGeneration(requiredName))
+      {
+        continue; // An opt-in, delivered with its credential below.
+      }
 
       const ApiCredential *credential = findApiCredential(*set, requiredName);
       if (credential == nullptr || credential->provider.empty() || credential->material.empty() ||
@@ -18902,6 +18970,30 @@ public:
       if (delivered)
       {
         delivered->push_back(*credential);
+        if (prodigyApiCredentialPolicyKeepsPreviousGeneration(policy, requiredName))
+        {
+          const ApiCredential *previous = findApiCredential(*set, prodigyPreviousApiCredentialName(requiredName));
+          if (previous != nullptr && previousApiCredentialDeliverable(deploymentPlan, *previous, nowMs))
+          {
+            delivered->push_back(*previous);
+          }
+        }
+      }
+    }
+    for (const String& requiredName : policy.requiredCredentialNames)
+    {
+      if (prodigyApiCredentialNameIsPreviousGeneration(requiredName))
+      {
+        String baseName(requiredName.data(), requiredName.size() - ProdigyPreviousApiCredentialSuffix.size(),
+                        Copy::yes, requiredName.size() - ProdigyPreviousApiCredentialSuffix.size());
+        if (prodigyApiCredentialPolicyKeepsPreviousGeneration(policy, baseName) == false)
+        {
+          if (failure)
+          {
+            failure->snprintf<"api credential policy keeps a previous generation of '{}', which is not required"_ctv>(baseName);
+          }
+          return false;
+        }
       }
     }
     return true;
@@ -20988,6 +21080,10 @@ public:
 
       for (const String& requiredName : policy.requiredCredentialNames)
       {
+        if (prodigyApiCredentialNameIsPreviousGeneration(requiredName))
+        {
+          continue; // Sent with its credential below.
+        }
         if (containsCredentialName(updatedNames, requiredName))
         {
           if (const ApiCredential *credential = findApiCredential(set, requiredName); credential != nullptr)
@@ -21006,6 +21102,27 @@ public:
         if (containsCredentialName(removedNames, requiredName) && containsCredentialName(delta.removedApiNames, requiredName) == false)
         {
           delta.removedApiNames.push_back(requiredName);
+        }
+
+        // Any change to a credential, or to its previous generation, sends
+        // the previous generation's state with it, so a copy holds the same
+        // pair as one launched now.
+        if (prodigyApiCredentialPolicyKeepsPreviousGeneration(policy, requiredName))
+        {
+          String previousName = prodigyPreviousApiCredentialName(requiredName);
+          if (containsCredentialName(updatedNames, requiredName) || containsCredentialName(removedNames, requiredName) ||
+              containsCredentialName(updatedNames, previousName) || containsCredentialName(removedNames, previousName))
+          {
+            const ApiCredential *previous = findApiCredential(set, previousName);
+            if (previous != nullptr && previousApiCredentialDeliverable(deployment->plan, *previous, Time::now<TimeResolution::ms>()))
+            {
+              delta.updatedApi.push_back(*previous);
+            }
+            else
+            {
+              delta.removedApiNames.push_back(previousName);
+            }
+          }
         }
       }
 
@@ -58068,29 +58185,36 @@ public:
               merged.insert_or_assign(existing.name, existing);
             }
 
-            bool invalidName = false;
-            for (ApiCredential credential : request.upsertCredentials)
+            // A request commits as one generation. Never retain a key from
+            // an intermediate update that no container received.
+            for (const ApiCredential& credential : request.upsertCredentials)
             {
-              if (credential.name.size() == 0)
+              if (credential.name.empty() || prodigyApiCredentialNameIsPreviousGeneration(credential.name) ||
+                  containsCredentialName(response.updatedNames, credential.name))
               {
-                invalidName = true;
+                response.failure.assign("credential names must be distinct, nonempty and not end in @previous"_ctv);
+                response.updatedNames.clear();
                 break;
               }
-              if (credential.generation == 0)
-              {
-                credential.generation = nextSetGeneration;
-              }
-
-              merged.insert_or_assign(credential.name, credential);
               response.updatedNames.push_back(credential.name);
             }
 
-            if (invalidName)
+            if (response.failure.empty())
             {
-              response.failure.assign("credential name must not be empty"_ctv);
-            }
-            else
-            {
+              const int64_t upsertNowMs = Time::now<TimeResolution::ms>();
+              for (ApiCredential credential : request.upsertCredentials)
+              {
+                if (credential.generation == 0)
+                {
+                  credential.generation = nextSetGeneration;
+                }
+                mergeUpsertedApiCredential(merged, credential,
+                                           applicationKeepsPreviousApiCredentialGeneration(request.applicationID, credential.name),
+                                           upsertNowMs);
+              }
+
+              // Removing a credential withdraws its previous generation too;
+              // removing only "<name>@previous" ends that generation early.
               for (const String& name : request.removeCredentialNames)
               {
                 if (name.size() == 0)
@@ -58101,6 +58225,15 @@ public:
                 {
                   merged.erase(name);
                   response.removedNames.push_back(name);
+                }
+                if (prodigyApiCredentialNameIsPreviousGeneration(name) == false)
+                {
+                  String previousName = prodigyPreviousApiCredentialName(name);
+                  if (merged.find(previousName) != merged.end())
+                  {
+                    merged.erase(previousName);
+                    response.removedNames.push_back(previousName);
+                  }
                 }
               }
 
@@ -58187,6 +58320,23 @@ public:
                       }
                       else if (candidateCurrent)
                       {
+                        // Report early retirement only once the replacement is durable.
+                        for (const String& name : response.updatedNames)
+                        {
+                          const ApiCredential *older = findApiCredential(previousSet, prodigyPreviousApiCredentialName(name));
+                          if (older == nullptr) continue;
+                          const ApiCredential *old = findApiCredential(previousSet, name);
+                          const ApiCredential *currentKey = findApiCredential(candidate, name);
+                          if (old && currentKey && old->material.equals(currentKey->material) == false &&
+                              (older->sunsetAtMs <= 0 || candidate.updatedAtMs < older->sunsetAtMs) &&
+                              (older->expiresAtMs <= 0 || candidate.updatedAtMs < older->expiresAtMs))
+                          {
+                            std::fprintf(stderr,
+                                         "prodigy error: api credential '%.*s' rotated again; discarded its previous generation retired at %lld before its sunset or expiry\n",
+                                         int(name.size()), reinterpret_cast<const char *>(name.data()),
+                                         (long long)prodigyApiCredentialRetiredAtMs(*older));
+                          }
+                        }
                         if (nBrains > 1)
                         {
                           String serializedSet;

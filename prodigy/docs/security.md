@@ -38,6 +38,18 @@ application's dependency manifest; review it alongside the Discombobulator image
 recipe. Prodigy cannot discover secrets hidden in arbitrary application files.
 Do not embed credential material in images, build arguments, or deployment plans.
 
+A credential listed in `previousGenerationCredentialNames` keeps one previous
+generation after a rotation, delivered as `<name>@previous` until its sunset
+or expiry. The application must enforce both deadlines locally. A second
+rotation replaces that generation, ending verification early. To revoke it
+without another rotation, remove `<name>@previous` from the credential set.
+
+Before opting in, upgrade Mothership and all Brains and migrate any existing
+credential names ending in the reserved `@previous` suffix. The plan keeps
+its wire layout, but older Brains interpret the opt-in as another required
+credential. Activate the new plan before rotating. Only opt in keys that the
+application still needs to verify old signatures.
+
 Register material separately with `mothership upsertApiCredentialSet`, using a
 restricted input file or stdin. Brain checks that every declared credential is
 registered, has a provider and material, is currently active, has not expired or

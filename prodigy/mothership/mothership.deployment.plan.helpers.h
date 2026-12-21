@@ -318,6 +318,7 @@ static inline bool mothershipParseDeploymentPlanApiCredentials(
     return reject("apiCredentials requires a document");
 
   DeploymentApiCredentialPolicy policy = {};
+  Vector<String> previousGenerationNames = {};
   bool sawNames = false;
   bytell_hash_set<String> fields;
   for (auto field : value.get_object())
@@ -353,11 +354,44 @@ static inline bool mothershipParseDeploymentPlanApiCredentials(
         return reject("apiCredentials.refreshPushEnabled requires a bool");
       (void)field.value.get(policy.refreshPushEnabled);
     }
+    else if (key.equal("previousGenerationCredentialNames"_ctv))
+    {
+      if (field.value.type() != simdjson::dom::element_type::ARRAY)
+        return reject("apiCredentials.previousGenerationCredentialNames requires an array");
+      for (auto item : field.value.get_array())
+      {
+        if (item.type() != simdjson::dom::element_type::STRING)
+          return reject("apiCredentials.previousGenerationCredentialNames requires string members");
+        String name;
+        name.assign(item.get_c_str());
+        if (name.size() == 0)
+          return reject("apiCredentials.previousGenerationCredentialNames contains empty name");
+        for (const String& existing : previousGenerationNames)
+          if (existing.equals(name))
+            return reject("apiCredentials.previousGenerationCredentialNames contains duplicate name");
+        previousGenerationNames.push_back(std::move(name));
+      }
+    }
     else
       return reject("apiCredentials invalid field");
   }
   if (sawNames == false)
     return reject("apiCredentials.requiredCredentialNames required; use [] only for an application without API credentials");
+  for (const String& name : policy.requiredCredentialNames)
+    if (prodigyApiCredentialNameIsPreviousGeneration(name))
+      return reject("apiCredentials.requiredCredentialNames may not name a previous generation; list the credential in previousGenerationCredentialNames");
+  for (const String& name : previousGenerationNames)
+  {
+    bool required = false;
+    for (const String& requiredName : policy.requiredCredentialNames)
+      required = required || requiredName.equals(name);
+    if (required == false)
+      return reject("apiCredentials.previousGenerationCredentialNames names a credential missing from requiredCredentialNames");
+  }
+  // Carried in requiredCredentialNames (prodigyApiCredentialPolicyKeepsPreviousGeneration)
+  // so the plan's serialized layout does not change.
+  for (const String& name : previousGenerationNames)
+    policy.requiredCredentialNames.push_back(prodigyPreviousApiCredentialName(name));
 
   plan.apiCredentialPolicy = std::move(policy);
   plan.hasApiCredentialPolicy = true;

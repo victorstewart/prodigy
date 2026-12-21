@@ -15680,6 +15680,26 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);
 }
 
+// DeploymentApiCredentialPolicy as Brains before previous-generation support
+// serialized it; the current policy must read and write the same bytes.
+class LegacyApiCredentialPolicy {
+public:
+
+  uint16_t applicationID = 0;
+  Vector<String> requiredCredentialNames;
+  bool refreshPushEnabled = false;
+};
+
+template <typename S>
+static void serialize(S&& serializer, LegacyApiCredentialPolicy& legacy)
+{
+  serializer.value2b(legacy.applicationID);
+  serializer.container(legacy.requiredCredentialNames, UINT32_MAX, [](S& serializer, String& name) {
+    serializer.text1b(name, UINT32_MAX);
+  });
+  serializer.value1b(legacy.refreshPushEnabled);
+}
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -16598,6 +16618,41 @@ int main(void)
                      plan.apiCredentialPolicy.requiredCredentialNames.size() == 1 &&
                      plan.apiCredentialPolicy.refreshPushEnabled,
                  "api_credentials_rotation_policy");
+    suite.expect(parse(R"({"requiredCredentialNames":["token","other"],"refreshPushEnabled":true,"previousGenerationCredentialNames":["token"]})", plan, failure) &&
+                     plan.apiCredentialPolicy.requiredCredentialNames.size() == 3 &&
+                     plan.apiCredentialPolicy.requiredCredentialNames[2].equal("token@previous"_ctv) &&
+                     prodigyApiCredentialPolicyKeepsPreviousGeneration(plan.apiCredentialPolicy, "token"_ctv) &&
+                     prodigyApiCredentialPolicyKeepsPreviousGeneration(plan.apiCredentialPolicy, "other"_ctv) == false,
+                 "api_credentials_previous_generation_policy");
+    {
+      // The opt-in rides in requiredCredentialNames, so the policy keeps the
+      // layout Brains without it wrote: bytes written by that layout load
+      // here, and these bytes load there, in persistence and replication.
+      LegacyApiCredentialPolicy legacy = {};
+      legacy.applicationID = 42;
+      legacy.requiredCredentialNames.push_back("token"_ctv);
+      legacy.refreshPushEnabled = true;
+      String legacyBytes = {};
+      BitseryEngine::serialize(legacyBytes, legacy);
+      DeploymentApiCredentialPolicy loaded = {};
+      DeploymentApiCredentialPolicy current = plan.apiCredentialPolicy;
+      current.applicationID = 42;
+      String currentBytes = {};
+      BitseryEngine::serialize(currentBytes, current);
+      LegacyApiCredentialPolicy loadedByLegacy = {};
+      const bool legacyRead = BitseryEngine::deserializeSafe(currentBytes, loadedByLegacy);
+      suite.expect(legacyBytes.size() > 0 && BitseryEngine::deserializeSafe(legacyBytes, loaded) &&
+                       loaded.applicationID == 42 && loaded.requiredCredentialNames.size() == 1 && loaded.refreshPushEnabled &&
+                       legacyRead && loadedByLegacy.requiredCredentialNames.size() == 3 &&
+                       loadedByLegacy.requiredCredentialNames[2].equal("token@previous"_ctv),
+                   "api_credentials_previous_generation_policy_keeps_the_serialized_plan_layout");
+      DeploymentPlan reparsed;
+      String serialized = {};
+      BitseryEngine::serialize(serialized, plan);
+      suite.expect(BitseryEngine::deserializeSafe(serialized, reparsed) &&
+                       prodigyApiCredentialPolicyKeepsPreviousGeneration(reparsed.apiCredentialPolicy, "token"_ctv),
+                   "api_credentials_previous_generation_policy_serializes");
+    }
     // The policy's application is config.applicationID, derived after the
     // whole plan is parsed; the plan never names it.
     plan.config.applicationID = 42;
@@ -16612,7 +16667,12 @@ int main(void)
         R"({"requiredCredentialNames":[],"requiredCredentialNames":["token"]})",
         R"({"requiredCredentialNames":[1]})",
         R"({"requiredCredentialNames":[],"refreshPushEnabled":1})",
-        R"({"requiredCredentialNames":[],"material":"must-not-be-in-plan"})"})
+        R"({"requiredCredentialNames":[],"material":"must-not-be-in-plan"})",
+        R"({"requiredCredentialNames":["token"],"previousGenerationCredentialNames":["other"]})",
+        R"({"requiredCredentialNames":["token"],"previousGenerationCredentialNames":["token","token"]})",
+        R"({"requiredCredentialNames":["token"],"previousGenerationCredentialNames":[""]})",
+        R"({"requiredCredentialNames":["token"],"previousGenerationCredentialNames":"token"})",
+        R"({"requiredCredentialNames":["token@previous"]})"})
     {
       DeploymentPlan rejected;
       suite.expect(parse(invalid, rejected, failure) == false &&
