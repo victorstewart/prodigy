@@ -705,11 +705,13 @@ static bool runDNSProviderOperation(Operation&& operation)
   CoroutineStack coroutine = {};
   bool complete = false;
   bool success = false;
-  [&]() -> void {
+  // The suspended coroutine reads its captures from this closure.
+  auto run = [&]() -> void {
     success = co_await operation(&coroutine);
     complete = true;
     Ring::exit = true;
-  }();
+  };
+  run();
   if (complete == false)
   {
     Ring::start();
@@ -9250,7 +9252,8 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
 // without it and another machine has room. Otherwise the plan stops.
 enum class FailedMemberDownCase : uint8_t {
   recoversInPlace, goneInPlace, recoversConstructive, stalled,
-  replacedInPlaceOnly, replacedConstructive, replacementFails, noFreeMachine, noMajority
+  replacedInPlaceOnly, replacedConstructive, replacementFails, noFreeMachine, noMajority,
+  downInPredecessorPlace
 };
 
 static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& suite, FailedMemberDownCase variant)
@@ -9258,7 +9261,8 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
   const bool replaced = variant == FailedMemberDownCase::replacedInPlaceOnly || variant == FailedMemberDownCase::replacedConstructive;
   const bool constructive = variant == FailedMemberDownCase::recoversConstructive || variant == FailedMemberDownCase::replacedConstructive;
   const bool gone = variant == FailedMemberDownCase::goneInPlace;
-  const bool spare = constructive || replaced || variant == FailedMemberDownCase::replacementFails || variant == FailedMemberDownCase::noMajority;
+  const bool downLater = variant == FailedMemberDownCase::downInPredecessorPlace;
+  const bool spare = constructive || replaced || downLater || variant == FailedMemberDownCase::replacementFails || variant == FailedMemberDownCase::noMajority;
   ScopedFreshRing ring;
   RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, spare ? 3u : 0u);
   suite.expect(fixture.ready, "failed_member_down_fixture_ready");
@@ -9335,7 +9339,7 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
   }
 
   ContainerView *replacement = nullptr;
-  if (spare && variant != FailedMemberDownCase::recoversConstructive || variant == FailedMemberDownCase::noFreeMachine)
+  if ((spare && !downLater && variant != FailedMemberDownCase::recoversConstructive) || variant == FailedMemberDownCase::noFreeMachine)
   {
     ContainerView *serving = *source->containers.begin();
     if (variant == FailedMemberDownCase::noMajority) serving->runtimeReady = false;
@@ -9437,7 +9441,7 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
     // One member at most is down for its replacement, and at most one
     // seeding replacement stands beside the three.
     majority = majority && healthy >= 2;
-    bounded = bounded && live <= (constructive || gone || replaced ? 4u : 3u);
+    bounded = bounded && live <= (constructive || gone || replaced || downLater ? 4u : 3u);
     ContainerView *retiring = nullptr;
     auto findRetiring = [&](ApplicationDeployment *owner) {
       for (ContainerView *member : owner->containers)
@@ -9471,7 +9475,19 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
     if (!takenOver && corrected->previous == failed)
     {
       takenOver = true;
+      if (downLater)
+      {
+        updated->state = ContainerState::crashedRestarting;
+        updated->runtimeReady = false;
+      }
       ProdigyDeploymentTargetTestAccess::fireFailedVersionTakeover(*corrected);
+      if (downLater)
+      {
+        suite.expect(corrected->state == DeploymentState::deploying && corrected->containers.size() == 2,
+                     "corrected_plan_waits_for_a_down_member_in_the_predecessors_place");
+        if (corrected->state != DeploymentState::deploying) break;
+        ProdigyDeploymentTargetTestAccess::checkFailedMemberWait(*corrected, prodigyRecoveryStallMs(corrected->plan.config));
+      }
       continue;
     }
     break;
@@ -16415,7 +16431,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, FailedMemberDownCase::stalled);
   for (FailedMemberDownCase variant : {FailedMemberDownCase::replacedInPlaceOnly, FailedMemberDownCase::replacedConstructive,
                                        FailedMemberDownCase::replacementFails, FailedMemberDownCase::noFreeMachine,
-                                       FailedMemberDownCase::noMajority})
+                                       FailedMemberDownCase::noMajority, FailedMemberDownCase::downInPredecessorPlace})
     testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, variant);
   testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
