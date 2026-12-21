@@ -3743,8 +3743,10 @@ private:
   // termination. A fragment with no readable instance is not evidence.
   ProdigyHostTask<bool> describeExactInstance(CoroutineStack *coro, const String& cloudID,
                                              Vector<String>& blocks, String& failure, bool *terminated = nullptr,
-                                             MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max())
+                                             MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max(),
+                                             bool *transient = nullptr)
   {
+    if (transient) *transient = false;
     bool first = true;
     String filters = {};
     awsAppendQueryParam(filters, "InstanceId.1"_ctv, cloudID, first);
@@ -3752,9 +3754,14 @@ private:
     inventory.lifecycleOnly = true;
     inventory.acceptTerminalStates = true;
     String code;
-    if (!co_await describeInstances(coro, filters, blocks, failure, &inventory, &code, nullptr, deadline))
+    long httpCode = 0;
+    if (!co_await describeInstances(coro, filters, blocks, failure, &inventory, &code, &httpCode, deadline))
     {
-      if (!awsIsInstanceNotFoundCode(code) || !inventory.ids.empty()) co_return false;
+      if (!awsIsInstanceNotFoundCode(code) || !inventory.ids.empty())
+      {
+        if (transient) *transient = awsIsTransientDescribeFailure(httpCode, code);
+        co_return false;
+      }
       failure.clear();
     }
     if (blocks.size() > 1 || (!blocks.empty() && inventory.identities[0].instanceID != cloudID))
@@ -3769,14 +3776,22 @@ private:
 
   // Proves a machine belongs to this cluster before a reboot or destroy acts
   // on it. Without a configured identity every machine is accepted.
+  // A terminated instance is absent: EC2 keeps listing it for about an hour
+  // but drops its tags, so its missing membership tag says nothing.
   ProdigyHostTask<bool> resolveClusterMembership(CoroutineStack *coro, const String& cloudID,
-                                                 ClusterMembership& membership, String& failure)
+                                                 ClusterMembership& membership, String& failure,
+                                                 bool *terminated = nullptr, bool *transient = nullptr)
   {
     membership = ClusterMembership::member;
+    if (terminated) *terminated = false;
+    if (transient) *transient = false;
     if (clusterMembershipValue.empty()) co_return true;
     Vector<String> blocks;
-    if (!co_await describeExactInstance(coro, cloudID, blocks, failure)) co_return false;
-    if (blocks.empty())
+    bool gone = false;
+    if (!co_await describeExactInstance(coro, cloudID, blocks, failure, &gone,
+                                        MultiCurlClient::TimePoint::max(), transient)) co_return false;
+    if (terminated) *terminated = gone;
+    if (gone || blocks.empty())
     {
       membership = ClusterMembership::absent;
       co_return true;
@@ -3939,55 +3954,83 @@ public:
   void destroyMachines(CoroutineStack *coro, Vector<String> cloudIDs, String& failure) override
   {
     failure.reset();
+    const bool roster = cloudIDs.size() > 1;
     // Mothership has one deadline for the roster. Initiate all shutdowns
     // before waiting on any of them. A per-ID request keeps NotFound and
-    // membership evidence local to the machine they actually describe.
-    for (size_t index = 0; index < cloudIDs.size();)
-    {
-      if (cloudIDs[index].empty())
-      {
-        failure.assign("aws machine cloudID required"_ctv);
-        co_return;
-      }
-      const bool submitted = co_await submitTermination(coro, cloudIDs[index], failure);
-      if (!failure.empty()) co_return;
-      if (submitted) ++index;
-      else cloudIDs.erase(cloudIDs.begin() + index);
-    }
-
-    // A shutting-down machine still holds its volumes and addresses. Poll
-    // remaining IDs on one timer and include HTTP time in the wait budget.
-    const auto deadline = terminationDeadline();
-    AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
-    for (uint32_t attempt = 0; !cloudIDs.empty(); ++attempt)
+    // membership evidence local to the machine they actually describe. A
+    // refused ID is reported at the end and never keeps the others running;
+    // a throttled or unreachable EC2 is asked again until the deadline.
+    Vector<String> stopping = {};
+    String lastTransient = {};
+    auto deadline = terminationDeadline();
+    for (uint32_t attempt = 0;; ++attempt)
     {
       for (size_t index = 0; index < cloudIDs.size();)
       {
-        if (MultiCurlClient::Clock::now() >= deadline)
+        const String id = cloudIDs[index];
+        String machineFailure = {};
+        bool transient = false;
+        bool submitted = false;
+        if (id.empty()) machineFailure.assign("aws machine cloudID required"_ctv);
+        else submitted = co_await submitTermination(coro, id, machineFailure, transient);
+        if (transient)
         {
-          failure.assign("timed out waiting for aws machine termination"_ctv);
-          co_return;
-        }
-        const String& id = cloudIDs[index];
-        Vector<String> blocks;
-        bool terminated = false;
-        if (!co_await describeExactInstance(coro, id, blocks, failure, &terminated, deadline)) co_return;
-        if (terminated || (blocks.empty() && !launchMayStillBeInvisible(id)))
-          cloudIDs.erase(cloudIDs.begin() + index);
-        else
+          lastTransient = machineFailure;
           ++index;
+          continue;
+        }
+        if (!machineFailure.empty()) noteMachineDestroyFailure(failure, id, machineFailure, roster);
+        else if (submitted) stopping.push_back(id);
+        cloudIDs.erase(cloudIDs.begin() + index);
       }
-      if (cloudIDs.empty()) co_return;
+      // The wait budget starts once the first round of shutdowns is sent.
+      if (attempt == 0) deadline = terminationDeadline();
+
+      // A shutting-down machine still holds its volumes and addresses. Poll
+      // remaining IDs on one timer and include HTTP time in the wait budget.
+      for (size_t index = 0; index < stopping.size() && MultiCurlClient::Clock::now() < deadline;)
+      {
+        const String id = stopping[index];
+        Vector<String> blocks;
+        String machineFailure = {};
+        bool terminated = false;
+        bool transient = false;
+        if (!co_await describeExactInstance(coro, id, blocks, machineFailure, &terminated, deadline, &transient))
+        {
+          if (transient)
+          {
+            lastTransient = machineFailure;
+            ++index;
+            continue;
+          }
+          noteMachineDestroyFailure(failure, id, machineFailure, roster);
+        }
+        else if (!terminated && (!blocks.empty() || launchMayStillBeInvisible(id)))
+        {
+          ++index;
+          continue;
+        }
+        stopping.erase(stopping.begin() + index);
+      }
+      if (cloudIDs.empty() && stopping.empty()) co_return;
+
+      String waitFailure = {};
       if (!canPollTerminationAgain(attempt + 1, deadline))
+        waitFailure.assign("timed out waiting for aws machine termination"_ctv);
+      else
       {
-        failure.assign("timed out waiting for aws machine termination"_ctv);
-        co_return;
+        AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
+        if (co_await transport.wait(coro, 1'000'000)) continue;
+        waitFailure.assign("aws machine termination wait canceled"_ctv);
       }
-      if (!co_await transport.wait(coro, 1'000'000))
+      if (!lastTransient.empty())
       {
-        failure.assign("aws machine termination wait canceled"_ctv);
-        co_return;
+        waitFailure.append("; last request failure: "_ctv);
+        waitFailure.append(lastTransient);
       }
+      for (const String& id : cloudIDs) noteMachineDestroyFailure(failure, id, waitFailure, roster);
+      for (const String& id : stopping) noteMachineDestroyFailure(failure, id, waitFailure, roster);
+      co_return;
     }
   }
 
@@ -4004,9 +4047,11 @@ private:
     return polls < awsDestroyTerminationAttempts && MultiCurlClient::Clock::now() + std::chrono::seconds(1) < deadline;
   }
 
-  // False with no failure means the machine was already absent.
-  ProdigyHostTask<bool> submitTermination(CoroutineStack *coro, const String& cloudID, String& failure)
+  // False with no failure means the machine was already absent. transient
+  // marks a failure that a later attempt can outlive.
+  ProdigyHostTask<bool> submitTermination(CoroutineStack *coro, const String& cloudID, String& failure, bool& transient)
   {
+    transient = false;
     AwsHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
     // EC2 is eventually consistent: an instance launched seconds ago can read
     // as InvalidInstanceID.NotFound. For an instance this provider launched
@@ -4016,7 +4061,12 @@ private:
     for (;;)
     {
       ClusterMembership membership = ClusterMembership::member;
-      if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
+      bool terminated = false;
+      if (co_await resolveClusterMembership(coro, cloudID, membership, failure, &terminated, &transient) == false)
+      {
+        co_return false;
+      }
+      if (terminated)
       {
         co_return false;
       }
@@ -4033,7 +4083,8 @@ private:
         awsAppendQueryParam(body, "Version"_ctv, "2016-11-15"_ctv, first);
         awsAppendQueryParam(body, "InstanceId.1"_ctv, cloudID, first);
         String response;
-        if (co_await request(coro, body, response, failure))
+        long httpCode = 0;
+        if (co_await request(coro, body, response, failure, &httpCode))
         {
           co_return true;
         }
@@ -4043,6 +4094,8 @@ private:
         String code;
         if (awsExtractXMLValue(response, "Code", code) == false || awsIsInstanceNotFoundCode(code) == false)
         {
+          // Terminating an instance twice is harmless.
+          transient = awsIsTransientDescribeFailure(httpCode, code);
           if (failure.empty()) failure.assign("aws machine termination request failed"_ctv);
           co_return false;
         }
@@ -4098,10 +4151,13 @@ private:
       inventory.lifecycleOnly = true;
       inventory.acceptTerminalStates = true;
       Vector<String> blocks;
-      if (!co_await describeInstances(coro, filters, blocks, error, &inventory, nullptr, nullptr, deadline))
-        co_return false;
+      String code = {};
+      long httpCode = 0;
+      // A verification poll outlives throttling; the first scan must succeed.
+      const bool listed = co_await describeInstances(coro, filters, blocks, error, &inventory, &code, &httpCode, deadline);
+      if (!listed && (poll == 0 || !awsIsTransientDescribeFailure(httpCode, code))) co_return false;
 
-      bool pending = false;
+      bool pending = !listed;
       Vector<String> cloudIDs;
       for (const AwsInventoryIdentity& instance : inventory.identities)
       {
@@ -4127,9 +4183,10 @@ private:
       AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
       if (!co_await transport.wait(coro, 1'000'000))
       {
-        error.assign("aws cluster termination wait canceled"_ctv);
+        if (listed) error.assign("aws cluster termination wait canceled"_ctv);
         co_return false;
       }
+      error.reset();
     }
 
     error.assign("timed out waiting for aws cluster machines to terminate"_ctv);

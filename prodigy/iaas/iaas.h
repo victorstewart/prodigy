@@ -600,20 +600,40 @@ public:
   virtual void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) = 0;
   // Exact roster only. Providers that can overlap shutdowns may wait for the
   // whole roster together, but success still confirms every requested ID.
+  // One machine's failure never keeps the others running: every requested ID
+  // is tried, and failure names each one that is not confirmed gone.
   virtual void destroyMachines(CoroutineStack *coro, Vector<String> cloudIDs, String& failure)
   {
-    failure.clear();
+    failure.reset();
     for (const String& cloudID : cloudIDs)
     {
+      String machineFailure = {};
       if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-            destroyMachine(coro, cloudID, failure);
+            destroyMachine(coro, cloudID, machineFailure);
           }))
       {
         co_await coro->suspendAtIndex(suspendIndex);
       }
-      if (!failure.empty()) co_return;
+      if (!machineFailure.empty()) noteMachineDestroyFailure(failure, cloudID, machineFailure, cloudIDs.size() > 1);
     }
   }
+
+protected:
+
+  // A roster's failure names the machine; a single machine's needs no name.
+  static void noteMachineDestroyFailure(String& failures, const String& cloudID, const String& failure, bool roster)
+  {
+    if (!failures.empty()) failures.append("; "_ctv);
+    if (roster)
+    {
+      failures.append(cloudID);
+      failures.append(": "_ctv);
+    }
+    failures.append(failure);
+  }
+
+public:
+
   // Sweeps every machine of the cluster except those whose cloud IDs are in
   // skipCloudIDs: a caller that retires some machines on its own path (the
   // last Brain, a machine whose removal is still settling) keeps them out of

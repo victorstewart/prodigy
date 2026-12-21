@@ -1062,6 +1062,70 @@ static void testAwsTerminationProgress(TestSuite& suite)
   }
 }
 
+static void testAwsDestroyRoster(TestSuite& suite)
+{
+  {
+    // EC2 lists a terminated instance for about an hour without its tags. It
+    // is gone, not foreign, and no visibility window applies to it.
+    ScriptedAws provider;
+    configureAws(provider);
+    provider.configureClusterIdentity(0x1234);
+    provider.markLaunched("i-reclaimed"_ctv);
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-reclaimed", "terminated"));
+    CoroutineStack stack;
+    String failure;
+    provider.destroyMachine(&stack, "i-reclaimed"_ctv, failure);
+    suite.expect(failure.empty() && !stack.hasSuspendedCoroutines() && provider.count("TerminateInstances") == 0,
+                 "aws_destroy_accepts_terminated_instance_without_tags");
+  }
+
+  {
+    // A refused machine is reported at the end; the others still shut down,
+    // and a throttled lookup is asked again instead of ending the job.
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay);
+    provider.configureClusterIdentity(0x1234);
+    provider.script("DescribeInstances", awsMembershipReplyState("i-peer", "0x9999"));
+    provider.script("DescribeInstances", awsError("RequestLimitExceeded"), 503);
+    provider.script("DescribeInstances", awsMembershipReplyState("i-own", "0x1234"));
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsError("RequestLimitExceeded"), 503);
+    provider.script("DescribeInstances", awsMembershipReplyState("i-slow", "0x1234"));
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-own", "terminated"));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-slow", "terminated"));
+    CoroutineStack stack;
+    bool destroyed = false;
+    String failure;
+    mothershipDestroyProviderMachines(&stack, provider, {"i-peer"_ctv, "i-slow"_ctv, "i-own"_ctv}, destroyed, &failure);
+    suite.expect(stack.hasSuspendedCoroutines() && provider.count("TerminateInstances") == 1,
+                 "aws_destroy_submits_other_machines_past_refused_and_throttled_ones");
+    for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
+    suite.expect(!stack.hasSuspendedCoroutines() && !destroyed && provider.count("TerminateInstances") == 2 && provider.replies.empty() &&
+                     failure == "i-peer: aws machine is not a member of this cluster"_ctv,
+                 "aws_destroy_outlives_throttling_and_reports_only_the_refused_machine");
+  }
+
+  {
+    // The sweep's verification poll outlives throttling too.
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay);
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-swept", "shutting-down"));
+    provider.script("DescribeInstances", awsError("RequestLimitExceeded"), 503);
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack;
+    uint32_t destroyed = 0;
+    bool completed = false;
+    String failure;
+    mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure);
+    for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
+    suite.expect(completed && failure.empty() && provider.count("DescribeInstances") == 3,
+                 "aws_cluster_sweep_verification_outlives_throttling");
+  }
+}
+
 static String awsClusterInventory(const char *instanceID, const char *state, const char *nextToken = nullptr)
 {
   String page;
@@ -2479,6 +2543,7 @@ int main(void)
   testAzurePagination(suite);
   testAwsDestroyNotFound(suite);
   testAwsTerminationProgress(suite);
+  testAwsDestroyRoster(suite);
   testAwsClusterSweepWaitsForShuttingDown(suite);
   testAwsClusterSweepInventory(suite);
   testClusterSweepSkipsCloudIDs(suite);

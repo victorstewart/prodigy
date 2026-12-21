@@ -206,11 +206,16 @@ int main(void)
     mothershipDestroyProviderMachines(&stack, deferred, cloudIDs, destroyed, &failure);
     suite.expect(!destroyed && stack.hasSuspendedCoroutines() && deferred.destroyedCloudIDs.size() == 1,
                  "destroy_provider_default_waits_for_first_machine");
+    // One machine's failure must not leave the rest running.
     deferred.destroyFailure = "provider failed"_ctv;
     stack.co_consume();
-    suite.expect(!destroyed && failure == "provider failed"_ctv && !stack.hasSuspendedCoroutines() &&
-                     deferred.destroyedCloudIDs.size() == 1,
-                 "destroy_provider_default_stops_on_deferred_failure");
+    suite.expect(!destroyed && stack.hasSuspendedCoroutines() && deferred.destroyedCloudIDs.size() == 2 &&
+                     deferred.destroyedCloudIDs[1] == "i-002"_ctv,
+                 "destroy_provider_default_continues_after_a_failed_machine");
+    deferred.destroyFailure.reset();
+    stack.co_consume();
+    suite.expect(!destroyed && failure == "i-001: provider failed"_ctv && !stack.hasSuspendedCoroutines(),
+                 "destroy_provider_default_reports_the_failed_machine_at_the_end");
   }
 
   Vector<String> badCloudIDs = {};
