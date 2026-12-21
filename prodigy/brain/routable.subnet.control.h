@@ -2077,9 +2077,10 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
 
       // Registering a name again replaces that registration. Only an
       // operator-declared BGP prefix may be replaced, only under its own
-      // identity, and while resources are leased from it only by an
-      // identical registration: changing it would strand the leases, and a
-      // provider prefix is released only by unregistering it.
+      // identity, and while resources are leased from it only its owning
+      // machine may change: a lease names the prefix and an address in it, so
+      // any other change would strand it. A provider prefix is released only by
+      // unregistering it.
       for (const DistributableExternalSubnet& existing : brainConfig.distributableExternalSubnets)
       {
         if (response.failure.empty() == false)
@@ -2102,8 +2103,11 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
         else
         {
           request.subnet.uuid = existing.uuid;
+          DistributableExternalSubnet moved;
+          prodigyOwnDistributableExternalSubnet(existing, moved);
+          if (existing.ingressScope == RoutableIngressScope::singleMachine) moved.machineUUID = request.subnet.machineUUID;
           if (routablePrefixHasOwnedResourceLease(existing.uuid) &&
-              !prodigyDistributableExternalSubnetsExactlyMatch(existing, request.subnet))
+              !prodigyDistributableExternalSubnetsExactlyMatch(moved, request.subnet))
           {
             response.failure.assign("routable prefix has owned resources"_ctv);
           }

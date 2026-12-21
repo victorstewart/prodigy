@@ -57831,6 +57831,7 @@ int main(void)
   {
     testAsyncStaticRoutableRegistryPersistenceGates(suite);
     testRoutablePrefixReplacementRespectsOwnership(suite);
+    testLeasedRoutablePrefixMovesToAnotherMachine(suite);
     testAsyncElasticRoutablePersistenceGates(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -57960,6 +57961,7 @@ int main(void)
     testAsyncMachineRetirementJournalDurability(suite);
     testAsyncStaticRoutableRegistryPersistenceGates(suite);
     testRoutablePrefixReplacementRespectsOwnership(suite);
+    testLeasedRoutablePrefixMovesToAnotherMachine(suite);
     testAsyncElasticRoutablePersistenceGates(suite);
     testMothershipAsyncRequestDurability(suite);
     testDeploymentVersionReservation(suite);

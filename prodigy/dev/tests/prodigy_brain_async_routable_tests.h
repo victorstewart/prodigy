@@ -619,3 +619,178 @@ static void testRoutablePrefixReplacementRespectsOwnership(TestSuite& suite)
                "routable_prefix_unleased_operator_prefix_is_replaced_in_place");
   brain.activeMotherships.erase(&mothership);
 }
+
+// The machine that owns a leased prefix can be lost for good. Its replacement
+// must be able to take the prefix without a redeployment, and every machine
+// must learn the change: the owner alone answers for the address, and all
+// others forward to it.
+static void testLeasedRoutablePrefixMovesToAnotherMachine(TestSuite& suite)
+{
+  ScopedFreshRing ring = {};
+  TestBrain brain;
+  NoopBrainIaaS iaas;
+  Mothership mothership;
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.brainConfig.datacenterFragment = 1;
+  mothership.isFixedFile = true;
+  mothership.fslot = 26;
+  (void)brain.activateMothershipConnection(&mothership);
+
+  Machine machines[3] = {}; // the old owner, the new owner, and a bystander
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    Machine& machine = machines[index];
+    machine.uuid = uint128_t(0x9041 + index);
+    machine.fragment = 0x000941u + index;
+    machine.state = MachineState::healthy;
+    machine.neuron.machine = &machine;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 27 + index;
+    machine.neuron.connected = true;
+    machine.neuron.pendingSend = true;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  }
+
+  DistributableExternalSubnet prefix = {};
+  prefix.uuid = uint128_t(0x9040);
+  prefix.name.assign("moving-prefix"_ctv);
+  prefix.kind = RoutablePrefixKind::BGP;
+  prefix.subnet = IPPrefix("2001:db8:904::10", true, 128);
+  prefix.usage = ExternalSubnetUsage::wormholes;
+  prefix.ingressScope = RoutableIngressScope::singleMachine;
+  prefix.machineUUID = machines[0].uuid;
+  brain.brainConfig.distributableExternalSubnets.push_back(prefix);
+  RoutableResourceLease lease = {};
+  lease.registeredPrefixUUID = prefix.uuid;
+  lease.address = IPAddress("2001:db8:904::10", true);
+  brain.routableResourceLeaseRuntimeState.push_back(lease);
+
+  // The workload runs on the bystander and is reached through the owner.
+  ContainerView container = {};
+  container.uuid = uint128_t(0x9049);
+  container.machine = &machines[2];
+  container.fragment = 7;
+  container.state = ContainerState::healthy;
+  Vector<Wormhole> wormholes = {};
+  Wormhole wormhole = {};
+  wormhole.externalAddress = lease.address;
+  wormhole.externalPort = 443;
+  wormhole.containerPort = 8443;
+  wormhole.layer4 = IPPROTO_TCP;
+  wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+  wormhole.routablePrefixUUID = prefix.uuid;
+  wormholes.push_back(wormhole);
+  brain.sendNeuronOpenSwitchboardWormholes(&container, wormholes);
+
+  uint32_t opened[3] = {}, closed[3] = {};
+  auto countWormholes = [&]() {
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      forEachMessageInBuffer(machines[index].neuron.wBuffer, [&](Message *queued) {
+        opened[index] += NeuronTopic(queued->topic) == NeuronTopic::openSwitchboardWormholes;
+        closed[index] += NeuronTopic(queued->topic) == NeuronTopic::closeSwitchboardWormholesToContainer;
+      });
+      machines[index].neuron.wBuffer.clear();
+    }
+  };
+  countWormholes();
+  suite.expect(opened[0] == 1 && opened[1] == 1 && opened[2] == 1,
+               "routable_prefix_wormhole_is_open_on_every_machine_before_a_move");
+
+  auto submit = [&](const DistributableExternalSubnet& subnet, RoutableSubnetRegistration& response) {
+    RoutableSubnetRegistration request;
+    prodigyOwnDistributableExternalSubnet(subnet, request.subnet);
+    request.subnet.uuid = 0;
+    String serialized, buffer;
+    BitseryEngine::serialize(serialized, request);
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(buffer, MothershipTopic::registerRoutableSubnet, serialized));
+    response = {};
+    return extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response);
+  };
+  auto unchanged = [&]() {
+    return prodigyDistributableExternalSubnetsExactlyMatch(brain.brainConfig.distributableExternalSubnets[0], prefix);
+  };
+
+  RoutableSubnetRegistration response;
+  DistributableExternalSubnet moved = {};
+  prodigyOwnDistributableExternalSubnet(prefix, moved);
+  moved.machineUUID = machines[1].uuid;
+  moved.subnet = IPPrefix("2001:db8:904::11", true, 128);
+  suite.expect(submit(moved, response) && !response.success && unchanged(),
+               "routable_prefix_leased_move_refuses_a_new_address");
+  moved.subnet = prefix.subnet;
+  moved.usage = ExternalSubnetUsage::whiteholes;
+  suite.expect(submit(moved, response) && !response.success && unchanged(),
+               "routable_prefix_leased_move_refuses_a_new_usage");
+  moved.usage = prefix.usage;
+  moved.ingressScope = RoutableIngressScope::switchboardFleet;
+  suite.expect(submit(moved, response) && !response.success && unchanged(),
+               "routable_prefix_leased_move_refuses_a_new_scope");
+  moved.ingressScope = prefix.ingressScope;
+  moved.machineUUID = uint128_t(0x90ff);
+  suite.expect(submit(moved, response) && !response.success && unchanged(),
+               "routable_prefix_leased_move_refuses_an_unknown_machine");
+  for (Machine& machine : machines) machine.neuron.wBuffer.clear();
+
+  moved.machineUUID = machines[1].uuid;
+  suite.expect(submit(moved, response) && response.success && !response.created &&
+                   brain.brainConfig.distributableExternalSubnets.size() == 1 &&
+                   prodigyDistributableExternalSubnetsExactlyMatch(
+                       brain.brainConfig.distributableExternalSubnets[0], response.subnet) &&
+                   brain.brainConfig.distributableExternalSubnets[0].uuid == prefix.uuid &&
+                   brain.brainConfig.distributableExternalSubnets[0].machineUUID == machines[1].uuid &&
+                   brain.routableResourceLeaseRuntimeState.size() == 1 &&
+                   brain.routableResourceLeaseRuntimeState[0].registeredPrefixUUID == prefix.uuid,
+               "routable_prefix_leased_prefix_moves_to_another_machine");
+
+  const uint32_t newOwner = switchboardMakeOverlayMachineIdentity(1, machines[1].fragment);
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    bool subnetsSent = false, hosted = false, dedicated = false, overlaySent = false;
+    Vector<uint32_t> forwardedTo = {};
+    forEachMessageInBuffer(machines[index].neuron.wBuffer, [&](Message *queued) {
+      uint8_t *args = queued->args;
+      String payload = {};
+      if (NeuronTopic(queued->topic) == NeuronTopic::configureSwitchboardRoutableSubnets) subnetsSent = true;
+      else if (NeuronTopic(queued->topic) == NeuronTopic::configureSwitchboardHostedIngressPrefixes)
+      {
+        Vector<IPPrefix> prefixes = {}, owned = {};
+        Message::extractToStringView(args, payload);
+        hosted = BitseryEngine::deserializeSafe(payload, prefixes) && prefixes.size() == 1 &&
+                 prefixes[0].equals(prefix.subnet);
+        if (args != queued->terminal())
+        {
+          Message::extractToStringView(args, payload);
+          dedicated = BitseryEngine::deserializeSafe(payload, owned) && owned.size() == 1 &&
+                      owned[0].equals(prefix.subnet);
+        }
+      }
+      else if (NeuronTopic(queued->topic) == NeuronTopic::configureSwitchboardOverlayRoutes)
+      {
+        SwitchboardOverlayRoutingConfig config = {};
+        Message::extractToStringView(args, payload);
+        overlaySent = BitseryEngine::deserializeSafe(payload, config);
+        for (const auto& route : config.hostedIngressRoutes)
+          if (route.prefix.equals(prefix.subnet)) forwardedTo.push_back(route.machineFragment);
+      }
+    });
+    const bool owner = index == 1;
+    const std::string role = index == 0 ? "old_owner" : owner ? "new_owner" : "bystander";
+    suite.expect(subnetsSent && hosted && dedicated == owner,
+                 "routable_prefix_move_refreshes_hosted_prefixes_on_" + role);
+    suite.expect(overlaySent && (owner ? forwardedTo.empty() : forwardedTo.size() == 1 && forwardedTo[0] == newOwner),
+                 "routable_prefix_move_refreshes_overlay_ingress_on_" + role);
+  }
+  // Every Switchboard already holds the wormhole; the move leaves it open.
+  countWormholes();
+  suite.expect(closed[0] + closed[1] + closed[2] == 0 && container.wormholeRuntimePendingMachines.contains(machines[0].fragment) &&
+                   container.wormholeRuntimePendingMachines.contains(machines[1].fragment),
+               "routable_prefix_move_keeps_the_wormhole_on_old_and_new_owner");
+
+  prodigyCancelWormholeRuntimeAckDeadline(&container);
+  brain.activeMotherships.erase(&mothership);
+}
