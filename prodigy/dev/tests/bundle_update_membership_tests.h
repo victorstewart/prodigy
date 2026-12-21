@@ -168,9 +168,90 @@ static void testBundleUpdateRefusesMachineAdmission(TestSuite& suite)
   suite.expect(response.success, "bundle_update_still_reports_the_topology");
 }
 
+// An update without workers commits its recovery witness, which closes the
+// scheduling barrier, and then starts the rollout that reopens it.
+static void testBundleUpdateOutlivesItsClient(TestSuite& suite)
+{
+  enum class Close { beforeWitness, duringWitness, beforeAcknowledgement };
+  for (Close cut : {Close::beforeWitness, Close::duringWitness, Close::beforeAcknowledgement})
+  {
+    ScopedAsyncMothershipRing ring;
+    ScopedSocketPair sockets = {};
+    if (!suite.require(sockets.create(suite, "bundle_update_client_socket"), "bundle_update_client_requires_socket")) return;
+    TestNeuron self = {};
+    self.uuid = 0x52d001;
+    NeuronBase *previousNeuron = std::exchange(thisNeuron, &self);
+    {
+      TestBrain brain = {};
+      brain.weAreMaster = true;
+      brain.noMasterYet = false;
+      brain.nBrains = 1;
+      brain.brainConfig.datacenterFragment = 7;
+      Machine local = {};
+      local.uuid = self.uuid;
+      local.isThisMachine = local.isBrain = local.runtimeReady = true;
+      local.fragment = 17;
+      local.neuron.machine = &local;
+      brain.machines.insert(&local);
+      brain.machinesByUUID.insert_or_assign(local.uuid, &local);
+      brain.persistedMachineInventoryUploaded.insert(local.uuid);
+      brain.persistedMachineStateUploadPlansByMachine.insert_or_assign(local.uuid, Vector<String>{});
+      brain.masterAuthorityRuntimeStateDurable = true;
+      brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+      brain.updateSelfWorkerExpectedBundleSHA256 =
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+
+      Mothership *client = new Mothership();
+      client->fd = std::exchange(sockets.left, -1);
+      client->isFixedFile = false;
+      suite.expect(brain.activateMothershipConnection(client), "bundle_update_client_activates");
+      const uint64_t incarnation = client->connectionIncarnation;
+      auto pending = std::make_shared<Brain::PendingMothershipUpdateArtifact>();
+      brain.pendingMothershipUpdateArtifact = pending;
+      auto close = [&] {
+        ::close(client->fd);
+        client->fd = -1;
+        brain.closeHandler(client);
+      };
+
+      if (cut == Close::beforeWitness) close();
+      brain.holdRuntimePersistence = cut == Close::duringWitness;
+      brain.commitBundleRecoveryThenBeginUpdate(pending, client, incarnation, brain.masterAuthorityEpoch, 0);
+      if (cut == Close::beforeWitness)
+        suite.expect(brain.pendingMothershipUpdateArtifact == nullptr && brain.updateSelfMachineRecoveryWitnesses.empty() &&
+                         !brain.recoveringPersistedNeuronInventory && brain.transitionToNewBundleCalls == 0,
+                     "bundle_update_client_closed_before_the_witness_frees_the_request");
+      else if (cut == Close::duringWitness)
+      {
+        suite.expect(brain.pendingMothershipUpdateArtifact == pending && brain.pendingRuntimePersistence.size() == 1,
+                     "bundle_update_request_stays_pending_until_the_witness_is_durable");
+        close();
+        brain.holdRuntimePersistence = false;
+        brain.finishRuntimePersistence(true);
+        suite.expect(brain.pendingMothershipUpdateArtifact == nullptr && brain.updateSelfMachineRecoveryWitnesses.size() == 1 &&
+                         brain.transitionToNewBundleCalls == 1,
+                     "bundle_update_with_a_durable_witness_proceeds_without_its_client");
+      }
+      else
+      {
+        suite.expect(brain.updateSelfTransitionAfterMothershipAck && brain.transitionToNewBundleCalls == 0,
+                     "bundle_update_sole_brain_answers_before_it_transitions");
+        close();
+        suite.expect(ring.runUntil([&] { return brain.transitionToNewBundleCalls == 1; }) &&
+                         !brain.updateSelfTransitionAfterMothershipAck,
+                     "bundle_update_sole_brain_transitions_when_its_answer_cannot_be_delivered");
+      }
+      brain.machinesByUUID.erase(local.uuid);
+      brain.machines.erase(&local);
+    }
+    thisNeuron = previousNeuron;
+  }
+}
+
 static void runBundleUpdateMembershipTests(TestSuite& suite)
 {
   testLostMachineReleasesBundleRecoveryBarrier(suite);
   testRetiredMachineLeavesBundleUpdate(suite);
   testBundleUpdateRefusesMachineAdmission(suite);
+  testBundleUpdateOutlivesItsClient(suite);
 }

@@ -2150,6 +2150,7 @@ public:
   } pendingHandoffAuthoritySource = {};
   bool updateSelfUseStagedBundleOnly = false;
   bool updateSelfTransitionAfterMothershipAck = false;
+  Mothership *updateSelfAckMothership = nullptr; // the stream that carries that acknowledgement
   TimeoutPacket bundleExecRetryTick;
   bool bundleExecRetryTickQueued = false;
   ProdigyUpdateBundle updateSelfBundleBlob;
@@ -40861,7 +40862,9 @@ public:
       uint32_t submittedBytes = activeMothership->pendingSendBytes;
       bool pendingSendBefore = activeMothership->pendingSend;
       sendHandler(activeMothership, result);
-      bool updateAckDrained = updateSelfTransitionAfterMothershipAck && result > 0 && activeMothership->pendingSend == false && activeMothership->wBuffer.outstandingBytes() == 0;
+      const bool carriesUpdateAck = updateSelfTransitionAfterMothershipAck &&
+          (updateSelfAckMothership == nullptr || updateSelfAckMothership == activeMothership);
+      bool updateAckDrained = carriesUpdateAck && result > 0 && activeMothership->pendingSend == false && activeMothership->wBuffer.outstandingBytes() == 0;
       PRODIGY_DEBUG_LOG( "prodigy mothership send-complete result=%d submittedBytes=%u bytesBefore=%zu bytesAfter=%zu stream=%p fixedFD=%d fslot=%d active=%d pendingSendBefore=%d pendingSendAfter=%d pendingSendBytesAfter=%u\n",
                    result,
                    unsigned(submittedBytes),
@@ -40880,12 +40883,12 @@ public:
         transitionLocalUpdateToNewBundle();
         return;
       }
-      if (updateSelfTransitionAfterMothershipAck && result <= 0)
+      if (carriesUpdateAck && result <= 0)
       {
-        basics_log("updateProdigy aborting local transition because mothership ack send failed result=%d\n", result);
-        updateSelfTransitionAfterMothershipAck = false;
-        resetUpdateSelfState();
-        noteMasterAuthorityRuntimeStateChanged();
+        // The recovery witness is durable, so the update can only go forward.
+        basics_log("updateProdigy transitions without its mothership ack: send failed result=%d\n", result);
+        transitionLocalUpdateToNewBundle();
+        return;
       }
       closeMothershipAfterSendDrainIfNeeded(activeMothership, "send-complete-drained");
       if (Ring::socketIsClosing(activeMothership) && activeMothership->pendingSend == false && activeMothership->wBuffer.outstandingBytes() == 0)
@@ -48259,9 +48262,67 @@ public:
   // which can outlive the client. Whoever deletes the stream calls this first.
   void detachUpdateSelfClient(Mothership *stream)
   {
+    if (stream != nullptr && stream == updateSelfAckMothership)
+    {
+      // A sole Brain answers before it replaces itself. Its witness is durable
+      // and the client is gone, so nothing is left to wait for. This runs in
+      // the stream's own close, so transition on the next Ring turn.
+      updateSelfAckMothership = nullptr;
+      const uint64_t epoch = masterAuthorityEpoch;
+      if (weAreMaster && updateSelfTransitionAfterMothershipAck)
+        (void)deferUpdateSelfArtifactReceiptContinuation([this, epoch] {
+          if (masterAuthorityEpoch == epoch && updateSelfTransitionAfterMothershipAck &&
+              updateSelfAckMothership == nullptr) transitionLocalUpdateToNewBundle();
+        });
+    }
     if (stream == nullptr || stream != updateSelfWorkerMothership) return;
     releaseUpdateSelfWorkerClient();
     if (weAreMaster) updateSelfWorkerClientGoneEpoch = masterAuthorityEpoch;
+  }
+
+  // The Brain phase of an admitted update without workers to move first.
+  void commitBundleRecoveryThenBeginUpdate(const std::shared_ptr<PendingMothershipUpdateArtifact>& pending,
+      Mothership *stream, uint64_t incarnation, uint64_t epoch, uint32_t expectedPeerEchos)
+  {
+    auto connected = [this, stream, incarnation] {
+      return activeMotherships.contains(stream) && stream->connectionIncarnation == incarnation &&
+          streamIsActive(stream);
+    };
+    if (masterAuthorityEpoch != epoch || pendingMothershipUpdateArtifact != pending || !connected())
+    {
+      // Nothing is committed yet. Drop the request so that the operator can
+      // send it again.
+      if (pendingMothershipUpdateArtifact == pending) pendingMothershipUpdateArtifact.reset();
+      return;
+    }
+    prepareLocalBundleExecRecoveryAsync([this, pending, stream, epoch, expectedPeerEchos, connected](bool durable) {
+      if (pendingMothershipUpdateArtifact == pending) pendingMothershipUpdateArtifact.reset();
+      if (masterAuthorityEpoch != epoch) return;
+      const bool answer = connected();
+      if (answer)
+      {
+        MothershipResponse reply = {};
+        reply.success = durable;
+        if (!durable) reply.failure = updateSelfWorkerFailure;
+        String payload;
+        BitseryEngine::serialize(payload, reply);
+        Message::construct(stream->wBuffer, pending->responseTopic, payload);
+      }
+      // A durable witness has closed the scheduling barrier. Only the rollout
+      // reopens it, so it starts without a client too.
+      if (durable)
+      {
+        awaitUpdateSelfMothershipAck(expectedPeerEchos == 0 && answer ? stream : nullptr);
+        beginUpdateSelfBundle(expectedPeerEchos);
+      }
+      if (answer) (void)flushActiveMothershipSendBuffer(stream, "bundle-recovery-durable");
+    });
+  }
+
+  void awaitUpdateSelfMothershipAck(Mothership *stream)
+  {
+    updateSelfAckMothership = stream;
+    updateSelfTransitionAfterMothershipAck = stream != nullptr;
   }
 
   void releaseUpdateSelfWorkerClient(void)
@@ -48351,7 +48412,7 @@ public:
       // phase and the master handoff follow on the same receipt log; only a
       // sole Brain transitions itself once this response is sent.
       const uint32_t expectedPeerEchos = activeBrainPeerBundleEchoCount();
-      updateSelfTransitionAfterMothershipAck = expectedPeerEchos == 0 && stream != nullptr;
+      awaitUpdateSelfMothershipAck(expectedPeerEchos == 0 ? stream : nullptr);
       reply(response);
       releaseUpdateSelfWorkerClient();
       traceUpdateSelfWorkerStage("update-response-queued");
@@ -58301,27 +58362,7 @@ public:
                 const uint64_t incarnation = mothership->connectionIncarnation;
                 if (!deferUpdateSelfArtifactReceiptContinuation(
                         [this, epoch, incarnation, mothership, pending, expectedPeerEchos] {
-                  if (masterAuthorityEpoch != epoch || pendingMothershipUpdateArtifact != pending ||
-                      !activeMotherships.contains(mothership) ||
-                      mothership->connectionIncarnation != incarnation || !streamIsActive(mothership)) return;
-                  prepareLocalBundleExecRecoveryAsync([this, epoch, incarnation, mothership, pending,
-                      expectedPeerEchos](bool durable) {
-                    if (masterAuthorityEpoch != epoch || !activeMotherships.contains(mothership) ||
-                        mothership->connectionIncarnation != incarnation || !streamIsActive(mothership)) return;
-                    MothershipResponse reply = {};
-                    reply.success = durable;
-                    if (!durable) reply.failure = updateSelfWorkerFailure;
-                    String payload;
-                    BitseryEngine::serialize(payload, reply);
-                    Message::construct(mothership->wBuffer, pending->responseTopic, payload);
-                    if (durable)
-                    {
-                      updateSelfTransitionAfterMothershipAck = expectedPeerEchos == 0;
-                      beginUpdateSelfBundle(expectedPeerEchos);
-                    }
-                    if (pendingMothershipUpdateArtifact == pending) pendingMothershipUpdateArtifact.reset();
-                    (void)flushActiveMothershipSendBuffer(mothership, "bundle-recovery-durable");
-                  });
+                  commitBundleRecoveryThenBeginUpdate(pending, mothership, incarnation, epoch, expectedPeerEchos);
                 }))
                 {
                   MothershipResponse reply = {};
@@ -58353,7 +58394,7 @@ public:
             break;
           }
 
-          updateSelfTransitionAfterMothershipAck = expectedPeerEchos == 0 && streamIsActive(mothership);
+          awaitUpdateSelfMothershipAck(expectedPeerEchos == 0 && streamIsActive(mothership) ? mothership : nullptr);
 
           // now wait for the echos
           beginUpdateSelfBundle(expectedPeerEchos);
