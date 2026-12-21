@@ -5935,6 +5935,48 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
+    // A step asks a member that refused the current grant for the next one.
+    // When that step is not committed the member keeps its old grant, so its
+    // machine is not left charged for the refused one: not while admission is
+    // pending, and not when no machine has room and the plan moves no member.
+    using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
+    for (bool room : {true, false})
+    {
+      Fixture f(suite);
+      f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+      ContainerView *refusing = f.existing[0];
+      const auto grant = f.deployment.plan.config;
+      ProdigyDeploymentTargetTestAccess::expectResize(f.deployment, refusing->uuid);
+      f.deployment.refuseVerticalResize(refusing, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
+                                        grant.storageMB, true, f.tickMs);
+      if (!room) f.machines[1].memoryMB_available = 0;
+      f.brain.servingResourceAdmission = Admission::pending;
+      const int32_t released = f.machines[0].memoryMB_available;
+      const uint32_t storageReleased = f.machines[0].storageMB_available;
+      bool kept = true;
+      for (uint32_t step = 0; step < 3; ++step)
+      {
+        f.high(memory);
+        f.tick();
+        ApplicationConfig reserved = {};
+        kept = kept && f.machines[0].memoryMB_available == released && f.machines[0].storageMB_available == storageReleased &&
+            f.deployment.refusedResizeReservation(refusing, reserved) && reserved.memoryMB == grant.memoryMB - 128;
+      }
+      suite.expect(f.ready && kept && f.deployment.plan.config.memoryMB == 512 && f.deployment.nShardGroups == 1 &&
+                       (f.brain.servingResourceCalls > 0) == room,
+                   room ? "pending_step_does_not_recharge_a_refused_members_machine"
+                        : "step_without_room_does_not_recharge_a_refused_members_machine");
+      if (!room) continue;
+      // Once the step commits, that member is asked for the next grant too.
+      f.brain.servingResourceAdmission = Admission::ready;
+      f.high(memory);
+      f.tick();
+      suite.expect(f.deployment.plan.config.memoryMB == 640 && f.machines[0].memoryMB_available == released - 256,
+                   "committed_step_charges_a_refused_members_machine_in_full");
+    }
+  }
+
+  {
     // Destroying a member that refused the current grant returns only the
     // grant it kept: its machine already got the difference back.
     Fixture f(suite);

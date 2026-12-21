@@ -10001,7 +10001,18 @@ private:
       if (nextConfig.memoryMB == live.memoryMB && nextConfig.storageMB == live.storageMB) return;
     }
 
-    (void)restoreRefusedResizeReservations();
+    // The step asks every member for its grant again, so a member that refused
+    // it is charged in full while the step is decided. Unless the step is
+    // committed here, that member keeps its old grant and its machine gets
+    // the difference back.
+    const auto restored = restoreRefusedResizeReservations();
+    bool committed = false;
+    struct RestoredResizeReservations {
+      ApplicationDeployment *owner;
+      const decltype(restored)& members;
+      const bool& committed;
+      ~RestoredResizeReservations() { if (!committed) owner->releaseRestoredResizeReservations(members); }
+    } release {this, restored, committed};
     bytell_hash_map<Machine *, uint32_t> containersPerMachine;
     if (verticalHeadroom(nextConfig, containersPerMachine))
     {
@@ -10009,7 +10020,10 @@ private:
       // acknowledgement; it applies them. Only an uncovered store resizes here.
       if (thisBrain->prepareStatefulServingResourceAdjustment(this, nextConfig) ==
           BrainBase::StatefulServingResourceAdjustmentAdmission::ready)
+      {
+        committed = true;
         commitVerticalInPlace(nextConfig, containersPerMachine, nowMs);
+      }
       return;
     }
 
@@ -10031,7 +10045,7 @@ private:
     Vector<ProdigyMemberRelocationReservation> pending;
     bool shortfall = false;
     if (selectMemberRelocations(nextConfig, source, destination, pending, &shortfall))
-      (void)thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending);
+      committed = thisBrain->prepareMemberRelocations(this, source, destination, nextConfig, pending);
     else if (shortfall) requestStatefulShortfall(nextConfig);
   }
 
