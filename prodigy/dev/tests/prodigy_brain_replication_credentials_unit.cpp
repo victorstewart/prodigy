@@ -51428,6 +51428,41 @@ static void testApiCredentialReplacementWaitsForRefreshWindow(TestSuite& suite)
   }
 }
 
+// The Brain's periodic step delivers what waited.
+static void testApiCredentialRefreshWindowOpens(TestSuite& suite)
+{
+  constexpr int64_t dayMs = ApiCredentialLifecycleFixture::dayMs;
+  ApiCredentialLifecycleFixture app(suite, Time::now<TimeResolution::ms>() + 30 * dayMs);
+  suite.expect(app.rotate("two", app.startMs + 60 * dayMs) && app.rotate("three", app.startMs + 90 * dayMs) &&
+                   app.brain.pushDueApiCredentialReplacements() == 0 && app.bothHold("one") && app.machine.neuron.wBuffer.empty(),
+               "api_credential_periodic_step_sends_nothing_before_the_window");
+
+  // Copy 0's window opens; copy 1's does not.
+  app.copies[0].credentialBundle.apiCredentials[0].expiresAtMs = app.startMs + 5 * dayMs - 1;
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 1 && app.holds(0, "three") && app.holds(1, "one"),
+               "api_credential_window_opening_delivers_the_newest_generation");
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 0, "api_credential_unacknowledged_delivery_is_not_repeated_early");
+  app.copies[0].pendingCredentialBundleSinceMs -= TestBrain::credentialDeltaAckTimeoutMs + 1;
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 1, "api_credential_lost_delivery_is_repeated_after_the_ack_timeout");
+  app.acknowledge();
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 0 && app.holds(0, "three"), "api_credential_converged_container_is_left_alone");
+
+  // A new master knows what a container holds from its Neuron's state, or
+  // knows nothing and sends the registered credential.
+  app.copies[1].hasCredentialBundle = false;
+  app.copies[1].credentialBundle = {};
+  app.brain.weAreMaster = false;
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 0, "api_credential_periodic_step_runs_only_on_the_master");
+  app.brain.weAreMaster = true;
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 1 && app.holds(1, "three"), "api_credential_container_of_unknown_holdings_converges");
+
+  // Going back to the replaced generation is stable.
+  app.report(0, 3);
+  suite.expect(app.holds(0, "two") && app.brain.pushDueApiCredentialReplacements() == 0, "credential_failure_fallback_is_stable");
+  app.acknowledge();
+  suite.expect(app.brain.pushDueApiCredentialReplacements() == 0 && app.holds(0, "two"), "credential_failure_acknowledged_fallback_is_stable");
+}
+
 static void testApiCredentialFailureReports(TestSuite& suite)
 {
   using Fixture = ApiCredentialLifecycleFixture;
@@ -58306,6 +58341,7 @@ int main(void)
     testApiCredentialUpsertPreservesMaterializedRequirements(suite);
     testApiCredentialRotationKeepsPreviousGeneration(suite);
     testApiCredentialReplacementWaitsForRefreshWindow(suite);
+    testApiCredentialRefreshWindowOpens(suite);
     testApiCredentialFailureReports(suite);
     testIssuedCredentialFailureForcesOneRenewal(suite);
     if (createdRing)
@@ -58411,6 +58447,7 @@ int main(void)
   testApiCredentialPolicyAvailability(suite);
   testApiCredentialExpiryNotificationLifecycle(suite);
   testApiCredentialReplacementWaitsForRefreshWindow(suite);
+  testApiCredentialRefreshWindowOpens(suite);
   testApiCredentialFailureReports(suite);
   testIssuedCredentialFailureForcesOneRenewal(suite);
   testTlsResumptionRotationAckCoverage(suite);

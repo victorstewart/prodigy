@@ -21760,6 +21760,38 @@ public:
     }
   }
 
+  // Sends a replacement whose held credential's refresh window has opened, and
+  // again to a container that never acknowledged one. Returns how many
+  // containers were sent something.
+  uint32_t pushDueApiCredentialReplacements(void)
+  {
+    if (weAreMaster == false)
+    {
+      return 0;
+    }
+    uint32_t pushed = 0;
+    const Vector<String> removed = {};
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      (void)deploymentID;
+      if (deployment == nullptr || deployment->plan.hasApiCredentialPolicy == false ||
+          pendingApiCredentialApplications.contains(deployment->plan.config.applicationID))
+      {
+        continue;
+      }
+      auto setIt = apiCredentialSetsByApp.find(deployment->plan.apiCredentialPolicy.applicationID);
+      if (setIt == apiCredentialSetsByApp.end())
+      {
+        continue;
+      }
+      for (ContainerView *container : deployment->containers)
+      {
+        pushed += pushApiCredentialChangesToContainer(deployment->plan, container, setIt->second, removed, "api-credential-refresh-due"_ctv) ? 1 : 0;
+      }
+    }
+    return pushed;
+  }
+
   RetiredMachineIdentity *retiredMachineIdentityForProvider(
       uint128_t uuid,
       const String& cloudID)
@@ -37362,6 +37394,7 @@ public:
     const int64_t nowMs = Time::now<TimeResolution::ms>();
     (void)advanceCertificateLifecycles(nowMs);
     (void)advanceApiCredentialExpiryNotices(nowMs);
+    (void)pushDueApiCredentialReplacements();
     (void)pruneExpiredTaskExecutionRecords(nowMs);
     spotDecomissionChecker.setTimeoutMs(prodigyBrainSpotDecommissionCheckIntervalMs);
     Ring::queueTimeout(&spotDecomissionChecker);
