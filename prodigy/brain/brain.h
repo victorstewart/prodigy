@@ -56023,7 +56023,14 @@ public:
           Message::extractToStringView(args, serialized);
 
           BrainConfig deserializedConfig = {};
-          BitseryEngine::deserialize(serialized, deserializedConfig);
+          if (BitseryEngine::deserializeSafe(serialized, deserializedConfig) == false)
+          {
+            // A damaged or newer config would otherwise apply as whatever fields
+            // were read before the error. Keep the current one.
+            basics_log("prodigy mothership configure rejected reason=undecodable-config bytes=%llu\n", (unsigned long long)serialized.size());
+            queueCloseIfActive(mothership, "configure-undecodable-config");
+            break;
+          }
           BrainConfig incomingConfig = {};
           ownBrainConfig(deserializedConfig, incomingConfig);
           uint16_t previousSharedCPUOvercommitPermille = brainConfig.sharedCPUOvercommitPermille;

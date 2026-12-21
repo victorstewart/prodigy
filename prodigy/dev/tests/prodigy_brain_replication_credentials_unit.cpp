@@ -10879,6 +10879,39 @@ static void testMothershipConfigureRetriesPersistenceBackpressure(TestSuite& sui
 
 static void testMothershipConfigureCloseReasons(TestSuite& suite)
 {
+  for (const bool truncated : {true, false})
+  {
+    TestBrain brain;
+    NoopBrainIaaS iaas;
+    Mothership mothership = {};
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.brainConfig.clusterUUID = 0x4405;
+    brain.brainConfig.autoscaleIntervalSeconds = 77;
+    mothership.isFixedFile = true;
+    mothership.fslot = 1;
+    mothership.pendingSend = true;
+    if (suite.require(brain.activateMothershipConnection(&mothership), "mothership_configure_undecodable_activates_stream") == false)
+    {
+      return;
+    }
+
+    BrainConfig incoming = brain.brainConfig;
+    incoming.autoscaleIntervalSeconds = 99;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, incoming);
+    if (truncated) serialized.resize(serialized.size() - 1);
+    else serialized.append(uint8_t(1));
+    String messageBuffer = {};
+    brain.mothershipHandler(&mothership, buildMothershipMessage(messageBuffer, MothershipTopic::configure, serialized));
+
+    suite.expect(brain.brainConfig.autoscaleIntervalSeconds == 77 && brain.brainConfig.clusterUUID == 0x4405 &&
+                     mothership.wBuffer.empty() && mothership.closeReason != nullptr &&
+                     strcmp(mothership.closeReason, "configure-undecodable-config") == 0,
+                 "mothership_configure_undecodable_config_keeps_current_config_and_closes");
+  }
+
   {
     TestBrain brain;
     NoopBrainIaaS iaas;
