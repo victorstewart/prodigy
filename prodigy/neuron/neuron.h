@@ -9910,9 +9910,7 @@ protected:
     if (container->pendingDestroy || containerHoldsCredential(container, failure) == false) return;
     for (const ProdigyCredentialFailure& reported : container->credentialFailures)
       if (reported.sameCredential(failure)) return;
-    if (container->credentialFailures.size() >= ProdigyCredentialFailure::maxPerContainer)
-      container->credentialFailures.erase(container->credentialFailures.begin());
-    container->credentialFailures.push_back(std::move(failure));
+    if (prodigyKeepCredentialFailure(container->credentialFailures, std::move(failure)) == false) return;
     if (brain == nullptr || brain->credentialFailuresRequested == false) return;
     appendCredentialFailureRelay(container, container->credentialFailures.back());
     if (streamIsActive(brain)) Ring::queueSend(brain);

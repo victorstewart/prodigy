@@ -105,7 +105,7 @@ The shared frame handler should behave like this:
 Credential failure reports:
 
 - `reportCredentialFailing(kind, name, generation, reason)` tells Prodigy that a delivered credential does not work. An application calls it on every refusal of the credential itself, never for a timeout or an outage
-- the hub keeps the reports, at most 16, oldest dropped, and sends each `(kind, name, generation)` once per Neuron connection
+- the hub sends each `(kind, name, generation)` once per Neuron connection. It keeps the last 4 generations reported of each credential, so a loop that retries cannot repeat an older report, and at most 256 reports in all; past that a new one is refused
 - the first report on a connection sends an empty `ping`; the reports follow a `pong` that names the capability, and are never sent to a Neuron that does not
 - a new Neuron connection replays that `ping` after `healthy` and `runtimeReady`
 - a `credentialsRefresh` that delivers a reported generation clears its report, so it can be reported again. The C hub, which does not decode the delta, clears every report

@@ -701,6 +701,22 @@ static void testCredentialFailing(TestSuite& suite)
   const bool once = report() == 1 && report() == 0;
   (void)hub.handleFrame(refresh, automatic);
   suite.expect(once && report() == 1, "credential failing is reported again after redelivery");
+
+  Result kept = Result::ok;
+  for (std::uint64_t index = 0; index < 20; ++index)
+  {
+    const Result bounded = hub.reportCredentialFailing(CredentialKind::api, "bounded", 100 + index, "");
+    const Result other = hub.reportCredentialFailing(CredentialKind::api, "credential-" + std::to_string(index), 1, "");
+    kept = bounded != Result::ok ? bounded : other != Result::ok ? other : kept;
+  }
+  (void)drained();
+  suite.expect(kept == Result::ok && report() == 0 && hub.reportCredentialFailing(CredentialKind::api, "bounded", 116, "") == Result::ok && drained().empty(),
+               "credential failing never forgets another credential's report");
+  for (std::size_t index = 0; index < CredentialFailureMaxReports; ++index)
+  {
+    kept = hub.reportCredentialFailing(CredentialKind::api, "full-" + std::to_string(index), 1, "");
+  }
+  suite.expect(kept == Result::argument, "credential failing refuses when full");
 }
 
 // The canonical fixture pairing: activate, role clients, serviceShardGroup 2,

@@ -483,7 +483,9 @@ NEURON_CAPABILITY_CREDENTIAL_FAILING = 1 << 0
 _CREDENTIAL_FAILURE_VERSION = 1
 _CREDENTIAL_FAILURE_MAX_NAME_BYTES = 256
 CREDENTIAL_FAILURE_MAX_REASON_BYTES = 128
-CREDENTIAL_FAILURE_MAX_REPORTS = 16
+# Reports a hub keeps of one credential, whose oldest makes room, and in all.
+CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL = 4
+CREDENTIAL_FAILURE_MAX_REPORTS = 256
 
 
 _CONTAINER_PARAMETERS_MAGIC = b"PRDPAR04"
@@ -1795,9 +1797,12 @@ class NeuronHub:
       key = (int(kind), name, generation)
       if any(reported == key for reported, _ in self._credential_failures):
          return
-      if len(self._credential_failures) == CREDENTIAL_FAILURE_MAX_REPORTS:
-         del self._credential_failures[0]
-         self._credential_failures_sent = max(0, self._credential_failures_sent - 1)
+      same = [index for index, (reported, _) in enumerate(self._credential_failures) if reported[:2] == key[:2]]
+      if len(same) == CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL:
+         del self._credential_failures[same[0]]
+         self._credential_failures_sent -= same[0] < self._credential_failures_sent
+      elif len(self._credential_failures) == CREDENTIAL_FAILURE_MAX_REPORTS:
+         raise ValueError("too many credential failures are outstanding")
       self._credential_failures.append((key, payload))
       for frame in self._credential_failure_frames():
          self.send_frame(frame)

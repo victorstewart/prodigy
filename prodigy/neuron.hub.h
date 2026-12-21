@@ -785,7 +785,8 @@ public:
   // generation this container has not reported, with an ordinary
   // credentialsRefresh; that one may be older than the failing one.
   // Report only a refusal of the credential itself, never a timeout or an
-  // outage. Returns false only for a malformed report.
+  // outage. Returns false only for a malformed report, or for a new one while
+  // it holds 256.
   bool reportCredentialFailing(ProdigyCredentialKind kind, const String& name, uint64_t generation, const String& reason)
   {
     ProdigyCredentialFailure failure = {};
@@ -798,12 +799,7 @@ public:
     {
       if (reported.sameCredential(failure)) return true;
     }
-    if (credentialFailures.size() == ProdigyCredentialFailure::maxPerContainer)
-    {
-      credentialFailures.erase(credentialFailures.begin());
-      if (nCredentialFailuresSent > 0) nCredentialFailuresSent -= 1;
-    }
-    credentialFailures.push_back(std::move(failure));
+    if (prodigyKeepCredentialFailure(credentialFailures, std::move(failure), &nCredentialFailuresSent) == false) return false;
     sendCredentialFailures();
     return true;
   }

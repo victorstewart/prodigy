@@ -1253,6 +1253,39 @@ static void test_credential_failing(void)
   expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "refresh failed");
   expect_true(REPORT(7) == PRODIGY_RESULT_OK, "report after a refresh failed");
   expect_frame_fixture(sockets[1], "frame.credential_failing.api.bin", "report after a refresh not sent");
+
+  /* No credential's report makes room for another's. */
+  for (round = 0; round < 20; ++round)
+  {
+    char other[32];
+    const int length = snprintf(other, sizeof(other), "credential-%d", round);
+    expect_true(
+        prodigy_neuron_hub_latch_credential_failure(
+            hub, PRODIGY_CREDENTIAL_KIND_API, (const uint8_t *)"bounded", 7u, 100u + (uint64_t)round, NULL, 0u) == PRODIGY_RESULT_OK &&
+            prodigy_neuron_hub_latch_credential_failure(
+                hub, PRODIGY_CREDENTIAL_KIND_API, (const uint8_t *)other, (size_t)length, 1u, NULL, 0u) == PRODIGY_RESULT_OK,
+        "many credential failures refused");
+  }
+  expect_true(prodigy_neuron_hub_take_credential_failure_frames(hub, &frames) == PRODIGY_RESULT_OK && frames.size != 0u, "credential failure frames missing");
+  prodigy_bytes_free(&frames);
+  expect_true(
+      REPORT(7) == PRODIGY_RESULT_OK &&
+          prodigy_neuron_hub_latch_credential_failure(
+              hub, PRODIGY_CREDENTIAL_KIND_API, (const uint8_t *)"bounded", 7u, 116u, NULL, 0u) == PRODIGY_RESULT_OK &&
+          prodigy_neuron_hub_take_credential_failure_frames(hub, &frames) == PRODIGY_RESULT_OK && frames.size == 0u,
+      "a kept credential failure was sent again");
+  expect_no_frame(sockets[1], "a kept credential failure was sent again");
+  for (round = 0; round < (int)PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS; ++round)
+  {
+    char other[32];
+    const int length = snprintf(other, sizeof(other), "full-%d", round);
+    if (prodigy_neuron_hub_latch_credential_failure(
+            hub, PRODIGY_CREDENTIAL_KIND_API, (const uint8_t *)other, (size_t)length, 1u, NULL, 0u) != PRODIGY_RESULT_OK)
+    {
+      break;
+    }
+  }
+  expect_true(round < (int)PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS, "an unbounded number of credential failures was kept");
 #undef REPORT
   free(fixture);
   prodigy_neuron_hub_destroy(hub);

@@ -501,12 +501,29 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
       suite.expect(hub.reportCredentialFailing(identity, "handshake"_ctv) && sent(failureFrame),
                    "neuron_hub_credential_failure_reports_other_kinds");
 
-      // Bounded: the oldest report makes room for a new one.
-      for (uint64_t generation = 100; generation < 100 + ProdigyCredentialFailure::maxPerContainer; ++generation)
-        (void)hub.reportCredentialFailing(ProdigyCredentialKind::api, "push"_ctv, generation, ""_ctv);
+      // Many failing credentials, and many generations of one, never make
+      // room by forgetting another credential's report.
+      bool accepted = true;
+      for (uint64_t generation = 100; generation < 120; ++generation)
+        accepted &= hub.reportCredentialFailing(ProdigyCredentialKind::api, "other"_ctv, generation, ""_ctv);
+      for (uint32_t index = 0; index < 20; ++index)
+      {
+        String name = {};
+        name.snprintf<"credential-{itoa}"_ctv>(index);
+        accepted &= hub.reportCredentialFailing(ProdigyCredentialKind::api, name, 1, ""_ctv);
+      }
       hub.neuron.wBuffer.clear();
-      suite.expect(hub.reportCredentialFailing(refused, reason) && hub.neuron.wBuffer.size() > 0,
-                   "neuron_hub_credential_failure_keeps_a_bounded_history");
+      suite.expect(accepted && hub.reportCredentialFailing(refused, reason) &&
+                       hub.reportCredentialFailing(ProdigyCredentialKind::api, "other"_ctv, 119, ""_ctv) &&
+                       hub.reportCredentialFailing(ProdigyCredentialKind::api, "other"_ctv, 116, ""_ctv) && hub.neuron.wBuffer.size() == 0,
+                   "neuron_hub_credential_failure_never_forgets_another_credentials_report");
+      for (uint32_t index = 0; index < ProdigyCredentialFailure::maxPerContainer; ++index)
+      {
+        String name = {};
+        name.snprintf<"full-{itoa}"_ctv>(index);
+        accepted = hub.reportCredentialFailing(ProdigyCredentialKind::api, name, 1, ""_ctv);
+      }
+      suite.expect(accepted == false, "neuron_hub_credential_failure_refuses_when_full");
       hub.neuron.wBuffer.clear();
       ::close(client);
     }

@@ -430,7 +430,9 @@ const (
 	credentialFailureVersion        = 1
 	credentialFailureMaxNameBytes   = 256
 	CredentialFailureMaxReasonBytes = 128
-	CredentialFailureMaxReports     = 16
+	// Reports a hub keeps of one credential, whose oldest makes room, and in all.
+	CredentialFailureMaxPerCredential = 4
+	CredentialFailureMaxReports       = 256
 )
 
 type credentialFailure struct {
@@ -1048,14 +1050,26 @@ func (hub *NeuronHub) ReportCredentialFailing(kind CredentialKind, name string, 
 	}
 	hub.connection.Lock()
 	defer hub.connection.Unlock()
-	for _, reported := range hub.credentialFailures {
-		if reported.kind == kind && reported.name == name && reported.generation == generation {
+	same, oldest := 0, 0
+	for index, reported := range hub.credentialFailures {
+		if reported.kind != kind || reported.name != name {
+			continue
+		}
+		if reported.generation == generation {
 			return nil
 		}
+		if same == 0 {
+			oldest = index
+		}
+		same++
 	}
-	if len(hub.credentialFailures) == CredentialFailureMaxReports {
-		hub.credentialFailures = hub.credentialFailures[1:]
-		hub.credentialFailuresSent = max(0, hub.credentialFailuresSent-1)
+	if same == CredentialFailureMaxPerCredential {
+		hub.credentialFailures = append(hub.credentialFailures[:oldest], hub.credentialFailures[oldest+1:]...)
+		if oldest < hub.credentialFailuresSent {
+			hub.credentialFailuresSent--
+		}
+	} else if len(hub.credentialFailures) == CredentialFailureMaxReports {
+		return errors.New("too many credential failures are outstanding")
 	}
 	hub.credentialFailures = append(hub.credentialFailures, credentialFailure{kind: kind, name: name, generation: generation, payload: payload})
 	return hub.writeFramesLocked(hub.credentialFailureFramesLocked())

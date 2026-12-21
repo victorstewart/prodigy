@@ -9421,9 +9421,12 @@ public:
   constexpr static uint8_t currentVersion = 1;
   constexpr static uint32_t maxNameBytes = 256;
   constexpr static uint32_t maxReasonBytes = 128;
-  // Reports one container may have outstanding, in its hub, its Neuron and
-  // the Brain. The oldest is dropped.
-  constexpr static uint32_t maxPerContainer = 16;
+  // Reports kept of one credential, in the hub, the Neuron and the Brain. Only
+  // its registered and its replaced generation can still be delivered, so
+  // dropping the oldest of four never makes a failed one look good again.
+  constexpr static uint32_t maxPerCredential = 4;
+  // Reports kept of one container; more are refused, never exchanged.
+  constexpr static uint32_t maxPerContainer = 256;
 
   ProdigyCredentialKind kind = ProdigyCredentialKind::api;
   uint64_t generation = 0;
@@ -9441,6 +9444,31 @@ public:
     return kind == other.kind && generation == other.generation && name.equals(other.name);
   }
 };
+
+// Keeps a report not held yet. Returns false when it is refused. `counted`
+// follows the first reports of the list when one of them makes room.
+static inline bool prodigyKeepCredentialFailure(Vector<ProdigyCredentialFailure>& failures, ProdigyCredentialFailure&& failure, uint32_t *counted = nullptr)
+{
+  uint32_t same = 0;
+  uint32_t oldest = 0;
+  for (uint32_t index = 0; index < failures.size(); ++index)
+  {
+    if (failures[index].kind != failure.kind || failures[index].name.equals(failure.name) == false) continue;
+    if (same == 0) oldest = index;
+    same += 1;
+  }
+  if (same >= ProdigyCredentialFailure::maxPerCredential)
+  {
+    failures.erase(failures.begin() + oldest);
+    if (counted != nullptr && oldest < *counted) *counted -= 1;
+  }
+  else if (failures.size() >= ProdigyCredentialFailure::maxPerContainer)
+  {
+    return false;
+  }
+  failures.push_back(std::move(failure));
+  return true;
+}
 
 // A credential delivered again may fail again: forget the reports about every
 // generation `delta` delivers. Returns how many of the first `counted` went.

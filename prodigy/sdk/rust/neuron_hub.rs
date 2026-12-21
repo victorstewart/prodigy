@@ -985,7 +985,9 @@ pub const NEURON_CAPABILITY_CREDENTIAL_FAILING: u64 = 1 << 0;
 const CREDENTIAL_FAILURE_VERSION: u8 = 1;
 const CREDENTIAL_FAILURE_MAX_NAME_BYTES: usize = 256;
 pub const CREDENTIAL_FAILURE_MAX_REASON_BYTES: usize = 128;
-pub const CREDENTIAL_FAILURE_MAX_REPORTS: usize = 16;
+/// Reports a hub keeps of one credential, whose oldest makes room, and in all.
+pub const CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL: usize = 4;
+pub const CREDENTIAL_FAILURE_MAX_REPORTS: usize = 256;
 
 /// Builds version(1) kind(1) generation(8) nameLength(2) name
 /// reasonLength(2) reason. The reason is cut to 128 bytes.
@@ -1091,10 +1093,16 @@ impl CredentialFailures
       {
          return Ok(());
       }
-      if self.reports.len() == CREDENTIAL_FAILURE_MAX_REPORTS
+      let same = |report: &CredentialFailure| report.kind == kind && report.name == name;
+      let oldest = self.reports.iter().position(same);
+      if let Some(oldest) = oldest.filter(|_| self.reports.iter().filter(|report| same(report)).count() == CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL)
       {
-         self.reports.remove(0);
-         self.sent = self.sent.saturating_sub(1);
+         self.reports.remove(oldest);
+         self.sent -= usize::from(oldest < self.sent);
+      }
+      else if self.reports.len() == CREDENTIAL_FAILURE_MAX_REPORTS
+      {
+         return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many credential failures are outstanding"));
       }
       self.reports.push(CredentialFailure { kind, name: name.to_owned(), generation, payload });
       Ok(())
@@ -3723,6 +3731,18 @@ mod tests {
       assert_eq!(report(&mut hub), 0);
       hub.handle_message_frame(&refresh).unwrap();
       assert_eq!(report(&mut hub), 1);
+
+      // No credential's report makes room for another's.
+      for index in 0..20
+      {
+         hub.queue_credential_failing(api, "bounded", 100 + index, "").unwrap();
+         hub.queue_credential_failing(api, &format!("credential-{index}"), 1, "").unwrap();
+      }
+      hub.drain_outbound();
+      assert_eq!(report(&mut hub), 0);
+      hub.queue_credential_failing(api, "bounded", 116, "").unwrap();
+      assert!(hub.drain_outbound().is_empty());
+      assert!((0..CREDENTIAL_FAILURE_MAX_REPORTS).any(|index| hub.queue_credential_failing(api, &format!("full-{index}"), 1, "").is_err()));
    }
 
    #[test]

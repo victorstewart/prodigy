@@ -3506,6 +3506,8 @@ prodigy_result prodigy_neuron_hub_latch_credential_failure(
   const size_t identity_size = 12u + name_length;
   prodigy_bytes payload;
   size_t index = 0;
+  size_t same = 0;
+  size_t oldest = 0;
   prodigy_result result = PRODIGY_RESULT_OK;
 
   if (hub == NULL)
@@ -3527,20 +3529,36 @@ prodigy_result prodigy_neuron_hub_latch_credential_failure(
       prodigy_bytes_free(&payload);
       return PRODIGY_RESULT_OK;
     }
+    /* Kind, then name length and name: the same credential's other generation. */
+    if (hub->credential_failures[index].size >= identity_size &&
+        hub->credential_failures[index].data[1] == payload.data[1] &&
+        memcmp(hub->credential_failures[index].data + 10u, payload.data + 10u, 2u + name_length) == 0)
+    {
+      if (same == 0u)
+      {
+        oldest = index;
+      }
+      same += 1u;
+    }
   }
 
-  if (hub->credential_failure_count == PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS)
+  if (same == PRODIGY_CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL)
   {
-    prodigy_bytes_free(&hub->credential_failures[0]);
+    prodigy_bytes_free(&hub->credential_failures[oldest]);
     hub->credential_failure_count -= 1u;
     memmove(
-        &hub->credential_failures[0],
-        &hub->credential_failures[1],
-        hub->credential_failure_count * sizeof(hub->credential_failures[0]));
-    if (hub->credential_failures_sent != 0u)
+        &hub->credential_failures[oldest],
+        &hub->credential_failures[oldest + 1u],
+        (hub->credential_failure_count - oldest) * sizeof(hub->credential_failures[0]));
+    if (oldest < hub->credential_failures_sent)
     {
       hub->credential_failures_sent -= 1u;
     }
+  }
+  else if (hub->credential_failure_count == PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS)
+  {
+    prodigy_bytes_free(&payload);
+    return PRODIGY_RESULT_ARGUMENT;
   }
   hub->credential_failures[hub->credential_failure_count] = payload;
   hub->credential_failure_count += 1u;

@@ -557,7 +557,9 @@ export const NEURON_CAPABILITY_CREDENTIAL_FAILING = 1n << 0n
 const CREDENTIAL_FAILURE_VERSION = 1
 const CREDENTIAL_FAILURE_MAX_NAME_BYTES = 256
 export const CREDENTIAL_FAILURE_MAX_REASON_BYTES = 128
-export const CREDENTIAL_FAILURE_MAX_REPORTS = 16
+// Reports a hub keeps of one credential, whose oldest makes room, and in all.
+export const CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL = 4
+export const CREDENTIAL_FAILURE_MAX_REPORTS = 256
 
 export interface MessageFrame
 {
@@ -2239,10 +2241,19 @@ export class NeuronHub
       {
          return
       }
-      if (this.credentialFailures.length === CREDENTIAL_FAILURE_MAX_REPORTS)
+      const sameCredential = (failure: { kind: CredentialKind, name: string }): boolean => failure.kind === kind && failure.name === name
+      if (this.credentialFailures.filter(sameCredential).length === CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL)
       {
-         this.credentialFailures.shift()
-         this.credentialFailuresSent = Math.max(0, this.credentialFailuresSent - 1)
+         const oldest = this.credentialFailures.findIndex(sameCredential)
+         this.credentialFailures.splice(oldest, 1)
+         if (oldest < this.credentialFailuresSent)
+         {
+            this.credentialFailuresSent -= 1
+         }
+      }
+      else if (this.credentialFailures.length === CREDENTIAL_FAILURE_MAX_REPORTS)
+      {
+         throw new RangeError("too many credential failures are outstanding")
       }
       this.credentialFailures.push({ kind, name, generation, payload })
       for (const frame of this.credentialFailureFrames())

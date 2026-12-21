@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -822,6 +823,24 @@ func TestCredentialFailing(t *testing.T) {
 	report(delivered.Name, delivered.Generation, nil)
 	handle(refresh)
 	report(delivered.Name, delivered.Generation, expected)
+
+	// No credential's report makes room for another's.
+	for index := 0; index < 20; index++ {
+		for name, generation := range map[string]uint64{"bounded": uint64(100 + index), fmt.Sprintf("credential-%d", index): 1} {
+			sent, _ := BuildCredentialFailingFrame(CredentialKindAPI, name, generation, "HTTP 401")
+			report(name, generation, sent)
+		}
+	}
+	report(delivered.Name, delivered.Generation, nil)
+	report("bounded", 116, nil)
+	for index := len(hub.credentialFailures); index < CredentialFailureMaxReports; index++ {
+		name := fmt.Sprintf("full-%d", index)
+		sent, _ := BuildCredentialFailingFrame(CredentialKindAPI, name, 1, "HTTP 401")
+		report(name, 1, sent)
+	}
+	if err := hub.ReportCredentialFailing(CredentialKindAPI, "one too many", 1, ""); err == nil {
+		t.Fatalf("an unbounded number of credential failures was kept")
+	}
 }
 
 func TestStatefulMemberRetired(t *testing.T) {

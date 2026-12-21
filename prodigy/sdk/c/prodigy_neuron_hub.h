@@ -113,7 +113,9 @@ typedef enum prodigy_credential_kind {
 #define PRODIGY_NEURON_CAPABILITY_CREDENTIAL_FAILING (UINT64_C(1) << 0)
 #define PRODIGY_CREDENTIAL_FAILURE_MAX_NAME_BYTES 256u
 #define PRODIGY_CREDENTIAL_FAILURE_MAX_REASON_BYTES 128u
-#define PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS 16u
+/* Reports a hub keeps of one credential, whose oldest makes room, and in all. */
+#define PRODIGY_CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL 4u
+#define PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS 256u
 
 typedef struct prodigy_neuron_hub prodigy_neuron_hub;
 

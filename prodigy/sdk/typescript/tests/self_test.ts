@@ -463,6 +463,24 @@ function testCredentialFailing(parameters: sdk.ContainerParameters): void
    hub.handleFrame(refresh)
    hub.reportCredentialFailing(api, delivered.name, delivered.generation)
    assert.equal(sent.length, 3)
+
+   // No credential's report makes room for another's.
+   for (let index = 0; index < 20; index += 1)
+   {
+      hub.reportCredentialFailing(api, "bounded", BigInt(100 + index))
+      hub.reportCredentialFailing(api, `credential-${index}`, 1n)
+   }
+   const count = sent.length
+   hub.reportCredentialFailing(api, delivered.name, delivered.generation)
+   hub.reportCredentialFailing(api, "bounded", 116n)
+   assert.equal(sent.length, count)
+   assert.throws(() =>
+   {
+      for (let index = 0; index < sdk.CREDENTIAL_FAILURE_MAX_REPORTS; index += 1)
+      {
+         hub.reportCredentialFailing(api, `full-${index}`, 1n)
+      }
+   }, RangeError)
 }
 
 function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void

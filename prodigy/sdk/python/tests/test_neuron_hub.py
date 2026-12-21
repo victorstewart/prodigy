@@ -1084,6 +1084,19 @@ def test_credential_failing(params: prodigy.ContainerParameters) -> None:
 
    for generation in range(100, 120):
       hub.report_credential_failing(api, "bounded", generation)
+   for index in range(20):
+      hub.report_credential_failing(api, f"credential-{index}", 1)
+   # No credential's report makes room for another's.
+   count = len(sent)
+   hub.report_credential_failing(api, delivered.name, delivered.generation)
+   hub.report_credential_failing(api, "bounded", 116)
+   assert len(sent) == count
+   try:
+      for index in range(prodigy.CREDENTIAL_FAILURE_MAX_REPORTS):
+         hub.report_credential_failing(api, f"full-{index}", 1)
+      raise AssertionError("an unbounded number of credential failures was kept")
+   except ValueError:
+      pass
    assert len(hub._credential_failures) == prodigy.CREDENTIAL_FAILURE_MAX_REPORTS
 
 

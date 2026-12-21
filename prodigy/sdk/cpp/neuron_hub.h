@@ -441,7 +441,9 @@ enum class CredentialKind : std::uint8_t {
 constexpr inline std::uint64_t NeuronCapabilityCredentialFailing = std::uint64_t(1) << 0;
 constexpr inline std::size_t CredentialFailureMaxNameBytes = 256;
 constexpr inline std::size_t CredentialFailureMaxReasonBytes = 128;
-constexpr inline std::size_t CredentialFailureMaxReports = 16;
+// Reports a hub keeps of one credential, whose oldest makes room, and in all.
+constexpr inline std::size_t CredentialFailureMaxPerCredential = 4;
+constexpr inline std::size_t CredentialFailureMaxReports = 256;
 
 // The single-holder notice body: exactly 16 bytes, little-endian, packed:
 // version u8 (2), role u8 (1-5), is_holder u8 (0/1), reserved u8 (0),
@@ -2792,21 +2794,37 @@ public:
       return result;
     }
 
-    for (const CredentialFailure& reported : credentialFailures)
+    std::size_t same = 0;
+    std::size_t oldest = 0;
+    for (std::size_t index = 0; index < credentialFailures.size(); ++index)
     {
-      if (reported.kind == kind && reported.name == name && reported.generation == generation)
+      const CredentialFailure& reported = credentialFailures[index];
+      if (reported.kind != kind || reported.name != name)
+      {
+        continue;
+      }
+      if (reported.generation == generation)
       {
         return Result::ok;
       }
+      if (same == 0)
+      {
+        oldest = index;
+      }
+      ++same;
     }
 
-    if (credentialFailures.size() == CredentialFailureMaxReports)
+    if (same == CredentialFailureMaxPerCredential)
     {
-      credentialFailures.erase(credentialFailures.begin());
-      if (credentialFailuresQueued > 0)
+      credentialFailures.erase(credentialFailures.begin() + static_cast<std::ptrdiff_t>(oldest));
+      if (oldest < credentialFailuresQueued)
       {
         --credentialFailuresQueued;
       }
+    }
+    else if (credentialFailures.size() == CredentialFailureMaxReports)
+    {
+      return Result::argument;
     }
 
     credentialFailures.push_back(std::move(failure));
