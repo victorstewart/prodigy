@@ -16083,6 +16083,46 @@ static void testReplacementOutlivesItsPredecessor(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// Re-placing instances of a lost machine charges each new machine for exactly
+// the instances it takes.
+static void testReplacementsChargeOnlyWhatTheyPlace(TestSuite& suite)
+{
+  auto charged = [](StatelessAutoscaleHarness& h, Machine *machine, uint32_t slots) -> uint32_t {
+    return slots - uint32_t(machine->nLogicalCores_available) / h.deployment.plan.config.nLogicalCores;
+  };
+  {
+    // Three are short, one of them lost with its machine: the surviving
+    // machine reserves three slots and replaces one.
+    StatelessAutoscaleHarness h(suite, 31'117);
+    Machine *lost = h.addMachine(MachineLifetime::owned, 1);
+    h.seedHealthy(lost, ApplicationLifetime::base);
+    Machine *machine = h.addMachine(MachineLifetime::owned, 8);
+    h.deployment.nTargetBase = 3;
+    lost->state = MachineState::hardwareFailure;
+    h.deployment.drainMachine(lost, true);
+    const uint32_t placed = h.liveOn(machine, ApplicationLifetime::base);
+    suite.expect(h.ready && placed >= 1 && charged(h, machine, 8) == placed && h.deployment.countPerMachine[machine] == placed &&
+                     h.deployment.countPerRack[machine->rack] == placed && h.deployment.nDeployedBase == placed,
+                 "replacements_return_reservations_they_do_not_use");
+  }
+  {
+    // Two are lost and each surviving machine has one free slot.
+    StatelessAutoscaleHarness h(suite, 31'118);
+    Machine *lost = h.addMachine(MachineLifetime::owned, 2);
+    h.seedHealthy(lost, ApplicationLifetime::base);
+    h.seedHealthy(lost, ApplicationLifetime::base);
+    Machine *spares[2] = {h.addMachine(MachineLifetime::owned, 1), h.addMachine(MachineLifetime::owned, 1)};
+    h.deployment.nTargetBase = 2;
+    lost->state = MachineState::hardwareFailure;
+    h.deployment.drainMachine(lost, true);
+    suite.expect(h.ready && h.liveOn(spares[0], ApplicationLifetime::base) == 1 && h.liveOn(spares[1], ApplicationLifetime::base) == 1 &&
+                     charged(h, spares[0], 1) == 1 && charged(h, spares[1], 1) == 1 && h.deployment.nDeployedBase == 2,
+                 "replacements_never_exceed_a_machines_free_slots");
+  }
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 // The newest shard group loses a member's health during its grace period.
 // The cull waits, and growth with it; the group can become whole again
@@ -16224,6 +16264,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   });
   expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
   expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
+  expectChildScenario(suite, "replacements_charge_only_what_they_place", testReplacementsChargeOnlyWhatTheyPlace);
 }
 
 // DeploymentApiCredentialPolicy as Brains before previous-generation support

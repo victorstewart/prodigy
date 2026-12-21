@@ -3444,6 +3444,7 @@ private:
 
           // this container can be schedule onto this machine
           it = containersToRedeploy.erase(it);
+          nFit -= 1;
 
           switch (container->lifetime)
           {
@@ -3578,18 +3579,14 @@ private:
           }
           else
           {
-            if (ticket == nullptr)
-            {
-              // Return the debit for instances this machine no longer needs.
-              prodigyCreditMachineScalarResources(machine, plan.config, nFit);
-              countPerMachine[machine] -= nFit;
-              countPerRack[machine->rack] -= nFit;
-            }
             break;
           }
 
         } while (--nFit > 0);
       }
+
+      // Return the debit for instances this machine no longer needs.
+      releaseUnusedPlacements(machine, ticket, plan.config, nFit);
 
       if (nUnplaced() == 0)
       {
