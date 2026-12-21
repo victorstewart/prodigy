@@ -4276,18 +4276,6 @@ private:
     if (!release.empty()) respinContainers(std::move(release), true);
   }
 
-  void spinStateful(CoroutineStack *coro, Vector<uint32_t>& spinContainerForGroups)
-  {
-    Vector<ContainerView *> containersToRedeploy;
-    spinStateful(coro, spinContainerForGroups, containersToRedeploy, false);
-  }
-
-  void spinStateful(CoroutineStack *coro, Vector<ContainerView *>& containersToRedeploy, bool containersAreDead)
-  {
-    Vector<uint32_t> spinContainerForGroups;
-    spinStateful(coro, spinContainerForGroups, containersToRedeploy, containersAreDead);
-  }
-
   void rollback(void) // if canaries fail... we rollback
   {
     bool preserveRoutableResourceLeases = false;
@@ -13945,6 +13933,9 @@ public:
     };
     DrainStack *coro = new DrainStack();
 
+    // spinStateful keeps references to both lists across a machine request's
+    // suspension, so they live in this coroutine's frame.
+    Vector<uint32_t> noGroups;
     bool setCanaryClockAfter = false;
 
     if (nTargetCanary < nDeployedCanary)
@@ -13956,7 +13947,7 @@ public:
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
           if (plan.isStateful)
           {
-            spinStateful(coro, containersToRedeploy, failed);
+            spinStateful(coro, noGroups, containersToRedeploy, failed);
           }
           else
           {
