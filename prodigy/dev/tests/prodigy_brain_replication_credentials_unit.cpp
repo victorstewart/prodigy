@@ -51590,6 +51590,71 @@ static void testApiCredentialRotationKeepsPreviousGeneration(TestSuite& suite)
   }
   suite.expect(pushedPair && sawCurrent && sawPrevious, "api_credential_rotation_pushes_current_and_previous_to_live_container");
 
+  // The same rotation while the container's Neuron is disconnected: the push
+  // is lost, so the periodic retry owes the container both generations.
+  {
+    brain.containers.insert_or_assign(container.uuid, &container);
+    CredentialBundle uploaded = {};
+    uploaded.bundleGeneration = 3;
+    uploaded.apiCredentials.push_back(original);
+    brain.noteContainerCredentialBundleApplied(&container, &uploaded);
+    machine.neuron.wBuffer.clear();
+    machine.neuron.fslot = -1;
+    suite.expect(brain.retryStaleTlsIdentityDeltas() == 0 && machine.neuron.wBuffer.empty() &&
+                     container.hasPendingCredentialBundle == false,
+                 "api_credential_retry_waits_for_the_neuron");
+    machine.neuron.fslot = 4;
+    brain.pendingApiCredentialApplications.insert(plan.config.applicationID);
+    suite.expect(brain.retryStaleTlsIdentityDeltas() == 0 && machine.neuron.wBuffer.empty(),
+                 "api_credential_retry_does_not_publish_a_nondurable_set");
+    brain.pendingApiCredentialApplications.erase(plan.config.applicationID);
+    brain.weAreMaster = false;
+    suite.expect(brain.retryStaleTlsIdentityDeltas() == 0 && machine.neuron.wBuffer.empty(),
+                 "api_credential_retry_does_not_publish_from_follower");
+    brain.weAreMaster = true;
+    deployment.plan.apiCredentialPolicy.refreshPushEnabled = false;
+    suite.expect(brain.retryStaleTlsIdentityDeltas() == 0 && machine.neuron.wBuffer.empty(),
+                 "api_credential_retry_respects_disabled_refresh_push");
+    deployment.plan.apiCredentialPolicy.refreshPushEnabled = true;
+
+    (void)brain.advanceCertificateLifecycles(Time::now<TimeResolution::ms>());
+    delta = {};
+    deltaContainer = 0;
+    bool retried = extractQueuedCredentialDelta(machine, deltaContainer, delta) && deltaContainer == container.uuid &&
+                   delta.updatedApi.size() == 2 && delta.removedApiNames.empty() && delta.updatedTls.empty();
+    sawCurrent = sawPrevious = false;
+    for (const ApiCredential& credential : delta.updatedApi)
+    {
+      sawCurrent = sawCurrent || (credential.name.equal("cookie"_ctv) && credential.material.equal("second-material"_ctv));
+      sawPrevious = sawPrevious || (credential.name.equals(previousName) && credential.material.equal("original-material"_ctv));
+    }
+    suite.expect(retried && sawCurrent && sawPrevious, "api_credential_retry_delivers_both_generations_after_reconnect");
+    machine.neuron.wBuffer.clear();
+    (void)brain.advanceCertificateLifecycles(Time::now<TimeResolution::ms>());
+    suite.expect(machine.neuron.wBuffer.empty(), "api_credential_retry_does_not_repeat_a_pending_delta");
+    container.pendingCredentialBundleSinceMs = Time::now<TimeResolution::ms>() - Brain::credentialDeltaAckTimeoutMs;
+    (void)brain.advanceCertificateLifecycles(Time::now<TimeResolution::ms>());
+    suite.expect(machine.neuron.wBuffer.empty() == false, "api_credential_retry_repeats_an_unacknowledged_delta");
+    machine.neuron.wBuffer.clear();
+    suite.expect(brain.noteContainerCredentialRefreshAck(container.uuid), "api_credential_retry_delta_acknowledged");
+    (void)brain.advanceCertificateLifecycles(Time::now<TimeResolution::ms>());
+    suite.expect(machine.neuron.wBuffer.empty() && container.hasPendingCredentialBundle == false,
+                 "api_credential_retry_sends_nothing_once_applied");
+
+    // A credential the container still holds but no launch would deliver.
+    ApiCredential withdrawn = original;
+    withdrawn.name.assign("withdrawn"_ctv);
+    container.credentialBundle.apiCredentials.push_back(withdrawn);
+    (void)brain.advanceCertificateLifecycles(Time::now<TimeResolution::ms>());
+    delta = {};
+    suite.expect(extractQueuedCredentialDelta(machine, deltaContainer, delta) && delta.updatedApi.empty() &&
+                     delta.removedApiNames.size() == 1 && delta.removedApiNames[0].equal("withdrawn"_ctv),
+                 "api_credential_retry_withdraws_a_credential_no_launch_delivers");
+    machine.neuron.wBuffer.clear();
+    (void)brain.noteContainerCredentialRefreshAck(container.uuid);
+    brain.containers.erase(container.uuid);
+  }
+
   Vector<ApiCredential> launched = {};
   String failure = {};
   suite.expect(brain.appendRequiredApiCredentials(deployment.plan, &launched, &failure) && launched.size() == 2 &&

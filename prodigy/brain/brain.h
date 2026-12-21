@@ -21180,6 +21180,66 @@ public:
     }
   }
 
+  static bool apiCredentialsEqual(const ApiCredential& a, const ApiCredential& b)
+  {
+    if (a.name.equals(b.name) == false || a.provider.equals(b.provider) == false || a.generation != b.generation ||
+        a.expiresAtMs != b.expiresAtMs || a.activeFromMs != b.activeFromMs || a.sunsetAtMs != b.sunsetAtMs ||
+        a.material.equals(b.material) == false || a.metadata.size() != b.metadata.size())
+    {
+      return false;
+    }
+    for (const auto& [key, value] : a.metadata)
+    {
+      auto other = b.metadata.find(key);
+      if (other == b.metadata.end() || other->second.equals(value) == false)
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Collects what the container must still receive to hold the API
+  // credentials, previous generations included, that a launch would deliver
+  // now. A push is lost when the container's Neuron is disconnected, or when
+  // the master dies after the set is durable and before it pushes.
+  void collectStaleApiCredentials(const DeploymentPlan& plan, const ContainerView& container, CredentialDelta& delta) const
+  {
+    const DeploymentApiCredentialPolicy& policy = plan.apiCredentialPolicy;
+    if (weAreMaster == false || plan.hasApiCredentialPolicy == false || policy.refreshPushEnabled == false ||
+        pendingApiCredentialApplications.contains(policy.applicationID) || container.canProxySendToNeuron() == false)
+    {
+      return;
+    }
+    Vector<ApiCredential> expected = {};
+    if (appendRequiredApiCredentials(plan, &expected) == false)
+    {
+      return;
+    }
+    // A delta awaiting its receipt on this connection counts as held.
+    const bool pendingCurrent = container.hasPendingCredentialBundle &&
+                                (container.pendingCredentialBundleSinceMs <= 0 ||
+                                 Time::now<TimeResolution::ms>() - container.pendingCredentialBundleSinceMs < credentialDeltaAckTimeoutMs);
+    const Vector<ApiCredential>& held = pendingCurrent ? container.pendingCredentialBundle.apiCredentials
+                                                       : container.credentialBundle.apiCredentials;
+    for (const ApiCredential& credential : expected)
+    {
+      if (std::none_of(held.begin(), held.end(), [&](const ApiCredential& existing) { return apiCredentialsEqual(existing, credential); }))
+      {
+        delta.updatedApi.push_back(credential);
+      }
+    }
+    for (const ApiCredential& existing : held)
+    {
+      if (std::none_of(expected.begin(), expected.end(), [&](const ApiCredential& credential) { return credential.name.equals(existing.name); }))
+      {
+        delta.removedApiNames.push_back(existing.name);
+      }
+    }
+  }
+
+  // The periodic owner of every credential a container failed to receive:
+  // TLS identities, resumption snapshots and API credentials.
   uint32_t retryStaleTlsIdentityDeltas(void)
   {
     uint32_t sent = 0;
@@ -21204,7 +21264,10 @@ public:
         const bool identitiesFresh = containerTlsIdentitiesFresh(deployment->plan, *container, &identitiesPending, nullptr);
         bool resumptionPending = false;
         const bool resumptionFresh = containerTlsResumptionSnapshotsFresh(deployment->plan, *container, &resumptionPending);
-        if ((identitiesFresh || identitiesPending) && (resumptionFresh || resumptionPending))
+        CredentialDelta delta = {};
+        collectStaleApiCredentials(deployment->plan, *container, delta);
+        const bool apiFresh = delta.updatedApi.empty() && delta.removedApiNames.empty();
+        if ((identitiesFresh || identitiesPending) && (resumptionFresh || resumptionPending) && apiFresh)
         {
           continue;
         }
@@ -21251,7 +21314,7 @@ public:
             }
           }
         }
-        if (delta.updatedTls.empty() && delta.updatedResumptionSnapshots.empty())
+        if (delta.updatedTls.empty() && delta.updatedResumptionSnapshots.empty() && apiFresh)
         {
           continue;
         }
