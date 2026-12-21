@@ -32,6 +32,16 @@ public:
   // Set when an adopted machine's tag cannot be cleared, so only exact
   // deletion of the frozen roster was authorized.
   bool sweepUnavailable = false;
+  // Set when no Brain froze purchases and the registry's own machines were
+  // destroyed instead: machines a Brain bought after the registry's last
+  // snapshot may remain. freezeFailure says why.
+  bool removedWithoutBrains = false;
+  String freezeFailure = {};
+  // Why DNS records may remain (only with brainsUnreachable).
+  String dnsTeardownFailure = {};
+  // Registry-created machines the frozen report does not name. They may be
+  // long gone or reassigned, so removal leaves them alone and names them.
+  Vector<String> unreportedCreatedCloudIDs = {};
 };
 
 class MothershipClusterRemoveHooks {
@@ -1199,7 +1209,11 @@ static inline bool mothershipFrozenRemovalIDs(const FreezeProvisioning& report,
   return true;
 }
 
-static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr)
+// brainsUnreachable is the operator's explicit statement that the cluster's
+// Brains cannot answer. Without it a refused or unanswered freeze fails
+// removal, except when resuming after a completed DNS teardown: that removal
+// may already have wiped every Brain.
+static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr, bool brainsUnreachable = false)
 {
   summary = {};
   if (failure)
@@ -1236,7 +1250,8 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   }
 
   const bool remote = cluster.deploymentMode == MothershipClusterDeploymentMode::remote;
-  const bool freeze = remote && !sweepableCluster;
+  // Without a provider nothing can be bought, so there is nothing to freeze.
+  const bool freeze = remote && !sweepableCluster && cluster.provider != MothershipClusterProvider::unknown;
   if (cluster.removalCommitted && !freeze)
   {
     if (failure) failure->assign("committed removal has inconsistent provider or adoption state"_ctv);
@@ -1298,17 +1313,40 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     if (freeze)
     {
       FreezeProvisioning report = {};
-      if (!hooks.provisioning(cluster, FreezeProvisioning::freeze, report, error) ||
-          !mothershipFrozenRemovalIDs(report, storedAdoptedMachines, cluster.removalCloudIDs, error)) return abortRemoval();
-      summary.liveTopologyRead = true;
+      if (hooks.provisioning(cluster, FreezeProvisioning::freeze, report, error))
+      {
+        if (!mothershipFrozenRemovalIDs(report, storedAdoptedMachines, cluster.removalCloudIDs, error)) return abortRemoval();
+        summary.liveTopologyRead = true;
+      }
+      else if (brainsUnreachable || (completedDNSClusterUUID && !report.clusterUUID && report.failure.empty()))
+      {
+        // Any answer, a refusal included, names its cluster; silence does not.
+        summary.removedWithoutBrains = true;
+        summary.freezeFailure = error;
+        error.reset();
+      }
+      else
+      {
+        String reason = {};
+        reason.assign(error);
+        reason.append("; if its Brains cannot answer, run removeCluster with the cluster UUID and --brains-unreachable"_ctv);
+        error = std::move(reason);
+        return abortRemoval();
+      }
     }
-    if (!completedDNSClusterUUID && !hooks.removeDNSBindings(cluster, summary.removedDNSRecords, &error))
-      return abortRemoval();
-    summary.dnsTeardownCompleted = true;
+    summary.dnsTeardownCompleted = completedDNSClusterUUID != nullptr ||
+                                   hooks.removeDNSBindings(cluster, summary.removedDNSRecords, &error);
+    if (!summary.dnsTeardownCompleted)
+    {
+      // Only a Brain can remove the DNS records, and none has answered.
+      if (!brainsUnreachable || summary.liveTopologyRead) return abortRemoval();
+      summary.dnsTeardownFailure = error;
+      error.reset();
+    }
     // Beyond this durable point, wiping even one Brain can lose quorum.
     // Never reopen purchases against a committed set of deletion targets.
     bool uncertain = false;
-    if (freeze && !hooks.commitFrozenRemoval(cluster, cluster.removalCloudIDs, uncertain, &error))
+    if (freeze && !summary.removedWithoutBrains && !hooks.commitFrozenRemoval(cluster, cluster.removalCloudIDs, uncertain, &error))
     {
       if (!uncertain) return abortRemoval();
       if (failure)
@@ -1319,7 +1357,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
       return false;
     }
   }
-  summary.dnsTeardownCompleted = true;
+  else summary.dnsTeardownCompleted = true;
 
   if (cluster.deploymentMode == MothershipClusterDeploymentMode::test)
   {
@@ -1346,8 +1384,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   // fails removal, since nothing else would stop it.  A created one is
   // destroyed by ID below, which stops it.  A cluster that cannot be swept
   // stops none: a stop that left it without a Brain majority would make a
-  // failed removal unrecoverable.
-  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && sweepableCluster)
+  // failed removal unrecoverable.  Without a freeze there is no majority to
+  // keep, and stopping is all that prevents another purchase.
+  if (remote && (sweepableCluster || summary.removedWithoutBrains))
   {
     Vector<MothershipProdigyClusterMachine> brainMachines = {};
     mothershipCollectClusterRemoveBrainMachines(cluster, adoptedMachines, summary.liveTopologyRead == false, brainMachines);
@@ -1400,8 +1439,16 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   }
 
   Vector<ClusterMachine> createdCloudMachines = {};
-  if (freeze)
+  mothershipCollectCreatedCloudClusterRemoveMachines(cluster, createdCloudMachines);
+  if (freeze && !summary.removedWithoutBrains)
   {
+    for (const ClusterMachine& machine : createdCloudMachines)
+    {
+      const auto& ids = cluster.removalCloudIDs;
+      if (std::none_of(ids.begin(), ids.end(), [&](const String& id) { return id.equals(machine.cloud.cloudID); }))
+        summary.unreportedCreatedCloudIDs.push_back(machine.cloud.cloudID);
+    }
+    createdCloudMachines.clear();
     for (const String& id : cluster.removalCloudIDs)
     {
       ClusterMachine& machine = createdCloudMachines.emplace_back();
@@ -1411,7 +1458,6 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
       machine.cloud.cloudID = id;
     }
   }
-  else mothershipCollectCreatedCloudClusterRemoveMachines(cluster, createdCloudMachines);
 
   if (sweepableCluster == false)
   {

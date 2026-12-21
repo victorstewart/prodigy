@@ -30203,14 +30203,15 @@ LOCAL_RUNTIME
   {
     if (argc != 1 && argc != 2)
     {
-      basics_log("usage: removeCluster [name|clusterUUID] [--resume-after-dns-teardown|--offline-dns-recovery|--offline-unconfigured-dns-recovery]\n");
+      basics_log("usage: removeCluster [name|clusterUUID] [--resume-after-dns-teardown|--brains-unreachable|--offline-dns-recovery|--offline-unconfigured-dns-recovery]\n");
       exit(EXIT_FAILURE);
     }
 
     const bool resumeAfterDNS = argc == 2 && std::strcmp(argv[1], "--resume-after-dns-teardown") == 0;
     const bool offlineDNSRecovery = argc == 2 && std::strcmp(argv[1], "--offline-dns-recovery") == 0;
     const bool offlineUnconfiguredDNSRecovery = argc == 2 && std::strcmp(argv[1], "--offline-unconfigured-dns-recovery") == 0;
-    if (argc == 2 && resumeAfterDNS == false && offlineDNSRecovery == false && offlineUnconfiguredDNSRecovery == false)
+    const bool brainsUnreachable = argc == 2 && std::strcmp(argv[1], "--brains-unreachable") == 0;
+    if (argc == 2 && resumeAfterDNS == false && brainsUnreachable == false && offlineDNSRecovery == false && offlineUnconfiguredDNSRecovery == false)
     {
       basics_log("removeCluster unknown option\n");
       exit(EXIT_FAILURE);
@@ -30351,9 +30352,38 @@ LOCAL_RUNTIME
       return;
     }
 
+    if (brainsUnreachable)
+    {
+      uint128_t requestedUUID = 0;
+      if (prodigyParseCanonicalHex128(name, requestedUUID) == false || cluster.clusterUUID != requestedUUID ||
+          cluster.deploymentMode != MothershipClusterDeploymentMode::remote)
+      {
+        basics_log("removeCluster --brains-unreachable requires the exact canonical UUID of a remote cluster\n");
+        exit(EXIT_FAILURE);
+      }
+    }
+
     MothershipClusterRemoveSummary summary = {};
     RemoveClusterHooks hooks(this);
-    if (mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr) == false)
+    const bool removed = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr, brainsUnreachable);
+    String clusterTag = {};
+    clusterTag.assignItoh(cluster.clusterUUID);
+    if (summary.removedWithoutBrains)
+    {
+      basics_log("removeCluster warning: no Brain froze purchases (%s); only the machines this registry records are destroyed. Machines a Brain bought may remain: check the provider for machines tagged with cluster %s\n",
+                 summary.freezeFailure.c_str(), clusterTag.c_str());
+    }
+    if (summary.dnsTeardownFailure.empty() == false)
+    {
+      basics_log("removeCluster warning: DNS records of cluster %s may remain: %s\n", clusterTag.c_str(), summary.dnsTeardownFailure.c_str());
+    }
+    for (const String& unreported : summary.unreportedCreatedCloudIDs)
+    {
+      String cloudID = {};
+      cloudID.assign(unreported);
+      basics_log("removeCluster warning: machine %s is in the registry but the cluster no longer reports it; it was not destroyed, check the provider\n", cloudID.c_str());
+    }
+    if (removed == false)
     {
       basics_log("removeCluster success=0 removed=0 identity=%s dnsTeardownCompleted=%u resumedAfterDNS=%u liveTopologyRead=%u liveTopologyFailure=%s stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u lastSweepDestroyed=%u failure=%s\n",
                  name.c_str(), unsigned(summary.dnsTeardownCompleted), unsigned(resumeAfterDNS), unsigned(summary.liveTopologyRead),
@@ -33329,6 +33359,7 @@ public:
         {"surveyProviderMachineOffers",     &Mothership::runSurveyProviderMachineOffers    },
         {"taskReport",                      &Mothership::runTaskReport                     },
         {"transportCredentialLifecycle",    &Mothership::runTransportCredentialLifecycle   },
+        {"unfreezeProvisioning",            &Mothership::runUnfreezeProvisioning           },
         {"unregisterRoutableSubnet",        &Mothership::runUnregisterRoutableSubnet       },
         {"updateACMEAccount",               &Mothership::runUpdateACMEAccount              },
         {"updateAdoptedMachineRacks",       &Mothership::runUpdateAdoptedMachineRacks      },
@@ -33359,7 +33390,6 @@ public:
       size_t mid = lower + ((upper - lower) / 2);
       int cmp = std::strcmp(commands[mid].name, operationText);
       if (cmp < 0)
-        {"unfreezeProvisioning",            &Mothership::runUnfreezeProvisioning           },
       {
         lower = mid + 1;
       }
@@ -33526,6 +33556,7 @@ int main(int argc, char *argv[])
     message.append("\tremote and test clusters; read-only list of machine reservations with schema, region, recorded launch tokens and confirmed provider IDs\n");
     message.append("\t--provisioning reads live machine schema budgets, usage and pending retirements from Brain\n");
     message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt [cloudID...]\n");
+    message.append("unfreezeProvisioning [name|clusterUUID]\n");
     message.append("\tremote clusters only; settles one held purchase after you check the provider console. release forgets the reservation\n");
     message.append("\tand never deletes a machine; adopt records the listed provider IDs (all confirmed IDs included) and bootstraps them;\n");
     message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
@@ -33536,7 +33567,7 @@ int main(int argc, char *argv[])
     message.append("\tReuse the ID only with the original schema and delta. replayed=1 reports the original budget, not the current cap.\n");
     message.append("deleteMachineSchema [name|clusterUUID] [schema]\n");
     message.append("\tremote clusters only; removes one machine schema budget row by schema and reconciles any excess created machines away\n");
-    message.append("removeCluster [name|clusterUUID]\n");
+    message.append("removeCluster [name|clusterUUID] [--resume-after-dns-teardown|--brains-unreachable|--offline-dns-recovery|--offline-unconfigured-dns-recovery]\n");
     message.append("\tremoves one managed Prodigy cluster record\n");
     message.append("resizeKvmMachine [clusterUUID] [json|-|@path]\n");
     message.append("\texecutes one strictly pinned, grow-only external KVM resize through the approved supervisor and verifies cluster health\n");
@@ -33556,7 +33587,6 @@ int main(int argc, char *argv[])
     message.append("\t--wait waits for the deployment's outcome, at most the given seconds (default 1800), and fails by name past that\n");
     message.append("\tDev and test clusters return on acceptance by default. Other targets wait up to 1800 seconds after acceptance.\n");
     message.append("compareDeploymentPlan [target: local|clusterName|clusterUUID] [json|-|@path] [accepted Bitsery plan path]\n");
-    message.append("unfreezeProvisioning [name|clusterUUID]\n");
     message.append("\tcompares normalized plans ignoring version and artifact identity. Resolving names can reserve application IDs.\n");
     message.append("deploymentIdentity [clusterName|clusterUUID] [NAME|NAME@VERSION|deploymentID] [--seed-details]\n");
     message.append("applicationReport [target: local|clusterName|clusterUUID] [application name]\n");

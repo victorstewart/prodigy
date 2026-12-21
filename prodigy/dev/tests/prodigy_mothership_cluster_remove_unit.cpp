@@ -106,6 +106,8 @@ public:
   FreezeProvisioning frozen = {};
   uint32_t freezes = 0, thaws = 0;
   bool failFreeze = false, failThaw = false, failCommit = false, lostCommit = false;
+  // The master answered and refused, rather than never answering.
+  bool refuseFreeze = false;
   MothershipProdigyCluster checkpoint = {};
 
   bool provisioning(const MothershipProdigyCluster& cluster, uint8_t action, FreezeProvisioning& report, String& failure) override
@@ -117,6 +119,12 @@ public:
       return !failThaw;
     }
     ++freezes;
+    if (refuseFreeze)
+    {
+      report.failure.assign("freeze refused"_ctv);
+      failure.assign(report.failure);
+      return false;
+    }
     if (failFreeze || !callOrder.empty()) { failure.assign("freeze failed"_ctv); return false; }
     report = frozen;
     if (!report.hasTopology) report.topology = cluster.topology;
@@ -1416,6 +1424,73 @@ int main(void)
     suite.expect(!mothershipRemoveClusterRuntime(mixed, lost, summary, &failure) && !lost.thaws &&
                      !lost.stopAdoptedCalls && !lost.destroyCreatedCalls && stringContains(failure, "checkpoint uncertain"),
                  "remove_uncertain_checkpoint_cannot_thaw_or_wipe");
+
+    // Without a provider nothing can be bought: no Brain is needed.
+    MothershipProdigyCluster sshOnly = {};
+    sshOnly.deploymentMode = MothershipClusterDeploymentMode::remote;
+    sshOnly.clusterUUID = 0x4326;
+    sshOnly.machines.push_back(makeAdoptedMachine("10.0.5.1"_ctv, true));
+    FakeRemoveHooks noProvider = {};
+    noProvider.failFreeze = true;
+    suite.expect(mothershipRemoveClusterRuntime(sshOnly, noProvider, summary, &failure) && noProvider.freezes == 0 &&
+                     equalStrings(noProvider.callOrder, {"dns", "adopted"}) && !summary.removedWithoutBrains,
+                 "remove_ssh_only_cluster_needs_no_freeze");
+
+    // Brains that cannot answer: only the operator's option gets past the
+    // freeze. It stops Prodigy everywhere first, destroys the registry's own
+    // machines by ID, never sweeps, and records what may remain.
+    FakeRemoveHooks noAnswer = {};
+    noAnswer.failFreeze = true;
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, noAnswer, summary, &failure) && stringContains(failure, "--brains-unreachable") &&
+                     noAnswer.fullOrder.empty() && noAnswer.callOrder.empty() && !summary.removedWithoutBrains,
+                 "remove_unanswered_freeze_names_the_operator_option");
+    FakeRemoveHooks offline = {};
+    offline.failFreeze = offline.failDNSCleanup = true;
+    offline.unreachableSSHAddresses.push_back("i-brain"_ctv);
+    offline.sweepAlwaysFinds = 1;
+    suite.expect(mothershipRemoveClusterRuntime(mixed, offline, summary, &failure, nullptr, true) && summary.removedWithoutBrains &&
+                     equalStrings(offline.fullOrder, {"stop", "stop", "wipe", "destroy"}) && summary.unconfirmedBrainStops == 1 &&
+                     equalStrings(offline.destroyedCreatedCloudIDs, {"i-brain"}) && offline.sweepRequestedByCall.size() == 1 &&
+                     !offline.sweepRequestedByCall[0] && !offline.checkpoint.removalCommitted &&
+                     summary.freezeFailure.size() > 0 && summary.dnsTeardownFailure == "dns cleanup failed"_ctv &&
+                     !summary.dnsTeardownCompleted,
+                 "remove_brains_unreachable_destroys_registry_ids_exactly_and_reports_what_may_remain");
+    FakeRemoveHooks stillRunning = {};
+    stillRunning.failFreeze = true;
+    stillRunning.unreachableSSHAddresses.push_back("10.0.2.10"_ctv);
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, stillRunning, summary, &failure, nullptr, true) &&
+                     !stillRunning.stopAdoptedCalls && !stillRunning.destroyCreatedCalls &&
+                     stringContains(failure, "cannot confirm Prodigy stopped"),
+                 "remove_brains_unreachable_fails_before_teardown_while_an_adopted_brain_may_run");
+    FakeRemoveHooks answered = {};
+    answered.failDNSCleanup = true;
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, answered, summary, &failure, nullptr, true) && answered.freezes == 1 &&
+                     answered.thaws == 1 && !answered.stopAdoptedCalls && !summary.removedWithoutBrains,
+                 "remove_brains_unreachable_still_uses_a_brain_that_answers");
+
+    // Resuming after the DNS teardown finds every Brain already wiped.
+    const String mixedUUID = "0x4324"_ctv;
+    FakeRemoveHooks resumed = {};
+    resumed.failFreeze = resumed.failDNSCleanup = true;
+    suite.expect(mothershipRemoveClusterRuntime(mixed, resumed, summary, &failure, &mixedUUID) && !resumed.removeDNSCalls &&
+                     summary.removedWithoutBrains && summary.dnsTeardownCompleted &&
+                     equalStrings(resumed.fullOrder, {"stop", "stop", "wipe", "destroy"}),
+                 "remove_resume_after_dns_teardown_works_with_wiped_brains");
+    FakeRemoveHooks refused = {};
+    refused.refuseFreeze = true;
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, refused, summary, &failure, &mixedUUID) && refused.fullOrder.empty() &&
+                     stringContains(failure, "freeze refused"),
+                 "remove_resume_never_overrides_a_master_that_refuses_the_freeze");
+
+    // A machine only the registry names is left alone and reported.
+    FakeRemoveHooks moved = {};
+    moved.frozen.hasTopology = true;
+    moved.frozen.topology.machines.push_back(brain);
+    moved.frozen.topology.machines[0].cloud.cloudID = "i-replacement"_ctv;
+    suite.expect(mothershipRemoveClusterRuntime(mixed, moved, summary, &failure) &&
+                     equalStrings(moved.destroyedCreatedCloudIDs, {"i-replacement"}) &&
+                     equalStrings(summary.unreportedCreatedCloudIDs, {"i-brain"}),
+                 "remove_reports_registry_machines_the_frozen_cluster_does_not_name");
 
     for (unsigned scenario = 0; scenario < 7; ++scenario)
     {
