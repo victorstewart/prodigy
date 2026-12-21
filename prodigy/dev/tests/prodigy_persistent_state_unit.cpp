@@ -2159,6 +2159,23 @@ static void testMasterAuthorityRuntimeStateRecoveryCodec(TestSuite& suite)
           equalSerializedObjects(v5Decoded.containerRuntimeStates[0], v5Runtime),
       "persistent_master_authority_package_roundtrips_v5_container_state_with_empty_retry_tail");
 
+  // One full-size database, 1022 shard groups of 3, for each of several.
+  ProdigyPersistentMasterAuthorityPackage largePackage = {};
+  largePackage.runtimeState.generation = 23;
+  largePackage.containerRuntimeStates.reserve(5 * 1022 * 3);
+  for (uint32_t index = 0; index < 5 * 1022 * 3; ++index)
+  {
+    v5Runtime.plan.uuid = 0x1000 + index;
+    largePackage.containerRuntimeStates.push_back(v5Runtime);
+  }
+  String largePackageBytes = {};
+  BitseryEngine::serialize(largePackageBytes, largePackage);
+  ProdigyPersistentMasterAuthorityPackage largeDecoded = {};
+  suite.expect(BitseryEngine::deserializeSafe(largePackageBytes, largeDecoded) &&
+                   largeDecoded.containerRuntimeStates.size() == 5 * 1022 * 3 &&
+                   largeDecoded.containerRuntimeStates.back().plan.uuid == v5Runtime.plan.uuid,
+               "persistent_master_authority_package_loads_several_full_size_databases");
+
   ProdigyDeploymentPlacementPolicy placement = {};
   placement.applicationID = 0x7101;
   placement.versionID = 9;

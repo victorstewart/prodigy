@@ -10879,6 +10879,23 @@ static void testMothershipConfigureRetriesPersistenceBackpressure(TestSuite& sui
                "mothership_configure_backpressure_extra_retry_is_inert");
 }
 
+// A peer on an older binary refuses a snapshot of more than 4096 containers.
+static void testContainerRecordLimitFollowsPeerReaders(TestSuite& suite)
+{
+  TestBrain brain;
+  BrainView current = {}, older = {}, unregistered = {};
+  current.version = ProdigyLargeContainerSnapshotMinimumVersion;
+  older.version = ProdigyLargeContainerSnapshotMinimumVersion - 1;
+  brain.brains.insert(&current);
+  brain.brains.insert(&unregistered);
+  const uint32_t full = brain.containerRecordLimit();
+  brain.brains.insert(&older);
+  const uint32_t mixed = brain.containerRecordLimit();
+  brain.brains.clear();
+  suite.expect(full > 16 * 1022 * 3 && full < prodigyContainerRecordsMaximum && mixed == 4096,
+               "container_record_limit_covers_the_design_and_respects_older_readers");
+}
+
 static void testMothershipConfigureCloseReasons(TestSuite& suite)
 {
   for (const bool truncated : {true, false})
@@ -57972,6 +57989,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "configure-close-reasons") == 0)
   {
     testMothershipConfigureRetriesPersistenceBackpressure(suite);
+    testContainerRecordLimitFollowsPeerReaders(suite);
     testMothershipConfigureCloseReasons(suite);
     testMothershipSendDrainCloseReason(suite);
     testMothershipConfigureRejectsClusterTakeover(suite);
@@ -58838,6 +58856,8 @@ int main(void)
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "certificate-recovery") == 0)
   {
     testPublicTlsFailureRecoveryAndReporting(suite);
+    testACMEDNS01ChallengeTopicsUsePublicTlsState(suite);
+    testACMELineageImportValidatesAndDistributesPublicTls(suite);
     std::printf("CERTIFICATE_RECOVERY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

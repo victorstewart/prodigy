@@ -1562,7 +1562,7 @@ static void prodigySerializeAuthorityTransition(S& serializer, Transition& trans
       // Reproduce the owned envelope's hash iteration order one plan at a
       // time, without retaining a second copy of the entire serving decision.
       const bool election = transition.projection.canonicalElectionFrontier;
-      serializer.container(transition.servingRuntimeStates, 4096, [election](auto& nested, const auto& source) {
+      serializer.container(transition.servingRuntimeStates, prodigyContainerRecordsMaximum, [election](auto& nested, const auto& source) {
         const auto& plan = source.plan;
         if (!election && plan.config.capabilities.size() <= 1 &&
             plan.subscriptions.size() <= 1 && plan.advertisements.size() <= 1 &&
@@ -1578,7 +1578,7 @@ static void prodigySerializeAuthorityTransition(S& serializer, Transition& trans
         nested.object(state);
       });
     }
-    else serializer.container(transition.servingRuntimeStates, 4096);
+    else serializer.container(transition.servingRuntimeStates, prodigyContainerRecordsMaximum);
   }
   if (transition.version >= 3)
   {
@@ -12302,6 +12302,15 @@ public:
     return std::any_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
         masterAuthorityRuntimeState.statefulServingAuthorities.end(),
         [=](const auto& authority) { return authority.deploymentID == deploymentID; });
+  }
+
+  // A registered peer running an older binary cannot read a larger snapshot.
+  uint32_t containerRecordLimit() const override
+  {
+    for (const BrainView *peer : brains)
+      if (peer != nullptr && peer->version != 0 && peer->version < ProdigyLargeContainerSnapshotMinimumVersion)
+        return prodigyContainerRecordsLegacyMaximum;
+    return BrainBase::containerRecordLimit();
   }
 
   bool statefulServingRecoveryReady() const override
@@ -35982,6 +35991,16 @@ public:
           }
         }
       }
+    }
+
+    if (nMore > 0 && containerRecordRoom() == 0)
+    {
+      // Another machine could not hold what the snapshot cannot record.
+      basics_log("requestMachines refused reason=container-record-limit applicationID=%u deploymentID=%llu lifetime=%u requested=%u containers=%zu limit=%u\n",
+                 unsigned(config.applicationID), (unsigned long long)config.deploymentID(), unsigned(lifetime), unsigned(nMore),
+                 size_t(containers.size()), unsigned(containerRecordLimit()));
+      failMachineTicket(ticket, nMore, "container-record-limit");
+      return;
     }
 
     if (nMore > 0) // we still need more machines

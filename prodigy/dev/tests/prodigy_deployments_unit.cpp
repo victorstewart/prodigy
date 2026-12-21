@@ -193,6 +193,8 @@ public:
   Vector<ProdigyManagedMachineSchema> approved;
   const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const override { return &approved; }
   Mesh meshStorage = {};
+  uint32_t recordLimit = UINT32_MAX;
+  uint32_t containerRecordLimit() const override { return recordLimit; }
   uint32_t progressCount = 0;
   uint64_t launchEpoch = 1;
   uint64_t containerLaunchAuthorityEpoch() const override { return canControlNeurons() ? launchEpoch : 0; }
@@ -1513,6 +1515,21 @@ static void testStoragePoolPlacement(TestSuite& suite)
     suite.expect(capacity == expected, name);
     if (artifacts == 1'024)
     {
+      // The authority snapshot records a bounded number of containers, so
+      // placement stops there whatever the machine still holds.
+      TestBrain brain = {};
+      BrainBase *savedBrain = std::exchange(thisBrain, &brain);
+      brain.recordLimit = 1;
+      const uint32_t lastRecord = fit(2);
+      const bool quietHold = deployment.generateReport().rolloutHold.empty();
+      brain.recordLimit = 0;
+      const uint32_t noRecord = fit(2);
+      const String hold = deployment.generateReport().rolloutHold;
+      thisBrain = savedBrain;
+      suite.expect(lastRecord == 1 && noRecord == 0, "pool_placement_stops_at_the_container_record_limit");
+      suite.expect(quietHold && std::string_view(reinterpret_cast<const char *>(hold.data()), hold.size())
+                                        .find("no new containers: the cluster already records 0 of at most 0") != std::string_view::npos,
+                   "container_record_limit_is_reported");
       for (int sample = 1; sample <= 3; ++sample)
       {
         unsigned sum = 0;

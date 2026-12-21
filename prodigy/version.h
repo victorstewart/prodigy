@@ -11,7 +11,8 @@
 // Version 71 is reserved for exact operation IDs on opt-in cohort starts.
 // Version 72 adds conditional handoff topics and retained serving proof.
 // Version 73 can forward a completed shard withdrawal to a restarted member.
-constexpr inline uint64_t ProdigyBinaryVersion = 73;
+// Version 74 reads authority snapshots of more than 4096 container records.
+constexpr inline uint64_t ProdigyBinaryVersion = 74;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
@@ -19,6 +20,7 @@ constexpr inline uint64_t ProdigyContainerLaunchConfirmationMinimumVersion = 70;
 constexpr inline uint64_t ProdigyInitialLaunchReceiptMinimumVersion = 71;
 constexpr inline uint64_t ProdigyConditionalHandoffMinimumVersion = 72;
 constexpr inline uint64_t ProdigyShardWithdrawalMinimumVersion = 73;
+constexpr inline uint64_t ProdigyLargeContainerSnapshotMinimumVersion = 74;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is

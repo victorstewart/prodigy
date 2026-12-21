@@ -1140,6 +1140,19 @@ public:
     return containerAllocationJournal(journal) ? std::bitset<256>() : ~std::bitset<256>();
   }
 
+  // Containers the authority snapshot can still record. Placement stops at
+  // zero, before a snapshot no reader accepts could be written.
+  virtual uint32_t containerRecordLimit() const
+  {
+    return uint32_t(prodigyContainerRecordsMaximum) - prodigyContainerRecordsPlacementHeadroom;
+  }
+
+  uint32_t containerRecordRoom() const
+  {
+    const uint64_t recorded = containers.size(), limit = containerRecordLimit();
+    return recorded < limit ? uint32_t(limit - recorded) : 0;
+  }
+
   uint128_t allocateContainerUUID(uint128_t fixedUUID, const Vector<uint128_t>& staged = {}) const
   {
     ProdigyContainerRetirementJournal journal;

@@ -7743,6 +7743,7 @@ public:
   {
     // Stage every fallible assignment before indexing any member. No yield,
     // compaction, provider claim or dispatch may intervene here.
+    if (selected.size() > thisBrain->containerRecordRoom()) return false;
     Vector<uint128_t> identities;
     for (size_t i = 0; i < selected.size(); ++i)
     {
@@ -12694,6 +12695,16 @@ public:
     if (containerSlotBudget == 0)
     {
       return logWhiteholeReject("container-slot-budget-exhausted");
+    }
+
+    if (thisBrain != nullptr)
+    {
+      containerSlotBudget = std::min(containerSlotBudget, thisBrain->containerRecordRoom());
+    }
+
+    if (containerSlotBudget == 0)
+    {
+      return logWhiteholeReject("container-record-limit");
     }
 
     if (budget > containerSlotBudget)
@@ -20203,6 +20214,12 @@ public:
       report.rolloutHold.append(separationRolloutHold);
       report.separationBlockedShardGroup = separationBlockedShardGroup;
       report.separationMachinesNeeded = separationMachinesNeeded;
+    }
+    if (thisBrain != nullptr && nDeployed() < nTarget() && thisBrain->containerRecordRoom() == 0)
+    {
+      if (report.rolloutHold.size() > 0) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.snprintf_add<"no new containers: the cluster already records {itoa} of at most {itoa}"_ctv>(
+          uint64_t(thisBrain->containers.size()), uint64_t(thisBrain->containerRecordLimit()));
     }
     // Preserve every previously visible approval count when the 4096-byte
     // report cannot fit all the per-member details alongside existing holds.

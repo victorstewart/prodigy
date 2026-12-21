@@ -6193,6 +6193,17 @@ static void serialize(S&& serializer, ProdigyStatelessAutoscaleSurgeSample& samp
 // partially outside the window while the current one fills.
 constexpr inline uint32_t ProdigyStatelessAutoscaleSurgeBuckets = 24;
 constexpr inline uint32_t ProdigyStatelessAutoscaleMaximumSurgeSamples = ProdigyStatelessAutoscaleSurgeBuckets + 1;
+// Container records one authority snapshot may carry: every shard group of
+// about twenty databases (1022 groups of 3) and their stateless clients. The
+// Bitsery writer does not enforce its limit in a release build while the
+// reader does, so an oversized snapshot is written and then never loads:
+// placement must stop first. The headroom keeps room for the members that
+// recovery and storage replacement place without that check.
+constexpr inline size_t prodigyContainerRecordsMaximum = 65536; // size_t: Bitsery's limit type
+constexpr inline uint32_t prodigyContainerRecordsPlacementHeadroom = 8192;
+// What a reader before ProdigyLargeContainerSnapshotMinimumVersion accepts.
+constexpr inline uint32_t prodigyContainerRecordsLegacyMaximum = 4096;
+
 constexpr inline uint32_t ProdigyStatelessAutoscaleMaximumStates = 4096;
 
 // Durable autoscale state of one stateless deployment: its autoscaled base
@@ -13735,7 +13746,7 @@ public:
   ProdigyServingRuntimeStates& operator=(States next)
   {
     ProdigyOwningSchemaVisitor visitor;
-    visitor.container(next, 4096);
+    visitor.container(next, prodigyContainerRecordsMaximum);
     if (!visitor.ok()) throw std::bad_alloc();
     sealed = next.empty() ? nullptr : std::make_shared<const States>(std::move(next));
     return *this;
@@ -14256,7 +14267,7 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   if (hasContainerRuntimeStates)
   {
-    serializer.container(*containerRuntimeStates, 4096);
+    serializer.container(*containerRuntimeStates, prodigyContainerRecordsMaximum);
   }
   else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
@@ -14296,11 +14307,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
       if constexpr (requires { serializer.frozenServingStates(*servingRuntimeStates); })
         serializer.frozenServingStates(*servingRuntimeStates);
       else if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
-        serializer.container(servingRuntimeStates->get(), 4096);
+        serializer.container(servingRuntimeStates->get(), prodigyContainerRecordsMaximum);
       else
       {
         ProdigyServingRuntimeStates::States decoded;
-        serializer.container(decoded, 4096);
+        serializer.container(decoded, prodigyContainerRecordsMaximum);
         *servingRuntimeStates = std::move(decoded);
       }
     }
