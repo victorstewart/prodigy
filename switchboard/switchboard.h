@@ -574,6 +574,7 @@ public:
 #include <switchboard/host.tcx.retention.h>
 #include <switchboard/maglevhashv2.h>
 #include <switchboard/maglev.ring.prepare.h>
+#include <switchboard/runtime.bpf.successor.h>
 
 class Switchboard {
   friend class SwitchboardRingTestAccess;
@@ -2733,6 +2734,165 @@ private:
     ::close(priorFD); return false;
   }
 
+  // What a balancer with no predecessor state needs before the kernel loads it:
+  // the machine's pinned shared tables and a template for its inner ring maps.
+  void seedColdPrimaryBalancer(struct bpf_object *obj, Vector<int>& inner_map_fds)
+  {
+    switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
+    if (!switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds)) return;
+    int inner_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(container_id), RING_SIZE, nullptr);
+    if (inner_map_fd < 0)
+    {
+      basics_log("Switchboard cid_rings inner map create failed ifidx=%u errno=%d\n", eth.ifidx, errno);
+      return;
+    }
+
+    struct bpf_map *ringsMap = bpf_object__find_map_by_name(obj, "cid_rings");
+    if (ringsMap == nullptr)
+    {
+      basics_log("Switchboard missing cid_rings map while seeding balancer ifidx=%u\n", eth.ifidx);
+      ::close(inner_map_fd);
+      return;
+    }
+    if (bpf_map__set_inner_map_fd(ringsMap, inner_map_fd) != 0)
+    {
+      basics_log("Switchboard cid_rings inner fd setup failed ifidx=%u errno=%d\n", eth.ifidx, errno);
+      ::close(inner_map_fd);
+      return;
+    }
+
+    inner_map_fds.push_back(inner_map_fd);
+
+    String pinPath = {};
+    switchboardWhiteholeReplyFlowPinPath(pinPath, eth.ifidx);
+    int pinnedWhiteholeReplyFD = bpf_obj_get(pinPath.c_str());
+    if (pinnedWhiteholeReplyFD >= 0)
+    {
+      if (struct bpf_map *replyMap = bpf_object__find_map_by_name(obj, "white_replies"))
+      {
+        if (bpf_map__reuse_fd(replyMap, pinnedWhiteholeReplyFD) != 0)
+        {
+          basics_log("Switchboard white_replies reuse fd failed ifidx=%u errno=%d\n", eth.ifidx, errno);
+          ::close(pinnedWhiteholeReplyFD);
+          return;
+        }
+      }
+      else
+      {
+        basics_log("Switchboard missing white_replies map while seeding balancer ifidx=%u\n", eth.ifidx);
+        ::close(pinnedWhiteholeReplyFD);
+        return;
+      }
+
+      inner_map_fds.push_back(pinnedWhiteholeReplyFD);
+    }
+    else
+    {
+      basics_log("Switchboard white_replies pinned map unavailable ifidx=%u path=%s errno=%d\n",
+                 eth.ifidx,
+                 pinPath.c_str(),
+                 errno);
+    }
+  }
+
+  // A balancer shares its reply and affinity tables with the host TCX programs
+  // through pins. A pin that does not exist yet binds nothing.
+  bool primaryBalancerUsesPinnedMaps(BPFProgram *program) const
+  {
+    const auto pinned = [this](void (*pinPath)(String&, uint32_t)) {
+      String path = {};
+      pinPath(path, eth.ifidx);
+      const int fd = bpf_obj_get(path.c_str());
+      if (fd < 0) return errno != ENOENT;
+      ::close(fd);
+      return true;
+    };
+    return (!pinned(switchboardHostAffinityPinPath) || switchboardProgramUsesPinnedHostAffinity(program, eth.ifidx)) &&
+        (!pinned(switchboardWhiteholeReplyFlowPinPath) || switchboardProgramUsesPinnedWhiteholeReplyFlowMap(program, eth.ifidx));
+  }
+
+  // Whether the attached balancer routed for this machine's own subnet. Rows
+  // left by a machine's earlier membership must not reach a successor.
+  bool primaryBalancerServesLocalSubnet(int programFD) const
+  {
+    Vector<RetainedPrimaryBalancerMap> maps = {};
+    if (!readRetainedPrimaryBalancerMaps(programFD, maps, nullptr)) return false;
+    bool serves = false;
+    for (const auto& map : maps)
+    {
+      if (std::strncmp(reinterpret_cast<const char *>(map.info.name), "lc_subnet", BPF_OBJ_NAME_LEN) != 0 ||
+          map.info.type != BPF_MAP_TYPE_ARRAY || map.info.value_size != sizeof(local_container_subnet6)) continue;
+      const uint32_t zero = 0;
+      local_container_subnet6 observed = {};
+      serves = bpf_map_lookup_elem(map.fd, &zero, &observed) == 0 && std::memcmp(&observed, &subnet, sizeof(subnet)) == 0;
+    }
+    closeRetainedPrimaryBalancerMaps(maps);
+    return serves;
+  }
+
+  // XDP outlives the process that attached it, so after an install that runs no
+  // journalled BPF handoff (a bootstrap over an existing installation, or a
+  // binary replaced by hand) the interface still runs another release's
+  // balancer. It serves its old rows, but nothing can update it, and
+  // every new wormhole and whitehole would be refused until a reboot. Exchange
+  // it in one compare-and-swap: for a successor that keeps its live maps when
+  // the two releases allow that, otherwise for a cold balancer, which passes
+  // what it cannot route to host ingress. It is never detached first, and a
+  // program that is not a Prodigy balancer is never replaced.
+  bool replaceOtherReleasePrimaryBalancer(uint32_t flags, uint32_t priorID, String objectPath)
+  {
+    const uint32_t mode = flags & XDP_FLAGS_MODES;
+    const PrimaryBalancerProgramFD prior{bpf_prog_get_fd_by_id(priorID)};
+    uint32_t observedID = 0;
+    uint64_t observedTag = 0;
+    if (!primaryBalancerProgramIdentity(prior.fd, observedID, observedTag) || observedID != priorID)
+    {
+      basics_log("Switchboard refuses to replace an XDP program that is not a balancer ifidx=%u program=%u\n", eth.ifidx, priorID);
+      return false;
+    }
+    const auto exchange = [&](BPFProgram& next, bool forward) {
+      const uint32_t nextID = kernelProgramID(&next);
+      return nextID != 0 && (forward ? transitionPrimaryBalancerAttachment(eth.ifidx, mode, priorID, prior.fd, nextID, next.prog_fd)
+                                     : transitionPrimaryBalancerAttachment(eth.ifidx, mode, nextID, next.prog_fd, priorID, prior.fd));
+    };
+    const auto adopt = [&](std::unique_ptr<BPFProgram> next, const char *state) {
+      retainedPrimaryBalancerProgram = std::move(next);
+      retainedPrimaryBalancerXDPFlags = mode;
+      bpf_router = retainedPrimaryBalancerProgram.get();
+      basics_log("Switchboard replaced another release's balancer ifidx=%u program=%u state=%s\n", eth.ifidx, priorID, state);
+      return true;
+    };
+
+    std::string reason = "it served another local subnet";
+    if (primaryBalancerServesLocalSubnet(prior.fd))
+    {
+      SwitchboardRuntimeBPFSuccessor successor;
+      if (switchboardLoadRuntimeBPFSuccessor(objectPath, "bal_ingress"_ctv, prior.fd, prodigyRuntimeBPFSharedMaps, successor, reason, eth.ifidx))
+      {
+        if (!primaryBalancerUsesPinnedMaps(successor.program.get())) reason = "its shared maps are not the pinned ones";
+        else if (!exchange(*successor.program, true)) reason = "the exchange was refused";
+        else if (successor.catchUp(reason)) return adopt(std::move(successor.program), "kept");
+        else if (!exchange(*successor.program, false)) return false;
+      }
+    }
+    basics_log("Switchboard starts a cold balancer ifidx=%u predecessor=%u reason=%s\n", eth.ifidx, priorID, reason.c_str());
+
+    auto cold = std::make_unique<BPFProgram>();
+    if (!cold->load(objectPath, "bal_ingress"_ctv, [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
+          seedColdPrimaryBalancer(obj, inner_map_fds);
+        }) || !primaryBalancerUsesPinnedMaps(cold.get()) || !exchange(*cold, true))
+    {
+      return false;
+    }
+    return adopt(std::move(cold), "cold");
+  }
+
+  bool adoptAttachedPrimaryBalancer(uint32_t flags, uint32_t priorID, String objectPath)
+  {
+    return handoffRetainedPrimaryBalancer(flags, priorID, objectPath) ||
+        replaceOtherReleasePrimaryBalancer(flags, priorID, objectPath);
+  }
+
   uint32_t attachedPrimaryBalancerID(uint32_t flags) const
   { __u32 id = 0; return bpf_xdp_query_id(eth.ifidx, flags & XDP_FLAGS_MODES, &id) == 0 ? id : 0; }
 
@@ -2811,61 +2971,7 @@ private:
 
         BPFProgram *program = eth.attachXDP(balancerObjectPath, "bal_ingress"_ctv, flags,
                                             [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
-                                              switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
-                                              if (!switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds)) return;
-                                              int inner_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(container_id), RING_SIZE, nullptr);
-                                              if (inner_map_fd < 0)
-                                              {
-                                                basics_log("Switchboard cid_rings inner map create failed ifidx=%u errno=%d\n", eth.ifidx, errno);
-                                                return;
-                                              }
-
-                                              struct bpf_map *ringsMap = bpf_object__find_map_by_name(obj, "cid_rings");
-                                              if (ringsMap == nullptr)
-                                              {
-                                                basics_log("Switchboard missing cid_rings map while seeding balancer ifidx=%u\n", eth.ifidx);
-                                                ::close(inner_map_fd);
-                                                return;
-                                              }
-                                              if (bpf_map__set_inner_map_fd(ringsMap, inner_map_fd) != 0)
-                                              {
-                                                basics_log("Switchboard cid_rings inner fd setup failed ifidx=%u errno=%d\n", eth.ifidx, errno);
-                                                ::close(inner_map_fd);
-                                                return;
-                                              }
-
-                                              inner_map_fds.push_back(inner_map_fd);
-
-                                              String pinPath = {};
-                                              switchboardWhiteholeReplyFlowPinPath(pinPath, eth.ifidx);
-                                              int pinnedWhiteholeReplyFD = bpf_obj_get(pinPath.c_str());
-                                              if (pinnedWhiteholeReplyFD >= 0)
-                                              {
-                                                if (struct bpf_map *replyMap = bpf_object__find_map_by_name(obj, "white_replies"))
-                                                {
-                                                  if (bpf_map__reuse_fd(replyMap, pinnedWhiteholeReplyFD) != 0)
-                                                  {
-                                                    basics_log("Switchboard white_replies reuse fd failed ifidx=%u errno=%d\n", eth.ifidx, errno);
-                                                    ::close(pinnedWhiteholeReplyFD);
-                                                    return;
-                                                  }
-                                                }
-                                                else
-                                                {
-                                                  basics_log("Switchboard missing white_replies map while seeding balancer ifidx=%u\n", eth.ifidx);
-                                                  ::close(pinnedWhiteholeReplyFD);
-                                                  return;
-                                                }
-
-                                                inner_map_fds.push_back(pinnedWhiteholeReplyFD);
-                                              }
-                                              else
-                                              {
-                                                basics_log("Switchboard white_replies pinned map unavailable ifidx=%u path=%s errno=%d\n",
-                                                           eth.ifidx,
-                                                           pinPath.c_str(),
-                                                           errno);
-                                              }
+                                              seedColdPrimaryBalancer(obj, inner_map_fds);
                                             });
 
         if (program == nullptr)
@@ -2912,7 +3018,7 @@ private:
         {
           const uint32_t mode = retainedDriverID ? XDP_FLAGS_DRV_MODE : XDP_FLAGS_SKB_MODE;
           const uint32_t predecessor = retainedDriverID ? retainedDriverID : retainedGenericID;
-          if (!handoffRetainedPrimaryBalancer(mode, predecessor, balancerObjectPath))
+          if (!adoptAttachedPrimaryBalancer(mode, predecessor, balancerObjectPath))
           {
             appendCurrentXDPState(eth, balancerObjectPath, "after-managed-handoff-failure");
             return false;

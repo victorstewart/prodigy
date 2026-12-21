@@ -45,6 +45,12 @@ public:
     std::fprintf(stderr, "%s: %s\n", condition ? "PASS" : "FAIL", name);
     failed += condition ? 0 : 1;
   }
+
+  bool require(bool condition, const char *name)
+  {
+    expect(condition, name);
+    return condition;
+  }
 };
 
 class SwitchboardRingTestAccess {
@@ -52,6 +58,18 @@ public:
   static bool warmPrimary(Switchboard& board, uint32_t programID, String& object)
   {
     return board.handoffRetainedPrimaryBalancer(XDP_FLAGS_SKB_MODE, programID, object);
+  }
+
+  // What a new Neuron does with a balancer it finds attached.
+  static bool startPrimary(Switchboard& board, const local_container_subnet6& subnet, uint32_t programID, String& object)
+  {
+    board.subnet = subnet;
+    return board.adoptAttachedPrimaryBalancer(XDP_FLAGS_SKB_MODE, programID, object);
+  }
+
+  static BPFProgram *primary(Switchboard& board)
+  {
+    return board.bpf_router;
   }
 
   static bool primaryUsesMaps(Switchboard& board, BPFProgram& prior)
@@ -316,6 +334,103 @@ static bool testPrimaryBalancerWarmReuse(TestSuite& suite, const char *balancerP
                  switchboardProgramUsesPinnedHostAffinity(&restartedHost, primary.ifidx) &&
                  switchboardProgramUsesPinnedHostAffinity(&predecessor, primary.ifidx),
                "restarted_host_tcx_agrees_with_the_surviving_balancer");
+  return suite.failed == 0;
+}
+
+// A release installed without a journalled handoff finds the previous release's
+// balancer still attached. Its program and maps differ, so it cannot be adopted
+// as it is, and refusing it would refuse every wormhole until a reboot.
+static bool testOtherReleaseBalancerReplacement(TestSuite& suite, const char *balancerPath, const char *hostPath)
+{
+  std::error_code error;
+  const auto fixtures = std::filesystem::read_symlink("/proc/self/exe", error).parent_path() / "test-fixtures";
+  String before, after, balancer, host;
+  before.assign((fixtures / "host_affinity_fixture.before.ebpf.o").c_str());
+  after.assign((fixtures / "host_affinity_fixture.after.ebpf.o").c_str());
+  balancer.assign(balancerPath);
+  host.assign(hostPath);
+  local_container_subnet6 subnet = {}, otherSubnet = {};
+  subnet.dpfx = 0x01;
+  subnet.mpfx[2] = 0x1d;
+  otherSubnet = subnet;
+  otherSubnet.mpfx[2] = 0x1e;
+
+  const auto mapID = [](BPFProgram& program, const char *name) {
+    uint32_t id = 0;
+    program.openMap(String(name), [&](int fd) { id = switchboardKernelMapID(fd); });
+    return id;
+  };
+  const auto attachedID = [](EthDevice& device) {
+    __u32 id = 0;
+    return bpf_xdp_query_id(device.ifidx, XDP_FLAGS_SKB_MODE, &id) == 0 ? id : 0;
+  };
+  const auto attachOlder = [&](EthDevice& device, BPFProgram& older, uint32_t& id) {
+    uint64_t tag = 0;
+    if (!older.load(before, "bal_ingress"_ctv) || !Switchboard::primaryBalancerProgramIdentity(older.prog_fd, id, tag)) return false;
+    older.setArrayElement("lc_subnet"_ctv, 0, subnet);
+    return bpf_xdp_attach(device.ifidx, older.prog_fd, XDP_FLAGS_SKB_MODE, nullptr) == 0;
+  };
+
+  {
+    VethPair pair = {};
+    EthDevice device;
+    BPFProgram older = {}, hostTCX = {};
+    uint32_t olderID = 0;
+    if (!createPrivateVeth(pair, "oldbal0", "oldbal1")) return false;
+    device.setDevice(pair.host.name);
+    if (!suite.require(hostTCX.load(after, "host_egress"_ctv) && switchboardPinHostAffinity(&hostTCX, device.ifidx) &&
+                           attachOlder(device, older, olderID), "other_release_balancer_is_attached")) return false;
+    Switchboard started(device);
+    suite.expect(!SwitchboardRingTestAccess::warmPrimary(started, olderID, after) && attachedID(device) == olderID,
+                 "other_release_balancer_cannot_be_adopted_as_it_is");
+    const bool replaced = SwitchboardRingTestAccess::startPrimary(started, subnet, olderID, after);
+    BPFProgram *current = SwitchboardRingTestAccess::primary(started);
+    suite.expect(replaced && current && attachedID(device) != 0 && attachedID(device) != olderID,
+                 "other_release_balancer_is_replaced_by_the_installed_one");
+    suite.expect(replaced && current && mapID(*current, "lc_subnet") != 0 &&
+                     mapID(*current, "lc_subnet") == mapID(older, "lc_subnet"),
+                 "other_release_balancer_replacement_keeps_live_maps");
+    suite.expect(replaced && switchboardProgramUsesPinnedHostAffinity(current, device.ifidx),
+                 "other_release_balancer_replacement_joins_the_pinned_affinity_table");
+  }
+  {
+    VethPair pair = {};
+    EthDevice device;
+    BPFProgram older = {}, hostTCX = {};
+    uint32_t olderID = 0;
+    if (!createPrivateVeth(pair, "oldbal2", "oldbal3")) return false;
+    device.setDevice(pair.host.name);
+    if (!suite.require(hostTCX.load(host, "host_egress"_ctv, [](bpf_object *object, Vector<int>&) {
+                         switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+                       }) && switchboardPinHostAffinity(&hostTCX, device.ifidx) &&
+                           switchboardPinWhiteholeReplyFlowMap(&hostTCX, device.ifidx) && attachOlder(device, older, olderID),
+                       "other_membership_balancer_is_attached")) return false;
+    Switchboard started(device);
+    const bool replaced = SwitchboardRingTestAccess::startPrimary(started, otherSubnet, olderID, balancer);
+    BPFProgram *current = SwitchboardRingTestAccess::primary(started);
+    suite.expect(replaced && current && attachedID(device) != 0 && attachedID(device) != olderID &&
+                     mapID(*current, "lc_subnet") != 0 && mapID(*current, "lc_subnet") != mapID(older, "lc_subnet"),
+                 "other_membership_balancer_is_replaced_without_its_rows");
+    suite.expect(replaced && switchboardProgramUsesPinnedHostAffinity(current, device.ifidx) &&
+                     switchboardProgramUsesPinnedWhiteholeReplyFlowMap(current, device.ifidx),
+                 "cold_replacement_uses_the_pinned_shared_tables");
+  }
+  {
+    VethPair pair = {};
+    EthDevice device;
+    if (!createPrivateVeth(pair, "oldbal4", "oldbal5")) return false;
+    device.setDevice(pair.host.name);
+    const bpf_insn pass[] = {{.code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = XDP_PASS},
+                             {.code = BPF_JMP | BPF_EXIT}};
+    const int foreign = bpf_prog_load(BPF_PROG_TYPE_XDP, "foreign_xdp", "GPL", pass, std::size(pass), nullptr);
+    const bool attached = foreign >= 0 && bpf_xdp_attach(device.ifidx, foreign, XDP_FLAGS_SKB_MODE, nullptr) == 0;
+    const uint32_t foreignID = attachedID(device);
+    Switchboard started(device);
+    suite.expect(attached && foreignID != 0 && !SwitchboardRingTestAccess::startPrimary(started, subnet, foreignID, balancer) &&
+                     attachedID(device) == foreignID && SwitchboardRingTestAccess::primary(started) == nullptr,
+                 "foreign_xdp_program_is_never_replaced");
+    if (foreign >= 0) ::close(foreign);
+  }
   return suite.failed == 0;
 }
 
@@ -910,7 +1025,8 @@ int main(int argc, char **argv)
         handoff.targetObjectPath.c_str(), true, argv[4]) ? 0 : 1;
   }
   if (handoffOnly) return testLiveTCXReplace(suite) ? 0 : 1;
-  if (primaryWarm) return testPrimaryBalancerWarmReuse(suite, argv[2], argv[3]) ? 0 : 1;
+  if (primaryWarm) return testPrimaryBalancerWarmReuse(suite, argv[2], argv[3]) &&
+      testOtherReleaseBalancerReplacement(suite, argv[2], argv[3]) ? 0 : 1;
   if (primaryTransaction) return testDurablePrimaryBalancerHandoff(suite, argv[2], argv[3], commit) ? 0 : 1;
   VethPair pair = {};
   suite.expect(createPrivateVeth(pair), "host_tcx_retention_creates_private_veth");

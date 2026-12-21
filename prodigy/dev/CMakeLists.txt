@@ -1387,6 +1387,7 @@ foreach(AFFINITY_RELEASE before after)
    list(APPEND HOST_AFFINITY_FIXTURES "${AFFINITY_FIXTURE}")
 endforeach()
 add_custom_target(host_affinity_fixtures DEPENDS ${HOST_AFFINITY_FIXTURES})
+add_dependencies(prodigy_switchboard_host_tcx_retention_unit host_affinity_fixtures)
 # Reproduce a live change in the real ingress program and its debug maps.
 math(EXPR NEXT_INGRESS_DEBUG "1 - ${PRODIGY_DEBUG_VALUE}")
 set(NEXT_INGRESS "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/container.ingress.router.ebpf.o")

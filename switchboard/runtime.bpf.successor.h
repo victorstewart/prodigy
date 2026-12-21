@@ -1,7 +1,8 @@
 #pragma once
 
 #include <prodigy/runtime.bpf.map.copy.h>
-#include <switchboard/runtime.bpf.attach.h>
+#include <ebpf/interface.h>
+#include <switchboard/whitehole.route.h>
 
 #include <memory>
 

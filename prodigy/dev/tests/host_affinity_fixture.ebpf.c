@@ -1,6 +1,7 @@
 // Copyright 2026 Victor Stewart
 // SPDX-License-Identifier: Apache-2.0
 #include <ebpf/kernel/includes.h>
+#include <ebpf/kernel/maps.h>
 #include <switchboard/common/constants.h>
 #include <switchboard/common/structs.h>
 #include <switchboard/kernel/structs.h>
@@ -29,6 +30,9 @@ static __always_inline void touch(void)
 
 SEC("xdp") int bal_ingress(struct xdp_md *packet)
 {
+  // Every release's balancer names the subnet it routes for.
+  __u32 zero = 0;
+  (void)bpf_map_lookup_elem(&lc_subnet, &zero);
   touch();
   return XDP_PASS;
 }
