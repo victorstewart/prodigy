@@ -6920,3 +6920,36 @@ fn app_closure_finds_the_loader_under_a_translated_builder_locale() {
         "missing interpreter {interpreter} in rootfs"
     );
 }
+
+#[test]
+fn reproducible_literal_directory() {
+    let context = tempfile::tempdir().unwrap();
+    let script = context.path().join("run.sh");
+    fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let inputs = [format!("src={}", context.path().display())];
+
+    // Separate working directories force fresh caches and loopback filesystems.
+    let build = || {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path();
+        let file = project.join("DiscombobuFile");
+        let blob = project.join("app.blob.zst");
+        fs::write(
+            &file,
+            "FROM scratch for x86_64\nCOPY {src} ./run.sh /app/bin/run.sh\nSURVIVE /app\nEXECUTE [\"/app/bin/run.sh\"]\n",
+        )
+        .unwrap();
+        build_blob_with_contexts(project, &file, &blob, "app", &inputs);
+        (temp, blob)
+    };
+    let (_first, first) = build();
+    let (_second, second) = build();
+    let bytes = fs::read(&first).unwrap();
+    assert!(bytes == fs::read(&second).unwrap(), "cold app builds differ");
+    let mounted = MountedBlob::receive(&first);
+    assert_eq!(
+        fs::read(mounted.artifact_root().join("rootfs/app/bin/run.sh")).unwrap(),
+        fs::read(script).unwrap()
+    );
+}

@@ -2804,6 +2804,7 @@ private:
 
         BPFProgram *program = eth.attachXDP(balancerObjectPath, "bal_ingress"_ctv, flags,
                                             [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
+                                              if (host_egress && !switchboardShareHostAffinity(obj, host_egress)) return;
                                               switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
                                               int inner_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(container_id), RING_SIZE, nullptr);
                                               if (inner_map_fd < 0)
@@ -2931,6 +2932,12 @@ private:
       installedOwnedRoutablePrefixes6.clear();
     }
 
+    if (host_egress && (!switchboardHostAffinityID(host_egress) ||
+                        switchboardHostAffinityID(host_egress) != switchboardHostAffinityID(bpf_router)))
+    {
+      appendAttachLog("Switchboard balancer and host TCX have different TCP affinity maps");
+      return false;
+    }
     syncBoundaryMaps();
     return true;
   }

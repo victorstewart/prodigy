@@ -2494,6 +2494,13 @@ struct ProdigyDeploymentTargetTestAccess {
   static bool admitShardGroup(ApplicationDeployment& deployment) { return deployment.admitNextStatefulShardGroup(); }
   static void rollbackCanaries(ApplicationDeployment& deployment) { deployment.rollbackFailedCanaries(); }
   static void fireFailedVersionTakeover(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.failedVersionTakeoverTimer); }
+  static int64_t checkFailedMemberWait(ApplicationDeployment& deployment, int64_t elapsed)
+  {
+    Ring::abandonTimeout(&deployment.failedVersionTakeoverTimer);
+    deployment.failedVersionTakeoverTimer.clear();
+    deployment.checkFailedMemberWait(deployment.failedMemberWaitSinceMs + elapsed);
+    return deployment.failedMemberWaitSinceMs;
+  }
   static uint32_t desiredReplicas(const ApplicationDeployment& deployment, uint32_t group) { return deployment.desiredReplicaCountForShardGroup(group); }
   static String takeoverRefusal(const ApplicationDeployment& deployment) { return deployment.failedStatefulVersionTakeoverRefusal(); }
   static void setFailedRemnant(ApplicationDeployment& deployment, ApplicationDeployment *remnant) { deployment.failedRemnant = remnant; }
@@ -3568,7 +3575,7 @@ static void testRecoveredStatefulQuorumDataStrategy(TestSuite& suite)
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
 
-  // The live durable single holder authorizes a seed; nothing else does.
+  // A recovering member has no live donor until it is ready.
   ContainerView holder = {};
   holder.uuid = uint128_t(0x19210001);
   holder.deploymentID = deployment.plan.config.deploymentID();
@@ -3598,25 +3605,40 @@ static void testRecoveredStatefulQuorumDataStrategy(TestSuite& suite)
                "recovered_stateful_group_seeds_from_its_live_durable_holder");
   brain.singleHolderUndurable.insert(clients);
   holder.runtimeReady = false;
-  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
-               "an_undurable_record_without_a_live_member_remains_genesis");
+  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
+               "an_undurable_holder_record_never_authorizes_empty_replacement");
   holder.runtimeReady = true;
   suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
                "an_undurable_record_still_seeds_from_a_live_member");
   brain.singleHolderUndurable.clear();
   record(2, 0);
+  holder.runtimeReady = false;
+  holder.state = ContainerState::crashedRestarting;
+  suite.expect(deployment.recoveryNeedsSeed() && !deployment.statefulSeedSourceAvailable(0) &&
+                   deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
+               "revoked_holder_while_survivors_restart_requires_recovery");
+  holder.runtimeReady = true;
+  holder.state = ContainerState::healthy;
   suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
                "a_no_holder_generation_seeds_from_a_live_member");
   record(3, holder.uuid);
   holder.deploymentID += 1;
-  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
-               "a_holder_of_another_deployment_remains_genesis");
+  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding &&
+                   !deployment.statefulSeedSourceAvailable(0),
+               "a_prior_holder_of_the_same_service_precludes_genesis_but_is_not_a_donor");
   holder.deploymentID = deployment.plan.config.deploymentID();
   deployment.containers.clear();
-  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
-               "a_removed_holder_remains_genesis");
-  brain.singleHolderRuntimeState.clear();
   brain.containers.clear();
+  suite.expect(deployment.recoveryNeedsSeed() &&
+                   deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
+               "promoted_master_without_inventory_preserves_removed_holder_history");
+  brain.singleHolderRuntimeState.clear();
+  suite.expect(!deployment.recoveryNeedsSeed() &&
+                   deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::genesis,
+               "clean_first_rollout_without_inventory_starts_empty");
+  brain.servedDeploymentIDs.insert(deployment.plan.config.deploymentID());
+  suite.expect(deployment.architectedStatefulConstructionDataStrategy(0) == DataStrategy::seeding,
+               "served_deployment_without_holder_record_never_restarts_empty");
   thisBrain = savedBrain;
 
   for (const uint16_t app : {uint16_t(2), uint16_t(5)})
@@ -8230,8 +8252,132 @@ static void testStatefulShardHandoffGraceSafety(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// A planned move reuses the same view, including after its machine fails.
+// Keep the failed placement excluded until the scheduler finds a destination.
+static void testPlannedContainerMoves(TestSuite& suite)
+{
+  enum class Move { voluntary, failed, waitingForSeed };
+  for (bool stateful : {false, true})
+  for (Move move : {Move::voluntary, Move::failed, Move::waitingForSeed})
+  {
+    const bool failed = move != Move::voluntary;
+    const bool waiting = move == Move::waitingForSeed;
+    if (waiting && !stateful) continue;
+    const std::string prefix = std::string(stateful ? "spin_stateful_" : "spin_stateless_") +
+        (waiting ? "held_move_" : failed ? "failed_move_" : "move_");
+    auto expect = [&](bool condition, const char *name) {
+      suite.expect(condition, (prefix + name).c_str());
+    };
+
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    Rack rackA = {}, rackB = {};
+    Machine machineA = {}, machineB = {};
+    auto seedMachine = [&](Machine& machine, Rack& rack, uint32_t id, const char *slug) {
+      rack.uuid = id;
+      brain.racks.insert_or_assign(rack.uuid, &rack);
+      machine.uuid = id;
+      machine.slug.assign(slug);
+      machine.rack = &rack;
+      machine.state = MachineState::healthy;
+      machine.lifetime = MachineLifetime::owned;
+      machine.nLogicalCores_available = 8;
+      machine.memoryMB_available = 8192;
+      machine.storageMB_available = 4096;
+      seedPlacementInventory(machine, 4096, 4096);
+      rack.machines.insert(&machine);
+      brain.machines.insert(&machine);
+    };
+    seedMachine(machineA, rackA, 19'511'001, "spin-source");
+    seedMachine(machineB, rackB, 19'511'002, "spin-target");
+    ScopedSocketPair socketB = {};
+    bool socketReady = socketB.create(suite, (prefix + "creates_socketpair_target").c_str());
+    expect(socketReady && armNeuronControlStream(machineB, socketB), "seeds_target_machine_neuron_control_stream");
+
+    ApplicationDeployment deployment;
+    seedCommonPlan(deployment, stateful);
+    deployment.nTargetBase = 1;
+    deployment.nTargetCanary = 0;
+    deployment.nTargetSurge = 0;
+    constexpr uint32_t group = 7;
+    if (stateful)
+    {
+      deployment.nShardGroups = group + 1;
+      deployment.racksByShardGroup[group].insert(&rackA);
+      deployment.deployingNewShardGroup = waiting;
+    }
+
+    DeploymentWork *work = stateful
+        ? deployment.planStatefulConstruction(&machineA, group, DataStrategy::seeding)
+        : deployment.planStatelessConstruction(&machineA, ApplicationLifetime::base);
+    ContainerView *container = work ? work->getBase()->container : nullptr;
+    expect(container && container->state == ContainerState::planned, "creates_planned_container");
+    expect(container && machineA.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "indexes_source_machine_before_move");
+
+    deployment.countPerMachine[&machineA] = 1;
+    deployment.countPerRack[&rackA] = 1;
+    if (failed) machineA.state = MachineState::hardwareFailure;
+    deployment.drainMachine(&machineA, failed);
+
+    if (waiting)
+    {
+      // With no healthy source in a growing group, Brain holds the planned
+      // replacement even when the target has capacity.
+      expect(container && container->machine == &machineA && container->processLost &&
+                 !container->runtimeReady && !deployment.statefulSeedSourceAvailable(group),
+             "keeps_lost_placement_excluded");
+    }
+    else
+    {
+      expect(container && container->machine == &machineB, "retargets_container_machine");
+      expect(container && !machineA.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "removes_source_machine_index");
+      expect(container && machineB.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "indexes_target_machine");
+      if (failed)
+      {
+        expect(container && container->machine == &machineB && !container->processLost, "replaced_view_has_not_lost_its_process");
+      }
+      if (stateful)
+      {
+        expect(!deployment.racksByShardGroup[group].contains(&rackA), "releases_source_rack");
+        expect(deployment.racksByShardGroup[group].contains(&rackB), "tracks_target_rack");
+        if (failed && container)
+        {
+          expect(!container->runtimeReady && !deployment.statefulSeedSourceAvailable(group), "placement_alone_cannot_seed");
+          container->state = ContainerState::healthy;
+          expect(!deployment.statefulSeedSourceAvailable(group), "waits_for_runtime_before_seeding");
+          container->runtimeReady = true;
+          expect(deployment.statefulSeedSourceAvailable(group), "healthy_ready_view_can_seed");
+        }
+      }
+    }
+
+    if (container)
+    {
+      if (container->plannedWork) deployment.cancelDeploymentWork(container->plannedWork);
+      deployment.containers.erase(container);
+      if (stateful) deployment.containersByShardGroup.eraseEntry(group, container);
+      machineA.removeContainerIndexEntry(container->deploymentID, container);
+      machineB.removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+      delete container;
+    }
+    rackA.machines.erase(&machineA);
+    rackB.machines.erase(&machineB);
+    brain.machines.erase(&machineA);
+    brain.machines.erase(&machineB);
+    brain.racks.erase(rackA.uuid);
+    brain.racks.erase(rackB.uuid);
+    thisBrain = savedBrain;
+  }
+}
+
 static void testDrainMachineIndex(TestSuite& suite)
 {
+  testPlannedContainerMoves(suite);
+
   TestBrain brain;
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
@@ -9033,7 +9179,7 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
 // group, counting every version's members, and the group never settles on
 // more than three members: the down member keeps its slot, the rollout waits
 // until it serves again, and a member that is gone is replaced first.
-enum class FailedMemberDownCase : uint8_t { recoversInPlace, goneInPlace, recoversConstructive };
+enum class FailedMemberDownCase : uint8_t { recoversInPlace, goneInPlace, recoversConstructive, stalled };
 
 static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& suite, FailedMemberDownCase variant)
 {
@@ -9087,6 +9233,31 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
   suite.expect(sourceServes && corrected->containers.empty() && routineStatefulPendingInPlaceMember(corrected) == nullptr &&
                    corrected->toSchedule.empty(),
                "corrected_plan_waits_while_a_failed_versions_member_is_down");
+
+  if (variant == FailedMemberDownCase::stalled)
+  {
+    const int64_t bound = prodigyRecoveryStallMs(corrected->plan.config);
+    const auto started = ProdigyDeploymentTargetTestAccess::checkFailedMemberWait(*corrected, bound / 2);
+    updated->recoveryProgressReported = true;
+    updated->recoveryLastAdvanceMs = started + bound / 2;
+    ProdigyDeploymentTargetTestAccess::checkFailedMemberWait(*corrected, bound);
+    suite.expect(started > 0 && corrected->state != DeploymentState::failed,
+                 "corrected_plan_wait_extends_on_actual_recovery_progress");
+    updated->recoveryHeld = true;
+    ProdigyDeploymentTargetTestAccess::checkFailedMemberWait(*corrected, bound + bound / 2);
+    suite.expect(corrected->state == DeploymentState::failed && source->state == DeploymentState::running &&
+                     corrected->containers.empty() && failed->containers.contains(updated) && updated->recoveryHeld &&
+                     fixture.brain.failedDeployments.contains(corrected->plan.config.deploymentID()) &&
+                     !corrected->lifecycleIsUnmaterialized() &&
+                     ProdigyDeploymentTargetTestAccess::desiredReplicas(*source, 0) == 2,
+                 "stalled_corrected_plan_fails_without_losing_the_held_member_or_its_slot");
+    updated->recoveryHeld = false;
+    failed->containerIsHealthy(updated);
+    suite.expect(corrected->state == DeploymentState::failed && source->state == DeploymentState::running &&
+                     !routineStatefulPendingInPlaceMember(corrected),
+                 "late_recovery_cannot_restart_a_timed_out_corrected_plan");
+    return;
+  }
 
   // Live and healthy members of group 0, of every version still present.
   auto counts = [&](uint32_t& live, uint32_t& healthy, const ContainerView *down = nullptr) {
@@ -15681,6 +15852,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, FailedMemberDownCase::recoversInPlace);
   testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, FailedMemberDownCase::goneInPlace);
   testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, FailedMemberDownCase::recoversConstructive);
+  testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, FailedMemberDownCase::stalled);
   testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);
@@ -17200,7 +17372,8 @@ int main(void)
     credential.material = "token"_ctv;
     String failure = {};
 
-    suite.expect(prodigyDNSRelativeName("api.example.com."_ctv, "example.com"_ctv).equal("api"_ctv), "dns_provider_relative_name_trims_zone_and_trailing_dot");
+    String relativeName = {};
+    suite.expect(prodigyDNSRelativeName("api.example.com."_ctv, "example.com"_ctv, relativeName, failure) && relativeName.equal("api"_ctv), "dns_provider_relative_name_trims_zone_and_trailing_dot");
 
     ProdigyDefaultDNSProvider defaults = {};
     suite.expect(defaults.supportsProvider("cloudflare"_ctv), "dns_provider_default_supports_cloudflare");
@@ -27579,193 +27752,6 @@ int main(void)
     while (deployment.containersByShardGroup.eraseEntry(0, &baseHealthy))
     {
     }
-    thisBrain = savedBrain;
-  }
-
-  {
-    ScopedFreshRing ring;
-    TestBrain brain;
-    BrainBase *savedBrain = thisBrain;
-    thisBrain = &brain;
-
-    Rack rackA {};
-    rackA.uuid = 19'511'001;
-    Rack rackB {};
-    rackB.uuid = 19'511'002;
-    brain.racks.insert_or_assign(rackA.uuid, &rackA);
-    brain.racks.insert_or_assign(rackB.uuid, &rackB);
-
-    ScopedSocketPair socketB = {};
-    bool socketReady = socketB.create(suite, "spin_stateless_move_creates_socketpair_target");
-
-    Machine machineA = {};
-    machineA.uuid = uint128_t(0x19511001);
-    machineA.slug = "spin-stateless-source"_ctv;
-    machineA.rack = &rackA;
-    machineA.state = MachineState::healthy;
-    machineA.lifetime = MachineLifetime::owned;
-    machineA.nLogicalCores_available = 8;
-    machineA.memoryMB_available = 8192;
-    machineA.storageMB_available = 4096;
-    seedPlacementInventory(machineA, 4096, 4096);
-    rackA.machines.insert(&machineA);
-    brain.machines.insert(&machineA);
-
-    Machine machineB = {};
-    machineB.uuid = uint128_t(0x19511002);
-    machineB.slug = "spin-stateless-target"_ctv;
-    machineB.rack = &rackB;
-    machineB.state = MachineState::healthy;
-    machineB.lifetime = MachineLifetime::owned;
-    machineB.nLogicalCores_available = 8;
-    machineB.memoryMB_available = 8192;
-    machineB.storageMB_available = 4096;
-    seedPlacementInventory(machineB, 4096, 4096);
-    bool machineBReady = socketReady && armNeuronControlStream(machineB, socketB);
-    rackB.machines.insert(&machineB);
-    brain.machines.insert(&machineB);
-
-    suite.expect(machineBReady, "spin_stateless_move_seeds_target_machine_neuron_control_stream");
-
-    ApplicationDeployment deployment;
-    seedCommonPlan(deployment, false);
-    deployment.nTargetBase = 1;
-    deployment.nTargetCanary = 0;
-    deployment.nTargetSurge = 0;
-
-    DeploymentWork *work = deployment.planStatelessConstruction(&machineA, ApplicationLifetime::base);
-    StatelessWork *stateless = std::get_if<StatelessWork>(work);
-    ContainerView *container = stateless ? stateless->container : nullptr;
-
-    suite.expect(container != nullptr, "spin_stateless_move_creates_planned_container");
-    suite.expect(container && machineA.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "spin_stateless_move_indexes_source_machine_before_move");
-
-    deployment.countPerMachine[&machineA] = 1;
-    deployment.countPerRack[&rackA] = 1;
-
-    deployment.drainMachine(&machineA, false);
-
-    suite.expect(container && container->machine == &machineB, "spin_stateless_move_retargets_container_machine");
-    suite.expect(container && machineA.containersByDeploymentID.hasEntryFor(container->deploymentID, container) == false, "spin_stateless_move_removes_source_machine_index");
-    suite.expect(container && machineB.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "spin_stateless_move_indexes_target_machine");
-
-    if (container)
-    {
-      if (container->plannedWork)
-      {
-        deployment.cancelDeploymentWork(container->plannedWork);
-      }
-
-      deployment.containers.erase(container);
-      machineA.removeContainerIndexEntry(container->deploymentID, container);
-      machineB.removeContainerIndexEntry(container->deploymentID, container);
-      brain.containers.erase(container->uuid);
-      delete container;
-    }
-
-    rackA.machines.erase(&machineA);
-    rackB.machines.erase(&machineB);
-    brain.machines.erase(&machineA);
-    brain.machines.erase(&machineB);
-    brain.racks.erase(rackA.uuid);
-    brain.racks.erase(rackB.uuid);
-    thisBrain = savedBrain;
-  }
-
-  {
-    ScopedFreshRing ring;
-    TestBrain brain;
-    BrainBase *savedBrain = thisBrain;
-    thisBrain = &brain;
-
-    Rack rackA {};
-    rackA.uuid = 19'512'001;
-    Rack rackB {};
-    rackB.uuid = 19'512'002;
-    brain.racks.insert_or_assign(rackA.uuid, &rackA);
-    brain.racks.insert_or_assign(rackB.uuid, &rackB);
-
-    ScopedSocketPair socketB = {};
-    bool socketReady = socketB.create(suite, "spin_stateful_move_creates_socketpair_target");
-
-    Machine machineA = {};
-    machineA.uuid = uint128_t(0x19512001);
-    machineA.slug = "spin-stateful-source"_ctv;
-    machineA.rack = &rackA;
-    machineA.state = MachineState::healthy;
-    machineA.lifetime = MachineLifetime::owned;
-    machineA.nLogicalCores_available = 8;
-    machineA.memoryMB_available = 8192;
-    machineA.storageMB_available = 4096;
-    seedPlacementInventory(machineA, 4096, 4096);
-    rackA.machines.insert(&machineA);
-    brain.machines.insert(&machineA);
-
-    Machine machineB = {};
-    machineB.uuid = uint128_t(0x19512002);
-    machineB.slug = "spin-stateful-target"_ctv;
-    machineB.rack = &rackB;
-    machineB.state = MachineState::healthy;
-    machineB.lifetime = MachineLifetime::owned;
-    machineB.nLogicalCores_available = 8;
-    machineB.memoryMB_available = 8192;
-    machineB.storageMB_available = 4096;
-    seedPlacementInventory(machineB, 4096, 4096);
-    bool machineBReady = socketReady && armNeuronControlStream(machineB, socketB);
-    rackB.machines.insert(&machineB);
-    brain.machines.insert(&machineB);
-
-    suite.expect(machineBReady, "spin_stateful_move_seeds_target_machine_neuron_control_stream");
-
-    ApplicationDeployment deployment;
-    seedCommonPlan(deployment, true);
-    deployment.nShardGroups = 1;
-    deployment.nTargetBase = 1;
-    deployment.nTargetCanary = 0;
-    deployment.nTargetSurge = 0;
-
-    DeploymentWork *work = deployment.planStatefulConstruction(&machineA, 7, DataStrategy::seeding);
-    StatefulWork *stateful = std::get_if<StatefulWork>(work);
-    ContainerView *container = stateful ? stateful->container : nullptr;
-
-    suite.expect(container != nullptr, "spin_stateful_move_creates_planned_container");
-    suite.expect(container && machineA.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "spin_stateful_move_indexes_source_machine_before_move");
-
-    deployment.countPerMachine[&machineA] = 1;
-    deployment.countPerRack[&rackA] = 1;
-    deployment.racksByShardGroup[7].insert(&rackA);
-
-    deployment.drainMachine(&machineA, false);
-
-    suite.expect(container && container->machine == &machineB, "spin_stateful_move_retargets_container_machine");
-    suite.expect(container && machineA.containersByDeploymentID.hasEntryFor(container->deploymentID, container) == false, "spin_stateful_move_removes_source_machine_index");
-    suite.expect(container && machineB.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "spin_stateful_move_indexes_target_machine");
-    suite.expect(deployment.racksByShardGroup[7].contains(&rackA) == false, "spin_stateful_move_releases_source_rack");
-    suite.expect(deployment.racksByShardGroup[7].contains(&rackB), "spin_stateful_move_tracks_target_rack");
-
-    if (container)
-    {
-      if (container->plannedWork)
-      {
-        deployment.cancelDeploymentWork(container->plannedWork);
-      }
-
-      deployment.containers.erase(container);
-      while (deployment.containersByShardGroup.eraseEntry(container->shardGroup, container))
-      {
-      }
-      machineA.removeContainerIndexEntry(container->deploymentID, container);
-      machineB.removeContainerIndexEntry(container->deploymentID, container);
-      brain.containers.erase(container->uuid);
-      delete container;
-    }
-
-    rackA.machines.erase(&machineA);
-    rackB.machines.erase(&machineB);
-    brain.machines.erase(&machineA);
-    brain.machines.erase(&machineB);
-    brain.racks.erase(rackA.uuid);
-    brain.racks.erase(rackB.uuid);
     thisBrain = savedBrain;
   }
 

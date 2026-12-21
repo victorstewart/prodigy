@@ -3883,6 +3883,21 @@ struct ListMachinePurchases {
 };
 
 template <typename S>
+static void prodigySerializeMachinePurchaseRow(S& nested, ListMachinePurchases::Row& row)
+{
+  using Status = ListMachinePurchases;
+  nested.value8b(row.operationID);
+  nested.value4b(row.instruction);
+  nested.value4b(row.count);
+  nested.value1b(row.reason);
+  nested.text1b(row.schema, Status::textLimit);
+  nested.text1b(row.region, Status::textLimit);
+  nested.text1b(row.provider, 64);
+  nested.container(row.launchTokens, Status::identityLimit, [](auto& item, String& token) { item.text1b(token, 64); });
+  nested.container(row.cloudIDs, Status::identityLimit, [](auto& item, String& id) { item.text1b(id, Status::textLimit); });
+}
+
+template <typename S>
 static void serialize(S&& serializer, ListMachinePurchases& report)
 {
   using Status = ListMachinePurchases;
@@ -3891,25 +3906,15 @@ static void serialize(S&& serializer, ListMachinePurchases& report)
   serializer.value16b(report.clusterUUID);
   serializer.value8b(report.generation);
   serializer.container(report.rows, Status::limit, [](auto& nested, auto& row) {
-    nested.value8b(row.operationID);
-    nested.value4b(row.instruction);
-    nested.value4b(row.count);
-    nested.value1b(row.reason);
-    nested.text1b(row.schema, Status::textLimit);
-    nested.text1b(row.region, Status::textLimit);
-    nested.text1b(row.provider, 64);
-    nested.container(row.launchTokens, Status::identityLimit, [](auto& item, String& token) { item.text1b(token, 64); });
-    nested.container(row.cloudIDs, Status::identityLimit, [](auto& item, String& id) { item.text1b(id, Status::textLimit); });
+    prodigySerializeMachinePurchaseRow(nested, row);
   });
 }
 
-static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases& report, uint128_t cluster)
+static inline bool prodigyMachinePurchaseRowsValid(const Vector<ListMachinePurchases::Row>& rows)
 {
   using Status = ListMachinePurchases;
-  if (!cluster || report.clusterUUID != cluster || !Status::supportsVersion(report.version) || !report.generation ||
-      report.outcome != Status::complete || report.rows.size() > Status::limit) return false;
   bytell_hash_set<uint64_t> identities;
-  for (const auto& row : report.rows)
+  for (const auto& row : rows)
   {
     const bool noInstruction = row.reason == Status::legacyReservation || row.reason == Status::missingIntent;
     if (!row.operationID || row.reason < Status::pending || row.reason > Status::missingIntent ||
@@ -3930,6 +3935,14 @@ static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases&
     if (!identities.insert(row.operationID).second) return false;
   }
   return true;
+}
+
+static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases& report, uint128_t cluster)
+{
+  using Status = ListMachinePurchases;
+  return cluster && report.clusterUUID == cluster && Status::supportsVersion(report.version) && report.generation &&
+         report.outcome == Status::complete && report.rows.size() <= Status::limit &&
+         prodigyMachinePurchaseRowsValid(report.rows);
 }
 
 // One topic and one payload: Mothership sends the resolution and the Brain
@@ -3983,6 +3996,119 @@ static inline bool prodigyResolveMachinePurchaseResponseValid(const ResolveMachi
     return false;
   for (uint32_t index = 0; index < request.cloudIDs.size(); ++index)
     if (!response.cloudIDs[index].equals(request.cloudIDs[index])) return false;
+  return true;
+}
+
+// One topic and one payload for a cluster removal's provisioning freeze.
+// Mothership sends freeze (or unfreeze) with its removal ID and the master
+// returns the same payload once every current Brain holds the result. The
+// freeze is durable master-authority state: it survives master changes and
+// restarts, and every purchase path refuses to reserve or dispatch while it
+// holds. A successful freeze reply also reports what the removal must still
+// account for. Inspect reads the same inventory without changing the freeze.
+// An unfreeze carries no report.
+struct FreezeProvisioning {
+  enum : uint8_t { freeze = 1, unfreeze, inspect };
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t failureLimit = 1024;
+  static constexpr uint32_t rowLimit = 4096;
+  struct SchemaBudget {
+    String schema;
+    uint32_t budget = 0; // the schema's purchase budget
+    uint32_t used = 0;   // machines of the schema in the topology now
+  };
+  struct Retirement {
+    uint128_t machineUUID = 0;
+    String cloudID;
+  };
+  uint32_t version = currentVersion;
+  uint128_t clusterUUID = 0;
+  uint128_t removalID = 0;
+  uint8_t action = 0;
+  bool success = false;
+  String failure;
+  // Freeze and inspect replies: the authoritative topology, every unsettled purchase
+  // (its recorded launch tokens and any cloud IDs the provider confirmed),
+  // the live budget of every managed machine schema, and every retirement
+  // whose provider machine may not be destroyed yet.
+  bool hasTopology = false;
+  ClusterTopology topology;
+  Vector<ListMachinePurchases::Row> purchases;
+  Vector<SchemaBudget> budgets;
+  Vector<Retirement> retirements;
+  Vector<Retirement> pendingMachines; // created, awaiting topology publication
+  bool unprovenPurchases = false; // no current admission proves a legacy reservation unsent
+
+  void clearReport()
+  {
+    hasTopology = unprovenPurchases = false;
+    topology = {};
+    purchases.clear();
+    budgets.clear();
+    retirements.clear();
+    pendingMachines.clear();
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, FreezeProvisioning& payload)
+{
+  using Freeze = FreezeProvisioning;
+  serializer.value4b(payload.version);
+  serializer.value16b(payload.clusterUUID);
+  serializer.value16b(payload.removalID);
+  serializer.value1b(payload.action);
+  serializer.value1b(payload.success);
+  serializer.text1b(payload.failure, Freeze::failureLimit);
+  serializer.value1b(payload.hasTopology);
+  serializer.object(payload.topology);
+  serializer.container(payload.purchases, Freeze::rowLimit, [](auto& nested, auto& row) {
+    prodigySerializeMachinePurchaseRow(nested, row);
+  });
+  serializer.container(payload.budgets, Freeze::rowLimit, [](auto& nested, Freeze::SchemaBudget& budget) {
+    nested.text1b(budget.schema, ListMachinePurchases::textLimit);
+    nested.value4b(budget.budget);
+    nested.value4b(budget.used);
+  });
+  auto machine = [](auto& nested, Freeze::Retirement& retirement) {
+    nested.value16b(retirement.machineUUID);
+    nested.text1b(retirement.cloudID, ListMachinePurchases::textLimit);
+  };
+  serializer.container(payload.retirements, Freeze::rowLimit, machine);
+  serializer.container(payload.pendingMachines, Freeze::rowLimit, machine);
+  serializer.value1b(payload.unprovenPurchases);
+}
+
+static inline bool prodigyFreezeProvisioningReportEmpty(const FreezeProvisioning& payload)
+{
+  return !payload.hasTopology && payload.topology == ClusterTopology{} && payload.purchases.empty() &&
+         payload.budgets.empty() && payload.retirements.empty() && payload.pendingMachines.empty() &&
+         !payload.unprovenPurchases;
+}
+
+static inline bool prodigyFreezeProvisioningRequestValid(const FreezeProvisioning& request)
+{
+  using Freeze = FreezeProvisioning;
+  return request.version == Freeze::currentVersion && request.clusterUUID && request.removalID &&
+         (request.action == Freeze::freeze || request.action == Freeze::unfreeze || request.action == Freeze::inspect) &&
+         !request.success &&
+         request.failure.empty() && prodigyFreezeProvisioningReportEmpty(request);
+}
+
+static inline bool prodigyFreezeProvisioningResponseValid(const FreezeProvisioning& request,
+                                                          const FreezeProvisioning& response)
+{
+  using Freeze = FreezeProvisioning;
+  if (response.version != request.version || response.clusterUUID != request.clusterUUID ||
+      response.removalID != request.removalID || response.action != request.action ||
+      response.success != response.failure.empty()) return false;
+  if (!prodigyFreezeProvisioningRequestValid(request)) return false;
+  if (!response.success || response.action == Freeze::unfreeze) return prodigyFreezeProvisioningReportEmpty(response);
+  if (!response.hasTopology || !prodigyMachinePurchaseRowsValid(response.purchases)) return false;
+  for (const auto& machine : response.retirements)
+    if (machine.cloudID.empty()) return false;
+  for (const auto& machine : response.pendingMachines)
+    if (machine.cloudID.empty()) return false;
   return true;
 }
 
@@ -5234,6 +5360,8 @@ static constexpr uint64_t ProdigyConditionalSlotCapability = uint64_t(1) << 33;
 static constexpr uint64_t ProdigyMachineBudgetReceiptCapability = uint64_t(1) << 34;
 // A slot-aware reader may predate conditional moves and their retained proof.
 static constexpr uint64_t ProdigyConditionalHandoffCapability = uint64_t(1) << 35;
+// The original durable election reader rejects response 2.
+static constexpr uint64_t ProdigyAuthorityElectionAbstentionCapability = uint64_t(1) << 37;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -11860,8 +11988,10 @@ static inline bool prodigyDeploymentVersionReservationsPreserved(
 
 // v47 has exactly one tag per v36 row. Only a bound assignment carries
 // the extra IDs. No second application index or separately ordered list.
+// v47 alone exists to carry an eligible reservation, so it must carry one.
+// A later cumulative version may carry the tail with none (all tags zero).
 template <typename S, typename Reservations>
-static inline bool prodigyConditionalGenesisTail(S& serializer, Reservations& reservations)
+static inline bool prodigyConditionalGenesisTail(S& serializer, Reservations& reservations, bool requirePresent = true)
 {
   bool present = false;
   for (auto& reservation : reservations)
@@ -11879,7 +12009,7 @@ static inline bool prodigyConditionalGenesisTail(S& serializer, Reservations& re
     }
     present |= tag != 0;
   }
-  return present;
+  return present || !requirePresent;
 }
 
 // Records are canonical by strictly increasing sequence, every sequence was
@@ -12169,6 +12299,21 @@ static void serialize(S&& serializer, ProdigyLateLaunchHealthGrace& grace)
   serializer.value8b(grace.dueAtMs);
 }
 
+// Version-48 tail: a cluster removal's durable provisioning freeze. While
+// removalID is set, no purchase path reserves or dispatches a machine or an
+// elastic address. Only the removal that set it may clear it.
+struct ProdigyProvisioningFreeze {
+  uint128_t removalID = 0;
+  int64_t frozenAtMs = 0;
+
+  bool active(void) const { return removalID != 0; }
+  bool operator==(const ProdigyProvisioningFreeze& other) const
+  {
+    return removalID == other.removalID && frozenAtMs == other.frozenAtMs;
+  }
+  bool operator!=(const ProdigyProvisioningFreeze& other) const { return !(*this == other); }
+};
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -12243,6 +12388,7 @@ public:
   // cluster-wide deltaID.
   uint64_t nextResizeDeltaID = 1;
   Vector<ProdigyResizeAdoptionRecord> resizeAdoptions;
+  ProdigyProvisioningFreeze provisioningFreeze;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -12259,6 +12405,7 @@ public:
         nextResizeDeltaID != other.nextResizeDeltaID || resizeAdoptions != other.resizeAdoptions ||
         deploymentVersionReservations != other.deploymentVersionReservations ||
         machineBudgetReceipts != other.machineBudgetReceipts ||
+        provisioningFreeze != other.provisioningFreeze ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
@@ -13719,7 +13866,9 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // Version 46 appends the ID-sorted receipts to the cumulative v45 layout.
   constexpr uint64_t machineBudgetReceiptVersion = 46;
   constexpr uint64_t conditionalGenesisVersion = 47;
-  constexpr uint64_t explicitVersion = conditionalGenesisVersion;
+  // Version 48 appends a removal's provisioning freeze, written only while set.
+  constexpr uint64_t provisioningFreezeVersion = 48;
+  constexpr uint64_t explicitVersion = provisioningFreezeVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -13832,10 +13981,12 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     const uint64_t legacyWriteVersion = prodigyMasterAuthorityRuntimeStateLegacyWriteVersionForTesting;
     const bool conditionalGenesis = prodigyHasConditionalGenesisReservations(state.deploymentVersionReservations);
     if (!prodigyDeploymentVersionReservationsValid(state.deploymentVersionReservations)) return;
-    if (conditionalGenesis || !state.machineBudgetReceipts.empty())
+    const bool frozen = state.provisioningFreeze.active();
+    if (frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = conditionalGenesis ? conditionalGenesisVersion : machineBudgetReceiptVersion;
+      version = frozen ? provisioningFreezeVersion
+                       : conditionalGenesis ? conditionalGenesisVersion : machineBudgetReceiptVersion;
       applyVersionLayout(version);
     }
     else if (!state.resizeAdoptions.empty() || state.nextResizeDeltaID != 1)
@@ -14506,12 +14657,27 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.machineBudgetReceipts.clear();
   if (version >= conditionalGenesisVersion &&
-      !prodigyConditionalGenesisTail(serializer, state.deploymentVersionReservations))
+      !prodigyConditionalGenesisTail(serializer, state.deploymentVersionReservations,
+                                     version == conditionalGenesisVersion))
   {
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
     return;
   }
+  if (version >= provisioningFreezeVersion)
+  {
+    serializer.value16b(state.provisioningFreeze.removalID);
+    serializer.value8b(state.provisioningFreeze.frozenAtMs);
+    // Written only while a freeze holds.
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if (!state.provisioningFreeze.active())
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.provisioningFreeze = {};
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.

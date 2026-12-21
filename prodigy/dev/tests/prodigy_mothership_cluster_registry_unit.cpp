@@ -2764,6 +2764,14 @@ int main(void)
     }
     suite.expect(removeLocalAdopted, "remove_local_adopted");
 
+    MothershipProdigyCluster committed = {};
+    const Vector<String> removalIDs = {"live"_ctv, "retiring"_ctv};
+    suite.expect(registry.commitFrozenRemoval(loadedRemoteAdopted, removalIDs, &failure) &&
+                     registry.getCluster(loadedRemoteAdopted.name, committed, &failure) &&
+                     committed.removalCommitted && committed.removalCloudIDs == removalIDs &&
+                     !registry.upsertCluster(loadedRemoteAdopted, nullptr, &failure),
+                 "frozen_removal_survives_registry_roundtrip_and_rejects_stale_writers");
+
     bool removeRemoteAdopted = registry.removeCluster("adopted-gcp"_ctv, &failure);
     if (!removeRemoteAdopted)
     {

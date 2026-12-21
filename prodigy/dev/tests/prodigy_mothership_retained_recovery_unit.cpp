@@ -322,9 +322,16 @@ static void assertGraphReplicaSnapshotRecovery()
     assert(BitseryEngine::deserializeSafe(encoded, readback));
     std::string graphDirectoryPath = prodigyTestScratchTemplate("prodigy-graph-recovery-XXXXXX"); char *graphDirectory = graphDirectoryPath.data();
     char *graphRoot = ::mkdtemp(graphDirectory); assert(graphRoot);
-    const String graphStatePath = MothershipTidesMigration::text(std::string(graphRoot) + "/state");
+    String graphStatePath = MothershipTidesMigration::text(std::string(graphRoot) + "/state");
     { ProdigyPersistentStateStore store(graphStatePath); assert(store.saveBrainSnapshot(prepared, &failure)); }
-    { ProdigyPersistentStateStore reopened(graphStatePath); assert(reopened.loadBrainSnapshot(readback, &failure)); }
+    {
+      ProdigyPersistentStateStore reopened(graphStatePath);
+      failure.clear();
+      const bool loaded = reopened.loadBrainSnapshot(readback, &failure);
+      if (!loaded) std::fprintf(stderr, "graph replica app %u reopening %s: %s\n",
+                                unsigned(app), graphStatePath.c_str(), failure.c_str());
+      assert(loaded);
+    }
     assert(readback.masterAuthority.runtimeState.updateSelf.machineRecoveryWitnesses.size() == 3 &&
         readback.masterAuthority.containerRuntimeStates.size() == 3);
     // The stored snapshot retains the sealed envelope.  Re-preparation must

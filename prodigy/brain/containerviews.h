@@ -100,9 +100,9 @@ public:
   // A same-container binary update was sent and its Neuron receipt has not
   // arrived.  Health from the old process must not count for the new plan.
   bool inPlaceUpdateReceiptPending = false;
-  // Its machine failed and its view only awaits a replacement: its pairings
-  // are withdrawn and it can never hold a single-holder advertisement.
-  // Brain-local only.
+  // Its machine failed. Withdraw pairings and exclude this placement from
+  // single-holder selection. A planned view clears this Brain-local flag
+  // when it gets a new placement.
   bool processLost = false;
   // It held a single-holder advertisement and was demoted because its
   // machine's control stream stayed lost past the grace: every pairing was
@@ -335,6 +335,42 @@ public:
     }
   }
 
+  // An inventory can predate activations queued for the same process. Retain
+  // its prior deliveries only until the entire upload has been applied.
+  struct PriorPairings {
+    uint128_t uuid = 0;
+    decltype(heldSubscriptionPairings) subscriptions;
+    decltype(heldAdvertisementPairings) advertisements;
+  };
+
+  void retainLiveDeliveries(PriorPairings& prior)
+  {
+    if (prior.subscriptions.empty() && prior.advertisements.empty()) return;
+    for (const auto& [service, advertisers] : subscribedTo)
+    {
+      for (MeshNode *advertiser : advertisers)
+      {
+        const uint128_t address = advertiser->pairingAddress();
+        const auto *previous = findHeldPairing(prior.subscriptions, address, service);
+        if (previous && !findHeldPairing(heldSubscriptionPairings, address, service) &&
+            previous->secret == thisBrain->mesh->pairingSecretFor(advertiser, this, service) &&
+            previous->port == thisBrain->mesh->pairingPortFor(advertiser, this, service))
+          holdPairing(heldSubscriptionPairings, *previous);
+      }
+    }
+    for (const auto& [service, subscribers] : advertisingTo)
+    {
+      for (MeshNode *subscriber : subscribers)
+      {
+        const uint128_t address = subscriber->pairingAddress();
+        const auto *previous = findHeldPairing(prior.advertisements, address, service);
+        if (previous && !findHeldPairing(heldAdvertisementPairings, address, service) &&
+            previous->secret == thisBrain->mesh->pairingSecretFor(this, subscriber, service))
+          holdPairing(heldAdvertisementPairings, *previous);
+      }
+    }
+  }
+
   // The process stopped: nothing it held can be withdrawn any more.
   void releaseHeldPairings(void)
   {
@@ -453,6 +489,67 @@ public:
     if (sendPairing(NeuronTopic::subscriptionPairing, secret, address, service, port, pairing.peerShardGroup,
                     pairing.peerApplicationName, true, replayRuntime))
       holdPairing(heldSubscriptionPairings, pairing);
+  }
+
+  // A withdrawal that could not be sent (its Neuron stream was down) leaves
+  // the tuple held, and the process keeps a pairing the mesh has retired.
+  // The Neuron's next inventory names what the process holds
+  // (holdPlanPairings); the master then checks every held tuple against the
+  // mesh. One the mesh no longer pairs is withdrawn now. One the mesh pairs
+  // under another secret or port is replaced by the live pairing, or only
+  // withdrawn while the pair cannot be notified yet; its activation follows
+  // when it can.
+  void reconcileHeldPairingsWithMesh(PriorPairings& prior)
+  {
+    if (thisBrain == nullptr || thisBrain->mesh == nullptr) return;
+    auto peerAt = [](bytell_hash_subset<uint64_t, MeshNode *>& edges, uint64_t service, uint128_t address) -> MeshNode * {
+      auto it = edges.find(service);
+      if (it == edges.end()) return nullptr;
+      for (MeshNode *node : it->second)
+      {
+        if (node != nullptr && node->pairingAddress() == address) return node;
+      }
+      return nullptr;
+    };
+
+    Vector<SubscriptionPairing> subscriptionsHeld = {};
+    for (const auto& [address, pairings] : heldSubscriptionPairings)
+    {
+      for (const SubscriptionPairing& pairing : pairings) subscriptionsHeld.push_back(pairing);
+    }
+    for (const SubscriptionPairing& held : subscriptionsHeld)
+    {
+      MeshNode *advertiser = peerAt(subscribedTo, held.service, held.address);
+      const uint128_t secret = advertiser ? thisBrain->mesh->pairingSecretFor(advertiser, this, held.service) : 0;
+      const uint16_t port = advertiser ? thisBrain->mesh->pairingPortFor(advertiser, this, held.service) : 0;
+      if (secret == held.secret && port == held.port) continue;
+      if (secret != 0 && advertiser->readyForPairingNotifications() && readyForSubscriptionPairingNotifications())
+        deliverSubscriptionPairing(secret, held.address, held.service, port, advertiser->applicationID, true, false);
+      else
+        deliverSubscriptionPairing(held.secret, held.address, held.service, held.port, 0, false, false);
+    }
+
+    Vector<AdvertisementPairing> advertisementsHeld = {};
+    for (const auto& [address, pairings] : heldAdvertisementPairings)
+    {
+      for (const AdvertisementPairing& pairing : pairings) advertisementsHeld.push_back(pairing);
+    }
+    for (const AdvertisementPairing& held : advertisementsHeld)
+    {
+      MeshNode *subscriber = peerAt(advertisingTo, held.service, held.address);
+      const uint128_t secret = subscriber ? thisBrain->mesh->pairingSecretFor(this, subscriber, held.service) : 0;
+      if (secret == held.secret) continue;
+      if (secret != 0 && readyForPairingNotifications())
+      {
+        const uint32_t group = subscriber->pairingShardGroup();
+        deliverAdvertisementPairing(secret, held.address, held.service, subscriber->applicationID, &group, true, false);
+      }
+      else
+        deliverAdvertisementPairing(held.secret, held.address, held.service, 0, nullptr, false, false);
+    }
+    // A stale report may have named an old key while its replacement was
+    // temporarily unready. Restore only known deliveries still in the mesh.
+    retainLiveDeliveries(prior);
   }
 
   // The subscriber's shard group comes from the node the mesh is pairing

@@ -219,7 +219,8 @@ static inline void mothershipDestroyProviderMachines(CoroutineStack *coro,
   destroyed = false;
   if (failure)
   {
-    failure->clear();
+    // A previous provider error can leave a read-only string view.
+    failure->reset();
   }
 
   for (const String& cloudID : cloudIDs)
@@ -232,25 +233,17 @@ static inline void mothershipDestroyProviderMachines(CoroutineStack *coro,
       }
       co_return;
     }
-
-    String operationFailure;
-    if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          iaas.destroyMachine(coro, cloudID, operationFailure);
-        }))
-    {
-      co_await coro->suspendAtIndex(suspendIndex);
-    }
-    if (operationFailure.empty() == false)
-    {
-      if (failure)
-      {
-        *failure = std::move(operationFailure);
-      }
-      co_return;
-    }
   }
 
-  destroyed = true;
+  String operationFailure;
+  if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+        iaas.destroyMachines(coro, cloudIDs, operationFailure);
+      }))
+  {
+    co_await coro->suspendAtIndex(suspendIndex);
+  }
+  destroyed = operationFailure.empty();
+  if (!destroyed && failure) failure->assign(operationFailure);
 }
 
 // Precondition: the selected provider's machine lifecycle implementation completes inline.
@@ -270,7 +263,8 @@ static inline void mothershipDestroyProviderClusterMachines(CoroutineStack *coro
                                                             const String& clusterUUID,
                                                             uint32_t& destroyed,
                                                             bool& completed,
-                                                            String *failure = nullptr)
+                                                            String *failure = nullptr,
+                                                            const Vector<String>& skipCloudIDs = {})
 {
   completed = false;
   if (failure)
@@ -290,7 +284,7 @@ static inline void mothershipDestroyProviderClusterMachines(CoroutineStack *coro
 
   String error = {};
   if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-        iaas.destroyClusterMachines(coro, clusterUUID, destroyed, error);
+        iaas.destroyClusterMachines(coro, clusterUUID, destroyed, error, skipCloudIDs);
       }))
   {
     co_await coro->suspendAtIndex(suspendIndex);
@@ -311,11 +305,12 @@ static inline void mothershipDestroyProviderClusterMachines(CoroutineStack *coro
 static inline bool mothershipDestroyProviderClusterMachinesInline(BrainIaaS& iaas,
                                                                   const String& clusterUUID,
                                                                   uint32_t& destroyed,
-                                                                  String *failure = nullptr)
+                                                                  String *failure = nullptr,
+                                                                  const Vector<String>& skipCloudIDs = {})
 {
   CoroutineStack coro;
   bool completed = false;
-  mothershipDestroyProviderClusterMachines(&coro, iaas, clusterUUID, destroyed, completed, failure);
+  mothershipDestroyProviderClusterMachines(&coro, iaas, clusterUUID, destroyed, completed, failure, skipCloudIDs);
   coro.co_consume();
   return completed;
 }

@@ -289,6 +289,11 @@ public:
     handleMachineStateChange(machine, state);
   }
 
+  void testIsMachineDrained(Machine *machine)
+  {
+    isMachineDrained(machine);
+  }
+
   void testElectBrainToMaster(BrainView *brain)
   {
     electBrainToMaster(brain);
@@ -3104,6 +3109,337 @@ static void runDirectMasterClaimReconciliationFixtures(TestSuite& suite)
   conflictingMaster.brains.erase(followerPeer);
   delete claimedPeer;
   delete followerPeer;
+}
+
+struct CompactionDonorFixture {
+  ScopedRing scopedRing = {};
+  TestBrain brain = {};
+  BrainBase *savedBrain = nullptr;
+  Rack rack = {};
+  Rack donorRack = {};
+  Machine target = {};
+  Machine donor = {};
+  ApplicationDeployment *deployment = nullptr;
+
+  static void seedMachine(Machine& machine, Rack& rack, uint128_t uuid, uint32_t private4, MachineState state, MachineLifetime lifetime)
+  {
+    machine.uuid = uuid;
+    machine.private4 = private4;
+    machine.rack = &rack;
+    machine.state = state;
+    machine.lifetime = lifetime;
+    machine.runtimeReady = true;
+    machine.ownedLogicalCores = 8;
+    machine.ownedMemoryMB = 8192;
+    machine.ownedStorageMB = 4096;
+    machine.totalLogicalCores = 8;
+    machine.totalMemoryMB = 8192;
+    machine.totalStorageMB = 4096;
+    machine.nLogicalCores_available = 8;
+    machine.memoryMB_available = 8192;
+    machine.storageMB_available = 4096;
+    seedPlacementInventory(machine, 4096, 4096);
+    rack.machines.insert(&machine);
+  }
+
+  explicit CompactionDonorFixture(uint16_t applicationID = 0)
+  {
+    brain.iaas = new NoopBrainIaaS();
+    brain.weAreMaster = true;
+    brain.ignited = true;
+    savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    // Separate racks, so the donor's own members do not exhaust the
+    // target's rack budget.
+    rack.uuid = 62'000 + applicationID;
+    donorRack.uuid = 63'000 + applicationID;
+    seedMachine(target, rack, uint128_t(0x62000) + applicationID, IPAddress("10.0.0.61", false).v4, MachineState::deploying, MachineLifetime::reserved);
+    seedMachine(donor, donorRack, uint128_t(0x62100) + applicationID, IPAddress("10.0.0.62", false).v4, MachineState::healthy, MachineLifetime::ondemand);
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+    brain.racks.insert_or_assign(donorRack.uuid, &donorRack);
+    brain.machines.insert(&target);
+    brain.machines.insert(&donor);
+
+    if (applicationID) deployment = addDeployment(applicationID);
+  }
+
+  ApplicationDeployment *addDeployment(uint16_t applicationID)
+  {
+    DeploymentPlan plan = makeDeploymentPlan(applicationID, 1);
+    plan.stateless.nBase = 3;
+    plan.stateless.moveableDuringCompaction = true;
+    auto *owner = new ApplicationDeployment();
+    owner->plan = plan;
+    owner->state = DeploymentState::running;
+    owner->nTargetBase = 3;
+    brain.deployments.insert_or_assign(plan.config.deploymentID(), owner);
+    brain.deploymentsByApp.insert_or_assign(plan.config.applicationID, owner);
+    return owner;
+  }
+
+  void releaseDeployment(ApplicationDeployment *owner)
+  {
+    // The fixture owns no work it hands to a scheduler: release every view
+    // and work item still indexed so the next fixture starts clean.
+    Vector<ContainerView *> views;
+    for (ContainerView *container : owner->containers) views.push_back(container);
+    for (ContainerView *container : views)
+    {
+      if (container->machine) container->machine->removeContainerIndexEntry(container->deploymentID, container);
+      brain.containers.erase(container->uuid);
+      owner->containers.erase(container);
+    }
+    for (ContainerView *container : views)
+    {
+      container->plannedWork = nullptr;
+      delete container;
+    }
+    owner->toSchedule.clear();
+    delete owner;
+  }
+
+  ~CompactionDonorFixture()
+  {
+    // Each deployment's destructor removes its own registry entries.
+    while (!brain.deployments.empty()) releaseDeployment(brain.deployments.begin()->second);
+    brain.machines.erase(&target);
+    brain.machines.erase(&donor);
+    brain.racks.erase(rack.uuid);
+    brain.racks.erase(donorRack.uuid);
+    rack.machines.erase(&target);
+    donorRack.machines.erase(&donor);
+    thisBrain = savedBrain;
+  }
+
+  uint32_t indexedOn(Machine& machine) const
+  {
+    uint32_t count = 0;
+    for (const auto& [deploymentID, containers] : machine.containersByDeploymentID)
+    {
+      (void)deploymentID;
+      count += uint32_t(containers.size());
+    }
+    return count;
+  }
+
+  ContainerView *addDonorMember(uint128_t uuid, ContainerState state, ApplicationDeployment *owner = nullptr)
+  {
+    if (!owner) owner = deployment;
+    ContainerView *member = new ContainerView();
+    member->uuid = uuid;
+    member->deploymentID = owner->plan.config.deploymentID();
+    member->applicationID = owner->plan.config.applicationID;
+    member->machine = &donor;
+    member->lifetime = ApplicationLifetime::base;
+    member->state = state;
+    owner->containers.insert(member);
+    brain.containers.insert_or_assign(uuid, member);
+    donor.upsertContainerIndexEntry(member->deploymentID, member);
+    return member;
+  }
+};
+
+static void runCompactionDonorFixtures(TestSuite& suite)
+{
+  // A replacement can reuse the donor's address. Recover a missing index
+  // entry from the healthy waiters only on the machine that owns it.
+  {
+    CompactionDonorFixture fx(62'009);
+    fx.target.private4 = fx.donor.private4;
+    auto *member = fx.addDonorMember(0x6200901, ContainerState::scheduled);
+    fx.deployment->waitingOnContainers.insert_or_assign(member, ContainerState::healthy);
+    fx.deployment->drainMachine(&fx.target, false, true);
+    suite.expect(fx.indexedOn(fx.target) == 0 && fx.indexedOn(fx.donor) == 1 &&
+                     member->machine == &fx.donor && fx.deployment->waitingOnContainers.contains(member),
+                 "drain_reused_address_does_not_claim_another_machines_waiter");
+
+    fx.donor.removeContainerIndexEntry(member->deploymentID, member);
+    fx.deployment->drainMachine(&fx.donor, false, true);
+    suite.expect(fx.indexedOn(fx.donor) == 1, "drain_recovers_waiter_on_owning_machine");
+    fx.deployment->waitingOnContainers.clear();
+  }
+
+  // Reindexing a scheduled member erases and reinserts its deployment.
+  // Collide two keys in the last bucket so erasing the first pulls the
+  // second behind a live iterator, regardless of the per-run hash seed.
+  for (bool drain : {false, true})
+  {
+    CompactionDonorFixture fx;
+    auto& bins = fx.donor.containersByDeploymentID.map;
+    bins.reserve(2);
+    Vector<ContainerView *> scheduled, planned;
+    for (uint16_t app = 1; app < 10'000 && scheduled.size() < 2; ++app)
+    {
+      const uint64_t id = makeDeploymentPlan(app, 1).config.deploymentID();
+      if (bins.bucket(id) != bins.bucket_count() - 1) continue;
+      auto *owner = fx.addDeployment(app);
+      scheduled.push_back(fx.addDonorMember(0x6201000 + app, ContainerState::scheduled, owner));
+      for (int i = 0; i < 2; ++i)
+      {
+        auto *work = owner->planStatelessConstruction(&fx.donor, ApplicationLifetime::base);
+        owner->toSchedule.push_back(work);
+        planned.push_back(work->getBase()->container);
+      }
+      owner->nDeployedBase = 3;
+      owner->countPerMachine[&fx.donor] = 3;
+      owner->countPerRack[&fx.donorRack] = 3;
+    }
+
+    if (drain)
+    {
+      fx.target.state = MachineState::healthy;
+      fx.donor.state = MachineState::updatingOS;
+      fx.brain.testIsMachineDrained(&fx.donor);
+    }
+    else
+    {
+      fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+    }
+
+    bool heldInPlace = scheduled.size() == 2 && fx.indexedOn(fx.donor) == 2;
+    bool moved = planned.size() == 4 && fx.indexedOn(fx.target) == 4;
+    for (auto *held : scheduled)
+      heldInPlace &= held->machine == &fx.donor && held->state == ContainerState::scheduled &&
+                     fx.donor.containersByDeploymentID.hasEntryFor(held->deploymentID, held);
+    for (auto *member : planned)
+      moved &= member->machine == &fx.target && fx.target.containersByDeploymentID.hasEntryFor(member->deploymentID, member);
+    suite.expect(heldInPlace, drain ? "drain_reindexes_every_scheduled_member" : "compaction_keeps_every_scheduled_member");
+    suite.expect(moved, drain ? "drain_moves_planned_members_across_deployments" : "compaction_moves_planned_members_after_skips");
+  }
+
+  // Moving a planned container off a compaction donor must move every one
+  // of them: none may be dropped from the donor's index while still placed
+  // there, and the walk must survive the index entries it removes.
+  {
+    CompactionDonorFixture fx(62'004);
+    Vector<ContainerView *> planned;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      DeploymentWork *work = fx.deployment->planStatelessConstruction(&fx.donor, ApplicationLifetime::base);
+      planned.push_back(std::get_if<StatelessWork>(work)->container);
+      fx.deployment->countPerMachine[&fx.donor] += 1;
+      fx.deployment->countPerRack[&fx.donorRack] += 1;
+      fx.deployment->toSchedule.push_back(work);
+    }
+
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+
+    uint32_t onTarget = 0;
+    for (ContainerView *container : planned)
+    {
+      if (container->machine == &fx.target) onTarget += 1;
+    }
+    suite.expect(onTarget == 3, "compaction_donor_moves_every_planned_container");
+    suite.expect(fx.indexedOn(fx.target) == 3, "compaction_donor_indexes_every_moved_container_on_target");
+    suite.expect(fx.indexedOn(fx.donor) == 0, "compaction_donor_keeps_no_moved_container_indexed");
+    suite.expect(fx.donor.state == MachineState::decommissioning, "compaction_donor_retires_after_all_planned_work_moves");
+  }
+
+  // Only two of the three planned containers fit on the target.
+  {
+    CompactionDonorFixture fx(62'007);
+    fx.deployment->plan.stateless.maxPerMachineRatio = 0.5f;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      fx.deployment->scheduleStatelessConstruction(&fx.donor, ApplicationLifetime::base);
+      fx.deployment->countPerMachine[&fx.donor] += 1;
+      fx.deployment->countPerRack[&fx.donorRack] += 1;
+    }
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+    suite.expect(fx.indexedOn(fx.target) == 2 && fx.indexedOn(fx.donor) == 1 &&
+                     fx.donor.state == MachineState::healthy && !fx.donor.compactionDonorRetiring,
+                 "compaction_donor_keeps_unmoved_planned_work");
+  }
+
+  // The donor keeps serving until replacement and must remain healthy
+  // until the old process's destruction is confirmed.
+  for (bool newPlacement : {false, true})
+  {
+    CompactionDonorFixture fx(62'005);
+    fx.deployment->plan.stateless.nBase = 1;
+    fx.deployment->nTargetBase = 1;
+    fx.deployment->nDeployedBase = 1;
+    fx.deployment->nHealthyBase = 1;
+    ContainerView *serving = fx.addDonorMember(0x6200501, ContainerState::healthy);
+    fx.deployment->countPerMachine[&fx.donor] += 1;
+    fx.deployment->countPerRack[&fx.donorRack] += 1;
+
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+
+    suite.expect(serving->state == ContainerState::aboutToDestroy, "compaction_donor_plans_serving_member_move");
+    suite.expect(fx.donor.state == MachineState::healthy, "compaction_donor_with_serving_member_is_not_retired");
+    fx.brain.testReapRetiringMachines();
+    suite.expect(fx.donor.state == MachineState::healthy && fx.deployment->containers.contains(serving) &&
+                     serving->state == ContainerState::aboutToDestroy,
+                 "compaction_donor_retirement_sweep_keeps_serving_member");
+
+    const uint128_t servingUUID = serving->uuid;
+    fx.deployment->destructContainer(serving);
+    suite.expect(fx.indexedOn(fx.donor) == 0 && fx.brain.containers.contains(servingUUID),
+                 "compaction_donor_destruction_detaches_placement_before_ack");
+    fx.brain.testIsMachineDrained(&fx.donor);
+    suite.expect(fx.donor.state == MachineState::healthy, "compaction_donor_waits_for_destruction_ack");
+    if (newPlacement)
+    {
+      fx.deployment->scheduleStatelessConstruction(&fx.donor, ApplicationLifetime::base);
+    }
+    fx.brain.completeContainerDestructionAcknowledgement(servingUUID);
+    if (newPlacement)
+    {
+      suite.expect(!fx.brain.containers.contains(servingUUID) && fx.donor.state == MachineState::healthy &&
+                       fx.indexedOn(fx.donor) == 1,
+                   "compaction_donor_last_ack_preserves_new_placement");
+      continue;
+    }
+    suite.expect(!fx.brain.containers.contains(servingUUID) && fx.donor.state == MachineState::decommissioning,
+                 "compaction_donor_retires_once_drained");
+  }
+
+  // A retiring deployment can release both placements before either reply.
+  // Each receipt rechecks the donor, including when replies arrive in reverse.
+  {
+    CompactionDonorFixture fx(62'008);
+    fx.deployment->state = DeploymentState::decommissioning;
+    auto *first = fx.addDonorMember(0x6200801, ContainerState::aboutToDestroy);
+    auto *second = fx.addDonorMember(0x6200802, ContainerState::aboutToDestroy);
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+    fx.deployment->destructContainer(first);
+    fx.deployment->destructContainer(second);
+    suite.expect(fx.indexedOn(fx.donor) == 0 && fx.donor.compactionDonorRetiring,
+                 "compaction_donor_both_destructions_pending");
+    fx.brain.completeContainerDestructionAcknowledgement(0x6200802);
+    suite.expect(fx.donor.state == MachineState::healthy && fx.donor.compactionDonorRetiring &&
+                     fx.brain.containers.contains(0x6200801) && !fx.brain.containers.contains(0x6200802),
+                 "compaction_donor_first_ack_keeps_other_member");
+    fx.brain.completeContainerDestructionAcknowledgement(0x6200801);
+    suite.expect(fx.donor.state == MachineState::decommissioning && !fx.donor.compactionDonorRetiring,
+                 "compaction_donor_last_ack_retires_machine");
+  }
+
+  // An OS-update drain leaves a member that is still being scheduled on its
+  // machine. Once that member is healthy it must move too, or the machine
+  // never empties and its update never starts.
+  {
+    CompactionDonorFixture fx(62'006);
+    fx.target.state = MachineState::healthy;
+    fx.deployment->plan.stateless.nBase = 1;
+    fx.deployment->nTargetBase = 1;
+    fx.deployment->nDeployedBase = 1;
+    ContainerView *held = fx.addDonorMember(0x6200601, ContainerState::scheduled);
+    fx.deployment->countPerMachine[&fx.donor] += 1;
+    fx.deployment->countPerRack[&fx.donorRack] += 1;
+
+    fx.donor.state = MachineState::updatingOS;
+    fx.donor.osUpdateCommandIssued = false;
+    fx.brain.testIsMachineDrained(&fx.donor);
+    suite.expect(fx.indexedOn(fx.donor) == 1 && held->state == ContainerState::scheduled,
+                 "os_update_drain_holds_member_still_being_scheduled");
+
+    fx.brain.noteLocalContainerHealthy(held->uuid);
+    suite.expect(fx.indexedOn(fx.donor) == 0 && fx.indexedOn(fx.target) == 1,
+                 "os_update_drain_moves_held_member_once_it_settles");
+  }
 }
 
 static void runMachineClaimResumeMutationFixture(TestSuite& suite)
@@ -5925,14 +6261,22 @@ int main(void)
     brain.iaas = &provider;
     brain.weAreMaster = true;
     brain.nBrains = 1;
-    const ClusterMachine identity = makeRetirementIdentity(
+    ClusterMachine identity = makeRetirementIdentity(
         uint128_t(0x5601), "cloud-machine-56", "10.0.0.56", 100);
+    identity.source = ClusterMachineSource::created;
     suite.expect(installRetirementCarrier(brain, 1, identity, 1, true, true),
                  "machine_retirement_provider_completion_installs_carrier");
     brain.masterAuthorityRuntimeState.generation = 3;
     brain.masterAuthorityRuntimeStateDurable = true;
     brain.durableMasterAuthorityRuntimeStateGeneration = 3;
     auto& retirement = brain.retiredMachineIdentities[1];
+    brain.observeRetiredMachineProviderInventory({});
+    suite.expect(!retirement.providerAbsent,
+                 "machine_retirement_bootstrap_inventory_cannot_confirm_deletion");
+    provider.configureClusterIdentity(0x1234);
+    brain.observeRetiredMachineProviderInventory({});
+    suite.expect(!retirement.providerAbsent,
+                 "machine_retirement_scoped_inventory_cannot_confirm_deletion");
     retirement.destroyQueued = true;
     retirement.destroyAuthorityEpoch = brain.masterAuthorityEpoch;
 
@@ -6120,6 +6464,7 @@ int main(void)
     brain.deployments.clear();
   }
 
+  for (MachineState peerState : {MachineState::healthy, MachineState::decommissioning})
   {
     NoopBrainIaaS provider = {};
     TestBrain brain = {};
@@ -6128,13 +6473,14 @@ int main(void)
     RingExitDeadline deadline(2000);
     ScopedRing scopedRing = {};
     Rack *rack = new Rack();
-    rack->uuid = 96;
+    constexpr uint128_t rackUUID = 96;
+    rack->uuid = rackUUID;
     brain.racks.insert_or_assign(rack->uuid, rack);
 
-    auto addMachine = [&](uint128_t uuid) -> Machine * {
+    auto addMachine = [&](uint128_t uuid, MachineState state) -> Machine * {
       Machine *machine = new Machine();
       machine->uuid = uuid;
-      machine->state = MachineState::decommissioning;
+      machine->state = state;
       machine->rack = rack;
       machine->rackUUID = rack->uuid;
       machine->neuron.machine = machine;
@@ -6145,23 +6491,46 @@ int main(void)
       return machine;
     };
 
-    Machine *first = addMachine(uint128_t(961));
-    Machine *second = addMachine(uint128_t(962));
+    Machine *first = addMachine(961, MachineState::decommissioning);
+    Machine *second = addMachine(962, peerState);
     brain.decommissionMachine(first);
     deadline.arm();
     brain.exitRingAfterMachineRetirement = true;
     Ring::exit = false;
     Ring::start();
     Ring::exit = false;
-    suite.expect(deadline.fired == false && brain.retiringMachinesByNeuron.empty() && brain.racks.contains(rack->uuid) && rack->machines.contains(second),
-                 "machine_decommission_shared_rack_survives_first_retirement");
-
-    brain.decommissionMachine(second);
-    Ring::exit = false;
-    Ring::start();
-    Ring::exit = false;
-    suite.expect(brain.retiringMachinesByNeuron.empty() && brain.racks.empty(),
-                 "machine_decommission_shared_rack_reaped_after_last_machine");
+    if (peerState == MachineState::healthy)
+    {
+      // Look up the survivors before using either pointer again.
+      auto remaining = brain.racks.find(rackUUID);
+      const bool survived = !deadline.fired && brain.machineRetirementCloseCallbacks == 1 &&
+                            brain.retiringMachinesByNeuron.empty() && brain.machines.size() == 1 &&
+                            brain.machines.contains(second) && remaining != brain.racks.end() && remaining->second == rack &&
+                            rack->machines.size() == 1 && rack->machines.contains(second);
+      suite.expect(survived, "machine_decommission_shared_rack_survives_first_retirement");
+      if (!survived) continue;
+      second->state = MachineState::decommissioning;
+      brain.decommissionMachine(second);
+    }
+    else
+    {
+      // The sweep admits a terminal peer without a second explicit request.
+      // The rack stays alive until both close callbacks have run.
+      const bool admitted = !deadline.fired && brain.machines.empty() &&
+                            (brain.machineRetirementCloseCallbacks == 2 ||
+                             (brain.retiringMachinesByNeuron.size() == 1 && brain.racks.contains(rackUUID)));
+      suite.expect(admitted, "machine_decommission_shared_rack_sweep_admits_terminal_peer");
+      if (!admitted) continue;
+    }
+    if (brain.machineRetirementCloseCallbacks < 2)
+    {
+      Ring::start();
+      Ring::exit = false;
+    }
+    suite.expect(!deadline.fired && brain.machineRetirementCloseCallbacks == 2 && brain.retiringMachinesByNeuron.empty() &&
+                     brain.machines.empty() && brain.racks.empty(),
+                 peerState == MachineState::healthy ? "machine_decommission_shared_rack_reaped_after_last_machine" :
+                                                     "machine_decommission_shared_rack_reaped_after_both_terminal_peers");
   }
 
   {
@@ -11458,6 +11827,7 @@ int main(void)
   }
 
   runRestoredDeploymentChainFixtures();
+  runCompactionDonorFixtures(suite);
 
   withUniqueMothershipSocket("self_elect_as_master_tolerates_managed_schema_reconcile_failure_socket_dir_created", [&] {
     TestBrain brain = {};

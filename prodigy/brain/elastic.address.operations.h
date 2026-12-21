@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <types/types.containers.h>
 #include <networking/coroutinestack.h>
 #include <prodigy/iaas/iaas.h>
@@ -32,6 +33,22 @@ public:
 
   constexpr static uint32_t maximumQueuedOperations = 256;
 
+  // Consulted before every provider call that can buy an address. While it
+  // reports a provisioning freeze, prepare and apply fail without reaching
+  // the provider; compensation and release still run, since they free one.
+  class PurchaseGate
+  {
+  public:
+
+    void *context = nullptr;
+    bool (*frozen)(void *) = nullptr;
+
+    bool holds(void) const
+    {
+      return frozen != nullptr && frozen(context);
+    }
+  };
+
 private:
 
   class Operation
@@ -48,11 +65,12 @@ private:
 
   BrainIaaS *provider = nullptr;
   Completion completion;
+  PurchaseGate purchaseGate;
   CoroutineStack coroutine;
   Vector<Operation> operations;
   uint64_t lastOperationID = 0;
   uint32_t nextOperation = 0;
-  bool active = false;
+  std::optional<Action> active;
 
   static void copy(String& target, const String& source)
   {
@@ -96,13 +114,13 @@ private:
 
   bool start(BrainIaaS& requestedProvider, Operation&& operation)
   {
-    if (active == false && requestedProvider.beginElasticAddressOperationBatch() == false)
+    if (!active && requestedProvider.beginElasticAddressOperationBatch() == false)
     {
       return false;
     }
     lastOperationID = operation.id;
     operations.push_back(std::move(operation));
-    if (active == false)
+    if (!active)
     {
       provider = &requestedProvider;
       run();
@@ -112,14 +130,18 @@ private:
 
   void run(void)
   {
-    active = true;
     while (nextOperation < operations.size())
     {
       Operation operation = std::move(operations[nextOperation++]);
+      active = operation.action;
       ProviderElasticAddressPlan plan;
       ProviderElasticAddressAssignment assignment;
       String failure;
-      if (operation.action == Action::prepareAssignment)
+      if (hasActivePurchase() && purchaseGate.holds())
+      {
+        failure.assign("elastic address provisioning is frozen for cluster removal"_ctv);
+      }
+      else if (operation.action == Action::prepareAssignment)
       {
         if (uint32_t suspendIndex = coroutine.nextSuspendIndex(); coroutine.didSuspend([&](void) -> void {
               provider->prepareProviderElasticAddress(&coroutine,
@@ -181,7 +203,7 @@ private:
     operations.clear();
     nextOperation = 0;
     provider = nullptr;
-    active = false;
+    active.reset();
     completedProvider->endElasticAddressOperationBatch();
   }
 
@@ -196,6 +218,11 @@ public:
   void configureCompletion(Completion requestedCompletion)
   {
     completion = requestedCompletion;
+  }
+
+  void configurePurchaseGate(PurchaseGate gate)
+  {
+    purchaseGate = gate;
   }
 
   bool enqueue(BrainIaaS& requestedProvider,
@@ -263,7 +290,12 @@ public:
 
   bool hasActiveOperation(void) const
   {
-    return active;
+    return active.has_value();
+  }
+
+  bool hasActivePurchase(void) const
+  {
+    return active == Action::prepareAssignment || active == Action::applyAssignment;
   }
 
   uint32_t queuedOperations(void) const

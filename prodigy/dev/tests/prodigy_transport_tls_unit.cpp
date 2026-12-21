@@ -1527,7 +1527,14 @@ int main(int argc, char **argv)
   reserveTransportStream(server);
   suite.expect(server.beginTransportTLS(true), "begin_transport_tls_server");
 
+  using Stage = ProdigyTransportTLSStream::ServerHandshakeStage;
+  suite.expect(server.serverHandshakeStage() == Stage::waiting, "idle_tls_server_has_no_progress");
+  suite.expect(pumpTransportBytesLimited(client, server, 1) && server.serverHandshakeStage() == Stage::waiting,
+               "partial_tls_record_does_not_improve_eviction_priority");
+  suite.expect(pumpTransportBytes(client, server) && server.serverHandshakeStage() == Stage::exchangedHello,
+               "processed_client_hello_improves_eviction_priority");
   suite.expect(completeTransportHandshake(client, server), "complete_transport_tls_handshake");
+  suite.expect(server.serverHandshakeStage() == Stage::negotiated, "negotiated_tls_precedes_identity_verification");
   suite.expect(client.isTLSNegotiated(), "client_transport_tls_negotiated");
   suite.expect(server.isTLSNegotiated(), "server_transport_tls_negotiated");
   suite.expect(client.ssl != nullptr && SSL_version(client.ssl) == TLS1_3_VERSION, "client_transport_tls_uses_tls13");

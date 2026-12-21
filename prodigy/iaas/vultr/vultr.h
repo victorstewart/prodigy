@@ -839,46 +839,15 @@ static inline bool vultrListFailureIsTransient(const MultiCurlClient::Result& re
 constexpr static inline uint32_t vultrBrainListTransientRetries = 5;
 constexpr static inline uint64_t vultrListRetryBaseMs = 1'000;
 
-// Whether a list page's pagination can be trusted: either no meta at all (an
-// unpaged listing) or meta.links carrying a string next cursor, empty on the
-// last page. Anything else is malformed and must not read as the last page.
-static inline bool vultrPaginationLinksPresent(simdjson::dom::element doc)
-{
-  simdjson::dom::element meta = {};
-  if (doc["meta"].get(meta) == simdjson::NO_SUCH_FIELD)
-  {
-    return true;
-  }
-  simdjson::dom::element links = {};
-  std::string_view next = {};
-  return meta.is_object() && meta["links"].get(links) == simdjson::SUCCESS && links.is_object() &&
-         links["next"].get(next) == simdjson::SUCCESS;
-}
-
-static inline bool vultrExtractPaginationNextCursor(simdjson::dom::element doc, String& nextCursor)
+// Only a successfully decoded, explicitly empty cursor ends a listing.
+// Missing or malformed pagination leaves the inventory incomplete.
+[[nodiscard]] static inline bool vultrReadPagination(simdjson::dom::element doc, String& nextCursor)
 {
   nextCursor.clear();
-
-  simdjson::dom::element meta = {};
-  if (doc["meta"].get(meta) != simdjson::SUCCESS || meta.is_null())
-  {
-    return false;
-  }
-
-  simdjson::dom::element links = {};
-  if (meta["links"].get(links) != simdjson::SUCCESS || links.is_null())
-  {
-    return false;
-  }
-
   std::string_view next = {};
-  if (links["next"].get(next) == simdjson::SUCCESS && next.size() > 0)
-  {
-    nextCursor.assign(next);
-    return true;
-  }
-
-  return false;
+  if (doc["meta"]["links"]["next"].get(next) != simdjson::SUCCESS) return false;
+  if (!next.empty()) nextCursor.assign(next);
+  return nextCursor.size() == next.size();
 }
 
 static inline bool vultrAppendURLEncodedQueryValue(String& output, const String& value, String *error = nullptr)
@@ -939,7 +908,7 @@ static inline bool vultrExtractPlanMetadata(
   nextCursor.clear();
   if (error)
   {
-    error->clear();
+    error->reset();
   }
 
   simdjson::dom::array plans = {};
@@ -949,6 +918,12 @@ static inline bool vultrExtractPlanMetadata(
     {
       error->assign("vultr plans response missing plans array"_ctv);
     }
+    return false;
+  }
+
+  if (!vultrReadPagination(doc, nextCursor))
+  {
+    if (error) error->assign("vultr plans response has incomplete pagination"_ctv);
     return false;
   }
 
@@ -984,7 +959,6 @@ static inline bool vultrExtractPlanMetadata(
     break;
   }
 
-  (void)vultrExtractPaginationNextCursor(doc, nextCursor);
   return true;
 }
 
@@ -1683,11 +1657,15 @@ private:
                                        const String& parseFailure,
                                        Visitor& visit,
                                        String& error,
-                                       uint32_t transientRetries = 0)
+                                       uint32_t transientRetries = 0,
+                                       const char *alternateArray = nullptr)
   {
     VultrHttpTransport client = transport();
     String cursor = {};
     bytell_hash_set<String> cursors = {};
+    std::string arrayKey(reinterpret_cast<const char *>(resource.data()), resource.size());
+    for (char& c : arrayKey)
+      if (c == '-') c = '_';
     for (uint32_t page = 0; page < 10'000; ++page)
     {
       String url = {};
@@ -1716,7 +1694,7 @@ private:
       }
       if (!VultrHttpTransport::succeeded(response))
       {
-        error.assign(listFailure);
+        error.snprintf<"{} http={itoa}"_ctv>(listFailure, uint32_t(response.statusCode));
         co_return false;
       }
       simdjson::dom::parser parser;
@@ -1730,18 +1708,15 @@ private:
       // and well-formed pagination links. A page missing the array or with
       // malformed meta is never the last page: treating it as the end would
       // let a partial listing pass for proof that nothing more exists.
-      std::string arrayKey(reinterpret_cast<const char *>(resource.data()), resource.size());
-      for (char& c : arrayKey)
-        if (c == '-') c = '_';
-      if (doc[arrayKey].is_array() == false ||
-          vultrPaginationLinksPresent(doc) == false)
+      auto rows = doc[arrayKey];
+      if (alternateArray && rows.error() == simdjson::NO_SUCH_FIELD) rows = doc[alternateArray];
+      String nextCursor;
+      if (!rows.is_array() || !vultrReadPagination(doc, nextCursor))
       {
         error.assign(parseFailure);
         co_return false;
       }
       if (!visit(doc)) co_return false;
-      String nextCursor = {};
-      (void)vultrExtractPaginationNextCursor(doc, nextCursor);
       if (nextCursor.empty()) co_return true;
       if (nextCursor.equals(cursor) || !cursors.insert(nextCursor).second)
       {
@@ -1765,60 +1740,21 @@ private:
     createdID.clear();
     matchCount = 0;
     error.clear();
-    String cursor = {};
-    std::string_view wantedLabel(
-        reinterpret_cast<const char *>(label.data()), size_t(label.size()));
-    String candidateID = {};
-    for (uint32_t page = 0; page < 10'000; ++page)
-    {
-      String url = {};
-      url.snprintf<"https://api.vultr.com/v2/{}?per_page=200"_ctv>(
-          String(resourcePath(kind)));
-      if (!cursor.empty())
-      {
-        url.append("&cursor="_ctv);
-        if (!vultrAppendURLEncodedQueryValue(url, cursor, &error)) co_return false;
-      }
-      VultrHttpTransport client = transport();
-      MultiCurlClient::Result response = co_await client.send(
-          coro, client.request(MultiCurlClient::Method::get, url, nullptr,
-                               VultrHttpTransport::getTimeout));
-      if (!VultrHttpTransport::succeeded(response))
-      {
-        error.snprintf<"vultr provisioning inventory failed http={itoa}"_ctv>(
-            uint32_t(response.statusCode));
-        co_return false;
-      }
-      simdjson::dom::parser parser;
-      simdjson::dom::element doc = {};
-      if (parser.parse(response.body.c_str(), response.body.size()).get(doc))
-      {
-        error.assign("vultr provisioning inventory parse failed"_ctv);
-        co_return false;
-      }
+    const std::string_view wantedLabel(reinterpret_cast<const char *>(label.data()), label.size());
+    String candidateID;
+    auto collect = [&](simdjson::dom::element doc) -> bool {
       vultrAccumulateMachineIDsByLabel(doc, kind, wantedLabel, candidateID, matchCount);
-      if (matchCount > 1)
-      {
-        error.snprintf<"vultr provisioning identity '{}' matched {itoa} machines"_ctv>(
-            label, matchCount);
-        co_return false;
-      }
-      String nextCursor = {};
-      (void)vultrExtractPaginationNextCursor(doc, nextCursor);
-      if (nextCursor.empty())
-      {
-        createdID = std::move(candidateID);
-        co_return true;
-      }
-      if (nextCursor.equals(cursor))
-      {
-        error.assign("vultr provisioning inventory pagination did not advance"_ctv);
-        co_return false;
-      }
-      cursor = std::move(nextCursor);
-    }
-    error.assign("vultr provisioning inventory pagination limit exceeded"_ctv);
-    co_return false;
+      if (matchCount <= 1) return true;
+      error.snprintf<"vultr provisioning identity '{}' matched {itoa} machines"_ctv>(label, matchCount);
+      return false;
+    };
+    // A match is unique only after every page has been verified. Preserve
+    // the alternate items array accepted by provisioning inventories.
+    if (!co_await visitListPages(coro, String(resourcePath(kind)), "vultr provisioning inventory failed"_ctv,
+                                 "vultr provisioning inventory parse failed"_ctv, collect, error, 0, "items"))
+      co_return false;
+    createdID = std::move(candidateID);
+    co_return true;
   }
 
   // Deletes a machine this purchase created and proves it is gone, so a
@@ -2605,9 +2541,24 @@ private:
     co_return true;
   }
 
+  // Keep the VPC if any inventory page or block attachment identifies a
+  // protected machine, even when later listings no longer include it.
+  struct ClusterSweepExclusions {
+    Vector<String> cloudIDs;
+    bool seen = false;
+
+    bool observe(std::string_view id)
+    {
+      if (!prodigyCloudIDSkipped(cloudIDs, id)) return false;
+      seen = true;
+      return true;
+    }
+  };
+
   ProdigyHostTask<bool> destroyBootBlocksForMachineLabels(CoroutineStack *coro,
                                                           const Vector<String>& machineLabels,
-                                                          String& error)
+                                                          String& error,
+                                                          ClusterSweepExclusions *skipped = nullptr)
   {
     error.clear();
 
@@ -2649,6 +2600,7 @@ private:
         std::string_view attachedInstance = {};
         if (!block["attached_to_instance"].get(attachedInstance) && attachedInstance.size() > 0)
         {
+          if (skipped && skipped->observe(attachedInstance)) continue;
           hasAttachedBlocks = true;
           continue;
         }
@@ -3252,6 +3204,8 @@ public:
 private:
   void listMachines(CoroutineStack *coro, String metro, bytell_hash_set<Machine *>& machines, String& failure)
   {
+    // A prior diagnostic can leave a read-only view in the output.
+    failure.reset();
     failure.assign("vultr machine inventory incomplete"_ctv);
     if (!coro) co_return;
     VultrHttpTransport client = transport();
@@ -3312,8 +3266,11 @@ private:
         if (rows.size() > 200 || rows.size() > expected - seen || (!rows.size() && expected)) co_return;
         seen += rows.size();
         if (next.empty() != (seen == expected)) co_return;
-        if (!next.empty() && (!vultrExtractPaginationNextCursor(doc, cursor) ||
-                              !cursors.insert(cursor).second)) co_return;
+        if (!next.empty())
+        {
+          cursor.assign(next);
+          if (cursor.size() != next.size() || !cursors.insert(cursor).second) co_return;
+        }
 
         for (auto row : rows)
         {
@@ -3382,6 +3339,10 @@ public:
       co_return;
     }
     selfIsBrain = false;
+    // Bare-metal and VM pages form one discovery result. Publish neither
+    // peers nor our own role until both lists are complete.
+    bool foundSelf = false;
+    std::vector<std::unique_ptr<BrainView>> staged;
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
       // Every page, and only this cluster's brains: a peer cluster's brain in
@@ -3419,7 +3380,7 @@ public:
         (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
         if (machine->uuid == selfUUID)
         {
-          selfIsBrain = true;
+          foundSelf = true;
           delete machine;
           continue;
         }
@@ -3454,7 +3415,7 @@ public:
         {
           continue;
         }
-        BrainView *bv = new BrainView();
+        auto bv = std::make_unique<BrainView>();
         bv->uuid = machine->uuid;
         bv->private4 = machine->private4;
         bv->gatewayPrivate4 = machine->gatewayPrivate4;
@@ -3462,10 +3423,12 @@ public:
         bv->peerAddressText = peerAddressText;
         bv->connectTimeoutMs = BrainBase::controlPlaneConnectTimeoutMs();
         bv->nDefaultAttemptsBudget = BrainBase::controlPlaneConnectAttemptsBudget();
-        brains.insert(bv);
+        staged.push_back(std::move(bv));
         delete machine;
       }
     }
+    selfIsBrain = foundSelf;
+    for (auto& brain : staged) brains.insert(brain.release());
   }
 
   void hardRebootMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
@@ -3647,7 +3610,8 @@ private:
                                                const String& clusterTag,
                                                Vector<String>& cloudIDs,
                                                Vector<String> *labels,
-                                               String& error)
+                                               String& error,
+                                               ClusterSweepExclusions& skipped)
   {
     cloudIDs.clear();
     if (labels)
@@ -3666,6 +3630,11 @@ private:
         String cloudID;
         if (prodigyJSONString(machine["id"], cloudID) == simdjson::SUCCESS && cloudID.empty() == false)
         {
+          if (skipped.observe(std::string_view(reinterpret_cast<const char *>(cloudID.data()), size_t(cloudID.size()))))
+          {
+            // A skipped machine keeps its boot block too.
+            continue;
+          }
           cloudIDs.push_back(cloudID);
         }
         if (labels)
@@ -3684,12 +3653,16 @@ private:
   }
 
   ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro,
-                                                      const String& clusterUUID,
+                                                      const String& requestedClusterUUID,
                                                       uint32_t& destroyed,
-                                                      String& error)
+                                                      String& error,
+                                                      const Vector<String>& exclusions)
   {
+    String clusterUUID;
+    clusterUUID.assign(requestedClusterUUID);
+    ClusterSweepExclusions skipped = {prodigyOwnSweepExclusions(exclusions)};
     destroyed = 0;
-    error.clear();
+    error.reset();
     if (clusterUUID.empty())
     {
       error.assign("vultr clusterUUID tag value required"_ctv);
@@ -3702,9 +3675,9 @@ private:
     Vector<String> vmLabels;
     Vector<String> bareMetalCloudIDs;
     if (co_await collectClusterMachines(coro, MachineConfig::MachineKind::vm,
-                                        clusterTag, vmCloudIDs, &vmLabels, error) == false ||
+                                        clusterTag, vmCloudIDs, &vmLabels, error, skipped) == false ||
         co_await collectClusterMachines(coro, MachineConfig::MachineKind::bareMetal,
-                                        clusterTag, bareMetalCloudIDs, nullptr, error) == false)
+                                        clusterTag, bareMetalCloudIDs, nullptr, error, skipped) == false)
     {
       co_return false;
     }
@@ -3744,9 +3717,9 @@ private:
       for (uint32_t attempt = 0; attempt < 30; ++attempt)
       {
         if (co_await collectClusterMachines(coro, MachineConfig::MachineKind::vm,
-                                            clusterTag, vmCloudIDs, nullptr, error) == false ||
+                                            clusterTag, vmCloudIDs, nullptr, error, skipped) == false ||
             co_await collectClusterMachines(coro, MachineConfig::MachineKind::bareMetal,
-                                            clusterTag, bareMetalCloudIDs, nullptr, error) == false)
+                                            clusterTag, bareMetalCloudIDs, nullptr, error, skipped) == false)
         {
           co_return false;
         }
@@ -3767,9 +3740,17 @@ private:
     }
 
     if (vmLabels.empty() == false &&
-        co_await destroyBootBlocksForMachineLabels(coro, vmLabels, error) == false)
+        co_await destroyBootBlocksForMachineLabels(coro, vmLabels, error, &skipped) == false)
     {
       co_return false;
+    }
+
+    // A skipped machine still sits in the cluster's VPC, which Vultr will not
+    // delete while anything is attached. The sweep that runs once the skipped
+    // machines are gone removes it.
+    if (skipped.seen)
+    {
+      co_return true;
     }
 
     // A configured provisioning UUID creates a VPC that is owned by exactly
@@ -3789,42 +3770,8 @@ private:
     {
       VultrHttpTransport client = transport();
       uint32_t matches = 0;
-      String cursor = {};
-      Vector<String> scannedCursors = {};
-      bool inventoryComplete = false;
-      for (uint32_t page = 0; page < 10'000; ++page)
-      {
-        String listURL;
-        listURL.assign("https://api.vultr.com/v2/vpcs?per_page=200"_ctv);
-        if (cursor.empty() == false)
-        {
-          listURL.append("&cursor="_ctv);
-          if (vultrAppendURLEncodedQueryValue(listURL, cursor, &error) == false)
-          {
-            co_return false;
-          }
-        }
-        MultiCurlClient::Result listResult = co_await client.send(
-            coro, client.request(MultiCurlClient::Method::get, listURL, nullptr,
-                                 VultrHttpTransport::getTimeout));
-        if (VultrHttpTransport::succeeded(listResult) == false)
-        {
-          error.assign("vultr managed vpc cleanup list failed"_ctv);
-          co_return false;
-        }
-        simdjson::dom::parser parser;
-        simdjson::dom::element doc = {};
-        if (parser.parse(listResult.body.c_str(), listResult.body.size()).get(doc))
-        {
-          error.assign("vultr managed vpc cleanup list parse failed"_ctv);
-          co_return false;
-        }
-        simdjson::dom::array vpcs = {};
-        if (doc["vpcs"].get(vpcs) != simdjson::SUCCESS)
-        {
-          error.assign("vultr managed vpc cleanup list missing vpcs array"_ctv);
-          co_return false;
-        }
+      auto collectVPC = [&](simdjson::dom::element doc) -> bool {
+        simdjson::dom::array vpcs = doc["vpcs"].get_array();
         for (auto vpc : vpcs)
         {
           std::string_view region = {}, candidateDescription = {}, id = {};
@@ -3842,7 +3789,7 @@ private:
               subnet != wantedSubnet || prefixLength != wantedPrefixLength)
           {
             error.snprintf<"vultr managed vpc cleanup '{}' does not match its subnet identity"_ctv>(description);
-            co_return false;
+            return false;
           }
           targetVPCID.assign(id);
           matches += 1;
@@ -3850,36 +3797,13 @@ private:
         if (matches > 1)
         {
           error.snprintf<"vultr managed vpc cleanup '{}' is ambiguous"_ctv>(description);
-          co_return false;
+          return false;
         }
-        String nextCursor = {};
-        (void)vultrExtractPaginationNextCursor(doc, nextCursor);
-        if (nextCursor.empty())
-        {
-          inventoryComplete = true;
-          break;
-        }
-        for (const String& scannedCursor : scannedCursors)
-        {
-          if (nextCursor == scannedCursor)
-          {
-            error.assign("vultr managed vpc cleanup pagination cycle"_ctv);
-            co_return false;
-          }
-        }
-        scannedCursors.push_back(cursor);
-        if (nextCursor == cursor)
-        {
-          error.assign("vultr managed vpc cleanup pagination did not advance"_ctv);
-          co_return false;
-        }
-        cursor = std::move(nextCursor);
-      }
-      if (inventoryComplete == false)
-      {
-        error.assign("vultr managed vpc cleanup pagination limit exceeded"_ctv);
+        return true;
+      };
+      if (!co_await visitListPages(coro, "vpcs"_ctv, "vultr managed vpc cleanup list failed"_ctv,
+                                   "vultr managed vpc cleanup list parse failed"_ctv, collectVPC, error))
         co_return false;
-      }
       if (matches == 0) co_return true;
       String deleteURL = {};
       deleteURL.snprintf<"https://api.vultr.com/v2/vpcs/{}"_ctv>(targetVPCID);
@@ -3914,10 +3838,11 @@ private:
 
 public:
 
-  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error) override
+  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
+                              const Vector<String>& skipCloudIDs = {}) override
   {
-    (void)(co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error));
-    co_return;
+    if (!co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs) && error.empty())
+      error.assign("vultr cluster cleanup incomplete"_ctv);
   }
 
   void ensureProdigyMachineTags(CoroutineStack *coro,

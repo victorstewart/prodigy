@@ -977,7 +977,6 @@ private:
   int lockFD = -1;
   struct stat socketIdentity = {};
   struct stat stateIdentity = {};
-  bool stateKnown = false;
   std::string identity;
   std::string digest;
 
@@ -1262,9 +1261,8 @@ private:
   bool stateStillPresent(void)
   {
     struct stat st = {};
-    if (::stat(paths.state.c_str(), &st) != 0) return !stateKnown && errno != ENOENT;
-    if (!stateKnown) { stateIdentity = st; stateKnown = true; }
-    return st.st_dev == stateIdentity.st_dev && st.st_ino == stateIdentity.st_ino;
+    return ::stat(paths.state.c_str(), &st) == 0 &&
+        st.st_dev == stateIdentity.st_dev && st.st_ino == stateIdentity.st_ino;
   }
 
   void interruptCommands(void)
@@ -1381,6 +1379,16 @@ public:
       return 1;
     }
 
+    // A separate socket directory leaves a new state root absent. Establish
+    // its identity before listening: the first poll can precede both store
+    // warmup and admission of the first command.
+    if (!MothershipInlineTidesDBStore::ensureDirectoryHierarchy(paths.state) ||
+        ::stat(paths.state.c_str(), &stateIdentity) != 0 || !S_ISDIR(stateIdentity.st_mode))
+    {
+      log("cannot prepare state directory " + paths.state);
+      return 1;
+    }
+
     // The lock is held, so whatever socket is there is stale.
     (void)::unlink(paths.socket.c_str());
     listener = ::socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1406,7 +1414,6 @@ public:
     }
     log("start pid=" + std::to_string(::getpid()) + " sha256=" + digest + " state=" + paths.state);
     if (hooks.warm) warmThread = std::thread([this] { hooks.warm(paths.state); });
-    (void)stateStillPresent();
     lastActivityMs = nowMs();
 
     for (;;)

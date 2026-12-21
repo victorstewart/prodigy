@@ -15,9 +15,7 @@ public:
   uint32_t wipedAdoptedMachines = 0;
   uint32_t clearedAdoptedProviderTags = 0;
   uint32_t destroyedCreatedCloudMachines = 0;
-  // Removal never changes the cluster's machine schema budgets: provisioning
-  // is not frozen.  liveTopologyRead says whether Brain answered the
-  // topology it holds now; liveTopologyFailure says why not.
+  // A freeze never changes machine schema budgets.
   bool liveTopologyRead = false;
   String liveTopologyFailure = {};
   // Destroy rounds that swept the cluster tag, and whether the last one
@@ -31,8 +29,8 @@ public:
   // be confirmed on (they are destroyed by ID).
   uint32_t stoppedBrainMachines = 0;
   uint32_t unconfirmedBrainStops = 0;
-  // Set when an adopted machine may still carry the cluster tag, so the
-  // tag sweep, which cannot exclude a machine, never ran.
+  // Set when an adopted machine's tag cannot be cleared, so only exact
+  // deletion of the frozen roster was authorized.
   bool sweepUnavailable = false;
 };
 
@@ -41,14 +39,16 @@ public:
 
   virtual ~MothershipClusterRemoveHooks() = default;
 
+  virtual bool provisioning(const MothershipProdigyCluster& cluster, uint8_t action, FreezeProvisioning& report, String& failure) = 0;
+  virtual bool commitFrozenRemoval(const MothershipProdigyCluster& cluster, const Vector<String>& ids, bool& uncertain, String *failure) = 0;
   virtual bool removeDNSBindings(const MothershipProdigyCluster& cluster, uint32_t& removed, String *failure = nullptr) = 0;
   virtual bool stopTestCluster(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   virtual bool stopAndWipeLocalMachine(const MothershipProdigyCluster& cluster, String *failure = nullptr) = 0;
   virtual bool stopAndWipeAdoptedMachine(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
   virtual bool clearReleasedAdoptedMachineProviderTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String *failure = nullptr) = 0;
-  // Destroys the named machines, then, when sweepClusterTag, every provider
-  // machine still tagged with the cluster's UUID.
-  virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, bool sweepClusterTag, uint32_t& destroyed, String *failure = nullptr) = 0;
+  // Exact deletion precedes any authorized tag sweep. Exclusions apply only to the sweep.
+  virtual bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines,
+                                           bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr) = 0;
   // Waits between two tag sweeps, so a purchase accepted before the Brains
   // stopped is listed by the provider before the next sweep.
   virtual void waitBeforeNextSweep(uint32_t milliseconds) = 0;
@@ -1163,6 +1163,42 @@ static inline bool mothershipAdoptedMachineProviderTagsClearable(const Mothershi
          machine.cloudPresent() && machine.cloud.cloudID.empty() == false;
 }
 
+// On providers where a sweep could delete adopted machines, the frozen
+// report is the sole source of deletion authority. A stale registry entry
+// can name an already retired (and possibly reassigned) machine.
+static inline bool mothershipFrozenRemovalIDs(const FreezeProvisioning& report,
+    const Vector<MothershipProdigyClusterMachine>& adopted, Vector<String>& ids, String& failure)
+{
+  ids.clear();
+  auto append = [&](uint128_t uuid, const String& id) {
+    if (id.empty()) return false;
+    for (const auto& machine : adopted)
+      if ((uuid && machine.uuid == uuid) || machine.cloud.cloudID.equals(id)) return false;
+    for (const auto& machine : report.topology.machines)
+      if (machine.source == ClusterMachineSource::adopted &&
+          ((uuid && machine.uuid == uuid) || machine.cloud.cloudID.equals(id))) return false;
+    for (const auto& existing : ids) if (existing.equals(id)) return true;
+    ids.push_back(id);
+    return true;
+  };
+  failure.assign("frozen removal has an unknown purchase outcome; resolve machine purchases before removal"_ctv);
+  if (report.unprovenPurchases) return false;
+  for (const auto& purchase : report.purchases)
+    if (purchase.reason == ListMachinePurchases::missingIntent || purchase.reason == ListMachinePurchases::legacyReservation ||
+        (!purchase.launchTokens.empty() && purchase.cloudIDs.size() != purchase.count)) return false;
+
+  failure.assign("frozen removal has a missing or adopted provider identity"_ctv);
+  for (const auto& machine : report.topology.machines)
+    if (machine.source == ClusterMachineSource::created && machine.backing == ClusterMachineBacking::cloud &&
+        !append(machine.uuid, machine.cloud.cloudID)) return false;
+  for (const auto& machine : report.retirements) if (!append(machine.machineUUID, machine.cloudID)) return false;
+  for (const auto& machine : report.pendingMachines) if (!append(machine.machineUUID, machine.cloudID)) return false;
+  for (const auto& purchase : report.purchases)
+    for (const auto& id : purchase.cloudIDs) if (!append(0, id)) return false;
+  failure.clear();
+  return true;
+}
+
 static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster& storedCluster, MothershipClusterRemoveHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, const String *completedDNSClusterUUID = nullptr)
 {
   summary = {};
@@ -1176,16 +1212,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     return false;
   }
 
-  // The tag sweep destroys every provider machine carrying the cluster's
-  // UUID and cannot exclude one (BrainIaaS::destroyClusterMachines takes
-  // only the UUID), so a remote cluster is swept only when no adopted
-  // machine can still carry the tag: none was adopted, or every adopted one
-  // is a Vultr VM whose tag this removal clears (the only provider that
-  // can).  Any other cluster is removed exactly as before the sweep
-  // existed: no live read and no Brain stops, so a failed step leaves
-  // nothing a retry cannot finish.  Machines a Brain buys during its
-  // removal can then remain; the result says so.  Closing that needs a
-  // provisioning freeze in Brain.
+  // Never sweep a tag that might still identify an adopted machine.
   Vector<MothershipProdigyClusterMachine> storedAdoptedMachines = {};
   mothershipCollectAdoptedClusterRemoveMachines(storedCluster, storedAdoptedMachines);
   bool sweepableCluster = storedAdoptedMachines.empty() || storedCluster.provider == MothershipClusterProvider::vultr;
@@ -1193,23 +1220,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   {
     if (mothershipAdoptedMachineProviderTagsClearable(storedCluster, machine) == false) sweepableCluster = false;
   }
-  // A remote cluster's Brain buys machines on its own.  Remove what it holds
-  // now, not only the registry's snapshot.  Removal does not stop it from
-  // buying: Brain has no topic for that, and lowering its budgets would
-  // leave a live cluster changed if removal stopped part way.  A Brain
-  // Mothership cannot reach is not read here; removal then proceeds from
-  // the snapshot, and the cluster tag sweeps below find what it bought.
   MothershipProdigyCluster cluster = storedCluster;
-  if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote && sweepableCluster)
-  {
-    ClusterTopology liveTopology = {};
-    if (hooks.readLiveClusterTopology(storedCluster, liveTopology, &summary.liveTopologyFailure))
-    {
-      summary.liveTopologyRead = true;
-      mothershipMergeLiveClusterRemoveTopology(cluster.topology, liveTopology);
-    }
-  }
-
   if (completedDNSClusterUUID != nullptr)
   {
     // Explicit operator recovery for an interrupted removal whose DNS teardown
@@ -1223,9 +1234,90 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
       return false;
     }
   }
-  else if (hooks.removeDNSBindings(cluster, summary.removedDNSRecords, failure) == false)
+
+  const bool remote = cluster.deploymentMode == MothershipClusterDeploymentMode::remote;
+  const bool freeze = remote && !sweepableCluster;
+  if (cluster.removalCommitted && !freeze)
   {
+    if (failure) failure->assign("committed removal has inconsistent provider or adoption state"_ctv);
     return false;
+  }
+  if (remote && sweepableCluster)
+  {
+    ClusterTopology liveTopology = {};
+    if (hooks.readLiveClusterTopology(storedCluster, liveTopology, &summary.liveTopologyFailure))
+    {
+      for (const auto& machine : liveTopology.machines)
+      {
+        if (machine.source != ClusterMachineSource::adopted) continue;
+        bool known = false;
+        for (const auto& adopted : storedAdoptedMachines)
+          if (!machine.cloud.cloudID.empty() && adopted.cloud.cloudID.equals(machine.cloud.cloudID)) known = true;
+        if (!known)
+        {
+          if (failure) failure->assign("refusing tag sweep with unregistered adopted machine"_ctv);
+          return false;
+        }
+      }
+      summary.liveTopologyRead = true;
+      mothershipMergeLiveClusterRemoveTopology(cluster.topology, liveTopology);
+    }
+  }
+
+  if (remote)
+  {
+    for (const auto& machine : cluster.topology.machines)
+    {
+      if (machine.source != ClusterMachineSource::created) continue;
+      for (const auto& adopted : storedAdoptedMachines)
+      {
+        if ((machine.uuid && machine.uuid == adopted.uuid) ||
+            (!machine.cloud.cloudID.empty() && machine.cloud.cloudID.equals(adopted.cloud.cloudID)))
+        {
+          if (failure) failure->assign("created machine conflicts with adopted machine"_ctv);
+          return false;
+        }
+      }
+    }
+  }
+  if (!cluster.removalCommitted)
+  {
+    String error = {};
+    auto abortRemoval = [&]() {
+      // A lost reply can also mean the master committed the freeze.
+      FreezeProvisioning reply = {};
+      String thawFailure = {};
+      if (freeze && !hooks.provisioning(cluster, FreezeProvisioning::unfreeze, reply, thawFailure))
+      {
+        error.append("; unfreeze unconfirmed, retry removeCluster: "_ctv);
+        error.append(thawFailure);
+      }
+      if (failure) *failure = error;
+      return false;
+    };
+    if (freeze)
+    {
+      FreezeProvisioning report = {};
+      if (!hooks.provisioning(cluster, FreezeProvisioning::freeze, report, error) ||
+          !mothershipFrozenRemovalIDs(report, storedAdoptedMachines, cluster.removalCloudIDs, error)) return abortRemoval();
+      summary.liveTopologyRead = true;
+    }
+    if (!completedDNSClusterUUID && !hooks.removeDNSBindings(cluster, summary.removedDNSRecords, &error))
+      return abortRemoval();
+    summary.dnsTeardownCompleted = true;
+    // Beyond this durable point, wiping even one Brain can lose quorum.
+    // Never reopen purchases against a committed set of deletion targets.
+    bool uncertain = false;
+    if (freeze && !hooks.commitFrozenRemoval(cluster, cluster.removalCloudIDs, uncertain, &error))
+    {
+      if (!uncertain) return abortRemoval();
+      if (failure)
+      {
+        *failure = error;
+        failure->append("; removal checkpoint uncertain, provisioning remains frozen; retry removeCluster"_ctv);
+      }
+      return false;
+    }
   }
   summary.dnsTeardownCompleted = true;
 
@@ -1276,6 +1368,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     }
   }
 
+  Vector<String> releasedCloudIDs;
   for (const MothershipProdigyClusterMachine& machine : adoptedMachines)
   {
     if (hooks.stopAndWipeAdoptedMachine(cluster, machine, failure) == false)
@@ -1293,6 +1386,8 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
       {
         return false;
       }
+      // A stale listing can still show the old tag in any cleanup round.
+      releasedCloudIDs.push_back(machine.cloud.cloudID);
       summary.clearedAdoptedProviderTags += 1;
     }
 
@@ -1305,14 +1400,25 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   }
 
   Vector<ClusterMachine> createdCloudMachines = {};
-  mothershipCollectCreatedCloudClusterRemoveMachines(cluster, createdCloudMachines);
+  if (freeze)
+  {
+    for (const String& id : cluster.removalCloudIDs)
+    {
+      ClusterMachine& machine = createdCloudMachines.emplace_back();
+      machine.source = ClusterMachineSource::created;
+      machine.backing = ClusterMachineBacking::cloud;
+      machine.hasCloud = true;
+      machine.cloud.cloudID = id;
+    }
+  }
+  else mothershipCollectCreatedCloudClusterRemoveMachines(cluster, createdCloudMachines);
 
   if (sweepableCluster == false)
   {
-    // As before the sweep existed: the recorded created machines, by ID.
+    // Exact IDs only. An adopted machine may still carry the cluster tag.
     summary.sweepUnavailable = true;
     if (createdCloudMachines.empty()) return true;
-    return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, summary.destroyedCreatedCloudMachines, failure);
+    return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, {}, summary.destroyedCreatedCloudMachines, failure);
   }
   if (createdCloudMachines.empty() && adoptedMachines.empty() == false)
   {
@@ -1345,7 +1451,8 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
       hooks.waitBeforeNextSweep(mothershipRemovalSweepQuietMs);
     }
     uint32_t destroyed = 0;
-    if (hooks.destroyCreatedCloudMachines(cluster, round == 0 ? createdCloudMachines : Vector<ClusterMachine>(), true, destroyed, failure) == false)
+    if (hooks.destroyCreatedCloudMachines(cluster, round == 0 ? createdCloudMachines : Vector<ClusterMachine>(),
+                                          true, releasedCloudIDs, destroyed, failure) == false)
     {
       return false;
     }

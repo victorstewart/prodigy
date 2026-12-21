@@ -866,6 +866,32 @@ public:
   {
     return aegisEnabled ? aegisSession.authenticated() : TLSBase::isTLSNegotiated();
   }
+  // Eviction priority only. A partial record, even a plausible handshake
+  // header, must not buy a pending control stream a better position.
+  enum class ServerHandshakeStage { waiting, exchangedHello, negotiated, verified };
+
+  ServerHandshakeStage serverHandshakeStage() const
+  {
+    if (tlsPeerVerified) return ServerHandshakeStage::verified;
+    if (isTransportNegotiated()) return ServerHandshakeStage::negotiated;
+    if (aegisEnabled)
+      return aegisHandshakeRead ? ServerHandshakeStage::exchangedHello : ServerHandshakeStage::waiting;
+    if (ssl == nullptr) return ServerHandshakeStage::waiting;
+
+    // TLS 1.3 server flight complete, waiting for the client's response.
+    switch (SSL_get_state(ssl))
+    {
+      case TLS_ST_SW_FINISHED:
+      case TLS_ST_EARLY_DATA:
+      case TLS_ST_SR_CERT:
+      case TLS_ST_SR_CERT_VRFY:
+      case TLS_ST_SR_FINISHED:
+        return ServerHandshakeStage::exchangedHello;
+      default:
+        return ServerHandshakeStage::waiting;
+    }
+  }
+
   bool extractAuthenticatedPeerUUID(uint128_t& peerUUID) const
   {
     peerUUID = 0;

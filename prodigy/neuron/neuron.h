@@ -411,7 +411,11 @@ protected:
   struct HeldWhiteholeMember {
     uint8_t fragment = 0;
     uint64_t upload = 0;
+    ProdigyBundleArtifactFD pidfd;
+    String leafPath;
   };
+  TimeoutPacket heldWhiteholeTick;
+  bool heldWhiteholeTickQueued = false;
   bytell_hash_map<uint128_t, HeldWhiteholeMember> heldWhiteholeMembers;
   uint64_t heldWhiteholeUpload = 0;
   uint32_t stateUploadRestoreRemaining = 0;
@@ -1678,22 +1682,56 @@ protected:
                                                             verifyProcessRoot, reason);
   }
 
-  // A held member whose process may be live keeps its whitehole bindings.
-  void keepHeldMemberWhiteholes(const ContainerPlan& plan)
+  void armHeldWhiteholeTick()
+  {
+    if (heldWhiteholeTickQueued) return;
+    heldWhiteholeTick.clear();
+    heldWhiteholeTick.originator = this;
+    heldWhiteholeTick.setTimeoutMs(1000);
+    heldWhiteholeTickQueued = true;
+    Ring::queueTimeout(&heldWhiteholeTick);
+  }
+
+  // An unpinned hold has its own retry. For an in-place hold, keep the
+  // upload's exact pin without adopting, signalling or reaping the process.
+  void keepHeldMemberWhiteholes(const ContainerPlan& plan, const String& leafPath, int pidfd = -1)
   {
     HeldWhiteholeMember& held = heldWhiteholeMembers[plan.uuid];
     held.fragment = plan.fragment;
     held.upload = heldWhiteholeUpload;
+    held.pidfd = pidfd;
+    held.leafPath = leafPath;
     openWhiteholesForLocalContainer(plan.fragment, plan.whiteholes);
+    if (pidfd >= 0) armHeldWhiteholeTick();
   }
 
-  // After an upload is admitted: release the bindings of members it no
-  // longer holds, unless an owned or retained container binds that fragment.
-  void releaseUnheldMemberWhiteholes(void)
+  // Check the current holds on each tick so a superseded watch can never
+  // release a new owner's fragment. Another task in the leaf or any lookup
+  // failure other than a missing leaf keeps the bindings.
+  void checkHeldWhiteholeExits()
+  {
+    releaseHeldMemberWhiteholes([&](const HeldWhiteholeMember& held) {
+      if (held.pidfd < 0) return false;
+      struct pollfd watch = {held.pidfd, POLLIN, 0};
+      if (::poll(&watch, 1, 0) == 1 && (watch.revents & POLLIN))
+      {
+        ProdigyBundleArtifactFD leaf;
+        leaf = Filesystem::openDirectoryAt(-1, held.leafPath);
+        pid_t pid = -1;
+        if (readStateUploadProcess(leaf, leaf < 0 ? errno : 0, pid) && pid <= 0) return true;
+      }
+      armHeldWhiteholeTick();
+      return false;
+    });
+  }
+
+  // Release only if no other owner or retained candidate binds the fragment.
+  template <typename ShouldRelease>
+  void releaseHeldMemberWhiteholes(ShouldRelease shouldRelease)
   {
     for (auto it = heldWhiteholeMembers.begin(); it != heldWhiteholeMembers.end();)
     {
-      if (it->second.upload == heldWhiteholeUpload) { ++it; continue; }
+      if (!shouldRelease(it->second)) { ++it; continue; }
       const uint8_t fragment = it->second.fragment;
       it = heldWhiteholeMembers.erase(it);
       bool bound = false;
@@ -5147,7 +5185,7 @@ protected:
         tcx_egress_program->openMap("ext_portals"_ctv, [&](int mapFD) -> void {
           hasPortalMaps = mapFD >= 0;
         });
-        if (hasPortalMaps == false ||
+        if (hasPortalMaps == false || !switchboardHostAffinityID(tcx_egress_program) ||
             (reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
             switchboardProgramHasCompatibleWormholeFlowMaps(tcx_egress_program) == false ||
             (reuseWormholeFlowMaps &&
@@ -5257,6 +5295,7 @@ protected:
             hasPortalMaps = mapFD >= 0;
           });
           if (hasPortalMaps == false ||
+              switchboardHostAffinityID(tcx_ingress_program) != switchboardHostAffinityID(tcx_egress_program) ||
               !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
               switchboardProgramUsesPinnedWormholeFlowMaps(tcx_ingress_program, eth.ifidx) == false)
           {
@@ -5294,14 +5333,16 @@ protected:
           eth.addIP(containerSubnet6);
 
           // load and setup tcx ingress program
+          bool affinityReused = false;
           tcx_ingress_program = eth.attachBPF(BPF_TCX_INGRESS, hostIngressPath, "host_ingress"_ctv,
                                               [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
                                                 switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
+                                                affinityReused = switchboardShareHostAffinity(obj, tcx_egress_program);
                                                 (void)switchboardReusePinnedWhiteholeReplyFlowMap(obj, eth.ifidx, inner_map_fds);
                                                 (void)switchboardReusePinnedWormholeFlowMaps(obj, eth.ifidx, inner_map_fds);
                                               });
           if (tcx_ingress_program &&
-              (!switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
+              (!affinityReused || !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
                switchboardProgramUsesPinnedWormholeFlowMaps(tcx_ingress_program, eth.ifidx) == false))
           {
             basics_log("setupNetworking detaching host ingress without shared wormhole flow map path=%s ifidx=%d\n",
@@ -6318,15 +6359,6 @@ public:
            Time::now<TimeResolution::ms>() - brain->acceptedAtMs < int64_t(brainControlHandshakeDeadlineMs);
   }
 
-  // How far a held stream's transport handshake has provably come: 2 once
-  // its peer is verified, 1 once the transport is negotiated, else 0. Bytes
-  // alone prove nothing: any peer can send them.
-  static uint32_t brainControlHandshakeProgress(const NeuronBrainControlStream *stream)
-  {
-    if (stream->tlsPeerVerified) return 2;
-    return stream->isTransportNegotiated() ? 1 : 0;
-  }
-
   // Addresses from which a Brain has authenticated to this Neuron process.
   // Nothing configures them on a Neuron: they are learned, so they are empty
   // after a Neuron start until the first Brain stream authenticates, and a
@@ -6387,7 +6419,7 @@ public:
         NeuronBrainControlStream *yielding = nullptr;
         for (NeuronBrainControlStream *held : pendingBrainControls)
           if (fromKnownBrainSource(held) == knownSource &&
-              (yielding == nullptr || brainControlHandshakeProgress(held) < brainControlHandshakeProgress(yielding)))
+              (yielding == nullptr || held->serverHandshakeStage() < yielding->serverHandshakeStage()))
             yielding = held;
         return yielding;
       };
@@ -10776,6 +10808,8 @@ public:
           if (local->pendingDestroy || !streamIsActive(local)) break;
           // The member learns only its own group and the count.
           StatefulShardGroupsNotice notice;
+          if (frame.version == prodigyStatefulShardGroupsWithdrawnVersion)
+            notice.version = prodigyStatefulShardGroupsNoticeWithdrawnVersion;
           notice.shardGroup = frame.shardGroup;
           notice.groups = frame.groups;
           String member;
@@ -11110,7 +11144,7 @@ public:
               const uint128_t heldUUID = container->plan.uuid;
               holdUnpinnedStateUploadMember(heldUUID, path, pinError);
               // Its process could not be pinned, so it may be live.
-              keepHeldMemberWhiteholes(container->plan);
+              keepHeldMemberWhiteholes(container->plan, path);
               if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
               delete container;
               String report;
@@ -11139,7 +11173,8 @@ public:
               // both roots and any process stay untouched. The Brain learns
               // why; the next authoritative upload re-evaluates it.
               const uint128_t heldUUID = container->plan.uuid;
-              if (processPresent) keepHeldMemberWhiteholes(container->plan);
+              if (processPresent && (!container->plan.whiteholes.empty() || heldWhiteholeMembers.contains(heldUUID)))
+                keepHeldMemberWhiteholes(container->plan, path, observedPID.release());
               if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
               delete container;
               String report;
@@ -11425,7 +11460,9 @@ public:
             // in-place root of any other UUID is an orphan.
             ContainerManager::sweepOrphanContainerInPlaceStaging();
             stateUploadPlansAdmitted = true;
-            releaseUnheldMemberWhiteholes();
+            releaseHeldMemberWhiteholes([&](const HeldWhiteholeMember& held) {
+              return held.upload != heldWhiteholeUpload;
+            });
             stateUploadRestoreReplyPending = true;
             if (!stateUploadRestoresPending() && !stateUploadReplyHeldByCandidates() &&
                 stateUploadRestoreReplyPending)
@@ -13371,6 +13408,13 @@ public:
   {
     if (packet == nullptr)
     {
+      return;
+    }
+
+    if (packet == &heldWhiteholeTick)
+    {
+      heldWhiteholeTickQueued = false;
+      if (result != -ECANCELED) checkHeldWhiteholeExits();
       return;
     }
 

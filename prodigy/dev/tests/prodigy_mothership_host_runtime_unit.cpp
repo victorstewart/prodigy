@@ -211,13 +211,13 @@ static bool runActualRuntimeScenario(void)
   return waitForChild(child);
 }
 
-// A host runtime whose HTTP service records each request and fails it at
-// once, so a provider job runs to completion without the network.
+// Complete scripted requests inline and fail any extra request without the network.
 class RecordingHostRuntime final
 {
 public:
 
   Vector<String> urls;
+  Vector<String> replies;
   uint64_t nextTicket = 0;
 
   static MultiCurlClient::Ticket submit(void *context, MultiCurlClient::Request&& request, MultiCurlClient::Callback callback)
@@ -228,7 +228,13 @@ public:
     ticket.identifier = ++runtime->nextTicket;
     ticket.generation = 1;
     MultiCurlClient::Result result = {};
-    result.status = MultiCurlClient::Status::transportFailure;
+    if (ticket.identifier <= runtime->replies.size())
+    {
+      result.status = MultiCurlClient::Status::success;
+      result.statusCode = 200;
+      result.body = runtime->replies[ticket.identifier - 1];
+    }
+    else result.status = MultiCurlClient::Status::transportFailure;
     callback.function(callback.context, ticket, std::move(result));
     return ticket;
   }
@@ -270,8 +276,13 @@ static void testProviderJobsCarryHostServices(TestSuite& suite)
     Vector<String> cloudIDs;
     cloudIDs.push_back("i-0123456789abcdef0"_ctv);
     String failure = {};
+    suite.expect(!mothershipRunProviderMachineDestroyJob(
+                     runtime, credential, awsUnitEnvironment(), 0, cloudIDs, failure,
+                     MultiCurlClient::Clock::now() + std::chrono::seconds(5)) &&
+                     runtime.urls.empty() && !failure.empty(),
+                 "cluster_exact_destroy_rejects_missing_identity_before_api");
     const bool destroyed = mothershipRunProviderMachineDestroyJob(
-        runtime, credential, awsUnitEnvironment(), cloudIDs, failure,
+        runtime, credential, awsUnitEnvironment(), 0x1234, cloudIDs, failure,
         MultiCurlClient::Clock::now() + std::chrono::seconds(5));
     std::printf("AWS exact destroy requests=%u destroyed=%d failure=%s\n",
                 unsigned(runtime.urls.size()), int(destroyed), failure.c_str());
@@ -283,7 +294,7 @@ static void testProviderJobsCarryHostServices(TestSuite& suite)
     uint32_t destroyed = 7;
     String failure = {};
     const bool swept = mothershipRunProviderClusterSweepJob(
-        runtime, credential, awsUnitEnvironment(), "0123456789abcdef0123456789abcdef"_ctv, destroyed, failure,
+        runtime, credential, awsUnitEnvironment(), "0x1234"_ctv, destroyed, failure,
         MultiCurlClient::Clock::now() + std::chrono::seconds(5));
     std::printf("AWS sweep requests=%u swept=%d failure=%s\n",
                 unsigned(runtime.urls.size()), int(swept), failure.c_str());
@@ -294,17 +305,72 @@ static void testProviderJobsCarryHostServices(TestSuite& suite)
     RecordingHostRuntime runtime;
     String failure = {};
     const bool destroyed = mothershipRunProviderMachineDestroyJob(
-        runtime, credential, awsUnitEnvironment(), Vector<String>(), failure,
+        runtime, credential, awsUnitEnvironment(), 0x1234, Vector<String>(), failure,
         MultiCurlClient::Clock::now() + std::chrono::seconds(5));
     suite.expect(destroyed && runtime.urls.empty() && failure.empty(),
                  "exact_destroy_of_no_machines_sends_nothing");
   }
 }
 
+// Only protected machines are listed. A lost exclusion would trigger an
+// extra request for ownership, deletion, verification or VPC cleanup.
+static void testClusterSweepExclusions(TestSuite& suite)
+{
+  auto check = [&](const ProdigyRuntimeEnvironmentConfig& environment, const Vector<String>& skipCloudIDs,
+                   const Vector<String>& replies, const char *name) {
+    RecordingHostRuntime runtime;
+    runtime.replies = replies;
+    MothershipProviderCredential credential = {};
+    if (environment.kind == ProdigyEnvironmentKind::gcp)
+    {
+      credential.provider = MothershipClusterProvider::gcp;
+      credential.material = "unit-test-token"_ctv;
+    }
+    uint32_t destroyed = 7;
+    String failure = {};
+    const bool swept = mothershipRunProviderClusterSweepJob(
+        runtime, credential, environment, "0x1234"_ctv, destroyed, failure,
+        MultiCurlClient::Clock::now() + std::chrono::seconds(5), skipCloudIDs);
+    if (!swept) std::fprintf(stderr, "%s requests=%u failure=%s\n", name, unsigned(runtime.urls.size()), failure.c_str());
+    suite.expect(swept && failure.empty() && destroyed == 0 && runtime.urls.size() == replies.size(), name);
+  };
+  check(awsUnitEnvironment(), {"i-kept"_ctv},
+        {"<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>i-kept</instanceId>"
+         "<instanceState><name>running</name></instanceState><tagSet><item><key>app</key><value>prodigy</value></item>"
+         "<item><key>prodigy_cluster_uuid</key><value>0x1234</value></item></tagSet></item></instancesSet>"
+         "</item></reservationSet></DescribeInstancesResponse>"_ctv},
+        "aws_host_sweep_skips_instance_id");
+
+  ProdigyRuntimeEnvironmentConfig azure = {};
+  azure.kind = ProdigyEnvironmentKind::azure;
+  azure.providerScope = "subscriptions/sub/resourceGroups/rg/locations/eastus"_ctv;
+  azure.providerCredentialMaterial = "unit-test-token"_ctv;
+  check(azure, {"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-kept"_ctv},
+        {R"({"value":[{"id":"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-kept","tags":{"app":"prodigy","prodigy_cluster_uuid":"0x1234"}}]})"_ctv},
+        "azure_host_sweep_skips_arm_id");
+
+  ProdigyRuntimeEnvironmentConfig gcp = {};
+  gcp.kind = ProdigyEnvironmentKind::gcp;
+  gcp.providerScope = "projects/test-project/zones/us-central1-a"_ctv;
+  check(gcp, {"1000"_ctv, "machine-1"_ctv},
+        {R"({"items":[{"id":"1000","name":"machine-0","labels":{"app":"prodigy","prodigy_cluster_uuid":"0x1234"}},{"id":"1001","name":"machine-1","labels":{"app":"prodigy","prodigy_cluster_uuid":"0x1234"}}]})"_ctv},
+        "gcp_host_sweep_skips_numeric_id_and_name");
+
+  ProdigyRuntimeEnvironmentConfig vultr = {};
+  vultr.kind = ProdigyEnvironmentKind::vultr;
+  vultr.providerScope = "ewr"_ctv;
+  vultr.providerCredentialMaterial = "unit-test-token"_ctv;
+  check(vultr, {"vm-kept"_ctv},
+        {R"({"instances":[{"id":"vm-kept","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"links":{"next":""}}})"_ctv,
+         R"({"bare_metals":[],"meta":{"links":{"next":""}}})"_ctv},
+        "vultr_host_sweep_skips_vm_and_leaves_vpc");
+}
+
 int main(void)
 {
   TestSuite suite = {};
   testProviderJobsCarryHostServices(suite);
+  testClusterSweepExclusions(suite);
 
   {
     ScriptedJob job(ScriptedJob::Mode::inlineSuccess);

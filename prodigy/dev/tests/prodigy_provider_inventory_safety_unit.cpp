@@ -10,6 +10,8 @@
 #include <prodigy/iaas/gcp/gcp.h>
 #include <prodigy/iaas/azure/azure.h>
 #include <prodigy/iaas/vultr/vultr.h>
+#include <prodigy/brain/machine.lifecycle.h>
+#include <prodigy/mothership/mothership.provider.machine.destroy.h>
 
 #include <cstdio>
 #include <cstring>
@@ -198,7 +200,7 @@ static void configureVultr(VultrBrainIaaS& provider, ScriptedHttp& http, Scripte
   provider.configureRuntimeEnvironment(runtime);
 }
 
-static const char *vultrScopedVPCPage = R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}]})json";
+static const char *vultrScopedVPCPage = R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}],"meta":{"total":0,"links":{"next":""}}})json";
 
 static void testVultrPagination(TestSuite& suite)
 {
@@ -217,8 +219,8 @@ static void testVultrPagination(TestSuite& suite)
                          stringContains(http.last().url, "/instances?") && stringContains(http.last().url, "cursor=page-two"),
                      "vultr_cluster_destroy_reads_second_machine_page"))
     {
-      http.ok(R"json({"instances":[{"id":"vm-2","label":"b","tags":["prodigy","prodigy-cluster-0x1234"]}]})json"_ctv);
-      http.ok(R"json({"bare_metals":[]})json"_ctv);
+      http.ok(R"json({"instances":[{"id":"vm-2","label":"b","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+      http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
       suite.expect(destroyed == 2 && http.count(MultiCurlClient::Method::delete_) == 2,
                    "vultr_cluster_destroy_deletes_machines_from_every_page");
     }
@@ -234,8 +236,8 @@ static void testVultrPagination(TestSuite& suite)
     String failure = {};
     uint32_t destroyed = 0;
     provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
-    http.ok(R"json({"instances":[{"id":"vm-1","label":"a","tags":["prodigy","prodigy-cluster-0x1234"]}]})json"_ctv);
-    http.ok(R"json({"bare_metals":[]})json"_ctv);
+    http.ok(R"json({"instances":[{"id":"vm-1","label":"a","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     // Batch delete of vm-1.
     http.ok({}, 204);
     // Verification: first page empty but more pages remain.
@@ -272,6 +274,10 @@ static void testVultrPagination(TestSuite& suite)
                        http.last().method == MultiCurlClient::Method::get &&
                        stringContains(http.last().url, "/bare-metals?"),
                    "vultr_managed_vpc_found_on_later_page_is_reused");
+      http.ok(R"json({"bare_metals":[]})json"_ctv);
+      suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty() && machines.empty() &&
+                       http.count(MultiCurlClient::Method::post) == 0,
+                   "vultr_missing_meta_cannot_authorize_machine_creation");
     }
     stack.reset();
   }
@@ -285,11 +291,11 @@ static void testVultrPagination(TestSuite& suite)
     String failure = {};
     uint32_t destroyed = 0;
     provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
-    http.ok(R"json({"instances":[{"id":"vm-1","label":"node-a","tags":["prodigy","prodigy-cluster-0x1234"]}]})json"_ctv);
-    http.ok(R"json({"bare_metals":[]})json"_ctv);
+    http.ok(R"json({"instances":[{"id":"vm-1","label":"node-a","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     http.ok({}, 204);
-    http.ok(R"json({"instances":[]})json"_ctv);
-    http.ok(R"json({"bare_metals":[]})json"_ctv);
+    http.ok(R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
     if (suite.expect(stack.hasSuspendedCoroutines() && stringContains(http.last().url, "/blocks?"),
                      "vultr_cluster_destroy_lists_boot_blocks"))
     {
@@ -303,8 +309,12 @@ static void testVultrPagination(TestSuite& suite)
 
   // A page with malformed pagination or no machine array is not the last
   // page: cluster destroy must fail instead of reporting the cluster empty.
+  // Vultr always sends meta on a list page, so a page without it is
+  // truncated too.
   for (const char *page : {R"json({"instances":[],"meta":{"links":null}})json",
                            R"json({"instances":[],"meta":{"total":3}})json",
+                           R"json({"instances":[],"meta":{"links":{"next":null}}})json",
+                           R"json({"instances":[]})json",
                            R"json({"meta":{"total":0,"links":{"next":""}}})json"})
   {
     ScriptedHttp http = {};
@@ -318,6 +328,99 @@ static void testVultrPagination(TestSuite& suite)
     suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false && destroyed == 0 &&
                      http.requests.size() == 1,
                  "vultr_truncated_list_page_is_not_proof_of_empty_cluster");
+    stack.reset();
+  }
+
+  // Earlier pages cannot authorize a delete if the final page is incomplete.
+  {
+    ScriptedHttp http;
+    VultrBrainIaaS provider;
+    configureVultr(provider, http);
+    CoroutineStack stack;
+    String failure;
+    uint32_t destroyed = 0;
+    bool completed = false;
+    mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure);
+    http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"bare_metals":[],"meta":{"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"vpcs":[{"id":"scoped","region":"ewr","description":"prodigy-managed-vpc-ewr-0x1234","v4_subnet":"10.214.32.0","v4_subnet_mask":20}],"meta":{"links":{"next":"later"}}})json"_ctv);
+    http.ok(R"json({"vpcs":[]})json"_ctv);
+    suite.expect(!completed && !failure.empty() && !stack.hasSuspendedCoroutines() && !destroyed &&
+                     http.requests.size() == 4 && stringContains(http.last().url, "cursor=later") &&
+                     http.count(MultiCurlClient::Method::delete_) == 0,
+                 "vultr_missing_meta_on_last_vpc_page_prevents_delete");
+    stack.reset();
+  }
+
+  // A failed request can leave a read-only diagnostic in the caller's
+  // reusable output. An incomplete retry must still report failure.
+  for (bool complete : {false, true})
+  {
+    ScriptedHttp http;
+    VultrBrainIaaS provider;
+    configureVultr(provider, http);
+    CoroutineStack stack;
+    String failure = "prior error"_ctv;
+    bytell_hash_set<Machine *> machines;
+    provider.getMachines(&stack, {}, machines, failure);
+    http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    if (complete) http.ok(R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    else http.ok(R"json({"instances":[]})json"_ctv);
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() == complete && machines.empty(),
+                 complete ? "vultr_explicit_empty_machine_page_completes_inventory"
+                          : "vultr_missing_meta_cannot_clear_machine_inventory_error");
+
+    uint32_t destroyed = 0;
+    failure = "prior error"_ctv;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"bare_metals":[],"meta":{"links":{"next":""}}})json"_ctv);
+    if (complete) http.ok(R"json({"vpcs":[],"meta":{"links":{"next":""}}})json"_ctv);
+    else http.ok(R"json({"vpcs":[]})json"_ctv);
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() == complete && !destroyed &&
+                     http.requests.size() == 5 && http.count(MultiCurlClient::Method::delete_) == 0,
+                 complete ? "vultr_explicit_empty_vpc_page_completes_cleanup"
+                          : "vultr_missing_meta_cannot_prove_vpc_absence");
+  }
+
+  {
+    ScriptedHttp http;
+    VultrBrainIaaS provider;
+    configureVultr(provider, http);
+    CoroutineStack stack;
+    String failure = "prior error"_ctv;
+    MachineConfig config = {};
+    config.providerMachineType = "vx1-g-2c-8g"_ctv;
+    MachineSchemaCpuCapability capability = {};
+    provider.inferMachineSchemaCpuCapability(&stack, config, capability, failure);
+    http.ok(R"json({"plans":[{"id":"vx1-g-2c-8g","type":"vx1","cpu_vendor":"AMD"}]})json"_ctv);
+    suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty() && http.requests.size() == 1,
+                 "vultr_plan_match_without_metadata_is_incomplete");
+  }
+
+  // Discovery spans both machine kinds. Do not publish bare-metal peers
+  // when the VM list is incomplete.
+  for (bool complete : {false, true})
+  {
+    ScriptedHttp http;
+    VultrBrainIaaS provider;
+    configureVultr(provider, http);
+    CoroutineStack stack;
+    String failure;
+    bool selfIsBrain = false;
+    bytell_hash_set<BrainView *> brains;
+    provider.getBrains(&stack, 0, selfIsBrain, brains, failure);
+    http.ok(R"json({"bare_metals":[{"id":"bm-1","region":"ewr","plan":"vbm-4c-32gb","internal_ip":"10.214.32.5","tags":["prodigy","brain"]}],"meta":{"links":{"next":""}}})json"_ctv);
+    if (stringContains(http.last().url, "/bm-1/vpcs"))
+      http.ok(R"json({"vpcs":[{"ip_address":"10.214.32.5"}],"meta":{"links":{"next":""}}})json"_ctv);
+    if (complete) http.ok(R"json({"instances":[],"meta":{"links":{"next":""}}})json"_ctv);
+    else http.ok(R"json({"instances":[]})json"_ctv);
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() == complete && !selfIsBrain &&
+                     brains.size() == (complete ? 1u : 0u) &&
+                     stringContains(http.last().url, "/instances?"),
+                 complete ? "vultr_complete_vm_page_releases_bare_metal_brain_inventory"
+                          : "vultr_missing_meta_on_second_kind_discards_partial_brain_inventory");
+    for (BrainView *brain : brains) delete brain;
     stack.reset();
   }
 
@@ -440,9 +543,11 @@ static const char *azureNextLink = "https://management.azure.com/subscriptions/s
 
 static String azureVM(const char *name, const char *cluster, const char *extraProperties = "")
 {
+  String membership = {};
+  if (cluster) membership.snprintf<",\"prodigy_cluster_uuid\":\"{}\""_ctv>(String(cluster));
   String vm = {};
-  vm.snprintf<"{\"id\":\"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/{}\",\"name\":\"{}\",\"location\":\"eastus\",\"tags\":{\"app\":\"prodigy\",\"prodigy_cluster_uuid\":\"{}\"},\"properties\":{\"provisioningState\":\"Succeeded\"{}}}"_ctv>(
-      String(name), String(name), String(cluster), String(extraProperties));
+  vm.snprintf<"{\"id\":\"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/{}\",\"name\":\"{}\",\"location\":\"eastus\",\"tags\":{\"app\":\"prodigy\"{}},\"properties\":{\"provisioningState\":\"Succeeded\"{}}}"_ctv>(
+      String(name), String(name), membership, String(extraProperties));
   return vm;
 }
 
@@ -581,7 +686,8 @@ protected:
                                               String& response,
                                               String& failure,
                                               long *httpCode = nullptr,
-                                              const PurchaseFence *purchase = nullptr) override
+                                              const PurchaseFence *purchase = nullptr,
+                                              MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max()) override
   {
     bodies.push_back(actionBody);
     if (purchase && !purchase->consume(purchase->scope, purchase->region))
@@ -598,7 +704,7 @@ protected:
       replies.erase(replies.begin() + index);
       if (reply.passThrough)
       {
-        co_return co_await AwsBrainIaaS::sendElasticEC2Request(coro, actionBody, response, failure, httpCode, purchase);
+        co_return co_await AwsBrainIaaS::sendElasticEC2Request(coro, actionBody, response, failure, httpCode, purchase, deadline);
       }
       response = reply.body;
       if (httpCode) *httpCode = reply.transportFailure ? 0 : reply.httpCode;
@@ -636,6 +742,8 @@ static void configureAws(AwsBrainIaaS& provider, ScriptedHttp *http = nullptr, S
   runtime.providerScope = "us-east-1"_ctv;
   provider.configureRuntimeEnvironment(runtime);
 }
+
+static const char *awsEmptyInventory = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>";
 
 static String awsError(const char *code)
 {
@@ -728,11 +836,12 @@ static void testAwsDestroyNotFound(TestSuite& suite)
     provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
     provider.script("TerminateInstances", String(awsTerminateOK));
     provider.script("DescribeInstances", awsLaunchInventoryState("i-new", "shutting-down"));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-new", "terminated"));
     CoroutineStack stack = {};
     String failure = {};
     provider.destroyMachine(&stack, "i-new"_ctv, failure);
     for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
-    suite.expect(failure.empty() && provider.count("TerminateInstances") == 2 && provider.count("DescribeInstances") == 1,
+    suite.expect(failure.empty() && provider.count("TerminateInstances") == 2 && provider.count("DescribeInstances") == 2,
                  "aws_destroy_terminates_instance_briefly_invisible_after_launch");
   }
 
@@ -747,12 +856,32 @@ static void testAwsDestroyNotFound(TestSuite& suite)
     provider.script("DescribeInstances", awsMembershipReplyState("i-new", "0x1234"));
     provider.script("TerminateInstances", String(awsTerminateOK));
     provider.script("DescribeInstances", awsLaunchInventoryState("i-new", "shutting-down"));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-new", "terminated"));
     CoroutineStack stack = {};
     String failure = {};
     provider.destroyMachine(&stack, "i-new"_ctv, failure);
     for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
     suite.expect(failure.empty() && provider.count("TerminateInstances") == 1,
                  "aws_scoped_destroy_terminates_instance_briefly_invisible_after_launch");
+  }
+
+  {
+    // shutting-down is not gone: the instance still holds its volumes and
+    // addresses. The destroy keeps waiting until EC2 reports terminated.
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAws(provider, nullptr, &delay);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-slow", "shutting-down"));
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, "i-slow"_ctv, failure);
+    suite.expect(stack.hasSuspendedCoroutines() && delay.scheduled == 1,
+                 "aws_destroy_waits_while_instance_is_shutting_down");
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-slow", "terminated"));
+    for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
+    suite.expect(failure.empty() && stack.hasSuspendedCoroutines() == false && provider.count("DescribeInstances") == 2,
+                 "aws_destroy_completes_once_instance_is_terminated");
   }
 
   {
@@ -777,20 +906,469 @@ static void testAwsDestroyNotFound(TestSuite& suite)
   }
 }
 
-// ---------------------------------------------------------------- Cluster scoping
+static void testAwsTerminationProgress(TestSuite& suite)
+{
+  {
+    // Exercise the actual Brain coordinator and EC2 transport with independent
+    // Ring callbacks. Neither HTTP nor the timer may finish a retirement early.
+    using Lifecycle = ProdigyBrainMachineLifecycleCoordinator;
+    ScriptedHttp http;
+    ScriptedDelay delay;
+    AwsBrainIaaS provider;
+    configureAws(provider, &http, &delay);
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::aws;
+    runtime.providerScope = "us-east-1"_ctv;
+    runtime.providerCredentialMaterial = "fixture:fixture"_ctv;
+    provider.configureRuntimeEnvironment(runtime);
+    Vector<String> completed;
+    Lifecycle lifecycle({&completed, [](void *context, Lifecycle::Action, uint128_t, const String& id, const String& error) {
+      static_cast<Vector<String> *>(context)->push_back(error.empty() ? id : error);
+    }});
+    const auto start = MultiCurlClient::Clock::now();
+    suite.expect(lifecycle.enqueue(provider, Lifecycle::Action::destroy, 1, "i-first"_ctv) &&
+                     http.pending.size() == 1 && completed.empty(),
+                 "aws_destroy_brain_yields_during_ec2_http");
+    http.ok(String(awsTerminateOK));
+    suite.expect(http.pending.size() == 1 && http.last().overallDeadline >= start + std::chrono::minutes(5) &&
+                     http.last().overallDeadline <= MultiCurlClient::Clock::now() + std::chrono::minutes(5),
+                 "aws_destroy_bounds_poll_http_by_five_minute_deadline");
+    http.ok(awsLaunchInventoryState("i-first", "shutting-down"));
+    suite.expect(delay.pending && completed.empty() && lifecycle.hasActiveOperation() &&
+                     lifecycle.enqueue(provider, Lifecycle::Action::destroy, 2, "i-second"_ctv) &&
+                     lifecycle.queuedOperations() == 1 && http.pending.empty(),
+                 "aws_destroy_brain_accepts_work_during_termination_wait");
+    delay.complete();
+    http.ok(awsLaunchInventoryState("i-first", "terminated"));
+    suite.expect(completed.size() == 1 && completed[0] == "i-first"_ctv && http.pending.size() == 1,
+                 "aws_destroy_brain_resumes_queue_only_after_confirmation");
+    http.ok(awsError("InvalidInstanceID.NotFound"), 400);
+    suite.expect(completed.size() == 2 && completed[1] == "i-second"_ctv && !lifecycle.hasActiveOperation(),
+                 "aws_destroy_brain_delivers_each_completion_once");
+  }
 
-static const char *awsEmptyInventory = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>";
+  {
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay);
+    provider.configureClusterIdentity(0x1234);
+    Vector<String> ids = {"i-a"_ctv, "i-b"_ctv, "i-c"_ctv};
+    for (String& id : ids)
+    {
+      provider.script("DescribeInstances", awsMembershipReplyState(id.c_str(), "0x1234"));
+      provider.script("TerminateInstances", String(awsTerminateOK));
+    }
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-a", "shutting-down"));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-b", "terminated"));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-c", "shutting-down"));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-a", "terminated"));
+    provider.script("DescribeInstances", String(awsEmptyInventory));
+    CoroutineStack stack;
+    bool destroyed = false;
+    String failure;
+    mothershipDestroyProviderMachines(&stack, provider, ids, destroyed, &failure);
+    suite.expect(!destroyed && stack.hasSuspendedCoroutines() && delay.scheduled == 1 &&
+                     provider.count("TerminateInstances") == 3 && provider.count("DescribeInstances") == 6 &&
+                     stringContains(provider.bodies[1], "InstanceId.1=i-a") &&
+                     stringContains(provider.bodies[3], "InstanceId.1=i-b") &&
+                     stringContains(provider.bodies[5], "InstanceId.1=i-c"),
+                 "aws_removal_submits_all_scoped_terminations_before_first_wait");
+    delay.complete();
+    suite.expect(destroyed && failure.empty() && !stack.hasSuspendedCoroutines() && delay.scheduled == 1 &&
+                     provider.bodies.size() == 11 && stringContains(provider.bodies[9], "InstanceId.1=i-a") &&
+                     stringContains(provider.bodies[10], "InstanceId.1=i-c"),
+                 "aws_removal_waits_together_and_rechecks_only_pending_ids");
+    stack.reset();
+  }
 
-static String awsMembershipReply(const char *instanceID, const char *cluster)
+  for (const String& reply : {String("<DescribeInstancesResponse><reservationSet>"_ctv),
+                              awsLaunchInventoryState("i-other", "terminated")})
+  {
+    ScriptedAws provider;
+    configureAws(provider);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", reply);
+    CoroutineStack stack;
+    String failure;
+    provider.destroyMachine(&stack, "i-target"_ctv, failure);
+    suite.expect(!failure.empty() && !stack.hasSuspendedCoroutines(),
+                 stringContains(reply, "i-other") ? "aws_destroy_rejects_wrong_instance_confirmation"
+                                                   : "aws_destroy_rejects_partial_absence");
+  }
+
+  {
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay);
+    provider.markLaunched("i-new"_ctv);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-new", "terminated"));
+    CoroutineStack stack;
+    String failure;
+    provider.destroyMachine(&stack, "i-new"_ctv, failure);
+    suite.expect(stack.hasSuspendedCoroutines() && delay.complete() && !stack.hasSuspendedCoroutines() &&
+                     provider.count("DescribeInstances") == 2 && failure.empty(),
+                 "aws_destroy_rechecks_recent_launch_absence_after_termination_request");
+  }
+
+  {
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay, std::chrono::milliseconds(500));
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-short", "shutting-down"));
+    CoroutineStack stack;
+    String failure;
+    provider.destroyMachine(&stack, "i-short"_ctv, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && !delay.scheduled && stringContains(failure, "timed out"),
+                 "aws_destroy_honors_shorter_host_deadline");
+  }
+
+  {
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsLaunchInventoryState("i-cancel", "shutting-down"));
+    CoroutineStack stack;
+    bool destroyed = false;
+    String failure;
+    Vector<String> ids = {"i-cancel"_ctv};
+    mothershipDestroyProviderMachines(&stack, provider, ids, destroyed, &failure);
+    TimeoutPacket *late = delay.pending;
+    stack.reset();
+    if (late) late->dispatcher->dispatchTimeout(late);
+    suite.expect(late && !delay.pending && !destroyed && !stack.hasSuspendedCoroutines() &&
+                     provider.count("DescribeInstances") == 1,
+                 "aws_removal_cancel_disarms_timer_and_ignores_late_callback");
+  }
+
+  {
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    for (uint32_t i = 0; i < awsDestroyTerminationAttempts; ++i)
+      provider.script("DescribeInstances", awsLaunchInventoryState("i-stuck", "shutting-down"));
+    CoroutineStack stack;
+    String failure;
+    provider.destroyMachine(&stack, "i-stuck"_ctv, failure);
+    for (uint32_t i = 0; i < awsDestroyTerminationAttempts && delay.complete(); ++i) {}
+    suite.expect(!stack.hasSuspendedCoroutines() && stringContains(failure, "timed out") &&
+                     provider.count("DescribeInstances") == awsDestroyTerminationAttempts &&
+                     delay.scheduled + 1 == awsDestroyTerminationAttempts && !delay.pending,
+                 "aws_destroy_times_out_without_waiting_after_last_poll");
+  }
+}
+
+static String awsClusterInventory(const char *instanceID, const char *state, const char *nextToken = nullptr)
+{
+  String page;
+  if (nextToken) page.snprintf<"<nextToken>{}</nextToken>"_ctv>(String(nextToken));
+  String body = {};
+  body.snprintf<"<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceState><name>{}</name></instanceState><tagSet><item><key>app</key><value>prodigy</value></item><item><key>prodigy_cluster_uuid</key><value>0x1234</value></item></tagSet></item></instancesSet></item></reservationSet>{}</DescribeInstancesResponse>"_ctv>(
+      String(instanceID), String(state), page);
+  return body;
+}
+
+static void testAwsClusterSweepWaitsForShuttingDown(TestSuite& suite)
+{
+  // A cluster whose last instance is already shutting down is not empty yet.
+  // The sweep lists shutting-down instances, sends them no second terminate,
+  // and waits until they are gone.
+  ScriptedAws provider = {};
+  ScriptedDelay delay = {};
+  configureAws(provider, nullptr, &delay);
+  provider.script("DescribeInstances", awsClusterInventory("i-ending", "shutting-down"));
+  provider.script("DescribeInstances", awsClusterInventory("i-ending", "shutting-down"));
+  CoroutineStack stack = {};
+  String failure = {};
+  uint32_t destroyed = UINT32_MAX;
+  bool completed = false;
+  mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure);
+  suite.expect(!completed && provider.count("TerminateInstances") == 0 && destroyed == 0 &&
+                   stack.hasSuspendedCoroutines() && delay.scheduled == 1,
+               "aws_cluster_sweep_waits_for_shutting_down_instances");
+  provider.script("DescribeInstances", String(awsEmptyInventory));
+  for (uint32_t guard = 0; guard < 20 && delay.complete(); ++guard) {}
+  suite.expect(completed && failure.empty() && !stack.hasSuspendedCoroutines() && destroyed == 0,
+               "aws_cluster_sweep_finishes_once_shutting_down_instances_are_gone");
+  bool scoped = provider.bodies.size() == 3;
+  for (const String& body : provider.bodies)
+    scoped = scoped && stringContains(body, "Filter.1.Name=tag%3Aapp&Filter.1.Value.1=prodigy") &&
+             stringContains(body, "Filter.2.Name=tag%3Aprodigy_cluster_uuid&Filter.2.Value.1=0x1234") &&
+             stringContains(body, "Filter.3.Name=instance-state-name") && stringContains(body, "=shutting-down");
+  suite.expect(scoped, "aws_cluster_sweep_discovers_and_rechecks_the_same_cluster_and_states");
+}
+
+static void testAwsClusterSweepInventory(TestSuite& suite)
+{
+  {
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay);
+    provider.script("DescribeInstances", awsClusterInventory("i-live", "running", "second"));
+    provider.script("DescribeInstances", awsClusterInventory("i-ending", "shutting-down"));
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsClusterInventory("i-skip", "shutting-down", "second"));
+    provider.script("DescribeInstances", awsClusterInventory("i-ending", "shutting-down"));
+    provider.script("DescribeInstances", awsClusterInventory("i-skip", "shutting-down"));
+    CoroutineStack stack;
+    String failure;
+    uint32_t destroyed = 0;
+    bool completed = false;
+    mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure, {"i-skip"_ctv});
+    suite.expect(!completed && stack.hasSuspendedCoroutines() && destroyed == 1 && delay.scheduled == 1 &&
+                     provider.bodies.size() == 5 && stringContains(provider.bodies[1], "NextToken=second") &&
+                     stringContains(provider.bodies[2], "Action=TerminateInstances") &&
+                     stringContains(provider.bodies[2], "InstanceId.1=i-live") &&
+                     !stringContains(provider.bodies[2], "InstanceId.2=") &&
+                     stringContains(provider.bodies[4], "NextToken=second"),
+                 "aws_cluster_sweep_waits_for_later_page_and_terminates_only_live_instances");
+    delay.complete();
+    suite.expect(completed && failure.empty() && !stack.hasSuspendedCoroutines() && destroyed == 1 &&
+                     provider.count("TerminateInstances") == 1 && delay.scheduled == 1,
+                 "aws_cluster_sweep_excluded_shutdown_does_not_block_completion");
+  }
+
+  for (bool verification : {false, true})
+  {
+    ScriptedAws provider;
+    configureAws(provider);
+    if (verification)
+      provider.script("DescribeInstances", awsClusterInventory("i-ending", "shutting-down"));
+    else
+      provider.script("DescribeInstances", awsClusterInventory("i-live", "running", "second"));
+    provider.script("DescribeInstances", "<DescribeInstancesResponse><reservationSet>"_ctv);
+    CoroutineStack stack;
+    String failure;
+    uint32_t destroyed = 0;
+    bool completed = false;
+    mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure);
+    suite.expect(!completed && !failure.empty() && !stack.hasSuspendedCoroutines() && destroyed == 0 &&
+                     provider.count("TerminateInstances") == 0,
+                 verification ? "aws_cluster_sweep_truncated_poll_cannot_confirm_shutdown"
+                              : "aws_cluster_sweep_incomplete_last_page_prevents_termination");
+  }
+
+  {
+    ScriptedAws provider;
+    configureAws(provider);
+    provider.script("DescribeInstances", awsClusterInventory("i-unknown", ""));
+    CoroutineStack stack;
+    String failure;
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    suite.expect(!failure.empty() && !destroyed && !provider.count("TerminateInstances"),
+                 "aws_cluster_sweep_missing_state_cannot_authorize_termination");
+  }
+
+  {
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay);
+    provider.script("DescribeInstances", awsClusterInventory("i-ending", "shutting-down"));
+    provider.script("DescribeInstances", awsClusterInventory("i-ending", "terminated"));
+    CoroutineStack stack;
+    String failure;
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    suite.expect(failure.empty() && !stack.hasSuspendedCoroutines() && destroyed == 0 &&
+                     !provider.count("TerminateInstances") && !delay.scheduled,
+                 "aws_cluster_sweep_terminated_record_does_not_prolong_shutdown");
+    if (delay.pending) delay.complete();
+  }
+
+  for (bool shortDeadline : {true, false})
+  {
+    ScriptedAws provider;
+    ScriptedDelay delay;
+    configureAws(provider, nullptr, &delay, shortDeadline ? std::chrono::milliseconds(500) : std::chrono::minutes(10));
+    const uint32_t polls = shortDeadline ? 1 : awsDestroyTerminationAttempts;
+    for (uint32_t i = 0; i <= polls; ++i)
+      provider.script("DescribeInstances", awsClusterInventory("i-ending", "shutting-down"));
+    CoroutineStack stack;
+    String failure;
+    uint32_t destroyed = 0;
+    bool completed = false;
+    mothershipDestroyProviderClusterMachines(&stack, provider, "0x1234"_ctv, destroyed, completed, &failure);
+    for (uint32_t i = 0; i < polls && delay.complete(); ++i) {}
+    suite.expect(!completed && stringContains(failure, "timed out") && !stack.hasSuspendedCoroutines() &&
+                     !destroyed && !provider.count("TerminateInstances") && delay.scheduled == polls - 1 &&
+                     provider.count("DescribeInstances") == polls + 1,
+                 shortDeadline ? "aws_cluster_sweep_honors_earlier_deadline_while_shutting_down"
+                               : "aws_cluster_sweep_times_out_without_reterminating_or_waiting_after_last_poll");
+  }
+}
+
+static String awsClusterInventoryPair(const char *first, const char *second)
 {
   String body = {};
-  body.snprintf<"<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceState><name>running</name></instanceState><tagSet><item><key>app</key><value>prodigy</value></item><item><key>prodigy_cluster_uuid</key><value>{}</value></item></tagSet></item></instancesSet></item></reservationSet></DescribeInstancesResponse>"_ctv>(
-      String(instanceID), String(cluster));
+  body.snprintf<"<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceState><name>running</name></instanceState></item><item><instanceId>{}</instanceId><instanceState><name>running</name></instanceState></item></instancesSet></item></reservationSet></DescribeInstancesResponse>"_ctv>(
+      String(first), String(second));
+  return body;
+}
+
+static void testClusterSweepSkipsCloudIDs(TestSuite& suite)
+{
+  {
+    ScriptedAzure provider = {};
+    configureAzure(provider);
+    const String kept = azureVM("vm-kept", "0x1234");
+    provider.script(azurePage({kept, azureVM("vm-delete", "0x1234")}));
+    provider.script({}, 202);
+    provider.script(azurePage({kept}));
+    CoroutineStack stack = {};
+    uint32_t destroyed = 0;
+    String failure = {};
+    Vector<String> skip = {"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-kept"_ctv};
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure, skip);
+    suite.expect(failure.empty() && destroyed == 1 && !stack.hasSuspendedCoroutines() &&
+                     provider.urls.size() == 3 && provider.count(MultiCurlClient::Method::delete_) == 1 &&
+                     stringContains(provider.urls[1], "/virtualMachines/vm-delete"),
+                 "azure_cluster_sweep_skips_and_does_not_wait_for_skipped_instances");
+  }
+  {
+    // ARM may return the same resource ID with different casing on a later page.
+    ScriptedAzure provider = {};
+    configureAzure(provider);
+    provider.script(azurePage({azureVM("vm-kept-2", "0x1234")}, azureNextLink));
+    provider.script(azurePage({azureVM("VM-Kept", "0x1234")}));
+    provider.script({}, 202);
+    provider.script(azurePage({azureVM("vm-kept", "0x1234")}));
+    uint32_t destroyed = 0;
+    String failure = {};
+    Vector<String> skip = {"/SUBSCRIPTIONS/sub/resourceGroups/RG/providers/Microsoft.Compute/virtualMachines/vm-kept"_ctv};
+    suite.expect(mothershipDestroyProviderClusterMachinesInline(provider, "0x1234"_ctv, destroyed, &failure, skip) &&
+                     failure.empty() && destroyed == 1 && provider.urls.size() == 4 &&
+                     provider.count(MultiCurlClient::Method::delete_) == 1 && stringContains(provider.urls[2], "/virtualMachines/vm-kept-2"),
+                 "azure_cluster_sweep_skips_full_arm_id_case_insensitively_on_every_page");
+  }
+  {
+    // AWS: a skipped instance is neither terminated nor waited for.
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAws(provider, nullptr, &delay);
+    provider.script("DescribeInstances", awsClusterInventoryPair("i-swept", "i-kept"));
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsClusterInventory("i-kept", "running"));
+    Vector<String> skip;
+    skip.push_back("i-kept"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure, skip);
+    bool terminatedOnlySwept = false;
+    for (const String& body : provider.bodies)
+      if (stringContains(body, "Action=TerminateInstances"))
+        terminatedOnlySwept = stringContains(body, "i-swept") && stringContains(body, "i-kept") == false;
+    suite.expect(failure.empty() && destroyed == 1 && terminatedOnlySwept && stack.hasSuspendedCoroutines() == false &&
+                     delay.scheduled == 0,
+                 "aws_cluster_sweep_skips_and_does_not_wait_for_skipped_instances");
+  }
+
+  {
+    // Vultr: the skipped machine keeps its machine, its boot block and the
+    // VPC it still sits in.
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    Vector<String> skip;
+    skip.push_back("vm-kept"_ctv);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure, skip);
+    http.ok(R"json({"instances":[{"id":"vm-swept","label":"a","tags":["prodigy","prodigy-cluster-0x1234"]},{"id":"vm-kept","label":"b","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"total":2,"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    bool deletedOnlySwept = http.last().method == MultiCurlClient::Method::delete_ &&
+                            stringContains(http.last().url, "vm-swept") &&
+                            http.count(MultiCurlClient::Method::delete_) == 1;
+    http.ok({}, 204);
+    http.ok(R"json({"instances":[{"id":"vm-kept","label":"b","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"total":1,"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    // Even a block matching the old label must not hold up removal if it
+    // is now attached to the skipped machine.
+    if (stringContains(http.last().url, "/blocks?"))
+      http.ok(R"json({"blocks":[{"id":"blk-kept","label":"b-boot"},{"id":"blk-moved","label":"a-boot","attached_to_instance":"vm-kept"}],"meta":{"total":2,"links":{"next":""}}})json"_ctv);
+    suite.expect(deletedOnlySwept && failure.empty() && destroyed == 1 && stack.hasSuspendedCoroutines() == false &&
+                     http.count(MultiCurlClient::Method::delete_) == 1 &&
+                     stringContains(http.last().url, "/vpcs") == false,
+                 "vultr_cluster_sweep_skips_machine_its_block_and_vpc");
+    stack.reset();
+  }
+  {
+    // A protected machine can first become visible while verification is in progress.
+    ScriptedHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, http);
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    Vector<String> skip = {"metal-kept"_ctv};
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure, skip);
+    skip.clear();
+    const String noVMs = R"({"instances":[],"meta":{"links":{"next":""}}})"_ctv;
+    http.ok(noVMs);
+    http.ok(R"({"bare_metals":[{"id":"metal-swept","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"links":{"next":""}}})"_ctv);
+    http.ok({}, 204);
+    http.ok(noVMs);
+    http.ok(R"({"bare_metals":[{"id":"metal-kept","tags":["prodigy","prodigy-cluster-0x1234"]}],"meta":{"links":{"next":""}}})"_ctv);
+    suite.expect(failure.empty() && destroyed == 1 && !stack.hasSuspendedCoroutines() && http.requests.size() == 5 &&
+                     http.count(MultiCurlClient::Method::delete_) == 1 && stringContains(http.requests[2].url, "metal-swept"),
+                 "vultr_cluster_sweep_retains_vpc_for_skipped_machine_first_seen_during_verification");
+    stack.reset();
+  }
+}
+
+// ---------------------------------------------------------------- Cluster scoping
+
+
+static String awsMembershipReply(const char *instanceID, const char *cluster, const char *state = "running")
+{
+  String membership = {};
+  if (cluster) membership.snprintf<"<item><key>prodigy_cluster_uuid</key><value>{}</value></item>"_ctv>(String(cluster));
+  String body = {};
+  body.snprintf<"<DescribeInstancesResponse><reservationSet><item><instancesSet><item><instanceId>{}</instanceId><instanceType>t3.micro</instanceType><placement><availabilityZone>us-east-1a</availabilityZone></placement><instanceLifecycle>spot</instanceLifecycle><instanceState><name>{}</name></instanceState><tagSet><item><key>app</key><value>prodigy</value></item><item><key>brain</key><value>true</value></item>{}</tagSet></item></instancesSet></item></reservationSet></DescribeInstancesResponse>"_ctv>(
+      String(instanceID), String(state), membership);
   return body;
 }
 
 static void testAwsClusterScoping(TestSuite& suite)
 {
+  // Old instances lack a ClientToken. Only the membership tag determines
+  // cluster scope, even if the service returns a row outside the filter.
+  const char *clusters[] = {"0x1234", "0x9999", nullptr};
+  for (bool scoped : {false, true})
+  {
+    for (const char *cluster : clusters)
+    {
+      ScriptedAws provider = {};
+      configureAws(provider);
+      if (scoped) provider.configureClusterIdentity(0x1234);
+      const String reply = awsMembershipReply("i-legacy", cluster);
+      provider.script("DescribeInstances", reply);
+      provider.script("DescribeInstances", reply);
+      provider.script("DescribeInstances", awsMembershipReply("i-legacy", cluster, "terminated"));
+      CoroutineStack stack = {};
+      bytell_hash_set<Machine *> machines = {};
+      bytell_hash_set<BrainView *> brains = {};
+      bool self = false;
+      Vector<String> ids = {};
+      String failure = {};
+      const size_t expected = !scoped || (cluster && String(cluster) == "0x1234"_ctv) ? 1 : 0;
+      provider.getMachines(&stack, {}, machines, failure);
+      suite.expect(failure.empty() && machines.size() == expected, "aws_legacy_inventory_respects_cluster_tag");
+      provider.getBrains(&stack, 0, self, brains, failure);
+      suite.expect(failure.empty() && !self && brains.size() == expected, "aws_legacy_brains_respect_cluster_tag");
+      provider.checkForSpotTerminations(&stack, ids);
+      suite.expect(ids.size() == expected, "aws_spot_reports_respect_cluster_tag");
+      for (Machine *machine : machines) delete machine;
+      for (BrainView *brain : brains) delete brain;
+    }
+  }
+
   {
     ScriptedAws provider = {};
     configureAws(provider);
@@ -820,30 +1398,23 @@ static void testAwsClusterScoping(TestSuite& suite)
                  "aws_brain_discovery_filters_on_cluster_membership_tag");
   }
 
+  for (bool untagged : {false, true})
   {
-    ScriptedAws provider = {};
-    configureAws(provider);
-    provider.configureClusterIdentity(0x1234);
-    provider.script("DescribeInstances", awsMembershipReply("i-peer", "0x9999"));
-    provider.script("RebootInstances", "<RebootInstancesResponse><return>true</return></RebootInstancesResponse>"_ctv);
-    CoroutineStack stack = {};
-    String failure = {};
-    provider.hardRebootMachine(&stack, "i-peer"_ctv, failure);
-    suite.expect(failure.empty() == false && provider.count("RebootInstances") == 0,
-                 "aws_reboot_refuses_peer_cluster_machine");
-  }
-
-  {
-    ScriptedAws provider = {};
-    configureAws(provider);
-    provider.configureClusterIdentity(0x1234);
-    provider.script("DescribeInstances", awsMembershipReply("i-peer", "0x9999"));
-    provider.script("TerminateInstances", String(awsTerminateOK));
-    CoroutineStack stack = {};
-    String failure = {};
-    provider.destroyMachine(&stack, "i-peer"_ctv, failure);
-    suite.expect(failure.empty() == false && provider.count("TerminateInstances") == 0,
-                 "aws_destroy_refuses_peer_cluster_machine");
+    for (bool destroy : {false, true})
+    {
+      ScriptedAws provider = {};
+      configureAws(provider);
+      provider.configureClusterIdentity(0x1234);
+      provider.script("DescribeInstances", awsMembershipReply("i-peer", untagged ? nullptr : "0x9999"));
+      CoroutineStack stack = {};
+      String failure = {};
+      if (destroy) provider.destroyMachine(&stack, "i-peer"_ctv, failure);
+      else provider.hardRebootMachine(&stack, "i-peer"_ctv, failure);
+      suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty() && provider.count("DescribeInstances") == 1 &&
+                       provider.count("RebootInstances") == 0 && provider.count("TerminateInstances") == 0,
+                   untagged ? (destroy ? "aws_destroy_refuses_untagged_machine" : "aws_reboot_refuses_untagged_machine")
+                            : (destroy ? "aws_destroy_refuses_peer_cluster_machine" : "aws_reboot_refuses_peer_cluster_machine"));
+    }
   }
 
   {
@@ -872,7 +1443,7 @@ static void testVultrClusterScoping(TestSuite& suite)
     String failure = {};
     provider.getMachines(&stack, {}, machines, failure);
     http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":"","prev":""}}})json"_ctv);
-    http.ok(R"json({"instances":[{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","tags":["prodigy","prodigy-cluster-0x9999"]}],"meta":{"total":1,"links":{"next":"","prev":""}}})json"_ctv);
+    http.ok(R"json({"instances":[{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","tags":["prodigy","prodigy-cluster-0x9999"]},{"id":"vm-legacy","region":"ewr","plan":"vc2-1c-1gb","tags":["prodigy"]}],"meta":{"total":2,"links":{"next":"","prev":""}}})json"_ctv);
     suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && machines.empty() &&
                      http.requests.size() == 2,
                  "vultr_inventory_skips_peer_cluster_machine");
@@ -890,31 +1461,38 @@ static void testVultrClusterScoping(TestSuite& suite)
     bytell_hash_set<BrainView *> brains = {};
     String failure = {};
     provider.getBrains(&stack, 0, selfIsBrain, brains, failure);
-    http.ok(R"json({"bare_metals":[]})json"_ctv);
-    http.ok(R"json({"instances":[{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","internal_ip":"10.0.0.9","tags":["prodigy","brain","prodigy-cluster-0x9999"]}]})json"_ctv);
-    suite.expect(stack.hasSuspendedCoroutines() == false && brains.empty() && http.requests.size() == 2,
+    http.ok(R"json({"bare_metals":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    http.ok(R"json({"instances":[{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","internal_ip":"10.0.0.9","tags":["prodigy","brain","prodigy-cluster-0x9999"]},{"id":"vm-legacy","region":"ewr","plan":"vc2-1c-1gb","internal_ip":"10.0.0.10","tags":["prodigy","brain"]}],"meta":{"total":2,"links":{"next":""}}})json"_ctv);
+    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() && brains.empty() && http.requests.size() == 2,
                  "vultr_brain_discovery_skips_peer_cluster_brain");
     for (BrainView *brain : brains) delete brain;
     stack.reset();
   }
 
-  for (bool destroy : {false, true})
+  for (bool untagged : {false, true})
   {
-    ScriptedHttp http = {};
-    VultrBrainIaaS provider = {};
-    configureVultr(provider, http);
-    provider.configureClusterIdentity(0x1234);
-    CoroutineStack stack = {};
-    String failure = {};
-    if (destroy) provider.destroyMachine(&stack, "vm-peer"_ctv, failure);
-    else provider.hardRebootMachine(&stack, "vm-peer"_ctv, failure);
-    http.ok(R"json({"error":"not found"})json"_ctv, 404);
-    http.ok(R"json({"instance":{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","tags":["prodigy","prodigy-cluster-0x9999"]}})json"_ctv);
-    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
-                     http.count(MultiCurlClient::Method::post) == 0 &&
-                     http.count(MultiCurlClient::Method::delete_) == 0,
-                 destroy ? "vultr_destroy_refuses_peer_cluster_machine" : "vultr_reboot_refuses_peer_cluster_machine");
-    stack.reset();
+    for (bool destroy : {false, true})
+    {
+      ScriptedHttp http = {};
+      VultrBrainIaaS provider = {};
+      configureVultr(provider, http);
+      provider.configureClusterIdentity(0x1234);
+      CoroutineStack stack = {};
+      String failure = {};
+      if (destroy) provider.destroyMachine(&stack, "vm-peer"_ctv, failure);
+      else provider.hardRebootMachine(&stack, "vm-peer"_ctv, failure);
+      http.ok(R"json({"error":"not found"})json"_ctv, 404);
+      if (untagged)
+        http.ok(R"json({"instance":{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","tags":["prodigy"]}})json"_ctv);
+      else
+        http.ok(R"json({"instance":{"id":"vm-peer","region":"ewr","plan":"vc2-1c-1gb","label":"peer","tags":["prodigy","prodigy-cluster-0x9999"]}})json"_ctv);
+      suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
+                       http.count(MultiCurlClient::Method::post) == 0 &&
+                       http.count(MultiCurlClient::Method::delete_) == 0,
+                   untagged ? (destroy ? "vultr_destroy_refuses_untagged_machine" : "vultr_reboot_refuses_untagged_machine")
+                            : (destroy ? "vultr_destroy_refuses_peer_cluster_machine" : "vultr_reboot_refuses_peer_cluster_machine"));
+      stack.reset();
+    }
   }
 }
 
@@ -926,7 +1504,7 @@ static void testAzureClusterScoping(TestSuite& suite)
     ScriptedAzure provider = {};
     configureAzure(provider);
     provider.configureClusterIdentity(0x1234);
-    provider.script(azurePage({azureVM("vm-own", "0x1234"), azureVM("vm-peer", "0x9999")}));
+    provider.script(azurePage({azureVM("vm-own", "0x1234"), azureVM("vm-peer", "0x9999"), azureVM("vm-legacy", nullptr)}));
     CoroutineStack stack = {};
     bytell_hash_set<Machine *> machines = {};
     String failure = {};
@@ -937,20 +1515,24 @@ static void testAzureClusterScoping(TestSuite& suite)
     for (Machine *machine : machines) delete machine;
   }
 
-  for (bool destroy : {false, true})
+  for (bool untagged : {false, true})
   {
-    ScriptedAzure provider = {};
-    configureAzure(provider);
-    provider.configureClusterIdentity(0x1234);
-    provider.script(azureVM("vm-peer", "0x9999"));
-    provider.script({}, 202);
-    CoroutineStack stack = {};
-    String failure = {};
-    if (destroy) provider.destroyMachine(&stack, String(azurePeerID), failure);
-    else provider.hardRebootMachine(&stack, String(azurePeerID), failure);
-    suite.expect(failure.empty() == false && provider.count(MultiCurlClient::Method::post) == 0 &&
-                     provider.count(MultiCurlClient::Method::delete_) == 0,
-                 destroy ? "azure_destroy_refuses_peer_cluster_machine" : "azure_reboot_refuses_peer_cluster_machine");
+    for (bool destroy : {false, true})
+    {
+      ScriptedAzure provider = {};
+      configureAzure(provider);
+      provider.configureClusterIdentity(0x1234);
+      provider.script(azureVM("vm-peer", untagged ? nullptr : "0x9999"));
+      provider.script({}, 202);
+      CoroutineStack stack = {};
+      String failure = {};
+      if (destroy) provider.destroyMachine(&stack, String(azurePeerID), failure);
+      else provider.hardRebootMachine(&stack, String(azurePeerID), failure);
+      suite.expect(failure.empty() == false && provider.count(MultiCurlClient::Method::post) == 0 &&
+                       provider.count(MultiCurlClient::Method::delete_) == 0,
+                   untagged ? (destroy ? "azure_destroy_refuses_untagged_machine" : "azure_reboot_refuses_untagged_machine")
+                            : (destroy ? "azure_destroy_refuses_peer_cluster_machine" : "azure_reboot_refuses_peer_cluster_machine"));
+    }
   }
 }
 
@@ -959,32 +1541,39 @@ static void testGcpClusterScoping(TestSuite& suite)
   {
     Vector<String> ids = {};
     String nextPageToken = {};
-    const String page = R"json({"items":[{"id":"1","status":"TERMINATED","scheduling":{"provisioningModel":"SPOT"},"labels":{"app":"prodigy","prodigy_cluster_uuid":"0x1234"}},{"id":"2","status":"TERMINATED","scheduling":{"provisioningModel":"SPOT"},"labels":{"app":"prodigy","prodigy_cluster_uuid":"0x9999"}}]})json"_ctv;
+    const String page = R"json({"items":[{"id":"1","status":"TERMINATED","scheduling":{"provisioningModel":"SPOT"},"labels":{"app":"prodigy","prodigy_cluster_uuid":"0x1234"}},{"id":"2","status":"TERMINATED","scheduling":{"provisioningModel":"SPOT"},"labels":{"app":"prodigy","prodigy_cluster_uuid":"0x9999"}},{"id":"3","status":"TERMINATED","scheduling":{"provisioningModel":"SPOT"},"labels":{"app":"prodigy"}}]})json"_ctv;
     const bool parsed = GcpBrainIaaS::parseSpotTerminationPage(page, ids, nextPageToken,
                                                                GcpBrainIaaS::spotCheckMaxDecommissionedIDs, "0x1234"_ctv);
     suite.expect(parsed && ids.size() == 1 && ids[0] == "1"_ctv, "gcp_spot_check_reports_only_own_cluster");
   }
 
-  for (bool destroy : {false, true})
+  for (bool untagged : {false, true})
   {
-    ScriptedHttp http = {};
-    ScriptedDelay delay = {};
-    GcpMachineLifecycleTransaction transaction(http.submission(), delay.submission(), "project"_ctv, "zone"_ctv,
-                                               "token"_ctv, MultiCurlClient::Clock::now() + std::chrono::minutes(1));
-    transaction.requireClusterLabel("0x1234"_ctv);
-    CoroutineStack stack = {};
-    String failure = {};
-    transaction.run(&stack,
-                    destroy ? GcpMachineLifecycleTransaction::Action::destroy : GcpMachineLifecycleTransaction::Action::reset,
-                    "123"_ctv, failure);
-    http.ok(R"json({"items":[{"id":"123","name":"peer"}]})json"_ctv);
-    http.ok(R"json({"id":"123"})json"_ctv);
-    http.ok(R"json({"labels":{"app":"prodigy","prodigy_cluster_uuid":"0x9999"}})json"_ctv);
-    suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
-                     http.count(MultiCurlClient::Method::post) == 0 &&
-                     http.count(MultiCurlClient::Method::delete_) == 0,
-                 destroy ? "gcp_destroy_refuses_peer_cluster_machine" : "gcp_reset_refuses_peer_cluster_machine");
-    stack.reset();
+    for (bool destroy : {false, true})
+    {
+      ScriptedHttp http = {};
+      ScriptedDelay delay = {};
+      GcpMachineLifecycleTransaction transaction(http.submission(), delay.submission(), "project"_ctv, "zone"_ctv,
+                                                 "token"_ctv, MultiCurlClient::Clock::now() + std::chrono::minutes(1));
+      transaction.requireClusterLabel("0x1234"_ctv);
+      CoroutineStack stack = {};
+      String failure = {};
+      transaction.run(&stack,
+                      destroy ? GcpMachineLifecycleTransaction::Action::destroy : GcpMachineLifecycleTransaction::Action::reset,
+                      "123"_ctv, failure);
+      http.ok(R"json({"items":[{"id":"123","name":"peer"}]})json"_ctv);
+      http.ok(R"json({"id":"123"})json"_ctv);
+      if (untagged)
+        http.ok(R"json({"id":"123","labels":{"app":"prodigy"}})json"_ctv);
+      else
+        http.ok(R"json({"id":"123","labels":{"app":"prodigy","prodigy_cluster_uuid":"0x9999"}})json"_ctv);
+      suite.expect(stack.hasSuspendedCoroutines() == false && failure.empty() == false &&
+                       http.count(MultiCurlClient::Method::post) == 0 &&
+                       http.count(MultiCurlClient::Method::delete_) == 0,
+                   untagged ? (destroy ? "gcp_destroy_refuses_untagged_machine" : "gcp_reset_refuses_untagged_machine")
+                            : (destroy ? "gcp_destroy_refuses_peer_cluster_machine" : "gcp_reset_refuses_peer_cluster_machine"));
+      stack.reset();
+    }
   }
 
   // The membership labels are fetched by name. If the name now belongs to a
@@ -1827,6 +2416,41 @@ static void testAzureSpotTerminations(TestSuite& suite)
                  "azure_spot_check_ignores_vm_this_brain_destroyed");
   }
 
+  {
+    ScriptedAzure scoped = {};
+    configureAzure(scoped);
+    scoped.configureClusterIdentity(0x1234);
+    scoped.script(azurePage({azureSpotVM("vm-legacy", "0x1234", "Spot", "Succeeded"),
+                             azureSpotVM("vm-moved", "0x1234", "Spot", "Succeeded"),
+                             azureSpotVM("vm-gone", "0x1234", "Spot", "Succeeded")}));
+    scoped.script(azurePage({azureVM("vm-legacy", nullptr, ",\"priority\":\"Spot\"")}, azureNextLink));
+    scoped.script(azurePage({azureSpotVM("vm-moved", "0x9999", "Spot", "Deleting")}));
+    scoped.script(azurePage({}));
+    CoroutineStack scopedStack = {};
+    Vector<String> baseline = {}, changed = {}, later = {};
+    scoped.checkForSpotTerminations(&scopedStack, baseline);
+    scoped.checkForSpotTerminations(&scopedStack, changed);
+    scoped.checkForSpotTerminations(&scopedStack, later);
+    suite.expect(baseline.empty() && reportsOnly(changed, "/virtualMachines/vm-gone") && later.empty(),
+                 "azure_spot_tag_loss_and_reassignment_are_not_evictions");
+  }
+
+  {
+    ScriptedAzure scoped = {};
+    configureAzure(scoped);
+    scoped.configureClusterIdentity(0x1234);
+    scoped.script(azurePage({azureSpotVM("vm-a", "0x1234", "Spot", "Succeeded")}));
+    scoped.script(R"json({"value":[{}]})json"_ctv);
+    scoped.script(R"json({"value":null})json"_ctv);
+    scoped.script(azurePage({}));
+    CoroutineStack scopedStack = {};
+    Vector<String> early = {}, gone = {};
+    for (int i = 0; i < 3; ++i) scoped.checkForSpotTerminations(&scopedStack, early);
+    scoped.checkForSpotTerminations(&scopedStack, gone);
+    suite.expect(early.empty() && reportsOnly(gone, "/virtualMachines/vm-a"),
+                 "azure_incomplete_spot_pages_cannot_confirm_absence");
+  }
+
   // A baseline taken before the cluster identity was set holds every
   // cluster's Spot VMs. Their absence from the first scoped listing is not
   // an eviction.
@@ -1854,6 +2478,10 @@ int main(void)
   testVultrPagination(suite);
   testAzurePagination(suite);
   testAwsDestroyNotFound(suite);
+  testAwsTerminationProgress(suite);
+  testAwsClusterSweepWaitsForShuttingDown(suite);
+  testAwsClusterSweepInventory(suite);
+  testClusterSweepSkipsCloudIDs(suite);
   testAwsClusterScoping(suite);
   testVultrClusterScoping(suite);
   testAzureClusterScoping(suite);

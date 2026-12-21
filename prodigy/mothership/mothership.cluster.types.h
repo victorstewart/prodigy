@@ -537,6 +537,10 @@ public:
   // codec so BrainConfig and runtime-environment bytes stay unchanged.
   Vector<IPPrefix> bgpAuthorizedOriginPrefixes;
   MothershipProdigyClusterTestConfig test;
+  // Registry only. After DNS teardown, a frozen removal must remain
+  // resumable even if every Brain has already been wiped.
+  bool removalCommitted = false;
+  Vector<String> removalCloudIDs;
   // Registry-wrapper only (V15); never part of the base cluster codec.
   MothershipManagementEndpoint managementEndpoint;
 

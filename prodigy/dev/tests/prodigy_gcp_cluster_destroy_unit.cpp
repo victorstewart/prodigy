@@ -251,6 +251,28 @@ static String ownership(uint32_t index, const String& clusterUUID)
   return body;
 }
 
+static void testSkipCloudIDs(TestSuite& suite)
+{
+  ScriptedHttpClient http;
+  http.add(MultiCurlClient::Status::success, 200, matchingList(3, "abc123"_ctv));
+  http.add(MultiCurlClient::Status::success, 200, ownership(1, "abc123"_ctv));
+  http.add(MultiCurlClient::Status::success, 404, {});
+  ScriptedDelayQueue delay;
+  CoroutineStack stack;
+  uint32_t destroyed = 0;
+  String failure;
+  auto destroy = transaction(http, delay);
+  Vector<String> skip = {"1000"_ctv, "machine-2"_ctv};
+  destroy.run(&stack, "abc123"_ctv, destroyed, failure, skip);
+  skip.clear();
+  suite.expect(drive(stack, http, delay) && failure.empty() && destroyed == 1 &&
+                   http.requests.size() == 3 &&
+                   contains(http.requests[1].url, "/instances/machine-1"_ctv) &&
+                   contains(http.requests[2].url, "/instances/machine-1"_ctv) &&
+                   http.requests[2].method == MultiCurlClient::Method::delete_,
+               "gcp_cluster_destroy_skips_numeric_ids_and_names_before_preflight");
+}
+
 static void testAdmissionAlignedFanout(TestSuite& suite)
 {
   constexpr uint32_t targets = GcpClusterDestroyTransaction::maximumRequestsPerWave + 1;
@@ -541,6 +563,7 @@ static void testPartialReplacementAndBounds(TestSuite& suite)
 int main(void)
 {
   TestSuite suite;
+  testSkipCloudIDs(suite);
   testAdmissionAlignedFanout(suite);
   testLaterWaveFailureSettlesEarlierMutations(suite);
   testExactLabelsDeduplicationAndDelete404(suite);

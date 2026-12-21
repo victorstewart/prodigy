@@ -317,6 +317,36 @@ static void testOwnedSerializedOperations(TestSuite& suite)
                "brain_elastic_owns_and_delivers_release_in_fifo_order");
 }
 
+static void testFreezeAtDispatch(TestSuite& suite)
+{
+  using Action = ProdigyBrainElasticAddressCoordinator::Action;
+  DeferredElasticIaaS provider;
+  CompletionRecorder recorder;
+  ProdigyBrainElasticAddressCoordinator operations({&recorder, CompletionRecorder::completed});
+  bool frozen = false;
+  operations.configurePurchaseGate({&frozen, [](void *context) { return *static_cast<bool *>(context); }});
+  auto request = makeAssignRequest("vm"_ctv);
+  ProviderElasticAddressPlan plan;
+  plan.opaque.assign("prepared-plan"_ctv);
+  ProviderElasticAddressRelease release;
+  release.kind = RoutablePrefixKind::elastic;
+  release.transactionNonce = 5;
+  suite.expect(operations.enqueue(provider, 1, request, 1) && operations.enqueue(provider, 2, request, 2) &&
+                   operations.enqueue(provider, 3, Action::applyAssignment, plan, request, 3) &&
+                   operations.enqueue(provider, 4, Action::compensateAssignment, plan, request, 4) &&
+                   operations.enqueue(provider, 5, release),
+               "elastic_freeze_queues_behind_in_flight_prepare");
+  frozen = true;
+  suite.expect(operations.hasActivePurchase() && provider.complete() && !operations.hasActivePurchase() &&
+                   recorder.failures.size() == 3 && !recorder.failures[1].empty() &&
+                   !recorder.failures[2].empty() && provider.started.size() == 2 &&
+                   provider.started.back() == Action::compensateAssignment,
+               "elastic_freeze_blocks_queued_prepare_and_apply_but_allows_compensation");
+  suite.expect(provider.complete() && provider.started.size() == 3 && provider.started.back() == Action::release &&
+                   provider.complete() && !operations.hasActiveOperation(),
+               "elastic_freeze_allows_release");
+}
+
 static void testValidationAndProviderAffinity(TestSuite& suite)
 {
   DeferredElasticIaaS provider;
@@ -452,6 +482,7 @@ int main(void)
 {
   TestSuite suite;
   testOwnedSerializedOperations(suite);
+  testFreezeAtDispatch(suite);
   testValidationAndProviderAffinity(suite);
   testQueueBound(suite);
   testBatchPinsProviderAcrossQueuedAndCompensationOperations(suite);

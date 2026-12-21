@@ -32,6 +32,14 @@ inline bool prodigyDistributableExternalSubnetsExactlyMatch(const DistributableE
          left.releaseOnRemove == right.releaseOnRemove;
 }
 
+inline bool prodigyElasticAddressPrefixRegistered(const BrainConfig& config,
+                                                  const DistributableExternalSubnet& prefix)
+{
+  for (const auto& active : config.distributableExternalSubnets)
+    if (active.uuid == prefix.uuid || active.name.equals(prefix.name)) return true;
+  return false;
+}
+
 inline void prodigyOwnRoutableSubnetRegistration(const RoutableSubnetRegistration& source,
                                                   RoutableSubnetRegistration& target)
 {
@@ -383,6 +391,22 @@ inline void Brain::captureDurableElasticAddressOperations(void)
   }
 }
 
+inline bool Brain::elasticAddressProviderFenceNeeded(const ProdigyMasterAuthorityRuntimeState& state) const
+{
+  if (!state.pendingElasticAddressAssignments.empty() || !state.pendingElasticAddressReleases.empty())
+    return true;
+  // A provider call or its terminal write can still own the address after
+  // the staged snapshot has removed the last pending row.
+  for (const auto& [id, control] : pendingElasticAddressControlOperations)
+  {
+    if (control.authorityEpoch == masterAuthorityEpoch &&
+        (control.providerOperationEnqueued ||
+         control.action != ProdigyBrainElasticAddressCoordinator::Action::prepareAssignment))
+      return true;
+  }
+  return false;
+}
+
 inline bool Brain::configurePendingElasticAddressReleaseFence(
     const ProdigyMasterAuthorityRuntimeState& state)
 {
@@ -390,8 +414,7 @@ inline bool Brain::configurePendingElasticAddressReleaseFence(
   {
     return true;
   }
-  if (state.pendingElasticAddressAssignments.empty() &&
-      state.pendingElasticAddressReleases.empty())
+  if (!elasticAddressProviderFenceNeeded(state))
   {
     return iaas->setElasticAddressReleaseFenceActive(false);
   }
@@ -747,10 +770,52 @@ inline const ProdigyPendingElasticAddressRelease *Brain::findPendingElasticAddre
   return nullptr;
 }
 
+// Every elastic saga step is a change at one generation. Any later revision
+// is staged on top of it, so the step is durable exactly when some write at
+// or above its generation reaches storage in this authority epoch; its own
+// write failing while a newer one lands does not undo it. durable=false
+// means no such write landed and none is still in flight. A completion
+// therefore proceeds when the generation is at or above its step's, and
+// rolls its own step back only when not durable in its epoch.
 inline void Brain::commitPendingElasticAddressStateChangeAsync(
     PersistenceCompletion completion, bool advanceGeneration)
 {
+  const uint64_t authorityEpoch = masterAuthorityEpoch;
+  const uint64_t generation = masterAuthorityRuntimeState.generation + (advanceGeneration ? 1 : 0);
+  if (completion)
+  {
+    completion = [this, authorityEpoch, generation, step = std::move(completion)](bool durable) mutable {
+      if (durable)
+      {
+        step(true);
+        return;
+      }
+      awaitMasterAuthorityGeneration(authorityEpoch, generation, std::move(step));
+    };
+  }
   commitMasterAuthorityStateChangeAsync(std::move(completion), advanceGeneration);
+}
+
+// At the first and last writes there is no pending row in the staged
+// snapshot. Keep the prefix reserved until we know which write landed.
+inline void Brain::commitElasticAddressControlAsync(PendingElasticAddressControlOperation&& operation,
+    std::function<void(PendingElasticAddressControlOperation&, bool)> completion)
+{
+  const uint64_t id = operation.operationID;
+  const uint64_t epoch = operation.authorityEpoch;
+  const uint128_t nonce = operation.transactionNonce;
+  operation.providerOperationEnqueued = false;
+  pendingElasticAddressControlOperations.emplace(id, std::move(operation));
+  commitPendingElasticAddressStateChangeAsync(
+      [this, id, epoch, nonce, completion = std::move(completion)](bool durable) {
+        auto it = pendingElasticAddressControlOperations.find(id);
+        if (it == pendingElasticAddressControlOperations.end() || it->second.operationID != id ||
+            it->second.authorityEpoch != epoch || it->second.transactionNonce != nonce ||
+            it->second.providerOperationEnqueued) return;
+        auto control = std::move(it->second);
+        pendingElasticAddressControlOperations.erase(it);
+        completion(control, durable);
+      });
 }
 
 inline bool Brain::reserveElasticAddressControlOperationIDs(uint32_t count,
@@ -792,8 +857,7 @@ inline uint32_t Brain::pendingElasticAddressLogicalOperationCount(void) const
 inline bool Brain::elasticAddressSagaFencesRuntimeEnvironment(
     const ProdigyRuntimeEnvironmentConfig& requested) const
 {
-  return (masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() == false ||
-          masterAuthorityRuntimeState.pendingElasticAddressReleases.empty() == false) &&
+  return elasticAddressProviderFenceNeeded(masterAuthorityRuntimeState) &&
          (requested == brainConfig.runtimeEnvironment) == false;
 }
 
@@ -850,18 +914,27 @@ inline void Brain::enqueueElasticAddressAssignmentAsync(
   }
   const uint64_t authorityEpoch = masterAuthorityEpoch;
   const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
-  const uint64_t mothershipIncarnation = stream == nullptr ? 0 : stream->connectionIncarnation;
-  commitPendingElasticAddressStateChangeAsync(
-      [this, stream, &provider, request = std::move(request), machineUUID,
-       machineCloudID = std::move(machineCloudID), deliveryPrefix, operationID,
-       transactionNonce, authorityEpoch, operationGeneration, mothershipIncarnation,
-       completion = std::move(completion)](bool durable) mutable {
+  PendingElasticAddressControlOperation control;
+  control.mothership = stream;
+  control.provider = &provider;
+  control.action = ProdigyBrainElasticAddressCoordinator::Action::prepareAssignment;
+  control.operationID = operationID;
+  control.sagaOperationID = operationID;
+  control.transactionNonce = transactionNonce;
+  control.mothershipIncarnation = stream == nullptr ? 0 : stream->connectionIncarnation;
+  control.authorityEpoch = authorityEpoch;
+  control.machineUUID = machineUUID;
+  control.machineCloudID = std::move(machineCloudID);
+  control.expectedDeliveryPrefix = deliveryPrefix;
+  prodigyOwnRoutableSubnetRegistration(request, control.registration);
+  commitElasticAddressControlAsync(std::move(control),
+      [this, &provider, operationID, transactionNonce, authorityEpoch, operationGeneration,
+       completion = std::move(completion)](PendingElasticAddressControlOperation& pending, bool durable) mutable {
         const bool current = durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                             masterAuthorityRuntimeState.generation == operationGeneration;
+                             masterAuthorityRuntimeState.generation >= operationGeneration;
         if (!current)
         {
-          if (masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration &&
+          if (!durable && masterAuthorityEpoch == authorityEpoch &&
               masterAuthorityRuntimeState.nextPendingElasticAddressOperationID == operationID + 1)
           {
             masterAuthorityRuntimeState.nextPendingElasticAddressOperationID = operationID;
@@ -876,28 +949,15 @@ inline void Brain::enqueueElasticAddressAssignmentAsync(
           return;
         }
 
-        PendingElasticAddressControlOperation pending;
-        pending.mothership = stream;
-        pending.provider = &provider;
-        pending.action = ProdigyBrainElasticAddressCoordinator::Action::prepareAssignment;
-        pending.operationID = operationID;
-        pending.sagaOperationID = operationID;
-        pending.transactionNonce = transactionNonce;
-        pending.mothershipIncarnation = mothershipIncarnation;
-        pending.authorityEpoch = authorityEpoch;
-        pending.machineUUID = machineUUID;
-        pending.machineCloudID.assign(machineCloudID);
-        pending.expectedDeliveryPrefix = deliveryPrefix;
-        prodigyOwnRoutableSubnetRegistration(request, pending.registration);
-        pendingElasticAddressControlOperations.emplace(operationID, std::move(pending));
-
         ProviderElasticAddressRequest providerRequest;
-        providerRequest.cloudID.assign(machineCloudID);
-        providerRequest.family = request.family;
-        providerRequest.intent = request.elasticIntent;
-        providerRequest.requestedAddress.assign(request.requestedAddress);
-        providerRequest.providerPool.assign(request.subnet.providerPool);
-        providerRequest.deliveryPrefix = deliveryPrefix;
+        providerRequest.cloudID.assign(pending.machineCloudID);
+        providerRequest.family = pending.registration.family;
+        providerRequest.intent = pending.registration.elasticIntent;
+        providerRequest.requestedAddress.assign(pending.registration.requestedAddress);
+        providerRequest.providerPool.assign(pending.registration.subnet.providerPool);
+        providerRequest.deliveryPrefix = pending.expectedDeliveryPrefix;
+        pending.providerOperationEnqueued = true;
+        pendingElasticAddressControlOperations.emplace(operationID, std::move(pending));
         if (elasticAddressOperations.enqueue(provider, operationID, providerRequest, transactionNonce))
         {
           if (completion) completion(true);
@@ -905,8 +965,7 @@ inline void Brain::enqueueElasticAddressAssignmentAsync(
         }
 
         pendingElasticAddressControlOperations.erase(operationID);
-        if (masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() &&
-            masterAuthorityRuntimeState.pendingElasticAddressReleases.empty())
+        if (!elasticAddressProviderFenceNeeded(masterAuthorityRuntimeState))
         {
           (void)provider.setElasticAddressReleaseFenceActive(false);
         }
@@ -965,7 +1024,6 @@ inline void Brain::enqueueElasticAddressReleaseAsync(
   pending.authorityEpoch = masterAuthorityEpoch;
   prodigyOwnRoutableSubnetUnregistration(request, pending.unregistration);
   prodigyOwnDistributableExternalSubnet(prefix, pending.releasedPrefix);
-  pendingElasticAddressControlOperations.emplace(operationID, std::move(pending));
 
   ProdigyPendingElasticAddressRelease release;
   release.operationID = operationID;
@@ -975,6 +1033,8 @@ inline void Brain::enqueueElasticAddressReleaseAsync(
   {
     release.transactionNonce = uint128_t(operationID) << 64 | operationID;
   }
+  pending.transactionNonce = release.transactionNonce;
+  pendingElasticAddressControlOperations.emplace(operationID, std::move(pending));
   prodigyOwnDistributableExternalSubnet(prefix, release.prefix);
   masterAuthorityRuntimeState.pendingElasticAddressReleases.push_back(std::move(release));
   (void)quarantinePendingElasticAddressReleasePrefixes(masterAuthorityRuntimeState);
@@ -984,7 +1044,7 @@ inline void Brain::enqueueElasticAddressReleaseAsync(
       [this, &provider, operationID, authorityEpoch, operationGeneration,
        completion = std::move(completion)](bool durable) mutable {
         const bool current = durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                             masterAuthorityRuntimeState.generation == operationGeneration;
+                             masterAuthorityRuntimeState.generation >= operationGeneration;
         if (!current)
         {
           if (completion) completion(false);
@@ -1016,10 +1076,8 @@ inline void Brain::completeElasticAddressAssignment(
   {
     if (operation.provider != nullptr)
     {
-      const bool fenceNeeded =
-          masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() == false ||
-          masterAuthorityRuntimeState.pendingElasticAddressReleases.empty() == false;
-      (void)operation.provider->setElasticAddressReleaseFenceActive(fenceNeeded);
+      (void)operation.provider->setElasticAddressReleaseFenceActive(
+          elasticAddressProviderFenceNeeded(masterAuthorityRuntimeState));
     }
     return;
   }
@@ -1049,9 +1107,7 @@ inline void Brain::completeElasticAddressAssignment(
         response.failure.assign("provider elastic address plan is malformed"_ctv);
       }
       sendRoutableSubnetRegistrationResponse(operation, response);
-      if (operation.provider != nullptr &&
-          masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() &&
-          masterAuthorityRuntimeState.pendingElasticAddressReleases.empty())
+      if (operation.provider != nullptr && !elasticAddressProviderFenceNeeded(masterAuthorityRuntimeState))
       {
         (void)operation.provider->setElasticAddressReleaseFenceActive(false);
       }
@@ -1079,7 +1135,7 @@ inline void Brain::completeElasticAddressAssignment(
     commitPendingElasticAddressStateChangeAsync(
         [this, sagaOperationID, authorityEpoch, operationGeneration](bool durable) {
           if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration &&
+              masterAuthorityRuntimeState.generation >= operationGeneration &&
               findPendingElasticAddressAssignment(sagaOperationID) != nullptr)
           {
             reconcilePendingElasticAddressAssignments();
@@ -1090,6 +1146,7 @@ inline void Brain::completeElasticAddressAssignment(
 
   ProdigyPendingElasticAddressAssignment *durable =
       findPendingElasticAddressAssignment(operation.sagaOperationID);
+  if (durable && durable->transactionNonce != operation.transactionNonce) return;
   if (durable == nullptr || durable->compensating)
   {
     reconcilePendingElasticAddressAssignments();
@@ -1114,7 +1171,7 @@ inline void Brain::completeElasticAddressAssignment(
     commitPendingElasticAddressStateChangeAsync(
         [this, sagaOperationID, authorityEpoch, operationGeneration](bool durable) {
           if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration &&
+              masterAuthorityRuntimeState.generation >= operationGeneration &&
               findPendingElasticAddressAssignment(sagaOperationID) != nullptr)
           {
             reconcilePendingElasticAddressAssignments();
@@ -1210,33 +1267,28 @@ inline void Brain::completeElasticAddressAssignment(
   const uint64_t sagaOperationID = saved.operationID;
   const uint64_t authorityEpoch = operation.authorityEpoch;
   const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
-  const uint128_t storedUUID = response.subnet.uuid;
-  commitPendingElasticAddressStateChangeAsync(
-      [this, operation = std::move(operation), response = std::move(response),
-       saved = std::move(saved), sagaOperationID, authorityEpoch, operationGeneration,
-       storedUUID](bool durable) mutable {
+  commitElasticAddressControlAsync(std::move(operation),
+      [this, response = std::move(response), saved = std::move(saved), sagaOperationID, authorityEpoch,
+       operationGeneration](PendingElasticAddressControlOperation& operation, bool durable) mutable {
         if (!durable || weAreMaster == false || masterAuthorityEpoch != authorityEpoch ||
-            masterAuthorityRuntimeState.generation != operationGeneration)
+            masterAuthorityRuntimeState.generation < operationGeneration)
         {
-          if (masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration)
+          if (!durable && masterAuthorityEpoch == authorityEpoch &&
+              findPendingElasticAddressAssignment(sagaOperationID) == nullptr)
           {
             for (auto it = brainConfig.distributableExternalSubnets.begin();
                  it != brainConfig.distributableExternalSubnets.end(); ++it)
             {
-              if (it->uuid == storedUUID)
+              if (prodigyDistributableExternalSubnetsExactlyMatch(*it, response.subnet))
               {
                 brainConfig.distributableExternalSubnets.erase(it);
                 break;
               }
             }
-            if (findPendingElasticAddressAssignment(sagaOperationID) == nullptr)
-            {
-              masterAuthorityRuntimeState.pendingElasticAddressAssignments.push_back(std::move(saved));
-            }
+            masterAuthorityRuntimeState.pendingElasticAddressAssignments.push_back(std::move(saved));
             operation.operationID = 0;
             operation.providerOperationEnqueued = false;
-            pendingElasticAddressControlOperations.insert_or_assign(sagaOperationID, std::move(operation));
+            pendingElasticAddressControlOperations.emplace(sagaOperationID, std::move(operation));
           }
           return;
         }
@@ -1259,16 +1311,14 @@ inline void Brain::completeElasticAddressCompensation(PendingElasticAddressContr
   {
     if (operation.provider != nullptr)
     {
-      const bool fenceNeeded =
-          masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() == false ||
-          masterAuthorityRuntimeState.pendingElasticAddressReleases.empty() == false;
-      (void)operation.provider->setElasticAddressReleaseFenceActive(fenceNeeded);
+      (void)operation.provider->setElasticAddressReleaseFenceActive(
+          elasticAddressProviderFenceNeeded(masterAuthorityRuntimeState));
     }
     return;
   }
   ProdigyPendingElasticAddressAssignment *durable =
       findPendingElasticAddressAssignment(operation.sagaOperationID);
-  if (durable == nullptr || durable->compensating == false)
+  if (durable == nullptr || durable->transactionNonce != operation.transactionNonce || !durable->compensating)
   {
     return;
   }
@@ -1292,7 +1342,7 @@ inline void Brain::completeElasticAddressCompensation(PendingElasticAddressContr
     commitPendingElasticAddressStateChangeAsync(
         [this, sagaOperationID, authorityEpoch, operationGeneration](bool durable) {
           if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration &&
+              masterAuthorityRuntimeState.generation >= operationGeneration &&
               findPendingElasticAddressAssignment(sagaOperationID) != nullptr)
           {
             reconcilePendingElasticAddressAssignments();
@@ -1324,20 +1374,19 @@ inline void Brain::completeElasticAddressCompensation(PendingElasticAddressContr
   const uint64_t sagaOperationID = saved.operationID;
   const uint64_t authorityEpoch = operation.authorityEpoch;
   const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
-  commitPendingElasticAddressStateChangeAsync(
-      [this, operation = std::move(operation), response = std::move(response),
-       saved = std::move(saved), sagaOperationID, authorityEpoch, operationGeneration](bool durable) mutable {
+  commitElasticAddressControlAsync(std::move(operation),
+      [this, response = std::move(response), saved = std::move(saved), sagaOperationID, authorityEpoch,
+       operationGeneration](PendingElasticAddressControlOperation& operation, bool durable) mutable {
         if (!durable || weAreMaster == false || masterAuthorityEpoch != authorityEpoch ||
-            masterAuthorityRuntimeState.generation != operationGeneration)
+            masterAuthorityRuntimeState.generation < operationGeneration)
         {
-          if (masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration &&
+          if (!durable && masterAuthorityEpoch == authorityEpoch &&
               findPendingElasticAddressAssignment(sagaOperationID) == nullptr)
           {
             masterAuthorityRuntimeState.pendingElasticAddressAssignments.push_back(std::move(saved));
             operation.operationID = 0;
             operation.providerOperationEnqueued = false;
-            pendingElasticAddressControlOperations.insert_or_assign(sagaOperationID, std::move(operation));
+            pendingElasticAddressControlOperations.emplace(sagaOperationID, std::move(operation));
           }
           return;
         }
@@ -1362,7 +1411,7 @@ inline void Brain::reconcilePendingElasticAddressAssignments(void)
     commitPendingElasticAddressStateChangeAsync(
         [this, authorityEpoch, operationGeneration](bool durable) {
           if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration)
+              masterAuthorityRuntimeState.generation >= operationGeneration)
           {
             reconcilePendingElasticAddressAssignments();
           }
@@ -1384,6 +1433,13 @@ inline void Brain::reconcilePendingElasticAddressAssignments(void)
     {
       continue;
     }
+    // An in-flight apply owns the reply and checks the target again on
+    // completion. Do not change its phase while it is still running.
+    if (std::any_of(pendingElasticAddressControlOperations.begin(), pendingElasticAddressControlOperations.end(),
+                    [sagaID](const auto& entry) {
+                      return entry.second.sagaOperationID == sagaID && entry.second.providerOperationEnqueued;
+                    }))
+      continue;
     ProviderElasticAddressPlan plan;
     plan.opaque.assign(assignment->providerPlan);
     ProviderElasticAddressRequest providerRequest;
@@ -1405,39 +1461,21 @@ inline void Brain::reconcilePendingElasticAddressAssignments(void)
          prodigyMachinePrivateAddressHostPrefix(*machine, assignment->registration.family, delivery) == false ||
          delivery.equals(assignment->expectedDeliveryPrefix) == false))
     {
-      if (assignment->compensating == false)
-      {
-        assignment->compensating = true;
-        assignment->lastFailure.assign("elastic assignment target identity changed before apply"_ctv);
-        assignment->nextAttemptMs = nowMs;
-        const uint64_t authorityEpoch = masterAuthorityEpoch;
-        const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
-        commitPendingElasticAddressStateChangeAsync(
-            [this, sagaID, authorityEpoch, operationGeneration](bool durable) {
-              if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                  masterAuthorityRuntimeState.generation == operationGeneration &&
-                  findPendingElasticAddressAssignment(sagaID) != nullptr)
-              {
-                reconcilePendingElasticAddressAssignments();
-              }
-            });
-        return;
-      }
-      continue;
-    }
-    bool alreadyEnqueued = false;
-    for (const auto& [operationID, control] : pendingElasticAddressControlOperations)
-    {
-      (void)operationID;
-      if (control.sagaOperationID == sagaID && control.providerOperationEnqueued)
-      {
-        alreadyEnqueued = true;
-        break;
-      }
-    }
-    if (alreadyEnqueued)
-    {
-      continue;
+      assignment->compensating = true;
+      assignment->lastFailure.assign("elastic assignment target identity changed before apply"_ctv);
+      assignment->nextAttemptMs = nowMs;
+      const uint64_t authorityEpoch = masterAuthorityEpoch;
+      const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
+      commitPendingElasticAddressStateChangeAsync(
+          [this, sagaID, authorityEpoch, operationGeneration](bool durable) {
+            if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
+                masterAuthorityRuntimeState.generation >= operationGeneration &&
+                findPendingElasticAddressAssignment(sagaID) != nullptr)
+            {
+              reconcilePendingElasticAddressAssignments();
+            }
+          });
+      return;
     }
 
     uint64_t attemptID = 0;
@@ -1449,13 +1487,20 @@ inline void Brain::reconcilePendingElasticAddressAssignments(void)
     const uint64_t authorityEpoch = masterAuthorityEpoch;
     const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
     commitPendingElasticAddressStateChangeAsync(
-        [this, sagaID, attemptID, authorityEpoch, operationGeneration](bool durable) {
+        [this, sagaID, attemptID, authorityEpoch, operationGeneration,
+         nonce = assignment->transactionNonce, attempts = assignment->attempts,
+         compensating = assignment->compensating](bool durable) {
           if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration)
+              masterAuthorityRuntimeState.generation >= operationGeneration)
           {
             ProdigyPendingElasticAddressAssignment *current =
                 findPendingElasticAddressAssignment(sagaID);
-            if (current == nullptr) return;
+            // A later write may carry this attempt, but it cannot authorize a
+            // different retry or a transition from apply to compensation.
+            if (!current || current->transactionNonce != nonce || current->attempts != attempts ||
+                current->compensating != compensating) return;
+            for (const auto& [id, active] : pendingElasticAddressControlOperations)
+              if (active.sagaOperationID == sagaID && active.providerOperationEnqueued) return;
             ProviderElasticAddressPlan currentPlan;
             currentPlan.opaque.assign(current->providerPlan);
             ProviderElasticAddressRequest currentRequest;
@@ -1464,10 +1509,11 @@ inline void Brain::reconcilePendingElasticAddressAssignments(void)
             auto waiting = pendingElasticAddressControlOperations.find(sagaID);
             if (waiting != pendingElasticAddressControlOperations.end())
             {
-              control = std::move(waiting->second);
+              if (waiting->second.transactionNonce == nonce && waiting->second.authorityEpoch == authorityEpoch)
+                control = std::move(waiting->second);
               pendingElasticAddressControlOperations.erase(waiting);
             }
-            else
+            if (control.sagaOperationID == 0)
             {
               control.sagaOperationID = sagaID;
               control.machineUUID = current->machineUUID;
@@ -1476,6 +1522,7 @@ inline void Brain::reconcilePendingElasticAddressAssignments(void)
               prodigyOwnRoutableSubnetRegistration(current->registration, control.registration);
             }
             control.operationID = attemptID;
+            control.transactionNonce = nonce;
             control.provider = iaas;
             control.authorityEpoch = authorityEpoch;
             control.providerOperationEnqueued = true;
@@ -1523,7 +1570,7 @@ inline void Brain::reconcilePendingElasticAddressReleases(void)
     commitPendingElasticAddressStateChangeAsync(
         [this, authorityEpoch, operationGeneration](bool durable) {
           if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration)
+              masterAuthorityRuntimeState.generation >= operationGeneration)
           {
             reconcilePendingElasticAddressReleases();
           }
@@ -1566,16 +1613,7 @@ inline void Brain::reconcilePendingElasticAddressReleases(void)
       continue;
     }
 
-    bool stillRegistered = false;
-    for (const DistributableExternalSubnet& active : brainConfig.distributableExternalSubnets)
-    {
-      if (active.uuid == release->prefix.uuid || active.name.equals(release->prefix.name))
-      {
-        stillRegistered = true;
-        break;
-      }
-    }
-    if (stillRegistered)
+    if (prodigyElasticAddressPrefixRegistered(brainConfig, release->prefix))
     {
       release->lastFailure.assign("routable prefix quarantine was not preserved"_ctv);
       release->nextAttemptMs = nowMs + 5'000;
@@ -1584,7 +1622,7 @@ inline void Brain::reconcilePendingElasticAddressReleases(void)
       commitPendingElasticAddressStateChangeAsync(
           [this, sagaOperationID, authorityEpoch, operationGeneration](bool durable) {
             if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                masterAuthorityRuntimeState.generation == operationGeneration &&
+                masterAuthorityRuntimeState.generation >= operationGeneration &&
                 findPendingElasticAddressRelease(sagaOperationID) != nullptr)
             {
               reconcilePendingElasticAddressReleases();
@@ -1612,7 +1650,7 @@ inline void Brain::reconcilePendingElasticAddressReleases(void)
       commitPendingElasticAddressStateChangeAsync(
           [this, sagaOperationID, authorityEpoch, operationGeneration](bool durable) {
             if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                masterAuthorityRuntimeState.generation == operationGeneration &&
+                masterAuthorityRuntimeState.generation >= operationGeneration &&
                 findPendingElasticAddressRelease(sagaOperationID) != nullptr)
             {
               reconcilePendingElasticAddressReleases();
@@ -1629,13 +1667,17 @@ inline void Brain::reconcilePendingElasticAddressReleases(void)
     const uint64_t authorityEpoch = masterAuthorityEpoch;
     const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
     commitPendingElasticAddressStateChangeAsync(
-        [this, sagaOperationID, attemptOperationID, authorityEpoch, operationGeneration](bool durable) {
+        [this, sagaOperationID, attemptOperationID, authorityEpoch, operationGeneration,
+         nonce = release->transactionNonce, attempts = release->attempts](bool durable) {
           if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration)
+              masterAuthorityRuntimeState.generation >= operationGeneration)
           {
             ProdigyPendingElasticAddressRelease *current =
                 findPendingElasticAddressRelease(sagaOperationID);
-            if (current == nullptr) return;
+            if (!current || current->transactionNonce != nonce || current->attempts != attempts ||
+                current->nextAttemptMs > Time::now<TimeResolution::ms>() ||
+                routablePrefixHasOwnedResourceLease(current->prefix.uuid) ||
+                prodigyElasticAddressPrefixRegistered(brainConfig, current->prefix)) return;
             PendingElasticAddressControlOperation pending;
             for (auto it = pendingElasticAddressControlOperations.begin();
                  it != pendingElasticAddressControlOperations.end(); ++it)
@@ -1643,7 +1685,9 @@ inline void Brain::reconcilePendingElasticAddressReleases(void)
               if (it->second.action == ProdigyBrainElasticAddressCoordinator::Action::release &&
                   it->second.sagaOperationID == sagaOperationID)
               {
-                pending = std::move(it->second);
+                if (it->second.providerOperationEnqueued) return;
+                if (it->second.transactionNonce == nonce && it->second.authorityEpoch == authorityEpoch)
+                  pending = std::move(it->second);
                 pendingElasticAddressControlOperations.erase(it);
                 break;
               }
@@ -1656,6 +1700,7 @@ inline void Brain::reconcilePendingElasticAddressReleases(void)
               prodigyOwnDistributableExternalSubnet(current->prefix, pending.releasedPrefix);
             }
             pending.operationID = attemptOperationID;
+            pending.transactionNonce = nonce;
             pending.authorityEpoch = authorityEpoch;
             pending.provider = iaas;
             pending.providerOperationEnqueued = true;
@@ -1698,16 +1743,14 @@ inline void Brain::completeElasticAddressRelease(PendingElasticAddressControlOpe
   {
     if (operation.provider != nullptr)
     {
-      const bool fenceNeeded =
-          masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() == false ||
-          masterAuthorityRuntimeState.pendingElasticAddressReleases.empty() == false;
-      (void)operation.provider->setElasticAddressReleaseFenceActive(fenceNeeded);
+      (void)operation.provider->setElasticAddressReleaseFenceActive(
+          elasticAddressProviderFenceNeeded(masterAuthorityRuntimeState));
     }
     return;
   }
   ProdigyPendingElasticAddressRelease *release =
       findPendingElasticAddressRelease(operation.sagaOperationID);
-  if (release == nullptr ||
+  if (release == nullptr || release->transactionNonce != operation.transactionNonce ||
       prodigyDistributableExternalSubnetsExactlyMatch(release->prefix, operation.releasedPrefix) == false)
   {
     return;
@@ -1728,7 +1771,7 @@ inline void Brain::completeElasticAddressRelease(PendingElasticAddressControlOpe
           [this, operation = std::move(operation), response = std::move(response),
            authorityEpoch, operationGeneration](bool durable) mutable {
             if (durable && weAreMaster && masterAuthorityEpoch == authorityEpoch &&
-                masterAuthorityRuntimeState.generation == operationGeneration)
+                masterAuthorityRuntimeState.generation >= operationGeneration)
             {
               sendRoutableSubnetUnregistrationResponse(operation, response);
             }
@@ -1758,20 +1801,19 @@ inline void Brain::completeElasticAddressRelease(PendingElasticAddressControlOpe
   const uint64_t sagaOperationID = saved.operationID;
   const uint64_t authorityEpoch = operation.authorityEpoch;
   const uint64_t operationGeneration = masterAuthorityRuntimeState.generation + 1;
-  commitPendingElasticAddressStateChangeAsync(
-      [this, operation = std::move(operation), response = std::move(response),
-       saved = std::move(saved), sagaOperationID, authorityEpoch, operationGeneration](bool durable) mutable {
+  commitElasticAddressControlAsync(std::move(operation),
+      [this, response = std::move(response), saved = std::move(saved), sagaOperationID, authorityEpoch,
+       operationGeneration](PendingElasticAddressControlOperation& operation, bool durable) mutable {
         if (!durable || weAreMaster == false || masterAuthorityEpoch != authorityEpoch ||
-            masterAuthorityRuntimeState.generation != operationGeneration)
+            masterAuthorityRuntimeState.generation < operationGeneration)
         {
-          if (masterAuthorityEpoch == authorityEpoch &&
-              masterAuthorityRuntimeState.generation == operationGeneration &&
+          if (!durable && masterAuthorityEpoch == authorityEpoch &&
               findPendingElasticAddressRelease(sagaOperationID) == nullptr)
           {
             masterAuthorityRuntimeState.pendingElasticAddressReleases.push_back(std::move(saved));
             operation.operationID = 0;
             operation.providerOperationEnqueued = false;
-            pendingElasticAddressControlOperations.insert_or_assign(sagaOperationID, std::move(operation));
+            pendingElasticAddressControlOperations.emplace(sagaOperationID, std::move(operation));
           }
           return;
         }
@@ -1805,12 +1847,15 @@ inline void Brain::elasticAddressOperationCompleted(
     return;
   }
 
-  PendingElasticAddressControlOperation pending = std::move(pendingIt->second);
-  owner.pendingElasticAddressControlOperations.erase(pendingIt);
-  if (pending.action != action)
+  // A waiting reply can reuse the preparation ID, but it is not the
+  // provider operation that produced this callback.
+  if (!pendingIt->second.providerOperationEnqueued || pendingIt->second.operationID != operationID ||
+      pendingIt->second.action != action)
   {
     return;
   }
+  PendingElasticAddressControlOperation pending = std::move(pendingIt->second);
+  owner.pendingElasticAddressControlOperations.erase(pendingIt);
   if (action == ProdigyBrainElasticAddressCoordinator::Action::prepareAssignment ||
       action == ProdigyBrainElasticAddressCoordinator::Action::applyAssignment)
   {
@@ -2030,6 +2075,41 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
         }
       }
 
+      // Registering a name again replaces that registration. Only an
+      // operator-declared BGP prefix may be replaced, only under its own
+      // identity, and while resources are leased from it only by an
+      // identical registration: changing it would strand the leases, and a
+      // provider prefix is released only by unregistering it.
+      for (const DistributableExternalSubnet& existing : brainConfig.distributableExternalSubnets)
+      {
+        if (response.failure.empty() == false)
+        {
+          break;
+        }
+        if (existing.name.equals(request.subnet.name) == false)
+        {
+          if (request.subnet.uuid != 0 && existing.uuid == request.subnet.uuid)
+          {
+            response.failure.snprintf<"routable prefix uuid belongs to prefix '{}'"_ctv>(existing.name);
+          }
+          continue;
+        }
+        if (existing.kind != RoutablePrefixKind::BGP ||
+            (request.subnet.uuid != 0 && request.subnet.uuid != existing.uuid))
+        {
+          response.failure.assign("routable prefix already exists with different configuration; unregister it first"_ctv);
+        }
+        else
+        {
+          request.subnet.uuid = existing.uuid;
+          if (routablePrefixHasOwnedResourceLease(existing.uuid) &&
+              !prodigyDistributableExternalSubnetsExactlyMatch(existing, request.subnet))
+          {
+            response.failure.assign("routable prefix has owned resources"_ctv);
+          }
+        }
+      }
+
       if (response.failure.empty())
       {
         BrainConfig previousConfig;
@@ -2042,10 +2122,6 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
         {
           if (existing.name.equals(request.subnet.name))
           {
-            if (request.subnet.uuid == 0)
-            {
-              request.subnet.uuid = existing.uuid;
-            }
             prodigyOwnDistributableExternalSubnet(request.subnet, existing);
             replaced = true;
             break;

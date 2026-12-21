@@ -1843,6 +1843,26 @@ static void testStatefulShardGroupsWire(TestSuite& suite)
   message = reinterpret_cast<Message *>(frame.data());
   suite.expect(!validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
                "shard_groups_hub_rejects_a_frame_carrying_a_deployment");
+
+  relay.version = prodigyStatefulShardGroupsWithdrawnVersion;
+  notice.version = prodigyStatefulShardGroupsNoticeWithdrawnVersion;
+  suite.expect(!prodigyStatefulShardGroupsValid(relay) && !prodigyStatefulShardGroupsNoticeValid(notice),
+               "shard_withdrawal_never_targets_the_new_group");
+  relay.shardGroup = notice.shardGroup = 0;
+  relayed.clear();
+  member.clear();
+  BitseryEngine::serialize(relayed, relay);
+  BitseryEngine::serialize(member, notice);
+  frame.clear();
+  Message::construct(frame, NeuronTopic::statefulShardGroups, uint128_t(5), relayed);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal()),
+               "shard_withdrawal_reaches_neuron");
+  frame.clear();
+  Message::construct(frame, ContainerTopic::statefulShardGroups, member);
+  message = reinterpret_cast<Message *>(frame.data());
+  suite.expect(validateContainerPayloadForHub(message->topic, message->args, message->terminal()),
+               "shard_withdrawal_reaches_old_group_member");
 }
 
 // The Neuron's resize adoption decisions (prodigy/neuron/resize.adoption.h).
@@ -4516,24 +4536,38 @@ int main(int argc, char **argv)
     frame.clear(); Message::construct(frame, BrainTopic::advertiseCapabilities, uint64_t(1)); message = reinterpret_cast<Message *>(frame.data());
     suite.expect(ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal()), "upgrade_capability_ingress_valid");
     suite.expect(!ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal() - 1), "upgrade_capability_ingress_truncated");
-    for (uint8_t response : {uint8_t(0), uint8_t(1)})
+    for (uint8_t response : {uint8_t(0), uint8_t(1), uint8_t(2)})
     {
       String digest;
-      if (response) digest.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+      if (response == 1) digest.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
       frame.clear(); Message::construct(frame, BrainTopic::observeAuthorityElection, response, uint64_t(7),
-          response ? uint64_t(14) : uint64_t(0), digest);
+          response == 1 ? uint64_t(14) : uint64_t(0), digest);
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal()),
-          "authority_election_frontier_ingress_valid");
+          response == 2 ? "authority_election_abstention_ingress_valid" : "authority_election_frontier_ingress_valid");
       suite.expect(!ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal() - 1),
           "authority_election_frontier_ingress_truncated");
       suite.expect(!ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal() + 1),
           "authority_election_frontier_ingress_trailing");
       frame.clear(); Message::construct(frame, BrainTopic::observeAuthorityElection, response, uint64_t(0),
-          response ? uint64_t(14) : uint64_t(0), digest);
+          response == 1 ? uint64_t(14) : uint64_t(0), digest);
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(!ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal()),
           "authority_election_frontier_ingress_zero_nonce_rejected");
+    }
+    {
+      // An abstention (response 2) echoes the nonce and carries neither a
+      // generation nor a digest; anything else in that slot is rejected.
+      auto valid = [&](uint8_t response, uint64_t generation, const String& digest) {
+        frame.clear();
+        Message::construct(frame, BrainTopic::observeAuthorityElection, response, uint64_t(7), generation, digest);
+        message = reinterpret_cast<Message *>(frame.data());
+        return ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal());
+      };
+      const String digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
+      suite.expect(!valid(2, 14, String{}) && !valid(2, 0, digest) && !valid(2, 14, digest),
+          "authority_election_abstention_carries_no_frontier");
+      suite.expect(!valid(3, 0, String{}), "authority_election_unknown_response_rejected");
     }
     ProdigyDeploymentPlacementPolicy placement = {}; placement.applicationID=1; placement.versionID=2;
     placement.operationID.assign("00000000-0000-4000-8000-000000000001"_ctv); placement.eligibleMachineUUIDs.push_back(3);
@@ -4614,6 +4648,110 @@ int main(int argc, char **argv)
       // A row bound to an instruction must name its schema.
       reply.rows[0].schema.clear();
       suite.expect(!prodigyMachinePurchaseReportValid(reply, query.clusterUUID), "purchase_wire_instruction_names_schema");
+    }
+
+    {
+      // A removal's provisioning freeze: one topic, one payload both ways.
+      using Freeze = FreezeProvisioning;
+      constexpr auto topic = MothershipTopic::freezeProvisioning;
+      static_assert(uint16_t(topic) == 84);
+      suite.expect(std::strcmp(prodigyMothershipTopicName(topic), "freezeProvisioning") == 0, "freeze_wire_topic_name");
+      Freeze request = {};
+      request.clusterUUID = (uint128_t(0x12) << 120) | 0x34;
+      request.removalID = (uint128_t(0x56) << 120) | 0x78;
+      request.action = Freeze::freeze;
+      auto accepts = [&](const Freeze& input, bool truncate = false) {
+        String encoded = {};
+        Message::constructSerialized(encoded, const_cast<Freeze&>(input), topic);
+        auto *control = reinterpret_cast<Message *>(encoded.data());
+        return ProdigyIngressValidation::validateMothershipPayload(
+            control->topic, control->args, control->terminal() - (truncate ? 1 : 0));
+      };
+      suite.expect(accepts(request) && !accepts(request, true), "freeze_wire_accepts_freeze_request");
+      // Neuron inventory failures also use 84 on their own stream. Neither
+      // the empty request nor a profile report is a Mothership command.
+      static_assert(uint16_t(topic) == uint16_t(NeuronTopic::machineHardwareInventoryFailure));
+      auto acceptsInventory = [&](auto&&... fields) {
+        String frame;
+        Message::construct(frame, NeuronTopic::machineHardwareInventoryFailure, fields...);
+        auto *message = reinterpret_cast<Message *>(frame.data());
+        return ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+      };
+      suite.expect(!acceptsInventory() && !acceptsInventory(String("profile"_ctv)),
+                   "freeze_wire_rejects_neuron_inventory_messages_on_control_stream");
+      Freeze unfreeze = request;
+      unfreeze.action = Freeze::unfreeze;
+      suite.expect(accepts(unfreeze), "freeze_wire_accepts_unfreeze_request");
+      Freeze inspect = request;
+      inspect.action = Freeze::inspect;
+      suite.expect(accepts(inspect), "freeze_wire_accepts_inventory_request");
+      auto rejects = [&](auto mutate, const char *name) {
+        Freeze invalid = request;
+        mutate(invalid);
+        suite.expect(!accepts(invalid), name);
+      };
+      rejects([](Freeze& p) { p.version = 2; }, "freeze_wire_rejects_unknown_version");
+      rejects([](Freeze& p) { p.clusterUUID = 0; }, "freeze_wire_requires_cluster");
+      rejects([](Freeze& p) { p.removalID = 0; }, "freeze_wire_requires_removal");
+      rejects([](Freeze& p) { p.action = 0; }, "freeze_wire_rejects_missing_action");
+      rejects([](Freeze& p) { p.action = 4; }, "freeze_wire_rejects_unknown_action");
+      rejects([](Freeze& p) { p.success = true; }, "freeze_wire_rejects_reply_as_request");
+      rejects([](Freeze& p) { p.failure = "x"_ctv; }, "freeze_wire_rejects_request_failure");
+      rejects([](Freeze& p) { p.hasTopology = true; }, "freeze_wire_rejects_request_topology");
+      rejects([](Freeze& p) { p.budgets.emplace_back().schema = "s"_ctv; }, "freeze_wire_rejects_request_report");
+      rejects([](Freeze& p) { p.retirements.emplace_back().machineUUID = 1; }, "freeze_wire_rejects_request_retirements");
+      rejects([](Freeze& p) { p.purchases.push_back({1, 0, 1, ListMachinePurchases::pending}); }, "freeze_wire_rejects_request_purchases");
+
+      rejects([](Freeze& p) { p.pendingMachines.emplace_back(); }, "freeze_wire_rejects_request_pending_machines");
+      rejects([](Freeze& p) { p.unprovenPurchases = true; }, "freeze_wire_rejects_request_uncertainty");
+      Freeze reply = request;
+      reply.success = true;
+      reply.hasTopology = true;
+      reply.topology.version = 7;
+      auto& row = reply.purchases.emplace_back();
+      row.operationID = 9;
+      row.count = 2;
+      row.reason = ListMachinePurchases::pending;
+      row.schema = "s"_ctv;
+      row.provider = "aws"_ctv;
+      auto& token = row.launchTokens.emplace_back();
+      for (unsigned i = 0; i < 64; ++i) token.append('a');
+      row.cloudIDs.push_back("i-1"_ctv);
+      reply.pendingMachines.emplace_back().cloudID = "i-3"_ctv;
+      reply.unprovenPurchases = true;
+      auto& budget = reply.budgets.emplace_back();
+      budget.schema = "s"_ctv;
+      budget.budget = 4;
+      budget.used = 3;
+      auto& retirement = reply.retirements.emplace_back();
+      retirement.machineUUID = 0x99;
+      retirement.cloudID = "i-2"_ctv;
+      String payload = {};
+      BitseryEngine::serialize(payload, reply);
+      Freeze received = {};
+      suite.expect(BitseryEngine::deserializeSafe(payload, received) && prodigyFreezeProvisioningResponseValid(request, received) &&
+                       received.unprovenPurchases && received.pendingMachines.size() == 1 &&
+                       received.pendingMachines.front().cloudID.equals("i-3"_ctv) &&
+                       received.topology.version == 7 && received.purchases.size() == 1 &&
+                       received.purchases[0].launchTokens.size() == 1 && received.purchases[0].cloudIDs[0].equals("i-1"_ctv) &&
+                       received.budgets.size() == 1 && received.budgets[0].budget == 4 && received.budgets[0].used == 3 &&
+                       received.retirements.size() == 1 && received.retirements[0].cloudID.equals("i-2"_ctv) && !accepts(received),
+                   "freeze_wire_reply_round_trips_report_and_is_not_a_request");
+      row.launchTokens.clear();
+      suite.expect(!prodigyFreezeProvisioningResponseValid(request, reply), "freeze_wire_rejects_unbound_cloud_id");
+      reply = received;
+      reply.hasTopology = false;
+      suite.expect(!prodigyFreezeProvisioningResponseValid(request, reply), "freeze_wire_success_reply_carries_topology");
+      Freeze refused = request;
+      refused.failure = "refused"_ctv;
+      suite.expect(prodigyFreezeProvisioningResponseValid(request, refused), "freeze_wire_refusal_is_valid");
+      refused.budgets.emplace_back();
+      suite.expect(!prodigyFreezeProvisioningResponseValid(request, refused), "freeze_wire_refusal_carries_no_report");
+      Freeze unfrozen = unfreeze;
+      unfrozen.success = true;
+      suite.expect(prodigyFreezeProvisioningResponseValid(unfreeze, unfrozen), "freeze_wire_unfreeze_reply_valid");
+      unfrozen.hasTopology = true;
+      suite.expect(!prodigyFreezeProvisioningResponseValid(unfreeze, unfrozen), "freeze_wire_unfreeze_reply_carries_no_report");
     }
 
     String lifecyclePayload;

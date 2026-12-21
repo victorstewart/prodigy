@@ -13,11 +13,11 @@ public:
   {
     if (condition)
     {
-      basics_log("PASS: %s\n", name);
+      std::fprintf(stdout, "PASS: %s\n", name);
     }
     else
     {
-      basics_log("FAIL: %s\n", name);
+      std::fprintf(stderr, "FAIL: %s\n", name);
       failed += 1;
     }
   }
@@ -27,12 +27,15 @@ class FakeDestroyBrainIaaS : public BrainIaaS {
 public:
 
   Vector<String> destroyedCloudIDs;
+  bool deferDestroy = false;
+  String destroyFailure;
   String lastHardRebootCloudID;
   uint32_t hardRebootCalls = 0;
   String hardRebootFailure;
   String destroyedClusterUUID;
   uint32_t destroyedClusterCount = 0;
   String clusterDestroyFailure;
+  Vector<String> clusterSkipCloudIDs;
 
   void boot(void) override {}
   void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count, bytell_hash_set<Machine *>& newMachines, String& error) override
@@ -76,15 +79,17 @@ public:
   }
   void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
   {
-    (void)coro;
-    failure.clear();
     destroyedCloudIDs.push_back(cloudID);
+    if (deferDestroy) co_await coro->suspend();
+    failure = destroyFailure;
   }
 
-  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error) override
+  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
+                              const Vector<String>& skipCloudIDs = {}) override
   {
     (void)coro;
     destroyedClusterUUID = clusterUUID;
+    clusterSkipCloudIDs = skipCloudIDs;
     destroyed = destroyedClusterCount;
     error = clusterDestroyFailure;
     co_return;
@@ -194,11 +199,27 @@ int main(void)
   suite.expect(iaas.destroyedCloudIDs[0] == "i-001"_ctv, "destroy_provider_machines_first");
   suite.expect(iaas.destroyedCloudIDs[1] == "i-002"_ctv, "destroy_provider_machines_second");
 
+  {
+    FakeDestroyBrainIaaS deferred;
+    deferred.deferDestroy = true;
+    CoroutineStack stack;
+    mothershipDestroyProviderMachines(&stack, deferred, cloudIDs, destroyed, &failure);
+    suite.expect(!destroyed && stack.hasSuspendedCoroutines() && deferred.destroyedCloudIDs.size() == 1,
+                 "destroy_provider_default_waits_for_first_machine");
+    deferred.destroyFailure = "provider failed"_ctv;
+    stack.co_consume();
+    suite.expect(!destroyed && failure == "provider failed"_ctv && !stack.hasSuspendedCoroutines() &&
+                     deferred.destroyedCloudIDs.size() == 1,
+                 "destroy_provider_default_stops_on_deferred_failure");
+  }
+
   Vector<String> badCloudIDs = {};
+  badCloudIDs.push_back("i-valid"_ctv);
   badCloudIDs.push_back(""_ctv);
-  failure.clear();
+  // Reuse a read-only error as a caller retrying a failed removal might.
+  failure = "previous failure"_ctv;
   bool rejected = mothershipDestroyProviderMachinesInline(iaas, badCloudIDs, &failure);
-  suite.expect(rejected == false, "destroy_provider_machines_rejects_empty");
+  suite.expect(!rejected && iaas.destroyedCloudIDs.size() == 2, "destroy_provider_machines_rejects_empty_before_submission");
   suite.expect(failure == "cloudID required"_ctv, "destroy_provider_machines_rejects_empty_reason");
 
   iaas.destroyedClusterCount = 5;
@@ -209,6 +230,15 @@ int main(void)
   suite.expect(failure.size() == 0, "destroy_provider_cluster_machines_no_failure");
   suite.expect(iaas.destroyedClusterUUID == "0xabc123"_ctv, "destroy_provider_cluster_machines_uuid");
   suite.expect(destroyedClusterMachines == 5, "destroy_provider_cluster_machines_count");
+
+  {
+    Vector<String> skip;
+    skip.push_back("i-last-brain"_ctv);
+    failure.clear();
+    destroyedCluster = mothershipDestroyProviderClusterMachinesInline(iaas, "0xabc123"_ctv, destroyedClusterMachines, &failure, skip);
+    suite.expect(destroyedCluster && iaas.clusterSkipCloudIDs.size() == 1 && iaas.clusterSkipCloudIDs[0] == "i-last-brain"_ctv,
+                 "destroy_provider_cluster_machines_passes_skipped_cloud_ids");
+  }
 
   iaas.clusterDestroyFailure.assign("provider cluster destroy failed"_ctv);
   failure.clear();

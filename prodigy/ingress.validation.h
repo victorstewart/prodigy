@@ -255,6 +255,19 @@ static bool extractResolveMachinePurchaseRequest(uint8_t *cursor, uint8_t *termi
          BitseryEngine::deserializeSafe(bytes, request) && prodigyResolveMachinePurchaseRequestValid(request);
 }
 
+// A request carries only its fixed header and an empty report: version,
+// cluster, removal, action, success, empty failure, no topology and three
+// empty lists. The bound leaves room for an empty topology's encoding.
+static constexpr uint32_t freezeProvisioningMaximumRequestBytes = 4096;
+
+static bool extractFreezeProvisioningRequest(uint8_t *cursor, uint8_t *terminal, FreezeProvisioning& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= freezeProvisioningMaximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyFreezeProvisioningRequestValid(request);
+}
+
 static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
 {
   if (args == nullptr || terminal == nullptr || args > terminal)
@@ -280,6 +293,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       {
         ResolveMachinePurchase request = {};
         return extractResolveMachinePurchaseRequest(cursor, terminal, request);
+      }
+    case MothershipTopic::freezeProvisioning:
+      {
+        FreezeProvisioning request = {};
+        return extractFreezeProvisioningRequest(cursor, terminal, request);
       }
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
@@ -632,12 +650,14 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         uint8_t response = 0;
         uint64_t nonce = 0, generation = 0;
         String digest;
-        if (!extractFixed(cursor, terminal, response) || response > 1 ||
+        // 0 requests a frontier, 1 answers with one, 2 abstains: the
+        // responder's authority storage cannot vouch for a durable revision.
+        if (!extractFixed(cursor, terminal, response) || response > 2 ||
             !extractFixed(cursor, terminal, nonce) || nonce == 0 ||
             !extractFixed(cursor, terminal, generation) ||
             !extractVariableStringView(cursor, terminal, digest) || cursor != terminal) return false;
-        return response ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
-                          generation == 0 && digest.empty();
+        return response == 1 ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
+                               generation == 0 && digest.empty();
       }
     case BrainTopic::peerHeartbeat:
       {

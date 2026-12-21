@@ -203,11 +203,11 @@ int main(void)
                     output == "token"_ctv && failure.empty(),
                 "command_capture_keeps_successful_stderr_out_of_material");
 
-   suite.expect(capture.run("printf broken >&2; exit 7"_ctv, output,
+   suite.expect(capture.run("printf secret-token >&2; exit 7"_ctv, output,
                             ProdigyCommandCapture::Clock::now() + std::chrono::seconds(2),
                             &failure) == false &&
-                    output.empty() && failure == "broken"_ctv,
-                "command_capture_nonzero_exit_is_transactional_and_preserves_detail");
+                    output.empty() && failure == "command exited with status 7"_ctv,
+                "command_capture_never_discloses_failed_credential_stderr");
 
    suite.expect(capture.run("printf secret-token; exit 7"_ctv, output,
                             ProdigyCommandCapture::Clock::now() + std::chrono::seconds(2),
@@ -220,6 +220,17 @@ int main(void)
                             &failure) == false &&
                     output.empty() && failure == "credential command output exceeds 1 MiB"_ctv,
                 "command_capture_enforces_output_cap");
+
+   suite.expect(capture.run("printf x; head -c 1048575 /dev/zero >&2"_ctv, output,
+                            ProdigyCommandCapture::Clock::now() + std::chrono::seconds(5),
+                            &failure) &&
+                    output == "x"_ctv && failure.empty(),
+                "command_capture_accepts_exact_combined_output_cap");
+   suite.expect(capture.run("printf x; head -c 1048576 /dev/zero >&2"_ctv, output,
+                            ProdigyCommandCapture::Clock::now() + std::chrono::seconds(5),
+                            &failure) == false &&
+                    output.empty() && failure == "credential command output exceeds 1 MiB"_ctv,
+                "command_capture_enforces_combined_stdout_stderr_cap");
 
    std::string pidPathTemplate = prodigyTestScratchTemplate("prodigy-command-capture-XXXXXX");
    char *pidPath = pidPathTemplate.data();

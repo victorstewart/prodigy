@@ -856,6 +856,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   BrainBase *previousBrain = thisBrain;
   thisNeuron = &local;
 
+  AutoProvisionBrainIaaS provider = {};
   StreamingTestBrain brain = {};
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
@@ -1011,7 +1012,13 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
       testRefusedMemberStaysWithoutConstructiveMoves(suite, brain, deployment, moving);
       testRefusedMemberRelocation(suite, brain, deployment, machines, moving);
     }
-    else testSingleMemberRelocation(suite, brain, deployment, machines, moving);
+    else
+    {
+      // Price the full requested step. A fixed fleet can instead take a smaller
+      // step in place when the spare is one MB short of the requested grant.
+      brain.iaas = &provider;
+      testSingleMemberRelocation(suite, brain, deployment, machines, moving);
+    }
     thisBrain = &brain;
     for (auto *member : deployment.containers)
     {

@@ -90,7 +90,8 @@ static inline bool prodigyCreatePrivateStateAncestors(const std::string& directo
   return true;
 }
 
-static inline bool prodigyRestrictPrivateStateEntry(const std::string& path, const struct stat& status, String *failure)
+static inline bool prodigyRestrictPrivateStateEntry(const std::string& path, const struct stat& status,
+                                                    String *failure, bool storeOpen = false)
 {
   if (status.st_uid != ::geteuid())
   {
@@ -121,6 +122,7 @@ static inline bool prodigyRestrictPrivateStateEntry(const std::string& path, con
 
   if ((status.st_mode & 07777) != required && ::chmod(path.c_str(), required) != 0)
   {
+    if (storeOpen && S_ISREG(status.st_mode) && errno == ENOENT) return true;
     prodigyPrivateStateSetFailure(failure, "failed to restrict persistent state entry", path);
     return false;
   }
@@ -128,7 +130,22 @@ static inline bool prodigyRestrictPrivateStateEntry(const std::string& path, con
   return true;
 }
 
-static inline bool prodigyPreparePrivateStateDirectory(const String& path, String *failure = nullptr)
+// After open, TidesDB can retire a WAL between readdir, lstat and chmod.
+// Only an already removed child can be skipped. The initial walk, the root
+// directory and any unsafe entry still fail closed.
+static inline bool prodigyRestrictPrivateStateChild(const std::string& path, bool storeOpen, String *failure)
+{
+  struct stat status = {};
+  if (::lstat(path.c_str(), &status) != 0)
+  {
+    if (storeOpen && errno == ENOENT) return true;
+    prodigyPrivateStateSetFailure(failure, "failed to inspect persistent state entry", path);
+    return false;
+  }
+  return prodigyRestrictPrivateStateEntry(path, status, failure, storeOpen);
+}
+
+static inline bool prodigyPreparePrivateStateDirectory(const String& path, String *failure = nullptr, bool storeOpen = false)
 {
   if (failure)
   {
@@ -179,15 +196,7 @@ static inline bool prodigyPreparePrivateStateDirectory(const String& path, Strin
   const std::filesystem::recursive_directory_iterator end = {};
   while (error.value() == 0 && iterator != end)
   {
-    const std::string entry = iterator->path().string();
-    struct stat entryStatus = {};
-    if (::lstat(entry.c_str(), &entryStatus) != 0)
-    {
-      prodigyPrivateStateSetFailure(failure, "failed to inspect persistent state entry", entry);
-      return false;
-    }
-
-    if (prodigyRestrictPrivateStateEntry(entry, entryStatus, failure) == false)
+    if (!prodigyRestrictPrivateStateChild(iterator->path().string(), storeOpen, failure))
     {
       return false;
     }
@@ -256,7 +265,7 @@ private:
     // process umask. Restrict what they created too; the 0700 directory
     // already keeps files created later by flushes away from other users.
     if (!TidesDB::open(failure)) return false;
-    if (!prodigyPreparePrivateStateDirectory(path(), failure))
+    if (!prodigyPreparePrivateStateDirectory(path(), failure, true))
     {
       // A retry must be able to run inline preparation without competing
       // with a handle we never admitted.

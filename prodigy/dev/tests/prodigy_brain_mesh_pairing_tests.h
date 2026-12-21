@@ -1,0 +1,717 @@
+// Included by prodigy_brain_replication_credentials_unit.cpp after its shared fixtures.
+//
+// Pairing authority across Brain roles: only a master pairs, a promoted master
+// rebuilds its pairings from Neuron inventories, and the recovered halves are
+// gathered only while it does.
+
+static constexpr uint64_t meshPairingTestService = (uint64_t(62'401) << 48) | (uint64_t(1) << 40);
+static constexpr uint16_t meshPairingTestPort = 7111;
+
+struct MeshPairingTestCluster {
+  TestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  Rack rack = {};
+  Machine machine = {};
+  ApplicationDeployment deployment = {};
+  BrainBase *previousBrain = nullptr;
+
+  explicit MeshPairingTestCluster(bool master)
+  {
+    brain.iaas = &iaas;
+    brain.weAreMaster = master;
+    brain.ignited = true;
+    brain.brainConfig.datacenterFragment = 1;
+    previousBrain = thisBrain;
+    thisBrain = &brain;
+
+    rack.uuid = 62'401;
+    machine.uuid = uint128_t(0x62401);
+    machine.private4 = 0x0A000061;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.fragment = 0x1261;
+    machine.rack = &rack;
+    machine.neuron.machine = &machine;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = 61;
+    machine.neuron.connected = true;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.neurons.insert(&machine.neuron);
+
+    deployment.plan = makeDeploymentPlan(62'401, 1);
+    deployment.plan.minimumSubscriberCapacity = 4;
+    deployment.state = DeploymentState::none;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+  }
+
+  // A member that advertises the service and subscribes to it (`any`).
+  void seed(ContainerView& container, uint128_t uuid, uint8_t fragment, Machine *owner = nullptr)
+  {
+    container.uuid = uuid;
+    container.deploymentID = deployment.plan.config.deploymentID();
+    container.applicationID = deployment.plan.config.applicationID;
+    container.machine = owner ? owner : &machine;
+    container.lifetime = ApplicationLifetime::base;
+    container.state = ContainerState::healthy;
+    container.runtimeReady = true;
+    container.fragment = fragment;
+    container.setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, container.machine->fragment, fragment);
+    container.addresses.emplace_back(container.meshAddress, uint8_t(128));
+    container.createdAtMs = 123'401;
+    container.advertisements.insert_or_assign(meshPairingTestService,
+        Advertisement(meshPairingTestService, ContainerState::scheduled, ContainerState::destroying, meshPairingTestPort));
+    container.subscriptions.insert_or_assign(meshPairingTestService,
+        Subscription(meshPairingTestService, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
+  }
+
+  BrainReplicatedContainerRuntimeState replicated(ContainerView& seedView)
+  {
+    BrainReplicatedContainerRuntimeState state = {};
+    state.machineUUID = machine.uuid;
+    state.machinePrivate4 = machine.private4;
+    state.plan = seedView.generatePlan(deployment.plan);
+    state.runtimeLogicalCores = 1;
+    state.runtimeMemoryMB = 256;
+    state.runtimeStorageMB = 128;
+    return state;
+  }
+
+  ContainerView *restored(uint128_t uuid)
+  {
+    auto it = brain.containers.find(uuid);
+    return it == brain.containers.end() ? nullptr : it->second;
+  }
+
+  void upload(const ContainerPlan& plan)
+  {
+    upload(Vector<ContainerPlan> {plan});
+  }
+
+  // One inventory frame: every container the machine runs.
+  void upload(const Vector<ContainerPlan>& plans)
+  {
+    uploadFrom(machine, plans);
+  }
+
+  void uploadFrom(Machine& source, const Vector<ContainerPlan>& plans)
+  {
+    String frame = {};
+    uint32_t headerOffset = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    local_container_subnet6 subnet = {};
+    subnet.dpfx = 1;
+    subnet.mpfx[0] = uint8_t(source.fragment >> 16);
+    subnet.mpfx[1] = uint8_t(source.fragment >> 8);
+    subnet.mpfx[2] = uint8_t(source.fragment);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&subnet), sizeof(subnet));
+    for (const ContainerPlan& plan : plans)
+    {
+      String serialized = {};
+      BitseryEngine::serialize(serialized, plan);
+      Message::appendValue(frame, serialized);
+    }
+    Message::finish(frame, headerOffset);
+    brain.neuronHandler(&source.neuron, reinterpret_cast<Message *>(frame.data()));
+  }
+
+  Vector<ProdigyWire::NeuronPairingControl> queuedPairings(NeuronTopic topic, uint128_t container, Machine *owner = nullptr)
+  {
+    Vector<ProdigyWire::NeuronPairingControl> controls = {};
+    forEachMessageInBuffer((owner ? *owner : machine).neuron.wBuffer, [&](Message *message) {
+      if (NeuronTopic(message->topic) != topic) return;
+      uint8_t *args = message->args;
+      uint8_t *end = message->terminal();
+      uint128_t uuid = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      ProdigyWire::NeuronPairingControl control = {};
+      if (uuid == container &&
+          ProdigyWire::deserializeNeuronPairingControlPayload(args, uint64_t(end - args), control))
+        controls.push_back(control);
+    });
+    return controls;
+  }
+
+  Vector<uint128_t> queuedWithdrawals(NeuronTopic topic, uint128_t container, Machine *owner = nullptr)
+  {
+    Vector<uint128_t> secrets = {};
+    for (const auto& control : queuedPairings(topic, container, owner))
+      if (!control.activate) secrets.push_back(control.secret);
+    return secrets;
+  }
+
+  void forget(ContainerView *container, bool owned)
+  {
+    if (container == nullptr) return;
+    if (brain.mesh != nullptr)
+    {
+      brain.mesh->stopAllSubscriptions(container);
+      brain.mesh->stopAllAdvertisments(container);
+    }
+    deployment.containers.erase(container);
+    container->machine->removeContainerIndexEntry(container->deploymentID, container);
+    brain.containers.erase(container->uuid);
+    if (owned) delete container;
+  }
+
+  ~MeshPairingTestCluster()
+  {
+    brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    brain.neurons.erase(&machine.neuron);
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+    thisBrain = previousBrain;
+  }
+};
+
+// Recovered pairing halves have one reader, unifyPairingHalves, which a master
+// runs once per recovery. A half logged at any other time is never unified:
+// it only accumulates (and charges its advertiser's capacity) until a later
+// recovery unifies it as if a process still held it.
+static void testMeshPairingHalvesAreGatheredOnlyDuringRecovery(TestSuite& suite)
+{
+  for (bool master : {false, true})
+  {
+    ScopedRing scopedRing = {};
+    MeshPairingTestCluster cluster(master);
+    cluster.brain.ignited = false;
+    cluster.brain.recoveringPersistedNeuronInventory = master;
+    ContainerView seedView = {};
+    cluster.seed(seedView, uint128_t(0x62411), 11);
+    BrainReplicatedContainerRuntimeState state = cluster.replicated(seedView);
+    state.plan.advertisementPairings.map[meshPairingTestService].push_back(
+        AdvertisementPairing(uint128_t(0x6241'0001), uint128_t(0x99), meshPairingTestService));
+    state.plan.subscriptionPairings.map[meshPairingTestService].push_back(
+        SubscriptionPairing(uint128_t(0x6241'0002), uint128_t(0x98), meshPairingTestService, meshPairingTestPort));
+    cluster.brain.applyReplicatedContainerRuntimeState(state);
+    ContainerView *restored = cluster.restored(seedView.uuid);
+    if (!suite.require(restored != nullptr, "mesh_replicated_member_restored")) continue;
+    suite.expect(cluster.brain.mesh->bootingPairingCount() == 0 && restored->remainingSubscriberCapacity == 4 &&
+                     restored->heldAdvertisementPairings.empty() && restored->heldSubscriptionPairings.empty(),
+                 master ? "mesh_recovering_master_ignores_replicated_pairings" :
+                          "mesh_follower_replicated_plan_pairings_are_not_recovered_halves");
+
+    // A late Neuron upload can reach a former master while its recovery flag
+    // is still set. Only the current master may collect these same tuples.
+    cluster.brain.recoveringPersistedNeuronInventory = true;
+    cluster.upload(state.plan);
+    cluster.upload(state.plan);
+    suite.expect(restored->heldAdvertisementPairings.contains(0x99) &&
+                     restored->heldSubscriptionPairings.contains(0x98) &&
+                     cluster.brain.mesh->bootingPairingCount() == (master ? 2u : 0u) &&
+                     restored->remainingSubscriberCapacity == (master ? 3 : 4),
+                 master ? "mesh_recovery_collects_only_neuron_halves_and_charges_once" :
+                          "mesh_follower_with_recovery_pending_only_records_held_pairings");
+    cluster.forget(restored, true);
+  }
+
+  {
+    ScopedRing scopedRing = {};
+    MeshPairingTestCluster cluster(true);
+    ContainerView member = {};
+    cluster.seed(member, uint128_t(0x62412), 12);
+    member.subscriptions.clear();
+    cluster.deployment.containers.insert(&member);
+    cluster.brain.containers.insert_or_assign(member.uuid, &member);
+    ContainerPlan uploaded = member.generatePlan(cluster.deployment.plan);
+    uploaded.advertisementPairings.map[meshPairingTestService].push_back(
+        AdvertisementPairing(uint128_t(0x6241'0003), uint128_t(0x97), meshPairingTestService));
+    uploaded.subscriptionPairings.map[meshPairingTestService].push_back(
+        SubscriptionPairing(uint128_t(0x6241'0004), uint128_t(0x96), meshPairingTestService, meshPairingTestPort));
+    cluster.upload(uploaded);
+    suite.expect(cluster.brain.recoveringPersistedNeuronInventory == false &&
+                     cluster.brain.persistedMachineInventoryUploaded.contains(cluster.machine.uuid) &&
+                     cluster.brain.mesh->bootingPairingCount() == 0 && member.remainingSubscriberCapacity == 4,
+                 "mesh_master_inventory_pairings_outside_recovery_are_not_recovered_halves");
+    cluster.forget(&member, false);
+  }
+}
+
+// Only a master pairs. A follower that paired the replicated members itself
+// minted secrets no process was ever given; promoted, it kept them, and every
+// `any` subscriber it had paired so counted as paired and was never repaired.
+static void testFollowerPairingsDoNotSurvivePromotion(TestSuite& suite)
+{
+  {
+    ScopedRing scopedRing = {};
+    MeshPairingTestCluster cluster(false);
+    ContainerView firstSeed = {};
+    ContainerView secondSeed = {};
+    cluster.seed(firstSeed, uint128_t(0x62421), 21);
+    cluster.seed(secondSeed, uint128_t(0x62422), 22);
+    cluster.brain.applyReplicatedContainerRuntimeState(cluster.replicated(firstSeed));
+    cluster.brain.applyReplicatedContainerRuntimeState(cluster.replicated(secondSeed));
+    ContainerView *first = cluster.restored(firstSeed.uuid);
+    ContainerView *second = cluster.restored(secondSeed.uuid);
+    suite.expect(first != nullptr && second != nullptr &&
+                     cluster.brain.mesh->pairingSecretFor(first, second, meshPairingTestService) == 0 &&
+                     cluster.brain.mesh->pairingSecretFor(second, first, meshPairingTestService) == 0 &&
+                     first->subscribedTo.countEntriesFor(meshPairingTestService) == 0 &&
+                     second->subscribedTo.countEntriesFor(meshPairingTestService) == 0,
+                 "mesh_follower_replicated_members_are_not_paired");
+    suite.expect(first != nullptr && second != nullptr &&
+                     cluster.brain.mesh->isAdvertising(meshPairingTestService, first) &&
+                     cluster.brain.mesh->isAdvertising(meshPairingTestService, second),
+                 "mesh_follower_replicated_members_keep_their_declarations");
+    cluster.forget(first, true);
+    cluster.forget(second, true);
+  }
+
+  {
+    ScopedRing scopedRing = {};
+    TestBrain brain = {};
+    NoopBrainIaaS iaas = {};
+    TestNeuron self = {};
+    self.uuid = 0x6242'3000;
+    NeuronBase *savedNeuron = thisNeuron;
+    BrainBase *savedBrain = thisBrain;
+    thisNeuron = &self;
+    thisBrain = &brain;
+    brain.iaas = &iaas;
+
+    char socketPath[108] = {};
+    std::snprintf(socketPath, sizeof(socketPath), "/tmp/prodigy-mesh-promotion-%d.sock", int(getpid()));
+    const char *oldSocketPath = std::getenv("PRODIGY_MOTHERSHIP_SOCKET");
+    const bool hadSocketPath = oldSocketPath != nullptr;
+    std::string savedSocketPath = oldSocketPath ? oldSocketPath : "";
+    ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath, 1);
+
+    DeploymentPlan plan = {};
+    seedDeployRequestPlan(plan, 62'423);
+    brain.deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
+
+    // Pairings this Brain holds from before its promotion.
+    ContainerView advertiser = {};
+    ContainerView subscriber = {};
+    advertiser.remainingSubscriberCapacity = 4;
+    subscriber.remainingSubscriberCapacity = 4;
+    subscriber.subscriptions.insert_or_assign(meshPairingTestService,
+        Subscription(meshPairingTestService, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
+    brain.mesh->advertise(meshPairingTestService, &advertiser, meshPairingTestPort, false);
+    brain.mesh->subscribe(meshPairingTestService, &subscriber, SubscriptionNature::any, false);
+    suite.require(brain.mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) != 0,
+                  "mesh_promotion_fixture_holds_a_pairing");
+
+    suite.require(brain.selfElectAsMasterForTest("mesh-promotion"), "mesh_promotion_fixture_promotes");
+    suite.expect(brain.recoveringPersistedNeuronInventory &&
+                     brain.mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == 0 &&
+                     advertiser.advertisingTo.countEntriesFor(meshPairingTestService) == 0 &&
+                     subscriber.subscribedTo.countEntriesFor(meshPairingTestService) == 0 &&
+                     advertiser.remainingSubscriberCapacity == 4,
+                 "mesh_promotion_discards_pairings_held_before_it");
+    suite.expect(brain.mesh->isAdvertising(meshPairingTestService, &advertiser),
+                 "mesh_promotion_keeps_registered_advertisements");
+
+    brain.mesh->stopAllSubscriptions(&subscriber);
+    brain.mesh->stopAllAdvertisments(&advertiser);
+    brain.forfeitMasterStatus();
+    for (auto& [deploymentID, deployment] : brain.deployments)
+    {
+      (void)deploymentID;
+      delete deployment;
+    }
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+    thisBrain = savedBrain;
+    thisNeuron = savedNeuron;
+    ::unlink(socketPath);
+    if (hadSocketPath) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", savedSocketPath.c_str(), 1);
+    else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
+  }
+}
+
+// A withdrawal sent while a machine's Neuron stream is down never leaves the
+// Brain, so the process keeps a pairing the mesh has retired and its peer
+// stays dialable. The Neuron's next inventory reports the tuple; the master
+// must withdraw it then.
+static void testMissedPairingWithdrawalIsRetriedOnTheNextInventory(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  MeshPairingTestCluster cluster(true);
+  ContainerView advertiser = {};
+  ContainerView subscriber = {};
+  cluster.seed(advertiser, uint128_t(0x62431), 31);
+  cluster.seed(subscriber, uint128_t(0x62432), 32);
+  advertiser.subscriptions.clear();
+  subscriber.advertisements.clear();
+  for (ContainerView *member : {&advertiser, &subscriber})
+  {
+    cluster.deployment.containers.insert(member);
+    cluster.brain.containers.insert_or_assign(member->uuid, member);
+  }
+
+  // Both processes were started holding the pairing.
+  const uint128_t secret = uint128_t(0x6243'0001);
+  ContainerPlan advertiserPlan = advertiser.generatePlan(cluster.deployment.plan);
+  ContainerPlan subscriberPlan = subscriber.generatePlan(cluster.deployment.plan);
+  advertiserPlan.advertisementPairings.map[meshPairingTestService].push_back(
+      AdvertisementPairing(secret, subscriber.meshAddress, meshPairingTestService));
+  subscriberPlan.subscriptionPairings.map[meshPairingTestService].push_back(
+      SubscriptionPairing(secret, advertiser.meshAddress, meshPairingTestService, meshPairingTestPort));
+  advertiser.holdPlanPairings(advertiserPlan);
+  subscriber.holdPlanPairings(subscriberPlan);
+
+  // The mesh retires it while the machine's stream is down.
+  cluster.machine.neuron.fslot = -1;
+  advertiser.advertisementPairing(secret, subscriber.meshAddress, meshPairingTestService, subscriber.applicationID, false);
+  subscriber.subscriptionPairing(secret, advertiser.meshAddress, meshPairingTestService, meshPairingTestPort,
+                                 advertiser.applicationID, false);
+  suite.require(cluster.machine.neuron.wBuffer.empty() && advertiser.heldAdvertisementPairings.size() == 1 &&
+                    subscriber.heldSubscriptionPairings.size() == 1,
+                "mesh_missed_withdrawal_fixture_keeps_the_tuples_held");
+
+  // The stream returns and the Neuron reports both processes; the advertiser
+  // no longer advertises the service.
+  cluster.machine.neuron.fslot = 61;
+  advertiserPlan.advertisements.clear();
+  for (bool follower : {true, false})
+  {
+    cluster.brain.weAreMaster = !follower;
+    cluster.brain.authorityWriterFence = follower ? Brain::AuthorityWriterFence::clear : Brain::AuthorityWriterFence::draining;
+    advertiser.singleHolderStreamDemoted = follower;
+    cluster.upload(Vector<ContainerPlan> {advertiserPlan, subscriberPlan});
+    suite.expect(!cluster.brain.isActiveMaster() &&
+                     cluster.queuedWithdrawals(NeuronTopic::subscriptionPairing, subscriber.uuid).empty() &&
+                     cluster.queuedWithdrawals(NeuronTopic::advertisementPairing, advertiser.uuid).empty() &&
+                     advertiser.heldAdvertisementPairings.size() == 1 && subscriber.heldSubscriptionPairings.size() == 1,
+                 follower ? "mesh_follower_does_not_retry_even_for_stream_demoted_member" :
+                            "mesh_fenced_master_does_not_retry_missed_withdrawal");
+    cluster.machine.neuron.wBuffer.clear();
+  }
+  cluster.brain.authorityWriterFence = Brain::AuthorityWriterFence::clear;
+  cluster.upload(Vector<ContainerPlan> {advertiserPlan, subscriberPlan});
+  const Vector<uint128_t> subscriptionWithdrawals =
+      cluster.queuedWithdrawals(NeuronTopic::subscriptionPairing, subscriber.uuid);
+  const Vector<uint128_t> advertisementWithdrawals =
+      cluster.queuedWithdrawals(NeuronTopic::advertisementPairing, advertiser.uuid);
+  suite.expect(subscriptionWithdrawals.size() == 1 && subscriptionWithdrawals[0] == secret &&
+                   subscriber.heldSubscriptionPairings.empty(),
+               "mesh_missed_subscription_withdrawal_is_retried_on_the_next_inventory");
+  suite.expect(advertisementWithdrawals.size() == 1 && advertisementWithdrawals[0] == secret &&
+                   advertiser.heldAdvertisementPairings.empty(),
+               "mesh_missed_advertisement_withdrawal_is_retried_on_the_next_inventory");
+  advertiserPlan.advertisementPairings.clear();
+  subscriberPlan.subscriptionPairings.clear();
+  cluster.upload(Vector<ContainerPlan> {advertiserPlan, subscriberPlan});
+  suite.expect(cluster.queuedWithdrawals(NeuronTopic::subscriptionPairing, subscriber.uuid).size() == 1 &&
+                   cluster.queuedWithdrawals(NeuronTopic::advertisementPairing, advertiser.uuid).size() == 1,
+               "mesh_clean_inventory_does_not_repeat_a_completed_withdrawal");
+
+  cluster.forget(&advertiser, false);
+  cluster.forget(&subscriber, false);
+}
+
+static void testLatePairingInventories(TestSuite& suite, ContainerState subscriberState)
+{
+  ScopedRing scopedRing = {};
+  MeshPairingTestCluster cluster(true);
+  Mesh& mesh = *cluster.brain.mesh;
+  cluster.machine.neuron.ioGeneration = 1;
+  cluster.machine.pairingOverlayStreamGeneration = 1;
+  ContainerView advertiser = {}, subscriber = {};
+  cluster.seed(advertiser, 0x62461, 61);
+  cluster.seed(subscriber, 0x62462, 62);
+  subscriber.state = subscriberState;
+  advertiser.subscriptions.clear();
+  subscriber.advertisements.clear();
+  subscriber.subscriptions.at(meshPairingTestService).nature = SubscriptionNature::all;
+  for (ContainerView *member : {&advertiser, &subscriber})
+  {
+    cluster.deployment.containers.insert(member);
+    cluster.brain.containers.insert_or_assign(member->uuid, member);
+  }
+  const auto service = meshPairingTestService;
+  const auto sub = NeuronTopic::subscriptionPairing;
+  const auto ad = NeuronTopic::advertisementPairing;
+  // These snapshots precede both activations. The second advertiser has the
+  // same machine and member fragments at another site.
+  ContainerPlan offer = advertiser.generatePlan(cluster.deployment.plan);
+  ContainerPlan request = subscriber.generatePlan(cluster.deployment.plan);
+  Machine otherSite = {};
+  otherSite.fragment = cluster.machine.fragment;
+  otherSite.neuron.isFixedFile = true;
+  otherSite.neuron.fslot = -1;
+  ContainerView remote = {};
+  cluster.seed(remote, 0x62463, advertiser.fragment, &otherSite);
+  remote.subscriptions.clear();
+  remote.addresses.clear();
+  remote.setMeshAddress(container_network_subnet6, 2, otherSite.fragment, remote.fragment);
+  advertiser.remainingSubscriberCapacity = remote.remainingSubscriberCapacity = 4;
+  mesh.logAdvertisement(&advertiser, service);
+  mesh.logAdvertisement(&remote, service);
+  mesh.logSubscription(&subscriber, service, SubscriptionNature::all);
+  const auto localSecret = mesh.pairingSecretFor(&advertiser, &subscriber, service);
+  const auto remoteSecret = mesh.pairingSecretFor(&remote, &subscriber, service);
+  auto holdsBoth = [&] {
+    const auto *local = subscriber.findHeldPairing(subscriber.heldSubscriptionPairings, advertiser.pairingAddress(), service);
+    const auto *distant = subscriber.findHeldPairing(subscriber.heldSubscriptionPairings, remote.pairingAddress(), service);
+    const auto *held = advertiser.findHeldPairing(advertiser.heldAdvertisementPairings, subscriber.pairingAddress(), service);
+    return local && local->secret == localSecret && distant && distant->secret == remoteSecret && held && held->secret == localSecret;
+  };
+  suite.expect(localSecret && remoteSecret && localSecret != remoteSecret && holdsBoth(),
+               "mesh_fanout_fixture_sends_two_distinct_site_pairings");
+  cluster.machine.neuron.wBuffer.clear();
+  cluster.upload(Vector<ContainerPlan> {offer, request});
+  suite.expect(holdsBoth() && cluster.queuedWithdrawals(sub, subscriber.uuid).empty() &&
+                   cluster.queuedWithdrawals(ad, advertiser.uuid).empty(),
+               "mesh_older_inventory_cannot_forget_newly_sent_pairings");
+  // A partial report acknowledges only the distant peer and still lists
+  // an unrelated, retired tuple for this service.
+  request.subscriptionPairings.emplace(service, remoteSecret, remote.pairingAddress(), service, meshPairingTestPort);
+  request.subscriptionPairings.emplace(service, 0x624601, uint128_t(0x96), service, meshPairingTestPort);
+  cluster.upload(Vector<ContainerPlan> {request, offer});
+  auto withdrawn = cluster.queuedWithdrawals(sub, subscriber.uuid);
+  suite.expect(holdsBoth() && withdrawn.size() == 1 && withdrawn[0] == 0x624601 &&
+                   advertiser.remainingSubscriberCapacity == 3 && remote.remainingSubscriberCapacity == 3,
+               "mesh_fanout_retries_only_retired_tuple_across_sites");
+  cluster.machine.neuron.wBuffer.clear();
+  // A report from before a rekey arrives after the new activation. The
+  // remote advertiser cannot be replayed while it is temporarily unready.
+  remote.runtimeReady = false;
+  request.subscriptionPairings.clear();
+  request.subscriptionPairings.emplace(service, remoteSecret ^ 1, remote.pairingAddress(), service, meshPairingTestPort);
+  cluster.upload(Vector<ContainerPlan> {offer, request});
+  auto stale = cluster.queuedWithdrawals(sub, subscriber.uuid);
+  suite.expect(holdsBoth() && stale.size() == 1 && stale[0] == (remoteSecret ^ 1),
+               "mesh_out_of_order_rekey_withdraws_only_old_remote_secret_while_unready");
+  cluster.machine.neuron.wBuffer.clear();
+  mesh.stopAdvertisement(service, &advertiser, true);
+  auto local = cluster.queuedWithdrawals(sub, subscriber.uuid);
+  auto counterpart = cluster.queuedWithdrawals(ad, advertiser.uuid);
+  suite.expect(local.size() == 1 && local[0] == localSecret && counterpart.size() == 1 &&
+                   counterpart[0] == localSecret && mesh.pairingSecretFor(&remote, &subscriber, service) == remoteSecret,
+               "mesh_late_inventory_preserves_both_local_withdrawals_without_touching_remote");
+  mesh.stopAdvertisement(service, &remote, true);
+  auto all = cluster.queuedWithdrawals(sub, subscriber.uuid);
+  suite.expect(all.size() == 2 && all[1] == remoteSecret && subscriber.heldSubscriptionPairings.empty(),
+               "mesh_remote_pairing_retires_on_its_own_teardown");
+  cluster.forget(&advertiser, false);
+  cluster.forget(&subscriber, false);
+}
+
+static void testRepeatedMeshInventories(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  MeshPairingTestCluster cluster(false);
+  ContainerView advertiser = {};
+  ContainerView subscriber = {};
+  cluster.seed(advertiser, uint128_t(0x62441), 41);
+  cluster.seed(subscriber, uint128_t(0x62442), 42);
+  advertiser.subscriptions.clear();
+  subscriber.advertisements.clear();
+  for (ContainerView *member : {&advertiser, &subscriber})
+  {
+    cluster.deployment.containers.insert(member);
+    cluster.brain.containers.insert_or_assign(member->uuid, member);
+  }
+  ContainerPlan advertiserPlan = advertiser.generatePlan(cluster.deployment.plan);
+  ContainerPlan subscriberPlan = subscriber.generatePlan(cluster.deployment.plan);
+  auto upload = [&] { cluster.upload(Vector<ContainerPlan> {advertiserPlan, subscriberPlan}); };
+  auto *mesh = cluster.brain.mesh;
+  upload();
+  suite.expect(mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == 0,
+               "mesh_follower_inventory_defers_pairing");
+
+  cluster.brain.weAreMaster = true;
+  cluster.machine.neuron.ioGeneration = 1;
+  cluster.machine.pairingOverlayStreamGeneration = 1;
+  advertiser.wormholeRuntimePendingMachines.clear();
+  advertiser.runtimeReady = true;
+  const uint128_t retired = 0x62440001;
+  advertiserPlan.advertisementPairings.emplace(meshPairingTestService, retired, subscriber.meshAddress, meshPairingTestService);
+  subscriberPlan.subscriptionPairings.emplace(meshPairingTestService, retired, advertiser.meshAddress, meshPairingTestService, meshPairingTestPort);
+  upload();
+  const uint128_t secret = mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService);
+  suite.require(secret != 0 && advertiser.remainingSubscriberCapacity == 3,
+                "mesh_master_inventory_charges_one_pairing");
+  auto replacedInOrder = [&](NeuronTopic topic, uint128_t uuid) {
+    const auto controls = cluster.queuedPairings(topic, uuid);
+    return controls.size() == 2 && !controls[0].activate && controls[0].secret == retired &&
+           controls[1].activate && controls[1].secret == secret;
+  };
+  suite.expect(replacedInOrder(NeuronTopic::advertisementPairing, advertiser.uuid) &&
+                   replacedInOrder(NeuronTopic::subscriptionPairing, subscriber.uuid),
+               "mesh_inventory_retires_the_reported_secret_before_sending_the_new_one");
+  cluster.machine.neuron.wBuffer.clear();
+  advertiserPlan.advertisementPairings.clear();
+  subscriberPlan.subscriptionPairings.clear();
+  advertiserPlan.advertisementPairings.map[meshPairingTestService].push_back(
+      AdvertisementPairing(secret, subscriber.meshAddress, meshPairingTestService));
+  subscriberPlan.subscriptionPairings.map[meshPairingTestService].push_back(
+      SubscriptionPairing(secret, advertiser.meshAddress, meshPairingTestService, meshPairingTestPort));
+  upload();
+  suite.expect(advertiser.remainingSubscriberCapacity == 3 &&
+                   mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == secret &&
+                   cluster.queuedWithdrawals(NeuronTopic::subscriptionPairing, subscriber.uuid).empty() &&
+                   cluster.queuedWithdrawals(NeuronTopic::advertisementPairing, advertiser.uuid).empty(),
+               "mesh_repeat_inventory_keeps_live_pairing_and_capacity");
+  // An advertiser can report a new port before a subscriber's older
+  // inventory arrives. Replay and reconciliation must agree on the port.
+  const uint16_t newPort = meshPairingTestPort + 1;
+  advertiserPlan.advertisements.at(meshPairingTestService).port = newPort;
+  auto& reported = subscriberPlan.subscriptionPairings.map.at(meshPairingTestService).front();
+  reported.port = newPort;
+  cluster.machine.neuron.wBuffer.clear();
+  cluster.upload(Vector<ContainerPlan> {subscriberPlan, advertiserPlan});
+  const auto first = cluster.queuedPairings(NeuronTopic::subscriptionPairing, subscriber.uuid);
+  suite.expect(std::none_of(first.begin(), first.end(), [&](const auto& control) {
+                 return !control.activate && control.port == newPort;
+               }),
+               "mesh_subscriber_first_inventory_keeps_the_newly_reported_port");
+  cluster.machine.neuron.wBuffer.clear();
+  upload();
+  suite.expect(cluster.queuedPairings(NeuronTopic::subscriptionPairing, subscriber.uuid).empty(),
+               "mesh_current_port_inventory_never_withdraws_the_replayed_endpoint");
+  cluster.machine.neuron.wBuffer.clear();
+  reported.port = meshPairingTestPort;
+  // Model the completed route sync so the replacement can be activated.
+  advertiser.wormholeRuntimePendingMachines.clear();
+  advertiser.runtimeReady = true;
+  upload();
+  auto controls = cluster.queuedPairings(NeuronTopic::subscriptionPairing, subscriber.uuid);
+  suite.expect(controls.size() == 2 && !controls[0].activate && controls[0].port == meshPairingTestPort &&
+                   controls[0].secret == secret && controls[1].activate && controls[1].port == newPort &&
+                   controls[1].secret == secret,
+               "mesh_late_port_report_replaces_only_the_old_endpoint");
+  // A former master can receive replicated runtime state before being
+  // promoted again. Restoring its capacity must account for the old charge.
+  cluster.machine.neuron.fslot = -1;
+  cluster.brain.forfeitMasterStatus();
+  suite.expect(advertiser.remainingSubscriberCapacity == 4 &&
+                   advertiser.advertisingTo.countEntriesFor(meshPairingTestService) == 0 &&
+                   subscriber.subscribedTo.countEntriesFor(meshPairingTestService) == 0 &&
+                   mesh->pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == 0,
+               "mesh_step_down_releases_the_old_term_before_replication");
+  cluster.brain.applyReplicatedContainerRuntimeState(cluster.replicated(advertiser));
+  mesh->discardPairings();
+  suite.expect(advertiser.remainingSubscriberCapacity == 4,
+               "mesh_repeat_inventory_discard_returns_capacity_once");
+  cluster.forget(&advertiser, false);
+  cluster.forget(&subscriber, false);
+}
+
+static void testPromotionInventoryBarrier(TestSuite& suite)
+{
+  for (bool advertiserFirst : {false, true})
+  for (MachineState outcome : {MachineState::healthy, MachineState::hardwareFailure, MachineState::decommissioning})
+  {
+    ScopedRing scopedRing = {};
+    MeshPairingTestCluster cluster(true);
+    TestBrain& brain = cluster.brain;
+    Mesh& mesh = *brain.mesh;
+    Machine peer = {};
+    peer.uuid = 0x62402;
+    peer.private4 = 0x0A000062;
+    peer.fragment = 0x1262;
+    peer.state = MachineState::healthy;
+    peer.runtimeReady = true;
+    peer.rack = &cluster.rack;
+    peer.neuron.machine = &peer;
+    peer.neuron.isFixedFile = true;
+    peer.neuron.fslot = 62;
+    peer.neuron.connected = true;
+    brain.machines.insert(&peer);
+    brain.machinesByUUID.insert_or_assign(peer.uuid, &peer);
+    brain.neurons.insert(&peer.neuron);
+
+    ContainerView advertiser = {}, subscriber = {};
+    cluster.seed(advertiser, 0x62451, 51, advertiserFirst ? nullptr : &peer);
+    cluster.seed(subscriber, 0x62452, 52, advertiserFirst ? &peer : nullptr);
+    advertiser.subscriptions.clear();
+    subscriber.advertisements.clear();
+    for (ContainerView *member : {&advertiser, &subscriber})
+    {
+      cluster.deployment.containers.insert(member);
+      brain.containers.insert_or_assign(member->uuid, member);
+      member->machine->upsertContainerIndexEntry(member->deploymentID, member);
+    }
+    advertiser.remainingSubscriberCapacity = 4;
+    mesh.logAdvertisement(&advertiser, meshPairingTestService, true);
+    mesh.logSubscription(&subscriber, meshPairingTestService, SubscriptionNature::any, true);
+    const uint128_t secret = 0x62450001;
+    ContainerPlan offer = advertiser.generatePlan(cluster.deployment.plan);
+    ContainerPlan request = subscriber.generatePlan(cluster.deployment.plan);
+    offer.advertisementPairings.map[meshPairingTestService].push_back(
+        AdvertisementPairing(secret, subscriber.meshAddress, meshPairingTestService));
+    request.subscriptionPairings.map[meshPairingTestService].push_back(
+        SubscriptionPairing(secret, advertiser.meshAddress, meshPairingTestService, meshPairingTestPort));
+    // Drive the inventory finalizer directly, without resuming deployment scheduling.
+    brain.ignited = false;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    brain.persistedMachineInventoryEnumerated = true;
+    brain.recoveringPersistedNeuronInventory = true;
+    const NeuronTopic topic = advertiserFirst ? NeuronTopic::advertisementPairing : NeuronTopic::subscriptionPairing;
+    const uint128_t localUUID = advertiserFirst ? advertiser.uuid : subscriber.uuid;
+    // Neither stale readiness nor a temporary loss proves absence.
+    for (MachineState pending : {MachineState::healthy, MachineState::missing})
+    {
+      peer.state = pending;
+      cluster.upload(advertiserFirst ? offer : request);
+      String blocker;
+      suite.expect(!brain.finalizePersistedNeuronInventoryRecovery(&blocker) &&
+                       blocker == "live machine inventory is not authoritative"_ctv &&
+                       !brain.recoveredNeuronPairingsUnified && mesh.bootingPairingCount() == 1 &&
+                       advertiser.remainingSubscriberCapacity == (advertiserFirst ? 3 : 4) &&
+                       cluster.queuedWithdrawals(topic, localUUID).empty(),
+                   "mesh_promotion_waits_for_live_peer_without_withdrawal_or_double_charge");
+    }
+    peer.state = outcome;
+    if (outcome == MachineState::healthy)
+    {
+      cluster.uploadFrom(peer, {advertiserFirst ? request : offer});
+      // Keep the recovery barrier open after the mesh has been rebuilt.
+      advertiser.wormholeRuntimePendingMachines.insert(cluster.machine.fragment);
+    }
+    String blocker;
+    (void)brain.finalizePersistedNeuronInventoryRecovery(&blocker);
+    const auto withdrawals = cluster.queuedWithdrawals(topic, localUUID);
+    const uint128_t paired = mesh.pairingSecretFor(&advertiser, &subscriber, meshPairingTestService);
+    suite.expect(brain.recoveredNeuronPairingsUnified && mesh.bootingPairingCount() == 0,
+                 "mesh_promotion_unifies_after_peer_reports_or_retires");
+    if (outcome != MachineState::healthy)
+      suite.expect(paired == 0 && advertiser.remainingSubscriberCapacity == 4 &&
+                       withdrawals.size() == 1 && withdrawals[0] == secret,
+                   "mesh_promotion_does_not_pair_again_with_a_terminal_nonreporter");
+    else
+    {
+      suite.expect(paired == secret && advertiser.remainingSubscriberCapacity == 3 && withdrawals.empty() &&
+                       cluster.queuedWithdrawals(advertiserFirst ? NeuronTopic::subscriptionPairing : NeuronTopic::advertisementPairing,
+                                                 advertiserFirst ? subscriber.uuid : advertiser.uuid, &peer).empty(),
+                   "mesh_promotion_preserves_late_live_pair_and_one_charge");
+      suite.expect(brain.recoveringPersistedNeuronInventory &&
+                       blocker == "recovered wormhole runtime acknowledgement is pending or failed"_ctv,
+                   "mesh_recovery_waits_for_route_ack_after_unification");
+      brain.discardPersistedMachineStateUploadInventory(&cluster.machine);
+      cluster.upload(advertiserFirst ? offer : request);
+      suite.expect(brain.persistedMachineInventoryUploaded.contains(cluster.machine.uuid) &&
+                       mesh.bootingPairingCount() == 0 && advertiser.remainingSubscriberCapacity == 3 &&
+                       mesh.pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == secret &&
+                       cluster.queuedWithdrawals(topic, localUUID).empty(),
+                   advertiserFirst ? "mesh_post_unification_offer_does_not_recharge" :
+                                     "mesh_post_unification_request_does_not_reopen_collection");
+    }
+    mesh.discardPairings();
+    mesh.discardPairings();
+    suite.expect(advertiser.remainingSubscriberCapacity == 4 &&
+                     cluster.queuedWithdrawals(topic, localUUID).size() == withdrawals.size(),
+                 "mesh_promotion_discard_is_silent_and_idempotent");
+    cluster.forget(&advertiser, false);
+    cluster.forget(&subscriber, false);
+    brain.neurons.erase(&peer.neuron);
+    brain.machinesByUUID.erase(peer.uuid);
+    brain.machines.erase(&peer);
+  }
+}
+
+static void runMeshPairingAuthorityTests(TestSuite& suite)
+{
+  testLatePairingInventories(suite, ContainerState::scheduled);
+  testLatePairingInventories(suite, ContainerState::healthy);
+  testPromotionInventoryBarrier(suite);
+  testRepeatedMeshInventories(suite);
+  testMeshPairingHalvesAreGatheredOnlyDuringRecovery(suite);
+  testFollowerPairingsDoNotSurvivePromotion(suite);
+  testMissedPairingWithdrawalIsRetriedOnTheNextInventory(suite);
+}

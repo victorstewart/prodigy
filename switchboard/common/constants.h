@@ -9,8 +9,10 @@
 #define MAX_PORTALS 1024
 #define MAX_CONTAINERS_PER_PORTAL (1 << 14) // aka 16,384 application servers, this should be plenty fine for a long time
 
-// the LRU is only for TCP... so it can be VERY small
-#define LRU_SIZE 5000
+// Container hairpins have their own small cache. The machine-wide table
+// must cover the flow budget even while a new portal ring is published.
+#define SWITCHBOARD_CONTAINER_TCP_AFFINITY 5000
+#define SWITCHBOARD_HOST_TCP_AFFINITY WORMHOLE_FLOW_MAX_ENTRIES
 
 // portal_meta flags
 // use quic's connection id for the hash calculation

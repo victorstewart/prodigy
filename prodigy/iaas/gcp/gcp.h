@@ -2874,8 +2874,10 @@ public:
   void destroyClusterMachines(CoroutineStack *coro,
                               const String& clusterUUID,
                               uint32_t& destroyed,
-                              String& failure) override
+                              String& failure,
+                              const Vector<String>& skipCloudIDs = {}) override
   {
+    auto skipped = prodigyOwnSweepExclusions(skipCloudIDs);
     String targetClusterUUID;
     targetClusterUUID.assign(clusterUUID);
     destroyed = 0;
@@ -2942,7 +2944,7 @@ public:
                                              token,
                                              deadline);
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          transaction.run(coro, targetClusterUUID, destroyed, failure);
+          transaction.run(coro, targetClusterUUID, destroyed, failure, std::move(skipped));
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);

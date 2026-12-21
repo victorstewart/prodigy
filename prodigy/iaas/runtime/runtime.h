@@ -152,7 +152,10 @@ private:
   void applyRuntimeEnvironment(void)
   {
     inventoryGeneration = 0;
-    providerDelegate = prodigyCreateProviderBrainIaaS(runtimeEnvironment, providerServices);
+    // A Brain without a cluster identity can discover bootstrap peers,
+    // but must never open an account-wide cloud inventory.
+    providerDelegate = clusterUUID || runtimeEnvironment.kind == ProdigyEnvironmentKind::dev
+        ? prodigyCreateProviderBrainIaaS(runtimeEnvironment, providerServices) : nullptr;
     if (providerDelegate)
     {
       providerDelegate->configureRuntimeEnvironment(runtimeEnvironment);
@@ -276,12 +279,14 @@ public:
   RuntimeAwareBrainIaaS(ProdigyPersistentStateStore *store,
                         const ProdigyBootstrapConfig& bootstrap,
                         const ProdigyPersistentBootState& bootState,
-                        ProdigyProviderServices requestedProviderServices)
+                        ProdigyProviderServices requestedProviderServices,
+                        uint128_t initialClusterUUID = 0)
       : bootstrapConfig(bootstrap),
         stateStore(store),
         bootstrapDelegate(bootstrap)
   {
     providerServices = requestedProviderServices;
+    configureClusterIdentity(initialClusterUUID);
     persistentBootState = bootState;
     prodigyOwnRuntimeEnvironmentConfig(bootState.runtimeEnvironment, runtimeEnvironment);
     prodigyStripManagedCloudBootstrapCredentials(runtimeEnvironment);
@@ -301,12 +306,19 @@ public:
 
   void configureClusterIdentity(uint128_t requestedClusterUUID) override
   {
+    // An empty refresh cannot widen an established cluster scope.
+    if (!requestedClusterUUID || requestedClusterUUID == clusterUUID) return;
     clusterUUID = requestedClusterUUID;
     BrainIaaS::configureClusterIdentity(clusterUUID);
     bootstrapDelegate.configureClusterIdentity(clusterUUID);
     if (providerDelegate)
     {
+      advanceInventoryGeneration();
       providerDelegate->configureClusterIdentity(clusterUUID);
+    }
+    else if (runtimeEnvironment.configured())
+    {
+      applyRuntimeEnvironment();
     }
   }
 
@@ -600,7 +612,8 @@ public:
     operation.complete();
   }
 
-  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error) override
+  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
+                              const Vector<String>& skipCloudIDs = {}) override
   {
     if (coro == nullptr)
     {
@@ -611,7 +624,7 @@ public:
     BrainIaaS *delegate = activeDelegate();
     DelegatedOperation operation(*this, delegate);
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error);
+          delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error, skipCloudIDs);
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);

@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use base64::Engine;
 use flate2::read::GzDecoder;
 use metalor::runtime::{
-    build_unshare_reexec_command, helper_binary_path, prepare_runtime_emulator,
+    build_unshare_reexec_command, prepare_runtime_emulator,
     run_isolated_container_command, ContainerRunCommand, RUN_HELPER_DIR,
 };
 use reqwest::blocking::Client as HttpClient;
@@ -40,7 +40,7 @@ use walkdir::WalkDir;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
 const STEP_CACHE_VERSION: &str = "discombobulator-step-cache-v2";
-const ARTIFACT_CACHE_VERSION: &str = "discombobulator-artifact-cache-v5";
+const ARTIFACT_CACHE_VERSION: &str = "discombobulator-artifact-cache-v6";
 const METALOR_RUNTIME_DIR_NAME: &str = ".metalor-runtime";
 const SESSION_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
 const LOCK_EXCLUSIVE: i32 = 2;
@@ -3181,7 +3181,19 @@ fn resolve_context_matches(context_root: &Path, pattern: &str) -> Result<Vec<Pat
     }
 }
 
-fn copy_survivors(workspace_root: &Path, final_tree: &Path, matched: &[PathBuf]) -> Result<()> {
+fn copy_survivors(
+    workspace_root: &Path,
+    final_tree: &Path,
+    matched: &[PathBuf],
+    patterns: &[String],
+) -> Result<()> {
+    // Only literal directories select a subtree. A wildcard still selects
+    // individual entries, and a symlink is always copied as a link.
+    let literals = patterns
+        .iter()
+        .filter(|pattern| !pattern.contains('*'))
+        .map(|pattern| workspace_root.join(pattern.trim_start_matches('/')))
+        .collect::<BTreeSet<_>>();
     // A leaf-only SURVIVE still needs its parents. Creating them implicitly
     // would use the builder's umask and can make EXECUTE unreachable.
     let mut parents = BTreeSet::new();
@@ -3204,10 +3216,21 @@ fn copy_survivors(workspace_root: &Path, final_tree: &Path, matched: &[PathBuf])
         }
         copy_internal_entry(&source, &final_tree.join(parent))?;
     }
+    let mut trees = BTreeSet::new();
     for source in matched {
+        // resolve_survivors returns parents before children.
+        if source.ancestors().skip(1).any(|path| trees.contains(path)) {
+            continue;
+        }
         let relative = source.strip_prefix(workspace_root)?;
         let destination = final_tree.join(relative);
-        copy_internal_entry(source, &destination)?;
+        if !relative.as_os_str().is_empty() {
+            copy_internal_entry(source, &destination)?;
+        }
+        if literals.contains(source) && fs::symlink_metadata(source)?.is_dir() {
+            copy_tree(source, &destination)?;
+            trees.insert(source.as_path());
+        }
     }
     Ok(())
 }
@@ -3230,7 +3253,7 @@ fn assemble_app_tree(
         bail!("SURVIVE matched nothing");
     }
 
-    copy_survivors(workspace_root, final_tree, &matched)?;
+    copy_survivors(workspace_root, final_tree, &matched, &resolved.survives)?;
 
     let execute = resolved
         .execute
@@ -3439,7 +3462,12 @@ fn publish_cached_artifact(
 
     let staging = TempDir::new_in(session.tmp_root())?;
     let staged_blob = staging.path().join(format!("{artifact_key}.zst"));
-    emit_btrfs_blob(session.tmp_root(), artifact_root, &staged_blob)?;
+    emit_btrfs_blob(
+        session.tmp_root(),
+        artifact_root,
+        &staged_blob,
+        &artifact_key,
+    )?;
     maybe_inject_test_fault("final-blob-export");
 
     if let Some(parent) = cached_artifact.parent() {
@@ -3554,14 +3582,19 @@ fn compute_artifact_cache_key(root: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn emit_btrfs_blob(temp_root: &Path, artifact_root: &Path, output_path: &Path) -> Result<()> {
+fn emit_btrfs_blob(
+    temp_root: &Path,
+    artifact_root: &Path,
+    output_path: &Path,
+    artifact_key: &str,
+) -> Result<()> {
     let output_temp = output_path.with_extension("tmp");
     let mount = LoopbackBtrfs::new_in(temp_root, artifact_root)?;
     let subvolume = mount.create_subvolume("artifact")?;
     copy_tree(artifact_root, &subvolume)?;
     // copy_tree preserves children; the newly created subvolume has its own mode.
     fs::set_permissions(&subvolume, fs::metadata(artifact_root)?.permissions())?;
-    mount.send_subvolume(&subvolume, &output_temp)?;
+    mount.send_subvolume(&subvolume, &output_temp, artifact_key)?;
     fs::rename(&output_temp, output_path)?;
     Ok(())
 }
@@ -3940,10 +3973,8 @@ fn workspace_runtime_path(
             remaining.push_front(target_component);
         }
     }
-    bail!(
-        "target runtime path {} is absent from workspace",
-        normalized.display()
-    )
+    // The root itself (SURVIVE /) has no remaining components.
+    Ok(workspace_root.to_path_buf())
 }
 
 fn runtime_search_paths(
@@ -4233,6 +4264,26 @@ mod runtime_closure_tests {
     use super::*;
 
     #[test]
+    fn literal_directory_projects_descendants_without_following_links() {
+        let workspace = tempfile::tempdir().unwrap();
+        let app = workspace.path().join("app");
+        fs::create_dir_all(app.join("bin")).unwrap();
+        fs::write(app.join("bin/tool"), b"tool").unwrap();
+        fs::write(workspace.path().join("other"), b"other").unwrap();
+        symlink("../other", app.join("link")).unwrap();
+        for pattern in ["/app", "/app/*", "/"] {
+            let output = tempfile::tempdir().unwrap();
+            let patterns = [pattern.to_string()];
+            let matched = resolve_survivors(workspace.path(), &patterns).unwrap();
+            copy_survivors(workspace.path(), output.path(), &matched, &patterns).unwrap();
+            let projected = output.path().join("app");
+            assert_eq!(projected.join("bin/tool").exists(), pattern != "/app/*");
+            assert_eq!(fs::read_link(projected.join("link")).unwrap(), Path::new("../other"));
+            assert_eq!(output.path().join("other").exists(), pattern == "/");
+        }
+    }
+
+    #[test]
     fn survivor_projection_preserves_implicit_parent_modes_without_siblings() {
         let workspace = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
@@ -4241,8 +4292,9 @@ mod runtime_closure_tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o751)).unwrap();
         fs::write(root.join("renderer"), b"renderer").unwrap();
         fs::write(root.join("unused"), b"unused").unwrap();
-        let matched = resolve_survivors(workspace.path(), &["/root/renderer".into()]).unwrap();
-        copy_survivors(workspace.path(), output.path(), &matched).unwrap();
+        let patterns = ["/root/renderer".into()];
+        let matched = resolve_survivors(workspace.path(), &patterns).unwrap();
+        copy_survivors(workspace.path(), output.path(), &matched, &patterns).unwrap();
         let projected = output.path().join("root");
         assert_eq!(
             fs::metadata(&projected).unwrap().permissions().mode() & 0o777,
@@ -4883,7 +4935,12 @@ fn copy_internal_entry(source: &Path, destination: &Path) -> Result<()> {
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination)?;
     let mut linked = BTreeMap::<(u64, u64), PathBuf>::new();
-    for entry in WalkDir::new(source).follow_links(false).min_depth(1) {
+    // Inode allocation order is observable in the Btrfs send stream.
+    for entry in WalkDir::new(source)
+        .sort_by_file_name()
+        .follow_links(false)
+        .min_depth(1)
+    {
         let entry = entry?;
         let relative = entry.path().strip_prefix(source)?;
         let target = destination.join(relative);
@@ -5123,7 +5180,7 @@ impl LoopbackBtrfs {
         Ok(path)
     }
 
-    fn send_subvolume(&self, path: &Path, output_path: &Path) -> Result<()> {
+    fn send_subvolume(&self, path: &Path, output_path: &Path, artifact_key: &str) -> Result<()> {
         run_command(
             Command::new("btrfs")
                 .args(["property", "set", "-ts"])
@@ -5132,12 +5189,20 @@ impl LoopbackBtrfs {
                 .arg("true"),
             "btrfs property set ro=true",
         )?;
-        let command = format!(
-            "set -euo pipefail; btrfs send '{}' | zstd -T0 -q -o '{}'",
-            path.display(),
-            output_path.display()
-        );
-        run_command(Command::new("bash").arg("-lc").arg(command), "btrfs send")?;
+        let mut encoder = zstd::stream::write::Encoder::new(fs::File::create_new(output_path)?, 3)?;
+        let mut sender = Command::new("btrfs")
+            .args(["send", "--proto", "1"])
+            .arg(path)
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        let stream = sender.stdout.take().context("missing btrfs send pipe")?;
+        let result = crate::send_stream::normalize(stream, &mut encoder, artifact_key);
+        let status = sender.wait()?;
+        result?;
+        if !status.success() {
+            bail!("btrfs send failed: {status}");
+        }
+        encoder.finish()?;
         Ok(())
     }
 

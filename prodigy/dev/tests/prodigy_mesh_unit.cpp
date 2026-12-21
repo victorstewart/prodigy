@@ -46,6 +46,7 @@ public:
   uint32_t advertisementDeactivateCalls = 0;
   uint32_t subscriptionActivateCalls = 0;
   uint32_t subscriptionDeactivateCalls = 0;
+  uint32_t withdrawalsBeforeFirstActivation = 0;
   uint16_t lastSubscriptionActivatePort = 0;
   uint16_t lastSubscriptionDeactivatePort = 0;
   uint32_t shardGroup = UINT32_MAX;
@@ -66,6 +67,7 @@ public:
   {
     if (activate)
     {
+      if (subscriptionActivateCalls == 0) withdrawalsBeforeFirstActivation = subscriptionDeactivateCalls;
       subscriptionActivateCalls += 1;
       lastSubscriptionActivatePort = port;
     }
@@ -1081,6 +1083,138 @@ static void testUnifyPairingHalvesPaths(TestSuite& suite)
   suite.expect(subscriberOnlyHalf.subscribedTo.countEntriesFor(meshService) >= 1, "mesh_unify_repairs_subscriber_only_half_with_any_resubscribe");
 }
 
+// A subscriber's stale half must not pair it before its complete recovered
+// pairing is installed: the secret order decides which one unify meets first.
+static void testUnifyRepairsBrokenHalfOnlyAfterEveryPairingIsInstalled(TestSuite& suite)
+{
+  bool singlePairing = true;
+  bool keptRecovered = true;
+  bool noFreshActivation = true;
+  bool chargedOnce = true;
+  for (uint32_t trial = 0; trial < 32; ++trial)
+  {
+    Mesh mesh;
+    TestMeshNode first;
+    TestMeshNode second;
+    TestMeshNode subscriber;
+    // An early repair can charge the recovered advertiser twice even
+    // when the recovered secret subsequently overwrites the fresh one.
+    const int32_t firstCapacity = 4;
+    const int32_t secondCapacity = trial % 2 ? 8 : 2;
+    initNode(first, 91, 0x91, firstCapacity);
+    initNode(second, 92, 0x92, secondCapacity);
+    initNode(subscriber, 93, 0x93);
+    configureAdvertisement(first, meshService, meshPort);
+    configureAdvertisement(second, meshService, meshPort);
+    configureSubscription(subscriber, meshService, SubscriptionNature::any);
+    mesh.logAdvertisement(&first, meshService, true);
+    mesh.logAdvertisement(&second, meshService, true);
+    mesh.logSubscription(&subscriber, meshService, SubscriptionNature::any, true);
+
+    const uint128_t recovered = 0x1000 + trial * 2;
+    const uint128_t stale = 0x5000 + trial * 7;
+    mesh.logAdvertisementPairing(recovered, &first, AdvertisementPairing(recovered, subscriber.meshAddress, meshService), true);
+    mesh.logSubscriptionPairing(recovered, &subscriber, SubscriptionPairing(recovered, first.meshAddress, meshService, meshPort));
+    mesh.logSubscriptionPairing(stale, &subscriber, SubscriptionPairing(stale, uint128_t(0x99), meshService, meshPort));
+    mesh.unifyPairingHalves();
+
+    singlePairing = singlePairing && subscriber.subscribedTo.countEntriesFor(meshService) == 1;
+    keptRecovered = keptRecovered && mesh.pairingSecretFor(&first, &subscriber, meshService) == recovered;
+    noFreshActivation = noFreshActivation && subscriber.subscriptionActivateCalls == 0 &&
+        mesh.pairingSecretFor(&second, &subscriber, meshService) == 0;
+    chargedOnce = chargedOnce && first.remainingSubscriberCapacity == firstCapacity - 1 &&
+        second.remainingSubscriberCapacity == secondCapacity;
+  }
+  suite.expect(singlePairing, "mesh_unify_broken_half_leaves_any_subscriber_one_pairing");
+  suite.expect(keptRecovered, "mesh_unify_broken_half_keeps_recovered_pairing");
+  suite.expect(noFreshActivation, "mesh_unify_broken_half_does_not_pair_already_recovered_subscriber");
+  suite.expect(chargedOnce, "mesh_unify_charges_only_the_recovered_advertiser_once");
+}
+
+// Two stale groups make an early replay observable in either hash order.
+// One has an immediate replacement and the other must wait for a new offer.
+static void testUnifyWithdrawsStaleGroupsBeforeRepair(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode live, replacement, late, client;
+  initGroupAdvertiser(live, 41, 0x331, 0);
+  initGroupAdvertiser(replacement, 41, 0x332, 1);
+  initGroupAdvertiser(late, 41, 0x333, 2);
+  initAnySubscriber(client, 0x631);
+  const uint64_t group0 = shardClient(shardedClientPrefix, 0);
+  const uint64_t group1 = shardClient(shardedClientPrefix, 1);
+  const uint64_t group2 = shardClient(shardedClientPrefix, 2);
+  mesh.logAdvertisement(&live, group0, true);
+  mesh.logAdvertisement(&replacement, group1, true);
+  mesh.logSubscription(&client, shardedClientPrefix, SubscriptionNature::any, true);
+  mesh.logSubscriptionPairing(0x61, &client, SubscriptionPairing(0x61, live.meshAddress, group0, meshPort));
+  mesh.logSubscriptionPairing(0x62, &client, SubscriptionPairing(0x62, 0x342, group1, meshPort));
+  mesh.logSubscriptionPairing(0x63, &client, SubscriptionPairing(0x63, 0x343, group2, meshPort));
+  mesh.logAdvertisementPairing(0x61, &live, AdvertisementPairing(0x61, client.meshAddress, group0), true);
+  mesh.unifyPairingHalves();
+
+  suite.expect(client.withdrawalsBeforeFirstActivation == 2 && client.subscriptionDeactivateCalls == 2 &&
+                   client.subscriptionActivateCalls == 1,
+               "mesh_unify_withdraws_both_stale_groups_before_first_repair");
+  const uint128_t repaired = mesh.pairingSecretFor(&replacement, &client, group1);
+  suite.expect(mesh.pairingSecretFor(&live, &client, group0) == 0x61 && live.advertisementActivateCalls == 0 &&
+                   repaired != 0 && replacement.advertisementActivateCalls == 1 &&
+                   groupPairings(client, 0) == 1 && groupPairings(client, 1) == 1 && groupPairings(client, 2) == 0,
+               "mesh_unify_repairs_only_the_missing_group_with_a_ready_advertiser");
+
+  advertiseGroup(mesh, late);
+  suite.expect(mesh.pairingSecretFor(&live, &client, group0) == 0x61 &&
+                   mesh.pairingSecretFor(&replacement, &client, group1) == repaired &&
+                   mesh.pairingSecretFor(&late, &client, group2) != 0 &&
+                   client.subscriptionActivateCalls == 2 && client.subscriptionDeactivateCalls == 2,
+               "mesh_late_offer_fills_the_remaining_group_without_replacing_live_pairings");
+}
+
+static void testReplacementRecoveryInventory(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode advertiser;
+  TestMeshNode subscriber;
+  initNode(advertiser, 95, 0x95);
+  initNode(subscriber, 96, 0x96);
+  const int32_t capacity = advertiser.remainingSubscriberCapacity;
+  mesh.logAdvertisementPairing(91, &advertiser, AdvertisementPairing(91, subscriber.meshAddress, meshService), true);
+  mesh.logSubscriptionPairing(91, &subscriber, SubscriptionPairing(91, advertiser.meshAddress, meshService, meshPort));
+  mesh.forgetRecoveredHalf(&advertiser, 91);
+  mesh.unifyPairingHalves();
+  suite.expect(advertiser.remainingSubscriberCapacity == capacity &&
+                   mesh.pairingSecretFor(&advertiser, &subscriber, meshService) == 0 &&
+                   subscriber.subscriptionDeactivateCalls == 1,
+               "mesh_replacement_inventory_removes_obsolete_half_and_restores_capacity");
+}
+
+static void testInterruptedPairingRecovery(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode advertiser, subscriber;
+  initNode(advertiser, 95, 0x95, 4);
+  initNode(subscriber, 96, 0x96);
+  // The first master loses authority with only the advertiser's inventory.
+  AdvertisementPairing offer(91, subscriber.meshAddress, meshService);
+  mesh.logAdvertisementPairing(91, &advertiser, offer, true);
+  mesh.logAdvertisementPairing(91, &advertiser, offer, true);
+  suite.expect(advertiser.remainingSubscriberCapacity == 3 && mesh.bootingPairingCount() == 1,
+               "mesh_partial_promotion_charges_a_repeated_offer_once");
+  mesh.discardPairings();
+  mesh.discardPairings();
+  suite.expect(advertiser.remainingSubscriberCapacity == 4 && mesh.bootingPairingCount() == 0 &&
+                   advertiser.advertisementDeactivateCalls == 0,
+               "mesh_interrupted_promotion_releases_partial_charge_once_without_withdrawing");
+
+  mesh.logAdvertisementPairing(91, &advertiser, offer, true);
+  mesh.logSubscriptionPairing(91, &subscriber, SubscriptionPairing(91, advertiser.meshAddress, meshService, meshPort));
+  mesh.unifyPairingHalves();
+  suite.expect(mesh.pairingSecretFor(&advertiser, &subscriber, meshService) == 91 &&
+                   advertiser.remainingSubscriberCapacity == 3 && advertiser.advertisementDeactivateCalls == 0 &&
+                   subscriber.subscriptionDeactivateCalls == 0,
+               "mesh_next_promotion_rebuilds_the_live_secret_without_duplicate_charge");
+}
+
 static uint64_t nextRandom(uint64_t& state)
 {
   state = (state * 6'364'136'223'846'793'005ULL) + 1'442'695'040'888'963'407ULL;
@@ -1217,6 +1351,10 @@ int main(void)
   testAllSubscriptionSkipsSelfPairing(suite);
   testAllStatefulStartupSequencePairsEveryReplica(suite);
   testUnifyPairingHalvesPaths(suite);
+  testUnifyRepairsBrokenHalfOnlyAfterEveryPairingIsInstalled(suite);
+  testUnifyWithdrawsStaleGroupsBeforeRepair(suite);
+  testReplacementRecoveryInventory(suite);
+  testInterruptedPairingRecovery(suite);
   testAnyPrefixPairsOncePerShardGroup(suite);
   testAnyPrefixReplacesOneShardGroupInPlace(suite);
   testAnyPrefixRecoveryKeepsOnePairingPerShardGroup(suite);

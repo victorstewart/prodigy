@@ -35,6 +35,231 @@ static void testAsyncElasticRoutablePersistenceGates(TestSuite& suite)
     }
   };
 
+  // A second writer can carry the terminal step, or fail with it. Until
+  // either outcome is known, the prefix still belongs to the first request.
+  enum class Terminal { assignment, compensation, release };
+  for (Terminal terminal : {Terminal::assignment, Terminal::compensation, Terminal::release})
+  for (bool carried : {false, true})
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    const bool release = terminal == Terminal::release;
+    const bool compensate = terminal == Terminal::compensation;
+    const String name = "elastic-terminal-overlap"_ctv;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 41, 0x8d01, "cloud-terminal-overlap"_ctv);
+    brain.holdRuntimePersistence = true;
+    iaas.useRequestedDeliveryPrefix = !compensate;
+    String buffer;
+    if (release)
+    {
+      addReleasePrefix(brain, machine, 0x8d02, name);
+      unregisterRequest(brain, mothership, name);
+    }
+    else
+    {
+      registerRequest(brain, mothership, buffer, name);
+      suite.expect(brain.routableSubnetOperationPending(name),
+                   "elastic_prepare_reserves_name_before_the_first_write");
+    }
+    // The initial intent and attempt precede release. Assignment also
+    // persists a plan, and compensation adds a phase change and attempt.
+    const int writesBeforeResult = release ? 2 : compensate ? 5 : 3;
+    for (int i = 0; i < writesBeforeResult; ++i)
+      brain.finishRuntimePersistence(true);
+    auto& state = brain.masterAuthorityRuntimeState;
+    auto& registry = brain.brainConfig.distributableExternalSubnets;
+    suite.expect(brain.pendingRuntimePersistence.size() == 1 && mothership.wBuffer.empty() &&
+                     iaas.assignCalls == unsigned(!release) && iaas.releaseCalls == unsigned(release || compensate) &&
+                     state.pendingElasticAddressAssignments.empty() && state.pendingElasticAddressReleases.empty(),
+                 "elastic_terminal_fixture_waits_for_the_final_receipt");
+    suite.expect(brain.routableSubnetOperationPending(name) && brain.pendingElasticAddressLogicalOperationCount() == 1,
+                 "elastic_terminal_keeps_prefix_reserved_while_the_result_is_not_durable");
+    ProdigyRuntimeEnvironmentConfig changed = brain.brainConfig.runtimeEnvironment;
+    changed.providerScope.assign("other-zone"_ctv);
+    suite.expect(brain.configurePendingElasticAddressReleaseFence(state) && iaas.fenceActive &&
+                     brain.elasticAddressSagaFencesRuntimeEnvironment(changed),
+                 "elastic_terminal_keeps_provider_fenced_until_the_result_is_durable");
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.finishRuntimePersistence(false);
+    suite.expect(brain.pendingRuntimePersistence.size() == 1 && mothership.wBuffer.empty() &&
+                     state.pendingElasticAddressAssignments.empty() && state.pendingElasticAddressReleases.empty(),
+                 "elastic_failed_terminal_receipt_waits_for_the_covering_write");
+    brain.finishRuntimePersistence(carried);
+    if (!carried)
+    {
+      suite.expect(registry.empty() && mothership.wBuffer.empty() && iaas.fenceActive &&
+                       state.pendingElasticAddressReleases.size() == unsigned(release) &&
+                       state.pendingElasticAddressAssignments.size() == unsigned(!release) &&
+                       (release || state.pendingElasticAddressAssignments.front().compensating == compensate) &&
+                       brain.pendingElasticAddressControlOperations.size() == 1 &&
+                       brain.validatePendingElasticAddressOperations(state),
+                   "elastic_both_writes_failed_restore_exact_pending_operation_and_reply");
+      brain.holdRuntimePersistence = false;
+      if (release) brain.reconcilePendingElasticAddressReleases();
+      else brain.reconcilePendingElasticAddressAssignments();
+    }
+    RoutableSubnetRegistration registered;
+    RoutableSubnetUnregistration removed;
+    const bool replied = release
+        ? extractRoutableSubnetUnregistrationResponse(mothership.wBuffer, removed) && removed.success && removed.removed
+        : extractRoutableSubnetRegistrationResponse(mothership.wBuffer, registered) &&
+              (compensate ? !registered.success && !registered.failure.empty() : registered.success && registered.created);
+    const auto topic = release ? MothershipTopic::unregisterRoutableSubnet : MothershipTopic::registerRoutableSubnet;
+    const unsigned attempts = carried ? 1u : 2u;
+    suite.expect(replied && countMothershipTopic(mothership.wBuffer, topic) == 1 &&
+                     !brain.routableSubnetOperationPending(name) && !iaas.fenceActive &&
+                     registry.size() == unsigned(!release && !compensate) &&
+                     iaas.assignCalls == (release ? 0u : compensate ? 1u : attempts) &&
+                     iaas.releaseCalls == (release || compensate ? attempts : 0u) &&
+                     (!release || carried || (iaas.releaseNonces.size() == 2 && iaas.releaseNonces[0] == iaas.releaseNonces[1])),
+                 carried ? "elastic_covering_write_finishes_once_without_repeating_provider_calls"
+                         : "elastic_failed_covering_write_retries_only_the_original_step_and_replies_once");
+    brain.activeMotherships.erase(&mothership);
+  }
+
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 43, 0x8e01, "cloud-duplicate-prepare"_ctv);
+    brain.holdRuntimePersistence = true;
+    String buffer;
+    registerRequest(brain, mothership, buffer, "elastic-duplicate-prepare"_ctv);
+    brain.finishRuntimePersistence(true);
+    const auto& assignments = brain.masterAuthorityRuntimeState.pendingElasticAddressAssignments;
+    if (suite.require(assignments.size() == 1, "elastic_duplicate_fixture_has_prepared_plan"))
+    {
+      const uint64_t id = assignments.front().operationID;
+      Brain::elasticAddressOperationCompleted(&brain, id, ProdigyBrainElasticAddressCoordinator::Action::prepareAssignment,
+                                             {}, {}, {});
+      suite.expect(brain.pendingElasticAddressControlOperations.contains(id),
+                   "elastic_late_prepare_completion_cannot_consume_the_waiting_apply");
+      finishDurableCallbacks(brain);
+      suite.expect(iaas.assignCalls == 1 && countMothershipTopic(mothership.wBuffer, MothershipTopic::registerRoutableSubnet) == 1,
+                   "elastic_late_prepare_completion_preserves_original_reply");
+    }
+    brain.activeMotherships.erase(&mothership);
+  }
+
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 47, 0x9001, "cloud-pending-unregister"_ctv);
+    const String name = "elastic-pending-unregister"_ctv;
+    brain.holdRuntimePersistence = true;
+    String buffer;
+    registerRequest(brain, mothership, buffer, name);
+    for (int i = 0; i < 3; ++i) brain.finishRuntimePersistence(true);
+    unregisterRequest(brain, mothership, name);
+    RoutableSubnetUnregistration rejected;
+    suite.expect(extractRoutableSubnetUnregistrationResponse(mothership.wBuffer, rejected) &&
+                     !rejected.success && rejected.failure == "routable prefix operation pending"_ctv &&
+                     brain.masterAuthorityRuntimeState.pendingElasticAddressReleases.empty(),
+                 "elastic_pending_assignment_cannot_be_unregistered_before_its_receipt");
+    mothership.wBuffer.clear();
+    finishDurableCallbacks(brain);
+    RoutableSubnetRegistration registered;
+    suite.expect(extractRoutableSubnetRegistrationResponse(mothership.wBuffer, registered) &&
+                     registered.success && iaas.assignCalls == 1 && iaas.releaseCalls == 0 &&
+                     brain.brainConfig.distributableExternalSubnets.size() == 1,
+                 "elastic_rejected_unregister_preserves_original_assignment");
+    brain.activeMotherships.erase(&mothership);
+  }
+
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 49, 0x9101, "cloud-applying"_ctv);
+    iaas.deferAssignments = true;
+    String buffer;
+    registerRequest(brain, mothership, buffer, "elastic-target-changed"_ctv);
+    machine.cloudID.assign("cloud-replaced"_ctv);
+    brain.reconcilePendingElasticAddressAssignments();
+    suite.expect(iaas.assignCalls == 1 && iaas.releaseCalls == 0 && mothership.wBuffer.empty(),
+                 "elastic_target_change_waits_for_the_active_apply");
+    RoutableSubnetRegistration failed;
+    suite.expect(iaas.complete() && iaas.releaseCalls == 1 && !iaas.fenceActive &&
+                     brain.pendingElasticAddressControlOperations.empty() &&
+                     brain.masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty() &&
+                     brain.brainConfig.distributableExternalSubnets.empty() &&
+                     extractRoutableSubnetRegistrationResponse(mothership.wBuffer, failed) &&
+                     !failed.success && !failed.failure.empty() &&
+                     countMothershipTopic(mothership.wBuffer, MothershipTopic::registerRoutableSubnet) == 1,
+                 "elastic_target_change_compensates_and_answers_the_original_request_once");
+    brain.activeMotherships.erase(&mothership);
+  }
+
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 51, 0x9201, "cloud-active-release"_ctv);
+    const String name = "elastic-active-release"_ctv;
+    addReleasePrefix(brain, machine, 0x9202, name);
+    iaas.deferReleases = true;
+    unregisterRequest(brain, mothership, name);
+    auto& releases = brain.masterAuthorityRuntimeState.pendingElasticAddressReleases;
+    if (suite.require(releases.size() == 1 && iaas.pending, "elastic_release_fixture_waits_for_provider"))
+    {
+      const auto replacement = ++releases.front().transactionNonce;
+      brain.commitMasterAuthorityStateChangeAsync({});
+      suite.expect(iaas.complete() && releases.size() == 1 && releases.front().transactionNonce == replacement &&
+                       mothership.wBuffer.empty() && iaas.fenceActive,
+                   "elastic_old_provider_result_cannot_retire_a_new_release");
+      iaas.deferReleases = false;
+      brain.reconcilePendingElasticAddressReleases();
+      suite.expect(iaas.releaseCalls == 2 && iaas.lastReleased.transactionNonce == replacement &&
+                       releases.empty() && !iaas.fenceActive && mothership.wBuffer.empty(),
+                   "elastic_replacement_release_finishes_with_its_own_provider_result");
+    }
+    brain.activeMotherships.erase(&mothership);
+  }
+
+  for (bool replace : {true, false})
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 45, 0x8f01, "cloud-delayed-release"_ctv);
+    const String name = "elastic-delayed-release"_ctv;
+    addReleasePrefix(brain, machine, 0x8f02, name);
+    brain.holdRuntimePersistence = true;
+    unregisterRequest(brain, mothership, name);
+    brain.finishRuntimePersistence(true);
+    auto& releases = brain.masterAuthorityRuntimeState.pendingElasticAddressReleases;
+    if (suite.require(releases.size() == 1 && brain.pendingRuntimePersistence.size() == 1,
+                      "elastic_release_fixture_holds_attempt_write"))
+    {
+      if (replace) ++releases.front().transactionNonce;
+      else addReleasePrefix(brain, machine, 0x8f02, name);
+      const auto nonce = releases.front().transactionNonce;
+      brain.commitMasterAuthorityStateChangeAsync({});
+      brain.finishRuntimePersistence(true);
+      finishDurableCallbacks(brain);
+      suite.expect(iaas.releaseCalls == 0 && mothership.wBuffer.empty() && releases.size() == 1,
+                   replace ? "elastic_old_release_receipt_cannot_execute_a_new_transaction"
+                           : "elastic_old_release_receipt_cannot_release_a_registered_prefix");
+      if (replace)
+      {
+        brain.holdRuntimePersistence = false;
+        brain.reconcilePendingElasticAddressReleases();
+        suite.expect(iaas.releaseCalls == 1 && iaas.lastReleased.transactionNonce == nonce &&
+                         releases.empty() && !iaas.fenceActive && mothership.wBuffer.empty(),
+                     "elastic_replacement_release_does_not_inherit_the_old_reply");
+      }
+    }
+    brain.activeMotherships.erase(&mothership);
+  }
+
   {
     TestBrain brain;
     Mothership mothership;
@@ -66,6 +291,71 @@ static void testAsyncElasticRoutablePersistenceGates(TestSuite& suite)
                      extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response) &&
                      response.success && response.created,
                  "elastic_assignment_runs_provider_and_success_reply_after_durable_intent");
+    brain.activeMotherships.erase(&mothership);
+  }
+
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 35, uint128_t(0x8c01),
+                                 "cloud-async-assignment-new-attempt"_ctv);
+    brain.holdRuntimePersistence = true;
+    String buffer;
+    registerRequest(brain, mothership, buffer, "elastic-async-assignment-new-attempt"_ctv);
+    brain.finishRuntimePersistence(true);
+    brain.finishRuntimePersistence(true);
+    auto& assignments = brain.masterAuthorityRuntimeState.pendingElasticAddressAssignments;
+    suite.require(assignments.size() == 1 && brain.pendingRuntimePersistence.size() == 1,
+                  "elastic_assignment_fixture_waits_for_attempt_receipt");
+    ++assignments[0].attempts;
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.finishRuntimePersistence(true);
+    suite.expect(iaas.assignCalls == 0 && mothership.wBuffer.empty(),
+                 "elastic_assignment_old_receipt_cannot_run_a_newer_attempt");
+    finishDurableCallbacks(brain);
+    brain.activeMotherships.erase(&mothership);
+  }
+
+  // A later, unrelated authority change staged on top of a saga step carries
+  // that step in its snapshot. The step is durable once either write lands;
+  // its completion must continue the saga, not drop it or report failure.
+  for (const bool ownWriteLands : {true, false})
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    String cloudID;
+    String prefixName;
+    if (ownWriteLands)
+    {
+      cloudID.assign("cloud-async-assignment-superseded"_ctv);
+      prefixName.assign("elastic-async-assignment-superseded"_ctv);
+    }
+    else
+    {
+      cloudID.assign("cloud-async-assignment-carried"_ctv);
+      prefixName.assign("elastic-async-assignment-carried"_ctv);
+    }
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, ownWriteLands ? 31 : 33,
+                                 uint128_t(ownWriteLands ? 0x8a01 : 0x8b01), cloudID);
+    brain.holdRuntimePersistence = true;
+    String buffer;
+    registerRequest(brain, mothership, buffer, prefixName);
+    suite.require(brain.pendingRuntimePersistence.size() == 1,
+                  "elastic_assignment_superseded_fixture_holds_its_intent_write");
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.finishRuntimePersistence(ownWriteLands);
+    finishDurableCallbacks(brain);
+    RoutableSubnetRegistration response;
+    suite.expect(iaas.assignCalls == 1 &&
+                     extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response) &&
+                     response.success && response.created &&
+                     brain.masterAuthorityRuntimeState.pendingElasticAddressAssignments.empty(),
+                 ownWriteLands ? "elastic_assignment_step_superseded_by_a_later_generation_continues"
+                               : "elastic_assignment_step_carried_by_a_later_write_continues");
     brain.activeMotherships.erase(&mothership);
   }
 
@@ -240,4 +530,92 @@ static void testAsyncStaticRoutableRegistryPersistenceGates(TestSuite& suite)
                  "static_routable_registry_restores_snapshot_after_persistence_failure");
     brain.activeMotherships.erase(&mothership);
   }
+}
+
+// Registering a name again replaces that registration. A replacement must not
+// turn a provider prefix into an operator one (orphaning the provider
+// address), take another prefix's identity, or move a prefix that resources
+// are leased from.
+static void testRoutablePrefixReplacementRespectsOwnership(TestSuite& suite)
+{
+  ScopedRing ring;
+  TestBrain brain;
+  Mothership mothership;
+  Machine machine;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  mothership.isFixedFile = true;
+  mothership.fslot = 25;
+  (void)brain.activateMothershipConnection(&mothership);
+  machine.uuid = uint128_t(0x903);
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  auto stored = [&](const String& name) -> DistributableExternalSubnet * {
+    for (DistributableExternalSubnet& subnet : brain.brainConfig.distributableExternalSubnets)
+      if (subnet.name.equals(name)) return &subnet;
+    return nullptr;
+  };
+  auto store = [&](const String& name, RoutablePrefixKind kind, uint128_t uuid, const char *address) {
+    DistributableExternalSubnet subnet = {};
+    subnet.uuid = uuid;
+    subnet.name.assign(name);
+    subnet.kind = kind;
+    subnet.subnet = IPPrefix(address, true, 128);
+    subnet.usage = ExternalSubnetUsage::wormholes;
+    subnet.ingressScope = RoutableIngressScope::singleMachine;
+    subnet.machineUUID = machine.uuid;
+    brain.brainConfig.distributableExternalSubnets.push_back(std::move(subnet));
+  };
+  auto submit = [&](const String& name, uint128_t uuid, const char *address, RoutableSubnetRegistration& response) {
+    RoutableSubnetRegistration request;
+    request.subnet.uuid = uuid;
+    request.subnet.name.assign(name);
+    request.subnet.subnet = IPPrefix(address, true, 128);
+    request.subnet.usage = ExternalSubnetUsage::wormholes;
+    request.subnet.ingressScope = RoutableIngressScope::singleMachine;
+    String serialized;
+    BitseryEngine::serialize(serialized, request);
+    String buffer;
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(buffer, MothershipTopic::registerRoutableSubnet, serialized));
+    response = {};
+    return extractRoutableSubnetRegistrationResponse(mothership.wBuffer, response);
+  };
+
+  RoutableSubnetRegistration response;
+  store("provider-prefix"_ctv, RoutablePrefixKind::elastic, uint128_t(0x9031), "2001:db8:903::1");
+  suite.expect(submit("provider-prefix"_ctv, 0, "2001:db8:903::2", response) && !response.success &&
+                   stored("provider-prefix"_ctv) != nullptr &&
+                   stored("provider-prefix"_ctv)->kind == RoutablePrefixKind::elastic &&
+                   stored("provider-prefix"_ctv)->subnet.equals(IPPrefix("2001:db8:903::1", true, 128)),
+               "routable_prefix_bgp_registration_does_not_replace_provider_prefix");
+
+  store("leased-prefix"_ctv, RoutablePrefixKind::BGP, uint128_t(0x9032), "2001:db8:903::10");
+  RoutableResourceLease lease = {};
+  lease.registeredPrefixUUID = uint128_t(0x9032);
+  lease.address = IPAddress("2001:db8:903::10", true);
+  brain.routableResourceLeaseRuntimeState.push_back(lease);
+  suite.expect(submit("leased-prefix"_ctv, 0, "2001:db8:903::11", response) && !response.success &&
+                   stored("leased-prefix"_ctv) != nullptr &&
+                   stored("leased-prefix"_ctv)->subnet.equals(IPPrefix("2001:db8:903::10", true, 128)),
+               "routable_prefix_replacement_refuses_to_move_a_leased_prefix");
+  suite.expect(submit("leased-prefix"_ctv, 0, "2001:db8:903::10", response) && response.success &&
+                   response.created == false && stored("leased-prefix"_ctv) != nullptr &&
+                   stored("leased-prefix"_ctv)->uuid == uint128_t(0x9032),
+               "routable_prefix_identical_registration_of_a_leased_prefix_succeeds");
+
+  store("operator-prefix"_ctv, RoutablePrefixKind::BGP, uint128_t(0x9033), "2001:db8:903::20");
+  suite.expect(submit("operator-prefix"_ctv, uint128_t(0x9034), "2001:db8:903::21", response) && !response.success &&
+                   stored("operator-prefix"_ctv)->uuid == uint128_t(0x9033),
+               "routable_prefix_replacement_keeps_its_identity");
+  suite.expect(submit("other-prefix"_ctv, uint128_t(0x9033), "2001:db8:903::30", response) && !response.success &&
+                   stored("other-prefix"_ctv) == nullptr,
+               "routable_prefix_registration_refuses_another_prefix_uuid");
+  suite.expect(submit("operator-prefix"_ctv, 0, "2001:db8:903::22", response) && response.success &&
+                   response.created == false &&
+                   stored("operator-prefix"_ctv)->subnet.equals(IPPrefix("2001:db8:903::22", true, 128)) &&
+                   stored("operator-prefix"_ctv)->uuid == uint128_t(0x9033),
+               "routable_prefix_unleased_operator_prefix_is_replaced_in_place");
+  brain.activeMotherships.erase(&mothership);
 }

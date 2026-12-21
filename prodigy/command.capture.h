@@ -42,7 +42,7 @@ private:
       Operation *owner;
       CoroutineStack *stack;
       String output = {};
-      String diagnostic = {};
+      size_t stderrBytes = 0;
       String failure = {};
       pid_t pid = -1;
       int descriptors[2] = {-1, -1};
@@ -88,7 +88,6 @@ private:
          }
          terminating = true;
          output.clear();
-         diagnostic.clear();
          (void)prodigySignalProcessGroup(pid, SIGKILL);
          (void)prodigySignalProcess(pid, SIGKILL);
       }
@@ -105,7 +104,6 @@ private:
       bool drain(uint32_t channel)
       {
          uint8_t buffer[4096];
-         String& captured = channel == 0 ? output : diagnostic;
          for (;;)
          {
             const ssize_t bytes = ::read(descriptors[channel], buffer, sizeof(buffer));
@@ -115,12 +113,20 @@ private:
                {
                   continue;
                }
-               if (output.size() + diagnostic.size() + uint64_t(bytes) > maximumOutputBytes)
+               if (output.size() + stderrBytes + uint64_t(bytes) > maximumOutputBytes)
                {
                   fail("credential command output exceeds 1 MiB"_ctv);
                   continue;
                }
-               captured.append(buffer, uint64_t(bytes));
+               if (channel == 0)
+               {
+                  output.append(buffer, uint64_t(bytes));
+               }
+               else
+               {
+                  // Credential tools may write secrets to stderr. Count it only.
+                  stderrBytes += size_t(bytes);
+               }
                continue;
             }
             if (bytes == 0)
@@ -170,18 +176,13 @@ private:
          if (!complete)
          {
             trimTrailingAsciiWhitespace(output);
-            trimTrailingAsciiWhitespace(diagnostic);
             successful = failure.empty() && infop.si_code == CLD_EXITED && infop.si_status == 0;
             if (!successful)
             {
                output.clear();
                if (failure.empty())
                {
-                  if (!diagnostic.empty())
-                  {
-                     failure = std::move(diagnostic);
-                  }
-                  else if (infop.si_code == CLD_EXITED)
+                  if (infop.si_code == CLD_EXITED)
                   {
                      failure.snprintf<"command exited with status {itoa}"_ctv>(uint32_t(infop.si_status));
                   }
@@ -191,7 +192,6 @@ private:
                   }
                }
             }
-            diagnostic.clear();
             complete = true;
             if (deadlinePending && !deadlineCancellationRequested)
             {

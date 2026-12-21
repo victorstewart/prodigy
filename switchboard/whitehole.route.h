@@ -332,6 +332,40 @@ static inline bool switchboardWormholePendingFlowMapCompatibleFD(int fd)
          info.max_entries == WORMHOLE_PENDING_FLOW_MAX_ENTRIES;
 }
 
+// Host egress is installed first and retained across exec. Reuse its
+// affinity table for TCX ingress and XDP, including balancer replacement.
+// The programs themselves hold references for the lifetime of the table.
+template <typename Program>
+static inline uint32_t switchboardHostAffinityID(Program *program)
+{
+  uint32_t id = 0;
+  if (program) program->openMap("lru_mapping"_ctv, [&](int fd) {
+    bpf_map_info info = {};
+    __u32 bytes = sizeof(info);
+    if (fd >= 0 && bpf_map_get_info_by_fd(fd, &info, &bytes) == 0 &&
+        info.type == BPF_MAP_TYPE_LRU_HASH && info.key_size == sizeof(flow_key) &&
+        info.max_entries == SWITCHBOARD_HOST_TCP_AFFINITY) id = info.id;
+  });
+  return id;
+}
+
+template <typename Program>
+static inline bool switchboardShareHostAffinity(bpf_object *object, Program *owner)
+{
+  bpf_map *map = bpf_object__find_map_by_name(object, "lru_mapping");
+  if (!map || !owner) return false;
+  bool reused = false;
+  owner->openMap("lru_mapping"_ctv, [&](int fd) {
+    bpf_map_info info = {};
+    __u32 bytes = sizeof(info);
+    reused = fd >= 0 && bpf_map_get_info_by_fd(fd, &info, &bytes) == 0 &&
+        info.type == bpf_map__type(map) && info.key_size == bpf_map__key_size(map) &&
+        info.value_size == bpf_map__value_size(map) && info.max_entries == bpf_map__max_entries(map) &&
+        info.map_flags == bpf_map__map_flags(map) && bpf_map__reuse_fd(map, fd) == 0;
+  });
+  return reused;
+}
+
 static inline bool switchboardWormholeTargetMapCompatibleFD(int fd)
 {
   struct bpf_map_info info = {};

@@ -158,7 +158,11 @@ enum class MothershipTopic : uint16_t {
   // 82 carried the retired qualification final-log dispatch. The slot stays
   // reserved (never reuse or renumber); Brain ingress rejects it.
   reserved82,
-  resolveMachinePurchase
+  resolveMachinePurchase,
+  // A cluster removal freezes (or, on failure, unfreezes) every purchase
+  // path. Master only; one shared payload for request and reply. Appended
+  // so an older Brain rejects the request instead of decoding it.
+  freezeProvisioning
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -251,6 +255,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "reserved82";
     case MothershipTopic::resolveMachinePurchase:
       return "resolveMachinePurchase";
+    case MothershipTopic::freezeProvisioning:
+      return "freezeProvisioning";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:
@@ -616,7 +622,8 @@ enum class PulseTopic : uint16_t {
   sum_row,
   avg_row,
   percentile_matrix,
-  percentile_row
+  percentile_row,
+  settle = 8
 };
 
 enum class ApplicationType : uint64_t {

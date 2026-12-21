@@ -3983,6 +3983,13 @@ public:
       co_return;
     }
 
+    // Losing a membership tag removes a VM from our next baseline. Only
+    // absence from the full resource group listing proves it disappeared.
+    bytell_hash_map<String, String> missing = {};
+    for (const String& cloudID : observedSpotVMs)
+    {
+      missing.insert_or_assign(azureVMKey(cloudID), cloudID);
+    }
     bytell_hash_set<String> present = {};
     Vector<String> deleting = {};
     for (const String& page : pages)
@@ -3993,24 +4000,25 @@ public:
       {
         co_return;
       }
-      if (auto values = doc["value"]; values.is_array())
+      auto values = doc["value"];
+      if (!values.is_array()) co_return;
+      for (auto vm : values.get_array())
       {
-        for (auto vm : values.get_array())
+        std::string_view appTag, priority, state, id;
+        if (vm["id"].get(id) || id.empty()) co_return;
+        String cloudID = {};
+        cloudID.assign(id);
+        if (!missing.empty()) missing.erase(azureVMKey(cloudID));
+        if (vm["tags"]["app"].get(appTag) || appTag != "prodigy" || carriesClusterMembership(vm) == false ||
+            vm["properties"]["priority"].get(priority) || priority != "Spot")
         {
-          std::string_view appTag, priority, state, id;
-          if (vm["tags"]["app"].get(appTag) || appTag != "prodigy" || carriesClusterMembership(vm) == false ||
-              vm["properties"]["priority"].get(priority) || priority != "Spot" || vm["id"].get(id) || id.empty())
-          {
-            continue;
-          }
-          String cloudID = {};
-          cloudID.assign(id);
-          if (!vm["properties"]["provisioningState"].get(state) && state == "Deleting")
-          {
-            deleting.push_back(cloudID);
-          }
-          present.insert(cloudID);
+          continue;
         }
+        if (!vm["properties"]["provisioningState"].get(state) && state == "Deleting")
+        {
+          deleting.push_back(cloudID);
+        }
+        present.insert(cloudID);
       }
     }
 
@@ -4022,10 +4030,9 @@ public:
         decommissionedIDs.push_back(cloudID);
       }
     }
-    for (const String& cloudID : observedSpotVMs)
+    for (const auto& [key, cloudID] : missing)
     {
-      if (present.contains(cloudID) == false && reportedSpotEvictions.contains(cloudID) == false &&
-          selfDeletedVMs.contains(azureVMKey(cloudID)) == false)
+      if (reportedSpotEvictions.contains(cloudID) == false && selfDeletedVMs.contains(key) == false)
       {
         decommissionedIDs.push_back(cloudID);
       }
@@ -4082,10 +4089,15 @@ public:
 private:
 
   ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro,
-                                                      const String& clusterUUID,
+                                                      const String& requestedClusterUUID,
                                                       uint32_t& destroyed,
-                                                      String& error)
+                                                      String& error,
+                                                      const Vector<String>& exclusions)
   {
+    String clusterUUID;
+    clusterUUID.assign(requestedClusterUUID);
+    bytell_hash_set<String> skipCloudIDs;
+    for (const String& id : exclusions) skipCloudIDs.insert(azureVMKey(id));
     destroyed = 0;
 
     if (ensureScope(error) == false)
@@ -4137,7 +4149,9 @@ private:
             std::string_view cloudIDView = {};
             if (!vm["id"].get(cloudIDView) && cloudIDView.size() > 0)
             {
-              cloudIDs.push_back(String(cloudIDView));
+              String id(cloudIDView);
+              if (!skipCloudIDs.empty() && skipCloudIDs.contains(azureVMKey(id))) continue;
+              cloudIDs.push_back(std::move(id));
             }
           }
         }
@@ -4195,9 +4209,10 @@ private:
 
 public:
 
-  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error) override
+  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
+                              const Vector<String>& skipCloudIDs = {}) override
   {
-    (void)co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error);
+    (void)co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs);
     co_return;
   }
 

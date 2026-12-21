@@ -1,3 +1,4 @@
+#define SWITCHBOARD_CONTAINER_ROUTER 1
 #include <ebpf/kernel/includes.h>
 #include <ebpf/kernel/containersubnet.h>
 
@@ -81,8 +82,8 @@ __attribute__((__always_inline__)) static inline int containerEncapRemoteWormhol
   // stack sizes these packets to fit (Neuron's container default-route MTU).
   // Only a sender that overrides path MTU, such as a PMTU probe, exceeds it;
   // the envelope would no longer fit the underlay, so refuse and count it.
-  // The container ingress policy admits no ICMP to the container address, so
-  // the route MTU, not Packet Too Big, is what leaves room here.
+  // This local refusal generates no ICMP. The default-route MTU must
+  // already leave room for the envelope.
   const __u32 interContainerMTU = containerInterContainerMTU();
   __u32 largestInnerPacket = 0;
   if (switchboardSKBLargestL3Packet(skb, sizeof(struct ethhdr), &largestInnerPacket) == false)

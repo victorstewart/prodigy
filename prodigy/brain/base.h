@@ -117,6 +117,7 @@ public:
   bool machineBudgetReceiptCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
+  bool authorityElectionAbstentionAcknowledged = false;
   bool applicationIDEnrollmentAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
   uint64_t authorityElectionRequestEpoch = 0;
@@ -128,6 +129,9 @@ public:
   int64_t authorityElectionRequestMs = 0;
   uint64_t authorityElectionGeneration = 0;
   String authorityElectionDigest;
+  // The peer answered this request by abstaining: its storage cannot vouch
+  // for a durable revision, so it is neither a voter nor a candidate.
+  bool authorityElectionAbstained = false;
   uint128_t containerRetirementCapabilityUUID = 0;
   int64_t containerRetirementCapabilityBootNs = 0;
   uint64_t containerRetirementCapabilityIOGeneration = 0;
@@ -196,6 +200,7 @@ public:
     authorityElectionRequestMs = 0;
     authorityElectionGeneration = 0;
     authorityElectionDigest.clear();
+    authorityElectionAbstained = false;
   }
 
   void reset() override
@@ -220,6 +225,7 @@ public:
     machineBudgetReceiptCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
+    authorityElectionAbstentionAcknowledged = false;
     applicationIDEnrollmentAcknowledged = false;
     clearAuthorityElectionObservation();
     containerRetirementCapabilityUUID = 0;
@@ -1653,49 +1659,6 @@ public:
                  int(machine->neuron.isFixedFile),
                  machine->neuron.fslot);
     PRODIGY_DEBUG_FLUSH();
-  }
-
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count)
-  {
-    BrainProviderCoroutineStack *ownedCoro = nullptr;
-
-    if (coro == nullptr)
-    {
-      ownedCoro = new BrainProviderCoroutineStack();
-      coro = ownedCoro;
-    }
-
-    bytell_hash_set<Machine *> newMachines;
-    String error;
-
-    uint32_t suspendIndex = coro->nextSuspendIndex();
-
-    iaas->spinMachines(coro, lifetime, config, count, newMachines, error);
-
-    if (suspendIndex < coro->nextSuspendIndex())
-    {
-      co_await coro->suspendAtIndex(suspendIndex);
-    }
-
-    if (newMachines.size() > 0)
-    {
-      for (Machine *machine : newMachines)
-      {
-        finishMachineConfig(machine);
-        machine->state = MachineState::deploying; // once the machine becomes healthy, we will feed it to deployments looking to schedule load
-      }
-    }
-    else // error
-    {
-      basics_log("spinMachines failure lifetime=%u count=%u slug=%.*s error=%s\n",
-                 unsigned(lifetime), unsigned(count), int(config.slug.size()),
-                 reinterpret_cast<const char *>(config.slug.data()), error.c_str());
-    }
-
-    if (ownedCoro != nullptr)
-    {
-      ownedCoro->retire();
-    }
   }
 
   virtual void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) {}

@@ -762,6 +762,19 @@ static void testPersistentStateKeepsValuesInline(TestSuite& suite)
     suite.expect(store.saveBrainSnapshot(snapshot, &failure), "persistent_inline_saves_large_snapshot");
     suite.expect(::stat(probe.c_str(), &mode) == 0 && (mode.st_mode & 0777) == 0644,
                  "persistent_inline_reuses_open_store_across_commits");
+    const std::string retired = probe + ".log";
+    suite.expect(::rename(probe.c_str(), retired.c_str()) == 0 &&
+                     ::lstat(retired.c_str(), &mode) == 0 && ::rename(retired.c_str(), probe.c_str()) == 0,
+                 "persistent_store_retires_entry_after_enumeration");
+    suite.expect(prodigyRestrictPrivateStateChild(retired, true, &failure) &&
+                     prodigyRestrictPrivateStateEntry(retired, mode, &failure, true),
+                 "persistent_live_store_tolerates_retirement_before_inspection_or_chmod");
+    suite.expect(!prodigyRestrictPrivateStateChild(retired, false, &failure) &&
+                     !prodigyRestrictPrivateStateEntry(retired, mode, &failure),
+                 "persistent_initial_walk_still_requires_every_entry");
+    suite.expect(::symlink(probe.c_str(), retired.c_str()) == 0 &&
+                     !prodigyRestrictPrivateStateChild(retired, true, &failure) && ::unlink(retired.c_str()) == 0,
+                 "persistent_live_store_rejects_symlink");
     store.close();
     ProdigyPersistentBrainSnapshot reopened = {};
     suite.expect(store.loadBrainSnapshot(reopened, &failure) && persistentInlineSnapshotMatches(snapshot, reopened) &&
@@ -3332,6 +3345,40 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
   suite.expect(!prodigyInitialConditionalCohortsValid(paired, members) &&
                    prodigyInitialConditionalCohortsValid(advanced, {}),
                "conditional_no_slot_downgrade_and_witness_outlives_temporary_authority");
+
+  // v48 appends a removal's provisioning freeze after the cumulative v47
+  // tail, and only while it holds. Clearing it gives the prior bytes back.
+  {
+    auto frozen = v36State;
+    frozen.provisioningFreeze.removalID = (uint128_t(0x51) << 64) | 0x52;
+    frozen.provisioningFreeze.frozenAtMs = 1'700'000'000'000;
+    const auto frozenBytes = encode(frozen);
+    ProdigyMasterAuthorityRuntimeState restoredFreeze = {};
+    suite.expect(masterAuthorityRecordVersion(frozenBytes) == 48 && decodes(frozenBytes, &frozen) &&
+                     BitseryEngine::deserializeSafe(frozenBytes, restoredFreeze) &&
+                     restoredFreeze.provisioningFreeze == frozen.provisioningFreeze,
+                 "provisioning_freeze_v48_round_trips");
+    auto thawed = frozen;
+    thawed.provisioningFreeze = {};
+    suite.expect(encode(thawed).equals(v36Bytes), "provisioning_freeze_cleared_writes_the_prior_bytes");
+    auto combined = budget;
+    combined.provisioningFreeze = frozen.provisioningFreeze;
+    const auto combinedFrozen = encode(combined);
+    suite.expect(masterAuthorityRecordVersion(combinedFrozen) == 48 && decodes(combinedFrozen, &combined) &&
+                     combinedFrozen.size() == combinedBytes.size() + 24 &&
+                     std::memcmp(combinedFrozen.data() + 16, combinedBytes.data() + 16, combinedBytes.size() - 16) == 0,
+                 "provisioning_freeze_v48_extends_v47_tail_exactly");
+    // A v48 record must carry a freeze, and the freeze cannot be read from a
+    // lower version.
+    String inactive = {};
+    inactive.assign(frozenBytes.data(), frozenBytes.size() - 24);
+    for (uint32_t index = 0; index < 24; ++index) inactive.append('\0');
+    suite.expect(!decodes(inactive) && !decodes(withVersion(frozenBytes, 47)) && !decodes(withVersion(frozenBytes, 46)),
+                 "provisioning_freeze_v48_requires_an_active_freeze_and_its_version");
+    ProdigyMasterAuthorityRuntimeState reusedFreeze = frozen;
+    suite.expect(BitseryEngine::deserializeSafe(v36Bytes, reusedFreeze) && !reusedFreeze.provisioningFreeze.active(),
+                 "provisioning_freeze_legacy_decode_clears_reused_freeze");
+  }
 
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};

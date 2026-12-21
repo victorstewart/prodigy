@@ -109,6 +109,7 @@ static bool runSynchronously(Operation&& operation)
 
 enum class Op
 {
+   upsert,
    remove,
    presentTXT,
    cleanupTXT
@@ -120,6 +121,8 @@ static bool run(Provider& provider, Op op, const ProdigyDNSRecordBinding& record
    return runSynchronously([&](CoroutineStack *coro) {
       switch (op)
       {
+         case Op::upsert:
+            return provider.upsert(coro, record, credential, failure);
          case Op::remove:
             return provider.remove(coro, record, credential, failure);
          case Op::presentTXT:
@@ -229,6 +232,56 @@ static void testGcpDeletionsUseLiveTTL(TestSuite& suite)
                     contains(removeA.requests[1].body, "\"deletions\"") &&
                     contains(removeA.requests[1].body, "\"ttl\":300,"),
                 "dns_provider_gcp_remove_names_live_ttl");
+
+   RecordingHTTPProvider<GcpCloudDNSProvider> replace = {};
+   replace.responses = removeA.responses;
+   const bool replaced = run(replace, Op::upsert, address, credential, failure);
+   const String body = replace.requests.size() == 2 ? replace.requests[1].body : String();
+   suite.expect(replaced && contains(body, "\"deletions\":[{\"name\":\"api.example.com.\",\"type\":\"A\",\"ttl\":300,\"rrdatas\":[\"203.0.113.10\"]") &&
+                    contains(body, "\"additions\":[{\"name\":\"api.example.com.\",\"type\":\"A\",\"ttl\":60,\"rrdatas\":[\"203.0.113.10\"]"),
+                "dns_provider_gcp_upsert_replaces_live_ttl_atomically");
+
+   RecordingHTTPProvider<GcpCloudDNSProvider> unchanged = {};
+   unchanged.responses = removeA.responses;
+   address.ttl = 300;
+   suite.expect(run(unchanged, Op::upsert, address, credential, failure) && unchanged.requests.size() == 1,
+                "dns_provider_gcp_matching_ttl_skips_write");
+}
+
+static void testZoneAndBearerChecks(TestSuite& suite)
+{
+   ApiCredential credential = {};
+   credential.material = "stale"_ctv;
+   credential.metadata["subscriptionID"_ctv] = "sub"_ctv;
+   credential.metadata["resourceGroup"_ctv] = "group"_ctv;
+   String failure;
+   String relative;
+   suite.expect(prodigyDNSRelativeName("Example.COM."_ctv, "example.com"_ctv, relative, failure) && relative.empty(),
+                "dns_provider_zone_apex_is_relative_empty_name");
+
+   auto record = txtRecord("azure-dns", "example.com");
+   record.name = "api.notexample.com."_ctv;
+   RecordingHTTPProvider<AzureDNSProvider> azure = {};
+   RecordingHTTPProvider<VultrDNSProvider> vultr = {};
+   suite.expect(!run(azure, Op::presentTXT, record, credential, failure) &&
+                    failure == "DNS record name outside zone"_ctv && azure.requests.size() == 0,
+                "dns_provider_azure_rejects_out_of_zone_before_request");
+   record.provider = "vultr-dns"_ctv;
+   suite.expect(!run(vultr, Op::cleanupTXT, record, credential, failure) &&
+                    failure == "DNS record name outside zone"_ctv && vultr.requests.size() == 0,
+                "dns_provider_vultr_rejects_out_of_zone_before_request");
+
+   // Without a Ring, a configured refresh must fail before sending stale material.
+   credential.metadata["bearerRefreshCommand"_ctv] = "printf refreshed"_ctv;
+   record.name = "api.example.com."_ctv;
+   suite.expect(!run(vultr, Op::presentTXT, record, credential, failure) &&
+                    failure == "credential command Ring runtime unavailable"_ctv && vultr.requests.size() == 0,
+                "dns_provider_vultr_refresh_failure_blocks_request");
+   RecordingHTTPProvider<CloudflareDNSProvider> cloudflare = {};
+   record.provider = "cloudflare"_ctv;
+   suite.expect(!run(cloudflare, Op::presentTXT, record, credential, failure) &&
+                    failure == "credential command Ring runtime unavailable"_ctv && cloudflare.requests.size() == 0,
+                "dns_provider_cloudflare_refresh_failure_blocks_request");
 }
 
 // Vultr lists a zone's records in pages. A record on a later page is present:
@@ -271,6 +324,7 @@ int main(void)
    testRoute53DeleteUsesLiveTTL(suite);
    testRoute53DecodesXMLText(suite);
    testGcpDeletionsUseLiveTTL(suite);
+   testZoneAndBearerChecks(suite);
    testVultrReadsEveryPage(suite);
    return suite.failed == 0 ? 0 : 1;
 }

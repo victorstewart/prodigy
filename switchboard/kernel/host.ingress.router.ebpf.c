@@ -15,6 +15,7 @@
 #include <switchboard/kernel/portal.routing.h>
 #include <switchboard/kernel/whitehole.routing.h>
 #include <switchboard/kernel/wormhole.local.h>
+#include <switchboard/kernel/packet.too.big.routing.h>
 
 #if SWITCHBOARD_DEV_FAKE_IPV4_ROUTE
 // Dev/test fake-boundary probes can inject IPv4 portal packets from inside the
@@ -194,6 +195,37 @@ __attribute__((__always_inline__)) static inline bool overlay_inner_targets_loca
   return false;
 }
 
+// Peer admission proves that an envelope may arrive on this underlay.
+// Same-site container sources additionally require the reverse machine route.
+// Public clients may be relayed and other sites arrive via their gateways.
+__attribute__((noinline)) static bool overlayContainerSourceMatchesPeer(
+    struct __sk_buff *skb, __u32 innerOffset, __be16 wireProtocol, const struct local_container_subnet6 *local)
+{
+  __u8 source[16];
+  if (!local || bpf_skb_load_bytes(skb, innerOffset + __builtin_offsetof(struct ipv6hdr, saddr),
+                                   source, sizeof(source)) != 0) return false;
+  if (!switchboardContainerNetworkPrefixMatchesIPv6(source) || source[11] != local->dpfx) return true;
+  struct switchboard_overlay_machine_route_key key = {};
+  if (!switchboardExtractOverlayMachineIdentityFromIPv6(source, &key.fragment)) return false;
+  const struct switchboard_overlay_machine_route *peer = lookupOverlayMachineRouteFull(&key);
+  if (!peer) return false;
+  struct ethhdr *eth = (void *)(long)skb->data;
+  void *end = (void *)(long)skb->data_end;
+  if (wireProtocol == BE_ETH_P_IP)
+  {
+    struct iphdr *outer = (void *)(eth + 1);
+    return (void *)(outer + 1) <= end && peer->family == SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV4 &&
+        peer->source4 == outer->daddr && peer->next_hop4 == outer->saddr;
+  }
+  struct ipv6hdr *outer = (void *)(eth + 1);
+  if ((void *)(outer + 1) > end || peer->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ||
+      bpf_memcmp(peer->source6, outer->daddr.s6_addr, 16) ||
+      bpf_memcmp(peer->next_hop6, outer->saddr.s6_addr, 16)) return false;
+  bool linkLocal = outer->saddr.s6_addr[0] == 0xfe && (outer->saddr.s6_addr[1] & 0xc0) == 0x80;
+  return !linkLocal || (peer->use_gateway_mac == SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC &&
+                       !bpf_memcmp(eth->h_source, peer->next_hop_mac, ETH_ALEN));
+}
+
 __attribute__((__always_inline__)) static inline bool overlay_minimum_linear_bytes(struct __sk_buff *skb, __be16 wire_protocol, __u32 *minimum_bytes)
 {
   if (skb == NULL || minimum_bytes == NULL)
@@ -270,6 +302,9 @@ __attribute__((__always_inline__)) static inline bool overlay_minimum_linear_byt
   {
     return false;
   }
+
+  if (inner_protocol == IPPROTO_IPV6 && !overlayContainerSourceMatchesPeer(skb, inner_offset, wire_protocol, localSubnet))
+    return false;
 
   const __u32 transport_protocol_offset = inner_offset + (inner_protocol == IPPROTO_IPIP
                                                                ? __builtin_offsetof(struct iphdr, protocol)
@@ -450,6 +485,38 @@ __attribute__((__always_inline__)) static inline int switchboardRouteSelectedWor
   // A physical next hop needs transmission from this ingress hook. Passing
   // the rewritten frame up would deliver our own outer source to the host stack.
   return bpf_redirect(skb->ifindex, 0);
+}
+
+__attribute__((__always_inline__)) static inline int switchboardRedirectPTB(
+    struct __sk_buff *skb, struct ethhdr *eth, void *end, struct flow_key *sent, const struct container_id *selected)
+{
+  bool ipv6 = eth->h_proto == BE_ETH_P_IPV6;
+  if (ipv6 ? !switchboardPTBFlowIPv6((void *)(eth + 1), end, sent)
+           : !switchboardPTBFlowIPv4((void *)(eth + 1), end, sent))
+    return selected ? TC_ACT_SHOT : TC_ACT_OK;
+  struct container_id target = {};
+  if (selected) target = *selected;
+  __u32 slot = 0;
+  int owner = switchboardPTBOwner(sent, ipv6, &target, &slot);
+  if (selected && owner != PTB_WORMHOLE) return TC_ACT_SHOT;
+  if (owner == PTB_NATIVE) return TC_ACT_OK;
+  if (owner == PTB_DROP) return TC_ACT_SHOT;
+  if (owner == PTB_WORMHOLE)
+  {
+    __u32 zero = 0;
+    struct local_container_subnet6 *local = bpf_map_lookup_elem(&lc_subnet, &zero);
+    if (!local) return TC_ACT_SHOT;
+    if (!switchboardContainerIDTargetsLocalMachine(&target, local))
+    {
+      // Never relay a decapsulated packet or emit an error about an error.
+      if (selected || skb->len > sizeof(*eth) + WORMHOLE_PUBLIC_INGRESS_L3_MTU) return TC_ACT_SHOT;
+      return switchboardRouteSelectedWormhole(skb, &target, ipv6);
+    }
+    if (!switchboardPTBTranslate(sent, ipv6, &target, slot) ||
+        !switchboardRestorePTB(eth, end, sent, ipv6)) return TC_ACT_SHOT;
+  }
+  null_mac_addresses(eth);
+  return redirectContainerFragment(target.value[4], true) ? TC_ACT_REDIRECT : TC_ACT_SHOT;
 }
 
 // Public wormhole packets this machine selected a local target for and then
@@ -784,18 +851,28 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_wormhole_ove
     return TC_ACT_SHOT;
   }
 
+  if (wormhole.protocol == BE_ETH_P_IPV6 && !overlayContainerSourceMatchesPeer(skb, innerOffset, wireProtocol, localSubnet))
+    return TC_ACT_SHOT;
+
   __u32 transportProtocolOffset = innerOffset + (wormhole.protocol == BE_ETH_P_IPV6
                                                       ? __builtin_offsetof(struct ipv6hdr, nexthdr)
                                                       : __builtin_offsetof(struct iphdr, protocol));
   __u8 transportProtocol = 0;
-  if (bpf_skb_load_bytes(skb, transportProtocolOffset, &transportProtocol, sizeof(transportProtocol)) != 0 ||
-      (transportProtocol != IPPROTO_TCP && transportProtocol != IPPROTO_UDP))
+  if (bpf_skb_load_bytes(skb, transportProtocolOffset, &transportProtocol, sizeof(transportProtocol)) != 0)
+    return TC_ACT_SHOT;
+  bool control = transportProtocol == (wormhole.protocol == BE_ETH_P_IPV6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP);
+  if (!control && transportProtocol != IPPROTO_TCP && transportProtocol != IPPROTO_UDP)
   {
     return TC_ACT_SHOT;
   }
   __u32 minimumBytes = switchboardHostIngressWormholeOverlayMinimumLinearBytes(wireProtocol,
                                                                                wormhole.protocol,
                                                                                transportProtocol);
+  if (control)
+  {
+    minimumBytes = innerOffset + switchboardPTBPrefixBytes(wormhole.protocol);
+    if (minimumBytes > skb->len) minimumBytes = skb->len;
+  }
   if (minimumBytes == 0u || bpf_skb_pull_data(skb, minimumBytes) != 0)
   {
     return TC_ACT_SHOT;
@@ -825,6 +902,8 @@ __attribute__((__always_inline__)) static inline int maybe_redirect_wormhole_ove
     return TC_ACT_SHOT;
   }
   eth->h_proto = wormhole.protocol;
+  if (control)
+    return switchboardRedirectPTB(skb, eth, data_end, &packet->flow, &containerID);
   return switchboardRedirectSelectedWormhole(skb,
                                               &containerID,
                                               wormhole.protocol == BE_ETH_P_IPV6,
@@ -870,19 +949,6 @@ __attribute__((__always_inline__)) static inline bool maybe_decap_overlay_packet
           overlayEgressDevice6Lookup(ipv6h->daddr.s6_addr);
       if (!device || !device->ifindex || skb->ifindex != device->ifindex ||
           bpf_memcmp(eth->h_dest, device->source_mac, ETH_ALEN)) return false;
-      if (switchboardContainerNetworkPrefixMatchesIPv6(inner->saddr.s6_addr) &&
-          inner->saddr.s6_addr[11] == localSubnet->dpfx)
-      {
-        struct switchboard_overlay_machine_route_key peerKey = {};
-        if (!switchboardExtractOverlayMachineIdentityFromIPv6(inner->saddr.s6_addr, &peerKey.fragment))
-          return false;
-        const struct switchboard_overlay_machine_route *peer = lookupOverlayMachineRouteFull(&peerKey);
-        if (!peer || peer->family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6 ||
-            peer->use_gateway_mac != SWITCHBOARD_OVERLAY_ROUTE_ACTION_DIRECT_MAC ||
-            bpf_memcmp(peer->source6, ipv6h->daddr.s6_addr, 16) ||
-            bpf_memcmp(peer->next_hop6, ipv6h->saddr.s6_addr, 16) ||
-            bpf_memcmp(eth->h_source, peer->next_hop_mac, ETH_ALEN)) return false;
-      }
     }
     if (overlayIngressPeerAuthorizedIPv6(skb, ipv6h->saddr.s6_addr, ipv6h->daddr.s6_addr, localSubnet) == false)
     {
@@ -1165,6 +1231,15 @@ __attribute__((__always_inline__)) static inline bool ensure_whitehole_transport
     protocol = ip6h->nexthdr;
   }
 
+  if ((wire_protocol == BE_ETH_P_IP && protocol == IPPROTO_ICMP) ||
+      (wire_protocol == BE_ETH_P_IPV6 && protocol == IPPROTO_ICMPV6))
+  {
+    // Include a quoted TCP checksum when present, but accept short quotes.
+    __u32 bytes = ethernetBytes + switchboardPTBPrefixBytes(wire_protocol);
+    if (bytes > skb->len) bytes = skb->len;
+    return data + bytes <= data_end || bpf_skb_pull_data(skb, bytes) == 0;
+  }
+
   if (protocol != IPPROTO_TCP && protocol != IPPROTO_UDP)
   {
     return true;
@@ -1299,6 +1374,16 @@ int host_ingress(struct __sk_buff *skb)
   }
 
   struct packet_description portalPacket = {};
+  if (eth->h_proto == BE_ETH_P_IPV6 || eth->h_proto == BE_ETH_P_IP)
+  {
+    int action = switchboardRedirectPTB(skb, eth, data_end, &portalPacket.flow, NULL);
+    if (action != TC_ACT_OK) return action;
+    data_end = (void *)(long)skb->data_end;
+    eth = (void *)(long)skb->data;
+    if ((void *)(eth + 1) > data_end) return TC_ACT_SHOT;
+  }
+
+  bpf_memset(&portalPacket, 0, sizeof(portalPacket));
 
   bool handledWhiteholeReply = false;
   int whiteholeReplyAction = whiteholeClassifierAllowed

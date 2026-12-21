@@ -2,14 +2,12 @@
 
 #include <prodigy/cluster.machine.helpers.h>
 
+#include <fcntl.h>
 #include <poll.h>
 
 // A non-blocking TCP probe of a freshly provisioned machine's SSH port.
-// begin() starts a non-blocking connect and check() inspects it with a zero
-// poll(2) timeout, so neither ever waits. Providers call check() between their
-// own asynchronous delays; a readiness probe must never park the Brain thread
-// in poll(2) for a whole connect timeout the way the blocking
-// prodigyMachineSSHSocketAcceptingConnections() helper does.
+// Providers supply the asynchronous delay between checks. Neither begin()
+// nor check() may wait for the socket on the Brain thread.
 class ProdigyAsyncSSHProbe
 {
 public:
@@ -69,6 +67,13 @@ public:
       return current;
     }
     probe.setNonBlocking();
+    // setNonBlocking() records the requested mode even if fcntl failed.
+    const int flags = ::fcntl(probe.fd, F_GETFL);
+    if (flags < 0 || (flags & O_NONBLOCK) == 0)
+    {
+      finish(State::refused);
+      return current;
+    }
     probe.setDatacenterCongestion();
     probe.setDaddr(sshAddress, sshPort);
 
@@ -97,13 +102,8 @@ public:
     struct pollfd pollFD = {};
     pollFD.fd = probe.fd;
     pollFD.events = POLLOUT | POLLERR | POLLHUP;
-    int pollResult = 0;
-    do
-    {
-      pollResult = ::poll(&pollFD, 1, 0);
-    } while (pollResult < 0 && errno == EINTR);
-
-    if (pollResult == 0)
+    const int pollResult = ::poll(&pollFD, 1, 0);
+    if (pollResult == 0 || (pollResult < 0 && errno == EINTR))
     {
       return current;
     }

@@ -5,6 +5,7 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/brain.reachability.h>
 #include <prodigy/cluster.machine.helpers.h>
+#include <prodigy/iaas/ssh.probe.h>
 #include <prodigy/routable.address.helpers.h>
 #include <prodigy/types.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
@@ -475,6 +476,28 @@ int main(void)
   legacyMachineB.private4 = legacyMachineA.private4;
   suite.expect(prodigyMachinesShareIdentity(legacyMachineA, legacyMachineB), "machine_identity_private4_legacy_fallback");
 
+  // Distinct UUIDs are distinct machines, whatever address or cloud ID they
+  // happen to share (a replacement that reused a released address).
+  Machine reusedAddressA = {};
+  reusedAddressA.uuid = uint128_t(0x5100);
+  reusedAddressA.private4 = legacyMachineA.private4;
+  reusedAddressA.cloudID = "i-reused"_ctv;
+  Machine reusedAddressB = {};
+  reusedAddressB.uuid = uint128_t(0x5101);
+  reusedAddressB.private4 = reusedAddressA.private4;
+  suite.expect(!prodigyMachinesShareIdentity(reusedAddressA, reusedAddressB), "machine_identity_distinct_uuids_reject_reused_private4");
+  reusedAddressB.private4 = 0;
+  reusedAddressB.cloudID = reusedAddressA.cloudID;
+  suite.expect(prodigyMachinesShareIdentity(reusedAddressA, reusedAddressB) == false, "machine_identity_distinct_uuids_never_match");
+  reusedAddressB.uuid = 0;
+  suite.expect(prodigyMachinesShareIdentity(reusedAddressA, reusedAddressB) &&
+                   prodigyMachinesShareIdentity(reusedAddressB, reusedAddressA),
+               "machine_identity_missing_uuid_keeps_legacy_fallback_in_both_orders");
+  reusedAddressB.uuid = reusedAddressA.uuid;
+  reusedAddressB.private4 = IPAddress("10.0.0.43", false).v4;
+  reusedAddressB.cloudID = "i-other"_ctv;
+  suite.expect(prodigyMachinesShareIdentity(reusedAddressA, reusedAddressB), "machine_identity_equal_uuids_match");
+
   Machine explicitMachineA = {};
   explicitMachineA.private4 = legacyMachineA.private4;
   explicitMachineA.peerAddresses.push_back(ClusterMachinePeerAddress {"fd00:1::42"_ctv, 64});
@@ -482,6 +505,14 @@ int main(void)
   explicitMachineB.private4 = legacyMachineA.private4;
   explicitMachineB.peerAddresses.push_back(ClusterMachinePeerAddress {"fd00:1::43"_ctv, 64});
   suite.expect(prodigyMachinesShareIdentity(explicitMachineA, explicitMachineB) == false, "machine_identity_rejects_private4_override_when_peer_addresses_differ");
+  explicitMachineA.uuid = 0x5102;
+  explicitMachineB.uuid = 0x5103;
+  explicitMachineA.sshAddress = "192.0.2.10"_ctv;
+  explicitMachineB.sshAddress = explicitMachineA.sshAddress;
+  suite.expect(!prodigyMachinesShareIdentity(explicitMachineA, explicitMachineB), "machine_identity_distinct_uuids_reject_shared_ssh");
+  explicitMachineB.sshAddress.clear();
+  explicitMachineB.peerAddresses[0].address = explicitMachineA.peerAddresses[0].address;
+  suite.expect(!prodigyMachinesShareIdentity(explicitMachineA, explicitMachineB), "machine_identity_distinct_uuids_reject_reused_peer");
 
   Machine ipv6PeerMachine = {};
   ipv6PeerMachine.privateAddress = "fd00:2::20"_ctv;
@@ -512,15 +543,31 @@ int main(void)
     acceptingSSHMachine.sshAddress = "127.0.0.1"_ctv;
     acceptingSSHMachine.sshPort = ntohs(boundAddress.sin_port);
 
-    suite.expect(prodigyMachineSSHSocketAcceptingConnections(acceptingSSHMachine, 200), "machine_ssh_accepting_connections_when_listener_present");
+    // Drive the provider's probe on loopback. A pending result at the
+    // deadline is a test failure, including when refusal is expected.
+    using State = ProdigyAsyncSSHProbe::State;
+    ProdigyAsyncSSHProbe probe;
+    auto checkListener = [&] {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+      State state = probe.begin(acceptingSSHMachine);
+      while (state == State::connecting && std::chrono::steady_clock::now() < deadline)
+      {
+        std::this_thread::yield();
+        state = probe.check();
+      }
+      return state;
+    };
+    suite.expect(checkListener() == State::accepted, "machine_ssh_accepting_connections_when_listener_present");
     suite.expect(prodigyMachineProvisioningReady(acceptingSSHMachine), "machine_provisioning_ready_does_not_require_connectable_listener");
-    suite.expect(prodigyMachineProvisioningSSHReady(acceptingSSHMachine, 200), "machine_provisioning_ssh_ready_requires_connectable_listener");
+    suite.expect(prodigyMachineProvisioningReady(acceptingSSHMachine) && probe.check() == State::accepted,
+                 "machine_provisioning_ssh_ready_requires_connectable_listener");
 
     listener.close();
     listener.fd = -1;
 
-    suite.expect(prodigyMachineSSHSocketAcceptingConnections(acceptingSSHMachine, 50) == false, "machine_ssh_accepting_connections_rejects_missing_listener");
-    suite.expect(prodigyMachineProvisioningSSHReady(acceptingSSHMachine, 50) == false, "machine_provisioning_ssh_ready_rejects_missing_listener");
+    suite.expect(checkListener() == State::refused, "machine_ssh_accepting_connections_rejects_missing_listener");
+    suite.expect(prodigyMachineProvisioningReady(acceptingSSHMachine) && probe.check() == State::refused,
+                 "machine_provisioning_ssh_ready_rejects_missing_listener");
   }
 
   {

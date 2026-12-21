@@ -73,5 +73,9 @@ struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __type(key, struct flow_key);
   __type(value, struct switchboard_tcp_affinity);
-  __uint(max_entries, LRU_SIZE);
+#ifdef SWITCHBOARD_CONTAINER_ROUTER
+  __uint(max_entries, SWITCHBOARD_CONTAINER_TCP_AFFINITY);
+#else
+  __uint(max_entries, SWITCHBOARD_HOST_TCP_AFFINITY);
+#endif
 } lru_mapping SEC(".maps");
