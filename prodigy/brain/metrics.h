@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <memory>
 #include <vector>
 
@@ -654,10 +655,19 @@ public:
     }
   }
 
-  template <typename Handler>
-  void forEachSample(Handler&& handler) const
+  // Valid only while the ring holds a sample.
+  int64_t oldestArrivalMs(void) const { return timestampAt(headIndex); }
+  int64_t newestArrivalMs(void) const { return timestampAt(tailIndex - 1); }
+
+  uint64_t countSince(int64_t cutoffMs) const
   {
-    for (uint64_t index = headIndex; index < tailIndex; ++index)
+    return tailIndex - lowerBoundTimestamp(cutoffMs);
+  }
+
+  template <typename Handler>
+  void forEachSample(Handler&& handler, int64_t cutoffMs = std::numeric_limits<int64_t>::min()) const
+  {
+    for (uint64_t index = lowerBoundTimestamp(cutoffMs); index < tailIndex; ++index)
     {
       const auto& block = blocks[blockSlot(index)];
       const size_t slot = index & (samplesPerBlock - 1);
@@ -954,9 +964,44 @@ public:
     }
   }
 
-  void exportSamples(Vector<ProdigyMetricSample>& out) const
+  uint64_t countSamplesSince(int64_t cutoffMs) const
+  {
+    uint64_t count = 0;
+    for (const auto& [deploymentID, byContainer] : series)
+      for (const auto& [containerUUID, byMetric] : byContainer)
+        for (const auto& [metricKey, ring] : byMetric) count += ring.countSince(cutoffMs);
+    return count;
+  }
+
+  // The earliest arrival time from which at most `maximum` samples remain, so
+  // a bounded export drops the oldest history of every series alike.
+  int64_t newestSamplesCutoff(uint64_t maximum) const
+  {
+    int64_t low = std::numeric_limits<int64_t>::min();
+    if (maximum == std::numeric_limits<uint64_t>::max() || countSamplesSince(low) <= maximum) return low;
+    low = std::numeric_limits<int64_t>::max();
+    int64_t high = std::numeric_limits<int64_t>::min();
+    for (const auto& [deploymentID, byContainer] : series)
+      for (const auto& [containerUUID, byMetric] : byContainer)
+        for (const auto& [metricKey, ring] : byMetric)
+        {
+          if (ring.empty()) continue;
+          low = std::min(low, ring.oldestArrivalMs());
+          high = std::max(high, ring.newestArrivalMs() + 1);
+        }
+    while (low < high)
+    {
+      const int64_t middle = std::midpoint(low, high);
+      if (countSamplesSince(middle) <= maximum) high = middle;
+      else low = middle + 1;
+    }
+    return low;
+  }
+
+  void exportSamples(Vector<ProdigyMetricSample>& out, uint64_t maximum = std::numeric_limits<uint64_t>::max()) const
   {
     out.clear();
+    const int64_t cutoffMs = newestSamplesCutoff(maximum);
 
     for (const auto& [deploymentID, byContainer] : series)
     {
@@ -972,7 +1017,7 @@ public:
             sample.metricKey = metricKey;
             sample.value = sampleValue;
             out.push_back(sample);
-          });
+          }, cutoffMs);
         }
       }
     }

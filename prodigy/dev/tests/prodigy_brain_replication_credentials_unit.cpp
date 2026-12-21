@@ -10257,6 +10257,73 @@ static void testReconcileStateReplicatesWideMetricsSnapshot(TestSuite& suite)
   suite.expect(unchanged, "reconcile_state_wide_metrics_rejects_truncated_payload_without_mutation");
 }
 
+// A peer closes the link on a frame above maxControlFrameBytes, and the next
+// connection asks for the same state again.
+static void testReconcileStateStaysWithinPeerFrame(TestSuite& suite)
+{
+  constexpr uint64_t samplesPerSeries = 4320;
+  constexpr uint64_t seriesCount = 1450;
+  constexpr int64_t firstSampleMs = 1'700'000'100'000;
+  static_assert(samplesPerSeries * seriesCount * 44 > ProdigyWire::maxControlFrameBytes);
+  TestBrain source;
+  BrainView follower;
+  source.weAreMaster = true;
+  source.noMasterYet = false;
+  source.brains.insert(&follower);
+  for (uint64_t series = 0; series < seriesCount; ++series)
+    for (uint64_t index = 0; index < samplesPerSeries; ++index)
+      source.metrics.series[0x5511][uint128_t(0x6600 + series)][0x5522].push(firstSampleMs + int64_t(index) * 5000, float(index));
+
+  auto reconcile = [&](uint64_t& largest, uint32_t& authorityFrames, String& metricSamples) {
+    BrainReconcileStateRequest request = {};
+    String serializedRequest = {}, requestBuffer = {};
+    BitseryEngine::serialize(serializedRequest, request);
+    follower.wBuffer.clear();
+    source.brainHandler(&follower, buildBrainMessage(requestBuffer, BrainTopic::reconcileState, serializedRequest));
+    largest = 0;
+    authorityFrames = 0;
+    forEachMessageInBuffer(follower.wBuffer, [&](Message *message) -> void {
+      largest = std::max<uint64_t>(largest, message->size);
+      authorityFrames += BrainTopic(message->topic) == BrainTopic::replicateMasterAuthorityState;
+    });
+    return extractSerializedBrainPayload(follower.wBuffer, BrainTopic::replicateMetricsSnapshot, metricSamples);
+  };
+
+  uint64_t largest = 0;
+  uint32_t authorityFrames = 0;
+  String serializedSamples = {};
+  ProdigyMetricSamplesSnapshot snapshot = {};
+  const bool sent = reconcile(largest, authorityFrames, serializedSamples) &&
+                    BitseryEngine::deserializeSafe(serializedSamples, snapshot);
+  suite.expect(sent && largest <= ProdigyWire::maxControlFrameBytes && authorityFrames == 1,
+               "reconcile_state_metric_history_fits_peer_frame");
+  bytell_hash_set<uint128_t> containers;
+  int64_t oldest = std::numeric_limits<int64_t>::max(), newest = 0;
+  for (const auto& sample : snapshot.samples)
+  {
+    containers.insert(sample.containerUUID);
+    oldest = std::min(oldest, sample.ms);
+    newest = std::max(newest, sample.ms);
+  }
+  const uint64_t kept = uint64_t((newest - oldest) / 5000) + 1;
+  suite.expect(containers.size() == seriesCount && newest == firstSampleMs + int64_t(samplesPerSeries - 1) * 5000 &&
+                   snapshot.samples.size() == kept * seriesCount &&
+                   snapshot.samples.size() <= TestBrain::brainPeerMetricSnapshotSamplesMaximum &&
+                   snapshot.samples.size() + seriesCount > TestBrain::brainPeerMetricSnapshotSamplesMaximum,
+               "reconcile_state_metric_history_keeps_newest_of_every_series");
+
+  source.metrics.clear();
+  snapshot.samples.clear();
+  source.brainConfig.vmImageURI.reserve(ProdigyWire::maxControlFrameBytes);
+  while (source.brainConfig.vmImageURI.size() < ProdigyWire::maxControlFrameBytes)
+    source.brainConfig.vmImageURI.append("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+  source.masterAuthorityReplicationByPeer.clear();
+  (void)reconcile(largest, authorityFrames, serializedSamples);
+  suite.expect(authorityFrames == 0 && largest <= ProdigyWire::maxControlFrameBytes &&
+                   !source.masterAuthorityReplicationByPeer.contains(&follower),
+               "reconcile_state_withholds_authority_snapshot_over_peer_frame");
+}
+
 // Topic values that carried the retired multi-cluster protocols (cluster
 // pairs, COUSIN sessions/routes/permissions, MASQUE gateways, private BGP
 // secrets, cross-cluster path faults, single-writer mesh receipts and global
@@ -58346,6 +58413,7 @@ int main(void)
   {
     TestSuite suite;
     testReconcileStateReplicatesWideMetricsSnapshot(suite);
+    testReconcileStateStaysWithinPeerFrame(suite);
     std::printf("WIDE_METRICS_SNAPSHOT_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -58582,6 +58650,7 @@ int main(void)
     testLegacyAuthorityOrdersRequireCurrentMaster(suite);
     testReconcileStateReplicatesCredentialAndTlsState(suite);
     testReconcileStateReplicatesWideMetricsSnapshot(suite);
+    testReconcileStateStaysWithinPeerFrame(suite);
     testMothershipConfigureAppliesClusterUUID(suite);
     testMothershipConfigureRetriesPersistenceBackpressure(suite);
     testMothershipConfigureOwnsMachineConfigsForManagedSchemas(suite);
@@ -59519,6 +59588,7 @@ int main(void)
   testLegacyAuthorityOrdersRequireCurrentMaster(suite);
   testReconcileStateReplicatesCredentialAndTlsState(suite);
   testReconcileStateReplicatesWideMetricsSnapshot(suite);
+  testReconcileStateStaysWithinPeerFrame(suite);
   testRetiredMultiClusterTopicsRejectedAtIngress(suite);
   testRetiredTunnelProviderTopicsRejectedAtIngress(suite);
   testClusterReportIncludesMothershipConnectivityStatus(suite);

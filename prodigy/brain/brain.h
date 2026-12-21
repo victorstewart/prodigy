@@ -2810,6 +2810,12 @@ public:
   uint64_t nextTlsResumptionGeneration = 1;
   ProdigyMasterAuthorityRuntimeState masterAuthorityRuntimeState;
   ProdigyServingRuntimeStates statefulServingRuntimeStates;
+  // Shares of the one frame a Brain peer accepts. The rest of the authority
+  // snapshot is bounded by its own small records.
+  constexpr static uint64_t brainPeerServingRecordBytesMaximum = ProdigyWire::maxControlFrameBytes / 4 * 3;
+  // One sample is 44 bytes on the wire.
+  constexpr static uint64_t brainPeerMetricSnapshotSamplesMaximum = ProdigyWire::maxControlFrameBytes / 2 / 44;
+  bool servingRecordRefusalLogged = false;
   bytell_hash_map<uint64_t, Vector<BrainReplicatedContainerRuntimeState>> pendingReplicatedContainerRuntimeStates;
 
   bool expiresOrdinaryFailedDeployments(void) const override
@@ -11161,6 +11167,17 @@ public:
     return prodigyComputeSHA256Hex(serialized, digest);
   }
 
+  // A peer parses at most one maxControlFrameBytes frame and closes the
+  // link on anything larger, so an oversized snapshot would only repeat the
+  // reconnect. Keep the link; the peer stays unacknowledged.
+  static bool masterAuthorityTransitionFitsPeerFrame(const String& serialized)
+  {
+    if (uint64_t(serialized.size()) + brainPeerReplicationFrameHeadroomBytes <= ProdigyWire::maxControlFrameBytes) return true;
+    std::fprintf(stderr, "master authority snapshot of %llu bytes exceeds the %u byte brain peer frame limit; not replicated\n",
+                 (unsigned long long)serialized.size(), unsigned(ProdigyWire::maxControlFrameBytes));
+    return false;
+  }
+
   bool applicationIDFrontierReady() const
   {
     return !authorityCommitTimeoutMs || (!authorityWriterFenced() && masterAuthorityRuntimeStateDurable &&
@@ -11249,6 +11266,7 @@ public:
                    (unsigned long long)heap.free);
       PRODIGY_DEBUG_FLUSH();
     }
+    if (!masterAuthorityTransitionFitsPeerFrame(serialized)) return;
     for (BrainView *peer : brains)
     {
       if (!peerCanReceiveMasterAuthorityState(peer) ||
@@ -14311,6 +14329,29 @@ public:
     return reservation && reservation->initialConditionalDeploymentID ? masterAuthorityRuntimeState.generation : 0;
   }
 
+  static uint64_t servingRecordBytes(const BrainReplicatedContainerRuntimeState& state)
+  {
+    String bytes = {};
+    BitseryEngine::serialize(bytes, state);
+    const uint64_t size = bytes.size();
+    Vault::secureClearString(bytes); // the plan carries its credential bundle
+    return size;
+  }
+
+  // Every sealed record travels in one Brain peer frame. A record's size
+  // follows its pairings and credentials, so the container limit alone does
+  // not bound it. Refuse a decision that grows the records past their share;
+  // the operation stays unadmitted and may retry once others have settled.
+  bool servingRecordsFitPeerFrame(uint64_t retainedBytes, uint64_t replacedBytes, uint64_t nextBytes)
+  {
+    const bool fits = retainedBytes + nextBytes <= brainPeerServingRecordBytesMaximum || nextBytes <= replacedBytes;
+    if (!fits && !servingRecordRefusalLogged)
+      std::fprintf(stderr, "stateful serving decision refused: its records take the snapshot to %llu bytes, limit %llu\n",
+                   (unsigned long long)(retainedBytes + nextBytes), (unsigned long long)brainPeerServingRecordBytesMaximum);
+    servingRecordRefusalLogged = !fits;
+    return fits;
+  }
+
   bool commitStatefulServingDecision(ProdigyStatefulServingAuthority authority,
                                      Vector<BrainReplicatedContainerRuntimeState> states)
   {
@@ -14331,6 +14372,14 @@ public:
       if (!prodigyStatefulServingAuthoritySameScope(previous, authority) &&
           (!memberRepair || previous.allMastersSeedBootstrap.shardGroup == shardGroup)) return false;
     }
+    const auto replaced = [=](const auto& state) {
+      return state.plan.config.deploymentID() == deploymentID && (!memberRepair || state.plan.uuid == memberUUID);
+    };
+    uint64_t retainedBytes = 0, replacedBytes = 0, nextBytes = 0;
+    for (const auto& state : statefulServingRuntimeStates)
+      (replaced(state) ? replacedBytes : retainedBytes) += servingRecordBytes(state);
+    for (const auto& state : states) nextBytes += servingRecordBytes(state);
+    if (!servingRecordsFitPeerFrame(retainedBytes, replacedBytes, nextBytes)) return false;
     auto existing = std::find_if(authorities.begin(), authorities.end(),
         [&](const auto& value) { return prodigyStatefulServingAuthoritySameScope(value, authority); });
     if (existing != authorities.end() &&
@@ -14369,8 +14418,7 @@ public:
       return la && lhs.replacementContainerUUID < rhs.replacementContainerUUID;
     });
     auto nextServing = statefulServingRuntimeStates.get();
-    std::erase_if(nextServing,
-        [=](const auto& state) { return state.plan.config.deploymentID() == deploymentID && (!memberRepair || state.plan.uuid == memberUUID); });
+    std::erase_if(nextServing, replaced);
     for (auto& state : states) nextServing.push_back(std::move(state));
     std::sort(nextServing.begin(), nextServing.end(),
         [](const auto& lhs, const auto& rhs) { return lhs.plan.uuid < rhs.plan.uuid; });
@@ -50499,14 +50547,17 @@ public:
             {
               break;
             }
-            noteMasterAuthorityTransitionSentToPeer(bv,
-                                                    masterAuthorityRuntimeState,
-                                                    transitionDigest);
-            Message::construct(bv->wBuffer, BrainTopic::replicateMasterAuthorityState, serializedRuntimeState);
+            if (masterAuthorityTransitionFitsPeerFrame(serializedRuntimeState))
+            {
+              noteMasterAuthorityTransitionSentToPeer(bv,
+                                                      masterAuthorityRuntimeState,
+                                                      transitionDigest);
+              Message::construct(bv->wBuffer, BrainTopic::replicateMasterAuthorityState, serializedRuntimeState);
+            }
           }
           {
             ProdigyMetricSamplesSnapshot snapshot;
-            metrics.exportSamples(snapshot.samples);
+            metrics.exportSamples(snapshot.samples, brainPeerMetricSnapshotSamplesMaximum);
             if (snapshot.samples.empty() == false)
             {
               String serializedMetricSamples;
