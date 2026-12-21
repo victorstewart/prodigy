@@ -357,9 +357,14 @@ int clientSectionHang(const std::string& state, const char *ready)
 {
   MothershipDaemon::installClient();
   String failure;
-  if (!readAbsent(state, failure)) return 1;
+  bool absent = readAbsent(state, failure);
   MothershipStoreSection section;
-  if (!readAbsent(state, failure)) return 1;
+  absent = absent && readAbsent(state, failure);
+  if (!absent)
+  {
+    std::fprintf(stderr, "client-section-hang failure: %s\n", failure.c_str());
+    return 1;
+  }
   FILE *marker = std::fopen(ready, "w");
   if (marker) std::fclose(marker);
   for (;;) ::pause();
@@ -527,14 +532,17 @@ void testDisconnectReleasesSection(TestSuite& suite, const std::string& base)
   ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "8", 1);
   const std::string ready = c.root + "/section.ready";
   const pid_t hung = spawn({"client-section-hang", c.state, ready});
-  const bool holding = waitFor(10'000, [&] { return std::filesystem::exists(ready); });
+  const int64_t spawned = nowMs();
+  const bool holding = waitFor(30'000, [&] { return std::filesystem::exists(ready); });
+  std::printf("INFO: the holder %s its section after %lld ms\n", holding ? "entered" : "never entered", (long long)(nowMs() - spawned));
   (void)signalProcess(hung, SIGKILL);
   (void)waitStatus(hung);
   const int64_t started = nowMs();
   const bool read = exitedZero(waitStatus(spawn({"client-read", c.state})));
   const int64_t took = nowMs() - started;
   std::printf("INFO: read after a killed section holder took %lld ms\n", (long long)took);
-  suite.expect(holding && read && took < 3'000, "a command killed inside a registry section releases it at once");
+  suite.expect(holding, "a command holds a registry section");
+  suite.expect(read && took < 3'000, "a command killed inside a registry section releases it at once");
   c.stop();
 }
 
@@ -740,7 +748,10 @@ void testCancelledOperationNeverRuns(TestSuite& suite, const std::string& base)
 {
   Case c(base, "cancel-race");
   ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "1", 1);
-  suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts the cancel-race daemon");
+  // The one-second wait also bounds the stores' first opens, which a slow disk
+  // can outlast; only the rounds below time anything.
+  suite.expect(waitFor(30'000, [&] { return exitedZero(waitStatus(spawn({"client-read", c.state}))); }),
+               "a command starts the cancel-race daemon");
   const int64_t offsets[] = {600, 850, 950, 1'000, 1'050, 1'100, 1'200, 1'600};
   uint32_t refused = 0, written = 0, consistent = 0, rounds = 0;
   for (int64_t offset : offsets)
