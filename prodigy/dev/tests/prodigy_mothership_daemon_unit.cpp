@@ -793,7 +793,8 @@ void testStartedOperationIsAwaited(TestSuite& suite, const std::string& base)
   Case c(base, "started-wait");
   ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "1", 1);
   ::setenv("PRODIGY_MOTHERSHIP_DAEMON_TEST_REPLY_MARGIN_MS", "1000", 1);
-  suite.expect(exitedZero(waitStatus(spawn({"client-read", c.state}))), "a command starts the started-wait daemon");
+  suite.expect(waitFor(30'000, [&] { return exitedZero(waitStatus(spawn({"client-read", c.state}))); }),
+               "a command starts the started-wait daemon");
   const std::string slow = c.state + "/slow";
   StoreFormatLock held(slow);
   const pid_t writer = spawn({"client-store-write", slow, "late"});

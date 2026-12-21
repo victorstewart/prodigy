@@ -73,7 +73,7 @@ bool isolatedAppleGuest()
          ::stat("/sys/fs/bpf", &local) == 0 && ::stat("/proc/1/root/sys/fs/bpf", &guest) == 0 &&
          local.st_dev != guest.st_dev && std::filesystem::is_empty("/sys/fs/bpf", error) && !error &&
          prodigyComputeFileSHA256Hex(String("/sys/kernel/notes"), digest) &&
-         digest == "3759f7b906d6948f7f75cb98eb89795d8f253059f3a4fdbc7714e61b9efd55ba"_ctv;
+         digest == "d4fedca04f2ff2da569647a9e9562d01b4eb5a1cfbbc4fc3291634a7ee37e977"_ctv;
 }
 
 unsigned failures = 0;
