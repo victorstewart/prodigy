@@ -23549,17 +23549,15 @@ LOCAL_RUNTIME
       return false;
         }
 
-        int64_t value = 0;
-        (void)field.value.get(value);
-
-        if (value < 1024)
+        uint32_t value = 0;
+        if (mothershipParseJSONUInt32(field.value, value) == false || value < 1024)
         {
-          basics_log("minimumSubscriberCapacity value invalid\n");
+          basics_log("minimumSubscriberCapacity must be between 1024 and 4294967295\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
 
-        plan.minimumSubscriberCapacity = uint32_t(value);
+        plan.minimumSubscriberCapacity = value;
       }
       else if (key.equal("horizontalScalers"_ctv)) // minimum value 1024 for now
       {
@@ -23686,17 +23684,15 @@ LOCAL_RUNTIME
       return false;
               }
 
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
+              uint32_t value = 0;
+              if (mothershipParseJSONUInt32(item.value, value, false) == false)
               {
-                basics_log("horizontalScalers.lookbackSeconds must be positive\n");
+                basics_log("horizontalScalers.lookbackSeconds must be between 1 and 4294967295\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
-              scaler.lookbackSeconds = uint32_t(value);
+              scaler.lookbackSeconds = value;
             }
             else if (key.equal("minEvaluationIntervalSeconds"_ctv))
             {
@@ -23959,17 +23955,15 @@ LOCAL_RUNTIME
       return false;
               }
 
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
+              uint32_t value = 0;
+              if (mothershipParseJSONUInt32(item.value, value, false) == false)
               {
-                basics_log("verticalScalers.lookbackSeconds must be positive\n");
+                basics_log("verticalScalers.lookbackSeconds must be between 1 and 4294967295\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
-              scaler.lookbackSeconds = uint32_t(value);
+              scaler.lookbackSeconds = value;
             }
             else if (key.equal("minEvaluationIntervalSeconds"_ctv))
             {
@@ -24271,17 +24265,15 @@ LOCAL_RUNTIME
       return false;
             }
 
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value <= 0)
+            uint32_t value = 0;
+            if (mothershipParseJSONUInt32(subfield.value, value, false) == false)
             {
-              basics_log("stateless.nBase must be positive\n");
+              basics_log("stateless.nBase must be between 1 and 4294967295\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
 
-            plan.stateless.nBase = uint32_t(value);
+            plan.stateless.nBase = value;
           }
           else if (key.equal("maxPerRackRatio"_ctv))
           {
@@ -24334,17 +24326,15 @@ LOCAL_RUNTIME
       return false;
             }
 
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value < 0)
+            uint32_t value = 0;
+            if (mothershipParseJSONUInt32(subfield.value, value) == false)
             {
-              basics_log("canaryCount must be positive\n");
+              basics_log("canaryCount must be between 0 and 4294967295\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
 
-            plan.canaryCount = uint32_t(value);
+            plan.canaryCount = value;
           }
           else if (key.equal("canariesMustLiveForMinutes"_ctv))
           {
@@ -24355,17 +24345,15 @@ LOCAL_RUNTIME
       return false;
             }
 
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value < 0)
+            uint32_t value = 0;
+            if (mothershipParseJSONUInt32(subfield.value, value) == false)
             {
-              basics_log("canariesMustLiveForMinutes must not be negative\n");
+              basics_log("canariesMustLiveForMinutes must be between 0 and 4294967295\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
 
-            plan.canariesMustLiveForMinutes = uint32_t(value);
+            plan.canariesMustLiveForMinutes = value;
           }
           else if (key.equal("moveableDuringCompaction"_ctv))
           {
@@ -24425,17 +24413,15 @@ LOCAL_RUNTIME
       return false;
         }
 
-        int64_t value = 0;
-        (void)field.value.get(value);
-
-        if (value < 0)
+        uint32_t value = 0;
+        if (mothershipParseJSONUInt32(field.value, value) == false)
         {
-          basics_log("canaryCount must be positive\n");
+          basics_log("canaryCount must be between 0 and 4294967295\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
 
-        plan.canaryCount = uint32_t(value);
+        plan.canaryCount = value;
       }
       else if (key.equal("canariesMustLiveForMinutes"_ctv))
       {
@@ -24446,17 +24432,15 @@ LOCAL_RUNTIME
       return false;
         }
 
-        int64_t value = 0;
-        (void)field.value.get(value);
-
-        if (value < 0)
+        uint32_t value = 0;
+        if (mothershipParseJSONUInt32(field.value, value) == false)
         {
-          basics_log("canariesMustLiveForMinutes must not be negative\n");
+          basics_log("canariesMustLiveForMinutes must be between 0 and 4294967295\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
 
-        plan.canariesMustLiveForMinutes = uint32_t(value);
+        plan.canariesMustLiveForMinutes = value;
       }
       else if (key.equal("wormholes"_ctv))
       {
@@ -24541,17 +24525,15 @@ LOCAL_RUNTIME
       return false;
               }
 
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
+              uint16_t value = 0;
+              if (mothershipParseJSONPort(item.value, value) == false)
               {
-                basics_log("wormhole.externalPort must be >0\n");
+                basics_log("wormhole.externalPort must be between 1 and 65535\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
-              wormhole.externalPort = uint16_t(value);
+              wormhole.externalPort = value;
             }
             else if (key.equal("containerPort"_ctv))
             {
@@ -24561,17 +24543,15 @@ LOCAL_RUNTIME
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
+              uint16_t value = 0;
+              if (mothershipParseJSONPort(item.value, value) == false)
               {
-                basics_log("wormhole.containerPort must be >0\n");
+                basics_log("wormhole.containerPort must be between 1 and 65535\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
-              wormhole.containerPort = uint16_t(value);
+              wormhole.containerPort = value;
             }
             else if (key.equal("layer4"_ctv))
             {

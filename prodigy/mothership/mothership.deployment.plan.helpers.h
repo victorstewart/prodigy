@@ -866,6 +866,19 @@ static inline bool mothershipParseJSONUInt32(
   return true;
 }
 
+static inline bool mothershipParseJSONPort(const simdjson::dom::element& value, uint16_t& port)
+{
+  uint32_t parsed = 0;
+  port = 0;
+  if (mothershipParseJSONUInt32(value, parsed, false) == false || parsed > UINT16_MAX)
+  {
+    return false;
+  }
+
+  port = uint16_t(parsed);
+  return true;
+}
+
 static inline bool mothershipParseApplicationIsolationField(
     const String& key,
     const simdjson::dom::element& value,
