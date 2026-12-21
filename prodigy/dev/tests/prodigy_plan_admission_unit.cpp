@@ -394,6 +394,66 @@ static void testServiceReferenceRoles(TestSuite& suite, Mothership& mothership, 
   mothership.unitTestPullApplicationReport = nullptr;
 }
 
+// A plan missing a field it cannot run without, or carrying a number its field
+// cannot hold, is refused rather than deployed as zero or a wrapped value.
+static void testPlanFieldsAreCompleteAndInRange(TestSuite& suite, Mothership& mothership)
+{
+  auto parses = [&](const std::string& from, const std::string& to, DeploymentPlan *parsedPlan = nullptr) {
+    std::string json = roleReferencePlan("FieldClient", {});
+    if (!from.empty()) replaceOnce(json, from, to);
+    DeploymentPlan plan = {};
+    String failure = {};
+    const bool parsed = mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure);
+    if (parsedPlan) *parsedPlan = plan;
+    return parsed;
+  };
+  suite.expect(parses("", ""), "plan_fields_complete_plan_is_accepted");
+  suite.expect(!parses("\"memoryMB\": 256,", "") && !parses("\"msTilHealthy\": 10000,", "") && !parses("\"nBase\": 1, ", ""),
+               "plan_fields_missing_required_field_is_refused");
+
+  const std::string capacity = "\"minimumSubscriberCapacity\": 1024";
+  DeploymentPlan widest = {};
+  suite.expect(parses(capacity, "\"minimumSubscriberCapacity\": 4294967295", &widest) && widest.minimumSubscriberCapacity == UINT32_MAX &&
+                   !parses(capacity, "\"minimumSubscriberCapacity\": 4294968320") &&
+                   !parses("\"nBase\": 1", "\"nBase\": 4294967297") &&
+                   !parses("\"moveConstructively\": true", "\"moveConstructively\": true, \"canaryCount\": 4294967297") &&
+                   !parses("\"moveConstructively\": true",
+                           "\"moveConstructively\": true, \"canariesMustLiveForMinutes\": 4294967297"),
+               "plan_fields_number_wider_than_its_field_is_refused");
+
+  bool portsChecked = true;
+  simdjson::dom::parser parser;
+  for (const auto& [text, valid] : {std::pair<const char *, bool> {"1", true}, {"65535", true}, {"0", false}, {"65536", false},
+                                    {"65616", false}, {"-1", false}, {"\"80\"", false}})
+  {
+    simdjson::dom::element value;
+    uint16_t port = 7;
+    portsChecked = portsChecked && parser.parse(std::string(text)).get(value) == simdjson::SUCCESS &&
+        mothershipParseJSONPort(value, port) == valid && (valid ? port > 0 : port == 0);
+  }
+  suite.expect(portsChecked, "plan_fields_port_accepts_exactly_1_to_65535");
+
+  const std::string advertisement = "{\"service\": \"${service:FieldClient/clients}\", \"startAt\": \"ContainerState::scheduled\", "
+                                    "\"stopAt\": \"ContainerState::destroying\", \"port\": ";
+  suite.expect(parses("\"advertisements\": []", "\"advertisements\": [" + advertisement + "7000}]") &&
+                   !parses("\"advertisements\": []", "\"advertisements\": [" + advertisement + "7000}, " + advertisement + "7001}]"),
+               "plan_fields_repeated_advertisement_of_one_service_is_refused");
+
+  DeploymentPlan plan = {};
+  String failure = {};
+  plan.config.memoryMB = 256;
+  plan.config.type = ApplicationType::task;
+  plan.stateless.nBase = 1;
+  suite.expect(prodigyValidateDeploymentPlanRequiredFields(plan, failure), "plan_fields_task_needs_no_health_deadline");
+  plan.config.type = ApplicationType::stateful;
+  plan.isStateful = true;
+  plan.config.msTilHealthy = 1000;
+  suite.expect(!prodigyValidateDeploymentPlanRequiredFields(plan, failure) && failure.size() > 0,
+               "plan_fields_stateful_needs_a_kill_deadline");
+  plan.config.sTilKillable = 30;
+  suite.expect(prodigyValidateDeploymentPlanRequiredFields(plan, failure), "plan_fields_stateful_needs_no_base_count");
+}
+
 // Deployment-targeted commands take NAME, NAME@VERSION or the number. The
 // ID comes from the master's report; Mothership never composes it.
 static void testDeploymentSelector(TestSuite& suite, Mothership& mothership, FakeBrainIdentity& brainIdentity)
@@ -753,6 +813,7 @@ int main(int argc, char **argv)
     testProductPlanAdmission(suite, mothership, brainIdentity, listening);
 #endif
     testServiceReferenceRoles(suite, mothership, brainIdentity);
+    testPlanFieldsAreCompleteAndInRange(suite, mothership);
     testDeploymentSelector(suite, mothership, brainIdentity);
     testDeploymentReleaseDigests(suite, mothership, brainIdentity, directory);
     testRetiredServiceReservationTopic(suite);

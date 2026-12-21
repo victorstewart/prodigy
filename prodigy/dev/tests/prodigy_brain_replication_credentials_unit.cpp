@@ -3836,6 +3836,7 @@ static void seedDeployRequestPlan(DeploymentPlan& plan, uint16_t applicationID)
   plan.config.memoryMB = 64;
   plan.config.filesystemMB = 64;
   plan.config.storageMB = 64;
+  plan.config.msTilHealthy = 15'000;
   plan.canaryCount = 1;
   plan.stateless.nBase = 1;
   plan.stateless.maxPerRackRatio = 1.0f;
@@ -3849,6 +3850,7 @@ static void seedDeployRequestPlan(DeploymentPlan& plan, uint16_t applicationID)
 static void seedStatefulDeployRequestPlan(DeploymentPlan& plan, uint16_t applicationID)
 {
   seedDeployRequestPlan(plan, applicationID);
+  plan.config.sTilKillable = 30;
   plan.canaryCount = 0;
   plan.isStateful = true;
   plan.config.type = ApplicationType::stateful;

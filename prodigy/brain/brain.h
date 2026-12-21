@@ -18645,7 +18645,8 @@ public:
   // Cluster-state checks (reservation, deployment ID, retained recovery) follow it.
   bool validateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure) const
   {
-    return prodigyValidateDeploymentPlanAdmission(plan, failure) && validateDeploymentApplicationIdentity(plan, failure);
+    return prodigyValidateDeploymentPlanAdmission(plan, failure) && prodigyValidateDeploymentPlanRequiredFields(plan, failure) &&
+           validateDeploymentApplicationIdentity(plan, failure);
   }
 
   static bool validateTaskDeploymentPlan(const DeploymentPlan& plan, String& failure)

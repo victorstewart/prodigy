@@ -22831,9 +22831,8 @@ LOCAL_RUNTIME
       return false;
     }
 
-    // Two spellings of one service are one service: a repeated subscription is
-    // refused and a repeated advertisement keeps the last declaration, as the
-    // parser does for one spelling.
+    // Two spellings of one service are one service: a repeated subscription or
+    // advertisement is refused, as the parser does for one spelling.
     for (uint32_t index = 0; index < plan.subscriptions.size(); ++index)
     {
       for (uint32_t earlier = 0; earlier < index; ++earlier)
@@ -22845,22 +22844,17 @@ LOCAL_RUNTIME
         }
       }
     }
-    Vector<Advertisement> advertisements = {};
-    for (const Advertisement& advertisement : plan.advertisements)
+    for (uint32_t index = 0; index < plan.advertisements.size(); ++index)
     {
-      bool replaced = false;
-      for (Advertisement& kept : advertisements)
+      for (uint32_t earlier = 0; earlier < index; ++earlier)
       {
-        if (kept.service == advertisement.service)
+        if (plan.advertisements[earlier].service == plan.advertisements[index].service)
         {
-          kept = advertisement;
-          replaced = true;
-          break;
+          failure.assign("invalid plan: advertisements name the same service more than once"_ctv);
+          return false;
         }
       }
-      if (replaced == false) advertisements.push_back(advertisement);
     }
-    plan.advertisements = std::move(advertisements);
     // A compiled service name may also name another application's role.
     if (prodigyValidatePlanAdvertisesOwnApplication(plan, failure) == false)
     {
@@ -25380,21 +25374,16 @@ LOCAL_RUNTIME
       return false;
           }
 
-          bool replacedAdvertisement = false;
-          for (uint32_t i = 0; i < plan.advertisements.size(); i++)
+          for (const Advertisement& existing : plan.advertisements)
           {
-            if (plan.advertisements[i].service == advertisement.service)
+            if (existing.service == advertisement.service)
             {
-              plan.advertisements[i] = advertisement;
-              replacedAdvertisement = true;
-              break;
+              deploymentFailure.assign("invalid plan: advertisements name the same service more than once"_ctv);
+              return false;
             }
           }
 
-          if (replacedAdvertisement == false)
-          {
-            plan.advertisements.push_back(advertisement);
-          }
+          plan.advertisements.push_back(advertisement);
         }
       }
       else if (key.equal("moveConstructively"_ctv))
@@ -25439,6 +25428,12 @@ LOCAL_RUNTIME
     {
       basics_log("ApplicationConfig is required\n");
       deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+
+    if (prodigyValidateDeploymentPlanRequiredFields(plan, deploymentFailure) == false)
+    {
+      basics_log("%s\n", deploymentFailure.c_str());
       return false;
     }
 

@@ -257,6 +257,7 @@ static void seedPlan(DeploymentPlan& plan, uint16_t applicationID)
   plan.config.memoryMB = 64;
   plan.config.filesystemMB = 64;
   plan.config.storageMB = 64;
+  plan.config.msTilHealthy = 15'000;
   plan.canaryCount = 1;
   plan.stateless.nBase = 1;
   plan.stateless.maxPerRackRatio = 1.0f;
