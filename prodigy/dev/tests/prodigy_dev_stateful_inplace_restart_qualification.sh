@@ -122,7 +122,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # ---- cluster ---------------------------------------------------------------
 REQUEST=$(jq -nc --arg name "$CLUSTER" \
-  '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,autoscaleIntervalSeconds:180,machineSchemas:[{schema:"stateful-inplace-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}}')
+  '{name:$name,deploymentMode:"test",internalTransportProfile:"aegis-x25519-v1",nBrains:3,autoscaleIntervalSeconds:180,machineSchemas:[{schema:"stateful-inplace-machine",kind:"vm",vmImageURI:"test://virtual-datacenter"}],test:{machineCount:3,machineLogicalCores:4,machineMemoryMB:8192,machineStorageMB:8192,storageDeviceCount:1,storageDeviceMB:1024,brainBootstrapFamily:"ipv4",enableFakeIpv4Boundary:false,interContainerMTU:9000}}')
 printf '%s\n' "$REQUEST" >"$ROOT/create-request.json"
 CREATED=1
 m create 180 "$ROOT/create-cluster.log" createCluster "$REQUEST" || true

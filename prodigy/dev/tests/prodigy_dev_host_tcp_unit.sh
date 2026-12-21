@@ -678,6 +678,8 @@ read -r -d '' create_request <<EOF || true
   ],
   "test": {
     "machineCount": 3,
+    "storageDeviceCount": 1,
+    "storageDeviceMB": 512,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": false,
     "interContainerMTU": 9000

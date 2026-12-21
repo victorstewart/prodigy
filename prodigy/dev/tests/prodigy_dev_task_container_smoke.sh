@@ -92,6 +92,8 @@ create_request="$(cat <<EOF
   "machineSchemas": [{"schema": "bootstrap", "kind": "vm", "vmImageURI": "test://task-container"}],
   "test": {
     "machineCount": 1,
+    "storageDeviceCount": 1,
+    "storageDeviceMB": 512,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": false
   }
