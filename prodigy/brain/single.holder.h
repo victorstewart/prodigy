@@ -335,19 +335,24 @@ inline void BrainBase::reconcileSingleHolderService(uint64_t service, ContainerV
     return;
   }
 
-  // Choose among members with a live control stream, preferring the newest
-  // deployment so a rolling update moves the role at most once per holder.
+  // Choose among members with a live control stream.  An intact member comes
+  // before one still working towards runtime readiness, and that before one
+  // recovery holds for an operator; each may still be chosen when nothing
+  // better is eligible, so genesis or a group that is all recovering is never
+  // left without a holder.  Then prefer the newest deployment, so a rolling
+  // update moves the role at most once per holder.
   Vector<ContainerView *> candidates = {};
-  uint64_t newestDeploymentID = 0;
+  std::pair<uint32_t, uint64_t> best = {0, 0};
   for (ContainerView *member : members)
   {
     if (singleHolderEligible(member, service, false) == false) continue;
-    if (member->deploymentID > newestDeploymentID)
+    const std::pair<uint32_t, uint64_t> rank = {member->recoveryHeld ? 0u : member->runtimeReady ? 2u : 1u, member->deploymentID};
+    if (rank > best)
     {
-      newestDeploymentID = member->deploymentID;
+      best = rank;
       candidates.clear();
     }
-    if (member->deploymentID == newestDeploymentID) candidates.push_back(member);
+    if (rank == best) candidates.push_back(member);
   }
   ContainerView *chosen = candidates.empty() ? nullptr : candidates[singleHolderRandom() % candidates.size()];
 

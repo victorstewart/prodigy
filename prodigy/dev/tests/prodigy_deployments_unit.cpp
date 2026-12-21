@@ -13797,6 +13797,55 @@ static void testSingleHolderTellsANewMemberWithItsLaunch(TestSuite& suite)
                "single_holder_runtime_ready_member_is_told_before_it_is_healthy");
 }
 
+// A member that is held by recovery, or healthy but not yet runtime-ready,
+// becomes the holder only when no intact member can.
+static void testSingleHolderPrefersAnIntactMember(TestSuite& suite)
+{
+  SingleHolderFixture fx(suite, 0x17ac7ULL);
+  if (!fx.f.ready) { suite.expect(false, "single_holder_intact_fixture_ready"); return; }
+  TestBrain& brain = fx.f.brain;
+  ContainerView *held = fx.f.members[0], *recovering = fx.f.members[1], *intact = fx.f.members[2];
+  held->recoveryHeld = true;
+  held->recoveryHeldReason = "its store needs an operator"_ctv;
+  recovering->runtimeReady = false;
+
+  auto choices = [&](void) {
+    std::set<ContainerView *> chosen;
+    for (uint64_t seed = 1; seed <= 48; ++seed)
+    {
+      brain.singleHolderRandomState = seed * 0x9e3779b97f4a7c15ULL;
+      brain.loadSingleHolderRuntimeState(Vector<ProdigySingleHolderRecord>());
+      brain.reconcileSingleHolderService(fx.client);
+      chosen.insert(singleHolderOf(brain, fx.client));
+    }
+    return chosen;
+  };
+  suite.expect(choices() == std::set<ContainerView *> {intact}, "single_holder_prefers_an_intact_member");
+
+  intact->state = ContainerState::crashedRestarting;
+  suite.expect(choices() == std::set<ContainerView *> {recovering}, "single_holder_prefers_a_recovering_member_over_a_held_one");
+  recovering->state = ContainerState::crashedRestarting;
+  suite.expect(choices() == std::set<ContainerView *> {held}, "single_holder_held_member_is_still_chosen_when_alone");
+
+  // The member serving the role keeps it when an intact one returns, and a
+  // holder that is held afterwards is not demoted for it.
+  const uint64_t generation = singleHolderGenerationOf(brain, fx.client);
+  intact->state = ContainerState::healthy;
+  brain.noteSingleHolderMemberChanged(intact);
+  suite.expect(singleHolderOf(brain, fx.client) == held && singleHolderGenerationOf(brain, fx.client) == generation,
+               "single_holder_serving_member_is_not_demoted_for_an_intact_one");
+
+  // Genesis: nobody has reported readiness, so any healthy member will do.
+  held->recoveryHeld = false;
+  recovering->state = ContainerState::healthy;
+  for (ContainerView *member : fx.f.members) member->runtimeReady = false;
+  suite.expect(choices().size() == 3 && !choices().contains(nullptr), "single_holder_genesis_still_chooses_a_holder");
+  // (Each choice above starts over at generation 1, so only the pairings are
+  // comparable across them.)
+  suite.expect(fx.probe.maxLive <= 1 && singleHolderAdvertisers(brain, fx.client) == 1,
+               "single_holder_intact_choice_never_pairs_two_members");
+}
+
 static void testSingleHolderSuite(TestSuite& suite)
 {
   testSingleHolderAllMastersPairsEveryMember(suite);
@@ -13816,6 +13865,7 @@ static void testSingleHolderSuite(TestSuite& suite)
   testSingleHolderAnnouncesANoHolderGenerationToEveryMember(suite);
   testSingleHolderStreamLossDemotionRevokesSiblingPairings(suite);
   testSingleHolderTellsANewMemberWithItsLaunch(suite);
+  testSingleHolderPrefersAnIntactMember(suite);
 }
 
 // Enters a private mount namespace, mounts a fresh tmpfs on a directory in
