@@ -23,6 +23,7 @@
 #include <mutex>
 #include <map>
 #include <new>
+#include <set>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -183,6 +184,8 @@ struct FakeBPFKernel {
   bool failRoutingUpdate = false;
   bool failRoutingDelete = false;
   bool routerOmitsEgressMaps = false;
+  std::set<int> affinityPinFDs = {};
+  bool pinnedAffinityIsAnotherTable = false;
   bool requireRetiredPortalsBeforeRingPublication = false;
   bool retiredPortalPresentAtRingPublication = false;
   std::vector<std::string> retiredPortalKeys = {};
@@ -247,6 +250,8 @@ struct FakeBPFKernel {
     requireRetiredPortalsBeforeRingPublication = false;
     retiredPortalPresentAtRingPublication = false;
     retiredPortalKeys.clear();
+    affinityPinFDs.clear();
+    pinnedAffinityIsAnotherTable = false;
     holdInner = false;
     workerEntered = false;
     releaseInner = false;
@@ -592,6 +597,9 @@ static constexpr int routerEgressMapFD = 7041;
 static constexpr int ingressEgressMapFD = 7042;
 static constexpr int routerEgress4MapFD = 7051;
 static constexpr int ingressEgress4MapFD = 7052;
+// Both host programs hold the machine's one pinned affinity table.
+static constexpr int hostAffinityMapFD = 7061;
+static constexpr uint32_t hostAffinityMapID = 87061;
 static constexpr uintptr_t unavailableMapSentinel = 7099;
 
 static bool isRoutingMapFD(int fd)
@@ -628,8 +636,21 @@ extern "C" int __wrap_bpf_map_create(enum bpf_map_type, const char *, __u32, __u
     // publication preserves its own immutable evidence before later reuse.
     fakeKernel.firstEntry.erase(fd);
     fakeKernel.innerUpdates.erase(fd);
+    fakeKernel.affinityPinFDs.erase(fd);
     fakeKernel.createdInner.push_back(fd);
   }
+  return fd;
+}
+
+extern "C" int __real_bpf_obj_get(const char *path);
+extern "C" int __wrap_bpf_obj_get(const char *path)
+{
+  static constexpr char prefix[] = "/sys/fs/bpf/prodigy_host_affinity_";
+  if (path == nullptr || std::strncmp(path, prefix, sizeof(prefix) - 1) != 0) return __real_bpf_obj_get(path);
+  // The caller owns and closes the descriptor it opens on the pin.
+  const int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  std::lock_guard lock(fakeKernel.mutex);
+  if (fd >= 0) fakeKernel.affinityPinFDs.insert(fd);
   return fd;
 }
 
@@ -736,6 +757,9 @@ extern "C" struct bpf_map *__wrap_bpf_object__find_map_by_name(const struct bpf_
   const bool egress = name != nullptr && std::strcmp(name, "wh_egress") == 0;
   const bool egress4 = name != nullptr && std::strcmp(name, "wh_egress4") == 0;
   const bool portals = name != nullptr && std::strcmp(name, "ext_portals") == 0;
+  if (name != nullptr && std::strcmp(name, switchboardHostAffinityMapName) == 0 &&
+      (program == routerRingMapFD || program == ingressRingMapFD))
+    return reinterpret_cast<struct bpf_map *>(uintptr_t(hostAffinityMapFD));
   // Neuron also asks about overlay maps; this fixture owns only portal maps.
   // A null lookup makes BPFProgram enumerate the ELF through real libbpf,
   // which cannot dereference these fake object identities. Model an ELF map
@@ -764,6 +788,22 @@ extern "C" int __wrap_bpf_map__fd(const struct bpf_map *map)
 
 extern "C" int __wrap_bpf_map_get_info_by_fd(int fd, void *info, __u32 *infoLen)
 {
+  if (info != nullptr && infoLen != nullptr && *infoLen >= sizeof(bpf_map_info))
+  {
+    std::lock_guard lock(fakeKernel.mutex);
+    const bool pin = fakeKernel.affinityPinFDs.contains(fd);
+    if (pin || fd == hostAffinityMapFD)
+    {
+      auto *mapInfo = static_cast<bpf_map_info *>(info);
+      *mapInfo = {};
+      mapInfo->id = hostAffinityMapID + (pin && fakeKernel.pinnedAffinityIsAnotherTable ? 1 : 0);
+      mapInfo->type = BPF_MAP_TYPE_LRU_HASH;
+      mapInfo->key_size = sizeof(flow_key);
+      mapInfo->value_size = sizeof(switchboard_tcp_affinity);
+      mapInfo->max_entries = SWITCHBOARD_HOST_TCP_AFFINITY;
+      return 0;
+    }
+  }
   if ((fd == routerQuicMapFD || fd == ingressQuicMapFD) && info != nullptr && infoLen != nullptr && *infoLen >= sizeof(bpf_map_info))
   {
     if (fakeKernel.quicDelayUs) std::this_thread::sleep_for(std::chrono::microseconds(fakeKernel.quicDelayUs));
@@ -2818,6 +2858,12 @@ static void runTCPInventoryReplayOwnerReproduction(TestSuite& suite)
   };
   const auto open = [&]() { return neuron.applyCheckpointListener(container, desired); };
   switchboard_wormhole_egress_binding initial = {}, duplicate = {}, retained = {}, replayed = {};
+  // Balancer and TCX programs that disagree about established connections must
+  // not route: nothing may be published until they hold the pinned table.
+  fakeKernel.pinnedAffinityIsAnotherTable = true;
+  suite.expect(!open() && !fakeKernel.routingContains(ingressEgressMapFD, key),
+      "tcp_inventory_refuses_routing_while_host_hooks_hold_another_affinity_table");
+  fakeKernel.pinnedAffinityIsAnotherTable = false;
   suite.expect(open() && settle() && read(initial), "tcp_inventory_replay_fixture_publishes_initial_endpoint_owner");
   suite.expect(open() && settle() && read(duplicate) && duplicate.owner_generation == initial.owner_generation,
       "tcp_inventory_replay_exact_refresh_without_reset_keeps_established_owner");
