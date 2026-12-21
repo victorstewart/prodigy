@@ -5930,6 +5930,52 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
+    // Destroying a member that refused the current grant returns only the
+    // grant it kept: its machine already got the difference back.
+    Fixture f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    ContainerView *refusing = f.existing[0];
+    const auto& grant = f.deployment.plan.config;
+    const int32_t memoryBefore = f.machines[0].memoryMB_available, storageBefore = f.machines[0].storageMB_available;
+    ProdigyDeploymentTargetTestAccess::expectResize(f.deployment, refusing->uuid);
+    f.deployment.refuseVerticalResize(refusing, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
+                                      grant.storageMB, true, f.tickMs);
+    f.deployment.destructContainer(refusing);
+    suite.expect(f.ready && f.machines[0].memoryMB_available == memoryBefore + int32_t(grant.totalMemoryMB()) &&
+                     f.machines[0].storageMB_available == storageBefore + int32_t(grant.totalStorageMB()),
+                 "destroying_a_refused_member_returns_its_reservation_once");
+  }
+
+  {
+    // An in-place update of a member that refused the grant returns the same
+    // held grant when the member moves to its successor.
+    Fixture f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    ContainerView *refusing = f.existing[0];
+    const auto& grant = f.deployment.plan.config;
+    const int32_t memoryBefore = f.machines[0].memoryMB_available;
+    ProdigyDeploymentTargetTestAccess::expectResize(f.deployment, refusing->uuid);
+    f.deployment.refuseVerticalResize(refusing, uint16_t(applicationSharedCPUCoreHint(grant)), grant.memoryMB - 128,
+                                      grant.storageMB, true, f.tickMs);
+    ApplicationDeployment successor;
+    successor.plan = f.deployment.plan;
+    successor.plan.config.versionID += 1;
+    successor.previous = &f.deployment;
+    refusing->deploymentID = f.deployment.plan.config.deploymentID();
+    refusing->state = ContainerState::healthy;
+    StatefulWork work = {};
+    work.lifecycle = LifecycleOp::updateInPlace;
+    work.machine = refusing->machine;
+    work.container = work.oldContainer = refusing;
+    const bool adopted = successor.adoptPredecessorMemberForInPlaceUpdate(refusing, work);
+    suite.expect(f.ready && adopted && f.machines[0].memoryMB_available == memoryBefore + int32_t(grant.totalMemoryMB()),
+                 "updating_a_refused_member_in_place_returns_its_reservation_once");
+    successor.inPlaceAdoptions.clear();
+    successor.containers.clear();
+    successor.previous = nullptr;
+  }
+
+  {
     // The same fleet with half a step free on every member's machine: memory
     // is not saturated, it grows by the step that fits.
     Fixture f(suite);
@@ -15825,6 +15871,7 @@ static void testClaimedMachinesArriveInAnyOrder(TestSuite& suite, bool firstMemb
     h.brain.containers.erase(members[0]->uuid);
     delete members[0];
   }
+  scribbleStackBelowCaller();
   for (uint32_t index : {1u, 0u})
   {
     // What Brain::resumeMachineClaimsIfSchedulingReady does for a claim.

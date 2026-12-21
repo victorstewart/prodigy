@@ -6750,6 +6750,14 @@ public:
     return false;
   }
 
+  // What the container's machine is charged for it now.
+  ApplicationConfig reservedConfigForContainer(const ContainerView *container) const
+  {
+    ApplicationConfig reserved = resourceConfigForContainer(container);
+    (void)refusedResizeReservation(container, reserved);
+    return reserved;
+  }
+
   // A new step sends every member the next grant, a refused one included:
   // its machine is charged the current grant again before the step is priced,
   // so the step's delta applies to it like to every other member.
@@ -12525,7 +12533,7 @@ public:
 
     if (releasePlacementReservation)
     {
-      const ApplicationConfig reserved = resourceConfigForContainer(container);
+      const ApplicationConfig reserved = reservedConfigForContainer(container);
       releaseContainerPlacementCounts(container);
       prodigyCreditMachineScalarResources(container->machine, reserved, 1);
       prodigyReleaseContainerGPUs(container);
@@ -14467,7 +14475,7 @@ public:
     }
 
     Machine *machine = container->machine;
-    ApplicationConfig containerConfig = resourceConfigForContainer(container);
+    ApplicationConfig containerConfig = reservedConfigForContainer(container);
 
     if (container->fragment > 0)
     {
@@ -14632,7 +14640,7 @@ public:
     }
 
     Machine *machine = container->machine;
-    const ApplicationConfig reserved = resourceConfigForContainer(container);
+    const ApplicationConfig reserved = reservedConfigForContainer(container);
 
     waitingOnContainers.erase(container);
     for (auto transfer = pendingStatefulWhiteholeTransfers.begin();
@@ -16383,7 +16391,7 @@ public:
     auto found = thisBrain->containers.find(member->uuid);
     if (found == thisBrain->containers.end() || found->second != member ||
         !member->machine->containersByDeploymentID.hasEntryFor(member->deploymentID, found->second)) return false;
-    const auto current = previous->resourceConfigForContainer(member);
+    const auto current = previous->reservedConfigForContainer(member);
     return current.filesystemMB == previous->plan.config.filesystemMB &&
            current.storageMB == previous->plan.config.storageMB &&
            member->runtime_storageMB == current.totalStorageMB() &&
@@ -16542,7 +16550,7 @@ public:
     InPlaceAdoption record = {};
     record.reservedUpgradeMachine = work.reservedUpgradeMachine;
     record.predecessorDeploymentID = source->plan.config.deploymentID();
-    record.predecessorConfig = source->resourceConfigForContainer(container);
+    record.predecessorConfig = source->reservedConfigForContainer(container);
     record.runtimeReady = container->runtimeReady;
     record.predecessor.capture(container);
 
