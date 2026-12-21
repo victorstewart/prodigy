@@ -130,7 +130,8 @@ public:
   uint64_t authorityElectionGeneration = 0;
   String authorityElectionDigest;
   // The peer answered this request by abstaining: its storage cannot vouch
-  // for a durable revision, so it is neither a voter nor a candidate.
+  // for a durable revision, so it is neither a voter nor a candidate. Its
+  // authorityElectionGeneration then only raises the term a successor opens.
   bool authorityElectionAbstained = false;
   uint128_t containerRetirementCapabilityUUID = 0;
   int64_t containerRetirementCapabilityBootNs = 0;

@@ -4556,8 +4556,9 @@ int main(int argc, char **argv)
           "authority_election_frontier_ingress_zero_nonce_rejected");
     }
     {
-      // An abstention (response 2) echoes the nonce and carries neither a
-      // generation nor a digest; anything else in that slot is rejected.
+      // An abstention (response 2) echoes the nonce and may name the
+      // generation held in memory. It never carries a digest, and a request
+      // carries neither.
       auto valid = [&](uint8_t response, uint64_t generation, const String& digest) {
         frame.clear();
         Message::construct(frame, BrainTopic::observeAuthorityElection, response, uint64_t(7), generation, digest);
@@ -4565,8 +4566,9 @@ int main(int argc, char **argv)
         return ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal());
       };
       const String digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv;
-      suite.expect(!valid(2, 14, String{}) && !valid(2, 0, digest) && !valid(2, 14, digest),
-          "authority_election_abstention_carries_no_frontier");
+      suite.expect(valid(2, 14, String{}) && valid(2, 0, String{}) && !valid(2, 0, digest) && !valid(2, 14, digest),
+          "authority_election_abstention_carries_a_generation_but_no_digest");
+      suite.expect(!valid(0, 14, String{}), "authority_election_request_carries_no_generation");
       suite.expect(!valid(3, 0, String{}), "authority_election_unknown_response_rejected");
     }
     ProdigyDeploymentPlacementPolicy placement = {}; placement.applicationID=1; placement.versionID=2;

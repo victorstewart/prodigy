@@ -652,12 +652,14 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         String digest;
         // 0 requests a frontier, 1 answers with one, 2 abstains: the
         // responder's authority storage cannot vouch for a durable revision.
+        // An abstention still names the generation the responder holds in
+        // memory, or 0 when it holds none, so a successor opens a later term.
         if (!extractFixed(cursor, terminal, response) || response > 2 ||
             !extractFixed(cursor, terminal, nonce) || nonce == 0 ||
             !extractFixed(cursor, terminal, generation) ||
             !extractVariableStringView(cursor, terminal, digest) || cursor != terminal) return false;
         return response == 1 ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
-                               generation == 0 && digest.empty();
+                               (response == 2 || generation == 0) && digest.empty();
       }
     case BrainTopic::peerHeartbeat:
       {

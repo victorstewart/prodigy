@@ -54179,12 +54179,33 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         voter.acceptAuthorityElectionFrontier(&durablePeer, durablePeer.authorityElectionRequestNonce,
             localGeneration, localDigest),
         "authority_election_abstention_records_durable_peer_frontier");
-    suite.require(voter.acceptAuthorityElectionAbstention(&failedPeer, firstNonce),
+    suite.require(voter.acceptAuthorityElectionAbstention(&failedPeer, firstNonce, 0),
         "authority_election_abstention_is_recorded_for_the_current_request");
     suite.expect(voter.resolveFailoverMasterByActivePeerAddressOrder(preferred) && preferred,
         "authority_election_abstention_leaves_a_durable_majority_to_elect");
     suite.expect(!voter.resolveAuthorityElectionFrontier(preferred, true, &failedPeer),
         "authority_election_abstainer_is_never_a_candidate");
+    {
+      // The abstainer may still hold a revision it never made durable. The
+      // successor must open a term above it, or that Brain later refuses an
+      // equal generation with different content. The held generation is not a
+      // vote and does not make the abstainer the most recent Brain.
+      const uint64_t held = (uint64_t(3) << prodigyMasterAuthorityTermShift) + 15;
+      suite.expect(!voter.acceptAuthorityElectionAbstention(&failedPeer, firstNonce, held) &&
+          failedPeer.authorityElectionGeneration == 0,
+          "authority_election_abstained_generation_is_immutable_for_its_request");
+      failedPeer.clearAuthorityElectionObservation();
+      voter.requestAuthorityElectionFrontier(&failedPeer);
+      String frame;
+      voter.brainHandler(&failedPeer, buildBrainMessage(frame, BrainTopic::observeAuthorityElection,
+          uint8_t(2), failedPeer.authorityElectionRequestNonce, held, String{}));
+      suite.expect(failedPeer.authorityElectionAbstained && voter.nextMasterAuthorityTerm() == 4,
+          "authority_election_successor_term_is_above_the_abstainers_in_memory_revision");
+      suite.expect(voter.resolveAuthorityElectionFrontier(preferred, true) && preferred &&
+          !voter.resolveAuthorityElectionFrontier(preferred, true, &failedPeer),
+          "authority_election_abstained_generation_is_not_a_vote");
+      preferred = true;
+    }
     suite.expect(!voter.acceptAuthorityElectionFrontier(&failedPeer, failedPeer.authorityElectionRequestNonce,
             localGeneration, localDigest),
         "authority_election_abstention_is_immutable_for_its_request");
@@ -54206,12 +54227,12 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         !voter.resolveAuthorityElectionFrontier(preferred, true),
         "authority_election_delayed_abstention_cannot_answer_new_request");
     suite.expect(voter.acceptAuthorityElectionFrontier(&failedPeer, secondNonce, localGeneration + 1, localDigest) &&
-        !voter.acceptAuthorityElectionAbstention(&failedPeer, secondNonce) &&
+        !voter.acceptAuthorityElectionAbstention(&failedPeer, secondNonce, 0) &&
         voter.resolveAuthorityElectionFrontier(preferred, true) && !preferred &&
         voter.resolveAuthorityElectionFrontier(preferred, true, &failedPeer) && preferred,
         "authority_election_recovered_newer_peer_wins_and_cannot_retract_its_vote");
     const uint64_t thirdNonce = refresh(failedPeer);
-    suite.expect(thirdNonce != secondNonce && voter.acceptAuthorityElectionAbstention(&failedPeer, thirdNonce) &&
+    suite.expect(thirdNonce != secondNonce && voter.acceptAuthorityElectionAbstention(&failedPeer, thirdNonce, 0) &&
         !voter.acceptAuthorityElectionFrontier(&failedPeer, secondNonce, localGeneration + 1, localDigest) &&
         !voter.resolveAuthorityElectionFrontier(preferred, true),
         "authority_election_flapping_storage_cannot_reuse_a_previous_vote");
@@ -54223,7 +54244,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
         "authority_election_abstention_cannot_break_a_two_way_digest_split");
     acknowledge(voter, failedPeer, legacy);
     suite.expect(!failedPeer.authorityElectionAbstained &&
-        !voter.acceptAuthorityElectionAbstention(&failedPeer, thirdNonce),
+        !voter.acceptAuthorityElectionAbstention(&failedPeer, thirdNonce, 0),
         "authority_election_legacy_renegotiation_discards_abstention");
     voter.brains.clear();
 
@@ -54252,6 +54273,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       acknowledge(failed, requester, accepted);
       return accepted;
     };
+    uint64_t repliedGeneration = 0;
     auto replyTo = [&](uint64_t requestNonce) {
       requester.wBuffer.clear();
       String request;
@@ -54266,6 +54288,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       uint64_t nonce = 0;
       Message::extractArg<ArgumentNature::fixed>(args, response);
       Message::extractArg<ArgumentNature::fixed>(args, nonce);
+      Message::extractArg<ArgumentNature::fixed>(args, repliedGeneration);
       return nonce == requestNonce && response != 0 ? int(response) : -1;
     };
     suite.expect(negotiate(legacy) == legacy && replyTo(731) == 1,
@@ -54274,6 +54297,8 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     suite.expect(replyTo(732) == 0, "authority_election_legacy_peer_never_receives_response_two");
     suite.expect(negotiate(extended) == extended, "authority_election_abstention_support_negotiated");
     suite.expect(replyTo(733) == 2, "authority_election_failed_storage_answers_with_abstention");
+    suite.expect(repliedGeneration == failed.masterAuthorityRuntimeState.generation && repliedGeneration != 0,
+        "authority_election_abstention_names_the_generation_held_in_memory");
     suite.expect(!failed.resolveFailoverMasterByActivePeerAddressOrder(preferred),
         "authority_election_failed_storage_never_elects_itself");
     failed.weAreMaster = true;

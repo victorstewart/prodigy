@@ -24414,13 +24414,17 @@ public:
   }
 
   // A request also has one immutable abstention. It never replaces a
-  // frontier the peer already gave for the same request.
-  bool acceptAuthorityElectionAbstention(BrainView *peer, uint64_t nonce)
+  // frontier the peer already gave for the same request. The generation is
+  // the one the peer holds in memory (0 when unknown). It is not a vote: only
+  // nextMasterAuthorityTerm reads it.
+  bool acceptAuthorityElectionAbstention(BrainView *peer, uint64_t nonce, uint64_t generation)
   {
     if (!authorityElectionRequestCurrent(peer) || !peer->authorityElectionAbstentionAcknowledged ||
         nonce != peer->authorityElectionRequestNonce ||
         !peer->authorityElectionDigest.empty()) return false;
+    if (peer->authorityElectionAbstained) return generation == peer->authorityElectionGeneration;
     peer->authorityElectionAbstained = true;
+    peer->authorityElectionGeneration = generation;
     return true;
   }
 
@@ -34962,8 +34966,9 @@ public:
   }
 
   // A takeover opens a term above every term this Brain can observe: its own
-  // durable revision and each peer's authenticated election frontier. A
-  // revision that only a crashed master made durable carries a lower term, so
+  // durable revision and each peer's authenticated election frontier, or the
+  // generation an abstaining peer still holds in memory. A revision that only
+  // a crashed or stepped-down master holds carries a lower term, so
   // that master accepts the successor's revisions when it returns instead of
   // refusing an equal generation with different content. The first election
   // of a new cluster, with no revision yet, stays in term zero.
@@ -50816,11 +50821,11 @@ public:
             else if (bv->authorityElectionAbstentionAcknowledged && localAuthorityElectionAbstains())
             {
               Message::construct(bv->wBuffer, BrainTopic::observeAuthorityElection,
-                  uint8_t(2), nonce, uint64_t(0), String{});
+                  uint8_t(2), nonce, masterAuthorityRuntimeState.generation, String{});
               Ring::queueSend(bv);
             }
           }
-          else if (response == 2 ? acceptAuthorityElectionAbstention(bv, nonce)
+          else if (response == 2 ? acceptAuthorityElectionAbstention(bv, nonce, generation)
                                  : acceptAuthorityElectionFrontier(bv, nonce, generation, digest))
           {
             if (weAreMaster)
