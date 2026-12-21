@@ -2999,6 +2999,20 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_switchboard_host_affinity_contract_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit --host-affinity-contract-only
    )
+   # Reads the exact objects the bundle ships and the whitehole unit loads.
+   add_test(
+      NAME prodigy_switchboard_stack_unit
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_stack_unit.py
+         ${CMAKE_BINARY_DIR}/balancer.ebpf.o
+         ${CMAKE_BINARY_DIR}/host.ingress.router.ebpf.o
+         ${CMAKE_BINARY_DIR}/host.ingress.router.dev.ebpf.o
+         ${CMAKE_BINARY_DIR}/host.egress.router.ebpf.o
+         ${CMAKE_BINARY_DIR}/container.ingress.router.ebpf.o
+         ${CMAKE_BINARY_DIR}/container.ingress.router.declared.ebpf.o
+         ${CMAKE_BINARY_DIR}/container.egress.router.ebpf.o
+         ${CMAKE_BINARY_DIR}/container.egress.router.declared.ebpf.o
+   )
+   set_tests_properties(prodigy_switchboard_stack_unit PROPERTIES TIMEOUT 60)
    add_test(
       NAME prodigy_host_egress_bpf_load_smoke
       COMMAND ${_prodigy_harness_launcher}
