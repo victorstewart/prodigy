@@ -4728,6 +4728,24 @@ int main(int argc, char **argv)
         ::getrusage(RUSAGE_SELF, &after);
         suite.expect(!accepted && after.ru_maxrss - before.ru_maxrss < 16 * 1024, "freeze_wire_rejects_report_without_allocating_it");
       }
+      {
+        // A peer's topology is decoded in full. A machine's address list has no
+        // limit of its own, so only the decoder can refuse 2^17 addresses.
+        ClusterTopology topology = {}, one = {};
+        topology.machines.emplace_back();
+        one.machines.emplace_back().peerAddresses.emplace_back();
+        String bare = {}, oversized = {};
+        BitseryEngine::serialize(bare, topology);
+        BitseryEngine::serialize(oversized, one);
+        uint64_t count = 0;
+        while (count < bare.size() && bare[count] == oversized[count]) ++count;
+        oversized.resize(count);
+        for (const uint8_t byte : {0xC0, 0x02, 0x00, 0x00}) oversized.append(byte);
+        ClusterTopology decoded = {};
+        suite.expect(!BitseryEngine::deserializeSafe(oversized, decoded) && decoded.machines.size() == 1 &&
+                         decoded.machines[0].peerAddresses.empty(),
+                     "topology_decode_rejects_an_impossible_address_count");
+      }
       Freeze reply = request;
       reply.success = true;
       reply.hasTopology = true;
