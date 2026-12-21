@@ -7215,6 +7215,14 @@ static void testPendingCreateMarkerGenerationOwnership(TestSuite& suite)
                "rejected_artifact_janitor_erases_recycled_pid_artifact_tree");
 }
 
+static void setMountTargetFixtureIdentity(Container& container)
+{
+  container.userID = uint32_t(fixtureWritableUserID());
+  // Targets inside the idmapped rootfs belong to runAsID on disk.
+  container.plan.config.runAsID = uint16_t(container.userID);
+  container.executionHostID = container.userID + container.plan.config.runAsID;
+}
+
 static void testRootfsHostMountTargets(TestSuite& suite)
 {
   TemporaryDirectory artifactRoot;
@@ -7227,10 +7235,7 @@ static void testRootfsHostMountTargets(TestSuite& suite)
 
     Container container {};
     container.artifactRootPath.assign(artifactRoot.path);
-    container.userID = uint32_t(fixtureWritableUserID());
-    // Targets inside the idmapped rootfs belong to runAsID on disk.
-    container.plan.config.runAsID = uint16_t(fixtureWritableUserID());
-    container.executionHostID = container.userID + container.plan.config.runAsID;
+    setMountTargetFixtureIdentity(container);
 
     String failure = {};
     bool prepared = ContainerManager::debugPrepareContainerRootFSMountTargets(&container, &failure);
@@ -10971,10 +10976,11 @@ static void testLateHealthTakeoverOfServedDeployment(TestSuite& suite)
       auto failLaunch = [&](ContainerView *container) {
         if (container) h.deployment.containerFailed(container, Time::now<TimeResolution::ms>(), SIGKILL, "startup failed"_ctv, false);
       };
-      ContainerView *second = replacement;
-      failLaunch(second);
+      // A failed member is deleted before its replacement can reuse the address.
+      const uint128_t secondUUID = replacement ? replacement->uuid : 0;
+      failLaunch(replacement);
       ContainerView *third = onlyMember();
-      suite.expect(third != nullptr && third != second && h.deployment.servedReplacementsWithoutHealth == 2 &&
+      suite.expect(third != nullptr && third->uuid != secondUUID && h.deployment.servedReplacementsWithoutHealth == 2 &&
                        h.brain.failureCount == 0,
                    "late_health_takeover_served_failed_replacement_is_replaced_again");
       const uint128_t thirdUUID = third ? third->uuid : 0;
@@ -19741,7 +19747,7 @@ int main(void)
 
       Container container {};
       container.artifactRootPath.assign(artifactRoot.path);
-      container.userID = uint32_t(fixtureWritableUserID());
+      setMountTargetFixtureIdentity(container);
 
       String failure = {};
       bool prepared = ContainerManager::debugPrepareContainerRootFSMountTargets(&container, &failure);
@@ -19771,7 +19777,7 @@ int main(void)
 
       Container container {};
       container.artifactRootPath.assign(artifactRoot.path);
-      container.userID = uint32_t(fixtureWritableUserID());
+      setMountTargetFixtureIdentity(container);
 
       String failure = {};
       bool prepared = ContainerManager::debugPrepareContainerRootFSMountTargets(&container, &failure);
@@ -19805,7 +19811,7 @@ int main(void)
       Container container {};
       container.artifactRootPath.assign(artifactRoot.path);
       container.plan.config.storageMB = 64;
-      container.userID = uint32_t(fixtureWritableUserID());
+      setMountTargetFixtureIdentity(container);
 
       String failure = {};
       bool prepared = ContainerManager::debugPrepareContainerRootFSMountTargets(&container, &failure);
@@ -19835,7 +19841,7 @@ int main(void)
 
       Container container {};
       container.artifactRootPath.assign(artifactRoot.path);
-      container.userID = uint32_t(fixtureWritableUserID());
+      setMountTargetFixtureIdentity(container);
 
       String failure = {};
       bool prepared = ContainerManager::debugPrepareContainerRootFSMountTargets(&container, &failure);
