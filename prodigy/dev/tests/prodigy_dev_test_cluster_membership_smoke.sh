@@ -290,7 +290,7 @@ fi
 
 echo "${reject_output}"
 
-if ! grep -q "test.machineCount is below nBrains" <<< "${reject_output}"
+if ! grep -q "test.machineCount minus spareMachineCount is below nBrains" <<< "${reject_output}"
 then
    echo "FAIL: invalid shrink did not report nBrains failure"
    exit 1
