@@ -6249,6 +6249,13 @@ public:
     {
       return false;
     }
+    // Nothing remains to update for a certificate that is gone.
+    publicTlsDNS01CleanupIntents.erase(
+        std::remove_if(publicTlsDNS01CleanupIntents.begin(), publicTlsDNS01CleanupIntents.end(),
+                       [&](const PublicTlsDNS01CleanupIntent& intent) {
+                         return findPublicTlsCertificateStateByRuntimeKey(intent.certificateKey) == nullptr;
+                       }),
+        publicTlsDNS01CleanupIntents.end());
     for (const PublicTlsDNS01CleanupIntent& intent : publicTlsDNS01CleanupIntents)
     {
       if (publicTlsDNS01CleanupOperationPending(intent.certificateKey, intent.challenge))
@@ -6256,19 +6263,19 @@ public:
         continue;
       }
       PublicTlsCertificateState *certificate = findPublicTlsCertificateStateByRuntimeKey(intent.certificateKey);
-      if (certificate == nullptr)
-      {
-        armDNSReconciliationRetry();
-        return false;
-      }
-
       ProdigyDNSRecordBinding record = acmeDNS01ChallengeRecordFromState(intent.challenge);
       const ApiCredential *credential = findDNSCredential(certificate->spec.applicationID, intent.challenge.credentialName);
       ProdigyDNSProvider *provider = credential == nullptr ||
                                              routableResourceDNSPartEquals(credential->provider, intent.challenge.provider, false) == false ?
                                          nullptr :
                                          resolveDNSProvider(intent.challenge.provider);
-      if (provider == nullptr || dnsOperations.canEnqueue() == false)
+      if (provider == nullptr)
+      {
+        // This record waits for its credential; the others do not.
+        armDNSReconciliationRetry();
+        continue;
+      }
+      if (dnsOperations.canEnqueue() == false)
       {
         armDNSReconciliationRetry();
         return false;
@@ -6870,6 +6877,12 @@ public:
     if (cleanup)
     {
       (void)rememberPublicTlsDNS01CleanupIntent(certificateKey, acmeDNS01ChallengeStateFromRecord(record));
+    }
+    else if (rememberPublicTlsPendingDNS01Challenge(*certificate, record))
+    {
+      // Recorded before the provider can create it, so a failover before the
+      // operation completes still cleans the record up.
+      noteMasterAuthorityRuntimeStateChanged();
     }
     pendingDNSOperations.insert_or_assign(owner, std::move(pending));
     const uint64_t propagationDelayUs = cleanup ? 0 : uint64_t(acmeDNSPropagationDelayMs(record, *credential)) * 1000;
@@ -22626,6 +22639,11 @@ public:
       }
       if (response.success == false && action == ProdigyBrainDNSOperationCoordinator::Action::cleanupTXT)
       {
+        // Retry this record after the others, so one failing record or
+        // provider cannot hold their cleanup back.
+        const AcmeDNS01ChallengeState challenge = acmeDNS01ChallengeStateFromRecord(pending.record);
+        if (forgetPublicTlsDNS01CleanupIntent(pending.certificateKey, challenge))
+          (void)rememberPublicTlsDNS01CleanupIntent(pending.certificateKey, challenge);
         armDNSReconciliationRetry();
       }
       else if (response.success)

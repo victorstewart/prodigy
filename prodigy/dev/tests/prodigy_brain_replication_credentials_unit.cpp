@@ -588,6 +588,7 @@ public:
   String lastCredentialMaterial;
   TestBrain *inspectRemoveBrain = nullptr;
   bool inspectedRemoveExactLease = false;
+  std::function<void()> inspectPresent;
 
   bool supportsProvider(const String& provider) const override
   {
@@ -644,6 +645,7 @@ public:
   ProdigyHostTask<bool> presentTXT(CoroutineStack *, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
     presentTXTCalls += 1;
+    if (inspectPresent) inspectPresent();
     presentedTXT.push_back(record);
     lastCredentialMaterial = credential.material;
     if (failUpsert)
@@ -26129,6 +26131,37 @@ static void testACMEDNS01ChallengeTopicsUsePublicTlsState(TestSuite& suite)
   response = {};
   suite.expect(sendChallenge(MothershipTopic::presentACMEDNS01Challenge, response) && response.success, "mothership_acme_release_setup_present_succeeds");
   suite.expect(dns.activeTXT.size() == 1 && dns.activeTXT[0].values[0].equal("token-3"_ctv), "mothership_acme_release_setup_tracks_value");
+
+  // Cleanup of one certificate must not wait on another whose certificate or
+  // credential is gone, and a dropped certificate leaves no intent behind.
+  {
+    AcmeDNS01ChallengeState goneCertificate = brain.masterAuthorityRuntimeState.publicTlsCertificates[0].pendingDNS01Challenges[0];
+    AcmeDNS01ChallengeState goneCredential = goneCertificate;
+    goneCredential.credentialName = "removed-credential"_ctv;
+    goneCredential.validation = "token-lost"_ctv;
+    const String key = TestBrain::publicTlsCertificateRuntimeKey(brain.masterAuthorityRuntimeState.publicTlsCertificates[0]);
+    const AcmeDNS01ChallengeState live = goneCertificate;
+    suite.expect(brain.rememberPublicTlsDNS01CleanupIntent("no-such-certificate"_ctv, goneCertificate) &&
+                     brain.rememberPublicTlsDNS01CleanupIntent(key, goneCredential) &&
+                     brain.rememberPublicTlsDNS01CleanupIntent(key, live),
+                 "mothership_acme_cleanup_blocking_intents_recorded");
+    brain.reconcileAuthoritativeDNSState();
+    suite.expect(dns.activeTXT.empty() && brain.publicTlsDNS01CleanupIntents.size() == 1 &&
+                     brain.publicTlsDNS01CleanupIntents[0].challenge.validation.equal("token-lost"_ctv),
+                 "mothership_acme_cleanup_skips_blocked_intents");
+    brain.publicTlsDNS01CleanupIntents.clear();
+    // Restore the state the rest of this test continues from.
+    dns.cleanupTXTCalls = 3;
+    dns.presentTXTCalls = 2;
+    response = {};
+    // The record is durable state before the provider can create it.
+    dns.inspectPresent = [&]() -> void {
+      suite.expect(brain.masterAuthorityRuntimeState.publicTlsCertificates[0].pendingDNS01Challenges.size() == 1,
+                   "mothership_acme_present_dns01_recorded_before_dispatch");
+    };
+    suite.expect(sendChallenge(MothershipTopic::presentACMEDNS01Challenge, response) && response.success, "mothership_acme_present_dns01_again");
+    dns.inspectPresent = {};
+  }
 
   brain.apiCredentialSetsByApp[set.applicationID].credentials[0].metadata.insert_or_assign("dnsZones"_ctv, "example.net"_ctv);
   response = {};
