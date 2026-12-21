@@ -10285,8 +10285,9 @@ static void testRoutineStatefulInPlaceRollbackFailuresNameTheMember(TestSuite& s
     const bool ownedBefore = successor->inPlaceUpdateOwnsMember(member);
     const uint128_t memberUUID = member->uuid;
     successor->containerFailed(member, Time::now<TimeResolution::ms>(), 0, "process gone"_ctv, false);
-    suite.expect(ownedBefore == afterApplied && successor->inPlaceUpdateOwnsMember(member) == false &&
-                     routineStatefulMemberRecorded(fixture, member) == false && successor->inPlaceAdoptions.empty() &&
+    // The view is freed now, so its owners are checked by UUID.
+    suite.expect(ownedBefore == afterApplied && successor->inPlaceRollbacks.contains(memberUUID) == false &&
+                     fixture.brain.statefulInPlaceUpdateOwnsMember(memberUUID, false) == false && successor->inPlaceAdoptions.empty() &&
                      successor->containers.contains(member) == false,
                  afterApplied ? "routine_inplace_member_dead_after_applied_is_released_before_destruction"
                               : "routine_inplace_failed_update_member_is_released_before_destruction");
