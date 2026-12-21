@@ -1581,6 +1581,47 @@ int main(void)
                  "remove_vultr_mixed_cluster_with_cleared_tags_is_swept_and_fails_while_growing");
   }
 
+  // An adopted machine the registry misses may still carry the tag, and only
+  // the live topology could name it. Without that read nothing is swept.
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.clusterUUID = 0x4327;
+    cluster.machines.push_back(makeAdoptedMachine("10.0.1.23"_ctv, true, ClusterMachineBacking::cloud));
+    ClusterMachine created = makeTopologyMachine("i-created"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    created.cloud.cloudID = "i-created"_ctv;
+    cluster.topology.machines.push_back(created);
+    FakeRemoveHooks hooks = {};
+    hooks.failLiveTopologyRead = true;
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && hooks.destroyCreatedCalls == 1 &&
+                     hooks.sweepRequestedByCall.size() == 1 && !hooks.sweepRequestedByCall[0] &&
+                     equalStrings(hooks.destroyedCreatedCloudIDs, {"i-created"}) &&
+                     equalStrings(hooks.clearedAdoptedProviderCloudIDs, {"10.0.1.23"}) && hooks.freezes == 0 && hooks.thaws == 0 &&
+                     summary.removedWithoutBrains && summary.sweepUnavailable && summary.freezeFailure == "brain unreachable"_ctv,
+                 "remove_cluster_with_adopted_machines_is_never_swept_without_its_live_topology");
+  }
+
+  // Tagging requires the registry to name the adopted machine first.
+  {
+    MothershipProdigyCluster stored = {};
+    stored.deploymentMode = MothershipClusterDeploymentMode::remote;
+    stored.machines.push_back(makeAdoptedMachine("vm-known"_ctv, true, ClusterMachineBacking::cloud));
+    ClusterMachine known = makeTopologyMachine("vm-known"_ctv, ClusterMachineSource::adopted, ClusterMachineBacking::cloud);
+    known.cloud.cloudID = "vm-known"_ctv;
+    ClusterMachine unknown = known;
+    unknown.cloud.cloudID = "vm-unknown"_ctv;
+    ClusterMachine created = unknown;
+    created.source = ClusterMachineSource::created;
+    String failure = {};
+    suite.expect(mothershipAdoptedMachinesRecorded(stored, {known, created}, failure) && failure.empty(),
+                 "tagging_accepts_recorded_adopted_and_created_machines");
+    suite.expect(!mothershipAdoptedMachinesRecorded(stored, {known, unknown}, failure) && stringContains(failure, "vm-unknown"),
+                 "tagging_refuses_an_adopted_machine_the_registry_does_not_record");
+  }
+
   for (const MothershipClusterProvider provider : {MothershipClusterProvider::aws, MothershipClusterProvider::gcp, MothershipClusterProvider::azure})
   {
     MothershipProdigyCluster cluster = {};

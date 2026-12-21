@@ -21,6 +21,8 @@ mothership unfreezeProvisioning "$CLUSTER_NAME"
 
 Once the removal record is committed, provisioning stays frozen even if a later step fails, and `unfreezeProvisioning` refuses. Retry `removeCluster` with the same registry. It can finish from the recorded IDs even if the remaining Brains have lost quorum. Use the same retry if the command reports an uncertain checkpoint.
 
+If the cluster can be swept but no Brain reports its live topology, a cluster with adopted machines is not swept. Mothership destroys only the created machines in its registry and prints that machines a Brain bought, and the provider network, may remain. It tags an adopted machine only after its registry records that machine's provider ID.
+
 ## The Brains cannot answer
 
 The freeze needs a master and every current Brain. If they cannot be restored, use the exact cluster UUID:

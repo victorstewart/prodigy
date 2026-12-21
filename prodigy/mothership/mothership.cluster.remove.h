@@ -32,9 +32,9 @@ public:
   // Set when an adopted machine's tag cannot be cleared, so only exact
   // deletion of the frozen roster was authorized.
   bool sweepUnavailable = false;
-  // Set when no Brain froze purchases and the registry's own machines were
-  // destroyed instead: machines a Brain bought after the registry's last
-  // snapshot may remain. freezeFailure says why.
+  // Set when no Brain froze purchases or reported its machines, and the
+  // registry's own machines were destroyed instead: machines a Brain bought
+  // after the registry's last snapshot may remain. freezeFailure says why.
   bool removedWithoutBrains = false;
   String freezeFailure = {};
   // Why DNS records may remain (only with brainsUnreachable).
@@ -986,6 +986,25 @@ static inline void mothershipCollectAdoptedClusterRemoveMachines(const Mothershi
   }
 }
 
+// The registry must name an adopted machine before anything tags it: removal
+// and rollback clear and exclude only the machines the registry names.
+static inline bool mothershipAdoptedMachinesRecorded(const MothershipProdigyCluster& stored, const Vector<ClusterMachine>& machines, String& failure)
+{
+  Vector<MothershipProdigyClusterMachine> recorded = {};
+  mothershipCollectAdoptedClusterRemoveMachines(stored, recorded);
+  for (const ClusterMachine& machine : machines)
+  {
+    if (machine.source != ClusterMachineSource::adopted || machine.backing != ClusterMachineBacking::cloud) continue;
+    if (machine.cloud.cloudID.empty() ||
+        std::none_of(recorded.begin(), recorded.end(), [&](const auto& known) { return known.cloud.cloudID.equals(machine.cloud.cloudID); }))
+    {
+      failure.snprintf<"refusing to tag adopted machine {} that the cluster registry does not record"_ctv>(machine.cloud.cloudID);
+      return false;
+    }
+  }
+  return true;
+}
+
 static inline bool mothershipRunOfflineDNSRecovery(const MothershipProdigyCluster& cluster, MothershipOfflineDNSRecoveryHooks& hooks, MothershipClusterRemoveSummary& summary, String *failure = nullptr, MothershipOfflineDNSRecoveryMode mode = MothershipOfflineDNSRecoveryMode::strict)
 {
   summary = {};
@@ -1277,6 +1296,13 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
       summary.liveTopologyRead = true;
       mothershipMergeLiveClusterRemoveTopology(cluster.topology, liveTopology);
     }
+    else if (storedAdoptedMachines.empty() == false)
+    {
+      // Without the live topology nothing proves the registry names every
+      // adopted machine, and one it misses would still carry the tag.
+      summary.removedWithoutBrains = true;
+      summary.freezeFailure = summary.liveTopologyFailure;
+    }
   }
 
   if (remote)
@@ -1459,7 +1485,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     }
   }
 
-  if (sweepableCluster == false)
+  if (sweepableCluster == false || summary.removedWithoutBrains)
   {
     // Exact IDs only. An adopted machine may still carry the cluster tag.
     summary.sweepUnavailable = true;

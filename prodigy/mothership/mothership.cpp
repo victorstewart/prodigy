@@ -12467,6 +12467,20 @@ private:
       }
     }
 
+    // Reads the stored record: cluster is only this command's copy of it.
+    bool adoptedMachinesRecorded(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String& failure)
+    {
+      MothershipProdigyCluster stored = {};
+      auto registry = owner->openClusterRegistry();
+      if (registry.getCluster(cluster.name, stored, &failure) == false) return false;
+      if (stored.clusterUUID != cluster.clusterUUID)
+      {
+        failure.assign("cluster identity changed before machine tagging"_ctv);
+        return false;
+      }
+      return mothershipAdoptedMachinesRecorded(stored, machines, failure);
+    }
+
   public:
 
     bool ensureCloudMachinesTaggedLocally(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr)
@@ -12494,6 +12508,14 @@ private:
       MothershipProviderCredential credential = {};
       MothershipProviderCredential *credentialPtr = nullptr;
       String tagFailure = {};
+      if (adoptedMachinesRecorded(cluster, machines, tagFailure) == false)
+      {
+        if (failure)
+        {
+          failure->assign(tagFailure);
+        }
+        return false;
+      }
       if (owner->validateClusterProviderCredentialReference(cluster, tagFailure, &credential) == false)
       {
         if (failure)
@@ -13155,7 +13177,7 @@ private:
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
           uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
 #endif
-          const bool tagged = mothershipRunGcpMachineTagJob(
+          const bool tagged = adoptedMachinesRecorded(cluster, seedMachines, tagFailure) && mothershipRunGcpMachineTagJob(
               owner->hostRuntime,
               credential,
               tagRuntimeEnvironment,
@@ -27532,6 +27554,27 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
+    // A registered cluster's adopted machines may carry its tag. Leaked
+    // machines of a cluster no longer registered are swept as before.
+    Vector<String> adoptedCloudIDs = {};
+    {
+      MothershipProdigyCluster registered = {};
+      MothershipClusterRegistry clusterRegistry = openClusterRegistry();
+      if (clusterRegistry.getClusterByIdentity(clusterUUID, registered, &failure))
+      {
+        Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
+        mothershipCollectAdoptedClusterRemoveMachines(registered, adoptedMachines);
+        for (const MothershipProdigyClusterMachine& machine : adoptedMachines)
+          if (machine.cloud.cloudID.empty() == false) adoptedCloudIDs.push_back(machine.cloud.cloudID);
+      }
+      else if (failure.equal("record not found"_ctv) == false)
+      {
+        basics_log("destroyProviderClusterMachines success=0 destroyed=0 failure=cannot read the cluster registry: %s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      failure.reset();
+    }
+
     uint32_t destroyed = 0;
     bool completed = false;
     if (runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
@@ -27543,7 +27586,8 @@ LOCAL_RUNTIME
           clusterUUID,
           destroyed,
           failure,
-          MultiCurlClient::Clock::now() + std::chrono::minutes(10));
+          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          adoptedCloudIDs);
     }
     else
     {
@@ -27557,7 +27601,7 @@ LOCAL_RUNTIME
             jobProvider.configureClusterIdentity(clusterID);
             if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
                   mothershipDestroyProviderClusterMachines(coro, jobProvider, clusterUUID, destroyed,
-                                                           jobCompleted, &jobFailure);
+                                                           jobCompleted, &jobFailure, adoptedCloudIDs);
                 }))
             {
               co_await coro->suspendAtIndex(suspendIndex);
@@ -30370,7 +30414,7 @@ LOCAL_RUNTIME
     clusterTag.assignItoh(cluster.clusterUUID);
     if (summary.removedWithoutBrains)
     {
-      basics_log("removeCluster warning: no Brain froze purchases (%s); only the machines this registry records are destroyed. Machines a Brain bought may remain: check the provider for machines tagged with cluster %s\n",
+      basics_log("removeCluster warning: no Brain answered to freeze purchases or list its machines (%s); only the machines this registry records are destroyed. Machines a Brain bought, and the cluster's provider network, may remain: check the provider for resources tagged with cluster %s\n",
                  summary.freezeFailure.c_str(), clusterTag.c_str());
     }
     if (summary.dnsTeardownFailure.empty() == false)
@@ -33560,6 +33604,8 @@ int main(int argc, char *argv[])
     message.append("\tand never deletes a machine; adopt records the listed provider IDs (all confirmed IDs included) and bootstraps them;\n");
     message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
     message.append("\tonly while it retains the token (about 24 hours); a Vultr retry is a new purchase, so first confirm none exists\n");
+    message.append("unfreezeProvisioning [name|clusterUUID]\n");
+    message.append("\tremote clusters only; reopens machine purchases that an interrupted removeCluster left frozen. Refused once the removal is committed\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
     message.append("\tremote clusters only. Supply schema and signed delta to update an existing budget and reconcile. Reductions below zero are rejected.\n");
     message.append("\tOn enabled clusters, add operationID (canonical lowercase UUID) to identify one change. Omit it for legacy behavior.\n");
@@ -33604,8 +33650,6 @@ int main(int argc, char *argv[])
     message.append("reserveApplicationID [target: local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\treserves and returns an applicationID for an application name\n");
     message.append("\treserves and returns a serviceID for a reserved application service name\n");
-    message.append("unfreezeProvisioning [name|clusterUUID]\n");
-    message.append("\tremote clusters only; reopens machine purchases that an interrupted removeCluster left frozen. Refused once the removal is committed\n");
     message.append("registerDelegatedPublicIPv6Origin [site cluster] [relay VM UUID canonical hex] [site-router link-local IPv6]\n");
     message.append("queryDelegatedPublicIPv6Origin [site cluster] | revokeDelegatedPublicIPv6Origin [site cluster]\n");
     message.append("registerPublicIPv6FleetPool [canonical public IPv6 /40] | queryPublicIPv6FleetPool [clusterName|clusterUUID]\n");
