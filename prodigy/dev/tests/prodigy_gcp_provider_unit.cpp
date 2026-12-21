@@ -225,6 +225,7 @@ int main(void)
                      stringContains(request.url, "resourceStatus(physicalHost,physicalHostTopology(cluster,block,subblock))") &&
                      stringContains(request.url, "pageToken=next%20page%2F%2B"),
                  "gcp_inventory_uses_exact_bounded_fields_and_encoded_page");
+    suite.expect(stringContains(request.url, ",status),nextPageToken"), "gcp_inventory_requests_the_instance_status");
     suite.expect(stringContains(request.url, ",physicalHost,") == false,
                  "gcp_inventory_does_not_request_invalid_top_level_physical_host");
     suite.expect(request.resolveHost == "compute.googleapis.com"_ctv &&
@@ -468,6 +469,50 @@ int main(void)
                      stringContains(failure, "compute.instanceTemplates.create") &&
                      stringContains(failure, "iam.serviceAccounts.actAs"),
                  "gcp_validation_preflight_aggregates_project_and_service_account_denials");
+  }
+
+  {
+    // Stopped instances stay listed until deleted, and every ordinary
+    // instance carries ANY_RESERVATION.
+    const String page = R"json({"items":[
+      {"id":"11","status":"RUNNING","labels":{"app":"prodigy","brain":"true"},"networkInterfaces":[{"networkIP":"10.0.0.1"}],"reservationAffinity":{"consumeReservationType":"ANY_RESERVATION"}},
+      {"id":"12","status":"TERMINATED","labels":{"app":"prodigy","brain":"true"},"networkInterfaces":[{"networkIP":"10.0.0.2"}]},
+      {"id":"13","status":"STOPPING","labels":{"app":"prodigy"},"networkInterfaces":[{"networkIP":"10.0.0.3"}]},
+      {"id":"14","status":"RUNNING","labels":{"app":"prodigy"},"networkInterfaces":[{"networkIP":"10.0.0.4"}],"reservationAffinity":{"consumeReservationType":"SPECIFIC_RESERVATION"}}
+    ]})json"_ctv;
+    ScriptedGcpMetadataClient client = {};
+    client.completeInline = true;
+    client.inlineBodies.push_back(page);
+    client.inlineBodies.push_back(page);
+    TestableGcpBrainIaaS brain = {};
+    brain.useClient(client);
+    ProdigyProviderServices services = {};
+    services.http = client.submission();
+    brain.configureProviderServices(services);
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::gcp;
+    runtime.providerScope = "projects/test-project/zones/us-central1-a"_ctv;
+    runtime.providerCredentialMaterial = "inventory-token"_ctv;
+    brain.configureRuntimeEnvironment(runtime);
+    CoroutineStack stack = {};
+    String failure = {};
+    bytell_hash_set<Machine *> machines;
+    brain.getMachines(&stack, ""_ctv, machines, failure);
+    bool lifetimes = true;
+    for (Machine *machine : machines)
+    {
+      lifetimes = lifetimes && machine->lifetime ==
+          (machine->cloudID == "14"_ctv ? MachineLifetime::reserved : MachineLifetime::ondemand);
+    }
+    suite.expect(failure.empty() && machines.size() == 2, "gcp_inventory_excludes_stopped_instances");
+    suite.expect(machines.size() == 2 && lifetimes, "gcp_inventory_reports_reserved_only_for_a_specific_reservation");
+    for (Machine *machine : machines) delete machine;
+
+    bool selfIsBrain = false;
+    bytell_hash_set<BrainView *> brains;
+    brain.getBrains(&stack, 0, selfIsBrain, brains, failure);
+    suite.expect(failure.empty() && brains.size() == 1, "gcp_inventory_excludes_stopped_brains");
+    for (BrainView *view : brains) delete view;
   }
 
   {
