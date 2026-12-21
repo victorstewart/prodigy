@@ -19,6 +19,10 @@
 #include <ebpf/kernel/includes.h>
 #include <ebpf/kernel/containersubnet.h>
 #include <bpf/bpf_core_read.h>
+
+// libbpf's macro calls the legacy bpf_probe_read, which aarch64 kernels lack.
+#undef bpf_core_read
+#define bpf_core_read(dst, sz, src) bpf_probe_read_kernel(dst, sz, (const void *)__builtin_preserve_access_index(src))
 #include <switchboard/common/checksum.h>
 #include <switchboard/common/constants.h>
 #include <switchboard/kernel/csum.h>
