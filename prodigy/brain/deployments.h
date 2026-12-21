@@ -3230,6 +3230,8 @@ private:
     // A planned view survives a failed drain. The loss belongs to its old
     // placement, and the new launch must still report healthy and ready.
     container->processLost = false;
+    // New work keeps a compaction donor in service.
+    machine->compactionDonorRetiring = false;
     machine->upsertContainerIndexEntry(container->deploymentID, container);
   }
 
@@ -6361,6 +6363,8 @@ private:
     container->assignedGPUDevices = std::move(assignedGPUDevices);
 
     thisBrain->containers.insert_or_assign(container->uuid, container);
+    // New work keeps a compaction donor in service.
+    machine->compactionDonorRetiring = false;
     machine->upsertContainerIndexEntry(container->deploymentID, container);
     containers.insert(container);
 

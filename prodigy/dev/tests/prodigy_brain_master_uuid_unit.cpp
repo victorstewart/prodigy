@@ -3203,6 +3203,9 @@ struct CompactionDonorFixture {
   {
     // Each deployment's destructor removes its own registry entries.
     while (!brain.deployments.empty()) releaseDeployment(brain.deployments.begin()->second);
+    // The fixture owns its machines: withdraw a retired one before the Brain
+    // would delete it.
+    brain.retiringMachinesByNeuron.erase(&donor.neuron);
     brain.machines.erase(&target);
     brain.machines.erase(&donor);
     brain.racks.erase(rack.uuid);
@@ -3210,6 +3213,14 @@ struct CompactionDonorFixture {
     rack.machines.erase(&target);
     donorRack.machines.erase(&donor);
     thisBrain = savedBrain;
+  }
+
+  // The journal holds one unsettled retirement, and it names the donor.
+  bool donorRetirementJournaled(void) const
+  {
+    return brain.retiredMachineIdentities.size() == 1 && brain.machineIdentityIsRetiring(donor) &&
+           brain.retiredMachineIdentities.begin()->second.machine.uuid == donor.uuid &&
+           brain.machines.contains(const_cast<Machine *>(&donor)) == false;
   }
 
   uint32_t indexedOn(Machine& machine) const
@@ -3334,6 +3345,24 @@ static void runCompactionDonorFixtures(TestSuite& suite)
     suite.expect(fx.indexedOn(fx.target) == 3, "compaction_donor_indexes_every_moved_container_on_target");
     suite.expect(fx.indexedOn(fx.donor) == 0, "compaction_donor_keeps_no_moved_container_indexed");
     suite.expect(fx.donor.state == MachineState::decommissioning, "compaction_donor_retires_after_all_planned_work_moves");
+    suite.expect(fx.donorRetirementJournaled(), "compaction_donor_retirement_is_journaled");
+  }
+
+  // A donor is destroyed once it drains, so a Brain never donates, whether
+  // it is a peer or this one.
+  for (bool self : {false, true})
+  {
+    CompactionDonorFixture fx(62'010);
+    fx.donor.isBrain = !self;
+    fx.donor.isThisMachine = self;
+    fx.deployment->scheduleStatelessConstruction(&fx.donor, ApplicationLifetime::base);
+    fx.deployment->countPerMachine[&fx.donor] += 1;
+    fx.deployment->countPerRack[&fx.donorRack] += 1;
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+    suite.expect(fx.indexedOn(fx.donor) == 1 && fx.indexedOn(fx.target) == 0 &&
+                     fx.donor.state == MachineState::healthy && !fx.donor.compactionDonorRetiring &&
+                     fx.brain.retiredMachineIdentities.empty(),
+                 self ? "compaction_never_drains_this_machine" : "compaction_never_drains_a_brain");
   }
 
   // Only two of the three planned containers fit on the target.
@@ -3390,10 +3419,19 @@ static void runCompactionDonorFixtures(TestSuite& suite)
       suite.expect(!fx.brain.containers.contains(servingUUID) && fx.donor.state == MachineState::healthy &&
                        fx.indexedOn(fx.donor) == 1,
                    "compaction_donor_last_ack_preserves_new_placement");
+      // The new work put the donor back in use. It stays when that work
+      // leaves too.
+      for (ContainerView *container : fx.deployment->containers)
+        if (container->machine == &fx.donor) fx.donor.removeContainerIndexEntry(container->deploymentID, container);
+      fx.brain.testIsMachineDrained(&fx.donor);
+      suite.expect(!fx.donor.compactionDonorRetiring && fx.indexedOn(fx.donor) == 0 &&
+                       fx.donor.state == MachineState::healthy && fx.brain.retiredMachineIdentities.empty(),
+                   "compaction_donor_with_new_placement_is_no_longer_retiring");
       continue;
     }
     suite.expect(!fx.brain.containers.contains(servingUUID) && fx.donor.state == MachineState::decommissioning,
                  "compaction_donor_retires_once_drained");
+    suite.expect(fx.donorRetirementJournaled(), "compaction_donor_drained_retirement_is_journaled");
   }
 
   // A retiring deployment can release both placements before either reply.

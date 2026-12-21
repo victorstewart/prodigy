@@ -21277,7 +21277,6 @@ public:
         {
           continue;
         }
-        CredentialDelta delta = {};
         delta.bundleGeneration = expected.bundleGeneration;
         if (!identitiesFresh && !identitiesPending)
         {
@@ -38114,6 +38113,7 @@ public:
   // cluster report, even after the placement index has emptied.
   const char *osUpdateDrainBlocker(Machine *machine, const OperatingSystemUpdatePolicy *policy) const
   {
+    if (machineDrainAwaitsCapacity(machine)) return "waitingForCapacity";
     if (machine->indexedContainerCount() != 0) return "drainingContainers";
     if (machineHasRemainingProcesses(machine)) return "waitingForContainerExit";
     if (!neuronControlStreamActive(machine)) return "waitingForNeuron";
@@ -38276,12 +38276,16 @@ public:
             {
               machine->compactionDonorRetiring = false;
               handleMachineStateChange(machine, MachineState::decommissioning);
+              // The journaled retirement owns the machine from here and may
+              // detach it, so nothing below may read it.
+              decommissionMachine(machine);
             }
             break;
           }
         case MachineState::decommissioning:
           {
-            if (retirementDeletesProviderMachine(retiredMachineIdentity(*machine))) (void)queueMachineDestroy(*machine);
+            // Only the journaled retirement may destroy the machine.
+            decommissionMachine(machine);
             break;
           }
         default:
@@ -41572,7 +41576,9 @@ public:
                       continue;
                     }
 
-                    if (machine->lifetime == MachineLifetime::ondemand)
+                    // A retired donor's machine is destroyed, so a Brain, this
+                    // one included, never donates.
+                    if (machine->lifetime == MachineLifetime::ondemand && machine->isBrain == false && machine->isThisMachine == false)
                     {
                       donorMachines.push_back(machine);
                     }
@@ -62066,10 +62072,13 @@ public:
                    (unsigned long long)containersAfter);
       PRODIGY_DEBUG_FLUSH();
 
+      // A drained compaction donor retires here, so read it first.
+      const uint32_t drainedPrivate4 = machine->private4;
+      (void)drainedPrivate4;
       isMachineDrained(machine);
       PRODIGY_DEBUG_LOG( "brain killContainerAck drain-done uuid=%llu machinePrivate4=%u\n",
                    (unsigned long long)containerUUID,
-                   machine ? unsigned(machine->private4) : 0u);
+                   unsigned(drainedPrivate4));
       PRODIGY_DEBUG_FLUSH();
     }
   }

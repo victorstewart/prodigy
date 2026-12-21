@@ -409,7 +409,8 @@ public:
   String prodigyInstance = {};
   bool osUpdateCommandIssued = false;
   // Compaction has planned every move. Keep the donor healthy until all
-  // placements and processes are gone. A new master can safely forget
+  // placements and processes are gone. Placing new work here clears the
+  // flag: the machine is in use again. A new master can safely forget
   // this flag and leave the machine running.
   bool compactionDonorRetiring = false;
   uint32_t hardRebootAttempts = 0;
