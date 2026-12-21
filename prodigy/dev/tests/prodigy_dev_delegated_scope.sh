@@ -12,7 +12,8 @@
 # into a transient scope. That wrapper therefore creates the delegated cgroup
 # outside the namespace and names it in PRODIGY_TEST_DELEGATED_CGROUP; this
 # script runs the test in a new child of it and removes that child afterwards.
-# Without a delegated cgroup the test skips (77) and says why.
+# Without a delegated cgroup, or outside a disposable Linux guest or a marked
+# sacrificial host, the test skips (77) and says why.
 #
 # `selftest` reports the cgroup a command launched this way receives.
 set -euo pipefail
@@ -36,7 +37,8 @@ if [[ "$1" == selftest ]]
 then
    own="$(cut -d: -f3 /proc/self/cgroup)"
    # The test's cgroup is removed when it exits, so it reports its own
-   # controllers while it runs.
+   # controllers while it runs. These commands touch nothing but that cgroup.
+   export PRODIGY_TEST_DELEGATED_SCOPE_SELFTEST=1
    report="$(bash "$0" bash -c 'c="$(cut -d: -f3 /proc/self/cgroup)"; echo "${c}"; cat "/sys/fs/cgroup${c}/cgroup.controllers"')"
    cgroup="${report%%$'\n'*}"
    controllers=" ${report#*$'\n'} "
@@ -72,6 +74,16 @@ then
       status=1
    fi
    exit "${status}"
+fi
+
+# Every test launched here may create a virtual datacenter, namespaces, mounts
+# or loop devices. An ordinary host is not a place for that, and several of
+# the tests start their cluster without asking, so the one gate is here.
+if [[ "${PRODIGY_TEST_DELEGATED_SCOPE_SELFTEST:-}" != 1 ]] &&
+      ! boundary="$(bash "$(dirname "${BASH_SOURCE[0]}")/prodigy_dev_test_cluster.sh" --check-boundary 2>&1)"
+then
+   echo "SKIP: ${boundary}" >&2
+   exit 77
 fi
 
 leaf="${parent}/test-$$-${RANDOM}"
