@@ -10200,6 +10200,15 @@ public:
       return true;
     }
     if (freeze.active()) return true;
+    // A Brain without the v48 reader would reject every revision that carries
+    // the freeze, so it could not vote or take over while the freeze holds.
+    for (const auto& member : response.topology.machines)
+    {
+      if (!member.isBrain || clusterMachineMatchesThisBrain(member) ||
+          provisioningFreezeReaderCurrent(brainPeerForTopologyMember(member))) continue;
+      failure.assign("a Brain cannot read a provisioning freeze, update Prodigy on every Brain before removing the cluster"_ctv);
+      return false;
+    }
     if (masterAuthorityGenerationExhaustedInTerm())
     {
       failure.assign("master authority generation exhausted"_ctv);
@@ -10211,8 +10220,28 @@ public:
     return true;
   }
 
+  // The revision that lifted a freeze, until demand that waited on it resumes.
+  uint64_t provisioningResumeGeneration = 0;
+  uint64_t provisioningResumeEpoch = 0;
+
+  // The unfreeze may commit after its reply timed out waiting for every
+  // Brain, so the resume follows the commit itself and not the reply.
+  void resumeProvisioningOnceUnfreezeCommits(void)
+  {
+    if (!provisioningResumeGeneration) return;
+    if (provisioningResumeEpoch != masterAuthorityEpoch)
+    {
+      provisioningResumeGeneration = 0;
+      return;
+    }
+    const uint64_t held = boundedAuthorityEffects() ? committedAuthorityGeneration : durableMasterAuthorityRuntimeStateGeneration;
+    if (held < provisioningResumeGeneration) return;
+    provisioningResumeGeneration = 0;
+    resumeProvisioningAfterUnfreeze();
+  }
+
   // After an unfreeze commits, demand that waited on the freeze buys again.
-  void resumeProvisioningAfterUnfreeze(void)
+  virtual void resumeProvisioningAfterUnfreeze(void)
   {
     if (!isActiveMaster() || provisioningFrozen()) return;
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
@@ -11440,6 +11469,7 @@ public:
       // A callback may have registered or completed another wait.
       it = authorityCommitWaiters.begin();
     }
+    resumeProvisioningOnceUnfreezeCommits();
   }
 
   void awaitAuthorityCommit(uint64_t epoch, uint64_t generation, uint32_t timeoutMs,
@@ -17570,11 +17600,17 @@ public:
            containerRetirementPeerCapabilityCurrent(peer);
   }
 
+  bool provisioningFreezeReaderCurrent(BrainView *peer) const
+  {
+    return peer && peer->registrationFresh && peer->provisioningFreezeCapabilityAcknowledged;
+  }
+
   bool peerCanReceiveMasterAuthorityState(BrainView *peer) const
   {
     return ownsAuthorityReplication() && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
            (!hasConditionalTransfer(masterAuthorityRuntimeState) || conditionalHandoffPeerCurrent(peer)) &&
            (masterAuthorityRuntimeState.machineBudgetReceipts.empty() || machineBudgetReaderCurrent(peer)) &&
+           (!provisioningFrozen() || provisioningFreezeReaderCurrent(peer)) &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
            (!prodigyHasConditionalGenesisReservations(masterAuthorityRuntimeState.deploymentVersionReservations) ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->conditionalSlotsAcknowledged)) &&
@@ -49613,7 +49649,7 @@ public:
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability | ProdigyLateLaunchHealthGraceCapability |
         ProdigyMachineBudgetReceiptCapability | ProdigyAuthorityElectionAbstentionCapability;
-    static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4);
+    static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability;
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     // During enrollment both peers can already decode the active schema.
     // Advertise reader support even when one peer finishes a round first.
@@ -50426,6 +50462,7 @@ public:
           if (!peerRegistrationWasFresh || bv->uuid != previousPeerUUID || bv->boottimens != previousPeerBootNs)
             bv->clearAuthorityElectionObservation();
           bv->placementPolicyCapabilityAcknowledged = false;
+          bv->provisioningFreezeCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityAcknowledged = false;
           bv->statefulServingAuthorityCapabilityAcknowledged = false;
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -51236,6 +51273,7 @@ public:
           bv->applicationIDEnrollmentAcknowledged = false;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
             bv->placementPolicyCapabilityAcknowledged = true;
+          bv->provisioningFreezeCapabilityAcknowledged = (capabilities & ProdigyProvisioningFreezeCapability) != 0;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(2)) != 0 &&
               bv->transportEncryptionEnabled() && bv->isTransportNegotiated() && bv->tlsPeerVerified &&
               bv->tlsPeerUUID == bv->uuid && bv->uuid != 0 && bv->boottimens != 0)
@@ -59046,20 +59084,22 @@ public:
           {
             // Nothing changed and the current revision is already held by
             // every Brain (the report required it; an idle unfreeze has no
-            // freeze to hold).
+            // freeze to hold). A repeated unfreeze also resumes demand, in
+            // case the master that lifted the freeze never did.
             String bytes = {};
             BitseryEngine::serialize(bytes, response);
             Message::construct(mothership->wBuffer, MothershipTopic::freezeProvisioning, bytes);
+            if (unfreeze) resumeProvisioningAfterUnfreeze();
             break;
           }
           pending.requiredGeneration = masterAuthorityRuntimeState.generation + 1;
+          provisioningResumeGeneration = unfreeze ? pending.requiredGeneration : 0;
+          provisioningResumeEpoch = masterAuthorityEpoch;
           if (boundedAuthorityEffects())
           {
             commitMasterAuthorityStateChangeAsync({});
             awaitAllAuthorityReplies(std::move(pending), MothershipTopic::freezeProvisioning,
-                                     "provisioning-freeze-committed", [this, unfreeze] {
-              if (unfreeze) resumeProvisioningAfterUnfreeze();
-            });
+                                     "provisioning-freeze-committed");
             break;
           }
           // Legacy authority has no configured commit timeout. Bound the
@@ -59068,11 +59108,11 @@ public:
           pendingProvisioningFreezeReplies.push_back(std::move(pending));
           const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
           const uint64_t epoch = masterAuthorityEpoch;
-          commitMasterAuthorityStateChangeAsync([this, lifetime, epoch, unfreeze](bool durable) {
+          commitMasterAuthorityStateChangeAsync([this, lifetime, epoch](bool durable) {
             if (lifetime.expired()) return;
             flushCommittedAuthorityReplies();
             if (lifetime.expired() || !durable || masterAuthorityEpoch != epoch || !isActiveMaster()) return;
-            if (unfreeze) resumeProvisioningAfterUnfreeze();
+            resumeProvisioningOnceUnfreezeCommits();
           });
           flushCommittedAuthorityReplies();
           break;

@@ -746,6 +746,13 @@ public:
 
   ClusterTopology authoritativeTopology = {};
   bool hasAuthoritativeTopology = false;
+  uint32_t provisioningResumes = 0;
+
+  void resumeProvisioningAfterUnfreeze(void) override
+  {
+    provisioningResumes += 1;
+    Brain::resumeProvisioningAfterUnfreeze();
+  }
 
   bool loadAuthoritativeClusterTopology(ClusterTopology& topology) const override
   {
@@ -52589,6 +52596,35 @@ static void testProvisioningFreezeReceipts(TestSuite& suite)
     suite.expect(stream.wBuffer.empty(), "freeze_late_receipt_cannot_reply_twice");
     send();
     suite.expect(received(true) && state.generation == 361, "freeze_same_removal_recovers_after_timeout");
+    // The unfreeze commits only after its reply gave up waiting. Demand must
+    // still resume, once, and a repeated unfreeze resumes it again.
+    request.action = FreezeProvisioning::unfreeze;
+    body.clear();
+    BitseryEngine::serialize(body, request);
+    send();
+    suite.expect(!brain.provisioningFrozen() && stream.wBuffer.empty() && brain.provisioningResumes == 0,
+                 "unfreeze_does_not_resume_before_it_is_durable");
+    if (bounded)
+    {
+      brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs);
+      suite.expect(received(false) && brain.provisioningResumes == 0, "unfreeze_reply_times_out_before_the_commit");
+    }
+    brain.finishRuntimePersistence(true);
+    brain.flushCommittedAuthorityReplies();
+    brain.observeAuthorityCommits();
+    suite.expect(brain.provisioningResumes == 1, "unfreeze_resumes_demand_once_it_commits");
+    stream.wBuffer.clear();
+    send();
+    suite.expect(received(true) && state.generation == 362 && brain.provisioningResumes == 2,
+                 "unfreeze_of_an_idle_freeze_resumes_demand");
+    request.action = FreezeProvisioning::freeze;
+    body.clear();
+    BitseryEngine::serialize(body, request);
+    send();
+    brain.finishRuntimePersistence(true);
+    brain.flushCommittedAuthorityReplies();
+    suite.expect(received(true) && brain.provisioningFrozen() && brain.provisioningResumes == 2,
+                 "freeze_after_unfreeze_does_not_resume_demand");
     state.generation = brain.durableMasterAuthorityRuntimeStateGeneration =
         (uint64_t(1) << prodigyMasterAuthorityTermShift) - 1;
     probe = request;
@@ -52597,6 +52633,63 @@ static void testProvisioningFreezeReceipts(TestSuite& suite)
                  "freeze_exhausted_term_cannot_clear_durable_freeze");
     brain.activeMotherships.erase(&stream);
   }
+}
+
+static void testProvisioningFreezeNeedsEveryBrainReader(TestSuite& suite)
+{
+  ScopedRing ring;
+  StreamingTestBrain brain = {};
+  ScopedSoleBrainTopology topology(brain, 0x3701);
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.masterAuthorityEpoch = 37;
+  brain.brainConfig.clusterUUID = 0x3700;
+  brain.hasCompletedInitialMasterElection = true;
+  auto& state = brain.masterAuthorityRuntimeState;
+  state.hasCompletedInitialMasterElection = true;
+  state.generation = brain.durableMasterAuthorityRuntimeStateGeneration = 370;
+  brain.masterAuthorityRuntimeStateDurable = true;
+
+  BrainView peer = {};
+  peer.uuid = 0x3702;
+  peer.boottimens = 3702;
+  peer.version = ProdigyBinaryVersion;
+  peer.connected = peer.isFixedFile = peer.registrationFresh = true;
+  peer.fslot = 13;
+  brain.brains.insert(&peer);
+  brain.nBrains = 2;
+  auto& member = brain.authoritativeTopology.machines.emplace_back();
+  member.uuid = peer.uuid;
+  member.isBrain = true;
+  auto& tracking = brain.authorityReplicationPeer(&peer);
+  tracking.acknowledgedGeneration = state.generation;
+
+  auto acknowledge = [&](uint64_t capabilities) {
+    String frame;
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::acknowledgeCapabilities, capabilities));
+  };
+  FreezeProvisioning request = {};
+  request.clusterUUID = request.removalID = brain.brainConfig.clusterUUID;
+  bool commit = false;
+  String failure;
+  // An older Brain confirms every capability but the v48 reader.
+  acknowledge(brain.prodigyBrainSupportedCapabilities(&peer) & ~ProdigyProvisioningFreezeCapability);
+  request.action = FreezeProvisioning::inspect;
+  suite.expect(brain.applyProvisioningFreeze(request, commit, failure) && !commit,
+               "freeze_reader_inspect_needs_no_capability");
+  request.action = FreezeProvisioning::freeze;
+  suite.expect(!brain.applyProvisioningFreeze(request, commit, failure) && !commit && !brain.provisioningFrozen() &&
+                   failure.equals("a Brain cannot read a provisioning freeze, update Prodigy on every Brain before removing the cluster"_ctv),
+               "freeze_refused_while_a_brain_cannot_read_it");
+  brain.masterAuthorityRuntimeState.provisioningFreeze = {};
+  acknowledge(brain.prodigyBrainSupportedCapabilities(&peer));
+  failure.clear();
+  suite.expect(brain.applyProvisioningFreeze(request, commit, failure) && commit && brain.provisioningFrozen(),
+               "freeze_admitted_once_every_brain_reads_it");
+  suite.expect(brain.peerCanReceiveMasterAuthorityState(&peer), "frozen_authority_reaches_a_reader");
+  acknowledge(uint64_t(1));
+  suite.expect(!brain.peerCanReceiveMasterAuthorityState(&peer), "frozen_authority_withheld_from_an_older_brain");
+  brain.brains.clear();
 }
 
 static void testMachinePurchaseStatus(TestSuite& suite)
@@ -57916,6 +58009,7 @@ int main(void)
     testMachinePurchaseStatus(suite);
     testProvisioningFreezeDispatch(suite);
     testProvisioningFreezeReceipts(suite);
+    testProvisioningFreezeNeedsEveryBrainReader(suite);
     std::printf("MACHINE_PURCHASE_STATUS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -59335,6 +59429,7 @@ int main(void)
   testPurchaseFenceFollowsItsReservation(suite);
   testProvisioningFreezeDispatch(suite);
   testProvisioningFreezeReceipts(suite);
+  testProvisioningFreezeNeedsEveryBrainReader(suite);
   testMachinePurchaseStatus(suite);
   testConcurrentPurchasesBothPermitted(suite);
   testPurchaseRejectionSettles(suite);

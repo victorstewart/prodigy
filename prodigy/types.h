@@ -5372,6 +5372,8 @@ static constexpr uint64_t ProdigyMachineBudgetReceiptCapability = uint64_t(1) <<
 static constexpr uint64_t ProdigyConditionalHandoffCapability = uint64_t(1) << 35;
 // The original durable election reader rejects response 2.
 static constexpr uint64_t ProdigyAuthorityElectionAbstentionCapability = uint64_t(1) << 37;
+// The peer decodes a v48 authority snapshot, which carries a provisioning freeze.
+static constexpr uint64_t ProdigyProvisioningFreezeCapability = uint64_t(1) << 38;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |

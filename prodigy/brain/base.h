@@ -104,6 +104,7 @@ public:
   bool registrationFresh = false;
   bool transitionAfterBundleAckSend = false;
   bool placementPolicyCapabilityAcknowledged = false;
+  bool provisioningFreezeCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -213,6 +214,7 @@ public:
     registrationFresh = false;
     transitionAfterBundleAckSend = false;
     placementPolicyCapabilityAcknowledged = false;
+    provisioningFreezeCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
