@@ -3787,28 +3787,97 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   expectNamed(runHost(publicTCPOverlay, hostOutput) == TC_ACT_REDIRECT &&
                   runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS,
               "tcp_fin_is_admitted_for_established_owner");
-  switchboard_wormhole_flow closingTCP = {};
-  expectNamed(lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, closingTCP) &&
-                  closingTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING &&
-                  closingTCP.expiresAtNs < establishedTCP.expiresAtNs,
-              "tcp_fin_latches_short_owner_retirement");
+  const auto monotonicNs = []() -> __u64 {
+    struct timespec now = {};
+    ::clock_gettime(CLOCK_MONOTONIC, &now);
+    return __u64(now.tv_sec) * 1'000'000'000ULL + __u64(now.tv_nsec);
+  };
+  const auto tcpRow = [&](switchboard_wormhole_flow& row) -> bool {
+    return lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, row);
+  };
+  const auto sendClient = [&](bool syn, bool ack, bool fin, bool rst) -> bool {
+    struct ipv6hdr *ip6 = reinterpret_cast<struct ipv6hdr *>(publicTCPInner.data() + sizeof(struct ethhdr));
+    tcpClientHeader->syn = syn;
+    tcpClientHeader->ack = ack;
+    tcpClientHeader->fin = fin;
+    tcpClientHeader->rst = rst;
+    tcpClientHeader->check = 0;
+    tcpClientHeader->check = checksumIPv6Transport(ip6->saddr.s6_addr, ip6->daddr.s6_addr, IPPROTO_TCP, tcpClientHeader, sizeof(*tcpClientHeader));
+    publicTCPOverlay = makeWormholeIPv6OverlayFrame(publicTCPInner, selected);
+    return runHost(publicTCPOverlay, hostOutput) == TC_ACT_REDIRECT &&
+           runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS;
+  };
+  // The client's FIN closes only its own direction. A server that is still
+  // sending must keep its row for as long as it sends.
+  switchboard_wormhole_flow halfClosedTCP = {};
+  const __u64 finSentNs = monotonicNs();
+  expectNamed(tcpRow(halfClosedTCP) &&
+                  halfClosedTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
+                  halfClosedTCP.expiresAtNs < establishedTCP.expiresAtNs &&
+                  halfClosedTCP.expiresAtNs > finSentNs + WORMHOLE_FLOW_CLOSE_NS &&
+                  halfClosedTCP.expiresAtNs <= finSentNs + WORMHOLE_FLOW_TCP_HALF_CLOSED_NS,
+              "tcp_client_fin_leaves_a_half_closed_owner_on_a_bounded_idle_time");
+  std::vector<uint8_t> tcpData = tcpReply;
+  struct tcphdr *tcpDataHeader = reinterpret_cast<struct tcphdr *>(tcpData.data() + sizeof(struct ethhdr) + sizeof(struct ipv6hdr));
+  const auto sendServer = [&](bool fin) -> bool {
+    struct ipv6hdr *ip6 = reinterpret_cast<struct ipv6hdr *>(tcpData.data() + sizeof(struct ethhdr));
+    tcpDataHeader->syn = 0;
+    tcpDataHeader->ack = 1;
+    tcpDataHeader->fin = fin;
+    tcpDataHeader->check = 0;
+    tcpDataHeader->check = checksumIPv6Transport(ip6->saddr.s6_addr, ip6->daddr.s6_addr, IPPROTO_TCP, tcpDataHeader, sizeof(*tcpDataHeader));
+    return runNetkit(egress, tcpData, 0, packetOutput) == NETKIT_PASS;
+  };
+  switchboard_wormhole_flow downloadingTCP = {};
+  expectNamed(sendServer(false) && tcpRow(downloadingTCP) &&
+                  downloadingTCP.transition == halfClosedTCP.transition &&
+                  downloadingTCP.expiresAtNs > halfClosedTCP.expiresAtNs,
+              "tcp_server_data_extends_a_half_closed_owner");
+  expectNamed(sendClient(false, true, false, false) && tcpRow(retransmittedTCP) &&
+                  retransmittedTCP.transition == halfClosedTCP.transition &&
+                  retransmittedTCP.expiresAtNs > downloadingTCP.expiresAtNs,
+              "tcp_client_ack_extends_a_half_closed_owner");
 
-  tcpClientHeader->fin = 0;
-  tcpClientHeader->check = 0;
-  tcpClientHeader->check = checksumIPv6Transport(reinterpret_cast<struct ipv6hdr *>(publicTCPInner.data() + sizeof(struct ethhdr))->saddr.s6_addr,
-                                                 reinterpret_cast<struct ipv6hdr *>(publicTCPInner.data() + sizeof(struct ethhdr))->daddr.s6_addr,
-                                                 IPPROTO_TCP,
-                                                 tcpClientHeader,
-                                                 sizeof(*tcpClientHeader));
-  publicTCPOverlay = makeWormholeIPv6OverlayFrame(publicTCPInner, selected);
-  expectNamed(runHost(publicTCPOverlay, hostOutput) == TC_ACT_REDIRECT &&
-                  runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS,
+  switchboard_wormhole_flow closingTCP = {};
+  expectNamed(sendServer(true) && tcpRow(closingTCP) &&
+                  closingTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING &&
+                  closingTCP.expiresAtNs <= monotonicNs() + WORMHOLE_FLOW_CLOSE_NS,
+              "tcp_fins_from_both_directions_latch_short_owner_retirement");
+  expectNamed(sendClient(false, true, false, false),
               "tcp_post_fin_packet_remains_admitted_during_retirement");
   switchboard_wormhole_flow retiringTCP = {};
-  expectNamed(lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, retiringTCP) &&
+  expectNamed(tcpRow(retiringTCP) &&
                   retiringTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING &&
                   retiringTCP.expiresAtNs == closingTCP.expiresAtNs,
               "tcp_post_fin_packet_cannot_reextend_latched_retirement");
+  switchboard_wormhole_flow reopenedTCP = {};
+  expectNamed(sendClient(true, false, false, false) && !tcpRow(retiringTCP) &&
+                  lookupProgramMapElement(host, "wh_pending"_ctv, tcpOwnerKey, reopenedTCP) &&
+                  reopenedTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING,
+              "tcp_bare_syn_on_a_closing_row_starts_a_new_claim");
+
+  // An RST may be stale or forged. The connection it did not end keeps its
+  // row while it carries traffic; the one it did end stops extending it.
+  clearWormholeFlows();
+  switchboard_wormhole_flow resetTCP = {};
+  switchboard_wormhole_flow survivingTCP = {};
+  expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, establishedTCP) &&
+                  sendClient(false, false, false, true) && tcpRow(resetTCP) &&
+                  resetTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
+                  resetTCP.expiresAtNs > monotonicNs() + WORMHOLE_FLOW_CLOSE_NS &&
+                  resetTCP.expiresAtNs <= monotonicNs() + WORMHOLE_FLOW_TCP_HALF_CLOSED_NS &&
+                  sendServer(false) && tcpRow(survivingTCP) && survivingTCP.expiresAtNs > resetTCP.expiresAtNs,
+              "tcp_rst_leaves_a_bounded_row_that_traffic_extends");
+  expectNamed(sendClient(true, false, false, false) && !tcpRow(resetTCP) &&
+                  lookupProgramMapElement(host, "wh_pending"_ctv, tcpOwnerKey, reopenedTCP),
+              "tcp_bare_syn_after_rst_starts_a_new_claim");
+
+  // A SYN cannot take a live or half-closed connection's row.
+  clearWormholeFlows();
+  expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, halfClosedTCP) &&
+                  sendClient(true, false, false, false) && tcpRow(survivingTCP) &&
+                  survivingTCP.transition == halfClosedTCP.transition,
+              "tcp_bare_syn_leaves_a_half_closed_row_to_its_owner");
 
   clearWormholeFlows();
   expectNamed(runNetkit(egress, reply, 0, packetOutput) == NETKIT_DROP,

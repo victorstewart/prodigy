@@ -168,10 +168,20 @@ __attribute__((__always_inline__)) static inline bool switchboardRetainCurrentWo
   return false;
 }
 
+__attribute__((__always_inline__)) static inline __u32 switchboardTCPCloseSignals(const struct tcphdr *tcp, __u32 fin)
+{
+  return (tcp->fin ? fin : 0) | (tcp->rst ? SWITCHBOARD_WORMHOLE_TCP_RST : 0) |
+         (tcp->syn && !tcp->ack ? SWITCHBOARD_WORMHOLE_TCP_BARE_SYN : 0);
+}
+
+// Records what this segment says about the connection's end, then gives the
+// row the lifetime of its state. Marks only accumulate, so concurrent segments
+// cannot lose one, and the second read below catches a close that raced the
+// extension: every marked row keeps a bounded lifetime and is collected.
 __attribute__((__always_inline__)) static inline bool switchboardRefreshEstablishedWormholeState(struct switchboard_wormhole_flow *state,
                                                                                                   __u64 now,
                                                                                                   __u8 proto,
-                                                                                                  bool closing)
+                                                                                                  __u32 signals)
 {
   if (switchboardRetainCurrentWormholeFlow(state, now) == false)
   {
@@ -179,43 +189,43 @@ __attribute__((__always_inline__)) static inline bool switchboardRefreshEstablis
   }
   __u64 transition = switchboardWormholeFlowAtomicTransition(state);
   __u32 phase = switchboardWormholeFlowTransitionPhase(transition);
-  if (phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING)
-  {
-    if (proto != IPPROTO_TCP)
-    {
-      return false;
-    }
-    (void)switchboardShortenWormholeFlow(state, now + WORMHOLE_FLOW_CLOSE_NS);
-    return switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
-  }
-  if (phase != SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED)
+  if (phase != SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
+      (phase != SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING || proto != IPPROTO_TCP))
   {
     return false;
   }
-
-  if (proto == IPPROTO_TCP && closing)
+  signals &= SWITCHBOARD_WORMHOLE_TCP_MARKS;
+  if (proto == IPPROTO_TCP && signals)
   {
-    __u64 closingTransition = switchboardWormholeFlowTransition(SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING, 0);
-    __u64 observed = __sync_val_compare_and_swap(&state->transition, transition, closingTransition);
-    if (observed != transition && observed != closingTransition)
+    __u64 marks = switchboardWormholeFlowTransition(0, (__be32)signals);
+    transition = __sync_fetch_and_or((__u64 *)&state->transition, marks) | marks;
+    if (switchboardWormholeTransitionClosing(transition))
     {
-      return false;
+      // Name the state for a release that knows only the phase. Losing this
+      // race changes nothing: both marks already say the same.
+      (void)__sync_val_compare_and_swap(&state->transition, transition,
+          switchboardWormholeFlowTransition(SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING, 0));
     }
-    (void)switchboardShortenWormholeFlow(state, now + WORMHOLE_FLOW_CLOSE_NS);
-    return switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
   }
-
-  (void)switchboardExtendWormholeFlow(state, now + switchboardWormholeFlowLifetimeNs(proto, false));
-  transition = switchboardWormholeFlowAtomicTransition(state);
-  phase = switchboardWormholeFlowTransitionPhase(transition);
-  if (phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING)
+  if (switchboardWormholeTransitionClosing(transition) == false)
   {
-    (void)switchboardShortenWormholeFlow(state, now + WORMHOLE_FLOW_CLOSE_NS);
-    return proto == IPPROTO_TCP && switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
+    if (switchboardWormholeFlowTransitionExpectedAck(transition) == 0)
+    {
+      (void)switchboardExtendWormholeFlow(state, now + switchboardWormholeFlowLifetimeNs(proto, transition));
+    }
+    else
+    {
+      // Replaces the established lifetime and is itself extended by traffic.
+      (void)__sync_lock_test_and_set(&state->expiresAtNs, now + WORMHOLE_FLOW_TCP_HALF_CLOSED_NS);
+    }
+    transition = switchboardWormholeFlowAtomicTransition(state);
+  }
+  if (transition != switchboardWormholeFlowTransition(SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED, 0))
+  {
+    (void)switchboardShortenWormholeFlow(state, now + switchboardWormholeFlowLifetimeNs(proto, transition));
   }
   // A concurrent revoke can race the extension after our first check.
-  return phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
-         switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
+  return switchboardRetainCurrentWormholeFlow(state, bpf_ktime_get_ns());
 }
 
 enum {
@@ -229,7 +239,7 @@ __attribute__((__always_inline__)) static inline int switchboardRefreshEstablish
                                                                                                 const __u8 container[5],
                                                                                                 __u8 disposition,
                                                                                                 __u8 proto,
-                                                                                                bool closing)
+                                                                                                __u32 signals)
 {
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
   struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_flows, &ownerKey);
@@ -239,9 +249,13 @@ __attribute__((__always_inline__)) static inline int switchboardRefreshEstablish
   }
 
   __u64 now = bpf_ktime_get_ns();
+  // A bare SYN on a finished connection's row conflicts with it, so the claim
+  // below can open the new connection.
   bool matches = switchboardWormholeFlowAtomicExpiry(state) > now &&
+                 !((signals & SWITCHBOARD_WORMHOLE_TCP_BARE_SYN) &&
+                   switchboardWormholeTransitionReusable(switchboardWormholeFlowAtomicTransition(state))) &&
                  switchboardWormholeFlowMatches(state, binding, container, disposition) &&
-                 switchboardRefreshEstablishedWormholeState(state, now, proto, closing);
+                 switchboardRefreshEstablishedWormholeState(state, now, proto, signals);
   return matches ? SWITCHBOARD_WORMHOLE_OWNER_MATCH : SWITCHBOARD_WORMHOLE_OWNER_CONFLICT;
 }
 
@@ -306,18 +320,16 @@ __attribute__((__always_inline__)) static inline bool switchboardCurrentContaine
 }
 
 // An established owner that left the slot's targets, or an earlier
-// incarnation of the selected container, no longer holds the flow: delete
-// its row so the claim below can pass the flow on. Returns true when the row
-// is gone.
+// incarnation of the selected container, no longer holds the flow, nor does a
+// finished connection whose tuple a bare SYN opens again: delete the row so
+// the claim below can pass the flow on. Returns true when the row is gone.
 __attribute__((__always_inline__)) static inline bool switchboardRetireEstablishedWormholeFlowOwner(const struct flow_key *key,
                                                                                                      const struct switchboard_wormhole_egress_binding *binding,
                                                                                                      const __u8 container[5],
+                                                                                                     __u8 disposition,
+                                                                                                     __u32 signals,
                                                                                                      __u32 ownerSlot)
 {
-  if (ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT)
-  {
-    return false;
-  }
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
   struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_flows, &ownerKey);
   if (state == NULL)
@@ -327,7 +339,9 @@ __attribute__((__always_inline__)) static inline bool switchboardRetireEstablish
   // As for pending rows, an expired row stays for the expiry collector: a
   // fresh owner promoted under the same key must never be the row it deletes.
   if (switchboardWormholeFlowAtomicExpiry(state) <= bpf_ktime_get_ns() ||
-      switchboardWormholeFlowOwnerSuperseded(ownerSlot, state, binding, container) == false)
+      (((signals & SWITCHBOARD_WORMHOLE_TCP_BARE_SYN) == 0 || state->disposition != disposition ||
+        switchboardWormholeTransitionReusable(switchboardWormholeFlowAtomicTransition(state)) == false) &&
+       switchboardWormholeFlowOwnerSuperseded(ownerSlot, state, binding, container) == false))
   {
     return false;
   }
@@ -339,6 +353,7 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFl
                                                                                    const __u8 container[5],
                                                                                    __u8 disposition,
                                                                                    __u8 proto,
+                                                                                   __u32 signals,
                                                                                    __u32 ownerSlot)
 {
   if (key == NULL || binding == NULL || container == NULL ||
@@ -362,9 +377,9 @@ __attribute__((__always_inline__)) static inline bool switchboardClaimWormholeFl
   desired->phase = SWITCHBOARD_WORMHOLE_FLOW_PENDING;
   desired->expiresAtNs = now + switchboardWormholeInitialFlowLifetimeNs(proto);
 
-  int established = switchboardRefreshEstablishedWormholeFlow(key, binding, container, disposition, proto, false);
+  int established = switchboardRefreshEstablishedWormholeFlow(key, binding, container, disposition, proto, signals);
   if (established == SWITCHBOARD_WORMHOLE_OWNER_CONFLICT &&
-      switchboardRetireEstablishedWormholeFlowOwner(key, binding, container, ownerSlot))
+      switchboardRetireEstablishedWormholeFlowOwner(key, binding, container, disposition, signals, ownerSlot))
   {
     established = SWITCHBOARD_WORMHOLE_OWNER_ABSENT;
   }
@@ -405,7 +420,7 @@ __attribute__((__always_inline__)) static inline int switchboardPromoteTCPWormho
                                                                                         const __u8 container[5],
                                                                                         __u8 disposition,
                                                                                         __be32 acknowledgedSequence,
-                                                                                        bool closing)
+                                                                                        __u32 signals)
 {
   struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(key, binding->owner_generation);
   struct switchboard_wormhole_flow *pending = bpf_map_lookup_elem(&wh_pending, &ownerKey);
@@ -437,9 +452,9 @@ __attribute__((__always_inline__)) static inline int switchboardPromoteTCPWormho
     desired->container[3] = pending->container[3];
     desired->container[4] = pending->container[4];
     desired->disposition = pending->disposition;
-    desired->phase = closing ? SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING
-                            : SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED;
-    desired->expiresAtNs = now + switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, closing);
+    desired->transition = switchboardWormholeFlowTransition(SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED,
+                                                            (__be32)(signals & SWITCHBOARD_WORMHOLE_TCP_MARKS));
+    desired->expiresAtNs = now + switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, desired->transition);
   }
   if (valid == false)
   {
@@ -452,7 +467,7 @@ __attribute__((__always_inline__)) static inline int switchboardPromoteTCPWormho
                                                 desired->container,
                                                 desired->disposition,
                                                 IPPROTO_TCP,
-                                                closing) != SWITCHBOARD_WORMHOLE_OWNER_MATCH)
+                                                signals) != SWITCHBOARD_WORMHOLE_OWNER_MATCH)
   {
     return SWITCHBOARD_WORMHOLE_PROMOTION_FAILED;
   }
@@ -465,11 +480,11 @@ __attribute__((__always_inline__)) static inline bool switchboardAuthorizeWormho
                                                                                            const __u8 container[5],
                                                                                            __u8 disposition,
                                                                                            __u8 proto,
-                                                                                           bool closing,
+                                                                                           __u32 signals,
                                                                                            bool acknowledgesSyn,
                                                                                            __be32 acknowledgedSequence)
 {
-  int established = switchboardRefreshEstablishedWormholeFlow(key, binding, container, disposition, proto, closing);
+  int established = switchboardRefreshEstablishedWormholeFlow(key, binding, container, disposition, proto, signals);
   if (established != SWITCHBOARD_WORMHOLE_OWNER_ABSENT)
   {
     return established == SWITCHBOARD_WORMHOLE_OWNER_MATCH;
@@ -481,7 +496,7 @@ __attribute__((__always_inline__)) static inline bool switchboardAuthorizeWormho
                                                       container,
                                                       disposition,
                                                       acknowledgedSequence,
-                                                      closing);
+                                                      signals);
     return promotion == SWITCHBOARD_WORMHOLE_PROMOTION_ESTABLISHED;
   }
   return switchboardAuthorizePendingWormholeFlow(key, binding, container, disposition);
@@ -619,8 +634,10 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(con
     return false;
   }
 
+  // The socket boundary records FIN and RST. Only a new connection matters here.
+  __u32 signals = (packet->flags & (F_SYN_SET | F_ACK_SET)) == F_SYN_SET ? SWITCHBOARD_WORMHOLE_TCP_BARE_SYN : 0;
   int established = switchboardRefreshEstablishedWormholeFlow(&reply, binding, containerID->value,
-                                                               SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, false);
+                                                               SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, signals);
   if (established == SWITCHBOARD_WORMHOLE_OWNER_MATCH)
   {
     return true;
@@ -631,7 +648,7 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(con
   }
 
   return switchboardClaimWormholeFlow(&reply, binding, containerID->value,
-                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, ownerSlot);
+                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, signals, ownerSlot);
 }
 
 __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(const struct packet_description *packet,
@@ -675,8 +692,10 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
   struct flow_key reply = {};
   reverse_flow_key(&translated, &reply);
 
+  // The socket boundary records FIN and RST. Only a new connection matters here.
+  __u32 signals = (packet->flags & (F_SYN_SET | F_ACK_SET)) == F_SYN_SET ? SWITCHBOARD_WORMHOLE_TCP_BARE_SYN : 0;
   int established = switchboardRefreshEstablishedWormholeFlow(&reply, flowBinding, containerID->value,
-                                                               SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, false);
+                                                               SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, signals);
   if (established == SWITCHBOARD_WORMHOLE_OWNER_MATCH)
   {
     return true;
@@ -687,7 +706,7 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
   }
 
   return switchboardClaimWormholeFlow(&reply, flowBinding, containerID->value,
-                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, ownerSlot);
+                                      SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, packet->flow.proto, signals, ownerSlot);
 }
 
 // Every target of an IPv4 portal shares one flow row per external tuple, so
@@ -757,8 +776,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(str
 
   __be16 sourcePort = 0;
   __be16 targetPort = 0;
-  bool closing = false;
-  bool reset = false;
+  __u32 signals = 0;
   bool acknowledgesSyn = false;
   __be32 acknowledgedSequence = 0;
   if (iph->protocol == IPPROTO_TCP)
@@ -770,8 +788,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(str
     }
     sourcePort = tcp->source;
     targetPort = tcp->dest;
-    closing = tcp->fin;
-    reset = tcp->rst;
+    signals = switchboardTCPCloseSignals(tcp, SWITCHBOARD_WORMHOLE_TCP_PEER_FIN);
     acknowledgesSyn = tcp->ack && tcp->syn == 0 && tcp->rst == 0;
     acknowledgedSequence = tcp->ack_seq;
   }
@@ -826,7 +843,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(str
                                                container,
                                                SWITCHBOARD_WORMHOLE_FLOW_PUBLIC,
                                                iph->protocol,
-                                               closing || reset,
+                                               signals,
                                                acknowledgesSyn,
                                                acknowledgedSequence);
   }
@@ -838,7 +855,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(str
                                                container,
                                                SWITCHBOARD_WORMHOLE_FLOW_PRIVATE,
                                                iph->protocol,
-                                               closing || reset,
+                                               signals,
                                                acknowledgesSyn,
                                                acknowledgedSequence);
   }
@@ -847,6 +864,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(str
                                       container,
                                       SWITCHBOARD_WORMHOLE_FLOW_PRIVATE,
                                       iph->protocol,
+                                      signals,
                                       SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT);
 }
 
@@ -865,8 +883,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv6(str
 
   __be16 sourcePort = 0;
   __be16 targetPort = 0;
-  bool closing = false;
-  bool reset = false;
+  __u32 signals = 0;
   bool acknowledgesSyn = false;
   __be32 acknowledgedSequence = 0;
   if (ip6h->nexthdr == IPPROTO_TCP)
@@ -878,8 +895,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv6(str
     }
     sourcePort = tcp->source;
     targetPort = tcp->dest;
-    closing = tcp->fin;
-    reset = tcp->rst;
+    signals = switchboardTCPCloseSignals(tcp, SWITCHBOARD_WORMHOLE_TCP_PEER_FIN);
     acknowledgesSyn = tcp->ack && tcp->syn == 0 && tcp->rst == 0;
     acknowledgedSequence = tcp->ack_seq;
   }
@@ -922,7 +938,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv6(str
                                                container,
                                                SWITCHBOARD_WORMHOLE_FLOW_PUBLIC,
                                                ip6h->nexthdr,
-                                               closing || reset,
+                                               signals,
                                                acknowledgesSyn,
                                                acknowledgedSequence);
   }
@@ -934,7 +950,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv6(str
                                                container,
                                                SWITCHBOARD_WORMHOLE_FLOW_PRIVATE,
                                                ip6h->nexthdr,
-                                               closing || reset,
+                                               signals,
                                                acknowledgesSyn,
                                                acknowledgedSequence);
   }
@@ -943,6 +959,7 @@ __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv6(str
                                       container,
                                       SWITCHBOARD_WORMHOLE_FLOW_PRIVATE,
                                       ip6h->nexthdr,
+                                      signals,
                                       SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT);
 }
 
@@ -951,7 +968,7 @@ __attribute__((__always_inline__)) static inline int switchboardResolveWormholeR
                                                                                                const struct switchboard_wormhole_egress_binding *configured,
                                                                                                const __u8 container[5],
                                                                                                __u8 proto,
-                                                                                               bool closing,
+                                                                                               __u32 signals,
                                                                                                bool tcpSynAck,
                                                                                                __be32 expectedAck,
                                                                                                struct switchboard_wormhole_egress_binding *binding)
@@ -964,7 +981,7 @@ __attribute__((__always_inline__)) static inline int switchboardResolveWormholeR
                  (established->disposition == SWITCHBOARD_WORMHOLE_FLOW_PRIVATE ||
                   established->disposition == SWITCHBOARD_WORMHOLE_FLOW_PUBLIC) &&
                  switchboardWormholeFlowMatches(established, configured, container, established->disposition) &&
-                 switchboardRefreshEstablishedWormholeState(established, now, proto, closing);
+                 switchboardRefreshEstablishedWormholeState(established, now, proto, signals);
     int disposition = valid ? established->disposition : SWITCHBOARD_WORMHOLE_REPLY_DROP;
     if (valid)
     {
@@ -1008,7 +1025,7 @@ __attribute__((__always_inline__)) static inline int switchboardResolveWormholeR
       __u64 observed = __sync_val_compare_and_swap(&pending->transition, pendingTransition, reverseTransition);
       valid = observed == pendingTransition || observed == reverseTransition;
     }
-    else if (closing)
+    else if (signals & SWITCHBOARD_WORMHOLE_TCP_MARKS)
     {
       (void)switchboardExtendWormholeFlow(pending, now + WORMHOLE_FLOW_CLOSE_NS);
     }
@@ -1051,8 +1068,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
 
   __be16 sourcePort = 0;
   __be16 destPort = 0;
-  bool closing = false;
-  bool reset = false;
+  __u32 signals = 0;
   bool tcpSynAck = false;
   __be32 expectedAck = 0;
   if (ip6h->nexthdr == IPPROTO_TCP)
@@ -1064,8 +1080,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
     }
     sourcePort = tcp->source;
     destPort = tcp->dest;
-    closing = tcp->fin;
-    reset = tcp->rst;
+    signals = switchboardTCPCloseSignals(tcp, SWITCHBOARD_WORMHOLE_TCP_OWNER_FIN);
     tcpSynAck = switchboardTCPSynAckExpectedAck(tcp,
                                                 data_end,
                                                 (__u32)bpf_ntohs(ip6h->payload_len),
@@ -1151,7 +1166,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
                                                   configured,
                                                   container,
                                                   ip6h->nexthdr,
-                                                  closing || reset,
+                                                  signals,
                                                   tcpSynAck,
                                                   expectedAck,
                                                   binding);
@@ -1176,8 +1191,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
 
   __be16 sourcePort = 0;
   __be16 destPort = 0;
-  bool closing = false;
-  bool reset = false;
+  __u32 signals = 0;
   bool tcpSynAck = false;
   __be32 expectedAck = 0;
   if (iph->protocol == IPPROTO_TCP)
@@ -1189,8 +1203,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
     }
     sourcePort = tcp->source;
     destPort = tcp->dest;
-    closing = tcp->fin;
-    reset = tcp->rst;
+    signals = switchboardTCPCloseSignals(tcp, SWITCHBOARD_WORMHOLE_TCP_OWNER_FIN);
     __u32 totalBytes = (__u32)bpf_ntohs(iph->tot_len);
     tcpSynAck = totalBytes >= sizeof(struct iphdr) &&
                 switchboardTCPSynAckExpectedAck(tcp,
@@ -1268,7 +1281,7 @@ __attribute__((__always_inline__)) static inline int switchboardWormholeReplyDis
                                                   configured,
                                                   container,
                                                   iph->protocol,
-                                                  closing || reset,
+                                                  signals,
                                                   tcpSynAck,
                                                   expectedAck,
                                                   binding);
