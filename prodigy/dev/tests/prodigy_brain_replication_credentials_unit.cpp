@@ -1211,6 +1211,7 @@ public:
   Vector<Machine *> snapshotsToReturn;
   std::deque<Vector<Machine *>> snapshotBatchesToReturn;
   Vector<Machine *> inventorySnapshots;
+  String inventoryReadFailure;
   Vector<String> destroyedCloudIDs;
   ResumableAddMachinesBrain *observedBrain = nullptr;
   const Vector<ClusterMachine> *observedAsyncQueuedMachines = nullptr;
@@ -1360,6 +1361,7 @@ public:
     ++machineReads;
     (void)coro;
     (void)metro;
+    failure.assign(inventoryReadFailure);
     for (Machine *snapshot : inventorySnapshots)
     {
       if (snapshot != nullptr)
@@ -50232,6 +50234,66 @@ static void testGetMachinesPreservesTopologySchemaOverBootstrapSnapshot(TestSuit
   thisNeuron = previousNeuron;
 }
 
+// A master elected while the provider API is down must still load its config
+// and arm ignition: with one machine unreachable, the ignition deadline is
+// the only path that ever starts deployment recovery.
+static void testGetMachinesArmsIgnitionWhenProviderInventoryFails(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  ResumableAddMachinesBrain brain = {};
+  AutoProvisionBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  TestNeuron neuron = {};
+  neuron.uuid = 0x2002;
+  neuron.metro.assign("test-metro"_ctv);
+  BrainBase *previousBrain = thisBrain;
+  NeuronBase *previousNeuron = thisNeuron;
+  thisBrain = &brain;
+  thisNeuron = &neuron;
+
+  MachineConfig machineConfig = {};
+  machineConfig.slug = "dev-baremetal"_ctv;
+  machineConfig.kind = MachineConfig::MachineKind::vm;
+  machineConfig.nLogicalCores = 6;
+  machineConfig.nMemoryMB = 12'288;
+  machineConfig.nStorageMB = 65'536;
+  brain.brainConfig.configBySlug.insert_or_assign(machineConfig.slug, machineConfig);
+  ClusterMachine topologyMachine = {};
+  topologyMachine.uuid = neuron.uuid;
+  topologyMachine.source = ClusterMachineSource::adopted;
+  topologyMachine.backing = ClusterMachineBacking::owned;
+  topologyMachine.lifetime = MachineLifetime::reserved;
+  topologyMachine.kind = MachineConfig::MachineKind::vm;
+  topologyMachine.isBrain = true;
+  topologyMachine.hasCloud = true;
+  topologyMachine.cloud.schema = "dev-baremetal"_ctv;
+  topologyMachine.rackUUID = 4;
+  prodigyAppendUniqueClusterMachineAddress(topologyMachine.addresses.privateAddresses, "10.0.0.10"_ctv, 24, "10.0.0.1"_ctv);
+  brain.authoritativeTopology.machines.push_back(topologyMachine);
+  // A failed read may still have returned part of the fleet.
+  Machine partial = {};
+  partial.uuid = 0x2003;
+  partial.private4 = IPAddress("10.0.0.11", false).v4;
+  iaas.inventorySnapshots.push_back(&partial);
+  iaas.inventoryReadFailure.assign("provider unavailable"_ctv);
+
+  CoroutineStack coro;
+  brain.getMachines(&coro);
+  coro.co_consume();
+
+  Machine *machine = brain.findMachineByUUIDForTest(neuron.uuid);
+  suite.expect(machine != nullptr && brain.machines.size() == 1 && brain.neurons.contains(&machine->neuron),
+               "brain_get_machines_inventory_failure_keeps_only_topology_machines");
+  suite.expect(machine != nullptr && machine->totalLogicalCores == 6 && machine->totalMemoryMB == 12'288,
+               "brain_get_machines_inventory_failure_loads_machine_config");
+  suite.expect(brain.ignitionSwitch.dispatcher == &brain &&
+                   brain.ignitionSwitch.flags == uint64_t(BrainTimeoutFlags::ignition),
+               "brain_get_machines_inventory_failure_arms_ignition");
+
+  thisBrain = previousBrain;
+  thisNeuron = previousNeuron;
+}
+
 // A provider inventory names at most the machine type: GCP reports no slug,
 // the others report their type as the slug. Neither may replace the topology's
 // schema, or autoscaling waits forever for a machine it already has.
@@ -58322,6 +58384,7 @@ int main(void)
     TestSuite suite;
     testGetMachinesPreservesTopologySchemaOverBootstrapSnapshot(suite);
     testGetMachinesKeepsTopologySchemaOverProviderSnapshots(suite);
+    testGetMachinesArmsIgnitionWhenProviderInventoryFails(suite);
     testScopedEmptyInventoryPreservesUntaggedTopologyMachines(suite);
     testGetMachinesPreservesTopologyIPv6ControlAddressOverSparseSnapshot(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -59822,6 +59885,7 @@ int main(void)
   testMothershipHandlerReplaysReadyLocalHardwareProfile(suite);
   testGetMachinesPreservesTopologySchemaOverBootstrapSnapshot(suite);
   testGetMachinesKeepsTopologySchemaOverProviderSnapshots(suite);
+  testGetMachinesArmsIgnitionWhenProviderInventoryFails(suite);
   testScopedEmptyInventoryPreservesUntaggedTopologyMachines(suite);
   testGetMachinesPreservesTopologyIPv6ControlAddressOverSparseSnapshot(suite);
   testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(suite);

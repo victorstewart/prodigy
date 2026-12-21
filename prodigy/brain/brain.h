@@ -33864,11 +33864,16 @@ public:
       {
         prodigyDestroyMachineSnapshot(snapshot);
       }
+      inventorySnapshots.clear();
+      // A failed read says nothing about any machine. Keep the topology's
+      // machines and skip only the reconciliation: this master must still
+      // load its config and arm ignition, which nothing retries later.
       basics_log("machine inventory failed: %s\n", inventoryFailure.c_str());
-      co_return;
     }
-
-    observeRetiredMachineProviderInventory(inventorySnapshots);
+    else
+    {
+      observeRetiredMachineProviderInventory(inventorySnapshots);
+    }
 
     for (Machine *snapshot : inventorySnapshots)
     {
@@ -35391,8 +35396,6 @@ public:
 
     awaitSelfElectionMachineInventoryIfNeeded(coro, suspendIndex);
     persistedMachineInventoryEnumerated = true;
-    // Armed here, not in getMachines(), which returns early when the provider
-    // inventory fails: certificates must renew on this master regardless.
     armSpotDecommissionChecker();
 
     // Re-arm neuron control-plane sockets after machine inventory is known.
