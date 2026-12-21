@@ -143,7 +143,7 @@ write_stateful_topology_upgrade_plan()
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
-    "allowUpdateInPlace": true,
+    "allowUpdateInPlace": false,
     "neverShard": false,
     "allMasters": false
   },
