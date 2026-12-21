@@ -41296,28 +41296,88 @@ static void testBrainNeuronHandlerRestartingStatefulMasterKeepsClientServiceStic
   thisBrain = previousBrain;
 }
 
+// A journalling master whose decommissioning cloud machine holds its last
+// member. The Brain owns the machine and the rack, as in production.
+struct DecommissioningMachineFixture {
+  ScopedRing scopedRing = {};
+  ResumableAddMachinesBrain brain = {};
+  TrackingBrainIaaS iaas = {};
+  BrainBase *previousBrain = thisBrain;
+  Rack *rack = new Rack();
+  Machine *machine = new Machine();
+  const uint128_t machineUUID;
+  String cloudID;
+
+  DecommissioningMachineFixture(uint128_t uuid, const String& cloud, uint128_t rackUUID) : machineUUID(uuid)
+  {
+    cloudID.assign(cloud);
+    brain.iaas = &iaas;
+    brain.weAreMaster = true;
+    brain.nBrains = 1;
+    brain.holdRuntimePersistence = true;
+    thisBrain = &brain;
+
+    rack->uuid = rackUUID;
+    brain.racks.insert_or_assign(rack->uuid, rack);
+    machine->uuid = uuid;
+    machine->cloudID.assign(cloud);
+    machine->topologySource = uint8_t(ClusterMachineSource::created);
+    machine->state = MachineState::decommissioning;
+    machine->rack = rack;
+    machine->neuron.machine = machine;
+    rack->machines.insert(machine);
+    brain.machines.insert(machine);
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+    brain.neurons.insert(&machine->neuron);
+    ClusterMachine topologyMachine = {};
+    topologyMachine.uuid = uuid;
+    topologyMachine.source = ClusterMachineSource::created;
+    topologyMachine.backing = ClusterMachineBacking::cloud;
+    topologyMachine.hasCloud = true;
+    topologyMachine.cloud.cloudID.assign(cloud);
+    brain.authoritativeTopology.machines.push_back(std::move(topologyMachine));
+  }
+
+  ~DecommissioningMachineFixture()
+  {
+    thisBrain = previousBrain;
+  }
+
+  bool waitsForJournal(void) const
+  {
+    return iaas.destroyCalls == 0 && brain.machineRetirementPersistencePending && brain.pendingRuntimePersistence.size() == 1;
+  }
+
+  bool settled(void)
+  {
+    return brain.findMachineByUUIDForTest(machineUUID) == nullptr && brain.retiringMachinesByNeuron.empty() &&
+           brain.retiredMachineIdentities.empty();
+  }
+
+  // Delivers the journal and topology receipts, the Neuron's close, and then
+  // whatever receipts the retirement owner still asks for.
+  void settle(void)
+  {
+    brain.finishRuntimePersistence(true);
+    brain.finishRuntimePersistence(true);
+    if (brain.retiringMachinesByNeuron.contains(&machine->neuron))
+    {
+      brain.closeHandler(&machine->neuron);
+    }
+    for (uint32_t receipts = 0; receipts < 8 && !settled(); ++receipts)
+    {
+      if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+      else brain.finishRuntimePersistence(true);
+    }
+  }
+};
+
 static void testBrainNeuronHandlerHandlesNonRestartingContainerFailureAndDrainsMachine(TestSuite& suite)
 {
-  TestBrain brain = {};
-  TrackingBrainIaaS iaas = {};
-  brain.iaas = &iaas;
-  brain.weAreMaster = true;
-
-  BrainBase *previousBrain = thisBrain;
-  thisBrain = &brain;
-
-  Rack rack = {};
-  rack.uuid = 62'023;
-
-  Machine machine = {};
-  machine.uuid = uint128_t(0x5207);
-  machine.cloudID.assign("cloud-5207"_ctv);
-  machine.topologySource = uint8_t(ClusterMachineSource::created);
-  machine.state = MachineState::decommissioning;
-  machine.rack = &rack;
-  machine.neuron.machine = &machine;
-  brain.machines.insert(&machine);
-  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  DecommissioningMachineFixture fixture(uint128_t(0x5207), "cloud-5207"_ctv, uint128_t(62'023));
+  ResumableAddMachinesBrain& brain = fixture.brain;
+  TrackingBrainIaaS& iaas = fixture.iaas;
+  Machine& machine = *fixture.machine;
 
   ApplicationDeployment deployment = {};
   deployment.plan = makeDeploymentPlan(62'023, 1);
@@ -41333,7 +41393,7 @@ static void testBrainNeuronHandlerHandlesNonRestartingContainerFailureAndDrainsM
 
   deployment.containers.insert(container);
   deployment.countPerMachine[&machine] = 1;
-  deployment.countPerRack[&rack] = 1;
+  deployment.countPerRack[fixture.rack] = 1;
   deployment.nHealthyBase = 1;
   brain.containers.insert_or_assign(container->uuid, container);
   machine.upsertContainerIndexEntry(container->deploymentID, container);
@@ -41352,38 +41412,22 @@ static void testBrainNeuronHandlerHandlesNonRestartingContainerFailureAndDrainsM
   suite.expect(brain.containers.contains(uint128_t(0x5208)) == false, "brain_neuron_container_failed_nonrestart_removes_container_index");
   suite.expect(deployment.failureReports.size() == 1, "brain_neuron_container_failed_nonrestart_records_failure_report");
   suite.expect(machine.containersByDeploymentID.size() == 0, "brain_neuron_container_failed_nonrestart_clears_machine_bins");
+  suite.expect(fixture.waitsForJournal(), "brain_neuron_container_failed_nonrestart_waits_for_retirement_journal_receipt");
+  fixture.settle();
   suite.expect(iaas.destroyCalls == 1, "brain_neuron_container_failed_nonrestart_drains_machine");
-  suite.expect(iaas.lastDestroyedCloudID == machine.cloudID, "brain_neuron_container_failed_nonrestart_reports_destroy_cloud_id");
+  suite.expect(iaas.lastDestroyedCloudID == fixture.cloudID, "brain_neuron_container_failed_nonrestart_reports_destroy_cloud_id");
+  suite.expect(fixture.settled(), "brain_neuron_container_failed_nonrestart_settles_retirement");
 
   brain.deploymentsByApp.erase(deployment.plan.config.applicationID);
   brain.deployments.erase(deployment.plan.config.deploymentID());
-  brain.machinesByUUID.erase(machine.uuid);
-  brain.machines.erase(&machine);
-  thisBrain = previousBrain;
 }
 
 static void testBrainNeuronHandlerProcessesKillContainerAckAndDrainsMachine(TestSuite& suite)
 {
-  TestBrain brain = {};
-  TrackingBrainIaaS iaas = {};
-  brain.iaas = &iaas;
-  brain.weAreMaster = true;
-
-  BrainBase *previousBrain = thisBrain;
-  thisBrain = &brain;
-
-  Rack rack = {};
-  rack.uuid = 62'024;
-
-  Machine machine = {};
-  machine.uuid = uint128_t(0x5209);
-  machine.cloudID.assign("cloud-5209"_ctv);
-  machine.topologySource = uint8_t(ClusterMachineSource::created);
-  machine.state = MachineState::decommissioning;
-  machine.rack = &rack;
-  machine.neuron.machine = &machine;
-  brain.machines.insert(&machine);
-  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  DecommissioningMachineFixture fixture(uint128_t(0x5209), "cloud-5209"_ctv, uint128_t(62'024));
+  ResumableAddMachinesBrain& brain = fixture.brain;
+  TrackingBrainIaaS& iaas = fixture.iaas;
+  Machine& machine = *fixture.machine;
 
   ApplicationDeployment deployment = {};
   deployment.plan = makeDeploymentPlan(62'024, 1);
@@ -41401,13 +41445,13 @@ static void testBrainNeuronHandlerProcessesKillContainerAckAndDrainsMachine(Test
   brain.neuronHandler(&machine.neuron, message);
 
   suite.expect(brain.containers.contains(uint128_t(0x5210)) == false, "brain_neuron_kill_container_ack_removes_container_index");
+  suite.expect(fixture.waitsForJournal(), "brain_neuron_kill_container_ack_waits_for_retirement_journal_receipt");
+  fixture.settle();
   suite.expect(iaas.destroyCalls == 1, "brain_neuron_kill_container_ack_drains_decommissioning_machine");
-  suite.expect(iaas.lastDestroyedCloudID == machine.cloudID, "brain_neuron_kill_container_ack_reports_destroy_cloud_id");
+  suite.expect(iaas.lastDestroyedCloudID == fixture.cloudID, "brain_neuron_kill_container_ack_reports_destroy_cloud_id");
+  suite.expect(fixture.settled(), "brain_neuron_kill_container_ack_settles_retirement");
 
   brain.deployments.erase(deployment.plan.config.deploymentID());
-  brain.machinesByUUID.erase(machine.uuid);
-  brain.machines.erase(&machine);
-  thisBrain = previousBrain;
 }
 
 static void testBrainNeuronHandlerQueuesRequestedContainerBlob(TestSuite& suite)
