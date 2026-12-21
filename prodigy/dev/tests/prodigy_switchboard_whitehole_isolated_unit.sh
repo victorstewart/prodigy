@@ -114,6 +114,7 @@ ip link set pwhgso1 up
 # also turns off every segmentation offload, so host egress's GRE output is
 # segmented in software before pwhhst0 reads it. Neither pair carries anything
 # else: no link-local addresses, a no-DAD source and a permanent neighbour.
+unset PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_MISSING_ETHTOOL
 if command -v ethtool >/dev/null 2>&1
 then
    ip link add pwhrly0 type veth peer name pwhrly1
@@ -150,7 +151,8 @@ then
    ip -6 route add 2602:fac0:0:12ab:34cd::4/128 dev pwhhst1 mtu 1280
    ip -6 neigh replace 2602:fac0:0:12ab:34cd::4 lladdr "$(ip -br link show pwhhst0 | awk '{print $3}')" dev pwhhst1 nud permanent
 else
-   echo "SKIP: owner relay and host-stack GRO coverage needs ethtool"
+   # The unit names each case it then skips. It fails on missing links otherwise.
+   export PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_MISSING_ETHTOOL=1
 fi
 
 # Container egress segment-train coverage: an L3 netkit pair shaped like

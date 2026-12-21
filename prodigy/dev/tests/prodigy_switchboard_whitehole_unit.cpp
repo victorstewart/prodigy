@@ -78,7 +78,43 @@ public:
     expect(condition, name);
     return condition;
   }
+
+  // A named gap in the evidence, only for a prerequisite the guest lacks.
+  void skip(const char *name, const char *prerequisite)
+  {
+    std::fprintf(stderr, "SKIP: %s needs %s\n", name, prerequisite);
+  }
 };
+
+// Only a guest whose kernel publishes no BTF may skip what resolves kernel
+// types. With the file there, a program that does not load is a failure.
+static bool kernelBTFMissing(const char *path = "/sys/kernel/btf/vmlinux")
+{
+  return access(path, F_OK) != 0 && errno == ENOENT;
+}
+
+// The isolated wrapper makes the GRO links with ethtool, and says so when the
+// guest has none. Without that word, missing links are a failure.
+static bool wrapperLacksEthtool(void)
+{
+  const char *missing = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_MISSING_ETHTOOL");
+  return missing != nullptr && std::strcmp(missing, "1") == 0;
+}
+
+static void verifyPrerequisiteSkips(TestSuite& suite)
+{
+  suite.expect(!kernelBTFMissing("/dev/null"), "switchboard_whitehole_present_kernel_btf_never_skips");
+  suite.expect(!kernelBTFMissing("/dev/null/vmlinux"), "switchboard_whitehole_unreadable_kernel_btf_never_skips");
+  suite.expect(kernelBTFMissing("/dev/null.absent-kernel-btf"), "switchboard_whitehole_absent_kernel_btf_skips");
+  constexpr const char *variable = "PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_MISSING_ETHTOOL";
+  unsetenv(variable);
+  suite.expect(!wrapperLacksEthtool(), "switchboard_whitehole_unreported_ethtool_never_skips");
+  setenv(variable, "0", 1);
+  suite.expect(!wrapperLacksEthtool(), "switchboard_whitehole_present_ethtool_never_skips");
+  setenv(variable, "1", 1);
+  suite.expect(wrapperLacksEthtool(), "switchboard_whitehole_reported_missing_ethtool_skips");
+  unsetenv(variable);
+}
 
 static int switchboardWhiteholeLibbpfDiagnostics(enum libbpf_print_level level, const char *format, va_list args)
 {
@@ -6301,6 +6337,12 @@ static void exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(TestSuite& su
     suite.expect(condition, name);
   };
 
+  if (kernelBTFMissing())
+  {
+    suite.skip(label, "kernel BTF (/sys/kernel/btf/vmlinux)");
+    return;
+  }
+
   String fixturePath = {};
   fixturePath.assign(PRODIGY_TEST_BINARY_DIR);
   fixturePath.append("/test-fixtures/overlay_relay_reencap_fixture.ebpf.o"_ctv);
@@ -6930,8 +6972,18 @@ static void exerciseOwnerRelayGROSuperPacket(TestSuite& suite, bool tunnelled)
 
   const unsigned senderIfindex = if_nametoindex("pwhrly0");
   const unsigned ownerIfindex = if_nametoindex("pwhrly1");
+  if (senderIfindex == 0 && ownerIfindex == 0 && wrapperLacksEthtool())
+  {
+    suite.skip(label, "ethtool in the isolated wrapper");
+    return;
+  }
   if (!suite.require(senderIfindex != 0 && ownerIfindex != 0, "switchboard_owner_relay_gro_links_exist"))
   {
+    return;
+  }
+  if (kernelBTFMissing())
+  {
+    suite.skip(label, "kernel BTF (/sys/kernel/btf/vmlinux)");
     return;
   }
 
@@ -7176,8 +7228,18 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite, bool
 
   const unsigned captureIfindex = if_nametoindex("pwhhst0");
   const unsigned senderIfindex = if_nametoindex("pwhhst1");
+  if (captureIfindex == 0 && senderIfindex == 0 && wrapperLacksEthtool())
+  {
+    suite.skip(label, "ethtool in the isolated wrapper");
+    return;
+  }
   if (!suite.require(captureIfindex != 0 && senderIfindex != 0, "switchboard_host_stack_wormhole_links_exist"))
   {
+    return;
+  }
+  if (kernelBTFMissing())
+  {
+    suite.skip(label, "kernel BTF (/sys/kernel/btf/vmlinux)");
     return;
   }
 
@@ -8156,6 +8218,13 @@ int main(int argc, char **argv)
   {
     TestSuite suite = {};
     verifyHostAffinityContract(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
+  if (argc == 2 && std::strcmp(argv[1], "--prerequisite-skips-only") == 0)
+  {
+    TestSuite suite = {};
+    verifyPrerequisiteSkips(suite);
     return suite.failed == 0 ? 0 : 1;
   }
 

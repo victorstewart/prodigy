@@ -3001,6 +3001,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_switchboard_host_affinity_contract_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit --host-affinity-contract-only
    )
+   add_test(
+      NAME prodigy_switchboard_whitehole_prerequisite_skip_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit --prerequisite-skips-only
+   )
    # Reads the exact objects the bundle ships and the whitehole unit loads.
    add_test(
       NAME prodigy_switchboard_stack_unit
