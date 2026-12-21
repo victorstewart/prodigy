@@ -9245,14 +9245,22 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
 // group, counting every version's members, and the group never settles on
 // more than three members: the down member keeps its slot, the rollout waits
 // until it serves again, and a member that is gone is replaced first.
-enum class FailedMemberDownCase : uint8_t { recoversInPlace, goneInPlace, recoversConstructive, stalled };
+// A down member that makes no recovery progress for the stall bound is
+// replaced first, constructively, when its group keeps a serving majority
+// without it and another machine has room. Otherwise the plan stops.
+enum class FailedMemberDownCase : uint8_t {
+  recoversInPlace, goneInPlace, recoversConstructive, stalled,
+  replacedInPlaceOnly, replacedConstructive, replacementFails, noFreeMachine, noMajority
+};
 
 static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& suite, FailedMemberDownCase variant)
 {
-  const bool constructive = variant == FailedMemberDownCase::recoversConstructive;
+  const bool replaced = variant == FailedMemberDownCase::replacedInPlaceOnly || variant == FailedMemberDownCase::replacedConstructive;
+  const bool constructive = variant == FailedMemberDownCase::recoversConstructive || variant == FailedMemberDownCase::replacedConstructive;
   const bool gone = variant == FailedMemberDownCase::goneInPlace;
+  const bool spare = constructive || replaced || variant == FailedMemberDownCase::replacementFails || variant == FailedMemberDownCase::noMajority;
   ScopedFreshRing ring;
-  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, constructive ? 3u : 0u);
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, spare ? 3u : 0u);
   suite.expect(fixture.ready, "failed_member_down_fixture_ready");
   if (!fixture.ready) return;
   ApplicationDeployment *source = fixture.source;
@@ -9283,6 +9291,7 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
   corrected->plan = failed->plan;
   corrected->plan.config.versionID = 3;
   if (constructive) corrected->plan.stateful.allowUpdateInPlace = false;
+  if (variant == FailedMemberDownCase::replacedInPlaceOnly) corrected->plan.moveConstructively = false;
   fixture.brain.deployments.insert_or_assign(corrected->plan.config.deploymentID(), corrected);
   fixture.brain.deploymentsByApp.insert_or_assign(corrected->plan.config.applicationID, corrected);
   failed->previous = nullptr;
@@ -9325,6 +9334,52 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
     return;
   }
 
+  ContainerView *replacement = nullptr;
+  if (spare && variant != FailedMemberDownCase::recoversConstructive || variant == FailedMemberDownCase::noFreeMachine)
+  {
+    ContainerView *serving = *source->containers.begin();
+    if (variant == FailedMemberDownCase::noMajority) serving->runtimeReady = false;
+    const int64_t bound = prodigyRecoveryStallMs(corrected->plan.config);
+    ProdigyDeploymentTargetTestAccess::checkFailedMemberWait(*corrected, bound / 2);
+    suite.expect(corrected->containers.empty() && corrected->state != DeploymentState::failed,
+                 "stalled_failed_member_is_not_replaced_before_its_bound");
+    ProdigyDeploymentTargetTestAccess::checkFailedMemberWait(*corrected, bound);
+    if (variant == FailedMemberDownCase::noFreeMachine || variant == FailedMemberDownCase::noMajority)
+    {
+      suite.expect(corrected->state == DeploymentState::failed && source->state == DeploymentState::running &&
+                       corrected->containers.empty() && failed->containers.contains(updated) &&
+                       updated->state == ContainerState::crashedRestarting,
+                   "stalled_failed_member_is_kept_when_it_cannot_be_replaced_safely");
+      return;
+    }
+    for (ContainerView *member : corrected->containers)
+      if (member->state == ContainerState::scheduled) replacement = member;
+    bool predecessorsServe = source->containers.size() == 2;
+    for (ContainerView *member : source->containers)
+      predecessorsServe = predecessorsServe && member->state == ContainerState::healthy;
+    suite.expect(replacement != nullptr && corrected->containers.size() >= 1 && replacement->machine != updated->machine &&
+                     routineStatefulPendingInPlaceMember(corrected) == nullptr && predecessorsServe &&
+                     failed->containers.contains(updated) && updated->state != ContainerState::destroying,
+                 "stalled_failed_member_is_replaced_before_it_is_destroyed");
+    if (replacement == nullptr) return;
+    if (variant == FailedMemberDownCase::replacementFails)
+    {
+      corrected->containerFailed(replacement, 1, 6, "crashed"_ctv, false);
+      suite.expect(corrected->state == DeploymentState::failed && source->state == DeploymentState::running &&
+                       source->containers.size() == 2 && failed->containers.contains(updated) &&
+                       updated->state == ContainerState::crashedRestarting && updated->plannedWork == nullptr &&
+                       ProdigyDeploymentTargetTestAccess::desiredReplicas(*source, 0) == 2,
+                   "stalled_failed_member_is_kept_when_its_replacement_fails");
+      return;
+    }
+    corrected->containerIsHealthy(replacement);
+    suite.expect(replacement->runtimeReady || (failed->containers.contains(updated) && updated->state != ContainerState::destroying),
+                 "stalled_failed_member_stays_until_its_replacement_is_runtime_ready");
+    corrected->containerIsRuntimeReady(replacement);
+    suite.expect(updated->state == ContainerState::destroying,
+                 "stalled_failed_member_is_destroyed_behind_its_replacement");
+    corrected->containerDestroyed(updated);
+  }
   // Live and healthy members of group 0, of every version still present.
   auto counts = [&](uint32_t& live, uint32_t& healthy, const ContainerView *down = nullptr) {
     live = healthy = 0;
@@ -9344,7 +9399,10 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
     if (corrected->previous == failed || ProdigyDeploymentTargetTestAccess::failedRemnant(*corrected) == failed) from(failed);
   };
 
-  if (gone)
+  if (replaced)
+  {
+  }
+  else if (gone)
   {
     // The member fails for good: its slot is free, and the corrected plan
     // fills it before any predecessor member goes down.
@@ -9379,7 +9437,7 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
     // One member at most is down for its replacement, and at most one
     // seeding replacement stands beside the three.
     majority = majority && healthy >= 2;
-    bounded = bounded && live <= (constructive || gone ? 4u : 3u);
+    bounded = bounded && live <= (constructive || gone || replaced ? 4u : 3u);
     ContainerView *retiring = nullptr;
     auto findRetiring = [&](ApplicationDeployment *owner) {
       for (ContainerView *member : owner->containers)
@@ -16355,6 +16413,10 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, FailedMemberDownCase::goneInPlace);
   testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, FailedMemberDownCase::recoversConstructive);
   testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, FailedMemberDownCase::stalled);
+  for (FailedMemberDownCase variant : {FailedMemberDownCase::replacedInPlaceOnly, FailedMemberDownCase::replacedConstructive,
+                                       FailedMemberDownCase::replacementFails, FailedMemberDownCase::noFreeMachine,
+                                       FailedMemberDownCase::noMajority})
+    testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, variant);
   testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);
