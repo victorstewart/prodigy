@@ -407,6 +407,20 @@ inline bool Brain::elasticAddressProviderFenceNeeded(const ProdigyMasterAuthorit
   return false;
 }
 
+// A control that waits for a retry or a commit only holds the reply owed to
+// its Mothership stream, which closes with this term. The durable row carries
+// the work to the next master and is given a new control if this Brain leads
+// again. A control handed to the provider stays until its callback takes it.
+inline void Brain::discardWaitingElasticAddressControls(void)
+{
+  Vector<uint64_t> waiting;
+  for (const auto& [id, control] : pendingElasticAddressControlOperations)
+  {
+    if (!control.providerOperationEnqueued) waiting.push_back(id);
+  }
+  for (uint64_t id : waiting) pendingElasticAddressControlOperations.erase(id);
+}
+
 inline bool Brain::configurePendingElasticAddressReleaseFence(
     const ProdigyMasterAuthorityRuntimeState& state)
 {

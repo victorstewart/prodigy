@@ -21589,6 +21589,7 @@ public:
   void captureDurableElasticAddressOperations(void);
   bool elasticAddressProviderFenceNeeded(const ProdigyMasterAuthorityRuntimeState& state) const;
   bool configurePendingElasticAddressReleaseFence(const ProdigyMasterAuthorityRuntimeState& state);
+  void discardWaitingElasticAddressControls(void);
   bool quarantinePendingElasticAddressReleasePrefixes(const ProdigyMasterAuthorityRuntimeState& state);
   bool replicatedRuntimeStateCoversPendingElasticAddressOperations(const ProdigyMasterAuthorityRuntimeState& incoming) const;
   void noteMasterAuthorityTransitionSentToPeer(BrainView *peer,
@@ -34387,6 +34388,7 @@ public:
       prodigyCancelWormholeRuntimeAckDeadline(container);
     }
     masterAuthorityReplicationByPeer.clear();
+    discardWaitingElasticAddressControls();
     (void)configurePendingElasticAddressReleaseFence(masterAuthorityRuntimeState);
     noMasterYet = true;
     mothershipUnixAcceptArmed = false;

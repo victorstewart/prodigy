@@ -464,6 +464,62 @@ static void testAsyncElasticRoutablePersistenceGates(TestSuite& suite)
                  "elastic_release_stale_persistence_completion_has_no_provider_effect_or_reply");
     brain.activeMotherships.erase(&mothership);
   }
+
+  // A step-down closes the stream a waiting control replies on. The control
+  // must not outlive it: a successor can finish the durable row, and nothing
+  // would then ever remove the control, which reserves the name for good.
+  for (const bool successorFinishes : {true, false})
+  {
+    TestBrain brain;
+    Mothership mothership;
+    ElasticPrefixBrainIaaS iaas;
+    Machine machine;
+    const String name = "elastic-async-step-down"_ctv;
+    configureElasticPrefixTarget(brain, mothership, iaas, machine, 43, uint128_t(0x8e01),
+                                 "cloud-async-step-down"_ctv);
+    brain.holdRuntimePersistence = true;
+    String buffer;
+    registerRequest(brain, mothership, buffer, name);
+    brain.finishRuntimePersistence(true);
+    auto& assignments = brain.masterAuthorityRuntimeState.pendingElasticAddressAssignments;
+    suite.require(assignments.size() == 1 && brain.pendingElasticAddressControlOperations.size() == 1 &&
+                      !brain.pendingElasticAddressControlOperations.begin()->second.providerOperationEnqueued,
+                  "elastic_step_down_fixture_holds_a_waiting_control");
+    brain.activeMotherships.erase(&mothership);
+    machine.neuron.connected = false;
+    machine.neuron.fslot = -1;
+    brain.forfeitMasterStatus();
+    finishDurableCallbacks(brain);
+    suite.expect(brain.pendingElasticAddressControlOperations.empty() && assignments.size() == 1 &&
+                     iaas.assignCalls == 0,
+                 "elastic_step_down_drops_the_waiting_control_and_keeps_the_durable_row");
+
+    if (successorFinishes) assignments.clear();
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.masterAuthorityRuntimeStateDurable = false; // the new term writes its state again
+    machine.neuron.connected = true;
+    machine.neuron.fslot = 44;
+    (void)brain.activateMothershipConnection(&mothership);
+    mothership.wBuffer.clear();
+    if (successorFinishes)
+    {
+      suite.expect(brain.pendingElasticAddressLogicalOperationCount() == 0 &&
+                       !brain.routableSubnetOperationPending(name, 0),
+                   "elastic_step_down_leaves_no_reservation_after_a_successor_finishes");
+      registerRequest(brain, mothership, buffer, name);
+    }
+    else
+    {
+      brain.reconcilePendingElasticAddressAssignments();
+    }
+    finishDurableCallbacks(brain);
+    suite.expect(iaas.assignCalls == 1 && brain.brainConfig.distributableExternalSubnets.size() == 1 &&
+                     assignments.empty() && brain.pendingElasticAddressControlOperations.empty(),
+                 successorFinishes ? "elastic_step_down_name_registers_again"
+                                   : "elastic_step_down_durable_row_resumes_after_reelection");
+    brain.activeMotherships.erase(&mothership);
+  }
   thisNeuron = previousNeuron;
 }
 
