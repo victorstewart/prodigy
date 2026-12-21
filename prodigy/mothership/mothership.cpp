@@ -33556,7 +33556,6 @@ int main(int argc, char *argv[])
     message.append("\tremote and test clusters; read-only list of machine reservations with schema, region, recorded launch tokens and confirmed provider IDs\n");
     message.append("\t--provisioning reads live machine schema budgets, usage and pending retirements from Brain\n");
     message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt [cloudID...]\n");
-    message.append("unfreezeProvisioning [name|clusterUUID]\n");
     message.append("\tremote clusters only; settles one held purchase after you check the provider console. release forgets the reservation\n");
     message.append("\tand never deletes a machine; adopt records the listed provider IDs (all confirmed IDs included) and bootstraps them;\n");
     message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
@@ -33605,6 +33604,8 @@ int main(int argc, char *argv[])
     message.append("reserveApplicationID [target: local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\treserves and returns an applicationID for an application name\n");
     message.append("\treserves and returns a serviceID for a reserved application service name\n");
+    message.append("unfreezeProvisioning [name|clusterUUID]\n");
+    message.append("\tremote clusters only; reopens machine purchases that an interrupted removeCluster left frozen. Refused once the removal is committed\n");
     message.append("registerDelegatedPublicIPv6Origin [site cluster] [relay VM UUID canonical hex] [site-router link-local IPv6]\n");
     message.append("queryDelegatedPublicIPv6Origin [site cluster] | revokeDelegatedPublicIPv6Origin [site cluster]\n");
     message.append("registerPublicIPv6FleetPool [canonical public IPv6 /40] | queryPublicIPv6FleetPool [clusterName|clusterUUID]\n");
