@@ -1,3 +1,4 @@
+#include <sys/resource.h>
 #include <prodigy/ingress.validation.h>
 #include <prodigy/wire.h>
 #include <prodigy/version.h>
@@ -4708,6 +4709,25 @@ int main(int argc, char **argv)
       rejects([](Freeze& p) { p.unprovenPurchases = true; }, "freeze_wire_rejects_request_uncertainty");
       rejects([](Freeze& p) { p.frozenByRemovalID = 1; }, "freeze_wire_rejects_request_freeze_owner");
       rejects([](Freeze& p) { p.frozenAtMs = 1; }, "freeze_wire_rejects_request_freeze_time");
+      {
+        // A short request that names 2^17 machines must not allocate them.
+        Freeze one = request;
+        one.topology.machines.emplace_back();
+        String bare = {}, oversized = {}, frame = {};
+        BitseryEngine::serialize(bare, request);
+        BitseryEngine::serialize(oversized, one);
+        uint64_t count = 0;
+        while (count < bare.size() && bare[count] == oversized[count]) ++count;
+        oversized.resize(count);
+        for (const uint8_t byte : {0xC0, 0x02, 0x00, 0x00}) oversized.append(byte);
+        Message::construct(frame, topic, oversized);
+        auto *control = reinterpret_cast<Message *>(frame.data());
+        struct rusage before = {}, after = {};
+        ::getrusage(RUSAGE_SELF, &before);
+        const bool accepted = ProdigyIngressValidation::validateMothershipPayload(control->topic, control->args, control->terminal());
+        ::getrusage(RUSAGE_SELF, &after);
+        suite.expect(!accepted && after.ru_maxrss - before.ru_maxrss < 16 * 1024, "freeze_wire_rejects_report_without_allocating_it");
+      }
       Freeze reply = request;
       reply.success = true;
       reply.hasTopology = true;

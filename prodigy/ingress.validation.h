@@ -255,17 +255,34 @@ static bool extractResolveMachinePurchaseRequest(uint8_t *cursor, uint8_t *termi
          BitseryEngine::deserializeSafe(bytes, request) && prodigyResolveMachinePurchaseRequestValid(request);
 }
 
-// A request carries only its fixed header and an empty report: version,
-// cluster, removal, action, success, empty failure, no topology and three
-// empty lists. The bound leaves room for an empty topology's encoding.
-static constexpr uint32_t freezeProvisioningMaximumRequestBytes = 4096;
+// A request carries only its identity and an empty report. Read the identity
+// and compare the rest with the one valid encoding: decoding the report first
+// would let a few bytes name a container size that exhausts memory.
+struct FreezeProvisioningIdentity {
+  FreezeProvisioning& request;
+};
+
+template <typename S>
+static void serialize(S&& serializer, FreezeProvisioningIdentity& identity)
+{
+  serializer.value4b(identity.request.version);
+  serializer.value16b(identity.request.clusterUUID);
+  serializer.value16b(identity.request.removalID);
+  serializer.value1b(identity.request.action);
+}
 
 static bool extractFreezeProvisioningRequest(uint8_t *cursor, uint8_t *terminal, FreezeProvisioning& request)
 {
-  String bytes = {};
-  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
-         cursor == terminal && bytes.size() <= freezeProvisioningMaximumRequestBytes &&
-         BitseryEngine::deserializeSafe(bytes, request) && prodigyFreezeProvisioningRequestValid(request);
+  constexpr uint32_t identityBytes = 4 + 16 + 16 + 1;
+  String bytes = {}, canonical = {};
+  if (!cursor || !terminal || cursor > terminal || !extractVariableStringView(cursor, terminal, bytes) ||
+      cursor != terminal || bytes.size() <= identityBytes) return false;
+  request = {};
+  FreezeProvisioningIdentity identity {request};
+  if (!BitseryEngine::deserializeSafe(bytes.data(), bytes.data() + identityBytes, identity) ||
+      !prodigyFreezeProvisioningRequestValid(request)) return false;
+  BitseryEngine::serialize(canonical, request);
+  return bytes.equals(canonical);
 }
 
 static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
