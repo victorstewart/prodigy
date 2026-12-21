@@ -744,16 +744,38 @@ static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelectio
     machine.neuron.ioGeneration = 1;
     machine.pairingOverlayStreamGeneration = 1;
 
+    // An interrupted recovery holds a half from each of two machines.
+    Machine peer = {};
+    Machine *subscriberMachine = &machine;
+    if (recovering)
+    {
+      subscriberMachine = &peer;
+      peer.uuid = 0x62403;
+      peer.private4 = 0x0A000063;
+      peer.fragment = 0x1263;
+      peer.state = MachineState::healthy;
+      peer.runtimeReady = true;
+      peer.rack = &cluster.rack;
+      peer.neuron.machine = &peer;
+      peer.neuron.isFixedFile = true;
+      peer.neuron.fslot = 62;
+      peer.neuron.connected = true;
+      peer.neuron.ioGeneration = 1;
+      peer.pairingOverlayStreamGeneration = 1;
+      brain.machines.insert(&peer);
+      brain.machinesByUUID.insert_or_assign(peer.uuid, &peer);
+      brain.neurons.insert(&peer.neuron);
+    }
     ContainerView advertiser = {}, subscriber = {};
     cluster.seed(advertiser, 0x62471, 71);
-    cluster.seed(subscriber, 0x62472, 72);
+    cluster.seed(subscriber, 0x62472, 72, subscriberMachine);
     advertiser.subscriptions.clear();
     subscriber.advertisements.clear();
     for (ContainerView *member : {&advertiser, &subscriber})
     {
       cluster.deployment.containers.insert(member);
       brain.containers.insert_or_assign(member->uuid, member);
-      machine.upsertContainerIndexEntry(member->deploymentID, member);
+      member->machine->upsertContainerIndexEntry(member->deploymentID, member);
     }
     advertiser.remainingSubscriberCapacity = 4;
     mesh.logAdvertisement(&advertiser, meshPairingTestService, recovering);
@@ -775,7 +797,8 @@ static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelectio
     if (recovering)
     {
       brain.recoveringPersistedNeuronInventory = true;
-      cluster.upload(Vector<ContainerPlan> {offer, request});
+      cluster.upload(offer);
+      cluster.uploadFrom(peer, {request});
       if (cause == MeshReelection::recoveryAfterUnification)
       {
         // The recovery stays open after the mesh has been rebuilt.
@@ -792,7 +815,8 @@ static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelectio
     else
       suite.require(secret != 0 && brain.deploymentPlans.empty(), "mesh_reelection_fixture_serves_a_pairing");
 
-    // The forfeit closes the Neuron stream.
+    // The forfeit closes the Neuron streams. The second machine's close is
+    // still in flight at the election, so its earlier report is not yet gone.
     machine.neuron.fslot = -1;
     machine.neuron.connected = false;
     BrainView peers[2] = {};
@@ -810,7 +834,7 @@ static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelectio
         peers[index].fslot = 50 + index;
         brain.brains.insert(&peers[index]);
       }
-      for (BrainView& peer : peers) brain.brainMissing(&peer);
+      for (BrainView& brainPeer : peers) brain.brainMissing(&brainPeer);
     }
     else if (cause == MeshReelection::nonDurableSingleBrain)
     {
@@ -824,6 +848,8 @@ static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelectio
     suite.expect(mesh.bootingPairingCount() == 0 &&
                      advertiser.remainingSubscriberCapacity == (cause == MeshReelection::recoveryBeforeUnification ? 4 : 3),
                  "mesh_step_down_releases_only_collected_halves");
+
+    suite.require(Ring::socketIsClosing(&peer.neuron) == recovering, "mesh_reelection_fixture_leaves_a_close_in_flight");
 
     // The stream returns with the election, before any inventory.
     machine.neuron.isFixedFile = true;
@@ -856,17 +882,37 @@ static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelectio
                  recovering ? "mesh_reelection_restarts_the_interrupted_inventory_collection"
                             : "mesh_reelection_without_plans_needs_no_inventory_barrier");
     machine.neuron.wBuffer.clear();
-    cluster.upload(Vector<ContainerPlan> {offer, request});
+    peer.neuron.wBuffer.clear();
     if (recovering)
     {
+      // Nothing is unified until the second machine reports again: its half
+      // is gone, and the first half alone would be withdrawn.
+      cluster.upload(offer);
       durable();
+      suite.expect(!brain.finalizePersistedNeuronInventoryRecovery() && !brain.recoveredNeuronPairingsUnified &&
+                       mesh.bootingPairingCount() == 1 &&
+                       cluster.queuedWithdrawals(NeuronTopic::advertisementPairing, advertiser.uuid).empty(),
+                   std::string("mesh_reelection_waits_for_every_machine_again_") + std::to_string(int(cause)));
+      // Its close completes, and it reports on a new stream.
+      brain.closeHandler(&peer.neuron);
+      peer.neuron.isFixedFile = true;
+      peer.neuron.fslot = 63;
+      peer.neuron.connected = true;
+      peer.runtimeReady = true;
+      peer.pairingOverlayStreamGeneration = peer.neuron.ioGeneration;
+      cluster.uploadFrom(peer, {request});
+    }
+    else
+      cluster.upload(Vector<ContainerPlan> {offer, request});
+    if (recovering)
+    {
       (void)brain.finalizePersistedNeuronInventoryRecovery();
       suite.expect(brain.recoveredNeuronPairingsUnified, "mesh_reelection_unifies_the_fresh_inventories");
     }
     bool rekeyed = false;
     for (const auto& control : cluster.queuedPairings(NeuronTopic::advertisementPairing, advertiser.uuid))
       rekeyed |= !control.activate || control.secret != secret;
-    for (const auto& control : cluster.queuedPairings(NeuronTopic::subscriptionPairing, subscriber.uuid))
+    for (const auto& control : cluster.queuedPairings(NeuronTopic::subscriptionPairing, subscriber.uuid, subscriberMachine))
       rekeyed |= !control.activate || control.secret != secret;
     suite.expect(!rekeyed && mesh.pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == secret &&
                      advertiser.remainingSubscriberCapacity == 3 && mesh.bootingPairingCount() == 0 &&
@@ -874,12 +920,15 @@ static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelectio
                      cluster.deployment.containers.size() == 2,
                  std::string("mesh_reelected_master_keeps_live_pairings_") + std::to_string(int(cause)));
 
-    machine.neuron.fslot = -1;
-    machine.neuron.connected = false;
+    machine.neuron.fslot = peer.neuron.fslot = -1;
+    machine.neuron.connected = peer.neuron.connected = false;
     brain.forfeitMasterStatus();
-    for (BrainView& peer : peers) brain.brains.erase(&peer);
+    for (BrainView& brainPeer : peers) brain.brains.erase(&brainPeer);
     cluster.forget(&advertiser, false);
     cluster.forget(&subscriber, false);
+    brain.neurons.erase(&peer.neuron);
+    brain.machinesByUUID.erase(peer.uuid);
+    brain.machines.erase(&peer);
   }
   thisNeuron = savedNeuron;
   ::unlink(socketPath);
