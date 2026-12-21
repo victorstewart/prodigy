@@ -2369,6 +2369,9 @@ public:
   TimeoutPacket brainPeerHeartbeatTicker;
   TimeoutPacket spotDecomissionChecker;
   bool spotDecommissionCheckActive = false;
+  // True from queueing the timer until it fires. A Brain that forfeits leaves
+  // the queued timer alone; it stops when it fires and finds no mastership.
+  bool spotDecommissionCheckerArmed = false;
   CoroutineStack spotDecommissionCheckCoroutine;
   ProdigyBrainMachineLifecycleCoordinator machineLifecycle;
   ProdigyBrainElasticAddressCoordinator elasticAddressOperations;
@@ -33611,13 +33614,6 @@ public:
     RingDispatcher::installMultiplexee(&ignitionSwitch, this);
     Ring::queueTimeout(&ignitionSwitch);
 
-    // we could turn this on and off whether we have spot machines or not.... but just simpler to let it run always
-    spotDecomissionChecker.flags = uint64_t(BrainTimeoutFlags::spotDecomissionChecker);
-    spotDecomissionChecker.setTimeoutMs(prodigyBrainSpotDecommissionCheckIntervalMs); // every 90 seconds, gives us 30 seconds to get a new machine up if need be
-    spotDecomissionChecker.dispatcher = this;
-    RingDispatcher::installMultiplexee(&spotDecomissionChecker, this);
-    Ring::queueTimeout(&spotDecomissionChecker);
-
     reapRetiringMachines();
 
     // if the last master brain failed...
@@ -34920,6 +34916,9 @@ public:
 
     awaitSelfElectionMachineInventoryIfNeeded(coro, suspendIndex);
     persistedMachineInventoryEnumerated = true;
+    // Armed here, not in getMachines(), which returns early when the provider
+    // inventory fails: certificates must renew on this master regardless.
+    armSpotDecommissionChecker();
 
     // Re-arm neuron control-plane sockets after machine inventory is known.
     // This must run after getMachines() because followers may not have
@@ -37154,9 +37153,26 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
+  void armSpotDecommissionChecker(void)
+  {
+    if (spotDecommissionCheckerArmed)
+    {
+      return;
+    }
+    spotDecommissionCheckerArmed = true;
+    // we could turn this on and off whether we have spot machines or not.... but just simpler to let it run always
+    spotDecomissionChecker.flags = uint64_t(BrainTimeoutFlags::spotDecomissionChecker);
+    spotDecomissionChecker.setTimeoutMs(prodigyBrainSpotDecommissionCheckIntervalMs); // every 90 seconds, gives us 30 seconds to get a new machine up if need be
+    spotDecomissionChecker.dispatcher = this;
+    RingDispatcher::installMultiplexee(&spotDecomissionChecker, this);
+    Ring::queueTimeout(&spotDecomissionChecker);
+  }
+
+  // Provider and certificate lifecycle work belongs to the master alone. When
+  // this returns without re-arming, the next self-election arms it again.
   void checkForSpotTerminations(void)
   {
-    if (spotDecommissionCheckActive)
+    if (weAreMaster == false || spotDecommissionCheckActive)
     {
       co_return;
     }
@@ -37179,6 +37195,11 @@ public:
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);
+    }
+
+    if (weAreMaster == false)
+    {
+      co_return;
     }
 
     if (decommissionedIDs.size() > 0)
@@ -37219,8 +37240,7 @@ public:
     (void)advanceCertificateLifecycles(nowMs);
     (void)advanceApiCredentialExpiryNotices(nowMs);
     (void)pruneExpiredTaskExecutionRecords(nowMs);
-    spotDecomissionChecker.setTimeoutMs(prodigyBrainSpotDecommissionCheckIntervalMs);
-    Ring::queueTimeout(&spotDecomissionChecker);
+    armSpotDecommissionChecker();
   }
 
   // Initiate drain on a single machine by asking every deployment with
@@ -39158,6 +39178,11 @@ public:
         }
       case BrainTimeoutFlags::spotDecomissionChecker:
         {
+          spotDecommissionCheckerArmed = false;
+          if (weAreMaster == false)
+          {
+            break;
+          }
           reconcilePendingElasticAddressAssignments();
           reconcilePendingElasticAddressReleases();
           checkForSpotTerminations();
