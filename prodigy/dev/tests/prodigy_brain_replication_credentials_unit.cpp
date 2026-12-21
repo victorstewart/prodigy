@@ -54355,8 +54355,13 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       failedPeer.clearAuthorityElectionObservation();
       voter.requestAuthorityElectionFrontier(&failedPeer);
       String frame;
+      // Only record the reply: a Brain without a master would act on it and
+      // activate itself for real.
+      const bool noMasterYet = voter.noMasterYet;
+      voter.noMasterYet = false;
       voter.brainHandler(&failedPeer, buildBrainMessage(frame, BrainTopic::observeAuthorityElection,
           uint8_t(2), failedPeer.authorityElectionRequestNonce, held, String{}));
+      voter.noMasterYet = noMasterYet;
       suite.expect(failedPeer.authorityElectionAbstained && voter.nextMasterAuthorityTerm() == 4,
           "authority_election_successor_term_is_above_the_abstainers_in_memory_revision");
       suite.expect(voter.resolveAuthorityElectionFrontier(preferred, true) && preferred &&
