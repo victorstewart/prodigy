@@ -714,35 +714,22 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(con
 // moved) the row's recorded owner refuses the claim. A live owner keeps its
 // flow: this names that owner, so public ingress delivers to it instead of
 // dropping. The owner is live while its row is unexpired, public and current,
-// and the owner is still a target of the slot. Only the conflict path calls
-// this. IPv6 rows are keyed by each target's own address and never conflict.
-__attribute__((noinline)) static bool switchboardPublicWormholeFlowLiveOwnerIPv4(const struct packet_description *packet,
-                                                                                 __be16 targetPort,
-                                                                                 const struct container_id *selected,
-                                                                                 __u32 ownerSlot,
-                                                                                 struct container_id *owner)
+// and the owner is still a target of the slot. Only the conflict path and a
+// Packet Too Big call this. IPv6 rows are keyed by each target's own address
+// and never conflict. `reply` is the row's tuple: external address and target
+// port toward the client. `owner` may be `selected`.
+__attribute__((__always_inline__)) static inline bool switchboardPublicWormholeRowLiveOwnerIPv4(const struct flow_key *reply,
+                                                                                                 const struct container_id *selected,
+                                                                                                 __u32 ownerSlot,
+                                                                                                 struct container_id *owner)
 {
-  if (packet == NULL || selected == NULL || owner == NULL || selected->hasID == false || targetPort == 0 ||
-      ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT)
-  {
-    return false;
-  }
   const struct switchboard_wormhole_egress_binding *published =
-      switchboardIPv4PublishedBinding(packet->flow.dst, targetPort, packet->flow.proto);
+      switchboardIPv4PublishedBinding(reply->src, reply->port16[0], reply->proto);
   if (published == NULL || published->owner_generation == 0)
   {
     return false;
   }
-
-  struct flow_key translated = {};
-  translated.src = packet->flow.src;
-  translated.dst = packet->flow.dst;
-  translated.port16[0] = packet->flow.port16[0];
-  translated.port16[1] = targetPort;
-  translated.proto = packet->flow.proto;
-  struct flow_key reply = {};
-  reverse_flow_key(&translated, &reply);
-  struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(&reply, published->owner_generation);
+  struct switchboard_wormhole_flow_key ownerKey = switchboardWormholeFlowMapKey(reply, published->owner_generation);
   struct switchboard_wormhole_flow *state = bpf_map_lookup_elem(&wh_flows, &ownerKey);
   if (state == NULL)
   {
@@ -759,6 +746,28 @@ __attribute__((noinline)) static bool switchboardPublicWormholeFlowLiveOwnerIPv4
   owner->hasID = true;
   bpf_memcpy(owner->value, state->container, sizeof(owner->value));
   return true;
+}
+
+__attribute__((noinline)) static bool switchboardPublicWormholeFlowLiveOwnerIPv4(const struct packet_description *packet,
+                                                                                 __be16 targetPort,
+                                                                                 const struct container_id *selected,
+                                                                                 __u32 ownerSlot,
+                                                                                 struct container_id *owner)
+{
+  if (packet == NULL || selected == NULL || owner == NULL || selected->hasID == false || targetPort == 0 ||
+      ownerSlot == SWITCHBOARD_WORMHOLE_NO_OWNER_SLOT)
+  {
+    return false;
+  }
+  struct flow_key translated = {};
+  translated.src = packet->flow.src;
+  translated.dst = packet->flow.dst;
+  translated.port16[0] = packet->flow.port16[0];
+  translated.port16[1] = targetPort;
+  translated.proto = packet->flow.proto;
+  struct flow_key reply = {};
+  reverse_flow_key(&translated, &reply);
+  return switchboardPublicWormholeRowLiveOwnerIPv4(&reply, selected, ownerSlot, owner);
 }
 
 __attribute__((noinline)) static bool switchboardClassifyWormholeIngressIPv4(struct iphdr *iph,

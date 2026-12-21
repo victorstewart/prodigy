@@ -49,11 +49,17 @@ __attribute__((noinline)) static int switchboardPTBOwner(struct flow_key *sent, 
 }
 
 __attribute__((noinline)) static bool switchboardPTBTranslate(
-    struct flow_key *sent, bool ipv6, const struct container_id *target, __u32 slot)
+    struct flow_key *sent, bool ipv6, struct container_id *target, __u32 slot)
 {
   __u32 zero = 0;
   __be16 externalPort = sent->port16[0];
   if (!switchboardLookupWormholeTargetPort(slot, target, &sent->port16[0])) return false;
+  // The flow's packets stay with a live local owner after the ring moves, so
+  // its errors follow them (switchboardLearnAndRewriteLocalWormholeIPv4).
+  // The row check below refuses an owner that listens on another port.
+  if (!ipv6 && switchboardPublicWormholeRowLiveOwnerIPv4(sent, target, slot, target) &&
+      (!switchboardContainerIDTargetsLocalMachine(target, bpf_map_lookup_elem(&lc_subnet, &zero)) ||
+       !switchboardLookupWormholeTargetPort(slot, target, &sent->port16[0]))) return false;
   struct switchboard_wormhole_egress_key key = {.port = sent->port16[0], .proto = sent->proto, .ipv4 = !ipv6};
   bpf_memcpy(key.container, target->value, sizeof(key.container));
   struct switchboard_wormhole_egress_binding *binding = bpf_map_lookup_elem(&wh_egress, &key);

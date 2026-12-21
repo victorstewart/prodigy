@@ -1324,6 +1324,27 @@ static void exerciseQuotedPortalReply(TestSuite& suite, BPFProgram& edge, BPFPro
     suite.expect(checksumBytes(result, controlBytes) == 0xffff, "ptb_restores_ipv4_control_checksum");
 
   if (&edge != &owner) return;
+
+  if (!ipv6)
+  {
+    // The ring now names another live target. The flow stays with its owner,
+    // so its errors must too. A slot's generation in these fixtures is slot + 1.
+    const uint32_t slot = uint32_t(generation - 1);
+    uint8_t joined[5] = {};
+    std::memcpy(joined, container, sizeof(joined));
+    joined[4] ^= 0x11;
+    switchboard_wormhole_target_key joinedKey = {};
+    joinedKey.slot = slot;
+    std::memcpy(joinedKey.container, joined, sizeof(joined));
+    const __u16 joinedPort = targetPort;
+    suite.expect(installSingleContainerPortalRing(owner, slot, joined) &&
+                     updateProgramMapElement(owner, "wh_targets"_ctv, joinedKey, joinedPort) &&
+                     installWormholeExposure(owner, portal, false, joined, targetPort, generation) &&
+                     run(owner, packet, output) == TC_ACT_REDIRECT && output.size() == packet.size(),
+                 "ptb_follows_the_live_owner_after_the_ring_moves");
+    suite.expect(installSingleContainerPortalRing(owner, slot, container), "ptb_restores_the_fixture_ring");
+  }
+
   switchboard_whitehole_binding client = {};
   client.container.hasID = true;
   std::memcpy(client.container.value, container, 5);
