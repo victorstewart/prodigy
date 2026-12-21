@@ -2163,6 +2163,7 @@ class AsyncioNeuron:
       self.hub._frame_sink = self._queue_frame
       self._decoder = FrameDecoder()
       self._shutdown_requested = False
+      self._credential_refusal_logged = False
       self._auto_ack_credentials_refresh = False
 
    @classmethod
@@ -2311,7 +2312,13 @@ class AsyncioNeuron:
                elif command == "runtime_ready":
                   self.hub.signal_runtime_ready()
                elif isinstance(command, tuple):
-                  self.hub.report_credential_failing(*command)
+                  try:
+                     self.hub.report_credential_failing(*command)
+                  except ValueError as error:
+                     # A full list refuses one report; the connection goes on.
+                     if not self._credential_refusal_logged:
+                        self._credential_refusal_logged = True
+                        print(f"prodigy error: credential failure report refused: {error}", file=sys.stderr)
 
             if recv_task in done:
                finished = recv_task

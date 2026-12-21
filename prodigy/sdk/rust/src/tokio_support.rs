@@ -311,7 +311,11 @@ where
          }
          Command::CredentialFailing(kind, name, generation, reason) =>
          {
-            hub.queue_credential_failing(kind, &name, generation, &reason)?;
+            // A full list refuses one report; the connection goes on.
+            if let Err(error) = hub.queue_credential_failing(kind, &name, generation, &reason)
+            {
+               hub.log_refused_credential_failure(&error);
+            }
             Ok(None)
          }
          Command::Resize(answer, done) =>
@@ -714,6 +718,35 @@ mod tests
          peer.read_exact(&mut bytes).await.unwrap();
          assert_eq!(bytes, rejected);
       }).await.expect("late resize answer was not flushed");
+   }
+
+   // The reports go through the reactor, which must outlive a full list.
+   #[tokio::test(flavor = "current_thread")]
+   async fn full_credential_failure_list_does_not_stop_the_reactor()
+   {
+      use tokio::time::{timeout, Duration};
+
+      let hub = NeuronHub::new_without_transport(ContainerParameters::default(), DefaultDispatch).unwrap();
+      let (transport, mut peer) = tokio::io::duplex(1024);
+      let (reader, writer) = tokio::io::split(transport);
+      let reactor = TokioReactor::<()>::new();
+      let mut handle = TokioNeuron::attach_io(hub, reader, writer, None, reactor.sink());
+
+      timeout(Duration::from_secs(5), async {
+         for index in 0..crate::CREDENTIAL_FAILURE_MAX_REPORTS + 2
+         {
+            handle.report_credential_failing(CredentialKind::Api, &format!("token-{index}"), 1, "HTTP 401").await.unwrap();
+         }
+         handle.runtime_ready().await.unwrap();
+         let expected = [
+            build_message_frame(crate::ContainerTopic::Ping, &[]).unwrap(),
+            build_runtime_ready_frame().unwrap(),
+         ]
+         .concat();
+         let mut bytes = vec![0u8; expected.len()];
+         peer.read_exact(&mut bytes).await.unwrap();
+         assert_eq!(bytes, expected);
+      }).await.expect("the reactor stopped at the refused report");
    }
 
    #[tokio::test(flavor = "current_thread")]

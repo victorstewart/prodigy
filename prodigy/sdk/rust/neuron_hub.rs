@@ -1035,6 +1035,7 @@ struct CredentialFailures
    sent: usize,
    asked: bool,
    accepted: bool,
+   refusal_logged: bool,
 }
 
 struct CredentialFailure
@@ -2160,6 +2161,17 @@ impl<D: Dispatch> NeuronHub<D> {
          self.send_message_frame(&frame)?;
       }
       Ok(())
+   }
+
+   // A reactor cannot return the refusal to the reporter. Logged once per hub.
+   #[cfg(feature = "tokio")]
+   pub(crate) fn log_refused_credential_failure(&mut self, error: &io::Error)
+   {
+      if !self.credential_failures.refusal_logged
+      {
+         self.credential_failures.refusal_logged = true;
+         eprintln!("prodigy error: credential failure report refused: {error}");
+      }
    }
 
    /// `report_credential_failing`, queued instead of sent: for dispatch

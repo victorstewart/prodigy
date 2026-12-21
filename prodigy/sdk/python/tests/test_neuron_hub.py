@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import io
 import json
 import os
 from pathlib import Path
@@ -958,6 +960,28 @@ def _recv_frames_blocking(sock: socket.socket, count: int) -> list[prodigy.Messa
    return frames
 
 
+# The reports go through the reactor, which must outlive a full list.
+async def test_reactor_full_credential_failure_list(params: prodigy.ContainerParameters) -> None:
+   reactor = prodigy.AsyncioReactor()
+   neuron_a, neuron_b = socket.socketpair()
+   logged = io.StringIO()
+   try:
+      neuron_b.setblocking(False)
+      handle = reactor.attach_neuron(prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=neuron_a.detach()))
+      with contextlib.redirect_stderr(logged):
+         for index in range(prodigy.CREDENTIAL_FAILURE_MAX_REPORTS + 2):
+            await handle.report_credential_failing(prodigy.CredentialKind.API, f"token-{index}", 1, "HTTP 401")
+         await handle.runtime_ready()
+         frames = await _recv_frames(neuron_b, 2)
+      assert [frame.topic for frame in frames] == [prodigy.ContainerTopic.PING, prodigy.ContainerTopic.RUNTIME_READY]
+      assert logged.getvalue().count("credential failure report refused") == 1
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      event = await reactor.next()
+      assert event.neuron == prodigy.NeuronEvent.SHUTDOWN
+   finally:
+      neuron_b.close()
+
+
 def test_neuron_listener_discovery(params: prodigy.ContainerParameters) -> None:
    with tempfile.TemporaryDirectory() as directory:
       listener, _ = _neuron_listener(directory)
@@ -1591,6 +1615,7 @@ def main() -> None:
    asyncio.run(test_reactor_writes_survive_backpressure(params))
    asyncio.run(test_reactor_command_never_cancels_read(params))
    asyncio.run(test_reactor_runtime_ready(params))
+   asyncio.run(test_reactor_full_credential_failure_list(params))
    test_neuron_listener_discovery(params)
    test_blocking_reattach(params)
    test_credential_failing(params)
