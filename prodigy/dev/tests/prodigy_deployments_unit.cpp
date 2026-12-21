@@ -179,7 +179,7 @@ public:
   }
 };
 
-class TestBrain final : public BrainBase {
+class TestBrain : public BrainBase {
 public:
 
   uint32_t scaleRequests = 0, minimumMachines = 0;
@@ -15932,6 +15932,157 @@ static void testQueueChangesWhileSchedulerWaits(TestSuite& suite, QueueChange ch
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// A successor queues the retirement of its predecessor's members. One of
+// those members is lost with its machine before its retirement ran.
+static void testLostPredecessorLeavesTheSuccessorQueue(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, true, 3);
+  ApplicationDeployment *successor = fixture.successor;
+  fixture.source->operatorCancellationOwnsTransition = true;
+  successor->deploy();
+  ContainerView *lost = nullptr;
+  for (ContainerView *member : fixture.members)
+    if (member->plannedWork != nullptr && successor->toSchedule.contains(member->plannedWork)) lost = member;
+  suite.expect(fixture.ready && lost != nullptr, "lost_predecessor_has_a_queued_retirement");
+  if (lost == nullptr) return;
+  DeploymentWork *retirement = lost->plannedWork;
+  const uint128_t lostUUID = lost->uuid;
+  Machine *machine = lost->machine;
+
+  machine->state = MachineState::hardwareFailure;
+  fixture.source->drainMachine(machine, true);
+  suite.expect(fixture.brain.containers.contains(lostUUID) == false && successor->toSchedule.contains(retirement) == false,
+               "lost_predecessor_retirement_leaves_the_successor_queue");
+  bool linked = false;
+  for (DeploymentWork *work : successor->toSchedule)
+    linked = linked || work->getBase()->prev == retirement || work->getBase()->next == retirement;
+  suite.expect(linked == false, "lost_predecessor_retirement_leaves_no_link");
+}
+
+// A successor retires a predecessor member behind a connection drain, and the
+// member is lost meanwhile. The successor was waiting for exactly that, and
+// finishing its rollout deletes the predecessor deployment.
+static void testLostDrainingPredecessorReleasesItsSuccessor(TestSuite& suite, bool machineLost)
+{
+  class DrainingBrain final : public TestBrain {
+  public:
+    bool replacementTCPHasSuccessor(ContainerView *) override { return true; }
+  };
+  ScopedFreshRing ring;
+  DrainingBrain brain;
+  thisBrain = &brain;
+  Rack rack = {};
+  Machine machine = {};
+  ScopedSocketPair socket = {};
+  bool ready = socket.create(suite, "lost_draining_predecessor_socket") &&
+      seedSchedulableMachine(brain, rack, machine, uint128_t(0x31130001), 0x0a003113, "lost-draining"_ctv, socket);
+  ApplicationDeployment *previous = new ApplicationDeployment();
+  ApplicationDeployment *current = new ApplicationDeployment();
+  for (ApplicationDeployment *deployment : {previous, current})
+  {
+    seedCommonPlan(*deployment, false);
+    deployment->plan.config.type = ApplicationType::stateless;
+    deployment->plan.config.versionID = deployment == previous ? 1 : 2;
+    deployment->plan.stateless.nBase = 1;
+    deployment->nTargetBase = deployment->nDeployedBase = deployment->nHealthyBase = 1;
+    brain.deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment);
+  }
+  previous->state = DeploymentState::decommissioning;
+  current->state = DeploymentState::deploying;
+  previous->next = current;
+  current->previous = previous;
+  brain.deploymentsByApp.insert_or_assign(current->plan.config.applicationID, current);
+
+  ContainerView *member = new ContainerView();
+  const uint128_t memberUUID = uint128_t(0x31130002);
+  member->uuid = memberUUID;
+  member->deploymentID = previous->plan.config.deploymentID();
+  member->applicationID = previous->plan.config.applicationID;
+  member->machine = &machine;
+  member->lifetime = ApplicationLifetime::base;
+  member->state = ContainerState::healthy;
+  Wormhole endpoint = {};
+  endpoint.layer4 = IPPROTO_TCP;
+  endpoint.externalPort = 443;
+  member->wormholes.push_back(endpoint);
+  previous->containers.insert(member);
+  previous->countPerMachine[&machine] = previous->countPerRack[&rack] = 1;
+  prodigyDebitMachineScalarResources(&machine, previous->plan.config, 1);
+  machine.upsertContainerIndexEntry(member->deploymentID, member);
+  brain.containers.insert_or_assign(member->uuid, member);
+
+  current->toSchedule.push_back(current->planStatelessDestruction(member, "lost-draining"));
+  current->schedule(nullptr);
+  suite.expect(ready && member->state == ContainerState::aboutToDestroy && current->waitingOnContainers.contains(member) &&
+                   member->plannedWork == nullptr && current->state == DeploymentState::deploying,
+               "lost_draining_predecessor_is_awaited_by_its_successor");
+  if (machineLost)
+  {
+    machine.state = MachineState::hardwareFailure;
+    previous->drainMachine(&machine, true);
+  }
+  else
+  {
+    previous->containerFailed(member, 1, 0, "exited"_ctv, false);
+  }
+  suite.expect(brain.containers.contains(memberUUID) == false && current->waitingOnContainers.empty() &&
+                   current->state == DeploymentState::running && current->previous == nullptr,
+               "lost_draining_predecessor_completes_its_successors_rollout");
+  suite.expect(machine.nLogicalCores_available == 8 && machine.memoryMB_available == 8192,
+               "lost_draining_predecessor_returns_its_reservation_once");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A member exits just before its kill arrives: both reports reach the Brain.
+static void testExitCrossingAKill(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'114);
+  Machine *machine = h.addMachine(MachineLifetime::owned, 4);
+  ContainerView *retiring = h.seedHealthy(machine, ApplicationLifetime::base);
+  ContainerView *serving = h.seedHealthy(machine, ApplicationLifetime::base);
+  h.deployment.nTargetBase = 1;
+  h.deployment.toSchedule.push_back(h.deployment.planStatelessDestruction(retiring));
+  h.deployment.countPerMachine[machine] = h.deployment.countPerRack[machine->rack] = 1;
+  h.deployment.nDeployedBase = 1;
+  h.deployment.schedule(nullptr);
+  const int32_t cores = machine->nLogicalCores_available;
+  h.deployment.containerFailed(retiring, 1, 0, "exited"_ctv, false);
+  suite.expect(h.ready && machine->nLogicalCores_available == cores && h.deployment.countPerMachine[machine] == 1 &&
+                   h.draining() == retiring,
+               "exit_crossing_a_kill_is_not_counted_twice");
+  suite.expect(h.acknowledgeKills() == 1 && h.deployment.waitingOnContainers.empty() && h.live(ApplicationLifetime::base) == 1 &&
+                   serving->state == ContainerState::healthy,
+               "exit_crossing_a_kill_completes_on_its_acknowledgement");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// The old view of a planned same-machine replacement is lost first.
+static void testReplacementOutlivesItsPredecessor(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'115);
+  h.deployment.plan.isStateful = true;
+  Machine *machine = h.addMachine(MachineLifetime::owned, 4);
+  ContainerView *old = h.seedHealthy(machine, ApplicationLifetime::base);
+  old->isStateful = true;
+  h.deployment.containersByShardGroup.insert(0, old);
+  DeploymentWork *work = h.deployment.planStatefulReplaceOnMachine(old);
+  prodigyDebitMachineScalarResources(machine, h.deployment.plan.config, 1);
+  h.deployment.toSchedule.push_back(work);
+  ContainerView *replacement = work->getBase()->container;
+  h.deployment.destructContainer(old);
+  h.deployment.containerDestroyed(old);
+  StatefulWork *stateful = std::get_if<StatefulWork>(work);
+  suite.expect(h.ready && replacement->plannedWork == work && h.deployment.toSchedule.contains(work) && stateful != nullptr &&
+                   stateful->lifecycle == LifecycleOp::construct && stateful->data == DataStrategy::seeding &&
+                   stateful->oldContainer == nullptr && stateful->container == replacement,
+               "replacement_outlives_its_predecessor_as_a_seeded_construction");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 // The newest shard group loses a member's health during its grace period.
 // The cull waits, and growth with it; the group can become whole again
@@ -16064,6 +16215,15 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "queue_change_grows_the_queue", [](TestSuite& local) {
     testQueueChangesWhileSchedulerWaits(local, QueueChange::reallocated);
   });
+  expectChildScenario(suite, "lost_predecessor_leaves_the_successor_queue", testLostPredecessorLeavesTheSuccessorQueue);
+  expectChildScenario(suite, "lost_draining_predecessor_machine_releases_its_successor", [](TestSuite& local) {
+    testLostDrainingPredecessorReleasesItsSuccessor(local, true);
+  });
+  expectChildScenario(suite, "lost_draining_predecessor_process_releases_its_successor", [](TestSuite& local) {
+    testLostDrainingPredecessorReleasesItsSuccessor(local, false);
+  });
+  expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
+  expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
 }
 
 // DeploymentApiCredentialPolicy as Brains before previous-generation support

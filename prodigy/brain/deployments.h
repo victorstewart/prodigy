@@ -1351,6 +1351,7 @@ public:
   Machine *machine;
   ContainerView *oldContainer = 0; // destruct or update in place
   ContainerView *container = nullptr; // construct or update in place
+  ApplicationDeployment *owner = nullptr; // the deployment whose queue holds this work
   DeploymentWork *prev = nullptr;
   DeploymentWork *next = nullptr;
 
@@ -1719,6 +1720,14 @@ private:
   // cannot return the same record twice and later alias independent queued
   // construct/destruct operations.
   static inline Pool<DeploymentWork, true, true> workPool {1};
+
+  template <typename Work, typename... Args>
+  DeploymentWork *takeDeploymentWork(Args&&...args)
+  {
+    DeploymentWork *work = workPool.get();
+    work->emplace<Work>(std::forward<Args>(args)...).owner = this;
+    return work;
+  }
 
   static void relinquishDeploymentWork(DeploymentWork *work)
   {
@@ -3732,10 +3741,12 @@ private:
 
                   if (containersAreDead)
                   {
-                    // sever the destruction and reissue a creation
+                    // sever the destruction and reissue a creation. The
+                    // predecessor's own deployment has yet to drain it.
 
                     work->lifecycle = LifecycleOp::construct;
-                    work->oldContainer = nullptr; // the oldContainer was marked aboutToDestroy so it was already destroyed
+                    if (work->oldContainer->plannedWork == container->plannedWork) work->oldContainer->plannedWork = nullptr;
+                    work->oldContainer = nullptr;
 
                     toSchedule.push_back(container->plannedWork);
                   }
@@ -4084,7 +4095,6 @@ private:
         basics_log("spinStateful replacement pending deploymentID=%llu uuid=%llu shardGroup=%u: no schedulable machine and its host cannot return\n",
                    (unsigned long long)plan.config.deploymentID(), (unsigned long long)container->uuid, unsigned(container->shardGroup));
         pendingReplacementGroups.push_back(container->shardGroup);
-        container->plannedWork = nullptr;
         destructContainer(container);
         containerDestroyed(container);
       }
@@ -11283,6 +11293,11 @@ public:
   void cancelDeploymentWork(DeploymentWork *meta)
   {
     WorkBase *work = meta->getBase();
+    if (work->owner != nullptr && work->owner != this)
+    {
+      work->owner->cancelDeploymentWork(meta);
+      return;
+    }
 
     if (StatefulWork *inPlace = std::get_if<StatefulWork>(meta);
         inPlace && inPlace->lifecycle == LifecycleOp::updateInPlace && inPlace->inPlaceReservationHeld)
@@ -11326,8 +11341,7 @@ public:
   {
     ContainerView *container = constructOnMachine(machine, lifetime, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
 
-    DeploymentWork *work = workPool.get();
-    work->emplace<StatelessWork>(LifecycleOp::construct, machine, container);
+    DeploymentWork *work = takeDeploymentWork<StatelessWork>(LifecycleOp::construct, machine, container);
 
     container->plannedWork = work;
 
@@ -11353,8 +11367,7 @@ public:
       configureStatefulWorkerTopologyUpgradeTarget(container);
     }
 
-    DeploymentWork *work = workPool.get();
-    work->emplace<StatefulWork>(LifecycleOp::construct, machine, container, dataStrategy);
+    DeploymentWork *work = takeDeploymentWork<StatefulWork>(LifecycleOp::construct, machine, container, dataStrategy);
 
     container->plannedWork = work;
 
@@ -11413,8 +11426,7 @@ public:
   // planned view on the same machine inherits the predecessor's storage.
   DeploymentWork *planStatefulReplaceOnMachine(ContainerView *oldContainer, ContainerView *container)
   {
-    DeploymentWork *work = workPool.get();
-    work->emplace<StatefulWork>(LifecycleOp::replaceOnMachine, container, oldContainer);
+    DeploymentWork *work = takeDeploymentWork<StatefulWork>(LifecycleOp::replaceOnMachine, container, oldContainer);
 
     container->plannedWork = work;
 
@@ -11438,8 +11450,7 @@ public:
   // the binary inside the same container.
   DeploymentWork *planStatefulUpdateInPlace(ContainerView *member, bool reservationHeld = false)
   {
-    DeploymentWork *work = workPool.get();
-    work->emplace<StatefulWork>(LifecycleOp::updateInPlace, member, member);
+    DeploymentWork *work = takeDeploymentWork<StatefulWork>(LifecycleOp::updateInPlace, member, member);
     std::get<StatefulWork>(*work).inPlaceReservationHeld = reservationHeld;
 
     // plannedWork reserves the member. Its actual health stays visible until
@@ -11462,8 +11473,7 @@ public:
 
     container->state = ContainerState::aboutToDestroy;
 
-    DeploymentWork *work = workPool.get();
-    work->emplace<StatelessWork>(LifecycleOp::destruct, container);
+    DeploymentWork *work = takeDeploymentWork<StatelessWork>(LifecycleOp::destruct, container);
 
     container->plannedWork = work;
 
@@ -11477,8 +11487,7 @@ public:
     if (!keepServing || container->state != ContainerState::healthy)
       container->state = ContainerState::aboutToDestroy;
 
-    DeploymentWork *work = workPool.get();
-    work->emplace<StatefulWork>(LifecycleOp::destruct, container);
+    DeploymentWork *work = takeDeploymentWork<StatefulWork>(LifecycleOp::destruct, container);
 
     container->plannedWork = work;
 
@@ -11492,8 +11501,7 @@ public:
 
   void scheduleCompactionWait(CompactionTicket *ticket)
   {
-    DeploymentWork *workAnon = workPool.get();
-    workAnon->emplace<StatelessWork>(ticket);
+    DeploymentWork *workAnon = takeDeploymentWork<StatelessWork>(ticket);
     toSchedule.push_back(workAnon);
 
     waitingOnCompactions = true;
@@ -12568,7 +12576,7 @@ public:
   {
     if (!container || !container->plannedWork) return;
     auto *meta = container->plannedWork; auto *work = meta->getBase();
-    const bool current = meta == currentlyExecutingWork;
+    const bool current = meta == (work->owner ? work->owner : this)->currentlyExecutingWork;
     cancelDeploymentWork(meta);
     // schedule() is executing this item and releases it afterwards. Detach
     // only the cancelled view, so that executeWork cannot dereference it.
@@ -12826,6 +12834,11 @@ public:
   // null: any callback may cancel, move or re-plan every queued item, and
   // schedule() resumes from whatever is then at the front. Nothing keeps a
   // queue iterator, or a pointer or link to an item that has left the queue.
+  //
+  // The queue belongs to the deployment that planned the work (its owner),
+  // not to the container's: a successor queues the retirement or update of
+  // its predecessor's members, and their plannedWork points into its queue.
+  // cancelDeploymentWork goes to the owner from any deployment.
   Vector<DeploymentWork *> toSchedule;
   DeploymentWork *currentlyExecutingWork = nullptr;
 
@@ -13624,6 +13637,16 @@ public:
       drainedContainers.push_back(container);
     }
 
+    // A successor may be waiting for a lost member it was retiring. Telling it
+    // can complete its rollout, which deletes this deployment, so that is the
+    // last thing this drain does.
+    Vector<ContainerView *> awaitedBySuccessor;
+    auto destroyLost = [&](ContainerView *container) -> void {
+      if (container->state != ContainerState::destroying) destructContainer(container);
+      if (destructionWaiter(container, this) != this) awaitedBySuccessor.push_back(container);
+      else containerDestroyed(container); // container object is destroyed here
+    };
+
     // No iterator or reference into containersByDeploymentID survives into
     // lifecycle work below; callbacks may now safely change sibling indexes.
     for (ContainerView *container : drainedContainers)
@@ -13703,8 +13726,7 @@ public:
                   }
                 }
 
-                destructContainer(container);
-                containerDestroyed(container); // container object is destroyed here
+                destroyLost(container);
               }
               else
               {
@@ -13763,7 +13785,7 @@ public:
 
                           // if the linked deletion is not on this machine, then we need to remove it from its deployment queue
                           // then we'll reschedule it once we reschedule the construction onto a new machine
-                          toSchedule.erase(linkedMeta);
+                          linkedWork->owner->toSchedule.erase(linkedMeta);
                         }
                         else // failed + linked deletion is on this machine
                         {
@@ -13796,7 +13818,7 @@ public:
                     break; // others impossible
                 }
 
-                toSchedule.erase(container->plannedWork);
+                work->owner->toSchedule.erase(container->plannedWork);
 
                 // re-planning to another machine so return the resources
                 prodigyCreditMachineScalarResources(machine, plan.config, 1);
@@ -13845,8 +13867,7 @@ public:
 
             if (failed)
             {
-              destructContainer(container);
-              containerDestroyed(container); // container object is destroyed here
+              destroyLost(container);
             }
             // else let this play out as is
 
@@ -13856,7 +13877,7 @@ public:
           {
             if (failed)
             {
-              containerDestroyed(container); // container object is destroyed here
+              destroyLost(container);
             }
 
             break;
@@ -13897,6 +13918,11 @@ public:
     if (containersToRedeploy.size() > 0)
     {
       respinContainers(std::move(containersToRedeploy), failed);
+    }
+
+    for (ContainerView *container : awaitedBySuccessor)
+    {
+      if (ApplicationDeployment *waiter = destructionWaiter(container, nullptr); waiter != nullptr) waiter->containerDestroyed(container);
     }
   }
 
@@ -14375,6 +14401,35 @@ public:
     return this;
   }
 
+  // The container leaves for good, so work planned on it cannot run. A
+  // replacement on its machine still has its own view to launch: without a
+  // predecessor it is an ordinary seeded construction there.
+  void abandonPlannedWork(ContainerView *container)
+  {
+    DeploymentWork *meta = container->plannedWork;
+    ApplicationDeployment *owner = meta->getBase()->owner ? meta->getBase()->owner : this;
+    if (StatefulWork *work = std::get_if<StatefulWork>(meta);
+        work != nullptr && work->lifecycle == LifecycleOp::replaceOnMachine && work->oldContainer == container &&
+        work->container != nullptr && meta != owner->currentlyExecutingWork)
+    {
+      work->lifecycle = LifecycleOp::construct;
+      work->data = DataStrategy::seeding;
+      work->oldContainer = nullptr;
+      container->plannedWork = nullptr;
+      return;
+    }
+    cancelDeploymentWork(meta);
+  }
+
+  // The deployment that waits for this container's destruction: a successor
+  // retires its predecessor's members.
+  static ApplicationDeployment *destructionWaiter(const ContainerView *container, ApplicationDeployment *fallback)
+  {
+    if (thisBrain == nullptr || container->destructionWaiterDeploymentID == 0) return fallback;
+    auto waiter = thisBrain->deployments.find(container->destructionWaiterDeploymentID);
+    return waiter == thisBrain->deployments.end() || waiter->second == nullptr ? fallback : waiter->second;
+  }
+
   void destructContainer(ContainerView *container, bool cancelWork = true, bool deferWaitersUntilDestroyed = false)
   {
     // A planner-only view never joined the mesh, so it retires no identity.
@@ -14385,7 +14440,7 @@ public:
 
     if (cancelWork && container->plannedWork)
     {
-      cancelDeploymentWork(container->plannedWork);
+      abandonPlannedWork(container);
     }
 
     if (container->state == ContainerState::aboutToDestroy)
@@ -14798,6 +14853,9 @@ public:
                  (unsigned long long)(container ? container->deploymentID : 0));
       return;
     }
+    // The process exited as its kill was on the way. Its reservation is
+    // already returned, and the kill's acknowledgement completes it.
+    if (container->state == ContainerState::destroying) return;
     PRODIGY_DEBUG_LOG(
                  "deployment containerFailed debug deploymentID=%llu appID=%u uuid=%llu containerDeploymentID=%llu state=%u lifetime=%u signal=%d restarted=%d containersBefore=%llu waitingBefore=%llu reportBytes=%u\n",
                  (unsigned long long)plan.config.deploymentID(),
@@ -15097,6 +15155,13 @@ public:
       // let it play "destroying" so that the states line up
       // non restartable container could've had services exposed
       destructContainer(container);
+      if (ApplicationDeployment *waiter = destructionWaiter(container, this); waiter != this)
+      {
+        // A retiring predecessor member has nothing left to decide here, and
+        // its successor may delete this deployment.
+        waiter->containerDestroyed(container);
+        return;
+      }
       containerDestroyed(container, failedBeforeDeployHealthy);
 
       // Fixed (neverShard) all-master graphs keep a constant replica count. If a
