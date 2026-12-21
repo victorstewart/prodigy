@@ -1420,14 +1420,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     if (createdCloudMachines.empty()) return true;
     return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, {}, summary.destroyedCreatedCloudMachines, failure);
   }
-  if (createdCloudMachines.empty() && adoptedMachines.empty() == false)
-  {
-    // A cluster of adopted Vultr VMs, their tags cleared above, keeps
-    // removal on the exact-machine path.
-    return true;
-  }
 
-  // A fully Mothership-created cluster can own provider machines and scoped
+  // A cluster whose adopted machines, if any, had their tags cleared above
+  // can still own provider machines and scoped
   // resources that outlive every recorded machine (a machine Brain bought
   // after the last snapshot, or a Vultr VPC created before a partial
   // provisioning failure).  Invoke its cluster cleanup owner, which sweeps

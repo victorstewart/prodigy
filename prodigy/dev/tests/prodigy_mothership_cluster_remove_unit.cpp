@@ -1585,14 +1585,19 @@ int main(void)
     bool ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
     suite.expect(ok, "remove_adopted_only_vultr_cluster_ok");
     suite.expect(hooks.stopAdoptedCalls == 1, "remove_adopted_only_vultr_cluster_wipes_adopted_machine");
-    suite.expect(hooks.destroyCreatedCalls == 0,
-                 "remove_adopted_only_vultr_cluster_never_runs_tagged_machine_sweep");
+    // Its Brain may have bought a machine no topology names yet. The tags are
+    // cleared, so the sweep can only find such machines, and the released VM
+    // stays excluded in case a stale listing still shows its tag.
+    suite.expect(hooks.destroyCreatedCalls == 2 && hooks.destroyedCreatedCloudIDs.empty() && summary.convergedBySweep &&
+                     equalStrings(hooks.sweepExclusionsByCall[0], {"10.0.1.20"}) &&
+                     equalStrings(hooks.sweepExclusionsByCall[1], {"10.0.1.20"}),
+                 "remove_adopted_only_vultr_cluster_sweeps_unrecorded_purchases_but_not_the_released_vm");
     suite.expect(summary.clearedAdoptedProviderTags == 1,
                  "remove_adopted_only_vultr_cluster_records_exact_provider_tag_cleanup");
     suite.expect(hooks.clearAdoptedProviderTagsCalls == 1 &&
                      equalStrings(hooks.clearedAdoptedProviderCloudIDs, {"10.0.1.20"}),
                  "remove_adopted_only_vultr_cluster_clears_only_registered_vm_tag");
-    suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "clear-provider-tags"}),
+    suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "clear-provider-tags", "destroy", "destroy"}),
                  "remove_adopted_only_vultr_cluster_cleanup_order");
   }
 
