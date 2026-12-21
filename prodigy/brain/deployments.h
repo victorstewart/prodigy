@@ -3639,6 +3639,27 @@ private:
   }
 
 
+  // Returns placements this deployment reserved on machine but never made:
+  // the scalar debit, their spread counts and, for a claimed machine, the
+  // GPUs its ticket still holds. Ready capacity takes its GPUs only when a
+  // placement is planned.
+  void releaseUnusedPlacements(Machine *machine, MachineTicket *ticket, const ApplicationConfig& config, uint32_t count)
+  {
+    if (machine == nullptr || count == 0) return;
+    prodigyCreditMachineScalarResources(machine, config, count);
+    for (uint32_t index = 0; ticket != nullptr && index < count; ++index)
+    {
+      Vector<uint32_t> unusedGPUMemoryMBs = {};
+      Vector<AssignedGPUDevice> unusedGPUDevices = {};
+      if (prodigyTakeAssignedGPUsForScheduling(machine, ticket, nullptr, config, unusedGPUMemoryMBs, unusedGPUDevices))
+        prodigyReleaseWholeGPUSlots(machine, unusedGPUMemoryMBs, &unusedGPUDevices);
+    }
+    uint32_t& machineCount = countPerMachine[machine];
+    machineCount -= std::min(machineCount, count);
+    uint32_t& rackCount = countPerRack[machine->rack];
+    rackCount -= std::min(rackCount, count);
+  }
+
   void chargeStatefulPlacement(Machine *machine, const ApplicationConfig& config, uint32_t shardGroup)
   {
     ++nDeployedBase;
@@ -3973,10 +3994,10 @@ private:
         {
           uint32_t shardGroup = ticket->shardGroups[index];
           uint32_t topologyEpoch = placementTopologyEpochForIndex(ticket, index);
-          nDeployedBase += 1;
 
           if (spinContainerForGroups.size() > 0)
           {
+            nDeployedBase += 1;
             ApplicationConfig schedulingConfig = statefulPlacementConfig(topologyEpoch);
             Vector<uint32_t> assignedGPUMemoryMBs = {};
             Vector<AssignedGPUDevice> assignedGPUDevices = {};
@@ -3986,6 +4007,7 @@ private:
           }
           else // containersToRedeploy
           {
+            bool placed = false;
             for (auto it = containersToRedeploy.begin(); it != containersToRedeploy.end();)
             {
               ContainerView *container = *it;
@@ -3997,10 +4019,23 @@ private:
 
               if (container->shardGroup == shardGroup && (topologyEpoch == 0 || container->explicitStatefulTopology.topologyEpoch == topologyEpoch))
               {
+                nDeployedBase += 1;
                 rescheduleContainerOntoMachine(machine, container, ticket);
                 it = containersToRedeploy.erase(it);
+                placed = true;
                 break;
               }
+              // The ticket's claims arrive in any order; this one may be for
+              // a later member.
+              ++it;
+            }
+            if (placed == false)
+            {
+              // The member this slot was claimed for is gone.
+              releaseUnusedPlacements(machine, ticket, statefulPlacementConfig(topologyEpoch), 1);
+              racksByShardGroup[shardGroup].erase(machine->rack);
+              if (replicaCountForShardGroupOnRack(shardGroup, machine->rack) > 0)
+                racksByShardGroup[shardGroup].insert(machine->rack);
             }
           }
         }

@@ -15756,6 +15756,106 @@ static void testCanaryRollbackRearmsPredecessorAutoscale(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+// Runs a scenario that can hang or corrupt the scheduler in its own process.
+template <typename Scenario>
+static void expectChildScenario(TestSuite& suite, const char *name, Scenario&& scenario)
+{
+  std::fflush(stdout);
+  std::fflush(stderr);
+  const pid_t child = fork();
+  suite.expect(child >= 0, "child_scenario_forked");
+  if (child == 0)
+  {
+    alarm(60);
+    TestSuite local = {};
+    scenario(local);
+    std::fflush(stdout);
+    _exit(local.failed == 0 ? 0 : 1);
+  }
+  if (child < 0) return;
+  int status = 0;
+  const bool reaped = waitpid(child, &status, 0) == child;
+  if (reaped && WIFSIGNALED(status)) dprintf(STDERR_FILENO, "%s: child died on signal %d\n", name, WTERMSIG(status));
+  suite.expect(reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0, name);
+}
+
+// Two members of different shard groups die with one machine and each claims
+// its own new machine. The second member's machine arrives first.
+static void testClaimedMachinesArriveInAnyOrder(TestSuite& suite, bool firstMemberGone)
+{
+  StatelessAutoscaleHarness h(suite, 31'101);
+  ApplicationDeployment deployment;
+  seedCommonPlan(deployment, true);
+  deployment.plan.config.applicationID = 31'102;
+  deployment.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+  deployment.plan.stateful.neverShard = false;
+  deployment.nShardGroups = 2;
+  deployment.nTargetBase = deployment.nDeployedBase = 2;
+  h.brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+
+  Machine *lost = h.addMachine(MachineLifetime::owned, 2);
+  ContainerView *members[2] = {};
+  for (uint32_t group = 0; group < 2; ++group)
+  {
+    prodigyDebitMachineScalarResources(lost, deployment.plan.config, 1);
+    members[group] = deployment.planStatefulConstruction(lost, group, DataStrategy::seeding)->getBase()->container;
+    deployment.racksByShardGroup[group].insert(lost->rack);
+  }
+  deployment.countPerMachine[lost] = 2;
+  deployment.countPerRack[lost->rack] = 2;
+
+  lost->state = MachineState::hardwareFailure;
+  deployment.drainMachine(lost, true);
+  MachineTicket *ticket = h.brain.lastMachineTicket;
+  suite.expect(h.ready && ticket != nullptr && h.brain.lastRequestedMachines == 2, "claimed_machine_order_requests_two_machines");
+  if (ticket == nullptr) return;
+
+  // One member fits on each new machine, so each machine claims one group.
+  Machine *arriving[2] = {h.addMachine(MachineLifetime::owned, 1), h.addMachine(MachineLifetime::owned, 1)};
+  suite.expect(deployment.nFitOnMachineClaim(ticket, arriving[0], 2) == 1 && deployment.nFitOnMachineClaim(ticket, arriving[1], 1) == 1 &&
+                   arriving[0]->claims.size() == 1 && arriving[0]->claims[0].shardGroups[0] == 0 &&
+                   arriving[1]->claims.size() == 1 && arriving[1]->claims[0].shardGroups[0] == 1,
+               "claimed_machine_order_each_machine_claims_one_group");
+  if (firstMemberGone)
+  {
+    DeploymentWork *work = members[0]->plannedWork;
+    deployment.cancelDeploymentWork(work);
+    deployment.containers.erase(members[0]);
+    deployment.containersByShardGroup.eraseEntry(0, members[0]);
+    h.brain.containers.erase(members[0]->uuid);
+    delete members[0];
+  }
+  for (uint32_t index : {1u, 0u})
+  {
+    // What Brain::resumeMachineClaimsIfSchedulingReady does for a claim.
+    Machine::Claim claim = arriving[index]->claims[0];
+    arriving[index]->claims.clear();
+    ticket->nNow = claim.nFit;
+    ticket->shardGroups = claim.shardGroups;
+    ticket->placementTopologyEpochs = claim.placementTopologyEpochs;
+    ticket->machineNow = arriving[index];
+    ticket->coro->co_consume();
+  }
+  suite.expect(members[1]->machine == arriving[1] && members[1]->state == ContainerState::scheduled &&
+                   countQueuedNeuronTopic(*arriving[1], NeuronTopic::spinContainer) == 1,
+               "claimed_machine_order_later_member_launches_first");
+  if (firstMemberGone)
+  {
+    suite.expect(deployment.nDeployedBase == 1 && deployment.countPerMachine[arriving[0]] == 0 &&
+                     arriving[0]->nLogicalCores_available == int32_t(deployment.plan.config.nLogicalCores) &&
+                     arriving[0]->memoryMB_available == 8192 && !deployment.racksByShardGroup.hasEntryFor(0, arriving[0]->rack),
+                 "claimed_machine_order_returns_a_claim_whose_member_is_gone");
+  }
+  else
+  {
+    suite.expect(members[0]->machine == arriving[0] && members[0]->state == ContainerState::scheduled && deployment.nDeployedBase == 2,
+                 "claimed_machine_order_first_member_takes_its_own_claim");
+  }
+  // The child exits here without unwinding either deployment.
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 // The newest shard group loses a member's health during its grace period.
 // The cull waits, and growth with it; the group can become whole again
@@ -15873,6 +15973,12 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);
+  expectChildScenario(suite, "claimed_machine_order_survives_a_later_claim", [](TestSuite& local) {
+    testClaimedMachinesArriveInAnyOrder(local, false);
+  });
+  expectChildScenario(suite, "claimed_machine_order_survives_a_lost_member", [](TestSuite& local) {
+    testClaimedMachinesArriveInAnyOrder(local, true);
+  });
 }
 
 // DeploymentApiCredentialPolicy as Brains before previous-generation support
