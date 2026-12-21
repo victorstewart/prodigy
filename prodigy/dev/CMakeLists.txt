@@ -2847,6 +2847,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_runtime_authority_commit_backpressure PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_async_persistence_callers
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-persistence-callers ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   add_test(NAME prodigy_brain_bundle_update_membership_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=bundle-update-membership ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_async_recovery_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-recovery ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_deployment_version_unit

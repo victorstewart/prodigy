@@ -3666,6 +3666,17 @@ public:
     }
   }
 
+  // From an admitted request to the last recovered inventory, a bundle update
+  // owns the machine set: its witness names every machine exactly, so one that
+  // joins would close the inventory barrier with no witness to open it.
+  bool bundleUpdateOwnsMachineSet(void) const
+  {
+    return pendingMothershipUpdateArtifact != nullptr || updateSelfState != UpdateSelfState::idle ||
+        !updateSelfMachineRecoveryWitnesses.empty() ||
+        (!updateSelfWorkerMachineUUIDs.empty() &&
+         updateSelfWorkerStateUploadedMachineUUIDs.size() != updateSelfWorkerMachineUUIDs.size());
+  }
+
   bool configureUpdateSelfFollowerConcurrency(uint8_t concurrency, String *failure = nullptr)
   {
     if (failure != nullptr) failure->clear();
@@ -31570,6 +31581,7 @@ public:
             armMachineRetirementRecheck();
             return;
           }
+          dropBundleUpdateMembersRetiredBy(phased);
           if (nBrains > 1)
           {
             String serializedTopology = {};
@@ -35798,7 +35810,7 @@ public:
         !iaas->supportsDurableProvisioningRetryIdentity() || !brainConfig.clusterUUID ||
         !state.nextPendingAddMachinesOperationID || state.nextPendingAddMachinesOperationID == UINT64_MAX ||
         state.generation == UINT64_MAX || !members || !minimum || minimum > members ||
-        provisioningFrozen()) return MachineSupply::unknown;
+        provisioningFrozen() || bundleUpdateOwnsMachineSet()) return MachineSupply::unknown;
     const auto admission = validateSupplyDemand(deployment, target, lifetime, members, scaling);
     if (admission) return *admission;
     ClusterTopology topology = {};
@@ -47775,6 +47787,14 @@ public:
     for (const auto& witness : updateSelfMachineRecoveryWitnesses)
     {
       Machine *machine = findMachineByUUID(witness.machineUUID);
+      // A lost machine can never upload again. Its deployments recover through
+      // the ordinary machine-loss path, not through this barrier. A machine
+      // that is only unreachable is still owed.
+      if (witness.machineUUID != 0 && bundleRecoveryWitnessMachineLost(machine, witness.machineUUID))
+      {
+        if (!seen.insert(witness.machineUUID).second) return false;
+        continue;
+      }
       ProdigyPersistentUpdateSelfMachineRecoveryWitness owner = witness;
       if (acceptInheritedSource && upgradeRolloutRecordAcceptsSourceRegistration(machine)) owner.bundleRegistered = true;
       if (witness.machineUUID == 0 || seen.insert(witness.machineUUID).second == false ||
@@ -47795,6 +47815,88 @@ public:
       if (machine->uuid == 0 || seen.contains(machine->uuid) == false) return false;
     }
     return true;
+  }
+
+  bool bundleRecoveryWitnessMachineLost(const Machine *machine, uint128_t machineUUID) const
+  {
+    if (machine != nullptr)
+      return machine->state == MachineState::hardwareFailure || machine->state == MachineState::decommissioning;
+    ClusterTopology topology = {};
+    return loadAuthoritativeClusterTopology(topology) && !topology.machines.empty() &&
+        std::none_of(topology.machines.begin(), topology.machines.end(),
+                     [machineUUID](const ClusterMachine& member) { return member.uuid == machineUUID; });
+  }
+
+  // A machine retired from the durable topology while an update is running can
+  // never stage, echo, reboot or upload. Settle what the update still expects
+  // of it. The electorate shrank in the same retirement, so the remaining
+  // Brains keep their own quorum.
+  void dropBundleUpdateMembersRetiredBy(const Vector<uint64_t>& identityIDs)
+  {
+    if (!isActiveMaster() || !bundleUpdateOwnsMachineSet()) return;
+    bool changed = false;
+    for (uint64_t identityID : identityIDs)
+    {
+      const auto retired = retiredMachineIdentities.find(identityID);
+      const uint128_t uuid = retired == retiredMachineIdentities.end() ? 0 : retired->second.machine.uuid;
+      if (uuid == 0) continue;
+      if (updateSelfWorkerMachineUUIDs.contains(uuid) && !updateSelfWorkerStateUploadedMachineUUIDs.contains(uuid))
+      {
+        // The worker set stays the durable completion criterion, so a retired
+        // member counts as finished instead of leaving an empty set behind.
+        updateSelfWorkerStagedMachineUUIDs.insert(uuid);
+        updateSelfWorkerRebootedMachineUUIDs.insert(uuid);
+        updateSelfWorkerStateUploadedMachineUUIDs.insert(uuid);
+        changed = true;
+      }
+      if (updateSelfState == UpdateSelfState::idle || updateSelfExpectedEchos == 0 || uuid == selfBrainUUID() ||
+          !retired->second.machine.isBrain) continue;
+      const uint32_t expected = updateSelfExpectedEchos;
+      if (updateSelfState == UpdateSelfState::waitingForBundleEchos)
+      {
+        if (updateSelfBundleEchoPeerKeys.erase(uuid))
+        {
+          --updateSelfBundleEchos;
+          --updateSelfExpectedEchos;
+        }
+        else
+        {
+          // The count was taken from the active peers. This one may not have
+          // been among them, so expect no more than the peers that remain.
+          const uint32_t remaining = uint32_t(std::count_if(brains.begin(), brains.end(),
+              [this, uuid](const BrainView *peer) {
+                return peer != nullptr && !peer->quarantined && updateSelfPeerTrackingKey(peer) != uuid;
+              }));
+          updateSelfExpectedEchos = std::min(updateSelfExpectedEchos, remaining);
+        }
+        updateSelfBundleIssuedPeerKeys.erase(uuid);
+      }
+      else if (updateSelfFollowerBootNsByPeerKey.erase(uuid))
+      {
+        --updateSelfExpectedEchos;
+        updateSelfFollowerReconnectedPeerKeys.erase(uuid);
+        updateSelfFollowerRebootedPeerKeys.erase(uuid);
+        updateSelfTransitionIssuedPeerKeys.erase(uuid);
+        updateSelfFollowerReadyPeerKeys.erase(uuid);
+        updateSelfTransitionSentPeerKeys.erase(uuid);
+        // The handoff names its successor. Plan it again among the survivors.
+        if (updateSelfState == UpdateSelfState::waitingForRelinquishEchos)
+          updateSelfState = UpdateSelfState::waitingForFollowerReboots;
+      }
+      changed = changed || updateSelfExpectedEchos != expected;
+    }
+    if (!changed) return;
+    persistUpdateSelfProgress([this] {
+      completeWorkerBundleUpgradeIfReady();
+      // A resumed rollout finishes without a handoff of its own.
+      if (updateSelfResumeActive) maybeRelinquishMasterForUpdateSelf();
+      if (updateSelfExpectedEchos != 0 || updateSelfResumeActive ||
+          (updateSelfState != UpdateSelfState::waitingForBundleEchos &&
+           updateSelfState != UpdateSelfState::waitingForFollowerReboots) ||
+          updateSelfTransitionAfterMothershipAck) return;
+      // No other Brain is left to upgrade first.
+      transitionLocalUpdateToNewBundle();
+    });
   }
 
   // Both ordinary bundle checkpoints and explicit legacy migration capture
@@ -52144,6 +52246,12 @@ public:
     else if (!managedWork.createdMachines.empty() && provisioningFrozen())
     {
       response.failure.assign("machine provisioning is frozen for cluster removal"_ctv);
+    }
+    else if (bundleUpdateOwnsMachineSet() &&
+             (!request.adoptedMachines.empty() || !request.readyMachines.empty() || !managedWork.createdMachines.empty()))
+    {
+      // Removal stays open: it is how an operator releases a lost machine.
+      response.failure.assign("a Prodigy bundle update is in progress; add machines after it completes"_ctv);
     }
     else if (loadOrPersistAuthoritativeClusterTopology(currentTopology) == false)
     {
@@ -57650,6 +57758,17 @@ public:
           }
 
           std::shared_ptr<PendingMothershipUpdateArtifact> pending = pendingMothershipUpdateArtifact;
+          if (pending == nullptr && !bundleUpdateOwnsMachineSet() &&
+              (!masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() || !activeAddMachinesOperations.empty()))
+          {
+            String failure = {};
+            failure.snprintf<"addMachines operation {itoa} is still pending; let it finish or settle it before updating Prodigy"_ctv>(
+                masterAuthorityRuntimeState.pendingAddMachinesOperations.empty()
+                    ? *activeAddMachinesOperations.begin()
+                    : masterAuthorityRuntimeState.pendingAddMachinesOperations.front().operationID);
+            sendFailure(failure);
+            break;
+          }
           if (pending == nullptr)
           {
             pending = std::make_shared<PendingMothershipUpdateArtifact>();

@@ -702,6 +702,31 @@ static void testLegacyAndAdmittedStaleUpdateArtifactFences(TestSuite& suite)
     ring.samplesWhileBlocked = 0;
   }
 
+  // A pending addMachines operation still owns the machine set. Its machine
+  // would join beside the update's exact inventory witness.
+  {
+    String serializedPending = {}, pendingFrame = {};
+    BitseryEngine::serialize(serializedPending, admitted);
+    Message::construct(pendingFrame, MothershipTopic::updateProdigyAdmitted, serializedPending, target);
+    brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.emplace_back().operationID = 41;
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, reinterpret_cast<Message *>(pendingFrame.data()));
+    MothershipResponse pendingResponse = {};
+    if (mothership.wBuffer.size() >= sizeof(Message))
+    {
+      String serializedResponse = {};
+      uint8_t *args = reinterpret_cast<Message *>(mothership.wBuffer.data())->args;
+      Message::extractToStringView(args, serializedResponse);
+      (void)BitseryEngine::deserializeSafe(serializedResponse, pendingResponse);
+    }
+    suite.expect(brain.pendingMothershipUpdateArtifact == nullptr && !pendingResponse.success &&
+                     std::strstr(pendingResponse.failure.c_str(), "addMachines operation 41 is still pending") != nullptr,
+                 "mothership_update_refuses_while_addmachines_is_pending");
+    brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.clear();
+    brain.pendingMothershipUpdateArtifact.reset();
+    mothership.wBuffer.clear();
+  }
+
   std::atomic<bool> blockerFinished = false;
   suite.expect(brain.artifactIO != nullptr && brain.artifactIO->submit(
                    1,

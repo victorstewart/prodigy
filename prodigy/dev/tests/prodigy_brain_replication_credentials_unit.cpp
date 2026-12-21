@@ -52034,6 +52034,7 @@ static void testTopologyRestoreKeepsKnownUUIDsDistinctAcrossSharedPrivate4(TestS
 #include <prodigy/dev/tests/async_cleanup_tests.h>
 #include <prodigy/dev/tests/async_add_machines_tests.h>
 #include <prodigy/dev/tests/async_add_machines_recovery_tests.h>
+#include <prodigy/dev/tests/bundle_update_membership_tests.h>
 #include <prodigy/dev/tests/async_tls_lifecycle_tests.h>
 #include <prodigy/dev/tests/async_bundle_tests.h>
 #include <prodigy/dev/tests/prodigy_brain_async_recovery_tests.h>
@@ -57585,6 +57586,7 @@ int main(void)
         "async-recovery",
         "new-flow-ring-withdrawal",
         "bundle-exec-backpressure",
+        "bundle-update-membership",
         "deployment-replication-bound",
         "owed-recovery-redrive",
         "recovered-indexed-successor",
@@ -58298,6 +58300,12 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-bundle") == 0)
   {
     runAsyncBundleTests(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "bundle-update-membership") == 0)
+  {
+    runBundleUpdateMembershipTests(suite);
+    std::printf("BUNDLE_UPDATE_MEMBERSHIP_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "async-topology") == 0)
@@ -59210,6 +59218,7 @@ int main(void)
   testWorkerBundleUpgradeAcknowledgementOrderingAndRecovery(suite);
   testPersistentMasterAuthorityPackageRestore(suite);
   testCompletedLocalRecoveryWitnessSupersedesNewerAuthority(suite);
+  runBundleUpdateMembershipTests(suite);
   testAdoptedMachineRackUpdates(suite);
   testResumePendingAddMachinesOperations(suite);
   testAdoptedMachineUUIDJournalSurvivesInterruptedBootstrap(suite);
