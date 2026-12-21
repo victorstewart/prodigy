@@ -986,6 +986,8 @@ run_language_suite()
   ],
   "test": {
     "machineCount": ${sdk_mesh_machine_count},
+    "storageDeviceCount": 1,
+    "storageDeviceMB": 512,
     "brainBootstrapFamily": "ipv4",
     "enableFakeIpv4Boundary": ${sdk_mesh_enable_fake_ipv4_boundary}
   }
