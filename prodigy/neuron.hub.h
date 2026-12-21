@@ -149,6 +149,42 @@ private:
   String pendingResourceDeltaReply = {};
   bool pendingInitialCredentialApplyAck = false;
   TlsResumptionApplyAck pendingInitialTlsResumptionApplyAck;
+  // Every credential this process reported failing, oldest first. A new
+  // Neuron connection hears all of them again; the first
+  // nCredentialFailuresSent were sent on the current one.
+  Vector<ProdigyCredentialFailure> credentialFailures;
+  uint32_t nCredentialFailuresSent = 0;
+  bool neuronCapabilitiesAsked = false;
+  bool neuronAcceptsCredentialFailures = false;
+
+  void forgetNeuronCapabilities(void)
+  {
+    nCredentialFailuresSent = 0;
+    neuronCapabilitiesAsked = false;
+    neuronAcceptsCredentialFailures = false;
+  }
+
+  // An older Neuron closes the stream on an unknown topic, so ask first: its
+  // pong names what it accepts, or is empty.
+  void sendCredentialFailures(void)
+  {
+    if (nCredentialFailuresSent >= credentialFailures.size() ||
+        prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot) == false)
+    {
+      return;
+    }
+    if (neuronAcceptsCredentialFailures == false)
+    {
+      if (neuronCapabilitiesAsked == false) neuronCapabilitiesAsked = queueEmptyFrame(ContainerTopic::ping);
+      return;
+    }
+    for (; nCredentialFailuresSent < credentialFailures.size(); ++nCredentialFailuresSent)
+    {
+      String payload = {};
+      if (ProdigyWire::serializeCredentialFailurePayload(payload, credentialFailures[nCredentialFailuresSent]))
+        (void)queuePackedFrame(ContainerTopic::credentialFailing, payload);
+    }
+  }
 
   bool queuePackedFrame(ContainerTopic topic, const String& payload)
   {
@@ -263,6 +299,7 @@ private:
     neuronInstalled = false;
     readySentOnCurrentNeuron = false;
     runtimeReadySentOnCurrentNeuron = false;
+    forgetNeuronCapabilities();
     installNeuronIfReady();
   }
 
@@ -320,6 +357,8 @@ private:
         runtimeReadySentOnCurrentNeuron = true;
       }
     }
+
+    sendCredentialFailures();
 
     if (prodigyNeuronHubShouldFlushBufferedNeuronFrames(
             prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot),
@@ -572,6 +611,7 @@ public:
     neuronInstalled = false;
     readySentOnCurrentNeuron = false;
     runtimeReadySentOnCurrentNeuron = false;
+    forgetNeuronCapabilities();
     installNeuronIfReady();
   }
 
@@ -737,6 +777,52 @@ public:
         queuePackedFrame(ContainerTopic::recoveryProgress, payload);
   }
 
+  // Tell Prodigy that a delivered credential does not work: the provider
+  // refused it, or it cannot be loaded. name and generation are the delivered
+  // credential's own; reason is a short text without credential material (cut
+  // to 128 bytes). Call it on every failure: the hub sends each (kind, name,
+  // generation) once per Neuron connection. Prodigy answers, when it holds a
+  // generation this container has not reported, with an ordinary
+  // credentialsRefresh; that one may be older than the failing one.
+  // Report only a refusal of the credential itself, never a timeout or an
+  // outage. Returns false only for a malformed report.
+  bool reportCredentialFailing(ProdigyCredentialKind kind, const String& name, uint64_t generation, const String& reason)
+  {
+    ProdigyCredentialFailure failure = {};
+    failure.kind = kind;
+    failure.generation = generation;
+    failure.name.assign(name.data(), name.size());
+    failure.reason.assign(reason.data(), std::min<uint64_t>(reason.size(), ProdigyCredentialFailure::maxReasonBytes));
+    if (failure.valid() == false) return false;
+    for (const ProdigyCredentialFailure& reported : credentialFailures)
+    {
+      if (reported.sameCredential(failure)) return true;
+    }
+    if (credentialFailures.size() == ProdigyCredentialFailure::maxPerContainer)
+    {
+      credentialFailures.erase(credentialFailures.begin());
+      if (nCredentialFailuresSent > 0) nCredentialFailuresSent -= 1;
+    }
+    credentialFailures.push_back(std::move(failure));
+    sendCredentialFailures();
+    return true;
+  }
+
+  bool reportCredentialFailing(const ApiCredential& credential, const String& reason)
+  {
+    return reportCredentialFailing(ProdigyCredentialKind::api, credential.name, credential.generation, reason);
+  }
+
+  bool reportCredentialFailing(const TlsIdentity& identity, const String& reason)
+  {
+    return reportCredentialFailing(ProdigyCredentialKind::tlsIdentity, identity.name, identity.generation, reason);
+  }
+
+  bool reportCredentialFailing(const TlsResumptionSnapshot& snapshot, const String& reason)
+  {
+    return reportCredentialFailing(ProdigyCredentialKind::tlsResumption, snapshot.wormholeName, snapshot.generation, reason);
+  }
+
   bool acknowledgeStatefulMemberRetirement(const ProdigyStatefulMemberRetirementNotice& notice)
   {
     ProdigyStatefulMemberRetirementAck ack = {};
@@ -772,10 +858,20 @@ public:
           break;
         }
       case ContainerTopic::pong:
+        {
+          uint64_t capabilities = 0;
+          ProdigyWire::Reader reader(args, uint64_t(terminal - args));
+          if (reader.u64(capabilities) && (capabilities & ProdigyNeuronCapabilityCredentialFailing) != 0)
+          {
+            neuronAcceptsCredentialFailures = true;
+            sendCredentialFailures();
+          }
+          break;
+        }
       case ContainerTopic::healthy:
       case ContainerTopic::runtimeReady:
         {
-          // pong/healthy/runtimeReady are produced by containers toward neuron, not expected inbound here.
+          // healthy/runtimeReady are produced by containers toward neuron, not expected inbound here.
           break;
         }
       case ContainerTopic::stop:
@@ -900,6 +996,7 @@ public:
           CredentialDelta delta;
           if (ProdigyWire::deserializeCredentialDeltaFramePayload(args, uint64_t(terminal - args), delta))
           {
+            nCredentialFailuresSent -= prodigyForgetRedeliveredCredentialFailures(credentialFailures, delta, nCredentialFailuresSent);
             TlsResumptionApplyAck result = {};
             bool hasTypedResumptionAck = applyCredentialDeltaLocally(delta, result);
             if (hasTypedResumptionAck)
@@ -1079,6 +1176,7 @@ public:
     neuron.fslot = -1;
     neuron.isFixedFile = false;
     neuronInstalled = false;
+    forgetNeuronCapabilities();
 
     if (pendingAcceptedNeuronSlot >= 0)
     {

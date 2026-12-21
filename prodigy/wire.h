@@ -1745,6 +1745,41 @@ static bool deserializeRecoveryProgressPayload(const uint8_t *input, uint64_t in
   return readRecoveryProgress(reader, progress) && reader.done();
 }
 
+static bool serializeCredentialFailurePayload(String& output, const ProdigyCredentialFailure& failure)
+{
+  output.clear();
+  if (!failure.valid()) return false;
+  Writer writer(output);
+  writer.u8(ProdigyCredentialFailure::currentVersion);
+  writer.u8(uint8_t(failure.kind));
+  writer.u64(failure.generation);
+  writer.u16(uint16_t(failure.name.size()));
+  writer.raw(failure.name.data(), failure.name.size());
+  writer.u16(uint16_t(failure.reason.size()));
+  writer.raw(failure.reason.data(), failure.reason.size());
+  return true;
+}
+
+static bool deserializeCredentialFailurePayload(const uint8_t *input, uint64_t inputSize, ProdigyCredentialFailure& failure)
+{
+  Reader reader(input, inputSize);
+  uint8_t version = 0, kind = 0;
+  uint16_t nameBytes = 0, reasonBytes = 0;
+  const uint8_t *name = nullptr, *reason = nullptr;
+  if (!reader.u8(version) || version != ProdigyCredentialFailure::currentVersion || !reader.u8(kind) ||
+      !reader.u64(failure.generation) ||
+      !reader.u16(nameBytes) || nameBytes > ProdigyCredentialFailure::maxNameBytes || !reader.raw(name, nameBytes) ||
+      !reader.u16(reasonBytes) || reasonBytes > ProdigyCredentialFailure::maxReasonBytes || !reader.raw(reason, reasonBytes) ||
+      !reader.done())
+    return false;
+  failure.kind = ProdigyCredentialKind(kind);
+  failure.name.clear();
+  failure.reason.clear();
+  if (nameBytes) failure.name.assign(const_cast<uint8_t *>(name), nameBytes);
+  if (reasonBytes) failure.reason.assign(const_cast<uint8_t *>(reason), reasonBytes);
+  return failure.valid();
+}
+
 static bool serializeRecoveryProgressRelayPayload(String& output, uint128_t containerUUID,
                                                   const ProdigyRecoveryProgress& progress, int64_t lastAdvanceMs)
 {

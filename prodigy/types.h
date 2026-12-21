@@ -9365,6 +9365,90 @@ static void serialize(S&& serializer, CredentialApplyAck& ack)
   serializer.object(ack.resumptionResults);
 }
 
+// A container's report that a credential it was delivered does not work
+// (ContainerTopic::credentialFailing), relayed unchanged by its Neuron
+// (NeuronTopic::containerCredentialFailing). A fixed little-endian layout
+// (ProdigyWire) so every SDK encodes it without a serializer. It never
+// carries credential material.
+enum class ProdigyCredentialKind : uint8_t {
+  api = 1,          // name is ApiCredential::name
+  tlsIdentity = 2,  // name is TlsIdentity::name
+  tlsResumption = 3 // name is TlsResumptionSnapshot::wormholeName
+};
+
+// Capabilities a Neuron names in the 8-byte payload of its pong. Containers
+// that predate them ignore a pong's payload.
+constexpr static uint64_t ProdigyNeuronCapabilityCredentialFailing = uint64_t(1) << 0;
+
+class ProdigyCredentialFailure {
+public:
+  constexpr static uint8_t currentVersion = 1;
+  constexpr static uint32_t maxNameBytes = 256;
+  constexpr static uint32_t maxReasonBytes = 128;
+  // Reports one container may have outstanding, in its hub, its Neuron and
+  // the Brain. The oldest is dropped.
+  constexpr static uint32_t maxPerContainer = 16;
+
+  ProdigyCredentialKind kind = ProdigyCredentialKind::api;
+  uint64_t generation = 0;
+  String name;
+  String reason;
+
+  bool valid(void) const
+  {
+    return uint8_t(kind) >= uint8_t(ProdigyCredentialKind::api) && uint8_t(kind) <= uint8_t(ProdigyCredentialKind::tlsResumption) &&
+           generation != 0 && name.size() > 0 && name.size() <= maxNameBytes && reason.size() <= maxReasonBytes;
+  }
+
+  bool sameCredential(const ProdigyCredentialFailure& other) const
+  {
+    return kind == other.kind && generation == other.generation && name.equals(other.name);
+  }
+};
+
+// A credential delivered again may fail again: forget the reports about every
+// generation `delta` delivers. Returns how many of the first `counted` went.
+static uint32_t prodigyForgetRedeliveredCredentialFailures(Vector<ProdigyCredentialFailure>& failures, const CredentialDelta& delta, uint32_t counted = 0)
+{
+  uint32_t forgotten = 0;
+  auto delivers = [&](const ProdigyCredentialFailure& failure) {
+    auto any = [&](const auto& credentials, auto nameOf) {
+      for (const auto& credential : credentials)
+        if (credential.generation == failure.generation && nameOf(credential).equals(failure.name)) return true;
+      return false;
+    };
+    switch (failure.kind)
+    {
+      case ProdigyCredentialKind::api: return any(delta.updatedApi, [](const auto& value) -> const String& { return value.name; });
+      case ProdigyCredentialKind::tlsIdentity: return any(delta.updatedTls, [](const auto& value) -> const String& { return value.name; });
+      case ProdigyCredentialKind::tlsResumption: return any(delta.updatedResumptionSnapshots, [](const auto& value) -> const String& { return value.wormholeName; });
+    }
+    return false;
+  };
+  for (uint32_t index = 0; index < failures.size();)
+  {
+    if (delivers(failures[index]) == false)
+    {
+      index += 1;
+      continue;
+    }
+    forgotten += index + forgotten < counted ? 1 : 0;
+    failures.erase(failures.begin() + index);
+  }
+  return forgotten;
+}
+
+static inline const char *prodigyCredentialKindName(ProdigyCredentialKind kind)
+{
+  switch (kind)
+  {
+    case ProdigyCredentialKind::api: return "api";
+    case ProdigyCredentialKind::tlsIdentity: return "tlsIdentity";
+    case ProdigyCredentialKind::tlsResumption: return "tlsResumption";
+  }
+  return "unknown";
+}
+
 static void applyCredentialDelta(CredentialBundle& bundle, const CredentialDelta& delta)
 {
   auto eraseTlsByName = [&](const String& name) {

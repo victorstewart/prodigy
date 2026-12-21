@@ -605,7 +605,12 @@ enum class ContainerTopic : uint16_t {
   // Phase held (200) reports "held, needs an operator". No reply.
   recoveryProgress = 40,
   // One encoded ProdigyConditionalHandoff in either direction.
-  conditionalHandoff = 41
+  conditionalHandoff = 41,
+  // Container -> Neuron only: one ProdigyCredentialFailure (prodigy/wire.h).
+  // An older Neuron closes the stream on it, so a container sends it only
+  // after this connection's Neuron answered a ping with a pong naming
+  // ProdigyNeuronCapabilityCredentialFailing. No reply.
+  credentialFailing = 42
 };
 
 enum class PulseTopic : uint16_t {

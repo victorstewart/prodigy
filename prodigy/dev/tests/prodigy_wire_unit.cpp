@@ -3068,6 +3068,55 @@ int main(int argc, char **argv)
   testRetiredVerticalMaximumWire(suite);
 
   {
+    // A container's credential failure: one bounded frame toward the Neuron
+    // only. A pong may name what the Neuron accepts.
+    static_assert(uint16_t(ContainerTopic::credentialFailing) == 42);
+    using namespace ProdigyIngressValidation;
+    ProdigyCredentialFailure failure = {};
+    failure.kind = ProdigyCredentialKind::tlsIdentity;
+    failure.generation = 9;
+    failure.name.assign("edge"_ctv);
+    failure.reason.assign("refused"_ctv);
+    String payload = {}, frame = {};
+    const auto accepted = [&](ContainerTopic topic, const String& body, bool toHub) {
+      frame.clear();
+      ProdigyWire::constructPackedFrame(frame, topic, body);
+      auto *message = reinterpret_cast<Message *>(frame.data());
+      return toHub ? validateContainerPayloadForHub(message->topic, message->args, message->terminal())
+                   : validateContainerPayloadForNeuron(message->topic, message->args, message->terminal());
+    };
+    ProdigyCredentialFailure decoded = {};
+    suite.expect(ProdigyWire::serializeCredentialFailurePayload(payload, failure) && payload.size() == 1 + 1 + 8 + 2 + 4 + 2 + 7 &&
+                     ProdigyWire::deserializeCredentialFailurePayload(payload.data(), payload.size(), decoded) &&
+                     decoded.sameCredential(failure) && decoded.reason.equals(failure.reason),
+                 "credential_failure_round_trip");
+    suite.expect(accepted(ContainerTopic::credentialFailing, payload, false) && !accepted(ContainerTopic::credentialFailing, payload, true),
+                 "credential_failure_travels_toward_the_neuron_only");
+    bool truncationsRejected = true;
+    for (uint64_t size = 0; size < payload.size(); ++size)
+      truncationsRejected &= !ProdigyWire::deserializeCredentialFailurePayload(payload.data(), size, decoded);
+    suite.expect(truncationsRejected, "credential_failure_rejects_truncation");
+    for (uint32_t offset : {0u, 1u})
+    {
+      String wrong = payload;
+      wrong[offset] = 9;
+      suite.expect(!ProdigyWire::deserializeCredentialFailurePayload(wrong.data(), wrong.size(), decoded),
+                   offset == 0 ? "credential_failure_rejects_unknown_version" : "credential_failure_rejects_unknown_kind");
+    }
+    ProdigyCredentialFailure bad = failure;
+    bad.name.clear();
+    const bool nameless = ProdigyWire::serializeCredentialFailurePayload(frame, bad);
+    bad = failure;
+    while (bad.reason.size() <= ProdigyCredentialFailure::maxReasonBytes) bad.reason.append('r');
+    suite.expect(!nameless && !ProdigyWire::serializeCredentialFailurePayload(frame, bad), "credential_failure_encoder_bounds_fields");
+    String capabilities = {};
+    ProdigyWire::Writer(capabilities).u64(ProdigyNeuronCapabilityCredentialFailing);
+    suite.expect(accepted(ContainerTopic::pong, String{}, true) && accepted(ContainerTopic::pong, capabilities, true) &&
+                     !accepted(ContainerTopic::pong, "bad"_ctv, true),
+                 "pong_names_neuron_capabilities");
+  }
+
+  {
     // The inventory failure topic: an empty request to the Neuron, a
     // serialized profile back to the Brain, nothing else either way.
     static_assert(uint16_t(NeuronTopic::machineHardwareInventoryFailure) == 84);

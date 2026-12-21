@@ -399,6 +399,20 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
     deliver();
     suite.expect(adopter.calls == 1 && sent(adopted), "neuron_hub_duplicate_replays_latest_adoption");
 
+    // Without a connection a failure report waits; a repeat adds nothing.
+    ApiCredential refused = {};
+    refused.name.assign("push"_ctv);
+    refused.generation = 7;
+    refused.material.assign("never-sent"_ctv);
+    String reason = {};
+    for (unsigned index = 0; index < 200; ++index) reason.append('r');
+    suite.expect(hub.reportCredentialFailing(refused, reason) && hub.reportCredentialFailing(refused, "again"_ctv) &&
+                     hub.neuron.wBuffer.size() == 0,
+                 "neuron_hub_credential_failure_waits_for_a_connection");
+    refused.generation = 0;
+    suite.expect(!hub.reportCredentialFailing(refused, reason), "neuron_hub_credential_failure_requires_a_generation");
+    refused.generation = 7;
+
     int client = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     const bool connected = client >= 0 &&
         ::connect(client, reinterpret_cast<sockaddr *>(&address), addressLength) == 0;
@@ -430,8 +444,70 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
           ProdigyWire::constructPackedFrame(expected, ContainerTopic::healthy, declaration);
       expected.append(adopted);
       suite.expect(encoded && ProdigyWire::constructPackedFrame(expected, ContainerTopic::runtimeReady, String{}) &&
+                       ProdigyWire::constructPackedFrame(expected, ContainerTopic::ping, String{}) &&
                        replaySize == expected.size() && std::memcmp(replay, expected.data(), replaySize) == 0,
-                   "neuron_hub_reconnect_replays_only_latest_adoption_after_declared_ready");
+                   "neuron_hub_reconnect_replays_only_latest_adoption_after_declared_ready_then_asks_capabilities");
+
+      // An older Neuron answers with an empty pong, or without the bit, and
+      // never sees the topic it would close the connection on.
+      hub.neuron.wBuffer.clear();
+      auto pong = [&](uint64_t capabilities, bool empty) {
+        String payload = {}, pongFrame = {};
+        ProdigyWire::Writer writer(payload);
+        if (!empty) writer.u64(capabilities);
+        ProdigyWire::constructPackedFrame(pongFrame, ContainerTopic::pong, payload);
+        hub.neuronHandler(reinterpret_cast<Message *>(pongFrame.data()));
+      };
+      pong(0, true);
+      pong(uint64_t(2), false);
+      suite.expect(hub.reportCredentialFailing(refused, reason) && hub.neuron.wBuffer.size() == 0,
+                   "neuron_hub_credential_failure_is_never_sent_to_an_older_neuron");
+
+      ProdigyCredentialFailure failure = {};
+      failure.generation = 7;
+      failure.name.assign("push"_ctv);
+      failure.reason.assign(reason.data(), ProdigyCredentialFailure::maxReasonBytes);
+      String failurePayload = {}, failureFrame = {};
+      ProdigyWire::serializeCredentialFailurePayload(failurePayload, failure);
+      ProdigyWire::constructPackedFrame(failureFrame, ContainerTopic::credentialFailing, failurePayload);
+      pong(ProdigyNeuronCapabilityCredentialFailing, false);
+      suite.expect(sent(failureFrame), "neuron_hub_credential_failure_follows_the_capability_once_and_bounds_the_reason");
+      pong(ProdigyNeuronCapabilityCredentialFailing, false);
+      suite.expect(hub.reportCredentialFailing(refused, reason) && hub.neuron.wBuffer.size() == 0,
+                   "neuron_hub_credential_failure_repeat_is_dropped");
+
+      // Delivered again, the same generation can be reported again.
+      CredentialDelta redelivery = {};
+      redelivery.updatedApi.push_back(refused);
+      String deltaPayload = {}, deltaFrame = {};
+      ProdigyWire::serializeCredentialDelta(deltaPayload, redelivery);
+      ProdigyWire::constructPackedFrame(deltaFrame, ContainerTopic::credentialsRefresh, deltaPayload);
+      hub.neuronHandler(reinterpret_cast<Message *>(deltaFrame.data()));
+      hub.neuron.wBuffer.clear();
+      suite.expect(hub.reportCredentialFailing(refused, reason) && sent(failureFrame),
+                   "neuron_hub_credential_failure_is_reported_again_after_redelivery");
+
+      TlsIdentity identity = {};
+      identity.name.assign("edge"_ctv);
+      identity.generation = 3;
+      failure = {};
+      failure.kind = ProdigyCredentialKind::tlsIdentity;
+      failure.generation = 3;
+      failure.name.assign("edge"_ctv);
+      failure.reason.assign("handshake"_ctv);
+      ProdigyWire::serializeCredentialFailurePayload(failurePayload, failure);
+      failureFrame.clear();
+      ProdigyWire::constructPackedFrame(failureFrame, ContainerTopic::credentialFailing, failurePayload);
+      suite.expect(hub.reportCredentialFailing(identity, "handshake"_ctv) && sent(failureFrame),
+                   "neuron_hub_credential_failure_reports_other_kinds");
+
+      // Bounded: the oldest report makes room for a new one.
+      for (uint64_t generation = 100; generation < 100 + ProdigyCredentialFailure::maxPerContainer; ++generation)
+        (void)hub.reportCredentialFailing(ProdigyCredentialKind::api, "push"_ctv, generation, ""_ctv);
+      hub.neuron.wBuffer.clear();
+      suite.expect(hub.reportCredentialFailing(refused, reason) && hub.neuron.wBuffer.size() > 0,
+                   "neuron_hub_credential_failure_keeps_a_bounded_history");
+      hub.neuron.wBuffer.clear();
       ::close(client);
     }
     else if (client >= 0)

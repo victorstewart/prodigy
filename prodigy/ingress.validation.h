@@ -1724,6 +1724,11 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
         ProdigyRecoveryProgress progress = {};
         return ProdigyWire::deserializeRecoveryProgressPayload(args, uint64_t(terminal - args), progress);
       }
+    case ContainerTopic::credentialFailing:
+      {
+        ProdigyCredentialFailure failure = {};
+        return ProdigyWire::deserializeCredentialFailurePayload(args, uint64_t(terminal - args), failure);
+      }
     case ContainerTopic::statefulMemberRetired:
       {
         ProdigyStatefulMemberRetirementAck ack = {};
@@ -1866,11 +1871,15 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       }
     case ContainerTopic::none:
     case ContainerTopic::ping:
-    case ContainerTopic::pong:
     case ContainerTopic::healthy:
     case ContainerTopic::stop:
       {
         return (cursor == terminal);
+      }
+    case ContainerTopic::pong:
+      {
+        // Empty, or the Neuron's 64 capability bits.
+        return cursor == terminal || uint64_t(terminal - cursor) == sizeof(uint64_t);
       }
     case ContainerTopic::singleHolder:
       {
