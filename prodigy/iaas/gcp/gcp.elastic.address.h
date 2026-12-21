@@ -322,9 +322,17 @@ private:
         validResourceName(name) == false ||
         prodigyJSONString(document["address"], value) != simdjson::SUCCESS || value.empty() ||
         prodigyJSONString(document["addressType"], type) != simdjson::SUCCESS || type != "EXTERNAL"_ctv ||
-        prodigyJSONString(document["ipVersion"], version) != simdjson::SUCCESS || version != "IPV4"_ctv ||
         prodigyJSONString(document["region"], parsedRegion) != simdjson::SUCCESS || parsedRegion.empty() ||
         prodigyJSONString(document["networkTier"], tier) != simdjson::SUCCESS || validNetworkTier(tier) == false)
+    {
+      failure.assign("gcp regional external ipv4 address response malformed"_ctv);
+      return false;
+    }
+    // Compute Engine may leave ipVersion out of an IPv4 address; the literal is
+    // still checked to be IPv4 below.
+    const simdjson::error_code versionError = prodigyJSONString(document["ipVersion"], version);
+    if (versionError != simdjson::NO_SUCH_FIELD &&
+        (versionError != simdjson::SUCCESS || version != "IPV4"_ctv))
     {
       failure.assign("gcp regional external ipv4 address response malformed"_ctv);
       return false;
