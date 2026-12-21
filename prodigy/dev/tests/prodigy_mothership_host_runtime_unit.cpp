@@ -366,9 +366,38 @@ static void testClusterSweepExclusions(TestSuite& suite)
         "vultr_host_sweep_skips_vm_and_leaves_vpc");
 }
 
+// Adopted machines may already carry the cluster tag when a create fails, so
+// the seed's rollback must then delete the exact seed and never list the tag.
+static void testCreatedSeedDestroySweepsOnlyWhenAllowed(TestSuite& suite)
+{
+  ProdigyRuntimeEnvironmentConfig azure = {};
+  azure.kind = ProdigyEnvironmentKind::azure;
+  azure.providerScope = "subscriptions/sub/resourceGroups/rg/locations/eastus"_ctv;
+  azure.providerCredentialMaterial = "unit-test-token"_ctv;
+  for (bool sweep : {false, true})
+  {
+    RecordingHostRuntime runtime;
+    String failure = {};
+    const bool destroyed = mothershipRunCreatedSeedDestroyJob(
+        runtime, MothershipProviderCredential {}, azure, 0x1234,
+        "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/vm-seed"_ctv, sweep, failure,
+        MultiCurlClient::Clock::now() + std::chrono::minutes(10));
+    uint32_t listings = 0, exact = 0;
+    for (String& url : runtime.urls)
+    {
+      if (std::strstr(url.c_str(), "/virtualMachines?")) listings += 1;
+      if (std::strstr(url.c_str(), "/virtualMachines/vm-seed?")) exact += 1;
+    }
+    suite.expect(!destroyed && !failure.empty() && exact > 0 && (listings > 0) == sweep,
+                 sweep ? "created_seed_destroy_sweeps_an_all_created_cluster"
+                       : "created_seed_destroy_never_sweeps_a_cluster_with_adopted_machines");
+  }
+}
+
 int main(void)
 {
   TestSuite suite = {};
+  testCreatedSeedDestroySweepsOnlyWhenAllowed(suite);
   testProviderJobsCarryHostServices(suite);
   testClusterSweepExclusions(suite);
 

@@ -37,7 +37,8 @@ endforeach()
 
 foreach(REQUIRED IN ITEMS
    "runtimeEnvironment.kind != ProdigyEnvironmentKind::gcp"
-   "blockingProvider.getMachines(nullptr, metro, machines, failure);"
+   "mothershipRunProviderHostJob("
+   "provider.getMachines(coro, metro, machines, jobFailure);"
    "MothershipProviderCredentialRegistry::prepareGcpRingRuntimeEnvironment(credential, runtimeEnvironment, jobRuntimeEnvironment, &failure)"
    "hostRuntime.run"
    "prodigyCreateProviderBrainIaaS(jobRuntimeEnvironment, services)"
@@ -71,9 +72,16 @@ foreach(REQUIRED IN ITEMS
       message(FATAL_ERROR "legacy main-thread GCP credential refresh contract missing: ${REQUIRED}")
    endif()
 endforeach()
-string(FIND "${INVENTORY_CONSUMER}" "provider->getMachines(nullptr" NULL_INVENTORY)
-if (NOT NULL_INVENTORY EQUAL -1)
+string(REGEX MATCH "rovider(->|\\.)getMachines\\(nullptr" NULL_INVENTORY "${INVENTORY_CONSUMER}")
+if (NULL_INVENTORY)
    message(FATAL_ERROR "Mothership inventory still uses a null coroutine")
+endif()
+
+# A provider built without the host Ring's HTTP services cannot send a
+# request (AWS, Azure), so every Mothership provider job must carry them.
+string(REGEX MATCH "prodigyCreateProviderBrainIaaS\\([^;]*,[ \n]*{}\\)" UNSERVED_PROVIDER "${MOTHERSHIP}")
+if (UNSERVED_PROVIDER)
+   message(FATAL_ERROR "Mothership builds a provider without host services: ${UNSERVED_PROVIDER}")
 endif()
 
 foreach(REQUIRED IN ITEMS

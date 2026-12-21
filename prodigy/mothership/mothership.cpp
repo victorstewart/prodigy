@@ -10722,40 +10722,22 @@ private:
       {
         return false;
       }
-      if (environment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        if (mothershipRunProviderHostJob(
-                hostRuntime,
-                environment,
-                MultiCurlClient::Clock::now() + std::chrono::seconds(30),
-                "schema cpu capability inference",
-                failure,
-                [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-                  provider.configureClusterIdentity(cluster.clusterUUID);
-                  if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                        inferClusterMachineSchemaCpuCapabilities(provider, coro, cluster, capabilities, jobFailure);
-                      }))
-                  {
-                    co_await coro->suspendAtIndex(suspendIndex);
-                  }
-                  completed = jobFailure.empty();
-                }) == false)
-        {
-          return false;
-        }
-        publishClusterMachineSchemaCpuCapabilities(cluster, capabilities);
-        return true;
-      }
-      std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(environment, {});
-      if (provider == nullptr)
-      {
-        failure.assign("cluster provider does not support schema cpu capability inference"_ctv);
-        return false;
-      }
-      provider->configureRuntimeEnvironment(environment);
-      provider->configureClusterIdentity(cluster.clusterUUID);
-      inferClusterMachineSchemaCpuCapabilities(*provider, nullptr, cluster, capabilities, failure);
-      if (failure.size() > 0)
+      if (mothershipRunProviderHostJob(
+              hostRuntime,
+              environment,
+              MultiCurlClient::Clock::now() + std::chrono::seconds(30),
+              "schema cpu capability inference",
+              failure,
+              [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+                provider.configureClusterIdentity(cluster.clusterUUID);
+                if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                      inferClusterMachineSchemaCpuCapabilities(provider, coro, cluster, capabilities, jobFailure);
+                    }))
+                {
+                  co_await coro->suspendAtIndex(suspendIndex);
+                }
+                completed = jobFailure.empty();
+              }) == false)
       {
         return false;
       }
@@ -10785,35 +10767,22 @@ private:
     {
       return false;
     }
-    if (environment.kind == ProdigyEnvironmentKind::vultr)
-    {
-      return mothershipRunProviderHostJob(
-          hostRuntime,
-          environment,
-          MultiCurlClient::Clock::now() + std::chrono::seconds(30),
-          "create preflight",
-          failure,
-          [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-            provider.configureClusterIdentity(cluster.clusterUUID);
-            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                  preflightClusterProviderCreate(provider, coro, preflight, jobFailure);
-                }))
-            {
-              co_await coro->suspendAtIndex(suspendIndex);
-            }
-            completed = jobFailure.empty();
-          });
-    }
-    std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(environment, {});
-    if (provider == nullptr)
-    {
-      failure.assign("cluster provider does not support create preflight"_ctv);
-      return false;
-    }
-    provider->configureRuntimeEnvironment(environment);
-    provider->configureClusterIdentity(cluster.clusterUUID);
-    preflightClusterProviderCreate(*provider, nullptr, preflight, failure);
-    return failure.size() == 0;
+    return mothershipRunProviderHostJob(
+        hostRuntime,
+        environment,
+        MultiCurlClient::Clock::now() + std::chrono::seconds(30),
+        "create preflight",
+        failure,
+        [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+          provider.configureClusterIdentity(cluster.clusterUUID);
+          if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                preflightClusterProviderCreate(provider, coro, preflight, jobFailure);
+              }))
+          {
+            co_await coro->suspendAtIndex(suspendIndex);
+          }
+          completed = jobFailure.empty();
+        });
   }
 
   bool validateClusterCreate(MothershipProdigyCluster& cluster,
@@ -12566,61 +12535,31 @@ private:
         return tagged;
       }
 
-      if (tagRuntimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        const bool tagged = mothershipRunProviderHostJob(
-            owner->hostRuntime,
-            tagRuntimeEnvironment,
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10),
-            "cloud machine tagging",
-            tagFailure,
-            [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-              provider.configureClusterIdentity(cluster.clusterUUID);
-              provider.configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage,
-                                                   cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
-              completed = true;
-              for (const ClusterMachine& machine : machines)
+      const bool tagged = mothershipRunProviderHostJob(
+          owner->hostRuntime,
+          tagRuntimeEnvironment,
+          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          "cloud machine tagging",
+          tagFailure,
+          [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+            provider.configureClusterIdentity(cluster.clusterUUID);
+            provider.configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage,
+                                                 cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
+            completed = true;
+            for (const ClusterMachine& machine : machines)
+            {
+              completed = false;
+              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                    prodigyEnsureCloudMachineTagged(coro, provider, cluster.clusterUUID, machine, completed, &jobFailure);
+                  }))
               {
-                completed = false;
-                if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                      prodigyEnsureCloudMachineTagged(coro, provider, cluster.clusterUUID, machine, completed, &jobFailure);
-                    }))
-                {
-                  co_await coro->suspendAtIndex(suspendIndex);
-                }
-                if (completed == false || jobFailure.empty() == false) co_return;
+                co_await coro->suspendAtIndex(suspendIndex);
               }
-            });
-        if (tagged == false && failure) failure->assign(tagFailure);
-        return tagged;
-      }
-
-      std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(tagRuntimeEnvironment, {});
-      if (provider == nullptr)
-      {
-        if (failure)
-        {
-          failure->assign("failed to construct runtime provider for cloud machine tagging"_ctv);
-        }
-        return false;
-      }
-
-      provider->configureRuntimeEnvironment(tagRuntimeEnvironment);
-      provider->configureClusterIdentity(cluster.clusterUUID);
-      provider->configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage, cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
-      for (const ClusterMachine& machine : machines)
-      {
-        if (prodigyEnsureCloudMachineTaggedInline(*provider, cluster.clusterUUID, machine, &tagFailure) == false)
-        {
-          if (failure)
-          {
-            failure->assign(tagFailure);
-          }
-          return false;
-        }
-      }
-
-      return true;
+              if (completed == false || jobFailure.empty() == false) co_return;
+            }
+          });
+      if (tagged == false && failure) failure->assign(tagFailure);
+      return tagged;
     }
 
     explicit ClusterCreateHooks(Mothership *mothership,
@@ -12981,80 +12920,43 @@ private:
         return false;
       }
 
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
+      const bool provisioned = mothershipRunProviderHostJob(
+          owner->hostRuntime,
+          runtimeEnvironment,
+          MultiCurlClient::Clock::now() +
+              std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs),
+          "seed provisioning",
+          localFailure,
+          [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+            provider.configureClusterIdentity(cluster.clusterUUID);
+            if (!recoveryExpectedSeedID.empty())
+            {
+              auto *vultr = dynamic_cast<VultrBrainIaaS *>(&provider);
+              if (!vultr) { jobFailure.assign("recovery requires Vultr seed provider"_ctv); co_return; }
+              vultr->configureRecoveryExpectedSeedID(recoveryExpectedSeedID);
+            }
+            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                  mothershipProvisionCreatedSeedMachine(coro,
+                                                        cluster,
+                                                        instruction,
+                                                        provider,
+                                                        seedMachine,
+                                                        completed,
+                                                        &progressPrinter,
+                                                        timingAttribution,
+                                                        &jobFailure,
+                                                        !recoveryExpectedSeedID.empty());
+                }))
+            {
+              co_await coro->suspendAtIndex(suspendIndex);
+            }
+          });
+      if (provisioned == false)
       {
-        const bool provisioned = mothershipRunProviderHostJob(
-            owner->hostRuntime,
-            runtimeEnvironment,
-            MultiCurlClient::Clock::now() +
-                std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs),
-            "seed provisioning",
-            localFailure,
-            [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-              provider.configureClusterIdentity(cluster.clusterUUID);
-              if (!recoveryExpectedSeedID.empty())
-              {
-                auto *vultr = dynamic_cast<VultrBrainIaaS *>(&provider);
-                if (!vultr) { jobFailure.assign("recovery requires Vultr seed provider"_ctv); co_return; }
-                vultr->configureRecoveryExpectedSeedID(recoveryExpectedSeedID);
-              }
-              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                    mothershipProvisionCreatedSeedMachine(coro,
-                                                          cluster,
-                                                          instruction,
-                                                          provider,
-                                                          seedMachine,
-                                                          completed,
-                                                          &progressPrinter,
-                                                          timingAttribution,
-                                                          &jobFailure,
-                                                          !recoveryExpectedSeedID.empty());
-                  }))
-              {
-                co_await coro->suspendAtIndex(suspendIndex);
-              }
-            });
-        if (provisioned == false)
-        {
-          if (failure) failure->assign(localFailure);
-          return false;
-        }
-        if (failure) failure->clear();
-        return true;
-      }
-
-      std::unique_ptr<BrainIaaS> provider =
-          prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-      if (provider == nullptr)
-      {
-        if (failure)
-        {
-          failure->assign("failed to construct runtime provider for cluster seed provisioning"_ctv);
-        }
+        if (failure) failure->assign(localFailure);
         return false;
       }
-
-      provider->configureRuntimeEnvironment(runtimeEnvironment);
-      provider->configureClusterIdentity(cluster.clusterUUID);
-      if (mothershipProvisionCreatedSeedMachineInline(cluster,
-                                                instruction,
-                                                *provider,
-                                                seedMachine,
-                                                &progressPrinter,
-                                                timingAttribution,
-                                                &localFailure) == false)
-      {
-        if (failure)
-        {
-          failure->assign(localFailure);
-        }
-        return false;
-      }
-
-      if (failure)
-      {
-        failure->clear();
-      }
+      if (failure) failure->clear();
       return true;
     }
     bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
@@ -13115,151 +13017,15 @@ private:
         return false;
       }
 
-      String clusterUUIDTagValue = {};
-      prodigyRenderClusterUUIDTagValue(cluster.clusterUUID, clusterUUIDTagValue);
-
-      uint32_t destroyedClusterMachines = 0;
-      String destroyClusterFailure = {};
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
-      {
-        const MultiCurlClient::TimePoint cleanupDeadline =
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10);
-        const MultiCurlClient::TimePoint bulkDeadline =
-            cleanupDeadline - std::chrono::minutes(3);
-        (void)mothershipRunGcpClusterDestroyJob(owner->hostRuntime,
-                                                credential,
-                                                runtimeEnvironment,
-                                                clusterUUIDTagValue,
-                                                destroyedClusterMachines,
-                                                destroyClusterFailure,
-                                                bulkDeadline);
-
-        // Label-scoped bulk cleanup is best effort; exact immutable-ID deletion proves the created seed absent.
-        Vector<String> seedCloudIDs;
-        seedCloudIDs.push_back(seedMachine.cloud.cloudID);
-        if (mothershipRunGcpMachineDestroyJob(
-            owner->hostRuntime,
-            credential,
-            runtimeEnvironment,
-            cluster.clusterUUID,
-            seedCloudIDs,
-            localFailure,
-            cleanupDeadline) == false)
-        {
-          if (failure)
-          {
-            if (localFailure.empty() == false && destroyClusterFailure.empty() == false)
-            {
-              localFailure.append("; bulk cleanup also failed: "_ctv);
-              localFailure.append(destroyClusterFailure);
-            }
-            failure->assign(localFailure.empty() ? destroyClusterFailure : localFailure);
-          }
-          return false;
-        }
-
-        if (failure)
-        {
-          failure->clear();
-        }
-        return true;
-      }
-
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        const MultiCurlClient::TimePoint cleanupDeadline =
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10);
-        (void)mothershipRunProviderHostJob(
-            owner->hostRuntime,
-            runtimeEnvironment,
-            cleanupDeadline - std::chrono::minutes(3),
-            "cluster cleanup",
-            destroyClusterFailure,
-            [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-              provider.configureClusterIdentity(cluster.clusterUUID);
-              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                    mothershipDestroyProviderClusterMachines(coro, provider, clusterUUIDTagValue,
-                                                             destroyedClusterMachines, completed, &jobFailure);
-                  }))
-              {
-                co_await coro->suspendAtIndex(suspendIndex);
-              }
-            });
-        Vector<String> seedCloudIDs = {};
-        seedCloudIDs.push_back(seedMachine.cloud.cloudID);
-        if (mothershipRunProviderHostJob(
-                owner->hostRuntime,
-                runtimeEnvironment,
-                cleanupDeadline,
-                "seed machine destroy",
-                localFailure,
-                [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-                  provider.configureClusterIdentity(cluster.clusterUUID);
-                  if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                        mothershipDestroyProviderMachines(coro, provider, seedCloudIDs, completed, &jobFailure);
-                      }))
-                  {
-                    co_await coro->suspendAtIndex(suspendIndex);
-                  }
-                }) == false)
-        {
-          if (failure)
-          {
-            if (localFailure.empty() == false && destroyClusterFailure.empty() == false)
-            {
-              localFailure.append("; bulk cleanup also failed: "_ctv);
-              localFailure.append(destroyClusterFailure);
-            }
-            failure->assign(localFailure.empty() ? destroyClusterFailure : localFailure);
-          }
-          return false;
-        }
-        if (failure) failure->clear();
-        return true;
-      }
-
-      std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-      if (provider == nullptr)
-      {
-        if (failure)
-        {
-          failure->assign("failed to construct runtime provider for cluster seed destroy"_ctv);
-        }
-        return false;
-      }
-      provider->configureRuntimeEnvironment(runtimeEnvironment);
-      provider->configureClusterIdentity(cluster.clusterUUID);
-      provider->configureBootstrapSSHAccess(cluster.bootstrapSshUser,
-                                            cluster.bootstrapSshKeyPackage,
-                                            cluster.bootstrapSshHostKeyPackage,
-                                            cluster.bootstrapSshPrivateKeyPath);
-      if (mothershipDestroyProviderClusterMachinesInline(*provider,
-                                                         clusterUUIDTagValue,
-                                                         destroyedClusterMachines,
-                                                         &destroyClusterFailure))
-      {
-        if (failure)
-        {
-          failure->clear();
-        }
-        return true;
-      }
-
-      Vector<String> seedCloudIDs;
-      seedCloudIDs.push_back(seedMachine.cloud.cloudID);
-      if (mothershipDestroyProviderMachinesInline(*provider, seedCloudIDs, &localFailure) == false)
-      {
-        if (failure)
-        {
-          failure->assign(localFailure.empty() ? destroyClusterFailure : localFailure);
-        }
-        return false;
-      }
-      if (failure)
-      {
-        failure->clear();
-      }
-      return true;
+      // As in destroyCreatedClusterMachines, adopted machines may already
+      // carry the cluster tag, so their cluster is never swept.
+      Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
+      mothershipCollectAdoptedClusterRemoveMachines(cluster, adoptedMachines);
+      const bool destroyed = mothershipRunCreatedSeedDestroyJob(
+          owner->hostRuntime, credential, runtimeEnvironment, cluster.clusterUUID, seedMachine.cloud.cloudID,
+          adoptedMachines.empty(), localFailure, MultiCurlClient::Clock::now() + std::chrono::minutes(10));
+      if (failure) *failure = localFailure;
+      return destroyed;
     }
 
     bool bootstrapRemoteSeed(const MothershipProdigyCluster& cluster, const ClusterMachine& seedMachine, const AddMachines& request, const ClusterTopology& topology, const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, const ProdigyInitialTransportCredentialProjection *seedTransportProjection = nullptr, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) override
@@ -13410,52 +13176,23 @@ private:
             return false;
           }
         }
-        else if (tagRuntimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
+        else
         {
           Vector<ClusterMachine> seedMachines = {};
           seedMachines.push_back(seedMachine);
-          if (ensureCloudMachinesTaggedLocally(cluster, seedMachines, &tagFailure) == false)
+#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
+          uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
+#endif
+          const bool tagged = ensureCloudMachinesTaggedLocally(cluster, seedMachines, &tagFailure);
+#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
+          providerWaitNs += (Time::now<TimeResolution::ns>() - providerWaitStartNs);
+#endif
+          if (tagged == false)
           {
             if (failure) failure->assign(tagFailure);
             finalizeTiming();
             return false;
           }
-        }
-        else
-        {
-
-          std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(tagRuntimeEnvironment, {});
-          if (provider == nullptr)
-          {
-            if (failure)
-            {
-              failure->assign("failed to construct runtime provider for seed tagging"_ctv);
-            }
-            finalizeTiming();
-            return false;
-          }
-
-          provider->configureRuntimeEnvironment(tagRuntimeEnvironment);
-          provider->configureClusterIdentity(cluster.clusterUUID);
-          provider->configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage, cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
-#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
-          uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
-#endif
-          if (prodigyEnsureCloudMachineTaggedInline(*provider, cluster.clusterUUID, seedMachine, &tagFailure) == false)
-          {
-#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
-            providerWaitNs += (Time::now<TimeResolution::ns>() - providerWaitStartNs);
-#endif
-            if (failure)
-            {
-              failure->assign(tagFailure);
-            }
-            finalizeTiming();
-            return false;
-          }
-#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
-          providerWaitNs += (Time::now<TimeResolution::ns>() - providerWaitStartNs);
-#endif
         }
       }
 
@@ -26966,8 +26703,7 @@ LOCAL_RUNTIME
     }
   }
 
-  bool collectProviderMachineCloudIDs(BrainIaaS& blockingProvider,
-                                      const MothershipProviderCredential& credential,
+  bool collectProviderMachineCloudIDs(const MothershipProviderCredential& credential,
                                       const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment,
                                       const String& metro,
                                       Vector<String>& cloudIDs,
@@ -26976,7 +26712,7 @@ LOCAL_RUNTIME
     cloudIDs.clear();
     failure.clear();
     bytell_hash_set<Machine *> machines = {};
-    if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
+    if (runtimeEnvironment.kind != ProdigyEnvironmentKind::gcp)
     {
       const bool listed = mothershipRunProviderHostJob(
           hostRuntime,
@@ -27000,19 +26736,6 @@ LOCAL_RUNTIME
       }
       machines.clear();
       return listed;
-    }
-    if (runtimeEnvironment.kind != ProdigyEnvironmentKind::gcp)
-    {
-      blockingProvider.getMachines(nullptr, metro, machines, failure);
-      for (Machine *machine : machines)
-      {
-        if (machine != nullptr && machine->cloudID.size() > 0)
-        {
-          cloudIDs.push_back(machine->cloudID);
-        }
-        delete machine;
-      }
-      return failure.size() == 0;
     }
 
     ProdigyRuntimeEnvironmentConfig jobRuntimeEnvironment = {};
@@ -27575,15 +27298,6 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-    if (provider == nullptr)
-    {
-      basics_log("destroyProviderMachines success=0 destroyed=0 failure=failed to construct provider iaas\n");
-      exit(EXIT_FAILURE);
-    }
-
-    provider->configureRuntimeEnvironment(runtimeEnvironment);
-
     bool destroyed = false;
     if (runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
     {
@@ -27599,27 +27313,20 @@ LOCAL_RUNTIME
     }
     else
     {
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        destroyed = mothershipRunProviderHostJob(
-            hostRuntime,
-            runtimeEnvironment,
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10),
-            "machine destroy",
-            failure,
-            [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& completed, String& jobFailure) -> void {
-              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                    mothershipDestroyProviderMachines(coro, jobProvider, cloudIDs, completed, &jobFailure);
-                  }))
-              {
-                co_await coro->suspendAtIndex(suspendIndex);
-              }
-            });
-      }
-      else
-      {
-        destroyed = mothershipDestroyProviderMachinesInline(*provider, cloudIDs, &failure);
-      }
+      destroyed = mothershipRunProviderHostJob(
+          hostRuntime,
+          runtimeEnvironment,
+          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          "machine destroy",
+          failure,
+          [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& completed, String& jobFailure) -> void {
+            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                  mothershipDestroyProviderMachines(coro, jobProvider, cloudIDs, completed, &jobFailure);
+                }))
+            {
+              co_await coro->suspendAtIndex(suspendIndex);
+            }
+          });
     }
     if (destroyed == false)
     {
@@ -27631,7 +27338,7 @@ LOCAL_RUNTIME
     bool pendingDestroy = true;
     for (uint32_t attempt = 0; attempt < 30 && pendingDestroy; ++attempt)
     {
-      if (collectProviderMachineCloudIDs(*provider, credential, runtimeEnvironment, providerScope, visibleCloudIDs, failure) == false)
+      if (collectProviderMachineCloudIDs(credential, runtimeEnvironment, providerScope, visibleCloudIDs, failure) == false)
       {
         basics_log("destroyProviderMachines success=0 destroyed=0 failure=%s\n", failure.c_str());
         exit(EXIT_FAILURE);
@@ -27809,43 +27516,22 @@ LOCAL_RUNTIME
     }
     else
     {
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        completed = mothershipRunProviderHostJob(
-            hostRuntime,
-            runtimeEnvironment,
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10),
-            "cluster destroy",
-            failure,
-            [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& jobCompleted, String& jobFailure) -> void {
-              jobProvider.configureClusterIdentity(clusterID);
-              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                    mothershipDestroyProviderClusterMachines(coro, jobProvider, clusterUUID, destroyed,
-                                                             jobCompleted, &jobFailure);
-                  }))
-              {
-                co_await coro->suspendAtIndex(suspendIndex);
-              }
-            });
-      }
-      else
-      {
-        std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-        if (provider == nullptr)
-        {
-          failure.assign("failed to construct provider iaas"_ctv);
-        }
-        else
-        {
-          provider->configureRuntimeEnvironment(runtimeEnvironment);
-          provider->configureClusterIdentity(clusterID);
-          completed = mothershipDestroyProviderClusterMachinesInline(
-              *provider,
-              clusterUUID,
-              destroyed,
-              &failure);
-        }
-      }
+      completed = mothershipRunProviderHostJob(
+          hostRuntime,
+          runtimeEnvironment,
+          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          "cluster destroy",
+          failure,
+          [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& jobCompleted, String& jobFailure) -> void {
+            jobProvider.configureClusterIdentity(clusterID);
+            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                  mothershipDestroyProviderClusterMachines(coro, jobProvider, clusterUUID, destroyed,
+                                                           jobCompleted, &jobFailure);
+                }))
+            {
+              co_await coro->suspendAtIndex(suspendIndex);
+            }
+          });
     }
     if (completed == false)
     {

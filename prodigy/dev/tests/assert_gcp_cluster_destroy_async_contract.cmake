@@ -132,12 +132,12 @@ foreach(forbidden
    endif()
 endforeach()
 
-foreach(required
-      "cleanupDeadline - std::chrono::minutes(3)"
-      "(void)mothershipRunGcpClusterDestroyJob("
-      "mothershipRunGcpMachineDestroyJob(")
-   string(FIND "${mothership_source}" "${required}" found)
-   if(found EQUAL -1)
-      message(FATAL_ERROR "GCP seed cleanup does not reserve time and prove exact seed-ID absence: ${required}")
-   endif()
-endforeach()
+require_cpp_method_steps(mothership_operations_source "static inline bool mothershipRunCreatedSeedDestroyJob("
+   "if (sweepClusterTag)"
+   "(void)mothershipRunProviderClusterSweepJob("
+   "cleanupDeadline - std::chrono::minutes(3)"
+   "mothershipRunProviderMachineDestroyJob(")
+string(FIND "${mothership_source}" "mothershipRunCreatedSeedDestroyJob(" found)
+if(found EQUAL -1)
+   message(FATAL_ERROR "GCP seed cleanup does not reserve time and prove exact seed-ID absence")
+endif()

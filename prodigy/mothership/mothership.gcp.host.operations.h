@@ -316,3 +316,40 @@ static inline bool mothershipRunProviderClusterSweepJob(
         }
       });
 }
+
+// Rolls back a created seed.  The tag sweep, allowed only when no adopted
+// machine can carry the cluster tag, is best effort and leaves time for the
+// exact deletion that proves the seed absent.
+template <typename Runtime>
+static inline bool mothershipRunCreatedSeedDestroyJob(
+    Runtime& runtime,
+    const MothershipProviderCredential& credential,
+    const ProdigyRuntimeEnvironmentConfig& environment,
+    uint128_t clusterUUID,
+    const String& seedCloudID,
+    bool sweepClusterTag,
+    String& failure,
+    MultiCurlClient::TimePoint cleanupDeadline)
+{
+  String sweepFailure = {};
+  if (sweepClusterTag)
+  {
+    uint32_t swept = 0;
+    String clusterTag = {};
+    prodigyRenderClusterUUIDTagValue(clusterUUID, clusterTag);
+    (void)mothershipRunProviderClusterSweepJob(runtime, credential, environment, clusterTag, swept, sweepFailure,
+                                               cleanupDeadline - std::chrono::minutes(3));
+  }
+  Vector<String> seedCloudIDs = {};
+  seedCloudIDs.push_back(seedCloudID);
+  if (mothershipRunProviderMachineDestroyJob(runtime, credential, environment, clusterUUID, seedCloudIDs, failure, cleanupDeadline))
+  {
+    return true;
+  }
+  if (sweepFailure.empty() == false)
+  {
+    failure.append("; bulk cleanup also failed: "_ctv);
+    failure.append(sweepFailure);
+  }
+  return false;
+}
