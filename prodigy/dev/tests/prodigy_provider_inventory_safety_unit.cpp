@@ -1126,6 +1126,85 @@ static void testAwsDestroyRoster(TestSuite& suite)
   }
 }
 
+static void testAzureDestroyConfirmsAbsence(TestSuite& suite)
+{
+  auto id = [](const char *name) {
+    String cloudID = {};
+    cloudID.assign("/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Compute/virtualMachines/"_ctv);
+    cloudID.append(String(name));
+    return cloudID;
+  };
+  {
+    // ARM accepted the delete, but the VM is still there: not done yet.
+    ScriptedAzure provider = {};
+    ScriptedDelay delay = {};
+    configureAzure(provider, nullptr, &delay);
+    provider.configureClusterIdentity(0x1234);
+    provider.script(azureVM("vm-a", "0x1234"));
+    provider.script({}, 202);
+    provider.script(azureVM("vm-a", "0x1234"));
+    provider.script("{\"error\":{\"message\":\"throttled\"}}"_ctv, 429);
+    provider.script({}, 404);
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, id("vm-a"), failure);
+    suite.expect(stack.hasSuspendedCoroutines() && delay.scheduled == 1 && provider.urls.size() == 3,
+                 "azure_destroy_waits_while_the_accepted_delete_runs");
+    delay.complete();
+    suite.expect(stack.hasSuspendedCoroutines(), "azure_destroy_outlives_a_throttled_poll");
+    delay.complete();
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() && provider.count(MultiCurlClient::Method::delete_) == 1 &&
+                     provider.nextReply == provider.replies.size(),
+                 "azure_destroy_completes_once_the_vm_reads_404");
+  }
+
+  {
+    // Every delete goes out before the first wait. A refused VM and one whose
+    // earlier delete still runs (409) keep nothing else running.
+    ScriptedAzure provider = {};
+    ScriptedDelay delay = {};
+    configureAzure(provider, nullptr, &delay);
+    provider.configureClusterIdentity(0x1234);
+    provider.script(azureVM("vm-peer", "0x9999"));
+    provider.script(azureVM("vm-busy", "0x1234"));
+    provider.script("{\"error\":{\"message\":\"operation in progress\"}}"_ctv, 409);
+    provider.script(azureVM("vm-b", "0x1234"));
+    provider.script({}, 202);
+    provider.script({}, 404); // vm-b is gone
+    provider.script({}, 404); // vm-busy is gone when asked again
+    CoroutineStack stack = {};
+    bool destroyed = false;
+    String failure = {};
+    mothershipDestroyProviderMachines(&stack, provider, {id("vm-peer"), id("vm-busy"), id("vm-b")}, destroyed, &failure);
+    suite.expect(stack.hasSuspendedCoroutines() && delay.scheduled == 1 && provider.count(MultiCurlClient::Method::delete_) == 2,
+                 "azure_destroy_submits_every_delete_before_waiting");
+    delay.complete();
+    String expected = {};
+    expected.assign(id("vm-peer"));
+    expected.append(": azure machine is not a member of this cluster"_ctv);
+    suite.expect(!stack.hasSuspendedCoroutines() && !destroyed && failure == expected && provider.nextReply == provider.replies.size(),
+                 "azure_destroy_accepts_a_repeated_delete_and_reports_only_the_refused_vm");
+  }
+
+  {
+    // An accepted delete that never finishes is a failure, not a success.
+    ScriptedAzure provider = {};
+    ScriptedDelay delay = {};
+    ProdigyProviderServices services = {};
+    configureAzure(provider, nullptr, &delay);
+    services.delay = delay.submission();
+    services.operationDeadline = MultiCurlClient::Clock::now() + std::chrono::milliseconds(500);
+    provider.configureProviderServices(services);
+    provider.script({}, 202);
+    provider.script(azureVM("vm-stuck", "0x1234"));
+    CoroutineStack stack = {};
+    String failure = {};
+    provider.destroyMachine(&stack, id("vm-stuck"), failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && delay.scheduled == 0 && stringContains(failure, "timed out"),
+                 "azure_destroy_never_reports_success_for_an_unfinished_delete");
+  }
+}
+
 static String awsClusterInventory(const char *instanceID, const char *state, const char *nextToken = nullptr)
 {
   String page;
@@ -2464,6 +2543,7 @@ static void testAzureSpotTerminations(TestSuite& suite)
     self.script(azurePage({azureSpotVM("vm-a", "0x1234", "Spot", "Succeeded")}));
     self.script(azureSpotVM("vm-a", "0x1234", "Spot", "Succeeded"));
     self.script({}, 202);
+    self.script({}, 404);
     self.script(azurePage({azureSpotVM("vm-a", "0x1234", "Spot", "Deleting")}));
     self.script(azurePage({}));
     CoroutineStack selfStack = {};
@@ -2544,6 +2624,7 @@ int main(void)
   testAwsDestroyNotFound(suite);
   testAwsTerminationProgress(suite);
   testAwsDestroyRoster(suite);
+  testAzureDestroyConfirmsAbsence(suite);
   testAwsClusterSweepWaitsForShuttingDown(suite);
   testAwsClusterSweepInventory(suite);
   testClusterSweepSkipsCloudIDs(suite);
