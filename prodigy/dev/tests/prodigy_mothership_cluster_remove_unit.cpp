@@ -1596,12 +1596,63 @@ int main(void)
     hooks.failLiveTopologyRead = true;
     MothershipClusterRemoveSummary summary = {};
     String failure = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && hooks.destroyCreatedCalls == 1 &&
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, nullptr, true) && hooks.destroyCreatedCalls == 1 &&
                      hooks.sweepRequestedByCall.size() == 1 && !hooks.sweepRequestedByCall[0] &&
                      equalStrings(hooks.destroyedCreatedCloudIDs, {"i-created"}) &&
                      equalStrings(hooks.clearedAdoptedProviderCloudIDs, {"10.0.1.23"}) && hooks.freezes == 0 && hooks.thaws == 0 &&
                      summary.removedWithoutBrains && summary.sweepUnavailable && summary.freezeFailure == "brain unreachable"_ctv,
                  "remove_cluster_with_adopted_machines_is_never_swept_without_its_live_topology");
+
+    // Without the operator's option nothing is touched, whether or not the
+    // registry records an adopted machine.
+    MothershipProdigyCluster allCreated = cluster;
+    allCreated.machines.clear();
+    for (const MothershipProdigyCluster *target : {&cluster, &allCreated})
+    {
+      FakeRemoveHooks refused = {};
+      refused.failLiveTopologyRead = true;
+      suite.expect(!mothershipRemoveClusterRuntime(*target, refused, summary, &failure) && refused.callOrder.empty() &&
+                       refused.fullOrder.empty() && stringContains(failure, "brain unreachable") &&
+                       stringContains(failure, "adopted machine that this registry does not record") &&
+                       stringContains(failure, "--brains-unreachable") && stringContains(failure, "only the 1 created machines"),
+                   "remove_without_live_topology_changes_nothing_and_names_what_is_unknown");
+    }
+    const String uuid = "0x4327"_ctv;
+    for (bool resumed : {false, true})
+    {
+      FakeRemoveHooks exact = {};
+      exact.failLiveTopologyRead = true;
+      suite.expect(mothershipRemoveClusterRuntime(allCreated, exact, summary, &failure, resumed ? &uuid : nullptr, !resumed) &&
+                       exact.sweepRequestedByCall.size() == 1 && !exact.sweepRequestedByCall[0] &&
+                       equalStrings(exact.destroyedCreatedCloudIDs, {"i-created"}) && summary.removedWithoutBrains &&
+                       !exact.checkpoint.removalCommitted,
+                   "remove_all_created_cluster_without_live_topology_destroys_only_registry_ids");
+    }
+
+    // The proof is committed before the Brains stop, so a retry that finds
+    // them stopped still sweeps, and still names what only they reported.
+    FakeRemoveHooks first = {};
+    first.failDestroyCalls = 1;
+    first.hasLiveTopology = true;
+    first.liveTopology = allCreated.topology;
+    ClusterMachine bought = created;
+    bought.uuid = 0x99;
+    bought.ssh.address = "10.0.9.9"_ctv;
+    bought.cloud.cloudID = "i-bought"_ctv;
+    first.liveTopology.machines.push_back(bought);
+    const bool firstRemoved = mothershipRemoveClusterRuntime(allCreated, first, summary, &failure);
+    FakeRemoveHooks retry = {};
+    retry.failLiveTopologyRead = retry.failDNSCleanup = true;
+    suite.expect(!firstRemoved && first.checkpoint.removalCommitted && first.freezes == 0 &&
+                     mothershipRemoveClusterRuntime(first.checkpoint, retry, summary, &failure) && retry.liveTopologyReads == 0 &&
+                     retry.removeDNSCalls == 0 && summary.convergedBySweep && retry.sweepRequestedByCall[0] &&
+                     equalStrings(retry.destroyedCreatedCloudIDs, {"i-created", "i-bought"}),
+                 "remove_committed_sweep_retry_needs_no_brain");
+    FakeRemoveHooks uncommitted = {};
+    uncommitted.failCommit = true;
+    suite.expect(!mothershipRemoveClusterRuntime(allCreated, uncommitted, summary, &failure) && uncommitted.fullOrder.empty() &&
+                     uncommitted.thaws == 0,
+                 "remove_sweep_stops_no_brain_before_its_checkpoint");
   }
 
   // Tagging requires the registry to name the adopted machine first.
@@ -1629,11 +1680,9 @@ int main(void)
     cluster.provider = provider;
     cluster.clusterUUID = 0x4322;
     FakeRemoveHooks hooks = {};
-    hooks.failLiveTopologyRead = true;
     MothershipClusterRemoveSummary summary = {};
     String failure = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) &&
-                     summary.liveTopologyRead == false && summary.liveTopologyFailure == "brain unreachable"_ctv &&
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && summary.liveTopologyRead &&
                      hooks.destroyCreatedCalls == 2 && hooks.destroyedCreatedCloudIDs.empty() && summary.convergedBySweep,
                  "remove_cluster_without_recorded_machines_runs_the_tag_sweep_for_every_provider");
   }
