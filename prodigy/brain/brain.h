@@ -30429,6 +30429,14 @@ public:
     return retiredMachineIdentitiesMatch(retirement, retiredMachineIdentity(candidate));
   }
 
+  // Only a machine this cluster created may be deleted at the provider. An
+  // adopted VM belongs to the operator: retirement releases it from the
+  // cluster and leaves the VM running, even though adoption tagged it.
+  static bool retirementDeletesProviderMachine(const ClusterMachine& machine)
+  {
+    return machine.source == ClusterMachineSource::created && machine.cloud.cloudID.empty() == false;
+  }
+
   static bool mergeRetiredMachineIdentity(
       RetiredMachineIdentity& retirement,
       const ClusterMachine& candidateIdentity)
@@ -30442,7 +30450,9 @@ public:
     {
       return false;
     }
-    identity.source = candidateIdentity.source;
+    // Created is always recorded explicitly. Provider inventory snapshots carry
+    // the adopted default, so one of those cannot undo it.
+    if (candidateIdentity.source == ClusterMachineSource::created) identity.source = candidateIdentity.source;
     identity.lifetime = candidateIdentity.lifetime;
     identity.isBrain = identity.isBrain || candidateIdentity.isBrain;
     if (identity.uuid == 0)
@@ -30907,7 +30917,8 @@ public:
       retirement.topologyVersion = persisted.topologyVersion;
       retirement.machine = persisted.machine;
       retirement.evacuationComplete = persisted.evacuationComplete;
-      retirement.destroyRequired = persisted.destroyRequired;
+      // Journals written before adoption was checked marked every cloud VM.
+      retirement.destroyRequired = persisted.destroyRequired && retirementDeletesProviderMachine(retirement.machine);
       retirement.destroySucceeded = persisted.destroySucceeded;
       retirement.providerAbsent = retirement.machine.cloud.cloudID.empty();
       restored.emplace(retirement.id, std::move(retirement));
@@ -31159,7 +31170,7 @@ public:
     merged.id = identityID;
     merged.evacuationComplete = matched && evacuationComplete;
     merged.destroyRequired = merged.destroyRequired ||
-                             (destroyRequired && merged.machine.cloud.cloudID.empty() == false);
+                             (destroyRequired && retirementDeletesProviderMachine(merged.machine));
     merged.destroySucceeded = hadRequiredDestroy && requiredDestroysSucceeded;
     merged.providerAbsent = merged.machine.cloud.cloudID.empty();
     retiredMachineIdentities.insert_or_assign(identityID, std::move(merged));
@@ -31400,7 +31411,7 @@ public:
           present.insert(identityID);
           (void)mergeRetiredMachineIdentity(retirement, machine);
           retirement.destroyRequired = retirement.destroyRequired ||
-                                       machine.cloud.cloudID.empty() == false;
+                                       retirementDeletesProviderMachine(retirement.machine);
         }
       }
     }
@@ -36867,7 +36878,7 @@ public:
     }
     RetiredMachineIdentity& identity = retiredMachineIdentities[identityID];
     (void)mergeRetiredMachineIdentity(identity, *machine);
-    identity.destroyRequired = identity.destroyRequired || machine->cloudID.empty() == false;
+    identity.destroyRequired = identity.destroyRequired || retirementDeletesProviderMachine(identity.machine);
     identity.evacuationObserved = true;
   }
 
@@ -36945,6 +36956,12 @@ public:
     for (Machine *alias : aliases)
     {
       destroyRequired = destroyRequired || alias->cloudID.empty() == false;
+    }
+    if (destroyRequired && ClusterMachineSource(machine->topologySource) == ClusterMachineSource::adopted)
+    {
+      basics_log("decommissionMachine keeps adopted provider machine uuid=%llu cloudID=%s; remove its cluster tag to finish the retirement\n",
+                 (unsigned long long)machine->uuid,
+                 machine->cloudID.c_str());
     }
     std::shared_ptr<uint64_t> identityID = std::make_shared<uint64_t>(0);
     if (journalMachineRetirement(aliases, destroyRequired, *identityID,
@@ -37588,7 +37605,7 @@ public:
           }
         case MachineState::decommissioning:
           {
-            (void)queueMachineDestroy(*machine);
+            if (retirementDeletesProviderMachine(retiredMachineIdentity(*machine))) (void)queueMachineDestroy(*machine);
             break;
           }
         default:

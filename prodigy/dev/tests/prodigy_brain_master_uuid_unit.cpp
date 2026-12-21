@@ -6209,6 +6209,7 @@ int main(void)
     Machine machine = {};
     machine.uuid = uint128_t(0x5461);
     machine.cloudID = "cloud-machine-5461"_ctv;
+    machine.topologySource = uint8_t(ClusterMachineSource::created);
     machine.creationTimeMs = 100;
     uint64_t identityID = 0;
     suite.expect(brain.journalMachineRetirement({&machine}, false, identityID),

@@ -40984,6 +40984,7 @@ static void testBrainNeuronHandlerHandlesNonRestartingContainerFailureAndDrainsM
   Machine machine = {};
   machine.uuid = uint128_t(0x5207);
   machine.cloudID.assign("cloud-5207"_ctv);
+  machine.topologySource = uint8_t(ClusterMachineSource::created);
   machine.state = MachineState::decommissioning;
   machine.rack = &rack;
   machine.neuron.machine = &machine;
@@ -41049,6 +41050,7 @@ static void testBrainNeuronHandlerProcessesKillContainerAckAndDrainsMachine(Test
   Machine machine = {};
   machine.uuid = uint128_t(0x5209);
   machine.cloudID.assign("cloud-5209"_ctv);
+  machine.topologySource = uint8_t(ClusterMachineSource::created);
   machine.state = MachineState::decommissioning;
   machine.rack = &rack;
   machine.neuron.machine = &machine;
@@ -46011,7 +46013,7 @@ static void testAllMachineRecoveryWitnessRetainsReplicationAcknowledgement(TestS
   thisNeuron = previousNeuron;
 }
 
-static void testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(TestSuite& suite)
+static void testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(TestSuite& suite, bool adopted = false)
 {
   ScopedRing scopedRing = {};
   ResumableAddMachinesBrain brain = {};
@@ -46031,6 +46033,7 @@ static void testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(
   Machine *machine = new Machine();
   machine->uuid = machineUUID;
   machine->cloudID.assign("cloud-5212"_ctv);
+  machine->topologySource = uint8_t(adopted ? ClusterMachineSource::adopted : ClusterMachineSource::created);
   machine->state = MachineState::healthy;
   machine->rack = rack;
   machine->neuron.machine = machine;
@@ -46041,7 +46044,7 @@ static void testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(
   brain.neurons.insert(&machine->neuron);
   ClusterMachine topologyMachine = {};
   topologyMachine.uuid = machineUUID;
-  topologyMachine.source = ClusterMachineSource::created;
+  topologyMachine.source = ClusterMachineSource(machine->topologySource);
   topologyMachine.backing = ClusterMachineBacking::cloud;
   topologyMachine.hasCloud = true;
   topologyMachine.cloud.cloudID.assign("cloud-5212"_ctv);
@@ -46067,6 +46070,34 @@ static void testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(
                "brain_neuron_hardware_failure_waits_for_topology_removal_receipt");
   brain.finishRuntimePersistence(true);
   brain.closeHandler(&machine->neuron);
+  if (adopted)
+  {
+    // The operator owns an adopted VM. The cluster releases it and must never
+    // delete it, even while its cluster tag still lists it as a member.
+    Machine listed = {};
+    listed.uuid = machineUUID;
+    listed.cloudID.assign("cloud-5212"_ctv);
+    const bytell_hash_set<Machine *> tagged = {&listed};
+    for (uint32_t receipts = 0; receipts < 8; ++receipts)
+    {
+      brain.observeRetiredMachineProviderInventory(tagged);
+      if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+      else brain.finishRuntimePersistence(true);
+    }
+    suite.expect(iaas.destroyCalls == 0 && brain.findMachineByUUIDForTest(machineUUID) == nullptr &&
+                     brain.retiredMachineIdentities.size() == 1 &&
+                     !brain.retiredMachineIdentities.begin()->second.destroyRequired,
+                 "adopted_machine_hardware_failure_never_deletes_the_operator_vm");
+    for (uint32_t receipts = 0; receipts < 8 && !brain.retiredMachineIdentities.empty(); ++receipts)
+    {
+      brain.observeRetiredMachineProviderInventory({});
+      if (brain.pendingRuntimePersistence.empty()) brain.reapRetiringMachines();
+      else brain.finishRuntimePersistence(true);
+    }
+    suite.expect(iaas.destroyCalls == 0 && brain.retiredMachineIdentities.empty(),
+                 "adopted_machine_retirement_settles_once_its_tag_is_gone");
+    return;
+  }
   // Closing supplies the last evacuation observation.  The retirement owner
   // then durably authorizes evacuation, destroys the provider machine, and
   // durably settles that result.  Advance only its actual pending receipts,
@@ -57789,6 +57820,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "retirement-durability") == 0)
   {
     testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
+    testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite, true);
     testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite);
     testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite, true);
     testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
@@ -58934,6 +58966,7 @@ int main(void)
   testBrainMachineExecSealsBoundCarrier(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
+  testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite, true);
   testTerminalMachineRetirementRetriesAfterJournalBusy(suite);
   testBrainMachineStateMissingEscalatesWhenSshBudgetExhausted(suite);
   testBrainMachineStateMissingWithoutSshAddressEscalates(suite);
