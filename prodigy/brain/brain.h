@@ -9963,7 +9963,13 @@ public:
       failure.assign("complete provisioning inventory not yet confirmed by every Brain"_ctv);
       return false;
     }
-    if (response.action == FreezeProvisioning::inspect || freeze.active()) return true;
+    if (response.action == FreezeProvisioning::inspect)
+    {
+      response.frozenByRemovalID = freeze.removalID;
+      response.frozenAtMs = freeze.frozenAtMs;
+      return true;
+    }
+    if (freeze.active()) return true;
     if (masterAuthorityGenerationExhaustedInTerm())
     {
       failure.assign("master authority generation exhausted"_ctv);

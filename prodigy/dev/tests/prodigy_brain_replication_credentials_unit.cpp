@@ -52377,6 +52377,7 @@ static void testMachinePurchaseStatus(TestSuite& suite)
     created.cloud.cloudID = "i-prior"_ctv;
     suite.expect(freeze(FreezeProvisioning::inspect, query.clusterUUID, removal, frozen) && frozen.success &&
                      frozen.pendingMachines.size() == 1 && frozen.pendingMachines.front().cloudID.equals("i-prior"_ctv) &&
+                     !frozen.frozenByRemovalID && !frozen.frozenAtMs &&
                      !state.provisioningFreeze.active() && state.generation == beforeFreeze,
                  "provisioning_inspect_includes_prior_instruction_before_topology_commit");
     planned.machines.clear();
@@ -52416,6 +52417,10 @@ static void testMachinePurchaseStatus(TestSuite& suite)
   suite.expect(freeze(FreezeProvisioning::freeze, query.clusterUUID, removal, other) && other.success &&
                    other.hasTopology && state.generation == frozenGeneration,
                "provisioning_freeze_repeat_replies_without_a_new_revision");
+  suite.expect(freeze(FreezeProvisioning::inspect, query.clusterUUID, removal + 1, other) && other.success &&
+                   other.frozenByRemovalID == removal && other.frozenAtMs == state.provisioningFreeze.frozenAtMs &&
+                   state.generation == frozenGeneration,
+               "provisioning_inspect_reports_the_freeze_in_force");
   suite.expect(freeze(FreezeProvisioning::unfreeze, query.clusterUUID, removal + 1, other) && !other.success &&
                    state.provisioningFreeze.active(),
                "provisioning_unfreeze_refuses_another_removal");

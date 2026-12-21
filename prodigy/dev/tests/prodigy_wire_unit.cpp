@@ -4704,6 +4704,8 @@ int main(int argc, char **argv)
 
       rejects([](Freeze& p) { p.pendingMachines.emplace_back(); }, "freeze_wire_rejects_request_pending_machines");
       rejects([](Freeze& p) { p.unprovenPurchases = true; }, "freeze_wire_rejects_request_uncertainty");
+      rejects([](Freeze& p) { p.frozenByRemovalID = 1; }, "freeze_wire_rejects_request_freeze_owner");
+      rejects([](Freeze& p) { p.frozenAtMs = 1; }, "freeze_wire_rejects_request_freeze_time");
       Freeze reply = request;
       reply.success = true;
       reply.hasTopology = true;
@@ -4719,6 +4721,8 @@ int main(int argc, char **argv)
       row.cloudIDs.push_back("i-1"_ctv);
       reply.pendingMachines.emplace_back().cloudID = "i-3"_ctv;
       reply.unprovenPurchases = true;
+      reply.frozenByRemovalID = 0x77;
+      reply.frozenAtMs = 88;
       auto& budget = reply.budgets.emplace_back();
       budget.schema = "s"_ctv;
       budget.budget = 4;
@@ -4731,6 +4735,7 @@ int main(int argc, char **argv)
       Freeze received = {};
       suite.expect(BitseryEngine::deserializeSafe(payload, received) && prodigyFreezeProvisioningResponseValid(request, received) &&
                        received.unprovenPurchases && received.pendingMachines.size() == 1 &&
+                       received.frozenByRemovalID == 0x77 && received.frozenAtMs == 88 &&
                        received.pendingMachines.front().cloudID.equals("i-3"_ctv) &&
                        received.topology.version == 7 && received.purchases.size() == 1 &&
                        received.purchases[0].launchTokens.size() == 1 && received.purchases[0].cloudIDs[0].equals("i-1"_ctv) &&

@@ -4038,9 +4038,14 @@ struct FreezeProvisioning {
   Vector<Retirement> retirements;
   Vector<Retirement> pendingMachines; // created, awaiting topology publication
   bool unprovenPurchases = false; // no current admission proves a legacy reservation unsent
+  // The freeze in force when an inspect answered; zero when purchases are open.
+  uint128_t frozenByRemovalID = 0;
+  int64_t frozenAtMs = 0;
 
   void clearReport()
   {
+    frozenByRemovalID = 0;
+    frozenAtMs = 0;
     hasTopology = unprovenPurchases = false;
     topology = {};
     purchases.clear();
@@ -4077,13 +4082,15 @@ static void serialize(S&& serializer, FreezeProvisioning& payload)
   serializer.container(payload.retirements, Freeze::rowLimit, machine);
   serializer.container(payload.pendingMachines, Freeze::rowLimit, machine);
   serializer.value1b(payload.unprovenPurchases);
+  serializer.value16b(payload.frozenByRemovalID);
+  serializer.value8b(payload.frozenAtMs);
 }
 
 static inline bool prodigyFreezeProvisioningReportEmpty(const FreezeProvisioning& payload)
 {
   return !payload.hasTopology && payload.topology == ClusterTopology{} && payload.purchases.empty() &&
          payload.budgets.empty() && payload.retirements.empty() && payload.pendingMachines.empty() &&
-         !payload.unprovenPurchases;
+         !payload.unprovenPurchases && !payload.frozenByRemovalID && !payload.frozenAtMs;
 }
 
 static inline bool prodigyFreezeProvisioningRequestValid(const FreezeProvisioning& request)

@@ -22078,6 +22078,15 @@ LOCAL_RUNTIME
         id.assignItoh(retirement.machineUUID);
         std::printf("retiringMachine=%s cloudID=%s\n", id.c_str(), retirement.cloudID.c_str());
       }
+      for (auto& pending : report.pendingMachines)
+      {
+        String id = {};
+        id.assignItoh(pending.machineUUID);
+        std::printf("pendingMachine=%s cloudID=%s\n", id.c_str(), pending.cloudID.c_str());
+      }
+      std::printf("frozen=%u frozenAtMs=%lld unprovenPurchases=%u unsettledPurchases=%u\n",
+                  unsigned(report.frozenByRemovalID != 0), (long long)report.frozenAtMs,
+                  unsigned(report.unprovenPurchases), unsigned(report.purchases.size()));
       return;
     }
     if (argc == 1 && loadRemoteClusterReadTarget("listMachinePurchases", argv[0], cluster, failure) &&
@@ -22102,6 +22111,28 @@ LOCAL_RUNTIME
     if (!failure.empty()) std::fprintf(stderr, "listMachinePurchases unavailable failure=%s\n", failure.c_str());
     else std::fprintf(stderr, "listMachinePurchases unavailable\n");
     exit(EXIT_FAILURE);
+  }
+
+  // Reopens purchases after a removal that stopped before its durable commit
+  // and could not confirm its own unfreeze. A committed removal keeps them
+  // closed: the mutation target refuses it.
+  void runUnfreezeProvisioning(int argc, char *argv[])
+  {
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    FreezeProvisioning report = {};
+    if (argc != 1)
+    {
+      basics_log("ex: unfreezeProvisioning [name|clusterUUID]\n");
+      exit(EXIT_FAILURE);
+    }
+    if (!loadRemoteClusterMutationTarget("unfreezeProvisioning", argv[0], cluster, failure) ||
+        !requestProvisioning(cluster, FreezeProvisioning::unfreeze, report, failure))
+    {
+      basics_log("unfreezeProvisioning success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("unfreezeProvisioning success=1 cluster=%s\n", cluster.name.c_str());
   }
 
   static bool parseMachinePurchaseResolution(int argc, const char *const argv[], ResolveMachinePurchase& request)
@@ -33328,6 +33359,7 @@ public:
       size_t mid = lower + ((upper - lower) / 2);
       int cmp = std::strcmp(commands[mid].name, operationText);
       if (cmp < 0)
+        {"unfreezeProvisioning",            &Mothership::runUnfreezeProvisioning           },
       {
         lower = mid + 1;
       }
@@ -33367,7 +33399,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33524,6 +33556,7 @@ int main(int argc, char *argv[])
     message.append("\t--wait waits for the deployment's outcome, at most the given seconds (default 1800), and fails by name past that\n");
     message.append("\tDev and test clusters return on acceptance by default. Other targets wait up to 1800 seconds after acceptance.\n");
     message.append("compareDeploymentPlan [target: local|clusterName|clusterUUID] [json|-|@path] [accepted Bitsery plan path]\n");
+    message.append("unfreezeProvisioning [name|clusterUUID]\n");
     message.append("\tcompares normalized plans ignoring version and artifact identity. Resolving names can reserve application IDs.\n");
     message.append("deploymentIdentity [clusterName|clusterUUID] [NAME|NAME@VERSION|deploymentID] [--seed-details]\n");
     message.append("applicationReport [target: local|clusterName|clusterUUID] [application name]\n");
