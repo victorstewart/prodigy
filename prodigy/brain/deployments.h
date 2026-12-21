@@ -12849,6 +12849,12 @@ public:
       container->explicitStatefulTopology = explicitStatefulTopology;
       container->hasCredentialBundle = hasCredentialBundle;
       container->credentialBundle = credentialBundle;
+      // Sent to the other process. This one holds only what was captured, so
+      // the next pass sends it what it lacks.
+      container->hasPendingCredentialBundle = false;
+      container->pendingCredentialBundleSinceMs = 0;
+      container->pendingCredentialBundle = {};
+      container->credentialDeliveryRepeats = 0;
       container->runtime_nLogicalCores = runtimeLogicalCores;
       container->runtime_memoryMB = runtimeMemoryMB;
       container->runtime_storageMB = runtimeStorageMB;

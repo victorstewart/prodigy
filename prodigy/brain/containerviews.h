@@ -131,6 +131,7 @@ public:
   int64_t credentialFailurePushesSinceMs = 0;
   uint32_t credentialFailurePushes = 0;
   uint32_t credentialDeliveryRepeats = 0;
+  bool credentialFailureRefusalLogged = false;
   // Restored from the revision-bound desired bytes, never from a terminal ACK.
   uint64_t replacementTCPDrain = 0;
   bytell_hash_map<uint32_t, uint64_t> replacementTCPRouterAcks;

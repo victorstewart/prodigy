@@ -243,7 +243,10 @@ static void testMothershipAsyncRequestDurability(TestSuite& suite)
   {
     TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
     upsertCredential(brain, mothership, 54'023, "authority"_ctv); ++brain.masterAuthorityEpoch; brain.finishRuntimePersistence(false);
-    suite.expect(mothership.wBuffer.empty() && brain.apiCredentialSetsByApp.contains(54'023),
+    ApiCredentialSetUpsertResponse response = {};
+    suite.expect(extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::upsertApiCredentialSet, response) && !response.success &&
+                     response.failure.equal("outcome unknown; submit it again: authority changed"_ctv) &&
+                     brain.apiCredentialSetsByApp.contains(54'023),
                  "async_credential_authority_change_does_not_stale_rollback");
   }
 }

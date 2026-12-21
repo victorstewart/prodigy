@@ -9885,13 +9885,20 @@ protected:
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
 
-  static bool containerHoldsCredential(const Container *container, const ProdigyCredentialFailure& failure)
+  // The container may still use a generation that this Neuron has replaced,
+  // perhaps before a restart, so any other generation of a credential it was
+  // delivered also counts until it has as many reports as are kept. The Brain
+  // checks the generation.
+  static bool containerMayReportCredential(const Container *container, const ProdigyCredentialFailure& failure)
   {
     if (container->plan.hasCredentialBundle == false) return false;
+    const uint32_t reported = uint32_t(std::count_if(container->credentialFailures.begin(), container->credentialFailures.end(), [&](const ProdigyCredentialFailure& other) {
+      return other.kind == failure.kind && other.name.equals(failure.name);
+    }));
     const CredentialBundle& bundle = container->plan.credentialBundle;
     auto holds = [&](const auto& credentials, auto nameOf) {
       for (const auto& credential : credentials)
-        if (credential.generation == failure.generation && nameOf(credential).equals(failure.name)) return true;
+        if (nameOf(credential).equals(failure.name) && (credential.generation == failure.generation || reported < ProdigyCredentialFailure::maxPerCredential)) return true;
       return false;
     };
     switch (failure.kind)
@@ -9907,10 +9914,19 @@ protected:
   // generation it was delivered counts, and each counts once.
   void noteContainerCredentialFailure(Container *container, ProdigyCredentialFailure&& failure)
   {
-    if (container->pendingDestroy || containerHoldsCredential(container, failure) == false) return;
+    if (container->pendingDestroy || containerMayReportCredential(container, failure) == false) return;
     for (const ProdigyCredentialFailure& reported : container->credentialFailures)
       if (reported.sameCredential(failure)) return;
-    if (prodigyKeepCredentialFailure(container->credentialFailures, std::move(failure)) == false) return;
+    if (prodigyKeepCredentialFailure(container->credentialFailures, std::move(failure)) == false)
+    {
+      if (container->credentialFailureRefusalLogged == false)
+      {
+        container->credentialFailureRefusalLogged = true;
+        std::fprintf(stderr, "prodigy error: container uuid=%016llx%016llx has %u outstanding credential failure reports; more are refused\n",
+                     (unsigned long long)(container->plan.uuid >> 64), (unsigned long long)container->plan.uuid, ProdigyCredentialFailure::maxPerContainer);
+      }
+      return;
+    }
     if (brain == nullptr || brain->credentialFailuresRequested == false) return;
     appendCredentialFailureRelay(container, container->credentialFailures.back());
     if (streamIsActive(brain)) Ring::queueSend(brain);

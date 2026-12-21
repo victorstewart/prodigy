@@ -2045,6 +2045,9 @@ public:
     // A reconnect must install the application IDs before their services.
     bool servicesAwaitingApplicationIDs = false;
     String deferredPromotionReconciliation;
+    // The set generation and update time of every API credential set sent on
+    // this transport, so an authority receipt also covers the sets.
+    bytell_hash_map<uint16_t, std::pair<uint64_t, int64_t>> sentApiCredentialSets;
     // A cancellation record is a separate payload. Only the exact operation
     // sent on this transport may clear its outstanding generation.
     bytell_hash_map<uint64_t, String> cancellationReceipts;
@@ -10705,6 +10708,7 @@ public:
       const uint64_t appendBytes = uint64_t(serialized.size()) + brainPeerReplicationFrameHeadroomBytes;
       if (appendBytes > brainPeerReplicationBufferedBytesLimit ||
           brainPeerBufferedBytes(peer) > brainPeerReplicationBufferedBytesLimit - appendBytes) continue;
+      appendApiCredentialSets(peer, false);
       Message::construct(peer->wBuffer, BrainTopic::replicateMasterAuthorityState, serialized);
       noteMasterAuthorityTransitionSentToPeer(peer, masterAuthorityRuntimeState, transitionDigest);
       Ring::queueSend(peer);
@@ -10810,6 +10814,57 @@ public:
       tracking.fileSlot = peer->fslot;
     }
     return tracking;
+  }
+
+  // API credential sets travel beside the authority state, not in it. Each
+  // changed set goes ahead of the next authority revision on the same stream,
+  // and a follower's snapshot of that revision holds what arrived before it,
+  // so its receipt proves that the sets are durable there too.
+  void appendApiCredentialSets(BrainView *peer, bool includeSent)
+  {
+    auto& sent = authorityReplicationPeer(peer).sentApiCredentialSets;
+    for (const auto& [applicationID, set] : apiCredentialSetsByApp)
+    {
+      const std::pair<uint64_t, int64_t> version(set.setGeneration, set.updatedAtMs);
+      if (auto it = sent.find(applicationID); includeSent == false && it != sent.end() && it->second == version) continue;
+      sent.insert_or_assign(applicationID, version);
+      String serializedSet = {};
+      BitseryEngine::serialize(serializedSet, set);
+      Message::construct(peer->wBuffer, BrainTopic::replicateApiCredentialSet, serializedSet);
+    }
+  }
+
+  // How long a registration waits for a majority of Brains.
+  constexpr static uint32_t apiCredentialCommitTimeoutMs = 30'000;
+
+  // Commits the set just installed in apiCredentialSetsByApp as one authority
+  // revision. `written` runs with its local receipt, or false once no write
+  // can still carry it. `confirmed`, if given, follows a durable receipt:
+  // empty once a majority of Brains holds the set durably, else why that is
+  // unknown. After a change of master only `written` runs.
+  void commitApiCredentialSet(uint16_t applicationID, PersistenceCompletion written, std::function<void(const String& unknown)> confirmed = {})
+  {
+    pendingApiCredentialApplications.insert(applicationID);
+    const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+    const uint64_t epoch = masterAuthorityEpoch;
+    const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
+    commitMasterAuthorityStateChangeAsync({});
+    awaitMasterAuthorityGeneration(epoch, generation,
+        [this, lifetime, applicationID, epoch, generation, written = std::move(written), confirmed = std::move(confirmed)](bool durable) mutable {
+          if (lifetime.expired()) return;
+          pendingApiCredentialApplications.erase(applicationID);
+          written(durable);
+          if (durable == false || lifetime.expired() || !confirmed || masterAuthorityEpoch != epoch) return;
+          if (nBrains <= 1)
+          {
+            confirmed(String());
+            return;
+          }
+          awaitAuthorityCommit(epoch, generation, authorityCommitTimeoutMs ? authorityCommitTimeoutMs : apiCredentialCommitTimeoutMs,
+              [confirmed = std::move(confirmed)](AuthorityCommitOutcome outcome, const String& failure) {
+                confirmed(outcome == AuthorityCommitOutcome::committed ? String() : failure);
+              });
+        });
   }
 
   // A disconnected Brain retains its seat. Only a verified transition ack
@@ -12066,10 +12121,30 @@ public:
   constexpr static int64_t credentialFailureRenewalPeriodMs = 72LL * 60 * 60 * 1000;
   constexpr static int64_t credentialFailureRenewalGraceMs = 30LL * 60 * 1000;
 
+  // A credential delivered again may work after all. Its notice resolves once
+  // containers hold it and none has reported it for this long: time enough
+  // for every Neuron to repeat its reports to a new master.
+  constexpr static int64_t credentialFailureQuietMs = 15LL * 60 * 1000;
+  std::map<uint64_t, int64_t> credentialFailureQuietSinceMs;
+
+  bool credentialFailureCleared(const ApiCredentialExpiryNotice& notice, const Vector<CredentialFailureSubject>& subjects, int64_t nowMs)
+  {
+    for (const CredentialFailureSubject& subject : subjects)
+    {
+      if (subject.applicationID != notice.applicationID || subject.generation != notice.generation || subject.noticeName.equals(notice.name) == false) continue;
+      if (subject.reported > 0 || subject.holding == 0)
+      {
+        credentialFailureQuietSinceMs.erase(notice.stableID);
+        return false;
+      }
+      return nowMs - credentialFailureQuietSinceMs.try_emplace(notice.stableID, nowMs).first->second >= credentialFailureQuietMs;
+    }
+    return false;
+  }
+
   // Raises, updates and resolves the notices of severity failing. A notice
-  // stays until its generation is replaced or no deployment uses it, so a new
-  // master that has heard no report yet does not withdraw it. For a kind
-  // Prodigy renews itself, the first report asks its owner for a renewal and
+  // stays until its generation is replaced, works after another delivery, or
+  // no deployment uses it. For a kind Prodigy renews itself, the first report asks its owner for a renewal and
   // leaves a resolved notice as the durable record of it.
   bool applyCredentialFailureNotices(int64_t nowMs, Vector<ApiCredentialExpiryNotice>& raised, Vector<CredentialFailureSubject>& resumptionRenewals)
   {
@@ -12094,12 +12169,17 @@ public:
       const bool current = std::any_of(subjects.begin(), subjects.end(), [&](const CredentialFailureSubject& subject) {
         return subject.applicationID == notice.applicationID && subject.generation == notice.generation && subject.noticeName.equals(notice.name);
       });
-      if (current == false)
+      if (current == false || credentialFailureCleared(notice, subjects, nowMs))
       {
         notice.resolved = true;
         changed = true;
       }
     }
+    std::erase_if(credentialFailureQuietSinceMs, [&](const auto& entry) {
+      return std::none_of(notices.begin(), notices.end(), [&](const ApiCredentialExpiryNotice& notice) {
+        return notice.severity == ApiCredentialExpirySeverity::failing && notice.resolved == false && notice.stableID == entry.first;
+      });
+    });
 
     for (CredentialFailureSubject& subject : subjects)
     {
@@ -19163,6 +19243,27 @@ public:
            previous->generation >= uint64_t(prodigyApiCredentialMetadataDecimal(current, ProdigyApiCredentialPushBelowGenerationKey));
   }
 
+  // The highest generation of the credential that a container holds or was
+  // sent. It exceeds the registered one when the master that registered it was
+  // lost first; the next registration must exceed both to reach them.
+  uint64_t highestHeldApiCredentialGeneration(uint16_t applicationID, const String& name) const
+  {
+    uint64_t highest = 0;
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      (void)deploymentID;
+      if (deployment == nullptr || deployment->plan.config.applicationID != applicationID) continue;
+      for (const ContainerView *container : deployment->containers)
+      {
+        if (container == nullptr) continue;
+        for (const CredentialBundle *bundle : {&container->credentialBundle, &container->pendingCredentialBundle})
+          for (const ApiCredential& credential : bundle->apiCredentials)
+            if (credential.name.equals(name)) highest = std::max(highest, credential.generation);
+      }
+    }
+    return highest;
+  }
+
   // Whether a container of the application may hold `credential`. A generation
   // is worth keeping only then; a DNS credential, for one, never reaches any.
   bool apiCredentialReachesSomeContainer(uint16_t applicationID, const ApiCredential& credential) const
@@ -19469,7 +19570,9 @@ public:
   // ones. A container that reported the registered generation failing goes
   // back to the replaced one while that is usable and not reported by it too,
   // unless copies share the credential; with nothing left to try it gets the
-  // registered one. `reported` is collectReportedApiCredentials(application).
+  // registered one. A generation above the registered one is replaced only
+  // once the container reported it, or by a newer one. `reported` is
+  // collectReportedApiCredentials(application).
   void appendExpectedApiCredentials(const DeploymentPlan& plan, const ContainerView& container, const ApplicationApiCredentialSet& set,
                                     const Vector<ProdigyCredentialFailure>& reported, int64_t nowMs, Vector<ApiCredential>& expected) const
   {
@@ -19492,7 +19595,14 @@ public:
       const bool shared = applicationKeepsPreviousApiCredentialGeneration(applicationID, name);
       const ApiCredential *previous = findApiCredential(set, prodigyPreviousApiCredentialName(name));
       const bool previousDeliverable = previousApiCredentialUsable(plan, *current, previous, nowMs);
-      if (shared == false && containerReportedCredentialFailing(container, ProdigyCredentialKind::api, name, current->generation))
+      if (held != nullptr && held->generation > current->generation &&
+          containerReportedCredentialFailing(container, ProdigyCredentialKind::api, name, held->generation) == false)
+      {
+        // A master that was lost registered it, and this one never learned of
+        // it. The registered one may be a key that it withdrew.
+        expected.push_back(*held);
+      }
+      else if (shared == false && containerReportedCredentialFailing(container, ProdigyCredentialKind::api, name, current->generation))
       {
         if (previousDeliverable && containerReportedCredentialFailing(container, ProdigyCredentialKind::api, name, previous->generation) == false)
         {
@@ -19580,21 +19690,34 @@ public:
     delta.reason.assign(reason);
     const bool repeats = container->hasPendingCredentialBundle && containerHeldCredentialBundle(*container, nowMs) != &container->pendingCredentialBundle;
     const uint32_t nRepeats = repeats ? container->credentialDeliveryRepeats + 1 : 0;
+    String sentNames = {};
+    if (nRepeats == apiCredentialDeliveryMaxRepeats)
+    {
+      for (const ApiCredential& credential : delta.updatedApi) sentNames.snprintf_add<" {} generation {itoa}"_ctv>(credential.name, credential.generation);
+      for (const String& name : delta.removedApiNames) sentNames.snprintf_add<" {} removed"_ctv>(name);
+    }
     if (pushCredentialDeltaToContainer(container, std::move(delta)) == false)
     {
       return false;
     }
     container->credentialDeliveryRepeats = nRepeats;
+    if (nRepeats == apiCredentialDeliveryMaxRepeats)
+    {
+      std::fprintf(stderr, "prodigy error: container uuid=%016llx%016llx deploymentID=%llu never acknowledged API credentials [%.*s]; sent them for the last time\n",
+                   (unsigned long long)(container->uuid >> 64), (unsigned long long)container->uuid, (unsigned long long)container->deploymentID,
+                   int(sentNames.size()), reinterpret_cast<const char *>(sentNames.data()));
+    }
     return true;
   }
 
-  // Whether `reason` repeats `secret`, or a stretch of it long enough to
-  // matter.
+  // Whether `reason` repeats 12 bytes of `secret`, or all of a shorter one. A
+  // secret under 6 bytes would match ordinary words and codes; it is too weak
+  // to protect, so it is not looked for.
   static bool reasonQuotesSecret(const String& reason, const uint8_t *secret, uint64_t size)
   {
     constexpr uint64_t minimum = 12;
     const uint64_t length = std::min(size, minimum);
-    for (uint64_t offset = 0; length > 0 && offset + length <= reason.size(); ++offset)
+    for (uint64_t offset = 0; length >= 6 && offset + length <= reason.size(); ++offset)
     {
       if (memmem(secret, size, reason.data() + offset, length) != nullptr) return true;
     }
@@ -19670,7 +19793,22 @@ public:
     }
     if (prodigyKeepCredentialFailure(container->credentialFailures, ProdigyCredentialFailure(failure)) == false)
     {
+      if (container->credentialFailureRefusalLogged == false)
+      {
+        container->credentialFailureRefusalLogged = true;
+        std::fprintf(stderr, "prodigy error: container uuid=%016llx%016llx has %u outstanding credential failure reports; more are refused\n",
+                     (unsigned long long)(container->uuid >> 64), (unsigned long long)container->uuid, ProdigyCredentialFailure::maxPerContainer);
+      }
       return false;
+    }
+    // Still on the generation it held before a delivery that counts as
+    // received: that one never arrived, so send it once more.
+    if (failure.kind == ProdigyCredentialKind::api && container->hasPendingCredentialBundle &&
+        container->credentialDeliveryRepeats >= apiCredentialDeliveryMaxRepeats &&
+        credentialBundleHoldsGeneration(container->pendingCredentialBundle, failure.kind, failure.name, failure.generation) == false)
+    {
+      container->credentialDeliveryRepeats = apiCredentialDeliveryMaxRepeats - 1;
+      container->pendingCredentialBundleSinceMs = 1;
     }
     basics_log("container reported a failing credential deploymentID=%llu kind=%s name=%.*s generation=%llu\n",
                (unsigned long long)container->deploymentID, prodigyCredentialKindName(failure.kind),
@@ -19707,40 +19845,11 @@ public:
     return true;
   }
 
-  // An explicit generation may repeat the replaced one. New material under it
-  // starts without the reports and the notice about the old.
-  void forgetReusedApiCredentialGenerationFailures(const ApplicationApiCredentialSet& previousSet, const ApplicationApiCredentialSet& set, const String& name)
-  {
-    const ApiCredential *old = findApiCredential(previousSet, name);
-    const ApiCredential *current = findApiCredential(set, name);
-    if (old == nullptr || current == nullptr || old->generation != current->generation || old->material.equals(current->material)) return;
-    for (const auto& [deploymentID, deployment] : deployments)
-    {
-      (void)deploymentID;
-      if (deployment == nullptr || deployment->plan.config.applicationID != set.applicationID) continue;
-      for (ContainerView *container : deployment->containers)
-      {
-        if (container == nullptr) continue;
-        std::erase_if(container->credentialFailures, [&](const ProdigyCredentialFailure& failure) {
-          return failure.kind == ProdigyCredentialKind::api && failure.generation == current->generation && failure.name.equals(name);
-        });
-      }
-    }
-    for (ApiCredentialExpiryNotice& notice : masterAuthorityRuntimeState.apiCredentialExpiryNotices)
-    {
-      if (notice.severity == ApiCredentialExpirySeverity::failing && notice.resolved == false && notice.applicationID == set.applicationID &&
-          notice.generation == current->generation && notice.name.equals(name))
-      {
-        notice.resolved = true;
-        noteMasterAuthorityRuntimeStateChanged();
-      }
-    }
-  }
-
   // Validates the reserved metadata of one credential of an upsert request
   // and turns a request-only pushNow into the generation it applies below.
-  // `existing` is the credential it replaces, if any.
-  static bool applyUpsertedApiCredentialRefreshOptions(ApiCredential& credential, const ApiCredential *existing, bool& pushNow, String& failure)
+  // `existing` is the credential it replaces, if any, and `held` the highest
+  // generation a container holds.
+  static bool applyUpsertedApiCredentialRefreshOptions(ApiCredential& credential, const ApiCredential *existing, uint64_t held, bool& pushNow, String& failure)
   {
     pushNow = false;
     for (const auto& [key, value] : credential.metadata)
@@ -19770,16 +19879,24 @@ public:
       return false;
     }
     credential.metadata.erase(String(ProdigyApiCredentialPushNowKey));
+    // Generations order replacements and withdrawals. Only the registered
+    // material may keep the registered one, and it reaches no container that
+    // holds a higher one.
+    const uint64_t highest = std::max(held, existing == nullptr ? 0 : existing->generation);
+    const bool unchanged = existing != nullptr && credential.generation == existing->generation && credential.material.equals(existing->material);
+    if (credential.generation <= highest && (unchanged == false || (pushNow && held > credential.generation)))
+    {
+      failure.snprintf<"credential '{}' requires a generation above {itoa}, the highest registered or held by a container"_ctv>(credential.name, highest);
+      return false;
+    }
+    if (credential.generation > ProdigyApiCredentialMaximumGeneration)
+    {
+      failure.snprintf<"credential '{}' generation exceeds {itoa}"_ctv>(credential.name, ProdigyApiCredentialMaximumGeneration);
+      return false;
+    }
     uint64_t pushBelow = existing == nullptr ? 0 : uint64_t(prodigyApiCredentialMetadataDecimal(*existing, ProdigyApiCredentialPushBelowGenerationKey));
     if (pushNow)
     {
-      // The withdrawn generations are the lower ones.
-      if (existing != nullptr && (credential.generation < existing->generation ||
-                                  (credential.generation == existing->generation && credential.material.equals(existing->material) == false)))
-      {
-        failure.snprintf<"credential '{}' pushNow requires a generation above {itoa}, the registered one"_ctv>(credential.name, existing->generation);
-        return false;
-      }
       pushBelow = std::max(pushBelow, credential.generation);
     }
     if (pushBelow > 0)
@@ -19856,14 +19973,17 @@ public:
     return incoming.updatedAtMs >= existing->updatedAtMs;
   }
 
-  bool shouldAcceptApiCredentialSetReplication(const ApplicationApiCredentialSet& incoming, const ApplicationApiCredentialSet *existing) const
+  // A master elected by its authority state holds every confirmed set, so its
+  // set also replaces a newer one that an earlier master never confirmed.
+  // Without that election the newer set stays.
+  bool shouldAcceptApiCredentialSetReplication(const ApplicationApiCredentialSet& incoming, const ApplicationApiCredentialSet *existing, bool elected = false) const
   {
     if (incoming.applicationID == 0)
     {
       return false;
     }
 
-    if (existing == nullptr)
+    if (existing == nullptr || elected)
     {
       return true;
     }
@@ -20439,6 +20559,9 @@ public:
     if (container->canProxySendToNeuron())
     {
       noteContainerCredentialDeltaPending(container, delta);
+      // It gets a new chance, as in the hub and the Neuron. The report about
+      // the other generation stays, so a failing pair settles.
+      (void)prodigyForgetRedeliveredCredentialFailures(container->credentialFailures, delta);
     }
     container->proxySend(NeuronTopic::refreshContainerCredentials, container->uuid, serializedDelta);
     return true;
@@ -21901,24 +22024,13 @@ public:
       candidate.setGeneration += 1;
       candidate.updatedAtMs = nowMs;
       apiCredentialSetsByApp.insert_or_assign(candidate.applicationID, candidate);
-      pendingApiCredentialApplications.insert(candidate.applicationID);
-      persistLocalRuntimeStateAsync(
-          [this, lifetime = std::weak_ptr<uint8_t>(persistenceLifetime), authorityEpoch = masterAuthorityEpoch,
-           previousSet = std::move(previousSet), candidate](bool durable) mutable {
-            if (lifetime.expired()) return;
-            pendingApiCredentialApplications.erase(candidate.applicationID);
-            auto current = apiCredentialSetsByApp.find(candidate.applicationID);
-            if (masterAuthorityEpoch != authorityEpoch || current == apiCredentialSetsByApp.end() ||
-                current->second.setGeneration != candidate.setGeneration) return;
-            if (durable == false)
+      commitApiCredentialSet(candidate.applicationID,
+          [this, authorityEpoch = masterAuthorityEpoch, setGeneration = candidate.setGeneration, previousSet = std::move(previousSet)](bool durable) {
+            auto current = apiCredentialSetsByApp.find(previousSet.applicationID);
+            if (durable == false && masterAuthorityEpoch == authorityEpoch && current != apiCredentialSetsByApp.end() &&
+                current->second.setGeneration == setGeneration)
             {
-              apiCredentialSetsByApp.insert_or_assign(candidate.applicationID, previousSet);
-            }
-            else if (nBrains > 1)
-            {
-              String serializedSet = {};
-              BitseryEngine::serialize(serializedSet, candidate);
-              queueBrainReplication(BrainTopic::replicateApiCredentialSet, serializedSet);
+              apiCredentialSetsByApp.insert_or_assign(previousSet.applicationID, previousSet);
             }
           });
     }
@@ -49405,8 +49517,11 @@ public:
         queueBrainCloseIfActive(bv, "retired-transport-credential", -EACCES);
         return;
       }
+      // The API credential sets are part of what a receipt for the authority
+      // state covers, so they are taken with it.
       if (incomingTopic != BrainTopic::registration && incomingTopic != BrainTopic::advertiseCapabilities &&
           incomingTopic != BrainTopic::acknowledgeCapabilities && incomingTopic != BrainTopic::replicateMasterAuthorityState &&
+          incomingTopic != BrainTopic::replicateApiCredentialSet &&
           incomingTopic != BrainTopic::observeAuthorityElection)
       {
         // The peer may already have completed the rotation and queued ordinary
@@ -50087,13 +50202,7 @@ public:
             BitseryEngine::serialize(serializedFactory, factory);
             Message::construct(bv->wBuffer, BrainTopic::replicateTlsVaultFactory, serializedFactory);
           }
-          for (const auto& [applicationID, set] : apiCredentialSetsByApp)
-          {
-            (void)applicationID;
-            String serializedSet;
-            BitseryEngine::serialize(serializedSet, set);
-            Message::construct(bv->wBuffer, BrainTopic::replicateApiCredentialSet, serializedSet);
-          }
+          appendApiCredentialSets(bv, true);
           // If the cursor changed while the disk write is pending, the
           // normal durable callback or heartbeat sends this transition.
           if (applicationIDFrontierReady())
@@ -50920,7 +51029,7 @@ public:
             existing = &it->second;
           }
 
-          if (shouldAcceptApiCredentialSetReplication(incoming, existing))
+          if (shouldAcceptApiCredentialSetReplication(incoming, existing, authorityElectionRequired()))
           {
             apiCredentialSetsByApp.insert_or_assign(incoming.applicationID, incoming);
             persistLocalRuntimeStateAsync();
@@ -59026,13 +59135,15 @@ public:
               for (ApiCredential credential : request.upsertCredentials)
               {
                 auto replaced = merged.find(credential.name);
+                const uint64_t held = highestHeldApiCredentialGeneration(request.applicationID, credential.name);
                 if (credential.generation == 0)
                 {
-                  // Above an explicit generation too, so the replaced one is older.
-                  credential.generation = replaced == merged.end() ? nextSetGeneration : std::max(nextSetGeneration, replaced->second.generation + 1);
+                  // Above every generation known, so each of them is older.
+                  const uint64_t highest = std::max(held, replaced == merged.end() ? 0 : replaced->second.generation);
+                  credential.generation = std::max(nextSetGeneration, highest + (highest < UINT64_MAX ? 1 : 0));
                 }
                 bool pushNow = false;
-                if (applyUpsertedApiCredentialRefreshOptions(credential, replaced == merged.end() ? nullptr : &replaced->second, pushNow, response.failure) == false)
+                if (applyUpsertedApiCredentialRefreshOptions(credential, replaced == merged.end() ? nullptr : &replaced->second, held, pushNow, response.failure) == false)
                 {
                   break;
                 }
@@ -59138,17 +59249,31 @@ public:
                 response.setGeneration = set.setGeneration;
                 response.success = true;
                 const uint64_t authorityEpoch = masterAuthorityEpoch;
-                const uint64_t streamIncarnation = mothership->connectionIncarnation;
-                const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
                 String reason(request.reason.data(), request.reason.size(), Copy::yes, request.reason.size());
-                pendingApiCredentialApplications.insert(request.applicationID);
-                persistLocalRuntimeStateAsync(
-                    [this, lifetime, mothership, streamIncarnation, authorityEpoch, created,
-                     previousSet, candidate = set, reason = std::move(reason),
-                     response = std::move(response)](bool durable) mutable {
-                      if (lifetime.expired()) return;
-                      pendingApiCredentialApplications.erase(candidate.applicationID);
-                      if (masterAuthorityEpoch != authorityEpoch) return;
+                // Shared by the two receipts below.
+                auto pending = std::make_shared<ApiCredentialSetUpsertResponse>(std::move(response));
+                std::function<void()> reply = [this, mothership, streamIncarnation = mothership->connectionIncarnation, pending] {
+                  if (activeMotherships.contains(mothership) == false ||
+                      mothership->connectionIncarnation != streamIncarnation ||
+                      streamIsActive(mothership) == false || Ring::socketIsClosing(mothership)) return;
+                  String serializedResponse = {};
+                  BitseryEngine::serialize(serializedResponse, *pending);
+                  Message::construct(mothership->wBuffer, MothershipTopic::upsertApiCredentialSet, serializedResponse);
+                  (void)flushActiveMothershipSendBuffer(mothership, "request-durable");
+                };
+                std::function<void(const String&)> unconfirmed = [pending](const String& why) {
+                  pending->success = false;
+                  pending->failure.snprintf<"outcome unknown; submit it again: {}"_ctv>(why);
+                };
+                commitApiCredentialSet(request.applicationID,
+                    [this, authorityEpoch, created, previousSet, candidate = set, reason = std::move(reason), pending, reply, unconfirmed](bool durable) {
+                      ApiCredentialSetUpsertResponse& response = *pending;
+                      if (masterAuthorityEpoch != authorityEpoch)
+                      {
+                        unconfirmed("authority changed"_ctv);
+                        reply();
+                        return;
+                      }
                       auto current = apiCredentialSetsByApp.find(candidate.applicationID);
                       const bool candidateCurrent = current != apiCredentialSetsByApp.end() &&
                                                     current->second.setGeneration == candidate.setGeneration;
@@ -59176,7 +59301,6 @@ public:
                         // Report early retirement only once the replacement is durable.
                         for (const String& name : response.updatedNames)
                         {
-                          forgetReusedApiCredentialGenerationFailures(previousSet, candidate, name);
                           const ApiCredential *older = findApiCredential(previousSet, prodigyPreviousApiCredentialName(name));
                           if (older == nullptr || applicationKeepsPreviousApiCredentialGeneration(candidate.applicationID, name) == false) continue;
                           const ApiCredential *old = findApiCredential(previousSet, name);
@@ -59191,25 +59315,16 @@ public:
                                          (long long)prodigyApiCredentialRetiredAtMs(*older));
                           }
                         }
-                        if (nBrains > 1)
-                        {
-                          String serializedSet;
-                          BitseryEngine::serialize(serializedSet, candidate);
-                          queueBrainReplication(BrainTopic::replicateApiCredentialSet, serializedSet);
-                        }
                         (void)advanceApiCredentialExpiryNotices(Time::now<TimeResolution::ms>());
                         pushApiCredentialDeltaToLiveContainers(candidate.applicationID, candidate,
                                                                response.updatedNames, response.removedNames, reason);
                       }
 
-                      if (activeMotherships.contains(mothership) == false ||
-                          mothership->connectionIncarnation != streamIncarnation ||
-                          streamIsActive(mothership) == false || Ring::socketIsClosing(mothership)) return;
-                      String serializedResponse = {};
-                      BitseryEngine::serialize(serializedResponse, response);
-                      Message::construct(mothership->wBuffer, MothershipTopic::upsertApiCredentialSet,
-                                         serializedResponse);
-                      (void)flushActiveMothershipSendBuffer(mothership, "request-durable");
+                      if (durable == false) reply();
+                    },
+                    [reply, unconfirmed](const String& unknown) {
+                      if (unknown.empty() == false) unconfirmed(unknown);
+                      reply();
                     });
                 break;
               }

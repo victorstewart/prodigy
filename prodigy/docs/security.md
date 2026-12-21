@@ -101,12 +101,26 @@ That is the one way, for shared keys too. It delivers this registration to every
 container at once and withdraws every older generation for good: none is kept as
 `<name>@previous`, delivered or fallen back to. Whatever an old shared key signed
 stops verifying at once. If a new key is already registered, register the same
-material again with `pushNow`. An explicit `generation` must be above the
-registered one. Removing `<name>@previous` only ends verification with it and the
-fallback to it; a container still waiting for its refresh window keeps it.
+material again with `pushNow`. Removing `<name>@previous` only ends verification
+with it and the fallback to it; a container still waiting for its refresh window
+keeps it.
+
+Generations only rise. Leave `generation` out and Prodigy numbers the replacement
+above the registered one and above every one a container holds. An explicit one
+must be above both, at most 999999999999999999, unless the registered material is
+registered again under its own generation.
+
+A registration or removal succeeds once a majority of Brains holds it durably. If
+that is not confirmed within 30 seconds, the answer is `outcome unknown; submit it
+again`: running containers may already have received it, but another master may not
+know it. A container that holds a generation the master does not know keeps it,
+unless it reports that generation failing, and takes the next registration. A new
+container starts with what the master has registered, so do submit it again.
 
 A delivery that a container does not acknowledge is repeated five times, after 5,
-10, 20, 40 and 80 minutes, and then counts as received.
+10, 20, 40 and 80 minutes, and then counts as received; the Brain logs the
+container and the credential at the last one. If that container then reports the
+older generation failing, the newer one is sent once more.
 
 ### Notices for the administrator
 
@@ -121,11 +135,13 @@ and acknowledgement and resolution are tracked separately from delivery.
   to deliver. The detail gives the kind, the generations tried, how many of the
   containers that received it report it, and one reason.
 
-Registering a replacement resolves the notice.
+Registering a replacement resolves the notice. A `failing` one also resolves when
+the credential was delivered again and no container has reported it for 15 minutes.
 
 Upgrade Mothership before the Brains. A Mothership that predates `failing` rejects
 such a notice; a current master Brain withholds it, but an older Brain that takes
-over during the upgrade does not.
+over during the upgrade does not. Use `pushNow` only after every Brain is
+upgraded, or submit it again afterwards: an older Brain ignores the withdrawal.
 
 ### Reporting a failing credential
 
@@ -150,8 +166,11 @@ Containers are untrusted: a report counts only for a generation the container wa
 delivered, once each. Prodigy keeps the last four generations reported of each
 credential, so an old report never makes room for a loop. One container's reports
 cause at most four pushes a minute; further changes follow within two minutes.
+A container may have 256 reports outstanding; further ones are refused and logged.
 Reasons are cut to 128 printable bytes, and one that quotes 12 or more consecutive
-bytes of a delivered secret, TLS keys included, is withheld.
+bytes of a delivered secret, TLS keys included, is withheld. A secret of 6 to 11
+bytes is matched whole. A shorter one is not looked for, because it would match
+ordinary words and status codes: do not register secrets that short.
 
 ## Bundle update signatures
 

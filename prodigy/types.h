@@ -3741,6 +3741,10 @@ constexpr inline int64_t ProdigyApiCredentialDefaultRefreshBeforeExpiryMs = 5LL 
 constexpr inline int64_t ProdigyApiCredentialMinimumRefreshBeforeExpiryMs = 60LL * 1000;
 constexpr inline int64_t ProdigyApiCredentialMaximumRefreshBeforeExpiryMs = 365LL * 24 * 60 * 60 * 1000;
 
+// The largest value a reserved decimal can hold, so that a stored
+// pushBelowGeneration never reads as absent.
+constexpr inline uint64_t ProdigyApiCredentialMaximumGeneration = 999'999'999'999'999'999;
+
 static inline bool prodigyApiCredentialMetadataKeyIsReserved(const String& key)
 {
   const uint64_t prefixSize = ProdigyApiCredentialReservedMetadataPrefix.size();
