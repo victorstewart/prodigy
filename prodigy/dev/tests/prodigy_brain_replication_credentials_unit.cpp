@@ -58831,6 +58831,7 @@ int main(void)
     testContainerRetirementAuthority(suite);
     testContainerRetirementAuthorityQuarantinesDelayedRuntime(suite);
     testContainerRetirementDurability(suite);
+    testContainerRetirementOutlivesItsMachine(suite);
     testContainerRetirementPreKill(suite);
     testReplacementTCPRetirementDesiredContract(suite);
     testReplacementTCPDrainAppliesToEveryApplication(suite);

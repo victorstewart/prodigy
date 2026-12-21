@@ -15044,7 +15044,8 @@ public:
            intent.containerUUID == move->relocationSourceUUID && intent.machineUUID == move->conditionalHandoff.predecessorMachineUUID &&
            intent.applicationID == move->applicationID && intent.sourceEpoch == move->sourceEpoch &&
            intent.targetEpoch == move->targetEpoch && conditionalCutoverReady(*move) &&
-           (intent.killAcked || conditionalHandoffNeuronCurrent(findMachineByUUID(intent.machineUUID)));
+           (intent.killAcked || conditionalHandoffNeuronCurrent(findMachineByUUID(intent.machineUUID)) ||
+            retirementMachineGoneForGood(intent.machineUUID));
   }
 
   // A persisted verification cannot stand in for physical retirement. The
@@ -15944,6 +15945,47 @@ public:
     return thisNeuron != nullptr && thisNeuron->uuid == machineUUID;
   }
 
+  // No Neuron on this machine can ever acknowledge a kill again: its durable
+  // retirement is journaled, or that retirement already settled and neither a
+  // Machine nor the authoritative topology names it any more. A machine that
+  // is only missing, or that joined again, is still asked.
+  bool retirementMachineGoneForGood(uint128_t machineUUID) const
+  {
+    if (!weAreMaster || machineUUID == 0) return false;
+    const Machine *machine = findMachineByUUID(machineUUID);
+    if (machine != nullptr)
+      return machineIdentityIsRetiring(*machine) && machineRetirementJournalHasDurableQuorum();
+    for (const auto& [identityID, retirement] : retiredMachineIdentities)
+    {
+      (void)identityID;
+      if (retirement.machine.uuid == machineUUID) return machineRetirementJournalHasDurableQuorum();
+    }
+    ClusterTopology topology = {};
+    if (!loadAuthoritativeClusterTopology(topology) || topology.machines.empty()) return false;
+    // A member that has not reported its UUID yet may be this machine.
+    return std::none_of(topology.machines.begin(), topology.machines.end(), [&](const ClusterMachine& member) {
+      return member.uuid == 0 || member.uuid == machineUUID;
+    });
+  }
+
+  // Record terminal receipts in the journal and commit them. Their
+  // containers complete from a later pass, once the receipts are durable.
+  bool commitContainerRetirementReceipts(ProdigyContainerRetirementJournal& journal, const bytell_hash_set<uint128_t>& containerUUIDs)
+  {
+    for (auto& intent : journal.intents)
+      if (containerUUIDs.contains(intent.containerUUID)) { intent.killAcked = true; intent.bootstrap.clear(); }
+    if (!prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions,
+          journal, Time::now<TimeResolution::ms>())) return false;
+    for (const auto& intent : journal.intents)
+    {
+      if (!containerUUIDs.contains(intent.containerUUID)) continue;
+      if (const auto *move = memberRelocation(intent.deploymentID);
+          move && move->operationID == intent.topologyOperationID) noteConditionalHandoffProgress(*move);
+    }
+    commitMasterAuthorityStateChangeAsync({});
+    return true;
+  }
+
   bool noteContainerRetirementTerminal(uint128_t containerUUID, NeuronView *neuron)
   {
     ProdigyContainerRetirementJournal journal = {};
@@ -15953,14 +15995,7 @@ public:
         !containerRetirementAuthorityAcknowledged()) return false;
     if (existing->killAcked) return true;
     if (!conditionalRetirementAllowed(*existing)) return false;
-    for (auto& intent : journal.intents)
-      if (intent.containerUUID == containerUUID) { intent.killAcked = true; intent.bootstrap.clear(); break; }
-    if (!prodigyStoreContainerRetirementJournalCarrier(masterAuthorityRuntimeState.taskExecutions,
-          journal, Time::now<TimeResolution::ms>())) return false;
-    if (const auto *move = memberRelocation(existing->deploymentID);
-        move && move->operationID == existing->topologyOperationID) noteConditionalHandoffProgress(*move);
-    commitMasterAuthorityStateChangeAsync({});
-    return true;
+    return commitContainerRetirementReceipts(journal, {containerUUID});
   }
 
   // Reuse the normal authority heartbeat and inventory recovery owner. No
@@ -15971,6 +16006,7 @@ public:
     if (!decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal)) return false;
     if (!containerRetirementAuthorityAcknowledged()) return false;
     bool settled = true;
+    bytell_hash_set<uint128_t> goneWithMachine;
     for (const auto& intent : journal.intents)
     {
       if (onlyDeployment && intent.deploymentID != onlyDeployment) continue;
@@ -15997,7 +16033,13 @@ public:
       }
       settled = false;
       Machine *machine = findMachineByUUID(intent.machineUUID);
-      if (machine == nullptr || !containerRetirementNeuronAuthorized(&machine->neuron, intent.machineUUID)) continue;
+      if (machine == nullptr || !containerRetirementNeuronAuthorized(&machine->neuron, intent.machineUUID))
+      {
+        // The process went with its machine, and nothing is left to answer:
+        // the machine's durable retirement is this source's receipt.
+        if (retirementMachineGoneForGood(intent.machineUUID)) goneWithMachine.insert(intent.containerUUID);
+        continue;
+      }
       auto observed = containerRetirementInventoryByMachine.find(intent.machineUUID);
       const bool freshInventory = machine->runtimeReady && persistedMachineInventoryUploaded.contains(intent.machineUUID) &&
           observed != containerRetirementInventoryByMachine.end() &&
@@ -16021,6 +16063,7 @@ public:
         Ring::queueSend(&machine->neuron);
       }
     }
+    if (!goneWithMachine.empty()) (void)commitContainerRetirementReceipts(journal, goneWithMachine);
     return settled;
   }
 

@@ -425,6 +425,90 @@ static void testContainerRetirementDurability(TestSuite& suite)
   thisBrain = previousBrain;
 }
 
+// A retirement's source machine never answers its kill. Only a machine that
+// is gone for good settles the retirement without that answer: its durable
+// retirement is journaled, or it already left the authoritative topology. One
+// that is only missing may still run the source, so it is waited for.
+static void testContainerRetirementOutlivesItsMachine(TestSuite& suite)
+{
+  enum class Source : uint8_t { missingMember, disconnected, unidentifiedMember, retiring, retiringAfterFailover, left };
+  for (Source source : {Source::missingMember, Source::disconnected, Source::unidentifiedMember,
+                        Source::retiring, Source::retiringAfterFailover, Source::left})
+  {
+    ScopedFreshRing ring = {};
+    TestNeuron local = {};
+    local.uuid = 0x730201;
+    NeuronBase *previousNeuron = thisNeuron;
+    BrainBase *previousBrain = thisBrain;
+    thisNeuron = &local;
+    StreamingTestBrain brain = {};
+    thisBrain = &brain;
+    brain.weAreMaster = true;
+    brain.nBrains = 1;
+    brain.hasAuthoritativeTopology = true;
+    ClusterMachine member = {};
+    member.uuid = local.uuid;
+    member.isBrain = true;
+    brain.authoritativeTopology.machines.push_back(member);
+    brain.masterAuthorityRuntimeState.generation = 100;
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.durableMasterAuthorityRuntimeStateGeneration = 100;
+    Machine machine = {};
+    machine.uuid = 0x730202;
+    machine.neuron.machine = &machine;
+    if (source != Source::left)
+    {
+      ClusterMachine worker = {};
+      worker.uuid = source == Source::unidentifiedMember ? uint128_t(0) : machine.uuid;
+      brain.authoritativeTopology.machines.push_back(worker);
+    }
+    const bool present = source == Source::disconnected || source == Source::retiring;
+    if (present)
+    {
+      brain.machines.insert(&machine);
+      brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    }
+    ProdigyContainerRetirementJournal journal = {};
+    journal.intents.push_back(containerRetirementAuthorityIntent(0x730211, machine.uuid));
+    suite.expect(containerRetirementInstallJournal(brain, journal), "retirement_gone_machine_pending_intent");
+    const bool gone = source >= Source::retiring;
+    if (gone && source != Source::left)
+    {
+      Vector<Machine *> aliases;
+      aliases.push_back(&machine);
+      uint64_t identityID = 0;
+      brain.holdRuntimePersistence = true;
+      suite.expect(brain.journalMachineRetirement(aliases, false, identityID), "retirement_gone_machine_journals_its_retirement");
+      suite.expect(!brain.reconcileContainerRetirements() && brain.pendingRuntimePersistence.size() == 1,
+                   "retirement_gone_machine_waits_for_a_durable_machine_retirement");
+      brain.finishRuntimePersistence(true);
+    }
+    brain.holdRuntimePersistence = true;
+    const uint64_t deploymentID = journal.intents[0].deploymentID;
+    const bool first = brain.reconcileContainerRetirements();
+    if (gone)
+    {
+      suite.expect(!first && brain.pendingRuntimePersistence.size() == 1 && !brain.reconcileContainerRetirements() &&
+                       !brain.statefulTopologyRetirementSettled(deploymentID, 211),
+                   "retirement_gone_machine_receipt_waits_until_it_is_durable");
+      brain.finishRuntimePersistence(true);
+      suite.expect(brain.reconcileContainerRetirements() && brain.statefulTopologyRetirementSettled(deploymentID, 211),
+                   "retirement_settles_once_its_machine_is_gone_for_good");
+    }
+    else
+    {
+      suite.expect(!first && brain.pendingRuntimePersistence.empty() &&
+                       !brain.statefulTopologyRetirementSettled(deploymentID, 211),
+                   "retirement_waits_for_a_machine_that_may_return");
+    }
+    brain.retiredMachineIdentities.clear();
+    brain.machinesByUUID.erase(machine.uuid);
+    brain.machines.erase(&machine);
+    thisNeuron = previousNeuron;
+    thisBrain = previousBrain;
+  }
+}
+
 static void testContainerRetirementPreKill(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
