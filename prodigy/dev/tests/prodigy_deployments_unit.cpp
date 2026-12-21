@@ -15812,15 +15812,22 @@ static void expectChildScenario(TestSuite& suite, const char *name, Scenario&& s
   suite.expect(child >= 0, "child_scenario_forked");
   if (child == 0)
   {
-    alarm(60);
     TestSuite local = {};
     scenario(local);
     std::fflush(stdout);
     _exit(local.failed == 0 ? 0 : 1);
   }
   if (child < 0) return;
+  // Alarms are blocked here, so the parent bounds a scenario that loops.
   int status = 0;
-  const bool reaped = waitpid(child, &status, 0) == child;
+  pid_t waited = 0;
+  for (uint32_t attempt = 0; attempt < 6000 && (waited = waitpid(child, &status, WNOHANG)) == 0; ++attempt) usleep(10'000);
+  if (waited == 0)
+  {
+    kill(child, SIGKILL);
+    waited = waitpid(child, &status, 0);
+  }
+  const bool reaped = waited == child;
   if (reaped && WIFSIGNALED(status)) dprintf(STDERR_FILENO, "%s: child died on signal %d\n", name, WTERMSIG(status));
   suite.expect(reaped && WIFEXITED(status) && WEXITSTATUS(status) == 0, name);
 }
