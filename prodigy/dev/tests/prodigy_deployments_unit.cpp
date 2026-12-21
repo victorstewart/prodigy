@@ -9543,6 +9543,147 @@ static void testCorrectedPlanKeepsAMajorityBesideADownFailedMember(TestSuite& su
   fixture.source = nullptr;
 }
 
+// A master fails over after it began to replace a stalled down member of a
+// failed version. That decision is not persisted: the new master has only the
+// durable plans and the members the Neurons report, and waits for the same
+// member again. It must keep the replacement already launched and never launch
+// a second one, and the rollout must still complete.
+static void testFailedMemberReplacementSurvivesFailover(TestSuite& suite, bool replacementServes)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, 3);
+  suite.expect(fixture.ready, "failed_member_failover_fixture_ready");
+  if (!fixture.ready) return;
+  ApplicationDeployment *source = fixture.source;
+  ApplicationDeployment *failed = fixture.successor;
+  auto settle = [&](ApplicationDeployment *owner, ContainerView *member) {
+    owner->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    owner->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+    owner->containerIsHealthy(member);
+    owner->containerIsRuntimeReady(member);
+  };
+  source->rollForward();
+  ContainerView *down = routineStatefulPendingInPlaceMember(failed);
+  if (down) settle(failed, down);
+  ContainerView *refused = routineStatefulPendingInPlaceMember(failed);
+  if (!down || !refused) { suite.expect(false, "failed_member_failover_makes_a_failed_version"); return; }
+  failed->containerInPlaceUpdateReceipt(refused, ContainerInPlaceUpdateResult::refused, "neuron refused"_ctv);
+  down->state = ContainerState::crashedRestarting;
+  down->runtimeReady = false;
+
+  auto correctedVersion = [&](void) {
+    ApplicationDeployment *version = new ApplicationDeployment();
+    version->plan = failed->plan;
+    version->plan.config.versionID = 3;
+    version->previous = source;
+    source->next = version;
+    ProdigyDeploymentTargetTestAccess::setFailedRemnant(*version, failed);
+    fixture.brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+    fixture.brain.deploymentsByApp.insert_or_assign(version->plan.config.applicationID, version);
+    return version;
+  };
+  failed->previous = nullptr;
+  failed->next = nullptr;
+  ApplicationDeployment *former = correctedVersion();
+  source->rollForward();
+  ProdigyDeploymentTargetTestAccess::checkFailedMemberWait(*former, prodigyRecoveryStallMs(former->plan.config));
+  ContainerView *replacement = nullptr;
+  for (ContainerView *member : former->containers)
+    if (member->state == ContainerState::scheduled) replacement = member;
+  if (replacement == nullptr) { suite.expect(false, "failed_member_failover_launches_a_replacement"); return; }
+  const uint128_t replacementUUID = replacement->uuid;
+  if (replacementServes)
+  {
+    // Its Neuron reports it healthy to the new master, not to the former one.
+    replacement->state = ContainerState::healthy;
+    replacement->runtimeReady = true;
+  }
+
+  // The new master: plans materialized with state none, and only the members
+  // the Neurons run. The former owner's queue, links and waits are gone.
+  auto reported = [](ApplicationDeployment *owner) {
+    for (ContainerView *member : owner->containers)
+    {
+      member->plannedWork = nullptr;
+      if (member->state == ContainerState::aboutToDestroy) member->state = ContainerState::healthy;
+    }
+  };
+  reported(source);
+  reported(failed);
+  source->state = DeploymentState::none;
+  ApplicationDeployment *promoted = correctedVersion();
+  promoted->nShardGroups = 1;
+  replacement->plannedWork = nullptr;
+  replacement->statefulRetirementReplacementUUID = 0;
+  promoted->containers.insert(replacement);
+  promoted->containersByShardGroup.insert(0, replacement);
+  promoted->racksByShardGroup[0].insert(replacement->machine->rack);
+  promoted->recoverAfterReboot();
+
+  bytell_hash_set<uint128_t> launchedHere;
+  bool majority = true, bounded = true, kept = true, takenOver = false;
+  auto owns = [&](ApplicationDeployment *owner) {
+    return promoted->previous == owner || ProdigyDeploymentTargetTestAccess::failedRemnant(*promoted) == owner;
+  };
+  for (uint32_t step = 0; step < 48 && promoted->state != DeploymentState::running && promoted->state != DeploymentState::failed; ++step)
+  {
+    ContainerView *pending = routineStatefulPendingInPlaceMember(promoted), *retiring = nullptr, *launched = nullptr;
+    uint32_t live = 0, healthy = 0;
+    kept = kept && fixture.brain.containers.contains(replacementUUID);
+    bytell_hash_set<ContainerView *> seen;
+    auto from = [&](ApplicationDeployment *owner) {
+      for (ContainerView *member : owner->containers)
+      {
+        if (!seen.insert(member).second || member->state == ContainerState::none || member->state == ContainerState::planned ||
+            member->state == ContainerState::destroyed) continue;
+        ++live;
+        if (member->state == ContainerState::healthy && member != pending) ++healthy;
+        if (member->state == ContainerState::destroying) retiring = member;
+      }
+    };
+    from(promoted);
+    if (owns(source)) from(source);
+    if (owns(failed)) from(failed);
+    majority = majority && healthy >= 2;
+    bounded = bounded && live <= 4;
+    for (const auto& [waitingOn, waitState] : promoted->waitingOnContainers)
+      if (waitingOn && waitingOn->state == ContainerState::destroying) retiring = waitingOn;
+    for (ContainerView *member : promoted->containers)
+    {
+      if (member->state != ContainerState::scheduled && (member->state != ContainerState::healthy || member->runtimeReady)) continue;
+      if (member != pending) launched = member;
+      if (member != pending && member != replacement) launchedHere.insert(member->uuid);
+    }
+    if (retiring) promoted->containerDestroyed(retiring);
+    else if (pending) settle(promoted, pending);
+    else if (launched)
+    {
+      promoted->containerIsHealthy(launched);
+      promoted->containerIsRuntimeReady(launched);
+    }
+    else if (promoted->deployWaitingOnFailedVersionMember)
+      ProdigyDeploymentTargetTestAccess::checkFailedMemberWait(*promoted, prodigyRecoveryStallMs(promoted->plan.config));
+    else if (!takenOver && promoted->previous == failed)
+    {
+      takenOver = true;
+      ProdigyDeploymentTargetTestAccess::fireFailedVersionTakeover(*promoted);
+    }
+    else break;
+  }
+  uint32_t serving = 0;
+  for (ContainerView *member : promoted->containers)
+    serving += member->state == ContainerState::healthy && member->runtimeReady ? 1 : 0;
+  suite.expect(launchedHere.empty() && kept, "failed_member_failover_keeps_the_first_replacement_and_adds_no_second");
+  suite.expect(majority && bounded, "failed_member_failover_keeps_a_majority_and_one_extra_member_at_most");
+  suite.expect(promoted->state == DeploymentState::running && promoted->containers.size() == 3 && serving == 3 &&
+                   promoted->containers.contains(replacement),
+               "failed_member_failover_completes_the_rollout");
+  if (promoted->state != DeploymentState::running)
+    dprintf(STDERR_FILENO, "failover state=%u failure=%s launched=%zu size=%zu\n", unsigned(promoted->state),
+            fixture.brain.lastFailureMessage.c_str(), size_t(launchedHere.size()), size_t(promoted->containers.size()));
+  fixture.source = nullptr;
+}
+
 // Every outcome other than `applied` stops the rollout before another member
 // goes down.  A refusal leaves the old binary serving; a rollback restarts it
 // in the same container; a failure leaves the member's storage retained.  None
@@ -16708,6 +16849,8 @@ static void testDeploymentAuditFixes(TestSuite& suite)
                                        FailedMemberDownCase::replacementFails, FailedMemberDownCase::noFreeMachine,
                                        FailedMemberDownCase::noMajority, FailedMemberDownCase::downInPredecessorPlace})
     testCorrectedPlanKeepsAMajorityBesideADownFailedMember(suite, variant);
+  testFailedMemberReplacementSurvivesFailover(suite, false);
+  testFailedMemberReplacementSurvivesFailover(suite, true);
   testCanaryRollbackRearmsPredecessorAutoscale(suite);
   testStatefulShardGroupLimitIsReported(suite);
   testRoutineStatefulInPlaceSurplusMemberHasNoSlot(suite);
