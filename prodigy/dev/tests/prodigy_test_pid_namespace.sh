@@ -69,6 +69,7 @@ unset PRODIGY_TEST_PID_NAMESPACE_STAGE
 
 base=""
 home=""
+return_cgroup=""
 created_base=0
 
 prepare_delegation()
@@ -76,13 +77,32 @@ prepare_delegation()
    [[ "${EUID}" -eq 0 && -f "${cgroupfs}/cgroup.controllers" ]] || return 1
    home="$(sed -n 's/^0:://p' /proc/self/cgroup)"
    [[ -n "${home}" ]] || return 1
+   # An earlier run moved this guest's processes there; see below.
+   if [[ "${PRODIGY_DEV_TEST_BOUNDARY:-}" == apple-container && "${home}" == /guest ]]
+   then
+      home=/
+      return_cgroup=/guest
+   fi
    if [[ "${stage}" == scoped ]]
    then
       base="${cgroupfs}${home}"
    elif ! systemd_host
    then
       # A cgroup owned by this guest's own init: use a fresh child of it.
-      echo "${controllers}" > "${cgroupfs}${home%/}/cgroup.subtree_control" 2>/dev/null || return 1
+      if ! echo "${controllers}" > "${cgroupfs}${home%/}/cgroup.subtree_control" 2>/dev/null
+      then
+         # An Apple Container's own cgroup is not the kernel's root, so it cannot
+         # delegate while it holds processes. Move that disposable guest's
+         # processes into a child of it, this script included, and try again.
+         [[ "${PRODIGY_DEV_TEST_BOUNDARY:-}" == apple-container && "${home}" == / ]] || return 1
+         mkdir -p "${cgroupfs}/guest" || return 1
+         for pid in $(cat "${cgroupfs}/cgroup.procs")
+         do
+            echo "${pid}" > "${cgroupfs}/guest/cgroup.procs" 2>/dev/null || true
+         done
+         echo "${controllers}" > "${cgroupfs}/cgroup.subtree_control" 2>/dev/null || return 1
+         return_cgroup=/guest
+      fi
       base="${cgroupfs}${home%/}/prodigy-test-$$"
       mkdir "${base}" || return 1
       created_base=1
@@ -103,7 +123,7 @@ release_delegation()
    find "${base}/tests" "${base}/inner" -depth -type d -exec rmdir {} + 2>/dev/null || true
    if (( created_base ))
    then
-      echo 0 > "${cgroupfs}${home}/cgroup.procs" 2>/dev/null &&
+      echo 0 > "${cgroupfs}${home%/}${return_cgroup}/cgroup.procs" 2>/dev/null &&
          rmdir "${base}/outer" "${base}" 2>/dev/null || true
    fi
 }

@@ -72,7 +72,10 @@ then
 fi
 
 ip link set lo up
-ip link add "${boundary}" type dummy
+# The Apple Container kernel has no dummy device. A veth end serves as well:
+# nothing here needs a carrier or a peer that answers.
+ip link add "${boundary}" type dummy 2>/dev/null ||
+   ip link add "${boundary}" type veth peer name "${boundary}p"
 ip link set "${boundary}" mtu 1500
 ip link set "${boundary}" up
 
