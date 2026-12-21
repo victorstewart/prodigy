@@ -16123,6 +16123,27 @@ static void testReplacementsChargeOnlyWhatTheyPlace(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// An instance whose process was restarting when its machine was lost is
+// replaced like any other.
+static void testRestartingInstanceIsReplacedWithItsMachine(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'119);
+  Machine *lost = h.addMachine(MachineLifetime::owned, 1);
+  ContainerView *restarting = h.seedHealthy(lost, ApplicationLifetime::base);
+  const uint128_t restartingUUID = restarting->uuid;
+  h.deployment.nTargetBase = 1;
+  h.deployment.containerFailed(restarting, 1, 6, "crashed"_ctv, true);
+  suite.expect(restarting->state == ContainerState::crashedRestarting, "restarting_instance_is_restarting");
+  Machine *spare = h.addMachine(MachineLifetime::owned, 1);
+  lost->state = MachineState::hardwareFailure;
+  h.deployment.drainMachine(lost, true);
+  suite.expect(h.ready && h.liveOn(spare, ApplicationLifetime::base) == 1 && !h.brain.containers.contains(restartingUUID) &&
+                   h.deployment.nDeployedBase == 1 && h.queuedTopic(NeuronTopic::spinContainer) == 1,
+               "restarting_instance_is_replaced_with_its_machine");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 // The newest shard group loses a member's health during its grace period.
 // The cull waits, and growth with it; the group can become whole again
@@ -16264,6 +16285,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   });
   expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
   expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
+  expectChildScenario(suite, "restarting_instance_is_replaced", testRestartingInstanceIsReplacedWithItsMachine);
   expectChildScenario(suite, "replacements_charge_only_what_they_place", testReplacementsChargeOnlyWhatTheyPlace);
 }
 

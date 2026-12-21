@@ -3494,6 +3494,7 @@ private:
               }
             case ContainerState::scheduled:
             case ContainerState::healthy:
+            case ContainerState::crashedRestarting:
               {
                 if (containersAreDead)
                 {
