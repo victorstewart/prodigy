@@ -13,7 +13,8 @@
 //   - a private map that changed is created new and filled from the
 //     predecessor's map through the generic conversion (copy now, catch up
 //     after the swap);
-//   - a map the predecessor lacks starts empty;
+//   - a map the predecessor lacks starts empty; a new shared map must be the
+//     host interface's pinned instance, which the first successor creates;
 //   - global data (.rodata, .data, .bss) is the successor's own.
 // A refused conversion, or any layout change to a shared pinned map, fails
 // with a named reason before anything is attached.
@@ -96,7 +97,8 @@ inline bool mapIDsForProgram(int fd, std::vector<__u32>& mapIDs, std::string& fa
 template <size_t SharedCount>
 inline bool switchboardLoadRuntimeBPFSuccessor(String objectPath, String programName, int predecessorProgramFD,
                                                const char *const (&shared)[SharedCount],
-                                               SwitchboardRuntimeBPFSuccessor& successor, std::string& failure)
+                                               SwitchboardRuntimeBPFSuccessor& successor, std::string& failure,
+                                               uint32_t hostIfindex = 0)
 {
   using namespace SwitchboardRuntimeBPFSuccessorDetail;
   failure.clear();
@@ -138,14 +140,23 @@ inline bool switchboardLoadRuntimeBPFSuccessor(String objectPath, String program
   auto candidate = std::make_unique<BPFProgram>();
   ProdigyRuntimeBPFObjectChange change;
   std::vector<ProdigyBPFMapLayout> target;
-  const bool loaded = candidate->load(objectPath, programName, [&](struct bpf_object *object, Vector<int>&) {
+  const bool loaded = candidate->load(objectPath, programName, [&](struct bpf_object *object, Vector<int>& retained) {
     switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
     if (!prodigyDescribeBPFObjectMaps(object, target, failure) ||
         !prodigyClassifyRuntimeBPFObjectChange(source, target, shared, change, failure)) return;
     for (size_t i = 0; i < change.maps.size(); ++i)
     {
       const auto& plan = change.maps[i];
-      if (plan.added) continue;
+      if (plan.added)
+      {
+        if (hostIfindex && plan.name == switchboardHostAffinityMapName &&
+            !switchboardReusePinnedHostAffinity(object, hostIfindex, retained))
+        {
+          failure = "cannot reuse pinned map " + plan.name;
+          return;
+        }
+        continue;
+      }
       const auto from = std::find_if(source.begin(), source.end(), [&](const auto& old) { return old.name == plan.name; });
       const int fd = successor.predecessorMapFDs[from - source.begin()];
       if (plan.change == ProdigyBPFMapChange::convertible)
@@ -178,6 +189,9 @@ inline bool switchboardLoadRuntimeBPFSuccessor(String objectPath, String program
     const uint32_t id = map ? switchboardKernelMapID(bpf_map__fd(map)) : 0;
     if (!id || std::find(mapIDs.begin(), mapIDs.end(), id) != mapIDs.end())
     {
+      // Every hook of this host interface gets the one pinned instance.
+      if (id && hostIfindex && plan.name == switchboardHostAffinityMapName &&
+          switchboardPinHostAffinity(candidate.get(), hostIfindex)) continue;
       failure = "shared map " + plan.name + " has no predecessor identity";
       return false;
     }

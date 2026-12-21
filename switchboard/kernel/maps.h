@@ -62,20 +62,19 @@ struct {
   __uint(max_entries, MAX_PORTALS * 256);
 } wh_egress4 SEC(".maps");
 
-// An established TCP connection must keep its backend when RX moves to another
-// CPU while Maglev membership is changing.
-struct switchboard_tcp_affinity {
-  struct container_id container;
-  __be32 initial_sequence;
-  bool saw_syn;
-};
 struct {
   __uint(type, BPF_MAP_TYPE_LRU_HASH);
   __type(key, struct flow_key);
   __type(value, struct switchboard_tcp_affinity);
 #ifdef SWITCHBOARD_CONTAINER_ROUTER
   __uint(max_entries, SWITCHBOARD_CONTAINER_TCP_AFFINITY);
+} lru_mapping SEC(".maps");
+#define SWITCHBOARD_TCP_AFFINITY lru_mapping
 #else
   __uint(max_entries, SWITCHBOARD_HOST_TCP_AFFINITY);
+} host_affinity SEC(".maps");
+// One instance per machine, pinned beside white_replies. The name differs from
+// the private lru_mapping of older host objects, so a live upgrade starts this
+// table empty instead of resizing an LRU map, which nothing can convert.
+#define SWITCHBOARD_TCP_AFFINITY host_affinity
 #endif
-} lru_mapping SEC(".maps");

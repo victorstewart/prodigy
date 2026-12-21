@@ -2559,8 +2559,8 @@ private:
     return true;
   }
 
-  // BTF IDs describe types only within one BTF object. Shared reply maps
-  // retain the host TCX object's IDs when the balancer opens the same map.
+  // BTF IDs describe types only within one BTF object. The maps the balancer
+  // shares through a pin retain the IDs of whichever object created them.
   static bool retainedPrimaryBalancerBTFTypeMatches(const btf *left, uint32_t leftID,
                                                      const btf *right, uint32_t rightID,
                                                      unsigned depth = 0)
@@ -2602,16 +2602,18 @@ private:
 
   static bool retainedPrimaryBalancerMapMatches(const RetainedPrimaryBalancerMap& retained,
                                                   const bpf_map *candidate, const btf *candidateBTF,
-                                                  uint32_t pinnedReplyMapID)
+                                                  uint32_t pinnedReplyMapID, uint32_t pinnedAffinityMapID)
   {
     const auto& info = retained.info;
     if (candidate == nullptr || info.type == BPF_MAP_TYPE_STRUCT_OPS || info.btf_vmlinux_value_type_id != 0 ||
         info.type != bpf_map__type(candidate) || info.key_size != bpf_map__key_size(candidate) ||
         info.value_size != bpf_map__value_size(candidate) || info.max_entries != bpf_map__max_entries(candidate) ||
         info.map_flags != bpf_map__map_flags(candidate) || info.map_extra != bpf_map__map_extra(candidate)) return false;
-    if (std::strcmp(bpf_map__name(candidate), "white_replies") == 0 && pinnedReplyMapID != 0)
+    const uint32_t pinnedMapID = std::strcmp(bpf_map__name(candidate), "white_replies") == 0 ? pinnedReplyMapID
+        : std::strcmp(bpf_map__name(candidate), switchboardHostAffinityMapName) == 0 ? pinnedAffinityMapID : 0;
+    if (pinnedMapID != 0)
     {
-      if (info.id != pinnedReplyMapID || info.btf_id == 0) return false;
+      if (info.id != pinnedMapID || info.btf_id == 0) return false;
       btf *retainedBTF = btf__load_from_kernel_by_id(info.btf_id);
       if (libbpf_get_error(retainedBTF) || retainedBTF == nullptr) return false;
       const bool compatible =
@@ -2644,16 +2646,21 @@ private:
     Vector<RetainedPrimaryBalancerMap> maps = {};
     if (!readRetainedPrimaryBalancerMaps(priorFD, maps, failureReport))
       return reject("running primary balancer map IDs could not be opened");
-    String replyPin = {};
-    switchboardWhiteholeReplyFlowPinPath(replyPin, ifindex);
-    const int replyFD = bpf_obj_get(replyPin.c_str());
-    const int pinError = errno;
-    const uint32_t pinnedReplyMapID = switchboardKernelMapID(replyFD);
-    if (replyFD >= 0) ::close(replyFD);
-    if ((replyFD < 0 && pinError != ENOENT) || (replyFD >= 0 && pinnedReplyMapID == 0))
+    const auto pinnedID = [ifindex](void (*pinPath)(String&, uint32_t), uint32_t& id) {
+      String path = {};
+      pinPath(path, ifindex);
+      const int fd = bpf_obj_get(path.c_str());
+      if (fd < 0) return errno == ENOENT;
+      id = switchboardKernelMapID(fd);
+      ::close(fd);
+      return id != 0;
+    };
+    uint32_t pinnedReplyMapID = 0, pinnedAffinityMapID = 0;
+    if (!pinnedID(switchboardWhiteholeReplyFlowPinPath, pinnedReplyMapID) ||
+        !pinnedID(switchboardHostAffinityPinPath, pinnedAffinityMapID))
     {
       closeRetainedPrimaryBalancerMaps(maps);
-      return reject("primary balancer shared reply map pin could not be opened");
+      return reject("primary balancer shared map pin could not be opened");
     }
 
     bool reusable = true;
@@ -2669,7 +2676,7 @@ private:
         const bool named = found != maps.end() && std::strncmp(reinterpret_cast<const char *>(found->info.name), bpf_map__name(map), BPF_OBJ_NAME_LEN) == 0;
         if (!named) continue; // object-only maps are rejected by program-ID equality below if selected.
         const char *failure = nullptr;
-        if (!retainedPrimaryBalancerMapMatches(*found, map, candidateBTF, pinnedReplyMapID))
+        if (!retainedPrimaryBalancerMapMatches(*found, map, candidateBTF, pinnedReplyMapID, pinnedAffinityMapID))
           failure = "map shape, type, or pinned identity differs";
         else if (!retainedPrimaryBalancerImmutableMapMatches(*found, map))
           failure = "read-only map contents differ";
@@ -2804,8 +2811,8 @@ private:
 
         BPFProgram *program = eth.attachXDP(balancerObjectPath, "bal_ingress"_ctv, flags,
                                             [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
-                                              if (host_egress && !switchboardShareHostAffinity(obj, host_egress)) return;
                                               switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
+                                              if (!switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds)) return;
                                               int inner_map_fd = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(container_id), RING_SIZE, nullptr);
                                               if (inner_map_fd < 0)
                                               {
@@ -2932,8 +2939,8 @@ private:
       installedOwnedRoutablePrefixes6.clear();
     }
 
-    if (host_egress && (!switchboardHostAffinityID(host_egress) ||
-                        switchboardHostAffinityID(host_egress) != switchboardHostAffinityID(bpf_router)))
+    if (host_egress && (!switchboardProgramUsesPinnedHostAffinity(host_egress, eth.ifidx) ||
+                        !switchboardProgramUsesPinnedHostAffinity(bpf_router, eth.ifidx)))
     {
       appendAttachLog("Switchboard balancer and host TCX have different TCP affinity maps");
       return false;

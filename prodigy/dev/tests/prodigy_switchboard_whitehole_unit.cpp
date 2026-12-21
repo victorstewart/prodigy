@@ -15,6 +15,7 @@
 #include <switchboard/overlay.route.h>
 #include <switchboard/owned.routable.prefix.h>
 #include <switchboard/whitehole.route.h>
+#include <prodigy/runtime.bpf.map.layout.h>
 #include <prodigy/quic.cid.generator.h>
 
 #include <cstdio>
@@ -322,12 +323,73 @@ static void verifyDevelopmentWhiteholeMapAllocation(TestSuite& suite)
   switchboardConfigureDevelopmentWhiteholeMapAllocation(developmentObject);
   suite.expect(objectWhiteholeMapsUseAllocation(developmentObject, true, switchboardDevelopmentWhiteholeMapEntries),
                "switchboard_development_whitehole_maps_use_bounded_sparse_allocation");
+  const struct bpf_map *developmentAffinity = developmentObject
+      ? bpf_object__find_map_by_name(developmentObject, switchboardHostAffinityMapName) : nullptr;
+  suite.expect(developmentAffinity && bpf_map__max_entries(developmentAffinity) == switchboardDevelopmentWhiteholeMapEntries &&
+                   bpf_map__map_flags(developmentAffinity) == 0,
+               "switchboard_development_host_affinity_is_small_and_keeps_lru_flags");
   if (developmentObject)
   {
     bpf_object__close(developmentObject);
   }
 
   savedDevMode ? ::setenv("PRODIGY_DEV_MODE", savedDevModeText.c_str(), 1) : ::unsetenv("PRODIGY_DEV_MODE");
+}
+
+// The host hooks share one affinity table and a live upgrade from a release
+// whose host objects each held a private one must be admitted. Objects are
+// opened, never loaded.
+static void verifyHostAffinityContract(TestSuite& suite)
+{
+  const auto layouts = [](const char *object, std::vector<ProdigyBPFMapLayout>& maps) -> bool {
+    String path = {};
+    path.assign(PRODIGY_TEST_BINARY_DIR);
+    path.append("/"_ctv);
+    path.append(object, std::strlen(object));
+    std::string failure;
+    return prodigyReadBPFObjectMapLayouts(path.c_str(), maps, failure);
+  };
+  const auto find = [](std::vector<ProdigyBPFMapLayout>& maps, const char *name) -> ProdigyBPFMapLayout * {
+    const auto found = std::find_if(maps.begin(), maps.end(), [&](const auto& map) { return map.name == name; });
+    return found == maps.end() ? nullptr : &*found;
+  };
+  std::vector<ProdigyBPFMapLayout> container;
+  ProdigyBPFMapLayout *cache = layouts("container.egress.router.ebpf.o", container) ? find(container, "lru_mapping") : nullptr;
+  suite.expect(cache && cache->maxEntries == SWITCHBOARD_CONTAINER_TCP_AFFINITY && !find(container, switchboardHostAffinityMapName),
+               "switchboard_container_hairpins_keep_their_own_affinity_cache");
+  suite.expect(std::find_if(std::begin(prodigyRuntimeBPFSharedMaps), std::end(prodigyRuntimeBPFSharedMaps),
+                            [](const char *name) { return std::strcmp(name, switchboardHostAffinityMapName) == 0; }) !=
+                   std::end(prodigyRuntimeBPFSharedMaps),
+               "switchboard_host_affinity_is_a_shared_map");
+  std::vector<ProdigyBPFMapLayout> first;
+  for (const char *object : {"balancer.ebpf.o", "host.ingress.router.ebpf.o", "host.ingress.router.dev.ebpf.o", "host.egress.router.ebpf.o"})
+  {
+    std::vector<ProdigyBPFMapLayout> target;
+    ProdigyBPFMapLayout *shared = layouts(object, target) ? find(target, switchboardHostAffinityMapName) : nullptr;
+    suite.expect(shared && shared->type == BPF_MAP_TYPE_LRU_HASH && shared->maxEntries == SWITCHBOARD_HOST_TCP_AFFINITY &&
+                     shared->flags == 0 && !find(target, "lru_mapping"),
+                 "switchboard_host_object_uses_only_the_shared_affinity_table");
+    if (!shared || !cache) return;
+    ProdigyBPFMapConversion conversion;
+    std::string reason;
+    if (first.empty()) first.push_back(*shared);
+    suite.expect(prodigyPlanBPFMapConversion(first[0], *shared, conversion, reason) == ProdigyBPFMapChange::identical,
+                 "switchboard_host_objects_agree_on_the_affinity_layout");
+    // The earlier release: the same object with a private 5000-entry cache.
+    std::vector<ProdigyBPFMapLayout> source = target;
+    *find(source, switchboardHostAffinityMapName) = *cache;
+    ProdigyRuntimeBPFObjectChange change;
+    const bool admitted = prodigyClassifyRuntimeBPFObjectChange(source, target, prodigyRuntimeBPFSharedMaps, change, reason);
+    if (!admitted) std::fprintf(stderr, "  %s: %s\n", object, reason.c_str());
+    suite.expect(admitted && !change.convertsState &&
+                     std::any_of(change.maps.begin(), change.maps.end(), [](const auto& map) {
+                       return map.added && map.name == switchboardHostAffinityMapName;
+                     }),
+                 "switchboard_upgrade_from_private_affinity_starts_the_shared_table_empty");
+    change = {};
+    suite.expect(prodigyClassifyRuntimeBPFObjectChange(target, target, prodigyRuntimeBPFSharedMaps, change, reason) && !change.convertsState,
+                 "switchboard_later_upgrade_keeps_the_shared_table");
+  }
 }
 
 static IPPrefix makePrefix(const char *cidr)
@@ -3107,9 +3169,11 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
 
   uint32_t testIfindex = uint32_t(::getpid()) ^ 0x57484f4cu;
   // The host hooks must keep the same TCP owner through ring changes.
-  const auto affinity = switchboardHostAffinityID(&host);
-  auto shareAffinity = [&](bpf_object *object, Vector<int>&) {
-    expectNamed(switchboardShareHostAffinity(object, &host), "reuses_host_affinity_fd");
+  String affinityPin = {};
+  switchboardHostAffinityPinPath(affinityPin, testIfindex);
+  (void)unlink(affinityPin.c_str());
+  auto shareAffinity = [&](bpf_object *object, Vector<int>& retained) {
+    expectNamed(switchboardReusePinnedHostAffinity(object, testIfindex, retained), "reuses_host_affinity_fd");
   };
   String balancerPath = {}, outboundPath = {};
   balancerPath.assign(PRODIGY_TEST_BINARY_DIR);
@@ -3117,10 +3181,12 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   outboundPath.assign(PRODIGY_TEST_BINARY_DIR);
   outboundPath.append("/host.egress.router.ebpf.o"_ctv);
   BPFProgram balancer = {}, outbound = {};
-  expectNamed(affinity && balancer.load(balancerPath, "bal_ingress"_ctv, shareAffinity) &&
+  expectNamed(switchboardPinHostAffinity(&host, testIfindex) && balancer.load(balancerPath, "bal_ingress"_ctv, shareAffinity) &&
                   outbound.load(outboundPath, "host_egress"_ctv, shareAffinity) &&
-                  switchboardHostAffinityID(&balancer) == affinity && switchboardHostAffinityID(&outbound) == affinity,
+                  switchboardProgramUsesPinnedHostAffinity(&balancer, testIfindex) &&
+                  switchboardProgramUsesPinnedHostAffinity(&outbound, testIfindex),
               "shares_tcp_affinity_across_xdp_and_host_tcx");
+  (void)unlink(affinityPin.c_str());
   balancer.close();
   outbound.close();
   String establishedPinPath = {};
@@ -7832,6 +7898,13 @@ int main(int argc, char **argv)
   {
     TestSuite suite = {};
     verifyDevelopmentWhiteholeMapAllocation(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
+  if (argc == 2 && std::strcmp(argv[1], "--host-affinity-contract-only") == 0)
+  {
+    TestSuite suite = {};
+    verifyHostAffinityContract(suite);
     return suite.failed == 0 ? 0 : 1;
   }
 

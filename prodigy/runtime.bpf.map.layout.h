@@ -403,7 +403,7 @@ inline void prodigyConvertBPFRecord(const ProdigyBPFRecordConversion& conversion
 // one must change in the same instant for a new layout to be safe, which no
 // single compare-and-swap gives, so (phase 1) their layout must not change.
 inline constexpr const char *prodigyRuntimeBPFSharedMaps[] = {
-  "white_replies", "wh_targets", "wh_flows", "wh_pending", "ct_tcp_flows", "lru_mapping",
+  "white_replies", "wh_targets", "wh_flows", "wh_pending", "ct_tcp_flows", "host_affinity",
 };
 
 // A userspace-owned map can be re-snapshotted after the old process

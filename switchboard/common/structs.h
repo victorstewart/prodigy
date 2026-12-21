@@ -48,6 +48,14 @@ struct container_id {
   bool hasID;
 };
 
+// An established TCP connection must keep its backend when RX moves to another
+// CPU while Maglev membership is changing.
+struct switchboard_tcp_affinity {
+  struct container_id container;
+  __be32 initial_sequence;
+  bool saw_syn;
+};
+
 struct switchboard_whitehole_binding {
   struct container_id container;
   __u64 nonce;

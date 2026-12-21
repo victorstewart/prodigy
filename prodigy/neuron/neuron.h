@@ -5185,7 +5185,7 @@ protected:
         tcx_egress_program->openMap("ext_portals"_ctv, [&](int mapFD) -> void {
           hasPortalMaps = mapFD >= 0;
         });
-        if (hasPortalMaps == false || !switchboardHostAffinityID(tcx_egress_program) ||
+        if (hasPortalMaps == false || !switchboardPinHostAffinity(tcx_egress_program, eth.ifidx) ||
             (reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
             switchboardProgramHasCompatibleWormholeFlowMaps(tcx_egress_program) == false ||
             (reuseWormholeFlowMaps &&
@@ -5215,9 +5215,11 @@ protected:
         }
         bool mapsReused = reuseWormholeFlowMaps == false;
         bool whiteholeMapReused = !reuseWhiteholeReplyMap;
+        bool affinityReused = false;
         tcx_egress_program = eth.attachBPF(BPF_TCX_EGRESS, hostEgressPath, "host_egress"_ctv,
                                            [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
                                              switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
+                                             affinityReused = switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds);
                                              if (reuseWhiteholeReplyMap)
                                                whiteholeMapReused = switchboardReusePinnedWhiteholeReplyFlowMap(obj, eth.ifidx, inner_map_fds);
                                              if (reuseWormholeFlowMaps)
@@ -5226,7 +5228,8 @@ protected:
                                              }
                                            });
         if (tcx_egress_program &&
-            (mapsReused == false || whiteholeMapReused == false ||
+            (mapsReused == false || whiteholeMapReused == false || affinityReused == false ||
+             !switchboardPinHostAffinity(tcx_egress_program, eth.ifidx) ||
              (reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
              (reuseWormholeFlowMaps &&
               switchboardProgramUsesPinnedWormholeFlowMaps(tcx_egress_program, eth.ifidx) == false)))
@@ -5295,7 +5298,7 @@ protected:
             hasPortalMaps = mapFD >= 0;
           });
           if (hasPortalMaps == false ||
-              switchboardHostAffinityID(tcx_ingress_program) != switchboardHostAffinityID(tcx_egress_program) ||
+              !switchboardProgramUsesPinnedHostAffinity(tcx_ingress_program, eth.ifidx) ||
               !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
               switchboardProgramUsesPinnedWormholeFlowMaps(tcx_ingress_program, eth.ifidx) == false)
           {
@@ -5333,16 +5336,16 @@ protected:
           eth.addIP(containerSubnet6);
 
           // load and setup tcx ingress program
-          bool affinityReused = false;
           tcx_ingress_program = eth.attachBPF(BPF_TCX_INGRESS, hostIngressPath, "host_ingress"_ctv,
                                               [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
                                                 switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
-                                                affinityReused = switchboardShareHostAffinity(obj, tcx_egress_program);
+                                                (void)switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds);
                                                 (void)switchboardReusePinnedWhiteholeReplyFlowMap(obj, eth.ifidx, inner_map_fds);
                                                 (void)switchboardReusePinnedWormholeFlowMaps(obj, eth.ifidx, inner_map_fds);
                                               });
           if (tcx_ingress_program &&
-              (!affinityReused || !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
+              (!switchboardProgramUsesPinnedHostAffinity(tcx_ingress_program, eth.ifidx) ||
+               !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
                switchboardProgramUsesPinnedWormholeFlowMaps(tcx_ingress_program, eth.ifidx) == false))
           {
             basics_log("setupNetworking detaching host ingress without shared wormhole flow map path=%s ifidx=%d\n",

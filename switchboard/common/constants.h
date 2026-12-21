@@ -9,10 +9,13 @@
 #define MAX_PORTALS 1024
 #define MAX_CONTAINERS_PER_PORTAL (1 << 14) // aka 16,384 application servers, this should be plenty fine for a long time
 
-// Container hairpins have their own small cache. The machine-wide table
-// must cover the flow budget even while a new portal ring is published.
+// Container hairpins have their own small cache. The three host hooks share
+// one machine-wide table. It holds a quarter of the 2^20 established flows:
+// an entry matters only while a changed portal ring would pick another target,
+// and the least recently used connection is the one that loses it. The kernel
+// preallocates an LRU table, about 31 MiB per machine at this size.
 #define SWITCHBOARD_CONTAINER_TCP_AFFINITY 5000
-#define SWITCHBOARD_HOST_TCP_AFFINITY WORMHOLE_FLOW_MAX_ENTRIES
+#define SWITCHBOARD_HOST_TCP_AFFINITY (1U << 18)
 
 // portal_meta flags
 // use quic's connection id for the hash calculation

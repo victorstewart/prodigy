@@ -258,21 +258,28 @@ static bool testPrimaryBalancerWarmReuse(TestSuite& suite, const char *balancerP
   BPFProgram hostReplyOwner = {};
   if (!hostReplyOwner.load(host, "host_egress"_ctv, [](bpf_object *object, Vector<int>&) {
         switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
-      }) || !switchboardPinWhiteholeReplyFlowMap(&hostReplyOwner, primary.ifidx)) return false;
+      }) || !switchboardPinWhiteholeReplyFlowMap(&hostReplyOwner, primary.ifidx) ||
+      !switchboardPinHostAffinity(&hostReplyOwner, primary.ifidx)) return false;
 
-  const auto loadBalancer = [&](BPFProgram& program, bool reusePinnedReply, uint32_t& id) {
+  const auto loadBalancer = [&](BPFProgram& program, bool reusePinnedReply, bool reusePinnedAffinity, uint32_t& id) {
     bool reused = !reusePinnedReply;
+    bool shared = !reusePinnedAffinity;
     uint64_t tag = 0;
     return program.load(balancer, "bal_ingress"_ctv, [&](bpf_object *object, Vector<int>& retainedFDs) {
       switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
       if (reusePinnedReply)
         reused = switchboardReusePinnedWhiteholeReplyFlowMap(object, primary.ifidx, retainedFDs);
-    }) && reused && Switchboard::primaryBalancerProgramIdentity(program.prog_fd, id, tag);
+      if (reusePinnedAffinity)
+        shared = switchboardReusePinnedHostAffinity(object, primary.ifidx, retainedFDs);
+    }) && reused && shared && Switchboard::primaryBalancerProgramIdentity(program.prog_fd, id, tag);
   };
-  uint32_t wrongMapProgramID = 0, expectedProgramID = 0;
+  uint32_t wrongMapProgramID = 0, wrongAffinityProgramID = 0, expectedProgramID = 0;
   BPFProgram wrongMapProgram = {};
+  BPFProgram wrongAffinityProgram = {};
   BPFProgram predecessor = {};
-  if (!loadBalancer(wrongMapProgram, false, wrongMapProgramID) || !loadBalancer(predecessor, true, expectedProgramID))
+  if (!loadBalancer(wrongMapProgram, false, true, wrongMapProgramID) ||
+      !loadBalancer(wrongAffinityProgram, true, false, wrongAffinityProgramID) ||
+      !loadBalancer(predecessor, true, true, expectedProgramID))
     return false;
   if (bpf_xdp_attach(primary.ifidx, wrongMapProgram.prog_fd, XDP_FLAGS_SKB_MODE, nullptr) != 0) return false;
   Switchboard rejected(primary);
@@ -284,6 +291,12 @@ static bool testPrimaryBalancerWarmReuse(TestSuite& suite, const char *balancerP
   bpf_xdp_attach_opts replace = {};
   replace.sz = sizeof(replace);
   replace.old_prog_fd = wrongMapProgram.prog_fd;
+  if (bpf_xdp_attach(primary.ifidx, wrongAffinityProgram.prog_fd, XDP_FLAGS_SKB_MODE, &replace) != 0) return false;
+  suite.expect(!SwitchboardRingTestAccess::warmPrimary(rejected, wrongAffinityProgramID, balancer) &&
+                 bpf_xdp_query_id(primary.ifidx, XDP_FLAGS_SKB_MODE, &attached) == 0 && attached == wrongAffinityProgramID,
+               "warm_primary_rejects_a_balancer_with_its_own_affinity_table");
+  if (suite.failed != 0) return false;
+  replace.old_prog_fd = wrongAffinityProgram.prog_fd;
   if (bpf_xdp_attach(primary.ifidx, predecessor.prog_fd, XDP_FLAGS_SKB_MODE, &replace) != 0) return false;
 
   Switchboard adopted(primary);
@@ -291,6 +304,18 @@ static bool testPrimaryBalancerWarmReuse(TestSuite& suite, const char *balancerP
   suite.expect(handedOff && bpf_xdp_query_id(primary.ifidx, XDP_FLAGS_SKB_MODE, &attached) == 0 &&
                  attached != expectedProgramID && SwitchboardRingTestAccess::primaryUsesMaps(adopted, predecessor),
                "warm_primary_reuses_every_live_map_with_sparse_development_and_shared_reply_abi");
+
+  // A clean stop detaches both TCX programs and leaves the balancer. The ones
+  // loaded at the next start must agree with it through the pin alone.
+  hostReplyOwner.close();
+  BPFProgram restartedHost = {};
+  suite.expect(restartedHost.load(host, "host_egress"_ctv, [&](bpf_object *object, Vector<int>& retainedFDs) {
+                 switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+                 (void)switchboardReusePinnedHostAffinity(object, primary.ifidx, retainedFDs);
+               }) && switchboardPinHostAffinity(&restartedHost, primary.ifidx) &&
+                 switchboardProgramUsesPinnedHostAffinity(&restartedHost, primary.ifidx) &&
+                 switchboardProgramUsesPinnedHostAffinity(&predecessor, primary.ifidx),
+               "restarted_host_tcx_agrees_with_the_surviving_balancer");
   return suite.failed == 0;
 }
 

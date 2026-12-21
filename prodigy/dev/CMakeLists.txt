@@ -1371,6 +1371,22 @@ endforeach()
 add_custom_target(runtime_bpf_layout_fixtures DEPENDS ${RUNTIME_BPF_LAYOUT_FIXTURES})
 add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures)
 add_dependencies(prodigy_runtime_bpf_delta_unit runtime_bpf_layout_fixtures)
+set(HOST_AFFINITY_FIXTURES)
+foreach(AFFINITY_RELEASE before after)
+   set(AFFINITY_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/host_affinity_fixture.${AFFINITY_RELEASE}.ebpf.o")
+   set(AFFINITY_FLAG)
+   if(AFFINITY_RELEASE STREQUAL "after")
+      set(AFFINITY_FLAG -DSHARED_AFFINITY=1)
+   endif()
+   add_custom_command(OUTPUT "${AFFINITY_FIXTURE}"
+                      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures"
+                      COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} ${AFFINITY_FLAG} -MMD -MF "${AFFINITY_FIXTURE}.d" -c
+                              ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_affinity_fixture.ebpf.c -o "${AFFINITY_FIXTURE}"
+                      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_affinity_fixture.ebpf.c
+                      DEPFILE "${AFFINITY_FIXTURE}.d")
+   list(APPEND HOST_AFFINITY_FIXTURES "${AFFINITY_FIXTURE}")
+endforeach()
+add_custom_target(host_affinity_fixtures DEPENDS ${HOST_AFFINITY_FIXTURES})
 # Reproduce a live change in the real ingress program and its debug maps.
 math(EXPR NEXT_INGRESS_DEBUG "1 - ${PRODIGY_DEBUG_VALUE}")
 set(NEXT_INGRESS "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/container.ingress.router.ebpf.o")
@@ -1382,7 +1398,7 @@ add_custom_command(OUTPUT "${NEXT_INGRESS}"
                    DEPENDS ${PRODIGY_ROOT}/switchboard/kernel/container.ingress.router.ebpf.c
                    DEPFILE "${NEXT_INGRESS}.d")
 add_custom_target(runtime_bpf_next_ingress DEPENDS "${NEXT_INGRESS}")
-add_dependencies(prodigy_runtime_bpf_attach_unit tcx_next_fixture runtime_bpf_layout_fixtures runtime_bpf_next_ingress
+add_dependencies(prodigy_runtime_bpf_attach_unit tcx_next_fixture runtime_bpf_layout_fixtures runtime_bpf_next_ingress host_affinity_fixtures
    balancer_router host_ingress_router host_egress_router host_ingress_router_dev
    container_ingress_router container_ingress_declared_router container_egress_router container_egress_declared_router)
 if(PROJECT_ENABLE_TESTS)
@@ -2978,6 +2994,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_switchboard_development_map_allocation_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit --development-map-allocation-only
+   )
+   add_test(
+      NAME prodigy_switchboard_host_affinity_contract_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit --host-affinity-contract-only
    )
    add_test(
       NAME prodigy_host_egress_bpf_load_smoke
