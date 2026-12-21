@@ -1947,6 +1947,10 @@ private:
     // that cannot exist.
     releaseContainerPlacementCounts(container);
     destructContainer(container, false);
+    // A launch refused at once fails inside schedule(), which still cancels
+    // the item it is executing. The view is freed here.
+    if (currentlyExecutingWork != nullptr && currentlyExecutingWork->getBase()->container == container)
+      currentlyExecutingWork->getBase()->container = nullptr;
     containerDestroyed(container);
     brain->deploymentFailed(
         this,
