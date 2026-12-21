@@ -1655,6 +1655,22 @@ int main(void)
                  "remove_sweep_stops_no_brain_before_its_checkpoint");
   }
 
+  // The Brain's budgets replace a stale registry copy.
+  {
+    Vector<MothershipProdigyClusterMachineSchema> schemas = {};
+    schemas.emplace_back().schema = "stale"_ctv;
+    schemas.back().budget = 5;
+    schemas.emplace_back().schema = "deleted"_ctv;
+    schemas.back().budget = 4;
+    FreezeProvisioning report = {};
+    auto& live = report.budgets.emplace_back();
+    live.schema = "stale"_ctv;
+    live.budget = 2;
+    mothershipApplyLiveMachineBudgets(schemas, report);
+    suite.expect(schemas.size() == 2 && schemas[0].budget == 2 && schemas[1].budget == 0,
+                 "live_machine_budgets_replace_the_registry_copy");
+  }
+
   // Tagging requires the registry to name the adopted machine first.
   {
     MothershipProdigyCluster stored = {};

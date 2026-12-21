@@ -2757,6 +2757,30 @@ int main(void)
     }
     suite.expect(removeRemoteCreated, "remove_remote_created");
 
+    // A Brain accepts a budget below its running Brains, so the registry must
+    // store it too, or its copy stays stale for good.
+    MothershipProdigyCluster reduced = loadedRemoteManagedGcp;
+    reduced.topology.machines.clear();
+    for (auto& schema : reduced.machineSchemas) schema.budget = 0;
+    String reductionFailure = {};
+    const bool refusedWithoutBrains = !registry.persistClusterMutation(reduced, nullptr, &reductionFailure) &&
+                                      reductionFailure.equals("brain capacity is below nBrains"_ctv);
+    for (uint32_t index = 0; index < reduced.nBrains; ++index)
+    {
+      ClusterMachine& brain = reduced.topology.machines.emplace_back();
+      brain.source = ClusterMachineSource::created;
+      brain.backing = ClusterMachineBacking::cloud;
+      brain.isBrain = true;
+      brain.uuid = 0x7700 + index;
+      brain.cloud.cloudID.snprintf<"budget-brain-{itoa}"_ctv>(uint64_t(index));
+      brain.ssh.address.snprintf<"10.77.0.{itoa}"_ctv>(uint64_t(index + 1));
+    }
+    MothershipProdigyCluster storedReduced = {};
+    const bool persistedReduced = registry.persistClusterMutation(reduced, &storedReduced, &reductionFailure);
+    if (!persistedReduced) basics_log("detail persist_reduced_budget: %s\n", reductionFailure.c_str());
+    suite.expect(refusedWithoutBrains && persistedReduced && storedReduced.machineSchemas[0].budget == 0,
+                 "registry_stores_a_budget_below_the_running_brains");
+
     bool removeLocalAdopted = registry.removeCluster("local-homelab"_ctv, &failure);
     if (!removeLocalAdopted)
     {

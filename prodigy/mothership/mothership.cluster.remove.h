@@ -986,6 +986,19 @@ static inline void mothershipCollectAdoptedClusterRemoveMachines(const Mothershi
   }
 }
 
+// The Brain owns machine budgets. The registry's copy is stale whenever its
+// write failed after the Brain accepted a change. A schema the Brain does not
+// have buys nothing.
+static inline void mothershipApplyLiveMachineBudgets(Vector<MothershipProdigyClusterMachineSchema>& schemas, const FreezeProvisioning& report)
+{
+  for (MothershipProdigyClusterMachineSchema& schema : schemas)
+  {
+    schema.budget = 0;
+    for (const FreezeProvisioning::SchemaBudget& live : report.budgets)
+      if (live.schema.equals(schema.schema)) schema.budget = live.budget;
+  }
+}
+
 // The registry must name an adopted machine before anything tags it: removal
 // and rollback clear and exclude only the machines the registry names.
 static inline bool mothershipAdoptedMachinesRecorded(const MothershipProdigyCluster& stored, const Vector<ClusterMachine>& machines, String& failure)

@@ -21882,6 +21882,21 @@ LOCAL_RUNTIME
     return lockClusterForMutation(controlCluster, failure);
   }
 
+  // Loads a cluster to change its machine schemas, with the Brain's budgets in
+  // place of the registry's copy. The mutation lock keeps them current until
+  // the command writes the record back.
+  bool loadMachineSchemaMutationTarget(const char *operationName, const char *identityArg, MothershipProdigyCluster& controlCluster, String& failure)
+  {
+    if (loadRemoteClusterMutationTarget(operationName, identityArg, controlCluster, failure) == false) return false;
+    FreezeProvisioning report = {};
+    String readFailure = {};
+    if (requestProvisioning(controlCluster, FreezeProvisioning::inspect, report, readFailure))
+      mothershipApplyLiveMachineBudgets(controlCluster.machineSchemas, report);
+    else
+      basics_log("%s warning: live machine budgets unavailable, the registry copy may be stale: %s\n", operationName, readFailure.c_str());
+    return true;
+  }
+
   void runUpsertMachineSchemas(int argc, char *argv[])
   {
     if (argc < 2)
@@ -21892,7 +21907,7 @@ LOCAL_RUNTIME
 
     String failure = {};
     MothershipProdigyCluster controlCluster = {};
-    if (loadRemoteClusterMutationTarget("upsertMachineSchemas", argv[0], controlCluster, failure) == false)
+    if (loadMachineSchemaMutationTarget("upsertMachineSchemas", argv[0], controlCluster, failure) == false)
     {
       basics_log("upsertMachineSchemas success=0 identity=%s failure=%s\n", argv[0], failure.c_str());
       exit(EXIT_FAILURE);
@@ -22242,7 +22257,7 @@ LOCAL_RUNTIME
 
     String failure = {};
     MothershipProdigyCluster controlCluster = {};
-    if (loadRemoteClusterMutationTarget("deltaMachineBudget", argv[0], controlCluster, failure) == false)
+    if (loadMachineSchemaMutationTarget("deltaMachineBudget", argv[0], controlCluster, failure) == false)
     {
       basics_log("deltaMachineBudget success=0 identity=%s failure=%s\n", argv[0], failure.c_str());
       exit(EXIT_FAILURE);
@@ -22335,13 +22350,9 @@ LOCAL_RUNTIME
     MothershipProdigyCluster desiredCluster = controlCluster;
     if (!mothershipDeltaClusterMachineBudget(desiredCluster.machineSchemas, schema, delta, nullptr, &failure))
     {
-      if (operationID.empty())
-      {
-        basics_log("deltaMachineBudget success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
-        exit(EXIT_FAILURE);
-      }
-      // A prior reduction or deletion can make this local calculation invalid.
-      // Brain checks its receipt first and validates fresh deltas against its own cap.
+      // A prior reduction or deletion, or a stale registry, can make this local
+      // calculation invalid. Brain checks its receipt first and validates fresh
+      // deltas against its own cap.
       failure.clear();
     }
 
@@ -22428,7 +22439,7 @@ LOCAL_RUNTIME
 
     String failure = {};
     MothershipProdigyCluster controlCluster = {};
-    if (loadRemoteClusterMutationTarget("deleteMachineSchema", argv[0], controlCluster, failure) == false)
+    if (loadMachineSchemaMutationTarget("deleteMachineSchema", argv[0], controlCluster, failure) == false)
     {
       basics_log("deleteMachineSchema success=0 identity=%s failure=%s\n", argv[0], failure.c_str());
       exit(EXIT_FAILURE);

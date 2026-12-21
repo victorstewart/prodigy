@@ -1144,6 +1144,15 @@ private:
       capacity += managedSchema.budget;
     }
 
+    // A Brain accepts a budget below the Brains already running. Refusing the
+    // record then would leave the registry's budget stale for good.
+    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+    {
+      uint64_t running = 0;
+      for (const ClusterMachine& machine : cluster.topology.machines) running += machine.isBrain;
+      capacity = std::max(capacity, running);
+    }
+
     if (capacity > UINT32_MAX)
     {
       return UINT32_MAX;
