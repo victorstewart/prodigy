@@ -9933,6 +9933,46 @@ static void serialize(S&& serializer, PublicTlsCertificateState& state)
   serializer.value1b(state.releasePending);
 }
 
+// One public certificate's lifecycle as the reports print it. A list of these
+// travels as an optional trailing argument beside pullApplicationReport and
+// pullClusterReport, so neither report's own bytes change. No key material.
+class PublicTlsCertificateStatusReport {
+public:
+
+  uint16_t applicationID = 0;
+  uint64_t deploymentID = 0;
+  String wormholeName;
+  String identityName;
+  int64_t notAfterMs = 0;
+  int64_t nextRenewAtMs = 0;
+  int64_t lastAttemptMs = 0;
+  int64_t lastSuccessMs = 0;
+  uint32_t failureCount = 0;
+  String lastFailure;
+
+  void stringify(String& string) const
+  {
+    string.snprintf_add<"publicTlsCertificate: applicationID={itoa} deploymentID={itoa} wormhole={} identity={} notAfterMs={itoa} nextRenewAtMs={itoa} lastAttemptMs={itoa} lastSuccessMs={itoa} failureCount={itoa} lastFailure={}\n"_ctv>(
+        applicationID, deploymentID, wormholeName, identityName, uint64_t(notAfterMs), uint64_t(nextRenewAtMs),
+        uint64_t(lastAttemptMs), uint64_t(lastSuccessMs), failureCount, lastFailure);
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, PublicTlsCertificateStatusReport& report)
+{
+  serializer.value2b(report.applicationID);
+  serializer.value8b(report.deploymentID);
+  serializer.text1b(report.wormholeName, UINT32_MAX);
+  serializer.text1b(report.identityName, UINT32_MAX);
+  serializer.value8b(report.notAfterMs);
+  serializer.value8b(report.nextRenewAtMs);
+  serializer.value8b(report.lastAttemptMs);
+  serializer.value8b(report.lastSuccessMs);
+  serializer.value4b(report.failureCount);
+  serializer.text1b(report.lastFailure, UINT32_MAX);
+}
+
 static inline bool prodigyPublicTlsCertificateStatesEqual(const PublicTlsCertificateState& lhs, const PublicTlsCertificateState& rhs)
 {
   return prodigyPublicTlsCertificateSpecsEqual(lhs.spec, rhs.spec) &&

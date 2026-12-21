@@ -5590,13 +5590,33 @@ public:
     return certificateLifecycleJitteredRenewAtMs(prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, prodigyDefaultCertificateRenewAfterLifetimePermille), privateTlsVaultJitterSeed(seedSource) ^ salt);
   }
 
-  static void noteCertificateFailure(uint32_t& failureCount, String& storedFailure, const String& failure)
+  template <typename State>
+  static void recordCertificateFailure(State& state, const String& failure)
   {
-    storedFailure = failure;
-    if (failureCount < UINT32_MAX)
+    state.lastFailure = failure;
+    if (state.failureCount < UINT32_MAX)
     {
-      failureCount += 1;
+      state.failureCount += 1;
     }
+  }
+
+  static void noteCertificateFailure(PublicTlsCertificateState& certificate, const String& failure)
+  {
+    recordCertificateFailure(certificate, failure);
+    basics_log("public TLS certificate failure applicationID=%u deploymentID=%llu wormhole=%.*s identity=%.*s failures=%u notAfterMs=%lld failure=%.*s\n",
+               unsigned(certificate.spec.applicationID), (unsigned long long)certificate.spec.deploymentID,
+               int(certificate.spec.wormholeName.size()), reinterpret_cast<const char *>(certificate.spec.wormholeName.data()),
+               int(certificate.spec.identityName.size()), reinterpret_cast<const char *>(certificate.spec.identityName.data()),
+               unsigned(certificate.failureCount), (long long)certificate.identity.notAfterMs,
+               int(failure.size()), reinterpret_cast<const char *>(failure.data()));
+  }
+
+  static void noteCertificateFailure(PrivateTlsVaultLifecycleState& lifecycle, const String& failure)
+  {
+    recordCertificateFailure(lifecycle, failure);
+    basics_log("private TLS vault renewal failure applicationID=%u failures=%u failure=%.*s\n",
+               unsigned(lifecycle.applicationID), unsigned(lifecycle.failureCount),
+               int(failure.size()), reinterpret_cast<const char *>(failure.data()));
   }
 
   static bool acmeDNSCredentialListAllows(const String& list, const String& recordName, bool zoneMatch)
@@ -6971,7 +6991,7 @@ public:
       if (!pendingAcmeLineageImports.contains(certificateKey))
       {
         certificate->lastAttemptMs = attemptedAtMs;
-        noteCertificateFailure(certificate->failureCount, certificate->lastFailure, response.failure);
+        noteCertificateFailure(*certificate, response.failure);
         noteMasterAuthorityRuntimeStateChanged();
       }
       return false;
@@ -12031,6 +12051,31 @@ public:
     }
   }
 
+  // Serialized certificate lifecycles for one application, or for all when
+  // applicationID is 0; empty when there are none.
+  String publicTlsCertificateStatusReports(uint16_t applicationID) const
+  {
+    Vector<PublicTlsCertificateStatusReport> reports = {};
+    for (const PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
+    {
+      if (applicationID != 0 && certificate.spec.applicationID != applicationID) continue;
+      PublicTlsCertificateStatusReport& report = reports.emplace_back();
+      report.applicationID = certificate.spec.applicationID;
+      report.deploymentID = certificate.spec.deploymentID;
+      report.wormholeName = certificate.spec.wormholeName;
+      report.identityName = certificate.spec.identityName;
+      report.notAfterMs = certificate.identity.notAfterMs;
+      report.nextRenewAtMs = certificate.nextRenewAtMs;
+      report.lastAttemptMs = certificate.lastAttemptMs;
+      report.lastSuccessMs = certificate.lastSuccessMs;
+      report.failureCount = certificate.failureCount;
+      report.lastFailure = certificate.lastFailure;
+    }
+    String serialized = {};
+    if (reports.empty() == false) BitseryEngine::serialize(serialized, reports);
+    return serialized;
+  }
+
   uint32_t advanceApiCredentialExpiryNotices(int64_t nowMs)
   {
     constexpr int64_t warningLeadMs = 7LL * 24 * 60 * 60 * 1000;
@@ -12086,6 +12131,30 @@ public:
           continue;
         }
         seenNoticeIDs.insert(notice.stableID);
+        desired.push_back(std::move(notice));
+      }
+    }
+
+    // A public certificate still this close to expiry has missed its renewals.
+    for (const PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
+    {
+      const int64_t deadlineMs = certificate.identity.notAfterMs;
+      const int64_t lifetimeMs = deadlineMs - certificate.identity.notBeforeMs;
+      if (certificate.releasePending || certificate.identity.certPem.empty() || lifetimeMs <= 0 ||
+          deadlineMs > nowMs + std::min<int64_t>(warningLeadMs, lifetimeMs / 6))
+      {
+        continue;
+      }
+      ApiCredential subject = {};
+      subject.name.snprintf<"public-tls:{itoa}:{}:{}"_ctv>(certificate.spec.deploymentID, certificate.spec.wormholeName, certificate.spec.identityName);
+      subject.provider = certificate.spec.issuer;
+      subject.generation = certificate.identity.generation;
+      ApiCredentialExpiryNotice notice = {};
+      if (buildApiCredentialExpiryNotice(
+              certificate.spec.applicationID, subject, deadlineMs, nowMs,
+              deadlineMs <= nowMs ? ApiCredentialExpirySeverity::expired : ApiCredentialExpirySeverity::warning, notice) &&
+          seenNoticeIDs.insert(notice.stableID).second)
+      {
         desired.push_back(std::move(notice));
       }
     }
@@ -20918,7 +20987,7 @@ public:
         }
         if (failure.size() > 0)
         {
-          noteCertificateFailure(certificate->failureCount, certificate->lastFailure, failure);
+          noteCertificateFailure(*certificate, failure);
           certificateChanged = true;
         }
         (void)cleanupPublicTlsPendingDNS01Challenges(*certificate);
@@ -21073,12 +21142,64 @@ public:
     return false;
   }
 
-  bool recoverPublicTlsCertificateLineage(PublicTlsCertificateState& certificate, const ProdigyCertbotPaths& paths)
+  // True when the lineage on disk holds an unexpired certificate for exactly
+  // the wanted names that is not already in use and is not itself due for
+  // renewal. A failed import is then worth repeating; another order is not.
+  static bool publicTlsLineageReplacesIdentity(const PublicTlsCertificateState& certificate, int64_t nowMs)
   {
-    if (certificate.lastAttemptMs <= certificate.lastSuccessMs ||
-        (certificate.lastFailure.size() > 0 && certificate.lastFailure.equal("certbot completed without importing lineage"_ctv) == false))
+    String fullchainPem = {}, keyPem = {}, leafPem = {}, chainPem = {}, failure = {};
+    if (readACMELineageFile(certificate.lineagePath, "fullchain.pem", fullchainPem, failure) == false ||
+        readACMELineageFile(certificate.lineagePath, "privkey.pem", keyPem, failure) == false ||
+        splitFirstPEMCertificate(fullchainPem, leafPem, chainPem, failure) == false ||
+        (leafPem.equals(certificate.identity.certPem) && keyPem.equals(certificate.identity.keyPem)))
     {
       return false;
+    }
+    X509 *leafCert = VaultPem::x509FromPem(leafPem);
+    EVP_PKEY *leafKey = VaultPem::privateKeyFromPem(keyPem);
+    Vector<String> names = {};
+    int64_t notBeforeMs = 0;
+    int64_t notAfterMs = 0;
+    bool usable = leafCert != nullptr && leafKey != nullptr && X509_check_private_key(leafCert, leafKey) == 1 &&
+                  publicTlsKeyMatchesSpec(leafKey, certificate.spec.keyType) &&
+                  x509DNSSubjectAltNames(leafCert, names, failure) && publicTlsDomainSetsEqual(certificate.spec.domains, names) &&
+                  x509TimeToEpochMs(X509_get0_notBefore(leafCert), notBeforeMs) && x509TimeToEpochMs(X509_get0_notAfter(leafCert), notAfterMs) &&
+                  prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, certificate.spec.renewAfterLifetimePermille) > nowMs;
+    if (usable && certificate.spec.staging == false)
+    {
+      // Certbot keeps staging and production lineages under one name. A
+      // staging certificate can never become the production one.
+      char issuer[512] = {};
+      X509_NAME_oneline(X509_get_issuer_name(leafCert), issuer, sizeof(issuer));
+      usable = std::strstr(issuer, "(STAGING)") == nullptr;
+    }
+    if (leafCert) X509_free(leafCert);
+    if (leafKey) EVP_PKEY_free(leafKey);
+    return usable;
+  }
+
+  // Returns true when the lineage on disk, not another order, is the way
+  // forward, whether or not this attempt imported it.
+  bool recoverPublicTlsCertificateLineage(PublicTlsCertificateState& certificate, const ProdigyCertbotPaths& paths, int64_t nowMs)
+  {
+    const bool privateKeyMissing = certificate.identity.certPem.size() > 0 && certificate.identity.keyPem.size() == 0;
+    if (certificate.lastAttemptMs <= certificate.lastSuccessMs && privateKeyMissing == false)
+    {
+      return false;
+    }
+    if (certificate.lineagePath.size() == 0)
+    {
+      prodigyCertbotLineagePath(brainConfig, certificate, paths, certificate.lineagePath);
+    }
+    if (publicTlsLineageReplacesIdentity(certificate, nowMs) == false)
+    {
+      return false;
+    }
+    // The first import runs at once. After it fails, retry under the backoff.
+    if (certificate.lastFailure.size() > 0 && certificate.lastFailure.equal("certbot completed without importing lineage"_ctv) == false &&
+        certificateLifecycleBackoffActive(nowMs, certificate.lastAttemptMs, certificate.lastSuccessMs, certificate.failureCount, publicTlsCertificateJitterSeed(certificate)))
+    {
+      return true;
     }
     AcmeLineageImportRequest request = {};
     request.clusterUUID = brainConfig.clusterUUID;
@@ -21087,14 +21208,11 @@ public:
     request.wormholeName = certificate.spec.wormholeName;
     request.certName = certificate.certbotCertName.size() ? certificate.certbotCertName : certificate.spec.identityName;
     request.renewedDomains = certificate.spec.domains;
-    if (certificate.lineagePath.size() == 0)
-    {
-      prodigyCertbotLineagePath(brainConfig, certificate, paths, certificate.lineagePath);
-    }
     request.lineagePath = certificate.lineagePath;
 
     AcmeLineageImportResponse response = {};
-    return importACMELineage(request, response);
+    (void)importACMELineage(request, response);
+    return true;
   }
 
   uint32_t advancePublicTlsCertificateLifecycles(int64_t nowMs, const ProdigyCertbotPaths& paths = {})
@@ -21116,7 +21234,7 @@ public:
       {
         continue;
       }
-      if (certificate.lastAttemptMs > certificate.lastSuccessMs && recoverPublicTlsCertificateLineage(certificate, paths))
+      if (recoverPublicTlsCertificateLineage(certificate, paths, nowMs))
       {
         continue;
       }
@@ -21139,7 +21257,7 @@ public:
       if (prodigyBuildCertbotCertonlyCommand(brainConfig, certificate, paths, command, &failure) == false)
       {
         certificate.lastAttemptMs = nowMs;
-        noteCertificateFailure(certificate.failureCount, certificate.lastFailure, failure);
+        noteCertificateFailure(certificate, failure);
         noteMasterAuthorityRuntimeStateChanged();
         continue;
       }
@@ -21154,7 +21272,7 @@ public:
           continue;
         }
         certificate.lastAttemptMs = nowMs;
-        noteCertificateFailure(certificate.failureCount, certificate.lastFailure, failure);
+        noteCertificateFailure(certificate, failure);
         noteMasterAuthorityRuntimeStateChanged();
         continue;
       }
@@ -21164,7 +21282,7 @@ public:
       if (prodigySpawnArgv(command.argv, command.env, pid, &failure) == false)
       {
         prodigyReleaseCertbotLockFD(lockFD);
-        noteCertificateFailure(certificate.failureCount, certificate.lastFailure, failure);
+        noteCertificateFailure(certificate, failure);
         noteMasterAuthorityRuntimeStateChanged();
         continue;
       }
@@ -21197,7 +21315,7 @@ public:
       {
         String failure = {};
         failure.assign("tls vault factory is missing"_ctv);
-        noteCertificateFailure(lifecycle.failureCount, lifecycle.lastFailure, failure);
+        noteCertificateFailure(lifecycle, failure);
         noteMasterAuthorityRuntimeStateChanged();
         continue;
       }
@@ -21207,7 +21325,7 @@ public:
       {
         String failure = {};
         failure.assign("external tls vault authority material requires operator refresh"_ctv);
-        noteCertificateFailure(lifecycle.failureCount, lifecycle.lastFailure, failure);
+        noteCertificateFailure(lifecycle, failure);
         noteMasterAuthorityRuntimeStateChanged();
         continue;
       }
@@ -21222,7 +21340,7 @@ public:
         String failure = {};
         if (generateManagedTlsVaultFactoryMaterial(factory, &failure) == false || validateApplicationTlsVaultFactoryMaterial(factory, &failure) == false)
         {
-          noteCertificateFailure(lifecycle.failureCount, lifecycle.lastFailure, failure);
+          noteCertificateFailure(lifecycle, failure);
           noteMasterAuthorityRuntimeStateChanged();
           continue;
         }
@@ -21239,7 +21357,7 @@ public:
       String failure = {};
       if (buildPrivateTlsVaultLifecycleState(factory, nowMs, next, &failure) == false)
       {
-        noteCertificateFailure(lifecycle.failureCount, lifecycle.lastFailure, failure);
+        noteCertificateFailure(lifecycle, failure);
         noteMasterAuthorityRuntimeStateChanged();
         continue;
       }
@@ -56908,7 +57026,9 @@ public:
                        report.nApplications,
                        size_t(serializedReport.size()));
           PRODIGY_DEBUG_FLUSH();
-          Message::construct(mothership->wBuffer, MothershipTopic::pullClusterReport, serializedReport);
+          const String certificateReports = publicTlsCertificateStatusReports(0);
+          if (certificateReports.empty()) Message::construct(mothership->wBuffer, MothershipTopic::pullClusterReport, serializedReport);
+          else Message::construct(mothership->wBuffer, MothershipTopic::pullClusterReport, serializedReport, certificateReports);
           {
             uint8_t sample[16] = {0};
             size_t sampleCount = (mothership->wBuffer.size() < sizeof(sample) ? size_t(mothership->wBuffer.size()) : sizeof(sample));
@@ -57051,7 +57171,9 @@ public:
             BitseryEngine::serialize(serializedReport, report);
             serializedBytes = serializedReport.size();
 
-            Message::construct(mothership->wBuffer, MothershipTopic::pullApplicationReport, serializedReport);
+            const String certificateReports = publicTlsCertificateStatusReports(applicationID);
+            if (certificateReports.empty()) Message::construct(mothership->wBuffer, MothershipTopic::pullApplicationReport, serializedReport);
+            else Message::construct(mothership->wBuffer, MothershipTopic::pullApplicationReport, serializedReport, certificateReports);
           }
 
           const auto [heapUsedAfter, heapMappedAfter, heapFreeAfter] = debugPullApplicationReportMetrics();

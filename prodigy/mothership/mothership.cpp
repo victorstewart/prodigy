@@ -14873,6 +14873,21 @@ private:
     basics_log("resizeKvmMachine success=1 operationID=%s targetMachineUUID=%s guestBootID=%s targetCPUs=%u targetMemoryMiB=%u\n", plan.operationID.c_str(), plan.targetMachineUUID.c_str(), observedBootID.c_str(), plan.targetCPUs, plan.targetMemoryMiB);
   }
 
+  // The certificate list is an optional trailing argument; an older Brain
+  // sends none.
+  static void appendPublicTlsCertificateReports(Message *response, uint8_t *args, String& text)
+  {
+    String serialized = {};
+    Vector<PublicTlsCertificateStatusReport> certificates = {};
+    if (args >= response->terminal() ||
+        ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), serialized) == false ||
+        BitseryEngine::deserializeSafe(serialized, certificates) == false)
+    {
+      return;
+    }
+    for (const PublicTlsCertificateStatusReport& certificate : certificates) certificate.stringify(text);
+  }
+
   void runClusterReport(int argc, char *argv[])
   {
     if (argc < 1)
@@ -14983,6 +14998,7 @@ private:
 
     String stringified = {};
     report.stringify(stringified);
+    appendPublicTlsCertificateReports(response, args, stringified);
 
     socket.close();
 
@@ -26024,6 +26040,7 @@ LOCAL_RUNTIME
 
         String stringified;
         report.stringify(stringified);
+        appendPublicTlsCertificateReports(response, args, stringified);
 
         if (stringified.size() > 0)
         {

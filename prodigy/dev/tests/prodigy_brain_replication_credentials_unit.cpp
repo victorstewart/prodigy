@@ -51405,6 +51405,126 @@ static void testApiCredentialRotationKeepsPreviousGeneration(TestSuite& suite)
   brain.deployments.erase(plan.config.deploymentID());
 }
 
+// A certificate whose import keeps failing must be imported again from the
+// valid lineage on disk, not ordered again, and its trouble must be visible.
+static void testPublicTlsFailureRecoveryAndReporting(TestSuite& suite)
+{
+  ScopedTempDir temp;
+  if (suite.require(temp.valid(), "public_tls_failure_temp_dir") == false) return;
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.brainConfig.clusterUUID = uint128_t(0xAC31);
+  brain.brainConfig.controlSocketPath = "/run/prodigy/control.sock"_ctv;
+  brain.brainConfig.acme.accountEmail = "ops@example.com"_ctv;
+  brain.brainConfig.acme.termsAgreed = true;
+
+  constexpr uint16_t applicationID = 60'031;
+  std::filesystem::path configDir = temp.path / "config";
+  std::filesystem::path lineageDir = configDir / "live" / "app60031-api-public";
+  std::filesystem::create_directories(lineageDir);
+  ProdigyCertbotPaths paths = {};
+  paths.certbotPath = "/bin/false"_ctv;
+  std::string configDirText = configDir.string();
+  paths.configDir.assign(configDirText.data(), configDirText.size());
+  suite.expect(confineCertbotPathsToTestTemp(brain.brainConfig, paths, temp.path), "public_tls_failure_dirs_stay_in_test_temp");
+
+  PublicTlsCertificateState seed = {};
+  seed.spec.applicationID = applicationID;
+  seed.spec.deploymentID = (uint64_t(applicationID) << 48) | 1;
+  seed.spec.wormholeName = "api"_ctv;
+  seed.spec.identityName = "api-public"_ctv;
+  seed.spec.domains.push_back("api.example.com"_ctv);
+  seed.spec.issuer = "letsencrypt"_ctv;
+  seed.spec.keyType = "ecdsa"_ctv;
+  seed.spec.staging = true;
+  seed.certbotCertName = "app60031-api-public"_ctv;
+  std::string lineageText = lineageDir.string();
+  seed.lineagePath.assign(lineageText.data(), lineageText.size());
+  brain.masterAuthorityRuntimeState.publicTlsCertificates.push_back(seed);
+  PublicTlsCertificateState& certificate = brain.masterAuthorityRuntimeState.publicTlsCertificates[0];
+
+  String certPem = {}, keyPem = {}, chainPem = {};
+  suite.expect(generateACMELineage(lineageDir, seed.spec.domains, certPem, keyPem, nullptr, true, &chainPem), "public_tls_failure_writes_lineage");
+  // A foreign chain makes the import fail while the certificate stays valid.
+  std::filesystem::path foreignDir = temp.path / "foreign";
+  std::filesystem::create_directories(foreignDir);
+  String foreignCert = {}, foreignKey = {}, foreignChain = {};
+  suite.expect(generateACMELineage(foreignDir, seed.spec.domains, foreignCert, foreignKey, nullptr, true, &foreignChain), "public_tls_failure_writes_foreign_lineage");
+  auto writeFullchain = [&](const String& chain) -> bool {
+    std::string text(reinterpret_cast<const char *>(certPem.data()), certPem.size());
+    text.append(reinterpret_cast<const char *>(chain.data()), chain.size());
+    return writeTextFile(lineageDir / "fullchain.pem", text);
+  };
+  suite.expect(writeFullchain(foreignChain), "public_tls_failure_breaks_chain");
+
+  int64_t nowMs = Time::now<TimeResolution::ms>();
+  certificate.lastAttemptMs = nowMs;
+  certificate.failureCount = 1;
+  certificate.lastFailure = "certbot completed without importing lineage"_ctv;
+  suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 0 && brain.publicTlsCertbotJobs.empty() &&
+                   certificate.failureCount == 2 && certificate.identity.certPem.empty(),
+               "public_tls_failed_import_does_not_order_another_certificate");
+  suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 0 && brain.publicTlsCertbotJobs.empty() &&
+                   certificate.failureCount == 2,
+               "public_tls_failed_import_waits_for_its_backoff");
+  suite.expect(writeFullchain(chainPem), "public_tls_failure_repairs_chain");
+  nowMs += 24LL * 60 * 60 * 1000;
+  suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 0 && brain.publicTlsCertbotJobs.empty() &&
+                   certificate.identity.certPem.equals(certPem) && certificate.identity.keyPem.equals(keyPem) && certificate.failureCount == 0,
+               "public_tls_failed_import_is_retried_after_its_backoff");
+
+  // A restored certificate without its private key comes back from disk too.
+  certificate.identity.keyPem.clear();
+  certificate.nextRenewAtMs = 0;
+  certificate.lastFailure = "stored private key is missing or does not match the certificate"_ctv;
+  suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 0 && brain.publicTlsCertbotJobs.empty() &&
+                   certificate.identity.keyPem.equals(keyPem),
+               "public_tls_missing_private_key_is_reimported_from_disk");
+
+  // The lineage already in use answers no failed renewal: order again.
+  certificate.nextRenewAtMs = 1;
+  certificate.lastSuccessMs = 1;
+  certificate.lastAttemptMs = 2;
+  certificate.lastFailure.clear();
+  suite.expect(brain.advancePublicTlsCertificateLifecycles(nowMs, paths) == 1, "public_tls_interrupted_renewal_orders_again");
+  for (uint32_t attempt = 0; attempt < 1000 && brain.publicTlsCertbotJobs.empty() == false; ++attempt)
+  {
+    (void)brain.reapPublicTlsCertbotProcesses(nowMs);
+    usleep(1000);
+  }
+  suite.expect(certificate.lastFailure.equal("certbot exited without issuing certificate"_ctv) && certificate.failureCount == 1,
+               "public_tls_failed_renewal_is_recorded");
+
+  Mothership mothership = {};
+  for (MothershipTopic topic : {MothershipTopic::pullApplicationReport, MothershipTopic::pullClusterReport})
+  {
+    mothership.wBuffer.clear();
+    mothership.isFixedFile = true;
+    mothership.fslot = 1;
+    String request = {};
+    if (topic == MothershipTopic::pullApplicationReport) brain.mothershipHandler(&mothership, buildMothershipMessage(request, topic, applicationID));
+    else brain.mothershipHandler(&mothership, buildMothershipMessage(request, topic));
+    Vector<PublicTlsCertificateStatusReport> reports = {};
+    if (suite.require(mothership.wBuffer.size() >= sizeof(Message), "public_tls_report_responds") == false) return;
+    Message *response = reinterpret_cast<Message *>(mothership.wBuffer.data());
+    uint8_t *args = response->args;
+    String base = {}, extra = {};
+    suite.expect(ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), base) &&
+                     ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), extra) && args == response->terminal() &&
+                     BitseryEngine::deserializeSafe(extra, reports) && reports.size() == 1 &&
+                     reports[0].failureCount == 1 && reports[0].lastFailure.equals(certificate.lastFailure) &&
+                     reports[0].notAfterMs == certificate.identity.notAfterMs && reports[0].nextRenewAtMs == certificate.nextRenewAtMs,
+                 "public_tls_report_shows_expiry_renewal_and_failures");
+  }
+
+  constexpr int64_t dayMs = 24LL * 60 * 60 * 1000;
+  suite.expect(brain.advanceApiCredentialExpiryNotices(certificate.identity.notAfterMs - 8 * dayMs) == 0, "public_tls_expiry_notice_waits_for_its_lead");
+  suite.expect(brain.advanceApiCredentialExpiryNotices(certificate.identity.notAfterMs - 6 * dayMs) == 1 &&
+                   brain.masterAuthorityRuntimeState.apiCredentialExpiryNotices[0].applicationID == applicationID &&
+                   brain.masterAuthorityRuntimeState.apiCredentialExpiryNotices[0].deadlineMs == certificate.identity.notAfterMs,
+               "public_tls_expiry_raises_the_credential_expiry_notice");
+}
+
 static void testApiCredentialExpiryNotificationLifecycle(TestSuite& suite)
 {
   TestBrain brain = {};
@@ -57184,6 +57304,7 @@ int main(void)
         "brain-recovery-inventory-healthy-gate",
         "brain-registration-neuron-reconnect",
         "brain-timeout-cancellation",
+        "certificate-recovery",
         "cluster-report-bundle-identity",
         "completed-witness-supersession",
         "configure-backpressure",
@@ -58555,6 +58676,13 @@ int main(void)
     }
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "certificate-recovery") == 0)
+  {
+    testPublicTlsFailureRecoveryAndReporting(suite);
+    std::printf("CERTIFICATE_RECOVERY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
+    if (createdRing) Ring::shutdownForExec();
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = getenv("PRODIGY_TEST_ONLY");
       only != nullptr && strcmp(only, "api-credential-expiry-notification") == 0)
   {
@@ -58651,6 +58779,7 @@ int main(void)
   testCredentialBundleBuildAndApply(suite);
   testApiCredentialPolicyAvailability(suite);
   testApiCredentialExpiryNotificationLifecycle(suite);
+  testPublicTlsFailureRecoveryAndReporting(suite);
   testTlsResumptionRotationAckCoverage(suite);
   testNeuronContainerHandlerRecordsMasterLocalTlsResumptionAckWithoutBrainStream(suite);
   testBrainHandlerReplicationPaths(suite);
