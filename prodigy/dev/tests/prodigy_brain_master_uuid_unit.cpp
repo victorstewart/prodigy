@@ -209,6 +209,11 @@ public:
     reapRetiringMachines();
   }
 
+  void testResolveRetiringMachineClaims(Machine *machine)
+  {
+    resolveRetiringMachineClaims(machine);
+  }
+
   void testEvacuateFailedMachineContainers(Machine *machine)
   {
     evacuateFailedMachineContainers(machine);
@@ -3584,6 +3589,109 @@ static void runCompactionDonorFixtures(TestSuite& suite)
                          !strcmp(fx.brain.osUpdateDrainBlocker(&fx.donor, nullptr), "waitingForContainerExit"),
                      "drain_retry_moves_member_once_capacity_arrives");
       }
+    }
+  }
+
+  // A member that keeps restarting is still an instance: a drain moves it like
+  // a healthy one instead of counting it as placed and leaving it behind.
+  {
+    CompactionDonorFixture fx(62'013);
+    ApplicationDeployment& deployment = *fx.deployment;
+    fx.target.state = MachineState::healthy;
+    deployment.plan.stateless.nBase = 1;
+    deployment.nTargetBase = 1;
+    deployment.nDeployedBase = 1;
+    ContainerView *restarting = fx.addDonorMember(0x6201301, ContainerState::crashedRestarting);
+    deployment.countPerMachine[&fx.donor] = 1;
+    deployment.countPerRack[&fx.donorRack] = 1;
+    fx.donor.state = MachineState::updatingOS;
+    fx.brain.testIsMachineDrained(&fx.donor);
+    suite.expect(fx.indexedOn(fx.donor) == 0 && fx.indexedOn(fx.target) == 1 && deployment.nDeployedBase == 1 &&
+                     restarting->state == ContainerState::aboutToDestroy &&
+                     !strcmp(fx.brain.osUpdateDrainBlocker(&fx.donor, nullptr), "waitingForContainerExit"),
+                 "drain_replaces_a_restarting_member");
+  }
+
+  // The drain asks for a machine and waits for it, with its member off the
+  // machine index, when the drained machine dies. Whether the request then
+  // fails or is filled, the retirement recheck leaves no member behind.
+  for (bool stateful : {false, true})
+  {
+    for (bool filled : {false, true})
+    {
+      CompactionDonorFixture fx(62'014);
+      ApplicationDeployment& deployment = *fx.deployment;
+      deployment.plan.isStateful = stateful;
+      deployment.plan.stateless.nBase = 1;
+      deployment.nTargetBase = 1;
+      deployment.nDeployedBase = 1;
+      deployment.nHealthyBase = 1;
+      if (stateful)
+      {
+        deployment.plan.moveConstructively = true;
+        deployment.nShardGroups = 1;
+      }
+      ContainerView *member = fx.addDonorMember(0x6201401, ContainerState::healthy);
+      member->isStateful = stateful;
+      if (stateful)
+      {
+        deployment.containersByShardGroup.insert(0, member);
+        deployment.racksByShardGroup[0].insert(&fx.donorRack);
+      }
+      deployment.countPerMachine[&fx.donor] = 1;
+      deployment.countPerRack[&fx.donorRack] = 1;
+
+      // The target is still being provisioned: the drain claims it and waits.
+      fx.donor.state = MachineState::updatingOS;
+      fx.brain.testIsMachineDrained(&fx.donor);
+      const bool waiting = fx.target.claims.size() == 1 && fx.indexedOn(fx.donor) == 0 && deployment.nSuspended > 0 &&
+          member->state == ContainerState::healthy &&
+          !strcmp(fx.brain.osUpdateDrainBlocker(&fx.donor, nullptr), "waitingForCapacity");
+      suite.expect(waiting, "drain_waits_for_a_claimed_machine");
+      if (!waiting) continue;
+
+      fx.donor.state = MachineState::hardwareFailure;
+      fx.brain.testEvacuateFailedMachineContainers(&fx.donor);
+      if (filled)
+      {
+        // What Brain::resumeMachineClaimsIfSchedulingReady does for a claim.
+        Machine::Claim claim = fx.target.claims[0];
+        fx.target.claims.clear();
+        claim.ticket->nMore = 0;
+        claim.ticket->nNow = claim.nFit;
+        claim.ticket->shardGroups = claim.shardGroups;
+        claim.ticket->placementTopologyEpochs = claim.placementTopologyEpochs;
+        claim.ticket->machineNow = &fx.target;
+        fx.target.state = MachineState::healthy;
+        claim.ticket->coro->co_consume();
+      }
+      else
+      {
+        // The claimed machine is lost before it is ready, and no other can be
+        // provisioned. One becomes ready later.
+        fx.target.state = MachineState::missing;
+        fx.brain.testResolveRetiringMachineClaims(&fx.target);
+        fx.target.state = MachineState::healthy;
+      }
+      suite.expect(filled || (fx.indexedOn(fx.donor) == 1 && fx.brain.containers.contains(0x6201401)),
+                   "failed_request_returns_the_member_to_its_dead_machine");
+
+      if (filled)
+      {
+        // The replacement was already under way. Its predecessor is destroyed
+        // behind it, and no Neuron is left to confirm that kill.
+        suite.expect(member->state == ContainerState::aboutToDestroy && fx.indexedOn(fx.target) == 1,
+                     "filled_request_replaces_the_member_of_the_dead_machine");
+        deployment.destructContainer(member);
+        deployment.waitingOnContainers.insert_or_assign(member, ContainerState::destroyed);
+      }
+      fx.brain.testEvacuateFailedMachineContainers(&fx.donor);
+      uint32_t onTarget = 0;
+      for (ContainerView *container : deployment.containers) onTarget += container->machine == &fx.target ? 1 : 0;
+      suite.expect(fx.indexedOn(fx.donor) == 0 && fx.indexedOn(fx.target) == 1 && onTarget == 1 &&
+                       deployment.nDeployedBase == 1 && !fx.brain.containers.contains(0x6201401),
+                   filled ? "machine_dead_during_a_filled_drain_request_keeps_one_replacement"
+                          : "machine_dead_during_a_failed_drain_request_is_evacuated");
     }
   }
 
