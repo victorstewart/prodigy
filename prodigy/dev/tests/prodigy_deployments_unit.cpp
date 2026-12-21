@@ -15856,6 +15856,82 @@ static void testClaimedMachinesArriveInAnyOrder(TestSuite& suite, bool firstMemb
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// Reserves and queues one base instance the way the placement paths do.
+static ContainerView *queueStatelessInstance(StatelessAutoscaleHarness& h, Machine *machine)
+{
+  prodigyDebitMachineScalarResources(machine, h.deployment.plan.config, 1);
+  h.deployment.countPerMachine[machine] += 1;
+  h.deployment.countPerRack[machine->rack] += 1;
+  h.deployment.nDeployedBase += 1;
+  DeploymentWork *work = h.deployment.planStatelessConstruction(machine, ApplicationLifetime::base);
+  h.deployment.toSchedule.push_back(work);
+  return work->getBase()->container;
+}
+
+enum class QueueChange { replanned, unplaced, reallocated };
+
+// The scheduler waits for a kill acknowledgement before it launches the first
+// of three instances, and a machine is lost or drained during that wait. Every
+// instance launches exactly once and none on the lost machine.
+static void testQueueChangesWhileSchedulerWaits(TestSuite& suite, QueueChange change)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'110 + uint16_t(change)));
+  const bool reallocated = change == QueueChange::reallocated;
+  Machine *old = h.addMachine(MachineLifetime::owned, 1);
+  Machine *lost = h.addMachine(MachineLifetime::owned, reallocated ? 8 : 1);
+  Machine *others = h.addMachine(MachineLifetime::owned, 2);
+  Machine *spare = change == QueueChange::unplaced ? nullptr : h.addMachine(MachineLifetime::owned, 12);
+  ContainerView *retiring = h.seedHealthy(old, ApplicationLifetime::base);
+  h.deployment.state = DeploymentState::deploying;
+  for (uint32_t index = 0; reallocated && index < 6; ++index) h.seedHealthy(lost, ApplicationLifetime::base);
+  h.deployment.nTargetBase = 3 + (reallocated ? 6 : 0);
+
+  h.deployment.toSchedule.push_back(h.deployment.planStatelessDestruction(retiring));
+  h.deployment.countPerMachine[old] = h.deployment.countPerRack[old->rack] = 0;
+  h.deployment.nDeployedBase -= 1;
+  ContainerView *first = queueStatelessInstance(h, reallocated ? others : lost);
+  ContainerView *second = queueStatelessInstance(h, others);
+  ContainerView *third = queueStatelessInstance(h, reallocated ? spare : others);
+  h.deployment.schedule(nullptr);
+  suite.expect(h.ready && first->state == ContainerState::planned && h.draining() == retiring &&
+                   h.queuedTopic(NeuronTopic::spinContainer) == 0,
+               "queue_change_scheduler_waits_before_the_first_launch");
+
+  if (change == QueueChange::unplaced) old->state = MachineState::updatingOS;
+  lost->state = reallocated ? MachineState::updatingOS : MachineState::hardwareFailure;
+  h.deployment.drainMachine(lost, !reallocated);
+  suite.expect(h.acknowledgeKills() == 1, "queue_change_acknowledges_the_awaited_kill");
+
+  if (change == QueueChange::unplaced)
+  {
+    suite.expect(first->state == ContainerState::planned && countQueuedNeuronTopic(*lost, NeuronTopic::spinContainer) == 0,
+                 "queue_change_never_launches_a_lost_placement");
+    suite.expect(second->state == ContainerState::scheduled && third->state == ContainerState::scheduled &&
+                     h.queuedTopic(NeuronTopic::spinContainer) == 2 && h.deployment.toSchedule.empty(),
+                 "queue_change_launches_the_remaining_instances");
+  }
+  else
+  {
+    for (uint32_t round = 0; round < 32 && h.deployment.state != DeploymentState::running; ++round)
+    {
+      h.markScheduledHealthy();
+      h.acknowledgeKills();
+    }
+    uint32_t healthy = 0;
+    for (ContainerView *container : h.deployment.containers) healthy += container->state == ContainerState::healthy;
+    suite.expect(first->state == ContainerState::healthy && second->state == ContainerState::healthy &&
+                     third->state == ContainerState::healthy && h.deployment.state == DeploymentState::running &&
+                     h.deployment.toSchedule.empty() && h.deployment.waitingOnContainers.empty(),
+                 "queue_change_every_instance_becomes_healthy");
+    suite.expect(healthy == h.deployment.nTargetBase && h.deployment.containers.size() == h.deployment.nTargetBase &&
+                     h.queuedTopic(NeuronTopic::spinContainer) == h.deployment.nTargetBase &&
+                     h.liveOn(lost, ApplicationLifetime::base) == 0,
+                 "queue_change_launches_every_instance_exactly_once");
+  }
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 // The newest shard group loses a member's health during its grace period.
 // The cull waits, and growth with it; the group can become whole again
@@ -15978,6 +16054,15 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   });
   expectChildScenario(suite, "claimed_machine_order_survives_a_lost_member", [](TestSuite& local) {
     testClaimedMachinesArriveInAnyOrder(local, true);
+  });
+  expectChildScenario(suite, "queue_change_replans_the_awaiting_instance", [](TestSuite& local) {
+    testQueueChangesWhileSchedulerWaits(local, QueueChange::replanned);
+  });
+  expectChildScenario(suite, "queue_change_unplaces_the_awaiting_instance", [](TestSuite& local) {
+    testQueueChangesWhileSchedulerWaits(local, QueueChange::unplaced);
+  });
+  expectChildScenario(suite, "queue_change_grows_the_queue", [](TestSuite& local) {
+    testQueueChangesWhileSchedulerWaits(local, QueueChange::reallocated);
   });
 }
 

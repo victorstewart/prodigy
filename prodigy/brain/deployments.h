@@ -11327,12 +11327,10 @@ public:
       linkedWork->next = nullptr;
     }
 
-    // If canceling the work that is currently being executed by schedule(),
-    // do not mutate the queue or relinquish here. Let the scheduler own its lifecycle.
+    // schedule() still uses the item it is executing, and releases it.
     if (meta != currentlyExecutingWork)
     {
-      toSchedule.erase(meta);
-      relinquishDeploymentWork(meta);
+      finishDeploymentWork(meta);
     }
   }
 
@@ -12584,8 +12582,8 @@ public:
     auto *meta = container->plannedWork; auto *work = meta->getBase();
     const bool current = meta == currentlyExecutingWork;
     cancelDeploymentWork(meta);
-    // schedule() retains a suspended work object until its own continuation.
-    // Detach only the cancelled view; its resume guard cannot dereference it.
+    // schedule() is executing this item and releases it afterwards. Detach
+    // only the cancelled view, so that executeWork cannot dereference it.
     if (current) {
       if (work->container == container) work->container = nullptr;
       if (work->oldContainer == container) work->oldContainer = nullptr;
@@ -12831,8 +12829,32 @@ public:
   bool waitingOnCompactions = false; // if true, can't use this deployment in further compactions because it's blocked and won't be making progress on any work
 
   bytell_hash_map<ContainerView *, ContainerState> waitingOnContainers; // when creating or destroying, before we can make scheduling progress
+
+  // Who may touch a queued work item. schedule() executes the front of
+  // toSchedule. While it runs without suspending, that item is
+  // currentlyExecutingWork: it stays queued, and cancelling it only detaches
+  // its containers, because schedule() still uses it and releases it. While
+  // schedule() is suspended it owns no item and currentlyExecutingWork is
+  // null: any callback may cancel, move or re-plan every queued item, and
+  // schedule() resumes from whatever is then at the front. Nothing keeps a
+  // queue iterator, or a pointer or link to an item that has left the queue.
   Vector<DeploymentWork *> toSchedule;
   DeploymentWork *currentlyExecutingWork = nullptr;
+
+  // An executed or abandoned item leaves the queue for good.
+  void finishDeploymentWork(DeploymentWork *meta)
+  {
+    WorkBase *work = meta->getBase();
+    for (DeploymentWork *linked : {work->prev, work->next})
+    {
+      if (linked == nullptr) continue;
+      WorkBase *linkedWork = linked->getBase();
+      if (linkedWork->prev == meta) linkedWork->prev = nullptr;
+      if (linkedWork->next == meta) linkedWork->next = nullptr;
+    }
+    toSchedule.erase(meta);
+    relinquishDeploymentWork(meta);
+  }
 
   bytell_hash_set<ContainerView *> containers;
 
@@ -15261,8 +15283,8 @@ public:
         return;
       }
       if constexpr (std::is_same_v<T, StatefulWork>) {
-        // Destruction carries only oldContainer. A suspended work item is
-        // cancelled when its own lifecycle target has been cleared.
+        // Destruction carries only oldContainer. An item is cancelled when
+        // its own lifecycle target has been cleared.
         if (!(work.lifecycle == LifecycleOp::destruct ? work.oldContainer : work.container)) return;
       }
       last = work.lifecycle;
@@ -15744,10 +15766,18 @@ public:
       schedulingStack.waiters.push_back(waiter);
     }
 
+    // Every wait below ends here: start again from the front of the queue
+    // (see toSchedule). The step that was waited for is confirmed once no
+    // container is awaited; a compaction can resume this scheduler earlier.
+    auto resumed = [&](void) -> void {
+      nSuspended -= 1;
+      if (waitingOnContainers.empty()) last = LifecycleOp::none;
+    };
+
   drainSchedulingQueue:
-    for (auto it = toSchedule.begin(); it != toSchedule.end(); it = toSchedule.erase(it))
+    while (toSchedule.empty() == false)
     {
-      DeploymentWork *workAnon = *it;
+      DeploymentWork *workAnon = toSchedule.front();
       currentlyExecutingWork = workAnon;
       if (StatelessWork *work = std::get_if<StatelessWork>(workAnon))
       {
@@ -15757,9 +15787,12 @@ public:
           {
             waitingOnCompactions = true;
             work->ticket->waitingOnCompactions = true;
+            currentlyExecutingWork = nullptr;
             nSuspended += 1;
             co_await coro->suspend();
-            nSuspended -= 1;
+            resumed();
+            waitingOnCompactions = false;
+            continue;
           }
 
           // compactions complete
@@ -15771,9 +15804,11 @@ public:
           if (last != LifecycleOp::none && last != work->lifecycle)
           {
             // wait for confirmations
+            currentlyExecutingWork = nullptr;
             nSuspended += 1;
             co_await coro->suspend();
-            nSuspended -= 1;
+            resumed();
+            continue;
           }
 
           executeWork(*work);
@@ -15820,9 +15855,11 @@ public:
 
         if (waitForConfirmation)
         {
+          currentlyExecutingWork = nullptr;
           nSuspended += 1;
           co_await coro->suspend();
-          nSuspended -= 1;
+          resumed();
+          continue;
         }
 
         // A routine stateful version change re-checks its policy before every
@@ -15835,45 +15872,45 @@ public:
           // A member updated in place serves again only once it is healthy
           // and runtime-ready in its new binary; only then may the next one
           // go down.
-          while (work->lifecycle == LifecycleOp::updateInPlace && state != DeploymentState::failed &&
-                 routineStatefulSuccessorFailed == false)
+          if (ContainerView *notReady = work->lifecycle == LifecycleOp::updateInPlace && routineStatefulSuccessorFailed == false
+                  ? inPlaceUpdatedMemberNotReady() : nullptr)
           {
-            ContainerView *notReady = inPlaceUpdatedMemberNotReady();
-            if (notReady == nullptr) break;
             routineStatefulReadyWaiter = notReady->uuid;
             waitingOnContainers.insert_or_assign(notReady, ContainerState::healthy);
+            currentlyExecutingWork = nullptr;
             nSuspended += 1;
             co_await coro->suspend();
-            nSuspended -= 1;
+            resumed();
             routineStatefulReadyWaiter = 0;
+            continue;
           }
           // No member goes down for a same-container update while any
           // connected Neuron runs an older Prodigy than this Brain.  The
           // rollout stays pending, reported, and resumes when the last one
           // registers at the current version.
-          while (work->lifecycle == LifecycleOp::updateInPlace && state != DeploymentState::failed &&
-                 routineStatefulSuccessorFailed == false && holdInPlaceRolloutForNeuronVersions())
+          if (work->lifecycle == LifecycleOp::updateInPlace && routineStatefulSuccessorFailed == false &&
+              holdInPlaceRolloutForNeuronVersions())
           {
+            currentlyExecutingWork = nullptr;
             nSuspended += 1;
             co_await coro->suspend();
-            nSuspended -= 1;
+            resumed();
+            continue;
           }
           routineRefusal = routineStatefulVersionChangeRefusal(
               (work->lifecycle == LifecycleOp::updateInPlace || work->lifecycle == LifecycleOp::replaceOnMachine)
                   ? work->oldContainer : nullptr);
-          while (routineRefusal.empty() && work->lifecycle == LifecycleOp::destruct)
+          if (ContainerView *successor = nullptr; routineRefusal.empty() && work->lifecycle == LifecycleOp::destruct &&
+              routineStatefulRetirementGate(work->oldContainer, successor, routineRefusal) == RoutineStatefulRetirementGate::waitForSuccessor)
           {
-            ContainerView *successor = nullptr;
-            RoutineStatefulRetirementGate gate = routineStatefulRetirementGate(work->oldContainer, successor, routineRefusal);
-            if (gate != RoutineStatefulRetirementGate::waitForSuccessor) break;
             routineStatefulReadyWaiter = successor->uuid;
             waitingOnContainers.insert_or_assign(successor, ContainerState::healthy);
+            currentlyExecutingWork = nullptr;
             nSuspended += 1;
             co_await coro->suspend();
-            nSuspended -= 1;
+            resumed();
             routineStatefulReadyWaiter = 0;
-            if (state == DeploymentState::failed) break;
-            routineRefusal = routineStatefulVersionChangeRefusal();
+            continue;
           }
           if (routineRefusal.empty() && work->lifecycle == LifecycleOp::destruct)
             routineRefusal = statefulGroupMajorityRefusal(work->oldContainer);
@@ -15906,8 +15943,7 @@ public:
       {
         currentlyExecutingWork = nullptr;
         Vector<DeploymentWork *> abandonedWork = toSchedule;
-        toSchedule.erase(workAnon);
-        relinquishDeploymentWork(workAnon);
+        finishDeploymentWork(workAnon);
         for (DeploymentWork *abandoned : abandonedWork)
         {
           if (abandoned != workAnon)
@@ -15919,7 +15955,7 @@ public:
       }
 
       currentlyExecutingWork = nullptr;
-      relinquishDeploymentWork(workAnon);
+      finishDeploymentWork(workAnon);
     }
 
     if (initialOperationID)
