@@ -31346,12 +31346,34 @@ public:
                                   machineRetirementJournalPresent(state));
   }
 
+  // `brains` keeps the view of a Brain whose machine was retired. It stays
+  // quarantined for good and no longer belongs to the electorate. Only the
+  // topology can say so: an unreachable Brain that is still a member is
+  // quarantined as well.
+  bool brainPeerLeftTopology(const BrainView *peer, const ClusterTopology& topology) const
+  {
+    if (peer == nullptr || peer->quarantined == false)
+    {
+      return false;
+    }
+    for (const ClusterMachine& member : topology.machines)
+    {
+      if (member.isBrain && brainPeerForTopologyMember(member) == peer)
+      {
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool machineRetirementPeersSupportJournal(void) const
   {
     if (nBrains <= 1)
     {
       return true;
     }
+    ClusterTopology topology = {};
+    const bool topologyKnown = loadAuthoritativeClusterTopology(topology);
     bytell_hash_set<uint128_t> capablePeers;
     uint32_t failedPeers = 0;
     for (const BrainView *brain : brains)
@@ -31364,6 +31386,12 @@ public:
            brain->machine->state == MachineState::decommissioning))
       {
         failedPeers += 1;
+        continue;
+      }
+      // Once that retirement settles, the view has no machine and `nBrains`
+      // no longer counts it, so it neither blocks nor stands in for a peer.
+      if (topologyKnown && brainPeerLeftTopology(brain, topology))
+      {
         continue;
       }
       if (brain == nullptr || brain->quarantined || brain->registrationFresh == false ||

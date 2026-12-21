@@ -46258,7 +46258,7 @@ static void testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachin
 // unreachable, with its machine not yet declared failed, still blocks.
 static void testRetirementJournalDoesNotWaitForFailedBrainPeer(TestSuite& suite)
 {
-  TestBrain brain = {};
+  ResumableAddMachinesBrain brain = {};
   brain.weAreMaster = true;
   brain.nBrains = 3;
 
@@ -46298,6 +46298,29 @@ static void testRetirementJournalDoesNotWaitForFailedBrainPeer(TestSuite& suite)
   live.version = TestBrain::machineRetirementJournalMinimumPeerVersion - 1;
   suite.expect(brain.machineRetirementPeersSupportJournal() == false,
                "retirement_journal_still_requires_live_peer_capability");
+
+  // The retirement settled: the topology dropped that Brain and its view lost
+  // its machine. While the topology still lists the Brain, it is only
+  // unreachable, and it blocks.
+  live.version = TestBrain::machineRetirementJournalMinimumPeerVersion;
+  lost.machine = nullptr;
+  brain.nBrains = 2;
+  ClusterMachine liveMember = {};
+  liveMember.uuid = live.uuid;
+  liveMember.isBrain = true;
+  ClusterMachine lostMember = {};
+  lostMember.uuid = lost.uuid;
+  lostMember.isBrain = true;
+  brain.authoritativeTopology.machines.push_back(liveMember);
+  brain.authoritativeTopology.machines.push_back(lostMember);
+  suite.expect(brain.machineRetirementPeersSupportJournal() == false,
+               "retirement_journal_waits_for_unreachable_brain_still_in_topology");
+  brain.authoritativeTopology.machines.pop_back();
+  suite.expect(brain.machineRetirementPeersSupportJournal(),
+               "retirement_journal_ignores_view_of_retired_brain");
+  live.version = TestBrain::machineRetirementJournalMinimumPeerVersion - 1;
+  suite.expect(brain.machineRetirementPeersSupportJournal() == false,
+               "retirement_journal_does_not_count_retired_brain_as_capable");
 
   brain.brains.erase(&live);
   brain.brains.erase(&lost);
@@ -47061,6 +47084,264 @@ static void testLostStatefulMemberIsReplacedOnSpareWithSeeding(TestSuite& suite)
     brain.machines.erase(&machines[index]);
     brain.racks.erase(racks[index].uuid);
   }
+  thisBrain = previousBrain;
+}
+
+// A Brain machine and a stateful member's machine are both lost. Retiring the
+// Brain machine clears its retirement journal but keeps the dead peer's
+// quarantined view, with no machine behind it. That view must not refuse the
+// next retirement journal, or the second machine stays hardwareFailure and
+// its member stays counted as deployed with no replacement, for good. The
+// same must hold on a master promoted by the first loss, whose deployment
+// has yet to resume, and on a master that was there throughout.
+static void testMemberLostAfterBrainMachineRetiredIsReplaced(TestSuite& suite, bool promoted)
+{
+  auto name = [&](const char *base) -> std::string {
+    return std::string(base) + (promoted ? "_on_promoted_master" : "_on_stable_master");
+  };
+  ScopedRing ring = {};
+  ResumableAddMachinesBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.brainConfig.datacenterFragment = 1;
+  brain.holdRuntimePersistence = true;
+  Mesh mesh = {};
+  brain.mesh = &mesh;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+  TestNeuron self = {};
+  self.uuid = uint128_t(0x623000);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &self;
+
+  // Machine 0 held the lost Brain and a member; machine 2 is a worker with a
+  // member. Machines 3 and 4 are spares. Machines 1 and 3 host live Brains.
+  constexpr uint16_t applicationID = 62'096;
+  constexpr uint32_t machineCount = 5;
+  constexpr uint32_t memberCount = 3;
+  Rack *racks[machineCount] = {};
+  Machine *machines[machineCount] = {};
+  uint128_t machineUUIDs[machineCount] = {};
+  BrainView peers[3] = {};
+  const uint32_t peerMachine[3] = {0, 1, 3};
+  brain.nBrains = 4;
+  ClusterMachine local = {};
+  local.uuid = self.uuid;
+  local.isBrain = true;
+  brain.authoritativeTopology.version = 5;
+  brain.authoritativeTopology.machines.push_back(local);
+  for (uint32_t index = 0; index < machineCount; ++index)
+  {
+    Rack *rack = racks[index] = new Rack();
+    Machine *machine = machines[index] = new Machine();
+    rack->uuid = uint128_t(0x623100 + index);
+    machine->uuid = machineUUIDs[index] = uint128_t(0x623200 + index);
+    machine->private4 = 0x0a0002c0 + index;
+    machine->isBrain = index == 0 || index == 1 || index == 3;
+    machine->state = MachineState::healthy;
+    machine->runtimeReady = true;
+    machine->fragment = 0x14c0 + index;
+    machine->rack = rack;
+    machine->lifetime = MachineLifetime::reserved;
+    machine->hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
+    machine->hardware.cpu.logicalCores = machine->ownedLogicalCores =
+        machine->totalLogicalCores = machine->nLogicalCores_available = 8;
+    machine->memoryMB_available = 8'192;
+    machine->storageMB_available = 8'192;
+    seedPlacementInventory(*machine, 4096, 4096);
+    // A spare without a modelled Neuron stream stays schedulable.
+    if (index < memberCount) machine->neuron.machine = machine;
+    machine->sshRestartAttempts = 2; // SSH remediation is already spent
+    rack->machines.insert(machine);
+    brain.racks.insert_or_assign(rack->uuid, rack);
+    brain.machines.insert(machine);
+    brain.machinesByUUID.insert_or_assign(machine->uuid, machine);
+    brain.neurons.insert(&machine->neuron);
+    ClusterMachine member = {};
+    member.uuid = machine->uuid;
+    member.isBrain = machine->isBrain;
+    brain.authoritativeTopology.machines.push_back(member);
+  }
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    BrainView& peer = peers[index];
+    peer.machine = machines[peerMachine[index]];
+    peer.machine->brain = &peer;
+    peer.uuid = peer.machine->uuid;
+    peer.boottimens = 100 + index;
+    peer.version = TestBrain::machineRetirementJournalMinimumPeerVersion;
+    peer.registrationFresh = index != 0;
+    peer.quarantined = index == 0;
+    if (index != 0)
+    {
+      peer.connected = true;
+      peer.isFixedFile = true;
+      peer.fslot = int(10 + index);
+    }
+    brain.brains.insert(&peer);
+  }
+
+  ApplicationDeployment deployment = {};
+  seedStatefulDeployRequestPlan(deployment.plan, applicationID);
+  deployment.plan.stateful.writerMode = StatefulWriterMode::allMasters;
+  deployment.plan.stateful.neverShard = true;
+  deployment.nShardGroups = 1;
+  const uint64_t deploymentID = deployment.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, &deployment);
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  bytell_hash_set<uint128_t> known;
+  for (uint32_t index = 0; index < memberCount; ++index)
+  {
+    ContainerView *member = new ContainerView();
+    member->uuid = uint128_t(0x623300 + index);
+    known.insert(member->uuid);
+    member->deploymentID = deploymentID;
+    member->applicationID = applicationID;
+    member->machine = machines[index];
+    member->lifetime = ApplicationLifetime::base;
+    member->state = ContainerState::healthy;
+    member->runtimeReady = true;
+    member->isStateful = true;
+    member->shardGroup = 0;
+    member->fragment = 90 + index;
+    member->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, machines[index]->fragment, member->fragment);
+    prodigyPopulateDefaultStatefulTopology(member->explicitStatefulTopology, 0, deployment.plan.config);
+    deployment.containers.insert(member);
+    deployment.containersByShardGroup.insert(0, member);
+    deployment.racksByShardGroup[0].insert(racks[index]);
+    deployment.countPerMachine[machines[index]] = 1;
+    deployment.countPerRack[racks[index]] = 1;
+    brain.containers.insert_or_assign(member->uuid, member);
+    machines[index]->upsertContainerIndexEntry(deploymentID, member);
+    prodigyDebitMachineScalarResources(machines[index], deployment.plan.config, 1);
+  }
+  // A promoted master rebuilds the counters when the deployment resumes.
+  deployment.state = promoted ? DeploymentState::none : DeploymentState::running;
+  if (!promoted) deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = memberCount;
+
+  auto declareFailed = [&](uint32_t index) {
+    Machine *machine = machines[index];
+    brain.handleMachineStateChange(machine, MachineState::missing);
+    if (machine->softWatchdog != nullptr) brain.dispatchTimeout(machine->softWatchdog);
+    if (machine->hardRebootWatchdog != nullptr) brain.dispatchTimeout(machine->hardRebootWatchdog);
+    return machine->state == MachineState::hardwareFailure || machine->state == MachineState::decommissioning;
+  };
+  // Everything the live cluster delivers on its own: peer receipts, local
+  // persistence receipts, the closed Neuron transport and the 1 s re-check.
+  auto drive = [&](const std::function<bool()>& done) {
+    for (uint32_t turn = 0; turn < 64 && !done(); ++turn)
+    {
+      for (uint32_t index = 1; index < 3; ++index)
+      {
+        Brain::MasterAuthorityReplicationPeerState& tracking = brain.masterAuthorityReplicationByPeer[&peers[index]];
+        tracking.uuid = peers[index].uuid;
+        tracking.bootNs = peers[index].boottimens;
+        tracking.acknowledgedGeneration = brain.masterAuthorityRuntimeState.generation;
+      }
+      if (!brain.pendingRuntimePersistence.empty())
+      {
+        brain.finishRuntimePersistence(true);
+        continue;
+      }
+      NeuronView *closing = nullptr;
+      for (auto& [view, retirement] : brain.retiringMachinesByNeuron)
+        if (!retirement.ringCloseObserved && !brain.neurons.contains(view)) closing = view;
+      if (closing != nullptr) brain.completeMachineDecommission(closing);
+      else brain.reapRetiringMachines();
+    }
+    return done();
+  };
+  Vector<ContainerView *> placed;
+  auto takeReplacements = [&] {
+    placed.clear();
+    for (ContainerView *candidate : deployment.containers)
+      if (candidate != nullptr && known.insert(candidate->uuid).second) placed.push_back(candidate);
+    return placed.size();
+  };
+  auto hasMember = [&](uint32_t uuid) { return brain.containers.contains(uint128_t(uuid)); };
+
+  // First loss: the Brain machine, with its member.
+  suite.expect(declareFailed(0), name("dual_loss_declares_brain_machine_failed").c_str());
+  if (promoted)
+  {
+    drive([&] { return brain.retiringMachinesByNeuron.size() == 1 && brain.pendingRuntimePersistence.empty(); });
+    suite.expect(hasMember(0x623300) && deployment.containers.size() == memberCount,
+                 name("dual_loss_holds_first_member_until_deployment_resumes").c_str());
+    deployment.recoverAfterReboot();
+  }
+  drive([&] { return !hasMember(0x623300); });
+  suite.expect(!hasMember(0x623300) && takeReplacements() == 1 && placed[0]->state == ContainerState::scheduled,
+               name("dual_loss_replaces_member_of_brain_machine_once").c_str());
+  for (ContainerView *member : placed)
+  {
+    deployment.containerIsHealthy(member);
+    deployment.containerIsRuntimeReady(member);
+  }
+  suite.expect(drive([&] {
+                 return brain.retiredMachineIdentities.empty() && !brain.machineRetirementPersistencePending &&
+                     !TestBrain::machineRetirementJournalPresent(brain.masterAuthorityRuntimeState);
+               }) && brain.nBrains == 3 && !brain.machinesByUUID.contains(machineUUIDs[0]),
+               name("dual_loss_settles_brain_machine_retirement").c_str());
+  suite.expect(brain.brains.contains(&peers[0]) && peers[0].quarantined && peers[0].machine == nullptr,
+               name("dual_loss_retired_brain_leaves_only_a_quarantined_view").c_str());
+
+  // Second loss: the worker holding another member.
+  suite.expect(declareFailed(2), name("dual_loss_declares_second_machine_failed").c_str());
+  drive([&] { return !hasMember(0x623302); });
+  suite.expect(!hasMember(0x623302) && takeReplacements() == 1 && placed[0]->state == ContainerState::scheduled &&
+                   placed[0]->machine != nullptr && placed[0]->machine->state == MachineState::healthy,
+               name("dual_loss_replaces_member_of_second_machine_once").c_str());
+  for (ContainerView *member : placed)
+  {
+    deployment.containerIsHealthy(member);
+    deployment.containerIsRuntimeReady(member);
+  }
+  suite.expect(drive([&] {
+                 return brain.retiredMachineIdentities.empty() && !brain.machineRetirementPersistencePending &&
+                     !brain.machinesByUUID.contains(machineUUIDs[2]);
+               }),
+               name("dual_loss_retires_second_machine").c_str());
+  bytell_hash_set<Machine *> hosts;
+  for (ContainerView *member : deployment.containers) hosts.insert(member->machine);
+  suite.expect(takeReplacements() == 0 && deployment.containers.size() == memberCount && hosts.size() == memberCount &&
+                   deployment.nDeployedBase == memberCount && deployment.nHealthyBase == memberCount,
+               name("dual_loss_restores_three_healthy_members_without_double_placement").c_str());
+
+  if (brain.deploymentRecoveryRecheckArmed) Ring::queueCancelTimeout(&brain.deploymentRecoveryRecheck);
+  if (brain.machineRetirementRecheckArmed) Ring::queueCancelTimeout(&brain.machineRetirementRecheck);
+  brain.pendingRuntimePersistence.clear();
+  Vector<ContainerView *> remaining;
+  for (ContainerView *container : deployment.containers) remaining.push_back(container);
+  for (ContainerView *container : remaining)
+  {
+    mesh.stopAllSubscriptions(container);
+    mesh.stopAllAdvertisments(container);
+    if (container->machine != nullptr) container->machine->removeContainerIndexEntry(deploymentID, container);
+    brain.containers.erase(container->uuid);
+    delete container;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  deployment.waitingOnContainers.clear();
+  deployment.toSchedule.clear();
+  brain.deployments.erase(deploymentID);
+  brain.deploymentsByApp.erase(applicationID);
+  for (BrainView& peer : peers) brain.brains.erase(&peer);
+  Vector<Machine *> leftover;
+  for (Machine *machine : brain.machines) leftover.push_back(machine);
+  for (Machine *machine : leftover)
+  {
+    brain.cancelMachineSoftWatchdog(machine);
+    brain.cancelMachineHardRebootWatchdog(machine);
+    machine->brain = nullptr;
+    brain.neurons.erase(&machine->neuron);
+    brain.machinesByUUID.erase(machine->uuid);
+    brain.machines.erase(machine);
+    brain.retiringMachinesByNeuron.erase(&machine->neuron);
+  }
+  brain.mesh = nullptr;
+  thisNeuron = previousNeuron;
   thisBrain = previousBrain;
 }
 
@@ -57969,6 +58250,8 @@ int main(void)
     testDeferredDeploymentResumeArmsRecoveryRecheck(suite);
     testRestoredInventoryReplayReleasesMemberOfFailedMachine(suite);
     testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
+    testMemberLostAfterBrainMachineRetiredIsReplaced(suite, true);
+    testMemberLostAfterBrainMachineRetiredIsReplaced(suite, false);
     std::printf("MASTER_MACHINE_LOSS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -59615,6 +59898,8 @@ int main(void)
   testBrainHardRebootTimeoutMarksHardwareFailureAndDecommissionsMachine(suite, true);
   testBrainPermanentMachineLossEscalatesToHardwareFailureWithinBudget(suite);
   testLostStatefulMemberIsReplacedOnSpareWithSeeding(suite);
+  testMemberLostAfterBrainMachineRetiredIsReplaced(suite, true);
+  testMemberLostAfterBrainMachineRetiredIsReplaced(suite, false);
   testEveryStatefulMemberPairsWithItsGroupFeeders(suite);
   testNewShardGroupMemberSubscribesToFeedersFromHealth(suite);
   testShardGrowthCullIsFinalAcrossTakeover(suite);
