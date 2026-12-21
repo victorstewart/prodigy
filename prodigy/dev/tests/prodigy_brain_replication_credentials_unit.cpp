@@ -51165,7 +51165,7 @@ static void testApiCredentialRotationKeepsPreviousGeneration(TestSuite& suite)
 
   ApiCredential original = {};
   original.name.assign("cookie"_ctv);
-  original.provider.assign("nametag"_ctv);
+  original.provider.assign("operator"_ctv);
   original.material.assign("original-material"_ctv);
   original.generation = 3;
   ApplicationApiCredentialSet originalSet = {};
