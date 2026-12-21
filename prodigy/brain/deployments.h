@@ -4225,7 +4225,7 @@ public:
     if (groups.empty()) co_return;
     basics_log("placePendingReplacements deploymentID=%llu slots=%u: ready to seed\n",
                (unsigned long long)plan.config.deploymentID(), unsigned(groups.size()));
-    CoroutineStack *coro = new CoroutineStack();
+    OwnedStack *coro = new OwnedStack();
     Vector<ContainerView *> none = {};
     if (uint32_t index = coro->nextSuspendIndex(); coro->didSuspend([&] { spinStateful(coro, groups, none, false, true); }))
     {
@@ -4233,7 +4233,7 @@ public:
       co_await coro->suspendAtIndex(index);
       --nSuspended;
     }
-    delete coro;
+    coro->finish();
     if (!toSchedule.empty()) schedule(nullptr);
   }
 
@@ -13987,38 +13987,42 @@ public:
     }
   }
 
+  // A stack its own coroutine releases with finish(). The coroutine can be
+  // resumed from inside this stack's co_consume, which still reads the stack
+  // afterwards, so the last consumer frees it.
+  class OwnedStack final : public CoroutineStack
+  {
+    uint32_t consumers = 0;
+    bool finished = false;
+
+  public:
+
+    void co_consume(void) override
+    {
+      consumers += 1;
+      CoroutineStack::co_consume();
+      consumers -= 1;
+      if (finished && consumers == 0)
+      {
+        delete this;
+      }
+    }
+
+    void finish(void)
+    {
+      finished = true;
+      if (consumers == 0)
+      {
+        delete this;
+      }
+    }
+  };
+
   // Respin drained or dead members on their own coroutine stack, then
   // continue scheduling.
   void respinContainers(Vector<ContainerView *> containersToRedeploy, bool failed)
   {
-    class DrainStack final : public CoroutineStack
-    {
-      uint32_t consumers = 0;
-      bool finished = false;
-
-    public:
-
-      void co_consume(void) override
-      {
-        consumers += 1;
-        CoroutineStack::co_consume();
-        consumers -= 1;
-        if (finished && consumers == 0)
-        {
-          delete this;
-        }
-      }
-
-      void finish(void)
-      {
-        finished = true;
-        if (consumers == 0)
-        {
-          delete this;
-        }
-      }
-    };
-    DrainStack *coro = new DrainStack();
+    OwnedStack *coro = new OwnedStack();
 
     // spinStateful keeps references to both lists across a machine request's
     // suspension, so they live in this coroutine's frame.
@@ -19100,13 +19104,13 @@ public:
         }
       }
 
-      CoroutineStack *coro = new CoroutineStack();
+      OwnedStack *coro = new OwnedStack();
 
       co_await coro->suspendUsRunThis([&](void) -> void {
         schedule(coro);
       });
 
-      delete coro;
+      coro->finish();
     }
 
     thisBrain->deploymentsByApp.erase(plan.config.applicationID);
@@ -19730,14 +19734,14 @@ public:
       co_return;
     }
     const auto epoch = thisBrain->containerLaunchAuthorityEpoch();
-    CoroutineStack *coro = new CoroutineStack();
+    OwnedStack *coro = new OwnedStack();
     if (uint32_t index = coro->nextSuspendIndex(); coro->didSuspend([&] { architect(coro, false, false, true); }))
     {
       ++nSuspended;
       co_await coro->suspendAtIndex(index);
       --nSuspended;
     }
-    delete coro;
+    coro->finish();
     if (!thisBrain || thisBrain->containerLaunchAuthorityEpoch() != epoch || !epoch ||
         state != DeploymentState::deploying || operatorCancellationOwnsTransition || next) co_return;
     if (nDeployedBase >= nTargetBase) clearMachineCapacityDemand(ApplicationLifetime::base, 0);
@@ -19808,7 +19812,7 @@ public:
           uint64_t(previous != nullptr));
     }
 
-    CoroutineStack *coro = new CoroutineStack();
+    OwnedStack *coro = new OwnedStack();
 
     calculateTargets();
 
@@ -19826,7 +19830,7 @@ public:
 
       if (state == DeploymentState::failed)
       {
-        delete coro;
+        coro->finish();
         co_return;
       }
     }
@@ -19843,7 +19847,7 @@ public:
       nSuspended -= 1;
     }
 
-    delete coro;
+    coro->finish();
 
     scheduleRemainingPreviousStatelessDestruction("deploy");
 
