@@ -3478,6 +3478,119 @@ static void runCompactionDonorFixtures(TestSuite& suite)
     suite.expect(fx.indexedOn(fx.donor) == 0 && fx.indexedOn(fx.target) == 1,
                  "os_update_drain_moves_held_member_once_it_settles");
   }
+
+  // No machine can take the drained member. It still serves, so it stays
+  // indexed and counted, the drain reports that it waits for capacity, and
+  // each later check tries again. If its machine dies first, it is replaced.
+  for (bool stateful : {false, true})
+  {
+    for (bool machineDies : {false, true})
+    {
+      CompactionDonorFixture fx(62'011);
+      ApplicationDeployment& deployment = *fx.deployment;
+      deployment.plan.isStateful = stateful;
+      deployment.plan.stateless.nBase = 1;
+      deployment.nTargetBase = 1;
+      deployment.nDeployedBase = 1;
+      deployment.nHealthyBase = 1;
+      if (stateful)
+      {
+        deployment.plan.moveConstructively = true;
+        deployment.nShardGroups = 1;
+      }
+      ContainerView *member = fx.addDonorMember(0x6201101, ContainerState::healthy);
+      member->isStateful = stateful;
+      if (stateful)
+      {
+        deployment.containersByShardGroup.insert(0, member);
+        deployment.racksByShardGroup[0].insert(&fx.donorRack);
+      }
+      deployment.countPerMachine[&fx.donor] = 1;
+      deployment.countPerRack[&fx.donorRack] = 1;
+      const int32_t targetCores = fx.target.nLogicalCores_available;
+
+      fx.target.state = MachineState::missing;
+      fx.donor.state = MachineState::updatingOS;
+      auto held = [&] {
+        return fx.indexedOn(fx.donor) == 1 && member->state == ContainerState::healthy && member->machine == &fx.donor &&
+               deployment.nDeployedBase == 1 && deployment.nHealthyBase == 1 && deployment.countPerMachine[&fx.donor] == 1 &&
+               deployment.countPerRack[&fx.donorRack] == 1 && deployment.toSchedule.empty() &&
+               (!stateful || deployment.racksByShardGroup[0].contains(&fx.donorRack)) &&
+               !strcmp(fx.brain.osUpdateDrainBlocker(&fx.donor, nullptr), "waitingForCapacity") &&
+               fx.target.nLogicalCores_available == targetCores;
+      };
+      fx.brain.testIsMachineDrained(&fx.donor);
+      suite.expect(held(), stateful ? "drain_without_capacity_keeps_stateful_member" : "drain_without_capacity_keeps_stateless_member");
+      fx.brain.testIsMachineDrained(&fx.donor);
+      suite.expect(held(), "drain_retry_without_capacity_changes_nothing");
+
+      fx.target.state = MachineState::healthy;
+      if (machineDies)
+      {
+        fx.donor.state = MachineState::hardwareFailure;
+        fx.brain.testEvacuateFailedMachineContainers(&fx.donor);
+        suite.expect(fx.indexedOn(fx.donor) == 0 && fx.indexedOn(fx.target) == 1 && deployment.nDeployedBase == 1 &&
+                         !fx.brain.containers.contains(0x6201101),
+                     "drain_without_capacity_replaces_member_when_its_machine_dies");
+      }
+      else
+      {
+        fx.brain.testIsMachineDrained(&fx.donor);
+        suite.expect(fx.indexedOn(fx.donor) == 0 && fx.indexedOn(fx.target) == 1 && deployment.nDeployedBase == 1 &&
+                         member->state == ContainerState::aboutToDestroy &&
+                         !strcmp(fx.brain.osUpdateDrainBlocker(&fx.donor, nullptr), "waitingForContainerExit"),
+                     "drain_retry_moves_member_once_capacity_arrives");
+      }
+    }
+  }
+
+  // A planned member that finds no capacity keeps its reservation and work.
+  {
+    CompactionDonorFixture fx(62'012);
+    ApplicationDeployment& deployment = *fx.deployment;
+    deployment.plan.stateless.nBase = 1;
+    deployment.nTargetBase = 1;
+    deployment.nDeployedBase = 1;
+    DeploymentWork *work = deployment.planStatelessConstruction(&fx.donor, ApplicationLifetime::base);
+    ContainerView *planned = work->getBase()->container;
+    prodigyDebitMachineScalarResources(&fx.donor, deployment.plan.config, 1);
+    deployment.countPerMachine[&fx.donor] = 1;
+    deployment.countPerRack[&fx.donorRack] = 1;
+    const int32_t donorCores = fx.donor.nLogicalCores_available;
+    fx.target.state = MachineState::missing;
+    Vector<ContainerView *> unplaced;
+    unplaced.push_back(planned);
+    // What a drain takes from a planned member before it looks for a machine.
+    prodigyCreditMachineScalarResources(&fx.donor, deployment.plan.config, 1);
+    fx.donor.removeContainerIndexEntry(planned->deploymentID, planned);
+    deployment.nDeployedBase = deployment.countPerMachine[&fx.donor] = deployment.countPerRack[&fx.donorRack] = 0;
+    deployment.restoreUnplacedDrainMembers(unplaced);
+    suite.expect(fx.indexedOn(fx.donor) == 1 && fx.donor.nLogicalCores_available == donorCores &&
+                     deployment.nDeployedBase == 1 && deployment.countPerMachine[&fx.donor] == 1 &&
+                     deployment.countPerRack[&fx.donorRack] == 1 &&
+                     deployment.toSchedule.size() == 1 && deployment.toSchedule[0] == work,
+                 "drain_without_capacity_restores_planned_member");
+  }
+
+  // A retiring version's member is left for its master to destroy. It stays
+  // indexed, so losing the machine still retires it.
+  {
+    CompactionDonorFixture fx(62'013);
+    ApplicationDeployment newer = {};
+    newer.state = DeploymentState::deploying;
+    fx.deployment->next = &newer;
+    fx.deployment->state = DeploymentState::decommissioning;
+    fx.deployment->nDeployedBase = fx.deployment->nHealthyBase = 1;
+    (void)fx.addDonorMember(0x6201301, ContainerState::healthy);
+    fx.donor.state = MachineState::updatingOS;
+    fx.brain.testIsMachineDrained(&fx.donor);
+    suite.expect(fx.indexedOn(fx.donor) == 1, "drain_keeps_retiring_version_member_indexed");
+    fx.donor.state = MachineState::hardwareFailure;
+    fx.brain.testEvacuateFailedMachineContainers(&fx.donor);
+    suite.expect(fx.indexedOn(fx.donor) == 0 && !fx.brain.containers.contains(0x6201301),
+                 "machine_failure_retires_drained_version_member");
+    fx.deployment->next = nullptr;
+  }
 }
 
 static void runMachineClaimResumeMutationFixture(TestSuite& suite)

@@ -38236,6 +38236,20 @@ public:
     }
   }
 
+  // A member the drain could not place yet still serves on the machine.
+  bool machineDrainAwaitsCapacity(const Machine *machine) const
+  {
+    for (const auto& [uuid, member] : containers)
+    {
+      (void)uuid;
+      if (containerReferencesMachine(member, machine) && member->drainAwaitingCapacity && !member->processLost &&
+          (member->state == ContainerState::planned || member->state == ContainerState::scheduled ||
+           member->state == ContainerState::healthy || member->state == ContainerState::crashedRestarting))
+        return true;
+    }
+    return false;
+  }
+
   // destructContainer releases placement before the Neuron confirms exit.
   // The Brain retains the member until containerDestroyed handles that reply.
   bool machineHasRemainingProcesses(const Machine *machine) const

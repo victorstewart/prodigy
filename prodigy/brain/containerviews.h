@@ -104,6 +104,9 @@ public:
   // single-holder selection. A planned view clears this Brain-local flag
   // when it gets a new placement.
   bool processLost = false;
+  // A voluntary drain has asked for a new place for this member. While the
+  // member is still live on the drained machine, the drain waits for capacity.
+  bool drainAwaitingCapacity = false;
   // It held a single-holder advertisement and was demoted because its
   // machine's control stream stayed lost past the grace: every pairing was
   // withdrawn and it pairs with nothing until its machine's next accepted

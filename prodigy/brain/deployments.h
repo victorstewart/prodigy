@@ -3230,6 +3230,7 @@ private:
     // A planned view survives a failed drain. The loss belongs to its old
     // placement, and the new launch must still report healthy and ready.
     container->processLost = false;
+    container->drainAwaitingCapacity = false;
     // New work keeps a compaction donor in service.
     machine->compactionDonorRetiring = false;
     machine->upsertContainerIndexEntry(container->deploymentID, container);
@@ -13736,7 +13737,9 @@ public:
               }
               else
               {
-                // the master will destroy them soon, let that play out... don't move these
+                // the master will destroy them soon, let that play out... don't move these.
+                // They stay indexed, so a failure of this machine still retires them.
+                skippedScheduledContainers.push_back(container);
               }
             }
             else
@@ -13860,6 +13863,7 @@ public:
                   }
               }
 
+              container->drainAwaitingCapacity = !failed;
               containersToRedeploy.push_back(container);
             }
 
@@ -13932,6 +13936,57 @@ public:
     }
   }
 
+  // A voluntary drain found no machine for these members. They are still live
+  // on the drained machine, or still planned for it, so everything the drain
+  // took from them goes back: the machine index, the deployment's counts and
+  // a planned member's reservation and work. The next drain check then tries
+  // again, and a failure of the machine replaces them.
+  void restoreUnplacedDrainMembers(const Vector<ContainerView *>& unplaced)
+  {
+    for (ContainerView *container : unplaced)
+    {
+      if (container == nullptr || containers.contains(container) == false || container->machine == nullptr ||
+          container->state == ContainerState::none || container->state == ContainerState::destroying ||
+          container->state == ContainerState::destroyed)
+      {
+        continue;
+      }
+      Machine *machine = container->machine;
+      switch (container->lifetime)
+      {
+        case ApplicationLifetime::canary: nDeployedCanary += 1; break;
+        case ApplicationLifetime::base: nDeployedBase += 1; break;
+        case ApplicationLifetime::surge: nDeployedSurge += 1; break;
+      }
+      countPerMachine[machine] += 1;
+      countPerRack[machine->rack] += 1;
+      if (plan.isStateful) racksByShardGroup[container->shardGroup].insert(machine->rack);
+      machine->upsertContainerIndexEntry(container->deploymentID, container);
+
+      if (container->state == ContainerState::planned && container->plannedWork != nullptr)
+      {
+        prodigyDebitMachineScalarResources(machine, plan.config, 1);
+        Vector<uint32_t> assignedGPUMemoryMBs = {};
+        Vector<AssignedGPUDevice> assignedGPUDevices = {};
+        bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, nullptr, nullptr, plan.config, assignedGPUMemoryMBs, assignedGPUDevices);
+        assert(assignedGPUs && "a drained machine takes no new placement, so its GPUs are still free");
+        container->assignedGPUMemoryMBs = std::move(assignedGPUMemoryMBs);
+        container->assignedGPUDevices = std::move(assignedGPUDevices);
+
+        WorkBase *work = container->plannedWork->getBase();
+        DeploymentWork *linked = work->lifecycle == LifecycleOp::construct ? (work->prev ?: work->next) : nullptr;
+        if (linked != nullptr && plan.moveConstructively == false) linked->getBase()->owner->toSchedule.push_back(linked);
+        work->owner->toSchedule.push_back(container->plannedWork);
+        if (linked != nullptr && plan.moveConstructively) linked->getBase()->owner->toSchedule.push_back(linked);
+      }
+      basics_log("drainMachine member waits for capacity deploymentID=%llu uuid=%llu machinePrivate4=%u state=%u\n",
+                 (unsigned long long)plan.config.deploymentID(),
+                 (unsigned long long)container->uuid,
+                 unsigned(machine->private4),
+                 unsigned(container->state));
+    }
+  }
+
   // Respin drained or dead members on their own coroutine stack, then
   // continue scheduling.
   void respinContainers(Vector<ContainerView *> containersToRedeploy, bool failed)
@@ -13984,6 +14039,9 @@ public:
       co_await coro->suspendAtIndex(suspendIndex);
       nSuspended -= 1;
     }
+
+    // Both planners erase each member they place, so the rest are unplaced.
+    if (failed == false) restoreUnplacedDrainMembers(containersToRedeploy);
 
     coro->finish();
 
