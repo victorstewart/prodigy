@@ -3723,6 +3723,63 @@ static void testManagementEndpointRuntimeStateCodec(TestSuite& suite)
   }
 }
 
+// Two deployments may hold public certificates with one identity name and one
+// generation. Each key must return to its own certificate whatever the order,
+// and a lost or foreign key must not refuse the whole snapshot.
+static void testPublicTlsSecretsReturnToTheirCertificates(TestSuite& suite)
+{
+  ProdigyPersistentBrainSnapshot snapshot = {};
+  for (uint16_t index = 0; index < 2; ++index)
+  {
+    PublicTlsCertificateState certificate = {};
+    certificate.spec.applicationID = uint16_t(400 + index);
+    certificate.spec.identityName = "api-public"_ctv;
+    certificate.identity.name = "api-public"_ctv;
+    certificate.identity.generation = 1;
+    certificate.nextRenewAtMs = 1'900'000'000'000;
+    suite.expect(prodigyGenerateTransportRootCertificateEd25519(certificate.identity.certPem, certificate.identity.keyPem),
+                 "public_tls_secret_owner_generates_key_pair");
+    snapshot.masterAuthority.runtimeState.publicTlsCertificates.push_back(certificate);
+  }
+  const auto& original = snapshot.masterAuthority.runtimeState.publicTlsCertificates;
+  ProdigyPersistentBrainSnapshot stored = {};
+  ProdigyPersistentBrainSnapshotSecrets secrets = {};
+  String failure = {};
+  suite.expect(prodigyExtractPersistentBrainSnapshotSecrets(snapshot, stored, secrets, &failure) &&
+                   secrets.publicTlsCertificateSecrets.size() == 2,
+               "public_tls_secret_owner_extracts_both_keys");
+
+  for (bool reversed : {false, true})
+  {
+    ProdigyPersistentBrainSnapshotSecrets ordered = secrets;
+    if (reversed) std::swap(ordered.publicTlsCertificateSecrets[0], ordered.publicTlsCertificateSecrets[1]);
+    ProdigyPersistentBrainSnapshot restored = stored;
+    const auto& certificates = restored.masterAuthority.runtimeState.publicTlsCertificates;
+    suite.expect(prodigyApplyPersistentBrainSnapshotSecrets(restored, ordered, &failure) &&
+                     prodigyPublicTlsCertificateStatesEqual(certificates[0], original[0]) &&
+                     prodigyPublicTlsCertificateStatesEqual(certificates[1], original[1]),
+                 "public_tls_secret_restores_each_key_to_its_own_certificate");
+  }
+
+  ProdigyPersistentBrainSnapshotSecrets damaged = secrets;
+  damaged.publicTlsCertificateSecrets[1].keyPem = secrets.publicTlsCertificateSecrets[0].keyPem;
+  ProdigyPersistentBrainSnapshot restored = stored;
+  const auto& certificates = restored.masterAuthority.runtimeState.publicTlsCertificates;
+  suite.expect(prodigyApplyPersistentBrainSnapshotSecrets(restored, damaged, &failure) &&
+                   prodigyPublicTlsCertificateStatesEqual(certificates[0], original[0]) &&
+                   certificates[1].identity.certPem.equals(original[1].identity.certPem) &&
+                   certificates[1].identity.keyPem.empty() && certificates[1].nextRenewAtMs == 0 &&
+                   certificates[1].lastFailure.size() > 0,
+               "public_tls_mismatched_secret_keeps_the_certificate_and_makes_it_due");
+
+  ProdigyPersistentBrainSnapshotSecrets orphaned = secrets;
+  orphaned.publicTlsCertificateSecrets[1].generation = 9;
+  restored = stored;
+  suite.expect(prodigyApplyPersistentBrainSnapshotSecrets(restored, orphaned, &failure) &&
+                   certificates[1].identity.keyPem.empty() && certificates[1].nextRenewAtMs == 0,
+               "public_tls_orphan_secret_does_not_refuse_the_snapshot");
+}
+
 static void testSnapshotReceipts(TestSuite& suite)
 {
   using Outcome = ProdigyBrainSnapshotCommitResult;
@@ -3750,6 +3807,7 @@ int main(void)
         "durability",
         "inline-values",
         "management-endpoint",
+        "public-tls-secrets",
         "purchase-attempts",
         "snapshot-receipts",
         "stateless-autoscale",
@@ -3763,6 +3821,11 @@ int main(void)
   if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "snapshot-receipts") == 0)
   {
     testSnapshotReceipts(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char* only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "public-tls-secrets") == 0)
+  {
+    testPublicTlsSecretsReturnToTheirCertificates(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -3831,6 +3894,7 @@ int main(void)
   testCombinedAuthorityTails(suite);
   testDeploymentVersionReservationRuntimeStateCodec(suite);
   testManagementEndpointRuntimeStateCodec(suite);
+  testPublicTlsSecretsReturnToTheirCertificates(suite);
   testMasterAuthorityRuntimeLegacyTailCodec(suite);
   testMasterAuthorityRuntimePendingAddMachinesProvisioningIntentCodec(suite);
   testClearPersistentSecretStringSkipsBorrowedViews(suite);
@@ -4583,8 +4647,9 @@ int main(void)
   storedLease.dnsType.assign("A"_ctv);
   storedSnapshot.masterAuthority.runtimeState.routableResourceLeases.push_back(storedLease);
 
+  String publicTlsCertPem = {};
   String publicTlsPrivateKeyNeedle = {};
-  publicTlsPrivateKeyNeedle.assign("public-tls-private-key-material"_ctv);
+  suite.expect(prodigyGenerateTransportRootCertificateEd25519(publicTlsCertPem, publicTlsPrivateKeyNeedle), "public_tls_key_pair_generates");
   PublicTlsCertificateState storedPublicTls = {};
   storedPublicTls.spec.applicationID = applicationID;
   storedPublicTls.spec.deploymentID = storedPlan.config.deploymentID();
@@ -4601,7 +4666,7 @@ int main(void)
   storedPublicTls.identity.generation = 5;
   storedPublicTls.identity.notBeforeMs = 1'700'000'000'000;
   storedPublicTls.identity.notAfterMs = 1'700'086'400'000;
-  storedPublicTls.identity.certPem.assign("public-cert-pem"_ctv);
+  storedPublicTls.identity.certPem = publicTlsCertPem;
   storedPublicTls.identity.keyPem = publicTlsPrivateKeyNeedle;
   storedPublicTls.identity.chainPem.assign("public-chain-pem"_ctv);
   storedPublicTls.identity.dnsSans.push_back("api.example.com"_ctv);

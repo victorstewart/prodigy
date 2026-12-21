@@ -21120,7 +21120,7 @@ public:
       {
         continue;
       }
-      if (certificate.identity.certPem.size() > 0 && certificate.nextRenewAtMs > nowMs)
+      if (certificate.identity.certPem.size() > 0 && certificate.identity.keyPem.size() > 0 && certificate.nextRenewAtMs > nowMs)
       {
         continue;
       }
