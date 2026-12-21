@@ -55534,6 +55534,44 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     survivingNeuronMachine.neuron.transportPeerProjectionAcknowledgedFingerprint.clear();
     suite.expect(!cohort.productionExistingNeuronsHaveAddMachinesTransportProjection(addMachinesOperationID),
                  "transport_credential_add_machines_production_gate_blocks_unacknowledged_survivor");
+    // A terminal machine never answers. One that is only unreachable may, so
+    // it still holds the operation, but not forever and not without a name.
+    for (const auto state : {MachineState::hardwareFailure, MachineState::decommissioning})
+    {
+      const auto previous = std::exchange(survivingNeuronMachine.state, state);
+      suite.expect(cohort.productionExistingNeuronsHaveAddMachinesTransportProjection(addMachinesOperationID),
+                   "add_machines_production_gate_skips_terminal_machine");
+      survivingNeuronMachine.state = previous;
+    }
+    {
+      // The outer case still waits on this operation; keep its waiter aside.
+      auto outerWaiters = std::exchange(cohort.addMachinesCohortReadinessWaiters, {});
+      auto outerDeadlines = std::exchange(cohort.addMachinesCohortReadinessDeadlinesMs, {});
+      cohort.activeAddMachinesOperations.insert(addMachinesOperationID);
+      cohort.existingNeuronProjectionAvailable = false;
+      const uint32_t armed = cohort.addMachinesRetryArmed;
+      uint32_t replies = 0;
+      bool ready = true;
+      cohort.awaitAddMachinesCohortReadiness(addMachinesOperationID, [&](bool value) { ++replies; ready = value; });
+      cohort.retryPendingAddMachinesOperations();
+      suite.expect(!replies && cohort.addMachinesRetryArmed > armed + 1, "add_machines_cohort_waits_until_its_deadline");
+      cohort.addMachinesCohortReadinessDeadlinesMs[addMachinesOperationID] = 0;
+      cohort.retryPendingAddMachinesOperations();
+      cohort.activeAddMachinesOperations.erase(addMachinesOperationID);
+      String silent = {}, answered = {};
+      survivingNeuron.renderIdentityLabel(silent);
+      sharedAddressNeuron.renderIdentityLabel(answered);
+      const std::string failure(cohort.addMachinesCohortReadinessFailure(addMachinesOperationID).c_str());
+      suite.expect(replies == 1 && !ready && failure.find("did not acknowledge") != std::string::npos &&
+                       failure.find(silent.c_str()) != std::string::npos &&
+                       cohort.addMachinesCohortReadinessWaiters.empty() && cohort.addMachinesCohortReadinessDeadlinesMs.empty(),
+                   "add_machines_cohort_deadline_names_the_silent_machine");
+      suite.expect(silent.equals(answered) || failure.find(answered.c_str()) == std::string::npos,
+                   "add_machines_cohort_deadline_omits_machines_that_answered");
+      cohort.existingNeuronProjectionAvailable = true;
+      cohort.addMachinesCohortReadinessWaiters = std::move(outerWaiters);
+      cohort.addMachinesCohortReadinessDeadlinesMs = std::move(outerDeadlines);
+    }
     suite.require(acknowledgeProjection(survivingNeuronMachine),
                   "transport_credential_add_machines_restores_surviving_neuron_projection_acknowledgment");
     sharedAddressNeuronMachine.neuron.transportPeerProjectionAcknowledgedFingerprint.clear();

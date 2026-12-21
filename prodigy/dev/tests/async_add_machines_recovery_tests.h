@@ -348,4 +348,33 @@ static void testAddMachinesRetryAndAbandon(TestSuite& suite)
                      brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
                  "addmachines_abandon_ends_the_operation");
   }
+  {
+    // An attempt that waits for a silent machine must not block the operator.
+    ProvisioningTicketFixture fixture(62'031);
+    auto& brain = fixture.brain;
+    brain.advanceMasterAuthorityEpoch();
+    auto operation = makeAsyncRecoveryOperation(24);
+    operation.request.clusterUUID = brain.brainConfig.clusterUUID;
+    brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(operation);
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.activeAddMachinesOperations.insert(24);
+    bool stopped = false;
+    brain.awaitAddMachinesCohortReadiness(24, [&](bool ready) {
+      stopped = !ready;
+      brain.activeAddMachinesOperations.erase(24);
+    });
+    ResolveMachinePurchase request = {};
+    request.clusterUUID = brain.brainConfig.clusterUUID;
+    request.operationID = 24;
+    request.action = ResolveMachinePurchase::abandon;
+    String failure = {};
+    bool resume = false;
+    const bool early = brain.applyMachinePurchaseResolution(request, failure, resume);
+    suite.expect(!early && stopped && !failure.empty() &&
+                     !brain.addMachinesOperationRetryable(brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.back()),
+                 "addmachines_abandon_stops_a_waiting_attempt_and_its_retries");
+    suite.expect(brain.applyMachinePurchaseResolution(request, failure, resume) && !resume &&
+                     !brain.findPendingAddMachinesOperation(24),
+                 "addmachines_abandon_ends_the_stopped_operation");
+  }
 }

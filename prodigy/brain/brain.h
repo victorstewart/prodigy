@@ -8281,6 +8281,48 @@ public:
   // replicated authority-ack driver.  The durable journal remains the recovery
   // owner; nothing here is replayed or treated as authority state.
   std::unordered_map<uint64_t, Vector<std::function<void(bool)>>> addMachinesCohortReadinessWaiters;
+  // A machine that cannot answer must not hold its operation forever.
+  static constexpr int64_t addMachinesCohortReadinessTimeoutMs = 90'000;
+  std::unordered_map<uint64_t, int64_t> addMachinesCohortReadinessDeadlinesMs;
+  std::unordered_map<uint64_t, String> addMachinesCohortReadinessFailures;
+  // The operator ended these while an attempt still ran. No further attempt starts.
+  bytell_hash_set<uint64_t> addMachinesAbandonRequested;
+
+  void awaitAddMachinesCohortReadiness(uint64_t operationID, std::function<void(bool)> completion)
+  {
+    addMachinesCohortReadinessWaiters[operationID].push_back(std::move(completion));
+    addMachinesCohortReadinessDeadlinesMs.try_emplace(operationID, Time::msSinceBoot() + addMachinesCohortReadinessTimeoutMs);
+    addMachinesCohortReadinessFailures.erase(operationID);
+    armAddMachinesRetry();
+  }
+
+  String addMachinesCohortReadinessFailure(uint64_t operationID) const
+  {
+    auto found = addMachinesCohortReadinessFailures.find(operationID);
+    return found != addMachinesCohortReadinessFailures.end() ? found->second :
+        String("failed to durably admit addMachines transport credential cohort"_ctv);
+  }
+
+  void expireAddMachinesCohortReadiness(uint64_t operationID)
+  {
+    String& failure = addMachinesCohortReadinessFailures[operationID];
+    failure.clear();
+    const auto *pending = findPendingAddMachinesOperation(operationID);
+    ClusterTopology topology = {};
+    if (pending && loadAuthoritativeClusterTopology(topology) &&
+        !existingNeuronsHaveAddMachinesTransportProjection(operationID))
+      for (const auto& target : topology.machines)
+      {
+        if (addMachinesTransportProjectionAcknowledged(*pending, target)) continue;
+        String label = {};
+        target.renderIdentityLabel(label);
+        if (failure.empty()) failure.assign("these machines did not acknowledge the new Brain's credentials: "_ctv);
+        else failure.append(", "_ctv);
+        failure.append(label);
+      }
+    if (failure.empty()) failure.assign("a majority of Brains did not acknowledge the new machines' credentials"_ctv);
+    completeAddMachinesCohortReadiness(operationID, false);
+  }
 
   void logQualifiedAddMachinesTransportCohort(uint64_t operationID)
   {
@@ -8303,6 +8345,7 @@ public:
     if (found == addMachinesCohortReadinessWaiters.end()) return;
     auto continuations = std::move(found->second);
     addMachinesCohortReadinessWaiters.erase(found);
+    addMachinesCohortReadinessDeadlinesMs.erase(operationID);
     if (ready) logQualifiedAddMachinesTransportCohort(operationID);
     for (auto& continuation : continuations)
       if (continuation) continuation(ready);
@@ -8509,6 +8552,7 @@ public:
   bool addMachinesOperationRetryable(const ProdigyPendingAddMachinesOperation& operation) const
   {
     return !activeAddMachinesOperations.contains(operation.operationID) &&
+        !addMachinesAbandonRequested.contains(operation.operationID) &&
         findPendingAddMachinesProvisioningIntent(operation.operationID) == nullptr &&
         !pendingAddMachinesOperationOnlyPurchases(operation);
   }
@@ -8527,6 +8571,17 @@ public:
   void retryPendingAddMachinesOperations(void)
   {
     if (!weAreMaster) return;
+    if (!addMachinesCohortReadinessWaiters.empty())
+    {
+      // A machine can become terminal without any receipt that would re-drive
+      // the cohort waiting for it.
+      driveTransportCredentialEnrollmentOperations();
+      Vector<uint64_t> expired = {};
+      for (const auto& [operationID, deadlineMs] : addMachinesCohortReadinessDeadlinesMs)
+        if (Time::msSinceBoot() >= deadlineMs) expired.push_back(operationID);
+      for (uint64_t operationID : expired) expireAddMachinesCohortReadiness(operationID);
+      if (!addMachinesCohortReadinessWaiters.empty()) armAddMachinesRetry();
+    }
     const int64_t nowMs = Time::now<TimeResolution::ms>();
     Vector<uint64_t> due = {};
     bool waiting = false;
@@ -9054,8 +9109,9 @@ public:
     (void)ensurePendingAddMachinesTransportCohort(preparation->operationID, [this, preparation](bool qualified) {
       if (preparation->expired()) return;
       String failure = {};
-      if (!qualified || masterAuthorityEpoch != preparation->epoch)
+      if (masterAuthorityEpoch != preparation->epoch)
         failure.assign("addMachines transport authority changed during bootstrap preparation"_ctv);
+      else if (!qualified) failure = addMachinesCohortReadinessFailure(preparation->operationID);
       else if (planRemoteBootstrap(*preparation, failure) && submitRemoteBootstrapPreparation(preparation, failure)) return;
       failRemoteBootstrapPreparation(*preparation, failure);
     });
@@ -9788,7 +9844,7 @@ public:
       if (!stillCurrent()) { finish(false); co_return; }
       if (!cohortReady)
       {
-        failure.assign("failed to durably admit addMachines transport credential cohort"_ctv);
+        failure = addMachinesCohortReadinessFailure(operationID);
         (void)co_await persistFailure(failure);
         if (lifetime.expired() || masterAuthorityEpoch != epoch) co_return;
         finish(false); co_return;
@@ -10367,6 +10423,14 @@ public:
     }
     if (activeAddMachinesOperations.contains(id))
     {
+      if (request.action == Request::abandon && findPendingAddMachinesOperation(id) &&
+          !findPendingAddMachinesProvisioningIntent(id))
+      {
+        addMachinesAbandonRequested.insert(id);
+        completeAddMachinesCohortReadiness(id, false);
+        failure.assign("an attempt of this operation is still running and will be its last; repeat abandon once it stops"_ctv);
+        return false;
+      }
       failure.assign("machine purchase is still in progress"_ctv);
       return false;
     }
@@ -34774,6 +34838,9 @@ public:
     for (auto& [_, wait] : canceledPurchases) wait.complete(false);
     auto canceledCohortWaiters = std::move(addMachinesCohortReadinessWaiters);
     addMachinesCohortReadinessWaiters.clear();
+    addMachinesCohortReadinessDeadlinesMs.clear();
+    addMachinesCohortReadinessFailures.clear();
+    addMachinesAbandonRequested.clear();
     for (auto& [operationID, waiters] : canceledCohortWaiters)
     {
       (void)operationID;
@@ -45330,6 +45397,23 @@ public:
         !containsExactMachineUUID(pending.request.removedMachines);
   }
 
+  // A terminal machine never returns, so nothing waits for it.
+  bool addMachinesTransportProjectionAcknowledged(const ProdigyPendingAddMachinesOperation& pending,
+                                                  const ClusterMachine& target) const
+  {
+    if (!addMachinesTransportProjectionTargetRequiresAcknowledgement(pending, target)) return true;
+    const Machine *live = nullptr;
+    for (auto *machine : machines)
+      if (machine && machine->uuid == target.uuid) { live = machine; break; }
+    if (!live) return false;
+    if (live->state == MachineState::hardwareFailure || live->state == MachineState::decommissioning) return true;
+    ProdigyTransportCredentialBootstrap projection;
+    String fingerprint;
+    return transportPeerProjectionNeuronAuthorized(&live->neuron) &&
+        buildPublicNeuronTransportProjection(target.uuid, projection, fingerprint) &&
+        live->neuron.transportPeerProjectionAcknowledgedFingerprint.equals(fingerprint);
+  }
+
   virtual bool existingNeuronsHaveAddMachinesTransportProjection(uint64_t operationID) const
   {
     Vector<ProdigyTransportCredentialEnrollment> members;
@@ -45340,19 +45424,9 @@ public:
     const auto *pending = findPendingAddMachinesOperation(operationID);
     ClusterTopology topology;
     if (!pending || !loadAuthoritativeClusterTopology(topology)) return false;
-    for (const auto& target : topology.machines)
-    {
-      if (!addMachinesTransportProjectionTargetRequiresAcknowledgement(*pending, target)) continue;
-      Machine *live = nullptr;
-      for (auto *machine : machines)
-        if (machine && machine->uuid == target.uuid) { live = machine; break; }
-      ProdigyTransportCredentialBootstrap projection;
-      String fingerprint;
-      if (!live || !transportPeerProjectionNeuronAuthorized(&live->neuron) ||
-          !buildPublicNeuronTransportProjection(target.uuid, projection, fingerprint) ||
-          !live->neuron.transportPeerProjectionAcknowledgedFingerprint.equals(fingerprint)) return false;
-    }
-    return true;
+    return std::all_of(topology.machines.begin(), topology.machines.end(), [&](const auto& target) {
+      return addMachinesTransportProjectionAcknowledged(*pending, target);
+    });
   }
 
   void acknowledgeTransportCredentialPeerProjection(NeuronView *neuron, uint128_t nonce,
@@ -45668,7 +45742,7 @@ public:
     }
     if (!members.empty())
     {
-      if (completion) addMachinesCohortReadinessWaiters[operationID].push_back(std::move(completion));
+      if (completion) awaitAddMachinesCohortReadiness(operationID, std::move(completion));
       if (!masterAuthorityRuntimeStateDurable && masterAuthorityPersistencePending == 0)
       {
         const uint64_t epoch = masterAuthorityEpoch;
@@ -45716,7 +45790,7 @@ public:
           member.state == ProdigyTransportCredentialEnrollmentState::active &&
           member.authorityEpoch == root.authorityEpoch && member.keyEpoch == root.keyEpoch)
         voters.push_back(member.nodeUUID);
-    if (completion) addMachinesCohortReadinessWaiters[operationID].push_back(std::move(completion));
+    if (completion) awaitAddMachinesCohortReadiness(operationID, std::move(completion));
     return enrollTransportCredentialCohortAsync(std::move(members), std::move(voters), operationID,
         [this, operationID](bool durable) {
           if (!durable) completeAddMachinesCohortReadiness(operationID, false);
@@ -53758,7 +53832,7 @@ public:
             ensurePendingAddMachinesTransportCohort(pendingAddMachinesOperationID, std::move(receipt));
           });
           if (operationLifetime.expired() || masterAuthorityEpoch != operationEpoch) co_return;
-          if (!cohortReady) response.failure.assign("failed to durably admit addMachines transport credential cohort"_ctv);
+          if (!cohortReady) response.failure = addMachinesCohortReadinessFailure(pendingAddMachinesOperationID);
         }
 
         auto rollbackBootstrapped = [this, unsettledProvisioning](const ClusterMachine& clusterMachine) -> void {
