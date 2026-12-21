@@ -17572,6 +17572,19 @@ public:
     return weAreMaster && recoveringPersistedNeuronInventory && recoveredNeuronPairingsUnified == false;
   }
 
+  // Rebuild the mesh from a fresh inventory of every machine. The pairings held
+  // now go first, or each would be charged again by the report that restores
+  // it, and no earlier upload may open the barrier in place of that report.
+  void recollectPersistedNeuronInventory(void)
+  {
+    if (mesh != nullptr) mesh->discardPairings();
+    recoveringPersistedNeuronInventory = true;
+    persistedMachineInventoryUploaded.clear();
+    persistedMachineStateUploadPlansByMachine.clear();
+    persistedInventoryConfirmedAbsentContainers.clear();
+    recoveredNeuronPairingsUnified = false;
+  }
+
   bool replicatedWormholeRuntimeStateValid(const BrainReplicatedContainerRuntimeState& state,
                                             const Machine *machine) const
   {
@@ -47701,11 +47714,7 @@ public:
         completion(false); return;
       }
       // Begin the exact inventory barrier only after all-machine evidence is durable.
-      recoveringPersistedNeuronInventory = true;
-      persistedMachineInventoryUploaded.clear();
-      persistedMachineStateUploadPlansByMachine.clear();
-      persistedInventoryConfirmedAbsentContainers.clear();
-      recoveredNeuronPairingsUnified = false;
+      recollectPersistedNeuronInventory();
       completion(true);
     });
   }
@@ -60361,14 +60370,7 @@ public:
                 if (durable && candidateCurrent &&
                     (migration || prodigyLocalBundleRecoveryWitnessRepairScopeSuperseded(receipt.scope)))
                 {
-                  recoveringPersistedNeuronInventory = true;
-                  recoveredNeuronPairingsUnified = false;
-                  persistedInventoryConfirmedAbsentContainers.clear();
-                  if (migration)
-                  {
-                    persistedMachineInventoryUploaded.clear();
-                    persistedMachineStateUploadPlansByMachine.clear();
-                  }
+                  recollectPersistedNeuronInventory();
                   for (Machine *machine : machines)
                     if (machine != nullptr && machine->state != MachineState::hardwareFailure &&
                         machine->state != MachineState::decommissioning)

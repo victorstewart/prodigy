@@ -713,8 +713,37 @@ static void testAsyncLocalBundleRecoveryWitnessRepair(TestSuite& suite)
       mothership.wBuffer.empty() &&
           brain.pendingRuntimePersistence.size() == 1,
       "local_bundle_witness_repair_superseded_retry_waits_for_commit");
+  // The repair restarts inventory recovery: the pairings held now are restored
+  // from the new uploads, so they must not stay charged until then.
+  static constexpr uint64_t repairService = (uint64_t(7'300) << 48) | (uint64_t(1) << 40);
+  ContainerView pairedMembers[2] = {};
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    pairedMembers[index].uuid = uint128_t(0x7310 + index);
+    pairedMembers[index].machine = &machines[index + 1];
+    pairedMembers[index].applicationID = 7'300;
+    pairedMembers[index].state = ContainerState::healthy;
+    pairedMembers[index].fragment = uint8_t(index + 1);
+    pairedMembers[index].meshAddress = uint128_t(0x7310 + index);
+    pairedMembers[index].remainingSubscriberCapacity = 4;
+  }
+  pairedMembers[0].advertisements.insert_or_assign(repairService,
+      Advertisement(repairService, ContainerState::scheduled, ContainerState::destroying, 7'300));
+  pairedMembers[1].subscriptions.insert_or_assign(repairService,
+      Subscription(repairService, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::any));
+  brain.mesh->logAdvertisement(&pairedMembers[0], repairService, false);
+  brain.mesh->logSubscription(&pairedMembers[1], repairService, SubscriptionNature::any, false);
+  suite.require(brain.mesh->pairingSecretFor(&pairedMembers[0], &pairedMembers[1], repairService) != 0 &&
+                    pairedMembers[0].remainingSubscriberCapacity == 3,
+                "local_bundle_witness_repair_fixture_holds_a_pairing");
   for (Machine& machine : machines) machine.neuron.connected = false;
   brain.finishRuntimePersistence(true);
+  suite.expect(brain.collectingRecoveredPairingHalves() && brain.persistedMachineInventoryUploaded.empty() &&
+                   brain.mesh->pairingSecretFor(&pairedMembers[0], &pairedMembers[1], repairService) == 0 &&
+                   pairedMembers[0].remainingSubscriberCapacity == 4,
+               "local_bundle_witness_repair_recollects_pairings_from_fresh_inventories");
+  brain.mesh->stopAllSubscriptions(&pairedMembers[1]);
+  brain.mesh->stopAllAdvertisments(&pairedMembers[0]);
   RepairLocalBundleRecoveryWitness completedSuperseded = {};
   const ProdigyPersistentUpdateSelfState emptyCoordinator = {};
   ProdigyLocalBundleRecoveryWitnessRepairJournal completedJournal = {};

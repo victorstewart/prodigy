@@ -705,8 +705,68 @@ static void testPromotionInventoryBarrier(TestSuite& suite)
   }
 }
 
+// A serving master can also restart its own inventory recovery. The pairings it
+// holds are charged already, so they go before the inventories restore them,
+// and the barrier waits for those inventories, not for earlier ones.
+static void testRestartedInventoryRecoveryChargesPairingsOnce(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  MeshPairingTestCluster cluster(true);
+  TestBrain& brain = cluster.brain;
+  Mesh& mesh = *brain.mesh;
+  brain.ignited = false;
+  brain.persistedMachineInventoryEnumerated = true;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+  cluster.machine.neuron.ioGeneration = 1;
+  cluster.machine.pairingOverlayStreamGeneration = 1;
+  ContainerView advertiser = {}, subscriber = {};
+  cluster.seed(advertiser, 0x62481, 81);
+  cluster.seed(subscriber, 0x62482, 82);
+  advertiser.subscriptions.clear();
+  subscriber.advertisements.clear();
+  for (ContainerView *member : {&advertiser, &subscriber})
+  {
+    cluster.deployment.containers.insert(member);
+    brain.containers.insert_or_assign(member->uuid, member);
+    cluster.machine.upsertContainerIndexEntry(member->deploymentID, member);
+  }
+  advertiser.remainingSubscriberCapacity = 4;
+  mesh.logAdvertisement(&advertiser, meshPairingTestService, false);
+  mesh.logSubscription(&subscriber, meshPairingTestService, SubscriptionNature::any, false);
+  const uint128_t secret = mesh.pairingSecretFor(&advertiser, &subscriber, meshPairingTestService);
+  ContainerPlan offer = advertiser.generatePlan(cluster.deployment.plan);
+  ContainerPlan request = subscriber.generatePlan(cluster.deployment.plan);
+  offer.advertisementPairings.clear();
+  request.subscriptionPairings.clear();
+  offer.advertisementPairings.map[meshPairingTestService].push_back(
+      AdvertisementPairing(secret, subscriber.meshAddress, meshPairingTestService));
+  request.subscriptionPairings.map[meshPairingTestService].push_back(
+      SubscriptionPairing(secret, advertiser.meshAddress, meshPairingTestService, meshPairingTestPort));
+  cluster.upload(Vector<ContainerPlan> {offer, request});
+  suite.require(secret != 0 && advertiser.remainingSubscriberCapacity == 3 &&
+                    brain.persistedMachineInventoryUploaded.contains(cluster.machine.uuid),
+                "mesh_restarted_recovery_fixture_serves_a_pairing");
+
+  brain.recollectPersistedNeuronInventory();
+  cluster.machine.neuron.wBuffer.clear();
+  suite.expect(advertiser.remainingSubscriberCapacity == 4 && !brain.finalizePersistedNeuronInventoryRecovery() &&
+                   !brain.recoveredNeuronPairingsUnified,
+               "mesh_restarted_recovery_waits_for_fresh_inventories");
+  cluster.upload(Vector<ContainerPlan> {offer, request});
+  (void)brain.finalizePersistedNeuronInventoryRecovery();
+  suite.expect(brain.recoveredNeuronPairingsUnified && advertiser.remainingSubscriberCapacity == 3 &&
+                   mesh.pairingSecretFor(&advertiser, &subscriber, meshPairingTestService) == secret &&
+                   cluster.queuedWithdrawals(NeuronTopic::advertisementPairing, advertiser.uuid).empty() &&
+                   cluster.queuedWithdrawals(NeuronTopic::subscriptionPairing, subscriber.uuid).empty(),
+               "mesh_restarted_recovery_charges_a_pairing_once");
+  cluster.forget(&advertiser, false);
+  cluster.forget(&subscriber, false);
+}
+
 static void runMeshPairingAuthorityTests(TestSuite& suite)
 {
+  testRestartedInventoryRecoveryChargesPairingsOnce(suite);
   testLatePairingInventories(suite, ContainerState::scheduled);
   testLatePairingInventories(suite, ContainerState::healthy);
   testPromotionInventoryBarrier(suite);
