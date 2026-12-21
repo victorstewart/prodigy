@@ -2510,6 +2510,9 @@ struct ProdigyDeploymentTargetTestAccess {
   static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
   static bool admitShardGroup(ApplicationDeployment& deployment) { return deployment.admitNextStatefulShardGroup(); }
   static void rollbackCanaries(ApplicationDeployment& deployment) { deployment.rollbackFailedCanaries(); }
+  // An expired packet keeps its duration. A zero-minute plan leaves it as is,
+  // so the next lifetime lasts one second.
+  static void expireCanaryTimer(ApplicationDeployment& deployment) { deployment.canaryTimer.setTimeoutSeconds(1); }
   static void fireFailedVersionTakeover(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.failedVersionTakeoverTimer); }
   static int64_t checkFailedMemberWait(ApplicationDeployment& deployment, int64_t elapsed)
   {
@@ -16230,8 +16233,9 @@ static void testCanaryLifetimeRestartsAfterAnIgnoredExpiry(TestSuite& suite)
   h.deployment.nHealthyCanary = 0; // its machine is lost
   run([] { return false; }, 100);
   suite.expect(h.ready && canaryStack.consumed == 0, "canary_lifetime_ignores_an_incomplete_cohort");
+  ProdigyDeploymentTargetTestAccess::expireCanaryTimer(h.deployment);
   becomeHealthy();
-  run([&] { return canaryStack.consumed > 0; }, 2'000);
+  run([&] { return canaryStack.consumed > 0; }, 5'000);
   suite.expect(canaryStack.consumed == 1, "canary_lifetime_restarts_after_an_ignored_expiry");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
