@@ -12357,11 +12357,232 @@ static void testOSUpdateStartsWithEmptyDeploymentBin(TestSuite& suite)
                "os_update_starts_once_drained_despite_an_empty_bin");
 }
 
+// Three machines due for an update, each with one member of a stateful
+// deployment's only shard group. No other machine can take a member.
+struct OSUpdateStatefulGroupFixture {
+  ScopedFreshRing ring;
+  ResumableAddMachinesBrain brain;
+  BrainBase *savedBrain = nullptr;
+  Rack racks[3] = {};
+  Machine machines[3] = {};
+  ApplicationDeployment *deployment = nullptr;
+  ContainerView *members[3] = {};
+
+  explicit OSUpdateStatefulGroupFixture(bool moveConstructively, uint32_t nMembers = 3)
+  {
+    savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.ignited = true;
+    brain.brainConfig.osUpdatesEnabled = true;
+    brain.brainConfig.osUpdatePolicies.push_back(makeOSUpdatePolicy("ubuntu"_ctv, "24.04"_ctv, "true"_ctv));
+    brain.brainConfig.maxOSDrains = 3;
+    deployment = new ApplicationDeployment();
+    deployment->plan = makeDeploymentPlan(62'176, 1);
+    deployment->plan.isStateful = true;
+    deployment->plan.config.type = ApplicationType::stateful;
+    deployment->plan.moveConstructively = moveConstructively;
+    deployment->state = DeploymentState::running;
+    deployment->nShardGroups = 1;
+    deployment->nTargetBase = deployment->nDeployedBase = deployment->nHealthyBase = nMembers;
+    brain.deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment);
+    brain.deploymentsByApp.insert_or_assign(deployment->plan.config.applicationID, deployment);
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      seedOSUpdateMachine(brain, machines[index], "bare"_ctv, MachineConfig::MachineKind::bareMetal, 0x7500 + index, "22.04"_ctv);
+      racks[index].uuid = 0x7500 + index;
+      machines[index].rack = &racks[index];
+      racks[index].machines.insert(&machines[index]);
+      brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
+      if (index >= nMembers) continue;
+      ContainerView *member = members[index] = new ContainerView();
+      member->uuid = 0x750100 + index;
+      member->deploymentID = deployment->plan.config.deploymentID();
+      member->applicationID = deployment->plan.config.applicationID;
+      member->isStateful = true;
+      member->lifetime = ApplicationLifetime::base;
+      member->machine = &machines[index];
+      member->state = ContainerState::healthy;
+      member->runtimeReady = true;
+      deployment->containers.insert(member);
+      deployment->containersByShardGroup.insert(0, member);
+      deployment->racksByShardGroup[0].insert(&racks[index]);
+      deployment->countPerMachine[&machines[index]] = 1;
+      deployment->countPerRack[&racks[index]] = 1;
+      machines[index].upsertContainerIndexEntry(member->deploymentID, member);
+      brain.containers.insert_or_assign(member->uuid, member);
+    }
+  }
+
+  uint32_t updating(void) const
+  {
+    uint32_t count = 0;
+    for (const Machine& machine : machines) count += machine.state == MachineState::updatingOS ? 1 : 0;
+    return count;
+  }
+
+  // The deployment's hold text in a cluster report.
+  String hold(void)
+  {
+    ClusterStatusReport report = {};
+    if (!pullClusterStatusReportForTest(brain, report) || report.applicationReports.size() != 1 ||
+        report.applicationReports[0].deploymentReports.size() != 1) return "no report"_ctv;
+    return report.applicationReports[0].deploymentReports[0].rolloutHold;
+  }
+
+  static bool says(const String& text, std::string_view part)
+  {
+    return std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(part) != std::string_view::npos;
+  }
+
+  ~OSUpdateStatefulGroupFixture()
+  {
+    for (Machine& machine : machines)
+    {
+      machine.containersByDeploymentID.map.clear();
+      machine.rack->machines.erase(&machine);
+      brain.racks.erase(machine.rack->uuid);
+      brain.neurons.erase(&machine.neuron);
+      brain.machinesByUUID.erase(machine.uuid);
+      brain.machines.erase(&machine);
+    }
+    brain.containers.clear();
+    deployment->containers.clear();
+    deployment->containersByShardGroup.map.clear();
+    deployment->toSchedule.clear();
+    for (ContainerView *member : members) delete member;
+    delete deployment;
+    thisBrain = savedBrain;
+  }
+};
+
+// A plan that does not move constructively gives up a good member as soon as
+// its machine drains, so a second drain could take another good copy while
+// the first replacement still recovers.
+static void testOSUpdateWaitsForStatefulGroups(TestSuite& suite)
+{
+  // Any member that is not whole defers the drain of every other member's
+  // machine. Its own machine may go: the rest of the group is intact.
+  for (uint32_t reason = 0; reason < 3; ++reason)
+  {
+    OSUpdateStatefulGroupFixture fx(false);
+    ContainerView *weak = fx.members[2];
+    if (reason == 0) weak->runtimeReady = false;
+    else if (reason == 1) { weak->recoveryHeld = true; weak->recoveryHeldReason = "its store needs an operator"_ctv; }
+    else { weak->state = ContainerState::crashedRestarting; weak->runtimeReady = false; fx.deployment->nHealthyBase = 2; }
+
+    fx.machines[2].osVersionID = "24.04"_ctv;
+    suite.expect(!fx.brain.runMachineUpdateCadenceTick() && fx.updating() == 0,
+                 "os_update_waits_while_another_member_of_a_stateful_group_is_not_whole");
+    const String hold = fx.hold();
+    String weakUUID = {};
+    weakUUID.assignItoh(weak->uuid);
+    suite.expect(fx.says(hold, "OS update waits") && fx.says(hold, std::string_view(reinterpret_cast<const char *>(weakUUID.data()), weakUUID.size())),
+                 "os_update_deferral_names_its_blocker_in_the_cluster_report");
+    fx.brain.lastOperatingSystemUpdateStartMs = 1;
+    fx.brain.armMachineUpdateTimerIfNeeded();
+    const int64_t recheckMs = fx.brain.osUpdateTimer.timeoutMs();
+    suite.expect(fx.updating() == 0 && fx.brain.osUpdateTimerArmed && recheckMs >= 1'000 && recheckMs <= 60'000,
+                 "os_update_deferral_is_rechecked_within_a_minute_without_spinning");
+
+    fx.machines[2].osVersionID = "22.04"_ctv;
+    suite.expect(fx.brain.runMachineUpdateCadenceTick() && fx.machines[2].state == MachineState::updatingOS && fx.updating() == 1,
+                 "os_update_starts_another_eligible_machine_instead");
+  }
+
+  // The group recovers and the deferred update starts, one machine at a time
+  // even with drain slots to spare: the draining member may leave any moment.
+  {
+    OSUpdateStatefulGroupFixture fx(false);
+    fx.members[2]->runtimeReady = false;
+    fx.machines[2].osVersionID = "24.04"_ctv;
+    suite.expect(!fx.brain.runMachineUpdateCadenceTick(), "os_update_group_deferral_starts_nothing");
+    fx.members[2]->runtimeReady = true;
+    suite.expect(fx.brain.runMachineUpdateCadenceTick() && fx.updating() == 1, "os_update_starts_once_the_group_is_whole");
+    suite.expect(!fx.brain.runMachineUpdateCadenceTick() && fx.updating() == 1,
+                 "os_update_drains_one_member_of_a_group_at_a_time");
+  }
+
+  // A group with one live member can never keep a majority without it. A plan
+  // that moves constructively copies it first, so its update may go; any
+  // other plan would destroy the only copy, so it waits and says why.
+  for (bool moveConstructively : {false, true})
+  {
+    OSUpdateStatefulGroupFixture fx(moveConstructively, 1);
+    fx.machines[1].osVersionID = "24.04"_ctv;
+    fx.machines[2].osVersionID = "24.04"_ctv;
+    const bool started = fx.brain.runMachineUpdateCadenceTick();
+    suite.expect(started == moveConstructively && fx.updating() == (moveConstructively ? 1u : 0u),
+                 moveConstructively ? "os_update_moves_a_lone_member_constructively" : "os_update_never_destroys_a_lone_member");
+    if (!moveConstructively)
+      suite.expect(fx.says(fx.hold(), "OS update waits") && fx.says(fx.hold(), "no healthy majority"),
+                   "os_update_lone_member_deferral_is_named");
+  }
+
+  // A machine already draining asks again before it gives up a member that
+  // settled late. A failure of the machine does not wait.
+  {
+    OSUpdateStatefulGroupFixture fx(false);
+    fx.members[1]->runtimeReady = false;
+    fx.machines[0].state = MachineState::updatingOS;
+    fx.brain.isMachineDrained(&fx.machines[0]);
+    suite.expect(!fx.members[0]->drainAwaitingCapacity &&
+                     !strcmp(fx.brain.osUpdateDrainBlocker(&fx.machines[0], nullptr), "waitingForStatefulGroup"),
+                 "os_update_repeated_drain_waits_for_the_group");
+    suite.expect(fx.says(fx.hold(), "OS update waits"), "os_update_repeated_drain_names_its_blocker");
+    fx.members[1]->runtimeReady = true;
+    fx.brain.isMachineDrained(&fx.machines[0]);
+    suite.expect(fx.members[0]->drainAwaitingCapacity, "os_update_repeated_drain_resumes_with_the_group");
+  }
+}
+
+// The local master hands off only to let its own machine update, so it stays
+// master while that update has to wait.
+static void testOSUpdateLocalMasterWaitsForStatefulGroup(TestSuite& suite)
+{
+  for (bool whole : {false, true})
+  {
+    OSUpdateStatefulGroupFixture fx(false);
+    ScopedSocketPair peerSocket = {};
+    if (!suite.require(peerSocket.create(suite, "os_update_group_handoff_creates_peer_socket"), "os_update_group_handoff_socket")) return;
+    fx.brain.nBrains = 3;
+    fx.brain.hasCompletedInitialMasterElection = true;
+    fx.machines[0].isThisMachine = true;
+    fx.machines[1].osVersionID = "24.04"_ctv;
+    fx.machines[2].osVersionID = "24.04"_ctv;
+    fx.members[2]->runtimeReady = whole;
+    BrainView peer = {};
+    peer.machine = &fx.machines[1];
+    peer.uuid = fx.machines[1].uuid;
+    peer.boottimens = 100;
+    peer.registrationFresh = true;
+    peer.connected = true;
+    peer.isFixedFile = true;
+    peer.fslot = peerSocket.adoptLeftIntoFixedFileSlot();
+    fx.machines[1].runtimeReady = true;
+    fx.machines[1].brain = &peer;
+    fx.brain.brains.insert(&peer);
+    TestNeuron selfNeuron = {};
+    selfNeuron.uuid = fx.machines[0].uuid;
+    NeuronBase *previousNeuron = thisNeuron;
+    thisNeuron = &selfNeuron;
+    const bool progressed = fx.brain.runMachineUpdateCadenceTick();
+    suite.expect(progressed == whole && fx.brain.weAreMaster != whole,
+                 whole ? "os_update_local_master_hands_off_with_a_whole_group" : "os_update_local_master_keeps_mastership_while_its_group_recovers");
+    thisNeuron = previousNeuron;
+    fx.brain.brains.erase(&peer);
+    fx.machines[1].brain = nullptr;
+  }
+}
+
 static void testOSUpdateDrains(TestSuite& suite)
 {
   testOSUpdateStartsWithEmptyDeploymentBin(suite);
   testOSUpdateCommandRetriesAfterNonDurableWrite(suite);
   testOSUpdateDrainWaitsForCurrentStream(suite);
+  testOSUpdateWaitsForStatefulGroups(suite);
+  testOSUpdateLocalMasterWaitsForStatefulGroup(suite);
 }
 
 static void testOSUpdateSchedulerGatesTargetVMsConcurrencyAndReimages(TestSuite& suite)

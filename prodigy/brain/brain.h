@@ -37926,6 +37926,13 @@ public:
     return prodigyBrainOSUpdateCommandRebootDeadlineMs;
   }
 
+  // How soon a held drain, or a due update that could not start, is retried.
+  // What it waits for (another machine's member) raises no event here.
+  int64_t osUpdateRecheckMs(void) const
+  {
+    return std::min<int64_t>(normalizedMachineUpdateCadenceMs(), 60'000);
+  }
+
   bool machineIsVMForMaintenance(const Machine *machine) const
   {
     if (machine == nullptr)
@@ -38175,10 +38182,101 @@ public:
     return true;
   }
 
+  // Empty when a voluntary move may take the stateful `member` off its
+  // machine now.  A plan that does not move constructively destroys the
+  // member first, so the rest of its group must hold every acknowledged write
+  // through the replacement's recovery: each other member must be healthy,
+  // runtime-ready and not held or being changed, and together they must be a
+  // majority.  A constructive plan keeps the member until its copy is ready,
+  // so it needs no majority without it.  `starting` also refuses while
+  // another member's machine is itself not in service, because that member
+  // may leave next.  Forced losses (spot termination, hardware failure) never
+  // ask.
+  String statefulMemberMoveRefusal(const ContainerView *member, bool starting) const
+  {
+    String reason = {};
+    if (member == nullptr || member->machine == nullptr || !ApplicationDeployment::statefulMemberLive(member)) return reason;
+    auto owner = deployments.find(member->deploymentID);
+    if (owner == deployments.end() || owner->second == nullptr || !owner->second->plan.isStateful) return reason;
+    const uint16_t applicationID = owner->second->plan.config.applicationID;
+    const uint32_t shardGroup = member->shardGroup;
+    uint32_t whole = 0;
+    const ContainerView *blocker = nullptr;
+    const char *why = nullptr;
+    bytell_hash_set<const ContainerView *> seen;
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      if (deployment == nullptr || !deployment->plan.isStateful || deployment->plan.config.applicationID != applicationID) continue;
+      deployment->containersByShardGroup.forEntries(shardGroup, [&](const ContainerView *other) {
+        if (other == nullptr || other == member || !seen.insert(other).second) return;
+        // A member already on its way out counts for nothing. Its
+        // replacement, planned or starting, is what the group waits for.
+        if (other->state != ContainerState::planned && !ApplicationDeployment::statefulMemberLive(other)) return;
+        const char *weak = other->state != ContainerState::healthy || other->processLost ? "is not healthy"
+            : other->recoveryHeld ? "is held by recovery"
+            : other->inPlaceUpdateReceiptPending || other->statefulInPlaceUpdateOpen ? "is being updated"
+            : !other->runtimeReady ? "is not runtime-ready"
+            : starting && (other->machine == nullptr || other->machine->state != MachineState::healthy) ? "is on a machine that is not in service"
+            : nullptr;
+        if (weak == nullptr) ++whole;
+        else if (blocker == nullptr) { blocker = other; why = weak; }
+      });
+    }
+    if (blocker != nullptr)
+    {
+      String uuid = {};
+      uuid.assignItoh(blocker->uuid);
+      reason.snprintf<"shard group {itoa} member {} {}"_ctv>(uint64_t(shardGroup), uuid, String(why));
+    }
+    else if (!owner->second->plan.moveConstructively && whole * 2 <= statefulShardGroupReplicaCount)
+    {
+      reason.snprintf<"shard group {itoa} would keep {itoa} of {itoa} members, no healthy majority"_ctv>(
+          uint64_t(shardGroup), uint64_t(whole), uint64_t(statefulShardGroupReplicaCount));
+    }
+    return reason;
+  }
+
+  // The first refusal among the machine's stateful members, or empty.
+  String statefulDrainRefusal(Machine *machine, bool starting) const
+  {
+    for (const auto& [deploymentID, members] : machine->containersByDeploymentID)
+    {
+      (void)deploymentID;
+      for (const ContainerView *member : members)
+        if (String reason = statefulMemberMoveRefusal(member, starting); reason.size() > 0) return reason;
+    }
+    return {};
+  }
+
+  // Name, in the deployment's hold text, every machine whose update waits
+  // for one of its shard groups: a group that never becomes whole must not
+  // hold updates silently.  (MachineStatusReport::updateStage stays "idle"
+  // for a machine that has not begun: callers read it as out of service.)
+  void summarizeDeploymentOSUpdateHolds(const ApplicationDeployment *deployment, DeploymentStatusReport& report) const
+  {
+    if (weAreMaster == false || brainConfig.osUpdatesEnabled == false || deployment == nullptr || !deployment->plan.isStateful) return;
+    for (const ContainerView *member : deployment->containers)
+    {
+      Machine *machine = member ? member->machine : nullptr;
+      if (machine == nullptr || !machines.contains(machine)) continue;
+      const bool draining = machine->state == MachineState::updatingOS && !machine->osUpdateCommandIssued;
+      if (!draining && !machineEligibleForOSUpdate(machine)) continue;
+      const String reason = statefulMemberMoveRefusal(member, !draining);
+      if (reason.size() == 0) continue;
+      String uuid = {}, line = {};
+      uuid.assignItoh(machine->uuid);
+      line.snprintf<"machine {} OS update waits: {}"_ctv>(uuid, reason);
+      if (report.rolloutHold.size() + 2 + line.size() > 4096) return;
+      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(line);
+    }
+  }
+
   // The same blockers gate the command and explain a held drain in the
   // cluster report, even after the placement index has emptied.
   const char *osUpdateDrainBlocker(Machine *machine, const OperatingSystemUpdatePolicy *policy) const
   {
+    if (statefulDrainRefusal(machine, false).size() > 0) return "waitingForStatefulGroup";
     if (machineDrainAwaitsCapacity(machine)) return "waitingForCapacity";
     if (machine->indexedContainerCount() != 0) return "drainingContainers";
     if (machineHasRemainingProcesses(machine)) return "waitingForContainerExit";
@@ -38195,7 +38293,7 @@ public:
     {
       // The active drain can own the last slot, disabling the cadence timer.
       // Recheck it even if there is no further container lifecycle event.
-      armOSUpdateWakeup(normalizedMachineUpdateCadenceMs());
+      armOSUpdateWakeup(osUpdateRecheckMs());
       return;
     }
 
@@ -38234,6 +38332,17 @@ public:
   {
     if (machineEligibleForOSUpdate(machine) == false)
     {
+      return false;
+    }
+
+    // Deferred, not dropped: the next recheck tries this machine again, and
+    // another eligible machine may go now. Asked before a master handoff,
+    // whose only purpose is this drain.
+    if (const String refusal = statefulDrainRefusal(machine, true); refusal.size() > 0)
+    {
+      basics_log("os update deferred uuid=%llu private4=%u reason=%.*s\n",
+                 (unsigned long long)machine->uuid, unsigned(machine->private4), int(refusal.size()),
+                 reinterpret_cast<const char *>(refusal.data()));
       return false;
     }
 
@@ -38340,8 +38449,9 @@ public:
       // place, because a launch in flight cannot move. Once it has settled it
       // must move like the rest, or the machine never empties and its update
       // never starts. Every member that has moved is already off the index,
-      // so draining again only moves the ones that were held.
-      if (machine->indexedContainerCount() > 0) drainMachine(machine);
+      // so draining again only moves the ones that were held. Another
+      // member of a held one's group may have failed since the drain began.
+      if (machine->indexedContainerCount() > 0 && statefulDrainRefusal(machine, false).size() == 0) drainMachine(machine);
       if (machine->state == MachineState::updatingOS) queueMachineOSUpdate(machine);
       return;
     }
@@ -38572,14 +38682,13 @@ public:
         basics_log("os update scheduler started candidate immediately cadenceMs=%lld\n", (long long)cadenceMs);
         return;
       }
+      // An update is due and no machine may start: the cadence has nothing
+      // left to wait for, and its remainder would spin the timer.
+      armOSUpdateWakeup(osUpdateRecheckMs());
+      return;
     }
 
-    int64_t delayMs = cadenceMs;
-    if (lastOperatingSystemUpdateStartMs > 0)
-    {
-      delayMs = cadenceMs - elapsedMs;
-    }
-    armOSUpdateWakeup(delayMs);
+    armOSUpdateWakeup(cadenceMs - elapsedMs);
   }
 
   void armOSUpdateWakeup(int64_t delayMs)
@@ -41811,7 +41920,9 @@ public:
                                 {
                                   // A reserved donor keeps serving while healthy until its
                                   // retirement can execute; it already has its planned work.
-                                  skipLiveMove = (container->state != ContainerState::healthy) || container->plannedWork != nullptr;
+                                  // It also stays while its group could not spare it.
+                                  skipLiveMove = (container->state != ContainerState::healthy) || container->plannedWork != nullptr ||
+                                      statefulMemberMoveRefusal(container, true).size() > 0;
                                 }
                                 else
                                 {
@@ -57827,6 +57938,7 @@ public:
               DeploymentStatusReport deploymentReport = workingDeployment->generateReport();
               summarizeDeploymentTlsIdentityFreshness(workingDeployment, deploymentReport);
               summarizeDeploymentWormholeRoutes(workingDeployment, deploymentReport);
+              summarizeDeploymentOSUpdateHolds(workingDeployment, deploymentReport);
               areport.deploymentReports.push_back(std::move(deploymentReport));
               workingDeployment = workingDeployment->previous;
 
@@ -57958,6 +58070,7 @@ public:
                 }
                 summarizeDeploymentTlsIdentityFreshness(workingDeployment, deploymentReport);
                 summarizeDeploymentWormholeRoutes(workingDeployment, deploymentReport);
+                summarizeDeploymentOSUpdateHolds(workingDeployment, deploymentReport);
                 report.deploymentReports.push_back(std::move(deploymentReport));
                 workingDeployment = workingDeployment->previous;
 

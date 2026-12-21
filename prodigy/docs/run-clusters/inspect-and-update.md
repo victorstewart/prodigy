@@ -24,6 +24,8 @@ Both the installed master and its Brain peers must support this option (binary v
 
 Mothership resolves the target architecture and rejects unsupported or unapproved bundle input before it contacts the cluster. A staging response does not attest workload health. After an update, wait for `clusterReport` to show all expected runtimes and applications healthy, then verify the application's normal traffic path. Concurrency `2` can temporarily leave a three-Brain cluster with only its incumbent master; neither setting alone guarantees uninterrupted application service. The proposed evaluation shorthand, `./try-prodigy update`, is candidate-only until a clean-room result is recorded.
 
+An OS update drains its machine only when every other member of each stateful shard group on it is healthy, runtime-ready and not held by recovery, and, unless the plan moves constructively, only when those members are a majority. Otherwise another eligible machine goes first and the update is retried within a minute. The cluster report's `rolloutHold` for that deployment then names the machine, the shard group and the member it waits for (`machine <uuid> OS update waits: ...`).
+
 Runtime update safeguards, OS-update policies, and majority requirements are documented in [Runtime and operations](../runtime.md). Bundle approval is covered by [Security](../security.md).
 
 The merged development line rejects ambiguous master-authority persistence

@@ -3479,6 +3479,49 @@ static void runCompactionDonorFixtures(TestSuite& suite)
                  "os_update_drain_moves_held_member_once_it_settles");
   }
 
+  // Compaction is voluntary too: it leaves a stateful member where it is
+  // while another member of its group is not whole.
+  for (bool whole : {false, true})
+  {
+    CompactionDonorFixture fx(62'013);
+    ApplicationDeployment& deployment = *fx.deployment;
+    deployment.plan.isStateful = true;
+    deployment.plan.moveConstructively = false;
+    deployment.nShardGroups = 1;
+    deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = 3;
+    Machine others[2] = {};
+    Rack otherRacks[2] = {};
+    ContainerView *members[3] = {};
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      members[index] = fx.addDonorMember(0x6201301 + index, ContainerState::healthy);
+      members[index]->isStateful = true;
+      members[index]->runtimeReady = true;
+      Machine *machine = &fx.donor;
+      Rack *rack = &fx.donorRack;
+      if (index)
+      {
+        machine = &others[index - 1];
+        rack = &otherRacks[index - 1];
+        rack->uuid = 64'000 + index;
+        fx.seedMachine(*machine, *rack, 0x62200 + index, IPAddress("10.0.0.70", false).v4 + index, MachineState::healthy, MachineLifetime::owned);
+        fx.donor.removeContainerIndexEntry(members[index]->deploymentID, members[index]);
+        members[index]->machine = machine;
+        machine->upsertContainerIndexEntry(members[index]->deploymentID, members[index]);
+      }
+      deployment.containersByShardGroup.insert(0, members[index]);
+      deployment.racksByShardGroup[0].insert(rack);
+      deployment.countPerMachine[machine] = 1;
+      deployment.countPerRack[rack] = 1;
+    }
+    members[2]->runtimeReady = whole;
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+    suite.expect((members[0]->state != ContainerState::healthy) == whole && fx.indexedOn(fx.target) == (whole ? 1u : 0u) &&
+                     fx.donor.state == MachineState::healthy,
+                 whole ? "compaction_moves_a_member_of_a_whole_group" : "compaction_keeps_a_member_while_its_group_recovers");
+    for (uint32_t index = 1; index < 3; ++index) otherRacks[index - 1].machines.erase(&others[index - 1]);
+  }
+
   // No machine can take the drained member. It still serves, so it stays
   // indexed and counted, the drain reports that it waits for capacity, and
   // each later check tries again. If its machine dies first, it is replaced.
