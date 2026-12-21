@@ -1309,7 +1309,8 @@ enum class DeploymentTimeoutFlags : uint64_t {
   statefulTopologyGreenBootstrapStall,
   failedVersionTakeover,
   failedVersionMemberStall,
-  shardGroupReadyRecheck
+  shardGroupReadyRecheck,
+  compactionsReleased
 };
 
 enum class LifecycleOp {
@@ -1335,6 +1336,8 @@ static inline bool prodigyStatefulConstructionAuthorizesEmptyStore(LifecycleOp l
   return lifecycle == LifecycleOp::construct && data == DataStrategy::genesis;
 }
 
+// The orchestrator's wait item frees it once nothing is pending. If that item
+// ended first, orchestrator is null and the last donor item frees it.
 class CompactionTicket {
 public:
 
@@ -4652,7 +4655,37 @@ private:
     }
   }
 
-  void completeCompactionTicketWork(CompactionTicket *ticket)
+  // An abandoned item leaves its ticket too, or the orchestrator would wait
+  // for it forever. The canceller may be using the orchestrator, so that
+  // resumes from the ring.
+  void releaseCompactionTicket(DeploymentWork *meta)
+  {
+    StatelessWork *work = std::get_if<StatelessWork>(meta);
+    CompactionTicket *ticket = work ? std::exchange(work->ticket, nullptr) : nullptr;
+    if (ticket == nullptr) return;
+    if (ticket->orchestrator == this)
+    {
+      waitingOnCompactions = false;
+      ticket->orchestrator = nullptr;
+      if (ticket->pendingCompactions.empty()) delete ticket;
+      return;
+    }
+    completeCompactionTicketWork(ticket, true);
+  }
+
+  void resumeAfterCompactions(void)
+  {
+    if (schedulingStack.execution)
+    {
+      consumeSchedulingExecution();
+    }
+    else if (toSchedule.empty() == false)
+    {
+      schedule(nullptr);
+    }
+  }
+
+  void completeCompactionTicketWork(CompactionTicket *ticket, bool abandoned = false)
   {
     if (ticket == nullptr)
     {
@@ -4679,16 +4712,21 @@ private:
     ApplicationDeployment *orchestrator = ticket->orchestrator;
     if (orchestrator == nullptr)
     {
+      delete ticket;
       return;
     }
 
-    if (orchestrator->schedulingStack.execution)
+    if (abandoned == false)
     {
-      orchestrator->consumeSchedulingExecution();
+      orchestrator->resumeAfterCompactions();
     }
-    else if (orchestrator->toSchedule.empty() == false)
+    else if (orchestrator->compactionsReleasedTimerArmed == false)
     {
-      orchestrator->schedule(nullptr);
+      orchestrator->compactionsReleasedTimerArmed = true;
+      orchestrator->compactionsReleasedTimer.setTimeoutMs(1);
+      orchestrator->compactionsReleasedTimer.dispatcher = orchestrator;
+      orchestrator->compactionsReleasedTimer.flags = uint64_t(DeploymentTimeoutFlags::compactionsReleased);
+      Ring::queueTimeout(&orchestrator->compactionsReleasedTimer);
     }
   }
 
@@ -10201,6 +10239,7 @@ public:
     Ring::abandonTimeout(&lateLaunchHealthTimer);
     Ring::abandonTimeout(&servedReplacementTimer);
     Ring::abandonTimeout(&failedVersionTakeoverTimer);
+    Ring::abandonTimeout(&compactionsReleasedTimer);
     if (thisBrain == nullptr)
     {
       return;
@@ -12945,6 +12984,7 @@ public:
   // An executed or abandoned item leaves the queue for good.
   void finishDeploymentWork(DeploymentWork *meta)
   {
+    releaseCompactionTicket(meta);
     WorkBase *work = meta->getBase();
     for (DeploymentWork *linked : {work->prev, work->next})
     {
@@ -12973,6 +13013,8 @@ public:
   // members the same way (beginFailedVersionTakeover).
   ApplicationDeployment *failedRemnant = nullptr;
   TimeoutPacket failedVersionTakeoverTimer;
+  TimeoutPacket compactionsReleasedTimer;
+  bool compactionsReleasedTimerArmed = false;
   // What admission raised above the plan's own request, for the operator.
   String inheritedResourceNote;
   // A durable operator cancellation, not normal roll-forward, owns unlinking
@@ -13552,6 +13594,12 @@ public:
       case DeploymentTimeoutFlags::statefulTopologyRollbackWindow:
         {
           statefulWorkerTopologyUpgradeRollbackWindowExpired();
+          break;
+        }
+      case DeploymentTimeoutFlags::compactionsReleased:
+        {
+          compactionsReleasedTimerArmed = false;
+          resumeAfterCompactions();
           break;
         }
       case DeploymentTimeoutFlags::failedVersionTakeover:
@@ -15957,7 +16005,7 @@ public:
       {
         if (work.ticket)
         {
-          completeCompactionTicketWork(work.ticket);
+          completeCompactionTicketWork(std::exchange(work.ticket, nullptr));
         }
       }
     };
@@ -16002,7 +16050,7 @@ public:
 
           // compactions complete
           waitingOnCompactions = false;
-          delete work->ticket;
+          delete std::exchange(work->ticket, nullptr);
         }
         else
         {

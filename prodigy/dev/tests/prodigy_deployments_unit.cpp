@@ -16419,6 +16419,83 @@ static void testGrownShardGroupCountWaitsForDurability(TestSuite& suite)
   fixture.source = nullptr;
 }
 
+// A donor's queued move can be abandoned (its machine is lost, its rollout
+// fails). The deployment waiting for that move must still go on, and a wait
+// that is itself abandoned must leave the donor's items safe to finish.
+static void testAbandonedCompactionReleasesItsOrchestrator(TestSuite& suite)
+{
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  Ring::exit = false;
+  Ring::shuttingDown = false;
+  ScopedFreshRing ring;
+  TestBrain brain;
+  thisBrain = &brain;
+  brain.brainConfig.runtimeEnvironment.test.enabled = true;
+  brain.brainConfig.architecture = prodigyCurrentBuildMachineArchitecture();
+  Rack rack {};
+  rack.uuid = 19'603'121;
+  brain.racks.insert_or_assign(rack.uuid, &rack);
+  ScopedSocketPair socket = {};
+  Machine host {};
+  const bool ready = socket.create(suite, "abandoned_compaction_socket") &&
+      seedSchedulableMachine(brain, rack, host, uint128_t(0x19603121), 0x0a000421, "abandoned-compaction-host"_ctv, socket);
+  suite.expect(ready, "abandoned_compaction_seeds_machine");
+  if (!ready) return;
+
+  ApplicationDeployment orchestrator, donor;
+  uint32_t applicationID = 19'631;
+  for (ApplicationDeployment *deployment : {&orchestrator, &donor})
+  {
+    seedCommonPlan(*deployment, false);
+    deployment->plan.config.applicationID = applicationID++;
+    deployment->plan.config.versionID = 1;
+    deployment->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+    deployment->plan.config.nLogicalCores = 1;
+    deployment->state = DeploymentState::deploying;
+    brain.deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment);
+  }
+  auto donorMove = [&](CompactionTicket *ticket) {
+    DeploymentWork *move = donor.planStatelessConstruction(&host, ApplicationLifetime::base);
+    std::get<StatelessWork>(*move).ticket = ticket;
+    donor.toSchedule.push_back(move);
+    return move;
+  };
+
+  CompactionTicket *ticket = new CompactionTicket();
+  ticket->orchestrator = &orchestrator;
+  ticket->pendingCompactions[&donor] = 2;
+  DeploymentWork *first = donorMove(ticket), *second = donorMove(ticket);
+  orchestrator.scheduleCompactionWait(ticket);
+  orchestrator.toSchedule.push_back(orchestrator.planStatelessConstruction(&host, ApplicationLifetime::base));
+  orchestrator.schedule(nullptr);
+  donor.cancelDeploymentWork(first);
+  suite.expect(orchestrator.waitingOnCompactions && ticket->pendingCompactions[&donor] == 1,
+               "abandoned_compaction_still_waits_for_the_other_move");
+  donor.cancelDeploymentWork(second);
+  suite.expect(orchestrator.toSchedule.size() == 2, "abandoned_compaction_does_not_resume_inside_the_cancellation");
+  RingRunUntil until([&] { return orchestrator.toSchedule.empty(); }, 5'000);
+  Ring::exit = false;
+  Ring::start();
+  suite.expect(orchestrator.toSchedule.empty() && !orchestrator.waitingOnCompactions && orchestrator.waitingOnContainers.size() == 1,
+               "abandoned_compaction_releases_its_orchestrator");
+
+  // The wait ends first: the donor's item outlives it.
+  ticket = new CompactionTicket();
+  ticket->orchestrator = &orchestrator;
+  ticket->pendingCompactions[&donor] = 1;
+  DeploymentWork *move = donorMove(ticket);
+  orchestrator.scheduleCompactionWait(ticket);
+  orchestrator.cancelDeploymentWork(orchestrator.toSchedule.back());
+  suite.expect(!orchestrator.waitingOnCompactions && ticket->orchestrator == nullptr,
+               "abandoned_compaction_wait_leaves_its_ticket_to_the_donor");
+  donor.cancelDeploymentWork(move);
+  suite.expect(donor.toSchedule.empty(), "abandoned_compaction_donor_finishes_after_the_wait");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
   testGrownShardGroupCountWaitsForDurability(suite);
@@ -16461,6 +16538,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
   expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
   expectChildScenario(suite, "canary_lifetime_restarts", testCanaryLifetimeRestartsAfterAnIgnoredExpiry);
+  expectChildScenario(suite, "abandoned_compaction", testAbandonedCompactionReleasesItsOrchestrator);
   expectChildScenario(suite, "restarting_instance_is_replaced", testRestartingInstanceIsReplacedWithItsMachine);
   expectChildScenario(suite, "replacements_charge_only_what_they_place", testReplacementsChargeOnlyWhatTheyPlace);
 }
