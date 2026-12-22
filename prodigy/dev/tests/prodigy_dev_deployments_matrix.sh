@@ -612,24 +612,42 @@ run_stateful_master_machine_loss_case()
    blob="${tmpdir}/stateful_master_machine_loss.container.zst"
    write_stateful_plan "${plan}" "${stateful_app_id}" 1 256 64 0 1 false true
    build_blob_with_binary "${blob}" "${stateful_app_id}" "${version}" "${PINGPONG_BIN}"
-   run_harness_case "stateful_master_machine_loss" 420 \
-      --machines=5 \
-      --fault-mode=crash \
-      --fault-targets=master-deployed \
-      --fault-start=2 \
-      --fault-duration=0 \
-      --post-fault-window=12 \
-      --expect-master-change=1 \
-      --deploy-plan-json="${plan}" \
-      --deploy-container-zstd="${blob}" \
-      --deploy-skip-probe=1 \
-      --deploy-report-application="${stateful_app}" \
-      --deploy-report-attempts=900 \
-      --deploy-report-after-permanent-fault=1 \
-      --deploy-report-min-healthy=3 \
-      --deploy-report-final-healthy-min=3 \
-      --deploy-report-min-target=3 \
-      --deploy-report-max-target-min=3
+   # The scheduler may place all three members off the master's machine: about
+   # two clusters in five. Such a cluster cannot take this fault, so start
+   # another; any other failure stands.
+   local attempt log="${tmpdir}/stateful_master_machine_loss.harness.log" failed_before total_before
+   for attempt in 1 2 3 4 5 6
+   do
+      failed_before="${failed_cases}"
+      total_before="${total_cases}"
+      rm -f "${log}"
+      run_harness_case "stateful_master_machine_loss" 420 \
+         --machines=5 \
+         --fault-mode=crash \
+         --fault-targets=master-deployed \
+         --fault-start=2 \
+         --fault-duration=0 \
+         --post-fault-window=12 \
+         --expect-master-change=1 \
+         --deploy-plan-json="${plan}" \
+         --deploy-container-zstd="${blob}" \
+         --deploy-skip-probe=1 \
+         --deploy-report-application="${stateful_app}" \
+         --deploy-report-attempts=900 \
+         --deploy-report-after-permanent-fault=1 \
+         --deploy-report-min-healthy=3 \
+         --deploy-report-final-healthy-min=3 \
+         --deploy-report-min-target=3 \
+         --deploy-report-max-target-min=3
+      if [[ "${failed_cases}" -eq "${failed_before}" || "${attempt}" -eq 6 ]] ||
+         ! grep -q '^FAIL: could not resolve fault targets: master-deployed$' "${log}"
+      then
+         break
+      fi
+      echo "CASE_RETRY stateful_master_machine_loss attempt=${attempt}: no member on the master's machine"
+      failed_cases="${failed_before}"
+      total_cases="${total_before}"
+   done
 }
 
 if [[ "${ONLY_CASE}" == stateful_master_machine_loss ]]
@@ -1134,7 +1152,10 @@ then
    write_stateful_plan "${case11_plan_v2}" "${stateful_app_id}" 1 256 64 0 1 false
    build_blob_with_binary "${case11_blob_v1}" "${stateful_app_id}" "${case11_v1}" "${PINGPONG_BIN}"
    build_blob_with_binary "${case11_blob_v2}" "${stateful_app_id}" "${case11_v2}" "${PINGPONG_ALT_BIN}"
-   run_harness_case "stateful_upgrade_rollout_no_inplace" 170 \
+   # The members go one at a time, and pingpong never exits on stop, so each
+   # one takes its whole 30 s sTilKillable. The report must outlast all three.
+   run_harness_case "stateful_upgrade_rollout_no_inplace" 300 \
+      --deploy-report-attempts=500 \
       --machines=4 \
       --deploy-plan-json="${case11_plan_v1}" \
       --deploy-container-zstd="${case11_blob_v1}" \
