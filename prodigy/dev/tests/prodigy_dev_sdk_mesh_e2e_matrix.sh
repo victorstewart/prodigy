@@ -488,6 +488,12 @@ build_python_blob()
    then
       return 1
    fi
+   # The image needs neither the host's own packages and bytecode nor the
+   # development parts of the library; with them it outgrows its filesystemMB.
+   rm -rf "${staged_python_stdlib}/site-packages" "${staged_python_stdlib}"/config-* \
+      "${staged_python_stdlib}/test" "${staged_python_stdlib}/idlelib" \
+      "${staged_python_stdlib}/turtledemo" "${staged_python_stdlib}/ensurepip"
+   find "${staged_python_stdlib}" -type d -name __pycache__ -prune -exec rm -rf {} +
    mkdir -p "${staged_python_stdlib}/site-packages"
    cp -aL "${staged_python_site_packages}/." "${staged_python_stdlib}/site-packages/"
    # An extension whose own libraries this host lacks (tkinter without Tk)
@@ -953,9 +959,9 @@ run_language_suite()
             fi
          done
 
-         if [[ -n "${workspace_root}" ]] && compgen -G "${workspace_root}/logs/machine*.stdout.log" >/dev/null
+         if [[ -n "${workspace_root}" ]] && compgen -G "${workspace_root}/machine*.log" >/dev/null
          then
-            for node_log in "${workspace_root}"/logs/machine*.stdout.log
+            for node_log in "${workspace_root}"/machine*.log
             do
                echo "node log tail: ${node_log}" >&2
                tail -n 160 "${node_log}" >&2 || true
