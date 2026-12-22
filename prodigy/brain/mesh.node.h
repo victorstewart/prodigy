@@ -36,6 +36,17 @@ public:
     meshAddress = addressForFragment(subnet,datacenterFragment,machineFragment,containerFragment);
   }
 
+  // The declared capacity less one charge for each pairing the mesh holds.
+  void resetSubscriberCapacity(int32_t minimum)
+  {
+    remainingSubscriberCapacity = minimum;
+    for (const auto& [service, subscribers] : advertisingTo)
+    {
+      (void)service;
+      remainingSubscriberCapacity -= int32_t(subscribers.size());
+    }
+  }
+
   virtual uint128_t pairingAddress(void) const
   {
     return meshAddress;

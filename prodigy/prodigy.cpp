@@ -2038,7 +2038,8 @@ public:
     runtimeAwareIaaS = new RuntimeAwareBrainIaaS(&persistentStateStore,
                                      effectiveBootstrapConfig,
                                      persistentBootState,
-                                     {.http = hostControlNetwork.http(), .delay = ProdigyHostDelayOperation::submission()});
+                                     {.http = hostControlNetwork.http(), .delay = ProdigyHostDelayOperation::submission()},
+                                     brainConfig.clusterUUID);
     iaas = runtimeAwareIaaS;
     (void)configurePendingElasticAddressReleaseFence(masterAuthorityRuntimeState);
     (void)configureMachineRetirementProviderFence(masterAuthorityRuntimeState);

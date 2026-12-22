@@ -954,6 +954,70 @@ public:
     return 0;
   }
 
+  uint16_t pairingPortFor(MeshNode *advertiser, MeshNode *subscriber, uint64_t service)
+  {
+    if (auto it = pairingSecrets.find(ServicePairing {advertiser, subscriber, service}); it != pairingSecrets.end())
+    {
+      // Inventory may already have replayed a changed port to the subscriber.
+      const uint16_t port = advertiserPortOrZero(advertiser, service);
+      return port ? port : it->second.advertiserPort;
+    }
+
+    return 0;
+  }
+
+  uint32_t bootingPairingCount(void) const
+  {
+    return uint32_t(bootingPairings.size());
+  }
+
+  // A Brain promoted to master discards every pairing it holds: a follower's
+  // were never handed to any process, and a former master's may since have
+  // been withdrawn or re-keyed by its successor. The registered
+  // advertisements and subscriptions stay; recovery rebuilds the pairings
+  // from the Neuron inventories (unifyPairingHalves), which also rebuilds the
+  // per-service counts and heaps.
+  void discardPairings(void)
+  {
+    for (const auto& [pairing, state] : pairingSecrets)
+    {
+      (void)state;
+      ++pairing.advertiser->remainingSubscriberCapacity;
+      pairing.advertiser->advertisingTo.eraseEntry(pairing.service, pairing.subscriber);
+      pairing.subscriber->subscribedTo.eraseEntry(pairing.service, pairing.advertiser);
+    }
+    pairingSecrets.clear();
+    for (const auto& [secret, pairing] : bootingPairings)
+    {
+      (void)secret;
+      if (pairing.advertiserCharged && pairing.advertiser) ++pairing.advertiser->remainingSubscriberCapacity;
+    }
+    bootingPairings.clear();
+    rebuildAnyCounts();
+  }
+
+  // A replacement inventory supersedes this endpoint's earlier report.
+  // Keep the other endpoint so a now-missing half is repaired at unification.
+  void forgetRecoveredHalf(MeshNode *node, uint128_t secret)
+  {
+    auto it = bootingPairings.find(secret);
+    if (it == bootingPairings.end()) return;
+    BootingPairing& pairing = it->second;
+    if (pairing.advertiser == node)
+    {
+      if (pairing.advertiserCharged) ++node->remainingSubscriberCapacity;
+      pairing.advertiserCharged = false;
+      pairing.advertiser = nullptr;
+      pairing.service = pairing.subscriptionService;
+    }
+    if (pairing.subscriber == node)
+    {
+      pairing.subscriber = nullptr;
+      pairing.service = pairing.advertisementService;
+    }
+    if (!pairing.advertiser && !pairing.subscriber) bootingPairings.erase(it);
+  }
+
   void logAdvertisementPairing(uint128_t secret, MeshNode *advertiser, const AdvertisementPairing& pairing,
       bool chargeCapacity = false)
   {
@@ -1048,20 +1112,8 @@ public:
           PRODIGY_DEBUG_FLUSH();
           pairing.subscriber->subscriptionPairing(secret, pairing.advertiserAddress, pairing.service,
               pairing.advertisingPort, pairing.subscriber->applicationID, false);
-
-          // this won't work unless we seed every advertisers
-
-          uint64_t subscriptionService = subscriptionServiceForPairing(pairing.subscriber, pairing.service);
-          if (subscriptionService != 0)
-          {
-            auto subsIt = pairing.subscriber->subscriptions.find(subscriptionService);
-            Subscription& subscription = subsIt->second;
-            if (subscription.nature == SubscriptionNature::any)
-            {
-              // give it another
-              subscribe(subscriptionService, pairing.subscriber, subscription.nature, true);
-            }
-          }
+          // Not re-subscribed here: later recovered pairings of this
+          // subscriber are not installed yet. The replay below repairs it.
         }
       }
       else // two halves, good to go
@@ -1685,6 +1737,8 @@ public:
       (void)secret;
       if (pairing.advertiser == advertiser)
       {
+        if (pairing.advertiserCharged) ++advertiser->remainingSubscriberCapacity;
+        pairing.advertiserCharged = false;
         pairing.advertiser = nullptr;
       }
     }

@@ -65,6 +65,7 @@ for mode in ('legacy','valid','malformed','timeout','stale','symlink','orphan','
             try:
                 if mode in ('valid','malformed','timeout','legacy'):
                     assert select.select([p.stdout],[],[],4)[0], mode
+                    assert p.stdout.readline() == b'CONTAINER_LOG_RECEIPT_LINE label=second COMPLETE ok=1\n', mode
                     assert p.stdout.readline() == b'CONTAINER_LOG_RECEIPT_ASSERT success label=second application=Probe\n', mode
                     if mode in ('valid','malformed'):
                         assert not select.select([p.stdout],[],[],0.05)[0], mode
@@ -79,7 +80,11 @@ for mode in ('legacy','valid','malformed','timeout','stale','symlink','orphan','
             if mode in ('entry','truncated'): assert b'receipt was truncated' in error
             if mode == 'absent': assert b'receipt did not arrive' in error
             if mode == 'timeout': assert b'timed out waiting' in error
-            assert tail == (b'CONTAINER_LOG_RECEIPT_ASSERT success label=fourth application=Probe\n' if good else b'') + b'cleanup\n', mode
+            # A match prints the exact line it matched before its verdict.
+            line = b'CONTAINER_LOG_RECEIPT_LINE label=%s COMPLETE ok=1\n'
+            expected = line % b'fourth' + b'CONTAINER_LOG_RECEIPT_ASSERT success label=fourth application=Probe\n' if good else b''
+            if mode in ('entry','truncated'): expected = line % b'second'
+            assert tail == expected + b'cleanup\n', (mode, tail)
 RECEIPT_TEST
 
 fixture_repo="${work_root}/repo"
@@ -91,7 +96,11 @@ mkdir -p "${fixture_tests}" "${fixture_repo}/.run" "${fixture_repo}/build" "${mo
 # This is a source fixture: it suppresses the root preflight only.  The mocked
 # Mothership never creates a provider or deployment artifact.
 expected_preflight=$'[[ "${EUID}" -eq 0 ]] || {\n   echo "SKIP: Mothership test clusters require root" >&2\n   exit 77\n}'
-actual_preflight="$(sed -n '19,22p' "${source_harness}")"
+# The first four-line block that opens with this test, wherever it moves to.
+preflight_line="$(grep -nFx -m1 '[[ "${EUID}" -eq 0 ]] || {' "${source_harness}" | cut -d: -f1)" || true
+[[ -n "${preflight_line}" ]] || fail "harness no longer has a root preflight; update this source fixture deliberately"
+preflight="${preflight_line},$((preflight_line + 3))"
+actual_preflight="$(sed -n "${preflight}p" "${source_harness}")"
 [[ "${actual_preflight}" == "${expected_preflight}" ]] ||
    fail "harness root preflight changed; update this source fixture deliberately"
 # Mothership derives each test workspace under a root-owned base.  This
@@ -100,10 +109,11 @@ actual_preflight="$(sed -n '19,22p' "${source_harness}")"
 fixture_workspace_base="${work_root}/test-clusters"
 grep -Fq '/var/lib/prodigy-test-clusters/prodigy-vdc-0x' "${source_harness}" ||
    fail "harness no longer validates the Mothership-derived workspace; update this source fixture deliberately"
-sed -e '19,22c\
-: # root preflight suppressed by the unprivileged cleanup fixture' \
+sed -e "${preflight}c\\
+: # root preflight suppressed by the unprivileged cleanup fixture" \
    -e "s#/var/lib/prodigy-test-clusters/#${fixture_workspace_base}/#g" "${source_harness}" > "${subject}"
 chmod +x "${subject}"
+cp "$(dirname "${BASH_SOURCE[0]}")/prodigy_test_signal.sh" "${fixture_tests}/"
 
 cat > "${fixture_repo}/build/prodigy" <<'EOF'
 #!/usr/bin/env bash

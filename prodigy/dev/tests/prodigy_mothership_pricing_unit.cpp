@@ -549,6 +549,12 @@ static void testMachinePurchaseResolutionCli(TestSuite& suite)
                "purchase_resolve_cli_adopt_ids");
   suite.expect(Mothership::unitTestParseMachinePurchaseResolution(3, retry, request) && request.action == Request::retry,
                "purchase_resolve_cli_retry");
+  const char *abandon[] = {"cluster", "8", "abandon"};
+  const char *abandonIDs[] = {"cluster", "8", "abandon", "i-1"};
+  suite.expect(Mothership::unitTestParseMachinePurchaseResolution(3, abandon, request) &&
+                   request.action == Request::abandon && request.cloudIDs.empty() &&
+                   Mothership::unitTestParseMachinePurchaseResolution(4, abandonIDs, request) && request.cloudIDs.size() == 1,
+               "purchase_resolve_cli_abandon");
   const char *adoptNone[] = {"cluster", "42", "adopt"};
   const char *releaseIDs[] = {"cluster", "42", "release", "i-1"};
   const char *duplicate[] = {"cluster", "42", "adopt", "i-1", "i-1"};

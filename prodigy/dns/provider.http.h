@@ -130,7 +130,7 @@ static inline void prodigyDNSLowercase(const String& input, String& lower)
   }
 }
 
-static inline String prodigyDNSRelativeName(const String& name, const String& zone)
+static inline bool prodigyDNSRelativeName(const String& name, const String& zone, String& relative, String& failure)
 {
   String lowerName = {};
   String lowerZone = {};
@@ -144,18 +144,22 @@ static inline String prodigyDNSRelativeName(const String& name, const String& zo
   {
     lowerZone.resize(lowerZone.size() - 1);
   }
-  if (lowerName.equal(lowerZone))
+  relative.clear();
+  failure.clear();
+  if (!lowerZone.empty() && lowerName.equal(lowerZone))
   {
-    return String();
+    return true;
   }
 
   String suffix = {};
   suffix.snprintf<".{}"_ctv>(lowerZone);
   if (lowerName.size() > suffix.size() && lowerName.substr(lowerName.size() - suffix.size(), suffix.size()).equal(suffix))
   {
-    return name.substr(0, lowerName.size() - suffix.size(), Copy::yes);
+    relative = name.substr(0, lowerName.size() - suffix.size(), Copy::yes);
+    return true;
   }
-  return name;
+  failure.assign("DNS record name outside zone"_ctv);
+  return false;
 }
 
 static inline void prodigyDNSAppendJSONKV(String& json, const char *key, const String& value, bool comma = true)

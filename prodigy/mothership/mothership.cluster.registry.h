@@ -136,6 +136,21 @@ static void serialize(S&& serializer, MothershipProdigyClusterRecordV15& record)
   serializer.object(record.managementEndpoint);
 }
 
+// Keep ordinary V15 records byte-identical. Older binaries must refuse a
+// committed removal instead of treating it as a mutable, running cluster.
+struct MothershipCommittedRemoval {
+  MothershipProdigyClusterRecordV15 record;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipCommittedRemoval& removal)
+{
+  serializer.object(removal.record);
+  serializer.container(removal.record.cluster.removalCloudIDs, UINT32_MAX, [](auto& nested, String& id) {
+    nested.text1b(id, UINT32_MAX);
+  });
+}
+
 // A local membership change records the SHA-256 of its desired cluster in
 // MothershipLocalMembershipCleanupRecord::desiredSpecSHA256, and a retry must
 // reproduce that digest. The hashed bytes are this fixed shape: the cluster
@@ -689,6 +704,7 @@ private:
   constexpr static auto localVMFaultsColumnFamily = "local_vm_faults"_ctv;
   constexpr static auto localAuthorityRecoveryCohortsColumnFamily = "local_authority_recovery_cohorts"_ctv;
   constexpr static auto localMembershipCleanupColumnFamily = "local_membership_cleanup"_ctv;
+  constexpr static auto removalHeader = "PRODIGY-MOTHERSHIP-REMOVAL\nversion=1\n\n"_ctv;
   constexpr static auto clusterRecordV15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
@@ -905,12 +921,15 @@ private:
   static bool deserializeClusterValueRecord(const uint8_t *value, size_t valueSize, MothershipProdigyCluster& cluster)
   {
     cluster = {};
-    if (valueSize <= clusterRecordV15Header.size() ||
-        std::memcmp(value, clusterRecordV15Header.data(), clusterRecordV15Header.size()) != 0) return false;
+    const bool removing = valueSize > removalHeader.size() && !std::memcmp(value, removalHeader.data(), removalHeader.size());
+    const size_t offset = removing ? removalHeader.size() : clusterRecordV15Header.size();
+    if (valueSize <= offset || (!removing && std::memcmp(value, clusterRecordV15Header.data(), offset))) return false;
     String payload = {};
-    payload.append(value + clusterRecordV15Header.size(), valueSize - clusterRecordV15Header.size());
-    MothershipProdigyClusterRecordV15 record = {};
-    const bool valid = BitseryEngine::deserializeSafe(payload, record);
+    payload.append(value + offset, valueSize - offset);
+    MothershipCommittedRemoval wrapper = {};
+    auto& record = wrapper.record;
+    const bool valid = removing ? BitseryEngine::deserializeSafe(payload, wrapper) : BitseryEngine::deserializeSafe(payload, record);
+    record.cluster.removalCommitted = removing;
     MothershipManagementEndpoint managementEndpoint = record.managementEndpoint;
     record.managementEndpoint.clear();
     if (!valid ||
@@ -950,8 +969,8 @@ private:
 
   static void serializeClusterValue(const MothershipProdigyCluster& cluster, String& serialized)
   {
-    // Every write emits V15, the only version Mothership reads.
-    MothershipProdigyClusterRecordV15 record = {};
+    MothershipCommittedRemoval wrapper = {};
+    auto& record = wrapper.record;
     record.managementEndpoint = cluster.managementEndpoint;
     record.osUpdate = cluster.test.osUpdate;
     record.cluster = cluster;
@@ -970,9 +989,17 @@ private:
     record.acmeAccountName = cluster.acmeAccountName;
     record.publicIngressBindings = cluster.test.fakePublicIngressBindings;
     String payload = {};
-    BitseryEngine::serialize(payload, record);
+    if (cluster.removalCommitted)
+    {
+      BitseryEngine::serialize(payload, wrapper);
+      serialized.assign(removalHeader);
+    }
+    else
+    {
+      BitseryEngine::serialize(payload, record);
+      serialized.assign(clusterRecordV15Header);
+    }
     record.managementEndpoint.clear();
-    serialized.assign(clusterRecordV15Header);
     serialized.append(payload);
   }
 
@@ -1115,6 +1142,15 @@ private:
     for (const MothershipProdigyClusterMachineSchema& managedSchema : cluster.machineSchemas)
     {
       capacity += managedSchema.budget;
+    }
+
+    // A Brain accepts a budget below the Brains already running. Refusing the
+    // record then would leave the registry's budget stale for good.
+    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote)
+    {
+      uint64_t running = 0;
+      for (const ClusterMachine& machine : cluster.topology.machines) running += machine.isBrain;
+      capacity = std::max(capacity, running);
     }
 
     if (capacity > UINT32_MAX)
@@ -2030,8 +2066,6 @@ private:
       return false;
     }
 
-    IPAddress internalSource4 = {};
-    IPAddress internalSource6 = {};
     for (const NeuronBGPPeerConfig& peer : config.peers)
     {
       if (!neuronBGPPeerScopeValid(peer.scope))
@@ -2079,21 +2113,15 @@ private:
         return false;
       }
 
+      // The stored and transmitted peer record has no scope field, so this
+      // peer would come back as an upstream one and be offered public prefixes.
       if (peer.scope == NeuronBGPPeerScope::internalMachine)
       {
-        IPAddress& internalSource = peer.sourceAddress.is6 ? internalSource6 : internalSource4;
-        if (internalSource.isNull())
+        if (failure)
         {
-          internalSource = peer.sourceAddress;
+          failure->assign("bgp.peers scope internalMachine cannot be stored");
         }
-        else if (internalSource.equals(peer.sourceAddress) == false)
-        {
-          if (failure)
-          {
-            failure->assign("internal bgp peers require one source address per family");
-          }
-          return false;
-        }
+        return false;
       }
     }
 
@@ -5576,6 +5604,11 @@ public:
       return false;
     }
 
+    if (stored.removalCommitted || existingCluster.removalCommitted)
+    {
+      if (failure) failure->assign("cluster removal already committed"_ctv);
+      return false;
+    }
     if (hadExistingCluster && stored.clusterUUID == 0)
     {
       stored.clusterUUID = existingCluster.clusterUUID;
@@ -6058,6 +6091,24 @@ public:
       failure->assign("record not found"_ctv);
     }
     return false;
+  }
+
+  bool commitFrozenRemoval(const MothershipProdigyCluster& cluster, const Vector<String>& ids, String *failure)
+  {
+    auto section = db.section();
+    MothershipProdigyCluster current = {};
+    if (!getCluster(cluster.name, current, failure)) return false;
+    if (!cluster.clusterUUID || current.clusterUUID != cluster.clusterUUID || current.removalCommitted ||
+        current.deploymentMode != MothershipClusterDeploymentMode::remote)
+    {
+      if (failure) failure->assign("cluster identity or removal state changed"_ctv);
+      return false;
+    }
+    current.removalCommitted = true;
+    current.removalCloudIDs = ids;
+    String bytes = {};
+    serializeClusterValue(current, bytes);
+    return db.write(clustersColumnFamily, current.name, bytes, failure);
   }
 
   bool removeClusterByIdentity(const String& identity, String *failure = nullptr)

@@ -21,12 +21,12 @@ work="$(mktemp -d /tmp/prodigy-vdc-run-machine-unit.XXXXXX)"
 trap 'rm -rf -- "${work}"' EXIT
 mkdir -p "${work}/stub" "${work}/jail"
 
-# Load only run_machine, without entering the dispatcher.
+# Load only run_machine and the mounts it makes, without entering the dispatcher.
 awk '
-   /^run_machine\(\)$/ { found++; copying=1 }
+   /^(run_machine|mount_machine_roots)\(\)$/ { found++; copying=1 }
    copying { print }
-   copying && /^}$/ { finished=1; exit }
-   END { exit(found == 1 && finished ? 0 : 1) }
+   copying && /^}$/ { finished++; copying=0 }
+   END { exit(found == 2 && finished == 2 ? 0 : 1) }
 ' "${provider}" > "${work}/stub/run-machine.sh"
 
 # The runtime handoff: reached only if every machine mount landed. The

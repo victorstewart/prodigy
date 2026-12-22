@@ -55,6 +55,7 @@ static inline bool mothershipRunGcpMachineDestroyJob(
     Runtime& runtime,
     const MothershipProviderCredential& credential,
     const ProdigyRuntimeEnvironmentConfig& sourceEnvironment,
+    uint128_t clusterUUID,
     const Vector<String>& cloudIDs,
     String& failure,
     MultiCurlClient::TimePoint deadline)
@@ -89,6 +90,7 @@ static inline bool mothershipRunGcpMachineDestroyJob(
       co_return;
     }
     provider->configureRuntimeEnvironment(jobEnvironment);
+    provider->configureClusterIdentity(clusterUUID);
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
           mothershipDestroyProviderMachines(coro, *provider, cloudIDs, destroyed, &failure);
         }))
@@ -111,13 +113,15 @@ static inline bool mothershipRunGcpClusterDestroyJob(
     const String& clusterUUID,
     uint32_t& destroyed,
     String& failure,
-    MultiCurlClient::TimePoint deadline)
+    MultiCurlClient::TimePoint deadline,
+    const Vector<String>& skipCloudIDs = {})
 {
   String targetClusterUUID;
   targetClusterUUID.assign(clusterUUID);
   destroyed = 0;
   failure.clear();
-  if (sourceEnvironment.kind != ProdigyEnvironmentKind::gcp || targetClusterUUID.empty())
+  uint128_t clusterID = 0;
+  if (sourceEnvironment.kind != ProdigyEnvironmentKind::gcp || !prodigyParseCanonicalHex128(targetClusterUUID, clusterID))
   {
     failure.assign("gcp cluster destroy job requires provider scope and cluster UUID"_ctv);
     return false;
@@ -146,13 +150,15 @@ static inline bool mothershipRunGcpClusterDestroyJob(
       co_return;
     }
     provider->configureRuntimeEnvironment(jobEnvironment);
+    provider->configureClusterIdentity(clusterID);
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
           mothershipDestroyProviderClusterMachines(coro,
                                                    *provider,
                                                    targetClusterUUID,
                                                    destroyed,
                                                    completed,
-                                                   &failure);
+                                                   &failure,
+                                                   skipCloudIDs);
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);
@@ -204,6 +210,7 @@ static inline bool mothershipRunGcpMachineTagJob(
       co_return;
     }
     provider->configureRuntimeEnvironment(jobEnvironment);
+    provider->configureClusterIdentity(clusterUUID);
     tagged = true;
     for (const ClusterMachine& machine : machines)
     {
@@ -241,22 +248,29 @@ static inline bool mothershipRunProviderMachineDestroyJob(
     Runtime& runtime,
     const MothershipProviderCredential& credential,
     const ProdigyRuntimeEnvironmentConfig& environment,
+    uint128_t clusterUUID,
     const Vector<String>& cloudIDs,
     String& failure,
     MultiCurlClient::TimePoint deadline)
 {
   failure.clear();
+  if (!clusterUUID)
+  {
+    failure.assign("cluster machine destroy requires cluster identity"_ctv);
+    return false;
+  }
   if (cloudIDs.empty())
   {
     return true;
   }
   if (environment.kind == ProdigyEnvironmentKind::gcp)
   {
-    return mothershipRunGcpMachineDestroyJob(runtime, credential, environment, cloudIDs, failure, deadline);
+    return mothershipRunGcpMachineDestroyJob(runtime, credential, environment, clusterUUID, cloudIDs, failure, deadline);
   }
   return mothershipRunProviderHostJob(
       runtime, environment, deadline, "exact cluster machine destroy", failure,
       [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+        provider.configureClusterIdentity(clusterUUID);
         if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
               mothershipDestroyProviderMachines(coro, provider, cloudIDs, completed, &jobFailure);
             }))
@@ -266,8 +280,7 @@ static inline bool mothershipRunProviderMachineDestroyJob(
       });
 }
 
-// Destroys every provider machine tagged with clusterUUID, for every
-// provider, on the host Ring like mothershipRunProviderMachineDestroyJob.
+// Sweep tagged machines on the host Ring, leaving excluded identities alone.
 template <typename Runtime>
 static inline bool mothershipRunProviderClusterSweepJob(
     Runtime& runtime,
@@ -276,22 +289,67 @@ static inline bool mothershipRunProviderClusterSweepJob(
     const String& clusterUUID,
     uint32_t& destroyed,
     String& failure,
-    MultiCurlClient::TimePoint deadline)
+    MultiCurlClient::TimePoint deadline,
+    const Vector<String>& skipCloudIDs = {})
 {
   destroyed = 0;
   failure.clear();
+  uint128_t clusterID = 0;
+  if (!prodigyParseCanonicalHex128(clusterUUID, clusterID))
+  {
+    failure.assign("cluster sweep requires canonical cluster UUID"_ctv);
+    return false;
+  }
   if (environment.kind == ProdigyEnvironmentKind::gcp)
   {
-    return mothershipRunGcpClusterDestroyJob(runtime, credential, environment, clusterUUID, destroyed, failure, deadline);
+    return mothershipRunGcpClusterDestroyJob(runtime, credential, environment, clusterUUID, destroyed, failure, deadline, skipCloudIDs);
   }
   return mothershipRunProviderHostJob(
       runtime, environment, deadline, "cluster destroy", failure,
       [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+        provider.configureClusterIdentity(clusterID);
         if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-              mothershipDestroyProviderClusterMachines(coro, provider, clusterUUID, destroyed, completed, &jobFailure);
+              mothershipDestroyProviderClusterMachines(coro, provider, clusterUUID, destroyed, completed, &jobFailure, skipCloudIDs);
             }))
         {
           co_await coro->suspendAtIndex(suspendIndex);
         }
       });
+}
+
+// Rolls back a created seed.  The tag sweep, allowed only when no adopted
+// machine can carry the cluster tag, is best effort and leaves time for the
+// exact deletion that proves the seed absent.
+template <typename Runtime>
+static inline bool mothershipRunCreatedSeedDestroyJob(
+    Runtime& runtime,
+    const MothershipProviderCredential& credential,
+    const ProdigyRuntimeEnvironmentConfig& environment,
+    uint128_t clusterUUID,
+    const String& seedCloudID,
+    bool sweepClusterTag,
+    String& failure,
+    MultiCurlClient::TimePoint cleanupDeadline)
+{
+  String sweepFailure = {};
+  if (sweepClusterTag)
+  {
+    uint32_t swept = 0;
+    String clusterTag = {};
+    prodigyRenderClusterUUIDTagValue(clusterUUID, clusterTag);
+    (void)mothershipRunProviderClusterSweepJob(runtime, credential, environment, clusterTag, swept, sweepFailure,
+                                               cleanupDeadline - std::chrono::minutes(3));
+  }
+  Vector<String> seedCloudIDs = {};
+  seedCloudIDs.push_back(seedCloudID);
+  if (mothershipRunProviderMachineDestroyJob(runtime, credential, environment, clusterUUID, seedCloudIDs, failure, cleanupDeadline))
+  {
+    return true;
+  }
+  if (sweepFailure.empty() == false)
+  {
+    failure.append("; bulk cleanup also failed: "_ctv);
+    failure.append(sweepFailure);
+  }
+  return false;
 }

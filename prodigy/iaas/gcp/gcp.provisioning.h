@@ -82,6 +82,20 @@ private:
     }
   }
 
+  // A GET that failed this way says nothing about the machine. Polling again
+  // until the deadline is cheaper than deleting machines that may be fine.
+  static bool observationMaySucceedLater(const MultiCurlClient::Result& result)
+  {
+    if (result.status == MultiCurlClient::Status::success || result.statusCode >= 300)
+    {
+      return result.statusCode == 408 || result.statusCode == 429 || result.statusCode >= 500;
+    }
+    return result.status == MultiCurlClient::Status::transportFailure ||
+           result.status == MultiCurlClient::Status::deadlineExceeded ||
+           result.status == MultiCurlClient::Status::dnsFailure ||
+           result.status == MultiCurlClient::Status::overloaded;
+  }
+
   static MutationState classifyMutation(const MultiCurlClient::Result& result)
   {
     if (result.statusCode >= 200 && result.statusCode < 300)
@@ -681,28 +695,27 @@ public:
     {
       failure.assign("gcp provisioning create batch submission failed"_ctv);
     }
-    else
+    // A later wave may fail after earlier ones created machines. Record those,
+    // so that cleanup deletes them.
+    for (uint32_t index = 0; index < createResults.size(); ++index)
     {
-      for (uint32_t index = 0; index < createResults.size(); ++index)
+      const MultiCurlClient::Result& result = createResults[index];
+      states[index].mutation = classifyMutation(result);
+      if (result.status != MultiCurlClient::Status::success ||
+          result.statusCode < 200 || result.statusCode >= 300)
       {
-        const MultiCurlClient::Result& result = createResults[index];
-        states[index].mutation = classifyMutation(result);
-        if (result.status != MultiCurlClient::Status::success ||
-            result.statusCode < 200 || result.statusCode >= 300)
+        if (failure.empty())
         {
-          if (failure.empty())
-          {
-            assignRequestFailure(result, "gcp provisioning create"_ctv, failure);
-          }
-          continue;
+          assignRequestFailure(result, "gcp provisioning create"_ctv, failure);
         }
-        String detail = {};
-        if (GcpComputeTransaction::parseOperationName(result.body,
-                                                      states[index].operation,
-                                                      detail) == false && failure.empty())
-        {
-          failure = std::move(detail);
-        }
+        continue;
+      }
+      String detail = {};
+      if (GcpComputeTransaction::parseOperationName(result.body,
+                                                    states[index].operation,
+                                                    detail) == false && failure.empty())
+      {
+        failure = std::move(detail);
       }
     }
     if (failure.empty() == false)
@@ -767,7 +780,8 @@ public:
             break;
           }
         }
-        else if (!(result.status == MultiCurlClient::Status::success && result.statusCode == 404))
+        else if (observationMaySucceedLater(result) == false &&
+                 !(result.status == MultiCurlClient::Status::success && result.statusCode == 404))
         {
           assignRequestFailure(result, "gcp provisioning instance observation"_ctv, failure);
           break;
@@ -808,7 +822,8 @@ public:
         {
           const uint32_t stateIndex = operationIndices[resultIndex];
           const MultiCurlClient::Result& result = operationResults[resultIndex];
-          if (result.status == MultiCurlClient::Status::success && result.statusCode == 404)
+          if ((result.status == MultiCurlClient::Status::success && result.statusCode == 404) ||
+              observationMaySucceedLater(result))
           {
             continue;
           }

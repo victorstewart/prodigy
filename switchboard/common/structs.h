@@ -48,6 +48,14 @@ struct container_id {
   bool hasID;
 };
 
+// An established TCP connection must keep its backend when RX moves to another
+// CPU while Maglev membership is changing.
+struct switchboard_tcp_affinity {
+  struct container_id container;
+  __be32 initial_sequence;
+  bool saw_syn;
+};
+
 struct switchboard_whitehole_binding {
   struct container_id container;
   __u64 nonce;
@@ -119,6 +127,18 @@ enum {
   SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN = 2,
   SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED = 3,
   SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING = 4,
+};
+
+// What a TCP segment says about its connection's end. The first three are
+// also recorded on an established row, in the half of its transition word that
+// only a pending row uses for the expected ACK. Older rows hold zero there.
+enum {
+  SWITCHBOARD_WORMHOLE_TCP_PEER_FIN = 1,  // toward the owner
+  SWITCHBOARD_WORMHOLE_TCP_OWNER_FIN = 2, // from the owner
+  SWITCHBOARD_WORMHOLE_TCP_RST = 4,
+  SWITCHBOARD_WORMHOLE_TCP_BOTH_FINS = 3,
+  SWITCHBOARD_WORMHOLE_TCP_MARKS = 7,
+  SWITCHBOARD_WORMHOLE_TCP_BARE_SYN = 8, // never recorded
 };
 
 struct switchboard_wormhole_flow {
@@ -364,14 +384,40 @@ static inline __u32 switchboardPacketBudgetWormholeOverlayHeaderBytes(void)
   return (__u32)sizeof(struct switchboard_wormhole_overlay_header);
 }
 
-static inline __u64 switchboardWormholeFlowLifetimeNs(__u8 protocol, bool closing)
+// Both endpoints have finished only once each has sent its FIN. One FIN leaves
+// the other direction open for as long as it has data, and an RST proves
+// nothing: a stray one that the endpoints ignored crosses this path too.
+static inline bool switchboardWormholeTransitionClosing(__u64 transition)
 {
-  if (protocol == SWITCHBOARD_IP_PROTOCOL_TCP)
-  {
-    return closing ? WORMHOLE_FLOW_CLOSE_NS : WORMHOLE_FLOW_TCP_ESTABLISHED_NS;
-  }
+  return switchboardWormholeFlowTransitionPhase(transition) == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING ||
+         (switchboardWormholeFlowTransitionPhase(transition) == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
+          ((__u32)switchboardWormholeFlowTransitionExpectedAck(transition) & SWITCHBOARD_WORMHOLE_TCP_BOTH_FINS) ==
+              SWITCHBOARD_WORMHOLE_TCP_BOTH_FINS);
+}
 
-  return WORMHOLE_FLOW_UDP_IDLE_NS;
+// A bare SYN on such a row opens a new connection. On a half-closed row it is
+// left to the owner, whose challenge ACK makes a real client reset first.
+static inline bool switchboardWormholeTransitionReusable(__u64 transition)
+{
+  return switchboardWormholeTransitionClosing(transition) ||
+         (switchboardWormholeFlowTransitionPhase(transition) == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
+          ((__u32)switchboardWormholeFlowTransitionExpectedAck(transition) & SWITCHBOARD_WORMHOLE_TCP_RST) != 0);
+}
+
+// How long an established row lives past its last packet. A closing row is the
+// exception: no packet extends it.
+static inline __u64 switchboardWormholeFlowLifetimeNs(__u8 protocol, __u64 transition)
+{
+  if (protocol != SWITCHBOARD_IP_PROTOCOL_TCP)
+  {
+    return WORMHOLE_FLOW_UDP_IDLE_NS;
+  }
+  if (switchboardWormholeTransitionClosing(transition))
+  {
+    return WORMHOLE_FLOW_CLOSE_NS;
+  }
+  return switchboardWormholeFlowTransitionExpectedAck(transition) ? WORMHOLE_FLOW_TCP_HALF_CLOSED_NS
+                                                                  : WORMHOLE_FLOW_TCP_ESTABLISHED_NS;
 }
 
 static inline __u64 switchboardWormholeInitialFlowLifetimeNs(__u8 protocol)

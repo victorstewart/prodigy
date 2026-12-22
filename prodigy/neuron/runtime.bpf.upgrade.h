@@ -118,11 +118,11 @@ inline bool release(const Journal& journal, String& failure)
 }
 
 inline bool pinSuccessor(const String& path, const char *name, int predecessor, uint128_t operation,
-                         bool convertsState, uint32_t& id, String& failure)
+                         bool convertsState, uint32_t hostIfindex, uint32_t& id, String& failure)
 {
   SwitchboardRuntimeBPFSuccessor successor;
   std::string reason;
-  if (!switchboardLoadRuntimeBPFSuccessor(path, String(name), predecessor, prodigyRuntimeBPFSharedMaps, successor, reason))
+  if (!switchboardLoadRuntimeBPFSuccessor(path, String(name), predecessor, prodigyRuntimeBPFSharedMaps, successor, reason, hostIfindex))
     return refuse(failure, std::string(name) + ": " + reason);
   for (const auto& map : successor.converted)
     if (!convertsState || !prodigyRuntimeBPFCanStageConversion(map.from))
@@ -130,6 +130,59 @@ inline bool pinSuccessor(const String& path, const char *name, int predecessor, 
   id = successor.programID();
   return (id && bpf_obj_pin(successor.program->prog_fd, pinPath(operation, id).c_str()) == 0) ||
          refuse(failure, std::string("cannot retain successor of ") + name);
+}
+
+// The primary interface owns the machine's shared host maps. The inventory
+// records its hooks before those of any interface that borrows its programs.
+inline uint32_t hostInterface(const Journal& journal)
+{
+  for (const auto& hook : journal.hooks)
+    if (!hook.containerUUID) return hook.ifindex;
+  return 0;
+}
+
+// The kernel map id of a pinned program's host affinity table, 0 when the
+// program has none. False when the program cannot be read.
+inline bool hostAffinityID(uint128_t operation, uint32_t program, uint32_t& id)
+{
+  id = 0;
+  ProdigyBundleArtifactFD fd;
+  fd = bpf_obj_get(pinPath(operation, program).c_str());
+  std::vector<__u32> maps;
+  std::string ignored;
+  if (fd < 0 || !SwitchboardRuntimeBPFSuccessorDetail::mapIDsForProgram(fd, maps, ignored)) return false;
+  for (const __u32 map : maps)
+  {
+    ProdigyBundleArtifactFD mapFD;
+    mapFD = bpf_map_get_fd_by_id(map);
+    bpf_map_info info = {};
+    __u32 bytes = sizeof(info);
+    if (mapFD < 0 || bpf_map_get_info_by_fd(mapFD, &info, &bytes) != 0) return false;
+    if (std::strncmp(info.name, switchboardHostAffinityMapName, BPF_OBJ_NAME_LEN) == 0) id = info.id;
+  }
+  return true;
+}
+
+// A source runtime older than the shared table prepares each host successor
+// with an empty table of its own. The balancer and both TCX programs would then
+// choose different targets for one connection.
+inline bool hostAffinitySplit(const Journal& journal, bool& split, String& failure)
+{
+  split = false;
+  String path;
+  switchboardHostAffinityPinPath(path, hostInterface(journal));
+  const int pin = bpf_obj_get(path.c_str());
+  const uint32_t shared = switchboardKernelMapID(pin);
+  if (pin >= 0) ::close(pin);
+  for (const auto& hook : journal.hooks)
+  {
+    if (hook.containerUUID) continue;
+    uint32_t id = 0;
+    if (!hostAffinityID(journal.operationID, hook.successorProgramID, id))
+      return refuse(failure, "cannot read a successor's host affinity table");
+    split = split || (id && id != shared);
+  }
+  return true;
 }
 
 // A staged Brain can update private policy maps while the worker cohort
@@ -141,13 +194,15 @@ template<class Resolve>
 inline bool refreshPrepared(Journal& journal, Resolve resolve, String& failure)
 {
   if (journal.phase != Phase::prepared) return true;
+  bool split = false;
+  if (!hostAffinitySplit(journal, split, failure)) return false;
   std::array<bool, ProdigyRuntimeBPFHandoffMaximumObjects> refresh = {};
   for (const auto& obj : journal.objects) refresh[obj.object] = obj.convertsState;
   std::map<uint32_t, uint32_t> refreshed;
   Kernel kernel;
   for (auto& hook : journal.hooks)
   {
-    if (!refresh[hook.object]) continue;
+    if (!refresh[hook.object] && !(split && !hook.containerUUID)) continue;
     const uint32_t live = kernel.attached(hook);
     if (!live && hook.containerUUID) continue;
     if (live != hook.predecessorProgramID) return refuse(failure, "prepared predecessor changed before exec");
@@ -161,7 +216,8 @@ inline bool refreshPrepared(Journal& journal, Resolve resolve, String& failure)
       String path = resolve(hook.object);
       if (path.empty() || fd < 0 || bpf_prog_get_info_by_fd(fd, &info, &bytes) != 0 || info.id != live)
         return refuse(failure, "cannot reopen prepared predecessor");
-      if (!pinSuccessor(path, info.name, fd, journal.operationID, true, it->second, failure)) return false;
+      if (!pinSuccessor(path, info.name, fd, journal.operationID, refresh[hook.object], hostInterface(journal),
+                        it->second, failure)) return false;
     }
     hook.successorProgramID = it->second;
   }
@@ -194,6 +250,22 @@ inline bool matchesInstalled(const Journal& journal, bool& target, String& root,
   return true;
 }
 
+// The source runtime may already have exchanged every hook before the exec. If
+// it gave the host hooks separate affinity tables, return to the predecessors,
+// which still carry traffic with every shared map, and prepare again. Each step
+// is a journalled exchange, so an interrupted repair resumes here.
+template<class Resolve, typename Backend>
+inline bool shareHostAffinity(Journal& journal, Resolve resolve, Backend& kernel, String& failure)
+{
+  bool split = false;
+  if (!hostAffinitySplit(journal, split, failure)) return false;
+  if (!split || journal.phase == Phase::prepared) return refreshPrepared(journal, resolve, failure);
+  if (!prodigyReconcileRuntimeBPFHandoff(journal, ProdigyRuntimeBPFHandoffDirection::predecessor, kernel, failure)) return false;
+  journal.phase = Phase::prepared;
+  for (auto& hook : journal.hooks) hook.phase = ProdigyRuntimeBPFHookPhase::prepared;
+  return refreshPrepared(journal, resolve, failure);
+}
+
 template<class Owner>
 inline bool recover(uint128_t cluster, bool legacyActive, Owner owner, String& failure)
 {
@@ -215,9 +287,9 @@ inline bool recover(uint128_t cluster, bool legacyActive, Owner owner, String& f
   bool target = false;
   String root;
   if (!matchesInstalled(journal, target, root, failure) || !pinsCurrent(journal, failure)) return false;
-  if (target && !refreshPrepared(journal, [&](uint8_t object) { return installedObject(root, object); }, failure))
-    return false;
   auto kernel = backend();
+  if (target && !shareHostAffinity(journal, [&](uint8_t object) { return installedObject(root, object); }, kernel, failure))
+    return false;
   const auto result = prodigyRecoverRuntimeBPFHandoff(journal, target, kernel, failure);
   if (result != (target ? Outcome::successor : Outcome::predecessor)) return false;
   Switchboard *board = owner();
@@ -253,6 +325,11 @@ inline bool retire(uint128_t cluster, const String *installed, const String& sou
   return release(journal, failure);
 }
 
+inline bool reservePins(uint128_t operationID)
+{
+  return ::mkdir(("/sys/fs/bpf/" + directory(operationID)).c_str(), 0700) == 0;
+}
+
 inline bool prepare(const Prepared& prepared, const std::vector<SwitchboardRuntimeBPFHook>& hooks,
                     Journal& journal, String& failure)
 {
@@ -276,8 +353,7 @@ inline bool prepare(const Prepared& prepared, const std::vector<SwitchboardRunti
   }
   if (!journal.valid()) return refuse(failure, "invalid approved binding");
   if (hooks.empty()) return true;
-  const auto path = "/sys/fs/bpf/" + directory(journal.operationID);
-  if (::mkdir(path.c_str(), 0700) != 0) return refuse(failure, "cannot reserve program pins");
+  if (!reservePins(journal.operationID)) return refuse(failure, "cannot reserve program pins");
   // One program may own multiple interfaces. Load its successor once so
   // all those interfaces continue to share the same map identities.
   std::map<uint32_t, uint32_t> replacements;
@@ -291,7 +367,8 @@ inline bool prepare(const Prepared& prepared, const std::vector<SwitchboardRunti
     {
       const auto& delta = *changes[hook.object];
       if (!pinSuccessor(delta.targetPath, live.programName, live.owner->prog_fd, journal.operationID,
-                        delta.convertsState, it->second, failure)) return false;
+                        delta.convertsState, hooks.front().hook.containerUUID ? 0 : hooks.front().hook.ifindex,
+                        it->second, failure)) return false;
       if (bpf_obj_pin(live.owner->prog_fd, pinPath(journal.operationID, hook.predecessorProgramID).c_str()) != 0)
         return refuse(failure, "cannot retain predecessor of " + delta.object);
     }

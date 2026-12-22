@@ -182,9 +182,10 @@ jq --arg name "${application_name}" --arg serviceref "${service_reference}" '
   | .advertisements |= map(.service = $serviceref)
   | .moveConstructively = true
 ' "${application_plan}" >"${base_plan}"
-# Mothership assigns version 1 to the first submit and version 2 to this
-# identical resubmit, which is the constructive successor.
-cp "${base_plan}" "${successor_plan}"
+# Mothership assigns version 1 to the first release and version 2 to this
+# changed plan, which is the constructive successor. An identical resubmit
+# would keep version 1.
+jq '.config.sTilKillable += 1' "${base_plan}" >"${successor_plan}"
 
 deploy()
 {

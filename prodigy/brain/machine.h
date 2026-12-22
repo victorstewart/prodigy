@@ -408,6 +408,11 @@ public:
   // decided for this machine is limited to it.
   String prodigyInstance = {};
   bool osUpdateCommandIssued = false;
+  // Compaction has planned every move. Keep the donor healthy until all
+  // placements and processes are gone. Placing new work here clears the
+  // flag: the machine is in use again. A new master can safely forget
+  // this flag and leave the machine running.
+  bool compactionDonorRetiring = false;
   uint32_t hardRebootAttempts = 0;
   int64_t lastHardRebootMs = 0;
   TimeoutPacket *softWatchdog = nullptr;

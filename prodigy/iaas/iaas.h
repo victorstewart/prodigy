@@ -97,6 +97,29 @@ static void serialize(S&& serializer, ProviderElasticAddressPlanBinding& binding
   serializer.text1b(binding.providerPlan, UINT32_MAX);
 }
 
+// The sweep may resume after its caller's skip vector or input frame expires.
+// String copies can still be views, so own the bytes as well as the vector.
+static inline Vector<String> prodigyOwnSweepExclusions(const Vector<String>& exclusions)
+{
+  Vector<String> result;
+  result.reserve(exclusions.size());
+  for (const String& id : exclusions) result.emplace_back().assign(id);
+  return result;
+}
+
+// Whether a cluster sweep was asked to leave this cloud ID alone.
+static inline bool prodigyCloudIDSkipped(const Vector<String>& skipCloudIDs, std::string_view cloudID)
+{
+  for (const String& skip : skipCloudIDs)
+  {
+    if (std::string_view(reinterpret_cast<const char *>(skip.data()), size_t(skip.size())) == cloudID)
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 static inline bool prodigyComputeElasticAddressPlanBindingDigest(
     const ProviderElasticAddressPlan& plan,
     const ProviderElasticAddressRequest& request,
@@ -575,10 +598,53 @@ public:
   }
   virtual void checkForSpotTerminations(CoroutineStack *coro, Vector<String>& decommissionedIDs) = 0;
   virtual void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) = 0;
-  virtual void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error)
+  // Exact roster only. Providers that can overlap shutdowns may wait for the
+  // whole roster together, but success still confirms every requested ID.
+  // One machine's failure never keeps the others running: every requested ID
+  // is tried, and failure names each one that is not confirmed gone.
+  virtual void destroyMachines(CoroutineStack *coro, Vector<String> cloudIDs, String& failure)
+  {
+    failure.reset();
+    for (const String& cloudID : cloudIDs)
+    {
+      String machineFailure = {};
+      if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+            destroyMachine(coro, cloudID, machineFailure);
+          }))
+      {
+        co_await coro->suspendAtIndex(suspendIndex);
+      }
+      if (!machineFailure.empty()) noteMachineDestroyFailure(failure, cloudID, machineFailure, cloudIDs.size() > 1);
+    }
+  }
+
+protected:
+
+  // A roster's failure names the machine; a single machine's needs no name.
+  static void noteMachineDestroyFailure(String& failures, const String& cloudID, const String& failure, bool roster)
+  {
+    if (!failures.empty()) failures.append("; "_ctv);
+    if (roster)
+    {
+      failures.append(cloudID);
+      failures.append(": "_ctv);
+    }
+    failures.append(failure);
+  }
+
+public:
+
+  // Sweeps every machine of the cluster except those whose cloud IDs are in
+  // skipCloudIDs: a caller that retires some machines on its own path (the
+  // last Brain, a machine whose removal is still settling) keeps them out of
+  // the sweep, and the sweep neither deletes nor waits for them. destroyed
+  // counts only the machines the sweep itself deleted.
+  virtual void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
+                                      const Vector<String>& skipCloudIDs = {})
   {
     (void)coro;
     (void)clusterUUID;
+    (void)skipCloudIDs;
     destroyed = 0;
     error.assign("destroyClusterMachines not implemented"_ctv);
   }

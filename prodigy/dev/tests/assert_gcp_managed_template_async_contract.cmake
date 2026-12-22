@@ -2,6 +2,7 @@ if (NOT DEFINED PRODIGY_ROOT)
    message(FATAL_ERROR "PRODIGY_ROOT is required")
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/require_cpp_method_steps.cmake")
 file(READ "${PRODIGY_ROOT}/prodigy/iaas/gcp/gcp.managed.template.h" TEMPLATE)
 file(READ "${PRODIGY_ROOT}/prodigy/iaas/gcp/gcp.compute.transaction.h" COMPUTE)
 file(READ "${PRODIGY_ROOT}/prodigy/mothership/mothership.gcp.managed.template.plan.h" PLAN)
@@ -85,14 +86,19 @@ foreach(REQUIRED IN ITEMS
    "Ring::queueWaitid"
    "Ring::queueTimeout"
    "ProdigyHostSuspend"
-   "prodigySignalProcessGroup(pid, SIGKILL)"
-   "String diagnostic"
    "credential command deadline exceeded")
    string(FIND "${COMMAND_CAPTURE}" "${REQUIRED}" OFFSET)
    if (OFFSET EQUAL -1)
       message(FATAL_ERROR "bounded credential command contract missing: ${REQUIRED}")
    endif()
 endforeach()
+# A failed command and a successful leader with surviving children both need cleanup.
+foreach(METHOD IN ITEMS terminate waitidHandler)
+   require_cpp_method_steps(COMMAND_CAPTURE "      void ${METHOD}(" "prodigySignalProcessGroup(pid, SIGKILL)")
+endforeach()
+require_cpp_method_steps(COMMAND_CAPTURE "      bool drain("
+   "output.size() + stderrBytes + uint64_t(bytes) > maximumOutputBytes"
+   "stderrBytes += size_t(bytes)")
 set(CREDENTIAL_COMMAND_SURFACES
     "${COMMAND_CAPTURE}${CREDENTIALS}${GCP_PROVIDER}${AWS_PROVIDER}${AZURE_PROVIDER}${DNS_PROVIDER}")
 foreach(FORBIDDEN IN ITEMS "popen" "pclose" "fread" "system(" "poll(" "waitpid(")
@@ -101,10 +107,12 @@ foreach(FORBIDDEN IN ITEMS "popen" "pclose" "fread" "system(" "poll(" "waitpid("
       message(FATAL_ERROR "credential command capture retains unbounded execution: ${FORBIDDEN}")
    endif()
 endforeach()
-string(FIND "${COMMAND_CAPTURE}" "failure->assign(output)" CREDENTIAL_DISCLOSURE)
-if (NOT CREDENTIAL_DISCLOSURE EQUAL -1)
-   message(FATAL_ERROR "failed credential stdout can escape through diagnostic text")
-endif()
+foreach(FORBIDDEN IN ITEMS "failure->assign(output)" "String diagnostic" "std::move(diagnostic)")
+   string(FIND "${COMMAND_CAPTURE}" "${FORBIDDEN}" CREDENTIAL_DISCLOSURE)
+   if (NOT CREDENTIAL_DISCLOSURE EQUAL -1)
+      message(FATAL_ERROR "failed credential output can escape through diagnostic text: ${FORBIDDEN}")
+   endif()
+endforeach()
 string(FIND "${CREDENTIALS}" "2>&1" STDERR_REDIRECT)
 if (NOT STDERR_REDIRECT EQUAL -1)
    message(FATAL_ERROR "credential builders still merge diagnostic stderr into credential material")

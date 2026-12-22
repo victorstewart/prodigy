@@ -255,6 +255,36 @@ static bool extractResolveMachinePurchaseRequest(uint8_t *cursor, uint8_t *termi
          BitseryEngine::deserializeSafe(bytes, request) && prodigyResolveMachinePurchaseRequestValid(request);
 }
 
+// A request carries only its identity and an empty report. Read the identity
+// and compare the rest with the one valid encoding: decoding the report first
+// would let a few bytes name a container size that exhausts memory.
+struct FreezeProvisioningIdentity {
+  FreezeProvisioning& request;
+};
+
+template <typename S>
+static void serialize(S&& serializer, FreezeProvisioningIdentity& identity)
+{
+  serializer.value4b(identity.request.version);
+  serializer.value16b(identity.request.clusterUUID);
+  serializer.value16b(identity.request.removalID);
+  serializer.value1b(identity.request.action);
+}
+
+static bool extractFreezeProvisioningRequest(uint8_t *cursor, uint8_t *terminal, FreezeProvisioning& request)
+{
+  constexpr uint32_t identityBytes = 4 + 16 + 16 + 1;
+  String bytes = {}, canonical = {};
+  if (!cursor || !terminal || cursor > terminal || !extractVariableStringView(cursor, terminal, bytes) ||
+      cursor != terminal || bytes.size() <= identityBytes) return false;
+  request = {};
+  FreezeProvisioningIdentity identity {request};
+  if (!BitseryEngine::deserializeSafe(bytes.data(), bytes.data() + identityBytes, identity) ||
+      !prodigyFreezeProvisioningRequestValid(request)) return false;
+  BitseryEngine::serialize(canonical, request);
+  return bytes.equals(canonical);
+}
+
 static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t *terminal)
 {
   if (args == nullptr || terminal == nullptr || args > terminal)
@@ -280,6 +310,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       {
         ResolveMachinePurchase request = {};
         return extractResolveMachinePurchaseRequest(cursor, terminal, request);
+      }
+    case MothershipTopic::freezeProvisioning:
+      {
+        FreezeProvisioning request = {};
+        return extractFreezeProvisioningRequest(cursor, terminal, request);
       }
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
@@ -632,12 +667,16 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         uint8_t response = 0;
         uint64_t nonce = 0, generation = 0;
         String digest;
-        if (!extractFixed(cursor, terminal, response) || response > 1 ||
+        // 0 requests a frontier, 1 answers with one, 2 abstains: the
+        // responder's authority storage cannot vouch for a durable revision.
+        // An abstention still names the generation the responder holds in
+        // memory, or 0 when it holds none, so a successor opens a later term.
+        if (!extractFixed(cursor, terminal, response) || response > 2 ||
             !extractFixed(cursor, terminal, nonce) || nonce == 0 ||
             !extractFixed(cursor, terminal, generation) ||
             !extractVariableStringView(cursor, terminal, digest) || cursor != terminal) return false;
-        return response ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
-                          generation == 0 && digest.empty();
+        return response == 1 ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
+                               (response == 2 || generation == 0) && digest.empty();
       }
     case BrainTopic::peerHeartbeat:
       {

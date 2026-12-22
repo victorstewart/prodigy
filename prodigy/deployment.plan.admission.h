@@ -79,6 +79,33 @@ static inline bool prodigyValidatePlanAdvertisesOwnApplication(const DeploymentP
   return true;
 }
 
+// Fields a submitted plan cannot run without: zero memory schedules nothing
+// sensible, zero msTilHealthy fails every launch at once, zero sTilKillable
+// kills a stateful member mid-write and zero nBase deploys nothing. Checked at
+// submission only, so a plan already stored by a running cluster still loads.
+static inline bool prodigyValidateDeploymentPlanRequiredFields(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  const bool isTask = plan.config.type == ApplicationType::task;
+  if (plan.config.memoryMB == 0)
+  {
+    failure.assign("invalid plan: config.memoryMB is required"_ctv);
+  }
+  else if (isTask == false && plan.config.msTilHealthy == 0)
+  {
+    failure.assign("invalid plan: config.msTilHealthy is required"_ctv);
+  }
+  else if (plan.isStateful && plan.config.sTilKillable == 0)
+  {
+    failure.assign("invalid plan: config.sTilKillable is required for a stateful application"_ctv);
+  }
+  else if (isTask == false && plan.isStateful == false && plan.stateless.nBase == 0)
+  {
+    failure.assign("invalid plan: stateless.nBase is required"_ctv);
+  }
+  return failure.empty();
+}
+
 static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
 {
   failure.clear();

@@ -61,7 +61,8 @@ SEC("tcx/ingress") int before(struct __sk_buff *packet)
 #else
 SEC("tcx/ingress") int before(struct __sk_buff *packet) { return count_marker(packet, 1 + policy_increment()); }
 #endif
-SEC("tcx/ingress") int after(struct __sk_buff *packet) { return count_marker(packet, 2); }
+// A live replacement must use the same maps, so this reads the policy map too.
+SEC("tcx/ingress") int after(struct __sk_buff *packet) { return count_marker(packet, 2 + policy_increment()); }
 SEC("tcx/egress") int egress_before(struct __sk_buff *packet) { return count_marker(packet, 100); }
 SEC("tcx/egress") int egress_after(struct __sk_buff *packet) { return count_marker(packet, 200); }
 SEC("netkit/primary") int primary_before(struct __sk_buff *packet) { (void)count_marker(packet, 1000); return TCX_NEXT; } // NETKIT_NEXT == TCX_NEXT == -1

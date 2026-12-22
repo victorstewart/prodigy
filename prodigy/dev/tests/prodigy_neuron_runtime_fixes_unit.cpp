@@ -343,6 +343,7 @@ public:
     return false;
   }
   void retryUnpinnedNow(void) { retryUnpinnedStateUploadMembers(unpinnedStateUploadRetryGeneration); }
+  void checkHeldExits() { checkHeldWhiteholeExits(); }
   bool whiteholeWanted(uint8_t fragment) { return whiteholeBindingsByContainer.contains(generateLocalContainerID(fragment)); }
   // Accept arming, counted instead of submitted.
   uint32_t acceptSubmissions = 0;
@@ -1121,6 +1122,7 @@ static void testInPlaceHeldMemberWhiteholes(TestSuite& suite)
   {
     RetainedRestoreNeuron neuron = {};
     neuron.seed(String(scratch.root.c_str()));
+    neuron.routeOwnTimers();
     neuron.inPlaceHolds.push_back(liveUUID);
     neuron.inPlaceHolds.push_back(goneUUID);
     Vector<String> bootstraps = {};
@@ -1136,9 +1138,19 @@ static void testInPlaceHeldMemberWhiteholes(TestSuite& suite)
     Vector<String> later = {};
     neuron.receiveUpload(later);
     suite.expect(neuron.whiteholeWanted(1) == false, "a later upload that no longer holds it releases its whiteholes");
+    neuron.receiveUpload(bootstraps);
+    suite.require(writeEmptyRetainedCgroup(scratch.root, liveUUID), "simulate empty leaf with pin still live");
+    neuron.checkHeldExits();
+    suite.expect(neuron.whiteholeWanted(1), "a live pin prevents release even on an empty leaf");
+    reapSleeper(live);
+    suite.require(writeRetainedCgroup(scratch.root, liveUUID, ::getpid()), "simulate another task in held leaf");
+    neuron.checkHeldExits();
+    suite.expect(neuron.whiteholeWanted(1), "exit of one task does not release a populated leaf");
+    suite.require(writeEmptyRetainedCgroup(scratch.root, liveUUID), "held leaf drained");
+    suite.expect(runRingUntil([&] { return !neuron.whiteholeWanted(1); }, 5000),
+                 "the exit watch releases a drained held member without another upload");
     neuron.forgetContainers();
   }
-  reapSleeper(live);
   Ring::shutdownForExec();
 }
 

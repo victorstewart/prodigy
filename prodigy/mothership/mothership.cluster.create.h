@@ -747,6 +747,19 @@ static inline void mothershipBuildSeedTopology(const ClusterMachine& seedMachine
   topology.machines.push_back(seedMachine);
 }
 
+// Machines the provider must sell this cluster beyond its created seed: the
+// schema budgets, or the Brains no adopted machine supplies, if more.
+static inline uint32_t mothershipClusterPurchasesBeyondSeed(const MothershipProdigyCluster& cluster)
+{
+  uint64_t budgeted = 0;
+  for (const MothershipProdigyClusterMachineSchema& schema : cluster.machineSchemas) budgeted += schema.budget;
+  uint64_t adoptedBrains = 0;
+  for (const MothershipProdigyClusterMachine& machine : cluster.machines) adoptedBrains += machine.isBrain;
+  const uint64_t missingBrains = cluster.nBrains > adoptedBrains ? cluster.nBrains - adoptedBrains : 0;
+  const uint64_t purchases = std::max(budgeted, missingBrains);
+  return uint32_t(std::min<uint64_t>(purchases > 1 ? purchases - 1 : 0, UINT32_MAX));
+}
+
 static inline void mothershipProvisionCreatedSeedMachine(
     CoroutineStack *coro,
     const MothershipProdigyCluster& cluster,
@@ -862,6 +875,19 @@ static inline void mothershipProvisionCreatedSeedMachine(
     if (failure)
     {
       failure->assign("current runtime environment does not support automatic machine provisioning"_ctv);
+    }
+    finalizeTiming();
+    co_return;
+  }
+
+  // The Brain buys every machine after the seed, and only from a provider that
+  // can settle a repeated purchase. Refuse here, before the seed costs money.
+  if (iaas.supportsDurableProvisioningRetryIdentity() == false && mothershipClusterPurchasesBeyondSeed(cluster) > 0)
+  {
+    if (failure)
+    {
+      failure->snprintf<"provider can create only the seed machine: Prodigy cannot yet safely retry a machine purchase on it, and this cluster needs {itoa} more; adopt the other machines, or use nBrains 1 and a total machine schema budget of 1"_ctv>(
+          mothershipClusterPurchasesBeyondSeed(cluster));
     }
     finalizeTiming();
     co_return;

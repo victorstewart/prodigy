@@ -376,7 +376,9 @@ static inline bool awsRunInstancesRejected(long httpCode, const String& response
 
 struct AwsInventoryIdentity
 {
+  enum class Termination : uint8_t { none, shuttingDown, terminated };
   String instanceID, instanceType, availabilityZone, launchToken;
+  Termination termination = Termination::none;
 };
 
 struct AwsInstanceInventory
@@ -388,6 +390,9 @@ struct AwsInstanceInventory
   // A purchase wait must see an instance that EC2 is reclaiming, so it can
   // fail fast and compensate instead of rejecting the whole inventory.
   bool acceptTerminalStates = false;
+  // A lifecycle lookup needs the ID and state, even when EC2 has
+  // already dropped the placement or machine type from the record.
+  bool lifecycleOnly = false;
   bytell_hash_set<String> ids;
   Vector<AwsInventoryIdentity> identities;
   String nextToken;
@@ -458,7 +463,8 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
       {
         if (inventory)
         {
-          if (member.instanceID.empty() || (!launch && (!state || member.instanceType.empty() || member.availabilityZone.empty())) ||
+          if (member.instanceID.empty() || (!launch && !state) ||
+              (!launch && !inventory->lifecycleOnly && (member.instanceType.empty() || member.availabilityZone.empty())) ||
               !inventory->ids.insert(member.instanceID).second) return false;
           // A successful launch can omit the echo. Only a direct, exact
           // native field in the subsequent inventory can establish readiness.
@@ -543,6 +549,9 @@ static inline bool awsCollectSetItemBlocks(const String& xml, const char *setTag
           const bool terminal = value == "shutting-down" || value == "terminated";
           if (state || (value != "running" && value != "pending" && value != "stopping" && value != "stopped" &&
                         !(terminal && inventory->acceptTerminalStates))) return false;
+          if (terminal)
+            member.termination = value == "terminated" ? AwsInventoryIdentity::Termination::terminated
+                                                        : AwsInventoryIdentity::Termination::shuttingDown;
           state = true;
         }
         cursor = close;
@@ -659,6 +668,8 @@ static inline bool awsIsInstanceNotFoundCode(const String& code)
 // NotFound as absence only once the window has passed, rechecking meanwhile.
 constexpr static inline int64_t awsLaunchVisibilityWindowMs = 30'000;
 constexpr static inline uint64_t awsDestroyAbsenceIntervalUs = 3'000'000;
+// One-second polls while EC2 finishes terminating: five minutes in all.
+constexpr static inline uint32_t awsDestroyTerminationAttempts = 300;
 
 // The httpCode an EC2 request reports when it failed in a way no retry can
 // fix: malformed or expired credential material, a signing failure, a lost
@@ -862,7 +873,7 @@ private:
     }
   }
 
-  ProdigyHostTask<bool> ensureRegion(CoroutineStack *coro)
+  ProdigyHostTask<bool> ensureRegion(CoroutineStack *coro, MultiCurlClient::TimePoint deadline)
   {
     if (region.size() > 0)
     {
@@ -874,9 +885,7 @@ private:
       co_return true;
     }
 
-    AwsHttpTransport transport(providerServices.http,
-                               providerServices.delay,
-                               providerServices.operationDeadline);
+    AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
     MultiCurlClient::Result discoveredRegion = co_await metadata.get(
         coro,
         transport,
@@ -910,7 +919,8 @@ private:
     return Time::now<TimeResolution::ms>() + 30 * 1000 >= credential.expirationMs();
   }
 
-  ProdigyHostTask<bool> refreshAwsBootstrapCredential(CoroutineStack *coro, String& failure)
+  ProdigyHostTask<bool> refreshAwsBootstrapCredential(CoroutineStack *coro, String& failure,
+                                                     MultiCurlClient::TimePoint deadline)
   {
     failure.clear();
 
@@ -925,7 +935,7 @@ private:
     if (co_await ProdigyCommandCapture::run(coro,
                                             runtimeEnvironment.aws.bootstrapCredentialRefreshCommand,
                                             material,
-                                            providerServices.operationDeadline,
+                                            deadline,
                                             &detail) == false)
     {
       if (runtimeEnvironment.aws.bootstrapCredentialRefreshFailureHint.size() > 0)
@@ -983,13 +993,12 @@ private:
     co_return credentialLoaded;
   }
 
-  ProdigyHostTask<bool> loadAwsMetadataCredential(CoroutineStack *coro, String& failure)
+  ProdigyHostTask<bool> loadAwsMetadataCredential(CoroutineStack *coro, String& failure,
+                                                 MultiCurlClient::TimePoint deadline)
   {
     failure.clear();
 
-    AwsHttpTransport transport(providerServices.http,
-                               providerServices.delay,
-                               providerServices.operationDeadline);
+    AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
     for (uint32_t attempt = 0; attempt < 120; ++attempt)
     {
       MultiCurlClient::Result roleResult = co_await metadata.get(
@@ -1062,7 +1071,7 @@ private:
   // which no retry can fix. IMDS and refresh-command failures may pass.
   bool credentialFailurePermanent = false;
 
-  ProdigyHostTask<bool> ensureCredential(CoroutineStack *coro, String& failure)
+  ProdigyHostTask<bool> ensureCredential(CoroutineStack *coro, String& failure, MultiCurlClient::TimePoint deadline)
   {
     credentialFailurePermanent = false;
     if (awsCredentialNeedsRefresh() == false)
@@ -1072,7 +1081,7 @@ private:
 
     if (awsHasBootstrapCredentialRefreshCommand())
     {
-      co_return co_await refreshAwsBootstrapCredential(coro, failure);
+      co_return co_await refreshAwsBootstrapCredential(coro, failure, deadline);
     }
 
     credential = {};
@@ -1102,12 +1111,12 @@ private:
 
     if (runtimeEnvironment.aws.instanceProfileName.size() > 0 || runtimeEnvironment.aws.instanceProfileArn.size() > 0)
     {
-      co_return co_await loadAwsMetadataCredential(coro, failure);
+      co_return co_await loadAwsMetadataCredential(coro, failure, deadline);
     }
 
     if (runtimeEnvironment.providerCredentialMaterial.size() == 0)
     {
-      co_return co_await loadAwsMetadataCredential(coro, failure);
+      co_return co_await loadAwsMetadataCredential(coro, failure, deadline);
     }
 
     if (credentialLoaded == false)
@@ -1136,7 +1145,7 @@ private:
                                            String& failure,
                                            long *httpCode = nullptr)
   {
-    if (!co_await ensureCredential(coro, failure))
+    if (!co_await ensureCredential(coro, failure, providerServices.operationDeadline))
     {
       co_return false;
     }
@@ -1191,7 +1200,8 @@ protected:
                                                       String& response,
                                                       String& failure,
                                                       long *httpCode = nullptr,
-                                                      const PurchaseFence *purchase = nullptr)
+                                                      const PurchaseFence *purchase = nullptr,
+                                                      MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max())
   {
     // Region discovery and a credential refresh may reach IMDS or run the
     // refresh command, so their failures stay retryable (0). Only failures no
@@ -1201,13 +1211,14 @@ protected:
       *httpCode = 0;
     }
 
-    if (!co_await ensureRegion(coro))
+    deadline = std::min(providerServices.operationDeadline, deadline);
+    if (!co_await ensureRegion(coro, deadline))
     {
       failure.assign("aws region missing"_ctv);
       co_return false;
     }
 
-    if (!co_await ensureCredential(coro, failure))
+    if (!co_await ensureCredential(coro, failure, deadline))
     {
       if (httpCode && credentialFailurePermanent)
       {
@@ -1233,9 +1244,7 @@ protected:
     Vector<MultiCurlClient::Header> headers;
     headers.push_back({"Content-Type"_ctv,
                        "application/x-www-form-urlencoded; charset=utf-8"_ctv});
-    AwsHttpTransport transport(providerServices.http,
-                               providerServices.delay,
-                               providerServices.operationDeadline);
+    AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
     MultiCurlClient::Result result = co_await transport.sendSigned(
         coro,
         target(authority, region, "ec2"_ctv),
@@ -1282,7 +1291,7 @@ protected:
                                                String& failure,
                                                long *httpCode = nullptr)
   {
-    if (!co_await ensureCredential(coro, failure))
+    if (!co_await ensureCredential(coro, failure, providerServices.operationDeadline))
     {
       co_return false;
     }
@@ -1699,7 +1708,8 @@ private:
                                      String& failure,
                                      AwsInstanceInventory *inventory = nullptr,
                                      String *errorCode = nullptr,
-                                     long *httpCode = nullptr)
+                                     long *httpCode = nullptr,
+                                     MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max())
   {
     blocks.clear();
     if (errorCode) errorCode->clear();
@@ -1721,7 +1731,7 @@ private:
         awsAppendQueryParam(body, "NextToken"_ctv, nextToken, first);
       }
       String response;
-      if (co_await request(coro, body, response, failure, httpCode) == false)
+      if (!co_await sendElasticEC2Request(coro, body, response, failure, httpCode, nullptr, deadline))
       {
         if (errorCode) (void)awsExtractXMLValue(response, "Code", *errorCode);
         co_return false;
@@ -1757,7 +1767,8 @@ private:
 
   ProdigyHostTask<bool> describeInstances(CoroutineStack *coro, const String& filterBody, Vector<String>& instanceBlocks, String& failure,
                                            AwsInstanceInventory *inventory = nullptr, String *errorCode = nullptr,
-                                           long *httpCode = nullptr)
+                                           long *httpCode = nullptr,
+                                           MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max())
   {
     instanceBlocks.clear();
     String body = {};
@@ -1768,7 +1779,7 @@ private:
       body.append(filterBody);
     }
 
-    if (!co_await requestPages(coro, body, "instancesSet", nullptr, instanceBlocks, failure, inventory, errorCode, httpCode))
+    if (!co_await requestPages(coro, body, "instancesSet", nullptr, instanceBlocks, failure, inventory, errorCode, httpCode, deadline))
     {
       if (inventory)
       {
@@ -2676,7 +2687,7 @@ private:
     co_return true;
   }
 
-  ProdigyHostTask<bool> terminateCreatedInstances(CoroutineStack *coro, const Vector<String>& instanceIDs)
+  ProdigyHostTask<bool> terminateInstances(CoroutineStack *coro, const Vector<String>& instanceIDs, String& failure)
   {
     if (instanceIDs.size() == 0)
     {
@@ -2695,7 +2706,6 @@ private:
     }
 
     String response;
-    String failure;
     co_return co_await request(coro, body, response, failure);
   }
 
@@ -2768,7 +2778,7 @@ private:
       failure.assign("aws RunInstances reconciliation inconclusive"_ctv);
       co_return false;
     }
-    if (!co_await terminateCreatedInstances(coro, instanceIDs))
+    if (!co_await terminateInstances(coro, instanceIDs, inventoryFailure))
     {
       failure.assign("aws RunInstances compensation termination failed"_ctv);
       co_return false;
@@ -3027,7 +3037,7 @@ public:
       co_return;
     }
 
-    if (co_await ensureRegion(coro) == false)
+    if (co_await ensureRegion(coro, providerServices.operationDeadline) == false)
     {
       error.assign("aws region missing"_ctv);
       co_return;
@@ -3694,6 +3704,13 @@ private:
     awsAppendQueryParam(filters, value, clusterMembershipValue, first);
   }
 
+  bool carriesClusterMembership(const String& block) const
+  {
+    String cluster;
+    return clusterMembershipValue.empty() ||
+           (awsExtractTagValue(block, "prodigy_cluster_uuid"_ctv, cluster) && cluster == clusterMembershipValue);
+  }
+
   enum class ClusterMembership : uint8_t { member, foreign, absent };
 
 protected:
@@ -3722,45 +3739,64 @@ protected:
 
 private:
 
-  // Proves a machine belongs to this cluster before a reboot or destroy acts
-  // on it. Without a configured identity every machine is accepted.
-  ProdigyHostTask<bool> resolveClusterMembership(CoroutineStack *coro, const String& cloudID,
-                                                 ClusterMembership& membership, String& failure)
+  // Only a complete response for the requested ID can prove absence or
+  // termination. A fragment with no readable instance is not evidence.
+  ProdigyHostTask<bool> describeExactInstance(CoroutineStack *coro, const String& cloudID,
+                                             Vector<String>& blocks, String& failure, bool *terminated = nullptr,
+                                             MultiCurlClient::TimePoint deadline = MultiCurlClient::TimePoint::max(),
+                                             bool *transient = nullptr)
   {
-    membership = ClusterMembership::member;
-    if (clusterMembershipValue.empty())
-    {
-      co_return true;
-    }
+    if (transient) *transient = false;
     bool first = true;
     String filters = {};
     awsAppendQueryParam(filters, "InstanceId.1"_ctv, cloudID, first);
-    Vector<String> blocks;
+    AwsInstanceInventory inventory;
+    inventory.lifecycleOnly = true;
+    inventory.acceptTerminalStates = true;
     String code;
-    if (co_await describeInstances(coro, filters, blocks, failure, nullptr, &code) == false)
+    long httpCode = 0;
+    if (!co_await describeInstances(coro, filters, blocks, failure, &inventory, &code, &httpCode, deadline))
     {
-      if (awsIsInstanceNotFoundCode(code))
+      if (!awsIsInstanceNotFoundCode(code) || !inventory.ids.empty())
       {
-        failure.clear();
-        membership = ClusterMembership::absent;
-        co_return true;
+        if (transient) *transient = awsIsTransientDescribeFailure(httpCode, code);
+        co_return false;
       }
+      failure.clear();
+    }
+    if (blocks.size() > 1 || (!blocks.empty() && inventory.identities[0].instanceID != cloudID))
+    {
+      failure.assign("aws machine lookup returned an unexpected instance"_ctv);
       co_return false;
     }
-    if (blocks.empty())
+    if (terminated)
+      *terminated = !blocks.empty() && inventory.identities[0].termination == AwsInventoryIdentity::Termination::terminated;
+    co_return true;
+  }
+
+  // Proves a machine belongs to this cluster before a reboot or destroy acts
+  // on it. Without a configured identity every machine is accepted.
+  // A terminated instance is absent: EC2 keeps listing it for about an hour
+  // but drops its tags, so its missing membership tag says nothing.
+  ProdigyHostTask<bool> resolveClusterMembership(CoroutineStack *coro, const String& cloudID,
+                                                 ClusterMembership& membership, String& failure,
+                                                 bool *terminated = nullptr, bool *transient = nullptr)
+  {
+    membership = ClusterMembership::member;
+    if (terminated) *terminated = false;
+    if (transient) *transient = false;
+    if (clusterMembershipValue.empty()) co_return true;
+    Vector<String> blocks;
+    bool gone = false;
+    if (!co_await describeExactInstance(coro, cloudID, blocks, failure, &gone,
+                                        MultiCurlClient::TimePoint::max(), transient)) co_return false;
+    if (terminated) *terminated = gone;
+    if (gone || blocks.empty())
     {
       membership = ClusterMembership::absent;
       co_return true;
     }
-    String instanceID, cluster;
-    if (blocks.size() != 1 || !awsExtractXMLValue(blocks[0], "instanceId", instanceID) || instanceID != cloudID)
-    {
-      failure.assign("aws machine membership lookup returned an unexpected instance"_ctv);
-      co_return false;
-    }
-    membership = awsExtractTagValue(blocks[0], "prodigy_cluster_uuid"_ctv, cluster) && cluster == clusterMembershipValue
-                     ? ClusterMembership::member
-                     : ClusterMembership::foreign;
+    membership = carriesClusterMembership(blocks[0]) ? ClusterMembership::member : ClusterMembership::foreign;
     co_return true;
   }
 
@@ -3770,7 +3806,7 @@ public:
   {
     (void)coro;
     failure.clear();
-    if (metro.size() > 0 && co_await ensureRegion(coro) && metro != region)
+    if (metro.size() > 0 && co_await ensureRegion(coro, providerServices.operationDeadline) && metro != region)
     {
       co_return;
     }
@@ -3792,6 +3828,7 @@ public:
 
     for (size_t index = 0; index < instanceBlocks.size(); ++index)
     {
+      if (!carriesClusterMembership(instanceBlocks[index])) continue;
       machines.insert(buildMachineFromInstanceBlock(instanceBlocks[index], &inventory.identities[index]));
     }
   }
@@ -3818,6 +3855,7 @@ public:
 
     for (const String& block : instanceBlocks)
     {
+      if (!carriesClusterMembership(block)) continue;
       Machine *machine = buildMachineFromInstanceBlock(block);
       if (machine->uuid == selfUUID)
       {
@@ -3899,6 +3937,7 @@ public:
 
     for (const String& block : instanceBlocks)
     {
+      if (!carriesClusterMembership(block)) continue;
       String instanceID;
       if (awsExtractXMLValue(block, "instanceId", instanceID))
       {
@@ -3909,17 +3948,111 @@ public:
 
   void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
   {
-    (void)coro;
-    failure.clear();
-    if (cloudID.size() == 0)
+    destroyMachines(coro, {cloudID}, failure);
+  }
+
+  void destroyMachines(CoroutineStack *coro, Vector<String> cloudIDs, String& failure) override
+  {
+    failure.reset();
+    const bool roster = cloudIDs.size() > 1;
+    // Mothership has one deadline for the roster. Initiate all shutdowns
+    // before waiting on any of them. A per-ID request keeps NotFound and
+    // membership evidence local to the machine they actually describe. A
+    // refused ID is reported at the end and never keeps the others running;
+    // a throttled or unreachable EC2 is asked again until the deadline.
+    Vector<String> stopping = {};
+    String lastTransient = {};
+    auto deadline = terminationDeadline();
+    for (uint32_t attempt = 0;; ++attempt)
     {
-      failure.assign("aws machine cloudID required"_ctv);
+      for (size_t index = 0; index < cloudIDs.size();)
+      {
+        const String id = cloudIDs[index];
+        String machineFailure = {};
+        bool transient = false;
+        bool submitted = false;
+        if (id.empty()) machineFailure.assign("aws machine cloudID required"_ctv);
+        else submitted = co_await submitTermination(coro, id, machineFailure, transient);
+        if (transient)
+        {
+          lastTransient = machineFailure;
+          ++index;
+          continue;
+        }
+        if (!machineFailure.empty()) noteMachineDestroyFailure(failure, id, machineFailure, roster);
+        else if (submitted) stopping.push_back(id);
+        cloudIDs.erase(cloudIDs.begin() + index);
+      }
+      // The wait budget starts once the first round of shutdowns is sent.
+      if (attempt == 0) deadline = terminationDeadline();
+
+      // A shutting-down machine still holds its volumes and addresses. Poll
+      // remaining IDs on one timer and include HTTP time in the wait budget.
+      for (size_t index = 0; index < stopping.size() && MultiCurlClient::Clock::now() < deadline;)
+      {
+        const String id = stopping[index];
+        Vector<String> blocks;
+        String machineFailure = {};
+        bool terminated = false;
+        bool transient = false;
+        if (!co_await describeExactInstance(coro, id, blocks, machineFailure, &terminated, deadline, &transient))
+        {
+          if (transient)
+          {
+            lastTransient = machineFailure;
+            ++index;
+            continue;
+          }
+          noteMachineDestroyFailure(failure, id, machineFailure, roster);
+        }
+        else if (!terminated && (!blocks.empty() || launchMayStillBeInvisible(id)))
+        {
+          ++index;
+          continue;
+        }
+        stopping.erase(stopping.begin() + index);
+      }
+      if (cloudIDs.empty() && stopping.empty()) co_return;
+
+      String waitFailure = {};
+      if (!canPollTerminationAgain(attempt + 1, deadline))
+        waitFailure.assign("timed out waiting for aws machine termination"_ctv);
+      else
+      {
+        AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
+        if (co_await transport.wait(coro, 1'000'000)) continue;
+        waitFailure.assign("aws machine termination wait canceled"_ctv);
+      }
+      if (!lastTransient.empty())
+      {
+        waitFailure.append("; last request failure: "_ctv);
+        waitFailure.append(lastTransient);
+      }
+      for (const String& id : cloudIDs) noteMachineDestroyFailure(failure, id, waitFailure, roster);
+      for (const String& id : stopping) noteMachineDestroyFailure(failure, id, waitFailure, roster);
       co_return;
     }
+  }
 
-    AwsHttpTransport transport(providerServices.http,
-                               providerServices.delay,
-                               providerServices.operationDeadline);
+private:
+
+  MultiCurlClient::TimePoint terminationDeadline() const
+  {
+    return std::min(providerServices.operationDeadline,
+                    MultiCurlClient::Clock::now() + std::chrono::seconds(awsDestroyTerminationAttempts));
+  }
+
+  static bool canPollTerminationAgain(uint32_t polls, MultiCurlClient::TimePoint deadline)
+  {
+    return polls < awsDestroyTerminationAttempts && MultiCurlClient::Clock::now() + std::chrono::seconds(1) < deadline;
+  }
+
+  // False with no failure means the machine was already absent. transient
+  // marks a failure that a later attempt can outlive.
+  ProdigyHostTask<bool> submitTermination(CoroutineStack *coro, const String& cloudID, String& failure, bool& transient)
+  {
+    transient = false;
+    AwsHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
     // EC2 is eventually consistent: an instance launched seconds ago can read
     // as InvalidInstanceID.NotFound. For an instance this provider launched
     // within the visibility window, absence ends a destroy only once the
@@ -3927,19 +4060,22 @@ public:
     // usual. Any other NotFound (a reclaimed or long-gone instance) is final.
     for (;;)
     {
-      bool absent = false;
       ClusterMembership membership = ClusterMembership::member;
-      if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
+      bool terminated = false;
+      if (co_await resolveClusterMembership(coro, cloudID, membership, failure, &terminated, &transient) == false)
       {
-        co_return;
+        co_return false;
+      }
+      if (terminated)
+      {
+        co_return false;
       }
       if (membership == ClusterMembership::foreign)
       {
         failure.assign("aws machine is not a member of this cluster"_ctv);
-        co_return;
+        co_return false;
       }
-      absent = membership == ClusterMembership::absent;
-      if (absent == false)
+      if (membership != ClusterMembership::absent)
       {
         bool first = true;
         String body = {};
@@ -3947,9 +4083,10 @@ public:
         awsAppendQueryParam(body, "Version"_ctv, "2016-11-15"_ctv, first);
         awsAppendQueryParam(body, "InstanceId.1"_ctv, cloudID, first);
         String response;
-        if (co_await request(coro, body, response, failure))
+        long httpCode = 0;
+        if (co_await request(coro, body, response, failure, &httpCode))
         {
-          break;
+          co_return true;
         }
         // EC2 forgets a terminated instance about an hour after reclaiming
         // it, as it does a reclaimed spot instance. Its lasting absence is
@@ -3957,67 +4094,33 @@ public:
         String code;
         if (awsExtractXMLValue(response, "Code", code) == false || awsIsInstanceNotFoundCode(code) == false)
         {
-          co_return;
+          // Terminating an instance twice is harmless.
+          transient = awsIsTransientDescribeFailure(httpCode, code);
+          if (failure.empty()) failure.assign("aws machine termination request failed"_ctv);
+          co_return false;
         }
-        absent = true;
       }
       if (launchMayStillBeInvisible(cloudID) == false)
       {
         failure.clear();
-        co_return;
+        co_return false;
       }
       if (!co_await transport.wait(coro, awsDestroyAbsenceIntervalUs))
       {
         failure.assign("aws machine absence confirmation canceled"_ctv);
-        co_return;
+        co_return false;
       }
     }
-
-    for (uint32_t attempt = 0; attempt < 30; ++attempt)
-    {
-      String describeFilters = {};
-      bool describeFirst = true;
-      awsAppendQueryParam(describeFilters, "InstanceId.1"_ctv, cloudID, describeFirst);
-
-      Vector<String> instanceBlocks;
-      String describeCode;
-      co_await describeInstances(coro, describeFilters, instanceBlocks, failure, nullptr, &describeCode);
-      if (failure.size() > 0)
-      {
-        if (awsIsInstanceNotFoundCode(describeCode))
-        {
-          failure.clear();
-        }
-        co_return;
-      }
-
-      if (instanceBlocks.size() == 0)
-      {
-        co_return;
-      }
-
-      String stateName = {};
-      if (awsExtractInstanceStateName(instanceBlocks[0], stateName) && (stateName == "shutting-down"_ctv || stateName == "terminated"_ctv))
-      {
-        co_return;
-      }
-
-      if (!co_await transport.wait(coro, 1000 * 1000))
-      {
-        failure.assign("aws machine termination wait canceled"_ctv);
-        co_return;
-      }
-    }
-
-    failure.assign("timed out waiting for aws machine termination"_ctv);
   }
 
-private:
-
-  ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error)
+  ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro, const String& requestedClusterUUID, uint32_t& destroyed, String& error,
+                                                     const Vector<String>& exclusions)
   {
+    String clusterUUID;
+    clusterUUID.assign(requestedClusterUUID);
+    const auto skipCloudIDs = prodigyOwnSweepExclusions(exclusions);
     destroyed = 0;
-    error.clear();
+    error.reset();
 
     if (clusterUUID.size() == 0)
     {
@@ -4036,82 +4139,54 @@ private:
     awsAppendQueryParam(filters, "Filter.3.Value.2"_ctv, "running"_ctv, first);
     awsAppendQueryParam(filters, "Filter.3.Value.3"_ctv, "stopping"_ctv, first);
     awsAppendQueryParam(filters, "Filter.3.Value.4"_ctv, "stopped"_ctv, first);
+    awsAppendQueryParam(filters, "Filter.3.Value.5"_ctv, "shutting-down"_ctv, first);
 
-    Vector<String> instanceBlocks = {};
-    co_await describeInstances(coro, filters, instanceBlocks, error);
-    if (error.size() > 0)
+    // Scan every page before acting. Only discovery may submit a shutdown.
+    // Verification uses the same filters and waits for all non-excluded
+    // instances, including ones already shutting down before discovery.
+    auto deadline = providerServices.operationDeadline;
+    for (uint32_t poll = 0; MultiCurlClient::Clock::now() < deadline; ++poll)
     {
-      co_return false;
-    }
+      AwsInstanceInventory inventory;
+      inventory.lifecycleOnly = true;
+      inventory.acceptTerminalStates = true;
+      Vector<String> blocks;
+      String code = {};
+      long httpCode = 0;
+      // A verification poll outlives throttling; the first scan must succeed.
+      const bool listed = co_await describeInstances(coro, filters, blocks, error, &inventory, &code, &httpCode, deadline);
+      if (!listed && (poll == 0 || !awsIsTransientDescribeFailure(httpCode, code))) co_return false;
 
-    Vector<String> cloudIDs = {};
-    for (const String& block : instanceBlocks)
-    {
-      String instanceID = {};
-      if (awsExtractXMLValue(block, "instanceId", instanceID))
+      bool pending = !listed;
+      Vector<String> cloudIDs;
+      for (const AwsInventoryIdentity& instance : inventory.identities)
       {
-        cloudIDs.push_back(instanceID);
+        const String& id = instance.instanceID;
+        if (instance.termination == AwsInventoryIdentity::Termination::terminated ||
+            prodigyCloudIDSkipped(skipCloudIDs, std::string_view(reinterpret_cast<const char *>(id.data()), id.size())))
+          continue;
+        pending = true;
+        if (poll == 0 && instance.termination == AwsInventoryIdentity::Termination::none)
+          cloudIDs.push_back(id);
       }
-    }
+      if (!pending) co_return true;
 
-    if (cloudIDs.size() == 0)
-    {
-      co_return true;
-    }
-
-    String body = {};
-    first = true;
-    awsAppendQueryParam(body, "Action"_ctv, "TerminateInstances"_ctv, first);
-    awsAppendQueryParam(body, "Version"_ctv, "2016-11-15"_ctv, first);
-    for (uint32_t index = 0; index < cloudIDs.size(); ++index)
-    {
-      String key = {};
-      key.snprintf<"InstanceId.{itoa}"_ctv>(index + 1);
-      awsAppendQueryParam(body, key, cloudIDs[index], first);
-    }
-
-    String response = {};
-    if (co_await request(coro, body, response, error) == false)
-    {
-      co_return false;
-    }
-    destroyed = uint32_t(cloudIDs.size());
-
-    String pendingFilters = {};
-    first = true;
-    awsAppendQueryParam(pendingFilters, "Filter.1.Name"_ctv, "tag:app"_ctv, first);
-    awsAppendQueryParam(pendingFilters, "Filter.1.Value.1"_ctv, "prodigy"_ctv, first);
-    awsAppendQueryParam(pendingFilters, "Filter.2.Name"_ctv, "tag:prodigy_cluster_uuid"_ctv, first);
-    awsAppendQueryParam(pendingFilters, "Filter.2.Value.1"_ctv, clusterUUID, first);
-    awsAppendQueryParam(pendingFilters, "Filter.3.Name"_ctv, "instance-state-name"_ctv, first);
-    awsAppendQueryParam(pendingFilters, "Filter.3.Value.1"_ctv, "pending"_ctv, first);
-    awsAppendQueryParam(pendingFilters, "Filter.3.Value.2"_ctv, "running"_ctv, first);
-    awsAppendQueryParam(pendingFilters, "Filter.3.Value.3"_ctv, "stopping"_ctv, first);
-    awsAppendQueryParam(pendingFilters, "Filter.3.Value.4"_ctv, "stopped"_ctv, first);
-    awsAppendQueryParam(pendingFilters, "Filter.3.Value.5"_ctv, "shutting-down"_ctv, first);
-
-    AwsHttpTransport transport(providerServices.http,
-                               providerServices.delay,
-                               providerServices.operationDeadline);
-    for (uint32_t attempt = 0; attempt < 60; ++attempt)
-    {
-      instanceBlocks.clear();
-      co_await describeInstances(coro, pendingFilters, instanceBlocks, error);
-      if (error.size() > 0)
+      if (poll == 0)
       {
+        if (!co_await terminateInstances(coro, cloudIDs, error)) co_return false;
+        destroyed = uint32_t(cloudIDs.size());
+        deadline = terminationDeadline();
+        continue;
+      }
+
+      if (!canPollTerminationAgain(poll, deadline)) break;
+      AwsHttpTransport transport(providerServices.http, providerServices.delay, deadline);
+      if (!co_await transport.wait(coro, 1'000'000))
+      {
+        if (listed) error.assign("aws cluster termination wait canceled"_ctv);
         co_return false;
       }
-
-      if (instanceBlocks.size() == 0)
-      {
-        co_return true;
-      }
-
-      if (!co_await transport.wait(coro, 1000 * 1000))
-      {
-        error.assign("aws cluster termination wait canceled"_ctv);
-        co_return false;
-      }
+      error.reset();
     }
 
     error.assign("timed out waiting for aws cluster machines to terminate"_ctv);
@@ -4120,11 +4195,11 @@ private:
 
 public:
 
-  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error) override
+  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
+                              const Vector<String>& skipCloudIDs = {}) override
   {
-    (void)coro;
-    (void)co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error);
-    co_return;
+    if (!co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs) && error.empty())
+      error.assign("aws cluster termination failed"_ctv);
   }
 
   void ensureProdigyMachineTags(CoroutineStack *coro,

@@ -413,7 +413,11 @@ protected:
   struct HeldWhiteholeMember {
     uint8_t fragment = 0;
     uint64_t upload = 0;
+    ProdigyBundleArtifactFD pidfd;
+    String leafPath;
   };
+  TimeoutPacket heldWhiteholeTick;
+  bool heldWhiteholeTickQueued = false;
   bytell_hash_map<uint128_t, HeldWhiteholeMember> heldWhiteholeMembers;
   uint64_t heldWhiteholeUpload = 0;
   uint32_t stateUploadRestoreRemaining = 0;
@@ -756,6 +760,25 @@ protected:
       }
     }
     notices.push_back(notice);
+  }
+
+  // Brain sends a new member its status right behind its launch, before the
+  // container exists here.  It is kept for a launch that is pending, or whose
+  // spin may be waiting behind a restart, and pushContainer replays it.  The
+  // notices of launches that ended without a container are dropped here.
+  void keepSingleHolderNoticeForLaunch(uint128_t containerUUID, const ProdigySingleHolderNotice& notice)
+  {
+    if (isContainerLaunchRetired(containerUUID)) return;
+    if (framesBehindRestart.empty())
+    {
+      for (auto it = singleHolderNotices.begin(); it != singleHolderNotices.end();)
+      {
+        if (containers.contains(it->first) || isPendingContainerLaunch(it->first)) ++it;
+        else it = singleHolderNotices.erase(it);
+      }
+      if (!isPendingContainerLaunch(containerUUID)) return;
+    }
+    recordSingleHolderNotice(containerUUID, notice);
   }
 
   // A restarted process starts as a non-holder; Brain moves the role off a
@@ -1680,22 +1703,56 @@ protected:
                                                             verifyProcessRoot, reason);
   }
 
-  // A held member whose process may be live keeps its whitehole bindings.
-  void keepHeldMemberWhiteholes(const ContainerPlan& plan)
+  void armHeldWhiteholeTick()
+  {
+    if (heldWhiteholeTickQueued) return;
+    heldWhiteholeTick.clear();
+    heldWhiteholeTick.originator = this;
+    heldWhiteholeTick.setTimeoutMs(1000);
+    heldWhiteholeTickQueued = true;
+    Ring::queueTimeout(&heldWhiteholeTick);
+  }
+
+  // An unpinned hold has its own retry. For an in-place hold, keep the
+  // upload's exact pin without adopting, signalling or reaping the process.
+  void keepHeldMemberWhiteholes(const ContainerPlan& plan, const String& leafPath, int pidfd = -1)
   {
     HeldWhiteholeMember& held = heldWhiteholeMembers[plan.uuid];
     held.fragment = plan.fragment;
     held.upload = heldWhiteholeUpload;
+    held.pidfd = pidfd;
+    held.leafPath = leafPath;
     openWhiteholesForLocalContainer(plan.fragment, plan.whiteholes);
+    if (pidfd >= 0) armHeldWhiteholeTick();
   }
 
-  // After an upload is admitted: release the bindings of members it no
-  // longer holds, unless an owned or retained container binds that fragment.
-  void releaseUnheldMemberWhiteholes(void)
+  // Check the current holds on each tick so a superseded watch can never
+  // release a new owner's fragment. Another task in the leaf or any lookup
+  // failure other than a missing leaf keeps the bindings.
+  void checkHeldWhiteholeExits()
+  {
+    releaseHeldMemberWhiteholes([&](const HeldWhiteholeMember& held) {
+      if (held.pidfd < 0) return false;
+      struct pollfd watch = {held.pidfd, POLLIN, 0};
+      if (::poll(&watch, 1, 0) == 1 && (watch.revents & POLLIN))
+      {
+        ProdigyBundleArtifactFD leaf;
+        leaf = Filesystem::openDirectoryAt(-1, held.leafPath);
+        pid_t pid = -1;
+        if (readStateUploadProcess(leaf, leaf < 0 ? errno : 0, pid) && pid <= 0) return true;
+      }
+      armHeldWhiteholeTick();
+      return false;
+    });
+  }
+
+  // Release only if no other owner or retained candidate binds the fragment.
+  template <typename ShouldRelease>
+  void releaseHeldMemberWhiteholes(ShouldRelease shouldRelease)
   {
     for (auto it = heldWhiteholeMembers.begin(); it != heldWhiteholeMembers.end();)
     {
-      if (it->second.upload == heldWhiteholeUpload) { ++it; continue; }
+      if (!shouldRelease(it->second)) { ++it; continue; }
       const uint8_t fragment = it->second.fragment;
       it = heldWhiteholeMembers.erase(it);
       bool bound = false;
@@ -5150,7 +5207,7 @@ protected:
         tcx_egress_program->openMap("ext_portals"_ctv, [&](int mapFD) -> void {
           hasPortalMaps = mapFD >= 0;
         });
-        if (hasPortalMaps == false ||
+        if (hasPortalMaps == false || !switchboardPinHostAffinity(tcx_egress_program, eth.ifidx) ||
             (reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
             switchboardProgramHasCompatibleWormholeFlowMaps(tcx_egress_program) == false ||
             (reuseWormholeFlowMaps &&
@@ -5180,9 +5237,11 @@ protected:
         }
         bool mapsReused = reuseWormholeFlowMaps == false;
         bool whiteholeMapReused = !reuseWhiteholeReplyMap;
+        bool affinityReused = false;
         tcx_egress_program = eth.attachBPF(BPF_TCX_EGRESS, hostEgressPath, "host_egress"_ctv,
                                            [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
                                              switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
+                                             affinityReused = switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds);
                                              if (reuseWhiteholeReplyMap)
                                                whiteholeMapReused = switchboardReusePinnedWhiteholeReplyFlowMap(obj, eth.ifidx, inner_map_fds);
                                              if (reuseWormholeFlowMaps)
@@ -5191,7 +5250,8 @@ protected:
                                              }
                                            });
         if (tcx_egress_program &&
-            (mapsReused == false || whiteholeMapReused == false ||
+            (mapsReused == false || whiteholeMapReused == false || affinityReused == false ||
+             !switchboardPinHostAffinity(tcx_egress_program, eth.ifidx) ||
              (reuseWhiteholeReplyMap && !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_egress_program, eth.ifidx)) ||
              (reuseWormholeFlowMaps &&
               switchboardProgramUsesPinnedWormholeFlowMaps(tcx_egress_program, eth.ifidx) == false)))
@@ -5260,6 +5320,7 @@ protected:
             hasPortalMaps = mapFD >= 0;
           });
           if (hasPortalMaps == false ||
+              !switchboardProgramUsesPinnedHostAffinity(tcx_ingress_program, eth.ifidx) ||
               !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
               switchboardProgramUsesPinnedWormholeFlowMaps(tcx_ingress_program, eth.ifidx) == false)
           {
@@ -5300,11 +5361,13 @@ protected:
           tcx_ingress_program = eth.attachBPF(BPF_TCX_INGRESS, hostIngressPath, "host_ingress"_ctv,
                                               [&](struct bpf_object *obj, Vector<int>& inner_map_fds) -> void {
                                                 switchboardConfigureDevelopmentWhiteholeMapAllocation(obj);
+                                                (void)switchboardReusePinnedHostAffinity(obj, eth.ifidx, inner_map_fds);
                                                 (void)switchboardReusePinnedWhiteholeReplyFlowMap(obj, eth.ifidx, inner_map_fds);
                                                 (void)switchboardReusePinnedWormholeFlowMaps(obj, eth.ifidx, inner_map_fds);
                                               });
           if (tcx_ingress_program &&
-              (!switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
+              (!switchboardProgramUsesPinnedHostAffinity(tcx_ingress_program, eth.ifidx) ||
+               !switchboardProgramUsesPinnedWhiteholeReplyFlowMap(tcx_ingress_program, eth.ifidx) ||
                switchboardProgramUsesPinnedWormholeFlowMaps(tcx_ingress_program, eth.ifidx) == false))
           {
             basics_log("setupNetworking detaching host ingress without shared wormhole flow map path=%s ifidx=%d\n",
@@ -6321,15 +6384,6 @@ public:
            Time::now<TimeResolution::ms>() - brain->acceptedAtMs < int64_t(brainControlHandshakeDeadlineMs);
   }
 
-  // How far a held stream's transport handshake has provably come: 2 once
-  // its peer is verified, 1 once the transport is negotiated, else 0. Bytes
-  // alone prove nothing: any peer can send them.
-  static uint32_t brainControlHandshakeProgress(const NeuronBrainControlStream *stream)
-  {
-    if (stream->tlsPeerVerified) return 2;
-    return stream->isTransportNegotiated() ? 1 : 0;
-  }
-
   // Addresses from which a Brain has authenticated to this Neuron process.
   // Nothing configures them on a Neuron: they are learned, so they are empty
   // after a Neuron start until the first Brain stream authenticates, and a
@@ -6390,7 +6444,7 @@ public:
         NeuronBrainControlStream *yielding = nullptr;
         for (NeuronBrainControlStream *held : pendingBrainControls)
           if (fromKnownBrainSource(held) == knownSource &&
-              (yielding == nullptr || brainControlHandshakeProgress(held) < brainControlHandshakeProgress(yielding)))
+              (yielding == nullptr || held->serverHandshakeStage() < yielding->serverHandshakeStage()))
             yielding = held;
         return yielding;
       };
@@ -8926,6 +8980,15 @@ public:
     std::fprintf(stderr, "neuron protected bundle exec refused before quiescence: %s\n", reason);
   }
 
+  // A new protected transition is bound only after the previous carrier has
+  // retired, so the predecessor that transition kept is released here.
+  static bool prepareWorkerExecInstall(const String& installRoot, const String& expectedBundle,
+      const String& expectedExecutable, ProdigyPreparedBundleInstall& install, String *failure)
+  {
+    return prodigyPrepareSelfExecBundleInstall(prodigyStagedBundlePath(), installRoot,
+        expectedBundle, expectedExecutable, install, failure, "/proc/self/exe"_ctv);
+  }
+
   void prepareProtectedWorkerExec()
   {
     String installRoot;
@@ -8950,8 +9013,8 @@ public:
     preparation->expectedExecutable = brain->durableWorkerBundleStageExecutableSHA256;
     workerExecInstall = preparation->install;
     if (!artifactIO->submitFinal(0, [preparation] {
-          preparation->ready = prodigyPrepareSelfExecBundleInstall(
-              prodigyStagedBundlePath(), preparation->installRoot, preparation->expectedBundle,
+          preparation->ready = prepareWorkerExecInstall(
+              preparation->installRoot, preparation->expectedBundle,
               preparation->expectedExecutable, *preparation->install, &preparation->failure);
         },
         [this, preparation] {
@@ -9869,6 +9932,17 @@ protected:
       if (containers.contains(uuid)) continue;
       String serializedPlan = {};
       BitseryEngine::serialize(serializedPlan, plan);
+      Message::appendValue(brain->wBuffer, serializedPlan);
+    }
+    // A cold restart rebuilds the member's cgroup, storage and artifact before
+    // it is published. Left out here, Brain would take it for lost, replay the
+    // upload and, after two empty answers, replace it.
+    for (const auto& [uuid, restart] : framesBehindRestart)
+    {
+      if (!restart.unpublished || containers.contains(uuid) || pendingContainerLaunchPlans.contains(uuid) ||
+          isContainerLaunchRetired(uuid)) continue;
+      String serializedPlan = {};
+      BitseryEngine::serialize(serializedPlan, *restart.unpublished);
       Message::appendValue(brain->wBuffer, serializedPlan);
     }
     Message::finish(brain->wBuffer, headerOffset);
@@ -10859,6 +10933,8 @@ public:
           if (local->pendingDestroy || !streamIsActive(local)) break;
           // The member learns only its own group and the count.
           StatefulShardGroupsNotice notice;
+          if (frame.version == prodigyStatefulShardGroupsWithdrawnVersion)
+            notice.version = prodigyStatefulShardGroupsNoticeWithdrawnVersion;
           notice.shardGroup = frame.shardGroup;
           notice.groups = frame.groups;
           String member;
@@ -11149,6 +11225,14 @@ public:
                 continue;
               }
             }
+            if (containerRestartInFlight(restoredPlan.uuid))
+            {
+              // The cold restart an earlier upload began still owns this UUID
+              // and reports its own outcome. A second one would book more
+              // cores, fail on the first one's cgroup and, cleaning up after
+              // itself, kill the process the first had just started.
+              continue;
+            }
             if (auto quarantined = quarantinedContainerNetworks.find(restoredPlan.uuid);
                 quarantined != quarantinedContainerNetworks.end())
             {
@@ -11203,7 +11287,7 @@ public:
               const uint128_t heldUUID = container->plan.uuid;
               holdUnpinnedStateUploadMember(heldUUID, path, pinError);
               // Its process could not be pinned, so it may be live.
-              keepHeldMemberWhiteholes(container->plan);
+              keepHeldMemberWhiteholes(container->plan, path);
               if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
               delete container;
               String report;
@@ -11232,7 +11316,8 @@ public:
               // both roots and any process stay untouched. The Brain learns
               // why; the next authoritative upload re-evaluates it.
               const uint128_t heldUUID = container->plan.uuid;
-              if (processPresent) keepHeldMemberWhiteholes(container->plan);
+              if (processPresent && (!container->plan.whiteholes.empty() || heldWhiteholeMembers.contains(heldUUID)))
+                keepHeldMemberWhiteholes(container->plan, path, observedPID.release());
               if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
               delete container;
               String report;
@@ -11518,7 +11603,9 @@ public:
             // in-place root of any other UUID is an orphan.
             ContainerManager::sweepOrphanContainerInPlaceStaging();
             stateUploadPlansAdmitted = true;
-            releaseUnheldMemberWhiteholes();
+            releaseHeldMemberWhiteholes([&](const HeldWhiteholeMember& held) {
+              return held.upload != heldWhiteholeUpload;
+            });
             stateUploadRestoreReplyPending = true;
             if (!stateUploadRestoresPending() && !stateUploadReplyHeldByCandidates() &&
                 stateUploadRestoreReplyPending)
@@ -11994,7 +12081,12 @@ public:
           ProdigySingleHolderNotice notice = {};
           if (prodigyDecodeSingleHolderNotice(body.data(), body.size(), notice) == false) break;
           auto live = containers.find(containerUUID);
-          if (live == containers.end() || live->second == nullptr || live->second->pendingDestroy) break;
+          if (live == containers.end())
+          {
+            keepSingleHolderNoticeForLaunch(containerUUID, notice);
+            break;
+          }
+          if (live->second == nullptr || live->second->pendingDestroy) break;
           recordSingleHolderNotice(containerUUID, notice);
           Container *container = live->second;
           if (streamIsActive(container) && sendSingleHolderNotice(container, notice)) Ring::queueSend(container);
@@ -13468,6 +13560,13 @@ public:
       return;
     }
 
+    if (packet == &heldWhiteholeTick)
+    {
+      heldWhiteholeTickQueued = false;
+      if (result != -ECANCELED) checkHeldWhiteholeExits();
+      return;
+    }
+
     if (packet == &inventoryRetryTick)
     {
       inventoryRetryTickQueued = false;
@@ -13749,15 +13848,19 @@ public:
     const void *brainStream = nullptr;
     uint64_t brainGeneration = 0;
     std::deque<DeferredContainerFrame> frames;
+    // A cold restart's plan, reported to Brain until its container is
+    // published or its UUID is retired.
+    std::optional<ContainerPlan> unpublished;
   };
   bytell_hash_map<uint128_t, DeferredRestartFrames> framesBehindRestart;
 
-  void deferFramesBehindRestart(uint128_t containerUUID) override
+  void deferFramesBehindRestart(uint128_t containerUUID, const ContainerPlan *unpublished = nullptr) override
   {
     if (framesBehindRestart.find(containerUUID) != framesBehindRestart.end()) return;
     DeferredRestartFrames& entry = framesBehindRestart[containerUUID];
     entry.brainStream = brain;
     entry.brainGeneration = brain ? brain->ioGeneration : 0;
+    if (unpublished != nullptr) entry.unpublished = *unpublished;
   }
 
   bool containerRestartInFlight(uint128_t containerUUID) const override
@@ -13794,6 +13897,15 @@ public:
     if (cursor > terminal) return false;
     auto deferred = framesBehindRestart.find(containerUUID);
     if (deferred == framesBehindRestart.end()) return false;
+    const uint64_t generation = brain ? brain->ioGeneration : 0;
+    if (deferred->second.brainStream != brain || deferred->second.brainGeneration != generation)
+    {
+      // Brain reconnected during this restart. The old stream's frames are
+      // void; the new one's must survive the replay.
+      deferred->second.frames.clear();
+      deferred->second.brainStream = brain;
+      deferred->second.brainGeneration = generation;
+    }
     DeferredContainerFrame frame;
     frame.blocks.resize((size_t(message->size) + sizeof(DeferredFrameBlock) - 1) / sizeof(DeferredFrameBlock));
     memcpy(frame.blocks.data(), message, message->size);

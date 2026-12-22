@@ -45,6 +45,12 @@ public:
     std::fprintf(stderr, "%s: %s\n", condition ? "PASS" : "FAIL", name);
     failed += condition ? 0 : 1;
   }
+
+  bool require(bool condition, const char *name)
+  {
+    expect(condition, name);
+    return condition;
+  }
 };
 
 class SwitchboardRingTestAccess {
@@ -52,6 +58,24 @@ public:
   static bool warmPrimary(Switchboard& board, uint32_t programID, String& object)
   {
     return board.handoffRetainedPrimaryBalancer(XDP_FLAGS_SKB_MODE, programID, object);
+  }
+
+  // What a new Neuron does with a balancer it finds attached.
+  static bool startPrimary(Switchboard& board, const local_container_subnet6& subnet, uint32_t programID, String& object)
+  {
+    board.subnet = subnet;
+    return board.adoptAttachedPrimaryBalancer(XDP_FLAGS_SKB_MODE, programID, object);
+  }
+
+  // This unit runs no Ring, so ask for no routing timer.
+  static void withoutTimers(Switchboard& board)
+  {
+    board.ringPreparationQuiescing = true;
+  }
+
+  static BPFProgram *primary(Switchboard& board)
+  {
+    return board.bpf_router;
   }
 
   static bool primaryUsesMaps(Switchboard& board, BPFProgram& prior)
@@ -105,20 +129,24 @@ static bool createPrivateVeth(VethPair& pair, const char *hostName = "hosttcx0",
   return true;
 }
 
-static bool attachHostRouters(NetDevice& device, String& ingressObjectPath, String& egressObjectPath)
+static bool attachHostIngress(NetDevice& device, String& ingressObjectPath)
 {
-  BPFProgram *egress = device.attachBPF(BPF_TCX_EGRESS, egressObjectPath, "host_egress"_ctv,
-                                        [](struct bpf_object *object, Vector<int>&) {
-                                          switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
-                                        });
-  if (egress == nullptr || switchboardPinWormholeFlowMaps(egress, device.ifidx) == false) return false;
-
   BPFProgram *ingress = device.attachBPF(BPF_TCX_INGRESS, ingressObjectPath, "host_ingress"_ctv,
                                          [&device](struct bpf_object *object, Vector<int>& innerMapFDs) {
                                            switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
                                            (void)switchboardReusePinnedWormholeFlowMaps(object, device.ifidx, innerMapFDs);
                                          });
   return ingress != nullptr && switchboardProgramUsesPinnedWormholeFlowMaps(ingress, device.ifidx);
+}
+
+static bool attachHostRouters(NetDevice& device, String& ingressObjectPath, String& egressObjectPath)
+{
+  BPFProgram *egress = device.attachBPF(BPF_TCX_EGRESS, egressObjectPath, "host_egress"_ctv,
+                                        [](struct bpf_object *object, Vector<int>&) {
+                                          switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+                                        });
+  return egress != nullptr && switchboardPinWormholeFlowMaps(egress, device.ifidx) &&
+         attachHostIngress(device, ingressObjectPath);
 }
 
 // AF_PACKET verifies delivery on the attached veth, and the map counter
@@ -258,21 +286,28 @@ static bool testPrimaryBalancerWarmReuse(TestSuite& suite, const char *balancerP
   BPFProgram hostReplyOwner = {};
   if (!hostReplyOwner.load(host, "host_egress"_ctv, [](bpf_object *object, Vector<int>&) {
         switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
-      }) || !switchboardPinWhiteholeReplyFlowMap(&hostReplyOwner, primary.ifidx)) return false;
+      }) || !switchboardPinWhiteholeReplyFlowMap(&hostReplyOwner, primary.ifidx) ||
+      !switchboardPinHostAffinity(&hostReplyOwner, primary.ifidx)) return false;
 
-  const auto loadBalancer = [&](BPFProgram& program, bool reusePinnedReply, uint32_t& id) {
+  const auto loadBalancer = [&](BPFProgram& program, bool reusePinnedReply, bool reusePinnedAffinity, uint32_t& id) {
     bool reused = !reusePinnedReply;
+    bool shared = !reusePinnedAffinity;
     uint64_t tag = 0;
     return program.load(balancer, "bal_ingress"_ctv, [&](bpf_object *object, Vector<int>& retainedFDs) {
       switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
       if (reusePinnedReply)
         reused = switchboardReusePinnedWhiteholeReplyFlowMap(object, primary.ifidx, retainedFDs);
-    }) && reused && Switchboard::primaryBalancerProgramIdentity(program.prog_fd, id, tag);
+      if (reusePinnedAffinity)
+        shared = switchboardReusePinnedHostAffinity(object, primary.ifidx, retainedFDs);
+    }) && reused && shared && Switchboard::primaryBalancerProgramIdentity(program.prog_fd, id, tag);
   };
-  uint32_t wrongMapProgramID = 0, expectedProgramID = 0;
+  uint32_t wrongMapProgramID = 0, wrongAffinityProgramID = 0, expectedProgramID = 0;
   BPFProgram wrongMapProgram = {};
+  BPFProgram wrongAffinityProgram = {};
   BPFProgram predecessor = {};
-  if (!loadBalancer(wrongMapProgram, false, wrongMapProgramID) || !loadBalancer(predecessor, true, expectedProgramID))
+  if (!loadBalancer(wrongMapProgram, false, true, wrongMapProgramID) ||
+      !loadBalancer(wrongAffinityProgram, true, false, wrongAffinityProgramID) ||
+      !loadBalancer(predecessor, true, true, expectedProgramID))
     return false;
   if (bpf_xdp_attach(primary.ifidx, wrongMapProgram.prog_fd, XDP_FLAGS_SKB_MODE, nullptr) != 0) return false;
   Switchboard rejected(primary);
@@ -284,6 +319,12 @@ static bool testPrimaryBalancerWarmReuse(TestSuite& suite, const char *balancerP
   bpf_xdp_attach_opts replace = {};
   replace.sz = sizeof(replace);
   replace.old_prog_fd = wrongMapProgram.prog_fd;
+  if (bpf_xdp_attach(primary.ifidx, wrongAffinityProgram.prog_fd, XDP_FLAGS_SKB_MODE, &replace) != 0) return false;
+  suite.expect(!SwitchboardRingTestAccess::warmPrimary(rejected, wrongAffinityProgramID, balancer) &&
+                 bpf_xdp_query_id(primary.ifidx, XDP_FLAGS_SKB_MODE, &attached) == 0 && attached == wrongAffinityProgramID,
+               "warm_primary_rejects_a_balancer_with_its_own_affinity_table");
+  if (suite.failed != 0) return false;
+  replace.old_prog_fd = wrongAffinityProgram.prog_fd;
   if (bpf_xdp_attach(primary.ifidx, predecessor.prog_fd, XDP_FLAGS_SKB_MODE, &replace) != 0) return false;
 
   Switchboard adopted(primary);
@@ -291,6 +332,115 @@ static bool testPrimaryBalancerWarmReuse(TestSuite& suite, const char *balancerP
   suite.expect(handedOff && bpf_xdp_query_id(primary.ifidx, XDP_FLAGS_SKB_MODE, &attached) == 0 &&
                  attached != expectedProgramID && SwitchboardRingTestAccess::primaryUsesMaps(adopted, predecessor),
                "warm_primary_reuses_every_live_map_with_sparse_development_and_shared_reply_abi");
+
+  // A clean stop detaches both TCX programs and leaves the balancer. The ones
+  // loaded at the next start must agree with it through the pin alone.
+  hostReplyOwner.close();
+  BPFProgram restartedHost = {};
+  suite.expect(restartedHost.load(host, "host_egress"_ctv, [&](bpf_object *object, Vector<int>& retainedFDs) {
+                 switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+                 (void)switchboardReusePinnedHostAffinity(object, primary.ifidx, retainedFDs);
+               }) && switchboardPinHostAffinity(&restartedHost, primary.ifidx) &&
+                 switchboardProgramUsesPinnedHostAffinity(&restartedHost, primary.ifidx) &&
+                 switchboardProgramUsesPinnedHostAffinity(&predecessor, primary.ifidx),
+               "restarted_host_tcx_agrees_with_the_surviving_balancer");
+  return suite.failed == 0;
+}
+
+// A release installed without a journalled handoff finds the previous release's
+// balancer still attached. Its program and maps differ, so it cannot be adopted
+// as it is, and refusing it would refuse every wormhole until a reboot.
+static bool testOtherReleaseBalancerReplacement(TestSuite& suite, const char *balancerPath, const char *hostPath)
+{
+  std::error_code error;
+  const auto fixtures = std::filesystem::read_symlink("/proc/self/exe", error).parent_path() / "test-fixtures";
+  String before, after, balancer, host;
+  before.assign((fixtures / "host_affinity_fixture.before.ebpf.o").c_str());
+  after.assign((fixtures / "host_affinity_fixture.after.ebpf.o").c_str());
+  balancer.assign(balancerPath);
+  host.assign(hostPath);
+  local_container_subnet6 subnet = {}, otherSubnet = {};
+  subnet.dpfx = 0x01;
+  subnet.mpfx[2] = 0x1d;
+  otherSubnet = subnet;
+  otherSubnet.mpfx[2] = 0x1e;
+
+  const auto mapID = [](BPFProgram& program, const char *name) {
+    uint32_t id = 0;
+    program.openMap(String(name), [&](int fd) { id = switchboardKernelMapID(fd); });
+    return id;
+  };
+  const auto attachedID = [](EthDevice& device) {
+    __u32 id = 0;
+    return bpf_xdp_query_id(device.ifidx, XDP_FLAGS_SKB_MODE, &id) == 0 ? id : 0;
+  };
+  const auto attachOlder = [&](EthDevice& device, BPFProgram& older, uint32_t& id) {
+    uint64_t tag = 0;
+    if (!older.load(before, "bal_ingress"_ctv) || !Switchboard::primaryBalancerProgramIdentity(older.prog_fd, id, tag)) return false;
+    older.setArrayElement("lc_subnet"_ctv, 0, subnet);
+    return bpf_xdp_attach(device.ifidx, older.prog_fd, XDP_FLAGS_SKB_MODE, nullptr) == 0;
+  };
+
+  {
+    VethPair pair = {};
+    EthDevice device;
+    BPFProgram older = {}, hostTCX = {};
+    uint32_t olderID = 0;
+    if (!createPrivateVeth(pair, "oldbal0", "oldbal1")) return false;
+    device.setDevice(pair.host.name);
+    if (!suite.require(hostTCX.load(after, "host_egress"_ctv) && switchboardPinHostAffinity(&hostTCX, device.ifidx) &&
+                           attachOlder(device, older, olderID), "other_release_balancer_is_attached")) return false;
+    Switchboard started(device);
+    suite.expect(!SwitchboardRingTestAccess::warmPrimary(started, olderID, after) && attachedID(device) == olderID,
+                 "other_release_balancer_cannot_be_adopted_as_it_is");
+    const bool replaced = SwitchboardRingTestAccess::startPrimary(started, subnet, olderID, after);
+    BPFProgram *current = SwitchboardRingTestAccess::primary(started);
+    suite.expect(replaced && current && attachedID(device) != 0 && attachedID(device) != olderID,
+                 "other_release_balancer_is_replaced_by_the_installed_one");
+    suite.expect(replaced && current && mapID(*current, "lc_subnet") != 0 &&
+                     mapID(*current, "lc_subnet") == mapID(older, "lc_subnet"),
+                 "other_release_balancer_replacement_keeps_live_maps");
+    suite.expect(replaced && switchboardProgramUsesPinnedHostAffinity(current, device.ifidx),
+                 "other_release_balancer_replacement_joins_the_pinned_affinity_table");
+  }
+  {
+    VethPair pair = {};
+    EthDevice device;
+    BPFProgram older = {}, hostTCX = {};
+    uint32_t olderID = 0;
+    if (!createPrivateVeth(pair, "oldbal2", "oldbal3")) return false;
+    device.setDevice(pair.host.name);
+    if (!suite.require(hostTCX.load(host, "host_egress"_ctv, [](bpf_object *object, Vector<int>&) {
+                         switchboardConfigureDevelopmentWhiteholeMapAllocation(object);
+                       }) && switchboardPinHostAffinity(&hostTCX, device.ifidx) &&
+                           switchboardPinWhiteholeReplyFlowMap(&hostTCX, device.ifidx) && attachOlder(device, older, olderID),
+                       "other_membership_balancer_is_attached")) return false;
+    Switchboard started(device);
+    const bool replaced = SwitchboardRingTestAccess::startPrimary(started, otherSubnet, olderID, balancer);
+    BPFProgram *current = SwitchboardRingTestAccess::primary(started);
+    suite.expect(replaced && current && attachedID(device) != 0 && attachedID(device) != olderID &&
+                     mapID(*current, "lc_subnet") != 0 && mapID(*current, "lc_subnet") != mapID(older, "lc_subnet"),
+                 "other_membership_balancer_is_replaced_without_its_rows");
+    suite.expect(replaced && switchboardProgramUsesPinnedHostAffinity(current, device.ifidx) &&
+                     switchboardProgramUsesPinnedWhiteholeReplyFlowMap(current, device.ifidx),
+                 "cold_replacement_uses_the_pinned_shared_tables");
+  }
+  {
+    VethPair pair = {};
+    EthDevice device;
+    if (!createPrivateVeth(pair, "oldbal4", "oldbal5")) return false;
+    device.setDevice(pair.host.name);
+    const bpf_insn pass[] = {{.code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = XDP_PASS},
+                             {.code = BPF_JMP | BPF_EXIT}};
+    const int foreign = bpf_prog_load(BPF_PROG_TYPE_XDP, "foreign_xdp", "GPL", pass, std::size(pass), nullptr);
+    const bool attached = foreign >= 0 && bpf_xdp_attach(device.ifidx, foreign, XDP_FLAGS_SKB_MODE, nullptr) == 0;
+    const uint32_t foreignID = attachedID(device);
+    Switchboard started(device);
+    suite.expect(attached && foreignID != 0 && !SwitchboardRingTestAccess::startPrimary(started, subnet, foreignID, balancer) &&
+                     attachedID(device) == foreignID && SwitchboardRingTestAccess::primary(started) == nullptr,
+                 "foreign_xdp_program_is_never_replaced");
+    if (foreign >= 0) ::close(foreign);
+  }
   return suite.failed == 0;
 }
 
@@ -641,6 +791,127 @@ static bool sameRetentionPair(const SwitchboardHostTCXRetentionPair& left,
          switchboardHostTCXIdentityEquals(left.egress, right.egress);
 }
 
+// The additional ingress link is pinned before the primary TCX pair is retained
+// and removed after that pair is released. A process killed in between leaves
+// the link on its own host ingress, and the next process loads another one.
+static bool testAdditionalIngressSurvivesKilledOwner(TestSuite& suite, const char *ingressPath, bool pairRetained, uint8_t slot)
+{
+  char primaryName[16], primaryPeer[16], tunnelName[16], tunnelPeer[16], label[160];
+  std::snprintf(primaryName, sizeof(primaryName), "killpri%u", slot);
+  std::snprintf(primaryPeer, sizeof(primaryPeer), "killprp%u", slot);
+  std::snprintf(tunnelName, sizeof(tunnelName), "killtun%u", slot);
+  std::snprintf(tunnelPeer, sizeof(tunnelPeer), "killtup%u", slot);
+  const auto expect = [&](bool condition, const char *name) {
+    std::snprintf(label, sizeof(label), "additional_ingress_%s_%s", pairRetained ? "after_crash" : "after_unretained_kill", name);
+    return suite.require(condition, label);
+  };
+  VethPair primaryPair = {}, tunnelPair = {};
+  if (!expect(createPrivateVeth(primaryPair, primaryName, primaryPeer) && createPrivateVeth(tunnelPair, tunnelName, tunnelPeer),
+              "creates_links")) return false;
+  String ingressObject, egressObject;
+  ingressObject.assign(ingressPath);
+  egressObject.assign((std::filesystem::path(ingressPath).parent_path() / "host.egress.router.ebpf.o").c_str());
+  local_container_subnet6 subnet = {};
+  subnet.dpfx = 0x01;
+  subnet.mpfx[2] = 0x1d;
+  const auto configure = [&](Switchboard& board, EthDevice& tunnel, BPFProgram *ingress, const local_container_subnet6& local, String& failure) {
+    SwitchboardRingTestAccess::withoutTimers(board);
+    board.setLocalContainerSubnet(local);
+    const bool configured = board.configureAdditionalIngress(tunnel, ingress, &failure);
+    if (!configured) std::fprintf(stderr, "additional ingress: %s errno=%d\n", failure.c_str(), errno);
+    return configured;
+  };
+
+  int pipeFDs[2] = {-1, -1};
+  if (!expect(::pipe2(pipeFDs, O_CLOEXEC) == 0, "opens_receipt_pipe")) return false;
+  const pid_t parent = ::getpid();
+  const pid_t child = ::fork();
+  if (child == 0)
+  {
+    if (::prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || ::getppid() != parent) _exit(EXIT_FAILURE);
+    EthDevice primary, tunnel;
+    primary.setDevice(primaryPair.host.name);
+    tunnel.setDevice(tunnelPair.host.name);
+    SwitchboardHostTCXRetentionPair retained = {};
+    BPFProgram::TCXIdentity ingress = {};
+    String failure;
+    uint8_t ready = 0;
+    Switchboard board(primary);
+    if (attachHostRouters(primary, ingressObject, egressObject) &&
+        BPFProgram::openTCXIdentity(primary.ifidx, BPF_TCX_INGRESS, 0, ingress))
+    {
+      BPFProgram borrowed = {};
+      borrowed.loadPreattached(BPF_TCX_INGRESS, primary.ifidx, ingress.programID, ingressObject);
+      ready = configure(board, tunnel, &borrowed, subnet, failure) &&
+          (!pairRetained || switchboardHostTCXRetainCurrentPair(primary, "/sys/fs/bpf"_ctv, retained));
+    }
+    (void)!::write(pipeFDs[1], &ready, 1);
+    for (;;) ::pause();
+  }
+  ::close(pipeFDs[1]);
+  uint8_t ready = 0;
+  pollfd poller = {.fd = pipeFDs[0], .events = POLLIN, .revents = 0};
+  const bool configured = child > 0 && ::poll(&poller, 1, 20'000) == 1 && ::read(pipeFDs[0], &ready, 1) == 1 && ready == 1;
+  ::close(pipeFDs[0]);
+  int status = 0;
+  const bool killed = child > 0 && prodigyTestKill(child, SIGKILL) == 0 && waitForCrashRetentionChild(child, status) &&
+      WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL;
+  if (!expect(configured && killed, "owner_configures_and_is_killed")) return false;
+
+  EthDevice primary, tunnel;
+  primary.setDevice(primaryPair.host.name);
+  tunnel.setDevice(tunnelPair.host.name);
+  BPFProgram::TCXIdentity before = {}, after = {}, host = {};
+  if (!expect(BPFProgram::openTCXIdentity(tunnel.ifidx, BPF_TCX_INGRESS, 0, before) &&
+                  BPFProgram::openTCXIdentity(primary.ifidx, BPF_TCX_INGRESS, 0, host) == pairRetained,
+              "link_outlives_its_owner")) return false;
+  if (!pairRetained &&
+      !expect(attachHostIngress(primary, ingressObject) &&
+                  BPFProgram::openTCXIdentity(primary.ifidx, BPF_TCX_INGRESS, 0, host), "next_process_loads_host_ingress")) return false;
+  BPFProgram ingress = {};
+  if (!expect(ingress.loadPreattached(BPF_TCX_INGRESS, primary.ifidx, host.programID, ingressObject) &&
+                  (host.programID == before.programID) == pairRetained, "next_process_owns_expected_program")) return false;
+  // An unretained kill can also precede a rejoin under another local subnet.
+  if (!pairRetained) subnet.mpfx[2] = 0x1e;
+  String failure;
+  Switchboard next(primary);
+  const bool resumed = configure(next, tunnel, &ingress, subnet, failure);
+  expect(resumed, "next_process_configures_the_tunnel");
+  expect(BPFProgram::openTCXIdentity(tunnel.ifidx, BPF_TCX_INGRESS, 0, after) && after.linkID == before.linkID &&
+             after.programID == host.programID, "same_link_runs_the_current_host_ingress");
+  __u32 tunnelXDP = 0, primaryXDP = 0;
+  uint64_t tag = 0;
+  expect(bpf_xdp_query_id(tunnel.ifidx, XDP_FLAGS_SKB_MODE, &tunnelXDP) == 0 && next.boundaryRouterProgram() != nullptr &&
+             Switchboard::primaryBalancerProgramIdentity(next.boundaryRouterProgram()->prog_fd, primaryXDP, tag) &&
+             tunnelXDP == primaryXDP, "tunnel_runs_the_current_balancer");
+  if (resumed) next.detachAdditionalIngress();
+  BPFProgram::closeTCXIdentity(before);
+  BPFProgram::closeTCXIdentity(after);
+
+  // A program that is not a host ingress is not ours, even under our pin.
+  const bpf_insn pass[] = {{.code = BPF_ALU64 | BPF_MOV | BPF_K, .dst_reg = BPF_REG_0, .imm = TCX_NEXT}, {.code = BPF_JMP | BPF_EXIT}};
+  const String pin = Switchboard::additionalIngressLinkPin(tunnel.ifidx);
+  (void)::unlink(String(pin).c_str());
+  LIBBPF_OPTS(bpf_prog_load_opts, options, .expected_attach_type = BPF_TCX_INGRESS);
+  const int foreign = bpf_prog_load(BPF_PROG_TYPE_SCHED_CLS, "foreign_tcx", "GPL", pass, std::size(pass), &options);
+  const int link = foreign >= 0 ? bpf_link_create(foreign, tunnel.ifidx, BPF_TCX_INGRESS, nullptr) : -1;
+  if (resumed)
+  {
+    const bool pinned = link >= 0 && bpf_obj_pin(link, String(pin).c_str()) == 0 &&
+        BPFProgram::openTCXIdentity(tunnel.ifidx, BPF_TCX_INGRESS, 0, before);
+    expect(pinned && !configure(next, tunnel, &ingress, subnet, failure) &&
+               BPFProgram::openTCXIdentity(tunnel.ifidx, BPF_TCX_INGRESS, 0, after) && after.linkID == before.linkID &&
+               after.programID == before.programID, "foreign_program_is_never_replaced");
+  }
+  if (link >= 0) ::close(link);
+  if (foreign >= 0) ::close(foreign);
+  (void)::unlink(String(pin).c_str());
+  BPFProgram::closeTCXIdentity(before);
+  BPFProgram::closeTCXIdentity(after);
+  BPFProgram::closeTCXIdentity(host);
+  return true;
+}
+
 static bool testCrashRetainsAndNewNeuronAdopts(TestSuite& suite,
                                                String& ingressObjectPath,
                                                String& egressObjectPath)
@@ -885,7 +1156,8 @@ int main(int argc, char **argv)
         handoff.targetObjectPath.c_str(), true, argv[4]) ? 0 : 1;
   }
   if (handoffOnly) return testLiveTCXReplace(suite) ? 0 : 1;
-  if (primaryWarm) return testPrimaryBalancerWarmReuse(suite, argv[2], argv[3]) ? 0 : 1;
+  if (primaryWarm) return testPrimaryBalancerWarmReuse(suite, argv[2], argv[3]) &&
+      testOtherReleaseBalancerReplacement(suite, argv[2], argv[3]) ? 0 : 1;
   if (primaryTransaction) return testDurablePrimaryBalancerHandoff(suite, argv[2], argv[3], commit) ? 0 : 1;
   VethPair pair = {};
   suite.expect(createPrivateVeth(pair), "host_tcx_retention_creates_private_veth");
@@ -1112,6 +1384,8 @@ int main(int argc, char **argv)
 
   (void)testCrashRetainsAndNewNeuronAdopts(suite, ingressObjectPath, egressObjectPath);
   (void)testContainerLinkIngressSurvivesProcessReplacement(suite, argv[1]);
+  (void)testAdditionalIngressSurvivesKilledOwner(suite, argv[1], true, 0);
+  (void)testAdditionalIngressSurvivesKilledOwner(suite, argv[1], false, 1);
 
   return suite.failed == 0 ? 0 : 1;
 }

@@ -51,14 +51,14 @@ For a single forked child that works in the background, such as writing a copy o
 `stateful.writerMode` decides who other applications are paired with. There is no other plan key for it.
 
 - **`allMasters`.** Every member is paired with every subscriber.
-- **`localSingleWriter`** (the default when `writerMode` is omitted). Every member declares its shard group's `clients` role and gets its port at launch. Prodigy chooses one holder per shard group at random among healthy members:
+- **`localSingleWriter`** (the default when `writerMode` is omitted). Every member declares its shard group's `clients` role and gets its port at launch. Prodigy chooses one holder per shard group at random among healthy members, taking one that is runtime-ready and not held by recovery when there is one:
   - Only the holder is paired with subscribers of other applications.
   - Pairings with members of the same application (`siblings`, `seeding`, and any other subscriber of the same application) still reach every member.
 - **Moves.** When the holder dies, fails health, is retired, replaced or drained, is updated in place, or loses its machine's control stream for about 5 s, Prodigy moves the role:
   1. It revokes every pairing between the old holder and other applications.
   2. It bumps the group's generation and persists it with the master authority.
   3. It pairs the new holder.
-- **What members see.** Each member receives a `singleHolder` notice for its group's `clients` role with its own status and the generation (see the [SDK wire](../../sdk/WIRE.md)).
+- **What members see.** Each member receives a `singleHolder` notice for its group's `clients` role with its own status and the generation (see the [SDK wire](../../sdk/WIRE.md)). A new member of a group that already has a generation receives it with its launch, before it reports readiness or health, so it can use the notice to repair its store.
 - **Versions.** A successor must keep `allMasters` (or not) like every live version of its application.
 
 `canariesMustLiveForMinutes` must be positive when `canaryCount` is positive. With no canaries it has no effect: omit it, state `0` (the default), or state any positive value.

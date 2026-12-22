@@ -10675,6 +10675,7 @@ private:
       if (providerCreated)
       {
         provider->configureRuntimeEnvironment(jobEnvironment);
+        provider->configureClusterIdentity(cluster.clusterUUID);
         if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
               inferClusterMachineSchemaCpuCapabilities(*provider, coro, cluster, capabilities, failure);
             }))
@@ -10728,38 +10729,22 @@ private:
       {
         return false;
       }
-      if (environment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        if (mothershipRunProviderHostJob(
-                hostRuntime,
-                environment,
-                MultiCurlClient::Clock::now() + std::chrono::seconds(30),
-                "schema cpu capability inference",
-                failure,
-                [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-                  if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                        inferClusterMachineSchemaCpuCapabilities(provider, coro, cluster, capabilities, jobFailure);
-                      }))
-                  {
-                    co_await coro->suspendAtIndex(suspendIndex);
-                  }
-                  completed = jobFailure.empty();
-                }) == false)
-        {
-          return false;
-        }
-        publishClusterMachineSchemaCpuCapabilities(cluster, capabilities);
-        return true;
-      }
-      std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(environment, {});
-      if (provider == nullptr)
-      {
-        failure.assign("cluster provider does not support schema cpu capability inference"_ctv);
-        return false;
-      }
-      provider->configureRuntimeEnvironment(environment);
-      inferClusterMachineSchemaCpuCapabilities(*provider, nullptr, cluster, capabilities, failure);
-      if (failure.size() > 0)
+      if (mothershipRunProviderHostJob(
+              hostRuntime,
+              environment,
+              MultiCurlClient::Clock::now() + std::chrono::seconds(30),
+              "schema cpu capability inference",
+              failure,
+              [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+                provider.configureClusterIdentity(cluster.clusterUUID);
+                if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                      inferClusterMachineSchemaCpuCapabilities(provider, coro, cluster, capabilities, jobFailure);
+                    }))
+                {
+                  co_await coro->suspendAtIndex(suspendIndex);
+                }
+                completed = jobFailure.empty();
+              }) == false)
       {
         return false;
       }
@@ -10789,33 +10774,22 @@ private:
     {
       return false;
     }
-    if (environment.kind == ProdigyEnvironmentKind::vultr)
-    {
-      return mothershipRunProviderHostJob(
-          hostRuntime,
-          environment,
-          MultiCurlClient::Clock::now() + std::chrono::seconds(30),
-          "create preflight",
-          failure,
-          [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                  preflightClusterProviderCreate(provider, coro, preflight, jobFailure);
-                }))
-            {
-              co_await coro->suspendAtIndex(suspendIndex);
-            }
-            completed = jobFailure.empty();
-          });
-    }
-    std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(environment, {});
-    if (provider == nullptr)
-    {
-      failure.assign("cluster provider does not support create preflight"_ctv);
-      return false;
-    }
-    provider->configureRuntimeEnvironment(environment);
-    preflightClusterProviderCreate(*provider, nullptr, preflight, failure);
-    return failure.size() == 0;
+    return mothershipRunProviderHostJob(
+        hostRuntime,
+        environment,
+        MultiCurlClient::Clock::now() + std::chrono::seconds(30),
+        "create preflight",
+        failure,
+        [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+          provider.configureClusterIdentity(cluster.clusterUUID);
+          if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                preflightClusterProviderCreate(provider, coro, preflight, jobFailure);
+              }))
+          {
+            co_await coro->suspendAtIndex(suspendIndex);
+          }
+          completed = jobFailure.empty();
+        });
   }
 
   bool validateClusterCreate(MothershipProdigyCluster& cluster,
@@ -10842,7 +10816,8 @@ private:
     return preflightClusterProviderCreate(cluster, credential, failure);
   }
 
-  bool destroyCloudClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& createdMachines, bool sweepClusterTag, uint32_t& destroyedCloudMachines, String& failure)
+  bool destroyCloudClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& createdMachines,
+                                   bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyedCloudMachines, String& failure)
   {
     failure.clear();
     destroyedCloudMachines = 0;
@@ -10875,22 +10850,19 @@ private:
     // missing tag can hide an otherwise live machine. The exact durable
     // roster goes through the provider's verified-deletion owner first.
     const bool destroyed = mothershipRunProviderMachineDestroyJob(
-        hostRuntime, credential, runtimeEnvironment, cloudIDs, failure,
+        hostRuntime, credential, runtimeEnvironment, cluster.clusterUUID, cloudIDs, failure,
         MultiCurlClient::Clock::now() + std::chrono::minutes(10));
     if (!destroyed) return false;
     destroyedCloudMachines = uint32_t(createdMachines.size());
 
-    // Then, when the caller asks, sweep every machine the provider still
-    // tags with this cluster's UUID: a machine Brain bought after the roster
-    // Mothership holds was read.  The caller asks only when no adopted
-    // machine can still carry the tag: a shared cluster tag must never
-    // authorize deleting an operator's machine.
+    // Sweep late purchases only when authorized. Keep released machines
+    // out of the sweep even if inventory still reports the old tag.
     if (sweepClusterTag == false)
     {
       return true;
     }
     uint32_t sweptCloudMachines = 0;
-    if (sweepProviderClusterMachines(cluster.clusterUUID, credential, runtimeEnvironment, sweptCloudMachines, failure) == false)
+    if (sweepProviderClusterMachines(cluster.clusterUUID, credential, runtimeEnvironment, skipCloudIDs, sweptCloudMachines, failure) == false)
     {
       return false;
     }
@@ -10898,10 +10870,8 @@ private:
     return true;
   }
 
-  // Destroys every provider machine tagged with clusterUUID, for every
-  // provider.
   bool sweepProviderClusterMachines(uint128_t clusterUUIDValue, const MothershipProviderCredential& credential,
-                                    const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment,
+                                    const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, const Vector<String>& skipCloudIDs,
                                     uint32_t& destroyed, String& failure)
   {
     destroyed = 0;
@@ -10915,7 +10885,7 @@ private:
     clusterUUID.assignItoh(clusterUUIDValue);
     return mothershipRunProviderClusterSweepJob(
         hostRuntime, credential, runtimeEnvironment, clusterUUID, destroyed, failure,
-        MultiCurlClient::Clock::now() + std::chrono::minutes(10));
+        MultiCurlClient::Clock::now() + std::chrono::minutes(10), skipCloudIDs);
   }
 
   bool clearReleasedAdoptedVultrMachineTags(const MothershipProdigyCluster& cluster, const MothershipProdigyClusterMachine& machine, String& failure)
@@ -10951,6 +10921,7 @@ private:
         hostRuntime, runtimeEnvironment, MultiCurlClient::Clock::now() + std::chrono::minutes(2),
         "exact adopted provider membership tag cleanup", failure,
         [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+          provider.configureClusterIdentity(cluster.clusterUUID);
           completed = false;
           if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
                 provider.clearProdigyMachineTags(coro, clusterUUID, cloudID, jobFailure);
@@ -11285,10 +11256,11 @@ private:
       return ok;
     }
 
-    bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, bool sweepClusterTag, uint32_t& destroyed, String *failure = nullptr) override
+    bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines,
+                                     bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr) override
     {
       String localFailure = {};
-      bool ok = mothership->destroyCloudClusterMachines(cluster, machines, sweepClusterTag, destroyed, localFailure);
+      bool ok = mothership->destroyCloudClusterMachines(cluster, machines, sweepClusterTag, skipCloudIDs, destroyed, localFailure);
       if (failure != nullptr)
       {
         *failure = localFailure;
@@ -11317,6 +11289,24 @@ private:
         *failure = localFailure;
       }
       return ok;
+    }
+
+    bool provisioning(const MothershipProdigyCluster& cluster, uint8_t action, FreezeProvisioning& report, String& failure) override
+    {
+      return mothership->requestProvisioning(cluster, action, report, failure);
+    }
+
+    bool commitFrozenRemoval(const MothershipProdigyCluster& cluster, const Vector<String>& ids, bool& uncertain, String *failure) override
+    {
+      auto registry = mothership->openClusterRegistry();
+      if (registry.commitFrozenRemoval(cluster, ids, failure)) return true;
+      // A forwarded write can succeed and lose its acknowledgement. Only
+      // thaw after positively reading the unchanged registration.
+      MothershipProdigyCluster current = {};
+      String readFailure = {};
+      uncertain = !registry.getCluster(cluster.name, current, &readFailure) ||
+                  current.clusterUUID != cluster.clusterUUID || current.removalCommitted;
+      return false;
     }
 
     bool readLiveClusterTopology(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String *failure = nullptr) override
@@ -12046,8 +12036,21 @@ private:
     return true;
   }
 
-  // Answers the topology the cluster's Brain holds now.  Changes nothing:
-  // removal never lowers machine schema budgets.
+  // The removal identity survives a lost response or a Mothership restart.
+  bool requestProvisioning(const MothershipProdigyCluster& cluster, uint8_t action, FreezeProvisioning& report, String& failure)
+  {
+    FreezeProvisioning request = {};
+    request.clusterUUID = cluster.clusterUUID;
+    // The cluster mutation lock permits only one removal at a time.
+    request.removalID = cluster.clusterUUID;
+    request.action = action;
+    if (!socket.configureCluster(cluster, &failure) ||
+        !requestTopicRoundTrip(MothershipTopic::freezeProvisioning, request, report, failure)) return false;
+    if (prodigyFreezeProvisioningResponseValid(request, report)) return true;
+    failure.assign("invalid provisioning response"_ctv);
+    return false;
+  }
+
   bool readLiveClusterTopology(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String& failure)
   {
     liveTopology = {};
@@ -12161,7 +12164,7 @@ private:
     }
 
     Message *responseMessage = nullptr;
-    if constexpr (std::is_same_v<Response, ListMachinePurchases>)
+    if constexpr (std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning>)
       // As with clusterReport, a valid large report can exceed the default
       // number of receive calls. The payload bound is checked separately.
       responseMessage = socket.recvExpectedTopic(topic, 1024);
@@ -12184,13 +12187,13 @@ private:
 
     uint8_t *responseArgs = responseMessage->args;
     String serializedResponse = {};
-    if constexpr (std::is_same_v<Response, ListMachinePurchases>)
+    if constexpr (std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning>)
     {
       if (!ProdigyIngressValidation::extractVariableStringView(responseArgs, responseMessage->terminal(), serializedResponse) ||
           responseArgs != responseMessage->terminal() || serializedResponse.size() > ListMachinePurchases::maximumBytes)
       {
         socket.close();
-        failure.assign("invalid machine purchase status"_ctv);
+        failure.assign("invalid provisioning report"_ctv);
         return false;
       }
     }
@@ -12471,6 +12474,20 @@ private:
       }
     }
 
+    // Reads the stored record: cluster is only this command's copy of it.
+    bool adoptedMachinesRecorded(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String& failure)
+    {
+      MothershipProdigyCluster stored = {};
+      auto registry = owner->openClusterRegistry();
+      if (registry.getCluster(cluster.name, stored, &failure) == false) return false;
+      if (stored.clusterUUID != cluster.clusterUUID)
+      {
+        failure.assign("cluster identity changed before machine tagging"_ctv);
+        return false;
+      }
+      return mothershipAdoptedMachinesRecorded(stored, machines, failure);
+    }
+
   public:
 
     bool ensureCloudMachinesTaggedLocally(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, String *failure = nullptr)
@@ -12498,6 +12515,14 @@ private:
       MothershipProviderCredential credential = {};
       MothershipProviderCredential *credentialPtr = nullptr;
       String tagFailure = {};
+      if (adoptedMachinesRecorded(cluster, machines, tagFailure) == false)
+      {
+        if (failure)
+        {
+          failure->assign(tagFailure);
+        }
+        return false;
+      }
       if (owner->validateClusterProviderCredentialReference(cluster, tagFailure, &credential) == false)
       {
         if (failure)
@@ -12539,59 +12564,31 @@ private:
         return tagged;
       }
 
-      if (tagRuntimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        const bool tagged = mothershipRunProviderHostJob(
-            owner->hostRuntime,
-            tagRuntimeEnvironment,
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10),
-            "cloud machine tagging",
-            tagFailure,
-            [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-              provider.configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage,
-                                                   cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
-              completed = true;
-              for (const ClusterMachine& machine : machines)
+      const bool tagged = mothershipRunProviderHostJob(
+          owner->hostRuntime,
+          tagRuntimeEnvironment,
+          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          "cloud machine tagging",
+          tagFailure,
+          [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+            provider.configureClusterIdentity(cluster.clusterUUID);
+            provider.configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage,
+                                                 cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
+            completed = true;
+            for (const ClusterMachine& machine : machines)
+            {
+              completed = false;
+              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                    prodigyEnsureCloudMachineTagged(coro, provider, cluster.clusterUUID, machine, completed, &jobFailure);
+                  }))
               {
-                completed = false;
-                if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                      prodigyEnsureCloudMachineTagged(coro, provider, cluster.clusterUUID, machine, completed, &jobFailure);
-                    }))
-                {
-                  co_await coro->suspendAtIndex(suspendIndex);
-                }
-                if (completed == false || jobFailure.empty() == false) co_return;
+                co_await coro->suspendAtIndex(suspendIndex);
               }
-            });
-        if (tagged == false && failure) failure->assign(tagFailure);
-        return tagged;
-      }
-
-      std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(tagRuntimeEnvironment, {});
-      if (provider == nullptr)
-      {
-        if (failure)
-        {
-          failure->assign("failed to construct runtime provider for cloud machine tagging"_ctv);
-        }
-        return false;
-      }
-
-      provider->configureRuntimeEnvironment(tagRuntimeEnvironment);
-      provider->configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage, cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
-      for (const ClusterMachine& machine : machines)
-      {
-        if (prodigyEnsureCloudMachineTaggedInline(*provider, cluster.clusterUUID, machine, &tagFailure) == false)
-        {
-          if (failure)
-          {
-            failure->assign(tagFailure);
-          }
-          return false;
-        }
-      }
-
-      return true;
+              if (completed == false || jobFailure.empty() == false) co_return;
+            }
+          });
+      if (tagged == false && failure) failure->assign(tagFailure);
+      return tagged;
     }
 
     explicit ClusterCreateHooks(Mothership *mothership,
@@ -12708,6 +12705,7 @@ private:
           if (gcp)
           {
             gcp->configureRuntimeEnvironment(jobEnvironment);
+            gcp->configureClusterIdentity(cluster.clusterUUID);
             if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
                   gcp->prepareManagedInstanceTemplates(coro, plan.specs, localFailure);
                 }))
@@ -12763,6 +12761,7 @@ private:
           }
           providerCreated = true;
           provider->configureRuntimeEnvironment(runtimeEnvironment);
+          provider->configureClusterIdentity(cluster.clusterUUID);
           AzureBrainIaaS *azure = dynamic_cast<AzureBrainIaaS *>(provider.get());
           if (azure == nullptr)
           {
@@ -12894,6 +12893,7 @@ private:
               if (gcp)
               {
                 gcp->configureRuntimeEnvironment(jobEnvironment);
+                gcp->configureClusterIdentity(cluster.clusterUUID);
                 if (uint32_t suspendIndex = coro->nextSuspendIndex();
                     coro->didSuspend([&](void) -> void {
                       mothershipProvisionCreatedSeedMachine(coro,
@@ -12949,78 +12949,43 @@ private:
         return false;
       }
 
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
+      const bool provisioned = mothershipRunProviderHostJob(
+          owner->hostRuntime,
+          runtimeEnvironment,
+          MultiCurlClient::Clock::now() +
+              std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs),
+          "seed provisioning",
+          localFailure,
+          [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+            provider.configureClusterIdentity(cluster.clusterUUID);
+            if (!recoveryExpectedSeedID.empty())
+            {
+              auto *vultr = dynamic_cast<VultrBrainIaaS *>(&provider);
+              if (!vultr) { jobFailure.assign("recovery requires Vultr seed provider"_ctv); co_return; }
+              vultr->configureRecoveryExpectedSeedID(recoveryExpectedSeedID);
+            }
+            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                  mothershipProvisionCreatedSeedMachine(coro,
+                                                        cluster,
+                                                        instruction,
+                                                        provider,
+                                                        seedMachine,
+                                                        completed,
+                                                        &progressPrinter,
+                                                        timingAttribution,
+                                                        &jobFailure,
+                                                        !recoveryExpectedSeedID.empty());
+                }))
+            {
+              co_await coro->suspendAtIndex(suspendIndex);
+            }
+          });
+      if (provisioned == false)
       {
-        const bool provisioned = mothershipRunProviderHostJob(
-            owner->hostRuntime,
-            runtimeEnvironment,
-            MultiCurlClient::Clock::now() +
-                std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs),
-            "seed provisioning",
-            localFailure,
-            [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-              if (!recoveryExpectedSeedID.empty())
-              {
-                auto *vultr = dynamic_cast<VultrBrainIaaS *>(&provider);
-                if (!vultr) { jobFailure.assign("recovery requires Vultr seed provider"_ctv); co_return; }
-                vultr->configureRecoveryExpectedSeedID(recoveryExpectedSeedID);
-              }
-              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                    mothershipProvisionCreatedSeedMachine(coro,
-                                                          cluster,
-                                                          instruction,
-                                                          provider,
-                                                          seedMachine,
-                                                          completed,
-                                                          &progressPrinter,
-                                                          timingAttribution,
-                                                          &jobFailure,
-                                                          !recoveryExpectedSeedID.empty());
-                  }))
-              {
-                co_await coro->suspendAtIndex(suspendIndex);
-              }
-            });
-        if (provisioned == false)
-        {
-          if (failure) failure->assign(localFailure);
-          return false;
-        }
-        if (failure) failure->clear();
-        return true;
-      }
-
-      std::unique_ptr<BrainIaaS> provider =
-          prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-      if (provider == nullptr)
-      {
-        if (failure)
-        {
-          failure->assign("failed to construct runtime provider for cluster seed provisioning"_ctv);
-        }
+        if (failure) failure->assign(localFailure);
         return false;
       }
-
-      provider->configureRuntimeEnvironment(runtimeEnvironment);
-      if (mothershipProvisionCreatedSeedMachineInline(cluster,
-                                                instruction,
-                                                *provider,
-                                                seedMachine,
-                                                &progressPrinter,
-                                                timingAttribution,
-                                                &localFailure) == false)
-      {
-        if (failure)
-        {
-          failure->assign(localFailure);
-        }
-        return false;
-      }
-
-      if (failure)
-      {
-        failure->clear();
-      }
+      if (failure) failure->clear();
       return true;
     }
     bool destroyCreatedClusterMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, uint32_t& destroyed, String *failure = nullptr) override
@@ -13031,7 +12996,7 @@ private:
       // tag must never authorize deleting an operator's machine.
       Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
       mothershipCollectAdoptedClusterRemoveMachines(cluster, adoptedMachines);
-      const bool ok = owner->destroyCloudClusterMachines(cluster, machines, adoptedMachines.empty(), destroyed, localFailure);
+      const bool ok = owner->destroyCloudClusterMachines(cluster, machines, adoptedMachines.empty(), {}, destroyed, localFailure);
       if (failure) *failure = localFailure;
       return ok;
     }
@@ -13081,147 +13046,15 @@ private:
         return false;
       }
 
-      String clusterUUIDTagValue = {};
-      prodigyRenderClusterUUIDTagValue(cluster.clusterUUID, clusterUUIDTagValue);
-
-      uint32_t destroyedClusterMachines = 0;
-      String destroyClusterFailure = {};
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
-      {
-        const MultiCurlClient::TimePoint cleanupDeadline =
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10);
-        const MultiCurlClient::TimePoint bulkDeadline =
-            cleanupDeadline - std::chrono::minutes(3);
-        (void)mothershipRunGcpClusterDestroyJob(owner->hostRuntime,
-                                                credential,
-                                                runtimeEnvironment,
-                                                clusterUUIDTagValue,
-                                                destroyedClusterMachines,
-                                                destroyClusterFailure,
-                                                bulkDeadline);
-
-        // Label-scoped bulk cleanup is best effort; exact immutable-ID deletion proves the created seed absent.
-        Vector<String> seedCloudIDs;
-        seedCloudIDs.push_back(seedMachine.cloud.cloudID);
-        if (mothershipRunGcpMachineDestroyJob(
-            owner->hostRuntime,
-            credential,
-            runtimeEnvironment,
-            seedCloudIDs,
-            localFailure,
-            cleanupDeadline) == false)
-        {
-          if (failure)
-          {
-            if (localFailure.empty() == false && destroyClusterFailure.empty() == false)
-            {
-              localFailure.append("; bulk cleanup also failed: "_ctv);
-              localFailure.append(destroyClusterFailure);
-            }
-            failure->assign(localFailure.empty() ? destroyClusterFailure : localFailure);
-          }
-          return false;
-        }
-
-        if (failure)
-        {
-          failure->clear();
-        }
-        return true;
-      }
-
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        const MultiCurlClient::TimePoint cleanupDeadline =
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10);
-        (void)mothershipRunProviderHostJob(
-            owner->hostRuntime,
-            runtimeEnvironment,
-            cleanupDeadline - std::chrono::minutes(3),
-            "cluster cleanup",
-            destroyClusterFailure,
-            [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                    mothershipDestroyProviderClusterMachines(coro, provider, clusterUUIDTagValue,
-                                                             destroyedClusterMachines, completed, &jobFailure);
-                  }))
-              {
-                co_await coro->suspendAtIndex(suspendIndex);
-              }
-            });
-        Vector<String> seedCloudIDs = {};
-        seedCloudIDs.push_back(seedMachine.cloud.cloudID);
-        if (mothershipRunProviderHostJob(
-                owner->hostRuntime,
-                runtimeEnvironment,
-                cleanupDeadline,
-                "seed machine destroy",
-                localFailure,
-                [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
-                  if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                        mothershipDestroyProviderMachines(coro, provider, seedCloudIDs, completed, &jobFailure);
-                      }))
-                  {
-                    co_await coro->suspendAtIndex(suspendIndex);
-                  }
-                }) == false)
-        {
-          if (failure)
-          {
-            if (localFailure.empty() == false && destroyClusterFailure.empty() == false)
-            {
-              localFailure.append("; bulk cleanup also failed: "_ctv);
-              localFailure.append(destroyClusterFailure);
-            }
-            failure->assign(localFailure.empty() ? destroyClusterFailure : localFailure);
-          }
-          return false;
-        }
-        if (failure) failure->clear();
-        return true;
-      }
-
-      std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-      if (provider == nullptr)
-      {
-        if (failure)
-        {
-          failure->assign("failed to construct runtime provider for cluster seed destroy"_ctv);
-        }
-        return false;
-      }
-      provider->configureRuntimeEnvironment(runtimeEnvironment);
-      provider->configureBootstrapSSHAccess(cluster.bootstrapSshUser,
-                                            cluster.bootstrapSshKeyPackage,
-                                            cluster.bootstrapSshHostKeyPackage,
-                                            cluster.bootstrapSshPrivateKeyPath);
-      if (mothershipDestroyProviderClusterMachinesInline(*provider,
-                                                         clusterUUIDTagValue,
-                                                         destroyedClusterMachines,
-                                                         &destroyClusterFailure))
-      {
-        if (failure)
-        {
-          failure->clear();
-        }
-        return true;
-      }
-
-      Vector<String> seedCloudIDs;
-      seedCloudIDs.push_back(seedMachine.cloud.cloudID);
-      if (mothershipDestroyProviderMachinesInline(*provider, seedCloudIDs, &localFailure) == false)
-      {
-        if (failure)
-        {
-          failure->assign(localFailure.empty() ? destroyClusterFailure : localFailure);
-        }
-        return false;
-      }
-      if (failure)
-      {
-        failure->clear();
-      }
-      return true;
+      // As in destroyCreatedClusterMachines, adopted machines may already
+      // carry the cluster tag, so their cluster is never swept.
+      Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
+      mothershipCollectAdoptedClusterRemoveMachines(cluster, adoptedMachines);
+      const bool destroyed = mothershipRunCreatedSeedDestroyJob(
+          owner->hostRuntime, credential, runtimeEnvironment, cluster.clusterUUID, seedMachine.cloud.cloudID,
+          adoptedMachines.empty(), localFailure, MultiCurlClient::Clock::now() + std::chrono::minutes(10));
+      if (failure) *failure = localFailure;
+      return destroyed;
     }
 
     bool bootstrapRemoteSeed(const MothershipProdigyCluster& cluster, const ClusterMachine& seedMachine, const AddMachines& request, const ClusterTopology& topology, const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, const ProdigyInitialTransportCredentialProjection *seedTransportProjection = nullptr, ProdigyTimingAttribution *timingAttribution = nullptr, String *failure = nullptr) override
@@ -13351,7 +13184,7 @@ private:
 #if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
           uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
 #endif
-          const bool tagged = mothershipRunGcpMachineTagJob(
+          const bool tagged = adoptedMachinesRecorded(cluster, seedMachines, tagFailure) && mothershipRunGcpMachineTagJob(
               owner->hostRuntime,
               credential,
               tagRuntimeEnvironment,
@@ -13372,51 +13205,23 @@ private:
             return false;
           }
         }
-        else if (tagRuntimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
+        else
         {
           Vector<ClusterMachine> seedMachines = {};
           seedMachines.push_back(seedMachine);
-          if (ensureCloudMachinesTaggedLocally(cluster, seedMachines, &tagFailure) == false)
+#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
+          uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
+#endif
+          const bool tagged = ensureCloudMachinesTaggedLocally(cluster, seedMachines, &tagFailure);
+#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
+          providerWaitNs += (Time::now<TimeResolution::ns>() - providerWaitStartNs);
+#endif
+          if (tagged == false)
           {
             if (failure) failure->assign(tagFailure);
             finalizeTiming();
             return false;
           }
-        }
-        else
-        {
-
-          std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(tagRuntimeEnvironment, {});
-          if (provider == nullptr)
-          {
-            if (failure)
-            {
-              failure->assign("failed to construct runtime provider for seed tagging"_ctv);
-            }
-            finalizeTiming();
-            return false;
-          }
-
-          provider->configureRuntimeEnvironment(tagRuntimeEnvironment);
-          provider->configureBootstrapSSHAccess(cluster.bootstrapSshUser, cluster.bootstrapSshKeyPackage, cluster.bootstrapSshHostKeyPackage, cluster.bootstrapSshPrivateKeyPath);
-#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
-          uint64_t providerWaitStartNs = Time::now<TimeResolution::ns>();
-#endif
-          if (prodigyEnsureCloudMachineTaggedInline(*provider, cluster.clusterUUID, seedMachine, &tagFailure) == false)
-          {
-#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
-            providerWaitNs += (Time::now<TimeResolution::ns>() - providerWaitStartNs);
-#endif
-            if (failure)
-            {
-              failure->assign(tagFailure);
-            }
-            finalizeTiming();
-            return false;
-          }
-#if PRODIGY_ENABLE_CREATE_TIMING_ATTRIBUTION
-          providerWaitNs += (Time::now<TimeResolution::ns>() - providerWaitStartNs);
-#endif
         }
       }
 
@@ -15075,6 +14880,21 @@ private:
     basics_log("resizeKvmMachine success=1 operationID=%s targetMachineUUID=%s guestBootID=%s targetCPUs=%u targetMemoryMiB=%u\n", plan.operationID.c_str(), plan.targetMachineUUID.c_str(), observedBootID.c_str(), plan.targetCPUs, plan.targetMemoryMiB);
   }
 
+  // The certificate list is an optional trailing argument; an older Brain
+  // sends none.
+  static void appendPublicTlsCertificateReports(Message *response, uint8_t *args, String& text)
+  {
+    String serialized = {};
+    Vector<PublicTlsCertificateStatusReport> certificates = {};
+    if (args >= response->terminal() ||
+        ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), serialized) == false ||
+        BitseryEngine::deserializeSafe(serialized, certificates) == false)
+    {
+      return;
+    }
+    for (const PublicTlsCertificateStatusReport& certificate : certificates) certificate.stringify(text);
+  }
+
   void runClusterReport(int argc, char *argv[])
   {
     if (argc < 1)
@@ -15185,6 +15005,7 @@ private:
 
     String stringified = {};
     report.stringify(stringified);
+    appendPublicTlsCertificateReports(response, args, stringified);
 
     socket.close();
 
@@ -15209,7 +15030,7 @@ private:
   // Locks cluster's mutation lock and replaces cluster with the record as it
   // is under the lock.  Fails if the cluster was removed or replaced while
   // the command waited.
-  bool lockClusterForMutation(MothershipProdigyCluster& cluster, String& failure)
+  bool lockClusterForMutation(MothershipProdigyCluster& cluster, String& failure, bool removing = false)
   {
     for (const auto& held : heldClusterMutationLocks)
     {
@@ -15228,6 +15049,11 @@ private:
     if (current.clusterUUID != cluster.clusterUUID)
     {
       failure.assign("cluster identity changed while the command waited for its mutation lock"_ctv);
+      return false;
+    }
+    if (current.removalCommitted && !removing)
+    {
+      failure.assign("cluster removal already committed; retry removeCluster"_ctv);
       return false;
     }
     cluster = std::move(current);
@@ -15855,6 +15681,7 @@ private:
           "hard reboot",
           failure,
           [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
+            provider.configureClusterIdentity(cluster.clusterUUID);
             if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
                   mothershipHardRebootProviderMachine(coro, provider, cloudID, completed, &jobFailure);
                 }))
@@ -22062,6 +21889,21 @@ LOCAL_RUNTIME
     return lockClusterForMutation(controlCluster, failure);
   }
 
+  // Loads a cluster to change its machine schemas, with the Brain's budgets in
+  // place of the registry's copy. The mutation lock keeps them current until
+  // the command writes the record back.
+  bool loadMachineSchemaMutationTarget(const char *operationName, const char *identityArg, MothershipProdigyCluster& controlCluster, String& failure)
+  {
+    if (loadRemoteClusterMutationTarget(operationName, identityArg, controlCluster, failure) == false) return false;
+    FreezeProvisioning report = {};
+    String readFailure = {};
+    if (requestProvisioning(controlCluster, FreezeProvisioning::inspect, report, readFailure))
+      mothershipApplyLiveMachineBudgets(controlCluster.machineSchemas, report);
+    else
+      basics_log("%s warning: live machine budgets unavailable, the registry copy may be stale: %s\n", operationName, readFailure.c_str());
+    return true;
+  }
+
   void runUpsertMachineSchemas(int argc, char *argv[])
   {
     if (argc < 2)
@@ -22072,7 +21914,7 @@ LOCAL_RUNTIME
 
     String failure = {};
     MothershipProdigyCluster controlCluster = {};
-    if (loadRemoteClusterMutationTarget("upsertMachineSchemas", argv[0], controlCluster, failure) == false)
+    if (loadMachineSchemaMutationTarget("upsertMachineSchemas", argv[0], controlCluster, failure) == false)
     {
       basics_log("upsertMachineSchemas success=0 identity=%s failure=%s\n", argv[0], failure.c_str());
       exit(EXIT_FAILURE);
@@ -22279,6 +22121,34 @@ LOCAL_RUNTIME
     ListMachinePurchases request = {}, response = {};
     MothershipProdigyCluster cluster = {};
     std::string output;
+    if (argc == 2 && !std::strcmp(argv[1], "--provisioning"))
+    {
+      FreezeProvisioning report = {};
+      if (!loadRemoteClusterReadTarget("listMachinePurchases", argv[0], cluster, failure) ||
+          !requestProvisioning(cluster, FreezeProvisioning::inspect, report, failure))
+      {
+        std::fprintf(stderr, "provisioning report unavailable failure=%s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      for (auto& budget : report.budgets)
+        std::printf("schema=%s budget=%u used=%u\n", budget.schema.c_str(), unsigned(budget.budget), unsigned(budget.used));
+      for (auto& retirement : report.retirements)
+      {
+        String id = {};
+        id.assignItoh(retirement.machineUUID);
+        std::printf("retiringMachine=%s cloudID=%s\n", id.c_str(), retirement.cloudID.c_str());
+      }
+      for (auto& pending : report.pendingMachines)
+      {
+        String id = {};
+        id.assignItoh(pending.machineUUID);
+        std::printf("pendingMachine=%s cloudID=%s\n", id.c_str(), pending.cloudID.c_str());
+      }
+      std::printf("frozen=%u frozenAtMs=%lld unprovenPurchases=%u unsettledPurchases=%u\n",
+                  unsigned(report.frozenByRemovalID != 0), (long long)report.frozenAtMs,
+                  unsigned(report.unprovenPurchases), unsigned(report.purchases.size()));
+      return;
+    }
     if (argc == 1 && loadRemoteClusterReadTarget("listMachinePurchases", argv[0], cluster, failure) &&
         cluster.clusterUUID && socket.configureCluster(cluster, &failure))
     {
@@ -22303,6 +22173,28 @@ LOCAL_RUNTIME
     exit(EXIT_FAILURE);
   }
 
+  // Reopens purchases after a removal that stopped before its durable commit
+  // and could not confirm its own unfreeze. A committed removal keeps them
+  // closed: the mutation target refuses it.
+  void runUnfreezeProvisioning(int argc, char *argv[])
+  {
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    FreezeProvisioning report = {};
+    if (argc != 1)
+    {
+      basics_log("ex: unfreezeProvisioning [name|clusterUUID]\n");
+      exit(EXIT_FAILURE);
+    }
+    if (!loadRemoteClusterMutationTarget("unfreezeProvisioning", argv[0], cluster, failure) ||
+        !requestProvisioning(cluster, FreezeProvisioning::unfreeze, report, failure))
+    {
+      basics_log("unfreezeProvisioning success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("unfreezeProvisioning success=1 cluster=%s\n", cluster.name.c_str());
+  }
+
   static bool parseMachinePurchaseResolution(int argc, const char *const argv[], ResolveMachinePurchase& request)
   {
     request = {};
@@ -22315,6 +22207,7 @@ LOCAL_RUNTIME
     if (std::strcmp(argv[2], "release") == 0) request.action = ResolveMachinePurchase::release;
     else if (std::strcmp(argv[2], "adopt") == 0) request.action = ResolveMachinePurchase::adopt;
     else if (std::strcmp(argv[2], "retry") == 0) request.action = ResolveMachinePurchase::retry;
+    else if (std::strcmp(argv[2], "abandon") == 0) request.action = ResolveMachinePurchase::abandon;
     else return false;
     for (int index = 3; index < argc; ++index)
     {
@@ -22338,7 +22231,7 @@ LOCAL_RUNTIME
     MothershipProdigyCluster cluster = {};
     if (!parseMachinePurchaseResolution(argc, argv, request))
     {
-      basics_log("ex: resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt [cloudID...]\n");
+      basics_log("ex: resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt|abandon [cloudID...]\n");
       exit(EXIT_FAILURE);
     }
     if (loadRemoteClusterMutationTarget("resolveMachinePurchase", argv[0], cluster, failure) &&
@@ -22371,7 +22264,7 @@ LOCAL_RUNTIME
 
     String failure = {};
     MothershipProdigyCluster controlCluster = {};
-    if (loadRemoteClusterMutationTarget("deltaMachineBudget", argv[0], controlCluster, failure) == false)
+    if (loadMachineSchemaMutationTarget("deltaMachineBudget", argv[0], controlCluster, failure) == false)
     {
       basics_log("deltaMachineBudget success=0 identity=%s failure=%s\n", argv[0], failure.c_str());
       exit(EXIT_FAILURE);
@@ -22464,13 +22357,9 @@ LOCAL_RUNTIME
     MothershipProdigyCluster desiredCluster = controlCluster;
     if (!mothershipDeltaClusterMachineBudget(desiredCluster.machineSchemas, schema, delta, nullptr, &failure))
     {
-      if (operationID.empty())
-      {
-        basics_log("deltaMachineBudget success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
-        exit(EXIT_FAILURE);
-      }
-      // A prior reduction or deletion can make this local calculation invalid.
-      // Brain checks its receipt first and validates fresh deltas against its own cap.
+      // A prior reduction or deletion, or a stale registry, can make this local
+      // calculation invalid. Brain checks its receipt first and validates fresh
+      // deltas against its own cap.
       failure.clear();
     }
 
@@ -22557,7 +22446,7 @@ LOCAL_RUNTIME
 
     String failure = {};
     MothershipProdigyCluster controlCluster = {};
-    if (loadRemoteClusterMutationTarget("deleteMachineSchema", argv[0], controlCluster, failure) == false)
+    if (loadMachineSchemaMutationTarget("deleteMachineSchema", argv[0], controlCluster, failure) == false)
     {
       basics_log("deleteMachineSchema success=0 identity=%s failure=%s\n", argv[0], failure.c_str());
       exit(EXIT_FAILURE);
@@ -22966,9 +22855,8 @@ LOCAL_RUNTIME
       return false;
     }
 
-    // Two spellings of one service are one service: a repeated subscription is
-    // refused and a repeated advertisement keeps the last declaration, as the
-    // parser does for one spelling.
+    // Two spellings of one service are one service: a repeated subscription or
+    // advertisement is refused, as the parser does for one spelling.
     for (uint32_t index = 0; index < plan.subscriptions.size(); ++index)
     {
       for (uint32_t earlier = 0; earlier < index; ++earlier)
@@ -22980,22 +22868,17 @@ LOCAL_RUNTIME
         }
       }
     }
-    Vector<Advertisement> advertisements = {};
-    for (const Advertisement& advertisement : plan.advertisements)
+    for (uint32_t index = 0; index < plan.advertisements.size(); ++index)
     {
-      bool replaced = false;
-      for (Advertisement& kept : advertisements)
+      for (uint32_t earlier = 0; earlier < index; ++earlier)
       {
-        if (kept.service == advertisement.service)
+        if (plan.advertisements[earlier].service == plan.advertisements[index].service)
         {
-          kept = advertisement;
-          replaced = true;
-          break;
+          failure.assign("invalid plan: advertisements name the same service more than once"_ctv);
+          return false;
         }
       }
-      if (replaced == false) advertisements.push_back(advertisement);
     }
-    plan.advertisements = std::move(advertisements);
     // A compiled service name may also name another application's role.
     if (prodigyValidatePlanAdvertisesOwnApplication(plan, failure) == false)
     {
@@ -23684,17 +23567,15 @@ LOCAL_RUNTIME
       return false;
         }
 
-        int64_t value = 0;
-        (void)field.value.get(value);
-
-        if (value < 1024)
+        uint32_t value = 0;
+        if (mothershipParseJSONUInt32(field.value, value) == false || value < 1024)
         {
-          basics_log("minimumSubscriberCapacity value invalid\n");
+          basics_log("minimumSubscriberCapacity must be between 1024 and 4294967295\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
 
-        plan.minimumSubscriberCapacity = uint32_t(value);
+        plan.minimumSubscriberCapacity = value;
       }
       else if (key.equal("horizontalScalers"_ctv)) // minimum value 1024 for now
       {
@@ -23821,17 +23702,15 @@ LOCAL_RUNTIME
       return false;
               }
 
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
+              uint32_t value = 0;
+              if (mothershipParseJSONUInt32(item.value, value, false) == false)
               {
-                basics_log("horizontalScalers.lookbackSeconds must be positive\n");
+                basics_log("horizontalScalers.lookbackSeconds must be between 1 and 4294967295\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
-              scaler.lookbackSeconds = uint32_t(value);
+              scaler.lookbackSeconds = value;
             }
             else if (key.equal("minEvaluationIntervalSeconds"_ctv))
             {
@@ -24094,17 +23973,15 @@ LOCAL_RUNTIME
       return false;
               }
 
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
+              uint32_t value = 0;
+              if (mothershipParseJSONUInt32(item.value, value, false) == false)
               {
-                basics_log("verticalScalers.lookbackSeconds must be positive\n");
+                basics_log("verticalScalers.lookbackSeconds must be between 1 and 4294967295\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
-              scaler.lookbackSeconds = uint32_t(value);
+              scaler.lookbackSeconds = value;
             }
             else if (key.equal("minEvaluationIntervalSeconds"_ctv))
             {
@@ -24406,17 +24283,15 @@ LOCAL_RUNTIME
       return false;
             }
 
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value <= 0)
+            uint32_t value = 0;
+            if (mothershipParseJSONUInt32(subfield.value, value, false) == false)
             {
-              basics_log("stateless.nBase must be positive\n");
+              basics_log("stateless.nBase must be between 1 and 4294967295\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
 
-            plan.stateless.nBase = uint32_t(value);
+            plan.stateless.nBase = value;
           }
           else if (key.equal("maxPerRackRatio"_ctv))
           {
@@ -24469,17 +24344,15 @@ LOCAL_RUNTIME
       return false;
             }
 
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value < 0)
+            uint32_t value = 0;
+            if (mothershipParseJSONUInt32(subfield.value, value) == false)
             {
-              basics_log("canaryCount must be positive\n");
+              basics_log("canaryCount must be between 0 and 4294967295\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
 
-            plan.canaryCount = uint32_t(value);
+            plan.canaryCount = value;
           }
           else if (key.equal("canariesMustLiveForMinutes"_ctv))
           {
@@ -24490,17 +24363,15 @@ LOCAL_RUNTIME
       return false;
             }
 
-            int64_t value = 0;
-            (void)subfield.value.get(value);
-
-            if (value < 0)
+            uint32_t value = 0;
+            if (mothershipParseJSONUInt32(subfield.value, value) == false)
             {
-              basics_log("canariesMustLiveForMinutes must not be negative\n");
+              basics_log("canariesMustLiveForMinutes must be between 0 and 4294967295\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
 
-            plan.canariesMustLiveForMinutes = uint32_t(value);
+            plan.canariesMustLiveForMinutes = value;
           }
           else if (key.equal("moveableDuringCompaction"_ctv))
           {
@@ -24560,17 +24431,15 @@ LOCAL_RUNTIME
       return false;
         }
 
-        int64_t value = 0;
-        (void)field.value.get(value);
-
-        if (value < 0)
+        uint32_t value = 0;
+        if (mothershipParseJSONUInt32(field.value, value) == false)
         {
-          basics_log("canaryCount must be positive\n");
+          basics_log("canaryCount must be between 0 and 4294967295\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
 
-        plan.canaryCount = uint32_t(value);
+        plan.canaryCount = value;
       }
       else if (key.equal("canariesMustLiveForMinutes"_ctv))
       {
@@ -24581,17 +24450,15 @@ LOCAL_RUNTIME
       return false;
         }
 
-        int64_t value = 0;
-        (void)field.value.get(value);
-
-        if (value < 0)
+        uint32_t value = 0;
+        if (mothershipParseJSONUInt32(field.value, value) == false)
         {
-          basics_log("canariesMustLiveForMinutes must not be negative\n");
+          basics_log("canariesMustLiveForMinutes must be between 0 and 4294967295\n");
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
 
-        plan.canariesMustLiveForMinutes = uint32_t(value);
+        plan.canariesMustLiveForMinutes = value;
       }
       else if (key.equal("wormholes"_ctv))
       {
@@ -24676,17 +24543,15 @@ LOCAL_RUNTIME
       return false;
               }
 
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
+              uint16_t value = 0;
+              if (mothershipParseJSONPort(item.value, value) == false)
               {
-                basics_log("wormhole.externalPort must be >0\n");
+                basics_log("wormhole.externalPort must be between 1 and 65535\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
-              wormhole.externalPort = uint16_t(value);
+              wormhole.externalPort = value;
             }
             else if (key.equal("containerPort"_ctv))
             {
@@ -24696,17 +24561,15 @@ LOCAL_RUNTIME
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
-              int64_t value = 0;
-              (void)item.value.get(value);
-
-              if (value <= 0)
+              uint16_t value = 0;
+              if (mothershipParseJSONPort(item.value, value) == false)
               {
-                basics_log("wormhole.containerPort must be >0\n");
+                basics_log("wormhole.containerPort must be between 1 and 65535\n");
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
 
-              wormhole.containerPort = uint16_t(value);
+              wormhole.containerPort = value;
             }
             else if (key.equal("layer4"_ctv))
             {
@@ -25535,21 +25398,16 @@ LOCAL_RUNTIME
       return false;
           }
 
-          bool replacedAdvertisement = false;
-          for (uint32_t i = 0; i < plan.advertisements.size(); i++)
+          for (const Advertisement& existing : plan.advertisements)
           {
-            if (plan.advertisements[i].service == advertisement.service)
+            if (existing.service == advertisement.service)
             {
-              plan.advertisements[i] = advertisement;
-              replacedAdvertisement = true;
-              break;
+              deploymentFailure.assign("invalid plan: advertisements name the same service more than once"_ctv);
+              return false;
             }
           }
 
-          if (replacedAdvertisement == false)
-          {
-            plan.advertisements.push_back(advertisement);
-          }
+          plan.advertisements.push_back(advertisement);
         }
       }
       else if (key.equal("moveConstructively"_ctv))
@@ -25594,6 +25452,12 @@ LOCAL_RUNTIME
     {
       basics_log("ApplicationConfig is required\n");
       deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+    }
+
+    if (prodigyValidateDeploymentPlanRequiredFields(plan, deploymentFailure) == false)
+    {
+      basics_log("%s\n", deploymentFailure.c_str());
       return false;
     }
 
@@ -26175,6 +26039,7 @@ LOCAL_RUNTIME
 
         String stringified;
         report.stringify(stringified);
+        appendPublicTlsCertificateReports(response, args, stringified);
 
         if (stringified.size() > 0)
         {
@@ -26907,8 +26772,7 @@ LOCAL_RUNTIME
     }
   }
 
-  bool collectProviderMachineCloudIDs(BrainIaaS& blockingProvider,
-                                      const MothershipProviderCredential& credential,
+  bool collectProviderMachineCloudIDs(const MothershipProviderCredential& credential,
                                       const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment,
                                       const String& metro,
                                       Vector<String>& cloudIDs,
@@ -26917,7 +26781,7 @@ LOCAL_RUNTIME
     cloudIDs.clear();
     failure.clear();
     bytell_hash_set<Machine *> machines = {};
-    if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
+    if (runtimeEnvironment.kind != ProdigyEnvironmentKind::gcp)
     {
       const bool listed = mothershipRunProviderHostJob(
           hostRuntime,
@@ -26941,19 +26805,6 @@ LOCAL_RUNTIME
       }
       machines.clear();
       return listed;
-    }
-    if (runtimeEnvironment.kind != ProdigyEnvironmentKind::gcp)
-    {
-      blockingProvider.getMachines(nullptr, metro, machines, failure);
-      for (Machine *machine : machines)
-      {
-        if (machine != nullptr && machine->cloudID.size() > 0)
-        {
-          cloudIDs.push_back(machine->cloudID);
-        }
-        delete machine;
-      }
-      return failure.size() == 0;
     }
 
     ProdigyRuntimeEnvironmentConfig jobRuntimeEnvironment = {};
@@ -27516,15 +27367,6 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-    if (provider == nullptr)
-    {
-      basics_log("destroyProviderMachines success=0 destroyed=0 failure=failed to construct provider iaas\n");
-      exit(EXIT_FAILURE);
-    }
-
-    provider->configureRuntimeEnvironment(runtimeEnvironment);
-
     bool destroyed = false;
     if (runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
     {
@@ -27533,33 +27375,27 @@ LOCAL_RUNTIME
       destroyed = mothershipRunGcpMachineDestroyJob(hostRuntime,
                                                     credential,
                                                     runtimeEnvironment,
+                                                    0, // account-wide destroyProviderMachines
                                                     cloudIDs,
                                                     failure,
                                                     deadline);
     }
     else
     {
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        destroyed = mothershipRunProviderHostJob(
-            hostRuntime,
-            runtimeEnvironment,
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10),
-            "machine destroy",
-            failure,
-            [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& completed, String& jobFailure) -> void {
-              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                    mothershipDestroyProviderMachines(coro, jobProvider, cloudIDs, completed, &jobFailure);
-                  }))
-              {
-                co_await coro->suspendAtIndex(suspendIndex);
-              }
-            });
-      }
-      else
-      {
-        destroyed = mothershipDestroyProviderMachinesInline(*provider, cloudIDs, &failure);
-      }
+      destroyed = mothershipRunProviderHostJob(
+          hostRuntime,
+          runtimeEnvironment,
+          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          "machine destroy",
+          failure,
+          [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& completed, String& jobFailure) -> void {
+            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                  mothershipDestroyProviderMachines(coro, jobProvider, cloudIDs, completed, &jobFailure);
+                }))
+            {
+              co_await coro->suspendAtIndex(suspendIndex);
+            }
+          });
     }
     if (destroyed == false)
     {
@@ -27571,7 +27407,7 @@ LOCAL_RUNTIME
     bool pendingDestroy = true;
     for (uint32_t attempt = 0; attempt < 30 && pendingDestroy; ++attempt)
     {
-      if (collectProviderMachineCloudIDs(*provider, credential, runtimeEnvironment, providerScope, visibleCloudIDs, failure) == false)
+      if (collectProviderMachineCloudIDs(credential, runtimeEnvironment, providerScope, visibleCloudIDs, failure) == false)
       {
         basics_log("destroyProviderMachines success=0 destroyed=0 failure=%s\n", failure.c_str());
         exit(EXIT_FAILURE);
@@ -27663,9 +27499,10 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    if (clusterUUID.size() == 0)
+    uint128_t clusterID = 0;
+    if (!prodigyParseCanonicalHex128(clusterUUID, clusterID) || !clusterID)
     {
-      basics_log("destroyProviderClusterMachines.clusterUUID required\n");
+      basics_log("destroyProviderClusterMachines canonical clusterUUID required\n");
       exit(EXIT_FAILURE);
     }
 
@@ -27733,6 +27570,27 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
+    // A registered cluster's adopted machines may carry its tag. Leaked
+    // machines of a cluster no longer registered are swept as before.
+    Vector<String> adoptedCloudIDs = {};
+    {
+      MothershipProdigyCluster registered = {};
+      MothershipClusterRegistry clusterRegistry = openClusterRegistry();
+      if (clusterRegistry.getClusterByIdentity(clusterUUID, registered, &failure))
+      {
+        Vector<MothershipProdigyClusterMachine> adoptedMachines = {};
+        mothershipCollectAdoptedClusterRemoveMachines(registered, adoptedMachines);
+        for (const MothershipProdigyClusterMachine& machine : adoptedMachines)
+          if (machine.cloud.cloudID.empty() == false) adoptedCloudIDs.push_back(machine.cloud.cloudID);
+      }
+      else if (failure.equal("record not found"_ctv) == false)
+      {
+        basics_log("destroyProviderClusterMachines success=0 destroyed=0 failure=cannot read the cluster registry: %s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      failure.reset();
+    }
+
     uint32_t destroyed = 0;
     bool completed = false;
     if (runtimeEnvironment.kind == ProdigyEnvironmentKind::gcp)
@@ -27744,45 +27602,27 @@ LOCAL_RUNTIME
           clusterUUID,
           destroyed,
           failure,
-          MultiCurlClient::Clock::now() + std::chrono::minutes(10));
+          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          adoptedCloudIDs);
     }
     else
     {
-      if (runtimeEnvironment.kind == ProdigyEnvironmentKind::vultr)
-      {
-        completed = mothershipRunProviderHostJob(
-            hostRuntime,
-            runtimeEnvironment,
-            MultiCurlClient::Clock::now() + std::chrono::minutes(10),
-            "cluster destroy",
-            failure,
-            [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& jobCompleted, String& jobFailure) -> void {
-              if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-                    mothershipDestroyProviderClusterMachines(coro, jobProvider, clusterUUID, destroyed,
-                                                             jobCompleted, &jobFailure);
-                  }))
-              {
-                co_await coro->suspendAtIndex(suspendIndex);
-              }
-            });
-      }
-      else
-      {
-        std::unique_ptr<BrainIaaS> provider = prodigyCreateProviderBrainIaaS(runtimeEnvironment, {});
-        if (provider == nullptr)
-        {
-          failure.assign("failed to construct provider iaas"_ctv);
-        }
-        else
-        {
-          provider->configureRuntimeEnvironment(runtimeEnvironment);
-          completed = mothershipDestroyProviderClusterMachinesInline(
-              *provider,
-              clusterUUID,
-              destroyed,
-              &failure);
-        }
-      }
+      completed = mothershipRunProviderHostJob(
+          hostRuntime,
+          runtimeEnvironment,
+          MultiCurlClient::Clock::now() + std::chrono::minutes(10),
+          "cluster destroy",
+          failure,
+          [&](CoroutineStack *coro, BrainIaaS& jobProvider, bool& jobCompleted, String& jobFailure) -> void {
+            jobProvider.configureClusterIdentity(clusterID);
+            if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+                  mothershipDestroyProviderClusterMachines(coro, jobProvider, clusterUUID, destroyed,
+                                                           jobCompleted, &jobFailure, adoptedCloudIDs);
+                }))
+            {
+              co_await coro->suspendAtIndex(suspendIndex);
+            }
+          });
     }
     if (completed == false)
     {
@@ -30423,14 +30263,15 @@ LOCAL_RUNTIME
   {
     if (argc != 1 && argc != 2)
     {
-      basics_log("usage: removeCluster [name|clusterUUID] [--resume-after-dns-teardown|--offline-dns-recovery|--offline-unconfigured-dns-recovery]\n");
+      basics_log("usage: removeCluster [name|clusterUUID] [--resume-after-dns-teardown|--brains-unreachable|--offline-dns-recovery|--offline-unconfigured-dns-recovery]\n");
       exit(EXIT_FAILURE);
     }
 
     const bool resumeAfterDNS = argc == 2 && std::strcmp(argv[1], "--resume-after-dns-teardown") == 0;
     const bool offlineDNSRecovery = argc == 2 && std::strcmp(argv[1], "--offline-dns-recovery") == 0;
     const bool offlineUnconfiguredDNSRecovery = argc == 2 && std::strcmp(argv[1], "--offline-unconfigured-dns-recovery") == 0;
-    if (argc == 2 && resumeAfterDNS == false && offlineDNSRecovery == false && offlineUnconfiguredDNSRecovery == false)
+    const bool brainsUnreachable = argc == 2 && std::strcmp(argv[1], "--brains-unreachable") == 0;
+    if (argc == 2 && resumeAfterDNS == false && brainsUnreachable == false && offlineDNSRecovery == false && offlineUnconfiguredDNSRecovery == false)
     {
       basics_log("removeCluster unknown option\n");
       exit(EXIT_FAILURE);
@@ -30458,7 +30299,7 @@ LOCAL_RUNTIME
     // Removal waits, for a bounded time, for a scoped mutation already
     // running on this cluster and holds its lock to the end, so no mutation
     // reads the record before removal and writes it back after.
-    if (!lockClusterForMutation(cluster, failure))
+    if (!lockClusterForMutation(cluster, failure, true))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -30495,7 +30336,8 @@ LOCAL_RUNTIME
         basics_log("removeCluster offline DNS recovery requires exact canonical cluster UUID\n");
         exit(EXIT_FAILURE);
       }
-      if (cluster.clusterUUID != requestedUUID || cluster.deploymentMode == MothershipClusterDeploymentMode::test || cluster.includeLocalMachine)
+      if (cluster.removalCommitted || cluster.provider != MothershipClusterProvider::unknown ||
+          cluster.clusterUUID != requestedUUID || cluster.deploymentMode == MothershipClusterDeploymentMode::test || cluster.includeLocalMachine)
       {
         basics_log("removeCluster offline DNS recovery requires the exact registered SSH-only cluster UUID\n");
         exit(EXIT_FAILURE);
@@ -30570,9 +30412,38 @@ LOCAL_RUNTIME
       return;
     }
 
+    if (brainsUnreachable)
+    {
+      uint128_t requestedUUID = 0;
+      if (prodigyParseCanonicalHex128(name, requestedUUID) == false || cluster.clusterUUID != requestedUUID ||
+          cluster.deploymentMode != MothershipClusterDeploymentMode::remote)
+      {
+        basics_log("removeCluster --brains-unreachable requires the exact canonical UUID of a remote cluster\n");
+        exit(EXIT_FAILURE);
+      }
+    }
+
     MothershipClusterRemoveSummary summary = {};
     RemoveClusterHooks hooks(this);
-    if (mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr) == false)
+    const bool removed = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, resumeAfterDNS ? &name : nullptr, brainsUnreachable);
+    String clusterTag = {};
+    clusterTag.assignItoh(cluster.clusterUUID);
+    if (summary.removedWithoutBrains)
+    {
+      basics_log("removeCluster warning: no Brain answered to freeze purchases or list its machines (%s); only the machines this registry records are destroyed. Machines a Brain bought, and the cluster's provider network, may remain: check the provider for resources tagged with cluster %s\n",
+                 summary.freezeFailure.c_str(), clusterTag.c_str());
+    }
+    if (summary.dnsTeardownFailure.empty() == false)
+    {
+      basics_log("removeCluster warning: DNS records of cluster %s may remain: %s\n", clusterTag.c_str(), summary.dnsTeardownFailure.c_str());
+    }
+    for (const String& unreported : summary.unreportedCreatedCloudIDs)
+    {
+      String cloudID = {};
+      cloudID.assign(unreported);
+      basics_log("removeCluster warning: machine %s is in the registry but the cluster no longer reports it; it was not destroyed, check the provider\n", cloudID.c_str());
+    }
+    if (removed == false)
     {
       basics_log("removeCluster success=0 removed=0 identity=%s dnsTeardownCompleted=%u resumedAfterDNS=%u liveTopologyRead=%u liveTopologyFailure=%s stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u lastSweepDestroyed=%u failure=%s\n",
                  name.c_str(), unsigned(summary.dnsTeardownCompleted), unsigned(resumeAfterDNS), unsigned(summary.liveTopologyRead),
@@ -30616,16 +30487,6 @@ LOCAL_RUNTIME
                unsigned(summary.cleanupSweeps),
                unsigned(summary.convergedBySweep),
                unsigned(summary.sweepUnavailable));
-    if (summary.sweepUnavailable)
-    {
-      // The cluster tag sweep could also hit an adopted machine, so only the
-      // recorded created machines were destroyed and no Brain was stopped
-      // first.  Brain cannot yet be told to stop buying.
-      String clusterUUIDText = {};
-      clusterUUIDText.assignItoh(cluster.clusterUUID);
-      basics_log("removeCluster sweepUnavailable=1 identity=%s: an adopted machine may carry the cluster tag, so only the created machines this registry recorded were destroyed; machines a Brain bought after that record or during removal may remain and keep billing. Check the provider for machines tagged app=prodigy and prodigy_cluster_uuid=%s and destroy them with destroyProviderMachines\n",
-                 name.c_str(), clusterUUIDText.c_str());
-    }
   }
 
   // Normal rollout and recovery share the same fresh typed admission owner.
@@ -33572,6 +33433,7 @@ public:
         {"surveyProviderMachineOffers",     &Mothership::runSurveyProviderMachineOffers    },
         {"taskReport",                      &Mothership::runTaskReport                     },
         {"transportCredentialLifecycle",    &Mothership::runTransportCredentialLifecycle   },
+        {"unfreezeProvisioning",            &Mothership::runUnfreezeProvisioning           },
         {"unregisterRoutableSubnet",        &Mothership::runUnregisterRoutableSubnet       },
         {"updateACMEAccount",               &Mothership::runUpdateACMEAccount              },
         {"updateAdoptedMachineRacks",       &Mothership::runUpdateAdoptedMachineRacks      },
@@ -33641,7 +33503,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33764,20 +33626,23 @@ int main(int argc, char *argv[])
     message.append("\tverifies the exact three active local-VM owners and their sealed immutable executor state without lifecycle mutation\n");
     message.append("upsertMachineSchemas [name|clusterUUID] [json object|array]\n");
     message.append("\tremote clusters only; creates or partially overwrites machine schema budget rows keyed by schema, then reconciles created capacity to match\n");
-    message.append("listMachinePurchases [name|clusterUUID]\n");
+    message.append("listMachinePurchases [name|clusterUUID] [--provisioning]\n");
     message.append("\tremote and test clusters; read-only list of machine reservations with schema, region, recorded launch tokens and confirmed provider IDs\n");
-    message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt [cloudID...]\n");
+    message.append("\t--provisioning reads live machine schema budgets, usage and pending retirements from Brain\n");
+    message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt|abandon [cloudID...]\n");
     message.append("\tremote clusters only; settles one held purchase after you check the provider console. release forgets the reservation\n");
     message.append("\tand never deletes a machine; adopt records the listed provider IDs (all confirmed IDs included) and bootstraps them;\n");
     message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
     message.append("\tonly while it retains the token (about 24 hours); a Vultr retry is a new purchase, so first confirm none exists\n");
+    message.append("unfreezeProvisioning [name|clusterUUID]\n");
+    message.append("\tremote clusters only; reopens machine purchases that an interrupted removeCluster left frozen. Refused once the removal is committed\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
     message.append("\tremote clusters only. Supply schema and signed delta to update an existing budget and reconcile. Reductions below zero are rejected.\n");
     message.append("\tOn enabled clusters, add operationID (canonical lowercase UUID) to identify one change. Omit it for legacy behavior.\n");
     message.append("\tReuse the ID only with the original schema and delta. replayed=1 reports the original budget, not the current cap.\n");
     message.append("deleteMachineSchema [name|clusterUUID] [schema]\n");
     message.append("\tremote clusters only; removes one machine schema budget row by schema and reconciles any excess created machines away\n");
-    message.append("removeCluster [name|clusterUUID]\n");
+    message.append("removeCluster [name|clusterUUID] [--resume-after-dns-teardown|--brains-unreachable|--offline-dns-recovery|--offline-unconfigured-dns-recovery]\n");
     message.append("\tremoves one managed Prodigy cluster record\n");
     message.append("resizeKvmMachine [clusterUUID] [json|-|@path]\n");
     message.append("\texecutes one strictly pinned, grow-only external KVM resize through the approved supervisor and verifies cluster health\n");

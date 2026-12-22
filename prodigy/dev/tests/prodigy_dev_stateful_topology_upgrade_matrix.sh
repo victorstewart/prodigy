@@ -143,8 +143,8 @@ write_stateful_topology_upgrade_plan()
   "minimumSubscriberCapacity": 1024,
   "isStateful": true,
   "stateful": {
-    "allowUpdateInPlace": true,
-    "neverShard": false,
+    "allowUpdateInPlace": false,
+    "neverShard": true,
     "allMasters": false
   },
   "verticalScalers": [
@@ -193,7 +193,10 @@ run_case()
    total_cases=$((total_cases + 1))
    echo "=== STATEFUL_TOPOLOGY_CASE ${case_name} ==="
 
+   # The soak starts its five-minute hold only after two raises, each at least
+   # one 120 s evaluation interval apart.
    local case_timeout=420
+   [[ "${case_name}" != stateful_repeated_topology_raise_soak ]] || case_timeout=900
    # TERM only: the harness traps must finish removeCluster (no kill-after).
    if PRODIGY_AUTOSCALE_TRACE=1 \
       PRODIGY_STATEFUL_TOPOLOGY_ROLLBACK_WINDOW_SECONDS=0 \
@@ -214,16 +217,16 @@ run_case()
    fi
 }
 
-# NOTE(plan-schema): scalers have no plan bounds. These cases previously
-# capped the vertical CPU scaler with maxValue (4 or 5 cores). The always-firing
-# scaler now keeps raising cores while machine resources allow, so each case
-# asserts the named topology raises and relies on the fake machines' logical
-# cores (--test-machine-logical-cores) to end growth before the steady-state
-# report checks.
+# Scalers have no plan bounds, so this always-firing one raises cores while a
+# machine can hold the old member and its larger successor side by side. Each
+# case gives its fake machines (which keep 2 cores for the system) exactly room
+# for its last named raise. The store never shards, so growth then ends and the
+# report settles. Asking for more cores than the real host has would instead
+# fail a launch the Brain had every reason to allow.
 build_case_artifacts "even_worker_raise" "$topology_application_id" 2 2
 run_case "stateful_vertical_core_raise_blue_green_cutover" \
    --brains=3 \
-   --test-machine-logical-cores=32 \
+   --test-machine-logical-cores=8 \
    --duration=180 \
    --expect-full-brain-registration=1 \
    --mothership-bin="${MOTHERSHIP_BIN}" \
@@ -253,7 +256,7 @@ run_case "stateful_vertical_core_raise_blue_green_cutover" \
 build_case_artifacts "odd_worker_raise" "$topology_application_id" 3 2
 run_case "stateful_odd_core_raise_blue_green_cutover" \
    --brains=3 \
-   --test-machine-logical-cores=32 \
+   --test-machine-logical-cores=10 \
    --duration=180 \
    --expect-full-brain-registration=1 \
    --mothership-bin="${MOTHERSHIP_BIN}" \
@@ -283,7 +286,7 @@ run_case "stateful_odd_core_raise_blue_green_cutover" \
 build_case_artifacts "topology_crash_recovery" "$topology_application_id" 2 2
 run_case "stateful_topology_upgrade_crash_recovery" \
    --brains=3 \
-   --test-machine-logical-cores=32 \
+   --test-machine-logical-cores=8 \
    --duration=210 \
    --expect-full-brain-registration=1 \
    --expect-master-available=1 \
@@ -319,7 +322,7 @@ build_case_artifacts "repeated_odd_soak" "$topology_application_id" 1 2
 run_case "stateful_repeated_topology_raise_soak" \
    --deploy-report-success-hold-ms=300000 \
    --brains=3 \
-   --test-machine-logical-cores=32 \
+   --test-machine-logical-cores=10 \
    --duration=300 \
    --expect-full-brain-registration=1 \
    --mothership-bin="${MOTHERSHIP_BIN}" \

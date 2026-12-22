@@ -209,6 +209,7 @@ public:
   using Neuron::WorkerExecSnapshot;
   using Neuron::WorkerExecFault;
   using Neuron::parseWorkerExecFaultDescriptor;
+  using Neuron::prepareWorkerExecInstall;
   using Neuron::takeWorkerExecFaultDescriptor;
   using Neuron::postExecDigestFaultDescriptorActive;
   using Neuron::readPostExecDigestFaultDescriptor;
@@ -361,9 +362,11 @@ public:
   using Neuron::stateUploadProcessUsesRoot;
 
   bool fixtureCgroupRoot = false;
+  String fixtureCgroupDirectory = {};
 
   String containerCgroupInventoryRoot() const override
   {
+    if (!fixtureCgroupDirectory.empty()) return fixtureCgroupDirectory;
     // The fresh, empty fixture has no UUID.slice. No host cgroup lookup.
     if (fixtureCgroupRoot) return String(ContainerStoreTestRoot::path().c_str());
     return Neuron::containerCgroupInventoryRoot();
@@ -429,6 +432,56 @@ public:
            ContainerManager::heldInPlaceRecoveries.contains(held) &&
            !restoreSubmissions && !publishedContainers && !restoredWaitidCalls && !killAcknowledgements &&
            containers.empty() && !pendingStateUploadRestoreForTest(held) && !stateUploadRestoreOperationExistsForTest(held);
+  }
+
+  // A machine that lost every process cold-restarts its members on the
+  // artifact worker. Brain repeats the upload meanwhile; the answer must name
+  // the restarting member and the repeat must not touch it.
+  bool repeatedUploadLeavesRestartAlone(const ContainerPlan& plan, bool& named, bool& untouched)
+  {
+    named = untouched = false;
+    // The store root itself holds "store", which reads as an unowned cgroup.
+    const auto cgroups = std::filesystem::path(ContainerStoreTestRoot::path()) / "empty-cgroups";
+    std::filesystem::create_directory(cgroups);
+    prepareBrainReplyBuffer();
+    brain->wBuffer.clear();
+    assignFragmentForLazySwitchboardTest(9, 4, 5, 6);
+    NeuronContainerBootstrap bootstrap = {};
+    bootstrap.plan = plan;
+    String serialized, frame;
+    BitseryEngine::serialize(serialized, bootstrap);
+    const auto header = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&lcsubnet6), sizeof(lcsubnet6));
+    Message::appendValue(frame, serialized);
+    Message::finish(frame, header);
+    fixtureCgroupDirectory.assign(cgroups.c_str());
+    neuronHandler(reinterpret_cast<Message *>(frame.data()));
+    fixtureCgroupDirectory.clear();
+    std::filesystem::remove(cgroups);
+    uint32_t failures = 0, uploads = 0;
+    for (uint64_t offset = 0; offset + Message::headerBytes <= brain->wBuffer.size();)
+    {
+      Message *message = reinterpret_cast<Message *>(brain->wBuffer.data() + offset);
+      if (message->size < Message::headerBytes || message->size > brain->wBuffer.size() - offset) return false;
+      if (NeuronTopic(message->topic) == NeuronTopic::containerFailed) ++failures;
+      if (NeuronTopic(message->topic) == NeuronTopic::stateUpload)
+      {
+        ++uploads;
+        uint8_t *args = message->args + sizeof(lcsubnet6);
+        while (args < message->terminal())
+        {
+          String entry;
+          Message::extractToStringView(args, entry);
+          ContainerPlan reported = {};
+          named = named || (BitseryEngine::deserializeSafe(entry, reported) && reported.uuid == plan.uuid);
+        }
+      }
+      offset += message->size;
+    }
+    untouched = failures == 0 && !brain->commandsRejected && containerRestartInFlight(plan.uuid) &&
+                !isContainerLaunchRetired(plan.uuid);
+    brain->wBuffer.clear();
+    return uploads == 1;
   }
 
   bool rejectRestoreForTest()
@@ -1689,8 +1742,53 @@ static constexpr const char *workerExecFixtureMode = "PRODIGY_TEST_WORKER_EXEC_S
 static constexpr uint128_t workerExecFixtureWorker = 0x7122;
 static constexpr uint128_t workerExecFixtureCluster = 0x7123;
 
+// Runs as the installed binary of a worker that already took one protected
+// update and so still holds that update's record and predecessor.
+static int verifySecondWorkerUpdate(void)
+{
+  String root, bundleDigest, executableDigest, targetDigest, targetExecutable, failure;
+  targetDigest.assign(std::getenv("PRODIGY_TEST_SECOND_UPDATE_BUNDLE"));
+  targetExecutable.assign(std::getenv("PRODIGY_TEST_SECOND_UPDATE_EXECUTABLE"));
+  String target;
+  target.assign(std::getenv("PRODIGY_TEST_WORKER_EXEC_TARGET_ARCHIVE"));
+  prodigySetStagedBundlePathOverride(target);
+  if (!prodigyResolveCurrentInstallRoot(root)) return 21;
+  ProdigyInstallRootPaths paths;
+  prodigyBuildInstallRootPaths(root, paths);
+  struct stat current = {}, kept = {};
+  std::string predecessor = std::string(root.c_str()) + ".incoming.A1b2C3";
+  ProdigySelfExecBundleRetirementRecord record;
+  String payload;
+  if (::mkdir(predecessor.c_str(), 0700) != 0 || ::stat(root.c_str(), &current) != 0 ||
+      ::stat(predecessor.c_str(), &kept) != 0 ||
+      !prodigyComputeFileSHA256Hex(paths.bundlePath, bundleDigest) ||
+      !prodigyComputeFileSHA256Hex(paths.binaryPath, executableDigest)) return 22;
+  record.installRoot = root;
+  record.predecessorStageRoot.assign(predecessor.c_str());
+  record.targetBundleSHA256 = bundleDigest;
+  record.targetExecutableSHA256 = executableDigest;
+  record.predecessorDevice = kept.st_dev;
+  record.predecessorInode = kept.st_ino;
+  record.targetDevice = current.st_dev;
+  record.targetInode = current.st_ino;
+  const std::string recordPath = std::string(root.c_str()) + "/" + prodigySelfExecBundleRetirementRecordName;
+  const int fd = ::open(recordPath.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0 || !prodigySerializeSelfExecBundleRetirementRecord(record, payload) ||
+      !prodigyWriteSelfExecBundleRecordAll(fd, payload) || ::close(fd) != 0) return 23;
+  ProdigyPreparedBundleInstall install;
+  const bool prepared = TestNeuron::prepareWorkerExecInstall(root, targetDigest, targetExecutable, install, &failure);
+  if (!prepared) std::fprintf(stderr, "second worker update refused: %s\n", failure.c_str());
+  const bool released = ::access(predecessor.c_str(), F_OK) != 0 && ::access(recordPath.c_str(), F_OK) != 0;
+  const bool discarded = prepared && prodigyDiscardPreparedBundleInstall(install, nullptr);
+  std::error_code error;
+  std::filesystem::remove_all(predecessor, error);
+  (void)::unlink(recordPath.c_str());
+  return prepared && released && discarded ? EXIT_SUCCESS : 24;
+}
+
 static int verifyWorkerExecSuccessor(const char *mode)
 {
+  if (std::strcmp(mode, "second-update") == 0) return verifySecondWorkerUpdate();
   const bool claimed = Neuron::claimInheritedWorkerBundleExecCarrier();
   TestNeuron successor;
   successor.controlTransportCredentials.enabled = true;
@@ -1840,6 +1938,14 @@ static void testWorkerExecCarrier(TestSuite& suite)
         }
         if (std::strcmp(mode, "future-version") == 0)
           snapshot.protocolVersion = TestNeuron::WorkerExecSnapshot::version + 1;
+        if (std::strcmp(mode, "second-update") == 0)
+        {
+          if (::setenv("PRODIGY_TEST_SECOND_UPDATE_BUNDLE", targetDigest.c_str(), 1) != 0 ||
+              ::setenv("PRODIGY_TEST_SECOND_UPDATE_EXECUTABLE", targetExecutableDigest.c_str(), 1) != 0 ||
+              ::setenv(workerExecFixtureMode, mode, 1) != 0) _exit(6);
+          ::execl(executable.c_str(), executable.c_str(), static_cast<char *>(nullptr));
+          _exit(7);
+        }
         String encoded;
         if (!BitseryEngine::serialize(encoded, snapshot)) _exit(3);
         int fd = ProdigyWorkerBundleExecCarrier::create(encoded);
@@ -1893,6 +1999,8 @@ static void testWorkerExecCarrier(TestSuite& suite)
     suite.expect(std::distance(std::filesystem::directory_iterator(scratch),
                               std::filesystem::directory_iterator()) == 1,
                  "worker_exec_rollback_removes_only_the_rejected_successor_stage");
+    suite.expect(!targetExecutableDigest.empty() && run("second-update"),
+                 "worker_exec_worker_that_took_one_update_prepares_the_next");
     suite.expect(run("unsealed"), "worker_exec_unsealed_descriptor_is_rejected");
     suite.expect(run("pid"), "worker_exec_changed_process_pid_is_rejected");
     suite.expect(run("start"), "worker_exec_changed_process_starttime_is_rejected");
@@ -2089,8 +2197,9 @@ static bool readBtrfsImage(const char *path, BtrfsImage& image)
   struct btrfs_qgroup_limit_item limit = {};
   struct btrfs_qgroup_info_item info = {};
   uint64_t flags = 0;
-  if (root < 0 || pool < 0 || ::ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &volume) ||
-      ::ioctl(root, BTRFS_IOC_SUBVOL_GETFLAGS, &flags) ||
+  // Some kernels return 1 from a GET_SUBVOL_INFO that filled the result.
+  if (root < 0 || pool < 0 || ::ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &volume) < 0 ||
+      ::ioctl(root, BTRFS_IOC_SUBVOL_GETFLAGS, &flags) < 0 ||
       ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_LIMIT_KEY, volume.treeid, limit) ||
       ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, volume.treeid, info)) return false;
   image.id = volume.treeid;
@@ -2194,6 +2303,14 @@ static void testFramesDeferredBehindRestart(TestSuite& suite)
   neuron.replaceBrainWithoutClosing();
   neuron.replayFramesBehindRestart(restarting);
   suite.expect(neuron.killAcknowledgements == 3, "restart_drops_frames_deferred_from_a_replaced_brain_stream");
+
+  neuron.deferFramesBehindRestart(restarting);
+  sendKillFrame(restarting);
+  neuron.replaceBrainWithoutClosing();
+  sendKillFrame(restarting);
+  neuron.replayFramesBehindRestart(restarting);
+  suite.expect(neuron.killAcknowledgements == 4, "restart_replays_only_the_frames_of_the_stream_that_replaced_brains");
+
   thisNeuron = previousNeuron;
 }
 
@@ -3173,6 +3290,17 @@ int main()
     }
     active.clear();
     ContainerManager::heldInPlaceRecoveries.clear();
+    {
+      TestNeuron control = {};
+      control.brain = new NeuronBrainControlStream();
+      control.deferFramesBehindRestart(plan.uuid, &plan);
+      bool named = false, untouched = false;
+      suite.expect(control.repeatedUploadLeavesRestartAlone(plan, named, untouched),
+                   "neuron_state_upload_during_cold_restart_is_answered");
+      suite.expect(named, "neuron_state_upload_names_a_member_in_cold_restart");
+      suite.expect(untouched, "neuron_state_upload_repeat_leaves_cold_restart_alone");
+      control.replayFramesBehindRestart(plan.uuid);
+    }
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testFailedContainerArtifactGCRunsOnWorker(suite);

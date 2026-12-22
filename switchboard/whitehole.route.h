@@ -24,6 +24,10 @@
 
 static constexpr uint32_t switchboardDevelopmentWhiteholeMapEntries = 4096;
 
+// The three host hooks agree on a TCP connection's target through this one
+// table: XDP and both TCX programs of a machine hold the same instance.
+static constexpr const char *switchboardHostAffinityMapName = "host_affinity";
+
 static inline void switchboardConfigureDevelopmentWhiteholeMapAllocation(struct bpf_object *object)
 {
   const char *devMode = std::getenv("PRODIGY_DEV_MODE");
@@ -42,6 +46,12 @@ static inline void switchboardConfigureDevelopmentWhiteholeMapAllocation(struct 
     {
       basics_log("Switchboard failed to configure bounded sparse development map name=%s errno=%d\n", mapName, errno);
     }
+  }
+  // An LRU map is always preallocated, so only its size can shrink.
+  if (struct bpf_map *map = bpf_object__find_map_by_name(object, switchboardHostAffinityMapName);
+      map && bpf_map__set_max_entries(map, switchboardDevelopmentWhiteholeMapEntries) != 0)
+  {
+    basics_log("Switchboard failed to bound development map name=%s errno=%d\n", switchboardHostAffinityMapName, errno);
   }
 }
 
@@ -177,6 +187,11 @@ static inline bool switchboardBuildWhiteholeBinding(const Whitehole& whitehole,
 static inline void switchboardWhiteholeReplyFlowPinPath(String& path, uint32_t ifindex)
 {
   path.snprintf<"/sys/fs/bpf/prodigy_whitehole_reply_flows_{itoa}"_ctv>(ifindex);
+}
+
+static inline void switchboardHostAffinityPinPath(String& path, uint32_t ifindex)
+{
+  path.snprintf<"/sys/fs/bpf/prodigy_host_affinity_{itoa}"_ctv>(ifindex);
 }
 
 static inline void switchboardWormholeFlowPinPath(String& path, uint32_t ifindex)
@@ -691,6 +706,43 @@ static inline bool switchboardProgramUsesPinnedWhiteholeReplyFlowMap(Program *pr
 static inline bool switchboardReusePinnedWhiteholeReplyFlowMap(struct bpf_object *obj, uint32_t ifindex, Vector<int>& inner_map_fds)
 {
   return switchboardReusePinnedProgramMap(obj, ifindex, "white_replies", switchboardWhiteholeReplyFlowPinPath, inner_map_fds);
+}
+
+static inline bool switchboardHostAffinityMapCompatibleFD(int fd)
+{
+  // The size is the machine's own: development machines run a smaller table.
+  struct bpf_map_info info = {};
+  __u32 bytes = sizeof(info);
+  return fd >= 0 && bpf_map_get_info_by_fd(fd, &info, &bytes) == 0 &&
+         info.type == BPF_MAP_TYPE_LRU_HASH && info.key_size == sizeof(flow_key) &&
+         info.value_size == sizeof(switchboard_tcp_affinity) && info.map_flags == 0;
+}
+
+template <typename Program>
+static inline bool switchboardPinHostAffinity(Program *program, uint32_t ifindex)
+{
+  return switchboardPinSharedMap(program, ifindex, switchboardHostAffinityMapName, switchboardHostAffinityPinPath);
+}
+
+template <typename Program>
+static inline bool switchboardProgramUsesPinnedHostAffinity(Program *program, uint32_t ifindex)
+{
+  return switchboardProgramUsesPinnedMap(program, ifindex, switchboardHostAffinityMapName, switchboardHostAffinityPinPath);
+}
+
+// Hand the machine's pinned table to a host object before it loads. The pin
+// outlives the process and every program, so whichever hooks survive a restart
+// and whichever are loaded again still agree. True when no table is pinned yet:
+// the object's own instance then becomes the machine's once it is pinned.
+static inline bool switchboardReusePinnedHostAffinity(struct bpf_object *obj, uint32_t ifindex, Vector<int>& inner_map_fds)
+{
+  String path = {};
+  switchboardHostAffinityPinPath(path, ifindex);
+  const int fd = bpf_obj_get(path.c_str());
+  if (fd < 0) return errno == ENOENT;
+  ::close(fd);
+  return switchboardReusePinnedProgramMap(obj, ifindex, switchboardHostAffinityMapName, switchboardHostAffinityPinPath,
+                                          inner_map_fds, switchboardHostAffinityMapCompatibleFD);
 }
 
 template <typename Program>

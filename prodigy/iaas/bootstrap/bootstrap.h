@@ -315,7 +315,7 @@ public:
   {
     (void)coro;
     (void)cloudID;
-    failure.clear();
+    failure.assign("bootstrap inventory cannot reboot a cloud machine"_ctv);
   }
 
   void reportHardwareFailure(uint128_t uuid, const String& report) override
@@ -334,7 +334,7 @@ public:
   {
     (void)coro;
     (void)cloudID;
-    failure.clear();
+    failure.assign("bootstrap inventory cannot destroy a cloud machine"_ctv);
   }
 
   uint32_t supportedMachineKindsMask() const override

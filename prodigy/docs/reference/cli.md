@@ -10,7 +10,9 @@ deploy [target] [json|-|@path] [container blob] [--submit-only|--wait[=seconds]]
 applicationReport [target] [application]
 containerLogs [target] [application] [maximum bytes]
 updateProdigy [target] [binary or bundle]
-removeCluster [name|clusterUUID]
+removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
+listMachinePurchases [name|clusterUUID] [--provisioning]
+unfreezeProvisioning [name|clusterUUID]
 ```
 
 Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arguments accept inline content, `-` for standard input, or `@path`. Use `@file` in scripts to avoid shell quoting and preserve plan readability.

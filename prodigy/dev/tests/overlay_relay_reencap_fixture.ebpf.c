@@ -53,6 +53,7 @@ struct skb_shared_info___relay {
 } __attribute__((preserve_access_index));
 
 extern void *bpf_cast_to_kern_ctx(void *obj) __ksym;
+extern void *bpf_rdonly_cast(const void *obj, __u32 btf_id) __ksym;
 
 struct relay_tunnel_state {
   __u32 encapsulation;
@@ -66,19 +67,14 @@ struct relay_tunnel_state {
 __attribute__((__always_inline__)) static inline void readRelayTunnelState(struct __sk_buff *ctx, struct relay_tunnel_state *state)
 {
   struct sk_buff___relay *skb = bpf_cast_to_kern_ctx(ctx);
-  unsigned char *head = NULL;
-  unsigned int end = 0;
-  __u16 mac = 0, network = 0, transport = 0, innerMac = 0, innerNetwork = 0;
-  bpf_core_read(&head, sizeof(head), &skb->head);
-  bpf_core_read(&end, sizeof(end), &skb->end);
-  bpf_core_read(&mac, sizeof(mac), &skb->mac_header);
-  bpf_core_read(&network, sizeof(network), &skb->network_header);
-  bpf_core_read(&transport, sizeof(transport), &skb->transport_header);
-  bpf_core_read(&innerMac, sizeof(innerMac), &skb->inner_mac_header);
-  bpf_core_read(&innerNetwork, sizeof(innerNetwork), &skb->inner_network_header);
-  state->encapsulation = (__u32)BPF_CORE_READ_BITFIELD_PROBED(skb, encapsulation);
-  struct skb_shared_info___relay *shinfo = (void *)(head + end);
-  bpf_core_read(&state->gso_type, sizeof(state->gso_type), &shinfo->gso_type);
+  // Typed loads, not bpf_probe_read_kernel: that helper exists only in kernels
+  // built with tracing (CONFIG_BPF_EVENTS).
+  __u16 mac = skb->mac_header, network = skb->network_header, transport = skb->transport_header;
+  __u16 innerMac = skb->inner_mac_header, innerNetwork = skb->inner_network_header;
+  state->encapsulation = (__u32)BPF_CORE_READ_BITFIELD(skb, encapsulation);
+  struct skb_shared_info___relay *shinfo =
+      bpf_rdonly_cast(skb->head + skb->end, bpf_core_type_id_kernel(struct skb_shared_info___relay));
+  state->gso_type = shinfo->gso_type;
   state->mac_to_network = (__s32)network - (__s32)mac;
   state->network_to_transport = (__s32)transport - (__s32)network;
   state->transport_to_inner_mac = (__s32)innerMac - (__s32)transport;

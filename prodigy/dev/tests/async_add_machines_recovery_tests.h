@@ -266,3 +266,202 @@ static void testAsyncAddMachinesRecoveryPersistence(TestSuite& suite)
                  "async_addmachines_recovery_retires_provider_stack_after_resume");
   }
 }
+
+// A failed operation fences new credentials and bundle updates. The master that
+// failed it must finish or end it; the next promotion may never come.
+static void testAddMachinesRetryAndAbandon(TestSuite& suite)
+{
+  ScopedRing ring;
+  auto seed = [](auto& brain, uint64_t operationID) -> ProdigyPendingAddMachinesOperation& {
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.nBrains = 1;
+    brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(makeAsyncRecoveryOperation(operationID));
+    return brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.back();
+  };
+  {
+    ResumableAddMachinesBrain brain = {};
+    seed(brain, 21);
+    brain.failBootstrap = true;
+    const bool resumed = brain.resumePendingAddMachinesOperation(21);
+    const auto *failed = brain.findPendingAddMachinesOperation(21);
+    suite.require(!resumed && failed && failed->resumeAttempts == 1, "addmachines_retry_fixture_fails_first_resume");
+    suite.expect(brain.addMachinesRetryArmed == 1, "addmachines_retry_is_armed_by_a_failed_resume");
+    brain.failBootstrap = false;
+    brain.retryPendingAddMachinesOperations();
+    suite.expect(brain.bootstrappedMachines.empty() && brain.addMachinesRetryArmed == 2,
+                 "addmachines_retry_backs_off");
+    brain.findPendingAddMachinesOperation(21)->updatedAtMs -= int64_t(Brain::addMachinesRetryDelayMs(1));
+    brain.updateSelfState = Brain::UpdateSelfState::waitingForFollowerReboots;
+    brain.retryPendingAddMachinesOperations();
+    suite.expect(brain.bootstrappedMachines.empty() && brain.addMachinesRetryArmed == 3,
+                 "addmachines_retry_waits_for_a_bundle_update");
+    brain.updateSelfState = Brain::UpdateSelfState::idle;
+    brain.retryPendingAddMachinesOperations();
+    suite.expect(brain.bootstrappedMachines.size() == 1 && brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() &&
+                     brain.authoritativeTopology.machines.size() == 1,
+                 "addmachines_retry_completes_in_the_same_epoch");
+    suite.expect(Brain::addMachinesRetryDelayMs(1) == 5'000 && Brain::addMachinesRetryDelayMs(3) == 20'000 &&
+                     Brain::addMachinesRetryDelayMs(UINT32_MAX) == 300'000,
+                 "addmachines_retry_delay_is_bounded");
+  }
+  {
+    // The topology committed, then the journal's erasure failed.
+    ResumableAddMachinesBrain brain = {};
+    auto& operation = seed(brain, 22);
+    brain.authoritativeTopology = operation.plannedTopology;
+    const bool resumed = brain.resumePendingAddMachinesOperation(22);
+    suite.expect(resumed && brain.bootstrappedMachines.empty() && brain.stoppedMachines.empty() &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() &&
+                     brain.authoritativeTopology.machines.size() == 1,
+                 "addmachines_resume_never_reinstalls_a_joined_machine");
+  }
+  {
+    ResumableAddMachinesBrain brain = {};
+    seed(brain, 23);
+    auto& operation = brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.back();
+    ClusterMachine created = operation.machinesToBootstrap.front();
+    created.uuid = 0xadd99;
+    created.source = ClusterMachineSource::created;
+    created.backing = ClusterMachineBacking::cloud;
+    created.cloud.cloudID.assign("i-paid"_ctv);
+    created.ssh.address.assign("10.22.0.99"_ctv);
+    created.addresses.privateAddresses.clear();
+    prodigyAppendUniqueClusterMachineAddress(created.addresses.privateAddresses, "10.22.0.99"_ctv, 24, "10.22.0.1"_ctv);
+    operation.plannedTopology.machines.push_back(created);
+    operation.machinesToBootstrap.push_back(created);
+    const auto before = brain.masterAuthorityRuntimeState;
+    String failure = {};
+    Vector<ClusterMachine> abandoned = {};
+    suite.expect(!brain.applyAddMachinesAbandon(operation, {}, failure, &abandoned) &&
+                     std::string(failure.c_str()).find("i-paid") != std::string::npos && abandoned.empty() &&
+                     brain.masterAuthorityRuntimeState == before,
+                 "addmachines_abandon_names_the_paid_machine_it_would_leave");
+    Vector<String> confirmed = {};
+    confirmed.push_back("i-paid"_ctv);
+    brain.authoritativeTopology = operation.plannedTopology;
+    suite.expect(!brain.applyAddMachinesAbandon(operation, confirmed, failure, &abandoned) &&
+                     brain.masterAuthorityRuntimeState == before,
+                 "addmachines_abandon_refuses_joined_machines");
+    brain.authoritativeTopology = {};
+    suite.expect(brain.applyAddMachinesAbandon(operation, confirmed, failure, &abandoned) && abandoned.size() == 2 &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
+                 "addmachines_abandon_ends_the_operation");
+  }
+  {
+    // An attempt that waits for a silent machine must not block the operator.
+    ProvisioningTicketFixture fixture(62'031);
+    auto& brain = fixture.brain;
+    brain.advanceMasterAuthorityEpoch();
+    auto operation = makeAsyncRecoveryOperation(24);
+    operation.request.clusterUUID = brain.brainConfig.clusterUUID;
+    brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.push_back(operation);
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.activeAddMachinesOperations.insert(24);
+    bool stopped = false;
+    brain.awaitAddMachinesCohortReadiness(24, [&](bool ready) {
+      stopped = !ready;
+      brain.activeAddMachinesOperations.erase(24);
+    });
+    ResolveMachinePurchase request = {};
+    request.clusterUUID = brain.brainConfig.clusterUUID;
+    request.operationID = 24;
+    request.action = ResolveMachinePurchase::abandon;
+    String failure = {};
+    bool resume = false;
+    const bool early = brain.applyMachinePurchaseResolution(request, failure, resume);
+    suite.expect(!early && stopped && !failure.empty() &&
+                     !brain.addMachinesOperationRetryable(brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.back()),
+                 "addmachines_abandon_stops_a_waiting_attempt_and_its_retries");
+    suite.expect(brain.applyMachinePurchaseResolution(request, failure, resume) && !resume &&
+                     !brain.findPendingAddMachinesOperation(24),
+                 "addmachines_abandon_ends_the_stopped_operation");
+  }
+  for (bool authorityLost : {false, true})
+  {
+    // GCP reads its inventory asynchronously and refuses a call without a
+    // coroutine. A created machine without its address yet needs that read.
+    ResumableAddMachinesBrain brain = {};
+    AutoProvisionBrainIaaS iaas = {};
+    brain.iaas = &iaas;
+    brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::gcp;
+    auto& operation = seed(brain, 25);
+    ClusterMachine created = operation.machinesToBootstrap.front();
+    created.source = ClusterMachineSource::created;
+    created.backing = ClusterMachineBacking::cloud;
+    created.cloud.schema.assign("gcp-vm"_ctv);
+    created.cloud.cloudID.assign("gcp-created"_ctv);
+    created.ssh.address.clear();
+    created.addresses = {};
+    operation.plannedTopology.machines.clear();
+    operation.plannedTopology.machines.push_back(created);
+    operation.machinesToBootstrap.clear();
+    operation.request.adoptedMachines.push_back(created);
+    std::unique_ptr<Machine> snapshot(makeMachineSnapshot("gcp-vm"_ctv, "10.22.0.40"_ctv, created.cloud.cloudID, created.uuid));
+    iaas.inventorySnapshots.push_back(snapshot.get());
+    iaas.suspendInventory = true;
+    bool completed = false, success = false;
+    brain.resumePendingAddMachinesOperationAsync(25, [&](bool durable) {
+      completed = true;
+      success = durable;
+    });
+    suite.require(iaas.suspendedInventoryStack && !completed && brain.bootstrappedMachines.empty() &&
+                      brain.activeAddMachinesOperations.contains(25),
+                  "addmachines_resume_waits_for_an_asynchronous_inventory");
+    if (!iaas.suspendedInventoryStack) continue;
+    if (authorityLost) brain.advanceMasterAuthorityEpoch();
+    std::exchange(iaas.suspendedInventoryStack, nullptr)->co_consume();
+    if (authorityLost)
+      suite.expect(!completed && brain.bootstrappedMachines.empty() && !brain.activeAddMachinesOperations.contains(25) &&
+                       brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.size() == 1,
+                   "addmachines_inventory_from_a_lost_authority_is_dropped");
+    else
+      suite.expect(completed && success && brain.bootstrappedMachines.size() == 1 &&
+                       brain.bootstrappedMachines.front().ssh.address.equals("10.22.0.40"_ctv) &&
+                       brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty() &&
+                       brain.authoritativeTopology.machines.size() == 1,
+                   "addmachines_resume_finishes_after_an_asynchronous_inventory");
+  }
+  {
+    // A promoted master inherits both the rollout and the operation.
+    ResumableAddMachinesBrain brain = {};
+    seed(brain, 26);
+    brain.updateSelfState = Brain::UpdateSelfState::waitingForFollowerReboots;
+    brain.resumePendingAddMachinesOperations();
+    const auto *waiting = brain.findPendingAddMachinesOperation(26);
+    suite.expect(waiting && waiting->resumeAttempts == 0 && waiting->lastFailure.empty() &&
+                     brain.bootstrappedMachines.empty() && brain.activeAddMachinesOperations.empty() &&
+                     brain.addMachinesRetryArmed == 1,
+                 "addmachines_promotion_waits_for_an_inherited_bundle_update");
+    brain.updateSelfState = Brain::UpdateSelfState::idle;
+    brain.retryPendingAddMachinesOperations();
+    suite.expect(brain.bootstrappedMachines.size() == 1 &&
+                     brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.empty(),
+                 "addmachines_promotion_resumes_after_the_bundle_update");
+  }
+  {
+    // An inherited purchase is not even judged until the update finishes.
+    ProvisioningTicketFixture fixture(62'032);
+    auto& brain = fixture.brain;
+    brain.advanceMasterAuthorityEpoch();
+    auto operation = makeAsyncRecoveryOperation(27);
+    operation.request.clusterUUID = brain.brainConfig.clusterUUID;
+    operation.machinesToBootstrap.clear();
+    auto& state = brain.masterAuthorityRuntimeState;
+    state.pendingAddMachinesOperations.push_back(operation);
+    auto& intent = state.pendingAddMachinesProvisioningIntents.emplace_back();
+    intent.operationID = 27;
+    intent.instructions.emplace_back().count = 1;
+    brain.commitMasterAuthorityStateChangeAsync({});
+    brain.updateSelfState = Brain::UpdateSelfState::waitingForFollowerReboots;
+    brain.resumePendingAddMachinesOperations();
+    suite.expect(brain.findPendingAddMachinesOperation(27)->lastFailure.empty() &&
+                     brain.pendingProvisioningAcknowledgements.contains(27) && brain.addMachinesRetryArmed,
+                 "addmachines_purchase_waits_for_an_inherited_bundle_update");
+    brain.updateSelfState = Brain::UpdateSelfState::idle;
+    brain.retryPendingAddMachinesOperations();
+    suite.expect(!brain.findPendingAddMachinesOperation(27)->lastFailure.empty() && !fixture.provider.spinCalls &&
+                     !brain.pendingProvisioningAcknowledgements.contains(27),
+                 "addmachines_purchase_is_judged_after_the_bundle_update");
+  }
+}

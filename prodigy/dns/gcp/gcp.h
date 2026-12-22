@@ -66,45 +66,17 @@ private:
     {
       co_return false;
     }
-    if (presence == ProdigyDNSRecordPresence::missing)
-    {
-      if (removing)
-      {
-        failure.clear();
-        co_return true;
-      }
-    }
-    else if (removing == false)
+    const bool exists = presence == ProdigyDNSRecordPresence::exact;
+    if (removing ? !exists : exists && liveTTL == record.ttl)
     {
       failure.clear();
       co_return true;
     }
-    String value = {};
-    if (prodigyDNSRecordSingleValue(record, value, failure) == false)
-    {
-      co_return false;
-    }
-
-    ProdigyDNSHTTPRequest request = {};
-    request.method = MultiCurlClient::Method::post;
-    request.url.snprintf<"https://dns.googleapis.com/dns/v1/projects/{}/managedZones/{}/changes"_ctv>(projectPath, zonePath);
-    request.headers.push_back({"Content-Type"_ctv, "application/json"_ctv});
-    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
-    {
-      co_return false;
-    }
-    request.body.assign("{\""_ctv);
-    request.body.append(removing ? "deletions" : "additions");
-    request.body.append("\":[{\"name\":"_ctv);
-    prodigyAppendEscapedJSONStringLiteral(request.body, record.name);
-    prodigyDNSAppendJSONKV(request.body, "type", record.type);
-    // A deletion must name the live TTL or Cloud DNS rejects it.
-    request.body.snprintf_add<",\"ttl\":{itoa},\"rrdatas\":["_ctv>(removing ? liveTTL : record.ttl);
-    prodigyAppendEscapedJSONStringLiteral(request.body, value);
-    request.body.append("]}]}"_ctv);
-    String response = {};
-    long httpCode = 0;
-    co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "gcp cloud dns change failed");
+    // Cloud DNS replaces a TTL atomically by deleting the matching live set
+    // and adding the desired set in the same change.
+    co_return co_await changeRRSet(coro, record, credential, projectPath, zonePath,
+                                 exists ? &record.values : nullptr, liveTTL,
+                                 removing ? nullptr : &record.values, failure);
   }
 
   ProdigyHostTask<bool> changeTXT(CoroutineStack *coro, bool removing, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure)

@@ -1,12 +1,10 @@
 #pragma once
 
 #include <arpa/inet.h>
-#include <poll.h>
 
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/neuron/base.h>
 #include <prodigy/peer.address.helpers.h>
-#include <prodigy/brain/timing.knobs.h>
 #include <networking/includes.h>
 #include <services/prodigy.h>
 #include <prodigy/types.h>
@@ -456,73 +454,14 @@ static inline bool prodigyMachineProvisioningReady(const Machine& machine)
   return prodigyResolveMachinePeerAddress(machine, peerAddress) && prodigyResolveMachineSSHAddress(machine, sshAddress);
 }
 
-static inline bool prodigyMachineSSHSocketAcceptingConnections(const Machine& machine, uint32_t timeoutMs = prodigyBrainControlPlaneConnectTimeoutMs)
-{
-  IPAddress sshAddress = {};
-  uint16_t sshPort = 0;
-  if (prodigyResolveMachineSSHSocketAddress(machine, sshAddress, sshPort) == false)
-  {
-    return false;
-  }
-
-  TCPSocket probe = {};
-  probe.setIPVersion(sshAddress.is6 ? AF_INET6 : AF_INET);
-  probe.setNonBlocking();
-  probe.setDatacenterCongestion();
-  probe.setDaddr(sshAddress, sshPort);
-
-  bool ready = false;
-  int connectResult = probe.connect();
-  if (connectResult == 0)
-  {
-    ready = true;
-  }
-  else
-  {
-    int connectErrno = errno;
-    if (connectErrno == EINPROGRESS || connectErrno == EALREADY || connectErrno == EWOULDBLOCK || connectErrno == EAGAIN)
-    {
-      struct pollfd pollFD = {};
-      pollFD.fd = probe.fd;
-      pollFD.events = POLLOUT | POLLERR | POLLHUP;
-
-      int pollResult = 0;
-      do
-      {
-        pollResult = ::poll(&pollFD, 1, int(timeoutMs));
-      } while (pollResult < 0 && errno == EINTR);
-
-      if (pollResult > 0)
-      {
-        int socketError = 0;
-        socklen_t socketErrorLen = sizeof(socketError);
-        if (::getsockopt(probe.fd, SOL_SOCKET, SO_ERROR, &socketError, &socketErrorLen) == 0 && socketError == 0)
-        {
-          ready = true;
-        }
-      }
-    }
-  }
-
-  if (probe.fd >= 0)
-  {
-    probe.close();
-    probe.fd = -1;
-  }
-
-  return ready;
-}
-
-static inline bool prodigyMachineProvisioningSSHReady(const Machine& machine, uint32_t timeoutMs = prodigyBrainControlPlaneConnectTimeoutMs)
-{
-  return prodigyMachineProvisioningReady(machine) && prodigyMachineSSHSocketAcceptingConnections(machine, timeoutMs);
-}
-
 static inline bool prodigyMachinesShareIdentity(const Machine& lhs, const Machine& rhs)
 {
-  if (lhs.uuid != 0 && rhs.uuid != 0 && lhs.uuid == rhs.uuid)
+  // A UUID is the machine's identity once both sides carry one. Two machines
+  // with different UUIDs are different even when a cloud ID or address was
+  // reused; the fallbacks below are only for records that lack a UUID.
+  if (lhs.uuid != 0 && rhs.uuid != 0)
   {
-    return true;
+    return lhs.uuid == rhs.uuid;
   }
 
   if (lhs.cloudID.size() > 0 && rhs.cloudID.size() > 0 && lhs.cloudID.equals(rhs.cloudID))

@@ -4255,6 +4255,17 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
   return true;
 }
 
+static inline bool prodigyPublicTlsKeyMatchesCertificate(const String& certPem, const String& keyPem)
+{
+  X509 *cert = VaultPem::x509FromPem(certPem);
+  EVP_PKEY *key = cert == nullptr ? nullptr : VaultPem::privateKeyFromPem(keyPem);
+  const bool matches = key != nullptr && X509_check_private_key(cert, key) == 1;
+  if (key) EVP_PKEY_free(key);
+  if (cert) X509_free(cert);
+  if (matches == false) ERR_clear_error();
+  return matches;
+}
+
 static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
     ProdigyPersistentBrainSnapshot& snapshot,
     const ProdigyPersistentBrainSnapshotSecrets& secrets,
@@ -4549,28 +4560,33 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
     }
   }
 
+  // Certificates of different deployments may share an identity name and
+  // generation, so a key goes only to a certificate whose public key it holds.
   for (const ProdigyPersistentPublicTlsCertificateSecret& certificateSecret : secrets.publicTlsCertificateSecrets)
   {
-    bool matched = false;
     for (PublicTlsCertificateState& certificate : snapshot.masterAuthority.runtimeState.publicTlsCertificates)
     {
-      if (certificate.identity.name.equals(certificateSecret.identityName) && certificate.identity.generation == certificateSecret.generation)
+      if (certificate.identity.keyPem.size() == 0 && certificate.identity.name.equals(certificateSecret.identityName) &&
+          certificate.identity.generation == certificateSecret.generation &&
+          prodigyPublicTlsKeyMatchesCertificate(certificate.identity.certPem, certificateSecret.keyPem))
       {
         certificate.identity.keyPem = certificateSecret.keyPem;
-        matched = true;
         break;
       }
     }
-
-    if (matched == false)
-    {
-      if (failure)
-      {
-        failure->snprintf<"persistent brain snapshot public tls secret missing certificate {}"_ctv>(
-            certificateSecret.identityName);
-      }
-      return false;
-    }
+  }
+  for (PublicTlsCertificateState& certificate : snapshot.masterAuthority.runtimeState.publicTlsCertificates)
+  {
+    if (certificate.identity.certPem.size() == 0 || certificate.identity.keyPem.size() > 0) continue;
+    // One unusable certificate must not keep the Brain down: the lifecycle
+    // re-imports its lineage or orders a replacement.
+    certificate.nextRenewAtMs = 0;
+    certificate.lastFailure.assign("stored private key is missing or does not match the certificate"_ctv);
+    basics_log("public TLS certificate needs reissue applicationID=%u deploymentID=%llu wormhole=%.*s identity=%.*s failure=%.*s\n",
+               unsigned(certificate.spec.applicationID), (unsigned long long)certificate.spec.deploymentID,
+               int(certificate.spec.wormholeName.size()), reinterpret_cast<const char *>(certificate.spec.wormholeName.data()),
+               int(certificate.identity.name.size()), reinterpret_cast<const char *>(certificate.identity.name.data()),
+               int(certificate.lastFailure.size()), reinterpret_cast<const char *>(certificate.lastFailure.data()));
   }
 
   snapshot.masterAuthority.runtimeState.transportTLSAuthority.clusterRootKeyPem = secrets.transportTLSAuthorityClusterRootKeyPem;

@@ -485,7 +485,7 @@ public:
                                                             MultiCurlClient::TimePoint operationDeadline = MultiCurlClient::TimePoint::max())
   {
     MultiCurlClient::Request request = {};
-    request.url.snprintf<"https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances?filter=labels.app%3Aprodigy&maxResults=500&fields=items(id,creationTimestamp,labels,networkInterfaces(networkIP,ipv6Address,accessConfigs(natIP,externalIpv6)),zone,scheduling(preemptible,provisioningModel),reservationAffinity(consumeReservationType),resourceStatus(physicalHost,physicalHostTopology(cluster,block,subblock)),disks(boot,initializeParams(sourceImage),source)),nextPageToken"_ctv>(project, instanceZone);
+    request.url.snprintf<"https://compute.googleapis.com/compute/v1/projects/{}/zones/{}/instances?filter=labels.app%3Aprodigy&maxResults=500&fields=items(id,creationTimestamp,labels,networkInterfaces(networkIP,ipv6Address,accessConfigs(natIP,externalIpv6)),zone,scheduling(preemptible,provisioningModel),reservationAffinity(consumeReservationType),resourceStatus(physicalHost,physicalHostTopology(cluster,block,subblock)),disks(boot,initializeParams(sourceImage),source),status),nextPageToken"_ctv>(project, instanceZone);
     appendPageTokenQuery(request.url, pageToken);
     request.resolveHost.assign("compute.googleapis.com"_ctv);
     request.authority.assign("compute.googleapis.com"_ctv);
@@ -1391,10 +1391,12 @@ private:
       }
     }
 
+    // GCP reports ANY_RESERVATION on every ordinary instance: it may use a
+    // matching reservation but does not say it holds one.
     if (auto reservationAffinity = inst["reservationAffinity"]; reservationAffinity.is_object())
     {
       std::string_view consumeReservationType;
-      if (!reservationAffinity["consumeReservationType"].get(consumeReservationType) && consumeReservationType != "NO_RESERVATION")
+      if (!reservationAffinity["consumeReservationType"].get(consumeReservationType) && consumeReservationType == "SPECIFIC_RESERVATION")
       {
         return MachineLifetime::reserved;
       }
@@ -1441,6 +1443,16 @@ private:
     String cluster;
     return prodigyJSONString(inst["labels"]["prodigy_cluster_uuid"], cluster) == simdjson::SUCCESS &&
            cluster == clusterLabel;
+  }
+
+  // A stopped or preempted instance stays listed until it is deleted. It runs
+  // nothing, so inventory must not offer it as a machine or a Brain.
+  static bool isStoppedInstance(simdjson::dom::element inst)
+  {
+    std::string_view status;
+    return inst["status"].get(status) == simdjson::SUCCESS &&
+           (status == "TERMINATED" || status == "STOPPED" || status == "STOPPING" ||
+            status == "PENDING_STOP" || status == "DEPROVISIONING");
   }
 
   static bool isSpotInstance(simdjson::dom::element inst)
@@ -2429,7 +2441,7 @@ public:
     } activeInventory {inventoryOperations};
     Vector<std::unique_ptr<Machine>> pendingMachines = {};
     auto visit = [&](simdjson::dom::element instance) -> bool {
-      if (isClusterInstance(instance, clusterMembershipValue))
+      if (isClusterInstance(instance, clusterMembershipValue) && isStoppedInstance(instance) == false)
       {
         pendingMachines.emplace_back(buildMachineFromInstance(instance));
       }
@@ -2473,7 +2485,8 @@ public:
     bool pendingSelfIsBrain = false;
     Vector<std::unique_ptr<BrainView>> pendingBrains = {};
     auto visit = [&](simdjson::dom::element instance) -> bool {
-      if (isBrainInstance(instance) == false || isClusterInstance(instance, clusterMembershipValue) == false)
+      if (isBrainInstance(instance) == false || isClusterInstance(instance, clusterMembershipValue) == false ||
+          isStoppedInstance(instance))
       {
         return true;
       }
@@ -2874,8 +2887,10 @@ public:
   void destroyClusterMachines(CoroutineStack *coro,
                               const String& clusterUUID,
                               uint32_t& destroyed,
-                              String& failure) override
+                              String& failure,
+                              const Vector<String>& skipCloudIDs = {}) override
   {
+    auto skipped = prodigyOwnSweepExclusions(skipCloudIDs);
     String targetClusterUUID;
     targetClusterUUID.assign(clusterUUID);
     destroyed = 0;
@@ -2942,7 +2957,7 @@ public:
                                              token,
                                              deadline);
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
-          transaction.run(coro, targetClusterUUID, destroyed, failure);
+          transaction.run(coro, targetClusterUUID, destroyed, failure, std::move(skipped));
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);

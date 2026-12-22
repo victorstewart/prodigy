@@ -84,7 +84,7 @@ __attribute__((__always_inline__)) static inline __u32 switchboardPacketHash(str
 __attribute__((__always_inline__)) static inline void switchboardConnectionTableLookup(struct container_id *containerID, struct packet_description *pckt)
 {
   if (pckt->flow.proto != IPPROTO_TCP) return;
-  const struct switchboard_tcp_affinity *entry = bpf_map_lookup_elem(&lru_mapping, &pckt->flow);
+  const struct switchboard_tcp_affinity *entry = bpf_map_lookup_elem(&SWITCHBOARD_TCP_AFFINITY, &pckt->flow);
   if (entry != NULL && (!(pckt->flags & F_SYN_SET) ||
       (entry->saw_syn && entry->initial_sequence == pckt->tcp_sequence)))
   {
@@ -92,40 +92,40 @@ __attribute__((__always_inline__)) static inline void switchboardConnectionTable
   }
 }
 
+// Control packets can consult the same ring without creating TCP affinity.
+__attribute__((__always_inline__)) static inline struct container_id *switchboardRingCandidate(
+    struct packet_description *pckt, __u32 index, bool isIPv6)
+{
+  __u32 *ring = bpf_map_lookup_elem(&cid_rings, &index);
+  if (!ring) return NULL;
+  __u32 slot = switchboardPacketHash(pckt, isIPv6) % RING_SIZE;
+  return bpf_map_lookup_elem(ring, &slot);
+}
+
 __attribute__((__always_inline__)) static inline void switchboardSelectContainer(struct container_id *containerID,
                                                                                  struct packet_description *pckt,
                                                                                  struct portal_meta *portalMeta,
                                                                                  bool isIPv6)
 {
-  __u32 hashringIndex = portalMeta->slot;
-  __u32 *hashringID = bpf_map_lookup_elem(&cid_rings, &hashringIndex);
+  struct container_id *candidate = switchboardRingCandidate(pckt, portalMeta->slot, isIPv6);
+  if (!candidate) return;
+  *containerID = *candidate;
 
-  if (hashringID)
+  if (pckt->flow.proto == IPPROTO_TCP)
   {
-    __u32 slot = switchboardPacketHash(pckt, isIPv6) % RING_SIZE;
-    struct container_id *tentativeContainerID = bpf_map_lookup_elem(hashringID, &slot);
-
-    if (tentativeContainerID)
+    struct switchboard_tcp_affinity entry = {};
+    entry.container = *containerID;
+    entry.saw_syn = (pckt->flags & F_SYN_SET) != 0;
+    entry.initial_sequence = entry.saw_syn ? pckt->tcp_sequence : 0;
+    if (bpf_map_update_elem(&SWITCHBOARD_TCP_AFFINITY, &pckt->flow, &entry, BPF_NOEXIST) != 0)
     {
-      bpf_memcpy(containerID, tentativeContainerID, sizeof(struct container_id));
-
-      if (pckt->flow.proto == IPPROTO_TCP)
-      {
-        struct switchboard_tcp_affinity entry = {};
-        entry.container = *containerID;
-        entry.saw_syn = (pckt->flags & F_SYN_SET) != 0;
-        entry.initial_sequence = entry.saw_syn ? pckt->tcp_sequence : 0;
-        if (bpf_map_update_elem(&lru_mapping, &pckt->flow, &entry, BPF_NOEXIST) != 0)
-        {
-          // A parallel packet may already have selected the owner. A fresh SYN
-          // may reuse a tuple belonging to an earlier TCP connection.
-          struct container_id prior = {};
-          switchboardConnectionTableLookup(&prior, pckt);
-          if (prior.hasID) *containerID = prior;
-          else if (bpf_map_update_elem(&lru_mapping, &pckt->flow, &entry, BPF_ANY) != 0)
-            containerID->hasID = false;
-        }
-      }
+      // A parallel packet may already have selected the owner. A fresh SYN
+      // may reuse a tuple belonging to an earlier TCP connection.
+      struct container_id prior = {};
+      switchboardConnectionTableLookup(&prior, pckt);
+      if (prior.hasID) *containerID = prior;
+      else if (bpf_map_update_elem(&SWITCHBOARD_TCP_AFFINITY, &pckt->flow, &entry, BPF_ANY) != 0)
+        containerID->hasID = false;
     }
   }
 }

@@ -830,7 +830,8 @@ public:
   void run(CoroutineStack *coro,
            const String& clusterUUID,
            uint32_t& destroyed,
-           String& failure)
+           String& failure,
+           Vector<String> skipCloudIDs = {})
   {
     String clusterLabel;
     clusterLabel.assign(clusterUUID);
@@ -859,6 +860,26 @@ public:
         }))
     {
       co_await coro->suspendAtIndex(suspendIndex);
+    }
+    // A skipped instance is matched by its numeric id or its name, since
+    // callers know GCP machines by either.
+    if (failure.empty() && discoveryComplete && skipCloudIDs.empty() == false)
+    {
+      Vector<Target> kept;
+      for (Target& target : targets)
+      {
+        bool skipped = false;
+        for (const String& skip : skipCloudIDs)
+        {
+          skipped = skipped || skip.equals(target.cloudID) || skip.equals(target.name);
+        }
+        if (skipped)
+        {
+          continue;
+        }
+        kept.push_back(std::move(target));
+      }
+      targets = std::move(kept);
     }
     if (failure.empty() == false || discoveryComplete == false || targets.empty())
     {

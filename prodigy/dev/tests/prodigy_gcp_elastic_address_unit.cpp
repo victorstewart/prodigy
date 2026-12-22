@@ -274,6 +274,36 @@ static String requestID(const String& url)
   return GcpComputeTransaction::slice(text, marker + 10, 36);
 }
 
+static void testAddressWithoutIPVersionIsAccepted(TestSuite& suite)
+{
+  for (const bool ipv6 : {false, true})
+  {
+    ScriptedHttpClient http;
+    ScriptedDelayQueue delay;
+    http.add(200, "{\"items\":[{\"id\":\"42\",\"name\":\"target\"}]}"_ctv);
+    http.add(200, targetWithoutConfig());
+    String version;
+    if (ipv6)
+    {
+      version.assign(",\"ipVersion\":\"IPV6\""_ctv);
+    }
+    String lookup;
+    lookup.snprintf<"{\"items\":[{\"id\":\"77\",\"name\":\"allocated\",\"address\":\"34.1.2.3\",\"addressType\":\"EXTERNAL\"{},\"region\":\"https://www.googleapis.com/compute/v1/projects/project/regions/region\",\"networkTier\":\"PREMIUM\"}]}"_ctv>(
+        version);
+    http.add(200, lookup);
+    GcpElasticAddressTransaction tx = transaction(http, delay);
+    ProviderElasticAddressPlan plan;
+    String failure;
+    CoroutineStack stack;
+    ProviderElasticAddressRequest input = request();
+    tx.prepare(&stack, input, plan, failure);
+    const bool finished = drive(stack, http, delay);
+    suite.expect(finished && failure.empty() != ipv6 && plan.opaque.empty() == ipv6,
+                 ipv6 ? "elastic_address_with_another_ip_version_is_refused" :
+                        "elastic_address_without_ip_version_is_accepted");
+  }
+}
+
 static void testDurablePlanAndStableMutationIDs(TestSuite& suite)
 {
   ScriptedHttpClient prepareHttp;
@@ -839,6 +869,7 @@ static void testReleasePreflightAndPartialState(TestSuite& suite)
 int main(void)
 {
   TestSuite suite;
+  testAddressWithoutIPVersionIsAccepted(suite);
   testDurablePlanAndStableMutationIDs(suite);
   testAlreadySatisfiedCompensationIsNoMutation(suite);
   testCompensationRequiresExactDesiredAccessConfig(suite);

@@ -208,6 +208,15 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
                !brain.memberRelocation(id) && !spare.storageReserved.dataMB,
                "sequential_move_declines_unsealed_retained_width_before_reservation");
   machines[1].storageReserved = std::move(savedPools);
+  // The sealed records of every operation share one Brain peer frame.
+  auto& runtimeFailure = brain.containers.at(first)->wormholeRuntimeFailure;
+  runtimeFailure.reserve(StreamingTestBrain::brainPeerServingRecordBytesMaximum + 64);
+  while (runtimeFailure.size() < StreamingTestBrain::brainPeerServingRecordBytesMaximum)
+    runtimeFailure.append("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
+  suite.expect(!brain.prepareMemberRelocations(&deployment, brain.containers.at(first), &spare, target, pending) &&
+               !brain.memberRelocation(id) && brain.statefulServingRuntimeStates.empty() && !spare.storageReserved.dataMB,
+               "sequential_move_declines_records_over_peer_frame_before_reservation");
+  runtimeFailure.reset();
   if (!suite.require(brain.prepareMemberRelocations(&deployment, brain.containers.at(first), &spare, target, pending) &&
                      charged(2), "sequential_move_reserves_both_shards_without_releasing_originals")) return;
   const auto initial = *brain.memberRelocation(id);
@@ -856,6 +865,7 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   BrainBase *previousBrain = thisBrain;
   thisNeuron = &local;
 
+  AutoProvisionBrainIaaS provider = {};
   StreamingTestBrain brain = {};
   NoopBrainIaaS iaas = {};
   brain.iaas = &iaas;
@@ -1011,7 +1021,13 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
       testRefusedMemberStaysWithoutConstructiveMoves(suite, brain, deployment, moving);
       testRefusedMemberRelocation(suite, brain, deployment, machines, moving);
     }
-    else testSingleMemberRelocation(suite, brain, deployment, machines, moving);
+    else
+    {
+      // Price the full requested step. A fixed fleet can instead take a smaller
+      // step in place when the spare is one MB short of the requested grant.
+      brain.iaas = &provider;
+      testSingleMemberRelocation(suite, brain, deployment, machines, moving);
+    }
     thisBrain = &brain;
     for (auto *member : deployment.containers)
     {

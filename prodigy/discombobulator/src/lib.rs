@@ -8,3 +8,6 @@ pub mod plan;
 pub mod registry;
 
 pub use cli::run;
+
+#[cfg(target_os = "linux")]
+mod send_stream;

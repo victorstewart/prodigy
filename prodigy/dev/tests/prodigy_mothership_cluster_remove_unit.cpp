@@ -103,6 +103,48 @@ public:
   bool hasLiveTopology = false;
   ClusterTopology liveTopology = {};
 
+  FreezeProvisioning frozen = {};
+  uint32_t freezes = 0, thaws = 0;
+  bool failFreeze = false, failThaw = false, failCommit = false, lostCommit = false;
+  // The master answered and refused, rather than never answering.
+  bool refuseFreeze = false;
+  MothershipProdigyCluster checkpoint = {};
+
+  bool provisioning(const MothershipProdigyCluster& cluster, uint8_t action, FreezeProvisioning& report, String& failure) override
+  {
+    if (action == FreezeProvisioning::unfreeze)
+    {
+      ++thaws;
+      if (failThaw) failure.assign("thaw failed"_ctv);
+      return !failThaw;
+    }
+    ++freezes;
+    if (refuseFreeze)
+    {
+      report.failure.assign("freeze refused"_ctv);
+      failure.assign(report.failure);
+      return false;
+    }
+    if (failFreeze || !callOrder.empty()) { failure.assign("freeze failed"_ctv); return false; }
+    report = frozen;
+    if (!report.hasTopology) report.topology = cluster.topology;
+    return true;
+  }
+
+  bool commitFrozenRemoval(const MothershipProdigyCluster& cluster, const Vector<String>& ids, bool& uncertain, String *failure) override
+  {
+    uncertain = lostCommit;
+    if (lostCommit || failCommit || stopAdoptedCalls || destroyCreatedCalls)
+    {
+      if (failure) failure->assign("commit failed"_ctv);
+      return false;
+    }
+    checkpoint = cluster;
+    checkpoint.removalCommitted = true;
+    checkpoint.removalCloudIDs = ids;
+    return true;
+  }
+
   bool readLiveClusterTopology(const MothershipProdigyCluster& cluster, ClusterTopology& topology, String *failure = nullptr) override
   {
     liveTopologyReads += 1;
@@ -213,6 +255,7 @@ public:
   Vector<String> stoppedSSHAddresses = {};
   Vector<String> unreachableSSHAddresses = {};
   Vector<bool> sweepRequestedByCall = {};
+  Vector<Vector<String>> sweepExclusionsByCall = {};
 
   Vector<uint32_t> waitsBeforeSweep = {};
   // The next destroy calls that fail.
@@ -241,11 +284,13 @@ public:
     return true;
   }
 
-  bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines, bool sweepClusterTag, uint32_t& destroyed, String *failure = nullptr) override
+  bool destroyCreatedCloudMachines(const MothershipProdigyCluster& cluster, const Vector<ClusterMachine>& machines,
+                                   bool sweepClusterTag, const Vector<String>& skipCloudIDs, uint32_t& destroyed, String *failure = nullptr) override
   {
     (void)cluster;
     namedMachinesByCall.push_back(uint32_t(machines.size()));
     sweepRequestedByCall.push_back(sweepClusterTag);
+    sweepExclusionsByCall.push_back(skipCloudIDs);
     fullOrder.push_back("destroy"_ctv);
     if (failDestroyCalls > 0)
     {
@@ -1328,21 +1373,18 @@ int main(void)
                      summary.lastSweepDestroyed == 1 && stringContains(failure, "still being bought"),
                  "remove_cluster_reports_a_cluster_that_keeps_buying");
 
-    // A mixed cluster whose adopted machine may carry the cluster tag
-    // cannot be swept.  It is removed as before the sweep existed: no live
-    // read and no Brain stop, then DNS, the adopted wipes and the recorded
-    // created machines destroyed by ID, and the result says it was not
-    // swept.
+    // An adopted machine can still carry the tag. Freeze before DNS
+    // and destroy only what the Brain reported.
     MothershipProdigyCluster mixed = cluster;
     mixed.machines.push_back(makeAdoptedMachine("10.0.2.10"_ctv, true));
     FakeRemoveHooks adopted = {};
     adopted.sweepAlwaysFinds = 1;
     summary = {};
     const bool mixedOk = mothershipRemoveClusterRuntime(mixed, adopted, summary, &failure);
-    suite.expect(mixedOk && adopted.liveTopologyReads == 0 && equalStrings(adopted.fullOrder, {"wipe", "destroy"}) &&
+    suite.expect(mixedOk && adopted.freezes == 1 && !adopted.thaws && summary.liveTopologyRead && equalStrings(adopted.fullOrder, {"wipe", "destroy"}) &&
                      equalStrings(adopted.callOrder, {"dns", "adopted", "destroy"}) && summary.stoppedBrainMachines == 0 &&
                      equalStrings(adopted.destroyedCreatedCloudIDs, {"i-brain"}),
-                 "remove_unsweepable_mixed_cluster_keeps_mains_order_without_reads_or_stops");
+                 "remove_unsweepable_mixed_cluster_freezes_before_dns");
     suite.expect(adopted.destroyCreatedCalls == 1 && adopted.sweepRequestedByCall.size() == 1 && adopted.sweepRequestedByCall[0] == false &&
                      summary.sweepUnavailable && summary.convergedBySweep == false,
                  "remove_mixed_cluster_whose_adopted_machine_keeps_its_tag_is_never_swept");
@@ -1356,17 +1398,124 @@ int main(void)
                      unreachableAdopted.stoppedSSHAddresses.empty(),
                  "remove_unsweepable_cluster_never_stops_a_brain");
 
-    // A failure part way leaves it re-runnable, as before: a retry completes.
     FakeRemoveHooks mixedFails = {};
     mixedFails.failDestroyCalls = 1;
-    summary = {};
-    const bool mixedFirst = mothershipRemoveClusterRuntime(mixed, mixedFails, summary, &failure);
+    mixedFails.frozen.hasTopology = true;
+    mixedFails.frozen.topology.machines.push_back(brain);
+    mixedFails.frozen.topology.machines[0].cloud.cloudID = "i-live"_ctv;
+    mixedFails.frozen.retirements.push_back({.machineUUID = 123, .cloudID = "i-retiring"_ctv});
+    mixedFails.frozen.pendingMachines.push_back({.cloudID = "i-pending"_ctv});
+    auto& confirmed = mixedFails.frozen.purchases.emplace_back();
+    confirmed.count = 2;
+    confirmed.launchTokens = {"first"_ctv, "second"_ctv};
+    confirmed.cloudIDs = {"i-pending"_ctv, "i-confirmed"_ctv};
     FakeRemoveHooks mixedRetry = {};
-    summary = {};
-    suite.expect(mixedFirst == false && stringContains(failure, "provider destroy failed") && mixedFails.stoppedSSHAddresses.empty() &&
-                     mothershipRemoveClusterRuntime(mixed, mixedRetry, summary, &failure) &&
-                     equalStrings(mixedRetry.destroyedCreatedCloudIDs, {"i-brain"}),
-                 "remove_unsweepable_mixed_cluster_retry_after_a_failed_destroy_completes");
+    mixedRetry.failFreeze = mixedRetry.failDNSCleanup = true;
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, mixedFails, summary, &failure) &&
+                     stringContains(failure, "provider destroy failed") && !mixedFails.thaws &&
+                     mixedFails.checkpoint.removalCommitted &&
+                     mothershipRemoveClusterRuntime(mixedFails.checkpoint, mixedRetry, summary, &failure) &&
+                     !mixedRetry.freezes && !mixedRetry.removeDNSCalls &&
+                     equalStrings(mixedRetry.destroyedCreatedCloudIDs, {"i-live", "i-retiring", "i-pending", "i-confirmed"}),
+                 "remove_retry_offline_uses_committed_live_ids_only");
+
+    FakeRemoveHooks lost = {};
+    lost.lostCommit = true;
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, lost, summary, &failure) && !lost.thaws &&
+                     !lost.stopAdoptedCalls && !lost.destroyCreatedCalls && stringContains(failure, "checkpoint uncertain"),
+                 "remove_uncertain_checkpoint_cannot_thaw_or_wipe");
+
+    // Without a provider nothing can be bought: no Brain is needed.
+    MothershipProdigyCluster sshOnly = {};
+    sshOnly.deploymentMode = MothershipClusterDeploymentMode::remote;
+    sshOnly.clusterUUID = 0x4326;
+    sshOnly.machines.push_back(makeAdoptedMachine("10.0.5.1"_ctv, true));
+    FakeRemoveHooks noProvider = {};
+    noProvider.failFreeze = true;
+    suite.expect(mothershipRemoveClusterRuntime(sshOnly, noProvider, summary, &failure) && noProvider.freezes == 0 &&
+                     equalStrings(noProvider.callOrder, {"dns", "adopted"}) && !summary.removedWithoutBrains,
+                 "remove_ssh_only_cluster_needs_no_freeze");
+
+    // Brains that cannot answer: only the operator's option gets past the
+    // freeze. It stops Prodigy everywhere first, destroys the registry's own
+    // machines by ID, never sweeps, and records what may remain.
+    FakeRemoveHooks noAnswer = {};
+    noAnswer.failFreeze = true;
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, noAnswer, summary, &failure) && stringContains(failure, "--brains-unreachable") &&
+                     noAnswer.fullOrder.empty() && noAnswer.callOrder.empty() && !summary.removedWithoutBrains,
+                 "remove_unanswered_freeze_names_the_operator_option");
+    FakeRemoveHooks offline = {};
+    offline.failFreeze = offline.failDNSCleanup = true;
+    offline.unreachableSSHAddresses.push_back("i-brain"_ctv);
+    offline.sweepAlwaysFinds = 1;
+    suite.expect(mothershipRemoveClusterRuntime(mixed, offline, summary, &failure, nullptr, true) && summary.removedWithoutBrains &&
+                     equalStrings(offline.fullOrder, {"stop", "stop", "wipe", "destroy"}) && summary.unconfirmedBrainStops == 1 &&
+                     equalStrings(offline.destroyedCreatedCloudIDs, {"i-brain"}) && offline.sweepRequestedByCall.size() == 1 &&
+                     !offline.sweepRequestedByCall[0] && !offline.checkpoint.removalCommitted &&
+                     summary.freezeFailure.size() > 0 && summary.dnsTeardownFailure == "dns cleanup failed"_ctv &&
+                     !summary.dnsTeardownCompleted,
+                 "remove_brains_unreachable_destroys_registry_ids_exactly_and_reports_what_may_remain");
+    FakeRemoveHooks stillRunning = {};
+    stillRunning.failFreeze = true;
+    stillRunning.unreachableSSHAddresses.push_back("10.0.2.10"_ctv);
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, stillRunning, summary, &failure, nullptr, true) &&
+                     !stillRunning.stopAdoptedCalls && !stillRunning.destroyCreatedCalls &&
+                     stringContains(failure, "cannot confirm Prodigy stopped"),
+                 "remove_brains_unreachable_fails_before_teardown_while_an_adopted_brain_may_run");
+    FakeRemoveHooks answered = {};
+    answered.failDNSCleanup = true;
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, answered, summary, &failure, nullptr, true) && answered.freezes == 1 &&
+                     answered.thaws == 1 && !answered.stopAdoptedCalls && !summary.removedWithoutBrains,
+                 "remove_brains_unreachable_still_uses_a_brain_that_answers");
+
+    // Resuming after the DNS teardown finds every Brain already wiped.
+    const String mixedUUID = "0x4324"_ctv;
+    FakeRemoveHooks resumed = {};
+    resumed.failFreeze = resumed.failDNSCleanup = true;
+    suite.expect(mothershipRemoveClusterRuntime(mixed, resumed, summary, &failure, &mixedUUID) && !resumed.removeDNSCalls &&
+                     summary.removedWithoutBrains && summary.dnsTeardownCompleted &&
+                     equalStrings(resumed.fullOrder, {"stop", "stop", "wipe", "destroy"}),
+                 "remove_resume_after_dns_teardown_works_with_wiped_brains");
+    FakeRemoveHooks refused = {};
+    refused.refuseFreeze = true;
+    suite.expect(!mothershipRemoveClusterRuntime(mixed, refused, summary, &failure, &mixedUUID) && refused.fullOrder.empty() &&
+                     stringContains(failure, "freeze refused"),
+                 "remove_resume_never_overrides_a_master_that_refuses_the_freeze");
+
+    // A machine only the registry names is left alone and reported.
+    FakeRemoveHooks moved = {};
+    moved.frozen.hasTopology = true;
+    moved.frozen.topology.machines.push_back(brain);
+    moved.frozen.topology.machines[0].cloud.cloudID = "i-replacement"_ctv;
+    suite.expect(mothershipRemoveClusterRuntime(mixed, moved, summary, &failure) &&
+                     equalStrings(moved.destroyedCreatedCloudIDs, {"i-replacement"}) &&
+                     equalStrings(summary.unreportedCreatedCloudIDs, {"i-brain"}),
+                 "remove_reports_registry_machines_the_frozen_cluster_does_not_name");
+
+    for (unsigned scenario = 0; scenario < 7; ++scenario)
+    {
+      FakeRemoveHooks bad = {};
+      bad.failFreeze = scenario == 0;
+      bad.failDNSCleanup = scenario == 1 || scenario == 2;
+      bad.failThaw = scenario == 2;
+      bad.failCommit = scenario == 3;
+      bad.frozen.unprovenPurchases = scenario == 4;
+      if (scenario == 5)
+      {
+        auto& unknown = bad.frozen.purchases.emplace_back();
+        unknown.count = 1;
+        unknown.launchTokens.push_back("unknown"_ctv);
+      }
+      if (scenario == 6)
+      {
+        mixed.machines[0].uuid = 99;
+        bad.frozen.retirements.push_back({.machineUUID = 99, .cloudID = "i-adopted"_ctv});
+      }
+      suite.expect(!mothershipRemoveClusterRuntime(mixed, bad, summary, &failure) &&
+                       bad.freezes == 1 && bad.thaws == 1 && !bad.stopAdoptedCalls && !bad.destroyCreatedCalls &&
+                       (scenario != 2 || stringContains(failure, "thaw failed")),
+                   "remove_failure_before_commit_thaws_and_preserves_adopted");
+    }
 
     // A swept cluster stops every Brain, adopted or created, before wiping
     // or destroying anything; an adopted Brain that cannot be confirmed
@@ -1375,12 +1524,18 @@ int main(void)
     MothershipProdigyCluster vultrStop = cluster;
     vultrStop.provider = MothershipClusterProvider::vultr;
     vultrStop.machines.push_back(makeAdoptedMachine("10.0.3.11"_ctv, true, ClusterMachineBacking::cloud));
+    vultrStop.machines.back().cloud.cloudID = "vm-released"_ctv;
     FakeRemoveHooks vultrStops = {};
     summary = {};
     suite.expect(mothershipRemoveClusterRuntime(vultrStop, vultrStops, summary, &failure) && vultrStops.fullOrder.size() >= 4 &&
                      vultrStops.fullOrder[0] == "stop"_ctv && vultrStops.fullOrder[1] == "stop"_ctv && vultrStops.fullOrder[2] == "wipe"_ctv &&
                      equalStrings(vultrStops.stoppedSSHAddresses, {"10.0.3.11", "i-brain"}) && summary.stoppedBrainMachines == 2,
                  "remove_swept_mixed_cluster_stops_every_brain_before_any_wipe_or_destroy");
+    suite.expect(vultrStops.sweepExclusionsByCall.size() == 2 &&
+                     equalStrings(vultrStops.sweepExclusionsByCall[0], {"vm-released"}) &&
+                     equalStrings(vultrStops.sweepExclusionsByCall[1], {"vm-released"}) &&
+                     equalStrings(vultrStops.destroyedCreatedCloudIDs, {"i-brain"}),
+                 "remove_excludes_released_vm_by_cloud_id_from_every_tag_sweep");
     FakeRemoveHooks vultrUnreachable = {};
     vultrUnreachable.unreachableSSHAddresses.push_back("10.0.3.11"_ctv);
     summary = {};
@@ -1426,6 +1581,114 @@ int main(void)
                  "remove_vultr_mixed_cluster_with_cleared_tags_is_swept_and_fails_while_growing");
   }
 
+  // An adopted machine the registry misses may still carry the tag, and only
+  // the live topology could name it. Without that read nothing is swept.
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::vultr;
+    cluster.clusterUUID = 0x4327;
+    cluster.machines.push_back(makeAdoptedMachine("10.0.1.23"_ctv, true, ClusterMachineBacking::cloud));
+    ClusterMachine created = makeTopologyMachine("i-created"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    created.cloud.cloudID = "i-created"_ctv;
+    cluster.topology.machines.push_back(created);
+    FakeRemoveHooks hooks = {};
+    hooks.failLiveTopologyRead = true;
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure, nullptr, true) && hooks.destroyCreatedCalls == 1 &&
+                     hooks.sweepRequestedByCall.size() == 1 && !hooks.sweepRequestedByCall[0] &&
+                     equalStrings(hooks.destroyedCreatedCloudIDs, {"i-created"}) &&
+                     equalStrings(hooks.clearedAdoptedProviderCloudIDs, {"10.0.1.23"}) && hooks.freezes == 0 && hooks.thaws == 0 &&
+                     summary.removedWithoutBrains && summary.sweepUnavailable && summary.freezeFailure == "brain unreachable"_ctv,
+                 "remove_cluster_with_adopted_machines_is_never_swept_without_its_live_topology");
+
+    // Without the operator's option nothing is touched, whether or not the
+    // registry records an adopted machine.
+    MothershipProdigyCluster allCreated = cluster;
+    allCreated.machines.clear();
+    for (const MothershipProdigyCluster *target : {&cluster, &allCreated})
+    {
+      FakeRemoveHooks refused = {};
+      refused.failLiveTopologyRead = true;
+      suite.expect(!mothershipRemoveClusterRuntime(*target, refused, summary, &failure) && refused.callOrder.empty() &&
+                       refused.fullOrder.empty() && stringContains(failure, "brain unreachable") &&
+                       stringContains(failure, "adopted machine that this registry does not record") &&
+                       stringContains(failure, "--brains-unreachable") && stringContains(failure, "only the 1 created machines"),
+                   "remove_without_live_topology_changes_nothing_and_names_what_is_unknown");
+    }
+    const String uuid = "0x4327"_ctv;
+    for (bool resumed : {false, true})
+    {
+      FakeRemoveHooks exact = {};
+      exact.failLiveTopologyRead = true;
+      suite.expect(mothershipRemoveClusterRuntime(allCreated, exact, summary, &failure, resumed ? &uuid : nullptr, !resumed) &&
+                       exact.sweepRequestedByCall.size() == 1 && !exact.sweepRequestedByCall[0] &&
+                       equalStrings(exact.destroyedCreatedCloudIDs, {"i-created"}) && summary.removedWithoutBrains &&
+                       !exact.checkpoint.removalCommitted,
+                   "remove_all_created_cluster_without_live_topology_destroys_only_registry_ids");
+    }
+
+    // The proof is committed before the Brains stop, so a retry that finds
+    // them stopped still sweeps, and still names what only they reported.
+    FakeRemoveHooks first = {};
+    first.failDestroyCalls = 1;
+    first.hasLiveTopology = true;
+    first.liveTopology = allCreated.topology;
+    ClusterMachine bought = created;
+    bought.uuid = 0x99;
+    bought.ssh.address = "10.0.9.9"_ctv;
+    bought.cloud.cloudID = "i-bought"_ctv;
+    first.liveTopology.machines.push_back(bought);
+    const bool firstRemoved = mothershipRemoveClusterRuntime(allCreated, first, summary, &failure);
+    FakeRemoveHooks retry = {};
+    retry.failLiveTopologyRead = retry.failDNSCleanup = true;
+    suite.expect(!firstRemoved && first.checkpoint.removalCommitted && first.freezes == 0 &&
+                     mothershipRemoveClusterRuntime(first.checkpoint, retry, summary, &failure) && retry.liveTopologyReads == 0 &&
+                     retry.removeDNSCalls == 0 && summary.convergedBySweep && retry.sweepRequestedByCall[0] &&
+                     equalStrings(retry.destroyedCreatedCloudIDs, {"i-created", "i-bought"}),
+                 "remove_committed_sweep_retry_needs_no_brain");
+    FakeRemoveHooks uncommitted = {};
+    uncommitted.failCommit = true;
+    suite.expect(!mothershipRemoveClusterRuntime(allCreated, uncommitted, summary, &failure) && uncommitted.fullOrder.empty() &&
+                     uncommitted.thaws == 0,
+                 "remove_sweep_stops_no_brain_before_its_checkpoint");
+  }
+
+  // The Brain's budgets replace a stale registry copy.
+  {
+    Vector<MothershipProdigyClusterMachineSchema> schemas = {};
+    schemas.emplace_back().schema = "stale"_ctv;
+    schemas.back().budget = 5;
+    schemas.emplace_back().schema = "deleted"_ctv;
+    schemas.back().budget = 4;
+    FreezeProvisioning report = {};
+    auto& live = report.budgets.emplace_back();
+    live.schema = "stale"_ctv;
+    live.budget = 2;
+    mothershipApplyLiveMachineBudgets(schemas, report);
+    suite.expect(schemas.size() == 2 && schemas[0].budget == 2 && schemas[1].budget == 0,
+                 "live_machine_budgets_replace_the_registry_copy");
+  }
+
+  // Tagging requires the registry to name the adopted machine first.
+  {
+    MothershipProdigyCluster stored = {};
+    stored.deploymentMode = MothershipClusterDeploymentMode::remote;
+    stored.machines.push_back(makeAdoptedMachine("vm-known"_ctv, true, ClusterMachineBacking::cloud));
+    ClusterMachine known = makeTopologyMachine("vm-known"_ctv, ClusterMachineSource::adopted, ClusterMachineBacking::cloud);
+    known.cloud.cloudID = "vm-known"_ctv;
+    ClusterMachine unknown = known;
+    unknown.cloud.cloudID = "vm-unknown"_ctv;
+    ClusterMachine created = unknown;
+    created.source = ClusterMachineSource::created;
+    String failure = {};
+    suite.expect(mothershipAdoptedMachinesRecorded(stored, {known, created}, failure) && failure.empty(),
+                 "tagging_accepts_recorded_adopted_and_created_machines");
+    suite.expect(!mothershipAdoptedMachinesRecorded(stored, {known, unknown}, failure) && stringContains(failure, "vm-unknown"),
+                 "tagging_refuses_an_adopted_machine_the_registry_does_not_record");
+  }
+
   for (const MothershipClusterProvider provider : {MothershipClusterProvider::aws, MothershipClusterProvider::gcp, MothershipClusterProvider::azure})
   {
     MothershipProdigyCluster cluster = {};
@@ -1433,11 +1696,9 @@ int main(void)
     cluster.provider = provider;
     cluster.clusterUUID = 0x4322;
     FakeRemoveHooks hooks = {};
-    hooks.failLiveTopologyRead = true;
     MothershipClusterRemoveSummary summary = {};
     String failure = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) &&
-                     summary.liveTopologyRead == false && summary.liveTopologyFailure == "brain unreachable"_ctv &&
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && summary.liveTopologyRead &&
                      hooks.destroyCreatedCalls == 2 && hooks.destroyedCreatedCloudIDs.empty() && summary.convergedBySweep,
                  "remove_cluster_without_recorded_machines_runs_the_tag_sweep_for_every_provider");
   }
@@ -1505,14 +1766,19 @@ int main(void)
     bool ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
     suite.expect(ok, "remove_adopted_only_vultr_cluster_ok");
     suite.expect(hooks.stopAdoptedCalls == 1, "remove_adopted_only_vultr_cluster_wipes_adopted_machine");
-    suite.expect(hooks.destroyCreatedCalls == 0,
-                 "remove_adopted_only_vultr_cluster_never_runs_tagged_machine_sweep");
+    // Its Brain may have bought a machine no topology names yet. The tags are
+    // cleared, so the sweep can only find such machines, and the released VM
+    // stays excluded in case a stale listing still shows its tag.
+    suite.expect(hooks.destroyCreatedCalls == 2 && hooks.destroyedCreatedCloudIDs.empty() && summary.convergedBySweep &&
+                     equalStrings(hooks.sweepExclusionsByCall[0], {"10.0.1.20"}) &&
+                     equalStrings(hooks.sweepExclusionsByCall[1], {"10.0.1.20"}),
+                 "remove_adopted_only_vultr_cluster_sweeps_unrecorded_purchases_but_not_the_released_vm");
     suite.expect(summary.clearedAdoptedProviderTags == 1,
                  "remove_adopted_only_vultr_cluster_records_exact_provider_tag_cleanup");
     suite.expect(hooks.clearAdoptedProviderTagsCalls == 1 &&
                      equalStrings(hooks.clearedAdoptedProviderCloudIDs, {"10.0.1.20"}),
                  "remove_adopted_only_vultr_cluster_clears_only_registered_vm_tag");
-    suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "clear-provider-tags"}),
+    suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "clear-provider-tags", "destroy", "destroy"}),
                  "remove_adopted_only_vultr_cluster_cleanup_order");
   }
 
@@ -1553,8 +1819,7 @@ int main(void)
   }
 
   // An adopted-only cluster on a provider that cannot clear tags, with three
-  // Brains, is removed as before the sweep existed: no read, no stop, the
-  // wipes in order.  A wipe that fails part way leaves it re-runnable.
+  // Brains, freezes before any wipe. A failed wipe remains retryable.
   {
     MothershipProdigyCluster cluster = {};
     cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
@@ -1566,7 +1831,7 @@ int main(void)
     FakeRemoveHooks hooks = {};
     MothershipClusterRemoveSummary summary = {};
     String failure = {};
-    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && hooks.liveTopologyReads == 0 &&
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && hooks.freezes == 1 &&
                      equalStrings(hooks.callOrder, {"dns", "adopted", "adopted", "adopted"}) && hooks.stoppedSSHAddresses.empty() &&
                      hooks.destroyCreatedCalls == 0 && summary.wipedAdoptedMachines == 3 && summary.sweepUnavailable,
                  "remove_adopted_only_three_brain_aws_cluster_removes_as_before");
@@ -1577,7 +1842,7 @@ int main(void)
     FakeRemoveHooks retry = {};
     summary = {};
     suite.expect(first == false && equalStrings(failing.callOrder, {"dns", "adopted"}) &&
-                     mothershipRemoveClusterRuntime(cluster, retry, summary, &failure) && summary.wipedAdoptedMachines == 3,
+                     mothershipRemoveClusterRuntime(failing.checkpoint, retry, summary, &failure) && !retry.freezes && summary.wipedAdoptedMachines == 3,
                  "remove_adopted_only_cluster_retry_after_a_failed_wipe_completes");
   }
 

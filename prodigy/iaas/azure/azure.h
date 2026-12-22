@@ -3806,7 +3806,8 @@ private:
 
   // Proves a VM belongs to this cluster before a restart or delete acts on it.
   ProdigyHostTask<bool> resolveClusterMembership(CoroutineStack *coro, const String& cloudID,
-                                                 ClusterMembership& membership, String& failure)
+                                                 ClusterMembership& membership, String& failure,
+                                                 long *failureHTTPCode = nullptr)
   {
     membership = ClusterMembership::member;
     if (clusterMembershipValue.empty())
@@ -3825,12 +3826,14 @@ private:
         membership = ClusterMembership::absent;
         co_return true;
       }
+      if (failureHTTPCode) *failureHTTPCode = httpCode;
       co_return false;
     }
     simdjson::dom::parser parser;
     simdjson::dom::element vm;
     if (azureParseJSONDocument(response, parser, vm, &failure, "azure vm json parse failed"_ctv) == false)
     {
+      if (failureHTTPCode) *failureHTTPCode = httpCode;
       co_return false;
     }
     membership = carriesClusterMembership(vm) ? ClusterMembership::member : ClusterMembership::foreign;
@@ -3983,6 +3986,13 @@ public:
       co_return;
     }
 
+    // Losing a membership tag removes a VM from our next baseline. Only
+    // absence from the full resource group listing proves it disappeared.
+    bytell_hash_map<String, String> missing = {};
+    for (const String& cloudID : observedSpotVMs)
+    {
+      missing.insert_or_assign(azureVMKey(cloudID), cloudID);
+    }
     bytell_hash_set<String> present = {};
     Vector<String> deleting = {};
     for (const String& page : pages)
@@ -3993,24 +4003,25 @@ public:
       {
         co_return;
       }
-      if (auto values = doc["value"]; values.is_array())
+      auto values = doc["value"];
+      if (!values.is_array()) co_return;
+      for (auto vm : values.get_array())
       {
-        for (auto vm : values.get_array())
+        std::string_view appTag, priority, state, id;
+        if (vm["id"].get(id) || id.empty()) co_return;
+        String cloudID = {};
+        cloudID.assign(id);
+        if (!missing.empty()) missing.erase(azureVMKey(cloudID));
+        if (vm["tags"]["app"].get(appTag) || appTag != "prodigy" || carriesClusterMembership(vm) == false ||
+            vm["properties"]["priority"].get(priority) || priority != "Spot")
         {
-          std::string_view appTag, priority, state, id;
-          if (vm["tags"]["app"].get(appTag) || appTag != "prodigy" || carriesClusterMembership(vm) == false ||
-              vm["properties"]["priority"].get(priority) || priority != "Spot" || vm["id"].get(id) || id.empty())
-          {
-            continue;
-          }
-          String cloudID = {};
-          cloudID.assign(id);
-          if (!vm["properties"]["provisioningState"].get(state) && state == "Deleting")
-          {
-            deleting.push_back(cloudID);
-          }
-          present.insert(cloudID);
+          continue;
         }
+        if (!vm["properties"]["provisioningState"].get(state) && state == "Deleting")
+        {
+          deleting.push_back(cloudID);
+        }
+        present.insert(cloudID);
       }
     }
 
@@ -4022,10 +4033,9 @@ public:
         decommissionedIDs.push_back(cloudID);
       }
     }
-    for (const String& cloudID : observedSpotVMs)
+    for (const auto& [key, cloudID] : missing)
     {
-      if (present.contains(cloudID) == false && reportedSpotEvictions.contains(cloudID) == false &&
-          selfDeletedVMs.contains(azureVMKey(cloudID)) == false)
+      if (reportedSpotEvictions.contains(cloudID) == false && selfDeletedVMs.contains(key) == false)
       {
         decommissionedIDs.push_back(cloudID);
       }
@@ -4050,42 +4060,144 @@ public:
 
   void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) override
   {
-    failure.clear();
-    if (cloudID.size() == 0)
+    destroyMachines(coro, {cloudID}, failure);
+  }
+
+  // ARM accepts a delete (202) long before the VM is gone, and the delete can
+  // still fail. Submit every delete first, then confirm each VM reads 404.
+  void destroyMachines(CoroutineStack *coro, Vector<String> cloudIDs, String& failure) override
+  {
+    failure.reset();
+    const bool roster = cloudIDs.size() > 1;
+    const MultiCurlClient::TimePoint deadline = std::min(providerServices.operationDeadline,
+                                                         MultiCurlClient::Clock::now() + azureDestroyTimeout);
+    AzureHttpTransport transport(providerServices.http, providerServices.delay, deadline);
+    Vector<String> deleting = {};
+    String lastTransient = {};
+    for (;;)
     {
-      failure.assign("azure machine cloudID required"_ctv);
+      for (size_t index = 0; index < cloudIDs.size();)
+      {
+        const String id = cloudIDs[index];
+        String machineFailure = {};
+        bool transient = false;
+        bool accepted = false;
+        if (id.empty()) machineFailure.assign("azure machine cloudID required"_ctv);
+        else accepted = co_await submitDeletion(coro, id, machineFailure, transient);
+        if (transient)
+        {
+          lastTransient = machineFailure;
+          ++index;
+          continue;
+        }
+        if (!machineFailure.empty()) noteMachineDestroyFailure(failure, id, machineFailure, roster);
+        else if (accepted) deleting.push_back(id);
+        cloudIDs.erase(cloudIDs.begin() + index);
+      }
+
+      for (size_t index = 0; index < deleting.size() && MultiCurlClient::Clock::now() < deadline;)
+      {
+        const String id = deleting[index];
+        String url = {};
+        url.snprintf<"https://management.azure.com{}?api-version=2025-04-01"_ctv>(id);
+        String response = {};
+        String machineFailure = {};
+        long httpCode = 0;
+        const bool present = co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, machineFailure, &httpCode);
+        if (present || azureIsTransientDestroyFailure(httpCode))
+        {
+          if (!present) lastTransient = machineFailure;
+          ++index;
+          continue;
+        }
+        if (httpCode != 404) noteMachineDestroyFailure(failure, id, machineFailure, roster);
+        deleting.erase(deleting.begin() + index);
+      }
+      if (cloudIDs.empty() && deleting.empty()) co_return;
+
+      String waitFailure = {};
+      if (MultiCurlClient::Clock::now() + std::chrono::microseconds(azureDestroyPollUs) >= deadline)
+        waitFailure.assign("timed out waiting for azure machine deletion"_ctv);
+      else
+      {
+        if (co_await transport.wait(coro, azureDestroyPollUs)) continue;
+        waitFailure.assign("azure machine deletion wait canceled"_ctv);
+      }
+      if (!lastTransient.empty())
+      {
+        waitFailure.append("; last request failure: "_ctv);
+        waitFailure.append(lastTransient);
+      }
+      for (const String& id : cloudIDs) noteMachineDestroyFailure(failure, id, waitFailure, roster);
+      for (const String& id : deleting) noteMachineDestroyFailure(failure, id, waitFailure, roster);
       co_return;
     }
+  }
 
+private:
+
+  // One poll interval, and the longest a destroy waits when the host sets no
+  // shorter operation deadline.
+  constexpr static uint64_t azureDestroyPollUs = 2'000'000;
+  constexpr static std::chrono::minutes azureDestroyTimeout{10};
+
+  // A failure a later attempt can outlive: no HTTP reply, throttling, a server
+  // error, or a conflict with an operation (such as an earlier delete) that is
+  // still running on the VM. Reading and deleting a VM twice is harmless.
+  // Without a token no request was sent, and the token fetch already retried.
+  bool azureIsTransientDestroyFailure(long httpCode) const
+  {
+    return (httpCode == 0 && !bearerToken.empty()) || httpCode == 408 || httpCode == 409 || httpCode == 429 || httpCode >= 500;
+  }
+
+  // False with no failure means the VM was already absent.
+  ProdigyHostTask<bool> submitDeletion(CoroutineStack *coro, const String& cloudID, String& failure, bool& transient)
+  {
+    transient = false;
+    long httpCode = 0;
     ClusterMembership membership = ClusterMembership::member;
-    if (co_await resolveClusterMembership(coro, cloudID, membership, failure) == false)
+    if (co_await resolveClusterMembership(coro, cloudID, membership, failure, &httpCode) == false)
     {
-      co_return;
+      transient = azureIsTransientDestroyFailure(httpCode);
+      co_return false;
     }
     if (membership == ClusterMembership::absent)
     {
-      co_return;
+      co_return false;
     }
     if (membership == ClusterMembership::foreign)
     {
       failure.assign("azure machine is not a member of this cluster"_ctv);
-      co_return;
+      co_return false;
     }
 
     String url = {};
     url.snprintf<"https://management.azure.com{}?api-version=2025-04-01"_ctv>(cloudID);
     String response;
     selfDeletedVMs.insert(azureVMKey(cloudID));
-    (void)co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, failure);
+    if (co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, failure, &httpCode))
+    {
+      co_return true;
+    }
+    if (httpCode == 404)
+    {
+      failure.clear();
+      co_return false;
+    }
+    transient = azureIsTransientDestroyFailure(httpCode);
+    co_return false;
   }
 
-private:
-
   ProdigyHostTask<bool> destroyClusterMachinesInline(CoroutineStack *coro,
-                                                      const String& clusterUUID,
+                                                      const String& requestedClusterUUID,
                                                       uint32_t& destroyed,
-                                                      String& error)
+                                                      String& error,
+                                                      const Vector<String>& exclusions)
   {
+    String clusterUUID;
+    clusterUUID.assign(requestedClusterUUID);
+    bytell_hash_set<String> skipCloudIDs;
+    for (const String& id : exclusions) skipCloudIDs.insert(azureVMKey(id));
     destroyed = 0;
 
     if (ensureScope(error) == false)
@@ -4137,7 +4249,9 @@ private:
             std::string_view cloudIDView = {};
             if (!vm["id"].get(cloudIDView) && cloudIDView.size() > 0)
             {
-              cloudIDs.push_back(String(cloudIDView));
+              String id(cloudIDView);
+              if (!skipCloudIDs.empty() && skipCloudIDs.contains(azureVMKey(id))) continue;
+              cloudIDs.push_back(std::move(id));
             }
           }
         }
@@ -4195,9 +4309,10 @@ private:
 
 public:
 
-  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error) override
+  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,
+                              const Vector<String>& skipCloudIDs = {}) override
   {
-    (void)co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error);
+    (void)co_await destroyClusterMachinesInline(coro, clusterUUID, destroyed, error, skipCloudIDs);
     co_return;
   }
 

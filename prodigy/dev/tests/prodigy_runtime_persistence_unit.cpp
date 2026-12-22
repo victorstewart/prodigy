@@ -779,6 +779,33 @@ static void testNeuronOSUpdateUsesOwnedReceiptDrivenRequest(TestSuite& suite)
   if (neuron.receipt) neuron.receipt(false, "injected receipt failure"_ctv);
 }
 
+static void testCloudInventoryRequiresClusterIdentity(TestSuite& suite)
+{
+  for (auto kind : {ProdigyEnvironmentKind::aws, ProdigyEnvironmentKind::azure,
+                    ProdigyEnvironmentKind::gcp, ProdigyEnvironmentKind::vultr})
+  {
+    auto boot = runtimePersistenceBootState();
+    boot.runtimeEnvironment.kind = kind;
+    RuntimeAwareBrainIaaS delayed(nullptr, boot.bootstrapConfig, boot, {});
+    suite.expect(!delayed.machineInventoryBinding().cloud, "brain_without_cluster_uses_only_bootstrap_inventory");
+    CoroutineStack stack;
+    String failure;
+    delayed.hardRebootMachine(&stack, "i-legacy"_ctv, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty(), "brain_bootstrap_cannot_confirm_cloud_reboot");
+    failure.clear();
+    delayed.destroyMachine(&stack, "i-legacy"_ctv, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty(), "brain_bootstrap_cannot_confirm_cloud_deletion");
+    delayed.configureClusterIdentity(0x1234);
+    suite.expect(delayed.machineInventoryBinding().cloud && delayed.clusterIdentity() == "0x1234"_ctv,
+                 "brain_cloud_inventory_activates_when_cluster_identity_arrives");
+    RuntimeAwareBrainIaaS restored(nullptr, boot.bootstrapConfig, boot, {}, 0x1234);
+    restored.configureClusterIdentity(0);
+    restored.configureRuntimeEnvironment(boot.runtimeEnvironment);
+    suite.expect(restored.machineInventoryBinding().cloud && restored.clusterIdentity() == delayed.clusterIdentity(),
+                 "brain_restored_cloud_inventory_keeps_cluster_scope_across_empty_refresh");
+  }
+}
+
 static void testRuntimeAwareBrainActivatesOnlyTheAsyncPersistenceOwner(TestSuite& suite)
 {
   const ProdigyPersistentBootState boot = runtimePersistenceBootState();
@@ -1512,10 +1539,10 @@ static void testAuthorityCommitBurstCoalesces(TestSuite& suite)
                          brain.masterAuthorityPersistencePending == 0 &&
                          !brain.masterAuthorityCommitInFlight,
                      "runtime_authority_commit_burst_newest_is_durable_after_the_second_write");
-        // Two writes of writeLatencyMs each; a FIFO of one write per change
-        // takes burst writes.
-        suite.expect(newestReceiptMs - releasedMs < 2 * writeLatencyMs + (burst - 2) * writeLatencyMs / 2,
-                     "runtime_authority_commit_burst_newest_lands_within_two_snapshot_latencies");
+        // The write count above is exact. A FIFO of one write per change takes
+        // at least burst writes of writeLatencyMs each, however fast the disk.
+        suite.expect(newestReceiptMs - releasedMs < burst * writeLatencyMs,
+                     "runtime_authority_commit_burst_newest_lands_before_one_write_per_change_could");
       }
     }
     writer.reset();
@@ -4743,6 +4770,7 @@ int main(void)
         "authority-commit-backpressure",
         "brain-machine-exec-carrier",
         "bundle-exec-runtime-snapshot",
+        "cloud-inventory",
         "local-recovery-artifact-lease",
         "local-recovery-backpressure",
         "machine-fragment-registry",
@@ -4776,6 +4804,11 @@ int main(void)
   suite.expect(std::string(reinterpret_cast<const char *>(persistentStateStore.path().data()), persistentStateStore.path().size()) ==
                    runtimePersistenceUnitGlobalStateRoot.state,
                "runtime_global_state_store_stays_in_test_root");
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "cloud-inventory") == 0)
+  {
+    testCloudInventoryRequiresClusterIdentity(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only != nullptr &&
       std::strcmp(only, "brain-machine-exec-carrier") == 0)
   {
@@ -4923,6 +4956,7 @@ int main(void)
   testPersistentWriterDetachesViewBackedSchemaFields(suite);
   testPersistentWriterRetainedAccountingChargesManyShortStrings(suite);
   testNeuronOSUpdateUsesOwnedReceiptDrivenRequest(suite);
+  testCloudInventoryRequiresClusterIdentity(suite);
   testRuntimeAwareBrainActivatesOnlyTheAsyncPersistenceOwner(suite);
   testRuntimeProvisioningCallsStayIndependent(suite);
   testRuntimeAwareBrainDefersProviderReplacementAcrossSuspension(suite);

@@ -2090,7 +2090,7 @@ static int runClusterReportUnit(const char *created)
     suite.expect(fileExists(deployBlobPath), "deploy_smoke_discombobulator_blob_exists");
     if (builtArtifact == false || buildExitCode != EXIT_SUCCESS)
     {
-      basics_log("deploy smoke discombobulator output:\n%s\n", buildOutput.c_str());
+      writeFailureDetail("detail deploy_smoke_discombobulator_output:", buildOutput);
       return EXIT_FAILURE;
     }
 

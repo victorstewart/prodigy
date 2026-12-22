@@ -2,6 +2,7 @@ if(NOT DEFINED PRODIGY_ROOT)
    message(FATAL_ERROR "PRODIGY_ROOT is required")
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/require_cpp_method_steps.cmake")
 file(READ "${PRODIGY_ROOT}/prodigy/iaas/iaas.h" iaas_source)
 file(READ "${PRODIGY_ROOT}/prodigy/iaas/runtime/runtime.h" runtime_source)
 file(READ "${PRODIGY_ROOT}/prodigy/iaas/gcp/gcp.h" gcp_source)
@@ -11,7 +12,7 @@ file(READ "${PRODIGY_ROOT}/prodigy/mothership/mothership.gcp.host.operations.h" 
 file(READ "${PRODIGY_ROOT}/prodigy/mothership/mothership.cpp" mothership_source)
 
 foreach(required
-      "destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error)")
+      "destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,\n                                      const Vector<String>& skipCloudIDs = {})")
    string(FIND "${iaas_source}" "${required}" found)
    if(found EQUAL -1)
       message(FATAL_ERROR "async copied-identity cluster-destroy provider contract missing: ${required}")
@@ -20,7 +21,6 @@ endforeach()
 
 foreach(required
       "provider cluster destroy coroutine required"
-      "delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error)"
       "completedOwner->finishDelegatedOperation(delegate, true);"
       "applyPendingRuntimeEnvironment(completedDelegate);"
       "completedDelegate->hasActiveControlOperations() == false")
@@ -33,30 +33,24 @@ endforeach()
 # The destroy must hold a DelegatedOperation across its suspension and complete
 # it afterwards, so a provider reconfiguration staged meanwhile applies only once
 # the delegate has no active control operations.
-string(FIND "${runtime_source}"
-   "void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error) override"
-   destroy_start)
-if(destroy_start EQUAL -1)
-   message(FATAL_ERROR "runtime cluster-destroy override missing")
-endif()
-string(SUBSTRING "${runtime_source}" ${destroy_start} -1 destroy_tail)
-string(FIND "${destroy_tail}" "\n  void " destroy_end)
-string(SUBSTRING "${destroy_tail}" 0 ${destroy_end} destroy_body)
-foreach(required
-      "DelegatedOperation operation(*this, delegate);"
-      "co_await coro->suspendAtIndex(suspendIndex);"
-      "operation.complete();")
-   string(FIND "${destroy_body}" "${required}" found)
-   if(found EQUAL -1)
-      message(FATAL_ERROR "runtime cluster-destroy suspension/reconfiguration guard missing: ${required}")
-   endif()
-endforeach()
+require_cpp_method_steps(runtime_source
+   "  void destroyClusterMachines(CoroutineStack *coro, const String& clusterUUID, uint32_t& destroyed, String& error,\n                              const Vector<String>& skipCloudIDs = {}) override"
+   "DelegatedOperation operation(*this, delegate);"
+   "delegate->destroyClusterMachines(coro, clusterUUID, destroyed, error, skipCloudIDs);"
+   "co_await coro->suspendAtIndex(suspendIndex);"
+   "operation.complete();")
+
+# Own the exclusions before the first suspension, then pass them to the transaction.
+require_cpp_method_steps(gcp_source "  void destroyClusterMachines("
+   "prodigyOwnSweepExclusions(skipCloudIDs)"
+   "co_await coro->suspendAtIndex(suspendIndex);"
+   "GcpClusterDestroyTransaction transaction"
+   "transaction.run(coro, targetClusterUUID, destroyed, failure, std::move(skipped));")
 
 foreach(required
       "#include <prodigy/iaas/gcp/gcp.cluster.destroy.h>"
       "clusterDestroyOperations"
       "usesRefreshableBootstrapAccessToken()"
-      "GcpClusterDestroyTransaction transaction"
       "ProdigyHostDelayOperation::submission()")
    string(FIND "${gcp_source}" "${required}" found)
    if(found EQUAL -1)
@@ -75,10 +69,14 @@ foreach(required
    endif()
 endforeach()
 
+# Both discovery and the per-instance ownership recheck must validate labels.
+foreach(parser IN ITEMS parseDiscoveryPage parseOwnership)
+   require_cpp_method_steps(destroy_source "  static bool ${parser}(" "exactLabels(instance, clusterLabel)")
+endforeach()
+
 foreach(required
       "String clusterLabel;"
       "clusterLabel.assign(clusterUUID);"
-      "exactLabels(instance, clusterLabel)"
       "compute.wait(coro, delayComplete)"
       "compute.submit(coro,"
       "compute.request(MultiCurlClient::Method::")
@@ -134,12 +132,12 @@ foreach(forbidden
    endif()
 endforeach()
 
-foreach(required
-      "cleanupDeadline - std::chrono::minutes(3)"
-      "(void)mothershipRunGcpClusterDestroyJob("
-      "mothershipRunGcpMachineDestroyJob(")
-   string(FIND "${mothership_source}" "${required}" found)
-   if(found EQUAL -1)
-      message(FATAL_ERROR "GCP seed cleanup does not reserve time and prove exact seed-ID absence: ${required}")
-   endif()
-endforeach()
+require_cpp_method_steps(mothership_operations_source "static inline bool mothershipRunCreatedSeedDestroyJob("
+   "if (sweepClusterTag)"
+   "(void)mothershipRunProviderClusterSweepJob("
+   "cleanupDeadline - std::chrono::minutes(3)"
+   "mothershipRunProviderMachineDestroyJob(")
+string(FIND "${mothership_source}" "mothershipRunCreatedSeedDestroyJob(" found)
+if(found EQUAL -1)
+   message(FATAL_ERROR "GCP seed cleanup does not reserve time and prove exact seed-ID absence")
+endif()

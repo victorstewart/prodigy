@@ -15,6 +15,7 @@
 #include <switchboard/overlay.route.h>
 #include <switchboard/owned.routable.prefix.h>
 #include <switchboard/whitehole.route.h>
+#include <prodigy/runtime.bpf.map.layout.h>
 #include <prodigy/quic.cid.generator.h>
 
 #include <cstdio>
@@ -77,7 +78,43 @@ public:
     expect(condition, name);
     return condition;
   }
+
+  // A named gap in the evidence, only for a prerequisite the guest lacks.
+  void skip(const char *name, const char *prerequisite)
+  {
+    std::fprintf(stderr, "SKIP: %s needs %s\n", name, prerequisite);
+  }
 };
+
+// Only a guest whose kernel publishes no BTF may skip what resolves kernel
+// types. With the file there, a program that does not load is a failure.
+static bool kernelBTFMissing(const char *path = "/sys/kernel/btf/vmlinux")
+{
+  return access(path, F_OK) != 0 && errno == ENOENT;
+}
+
+// The isolated wrapper makes the GRO links with ethtool, and says so when the
+// guest has none. Without that word, missing links are a failure.
+static bool wrapperLacksEthtool(void)
+{
+  const char *missing = std::getenv("PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_MISSING_ETHTOOL");
+  return missing != nullptr && std::strcmp(missing, "1") == 0;
+}
+
+static void verifyPrerequisiteSkips(TestSuite& suite)
+{
+  suite.expect(!kernelBTFMissing("/dev/null"), "switchboard_whitehole_present_kernel_btf_never_skips");
+  suite.expect(!kernelBTFMissing("/dev/null/vmlinux"), "switchboard_whitehole_unreadable_kernel_btf_never_skips");
+  suite.expect(kernelBTFMissing("/dev/null.absent-kernel-btf"), "switchboard_whitehole_absent_kernel_btf_skips");
+  constexpr const char *variable = "PRODIGY_SWITCHBOARD_WHITEHOLE_UNIT_MISSING_ETHTOOL";
+  unsetenv(variable);
+  suite.expect(!wrapperLacksEthtool(), "switchboard_whitehole_unreported_ethtool_never_skips");
+  setenv(variable, "0", 1);
+  suite.expect(!wrapperLacksEthtool(), "switchboard_whitehole_present_ethtool_never_skips");
+  setenv(variable, "1", 1);
+  suite.expect(wrapperLacksEthtool(), "switchboard_whitehole_reported_missing_ethtool_skips");
+  unsetenv(variable);
+}
 
 static int switchboardWhiteholeLibbpfDiagnostics(enum libbpf_print_level level, const char *format, va_list args)
 {
@@ -322,12 +359,73 @@ static void verifyDevelopmentWhiteholeMapAllocation(TestSuite& suite)
   switchboardConfigureDevelopmentWhiteholeMapAllocation(developmentObject);
   suite.expect(objectWhiteholeMapsUseAllocation(developmentObject, true, switchboardDevelopmentWhiteholeMapEntries),
                "switchboard_development_whitehole_maps_use_bounded_sparse_allocation");
+  const struct bpf_map *developmentAffinity = developmentObject
+      ? bpf_object__find_map_by_name(developmentObject, switchboardHostAffinityMapName) : nullptr;
+  suite.expect(developmentAffinity && bpf_map__max_entries(developmentAffinity) == switchboardDevelopmentWhiteholeMapEntries &&
+                   bpf_map__map_flags(developmentAffinity) == 0,
+               "switchboard_development_host_affinity_is_small_and_keeps_lru_flags");
   if (developmentObject)
   {
     bpf_object__close(developmentObject);
   }
 
   savedDevMode ? ::setenv("PRODIGY_DEV_MODE", savedDevModeText.c_str(), 1) : ::unsetenv("PRODIGY_DEV_MODE");
+}
+
+// The host hooks share one affinity table and a live upgrade from a release
+// whose host objects each held a private one must be admitted. Objects are
+// opened, never loaded.
+static void verifyHostAffinityContract(TestSuite& suite)
+{
+  const auto layouts = [](const char *object, std::vector<ProdigyBPFMapLayout>& maps) -> bool {
+    String path = {};
+    path.assign(PRODIGY_TEST_BINARY_DIR);
+    path.append("/"_ctv);
+    path.append(object, std::strlen(object));
+    std::string failure;
+    return prodigyReadBPFObjectMapLayouts(path.c_str(), maps, failure);
+  };
+  const auto find = [](std::vector<ProdigyBPFMapLayout>& maps, const char *name) -> ProdigyBPFMapLayout * {
+    const auto found = std::find_if(maps.begin(), maps.end(), [&](const auto& map) { return map.name == name; });
+    return found == maps.end() ? nullptr : &*found;
+  };
+  std::vector<ProdigyBPFMapLayout> container;
+  ProdigyBPFMapLayout *cache = layouts("container.egress.router.ebpf.o", container) ? find(container, "lru_mapping") : nullptr;
+  suite.expect(cache && cache->maxEntries == SWITCHBOARD_CONTAINER_TCP_AFFINITY && !find(container, switchboardHostAffinityMapName),
+               "switchboard_container_hairpins_keep_their_own_affinity_cache");
+  suite.expect(std::find_if(std::begin(prodigyRuntimeBPFSharedMaps), std::end(prodigyRuntimeBPFSharedMaps),
+                            [](const char *name) { return std::strcmp(name, switchboardHostAffinityMapName) == 0; }) !=
+                   std::end(prodigyRuntimeBPFSharedMaps),
+               "switchboard_host_affinity_is_a_shared_map");
+  std::vector<ProdigyBPFMapLayout> first;
+  for (const char *object : {"balancer.ebpf.o", "host.ingress.router.ebpf.o", "host.ingress.router.dev.ebpf.o", "host.egress.router.ebpf.o"})
+  {
+    std::vector<ProdigyBPFMapLayout> target;
+    ProdigyBPFMapLayout *shared = layouts(object, target) ? find(target, switchboardHostAffinityMapName) : nullptr;
+    suite.expect(shared && shared->type == BPF_MAP_TYPE_LRU_HASH && shared->maxEntries == SWITCHBOARD_HOST_TCP_AFFINITY &&
+                     shared->flags == 0 && !find(target, "lru_mapping"),
+                 "switchboard_host_object_uses_only_the_shared_affinity_table");
+    if (!shared || !cache) return;
+    ProdigyBPFMapConversion conversion;
+    std::string reason;
+    if (first.empty()) first.push_back(*shared);
+    suite.expect(prodigyPlanBPFMapConversion(first[0], *shared, conversion, reason) == ProdigyBPFMapChange::identical,
+                 "switchboard_host_objects_agree_on_the_affinity_layout");
+    // The earlier release: the same object with a private 5000-entry cache.
+    std::vector<ProdigyBPFMapLayout> source = target;
+    *find(source, switchboardHostAffinityMapName) = *cache;
+    ProdigyRuntimeBPFObjectChange change;
+    const bool admitted = prodigyClassifyRuntimeBPFObjectChange(source, target, prodigyRuntimeBPFSharedMaps, change, reason);
+    if (!admitted) std::fprintf(stderr, "  %s: %s\n", object, reason.c_str());
+    suite.expect(admitted && !change.convertsState &&
+                     std::any_of(change.maps.begin(), change.maps.end(), [](const auto& map) {
+                       return map.added && map.name == switchboardHostAffinityMapName;
+                     }),
+                 "switchboard_upgrade_from_private_affinity_starts_the_shared_table_empty");
+    change = {};
+    suite.expect(prodigyClassifyRuntimeBPFObjectChange(target, target, prodigyRuntimeBPFSharedMaps, change, reason) && !change.convertsState,
+                 "switchboard_later_upgrade_keeps_the_shared_table");
+  }
 }
 
 static IPPrefix makePrefix(const char *cidr)
@@ -400,6 +498,19 @@ static bool installOverlayIngressPeerIPv6(BPFProgram& program, const uint8_t sou
   std::memcpy(key.destination, destination, sizeof(key.destination));
   __u8 present = 1;
   return updateProgramMapElement(program, "ovl_peer6"_ctv, key, present);
+}
+
+static bool installReverseMachineRoute(BPFProgram& program, const uint8_t inner[16],
+                                       const uint8_t source[16], const uint8_t destination[16])
+{
+  switchboard_overlay_machine_route route = {};
+  route.family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
+  route.use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
+  std::memcpy(route.source6, destination, 16);
+  std::memcpy(route.next_hop6, source, 16);
+  switchboard_overlay_machine_route_key key = {};
+  return switchboardExtractOverlayMachineIdentityFromIPv6(inner, &key.fragment) &&
+      updateProgramMapElement(program, "ovl_mach_full"_ctv, key, route);
 }
 
 static bool installOverlayEgressDevice(BPFProgram& program, const uint8_t source[16], uint32_t ifindex, const uint8_t macBytes[6])
@@ -1158,6 +1269,188 @@ static bool installWormholeExposure(BPFProgram& program,
          updateProgramMapElement(program, "wh_egress"_ctv, containerKey, binding);
 }
 
+static uint64_t sumPerCPUCounter(BPFProgram& program, StringType auto&& mapName, bool& found);
+
+static void exerciseQuotedPortalReply(TestSuite& suite, BPFProgram& edge, BPFProgram& owner,
+                                      const std::vector<uint8_t>& request, const portal_definition& portal,
+                                      const uint8_t container[5], __be16 targetPort, __u64 generation)
+{
+  const auto *eth = reinterpret_cast<const ethhdr *>(request.data());
+  const bool ipv6 = eth->h_proto == htons(ETH_P_IPV6);
+  const size_t network = ipv6 ? sizeof(ipv6hdr) : sizeof(iphdr);
+  const size_t prefix = sizeof(ethhdr) + network;
+  const size_t payload = request.size() - prefix;
+  std::vector<uint8_t> packet(request.size() + network + 8);
+  std::memcpy(packet.data(), request.data(), prefix);
+  auto *control = packet.data() + prefix;
+  control[0] = ipv6 ? ICMP6_PACKET_TOO_BIG : ICMP_DEST_UNREACH;
+  control[1] = ipv6 ? 0 : ICMP_FRAG_NEEDED;
+  control[6] = 5; // 1280
+  auto *quote = control + 8;
+  std::memcpy(quote, request.data() + sizeof(ethhdr), network + payload);
+  auto *ports = reinterpret_cast<__be16 *>(quote + network);
+  std::swap(ports[0], ports[1]);
+  flow_key sent = {};
+  sent.proto = portal.proto;
+  sent.port16[0] = targetPort;
+  sent.port16[1] = ports[1];
+  size_t controlBytes = packet.size() - prefix;
+  if (ipv6)
+  {
+    auto *outer = reinterpret_cast<ipv6hdr *>(packet.data() + sizeof(ethhdr));
+    outer->nexthdr = IPPROTO_ICMPV6;
+    outer->payload_len = htons(controlBytes);
+    auto *inner = reinterpret_cast<ipv6hdr *>(quote);
+    std::swap(inner->saddr, inner->daddr);
+    makeContainerIPv6(reinterpret_cast<uint8_t *>(sent.srcv6), container[0], container[1],
+                      container[2], container[3], container[4]);
+    std::memcpy(sent.dstv6, inner->daddr.s6_addr, 16);
+    __be16& check = ports[portal.proto == IPPROTO_TCP ? 8 : 3];
+    check = 0;
+    check = htons(checksumIPv6Transport(inner->saddr.s6_addr, inner->daddr.s6_addr, portal.proto, ports, payload));
+    reinterpret_cast<__be16 *>(control)[1] = htons(checksumIPv6Transport(
+        outer->saddr.s6_addr, outer->daddr.s6_addr, IPPROTO_ICMPV6, control, controlBytes));
+  }
+  else
+  {
+    auto *outer = reinterpret_cast<iphdr *>(packet.data() + sizeof(ethhdr));
+    outer->protocol = IPPROTO_ICMP;
+    outer->tot_len = htons(packet.size() - sizeof(ethhdr));
+    auto *inner = reinterpret_cast<iphdr *>(quote);
+    std::swap(inner->saddr, inner->daddr);
+    sent.src = inner->saddr;
+    sent.dst = inner->daddr;
+    reinterpret_cast<__be16 *>(control)[1] = htons(checksumBytes(control, controlBytes));
+  }
+
+  auto run = [&](BPFProgram& program, const std::vector<uint8_t>& input, std::vector<uint8_t>& output) {
+    output.resize(input.size() + 64);
+    LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = input.data(), .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(input.size()), .data_size_out = static_cast<__u32>(output.size()),
+                .repeat = 1, );
+    if (bpf_prog_test_run_opts(program.prog_fd, &opts) != 0) return -1;
+    output.resize(opts.data_size_out);
+    return int(opts.retval);
+  };
+  std::vector<uint8_t> tunnel;
+  if (&edge != &owner &&
+      !suite.require(run(edge, packet, tunnel) == TC_ACT_REDIRECT && tunnel.size() > packet.size(),
+                     "ptb_routes_to_remote_portal_target")) return;
+  const auto& input = &edge == &owner ? packet : tunnel;
+  std::vector<uint8_t> output;
+  suite.expect(run(owner, input, output) == TC_ACT_SHOT, "ptb_cannot_confirm_a_pending_owner");
+  auto key = switchboardWormholeFlowMapKey(&sent, generation);
+  switchboard_wormhole_flow state = {};
+  if (!suite.require(lookupProgramMapElement(owner, "wh_pending"_ctv, key, state), "ptb_finds_original_flow")) return;
+  state.phase = SWITCHBOARD_WORMHOLE_FLOW_REVERSE_SEEN;
+  suite.expect(updateProgramMapElement(owner, "wh_pending"_ctv, key, state), "ptb_records_reverse_traffic");
+  if (!suite.require(run(owner, input, output) == TC_ACT_REDIRECT && output.size() == packet.size(),
+                     "ptb_delivers_only_to_the_live_owner")) return;
+  const auto *result = output.data() + prefix;
+  suite.expect(reinterpret_cast<const __be16 *>(result + 8 + network)[0] == targetPort, "ptb_restores_socket_port");
+  if (ipv6)
+  {
+    auto *outer = reinterpret_cast<const ipv6hdr *>(output.data() + sizeof(ethhdr));
+    auto *inner = reinterpret_cast<const ipv6hdr *>(result + 8);
+    suite.expect(!std::memcmp(outer->daddr.s6_addr, sent.srcv6, 16) &&
+                 !std::memcmp(inner->saddr.s6_addr, sent.srcv6, 16) &&
+                 checksumIPv6Transport(outer->saddr.s6_addr, outer->daddr.s6_addr, IPPROTO_ICMPV6, result, controlBytes) == 0xffff &&
+                 checksumIPv6Transport(inner->saddr.s6_addr, inner->daddr.s6_addr, portal.proto, inner + 1, payload) == 0xffff,
+                 "ptb_restores_outer_and_quoted_ipv6_checksums");
+  }
+  else
+    suite.expect(checksumBytes(result, controlBytes) == 0xffff, "ptb_restores_ipv4_control_checksum");
+
+  if (&edge != &owner) return;
+
+  // A sibling relays a hosted prefix's traffic in plain IP-in-IP, so the
+  // owner must take the same error out of that envelope, once, and only for a
+  // tuple it declares and from a peer it knows.
+  struct in_addr peer = {}, underlay = {};
+  inet_pton(AF_INET, "10.20.0.2", &peer);
+  inet_pton(AF_INET, "10.20.0.1", &underlay);
+  const auto relayed = [&](const std::vector<uint8_t>& inner) {
+    std::vector<uint8_t> outerFrame(inner.size() + sizeof(iphdr));
+    auto *outerEth = reinterpret_cast<ethhdr *>(outerFrame.data());
+    outerEth->h_proto = htons(ETH_P_IP);
+    auto *outer = reinterpret_cast<iphdr *>(outerEth + 1);
+    outer->version = 4;
+    outer->ihl = 5;
+    outer->ttl = 64;
+    outer->protocol = ipv6 ? IPPROTO_IPV6 : IPPROTO_IPIP;
+    outer->tot_len = htons(outerFrame.size() - sizeof(ethhdr));
+    outer->saddr = peer.s_addr;
+    outer->daddr = underlay.s_addr;
+    std::memcpy(outer + 1, inner.data() + sizeof(ethhdr), inner.size() - sizeof(ethhdr));
+    return outerFrame;
+  };
+  suite.expect(run(owner, relayed(packet), output) == TC_ACT_SHOT, "ptb_relay_requires_an_authorized_peer");
+  suite.expect(installOverlayIngressPeerIPv4(owner, peer.s_addr, underlay.s_addr) &&
+                   run(owner, relayed(packet), output) == TC_ACT_REDIRECT && output.size() == packet.size() &&
+                   reinterpret_cast<const __be16 *>(output.data() + prefix + 8 + network)[0] == targetPort,
+               "ptb_relayed_by_a_sibling_reaches_the_live_owner");
+  std::vector<uint8_t> undeclared = packet;
+  reinterpret_cast<__be16 *>(undeclared.data() + prefix + 8 + network)[0] ^= htons(1);
+  suite.expect(run(owner, relayed(undeclared), output) == TC_ACT_SHOT, "ptb_relay_refuses_an_undeclared_quoted_endpoint");
+
+  if (!ipv6)
+  {
+    // The ring now names another live target. The flow stays with its owner,
+    // so its errors must too. A slot's generation in these fixtures is slot + 1.
+    const uint32_t slot = uint32_t(generation - 1);
+    uint8_t joined[5] = {};
+    std::memcpy(joined, container, sizeof(joined));
+    joined[4] ^= 0x11;
+    switchboard_wormhole_target_key joinedKey = {};
+    joinedKey.slot = slot;
+    std::memcpy(joinedKey.container, joined, sizeof(joined));
+    const __u16 joinedPort = targetPort;
+    suite.expect(installSingleContainerPortalRing(owner, slot, joined) &&
+                     updateProgramMapElement(owner, "wh_targets"_ctv, joinedKey, joinedPort) &&
+                     installWormholeExposure(owner, portal, false, joined, targetPort, generation) &&
+                     run(owner, packet, output) == TC_ACT_REDIRECT && output.size() == packet.size(),
+                 "ptb_follows_the_live_owner_after_the_ring_moves");
+    suite.expect(installSingleContainerPortalRing(owner, slot, container), "ptb_restores_the_fixture_ring");
+  }
+  if (portal.proto == IPPROTO_UDP)
+  {
+    // No affinity row names this flow, so a ring that moved to another
+    // machine selects it. A relayed error must not be relayed a second time.
+    const uint32_t slot = uint32_t(generation - 1);
+    uint8_t remote[5] = {};
+    std::memcpy(remote, container, sizeof(remote));
+    remote[1] ^= 0x01;
+    bool counted = false;
+    const uint64_t refusedBefore = sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted);
+    suite.expect(installSingleContainerPortalRing(owner, slot, remote) &&
+                     run(owner, relayed(packet), output) == TC_ACT_SHOT &&
+                     sumPerCPUCounter(owner, "ovl_relay_drop"_ctv, counted) == refusedBefore + 1 && counted,
+                 "ptb_relayed_for_a_remote_target_is_refused_not_relayed_again");
+    suite.expect(installSingleContainerPortalRing(owner, slot, container), "ptb_restores_the_local_ring");
+  }
+
+  switchboard_whitehole_binding client = {};
+  client.container.hasID = true;
+  std::memcpy(client.container.value, container, 5);
+  client.nonce = 43;
+  flow_key reverse = {};
+  std::memcpy(reverse.srcv6, sent.dstv6, 16);
+  std::memcpy(reverse.dstv6, portal.addr6, 16);
+  reverse.port16[0] = sent.port16[1];
+  reverse.port16[1] = portal.port;
+  reverse.proto = sent.proto;
+  switchboard_whitehole_reply reply = {};
+  reply.binding = client;
+  reply.expiresAtNs = state.expiresAtNs;
+  suite.expect(updateProgramMapElement(owner, "whiteholes"_ctv, portal, client) &&
+               updateProgramMapElement(owner, "white_replies"_ctv, reverse, reply) &&
+               run(owner, input, output) == TC_ACT_REDIRECT && output.size() == packet.size() &&
+               !std::memcmp(output.data() + prefix, control, controlBytes), "ptb_whitehole_preserves_original_quote");
+  client.nonce++;
+  suite.expect(updateProgramMapElement(owner, "whiteholes"_ctv, portal, client) &&
+               run(owner, input, output) == TC_ACT_SHOT, "ptb_whitehole_rejects_reused_binding");
+}
+
 static void exerciseHostIngressGenericPortal(TestSuite& suite, bool ipv6, uint8_t proto)
 {
   String ingressObjectPath = {};
@@ -1269,6 +1562,8 @@ static void exerciseHostIngressGenericPortal(TestSuite& suite, bool ipv6, uint8_
                ipv6
                    ? (proto == IPPROTO_TCP ? "switchboard_host_ingress_ipv6_tcp_portal_redirects_to_container" : "switchboard_host_ingress_ipv6_udp_portal_redirects_to_container")
                    : (proto == IPPROTO_TCP ? "switchboard_host_ingress_ipv4_tcp_portal_redirects_to_container" : "switchboard_host_ingress_ipv4_udp_portal_redirects_to_container"));
+
+  exerciseQuotedPortalReply(suite, ingressProgram, ingressProgram, frame, portal, containerID, targetPort, meta.slot + 1u);
 
   if (runResult == 0)
   {
@@ -1481,6 +1776,119 @@ static void exerciseHostIngressPlainLocalIPv6(TestSuite& suite, uint8_t proto)
   }
 
   ingressProgram.close();
+}
+
+// The Mothership management endpoint is a host-stack TCP socket inside a hosted
+// prefix, so a sibling relays its traffic, errors included, in plain
+// IPv6-in-IPv6. The master's machine admits its TCP and a Packet Too Big that
+// quotes one of its own TCP segments, and nothing else about that address.
+static void exerciseHostIngressManagementEndpoint(TestSuite& suite)
+{
+  auto expectNamed = [&](bool condition, const char *suffix) -> void {
+    char name[256] = {};
+    std::snprintf(name, sizeof(name), "switchboard_host_ingress_management_%s", suffix);
+    suite.expect(condition, name);
+  };
+
+  String hostPath = {};
+  hostPath.assign(PRODIGY_TEST_BINARY_DIR);
+  hostPath.append("/host.ingress.router.ebpf.o"_ctv);
+  BPFProgram host = {};
+  expectNamed(host.load(hostPath, "host_ingress"_ctv), "loads_program");
+  if (host.prog_fd < 0) return;
+
+  local_container_subnet6 localSubnet = {};
+  localSubnet.dpfx = 0x01;
+  localSubnet.mpfx[0] = 0x07;
+  localSubnet.mpfx[1] = 0x7c;
+  localSubnet.mpfx[2] = 0x1d;
+  host.setArrayElement("lc_subnet"_ctv, 0, localSubnet);
+
+  uint8_t siblingUnderlay[16] = {}, hostUnderlay[16] = {}, endpoint[16] = {}, router[16] = {}, client[16] = {};
+  parseIPv6Bytes("fd00:10::4", siblingUnderlay);
+  parseIPv6Bytes("fd00:10::c", hostUnderlay);
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::9", endpoint);
+  parseIPv6Bytes("2001:db8::1", router);
+  parseIPv6Bytes("2001:db8::77", client);
+  constexpr uint16_t managementPort = 312;
+  switchboard_host_management6_key management = {};
+  std::memcpy(management.address, endpoint, sizeof(management.address));
+  management.port = htons(managementPort);
+  __u8 present = 1;
+  expectNamed(updateProgramMapElement(host, "host_mgmt6"_ctv, management, present) &&
+                  installOverlayIngressPeerIPv6(host, siblingUnderlay, hostUnderlay),
+              "installs_endpoint_and_sibling");
+
+  const auto relayed = [&](const std::vector<uint8_t>& inner) {
+    std::vector<uint8_t> frame(inner.size() + sizeof(ipv6hdr));
+    auto *eth = reinterpret_cast<ethhdr *>(frame.data());
+    eth->h_proto = htons(ETH_P_IPV6);
+    auto *outer = reinterpret_cast<ipv6hdr *>(eth + 1);
+    outer->version = 6;
+    outer->hop_limit = 64;
+    outer->nexthdr = IPPROTO_IPV6;
+    outer->payload_len = htons(static_cast<uint16_t>(inner.size() - sizeof(ethhdr)));
+    std::memcpy(outer->saddr.s6_addr, siblingUnderlay, 16);
+    std::memcpy(outer->daddr.s6_addr, hostUnderlay, 16);
+    std::memcpy(outer + 1, inner.data() + sizeof(ethhdr), inner.size() - sizeof(ethhdr));
+    return frame;
+  };
+  // The error a router sends the endpoint about the segment in `quoted`.
+  const auto controlFrame = [&](const std::vector<uint8_t>& quoted, uint8_t type) {
+    const size_t control = sizeof(icmp6_hdr) + quoted.size() - sizeof(ethhdr);
+    std::vector<uint8_t> frame(sizeof(ethhdr) + sizeof(ipv6hdr) + control);
+    auto *eth = reinterpret_cast<ethhdr *>(frame.data());
+    eth->h_proto = htons(ETH_P_IPV6);
+    auto *outer = reinterpret_cast<ipv6hdr *>(eth + 1);
+    outer->version = 6;
+    outer->hop_limit = 64;
+    outer->nexthdr = IPPROTO_ICMPV6;
+    outer->payload_len = htons(static_cast<uint16_t>(control));
+    std::memcpy(outer->saddr.s6_addr, router, 16);
+    std::memcpy(outer->daddr.s6_addr, endpoint, 16);
+    auto *icmp = reinterpret_cast<icmp6_hdr *>(outer + 1);
+    icmp->icmp6_type = type;
+    icmp->icmp6_mtu = htonl(1280);
+    std::memcpy(icmp + 1, quoted.data() + sizeof(ethhdr), quoted.size() - sizeof(ethhdr));
+    icmp->icmp6_cksum = htons(checksumIPv6Transport(router, endpoint, IPPROTO_ICMPV6, icmp, control));
+    return frame;
+  };
+  std::vector<uint8_t> output;
+  const auto run = [&](const std::vector<uint8_t>& inner) {
+    const std::vector<uint8_t> frame = relayed(inner);
+    output.assign(frame.size() + 64, 0);
+    LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = frame.data(), .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(frame.size()), .data_size_out = static_cast<__u32>(output.size()),
+                .repeat = 1, );
+    if (bpf_prog_test_run_opts(host.prog_fd, &opts) != 0) return -1;
+    output.resize(opts.data_size_out);
+    return int(opts.retval);
+  };
+  const auto segment = [&](uint8_t proto, uint16_t port) {
+    return makeIPv6L4EthernetFrame(endpoint, client, proto, port, 49'152);
+  };
+
+  expectNamed(run(makeIPv6L4EthernetFrame(client, endpoint, IPPROTO_TCP, 49'152, managementPort)) == TC_ACT_OK,
+              "tcp_reaches_the_host_stack");
+  const std::vector<uint8_t> tooBig = controlFrame(segment(IPPROTO_TCP, managementPort), ICMP6_PACKET_TOO_BIG);
+  expectNamed(run(tooBig) == TC_ACT_OK && output.size() == tooBig.size() &&
+                  std::memcmp(output.data() + sizeof(ethhdr), tooBig.data() + sizeof(ethhdr), tooBig.size() - sizeof(ethhdr)) == 0,
+              "packet_too_big_about_its_tcp_reaches_the_host_stack_unchanged");
+  expectNamed(run(controlFrame(segment(IPPROTO_UDP, managementPort), ICMP6_PACKET_TOO_BIG)) == TC_ACT_SHOT,
+              "refuses_packet_too_big_about_udp");
+  expectNamed(run(controlFrame(segment(IPPROTO_TCP, managementPort + 1), ICMP6_PACKET_TOO_BIG)) == TC_ACT_SHOT,
+              "refuses_packet_too_big_about_another_port");
+  expectNamed(run(controlFrame(segment(IPPROTO_TCP, managementPort), ICMP6_DST_UNREACH)) == TC_ACT_SHOT,
+              "refuses_other_control_messages");
+  expectNamed(run(controlFrame(makeIPv6L4EthernetFrame(client, endpoint, IPPROTO_TCP, managementPort, 49'152),
+                               ICMP6_PACKET_TOO_BIG)) == TC_ACT_SHOT,
+              "refuses_a_quote_the_endpoint_did_not_send");
+  expectNamed(run(makeIPv6L4EthernetFrame(client, endpoint, IPPROTO_UDP, 49'152, managementPort)) == TC_ACT_SHOT,
+              "refuses_udp");
+  bool withdrawn = false;
+  host.openMap("host_mgmt6"_ctv, [&](int fd) { withdrawn = fd >= 0 && bpf_map_delete_elem(fd, &management) == 0; });
+  expectNamed(withdrawn && run(tooBig) == TC_ACT_SHOT, "refuses_packet_too_big_once_the_endpoint_is_withdrawn");
+  host.close();
 }
 
 static void exerciseHostIngressHostedIngressRoute(TestSuite& suite, bool ipv6, uint8_t proto)
@@ -2144,6 +2552,7 @@ static void exerciseHostIngressRemotePortalRoute(TestSuite& suite, bool ipv6, ui
     expectNamed(targetRunResult == 0, "target_test_run_succeeds");
     expectNamed(targetOpts.retval == TC_ACT_REDIRECT, "target_redirects_exact_selected_container_without_ring");
     expectNamed(targetOpts.data_size_out == frame.size(), "target_strips_underlay_and_provenance");
+    exerciseQuotedPortalReply(suite, ingressProgram, targetProgram, frame, portal, remoteContainerID, targetPort, meta.slot + 1u);
     if (targetRunResult == 0 && targetOpts.data_size_out >= sizeof(struct ethhdr) + (ipv6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr)))
     {
       const struct ethhdr *targetEth = reinterpret_cast<const struct ethhdr *>(targetOutput.data());
@@ -2977,6 +3386,27 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   }
 
   uint32_t testIfindex = uint32_t(::getpid()) ^ 0x57484f4cu;
+  // The host hooks must keep the same TCP owner through ring changes.
+  String affinityPin = {};
+  switchboardHostAffinityPinPath(affinityPin, testIfindex);
+  (void)unlink(affinityPin.c_str());
+  auto shareAffinity = [&](bpf_object *object, Vector<int>& retained) {
+    expectNamed(switchboardReusePinnedHostAffinity(object, testIfindex, retained), "reuses_host_affinity_fd");
+  };
+  String balancerPath = {}, outboundPath = {};
+  balancerPath.assign(PRODIGY_TEST_BINARY_DIR);
+  balancerPath.append("/balancer.ebpf.o"_ctv);
+  outboundPath.assign(PRODIGY_TEST_BINARY_DIR);
+  outboundPath.append("/host.egress.router.ebpf.o"_ctv);
+  BPFProgram balancer = {}, outbound = {};
+  expectNamed(switchboardPinHostAffinity(&host, testIfindex) && balancer.load(balancerPath, "bal_ingress"_ctv, shareAffinity) &&
+                  outbound.load(outboundPath, "host_egress"_ctv, shareAffinity) &&
+                  switchboardProgramUsesPinnedHostAffinity(&balancer, testIfindex) &&
+                  switchboardProgramUsesPinnedHostAffinity(&outbound, testIfindex),
+              "shares_tcp_affinity_across_xdp_and_host_tcx");
+  (void)unlink(affinityPin.c_str());
+  balancer.close();
+  outbound.close();
   String establishedPinPath = {};
   String pendingPinPath = {};
   FixtureTargetPin targetPin(host, testIfindex);
@@ -3575,28 +4005,97 @@ static void exerciseWormholeSharedFlowOwnership(TestSuite& suite)
   expectNamed(runHost(publicTCPOverlay, hostOutput) == TC_ACT_REDIRECT &&
                   runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS,
               "tcp_fin_is_admitted_for_established_owner");
-  switchboard_wormhole_flow closingTCP = {};
-  expectNamed(lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, closingTCP) &&
-                  closingTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING &&
-                  closingTCP.expiresAtNs < establishedTCP.expiresAtNs,
-              "tcp_fin_latches_short_owner_retirement");
+  const auto monotonicNs = []() -> __u64 {
+    struct timespec now = {};
+    ::clock_gettime(CLOCK_MONOTONIC, &now);
+    return __u64(now.tv_sec) * 1'000'000'000ULL + __u64(now.tv_nsec);
+  };
+  const auto tcpRow = [&](switchboard_wormhole_flow& row) -> bool {
+    return lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, row);
+  };
+  const auto sendClient = [&](bool syn, bool ack, bool fin, bool rst) -> bool {
+    struct ipv6hdr *ip6 = reinterpret_cast<struct ipv6hdr *>(publicTCPInner.data() + sizeof(struct ethhdr));
+    tcpClientHeader->syn = syn;
+    tcpClientHeader->ack = ack;
+    tcpClientHeader->fin = fin;
+    tcpClientHeader->rst = rst;
+    tcpClientHeader->check = 0;
+    tcpClientHeader->check = checksumIPv6Transport(ip6->saddr.s6_addr, ip6->daddr.s6_addr, IPPROTO_TCP, tcpClientHeader, sizeof(*tcpClientHeader));
+    publicTCPOverlay = makeWormholeIPv6OverlayFrame(publicTCPInner, selected);
+    return runHost(publicTCPOverlay, hostOutput) == TC_ACT_REDIRECT &&
+           runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS;
+  };
+  // The client's FIN closes only its own direction. A server that is still
+  // sending must keep its row for as long as it sends.
+  switchboard_wormhole_flow halfClosedTCP = {};
+  const __u64 finSentNs = monotonicNs();
+  expectNamed(tcpRow(halfClosedTCP) &&
+                  halfClosedTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
+                  halfClosedTCP.expiresAtNs < establishedTCP.expiresAtNs &&
+                  halfClosedTCP.expiresAtNs > finSentNs + WORMHOLE_FLOW_CLOSE_NS &&
+                  halfClosedTCP.expiresAtNs <= finSentNs + WORMHOLE_FLOW_TCP_HALF_CLOSED_NS,
+              "tcp_client_fin_leaves_a_half_closed_owner_on_a_bounded_idle_time");
+  std::vector<uint8_t> tcpData = tcpReply;
+  struct tcphdr *tcpDataHeader = reinterpret_cast<struct tcphdr *>(tcpData.data() + sizeof(struct ethhdr) + sizeof(struct ipv6hdr));
+  const auto sendServer = [&](bool fin) -> bool {
+    struct ipv6hdr *ip6 = reinterpret_cast<struct ipv6hdr *>(tcpData.data() + sizeof(struct ethhdr));
+    tcpDataHeader->syn = 0;
+    tcpDataHeader->ack = 1;
+    tcpDataHeader->fin = fin;
+    tcpDataHeader->check = 0;
+    tcpDataHeader->check = checksumIPv6Transport(ip6->saddr.s6_addr, ip6->daddr.s6_addr, IPPROTO_TCP, tcpDataHeader, sizeof(*tcpDataHeader));
+    return runNetkit(egress, tcpData, 0, packetOutput) == NETKIT_PASS;
+  };
+  switchboard_wormhole_flow downloadingTCP = {};
+  expectNamed(sendServer(false) && tcpRow(downloadingTCP) &&
+                  downloadingTCP.transition == halfClosedTCP.transition &&
+                  downloadingTCP.expiresAtNs > halfClosedTCP.expiresAtNs,
+              "tcp_server_data_extends_a_half_closed_owner");
+  expectNamed(sendClient(false, true, false, false) && tcpRow(retransmittedTCP) &&
+                  retransmittedTCP.transition == halfClosedTCP.transition &&
+                  retransmittedTCP.expiresAtNs > downloadingTCP.expiresAtNs,
+              "tcp_client_ack_extends_a_half_closed_owner");
 
-  tcpClientHeader->fin = 0;
-  tcpClientHeader->check = 0;
-  tcpClientHeader->check = checksumIPv6Transport(reinterpret_cast<struct ipv6hdr *>(publicTCPInner.data() + sizeof(struct ethhdr))->saddr.s6_addr,
-                                                 reinterpret_cast<struct ipv6hdr *>(publicTCPInner.data() + sizeof(struct ethhdr))->daddr.s6_addr,
-                                                 IPPROTO_TCP,
-                                                 tcpClientHeader,
-                                                 sizeof(*tcpClientHeader));
-  publicTCPOverlay = makeWormholeIPv6OverlayFrame(publicTCPInner, selected);
-  expectNamed(runHost(publicTCPOverlay, hostOutput) == TC_ACT_REDIRECT &&
-                  runNetkit(ingress, hostOutput, SWITCHBOARD_WORMHOLE_SKB_MARK, packetOutput) == NETKIT_PASS,
+  switchboard_wormhole_flow closingTCP = {};
+  expectNamed(sendServer(true) && tcpRow(closingTCP) &&
+                  closingTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING &&
+                  closingTCP.expiresAtNs <= monotonicNs() + WORMHOLE_FLOW_CLOSE_NS,
+              "tcp_fins_from_both_directions_latch_short_owner_retirement");
+  expectNamed(sendClient(false, true, false, false),
               "tcp_post_fin_packet_remains_admitted_during_retirement");
   switchboard_wormhole_flow retiringTCP = {};
-  expectNamed(lookupProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, retiringTCP) &&
+  expectNamed(tcpRow(retiringTCP) &&
                   retiringTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING &&
                   retiringTCP.expiresAtNs == closingTCP.expiresAtNs,
               "tcp_post_fin_packet_cannot_reextend_latched_retirement");
+  switchboard_wormhole_flow reopenedTCP = {};
+  expectNamed(sendClient(true, false, false, false) && !tcpRow(retiringTCP) &&
+                  lookupProgramMapElement(host, "wh_pending"_ctv, tcpOwnerKey, reopenedTCP) &&
+                  reopenedTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_PENDING,
+              "tcp_bare_syn_on_a_closing_row_starts_a_new_claim");
+
+  // An RST may be stale or forged. The connection it did not end keeps its
+  // row while it carries traffic; the one it did end stops extending it.
+  clearWormholeFlows();
+  switchboard_wormhole_flow resetTCP = {};
+  switchboard_wormhole_flow survivingTCP = {};
+  expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, establishedTCP) &&
+                  sendClient(false, false, false, true) && tcpRow(resetTCP) &&
+                  resetTCP.phase == SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED &&
+                  resetTCP.expiresAtNs > monotonicNs() + WORMHOLE_FLOW_CLOSE_NS &&
+                  resetTCP.expiresAtNs <= monotonicNs() + WORMHOLE_FLOW_TCP_HALF_CLOSED_NS &&
+                  sendServer(false) && tcpRow(survivingTCP) && survivingTCP.expiresAtNs > resetTCP.expiresAtNs,
+              "tcp_rst_leaves_a_bounded_row_that_traffic_extends");
+  expectNamed(sendClient(true, false, false, false) && !tcpRow(resetTCP) &&
+                  lookupProgramMapElement(host, "wh_pending"_ctv, tcpOwnerKey, reopenedTCP),
+              "tcp_bare_syn_after_rst_starts_a_new_claim");
+
+  // A SYN cannot take a live or half-closed connection's row.
+  clearWormholeFlows();
+  expectNamed(updateProgramMapElement(host, "wh_flows"_ctv, tcpOwnerKey, halfClosedTCP) &&
+                  sendClient(true, false, false, false) && tcpRow(survivingTCP) &&
+                  survivingTCP.transition == halfClosedTCP.transition,
+              "tcp_bare_syn_leaves_a_half_closed_row_to_its_owner");
 
   clearWormholeFlows();
   expectNamed(runNetkit(egress, reply, 0, packetOutput) == NETKIT_DROP,
@@ -5118,6 +5617,10 @@ static void exerciseRemoteWormholeClientRoundTrip(TestSuite& suite, uint8_t prot
                                       switchboardMakeOverlayMachineRouteKey(machineIdentity(server)), toServer) &&
                   updateProgramMapElement(serverEgress, "ovl_mach_full"_ctv,
                                           switchboardMakeOverlayMachineRouteKey(machineIdentity(client)), toClient) &&
+                  updateProgramMapElement(serverHost, "ovl_mach_full"_ctv,
+                                          switchboardMakeOverlayMachineRouteKey(machineIdentity(client)), toClient) &&
+                  updateProgramMapElement(clientHost, "ovl_mach_full"_ctv,
+                                          switchboardMakeOverlayMachineRouteKey(machineIdentity(server)), toServer) &&
                   installOverlayIngressPeerIPv6(serverHost, clientUnderlay, serverUnderlay) &&
                   installOverlayIngressPeerIPv6(clientHost, serverUnderlay, clientUnderlay),
               "installs_same_site_machine_routes_and_peers");
@@ -5834,6 +6337,12 @@ static void exerciseKernelRefusesReencapsulatingDecapsulatedTunnel(TestSuite& su
     suite.expect(condition, name);
   };
 
+  if (kernelBTFMissing())
+  {
+    suite.skip(label, "kernel BTF (/sys/kernel/btf/vmlinux)");
+    return;
+  }
+
   String fixturePath = {};
   fixturePath.assign(PRODIGY_TEST_BINARY_DIR);
   fixturePath.append("/test-fixtures/overlay_relay_reencap_fixture.ebpf.o"_ctv);
@@ -6463,8 +6972,18 @@ static void exerciseOwnerRelayGROSuperPacket(TestSuite& suite, bool tunnelled)
 
   const unsigned senderIfindex = if_nametoindex("pwhrly0");
   const unsigned ownerIfindex = if_nametoindex("pwhrly1");
+  if (senderIfindex == 0 && ownerIfindex == 0 && wrapperLacksEthtool())
+  {
+    suite.skip(label, "ethtool in the isolated wrapper");
+    return;
+  }
   if (!suite.require(senderIfindex != 0 && ownerIfindex != 0, "switchboard_owner_relay_gro_links_exist"))
   {
+    return;
+  }
+  if (kernelBTFMissing())
+  {
+    suite.skip(label, "kernel BTF (/sys/kernel/btf/vmlinux)");
     return;
   }
 
@@ -6709,8 +7228,18 @@ static void exerciseHostStackTCPReachesRemoteWormholeOnce(TestSuite& suite, bool
 
   const unsigned captureIfindex = if_nametoindex("pwhhst0");
   const unsigned senderIfindex = if_nametoindex("pwhhst1");
+  if (captureIfindex == 0 && senderIfindex == 0 && wrapperLacksEthtool())
+  {
+    suite.skip(label, "ethtool in the isolated wrapper");
+    return;
+  }
   if (!suite.require(captureIfindex != 0 && senderIfindex != 0, "switchboard_host_stack_wormhole_links_exist"))
   {
+    return;
+  }
+  if (kernelBTFMissing())
+  {
+    suite.skip(label, "kernel BTF (/sys/kernel/btf/vmlinux)");
     return;
   }
 
@@ -7629,6 +8158,37 @@ static void exerciseContainerIngressHasNoGatewayBypass(TestSuite& suite)
   std::vector<uint8_t> direct = makeIPv6L4EthernetFrame(remoteSource, localDestination, IPPROTO_TCP, 49'152, 60379);
   suite.expect(runIngress(direct, 0, output) == NETKIT_DROP,
                "switchboard_container_ingress_direct_cross_site_tcp_without_grant_remains_denied");
+
+  // The router reporting an error is not the peer. Only the quoted TCP
+  // tuple identifies the session, and ICMP cannot renew a revoked grant.
+  std::vector<uint8_t> sent = makeIPv6L4EthernetFrame(localDestination, remoteDestination, IPPROTO_TCP, 49'152, 60379);
+  constexpr size_t prefix = sizeof(ethhdr) + sizeof(ipv6hdr);
+  std::vector<uint8_t> ptb(prefix + sizeof(icmp6_hdr) + sizeof(ipv6hdr) + 8);
+  std::memcpy(ptb.data(), direct.data(), prefix);
+  auto *header = reinterpret_cast<ipv6hdr *>(ptb.data() + sizeof(ethhdr));
+  header->nexthdr = IPPROTO_ICMPV6;
+  header->payload_len = htons(ptb.size() - prefix);
+  auto *icmp = reinterpret_cast<icmp6_hdr *>(header + 1);
+  icmp->icmp6_type = ICMP6_PACKET_TOO_BIG;
+  icmp->icmp6_mtu = htonl(1280);
+  std::memcpy(icmp + 1, sent.data() + sizeof(ethhdr), sizeof(ipv6hdr) + 8);
+  flow_key key = {};
+  key.proto = IPPROTO_TCP;
+  std::memcpy(key.srcv6, localDestination, 16);
+  std::memcpy(key.dstv6, remoteDestination, 16);
+  key.port16[0] = htons(49'152);
+  key.port16[1] = htons(60379);
+  container_tcp_flow active = {UINT64_MAX};
+  container_tcp_authorization grant = {UINT64_MAX, 1, 0};
+  suite.expect(updateProgramMapElement(ingress, "ct_tcp_flows"_ctv, key, active) &&
+               runIngress(ptb, 0, output) == NETKIT_DROP, "ptb_cross_site_requires_live_grant");
+  suite.expect(updateProgramMapElement(ingress, "ct_tcp_grants"_ctv, key, grant) &&
+               runIngress(ptb, 0, output) == NETKIT_PASS, "ptb_allows_minimal_quote_for_granted_flow");
+  icmp->icmp6_type = ICMP6_ECHO_REQUEST;
+  suite.expect(runIngress(ptb, 0, output) == NETKIT_DROP, "ptb_does_not_open_general_icmp");
+  icmp->icmp6_type = ICMP6_PACKET_TOO_BIG;
+  ptb.pop_back();
+  suite.expect(runIngress(ptb, 0, output) == NETKIT_DROP, "ptb_rejects_truncated_transport_quote");
   ingress.close();
 }
 
@@ -7651,6 +8211,20 @@ int main(int argc, char **argv)
   {
     TestSuite suite = {};
     verifyDevelopmentWhiteholeMapAllocation(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
+  if (argc == 2 && std::strcmp(argv[1], "--host-affinity-contract-only") == 0)
+  {
+    TestSuite suite = {};
+    verifyHostAffinityContract(suite);
+    return suite.failed == 0 ? 0 : 1;
+  }
+
+  if (argc == 2 && std::strcmp(argv[1], "--prerequisite-skips-only") == 0)
+  {
+    TestSuite suite = {};
+    verifyPrerequisiteSkips(suite);
     return suite.failed == 0 ? 0 : 1;
   }
 
@@ -8110,6 +8684,17 @@ int main(int argc, char **argv)
       suite.expect(installOverlayIngressPeerIPv6(ingressProgram, outerSrc, outerDst),
                    "switchboard_host_ingress_gua_underlay_authorizes_exact_ordinary_peer");
 
+      suite.expect(runTunnelFrame(makeIPv6InIPv6EthernetFrame(outerSrc, outerDst, innerSrc, innerDst)) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_refuses_peer_without_same_site_source_route");
+      uint8_t wrongPeer[16] = {};
+      std::memcpy(wrongPeer, outerSrc, 16);
+      wrongPeer[15] ^= 0x40;
+      suite.expect(installReverseMachineRoute(ingressProgram, innerSrc, wrongPeer, outerDst) &&
+                   runTunnelFrame(makeIPv6InIPv6EthernetFrame(outerSrc, outerDst, innerSrc, innerDst)) == TC_ACT_SHOT,
+                   "switchboard_host_ingress_refuses_another_machines_container_source");
+      suite.expect(installReverseMachineRoute(ingressProgram, innerSrc, outerSrc, outerDst),
+                   "switchboard_host_ingress_installs_matching_reverse_route");
+
       std::vector<uint8_t> frame = makeIPv6InIPv6EthernetFrame(outerSrc, outerDst, innerSrc, innerDst);
       std::vector<uint8_t> output(frame.size());
       LIBBPF_OPTS(bpf_test_run_opts, opts,
@@ -8182,6 +8767,7 @@ int main(int argc, char **argv)
   exerciseHostIngressGenericPortal(suite, true, IPPROTO_UDP);
   exerciseHostIngressGenericPortal(suite, true, IPPROTO_TCP);
   exerciseHostIngressIPv6TCPPortalBrowserSizedPayload(suite);
+  exerciseHostIngressManagementEndpoint(suite);
   exerciseHostIngressHostedIngressRoute(suite, false, IPPROTO_UDP);
   exerciseHostIngressHostedIngressRoute(suite, false, IPPROTO_TCP);
   exerciseHostIngressHostedIngressRoute(suite, true, IPPROTO_UDP);
@@ -8252,7 +8838,8 @@ int main(int argc, char **argv)
       uint8_t outerDst[16] = {0xfd, 0x00, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b};
       uint8_t innerSrc[16] = {0xfd, 0xf8, 0xd9, 0x4c, 0x7c, 0x33, 0xe2, 0x6e, 0xca, 0x4b, 0xf5, 0x01, 0xac, 0xbe, 0xa0, 0xd2};
       uint8_t innerDst[16] = {0xfd, 0xf8, 0xd9, 0x4c, 0x7c, 0x33, 0xe2, 0x6e, 0xca, 0x4b, 0xf5, 0x01, 0x52, 0xdf, 0x39, 0x4e};
-      suite.expect(installOverlayIngressPeerIPv6(ingressProgram, outerSrc, outerDst),
+      suite.expect(installOverlayIngressPeerIPv6(ingressProgram, outerSrc, outerDst) &&
+                   installReverseMachineRoute(ingressProgram, innerSrc, outerSrc, outerDst),
                    "switchboard_host_ingress_overlay_local_delivery_live_packet_authorizes_exact_overlay_peer");
 
       std::vector<uint8_t> frame = makeICMPv6InIPv6EthernetFrame(outerSrc, outerDst, innerSrc, innerDst);
@@ -8354,21 +8941,11 @@ int main(int argc, char **argv)
 
       int runResult = bpf_prog_test_run_opts(ingressProgram.prog_fd, &opts);
       suite.expect(runResult == 0, "switchboard_container_ingress_overlay_delivery_test_run_succeeds");
-      suite.expect(opts.retval == 0, "switchboard_container_ingress_overlay_delivery_passes_inner_packet");
-      suite.expect(opts.data_size_out == (frame.size() - sizeof(struct ipv6hdr)),
-                   "switchboard_container_ingress_overlay_delivery_decaps_outer_ipv6");
-
-      if (runResult == 0 && opts.data_size_out >= (sizeof(struct ethhdr) + sizeof(struct ipv6hdr)))
-      {
-        const struct ethhdr *outEth = reinterpret_cast<const struct ethhdr *>(output.data());
-        const struct ipv6hdr *outIPv6 = reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr));
-        suite.expect(outEth->h_proto == htons(ETH_P_IPV6),
-                     "switchboard_container_ingress_overlay_delivery_preserves_inner_ethertype");
-        suite.expect(std::memcmp(outIPv6->daddr.s6_addr, innerDst, sizeof(outIPv6->daddr.s6_addr)) == 0,
-                     "switchboard_container_ingress_overlay_delivery_preserves_inner_ipv6_destination");
-        suite.expect(outIPv6->nexthdr == IPPROTO_NONE,
-                     "switchboard_container_ingress_overlay_delivery_preserves_inner_next_header");
-      }
+      // Only host ingress validates the sender and decapsulates (covered
+      // above). A tunnel that reaches netkit directly bypassed that check.
+      suite.expect(opts.retval == NETKIT_DROP, "switchboard_container_ingress_drops_unvalidated_tunnel");
+      suite.expect(opts.data_size_out == frame.size() && output == frame,
+                   "switchboard_container_ingress_never_decapsulates_tunnel");
 
       ingressProgram.close();
     }

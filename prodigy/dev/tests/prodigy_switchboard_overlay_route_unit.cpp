@@ -267,10 +267,30 @@ int main(void)
   suite.expect(switchboardWormholeInitialFlowLifetimeNs(IPPROTO_TCP) == WORMHOLE_FLOW_EMBRYONIC_NS, "switchboard_wormhole_flow_tcp_starts_with_short_embryonic_lifetime");
   suite.expect(switchboardWormholeInitialFlowLifetimeNs(IPPROTO_UDP) == WORMHOLE_FLOW_UDP_IDLE_NS, "switchboard_wormhole_flow_udp_starts_with_idle_lifetime");
   suite.expect(switchboardWormholeInitialFlowLifetimeNs(IPPROTO_UDP) > WORMHOLE_FLOW_EMBRYONIC_NS, "switchboard_wormhole_flow_udp_survives_embryonic_rollout_gap");
+  const auto established = [](__u32 marks) { return switchboardWormholeFlowTransition(SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED, __be32(marks)); };
   suite.expect(WORMHOLE_FLOW_RECLAIM_GRACE_NS == 1000ULL * 1000ULL * 1000ULL, "switchboard_wormhole_flow_gc_waits_full_bpf_execution_grace");
-  suite.expect(switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, false) == WORMHOLE_FLOW_TCP_ESTABLISHED_NS, "switchboard_wormhole_flow_tcp_established_uses_five_day_lifetime");
-  suite.expect(switchboardWormholeFlowLifetimeNs(IPPROTO_UDP, false) == WORMHOLE_FLOW_UDP_IDLE_NS, "switchboard_wormhole_flow_udp_uses_five_minute_lifetime");
-  suite.expect(switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, true) == WORMHOLE_FLOW_CLOSE_NS, "switchboard_wormhole_flow_tcp_close_uses_short_retirement");
+  suite.expect(switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, established(0)) == WORMHOLE_FLOW_TCP_ESTABLISHED_NS, "switchboard_wormhole_flow_tcp_established_uses_five_day_lifetime");
+  suite.expect(switchboardWormholeFlowLifetimeNs(IPPROTO_UDP, established(0)) == WORMHOLE_FLOW_UDP_IDLE_NS, "switchboard_wormhole_flow_udp_uses_five_minute_lifetime");
+  suite.expect(switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, established(SWITCHBOARD_WORMHOLE_TCP_BOTH_FINS)) == WORMHOLE_FLOW_CLOSE_NS &&
+                   switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, switchboardWormholeFlowTransition(SWITCHBOARD_WORMHOLE_FLOW_ESTABLISHED_CLOSING, 0)) == WORMHOLE_FLOW_CLOSE_NS,
+               "switchboard_wormhole_flow_tcp_close_uses_short_retirement");
+  // One endpoint's FIN leaves the other direction open, and an RST that the
+  // endpoints ignored leaves both open. Neither may start the close timer,
+  // yet each must bound the row far below the established lifetime.
+  for (const __u32 marks : {SWITCHBOARD_WORMHOLE_TCP_PEER_FIN, SWITCHBOARD_WORMHOLE_TCP_OWNER_FIN, SWITCHBOARD_WORMHOLE_TCP_RST})
+  {
+    suite.expect(switchboardWormholeTransitionClosing(established(marks)) == false &&
+                     switchboardWormholeFlowLifetimeNs(IPPROTO_TCP, established(marks)) == WORMHOLE_FLOW_TCP_HALF_CLOSED_NS &&
+                     WORMHOLE_FLOW_TCP_HALF_CLOSED_NS > WORMHOLE_FLOW_CLOSE_NS &&
+                     WORMHOLE_FLOW_TCP_HALF_CLOSED_NS < WORMHOLE_FLOW_TCP_ESTABLISHED_NS,
+                 "switchboard_wormhole_flow_one_sided_close_keeps_a_bounded_idle_lifetime");
+  }
+  suite.expect(switchboardWormholeTransitionReusable(established(SWITCHBOARD_WORMHOLE_TCP_BOTH_FINS)) &&
+                   switchboardWormholeTransitionReusable(established(SWITCHBOARD_WORMHOLE_TCP_RST)) &&
+                   switchboardWormholeTransitionReusable(established(0)) == false &&
+                   switchboardWormholeTransitionReusable(established(SWITCHBOARD_WORMHOLE_TCP_PEER_FIN)) == false &&
+                   switchboardWormholeTransitionReusable(established(SWITCHBOARD_WORMHOLE_TCP_OWNER_FIN)) == false,
+               "switchboard_wormhole_flow_syn_reuses_only_a_finished_row");
   suite.expect(switchboardPacketBudgetPrivateOverlayIPv4AddedBytes() == switchboardPacketBudgetIPv4HeaderBytes(), "switchboard_packet_budget_private_overlay_ipv4_adds_outer_ipv4_header");
   suite.expect(switchboardPacketBudgetPrivateOverlayIPv6AddedBytes() == switchboardPacketBudgetIPv6HeaderBytes(), "switchboard_packet_budget_private_overlay_ipv6_adds_outer_ipv6_header");
   suite.expect(switchboardPacketBudgetContainerInternetEgressAddedBytes() == 0u, "switchboard_packet_budget_container_internet_egress_adds_no_bytes");

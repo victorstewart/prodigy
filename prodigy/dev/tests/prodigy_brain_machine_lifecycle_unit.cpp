@@ -133,7 +133,7 @@ static void testSerializedOwnedIdentity(TestSuite& suite)
   first.clear();
   first.append("mutated"_ctv);
   suite.expect(coordinator.enqueue(provider,
-                                   ProdigyBrainMachineLifecycleCoordinator::Action::hardReboot,
+                                   ProdigyBrainMachineLifecycleCoordinator::Action::destroy,
                                    12,
                                    "cloud-b"_ctv),
                "brain_lifecycle_queues_second_operation_while_first_suspended");
@@ -153,6 +153,26 @@ static void testSerializedOwnedIdentity(TestSuite& suite)
                    recorder.uuids[0] == 11 && recorder.uuids[1] == 12 &&
                    recorder.failures[0] == "destroy failed"_ctv && recorder.failures[1].empty(),
                "brain_lifecycle_reports_exact_owned_results_in_fifo_order");
+}
+
+static void testRebootDoesNotWaitForDestroy(TestSuite& suite)
+{
+  using Action = ProdigyBrainMachineLifecycleCoordinator::Action;
+  DeferredLifecycleIaaS provider;
+  DeferredLifecycleIaaS other;
+  CompletionRecorder recorder;
+  ProdigyBrainMachineLifecycleCoordinator coordinator({&recorder, CompletionRecorder::completed});
+  suite.expect(coordinator.enqueue(provider, Action::destroy, 21, "slow-destroy"_ctv), "brain_lifecycle_lane_accepts_destroy");
+  CoroutineStack *destroy = provider.pending;
+  suite.expect(coordinator.enqueue(provider, Action::hardReboot, 22, "reboot"_ctv) && provider.started.size() == 2 &&
+                   coordinator.queuedOperations() == 0,
+               "brain_lifecycle_reboot_starts_while_a_destroy_waits");
+  suite.expect(provider.complete() && recorder.cloudIDs.size() == 1 && recorder.cloudIDs[0] == "reboot"_ctv &&
+                   coordinator.hasActiveOperation() && coordinator.enqueue(other, Action::hardReboot, 23, "other"_ctv) == false,
+               "brain_lifecycle_keeps_its_provider_until_both_lanes_drain");
+  destroy->co_consume();
+  suite.expect(recorder.cloudIDs.size() == 2 && recorder.cloudIDs[1] == "slow-destroy"_ctv && !coordinator.hasActiveOperation(),
+               "brain_lifecycle_lanes_report_each_result_once");
 }
 
 static void testQueueBound(TestSuite& suite)
@@ -192,6 +212,7 @@ int main(void)
 {
   TestSuite suite;
   testSerializedOwnedIdentity(suite);
+  testRebootDoesNotWaitForDestroy(suite);
   testQueueBound(suite);
   return suite.failed == 0 ? 0 : 1;
 }

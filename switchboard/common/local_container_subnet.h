@@ -3,7 +3,9 @@
 #include <ebpf/common/structs.h>
 #include <switchboard/common/structs.h>
 
-static inline bool switchboardContainerNetworkPrefixMatchesIPv6(const __u8 *addr6)
+// Even a leaf with no spills costs a 32-byte interpreter frame. The netkit
+// egress reply rewrite needs that space for the authenticated flow tuple.
+__attribute__((__always_inline__)) static inline bool switchboardContainerNetworkPrefixMatchesIPv6(const __u8 *addr6)
 {
   if (addr6 == 0)
   {

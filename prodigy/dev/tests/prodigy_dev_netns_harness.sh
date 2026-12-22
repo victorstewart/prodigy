@@ -464,6 +464,17 @@ for plan in "${deploy_plan_json}" "${deploy_relay_plan_json}" "${deploy_second_p
 do
    [[ -z "${plan}" ]] || deploy_plan_files+=("${plan}")
 done
+# Neuron refuses storageMB on a machine without a storage device. Give the
+# machines one when a plan needs it, with room for a resize and a second member.
+if [[ "${test_storage_device_count}" == 0 && "${#deploy_plan_files[@]}" -gt 0 ]]
+then
+   largest_storage_mb="$(jq -s 'map(.config.storageMB // 0) | max' "${deploy_plan_files[@]}")" || fail "could not read the plans' storageMB"
+   if (( largest_storage_mb > 0 ))
+   then
+      test_storage_device_count=1
+      test_storage_device_mb=$(( largest_storage_mb * 4 > 1024 ? largest_storage_mb * 4 : 1024 ))
+   fi
+fi
 if [[ "${deploy_public_endpoint}" == 1 ]]
 then
    [[ -z "${upgrade_qualification_case}" ]] || fail "upgrade qualification owns its public endpoint"

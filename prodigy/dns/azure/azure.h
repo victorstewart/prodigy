@@ -89,7 +89,11 @@ private:
     String rgPath = {};
     String zonePath = {};
     String namePath = {};
-    String relativeName = prodigyDNSRelativeName(record.name, record.zone);
+    String relativeName = {};
+    if (!prodigyDNSRelativeName(record.name, record.zone, relativeName, failure))
+    {
+      return false;
+    }
     if (relativeName.size() == 0)
     {
       relativeName.assign("@"_ctv);

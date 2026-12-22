@@ -1,3 +1,4 @@
+#define SWITCHBOARD_CONTAINER_ROUTER 1
 #include <ebpf/kernel/includes.h>
 #if PRODIGY_DEBUG
 #include <ebpf/kernel/debug.h>
@@ -9,6 +10,32 @@
 #include <switchboard/kernel/container.ingress.policy.h>
 #include <switchboard/kernel/tunnel.policy.h>
 #include <switchboard/kernel/wormhole.flow.h>
+#include <switchboard/kernel/packet.too.big.ingress.h>
+
+// ICMP must not open, refresh or close a connection. Check the sender's
+// outbound tuple, including any cross-site grant, rather than the router.
+__attribute__((noinline)) static bool containerAcceptPTB(struct __sk_buff *skb, __u32 offset)
+{
+  __u8 prefix[2 * sizeof(struct ipv6hdr) + sizeof(struct switchboard_ptb_header) + 8];
+  struct flow_key sent = {};
+  if (bpf_skb_load_bytes(skb, offset, prefix, sizeof(prefix)) != 0 ||
+      !switchboardPTBFlowIPv6((void *)prefix, prefix + sizeof(prefix), &sent) ||
+      !containerNetworkAddressMatches((__u8 *)sent.srcv6))
+    return false;
+  if (switchboardContainerDestinationIPv6((__u8 *)sent.dstv6))
+  {
+    struct container_tcp_flow *flow = bpf_map_lookup_elem(&ct_tcp_flows, &sent);
+    return sent.proto == IPPROTO_TCP && flow && flow->expiresAtNs > bpf_ktime_get_ns() &&
+        (!switchboardCrossSiteContainerFlow((__u8 *)sent.srcv6, (__u8 *)sent.dstv6) ||
+         containerTCPFlowHasBoundAuthorization(&sent));
+  }
+  struct switchboard_wormhole_egress_key key = {};
+  if (!switchboardWormholeExposureKeyIPv6((__u8 *)sent.srcv6, sent.port16[0], sent.proto, &key))
+    return false;
+  struct switchboard_wormhole_egress_binding *binding = bpf_map_lookup_elem(&wh_egress, &key);
+  if (!binding || !binding->is_ipv6 || binding->reserved_admission_profile != 0) return false;
+  return switchboardPTBWormholeLive(&sent, binding, key.container);
+}
 
 // This program is attached as BPF_NETKIT_PRIMARY on the host-side primary
 // endpoint. Upstream netkit runs the program attached to the transmitting
@@ -110,6 +137,8 @@ int ct_ingress(struct __sk_buff *skb)
          switchboardCrossSiteContainerFlow(ip6h->saddr.s6_addr, ip6h->daddr.s6_addr)) &&
         switchboardContainerDestinationIPv6(ip6h->daddr.s6_addr))
     {
+      if (ip6h->nexthdr == IPPROTO_ICMPV6)
+        return containerAcceptPTB(skb, has_host_ethernet ? sizeof(struct ethhdr) : 0u) ? NETKIT_PASS : NETKIT_DROP;
       struct tcphdr *tcp = (struct tcphdr *)(ip6h + 1);
       if (ip6h->nexthdr != IPPROTO_TCP || (void *)(tcp + 1) > data_end ||
           containerLearnOrAuthorizeInboundTCP(ip6h, tcp) == false)

@@ -524,6 +524,10 @@ set(PRODIGY_TEST_APP_RUNTIME_BASE "" CACHE STRING "Pinned Discombobulator FROM s
 if (PRODIGY_RESOLVED_TARGET_ARCH STREQUAL "x86_64")
    set(PRODIGY_TEST_APP_RUNTIME_BASE "remote dockerhub library/archlinux@sha256:5b0bb8064e4fcb1b2092fdee45e959c3c2d18dc7fb986a046aaddaae4d731993 for x86_64")
 endif()
+set(PRODIGY_PINGPONG_DISCOMBOBUFILE_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in")
+if (PRODIGY_TEST_APP_RUNTIME_BASE STREQUAL "")
+   set(PRODIGY_PINGPONG_DISCOMBOBUFILE_TEMPLATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.native.DiscombobuFile.in")
+endif()
 set(PRODIGY_PINGPONG_UNREADY_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-pingpong-unready.DiscombobuFile")
 set(PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT "${CMAKE_BINARY_DIR}/prodigy-pingpong-unready.${PRODIGY_RESOLVED_TARGET_ARCH}.container.zst")
 set(PRODIGY_G6_BYO_PROBE_DISCOMBOBUFILE "${CMAKE_BINARY_DIR}/prodigy-g6-byo-probe.DiscombobuFile")
@@ -546,19 +550,19 @@ configure_file(
 )
 set(PRODIGY_PINGPONG_PROBE_BINARY prodigy_pingpong_container)
 configure_file(
-   "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
+   "${PRODIGY_PINGPONG_DISCOMBOBUFILE_TEMPLATE}"
    "${PRODIGY_PINGPONG_DISCOMBOBUFILE}"
    @ONLY
 )
 set(PRODIGY_PINGPONG_PROBE_BINARY prodigy_pingpong_container_isolation)
 configure_file(
-   "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
+   "${PRODIGY_PINGPONG_DISCOMBOBUFILE_TEMPLATE}"
    "${PRODIGY_PINGPONG_ISOLATION_DISCOMBOBUFILE}"
    @ONLY
 )
 set(PRODIGY_PINGPONG_PROBE_BINARY prodigy_pingpong_container_unready)
 configure_file(
-   "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
+   "${PRODIGY_PINGPONG_DISCOMBOBUFILE_TEMPLATE}"
    "${PRODIGY_PINGPONG_UNREADY_DISCOMBOBUFILE}"
    @ONLY
 )
@@ -1249,7 +1253,7 @@ target_compile_options(prodigy_switchboard_maglev_async_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_maglev_order_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_tunnel_policy_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_ring_publication_unit PUBLIC -O2)
-target_link_options(prodigy_switchboard_ring_publication_unit PRIVATE "-Wl,--wrap=bpf_map_create" "-Wl,--wrap=bpf_map_update_elem" "-Wl,--wrap=bpf_map_delete_elem" "-Wl,--wrap=bpf_map_get_next_key" "-Wl,--wrap=bpf_map_get_info_by_fd" "-Wl,--wrap=bpf_map_lookup_elem" "-Wl,--wrap=bpf_object__find_map_by_name" "-Wl,--wrap=bpf_map__fd")
+target_link_options(prodigy_switchboard_ring_publication_unit PRIVATE "-Wl,--wrap=bpf_obj_get" "-Wl,--wrap=bpf_map_create" "-Wl,--wrap=bpf_map_update_elem" "-Wl,--wrap=bpf_map_delete_elem" "-Wl,--wrap=bpf_map_get_next_key" "-Wl,--wrap=bpf_map_get_info_by_fd" "-Wl,--wrap=bpf_map_lookup_elem" "-Wl,--wrap=bpf_object__find_map_by_name" "-Wl,--wrap=bpf_map__fd")
 target_compile_options(prodigy_container_storage_layout_unit PUBLIC -O2)
 target_compile_options(prodigy_switchboard_overlay_route_unit PUBLIC -O2)
 target_compile_options(prodigy_container_overlay_sync_unit PUBLIC -O2)
@@ -1371,6 +1375,23 @@ endforeach()
 add_custom_target(runtime_bpf_layout_fixtures DEPENDS ${RUNTIME_BPF_LAYOUT_FIXTURES})
 add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures)
 add_dependencies(prodigy_runtime_bpf_delta_unit runtime_bpf_layout_fixtures)
+set(HOST_AFFINITY_FIXTURES)
+foreach(AFFINITY_RELEASE before after)
+   set(AFFINITY_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/host_affinity_fixture.${AFFINITY_RELEASE}.ebpf.o")
+   set(AFFINITY_FLAG)
+   if(AFFINITY_RELEASE STREQUAL "after")
+      set(AFFINITY_FLAG -DSHARED_AFFINITY=1)
+   endif()
+   add_custom_command(OUTPUT "${AFFINITY_FIXTURE}"
+                      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures"
+                      COMMAND "${PRODIGY_CLANG_EXECUTABLE}" ${PRODIGY_EBPF_COMPILE_FLAGS} ${AFFINITY_FLAG} -MMD -MF "${AFFINITY_FIXTURE}.d" -c
+                              ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_affinity_fixture.ebpf.c -o "${AFFINITY_FIXTURE}"
+                      DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/host_affinity_fixture.ebpf.c
+                      DEPFILE "${AFFINITY_FIXTURE}.d")
+   list(APPEND HOST_AFFINITY_FIXTURES "${AFFINITY_FIXTURE}")
+endforeach()
+add_custom_target(host_affinity_fixtures DEPENDS ${HOST_AFFINITY_FIXTURES})
+add_dependencies(prodigy_switchboard_host_tcx_retention_unit host_affinity_fixtures)
 # Reproduce a live change in the real ingress program and its debug maps.
 math(EXPR NEXT_INGRESS_DEBUG "1 - ${PRODIGY_DEBUG_VALUE}")
 set(NEXT_INGRESS "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures/container.ingress.router.ebpf.o")
@@ -1382,7 +1403,7 @@ add_custom_command(OUTPUT "${NEXT_INGRESS}"
                    DEPENDS ${PRODIGY_ROOT}/switchboard/kernel/container.ingress.router.ebpf.c
                    DEPFILE "${NEXT_INGRESS}.d")
 add_custom_target(runtime_bpf_next_ingress DEPENDS "${NEXT_INGRESS}")
-add_dependencies(prodigy_runtime_bpf_attach_unit tcx_next_fixture runtime_bpf_layout_fixtures runtime_bpf_next_ingress
+add_dependencies(prodigy_runtime_bpf_attach_unit tcx_next_fixture runtime_bpf_layout_fixtures runtime_bpf_next_ingress host_affinity_fixtures
    balancer_router host_ingress_router host_egress_router host_ingress_router_dev
    container_ingress_router container_ingress_declared_router container_egress_router container_egress_declared_router)
 if(PROJECT_ENABLE_TESTS)
@@ -1605,107 +1626,65 @@ add_custom_command(
 )
 add_custom_target(prodigy_g6_byo_probe_container_artifact DEPENDS "${PRODIGY_G6_BYO_PROBE_CONTAINER_ARTIFACT}")
 
-add_custom_command(
-   OUTPUT "${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}"
-   COMMAND "${CMAKE_COMMAND}"
-           "-DPRODIGY_TEST_APP_RUNTIME_BASE=${PRODIGY_TEST_APP_RUNTIME_BASE}"
-           "-DPRODIGY_RESOLVED_TARGET_ARCH=${PRODIGY_RESOLVED_TARGET_ARCH}"
-           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
-   COMMAND "${CMAKE_COMMAND}" -E env
-           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
-           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
-           remote add dockerhub docker.io
-   COMMAND "${CMAKE_COMMAND}" -E env
-           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
-           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
-           build
-           --file "${PRODIGY_PINGPONG_DISCOMBOBUFILE}"
-           --context "probe=$<TARGET_FILE_DIR:prodigy_pingpong_container>"
-           --context "ebpf=${CMAKE_BINARY_DIR}"
-           --output "${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}"
-           --kind app
-   DEPENDS prodigy_pingpong_container
-           container_egress_router
-           container_ingress_router
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
-           "${PRODIGY_PINGPONG_DISCOMBOBUFILE}"
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
-           "${DISCOMBOBULATOR_MANIFEST}"
-           "${DISCOMBOBULATOR_CARGO_LOCK}"
-           ${DISCOMBOBULATOR_SOURCE_FILES}
-   COMMENT "Building Prodigy ping-pong app container"
-   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
-   VERBATIM
-)
-add_custom_target(prodigy_pingpong_container_artifact ALL DEPENDS "${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}")
-
-add_custom_command(
-   OUTPUT "${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT}"
-   COMMAND "${CMAKE_COMMAND}"
-           "-DPRODIGY_TEST_APP_RUNTIME_BASE=${PRODIGY_TEST_APP_RUNTIME_BASE}"
-           "-DPRODIGY_RESOLVED_TARGET_ARCH=${PRODIGY_RESOLVED_TARGET_ARCH}"
-           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
-   COMMAND "${CMAKE_COMMAND}" -E env
-           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
-           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
-           remote add dockerhub docker.io
-   COMMAND "${CMAKE_COMMAND}" -E env
-           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
-           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
-           build
-           --file "${PRODIGY_PINGPONG_ISOLATION_DISCOMBOBUFILE}"
-           --context "probe=$<TARGET_FILE_DIR:prodigy_pingpong_container_isolation>"
-           --context "ebpf=${CMAKE_BINARY_DIR}"
-           --output "${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT}"
-           --kind app
-   DEPENDS prodigy_pingpong_container_isolation
-           container_egress_router
-           container_ingress_router
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
-           "${PRODIGY_PINGPONG_ISOLATION_DISCOMBOBUFILE}"
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
-           "${DISCOMBOBULATOR_MANIFEST}"
-           "${DISCOMBOBULATOR_CARGO_LOCK}"
-           ${DISCOMBOBULATOR_SOURCE_FILES}
-   COMMENT "Building Prodigy runtime-isolation ping-pong app container"
-   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
-   VERBATIM
-)
-add_custom_target(prodigy_pingpong_isolation_container_artifact ALL DEPENDS "${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT}")
-
-add_custom_command(
-   OUTPUT "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}"
-   COMMAND "${CMAKE_COMMAND}"
-           "-DPRODIGY_TEST_APP_RUNTIME_BASE=${PRODIGY_TEST_APP_RUNTIME_BASE}"
-           "-DPRODIGY_RESOLVED_TARGET_ARCH=${PRODIGY_RESOLVED_TARGET_ARCH}"
-           -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
-   COMMAND "${CMAKE_COMMAND}" -E env
-           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
-           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
-           remote add dockerhub docker.io
-   COMMAND "${CMAKE_COMMAND}" -E env
-           CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
-           cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
-           build
-           --file "${PRODIGY_PINGPONG_UNREADY_DISCOMBOBUFILE}"
-           --context "probe=$<TARGET_FILE_DIR:prodigy_pingpong_container_unready>"
-           --context "ebpf=${CMAKE_BINARY_DIR}"
-           --output "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}"
-           --kind app
-   DEPENDS prodigy_pingpong_container_unready
-           container_egress_router
-           container_ingress_router
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong.DiscombobuFile.in"
-           "${PRODIGY_PINGPONG_UNREADY_DISCOMBOBUFILE}"
-           "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
-           "${DISCOMBOBULATOR_MANIFEST}"
-           "${DISCOMBOBULATOR_CARGO_LOCK}"
-           ${DISCOMBOBULATOR_SOURCE_FILES}
-   COMMENT "Building Prodigy deliberately-unready ping-pong app container"
-   WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
-   VERBATIM
-)
-add_custom_target(prodigy_pingpong_unready_container_artifact ALL DEPENDS "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}")
+# Without a pinned base, a non-x86_64 build stages the probe with the exact
+# loader and libraries it was linked against, as the DNS resolver app does.
+function(prodigy_add_pingpong_artifact target artifact_target artifact discombobufile description)
+   if (PRODIGY_TEST_APP_RUNTIME_BASE STREQUAL "")
+      set(context "${CMAKE_BINARY_DIR}/${target}-context")
+      set(prepare
+         COMMAND "${Python3_EXECUTABLE}"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/prepare_native_elf_context.py"
+                 --binary "$<TARGET_FILE:${target}>"
+                 --output "${context}"
+                 --architecture "${PRODIGY_RESOLVED_TARGET_ARCH}"
+                 --destination /app/prodigy_pingpong_container)
+      set(contexts --context "rootfs=${context}")
+   else()
+      set(prepare
+         COMMAND "${CMAKE_COMMAND}"
+                 "-DPRODIGY_TEST_APP_RUNTIME_BASE=${PRODIGY_TEST_APP_RUNTIME_BASE}"
+                 "-DPRODIGY_RESOLVED_TARGET_ARCH=${PRODIGY_RESOLVED_TARGET_ARCH}"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
+         COMMAND "${CMAKE_COMMAND}" -E env
+                 CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
+                 cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
+                 remote add dockerhub docker.io)
+      set(contexts --context "probe=$<TARGET_FILE_DIR:${target}>")
+   endif()
+   add_custom_command(
+      OUTPUT "${artifact}"
+      ${prepare}
+      COMMAND "${CMAKE_COMMAND}" -E env
+              CARGO_TARGET_DIR=${DISCOMBOBULATOR_CARGO_TARGET_DIR}
+              cargo run --quiet --manifest-path "${DISCOMBOBULATOR_MANIFEST}" --
+              build
+              --file "${discombobufile}"
+              ${contexts}
+              --context "ebpf=${CMAKE_BINARY_DIR}"
+              --output "${artifact}"
+              --kind app
+      DEPENDS ${target}
+              container_egress_router
+              container_ingress_router
+              "${PRODIGY_PINGPONG_DISCOMBOBUFILE_TEMPLATE}"
+              "${discombobufile}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/require_test_app_runtime_base.cmake"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/prepare_native_elf_context.py"
+              "${DISCOMBOBULATOR_MANIFEST}"
+              "${DISCOMBOBULATOR_CARGO_LOCK}"
+              ${DISCOMBOBULATOR_SOURCE_FILES}
+      COMMENT "Building Prodigy ${description}ping-pong app container"
+      WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+      VERBATIM
+   )
+   add_custom_target(${artifact_target} ALL DEPENDS "${artifact}")
+endfunction()
+prodigy_add_pingpong_artifact(prodigy_pingpong_container prodigy_pingpong_container_artifact
+   "${PRODIGY_PINGPONG_CONTAINER_ARTIFACT}" "${PRODIGY_PINGPONG_DISCOMBOBUFILE}" "")
+prodigy_add_pingpong_artifact(prodigy_pingpong_container_isolation prodigy_pingpong_isolation_container_artifact
+   "${PRODIGY_PINGPONG_ISOLATION_CONTAINER_ARTIFACT}" "${PRODIGY_PINGPONG_ISOLATION_DISCOMBOBUFILE}" "runtime-isolation ")
+prodigy_add_pingpong_artifact(prodigy_pingpong_container_unready prodigy_pingpong_unready_container_artifact
+   "${PRODIGY_PINGPONG_UNREADY_CONTAINER_ARTIFACT}" "${PRODIGY_PINGPONG_UNREADY_DISCOMBOBUFILE}" "deliberately-unready ")
 
 add_custom_command(
    OUTPUT "${PRODIGY_UPGRADE_COMPATIBILITY_CONTRACT}"
@@ -2171,7 +2150,7 @@ add_test(
    NAME prodigy_dev_stateful_topology_upgrade_matrix
    COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_stateful_topology_upgrade_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport
 )
-set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1600)
+set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400)
 
    add_test(
       NAME prodigy_dev_os_update_reimage_matrix
@@ -2831,6 +2810,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_runtime_authority_commit_backpressure PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_async_persistence_callers
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-persistence-callers ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   add_test(NAME prodigy_brain_bundle_update_membership_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=bundle-update-membership ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_async_recovery_unit
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=async-recovery ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    add_test(NAME prodigy_brain_deployment_version_unit
@@ -2869,6 +2850,9 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_brain_replication_unit_host_path_isolation
       COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=host-path-isolation ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
    set_tests_properties(prodigy_brain_replication_unit_host_path_isolation PROPERTIES TIMEOUT 60)
+   add_test(NAME prodigy_brain_mesh_pairing_authority_unit
+      COMMAND ${CMAKE_COMMAND} -E env PRODIGY_TEST_ONLY=mesh-pairing-authority ${CMAKE_BINARY_DIR}/prodigy_brain_replication_credentials_unit)
+   set_tests_properties(prodigy_brain_mesh_pairing_authority_unit PROPERTIES TIMEOUT 60)
    # NeuronTopic 91 across a master failover: the Neuron's held refusal
    # follows its state upload to the new master, which then reports it.
    add_test(NAME prodigy_pairing_refusal_failover_unit
@@ -2976,6 +2960,28 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       NAME prodigy_switchboard_development_map_allocation_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit --development-map-allocation-only
    )
+   add_test(
+      NAME prodigy_switchboard_host_affinity_contract_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit --host-affinity-contract-only
+   )
+   add_test(
+      NAME prodigy_switchboard_whitehole_prerequisite_skip_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_switchboard_whitehole_unit --prerequisite-skips-only
+   )
+   # Reads the exact objects the bundle ships and the whitehole unit loads.
+   add_test(
+      NAME prodigy_switchboard_stack_unit
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_switchboard_stack_unit.py
+         ${CMAKE_BINARY_DIR}/balancer.ebpf.o
+         ${CMAKE_BINARY_DIR}/host.ingress.router.ebpf.o
+         ${CMAKE_BINARY_DIR}/host.ingress.router.dev.ebpf.o
+         ${CMAKE_BINARY_DIR}/host.egress.router.ebpf.o
+         ${CMAKE_BINARY_DIR}/container.ingress.router.ebpf.o
+         ${CMAKE_BINARY_DIR}/container.ingress.router.declared.ebpf.o
+         ${CMAKE_BINARY_DIR}/container.egress.router.ebpf.o
+         ${CMAKE_BINARY_DIR}/container.egress.router.declared.ebpf.o
+   )
+   set_tests_properties(prodigy_switchboard_stack_unit PROPERTIES TIMEOUT 60)
    add_test(
       NAME prodigy_host_egress_bpf_load_smoke
       COMMAND ${_prodigy_harness_launcher}

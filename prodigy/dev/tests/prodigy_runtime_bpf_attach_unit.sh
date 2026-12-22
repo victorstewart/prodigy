@@ -15,7 +15,7 @@ fail()
    "$(uname -m)" == aarch64 && "$(uname -r)" == 7.1.3-appledev &&
    "$(readlink /proc/1/exe)" == /.cz-init && "$(systemd-detect-virt --container)" == container-other ]] ||
    fail "requires the named, launcher-verified Apple Container"
-[[ "$(sha256sum /sys/kernel/notes)" == "3759f7b906d6948f7f75cb98eb89795d8f253059f3a4fdbc7714e61b9efd55ba  /sys/kernel/notes" ]] ||
+[[ "$(sha256sum /sys/kernel/notes)" == "d4fedca04f2ff2da569647a9e9562d01b4eb5a1cfbbc4fc3291634a7ee37e977  /sys/kernel/notes" ]] ||
    fail "unexpected Apple Linux Dev kernel"
 [[ /proc/self/ns/net -ef /proc/1/ns/net && /proc/self/ns/mnt -ef /proc/1/ns/mnt ]] ||
    fail "start in the guest init namespaces"

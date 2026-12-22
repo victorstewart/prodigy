@@ -50,7 +50,11 @@ public:
   ProdigyHostTask<bool> upsert(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
     String id = {};
-    String relativeName = prodigyDNSRelativeName(record.name, record.zone);
+    String relativeName = {};
+    if (!prodigyDNSRelativeName(record.name, record.zone, relativeName, failure))
+    {
+      co_return false;
+    }
     ProdigyDNSRecordPresence presence = {};
     if (co_await findRecord(coro, record, relativeName, credential, presence, id, failure) == false)
     {
@@ -67,7 +71,11 @@ public:
   ProdigyHostTask<bool> remove(CoroutineStack *coro, const ProdigyDNSRecordBinding& record, const ApiCredential& credential, String& failure) override
   {
     String id = {};
-    String relativeName = prodigyDNSRelativeName(record.name, record.zone);
+    String relativeName = {};
+    if (!prodigyDNSRelativeName(record.name, record.zone, relativeName, failure))
+    {
+      co_return false;
+    }
     ProdigyDNSRecordPresence presence = {};
     if (co_await findRecord(coro, record, relativeName, credential, presence, id, failure) == false)
     {
@@ -122,7 +130,11 @@ private:
       co_return false;
     }
     String id = {};
-    String relativeName = prodigyDNSRelativeName(record.name, record.zone);
+    String relativeName = {};
+    if (!prodigyDNSRelativeName(record.name, record.zone, relativeName, failure))
+    {
+      co_return false;
+    }
     ProdigyDNSRecordPresence presence = {};
     if (co_await findRecord(coro, record, relativeName, credential, presence, id, failure, true) == false)
     {
@@ -149,7 +161,10 @@ private:
       co_return false;
     }
     request.headers.push_back({"Content-Type"_ctv, "application/json"_ctv});
-    request.bearer(credential.material);
+    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+    {
+      co_return false;
+    }
     if (prodigyDNSAppendRecordJSON(request.body, record, "data", &relativeName, failure) == false)
     {
       co_return false;
@@ -167,7 +182,10 @@ private:
     {
       co_return false;
     }
-    request.bearer(credential.material);
+    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+    {
+      co_return false;
+    }
     String response = {};
     long httpCode = 0;
     co_return acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns delete failed");
@@ -199,7 +217,10 @@ private:
         }
         request.url.snprintf_add<"&cursor={}"_ctv>(encodedCursor);
       }
-      request.bearer(credential.material);
+      if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+      {
+        co_return false;
+      }
       String response = {};
       long httpCode = 0;
       if (acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "vultr dns list failed") == false)

@@ -113,7 +113,10 @@ private:
       co_return false;
     }
     request.headers.push_back({"Content-Type"_ctv, "application/json"_ctv});
-    request.bearer(credential.material);
+    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+    {
+      co_return false;
+    }
     String name = cloudflareRecordName(record.name);
     if (prodigyDNSAppendRecordJSON(request.body, record, "content", &name, failure) == false)
     {
@@ -132,7 +135,10 @@ private:
     {
       co_return false;
     }
-    request.bearer(credential.material);
+    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+    {
+      co_return false;
+    }
     String response = {};
     long httpCode = 0;
     co_return acceptCloudflareResponse(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "cloudflare dns delete failed");
@@ -154,7 +160,10 @@ private:
       co_return false;
     }
     request.url.snprintf_add<"?type={}&name={}"_ctv>(type, name);
-    request.bearer(credential.material);
+    if (co_await prodigyDNSApplyBearerAuth(coro, request, credential, failure, runtime.operationDeadline) == false)
+    {
+      co_return false;
+    }
     String response = {};
     long httpCode = 0;
     if (acceptHTTP(co_await sendHTTP(coro, request, response, httpCode, failure), httpCode, response, failure, "cloudflare dns list failed") == false)

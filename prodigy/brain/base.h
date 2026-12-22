@@ -104,6 +104,7 @@ public:
   bool registrationFresh = false;
   bool transitionAfterBundleAckSend = false;
   bool placementPolicyCapabilityAcknowledged = false;
+  bool provisioningFreezeCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -117,6 +118,7 @@ public:
   bool machineBudgetReceiptCapabilityAcknowledged = false;
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
+  bool authorityElectionAbstentionAcknowledged = false;
   bool applicationIDEnrollmentAcknowledged = false;
   bool apiCredentialCollectionAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
@@ -129,6 +131,10 @@ public:
   int64_t authorityElectionRequestMs = 0;
   uint64_t authorityElectionGeneration = 0;
   String authorityElectionDigest;
+  // The peer answered this request by abstaining: its storage cannot vouch
+  // for a durable revision, so it is neither a voter nor a candidate. Its
+  // authorityElectionGeneration then only raises the term a successor opens.
+  bool authorityElectionAbstained = false;
   uint128_t containerRetirementCapabilityUUID = 0;
   int64_t containerRetirementCapabilityBootNs = 0;
   uint64_t containerRetirementCapabilityIOGeneration = 0;
@@ -197,6 +203,7 @@ public:
     authorityElectionRequestMs = 0;
     authorityElectionGeneration = 0;
     authorityElectionDigest.clear();
+    authorityElectionAbstained = false;
   }
 
   void reset() override
@@ -208,6 +215,7 @@ public:
     registrationFresh = false;
     transitionAfterBundleAckSend = false;
     placementPolicyCapabilityAcknowledged = false;
+    provisioningFreezeCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -221,6 +229,7 @@ public:
     machineBudgetReceiptCapabilityAcknowledged = false;
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
+    authorityElectionAbstentionAcknowledged = false;
     applicationIDEnrollmentAcknowledged = false;
     apiCredentialCollectionAcknowledged = false;
     clearAuthorityElectionObservation();
@@ -786,6 +795,7 @@ public:
   bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;
   bool singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes = nullptr);
   void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);
+  void sendSingleHolderStatus(ContainerView *member);
   void noteSingleHolderMemberChanged(ContainerView *container);
   void reconcileSingleHolderService(uint64_t service, ContainerView *changedMember = nullptr);
   void reconcileAllSingleHolderServices(void);
@@ -1134,6 +1144,19 @@ public:
   {
     ProdigyContainerRetirementJournal journal;
     return containerAllocationJournal(journal) ? std::bitset<256>() : ~std::bitset<256>();
+  }
+
+  // Containers the authority snapshot can still record. Placement stops at
+  // zero, before a snapshot no reader accepts could be written.
+  virtual uint32_t containerRecordLimit() const
+  {
+    return uint32_t(prodigyContainerRecordsMaximum) - prodigyContainerRecordsPlacementHeadroom;
+  }
+
+  uint32_t containerRecordRoom() const
+  {
+    const uint64_t recorded = containers.size(), limit = containerRecordLimit();
+    return recorded < limit ? uint32_t(limit - recorded) : 0;
   }
 
   uint128_t allocateContainerUUID(uint128_t fixedUUID, const Vector<uint128_t>& staged = {}) const
@@ -1655,49 +1678,6 @@ public:
                  int(machine->neuron.isFixedFile),
                  machine->neuron.fslot);
     PRODIGY_DEBUG_FLUSH();
-  }
-
-  void spinMachines(CoroutineStack *coro, MachineLifetime lifetime, const MachineConfig& config, uint32_t count)
-  {
-    BrainProviderCoroutineStack *ownedCoro = nullptr;
-
-    if (coro == nullptr)
-    {
-      ownedCoro = new BrainProviderCoroutineStack();
-      coro = ownedCoro;
-    }
-
-    bytell_hash_set<Machine *> newMachines;
-    String error;
-
-    uint32_t suspendIndex = coro->nextSuspendIndex();
-
-    iaas->spinMachines(coro, lifetime, config, count, newMachines, error);
-
-    if (suspendIndex < coro->nextSuspendIndex())
-    {
-      co_await coro->suspendAtIndex(suspendIndex);
-    }
-
-    if (newMachines.size() > 0)
-    {
-      for (Machine *machine : newMachines)
-      {
-        finishMachineConfig(machine);
-        machine->state = MachineState::deploying; // once the machine becomes healthy, we will feed it to deployments looking to schedule load
-      }
-    }
-    else // error
-    {
-      basics_log("spinMachines failure lifetime=%u count=%u slug=%.*s error=%s\n",
-                 unsigned(lifetime), unsigned(count), int(config.slug.size()),
-                 reinterpret_cast<const char *>(config.slug.data()), error.c_str());
-    }
-
-    if (ownedCoro != nullptr)
-    {
-      ownedCoro->retire();
-    }
   }
 
   virtual void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) {}

@@ -6,7 +6,9 @@
 // The current shard-group count of a stateful deployment, sent to one member.
 // The Brain sends it to every existing member before it launches a new group,
 // and again whenever a member reaches runtime readiness. The count only grows
-// within a deployment; a member ignores a count it already holds. Slot
+// within a deployment. After the cull, a separate version of the same
+// frame certifies withdrawal for this count to prior groups only. Keep
+// sending ordinary counts independently for older readers. Slot
 // ownership, copying and data deletion belong to the database.
 struct StatefulShardGroups {
   uint8_t version = 1;
@@ -19,6 +21,7 @@ struct StatefulShardGroups {
 };
 
 inline constexpr uint8_t prodigyStatefulShardGroupsVersion = 1;
+inline constexpr uint8_t prodigyStatefulShardGroupsWithdrawnVersion = 3;
 // version(1) deploymentID(8) shardGroup(4) groups(4)
 inline constexpr uint32_t prodigyStatefulShardGroupsWireBytes = 17;
 
@@ -33,7 +36,8 @@ static void serialize(S&& s, StatefulShardGroups& f)
 
 static inline bool prodigyStatefulShardGroupsValid(const StatefulShardGroups& f)
 {
-  return f.version == prodigyStatefulShardGroupsVersion && f.deploymentID && f.groups &&
+  return (f.version == prodigyStatefulShardGroupsVersion ||
+          (f.version == prodigyStatefulShardGroupsWithdrawnVersion && f.shardGroup + 1 < f.groups)) && f.deploymentID && f.groups &&
       f.groups <= maxStatefulShardGroups && f.shardGroup < f.groups;
 }
 
@@ -50,6 +54,7 @@ struct StatefulShardGroupsNotice {
 };
 
 inline constexpr uint8_t prodigyStatefulShardGroupsNoticeVersion = 2;
+inline constexpr uint8_t prodigyStatefulShardGroupsNoticeWithdrawnVersion = 4;
 // version(1) shardGroup(4) groups(4)
 inline constexpr uint32_t prodigyStatefulShardGroupsNoticeWireBytes = 9;
 
@@ -63,6 +68,7 @@ static void serialize(S&& s, StatefulShardGroupsNotice& f)
 
 static inline bool prodigyStatefulShardGroupsNoticeValid(const StatefulShardGroupsNotice& f)
 {
-  return f.version == prodigyStatefulShardGroupsNoticeVersion && f.groups &&
+  return (f.version == prodigyStatefulShardGroupsNoticeVersion ||
+          (f.version == prodigyStatefulShardGroupsNoticeWithdrawnVersion && f.shardGroup + 1 < f.groups)) && f.groups &&
       f.groups <= maxStatefulShardGroups && f.shardGroup < f.groups;
 }

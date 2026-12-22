@@ -2209,6 +2209,15 @@ int main(void)
     suite.expect(createRemoteBGP == false, "create_remote_bgp_rejected");
     suite.expect(failure.equals("remote cluster provider does not support bgp"_ctv), "create_remote_bgp_reason");
 
+    // The stored peer record has no scope, so accepting this one would turn it
+    // into an upstream peer on the next load.
+    MothershipProdigyCluster internalPeerBGP = localAdopted;
+    internalPeerBGP.name = "internal-peer-bgp"_ctv;
+    internalPeerBGP.bgp.config.peers[1].scope = NeuronBGPPeerScope::internalMachine;
+    suite.expect(!registry.createCluster(internalPeerBGP, nullptr, &failure) &&
+                     failure.equals("bgp.peers scope internalMachine cannot be stored"_ctv),
+                 "create_rejects_bgp_peer_scope_the_record_cannot_carry");
+
     bool createInvalidACMENoDNS = registry.createCluster(invalidACMENoDNS, nullptr, &failure);
     suite.expect(createInvalidACMENoDNS == false, "create_invalid_acme_no_dns_rejected");
     suite.expect(failure.equals("cluster ACME requires cluster DNS"_ctv), "create_invalid_acme_no_dns_reason");
@@ -2757,12 +2766,44 @@ int main(void)
     }
     suite.expect(removeRemoteCreated, "remove_remote_created");
 
+    // A Brain accepts a budget below its running Brains, so the registry must
+    // store it too, or its copy stays stale for good.
+    MothershipProdigyCluster reduced = loadedRemoteManagedGcp;
+    reduced.topology.machines.clear();
+    for (auto& schema : reduced.machineSchemas) schema.budget = 0;
+    String reductionFailure = {};
+    const bool refusedWithoutBrains = !registry.persistClusterMutation(reduced, nullptr, &reductionFailure) &&
+                                      reductionFailure.equals("brain capacity is below nBrains"_ctv);
+    for (uint32_t index = 0; index < reduced.nBrains; ++index)
+    {
+      ClusterMachine& brain = reduced.topology.machines.emplace_back();
+      brain.source = ClusterMachineSource::created;
+      brain.backing = ClusterMachineBacking::cloud;
+      brain.isBrain = true;
+      brain.uuid = 0x7700 + index;
+      brain.cloud.cloudID.snprintf<"budget-brain-{itoa}"_ctv>(uint64_t(index));
+      brain.ssh.address.snprintf<"10.77.0.{itoa}"_ctv>(uint64_t(index + 1));
+    }
+    MothershipProdigyCluster storedReduced = {};
+    const bool persistedReduced = registry.persistClusterMutation(reduced, &storedReduced, &reductionFailure);
+    if (!persistedReduced) basics_log("detail persist_reduced_budget: %s\n", reductionFailure.c_str());
+    suite.expect(refusedWithoutBrains && persistedReduced && storedReduced.machineSchemas[0].budget == 0,
+                 "registry_stores_a_budget_below_the_running_brains");
+
     bool removeLocalAdopted = registry.removeCluster("local-homelab"_ctv, &failure);
     if (!removeLocalAdopted)
     {
       basics_log("detail remove_local_adopted: %s\n", failure.c_str());
     }
     suite.expect(removeLocalAdopted, "remove_local_adopted");
+
+    MothershipProdigyCluster committed = {};
+    const Vector<String> removalIDs = {"live"_ctv, "retiring"_ctv};
+    suite.expect(registry.commitFrozenRemoval(loadedRemoteAdopted, removalIDs, &failure) &&
+                     registry.getCluster(loadedRemoteAdopted.name, committed, &failure) &&
+                     committed.removalCommitted && committed.removalCloudIDs == removalIDs &&
+                     !registry.upsertCluster(loadedRemoteAdopted, nullptr, &failure),
+                 "frozen_removal_survives_registry_roundtrip_and_rejects_stale_writers");
 
     bool removeRemoteAdopted = registry.removeCluster("adopted-gcp"_ctv, &failure);
     if (!removeRemoteAdopted)

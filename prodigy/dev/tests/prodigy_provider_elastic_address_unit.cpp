@@ -83,7 +83,8 @@ protected:
                                               const String& actionBody,
                                               String& response,
                                               String& failure,
-                                              long *httpCode = nullptr, const PurchaseFence *purchase = nullptr) override
+                                              long *httpCode = nullptr, const PurchaseFence *purchase = nullptr,
+                                              MultiCurlClient::TimePoint = MultiCurlClient::TimePoint::max()) override
   {
     if (purchase && !purchase->consume("fixture/us-east-1"_ctv, "us-east-1"_ctv)) co_return false;
     response.clear();
