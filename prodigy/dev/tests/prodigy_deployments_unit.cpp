@@ -15585,6 +15585,23 @@ static void testShardGroupSeparationConstructiveUpdate(TestSuite& suite)
   suite.expect(fixture.ready, "shard_separation_constructive_fixture_ready");
   if (!fixture.ready) return;
 
+  // One free machine admits the whole change, because each retired member
+  // frees the next; none admits nothing, and a successor too large for its
+  // predecessors' machines fits only on the free one.
+  suite.expect(successor->measure() == 3 && fixture.allPredecessorsHealthy() && successor->containers.empty(),
+               "shard_separation_constructive_measure_counts_machines_the_rollout_frees");
+  fixture.machines[3].state = MachineState::missing;
+  suite.expect(successor->measure() == 0, "shard_separation_constructive_measure_needs_one_free_machine");
+  fixture.machines[3].state = MachineState::healthy;
+  int32_t memoryAvailable[3] = {};
+  for (uint32_t index = 0; index < 3; ++index) memoryAvailable[index] = std::exchange(fixture.machines[index].memoryMB_available, 0);
+  suite.expect(successor->measure() == 3, "shard_separation_constructive_measure_credits_the_retired_member");
+  ++successor->plan.config.memoryMB;
+  suite.expect(successor->measure() == 1 && fixture.machines[0].memoryMB_available == 0,
+               "shard_separation_constructive_measure_refuses_a_successor_too_large_for_freed_machines");
+  --successor->plan.config.memoryMB;
+  for (uint32_t index = 0; index < 3; ++index) fixture.machines[index].memoryMB_available = memoryAvailable[index];
+
   successor->deploy();
   uint32_t placed = 0;
   bool onSpare = true;

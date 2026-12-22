@@ -18674,11 +18674,17 @@ public:
       }
     }
 
-    auto planDeletion = [&](ContainerView *container) -> DeploymentWork * {
+    Vector<ContainerView *> measuredRetirements; // predecessors a measured rollout retires, in order
+    auto creditRetiredPredecessor = [&](ContainerView *container) -> void {
       MachineResourcesDelta& deltas = deltasByMachine[container->machine];
       prodigyApplyPlannedMachineScalarDelta(deltas, previous->plan.config, -1);
       prodigyAppendGPUMemoryMBs(deltas.gpuMemoryMBs, container->assignedGPUMemoryMBs);
       prodigyAppendAssignedGPUDevices(deltas.gpuDevices, container->assignedGPUDevices);
+      if (onlyMeasure && container->machine != nullptr) measuredRetirements.push_back(container);
+    };
+
+    auto planDeletion = [&](ContainerView *container) -> DeploymentWork * {
+      creditRetiredPredecessor(container);
 
       DeploymentWork *dwork = nullptr;
 
@@ -18905,6 +18911,52 @@ public:
               DeploymentWork *cwork = planStatefulConstruction(machine, shardGroup, topologyEpoch, architectedStatefulConstructionDataStrategy(shardGroup), std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
 
               scheduleConstructionDestruction(cwork, dwork, replacesFailedMember(dwork));
+            }
+          }
+        }
+
+        // A constructive version change needs a free machine for its first
+        // successor only: each predecessor it retires frees its machine for
+        // the next successor of the group (schedule() places those that
+        // wait). Count the members that then fit there too.
+        if (onlyMeasure && plan.moveConstructively && previous != nullptr)
+        {
+          for (uint64_t next = 0; next < measuredRetirements.size() && shardsForCreation.empty() == false; ++next)
+          {
+            ContainerView *retired = measuredRetirements[next];
+            Machine *machine = retired->machine;
+            const uint32_t shardGroup = retired->shardGroup;
+            auto slot = std::find(shardsForCreation.begin(), shardsForCreation.end(), shardGroup);
+            if (slot == shardsForCreation.end() || prodigyMachineReadyForScheduling(machine) == false ||
+                machine->lifetime == MachineLifetime::spot ||
+                canPlaceReplicaForShardGroupOnRack(shardGroup, machine->rack) == false ||
+                machineHostsLiveShardGroupMember(machine, shardGroup, retired))
+            {
+              continue;
+            }
+            ApplicationConfig schedulingConfig = statefulConstructionConfigForShardGroup(shardGroup);
+            if (nFitOnMachine(this, machine, 1, deltasByMachine[machine], &schedulingConfig) == 0)
+            {
+              continue;
+            }
+            shardsForCreation.erase(slot);
+            nDeployedBase += 1;
+            countPerMachine[machine] += 1;
+            countPerRack[machine->rack] += 1;
+            racksByShardGroup[shardGroup].insert(machine->rack);
+            logInitialMachineResources(machine);
+            prodigyDebitMachineScalarResources(machine, schedulingConfig, 1);
+            Vector<uint32_t> assignedGPUMemoryMBs = {};
+            Vector<AssignedGPUDevice> assignedGPUDevices = {};
+            (void)prodigyTakeAssignedGPUsForScheduling(machine, nullptr, &deltasByMachine[machine], schedulingConfig, assignedGPUMemoryMBs, assignedGPUDevices);
+            for (ContainerView *container : containersToDestroy)
+            {
+              if (container != nullptr && container->machine != nullptr && container->shardGroup == shardGroup)
+              {
+                containersToDestroy.erase(container);
+                creditRetiredPredecessor(container);
+                break;
+              }
             }
           }
         }
