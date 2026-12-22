@@ -15481,7 +15481,10 @@ public:
       // keep a stale port after that advertiser restarts.
       container->deactivateActivePeerSubscriptionsForRestart();
       container->replayActivePairingsToSelf();
-      container->runtimeReady = false;
+      // A missed health deadline leaves the process running, and a process
+      // reports runtime readiness once. Forgetting it here would leave the
+      // member unpaired for good when it turns healthy later.
+      if (signal != prodigyContainerHealthDeadlineSignal) container->runtimeReady = false;
       container->clearStatefulTopologyCutoverBarrier();
       // A restarting member is not healthy, so it cannot keep a single-holder
       // role: move it now rather than waiting for the same member to recover.

@@ -11019,6 +11019,48 @@ static void testLateHealthAfterDeadline(TestSuite& suite)
                           : "late_health_stateless_all_late_members_healthy_never_fail_the_deployment");
   }
 
+  for (bool exited : {false, true})
+  {
+    // A process reports runtime readiness once. A member held past its
+    // deadline keeps it, so its late health pairs it with its clients. A
+    // process that exited has to report readiness again first.
+    ScopedFreshRing ring;
+    LateHealthHarness h(suite, true, 1, exited ? 19'703'600 : 19'703'500);
+    ContainerView *member = h.machineReady ? h.member(0) : nullptr;
+    if (member == nullptr) continue;
+    constexpr uint64_t service = 0xfeed0001ULL;
+    member->runtimeReady = true;
+    member->advertisements.emplace(service, Advertisement(service, ContainerState::healthy, ContainerState::destroying, 7443));
+    ContainerView client;
+    client.uuid = uint128_t(19'703'590);
+    client.deploymentID = member->deploymentID + 1;
+    client.applicationID = uint16_t(member->applicationID + 1);
+    client.machine = &h.host;
+    client.state = ContainerState::healthy;
+    client.runtimeReady = true;
+    h.brain.mesh->subscribe(service, &client, SubscriptionNature::all, true);
+    if (exited)
+    {
+      h.deployment.waitingOnContainers.clear();
+      h.deployment.state = DeploymentState::running;
+      h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), SIGKILL, "termination=signal 9"_ctv, true);
+    }
+    else
+      h.deployment.containerFailed(member, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal, missed, false);
+    suite.expect(member->state == ContainerState::crashedRestarting && client.heldSubscriptionPairings.empty(),
+                 exited ? "late_health_exited_member_is_not_paired" : "late_health_held_member_is_not_paired");
+    h.deployment.containerIsHealthy(member);
+    suite.expect(client.heldSubscriptionPairings.empty() == exited,
+                 exited ? "late_health_exited_member_waits_for_its_new_readiness" : "late_health_member_is_paired_with_its_clients");
+    if (exited)
+    {
+      h.deployment.containerIsRuntimeReady(member);
+      suite.expect(client.heldSubscriptionPairings.empty() == false, "late_health_restarted_member_is_paired_once_ready");
+    }
+    h.brain.mesh->stopAllSubscriptions(&client);
+    h.brain.mesh->stopAllAdvertisments(member);
+  }
+
   {
     // A held member whose process dies fails the deployment at once.
     ScopedFreshRing ring;
