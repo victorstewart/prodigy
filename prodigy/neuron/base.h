@@ -117,6 +117,29 @@ public:
       containerByPid.insert_or_assign(pid, container);
     }
   }
+
+  // A cloned process whose container is not published yet, by PID. The start
+  // that cloned it suspends on the Ring before publication, and the machine's
+  // inventory must account for the process meanwhile.
+  struct StartingContainerProcess {
+    uint128_t uuid = 0;
+    String name;
+  };
+  bytell_hash_map<pid_t, StartingContainerProcess> startingContainerProcesses;
+
+  void noteStartingContainerProcess(pid_t pid, uint128_t uuid, const String& name)
+  {
+    StartingContainerProcess process = {};
+    process.uuid = uuid;
+    process.name.assign(name);
+    startingContainerProcesses.insert_or_assign(pid, std::move(process));
+  }
+
+  void forgetStartingContainerProcess(pid_t pid)
+  {
+    startingContainerProcesses.erase(pid);
+  }
+
   bytell_hash_set<uint128_t> statefulCrashed; // waiting on word from the brain what to do with the data
 
   EthDevice eth;

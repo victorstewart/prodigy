@@ -16472,6 +16472,18 @@ public:
       }
       step = ContainerStartupStep::identity;
       const pid_t childPid = container->pid;
+      // Until pushContainer publishes the container, or the start fails.
+      struct StartingProcess {
+        NeuronBase *neuron = nullptr;
+        pid_t pid = -1;
+        ~StartingProcess()
+        {
+          const int stepErrno = errno;
+          if (neuron != nullptr) neuron->forgetStartingContainerProcess(pid);
+          errno = stepErrno;
+        }
+      } startingProcess {thisNeuron, childPid};
+      if (thisNeuron != nullptr) thisNeuron->noteStartingContainerProcess(childPid, container->plan.uuid, container->name);
       uint8_t groupsCleared = 0;
       errno = 0;
       // The cloned child runs between clone and this write in a copy of a

@@ -9632,6 +9632,14 @@ public:
           containers.contains(container->plan.uuid)) return true;
     }
 
+    // A start suspended between its clone and publication. The inventory names
+    // its plan from the pending launch, the restart or the container itself.
+    if (const auto starting = startingContainerProcesses.find(pid);
+        starting != startingContainerProcesses.end() &&
+        starting->second.name.equal(String(name.c_str())) &&
+        (isPendingContainerLaunch(starting->second.uuid) || containers.contains(starting->second.uuid) ||
+         containerRestartInFlight(starting->second.uuid))) return true;
+
     // An authenticated Brain bootstrap creates this unpublished owner before
     // asynchronous network recovery can publish it.  The pending launch and
     // live process identity own the cgroup across a Brain stream replacement:
@@ -11954,7 +11962,8 @@ public:
           String inventoryFailure;
           if (!liveContainerInventoryComplete(inventoryFailure))
           {
-            basics_log("neuron spinContainer withheld: %s\n", inventoryFailure.c_str());
+            // Closing the stream costs the Brain every launch on it.
+            std::fprintf(stderr, "neuron spinContainer withheld: %s\n", inventoryFailure.c_str());
             queueCloseIfActive(brain);
             break;
           }

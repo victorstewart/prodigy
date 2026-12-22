@@ -249,6 +249,31 @@ public:
     admitLocalIngress(container);
   }
 
+  bool inventoryComplete(void) const
+  {
+    String failure = {};
+    return liveContainerInventoryComplete(failure);
+  }
+
+  // Counts Brain spins instead of launching them.
+  bool holdSpins = false;
+  uint32_t spinsHeld = 0;
+  void launchContainerFromBrain(ContainerPlan plan, uint128_t replaceContainerUUID, NeuronContainerMetricPolicy metricPolicy) override
+  {
+    if (holdSpins) spinsHeld += 1;
+    else Neuron::launchContainerFromBrain(std::move(plan), replaceContainerUUID, metricPolicy);
+  }
+
+  void receiveSpin(uint128_t uuid)
+  {
+    NeuronContainerBootstrap bootstrap = {};
+    bootstrap.plan.uuid = uuid;
+    String serialized = {}, frame = {};
+    BitseryEngine::serialize(serialized, bootstrap);
+    Message::construct(frame, NeuronTopic::spinContainer, uint128_t(0), serialized);
+    neuronHandler(reinterpret_cast<Message*>(frame.data()));
+  }
+
   void attachIdleBrain(void) { brain = new NeuronBrainControlStream(); }
   String brainOutput(void) const
   {
@@ -1833,6 +1858,51 @@ static void testGrownStorageKeepsItsDeviceLayout(TestSuite& suite)
   std::filesystem::remove_all(second, error);
 }
 
+// A start suspends between cloning its process and publishing its container.
+// Another spin on the machine must not find that process unaccounted for: the
+// Neuron would close the Brain stream and lose the suspended launch.
+static void testSpinDuringAnotherStartKeepsTheBrainStream(TestSuite& suite)
+{
+  createFreshTestRing();
+  char scratch[] = "/dev/shm/prodigy-starting-process-XXXXXX";
+  if (suite.require(::mkdtemp(scratch) != nullptr, "starting process scratch created") == false) return;
+  constexpr uint128_t uuid = 7301;
+  const auto leaf = std::filesystem::path(scratch) / "7301.slice" / "leaf";
+  std::filesystem::create_directories(leaf);
+  std::ofstream(leaf.parent_path() / "cgroup.events") << "populated 1\nfrozen 0\n";
+  std::ofstream(leaf / "cgroup.procs") << ::getpid() << "\n";
+  RetainedRestoreNeuron neuron = {};
+  neuron.seed(String(scratch));
+  neuron.holdSpins = true;
+  ContainerPlan plan = {};
+  plan.uuid = uuid;
+  const uint64_t admission = neuron.beginPendingContainerLaunch(plan);
+  // Written so that this case also runs on a Neuron without the record.
+  auto note = [](auto& target, pid_t pid, uint128_t owner, const String& name) {
+    if constexpr (requires { target.noteStartingContainerProcess(pid, owner, name); })
+      target.noteStartingContainerProcess(pid, owner, name);
+  };
+  auto forget = [](auto& target, pid_t pid) {
+    if constexpr (requires { target.forgetStartingContainerProcess(pid); }) target.forgetStartingContainerProcess(pid);
+  };
+  suite.expect(admission != 0 && !neuron.inventoryComplete(), "a pending launch alone does not vouch for a process");
+  note(neuron, ::getpid(), uuid, "7302"_ctv);
+  suite.expect(!neuron.inventoryComplete(), "a starting process vouches only for its own cgroup");
+  note(neuron, ::getpid(), uuid, "7301"_ctv);
+  neuron.receiveSpin(7303);
+  suite.expect(neuron.spinsHeld == 1 && !Ring::socketIsClosing(neuron.currentBrain()),
+               "a spin during another container's start is launched and keeps the Brain stream");
+  neuron.finishPendingContainerLaunch(uuid, admission);
+  suite.expect(!neuron.inventoryComplete(), "a starting process no launch owns is not accounted for");
+  suite.require(neuron.beginPendingContainerLaunch(plan) != 0, "the launch is admitted again");
+  forget(neuron, ::getpid());
+  neuron.receiveSpin(7304);
+  suite.expect(neuron.spinsHeld == 1 && Ring::socketIsClosing(neuron.currentBrain()),
+               "a spin beside a process no start or container owns still closes the Brain stream");
+  std::error_code error = {};
+  std::filesystem::remove_all(scratch, error);
+}
+
 int main()
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -1844,6 +1914,7 @@ int main()
   testCgroupTreeRemovalSparesReplacementTree(suite);
   testZeroStorageResizeReachesCPUAndMemory(suite);
   testStoppingContainerIngressStaysWithdrawn(suite);
+  testSpinDuringAnotherStartKeepsTheBrainStream(suite);
   testGrownStorageKeepsItsDeviceLayout(suite);
   testStartupPairingQueueHoldsEveryHeldPairing(suite);
   testHardwareFailureReportCarriesPayload(suite);
