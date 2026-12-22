@@ -1121,7 +1121,9 @@ then
       --deploy-report-min-target=3 \
       --deploy-report-max-target-min=3
 
-   # Case 11: stateful good upgrade with update-in-place disabled.
+   # Case 11: stateful good upgrade with update-in-place disabled. A successor
+   # never shares a machine with a live member of its group, so the rollout
+   # needs one machine more than the group has members.
    case11_v1="$(next_version_id)"
    case11_v2="$(next_version_id)"
    case11_plan_v1="${tmpdir}/case11.stateful_upgrade_no_inplace.v1.plan.json"
@@ -1133,6 +1135,7 @@ then
    build_blob_with_binary "${case11_blob_v1}" "${stateful_app_id}" "${case11_v1}" "${PINGPONG_BIN}"
    build_blob_with_binary "${case11_blob_v2}" "${stateful_app_id}" "${case11_v2}" "${PINGPONG_ALT_BIN}"
    run_harness_case "stateful_upgrade_rollout_no_inplace" 170 \
+      --machines=4 \
       --deploy-plan-json="${case11_plan_v1}" \
       --deploy-container-zstd="${case11_blob_v1}" \
       --deploy-second-plan-json="${case11_plan_v2}" \

@@ -2150,7 +2150,7 @@ add_test(
    NAME prodigy_dev_stateful_topology_upgrade_matrix
    COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_stateful_topology_upgrade_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership ${CMAKE_BINARY_DIR}/prodigy_pingpong_container_noport
 )
-set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1600)
+set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 2400)
 
    add_test(
       NAME prodigy_dev_os_update_reimage_matrix

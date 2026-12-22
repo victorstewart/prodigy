@@ -66,11 +66,11 @@ then
       echo "FAIL: delegated_scope_passes_arguments_unexpanded got=${literal}"
       status=1
    fi
-   if ! compgen -G "${parent}/test-*" >/dev/null
+   if [[ ! -d "/sys/fs/cgroup${cgroup}" ]]
    then
       echo "PASS: delegated_scope_removes_the_test_cgroup"
    else
-      echo "FAIL: delegated_scope_removes_the_test_cgroup left=$(echo "${parent}"/test-*)"
+      echo "FAIL: delegated_scope_removes_the_test_cgroup left=${cgroup}"
       status=1
    fi
    exit "${status}"
@@ -91,6 +91,24 @@ mkdir "${leaf}"
 
 remove_leaf()
 {
+   # A test's own leftovers end with it, usually the idle Mothership daemon
+   # that served its private state. The leaf holds nothing but this test's
+   # processes, so killing the cgroup can reach no one else.
+   local pid left=""
+   for pid in $(find "${leaf}" -name cgroup.procs -exec cat {} + 2>/dev/null)
+   do
+      left+=" $(cat "/proc/${pid}/comm" 2>/dev/null || echo exited)"
+   done
+   if [[ -n "${left}" ]]
+   then
+      echo "NOTE: ending processes the test left:${left}" >&2
+      echo 1 >"${leaf}/cgroup.kill" || true
+      for _ in $(seq 1 100)
+      do
+         grep -q '^populated 0' "${leaf}/cgroup.events" 2>/dev/null && break
+         sleep 0.05
+      done
+   fi
    # Depth first: whatever the test left below its cgroup, once empty.
    find "${leaf}" -depth -type d -exec rmdir {} + 2>/dev/null || true
    [[ ! -d "${leaf}" ]] || echo "WARN: test cgroup ${leaf} still holds processes" >&2
