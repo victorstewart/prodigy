@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
+import io
 import json
 import os
 from pathlib import Path
@@ -159,7 +161,7 @@ def test_container_parameters_rejections() -> None:
    startup = fixture_bytes("startup.container_parameters.full.bin")
    decode = prodigy.decode_container_parameters
    assert prodigy.SDK_VERSION == "2.0.0"
-   assert prodigy.WIRE_SERIES == "WIRE_V3" and prodigy.WIRE_PROTOCOL_VERSION == 6
+   assert prodigy.WIRE_SERIES == "WIRE_V3" and prodigy.WIRE_PROTOCOL_VERSION == 7
    for magic in (b"PRDPAR01", b"PRDPAR02", b"PRDPAR03", b"PRDPBF03"):
       _expect_protocol_error(decode, magic + startup[8:], magic.decode("ascii"))
    _expect_protocol_error(decode, startup[:-4], "missing task attempt")
@@ -203,7 +205,7 @@ def test_malformed_fixtures() -> None:
       "statefulMemberRetiredNotice": prodigy.decode_stateful_member_retirement_payload,
    }
    manifest = json.loads(fixture_bytes("manifest.json"))
-   assert manifest["manifestVersion"] == 2 and manifest["fixtureCorpusVersion"] == 9
+   assert manifest["manifestVersion"] == 2 and manifest["fixtureCorpusVersion"] == 10
    assert manifest["wireSeries"] == prodigy.WIRE_SERIES
    assert manifest["wireProtocolVersion"] == prodigy.WIRE_PROTOCOL_VERSION
    malformed = manifest["malformed"]
@@ -958,6 +960,28 @@ def _recv_frames_blocking(sock: socket.socket, count: int) -> list[prodigy.Messa
    return frames
 
 
+# The reports go through the reactor, which must outlive a full list.
+async def test_reactor_full_credential_failure_list(params: prodigy.ContainerParameters) -> None:
+   reactor = prodigy.AsyncioReactor()
+   neuron_a, neuron_b = socket.socketpair()
+   logged = io.StringIO()
+   try:
+      neuron_b.setblocking(False)
+      handle = reactor.attach_neuron(prodigy.AsyncioNeuron(prodigy.DefaultDispatch(), params, fd=neuron_a.detach()))
+      with contextlib.redirect_stderr(logged):
+         for index in range(prodigy.CREDENTIAL_FAILURE_MAX_REPORTS + 2):
+            await handle.report_credential_failing(prodigy.CredentialKind.API, f"token-{index}", 1, "HTTP 401")
+         await handle.runtime_ready()
+         frames = await _recv_frames(neuron_b, 2)
+      assert [frame.topic for frame in frames] == [prodigy.ContainerTopic.PING, prodigy.ContainerTopic.RUNTIME_READY]
+      assert logged.getvalue().count("credential failure report refused") == 1
+      neuron_b.sendall(prodigy.build_message_frame(prodigy.ContainerTopic.STOP))
+      event = await reactor.next()
+      assert event.neuron == prodigy.NeuronEvent.SHUTDOWN
+   finally:
+      neuron_b.close()
+
+
 def test_neuron_listener_discovery(params: prodigy.ContainerParameters) -> None:
    with tempfile.TemporaryDirectory() as directory:
       listener, _ = _neuron_listener(directory)
@@ -1032,6 +1056,72 @@ def test_blocking_reattach(params: prodigy.ContainerParameters) -> None:
       assert outcome == [None], outcome
       hub.close()
       listener.close()
+
+
+# A credential failure is sent once per connection, only after the Neuron's
+# pong named the capability; a redelivered credential can be reported again.
+def test_credential_failing(params: prodigy.ContainerParameters) -> None:
+   topic = prodigy.ContainerTopic
+   api = prodigy.CredentialKind.API
+   frame = fixture_bytes("frame.credential_failing.api.bin")
+   assert prodigy.build_credential_failing_payload(api, "telnyx_bearer", 7, "HTTP 401") == fixture_bytes(
+      "payload.credential_failing.api.bin"
+   )
+   assert prodigy.build_credential_failing_frame(api, "telnyx_bearer", 7, "HTTP 401") == frame
+   assert len(prodigy.build_credential_failing_payload(api, "a", 1, "r" * 200)) == 15 + 128
+   for kind, name, generation in ((api, "", 1), (api, "a", 0), (api, "a" * 257, 1), (9, "a", 1)):
+      try:
+         prodigy.build_credential_failing_payload(kind, name, generation)
+         raise AssertionError("a malformed credential failure was built")
+      except ValueError:
+         pass
+
+   sent: list[bytes] = []
+   hub = prodigy.NeuronHub.borrowed_transport(prodigy.DefaultDispatch(), params, fd=0, env={})
+   hub._frame_sink = sent.append
+   ping = prodigy.build_message_frame(topic.PING)
+   capable = prodigy.parse_message_frame(fixture_bytes("frame.pong.capabilities.bin"))
+   failing = prodigy.parse_message_frame(frame)
+   hub.report_credential_failing(api, "telnyx_bearer", 7, "HTTP 401")
+   hub.report_credential_failing(api, "telnyx_bearer", 7, "again")
+   assert sent == [ping]
+   assert hub.handle_frame(prodigy.MessageFrame(topic.PONG, b"")) == []
+   assert hub.handle_frame(prodigy.MessageFrame(topic.PONG, bytes([2]) + bytes(7))) == []
+   assert hub.handle_frame(capable) == [failing]
+   assert hub.handle_frame(capable) == []
+   hub.report_credential_failing(api, "telnyx_bearer", 7, "HTTP 401")
+   assert sent == [ping]
+
+   # A new Neuron is asked again, then hears the report again.
+   assert hub.adopt_neuron_fd(0) == [prodigy.MessageFrame(topic.PING, b"")]
+   hub.report_credential_failing(api, "other", 1)
+   assert sent == [ping]
+   assert [reported.topic for reported in hub.handle_frame(capable)] == [topic.CREDENTIAL_FAILING] * 2
+
+   refresh = prodigy.parse_message_frame(fixture_bytes("frame.credentials_refresh.full.bin"))
+   delivered = prodigy.decode_credential_delta(refresh.payload).updated_api[0]
+   hub.report_credential_failing(api, delivered.name, delivered.generation)
+   assert len(sent) == 2
+   hub.handle_frame(refresh)
+   hub.report_credential_failing(api, delivered.name, delivered.generation)
+   assert len(sent) == 3
+
+   for generation in range(100, 120):
+      hub.report_credential_failing(api, "bounded", generation)
+   for index in range(20):
+      hub.report_credential_failing(api, f"credential-{index}", 1)
+   # No credential's report makes room for another's.
+   count = len(sent)
+   hub.report_credential_failing(api, delivered.name, delivered.generation)
+   hub.report_credential_failing(api, "bounded", 116)
+   assert len(sent) == count
+   try:
+      for index in range(prodigy.CREDENTIAL_FAILURE_MAX_REPORTS):
+         hub.report_credential_failing(api, f"full-{index}", 1)
+      raise AssertionError("an unbounded number of credential failures was kept")
+   except ValueError:
+      pass
+   assert len(hub._credential_failures) == prodigy.CREDENTIAL_FAILURE_MAX_REPORTS
 
 
 # Without a listener, stop also ends run_forever without waiting for EOF.
@@ -1525,8 +1615,10 @@ def main() -> None:
    asyncio.run(test_reactor_writes_survive_backpressure(params))
    asyncio.run(test_reactor_command_never_cancels_read(params))
    asyncio.run(test_reactor_runtime_ready(params))
+   asyncio.run(test_reactor_full_credential_failure_list(params))
    test_neuron_listener_discovery(params)
    test_blocking_reattach(params)
+   test_credential_failing(params)
    test_blocking_run_forever_returns_at_stop(params)
    asyncio.run(test_reactor_reattach(params))
    asyncio.run(test_reactor_send_fails_once_the_stream_is_final(params))

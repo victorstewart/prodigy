@@ -1462,6 +1462,7 @@ int main(void)
     }
   }
 
+  for (const bool failing : {false, true})
   {
     int pair[2] = {-1, -1};
     bool pairReady = ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0;
@@ -1486,7 +1487,7 @@ int main(void)
         if (MothershipTopic(request->topic) != MothershipTopic::credentialExpiryNotices ||
             args != request->terminal() || BitseryEngine::deserializeSafe(serialized, catalogRequest) == false ||
             catalogRequest.clusterUUID != clusterUUID || catalogRequest.requestSnapshot == false ||
-            catalogRequest.includeAcknowledged == false)
+            catalogRequest.includeAcknowledged == false || catalogRequest.notice.severity != ApiCredentialExpirySeverity::failing)
         {
           serverFailure.assign("credential expiry catalog request invalid"_ctv);
           return;
@@ -1503,6 +1504,13 @@ int main(void)
         notification.notice.deadlineMs = 1'700'000'000'001LL;
         notification.notice.createdAtMs = 1'699'000'000'001LL;
         notification.notice.severity = ApiCredentialExpirySeverity::expired;
+        if (failing)
+        {
+          // A failing credential may have no deadline.
+          notification.notice.severity = ApiCredentialExpirySeverity::failing;
+          notification.notice.deadlineMs = 0;
+          notification.notice.provider.assign("api credential; generations tried 4; failing in 1 of 3 containers; reason: HTTP 401"_ctv);
+        }
         String serializedNotification = {};
         BitseryEngine::serialize(serializedNotification, notification);
         String notificationFrame = {};

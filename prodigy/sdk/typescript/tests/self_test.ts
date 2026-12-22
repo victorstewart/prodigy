@@ -422,6 +422,67 @@ function testPairings(parameters: sdk.ContainerParameters): void
    }
 }
 
+// A credential failure is sent once per connection, only after the Neuron's
+// pong named the capability; a redelivered credential can be reported again.
+function testCredentialFailing(parameters: sdk.ContainerParameters): void
+{
+   const api = sdk.CredentialKind.Api
+   const frame = fixtureBytes("frame.credential_failing.api.bin")
+   assert.deepEqual(sdk.buildCredentialFailingPayload(api, "telnyx_bearer", 7n, "HTTP 401"), fixtureBytes("payload.credential_failing.api.bin"))
+   assert.deepEqual(sdk.buildCredentialFailingFrame(api, "telnyx_bearer", 7n, "HTTP 401"), frame)
+   assert.equal(sdk.buildCredentialFailingPayload(api, "a", 1n, "r".repeat(200)).length, 15 + 128)
+   assert.throws(() => sdk.buildCredentialFailingPayload(api, "", 1n), RangeError)
+   assert.throws(() => sdk.buildCredentialFailingPayload(api, "a", 0n), RangeError)
+   assert.throws(() => sdk.buildCredentialFailingPayload(api, "a".repeat(257), 1n), RangeError)
+
+   const sent: Buffer[] = []
+   const hub = new sdk.NeuronHub(new sdk.DefaultDispatch(), parameters, 0, false, { listenerFD: null, write: (bytes) => { sent.push(bytes) } })
+   const ping = sdk.buildMessageFrame(sdk.ContainerTopic.Ping)
+   const capable = sdk.parseMessageFrame(fixtureBytes("frame.pong.capabilities.bin"))
+   const failing = sdk.parseMessageFrame(frame)
+   hub.reportCredentialFailing(api, "telnyx_bearer", 7n, "HTTP 401")
+   hub.reportCredentialFailing(api, "telnyx_bearer", 7n, "again")
+   assert.deepEqual(sent, [ping])
+   assert.deepEqual(hub.handleFrame({ topic: sdk.ContainerTopic.Pong, payload: Buffer.alloc(0) }), [])
+   assert.deepEqual(hub.handleFrame({ topic: sdk.ContainerTopic.Pong, payload: Buffer.from([2, 0, 0, 0, 0, 0, 0, 0]) }), [])
+   assert.deepEqual(hub.handleFrame(capable), [failing])
+   assert.deepEqual(hub.handleFrame(capable), [])
+   hub.reportCredentialFailing(api, "telnyx_bearer", 7n, "HTTP 401")
+   assert.equal(sent.length, 1)
+
+   // A new Neuron is asked again, then hears the report again.
+   assert.deepEqual(hub.reattachFrames().map((value) => value.topic), [sdk.ContainerTopic.Ping])
+   hub.reportCredentialFailing(api, "other", 1n)
+   assert.equal(sent.length, 1)
+   assert.deepEqual(hub.handleFrame(capable).map((value) => value.topic), [sdk.ContainerTopic.CredentialFailing, sdk.ContainerTopic.CredentialFailing])
+
+   const refresh = sdk.parseMessageFrame(fixtureBytes("frame.credentials_refresh.full.bin"))
+   const delivered = sdk.decodeCredentialDelta(refresh.payload).updatedAPI[0]!
+   hub.reportCredentialFailing(api, delivered.name, delivered.generation)
+   assert.equal(sent.length, 2)
+   hub.handleFrame(refresh)
+   hub.reportCredentialFailing(api, delivered.name, delivered.generation)
+   assert.equal(sent.length, 3)
+
+   // No credential's report makes room for another's.
+   for (let index = 0; index < 20; index += 1)
+   {
+      hub.reportCredentialFailing(api, "bounded", BigInt(100 + index))
+      hub.reportCredentialFailing(api, `credential-${index}`, 1n)
+   }
+   const count = sent.length
+   hub.reportCredentialFailing(api, delivered.name, delivered.generation)
+   hub.reportCredentialFailing(api, "bounded", 116n)
+   assert.equal(sent.length, count)
+   assert.throws(() =>
+   {
+      for (let index = 0; index < sdk.CREDENTIAL_FAILURE_MAX_REPORTS; index += 1)
+      {
+         hub.reportCredentialFailing(api, `full-${index}`, 1n)
+      }
+   }, RangeError)
+}
+
 function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
 {
    const payload = fixtureBytes("payload.stateful_member_retired.notice.bin")
@@ -801,7 +862,7 @@ function testContainerParametersRejections(): void
    const startup = fixtureBytes("startup.container_parameters.full.bin")
    assert.equal(sdk.SDK_VERSION, "2.0.0")
    assert.equal(sdk.WIRE_SERIES, "WIRE_V3")
-   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 6)
+   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 7)
    for (const magic of ["PRDPAR01", "PRDPAR02", "PRDPAR03", "PRDPBF03"])
    {
       const unsupported = Buffer.from(startup)
@@ -853,7 +914,7 @@ function testMalformedFixtures(): void
       statefulMemberRetiredNotice: sdk.decodeStatefulMemberRetirementPayload,
    }
    assert.equal(manifest.manifestVersion, 2)
-   assert.equal(manifest.fixtureCorpusVersion, 9)
+   assert.equal(manifest.fixtureCorpusVersion, 10)
    assert.equal(manifest.wireSeries, sdk.WIRE_SERIES)
    assert.equal(manifest.wireProtocolVersion, sdk.WIRE_PROTOCOL_VERSION)
    assert.ok(manifest.malformed.length > 0)
@@ -1470,6 +1531,7 @@ async function main(): Promise<void>
    testFrameSizeLimit(parameters)
    testPairings(parameters)
    testStatefulMemberRetired(parameters)
+   testCredentialFailing(parameters)
    testSingleHolder(parameters)
    testResourceDelta(parameters)
    class Dispatch extends sdk.NeuronHubDispatch

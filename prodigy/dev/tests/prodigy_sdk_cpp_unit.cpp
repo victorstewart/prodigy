@@ -645,6 +645,80 @@ static void testStatefulMemberRetired(TestSuite& suite)
                "prodigy internal topics stay rejected");
 }
 
+// A credential failure is sent once per connection, only after the Neuron's
+// pong named the capability; a redelivered credential can be reported again.
+static void testCredentialFailing(TestSuite& suite)
+{
+  using namespace ProdigySDK;
+  const Bytes failingFrame = readFixture("frame.credential_failing.api.bin");
+  const MessageFrame capable = parseFixtureFrame("frame.pong.capabilities.bin");
+  const MessageFrame refresh = parseFixtureFrame("frame.credentials_refresh.full.bin");
+  Bytes payload;
+  suite.expect(buildCredentialFailingPayload(payload, CredentialKind::api, "telnyx_bearer", 7, "HTTP 401") == Result::ok &&
+                   equalBytes(payload, readFixture("payload.credential_failing.api.bin")),
+               "credential failing payload matches fixture");
+  suite.expect(buildCredentialFailingPayload(payload, CredentialKind::api, "a", 1, std::string(200, 'r')) == Result::ok &&
+                   payload.size() == 15 + 128 &&
+                   buildCredentialFailingPayload(payload, CredentialKind::api, "", 1, "") == Result::argument &&
+                   buildCredentialFailingPayload(payload, CredentialKind::api, "a", 0, "") == Result::argument,
+               "credential failing payload is bounded");
+
+  NeuronHub hub(nullptr, ContainerParameters {});
+  std::vector<MessageFrame> automatic;
+  auto drained = [&] {
+    std::vector<Bytes> frames;
+    (void)hub.drainQueuedResponseBytes(frames);
+    return frames;
+  };
+  Bytes ping;
+  (void)buildMessageFrame(ping, ContainerTopic::ping, nullptr, 0);
+  suite.expect(hub.reportCredentialFailing(CredentialKind::api, "telnyx_bearer", 7, "HTTP 401") == Result::ok &&
+                   hub.reportCredentialFailing(CredentialKind::api, "telnyx_bearer", 7, "again") == Result::ok,
+               "credential failing report accepted");
+  std::vector<Bytes> frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], ping), "credential failing asks the neuron first");
+  suite.expect(hub.handleFrame(MessageFrame {ContainerTopic::pong, {}}, automatic) == Result::ok && drained().empty(),
+               "credential failing is never sent to an older neuron");
+  (void)hub.handleFrame(capable, automatic);
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], failingFrame), "credential failing follows the capability");
+  (void)hub.handleFrame(capable, automatic);
+  suite.expect(drained().empty(), "credential failing is sent once");
+
+  hub.queueReplayForNewConnection();
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], ping), "credential failing asks a new neuron again");
+  (void)hub.handleFrame(capable, automatic);
+  suite.expect(drained().size() == 1, "credential failing is sent to a new neuron again");
+
+  CredentialDelta delta;
+  suite.expect(decodeCredentialDelta(refresh.payload, delta) == Result::ok && delta.updatedAPI.empty() == false,
+               "credential failing refresh fixture decodes");
+  auto report = [&] {
+    (void)hub.reportCredentialFailing(CredentialKind::api, delta.updatedAPI[0].name, delta.updatedAPI[0].generation, "");
+    return drained().size();
+  };
+  const bool once = report() == 1 && report() == 0;
+  (void)hub.handleFrame(refresh, automatic);
+  suite.expect(once && report() == 1, "credential failing is reported again after redelivery");
+
+  Result kept = Result::ok;
+  for (std::uint64_t index = 0; index < 20; ++index)
+  {
+    const Result bounded = hub.reportCredentialFailing(CredentialKind::api, "bounded", 100 + index, "");
+    const Result other = hub.reportCredentialFailing(CredentialKind::api, "credential-" + std::to_string(index), 1, "");
+    kept = bounded != Result::ok ? bounded : other != Result::ok ? other : kept;
+  }
+  (void)drained();
+  suite.expect(kept == Result::ok && report() == 0 && hub.reportCredentialFailing(CredentialKind::api, "bounded", 116, "") == Result::ok && drained().empty(),
+               "credential failing never forgets another credential's report");
+  for (std::size_t index = 0; index < CredentialFailureMaxReports; ++index)
+  {
+    kept = hub.reportCredentialFailing(CredentialKind::api, "full-" + std::to_string(index), 1, "");
+  }
+  suite.expect(kept == Result::argument, "credential failing refuses when full");
+}
+
 // The canonical fixture pairing: activate, role clients, serviceShardGroup 2,
 // port 3210, secret starting at 0x00 and address starting at 0x20.
 static bool expectCanonicalPairing(const ProdigySDK::Pairing& pairing, std::uint32_t peerShardGroup, const char *peerName)
@@ -794,6 +868,7 @@ int main(void)
   testPairings(suite);
   testStartupVersions(suite);
   testStatefulMemberRetired(suite);
+  testCredentialFailing(suite);
   testCollectionLimits(suite);
   testFrameSizeLimit(suite);
 

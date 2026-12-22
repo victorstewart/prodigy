@@ -126,6 +126,15 @@ public:
   CredentialBundle credentialBundle;
   CredentialBundle pendingCredentialBundle;
   String credentialRefreshFailure;
+  // Credentials this container reported failing, oldest first. Soft state:
+  // its Neuron sends them again to a new master.
+  Vector<ProdigyCredentialFailure> credentialFailures;
+  // Pushes its reports caused since credentialFailurePushesSinceMs, and
+  // repeats of an API credential delivery it has not acknowledged.
+  int64_t credentialFailurePushesSinceMs = 0;
+  uint32_t credentialFailurePushes = 0;
+  uint32_t credentialDeliveryRepeats = 0;
+  bool credentialFailureRefusalLogged = false;
   // Restored from the revision-bound desired bytes, never from a terminal ACK.
   uint64_t replacementTCPDrain = 0;
   bytell_hash_map<uint32_t, uint64_t> replacementTCPRouterAcks;

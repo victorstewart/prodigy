@@ -8831,8 +8831,9 @@ private:
 
     const ApiCredentialExpiryNotice& notice = payload.notice;
     if (notice.stableID == 0 || notice.applicationID == 0 || notice.name.empty() ||
-        notice.provider.empty() || notice.generation == 0 || notice.deadlineMs <= 0 ||
-        uint8_t(notice.severity) > uint8_t(ApiCredentialExpirySeverity::expired))
+        notice.provider.empty() || notice.generation == 0 ||
+        (notice.deadlineMs <= 0 && notice.severity != ApiCredentialExpirySeverity::failing) ||
+        uint8_t(notice.severity) > uint8_t(ApiCredentialExpirySeverity::failing))
     {
       return false;
     }
@@ -8846,15 +8847,17 @@ private:
     clusterUUIDText.assignItoh(payload.clusterUUID);
     String noticeName = notice.name;
     String noticeProvider = notice.provider;
+    const bool failing = notice.severity == ApiCredentialExpirySeverity::failing;
     if (std::fprintf(display,
-                     "credential-expiry cluster=%s appID=%u name=%s provider=%s generation=%llu deadlineMs=%lld severity=%s acknowledged=%u resolved=%u\n",
+                     failing ? "credential-failing cluster=%s appID=%u name=%s detail=\"%s\" generation=%llu deadlineMs=%lld severity=%s acknowledged=%u resolved=%u\n"
+                             : "credential-expiry cluster=%s appID=%u name=%s provider=%s generation=%llu deadlineMs=%lld severity=%s acknowledged=%u resolved=%u\n",
                      clusterUUIDText.c_str(),
                      unsigned(notice.applicationID),
                      noticeName.c_str(),
                      noticeProvider.c_str(),
                      (unsigned long long)notice.generation,
                      (long long)notice.deadlineMs,
-                     notice.severity == ApiCredentialExpirySeverity::expired ? "expired" : "warning",
+                     failing ? "failing" : notice.severity == ApiCredentialExpirySeverity::expired ? "expired" : "warning",
                      unsigned(notice.acknowledged),
                      unsigned(notice.resolved)) < 0 ||
         std::fflush(display) != 0 || std::ferror(display) != 0)
@@ -8896,6 +8899,8 @@ private:
     request.clusterUUID = expectedClusterUUID;
     request.includeAcknowledged = includeAcknowledged;
     request.requestSnapshot = true;
+    // Names the newest severity this Mothership reads; an older Brain ignores it.
+    request.notice.severity = ApiCredentialExpirySeverity::failing;
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
     String requestFrame = {};
@@ -9738,6 +9743,8 @@ public:
     request.clusterUUID = expectedClusterUUID;
     request.includeAcknowledged = true;
     request.requestSnapshot = true;
+    // Names the newest severity this Mothership reads; an older Brain ignores it.
+    request.notice.severity = ApiCredentialExpirySeverity::failing;
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
     Message::construct(wBuffer, MothershipTopic::credentialExpiryNotices, serializedRequest);
@@ -22688,6 +22695,11 @@ LOCAL_RUNTIME
 
     result.state = DeploymentDispatchState::accepted;
     if (emitCLIOutput) basics_log("SpinApplicationResponseCode::okay\n");
+    if (emitCLIOutput && responseMessage.size() > 0)
+    {
+      // Accepted with a warning, e.g. a credential every container reports failing.
+      String owned = {}; owned.assign(responseMessage); owned.addNullTerminator(); basics_log("%s\n", owned.c_str());
+    }
     if (returnAfterInitialSpinOkay)
     {
       socket.close();
@@ -32776,6 +32788,11 @@ LOCAL_RUNTIME
                   basics_log("upsertApiCredentialSet.upsertCredentials[].metadata contains empty key\n");
                   exit(EXIT_FAILURE);
                 }
+                if (prodigyApiCredentialMetadataKeyIsReserved(metadataKey))
+                {
+                  basics_log("upsertApiCredentialSet.upsertCredentials[].metadata keys beginning 'prodigy.' are reserved\n");
+                  exit(EXIT_FAILURE);
+                }
 
                 String metadataValue;
                 metadataValue.assign(metadataField.value.get_c_str());
@@ -32808,6 +32825,15 @@ LOCAL_RUNTIME
               int64_t value = 0;
               (void)credField.value.get(value);
               credential.sunsetAtMs = value;
+            }
+            else if (credKey.equal("refreshBeforeExpiryMs"_ctv) || credKey.equal("pushNow"_ctv))
+            {
+              String failure = {};
+              if (mothershipParseApiCredentialRefreshField(credential, credKey, credField.value, failure) == false)
+              {
+                basics_log("upsertApiCredentialSet.upsertCredentials[].%s\n", failure.c_str());
+                exit(EXIT_FAILURE);
+              }
             }
             else
             {
@@ -33630,7 +33656,7 @@ int main(int argc, char *argv[])
     message.append("containerLogs [target: local|clusterName|clusterUUID] [application name] [maximum bytes]\n");
     message.append("\tfetches bounded current stdout/stderr and 24-hour retained failure logs through the master Brain and Neurons\n");
     message.append("credentialExpiryNotifications [target: clusterName|clusterUUID]\n");
-    message.append("\tlists retained API credential expiry metadata and acknowledges unacknowledged notices\n");
+    message.append("\tlists retained notices of API credentials near expiry and of credentials containers report failing, and acknowledges unacknowledged ones\n");
     message.append("deploy [target: local|clusterName|clusterUUID] [json|-|@path] [path to container blob] [--submit-only|--wait[=seconds]]\n");
     message.append("\t--submit-only returns after the initial accepted spin response; readiness remains unverified\n");
     message.append("\t--wait waits for the deployment's outcome, at most the given seconds (default 1800), and fails by name past that\n");
@@ -33683,6 +33709,8 @@ int main(int argc, char *argv[])
     message.append("\tcreates/updates an application TLS vault factory\n");
     message.append("upsertApiCredentialSet [target: local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\tcreates/updates API credential set for an application\n");
+    message.append("\tupsertCredentials[].refreshBeforeExpiryMs: how long before this credential's deadline running containers receive its replacement; default 5 days\n");
+    message.append("\tupsertCredentials[].pushNow: true delivers this credential to every container at once and withdraws every older generation, e.g. after a leak\n");
     message.append("mintClientTlsIdentity [target: local|clusterName|clusterUUID] [json]\n");
     message.append("\tmints a client TLS identity from an existing application vault factory\n");
     message.append("acme-present-dns-01 [optional target]\n");

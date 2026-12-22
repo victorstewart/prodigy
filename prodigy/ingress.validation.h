@@ -1097,6 +1097,12 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return ProdigyWire::deserializeRecoveryProgressRelayPayload(args, uint64_t(terminal - args), containerUUID,
                                                                    progress, lastAdvanceMs);
       }
+    case NeuronTopic::containerCredentialFailing:
+      {
+        uint128_t containerUUID = 0;
+        ProdigyCredentialFailure failure = {};
+        return ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure);
+      }
     case NeuronTopic::pairingActivationRefused:
       {
         // containerUUID(16) service(8) advertisement(1)
@@ -1735,6 +1741,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return (cursor == terminal);
       }
     case NeuronTopic::machineHardwareInventoryFailure:
+    case NeuronTopic::containerCredentialFailing:
       {
         return (cursor == terminal);
       }
@@ -1762,6 +1769,11 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       {
         ProdigyRecoveryProgress progress = {};
         return ProdigyWire::deserializeRecoveryProgressPayload(args, uint64_t(terminal - args), progress);
+      }
+    case ContainerTopic::credentialFailing:
+      {
+        ProdigyCredentialFailure failure = {};
+        return ProdigyWire::deserializeCredentialFailurePayload(args, uint64_t(terminal - args), failure);
       }
     case ContainerTopic::statefulMemberRetired:
       {
@@ -1905,11 +1917,15 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       }
     case ContainerTopic::none:
     case ContainerTopic::ping:
-    case ContainerTopic::pong:
     case ContainerTopic::healthy:
     case ContainerTopic::stop:
       {
         return (cursor == terminal);
+      }
+    case ContainerTopic::pong:
+      {
+        // Empty, or the Neuron's 64 capability bits.
+        return cursor == terminal || uint64_t(terminal - cursor) == sizeof(uint64_t);
       }
     case ContainerTopic::singleHolder:
       {

@@ -11,12 +11,14 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+   build_credential_failing_payload,
    encode_message_frames,
    neuron_connection_lost,
    neuron_listener_from_environment,
    ContainerParameters,
    ContainerTopic,
    ControlPolicy,
+   CredentialKind,
    Dispatch,
    FrameDecoder,
    MessageFrame,
@@ -72,6 +74,7 @@ enum Command
 {
    Ready,
    RuntimeReady,
+   CredentialFailing(CredentialKind, String, u64, String),
    Resize(ResizeAnswer, oneshot::Sender<io::Result<ContainerParameters>>),
 }
 
@@ -306,6 +309,15 @@ where
             hub.queue_runtime_ready();
             Ok(None)
          }
+         Command::CredentialFailing(kind, name, generation, reason) =>
+         {
+            // A full list refuses one report; the connection goes on.
+            if let Err(error) = hub.queue_credential_failing(kind, &name, generation, &reason)
+            {
+               hub.log_refused_credential_failure(&error);
+            }
+            Ok(None)
+         }
          Command::Resize(answer, done) =>
          {
             let result = match answer
@@ -482,12 +494,13 @@ where
 
          // The replay carries the latest ready frames, resize answer and
          // runtimeReady; frames queued while disconnected follow it, minus
-         // the ones the replay already holds.
+         // the ones the replay already holds. Credential failures wait for the
+         // new Neuron's pong.
          let mut frames = hub.reattach_frames()?;
          let ready_replayed = frames.iter().any(|frame| frame.topic == ContainerTopic::Healthy);
          held_bytes = 0;
          frames.extend(held_frames.drain(..).chain(hub.drain_outbound()).filter(|frame| {
-            !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady)
+            !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady | ContainerTopic::CredentialFailing)
                && !(ready_replayed && frame.topic == ContainerTopic::ResourceDelta)
          }));
          if let Err(error) = write_frames(&mut writer, encode_message_frames(&frames)?).await
@@ -575,6 +588,19 @@ impl TokioNeuronHandle
          .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))?;
       self.runtime_ready_sent = true;
       Ok(())
+   }
+
+   /// See `NeuronHub::report_credential_failing`.
+   pub async fn report_credential_failing(
+      &mut self, kind: CredentialKind, name: &str, generation: u64, reason: &str,
+   ) -> io::Result<()>
+   {
+      // A malformed report fails here, not in the reactor.
+      build_credential_failing_payload(kind, name, generation, reason)?;
+      self.command_tx
+         .send(Command::CredentialFailing(kind, name.to_owned(), generation, reason.to_owned()))
+         .await
+         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))
    }
 }
 
@@ -692,6 +718,35 @@ mod tests
          peer.read_exact(&mut bytes).await.unwrap();
          assert_eq!(bytes, rejected);
       }).await.expect("late resize answer was not flushed");
+   }
+
+   // The reports go through the reactor, which must outlive a full list.
+   #[tokio::test(flavor = "current_thread")]
+   async fn full_credential_failure_list_does_not_stop_the_reactor()
+   {
+      use tokio::time::{timeout, Duration};
+
+      let hub = NeuronHub::new_without_transport(ContainerParameters::default(), DefaultDispatch).unwrap();
+      let (transport, mut peer) = tokio::io::duplex(1024);
+      let (reader, writer) = tokio::io::split(transport);
+      let reactor = TokioReactor::<()>::new();
+      let mut handle = TokioNeuron::attach_io(hub, reader, writer, None, reactor.sink());
+
+      timeout(Duration::from_secs(5), async {
+         for index in 0..crate::CREDENTIAL_FAILURE_MAX_REPORTS + 2
+         {
+            handle.report_credential_failing(CredentialKind::Api, &format!("token-{index}"), 1, "HTTP 401").await.unwrap();
+         }
+         handle.runtime_ready().await.unwrap();
+         let expected = [
+            build_message_frame(crate::ContainerTopic::Ping, &[]).unwrap(),
+            build_runtime_ready_frame().unwrap(),
+         ]
+         .concat();
+         let mut bytes = vec![0u8; expected.len()];
+         peer.read_exact(&mut bytes).await.unwrap();
+         assert_eq!(bytes, expected);
+      }).await.expect("the reactor stopped at the refused report");
    }
 
    #[tokio::test(flavor = "current_thread")]

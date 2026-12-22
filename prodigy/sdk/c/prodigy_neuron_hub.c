@@ -56,6 +56,14 @@ struct prodigy_neuron_hub {
    * reactor) and replayed on every new Neuron connection. */
   uint8_t ready_latched;
   uint8_t runtime_ready_latched;
+  /* The payload of every credential reported failing, oldest first. A new
+   * Neuron connection hears all of them again; the first
+   * credential_failures_sent went out on this one. */
+  prodigy_bytes credential_failures[PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS];
+  size_t credential_failure_count;
+  size_t credential_failures_sent;
+  uint8_t neuron_capabilities_asked;
+  uint8_t neuron_accepts_credential_failures;
   /* Set when a read or write on fd found the Neuron stream gone. */
   uint8_t connection_lost;
 };
@@ -2106,7 +2114,8 @@ static int prodigy_valid_topic(uint16_t topic)
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_MEMBER_RETIRED ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_SINGLE_HOLDER ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_STATEFUL_SHARD_GROUPS ||
-         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_CONDITIONAL_HANDOFF;
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_CONDITIONAL_HANDOFF ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_CREDENTIAL_FAILING;
 }
 
 prodigy_result prodigy_decode_single_holder_notice(
@@ -2679,6 +2688,62 @@ prodigy_result prodigy_build_stateful_member_retired_ack_payload(
   return PRODIGY_RESULT_OK;
 }
 
+prodigy_result prodigy_build_credential_failing_payload(
+    prodigy_credential_kind kind,
+    const uint8_t *name,
+    size_t name_length,
+    uint64_t generation,
+    const uint8_t *reason,
+    size_t reason_length,
+    prodigy_bytes *payload)
+{
+  uint8_t *encoded = NULL;
+
+  if (payload == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  payload->data = NULL;
+  payload->size = 0;
+
+  if (kind < PRODIGY_CREDENTIAL_KIND_API ||
+      kind > PRODIGY_CREDENTIAL_KIND_TLS_RESUMPTION ||
+      generation == 0u ||
+      name == NULL ||
+      name_length == 0u ||
+      name_length > PRODIGY_CREDENTIAL_FAILURE_MAX_NAME_BYTES ||
+      (reason == NULL && reason_length != 0u))
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  if (reason_length > PRODIGY_CREDENTIAL_FAILURE_MAX_REASON_BYTES)
+  {
+    reason_length = PRODIGY_CREDENTIAL_FAILURE_MAX_REASON_BYTES;
+  }
+
+  encoded = (uint8_t *)malloc(14u + name_length + reason_length);
+  if (encoded == NULL)
+  {
+    return PRODIGY_RESULT_MEMORY;
+  }
+
+  encoded[0] = 1u; /* version */
+  encoded[1] = (uint8_t)kind;
+  prodigy_write_u64_le(encoded + 2, generation);
+  prodigy_write_u16_le(encoded + 10, (uint16_t)name_length);
+  memcpy(encoded + 12, name, name_length);
+  prodigy_write_u16_le(encoded + 12 + name_length, (uint16_t)reason_length);
+  if (reason_length != 0u)
+  {
+    memcpy(encoded + 14 + name_length, reason, reason_length);
+  }
+
+  payload->data = encoded;
+  payload->size = 14u + name_length + reason_length;
+  return PRODIGY_RESULT_OK;
+}
+
 prodigy_result prodigy_build_stateful_member_retired_ack_frame(
     const prodigy_stateful_member_retirement *retirement,
     prodigy_bytes *frame)
@@ -2966,6 +3031,18 @@ static void prodigy_neuron_hub_apply_resource_delta(prodigy_neuron_hub *hub, con
   }
 }
 
+static void prodigy_neuron_hub_clear_credential_failures(prodigy_neuron_hub *hub)
+{
+  size_t index = 0;
+
+  for (index = 0; index < hub->credential_failure_count; ++index)
+  {
+    prodigy_bytes_free(&hub->credential_failures[index]);
+  }
+  hub->credential_failure_count = 0;
+  hub->credential_failures_sent = 0;
+}
+
 prodigy_result prodigy_neuron_hub_handle_message_frame(
     prodigy_neuron_hub *hub,
     const prodigy_message_frame *frame,
@@ -3013,6 +3090,14 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
       }
     case PRODIGY_CONTAINER_TOPIC_PONG:
       {
+        uint64_t capabilities = 0;
+        if (payload_size == 8u &&
+            prodigy_read_u64(&reader, &capabilities) == PRODIGY_RESULT_OK &&
+            (capabilities & PRODIGY_NEURON_CAPABILITY_CREDENTIAL_FAILING) != 0u)
+        {
+          /* The caller sends prodigy_neuron_hub_take_credential_failure_frames. */
+          hub->neuron_accepts_credential_failures = 1u;
+        }
         return PRODIGY_RESULT_OK;
       }
     case PRODIGY_CONTAINER_TOPIC_HEALTHY:
@@ -3140,6 +3225,11 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
     case PRODIGY_CONTAINER_TOPIC_CREDENTIALS_REFRESH:
       {
         /* An empty frame is an ACK echo or no-op, never a refresh. */
+        if (payload_size != 0u)
+        {
+          /* A credential that still fails after a refresh is reported again. */
+          prodigy_neuron_hub_clear_credential_failures(hub);
+        }
         if (payload_size != 0u && hub->callbacks.credentials_refresh != NULL)
         {
           hub->callbacks.credentials_refresh(hub->context, hub, payload, payload_size);
@@ -3367,6 +3457,7 @@ void prodigy_neuron_hub_destroy(prodigy_neuron_hub *hub)
   free(hub->single_holder_states);
   hub->single_holder_states = NULL;
   prodigy_bytes_free(&hub->pending_resource_delta_reply);
+  prodigy_neuron_hub_clear_credential_failures(hub);
   prodigy_container_parameters_free(&hub->parameters);
   free(hub);
 }
@@ -3400,6 +3491,179 @@ prodigy_single_holder_state prodigy_neuron_hub_single_holder_state(
     state = hub->single_holder_states[index];
   }
   return state;
+}
+
+prodigy_result prodigy_neuron_hub_latch_credential_failure(
+    prodigy_neuron_hub *hub,
+    prodigy_credential_kind kind,
+    const uint8_t *name,
+    size_t name_length,
+    uint64_t generation,
+    const uint8_t *reason,
+    size_t reason_length)
+{
+  /* Everything before the reason identifies the credential. */
+  const size_t identity_size = 12u + name_length;
+  prodigy_bytes payload;
+  size_t index = 0;
+  size_t same = 0;
+  size_t oldest = 0;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (hub == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+
+  result = prodigy_build_credential_failing_payload(kind, name, name_length, generation, reason, reason_length, &payload);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+
+  for (index = 0; index < hub->credential_failure_count; ++index)
+  {
+    if (hub->credential_failures[index].size >= identity_size &&
+        memcmp(hub->credential_failures[index].data, payload.data, identity_size) == 0)
+    {
+      prodigy_bytes_free(&payload);
+      return PRODIGY_RESULT_OK;
+    }
+    /* Kind, then name length and name: the same credential's other generation. */
+    if (hub->credential_failures[index].size >= identity_size &&
+        hub->credential_failures[index].data[1] == payload.data[1] &&
+        memcmp(hub->credential_failures[index].data + 10u, payload.data + 10u, 2u + name_length) == 0)
+    {
+      if (same == 0u)
+      {
+        oldest = index;
+      }
+      same += 1u;
+    }
+  }
+
+  if (same == PRODIGY_CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL)
+  {
+    prodigy_bytes_free(&hub->credential_failures[oldest]);
+    hub->credential_failure_count -= 1u;
+    memmove(
+        &hub->credential_failures[oldest],
+        &hub->credential_failures[oldest + 1u],
+        (hub->credential_failure_count - oldest) * sizeof(hub->credential_failures[0]));
+    if (oldest < hub->credential_failures_sent)
+    {
+      hub->credential_failures_sent -= 1u;
+    }
+  }
+  else if (hub->credential_failure_count == PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS)
+  {
+    prodigy_bytes_free(&payload);
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  hub->credential_failures[hub->credential_failure_count] = payload;
+  hub->credential_failure_count += 1u;
+  return PRODIGY_RESULT_OK;
+}
+
+prodigy_result prodigy_neuron_hub_take_credential_failure_frames(
+    prodigy_neuron_hub *hub,
+    prodigy_bytes *frames)
+{
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (frames == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  frames->data = NULL;
+  frames->size = 0;
+  if (hub == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  if (hub->credential_failures_sent == hub->credential_failure_count)
+  {
+    return PRODIGY_RESULT_OK;
+  }
+
+  if (hub->neuron_accepts_credential_failures == 0u)
+  {
+    /* An older Neuron closes the stream on an unknown topic, so ask first:
+     * its pong names what it accepts, or is empty. */
+    if (hub->neuron_capabilities_asked != 0u)
+    {
+      return PRODIGY_RESULT_OK;
+    }
+    result = prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_PING, NULL, 0, frames);
+    if (result == PRODIGY_RESULT_OK)
+    {
+      hub->neuron_capabilities_asked = 1u;
+    }
+    return result;
+  }
+
+  for (; hub->credential_failures_sent < hub->credential_failure_count; ++hub->credential_failures_sent)
+  {
+    const prodigy_bytes *payload = &hub->credential_failures[hub->credential_failures_sent];
+    prodigy_bytes frame;
+    uint8_t *grown = NULL;
+
+    memset(&frame, 0, sizeof(frame));
+    result = prodigy_build_message_frame(PRODIGY_CONTAINER_TOPIC_CREDENTIAL_FAILING, payload->data, payload->size, &frame);
+    if (result == PRODIGY_RESULT_OK)
+    {
+      grown = (uint8_t *)realloc(frames->data, frames->size + frame.size);
+      if (grown == NULL)
+      {
+        result = PRODIGY_RESULT_MEMORY;
+      }
+    }
+    if (result != PRODIGY_RESULT_OK)
+    {
+      /* What was built still goes out; the rest waits for the next call. */
+      prodigy_bytes_free(&frame);
+      return (frames->size != 0u) ? PRODIGY_RESULT_OK : result;
+    }
+    memcpy(grown + frames->size, frame.data, frame.size);
+    frames->data = grown;
+    frames->size += frame.size;
+    prodigy_bytes_free(&frame);
+  }
+  return PRODIGY_RESULT_OK;
+}
+
+static prodigy_result prodigy_neuron_hub_send_credential_failures(prodigy_neuron_hub *hub)
+{
+  prodigy_bytes frames;
+  prodigy_result result = prodigy_neuron_hub_take_credential_failure_frames(hub, &frames);
+
+  if (result == PRODIGY_RESULT_OK && frames.size != 0u)
+  {
+    result = prodigy_neuron_hub_write(hub, frames.data, frames.size);
+  }
+  prodigy_bytes_free(&frames);
+  return result;
+}
+
+prodigy_result prodigy_neuron_hub_report_credential_failing(
+    prodigy_neuron_hub *hub,
+    prodigy_credential_kind kind,
+    const uint8_t *name,
+    size_t name_length,
+    uint64_t generation,
+    const uint8_t *reason,
+    size_t reason_length)
+{
+  prodigy_result result = prodigy_neuron_hub_latch_credential_failure(
+      hub,
+      kind,
+      name,
+      name_length,
+      generation,
+      reason,
+      reason_length);
+
+  return (result == PRODIGY_RESULT_OK) ? prodigy_neuron_hub_send_credential_failures(hub) : result;
 }
 
 prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub)
@@ -3483,7 +3747,7 @@ prodigy_result prodigy_neuron_hub_run_once(prodigy_neuron_hub *hub)
         automatic_response.payload.size);
   }
   prodigy_message_frame_free(&automatic_response);
-  return result;
+  return (result == PRODIGY_RESULT_OK) ? prodigy_neuron_hub_send_credential_failures(hub) : result;
 }
 
 prodigy_result prodigy_neuron_hub_run_forever(prodigy_neuron_hub *hub)
@@ -3547,11 +3811,12 @@ void prodigy_neuron_hub_latch_runtime_ready(prodigy_neuron_hub *hub)
 }
 
 prodigy_result prodigy_neuron_hub_build_reattach_frames(
-    const prodigy_neuron_hub *hub,
+    prodigy_neuron_hub *hub,
     prodigy_bytes *frames)
 {
   prodigy_bytes ready;
   prodigy_bytes runtime_ready;
+  prodigy_bytes failures;
   uint8_t *combined = NULL;
   prodigy_result result = PRODIGY_RESULT_OK;
 
@@ -3585,16 +3850,27 @@ prodigy_result prodigy_neuron_hub_build_reattach_frames(
       return result;
     }
   }
-  if (ready.size + runtime_ready.size == 0u)
+  hub->credential_failures_sent = 0;
+  hub->neuron_capabilities_asked = 0u;
+  hub->neuron_accepts_credential_failures = 0u;
+  result = prodigy_neuron_hub_take_credential_failure_frames(hub, &failures);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    prodigy_bytes_free(&ready);
+    prodigy_bytes_free(&runtime_ready);
+    return result;
+  }
+  if (ready.size + runtime_ready.size + failures.size == 0u)
   {
     return PRODIGY_RESULT_OK;
   }
 
-  combined = (uint8_t *)malloc(ready.size + runtime_ready.size);
+  combined = (uint8_t *)malloc(ready.size + runtime_ready.size + failures.size);
   if (combined == NULL)
   {
     prodigy_bytes_free(&ready);
     prodigy_bytes_free(&runtime_ready);
+    prodigy_bytes_free(&failures);
     return PRODIGY_RESULT_MEMORY;
   }
   if (ready.size != 0u)
@@ -3605,10 +3881,15 @@ prodigy_result prodigy_neuron_hub_build_reattach_frames(
   {
     memcpy(combined + ready.size, runtime_ready.data, runtime_ready.size);
   }
+  if (failures.size != 0u)
+  {
+    memcpy(combined + ready.size + runtime_ready.size, failures.data, failures.size);
+  }
   frames->data = combined;
-  frames->size = ready.size + runtime_ready.size;
+  frames->size = ready.size + runtime_ready.size + failures.size;
   prodigy_bytes_free(&ready);
   prodigy_bytes_free(&runtime_ready);
+  prodigy_bytes_free(&failures);
   return PRODIGY_RESULT_OK;
 }
 

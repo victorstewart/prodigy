@@ -1,8 +1,8 @@
 {
    "manifestVersion": 2,
    "wireSeries": "WIRE_V3",
-   "wireProtocolVersion": 6,
-   "fixtureCorpusVersion": 9,
+   "wireProtocolVersion": 7,
+   "fixtureCorpusVersion": 10,
    "containerParametersMagic": "PRDPAR04",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
@@ -21,6 +21,15 @@
          "sha256": "3f659f92b53e82a3bcfa9b135081cbc67001af2a2cfb18ef52e024750435b494",
          "size": 64,
          "topic": "advertisementPairing"
+      },
+      {
+         "description": "Credential failure report frame: an API credential",
+         "file": "frame.credential_failing.api.bin",
+         "kind": "frame",
+         "name": "frame.credential_failing.api",
+         "sha256": "1ac43d556d4176c96b3456d712b5f3de7b742745bca9598233f72f1ce5168403",
+         "size": 48,
+         "topic": "credentialFailing"
       },
       {
          "description": "Empty credentials refresh ack frame",
@@ -84,6 +93,15 @@
          "sha256": "1ec58bca0f1276dd14b36c713523f65b263d7e56800971f4d0be8719041253d6",
          "size": 16,
          "topic": "ping"
+      },
+      {
+         "description": "Neuron pong naming the credential failure capability",
+         "file": "frame.pong.capabilities.bin",
+         "kind": "frame",
+         "name": "frame.pong.capabilities",
+         "sha256": "ae977052ed4e0282769a6cc4ce78bb85654d22d45a603ed04a1960c5b0cf0470",
+         "size": 16,
+         "topic": "pong"
       },
       {
          "description": "Adopted resize answer frame",
@@ -183,6 +201,15 @@
          "sha256": "1b7293ffe0074400b575f6546844d8462f279b4771272c3130459afe48bd1883",
          "size": 54,
          "topic": "advertisementPairing"
+      },
+      {
+         "description": "Packed credential failure report: an API credential",
+         "file": "payload.credential_failing.api.bin",
+         "kind": "payload",
+         "name": "payload.credential_failing.api",
+         "sha256": "77a01ec8b977d5be3442e98f558142a229f6af137ae57abd5ba1871358b71058",
+         "size": 35,
+         "topic": "credentialFailing"
       },
       {
          "description": "Credential refresh payload using CredentialDelta bytes",

@@ -5,9 +5,11 @@ import * as path from "node:path"
 import { fileURLToPath } from "node:url"
 
 import {
+   buildCredentialFailingPayload,
    buildMessageFrame,
    buildStatefulMemberRetiredAckPayload,
    ContainerTopic,
+   CredentialKind,
    decodeResizeAdoptionDeclaration,
    decodeResourceDeltaPayload,
    encodeResizeAdoptionDeclaration,
@@ -530,6 +532,17 @@ function encodeStatefulMemberRetirementPayload(): Buffer
 }
 
 // version u8 (1), sequence u64, container_uuid u128: the notice's ack.
+// version(1) kind(1) generation(8) nameLength(2) name reasonLength(2) reason
+function encodeCredentialFailingPayload(): Buffer
+{
+   return Buffer.concat([
+      Buffer.from([1, 1, 7, 0, 0, 0, 0, 0, 0, 0, 13, 0]),
+      Buffer.from("telnyx_bearer", "utf8"),
+      Buffer.from([8, 0]),
+      Buffer.from("HTTP 401", "utf8"),
+   ])
+}
+
 function encodeStatefulMemberRetiredAckPayload(): Buffer
 {
    const writer = new Writer()
@@ -782,6 +795,7 @@ function main(): void
    const statefulMemberRetirementPayload = encodeStatefulMemberRetirementPayload()
    const statefulMemberRetirement = decodeStatefulMemberRetirementPayload(statefulMemberRetirementPayload)
    const statefulMemberRetiredAckPayload = encodeStatefulMemberRetiredAckPayload()
+   const credentialFailingPayload = encodeCredentialFailingPayload()
    const singleHolderPayload = encodeSingleHolderPayload()
 
    const frames = [
@@ -910,6 +924,20 @@ function main(): void
          kind: "frame" as const,
          name: "frame.single_holder.holder",
          topic: "singleHolder"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.CredentialFailing, credentialFailingPayload),
+         description: "Credential failure report frame: an API credential",
+         kind: "frame" as const,
+         name: "frame.credential_failing.api",
+         topic: "credentialFailing"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.Pong, Buffer.from([1, 0, 0, 0, 0, 0, 0, 0])),
+         description: "Neuron pong naming the credential failure capability",
+         kind: "frame" as const,
+         name: "frame.pong.capabilities",
+         topic: "pong"
       }
    ]
 
@@ -929,6 +957,7 @@ function main(): void
    writeFixture(entries, "payload.stateful_member_retired.notice", "payload", "Packed stateful member retirement notice payload", statefulMemberRetirementPayload, "statefulMemberRetired")
    writeFixture(entries, "payload.stateful_member_retired_ack.notice", "payload", "Packed stateful member retirement ack payload for the notice fixture", statefulMemberRetiredAckPayload, "statefulMemberRetired")
    writeFixture(entries, "payload.single_holder.holder", "payload", "Packed single-holder notice payload: this member holds the role", singleHolderPayload, "singleHolder")
+   writeFixture(entries, "payload.credential_failing.api", "payload", "Packed credential failure report: an API credential", credentialFailingPayload, "credentialFailing")
    writeFixture(entries, "payload.credentials_refresh.full", "payload", "Credential refresh payload using CredentialDelta bytes", credentialDeltaBytes, "credentialsRefresh")
 
    for (const frame of frames)
@@ -1009,6 +1038,7 @@ function main(): void
    assert.equal(statefulMemberRetirement.sequence, 9n)
    assert.equal(statefulMemberRetirement.shardGroup, 2)
    assert.deepEqual(buildStatefulMemberRetiredAckPayload(statefulMemberRetirement), statefulMemberRetiredAckPayload)
+   assert.deepEqual(buildCredentialFailingPayload(CredentialKind.Api, "telnyx_bearer", 7n, "HTTP 401"), credentialFailingPayload)
    assert.equal(singleHolderPayload.length, 16)
    assert.deepEqual(decodeSingleHolderNotice(singleHolderPayload), {
       role: ServiceRole.Clients,

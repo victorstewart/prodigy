@@ -1190,6 +1190,108 @@ static void append_empty_frame(test_buffer *buffer, uint16_t topic)
   append_frame(buffer, topic, NULL, 0);
 }
 
+/* A credential failure is sent once per connection, only after the Neuron's
+ * pong named the capability, and again after a credentials refresh. */
+static void test_credential_failing(void)
+{
+  static const uint8_t name[] = "telnyx_bearer";
+  static const uint8_t reason[] = "HTTP 401";
+  callback_state state;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_bytes frames;
+  test_buffer frame = {{0}, 0};
+  uint8_t *fixture = NULL;
+  size_t fixture_size = 0;
+  int sockets[2] = {-1, -1};
+  int round = 0;
+
+  memset(&state, 0, sizeof(state));
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "credential failing socketpair failed");
+  hub = create_resize_hub(&state, sockets[0]);
+#define REPORT(generation) \
+  prodigy_neuron_hub_report_credential_failing( \
+      hub, PRODIGY_CREDENTIAL_KIND_API, name, sizeof(name) - 1u, (generation), reason, sizeof(reason) - 1u)
+  expect_true(REPORT(0) == PRODIGY_RESULT_ARGUMENT, "credential failing without a generation accepted");
+  expect_true(REPORT(7) == PRODIGY_RESULT_OK && REPORT(7) == PRODIGY_RESULT_OK, "credential failing report failed");
+  expect_frame_fixture(sockets[1], "frame.ping.empty.bin", "credential failing did not ask the neuron first");
+  expect_no_frame(sockets[1], "credential failing asked twice");
+  append_empty_frame(&frame, PRODIGY_CONTAINER_TOPIC_PONG);
+  write_all(sockets[1], frame.bytes, frame.size);
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "older pong failed");
+  expect_no_frame(sockets[1], "credential failing sent to an older neuron");
+
+  fixture = read_fixture_named("frame.pong.capabilities.bin", &fixture_size);
+  for (round = 0; round < 2; ++round)
+  {
+    write_all(sockets[1], fixture, fixture_size);
+    expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "capable pong failed");
+    if (round == 0)
+    {
+      expect_frame_fixture(sockets[1], "frame.credential_failing.api.bin", "credential failing frame mismatch");
+    }
+    expect_no_frame(sockets[1], "credential failing repeated");
+  }
+  expect_true(REPORT(7) == PRODIGY_RESULT_OK, "repeated report failed");
+  expect_no_frame(sockets[1], "repeated report sent");
+
+  /* A new connection starts with a ping, then hears the report again. */
+  expect_true(prodigy_neuron_hub_build_reattach_frames(hub, &frames) == PRODIGY_RESULT_OK, "reattach frames failed");
+  {
+    size_t ping_size = 0;
+    uint8_t *ping = read_fixture_named("frame.ping.empty.bin", &ping_size);
+    expect_bytes_equal(frames.data, frames.size, ping, ping_size, "reattach did not ask the neuron");
+    free(ping);
+  }
+  prodigy_bytes_free(&frames);
+  write_all(sockets[1], fixture, fixture_size);
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "capable pong failed");
+  expect_frame_fixture(sockets[1], "frame.credential_failing.api.bin", "credential failing not replayed");
+  free(fixture);
+
+  fixture = read_fixture_named("frame.credentials_refresh.full.bin", &fixture_size);
+  write_all(sockets[1], fixture, fixture_size);
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "refresh failed");
+  expect_true(REPORT(7) == PRODIGY_RESULT_OK, "report after a refresh failed");
+  expect_frame_fixture(sockets[1], "frame.credential_failing.api.bin", "report after a refresh not sent");
+
+  /* No credential's report makes room for another's. */
+  for (round = 0; round < 20; ++round)
+  {
+    char other[32];
+    const int length = snprintf(other, sizeof(other), "credential-%d", round);
+    expect_true(
+        prodigy_neuron_hub_latch_credential_failure(
+            hub, PRODIGY_CREDENTIAL_KIND_API, (const uint8_t *)"bounded", 7u, 100u + (uint64_t)round, NULL, 0u) == PRODIGY_RESULT_OK &&
+            prodigy_neuron_hub_latch_credential_failure(
+                hub, PRODIGY_CREDENTIAL_KIND_API, (const uint8_t *)other, (size_t)length, 1u, NULL, 0u) == PRODIGY_RESULT_OK,
+        "many credential failures refused");
+  }
+  expect_true(prodigy_neuron_hub_take_credential_failure_frames(hub, &frames) == PRODIGY_RESULT_OK && frames.size != 0u, "credential failure frames missing");
+  prodigy_bytes_free(&frames);
+  expect_true(
+      REPORT(7) == PRODIGY_RESULT_OK &&
+          prodigy_neuron_hub_latch_credential_failure(
+              hub, PRODIGY_CREDENTIAL_KIND_API, (const uint8_t *)"bounded", 7u, 116u, NULL, 0u) == PRODIGY_RESULT_OK &&
+          prodigy_neuron_hub_take_credential_failure_frames(hub, &frames) == PRODIGY_RESULT_OK && frames.size == 0u,
+      "a kept credential failure was sent again");
+  expect_no_frame(sockets[1], "a kept credential failure was sent again");
+  for (round = 0; round < (int)PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS; ++round)
+  {
+    char other[32];
+    const int length = snprintf(other, sizeof(other), "full-%d", round);
+    if (prodigy_neuron_hub_latch_credential_failure(
+            hub, PRODIGY_CREDENTIAL_KIND_API, (const uint8_t *)other, (size_t)length, 1u, NULL, 0u) != PRODIGY_RESULT_OK)
+    {
+      break;
+    }
+  }
+  expect_true(round < (int)PRODIGY_CREDENTIAL_FAILURE_MAX_REPORTS, "an unbounded number of credential failures was kept");
+#undef REPORT
+  free(fixture);
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "credential failing cleanup failed");
+}
+
 /* A restarted Neuron connects to the listener named by
  * PRODIGY_NEURON_LISTENER_FD. run_forever must accept it, replay ready and
  * runtimeReady on it, and keep reading until `stop`, where it returns OK
@@ -2561,6 +2663,7 @@ int main(void)
   test_collection_limits();
   test_application_name_rule();
   test_malformed_fixtures();
+  test_credential_failing();
   test_reattach();
   test_control_payload_tolerance();
   test_utf8_reasons();

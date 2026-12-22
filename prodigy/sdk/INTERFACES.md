@@ -290,6 +290,7 @@ Topic values:
 - `38`: `singleHolder` (Neuron -> container only)
 - `39`: `statefulShardGroups` (Neuron -> container only; accepted and ignored)
 - `41`: `conditionalHandoff` (accepted and ignored)
+- `42`: `credentialFailing` (container -> Neuron only)
 
 Inbound semantics for the shared frame handler:
 
@@ -302,9 +303,9 @@ Inbound semantics for the shared frame handler:
   - meaning: keepalive
   - handler behavior: return exactly one empty `ping` response frame and do not surface a callback by default
 - `pong`
-  - payload: empty (every SDK ignores any payload)
-  - meaning: protocol housekeeping only
-  - handler behavior: no-op
+  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`)
+  - meaning: the answer to a container's `ping`
+  - handler behavior: with bit 0 set, send the unsent credential failure reports; otherwise no-op
 - `stop`
   - payload: empty (every SDK ignores any payload)
   - meaning: begin shutdown; for a stateless container whose TCP wormholes are being withdrawn behind a successor, also the drain signal, sent after every router has stopped admitting new flows
@@ -539,6 +540,27 @@ SDK surface (every record carries `sequence`, `container_uuid`, `address`, `shar
 | Python | `StatefulMemberRetirement` | `NeuronHubDispatch.stateful_member_retired` | `decode_stateful_member_retirement_payload` | `build_stateful_member_retired_ack_payload` / `_frame` | `NeuronHub.acknowledge_stateful_member_retired` |
 | TypeScript | `StatefulMemberRetirement` | `NeuronHubDispatch.statefulMemberRetired` | `decodeStatefulMemberRetirementPayload` | `buildStatefulMemberRetiredAckPayload` / `Frame` | `NeuronHub.acknowledgeStatefulMemberRetired` |
 
+### `credentialFailing`
+
+Container -> neuron field order:
+
+1. `version: u8`, always `1`
+2. `kind: u8`: `1` API credential, `2` TLS identity, `3` TLS resumption snapshot
+3. `generation: u64`
+4. `name_length: u16`, `name`
+5. `reason_length: u16`, `reason` (at most 128 bytes; SDKs cut a longer one)
+
+SDK surface ([`CONTRACT.md`](./CONTRACT.md#default-frame-handler-semantics) has the rules):
+
+| Language | Kind | Report | Under the reactor | Payload |
+| --- | --- | --- | --- | --- |
+| C | `prodigy_credential_kind` | `prodigy_neuron_hub_report_credential_failing` (inside a callback, `prodigy_neuron_hub_latch_credential_failure`) | `prodigy_io_uring_neuron_report_credential_failing` | `prodigy_build_credential_failing_payload` |
+| C++ | `CredentialKind` | `NeuronHub::reportCredentialFailing` (queued) | `Reactor::NeuronHandle::reportCredentialFailing` | `buildCredentialFailingPayload` |
+| Rust | `CredentialKind` | `NeuronHub::report_credential_failing` (inside a callback, `queue_credential_failing`) | `TokioNeuronHandle::report_credential_failing` | `build_credential_failing_payload` / `_frame` |
+| Go | `CredentialKind` | `NeuronHub.ReportCredentialFailing` | `NeuronHandle.ReportCredentialFailing` | `BuildCredentialFailingPayload` / `Frame` |
+| Python | `CredentialKind` | `NeuronHub.report_credential_failing` | `AsyncioNeuronHandle.report_credential_failing` | `build_credential_failing_payload` / `_frame` |
+| TypeScript | `CredentialKind` | `NeuronHub.reportCredentialFailing` | `AsyncNeuronHandle.reportCredentialFailing` | `buildCredentialFailingPayload` / `Frame` |
+
 ### `singleHolder`
 
 Field order, exactly 16 bytes:
@@ -571,6 +593,7 @@ This is the intended order for a clean-room SDK implementation.
    - `resourceDelta` answers: adopted, rejected and deferred
    - empty `credentialsRefresh` ack
    - `statefulMemberRetired` ack
+   - `credentialFailing` reports, once the Neuron's `pong` names the capability
 9. Seed local pairing state from startup pairings before processing live pairing updates. Key it by `secret`, never by a service number; `(peer_application_name, role, service_shard_group)` selects the pairings to one peer service but is not unique per peer.
 10. Treat automatic responses as a separate output stream from the parser:
    - `ping` echo

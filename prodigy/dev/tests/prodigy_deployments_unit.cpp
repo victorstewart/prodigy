@@ -17813,6 +17813,33 @@ int main(void)
   testFreshStatefulFloor(suite);
   testProtectedCousinServiceDefinitions(suite);
 
+  // upsertCredentials[].refreshBeforeExpiryMs and .pushNow become reserved
+  // metadata.
+  {
+    auto parse = [](const char *key, const char *input, ApiCredential& credential) {
+      String json(input);
+      json.need(simdjson::SIMDJSON_PADDING);
+      simdjson::dom::parser parser;
+      simdjson::dom::element value;
+      String failure = {};
+      return parser.parse(json.data(), json.size()).get(value) == simdjson::SUCCESS &&
+             mothershipParseApiCredentialRefreshField(credential, String(key), value, failure) && failure.empty();
+    };
+    ApiCredential credential = {};
+    suite.expect(parse("refreshBeforeExpiryMs", "864000000", credential) && parse("pushNow", "true", credential) &&
+                     prodigyApiCredentialRefreshBeforeExpiryMs(credential) == 864'000'000 &&
+                     credential.metadata.find(String(ProdigyApiCredentialPushNowKey)) != credential.metadata.end(),
+                 "api_credential_refresh_fields_travel_as_reserved_metadata");
+    ApiCredential untouched = {};
+    suite.expect(parse("pushNow", "false", untouched) && untouched.metadata.empty() &&
+                     prodigyApiCredentialRefreshBeforeExpiryMs(untouched) == ProdigyApiCredentialDefaultRefreshBeforeExpiryMs,
+                 "api_credential_refresh_lead_defaults_to_five_days");
+    bool rejected = true;
+    for (const char *invalid : {"-1", "0", "59999", "31536000001", "18446744073709551615", "1.5", "\"60000\"", "true"})
+      rejected &= parse("refreshBeforeExpiryMs", invalid, untouched) == false;
+    suite.expect(rejected && parse("pushNow", "1", untouched) == false && untouched.metadata.empty(), "api_credential_refresh_fields_reject_invalid_values");
+  }
+
   // Exercise the CLI's parser directly; this path needs no runtime resources.
   {
     auto parse = [](const char *input, DeploymentPlan& plan, String& failure) {

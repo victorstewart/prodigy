@@ -4,7 +4,7 @@ Transport-neutral Python SDK for the Prodigy neuron/container control protocol.
 
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `6`
+- Wire protocol version: `7`
 
 The package is intentionally runtime-neutral. Applications keep ownership of the socket and feed bytes into the decoder from their own `asyncio`, selector, thread, or process model.
 

@@ -10,7 +10,7 @@ import { aegis128l } from "aegis-ts/aegis128l.js"
 
 export const SDK_VERSION = "2.0.0"
 export const WIRE_SERIES = "WIRE_V3"
-export const WIRE_PROTOCOL_VERSION = 6
+export const WIRE_PROTOCOL_VERSION = 7
 export const AEGIS_ALIGNMENT = 16
 export const AEGIS_HEADER_BYTES = 24
 export const AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -533,10 +533,33 @@ export const ContainerTopic =
    // 40 is container -> Neuron recovery progress, which no SDK sends yet.
    // One encoded conditional handoff, relayed to a member of a group with
    // conditional routing. The SDK accepts it and ignores the body.
-   ConditionalHandoff: 41
+   ConditionalHandoff: 41,
+   // Container -> Neuron only: a delivered credential does not work.
+   CredentialFailing: 42
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
+
+// The reported name is, in order: ApiCredential.name, TlsIdentity.name and
+// TlsResumptionSnapshot.wormholeName.
+export const CredentialKind =
+{
+   Api: 1,
+   TlsIdentity: 2,
+   TlsResumption: 3
+} as const
+
+export type CredentialKind = (typeof CredentialKind)[keyof typeof CredentialKind]
+
+// The Neuron's pong names what it accepts in 8 little-endian bytes. An older
+// Neuron's pong is empty.
+export const NEURON_CAPABILITY_CREDENTIAL_FAILING = 1n << 0n
+const CREDENTIAL_FAILURE_VERSION = 1
+const CREDENTIAL_FAILURE_MAX_NAME_BYTES = 256
+export const CREDENTIAL_FAILURE_MAX_REASON_BYTES = 128
+// Reports a hub keeps of one credential, whose oldest makes room, and in all.
+export const CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL = 4
+export const CREDENTIAL_FAILURE_MAX_REPORTS = 256
 
 export interface MessageFrame
 {
@@ -569,6 +592,7 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.SingleHolder:
       case ContainerTopic.StatefulShardGroups:
       case ContainerTopic.ConditionalHandoff:
+      case ContainerTopic.CredentialFailing:
       {
          return value
       }
@@ -1412,6 +1436,34 @@ export function buildStatefulMemberRetiredAckFrame(retirement: StatefulMemberRet
    return buildMessageFrame(ContainerTopic.StatefulMemberRetired, buildStatefulMemberRetiredAckPayload(retirement))
 }
 
+// version(1) kind(1) generation(8) nameLength(2) name reasonLength(2) reason.
+// The reason is cut to 128 bytes.
+export function buildCredentialFailingPayload(kind: CredentialKind, name: string, generation: bigint, reason = ""): Buffer
+{
+   const nameBytes = Buffer.from(name, "utf8")
+   const reasonBytes = Buffer.from(reason, "utf8").subarray(0, CREDENTIAL_FAILURE_MAX_REASON_BYTES)
+   if (kind < CredentialKind.Api || kind > CredentialKind.TlsResumption || generation <= 0n || generation > U64_MAX
+      || nameBytes.length === 0 || nameBytes.length > CREDENTIAL_FAILURE_MAX_NAME_BYTES)
+   {
+      throw new RangeError("invalid credential failure")
+   }
+
+   const writer = new Writer()
+   writer.u8(CREDENTIAL_FAILURE_VERSION)
+   writer.u8(kind)
+   writer.u64(generation)
+   writer.u16(nameBytes.length)
+   writer.raw(nameBytes)
+   writer.u16(reasonBytes.length)
+   writer.raw(reasonBytes)
+   return writer.finish()
+}
+
+export function buildCredentialFailingFrame(kind: CredentialKind, name: string, generation: bigint, reason = ""): Buffer
+{
+   return buildMessageFrame(ContainerTopic.CredentialFailing, buildCredentialFailingPayload(kind, name, generation, reason))
+}
+
 export function aegisFrameBytesForPlaintext(plaintextBytes: number): number
 {
    return (AEGIS_HEADER_BYTES + plaintextBytes + AEGIS_TAG_BYTES + (AEGIS_ALIGNMENT - 1)) & ~(AEGIS_ALIGNMENT - 1)
@@ -1942,6 +1994,13 @@ export class NeuronHub
    // adoption finished while disconnected is still heard.
    private pendingResourceDelta: ResourceDelta | null = null
    private pendingResourceDeltaReply: Buffer | null = null
+   // Every credential reported failing, oldest first. A new Neuron connection
+   // hears all of them again; the first credentialFailuresSent went out on
+   // this one.
+   private credentialFailures: { kind: CredentialKind, name: string, generation: bigint, payload: Buffer }[] = []
+   private credentialFailuresSent = 0
+   private neuronCapabilitiesAsked = false
+   private neuronAcceptsCredentialFailures = false
 
    constructor(
       dispatch: NeuronHubDispatch,
@@ -1977,7 +2036,9 @@ export class NeuronHub
 
    // What a new Neuron connection must hear first: the ready frames if
    // signalReady was called (healthy, then the pending resize answer), then
-   // runtimeReady if signalRuntimeReady was called.
+   // runtimeReady if signalRuntimeReady was called, then a ping if a
+   // credential was reported failing: the reports follow the pong of a Neuron
+   // that accepts them.
    reattachFrames(): MessageFrame[]
    {
       const frames = this.readyLatched ? this.readyFrames() : []
@@ -1985,6 +2046,10 @@ export class NeuronHub
       {
          frames.push({ topic: ContainerTopic.RuntimeReady, payload: Buffer.alloc(0) })
       }
+      this.credentialFailuresSent = 0
+      this.neuronCapabilitiesAsked = false
+      this.neuronAcceptsCredentialFailures = false
+      frames.push(...this.credentialFailureFrames())
       return frames
    }
 
@@ -2138,6 +2203,78 @@ export class NeuronHub
       this.sendEncoded(buildRuntimeReadyFrame())
    }
 
+   // The reports this connection has not carried. An older Neuron closes the
+   // stream on an unknown topic, so the first report asks with a ping; the
+   // reports follow a pong that names the capability.
+   private credentialFailureFrames(): MessageFrame[]
+   {
+      if (this.credentialFailuresSent === this.credentialFailures.length)
+      {
+         return []
+      }
+      if (!this.neuronAcceptsCredentialFailures)
+      {
+         if (this.neuronCapabilitiesAsked)
+         {
+            return []
+         }
+         this.neuronCapabilitiesAsked = true
+         return [{ topic: ContainerTopic.Ping, payload: Buffer.alloc(0) }]
+      }
+      const unsent = this.credentialFailures.slice(this.credentialFailuresSent)
+      this.credentialFailuresSent = this.credentialFailures.length
+      return unsent.map((failure) => ({ topic: ContainerTopic.CredentialFailing, payload: failure.payload }))
+   }
+
+   // Tell Prodigy that a delivered credential does not work: the provider
+   // refused it, or it cannot be loaded. name and generation are the delivered
+   // credential's own; reason is a short text without credential material (cut
+   // to 128 bytes). Call it on every failure: each (kind, name, generation) is
+   // sent once per Neuron connection. Prodigy answers, when it holds a
+   // generation this container has not reported, with an ordinary
+   // credentialsRefresh; that one may be older than the failing one. Report
+   // only a refusal of the credential itself, never a timeout or an outage.
+   reportCredentialFailing(kind: CredentialKind, name: string, generation: bigint, reason = ""): void
+   {
+      const payload = buildCredentialFailingPayload(kind, name, generation, reason)
+      if (this.credentialFailures.some((failure) => failure.kind === kind && failure.name === name && failure.generation === generation))
+      {
+         return
+      }
+      const sameCredential = (failure: { kind: CredentialKind, name: string }): boolean => failure.kind === kind && failure.name === name
+      if (this.credentialFailures.filter(sameCredential).length === CREDENTIAL_FAILURE_MAX_PER_CREDENTIAL)
+      {
+         const oldest = this.credentialFailures.findIndex(sameCredential)
+         this.credentialFailures.splice(oldest, 1)
+         if (oldest < this.credentialFailuresSent)
+         {
+            this.credentialFailuresSent -= 1
+         }
+      }
+      else if (this.credentialFailures.length === CREDENTIAL_FAILURE_MAX_REPORTS)
+      {
+         throw new RangeError("too many credential failures are outstanding")
+      }
+      this.credentialFailures.push({ kind, name, generation, payload })
+      for (const frame of this.credentialFailureFrames())
+      {
+         this.sendFrame(frame)
+      }
+   }
+
+   // A credential delivered again may fail again.
+   private forgetRedeliveredCredentialFailures(delta: CredentialDelta): void
+   {
+      const kept = this.credentialFailures.map((failure) => !(
+         failure.kind === CredentialKind.Api
+            ? delta.updatedAPI.some((value) => value.name === failure.name && value.generation === failure.generation)
+            : failure.kind === CredentialKind.TlsIdentity
+               ? delta.updatedTLS.some((value) => value.name === failure.name && value.generation === failure.generation)
+               : delta.updatedResumptionSnapshots.some((value) => value.wormholeName === failure.name && value.generation === failure.generation)))
+      this.credentialFailuresSent = kept.slice(0, this.credentialFailuresSent).filter((keep) => keep).length
+      this.credentialFailures = this.credentialFailures.filter((_, index) => kept[index])
+   }
+
    publishStatistic(metric: MetricPair): void
    {
       this.publishStatistics([metric])
@@ -2256,6 +2393,14 @@ export class NeuronHub
             break
          }
          case ContainerTopic.Pong:
+         {
+            if (frame.payload.length === 8 && (frame.payload.readBigUInt64LE(0) & NEURON_CAPABILITY_CREDENTIAL_FAILING) !== 0n)
+            {
+               this.neuronAcceptsCredentialFailures = true
+               outbound.push(...this.credentialFailureFrames())
+            }
+            break
+         }
          case ContainerTopic.Healthy:
          case ContainerTopic.RuntimeReady:
          case ContainerTopic.Statistics:
@@ -2324,7 +2469,9 @@ export class NeuronHub
          {
             if (frame.payload.length > 0)
             {
-               this.dispatch.credentialsRefresh(this, decodeCredentialDelta(frame.payload))
+               const delta = decodeCredentialDelta(frame.payload)
+               this.forgetRedeliveredCredentialFailures(delta)
+               this.dispatch.credentialsRefresh(this, delta)
             }
             break
          }
@@ -2858,7 +3005,8 @@ export class AsyncNeuron
       }
       // Then what was written while disconnected, minus what the replay
       // already carries: ready and runtimeReady, and the latest resize
-      // answer when ready was replayed.
+      // answer when ready was replayed. Credential failures wait for the new
+      // Neuron's pong.
       const readyReplayed = replay.some((frame) => frame.topic === ContainerTopic.Healthy)
       const held = this.heldFrames
       this.heldFrames = []
@@ -2867,6 +3015,7 @@ export class AsyncNeuron
       {
          const topic = frame.readUInt16LE(4)
          if (topic === ContainerTopic.Healthy || topic === ContainerTopic.RuntimeReady ||
+             topic === ContainerTopic.CredentialFailing ||
              (readyReplayed && topic === ContainerTopic.ResourceDelta))
          {
             continue
@@ -3065,6 +3214,12 @@ export class AsyncNeuronHandle
 
       this.hub.signalRuntimeReady()
       this.runtimeReadySent = true
+   }
+
+   // See NeuronHub.reportCredentialFailing.
+   reportCredentialFailing(kind: CredentialKind, name: string, generation: bigint, reason = ""): void
+   {
+      this.hub.reportCredentialFailing(kind, name, generation, reason)
    }
 }
 

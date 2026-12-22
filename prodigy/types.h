@@ -3724,13 +3724,41 @@ static inline bool prodigyApiCredentialIsPreviousGenerationOf(const String& cand
          prodigyApiCredentialNameIsPreviousGeneration(candidate);
 }
 
-// The Brain's retirement stamp on a previous generation, or 0 when it is
-// absent or not a positive decimal millisecond count.
-static inline int64_t prodigyApiCredentialRetiredAtMs(const ApiCredential& credential)
+// Metadata keys with this prefix are Prodigy's own. They carry what the
+// ApiCredential layout has no field for, so an older Brain stores, replicates
+// and delivers them unread. An upsert request may hold only the first two.
+constexpr inline auto ProdigyApiCredentialReservedMetadataPrefix = "prodigy."_ctv;
+// How long before this credential's deadline a container still holding it
+// receives its replacement.
+constexpr inline auto ProdigyApiCredentialRefreshBeforeExpiryMsKey = "prodigy.refreshBeforeExpiryMs"_ctv;
+// Request only, "true": deliver this upsert to every container at once.
+constexpr inline auto ProdigyApiCredentialPushNowKey = "prodigy.pushNow"_ctv;
+// Stored by the Brain for pushNow and kept through later rotations: a
+// container holding a generation below this one is refreshed at once.
+constexpr inline auto ProdigyApiCredentialPushBelowGenerationKey = "prodigy.pushBelowGeneration"_ctv;
+
+constexpr inline int64_t ProdigyApiCredentialDefaultRefreshBeforeExpiryMs = 5LL * 24 * 60 * 60 * 1000;
+constexpr inline int64_t ProdigyApiCredentialMinimumRefreshBeforeExpiryMs = 60LL * 1000;
+constexpr inline int64_t ProdigyApiCredentialMaximumRefreshBeforeExpiryMs = 365LL * 24 * 60 * 60 * 1000;
+
+// The largest value a reserved decimal can hold, so that a stored
+// pushBelowGeneration never reads as absent.
+constexpr inline uint64_t ProdigyApiCredentialMaximumGeneration = 999'999'999'999'999'999;
+
+static inline bool prodigyApiCredentialMetadataKeyIsReserved(const String& key)
+{
+  const uint64_t prefixSize = ProdigyApiCredentialReservedMetadataPrefix.size();
+  return key.size() >= prefixSize && memcmp(key.data(), ProdigyApiCredentialReservedMetadataPrefix.data(), prefixSize) == 0;
+}
+
+// A reserved key's decimal value, or 0 when it is absent or not a positive
+// decimal of at most 18 digits.
+template <typename Key>
+static inline int64_t prodigyApiCredentialMetadataDecimal(const ApiCredential& credential, const Key& wanted)
 {
   for (const auto& [key, value] : credential.metadata)
   {
-    if (key.equal(ProdigyApiCredentialRetiredAtMsKey) == false)
+    if (key.equal(wanted) == false)
     {
       continue;
     }
@@ -3751,6 +3779,18 @@ static inline int64_t prodigyApiCredentialRetiredAtMs(const ApiCredential& crede
     return parsed;
   }
   return 0;
+}
+
+// The Brain's retirement stamp on a previous generation, or 0.
+static inline int64_t prodigyApiCredentialRetiredAtMs(const ApiCredential& credential)
+{
+  return prodigyApiCredentialMetadataDecimal(credential, ProdigyApiCredentialRetiredAtMsKey);
+}
+
+static inline int64_t prodigyApiCredentialRefreshBeforeExpiryMs(const ApiCredential& credential)
+{
+  const int64_t leadMs = prodigyApiCredentialMetadataDecimal(credential, ProdigyApiCredentialRefreshBeforeExpiryMsKey);
+  return leadMs > 0 ? leadMs : ProdigyApiCredentialDefaultRefreshBeforeExpiryMs;
 }
 
 class BrainConfig {
@@ -5374,6 +5414,9 @@ static constexpr uint64_t ProdigyConditionalHandoffCapability = uint64_t(1) << 3
 static constexpr uint64_t ProdigyAuthorityElectionAbstentionCapability = uint64_t(1) << 37;
 // The peer decodes a v48 authority snapshot, which carries a provisioning freeze.
 static constexpr uint64_t ProdigyProvisioningFreezeCapability = uint64_t(1) << 38;
+// Without an election by authority state, the peer offers its API credential
+// sets to a new master and, as master, takes the newer ones offered to it.
+static constexpr uint64_t ProdigyApiCredentialCollectionCapability = uint64_t(1) << 40;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -9516,6 +9559,118 @@ static void serialize(S&& serializer, CredentialApplyAck& ack)
   serializer.object(ack.resumptionResults);
 }
 
+// A container's report that a credential it was delivered does not work
+// (ContainerTopic::credentialFailing), relayed unchanged by its Neuron
+// (NeuronTopic::containerCredentialFailing). A fixed little-endian layout
+// (ProdigyWire) so every SDK encodes it without a serializer. It never
+// carries credential material.
+enum class ProdigyCredentialKind : uint8_t {
+  api = 1,          // name is ApiCredential::name
+  tlsIdentity = 2,  // name is TlsIdentity::name
+  tlsResumption = 3 // name is TlsResumptionSnapshot::wormholeName
+};
+
+// Capabilities a Neuron names in the 8-byte payload of its pong. Containers
+// that predate them ignore a pong's payload.
+constexpr static uint64_t ProdigyNeuronCapabilityCredentialFailing = uint64_t(1) << 0;
+
+class ProdigyCredentialFailure {
+public:
+  constexpr static uint8_t currentVersion = 1;
+  constexpr static uint32_t maxNameBytes = 256;
+  constexpr static uint32_t maxReasonBytes = 128;
+  // Reports kept of one credential, in the hub, the Neuron and the Brain. Only
+  // its registered and its replaced generation can still be delivered, so
+  // dropping the oldest of four never makes a failed one look good again.
+  constexpr static uint32_t maxPerCredential = 4;
+  // Reports kept of one container; more are refused, never exchanged.
+  constexpr static uint32_t maxPerContainer = 256;
+
+  ProdigyCredentialKind kind = ProdigyCredentialKind::api;
+  uint64_t generation = 0;
+  String name;
+  String reason;
+
+  bool valid(void) const
+  {
+    return uint8_t(kind) >= uint8_t(ProdigyCredentialKind::api) && uint8_t(kind) <= uint8_t(ProdigyCredentialKind::tlsResumption) &&
+           generation != 0 && name.size() > 0 && name.size() <= maxNameBytes && reason.size() <= maxReasonBytes;
+  }
+
+  bool sameCredential(const ProdigyCredentialFailure& other) const
+  {
+    return kind == other.kind && generation == other.generation && name.equals(other.name);
+  }
+};
+
+// Keeps a report not held yet. Returns false when it is refused. `counted`
+// follows the first reports of the list when one of them makes room.
+static inline bool prodigyKeepCredentialFailure(Vector<ProdigyCredentialFailure>& failures, ProdigyCredentialFailure&& failure, uint32_t *counted = nullptr)
+{
+  uint32_t same = 0;
+  uint32_t oldest = 0;
+  for (uint32_t index = 0; index < failures.size(); ++index)
+  {
+    if (failures[index].kind != failure.kind || failures[index].name.equals(failure.name) == false) continue;
+    if (same == 0) oldest = index;
+    same += 1;
+  }
+  if (same >= ProdigyCredentialFailure::maxPerCredential)
+  {
+    failures.erase(failures.begin() + oldest);
+    if (counted != nullptr && oldest < *counted) *counted -= 1;
+  }
+  else if (failures.size() >= ProdigyCredentialFailure::maxPerContainer)
+  {
+    return false;
+  }
+  failures.push_back(std::move(failure));
+  return true;
+}
+
+// A credential delivered again may fail again: forget the reports about every
+// generation `delta` delivers. Returns how many of the first `counted` went.
+static uint32_t prodigyForgetRedeliveredCredentialFailures(Vector<ProdigyCredentialFailure>& failures, const CredentialDelta& delta, uint32_t counted = 0)
+{
+  uint32_t forgotten = 0;
+  auto delivers = [&](const ProdigyCredentialFailure& failure) {
+    auto any = [&](const auto& credentials, auto nameOf) {
+      for (const auto& credential : credentials)
+        if (credential.generation == failure.generation && nameOf(credential).equals(failure.name)) return true;
+      return false;
+    };
+    switch (failure.kind)
+    {
+      case ProdigyCredentialKind::api: return any(delta.updatedApi, [](const auto& value) -> const String& { return value.name; });
+      case ProdigyCredentialKind::tlsIdentity: return any(delta.updatedTls, [](const auto& value) -> const String& { return value.name; });
+      case ProdigyCredentialKind::tlsResumption: return any(delta.updatedResumptionSnapshots, [](const auto& value) -> const String& { return value.wormholeName; });
+    }
+    return false;
+  };
+  for (uint32_t index = 0; index < failures.size();)
+  {
+    if (delivers(failures[index]) == false)
+    {
+      index += 1;
+      continue;
+    }
+    forgotten += index + forgotten < counted ? 1 : 0;
+    failures.erase(failures.begin() + index);
+  }
+  return forgotten;
+}
+
+static inline const char *prodigyCredentialKindName(ProdigyCredentialKind kind)
+{
+  switch (kind)
+  {
+    case ProdigyCredentialKind::api: return "api";
+    case ProdigyCredentialKind::tlsIdentity: return "tlsIdentity";
+    case ProdigyCredentialKind::tlsResumption: return "tlsResumption";
+  }
+  return "unknown";
+}
+
 static void applyCredentialDelta(CredentialBundle& bundle, const CredentialDelta& delta)
 {
   auto eraseTlsByName = [&](const String& name) {
@@ -11432,9 +11587,15 @@ static inline bool routableResourceLeasesConflict(const RoutableResourceLease& l
   return routableResourceLeaseOwnersCompatible(lhs.owner, rhs.owner) == false && routableResourceLeaseResourcesIntersect(lhs, rhs);
 }
 
+// failing: containers reported this generation failing and Prodigy has nothing
+// newer to deliver. `provider` then carries the readable detail (kind,
+// generations tried, how many containers, one reason), and deadlineMs may be
+// 0. Prodigy sends it only to a Mothership that names it in its snapshot
+// request, since an older one rejects it.
 enum class ApiCredentialExpirySeverity : uint8_t {
   warning,
   expired,
+  failing,
 };
 
 class ApiCredentialExpiryNotice {

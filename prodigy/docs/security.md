@@ -59,14 +59,147 @@ declaring one as an application credential does not authorize its delivery.
 
 Nonempty dependency lists must set `refreshPushEnabled: true`; Prodigy rejects
 plans that disable delivery of required credential rotations. This delivers
-registered rotations; it does not renew credentials. Credential
-expiry notices are durably cataloged and delivered for required credentials at
-the seven-day warning threshold and again when expired; acknowledgement and
-resolution are tracked separately from credential delivery. Managed TLS
+registered rotations; it does not renew credentials. Managed TLS
 certificates use their separate certificate-renewal lifecycle. Recovery and
 queued launches use the same validation as new admission. An older stored plan
 without a declaration remains readable but cannot launch another container;
 submit an explicit dependency policy before resuming that deployment.
+
+### Replacing a credential
+
+A new container always starts with the registered generation. A running one
+keeps what it holds until that credential's refresh window opens, at its
+deadline (the earlier of `expiresAtMs` and `sunsetAtMs`) minus its
+`refreshBeforeExpiryMs`, 5 days by default. Each registration sets its own lead;
+it is not inherited from the replaced one. Register a replacement early and
+running containers receive it when the window opens; register it inside the
+window and they receive it at once. After several rotations they go straight to
+the newest.
+
+These are never deferred:
+
+- the held credential has no deadline, has reached it, or was removed;
+- a container of the application reported the held generation failing;
+- the registration sets `pushNow: true`. Use it for a leaked credential or one
+  the provider has already revoked;
+- a deployment of the application lists the credential in
+  `previousGenerationCredentialNames`.
+
+Copies that verify each other's signatures, cookies or tokens share a key, and
+deferring one copy would leave it unable to verify what a newer copy signs. A
+shared key registered with `expiresAtMs` or `sunsetAtMs` must therefore be listed
+in `previousGenerationCredentialNames`: Prodigy cannot tell that it is shared, and
+otherwise defers its replacement. List every shared key.
+
+Prodigy keeps the replaced generation of a credential that a deployment requires
+as `<name>@previous` in the credential set, until its deadline, for containers in
+which the new one fails. It is delivered under that name only to a deployment that
+lists it.
+
+To stop a leaked credential from being used, register it with `pushNow: true`.
+That is the one way, for shared keys too. It delivers this registration to every
+container at once and withdraws every older generation for good: none is kept as
+`<name>@previous`, delivered or fallen back to. Whatever an old shared key signed
+stops verifying at once. If a new key is already registered, register the same
+material again with `pushNow`. Removing `<name>@previous` only ends verification
+with it and the fallback to it; a container still waiting for its refresh window
+keeps it.
+
+Generations only rise. Leave `generation` out and Prodigy numbers the replacement
+above the registered one and above every one a container holds. An explicit one
+must be above both, at most 999999999999999999, unless the registered material is
+registered again under its own generation.
+
+A registration or removal succeeds once a majority of Brains holds it durably. If
+that is not confirmed within 30 seconds, the answer is `outcome unknown; submit it
+again`: running containers may already have received it, but another master may not
+know it. A container that holds a generation the master does not know keeps it,
+unless it reports that generation failing, and takes the next registration. A new
+container starts with what the master has registered, so do submit it again. Leave
+`generation` out then, even if the first attempt set one: a new master may refuse
+a generation that a container already holds. Set `pushNow` again when replacing a
+leaked credential, because the withdrawal may be what was lost.
+
+With the `tls` internal transport, the default, the Brain with the lowest UUID
+becomes master, and it may lack a confirmed registration. It therefore first takes
+the newest credential sets of a majority of Brains, itself included. Until then it
+refuses registrations and deployments that require credentials, sends none to
+running containers, and postpones recovery launches. It waits at most 15 seconds,
+then logs an error and continues with what it holds. A confirmed registration can
+be lost in two cases:
+
+- the Brains holding it are unreachable for those 15 seconds or are not upgraded
+  yet;
+- a master that was cut off from the others accepted several registrations, each
+  answered `outcome unknown`, and the master changes once more before it rejoins.
+  Its set then has the highest generation and replaces the confirmed one.
+
+After either, compare the registered generation and expiry of each credential with
+what you last registered, and register it again if they differ. With `aegis` a
+Brain that lacks a confirmed registration is not elected.
+
+A delivery that a container does not acknowledge is repeated five times, after 5,
+10, 20, 40 and 80 minutes, and then counts as received; the Brain logs the
+container and the credential at the last one. If that container then reports the
+older generation failing, the newer one is sent once more.
+
+### Notices for the administrator
+
+`mothership credentialExpiryNotifications <cluster>` lists them. They are durable,
+and acknowledgement and resolution are tracked separately from delivery.
+
+- `warning`: a required credential is within seven days of its deadline, or
+  within `refreshBeforeExpiryMs` plus two days if that is longer. Register a
+  replacement.
+- `expired`: it has reached the deadline.
+- `failing`: containers report a credential failing and Prodigy has nothing else
+  to deliver. The detail gives the kind, the generations tried, how many of the
+  containers that received it report it, and one reason.
+
+Registering a replacement resolves the notice. A `failing` one also resolves when
+the credential was delivered again and no container has reported it for 15 minutes.
+
+Upgrade Mothership before the Brains. A Mothership that predates `failing` rejects
+such a notice; a current master Brain withholds it, but an older Brain that takes
+over during the upgrade does not. Use `pushNow` only after every Brain is
+upgraded, or submit it again afterwards: an older Brain ignores the withdrawal.
+Until then any registration or removal can also succeed without a majority holding
+it, because an older Brain acknowledges sets that it did not take. Submit what you
+registered during the upgrade again.
+
+### Reporting a failing credential
+
+A container reports any credential Prodigy delivered to it that its provider or
+peer refuses: API credentials, TLS identities and TLS resumption snapshots. In
+C++ that is `NeuronHub::reportCredentialFailing`; every SDK has the same call.
+Report a refusal of the credential itself, such as an HTTP 401 or an expired
+certificate, never a timeout or an outage.
+
+- When a newer generation is registered, Prodigy sends it at once to every
+  container of the application still on the failing one.
+- When the newest fails, that container goes back to the replaced generation if
+  it is still usable and has not failed there too. With nothing left to try, or
+  once that generation expires or is removed, it gets the registered one again.
+  Copies that share a key never go back, because they would diverge.
+- TLS that Prodigy issues is renewed once per credential in 72 hours. The
+  administrator is told if the renewal fails or its result fails too.
+- Deploying an application whose registered credential every container reports
+  failing succeeds with a warning.
+
+A container that reports a generation older than the registered one still uses it,
+whatever Prodigy had recorded: it is sent the registered one again, as long as it
+is not already on its way. If it never acknowledges that, a `failing` notice says
+which generation it still uses.
+
+Containers are untrusted: a report counts only for a generation the container was
+delivered or one below the registered one, once each. Prodigy keeps the last four generations reported of each
+credential, so an old report never makes room for a loop. One container's reports
+cause at most four pushes a minute; further changes follow within two minutes.
+A container may have 256 reports outstanding; further ones are refused and logged.
+Reasons are cut to 128 printable bytes, and one that quotes 12 or more consecutive
+bytes of a delivered secret, TLS keys included, is withheld. A secret of 6 to 11
+bytes is matched whole. A shorter one is not looked for, because it would match
+ordinary words and status codes: do not register secrets that short.
 
 ## Bundle update signatures
 

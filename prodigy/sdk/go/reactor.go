@@ -273,6 +273,11 @@ func (handle *NeuronHandle) SignalRuntimeReady() error {
 	return nil
 }
 
+// ReportCredentialFailing is NeuronHub.ReportCredentialFailing.
+func (handle *NeuronHandle) ReportCredentialFailing(kind CredentialKind, name string, generation uint64, reason string) error {
+	return handle.hub.ReportCredentialFailing(kind, name, generation, reason)
+}
+
 func (sink ReactorSink[T]) Emit(event T) {
 	eventCopy := event
 	sink.queue.push(ReactorResult[T]{

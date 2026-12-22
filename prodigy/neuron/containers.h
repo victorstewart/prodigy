@@ -1628,6 +1628,10 @@ public:
   int64_t recoveryRelayedAtMs = 0;
   bool recoveryRelayPending = false;
   TimeoutPacket *recoveryRelayTimer = nullptr;
+  // Credentials the started process reported failing, oldest first, relayed
+  // to every master.
+  Vector<ProdigyCredentialFailure> credentialFailures;
+  bool credentialFailureRefusalLogged = false;
   // One in-place relaunch per stalled recovery. Reset when the container
   // reports healthy; not persisted, so a Neuron restart permits at most one
   // more. recoveryStallRelaunchKillPending marks the kill this Neuron sent
@@ -2719,6 +2723,7 @@ public:
     recoveryProgressReported = false;
     recoveryLastAdvanceMs = 0;
     recoveryRelayPending = false;
+    credentialFailures.clear();
     armHealthDeadlineIn(plan.config.msTilHealthy);
   }
 
