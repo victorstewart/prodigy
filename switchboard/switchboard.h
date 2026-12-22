@@ -3994,7 +3994,8 @@ public:
   // The retained link, rather than a detach/create sequence, is the single
   // atomic ownership boundary for an additional-ingress TCX replacement.
   bool replaceAdditionalIngressTCX(EthDevice& ingress, int targetProgramFD,
-                                   uint32_t desiredProgramID, String *failureReport)
+                                   uint32_t desiredProgramID, String *failureReport,
+                                   bool inheritedLink = false)
   {
     if (targetProgramFD < 0 || desiredProgramID == 0)
     {
@@ -4025,7 +4026,9 @@ public:
 
     const int priorProgramFD = bpf_prog_get_fd_by_id(priorProgramID);
     if (priorProgramFD < 0) return false;
-    if (!programMapIDsEqual(priorProgramFD, targetProgramFD))
+    // A live hook keeps its map authorities. A link a dead process left behind
+    // moves to this process's host ingress, whose maps are the ones maintained.
+    if (!inheritedLink && !programMapIDsEqual(priorProgramFD, targetProgramFD))
     {
       ::close(priorProgramFD);
       if (failureReport) failureReport->assign("additional ingress TCX replacement map identities differ"_ctv);
@@ -4043,6 +4046,28 @@ public:
     }
     additionalIngressTCXProgramID = desiredProgramID;
     return true;
+  }
+
+  // The program on a pinned additional ingress link, when the link is this
+  // interface's and the program is a Prodigy host ingress. The pin outlives a
+  // process killed before it retained, or after it released, the primary TCX
+  // pair. The next process then loads a new host ingress, so the link holds a
+  // program that is ours but not the current one. 0 for anything else.
+  static uint32_t pinnedAdditionalIngressProgram(int linkFD, uint32_t ifindex)
+  {
+    bpf_link_info link = {};
+    __u32 bytes = sizeof(link);
+    if (bpf_link_get_info_by_fd(linkFD, &link, &bytes) != 0 ||
+        !tcxLinkMatches(linkFD, ifindex, BPF_TCX_INGRESS, link.prog_id)) return 0;
+    const PrimaryBalancerProgramFD program{bpf_prog_get_fd_by_id(link.prog_id)};
+    bpf_prog_info info = {};
+    bytes = sizeof(info);
+    Vector<RetainedAdditionalIngressMapShape> shapes = {};
+    if (program.fd < 0 || bpf_prog_get_info_by_fd(program.fd, &info, &bytes) != 0 || info.id != link.prog_id ||
+        info.type != BPF_PROG_TYPE_SCHED_CLS ||
+        strncmp(reinterpret_cast<const char *>(info.name), "host_ingress", BPF_OBJ_NAME_LEN) != 0 ||
+        !readRetainedAdditionalIngressMapShapes(link.prog_id, shapes)) return 0;
+    return link.prog_id;
   }
 
   // The tunnel endpoint is an Ethernet veth peer, so the existing XDP and TCX
@@ -4065,14 +4090,15 @@ public:
       if (pinned >= 0)
       {
         const uint32_t desired = kernelProgramID(ingressProgram);
-        if (!desired || !tcxLinkMatches(pinned, ingress.ifidx, BPF_TCX_INGRESS, desired))
+        const uint32_t attached = pinnedAdditionalIngressProgram(pinned, ingress.ifidx);
+        if (!desired || !attached)
         {
           ::close(pinned);
           if (failureReport) failureReport->assign("additional ingress retained link identity mismatch"_ctv);
           return false;
         }
         additionalIngressTCXLink = pinned;
-        additionalIngressTCXProgramID = desired;
+        additionalIngressTCXProgramID = attached;
         adopted = true;
       }
       else if (errno != ENOENT)
@@ -4082,7 +4108,7 @@ public:
       }
     }
     const bool created = additionalIngressTCXLink < 0;
-    if (!configureAdditionalIngressHooks(ingress, bpf_router->prog_fd, ingressProgram->prog_fd, failureReport))
+    if (!configureAdditionalIngressHooks(ingress, bpf_router->prog_fd, ingressProgram->prog_fd, failureReport, adopted))
     {
       if (adopted)
       {
@@ -4102,7 +4128,8 @@ public:
     return true;
   }
 
-  bool configureAdditionalIngressHooks(EthDevice& ingress, int xdpFD, int tcxFD, String *failureReport)
+  bool configureAdditionalIngressHooks(EthDevice& ingress, int xdpFD, int tcxFD, String *failureReport,
+                                       bool inheritedTCXLink = false)
   {
     const uint32_t desiredXDPProgramID = kernelProgramID(xdpFD);
     const uint32_t desiredTCXProgramID = kernelProgramID(tcxFD);
@@ -4127,7 +4154,7 @@ public:
     // touching its cached owner, then make the one-link atomic replacement.
     if (currentXDPProgramID == desiredXDPProgramID)
     {
-      if (!replaceAdditionalIngressTCX(ingress, tcxFD, desiredTCXProgramID, failureReport)) return false;
+      if (!replaceAdditionalIngressTCX(ingress, tcxFD, desiredTCXProgramID, failureReport, inheritedTCXLink)) return false;
       additionalIngressEth = &ingress;
       additionalIngressXDPAttached = true;
       additionalIngressIfidx = ingress.ifidx;
@@ -4179,7 +4206,7 @@ public:
     __u32 observedXDPProgramID = 0;
     const bool xdpUpdated = bpf_xdp_query_id(ingress.ifidx, XDP_FLAGS_SKB_MODE, &observedXDPProgramID) == 0 &&
                             observedXDPProgramID == desiredXDPProgramID;
-    const bool tcxUpdated = xdpUpdated && replaceAdditionalIngressTCX(ingress, tcxFD, desiredTCXProgramID, failureReport);
+    const bool tcxUpdated = xdpUpdated && replaceAdditionalIngressTCX(ingress, tcxFD, desiredTCXProgramID, failureReport, inheritedTCXLink);
     if (!tcxUpdated)
     {
       bool xdpRestored = !changedXDP;
