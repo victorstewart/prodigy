@@ -561,6 +561,14 @@ public:
 
 };
 
+class SwitchboardRingTestAccess {
+public:
+  static void setBoundaryRouter(Switchboard& board, BPFProgram *program)
+  {
+    board.bpf_router = program;
+  }
+};
+
 class OverlayTestNeuron final : public Neuron {
 public:
 
@@ -611,6 +619,55 @@ public:
   {
     installedIngressOverlayPeers4 = {};
     installedIngressOverlayPeers6 = {};
+  }
+
+  // Serve wormholes through loaded but unattached host programs.
+  void serveWormholesForTest(uint32_t ifindex, BPFProgram& balancer, BPFProgram& hostIngress, BPFProgram& hostEgress,
+                             const Vector<IPPrefix>& prefixes)
+  {
+    eth.ifidx = ifindex;
+    eth.mtu = 9000;
+    tcx_ingress_program = &hostIngress;
+    tcx_egress_program = &hostEgress;
+    SwitchboardRingTestAccess::setBoundaryRouter(*ensureSwitchboard(), &balancer);
+    ensureSwitchboard()->setHostedIngressPrefixes(prefixes);
+  }
+
+  void openWormholesForTest(uint32_t containerID, const Vector<Wormhole>& wormholes)
+  {
+    SwitchboardWormholeOperation operation = {};
+    SwitchboardWormholeDesiredState desired = {};
+    desired.wormholes = wormholes;
+    operation.containerID = containerID;
+    (void)prodigyEncodeWormholeDesiredState(desired, operation.desired);
+    (void)prodigyComputeWormholeDesiredStateRevision(containerID, operation.desired, operation.revision);
+    String serialized = {}, frame = {};
+    BitseryEngine::serialize(serialized, operation);
+    Message::construct(frame, NeuronTopic::openSwitchboardWormholes, serialized);
+    neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  }
+
+  void closeWormholesForTest(uint32_t containerID)
+  {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::closeSwitchboardWormholesToContainer, containerID);
+    neuronHandler(reinterpret_cast<Message *>(frame.data()));
+  }
+
+  bool quiesceWormholesForTest(void)
+  {
+    return switchboard->quiesceRingPreparationForExec();
+  }
+
+  void stopServingWormholesForTest(void)
+  {
+    // The programs belong to the test and were never attached.
+    SwitchboardRingTestAccess::setBoundaryRouter(*switchboard, nullptr);
+    tcx_ingress_program = nullptr;
+    tcx_egress_program = nullptr;
+    switchboard->setHostIngressRouter(nullptr);
+    switchboard->setHostEgressRouter(nullptr);
+    switchboard.reset();
   }
 
   void dropSwitchboardForTest(void)
@@ -2635,6 +2692,225 @@ static void testPairingForwardingTables(TestSuite& suite)
   egress.close();
 }
 
+// A declaredOnly container may dial, from its whitehole, a public address this
+// cluster serves on a machine it is not paired with. Its egress encapsulates
+// that packet to the serving machine, so it needs that machine's route.
+static void testDeclaredWhiteholeReachesOwnWormholeMachine(TestSuite& suite)
+{
+  ScopedRuntimeSyncRing ring;
+  OverlayTestNeuron neuron;
+  auto *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  neuron.lcsubnet6.dpfx = 1;
+  neuron.lcsubnet6.mpfx[2] = 1;
+
+  // Not an interface: every program here is loaded and none is attached.
+  const uint32_t ifindex = 0x60000000u | uint32_t(::getpid());
+  String directory(PRODIGY_TEST_BINARY_DIR);
+  const auto load = [&](BPFProgram& program, const char *object, StringType auto&& name, bool shared) {
+    String path = directory;
+    path.append('/');
+    path.append(object);
+    bool reused = true;
+    return program.load(path, name, [&](struct bpf_object *opened, Vector<int>& innerMapFDs) {
+      if (shared) reused = switchboardReusePinnedHostAffinity(opened, ifindex, innerMapFDs);
+    }) && reused;
+  };
+  BPFProgram egress = {}, plainEgress = {}, balancer = {}, hostIngress = {}, hostEgress = {};
+  String affinityPin = {};
+  switchboardHostAffinityPinPath(affinityPin, ifindex);
+  const bool loaded = load(egress, "container.egress.router.declared.ebpf.o", "ct_egress"_ctv, false) &&
+      load(plainEgress, "container.egress.router.declared.ebpf.o", "ct_egress"_ctv, false) &&
+      load(hostIngress, "host.ingress.router.ebpf.o", "host_ingress"_ctv, false) &&
+      switchboardPinHostAffinity(&hostIngress, ifindex) &&
+      load(hostEgress, "host.egress.router.ebpf.o", "host_egress"_ctv, true) &&
+      load(balancer, "balancer.ebpf.o", "bal_ingress"_ctv, true);
+  if (!suite.require(loaded, "whitehole_wormhole_route_loads_programs"))
+  {
+    (void)::unlink(affinityPin.c_str());
+    thisNeuron = previousNeuron;
+    return;
+  }
+
+  Container client = {}, plain = {};
+  client.plan.uuid = 51;
+  client.plan.fragment = 2;
+  client.plan.networkAccess = ContainerNetworkAccess::declaredOnly;
+  client.peer_program = &egress;
+  plain.plan = client.plan;
+  plain.plan.uuid = 52;
+  plain.plan.fragment = 3;
+  plain.peer_program = &plainEgress;
+  Whitehole whitehole = {};
+  whitehole.hasAddress = true;
+  whitehole.address = IPAddress("2602:fac0:0:12ab:34cd::b", true);
+  whitehole.sourcePort = 49152;
+  whitehole.bindingNonce = 1;
+  client.plan.whiteholes.push_back(whitehole);
+  neuron.registerContainerForTest(&client);
+  neuron.registerContainerForTest(&plain);
+
+  // Machines 11 and 12 can serve the wormhole; 13 never does.
+  SwitchboardOverlayRoutingConfig config = {};
+  config.containerNetworkViaOverlay = true;
+  const char *underlay[] = {"fd00:1::b", "fd00:1::c", "fd00:1::d"};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    SwitchboardOverlayMachineRoute route = {};
+    route.machineFragment = switchboardMakeOverlayMachineIdentity(1, 11 + index);
+    route.sourceAddress = IPAddress("fd00:1::1", true);
+    route.nextHop = IPAddress(underlay[index], true);
+    route.useGatewayMAC = true;
+    config.machineRoutes.push_back(route);
+  }
+  neuron.seedOverlayRoutingConfigForTest(config);
+
+  const auto routed = [](BPFProgram& program, uint32_t machine) {
+    switchboard_overlay_machine_route route = {};
+    return lookupProgramMapElement(program, "ovl_mach_full"_ctv,
+        switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayMachineIdentity(1, machine)), route);
+  };
+  const auto routes = [&](bool first, bool second) {
+    return routed(egress, 11) == first && routed(egress, 12) == second && !routed(egress, 13) &&
+           !routed(plainEgress, 11) && !routed(plainEgress, 12) && !routed(plainEgress, 13);
+  };
+
+  Vector<IPPrefix> prefixes = {};
+  prefixes.push_back(makePrefix("2602:fac0:0:12ab:34cd::3/128"));
+  neuron.serveWormholesForTest(ifindex, balancer, hostIngress, hostEgress, prefixes);
+  Wormhole wormhole = {};
+  wormhole.externalAddress = IPAddress("2602:fac0:0:12ab:34cd::3", true);
+  wormhole.externalPort = 443;
+  wormhole.containerPort = 8443;
+  wormhole.layer4 = IPPROTO_TCP;
+  Vector<Wormhole> wormholes = {};
+  wormholes.push_back(wormhole);
+  // Container fragments 1 and 2 on machine 11, and 1 on machine 12.
+  constexpr uint32_t onFirst = 0x0100000bu, alsoOnFirst = 0x0200000bu, onSecond = 0x0100000cu;
+
+  suite.expect(client.syncPeerOverlayRoutingProgram() && plain.syncPeerOverlayRoutingProgram() && routes(false, false),
+               "whitehole_wormhole_route_absent_without_a_wormhole");
+  neuron.openWormholesForTest(onFirst, wormholes);
+  suite.expect(routes(true, false), "whitehole_wormhole_route_follows_open_on_an_unpaired_machine");
+
+  // Send through the container's own egress program.
+  container_network_policy policy = {};
+  policy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
+  policy.interContainerMTU = 9000;
+  policy.containerFragment = 2;
+  switchboard_overlay_config overlay = {};
+  overlay.container_network_enabled = 1;
+  mac localMAC = {}, gatewayMAC = {};
+  localMAC.mac[5] = 0x0a;
+  gatewayMAC.mac[5] = 0x01;
+  egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+  egress.setArrayElement("lc_subnet"_ctv, 0, neuron.lcsubnet6);
+  egress.setArrayElement("ovl_config"_ctv, 0, overlay);
+  egress.setArrayElement("mac_map"_ctv, 0, localMAC);
+  egress.setArrayElement("gw_mac_map"_ctv, 0, gatewayMAC);
+  portal_definition portal = {};
+  parseIPv6Bytes("2602:fac0:0:12ab:34cd::3", reinterpret_cast<uint8_t *>(portal.addr6));
+  portal.port = htons(443);
+  portal.proto = IPPROTO_TCP;
+  portal_meta meta = {};
+  meta.slot = 61;
+  container_id serving = {};
+  serving.hasID = true;
+  constexpr uint8_t servingID[] = {1, 0, 0, 11, 1};
+  std::memcpy(serving.value, servingID, sizeof(servingID));
+  switchboard_wormhole_target_key target = {};
+  target.slot = meta.slot;
+  std::memcpy(target.container, servingID, sizeof(servingID));
+  const __be16 targetPort = htons(8443);
+  const int ringFD = bpf_map_create(BPF_MAP_TYPE_ARRAY, nullptr, sizeof(__u32), sizeof(container_id), RING_SIZE, nullptr);
+  bool selected = ringFD >= 0;
+  for (uint32_t index = 0; selected && index < RING_SIZE; ++index)
+    selected = bpf_map_update_elem(ringFD, &index, &serving, BPF_ANY) == 0;
+  egress.openMap("cid_rings"_ctv, [&](int fd) {
+    selected = selected && fd >= 0 && bpf_map_update_elem(fd, &meta.slot, &ringFD, BPF_ANY) == 0;
+  });
+  if (ringFD >= 0) ::close(ringFD);
+  suite.expect(selected && updateProgramMapElement(egress, "ext_portals"_ctv, portal, meta) &&
+                   updateProgramMapElement(egress, "wh_targets"_ctv, target, targetPort) &&
+                   bindFixtureWhiteholeSource(egress, "2602:fac0:0:12ab:34cd::b", true, IPPROTO_TCP, whitehole.sourcePort),
+               "whitehole_wormhole_route_packet_fixture_selects_the_serving_container");
+
+  Vector<uint8_t> output = {};
+  uint32_t outputSize = 0;
+  const auto send = [&](const char *source, uint16_t sourcePort, const char *destination, uint16_t port) -> uint32_t {
+    Vector<uint8_t> payload = {};
+    payload.resize(32);
+    Vector<uint8_t> frame = makeIPv6L4FrameWithPayload(source, destination, IPPROTO_TCP, sourcePort, port, payload, true);
+    output.resize(frame.size() + 128u);
+    LIBBPF_OPTS(bpf_test_run_opts, opts,
+                .data_in = frame.data(),
+                .data_out = output.data(),
+                .data_size_in = static_cast<__u32>(frame.size()),
+                .data_size_out = static_cast<__u32>(output.size()),
+                .repeat = 1, );
+    if (bpf_prog_test_run_opts(egress.prog_fd, &opts) != 0) return UINT32_MAX;
+    outputSize = opts.data_size_out;
+    return opts.retval;
+  };
+  const char *publicSource = "2602:fac0:0:12ab:34cd::b", *publicTarget = "2602:fac0:0:12ab:34cd::3";
+  const char *ownAddress = "fdf8:d94c:7c33:e26e:ca4b:f501:0:102", *privateTarget = "fdf8:d94c:7c33:e26e:ca4b:f501:0:b01";
+  uint8_t serverUnderlay[16] = {};
+  parseIPv6Bytes(underlay[0], serverUnderlay);
+  const uint32_t verdict = send(publicSource, whitehole.sourcePort, publicTarget, 443);
+  const auto *outer = reinterpret_cast<const struct ipv6hdr *>(output.data() + sizeof(struct ethhdr));
+  suite.expect(verdict == NETKIT_PASS && outputSize > sizeof(struct ethhdr) + 2 * sizeof(struct ipv6hdr) &&
+                   std::memcmp(outer->daddr.s6_addr, serverUnderlay, sizeof(serverUnderlay)) == 0,
+               "whitehole_wormhole_route_carries_the_packet_to_the_serving_machine");
+
+  // The route is not permission: the machine's private addresses stay closed.
+  suite.expect(send(ownAddress, 50000, privateTarget, 8443) == NETKIT_DROP &&
+                   send(publicSource, whitehole.sourcePort, privateTarget, 8443) == NETKIT_DROP,
+               "whitehole_wormhole_route_keeps_unpaired_private_addresses_closed");
+  policy.mode = CONTAINER_NETWORK_UNRESTRICTED;
+  egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+  suite.expect(send(ownAddress, 50000, privateTarget, 8443) == NETKIT_PASS,
+               "whitehole_wormhole_route_private_drop_is_the_declared_policy");
+  policy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
+  egress.setArrayElement("ct_net_policy"_ctv, 0, policy);
+
+  neuron.openWormholesForTest(alsoOnFirst, wormholes);
+  neuron.openWormholesForTest(onSecond, wormholes);
+  suite.expect(routes(true, true), "whitehole_wormhole_route_covers_every_serving_machine");
+  neuron.closeWormholesForTest(onFirst);
+  suite.expect(routes(true, true), "whitehole_wormhole_route_stays_while_the_machine_serves_another");
+  neuron.closeWormholesForTest(alsoOnFirst);
+  suite.expect(routes(false, true), "whitehole_wormhole_route_follows_the_wormhole_to_its_new_machine");
+
+  // A pairing on the same machine is a separate consumer of the one route.
+  uint128_t paired = 0;
+  parseIPv6Bytes("fdf8:d94c:7c33:e26e:ca4b:f501:0:c01", reinterpret_cast<uint8_t *>(&paired));
+  const SubscriptionPairing pairing(1, paired, 0x7182, 43000);
+  client.plan.applySubscriptionPairing(pairing, true);
+  neuron.closeWormholesForTest(onSecond);
+  suite.expect(routes(false, true), "whitehole_wormhole_route_close_keeps_the_paired_machine");
+  client.plan.applySubscriptionPairing(pairing, false);
+  suite.expect(client.syncPeerOverlayRoutingProgram() && routes(false, false),
+               "whitehole_wormhole_route_retires_after_the_last_consumer");
+
+  suite.expect(ring.runUntil([&] { return neuron.quiesceWormholesForTest(); }),
+               "whitehole_wormhole_route_drains_before_teardown");
+  neuron.stopServingWormholesForTest();
+
+  // The next process finds the target row still serving in the program and
+  // knows no wormhole yet. The route stays until the master accounts for it.
+  suite.expect(client.syncPeerOverlayRoutingProgram() && routes(true, false),
+               "whitehole_wormhole_route_survives_a_restart_while_the_adopted_row_serves");
+  neuron.closeWormholesForTest(onFirst);
+  suite.expect(routes(false, false), "whitehole_wormhole_route_retires_once_the_adopted_wormhole_closes");
+  neuron.dropSwitchboardForTest();
+  neuron.unregisterContainerForTest(51);
+  neuron.unregisterContainerForTest(52);
+  client.peer_program = plain.peer_program = nullptr;
+  thisNeuron = previousNeuron;
+  (void)::unlink(affinityPin.c_str());
+  for (BPFProgram *program : {&egress, &plainEgress, &balancer, &hostIngress, &hostEgress}) program->close();
+}
+
 static void testDeclaredNetworkSharedPairingReferences(TestSuite& suite)
 {
   constexpr uint64_t firstService = 0x7182;
@@ -3076,6 +3352,13 @@ static int runOverlaySyncUnit(void)
     testAdoptedHostIngressOverlaySync(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
+      only != nullptr && std::strcmp(only, "whitehole-wormhole-route") == 0)
+  {
+    testDeclaredWhiteholeReachesOwnWormholeMachine(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  testDeclaredWhiteholeReachesOwnWormholeMachine(suite);
   testPairingForwardingTables(suite);
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "pairing-forwarding-tables") == 0) {
     testContainerPeerEgressRouterPassesRemoteOverlayThroughHost(suite);
@@ -3134,7 +3417,8 @@ int main(void)
         "container-router-bpf-path",
         "declared-network-shared-pairing-plan",
         "pairing-forwarding-tables",
-        "private-session-flow"}) == false) return 2;
+        "private-session-flow",
+        "whitehole-wormhole-route"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   constexpr const char *hostRootAttachLog = "/switchboard.attach.log";
   struct stat before = {};

@@ -1443,6 +1443,26 @@ protected:
     return overlayRoutingConfigReceived ? &overlayRoutingConfig : nullptr;
   }
 
+  void collectWormholeMachines(BPFProgram *program, Vector<uint32_t>& machines) override
+  {
+    if (switchboard) switchboard->collectWormholeMachines(program, machines);
+    else Switchboard::collectAdoptedWormholeMachines(program, machines);
+  }
+
+  // Keeps the machine routes of declaredOnly containers with whiteholes equal
+  // to the machines serving wormholes, after that set changed.
+  void syncWhiteholeContainerWormholeRoutes(void)
+  {
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->plan.useHostNetworkNamespace || container->peer_program == nullptr ||
+          container->plan.networkAccess != ContainerNetworkAccess::declaredOnly || container->plan.whiteholes.empty())
+        continue;
+      (void)container->syncPeerOverlayRoutingProgram();
+    }
+  }
+
   bool syncContainerOverlayRoutingPrograms(void)
   {
     bool converged = true;
@@ -4825,6 +4845,7 @@ protected:
       return false;
     }
     syncSwitchboardBalancerOverlayRoutingProgram();
+    syncWhiteholeContainerWormholeRoutes();
 
     // Include the live peer and primary programs in the same reconciliation
     // barrier as the broader Switchboard state. The refresh receipt is held
@@ -8651,6 +8672,7 @@ public:
     Switchboard *routing = ensureSwitchboard();
     routing->setLocalContainerSubnet(lcsubnet6);
     routing->resetState(retainLocalWormholes);
+    syncWhiteholeContainerWormholeRoutes();
   }
 
   void applyBoundWorkerSwitchboardReset(ProdigyBoundWorkerSwitchboardReset proof)
@@ -12362,7 +12384,10 @@ public:
                 : openWorkerWormholes(*ensureSwitchboard(), operation.containerID, desired,
                     findTrackedContainerByLocalID(operation.containerID));
             if (!desired.retiring())
+            {
               syncSwitchboardBalancerOverlayRoutingProgram();
+              syncWhiteholeContainerWormholeRoutes();
+            }
 
             // The open topic must converge the live local peer runtime immediately
             // for the owning container, otherwise first in-cluster packets can race
@@ -12480,6 +12505,7 @@ public:
 
           ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
           ensureSwitchboard()->closeWormholesToContainer(containerID);
+          syncWhiteholeContainerWormholeRoutes();
           // Brain sends terminal close after consuming the exact exit proof.
           // Ordered control delivery allows Neuron to retire its replay copy.
           for (auto it = drainedReplacementReceipts.begin(); it != drainedReplacementReceipts.end();)

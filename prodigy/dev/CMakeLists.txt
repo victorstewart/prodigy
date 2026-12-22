@@ -1498,8 +1498,11 @@ add_custom_command(OUTPUT container.egress.router.declared.ebpf.o
 add_custom_target(container_egress_declared_router ALL DEPENDS container.egress.router.declared.ebpf.o)
 
 add_dependencies(prodigy_container_overlay_sync_unit
+   balancer_router
+   container_egress_declared_router
    container_egress_router
    container_ingress_router
+   host_egress_router
    host_ingress_router)
 
 # The overlay route unit exercises the userspace route-key contract; compile

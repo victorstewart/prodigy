@@ -2013,6 +2013,12 @@ public:
       Vector<uint32_t> keys = {};
       prodigyCollectDeclaredOverlayKeys(plan, keys);
       if (activatingPeer) prodigyAppendPairingOverlayKeys(activatingPeer, keys);
+      // A whitehole may dial any public address, including one this cluster
+      // serves. Container egress then encapsulates the packet to the serving
+      // machine, which no declared pairing need name. The route grants no
+      // access: egress policy still admits only a bound whitehole tuple to a
+      // public address and a declared pairing to a container address.
+      if (plan.whiteholes.empty() == false) thisNeuron->collectWormholeMachines(peer_program, keys);
       std::sort(keys.begin(), keys.end());
       scoped.containerNetworkViaOverlay = overlayConfig->containerNetworkViaOverlay;
       scoped.overlaySubnets = overlayConfig->overlaySubnets;

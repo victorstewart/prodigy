@@ -1954,14 +1954,19 @@ private:
     releaseInheritedRuntimeIfAccounted();
   }
 
+  // Inverse of buildContainerIDStruct: container[0] is the datacenter.
+  static uint32_t wormholeTargetContainerID(const switchboard_wormhole_target_key& target)
+  {
+    return (uint32_t(target.container[4]) << 24) | (uint32_t(target.container[1]) << 16) |
+           (uint32_t(target.container[2]) << 8) | uint32_t(target.container[3]);
+  }
+
   void noteInheritedRuntimeTarget(const std::string& key)
   {
     if (key.size() != sizeof(switchboard_wormhole_target_key)) return;
     switchboard_wormhole_target_key target = {};
     std::memcpy(&target, key.data(), sizeof(target));
-    // Inverse of buildContainerIDStruct: container[0] is the datacenter.
-    const uint32_t containerID = (uint32_t(target.container[4]) << 24) | (uint32_t(target.container[1]) << 16) |
-                                 (uint32_t(target.container[2]) << 8) | uint32_t(target.container[3]);
+    const uint32_t containerID = wormholeTargetContainerID(target);
     if (containerID != 0) inheritedRuntimeContainers.insert(containerID);
   }
 
@@ -4744,6 +4749,36 @@ public:
     rebuildAnnouncingPrefixes();
     syncOwnedRoutablePrefixMaps();
     maybeDetachBoundaryRouter();
+  }
+
+  // The machines whose containers serve this cluster's wormholes. A target row
+  // adopted from the previous process stays in service until its container is
+  // reopened or closed, so its machine still counts until then.
+  void collectWormholeMachines(BPFProgram *program, Vector<uint32_t>& machines)
+  {
+    for (auto& [containerID, wormholes] : wormholesByContainer)
+      if (wormholes.size() != 0)
+        machines.push_back(switchboardMakeOverlayMachineIdentity(subnet.dpfx, containerID & 0x00FFFFFFu));
+    if (inheritedRuntimeAdopting) collectAdoptedWormholeMachines(program, machines, &accountedRuntimeContainers);
+  }
+
+  static void collectAdoptedWormholeMachines(BPFProgram *program, Vector<uint32_t>& machines,
+                                             const bytell_hash_set<uint32_t> *accounted = nullptr)
+  {
+    if (program == nullptr) return;
+    program->openMap("wh_targets"_ctv, [&](int fd) {
+      bpf_map_info info = {};
+      __u32 length = sizeof(info);
+      if (fd < 0 || bpf_map_get_info_by_fd(fd, &info, &length) != 0) return;
+      switchboard_wormhole_target_key key = {}, next = {};
+      for (uint32_t rows = 0; rows < info.max_entries && bpf_map_get_next_key(fd, rows ? &key : nullptr, &next) == 0; ++rows)
+      {
+        key = next;
+        const uint32_t containerID = wormholeTargetContainerID(key);
+        if (accounted == nullptr || !accounted->contains(containerID))
+          machines.push_back(switchboardMakeOverlayMachineIdentity(key.container[0], containerID & 0x00FFFFFFu));
+      }
+    });
   }
 
   void closeWormholesToContainer(uint32_t containerID)

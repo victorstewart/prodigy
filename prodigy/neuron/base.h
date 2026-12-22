@@ -460,6 +460,13 @@ public:
     (void)container;
   }
 
+  // The machines that serve this cluster's wormholes, as machine identities.
+  virtual void collectWormholeMachines(BPFProgram *program, Vector<uint32_t>& machines)
+  {
+    (void)program;
+    (void)machines;
+  }
+
   virtual void retryPendingPairingsAfterDeviceRegistration() {}
 
   virtual void deferStartupPairing(uint128_t, bool, const String&) {}
