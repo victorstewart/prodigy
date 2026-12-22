@@ -362,9 +362,11 @@ public:
   using Neuron::stateUploadProcessUsesRoot;
 
   bool fixtureCgroupRoot = false;
+  String fixtureCgroupDirectory = {};
 
   String containerCgroupInventoryRoot() const override
   {
+    if (!fixtureCgroupDirectory.empty()) return fixtureCgroupDirectory;
     // The fresh, empty fixture has no UUID.slice. No host cgroup lookup.
     if (fixtureCgroupRoot) return String(ContainerStoreTestRoot::path().c_str());
     return Neuron::containerCgroupInventoryRoot();
@@ -430,6 +432,56 @@ public:
            ContainerManager::heldInPlaceRecoveries.contains(held) &&
            !restoreSubmissions && !publishedContainers && !restoredWaitidCalls && !killAcknowledgements &&
            containers.empty() && !pendingStateUploadRestoreForTest(held) && !stateUploadRestoreOperationExistsForTest(held);
+  }
+
+  // A machine that lost every process cold-restarts its members on the
+  // artifact worker. Brain repeats the upload meanwhile; the answer must name
+  // the restarting member and the repeat must not touch it.
+  bool repeatedUploadLeavesRestartAlone(const ContainerPlan& plan, bool& named, bool& untouched)
+  {
+    named = untouched = false;
+    // The store root itself holds "store", which reads as an unowned cgroup.
+    const auto cgroups = std::filesystem::path(ContainerStoreTestRoot::path()) / "empty-cgroups";
+    std::filesystem::create_directory(cgroups);
+    prepareBrainReplyBuffer();
+    brain->wBuffer.clear();
+    assignFragmentForLazySwitchboardTest(9, 4, 5, 6);
+    NeuronContainerBootstrap bootstrap = {};
+    bootstrap.plan = plan;
+    String serialized, frame;
+    BitseryEngine::serialize(serialized, bootstrap);
+    const auto header = Message::appendHeader(frame, NeuronTopic::stateUpload);
+    Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&lcsubnet6), sizeof(lcsubnet6));
+    Message::appendValue(frame, serialized);
+    Message::finish(frame, header);
+    fixtureCgroupDirectory.assign(cgroups.c_str());
+    neuronHandler(reinterpret_cast<Message *>(frame.data()));
+    fixtureCgroupDirectory.clear();
+    std::filesystem::remove(cgroups);
+    uint32_t failures = 0, uploads = 0;
+    for (uint64_t offset = 0; offset + Message::headerBytes <= brain->wBuffer.size();)
+    {
+      Message *message = reinterpret_cast<Message *>(brain->wBuffer.data() + offset);
+      if (message->size < Message::headerBytes || message->size > brain->wBuffer.size() - offset) return false;
+      if (NeuronTopic(message->topic) == NeuronTopic::containerFailed) ++failures;
+      if (NeuronTopic(message->topic) == NeuronTopic::stateUpload)
+      {
+        ++uploads;
+        uint8_t *args = message->args + sizeof(lcsubnet6);
+        while (args < message->terminal())
+        {
+          String entry;
+          Message::extractToStringView(args, entry);
+          ContainerPlan reported = {};
+          named = named || (BitseryEngine::deserializeSafe(entry, reported) && reported.uuid == plan.uuid);
+        }
+      }
+      offset += message->size;
+    }
+    untouched = failures == 0 && !brain->commandsRejected && containerRestartInFlight(plan.uuid) &&
+                !isContainerLaunchRetired(plan.uuid);
+    brain->wBuffer.clear();
+    return uploads == 1;
   }
 
   bool rejectRestoreForTest()
@@ -2251,6 +2303,14 @@ static void testFramesDeferredBehindRestart(TestSuite& suite)
   neuron.replaceBrainWithoutClosing();
   neuron.replayFramesBehindRestart(restarting);
   suite.expect(neuron.killAcknowledgements == 3, "restart_drops_frames_deferred_from_a_replaced_brain_stream");
+
+  neuron.deferFramesBehindRestart(restarting);
+  sendKillFrame(restarting);
+  neuron.replaceBrainWithoutClosing();
+  sendKillFrame(restarting);
+  neuron.replayFramesBehindRestart(restarting);
+  suite.expect(neuron.killAcknowledgements == 4, "restart_replays_only_the_frames_of_the_stream_that_replaced_brains");
+
   thisNeuron = previousNeuron;
 }
 
@@ -3230,6 +3290,17 @@ int main()
     }
     active.clear();
     ContainerManager::heldInPlaceRecoveries.clear();
+    {
+      TestNeuron control = {};
+      control.brain = new NeuronBrainControlStream();
+      control.deferFramesBehindRestart(plan.uuid, &plan);
+      bool named = false, untouched = false;
+      suite.expect(control.repeatedUploadLeavesRestartAlone(plan, named, untouched),
+                   "neuron_state_upload_during_cold_restart_is_answered");
+      suite.expect(named, "neuron_state_upload_names_a_member_in_cold_restart");
+      suite.expect(untouched, "neuron_state_upload_repeat_leaves_cold_restart_alone");
+      control.replayFramesBehindRestart(plan.uuid);
+    }
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testFailedContainerArtifactGCRunsOnWorker(suite);

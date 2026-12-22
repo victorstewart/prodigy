@@ -9933,6 +9933,17 @@ protected:
       BitseryEngine::serialize(serializedPlan, plan);
       Message::appendValue(brain->wBuffer, serializedPlan);
     }
+    // A cold restart rebuilds the member's cgroup, storage and artifact before
+    // it is published. Left out here, Brain would take it for lost, replay the
+    // upload and, after two empty answers, replace it.
+    for (const auto& [uuid, restart] : framesBehindRestart)
+    {
+      if (!restart.unpublished || containers.contains(uuid) || pendingContainerLaunchPlans.contains(uuid) ||
+          isContainerLaunchRetired(uuid)) continue;
+      String serializedPlan = {};
+      BitseryEngine::serialize(serializedPlan, *restart.unpublished);
+      Message::appendValue(brain->wBuffer, serializedPlan);
+    }
     Message::finish(brain->wBuffer, headerOffset);
     replayRecoveryStateToBrain();
     replayCredentialFailuresToBrain();
@@ -11212,6 +11223,14 @@ public:
                            unsigned(liveContainer->plan.state));
                 continue;
               }
+            }
+            if (containerRestartInFlight(restoredPlan.uuid))
+            {
+              // The cold restart an earlier upload began still owns this UUID
+              // and reports its own outcome. A second one would book more
+              // cores, fail on the first one's cgroup and, cleaning up after
+              // itself, kill the process the first had just started.
+              continue;
             }
             if (auto quarantined = quarantinedContainerNetworks.find(restoredPlan.uuid);
                 quarantined != quarantinedContainerNetworks.end())
@@ -13828,15 +13847,19 @@ public:
     const void *brainStream = nullptr;
     uint64_t brainGeneration = 0;
     std::deque<DeferredContainerFrame> frames;
+    // A cold restart's plan, reported to Brain until its container is
+    // published or its UUID is retired.
+    std::optional<ContainerPlan> unpublished;
   };
   bytell_hash_map<uint128_t, DeferredRestartFrames> framesBehindRestart;
 
-  void deferFramesBehindRestart(uint128_t containerUUID) override
+  void deferFramesBehindRestart(uint128_t containerUUID, const ContainerPlan *unpublished = nullptr) override
   {
     if (framesBehindRestart.find(containerUUID) != framesBehindRestart.end()) return;
     DeferredRestartFrames& entry = framesBehindRestart[containerUUID];
     entry.brainStream = brain;
     entry.brainGeneration = brain ? brain->ioGeneration : 0;
+    if (unpublished != nullptr) entry.unpublished = *unpublished;
   }
 
   bool containerRestartInFlight(uint128_t containerUUID) const override
@@ -13873,6 +13896,15 @@ public:
     if (cursor > terminal) return false;
     auto deferred = framesBehindRestart.find(containerUUID);
     if (deferred == framesBehindRestart.end()) return false;
+    const uint64_t generation = brain ? brain->ioGeneration : 0;
+    if (deferred->second.brainStream != brain || deferred->second.brainGeneration != generation)
+    {
+      // Brain reconnected during this restart. The old stream's frames are
+      // void; the new one's must survive the replay.
+      deferred->second.frames.clear();
+      deferred->second.brainStream = brain;
+      deferred->second.brainGeneration = generation;
+    }
     DeferredContainerFrame frame;
     frame.blocks.resize((size_t(message->size) + sizeof(DeferredFrameBlock) - 1) / sizeof(DeferredFrameBlock));
     memcpy(frame.blocks.data(), message, message->size);

@@ -18749,7 +18749,7 @@ public:
 
     const uint128_t uuid = container->plan.uuid;
     StorageTurn turn(container);
-    if (thisNeuron != nullptr) thisNeuron->deferFramesBehindRestart(uuid);
+    if (thisNeuron != nullptr) thisNeuron->deferFramesBehindRestart(uuid, coldRestart ? &container->plan : nullptr);
     // Hands Neuron the frames deferred behind this restart once `done` has
     // reported its outcome; they then see the container as the restart left it.
     struct ReplayDeferred {

@@ -333,10 +333,13 @@ public:
 
   virtual void pushContainer(Container *container) = 0;
   // A container restart awaiting the artifact worker defers Brain lifecycle
-  // frames for its UUID; the restart replays them when it settles.
-  virtual void deferFramesBehindRestart(uint128_t containerUUID)
+  // frames for its UUID; the restart replays them when it settles. A cold
+  // restart also passes its plan: until the container is published, only that
+  // plan tells Brain the member is still here.
+  virtual void deferFramesBehindRestart(uint128_t containerUUID, const ContainerPlan *unpublished = nullptr)
   {
     (void)containerUUID;
+    (void)unpublished;
   }
   virtual void replayFramesBehindRestart(uint128_t containerUUID)
   {
