@@ -613,6 +613,11 @@ public:
     installedIngressOverlayPeers6 = {};
   }
 
+  void dropSwitchboardForTest(void)
+  {
+    switchboard.reset();
+  }
+
   void registerContainerForTest(Container *container)
   {
     containers.insert_or_assign(container->plan.uuid, container);
@@ -899,6 +904,22 @@ static void testContainerPeerOverlayRoutingSyncPopulatesMapsAndRemovesStaleEntri
                                                inheritedRoute),
                    "container_peer_overlay_sync_successor_keeps_inherited_maps_until_master_config");
       successor.tcx_ingress_program = nullptr;
+    }
+
+    {
+      // A promoted master resets the Switchboard on its first sync and sends
+      // the overlay config only once every machine is accounted for.
+      ScopedRuntimeSyncRing ring = {};
+      String reset = {};
+      Message::appendEcho(reset, static_cast<uint16_t>(NeuronTopic::resetSwitchboardState));
+      neuron.neuronHandler(reinterpret_cast<Message *>(reset.data()));
+      const auto machineRouteKey = switchboardMakeOverlayMachineRouteKey(route2.machineFragment);
+      switchboard_overlay_machine_route keptRoute = {};
+      suite.expect(lookupProgramMapElement(peerProgram, "ovl_mach_full"_ctv, machineRouteKey, keptRoute) &&
+                       lookupProgramMapElement(ingressProgram, "ovl_mach_full"_ctv, machineRouteKey, keptRoute) &&
+                       lookupProgramMapElement(ingressProgram, "ovl_peer6"_ctv, retainedPeer6, peerPresent),
+                   "container_peer_overlay_sync_keeps_routes_across_switchboard_reset");
+      neuron.dropSwitchboardForTest();
     }
 
     SwitchboardOverlayRoutingConfig retained = config;

@@ -8587,9 +8587,10 @@ public:
     {
       privateOverlayHostRoutingReady = false;
       if (bgp) bgp->resetPublicRoutablePrefixes();
-      // A non-retaining reset is the master's explicit empty overlay state.
-      overlayRoutingConfig = {};
-      overlayRoutingConfigReceived = true;
+      // The overlay config is not part of the reset. Only the master's next
+      // configureSwitchboardOverlayRoutes replaces it: a promoted master
+      // withholds that until it has accounted for every machine, and serving
+      // containers need their machine routes until then.
       syncOverlayRoutingPrograms();
     }
     whiteholeBindingsByContainer.clear();
