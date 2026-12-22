@@ -2145,8 +2145,9 @@ static bool readBtrfsImage(const char *path, BtrfsImage& image)
   struct btrfs_qgroup_limit_item limit = {};
   struct btrfs_qgroup_info_item info = {};
   uint64_t flags = 0;
-  if (root < 0 || pool < 0 || ::ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &volume) ||
-      ::ioctl(root, BTRFS_IOC_SUBVOL_GETFLAGS, &flags) ||
+  // Some kernels return 1 from a GET_SUBVOL_INFO that filled the result.
+  if (root < 0 || pool < 0 || ::ioctl(root, BTRFS_IOC_GET_SUBVOL_INFO, &volume) < 0 ||
+      ::ioctl(root, BTRFS_IOC_SUBVOL_GETFLAGS, &flags) < 0 ||
       ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_LIMIT_KEY, volume.treeid, limit) ||
       ProdigyBtrfs::readQuotaItem(pool, BTRFS_QGROUP_INFO_KEY, volume.treeid, info)) return false;
   image.id = volume.treeid;
