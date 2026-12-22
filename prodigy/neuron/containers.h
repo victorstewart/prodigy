@@ -10442,6 +10442,20 @@ public:
     return matches == 1 && safe;
   }
 
+  // Mounts at the storage root in this namespace, or -1 if they are unreadable.
+  static int storageRootMounts(const String& root)
+  {
+    String path = root;
+    FILE *mounts = setmntent("/proc/thread-self/mounts", "r");
+    if (!mounts) return -1;
+    struct mntent entry = {};
+    char buffer[8192];
+    int matches = 0;
+    while (getmntent_r(mounts, &entry, buffer, sizeof(buffer))) matches += strcmp(entry.mnt_dir, path.c_str()) == 0;
+    endmntent(mounts);
+    return matches;
+  }
+
   static bool readStorageLoop(int fd, struct stat& identity, struct loop_info64& loop, uint64_t& capacity)
   {
     return fd >= 0 && fstat(fd, &identity) == 0 && S_ISBLK(identity.st_mode) &&
@@ -10949,6 +10963,25 @@ public:
 
     if (retained && !verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) return false;
     bool existingBackend = allBackingExists;
+    if (existingBackend)
+    {
+      // A process that died while no Neuron was running leaves its storage
+      // mounted; only a reboot unmounts it. Take that mount over as a warm
+      // restart does. Attaching a second loop device to the same backing file
+      // would put two filesystems on one set of blocks.
+      const int mounts = storageRootMounts(container->storageRootPath);
+      if (mounts < 0)
+      {
+        if (failureReport) failureReport->assign("could not inspect retained storage mounts"_ctv);
+        return false;
+      }
+      if (mounts > 0)
+      {
+        return verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport) &&
+               (!retained || verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) &&
+               finishLoopBackedStorage(container, true, failureReport);
+      }
+    }
     // Keep every verified inode and configured device open through format,
     // scan, mount and final member verification. Btrfs then owns the pins.
     std::vector<StorageLoopPins> pins;
