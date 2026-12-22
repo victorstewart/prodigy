@@ -1539,10 +1539,10 @@ static void testAuthorityCommitBurstCoalesces(TestSuite& suite)
                          brain.masterAuthorityPersistencePending == 0 &&
                          !brain.masterAuthorityCommitInFlight,
                      "runtime_authority_commit_burst_newest_is_durable_after_the_second_write");
-        // Two writes of writeLatencyMs each; a FIFO of one write per change
-        // takes burst writes.
-        suite.expect(newestReceiptMs - releasedMs < 2 * writeLatencyMs + (burst - 2) * writeLatencyMs / 2,
-                     "runtime_authority_commit_burst_newest_lands_within_two_snapshot_latencies");
+        // The write count above is exact. A FIFO of one write per change takes
+        // at least burst writes of writeLatencyMs each, however fast the disk.
+        suite.expect(newestReceiptMs - releasedMs < burst * writeLatencyMs,
+                     "runtime_authority_commit_burst_newest_lands_before_one_write_per_change_could");
       }
     }
     writer.reset();

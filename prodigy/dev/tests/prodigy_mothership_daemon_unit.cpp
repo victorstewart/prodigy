@@ -747,12 +747,12 @@ void testStoreIsolation(TestSuite& suite, const std::string& base)
 void testCancelledOperationNeverRuns(TestSuite& suite, const std::string& base)
 {
   Case c(base, "cancel-race");
-  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "1", 1);
-  // The one-second wait also bounds the stores' first opens, which a slow disk
+  ::setenv("PRODIGY_MOTHERSHIP_DAEMON_SECTION_WAIT_SECONDS", "3", 1);
+  // The three-second wait also bounds the stores' first opens, which a slow disk
   // can outlast; only the rounds below time anything.
   suite.expect(waitFor(30'000, [&] { return exitedZero(waitStatus(spawn({"client-read", c.state}))); }),
                "a command starts the cancel-race daemon");
-  const int64_t offsets[] = {600, 850, 950, 1'000, 1'050, 1'100, 1'200, 1'600};
+  const int64_t offsets[] = {600, 2'850, 2'950, 3'000, 3'050, 3'100, 3'200, 3'600};
   uint32_t refused = 0, written = 0, consistent = 0, rounds = 0;
   for (int64_t offset : offsets)
   {

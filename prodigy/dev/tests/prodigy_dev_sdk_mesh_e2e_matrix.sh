@@ -490,10 +490,10 @@ build_python_blob()
    fi
    # The image needs neither the host's own packages and bytecode nor the
    # development parts of the library; with them it outgrows its filesystemMB.
-   rm -rf "${staged_python_stdlib}/site-packages" "${staged_python_stdlib}"/config-* \
-      "${staged_python_stdlib}/test" "${staged_python_stdlib}/idlelib" \
-      "${staged_python_stdlib}/turtledemo" "${staged_python_stdlib}/ensurepip"
-   find "${staged_python_stdlib}" -type d -name __pycache__ -prune -exec rm -rf {} +
+   rm -rf "${staged_python_stdlib:?}/site-packages" "${staged_python_stdlib:?}"/config-* \
+      "${staged_python_stdlib:?}/test" "${staged_python_stdlib:?}/idlelib" \
+      "${staged_python_stdlib:?}/turtledemo" "${staged_python_stdlib:?}/ensurepip"
+   find "${staged_python_stdlib:?}" -type d -name __pycache__ -prune -exec rm -rf {} +
    mkdir -p "${staged_python_stdlib}/site-packages"
    cp -aL "${staged_python_site_packages}/." "${staged_python_stdlib}/site-packages/"
    # An extension whose own libraries this host lacks (tkinter without Tk)
