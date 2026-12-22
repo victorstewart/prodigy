@@ -703,6 +703,73 @@ static void testNeuronResourceObservationReply(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// The Brain sends a resize once per control stream. One that arrives while
+// the container is still starting must reach it once it has started.
+static void testNeuronResizeWaitsForPendingLaunch(TestSuite& suite)
+{
+  TestNeuronControlRuntime runtime = {};
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &runtime;
+
+  auto resize = [&](uint128_t uuid, uint32_t memoryMB, uint64_t deltaID) -> void {
+    String command = {};
+    Message::construct(command, NeuronTopic::adjustContainerResources, uuid, uint16_t(1), memoryMB,
+                       uint32_t(0), false, uint32_t(0),
+                       ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion, deltaID);
+    runtime.neuronHandler(reinterpret_cast<Message *>(command.data()));
+  };
+  auto start = [&](Container& container, uint128_t uuid) -> uint64_t {
+    container.plan.uuid = uuid;
+    container.plan.config.nLogicalCores = 1;
+    container.plan.config.memoryMB = 512;
+    return runtime.beginPendingContainerLaunch(container.plan);
+  };
+
+  Container started = {};
+  uint64_t admission = start(started, 0x7a590011);
+  resize(started.plan.uuid, 640, 7);
+  resize(started.plan.uuid, 768, 8);
+  suite.expect(admission != 0 && !started.resize.active, "neuron_resize_waits_while_the_launch_is_pending");
+  runtime.containers.insert_or_assign(started.plan.uuid, &started);
+  runtime.finishPendingContainerLaunch(started.plan.uuid, admission);
+  suite.expect(started.resize.active && started.resize.current.request.deltaID == 8 &&
+                   started.resize.current.request.memoryMB == 768 && !started.resize.hasNext,
+               "neuron_resize_during_a_pending_launch_applies_the_newest_once_started");
+  runtime.containers.erase(started.plan.uuid);
+
+  // Published, still starting: the resize sent now is newer than the one held.
+  Container published = {};
+  admission = start(published, 0x7a590012);
+  resize(published.plan.uuid, 640, 9);
+  runtime.containers.insert_or_assign(published.plan.uuid, &published);
+  resize(published.plan.uuid, 768, 10);
+  runtime.finishPendingContainerLaunch(published.plan.uuid, admission);
+  suite.expect(published.resize.active && published.resize.current.request.deltaID == 10 && !published.resize.hasNext,
+               "neuron_held_resize_never_follows_a_newer_one");
+  runtime.containers.erase(published.plan.uuid);
+
+  // A launch that failed leaves nothing for a later one of the same UUID.
+  Container failed = {};
+  admission = start(failed, 0x7a590013);
+  resize(failed.plan.uuid, 640, 11);
+  runtime.finishPendingContainerLaunch(failed.plan.uuid, admission);
+  admission = start(failed, 0x7a590013);
+  runtime.containers.insert_or_assign(failed.plan.uuid, &failed);
+  runtime.finishPendingContainerLaunch(failed.plan.uuid, admission);
+  suite.expect(admission != 0 && !failed.resize.active, "neuron_failed_launch_drops_its_held_resize");
+  runtime.containers.erase(failed.plan.uuid);
+
+  Container retired = {};
+  admission = start(retired, 0x7a590014);
+  resize(retired.plan.uuid, 640, 12);
+  runtime.retireContainerLaunch(retired.plan.uuid);
+  runtime.containers.insert_or_assign(retired.plan.uuid, &retired);
+  runtime.finishPendingContainerLaunch(retired.plan.uuid, admission);
+  suite.expect(!retired.resize.active, "neuron_retired_launch_drops_its_held_resize");
+  runtime.containers.erase(retired.plan.uuid);
+  thisNeuron = previousNeuron;
+}
+
 static void testNeuronRetiredBrainCloseDoesNotDeleteReplacement(TestSuite& suite)
 {
   TestNeuronControlRuntime runtime = {};
@@ -2095,6 +2162,7 @@ int main(void)
     testNeuronHubFlushesBufferedFramesWhenNeuronBecomesSendable(suite);
     testNeuronHubRetainsBuffersUntilCloseRetirement(suite);
     testNeuronResourceObservationReply(suite);
+  testNeuronResizeWaitsForPendingLaunch(suite);
     testNeuronRetiredBrainCloseDoesNotDeleteReplacement(suite);
     testNeuronActiveBrainCloseRetainsPendingStreamUntilRecvDrain(suite);
     testContainerRestartWaitsForControlRetirement(suite);

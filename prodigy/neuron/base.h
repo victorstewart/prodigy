@@ -226,6 +226,7 @@ public:
     }
     pendingContainerLaunchPlans.erase(uuid);
     pendingContainerLaunchGenerations.erase(found);
+    pendingContainerLaunchSettled(uuid);
     return true;
   }
 
@@ -383,6 +384,8 @@ public:
   }
   virtual void popContainer(Container *container) = 0;
   virtual void pendingContainerLaunchDrained(uint128_t) {}
+  // A launch of the current control generation ended: published or failed.
+  virtual void pendingContainerLaunchSettled(uint128_t) {}
   virtual bool ensureHostNetworkingReady(String *failureReport = nullptr) = 0;
 
   // Seeding /sys/fs/cgroup/containers.slice rewrites the cgroup root of the

@@ -735,6 +735,18 @@ protected:
   bytell_hash_map<uint128_t, Vector<String>> pendingAdvertisementPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingSubscriptionPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingCredentialRefreshes;
+  struct BrainContainerResize {
+    uint16_t cores = 0;
+    uint32_t memoryMB = 0;
+    uint32_t storageMB = 0;
+    bool isDownscale = false;
+    uint32_t graceSeconds = 0;
+    uint8_t observationVersion = 0;
+    uint64_t deltaID = 0;
+  };
+  // The newest resize of each container whose launch is still pending,
+  // applied once that launch settles.
+  bytell_hash_map<uint128_t, BrainContainerResize> pendingContainerResizes;
   // The latest single-holder notice per (container, role, group).  Brain owns the
   // decision; the Neuron only relays it and replays it to the container's
   // control stream whenever that stream (re)connects.
@@ -2062,6 +2074,8 @@ protected:
     // A replay is authorized by one exact Brain-control stream. The next
     // replacement must authenticate and supply it again.
     pendingContainerLaunchReplays.clear();
+    // The replacement stream sends every outstanding resize again.
+    pendingContainerResizes.clear();
     // Retained-process restoration owns an already-live process, so preserve
     // that exact owner while invalidating ordinary queued launches. The
     // operation still needs a new authenticated state upload before its
@@ -2289,6 +2303,7 @@ protected:
     pendingAdvertisementPairings.erase(plan.uuid);
     pendingSubscriptionPairings.erase(plan.uuid);
     pendingCredentialRefreshes.erase(plan.uuid);
+    pendingContainerResizes.erase(plan.uuid);
     PendingContainerLaunchReplay replay = {};
     replay.plan = std::move(plan);
     replay.metricPolicy = metricPolicy;
@@ -7715,6 +7730,46 @@ public:
             container->plan.config.memoryMB, container->plan.config.storageMB};
   }
 
+  void resizeContainerFromBrain(Container *container, const BrainContainerResize& resize)
+  {
+    ApplicationConfig target = container->plan.config;
+    applicationApplyCPUCoreTarget(target, resize.cores);
+    ProdigyWire::ResourceDelta request = {};
+    // A Brain that assigns no deltaID gets a Neuron-local one.
+    request.deltaID = resize.deltaID != 0 ? resize.deltaID : (uint64_t(1) << 63) | ++container->resizeLocalDeltaSequence;
+    request.cpuMode = applicationUsesSharedCPUs(target) ? ProdigyWire::ResourceDeltaCPUMode::shared
+                                                       : ProdigyWire::ResourceDeltaCPUMode::dedicated;
+    request.nLogicalCores = resize.cores;
+    request.cpuMillis = uint32_t(applicationRequestedCPUMillis(target));
+    request.memoryMB = resize.memoryMB;
+    // The request states the real target of every dimension; the
+    // Neuron's own step never shrinks a storage partition.
+    request.storageMB = resize.storageMB;
+    if (request.cpuMode == ProdigyWire::ResourceDeltaCPUMode::dedicated && container->plan.config.nLogicalCores > 0)
+    {
+      // A dedicated range always grows or shrinks from its low core
+      // (applyContainerCPUCoreTarget), so the target range is known
+      // before the container is asked.
+      request.lowCPU = container->lcores[0];
+      request.highCPU = uint16_t(container->lcores[0] + resize.cores - 1);
+    }
+    request.isDownscale = resize.isDownscale;
+    request.graceSeconds = resize.graceSeconds;
+    admitContainerResize(container, request, resize.observationVersion);
+  }
+
+  void pendingContainerLaunchSettled(uint128_t uuid) override
+  {
+    auto pending = pendingContainerResizes.find(uuid);
+    if (pending == pendingContainerResizes.end()) return;
+    const BrainContainerResize resize = pending->second;
+    pendingContainerResizes.erase(pending);
+    // A launch that failed or was killed has nothing to resize.
+    auto live = containers.find(uuid);
+    if (live != containers.end() && !live->second->pendingDestroy && !isContainerLaunchRetired(uuid))
+      resizeContainerFromBrain(live->second, resize);
+  }
+
   void admitContainerResize(Container *container, const ProdigyWire::ResourceDelta& request, uint8_t observationVersion)
   {
     switch (container->resize.admit(request, observationVersion))
@@ -12060,34 +12115,19 @@ public:
             Message::extractArg<ArgumentNature::fixed>(args, deltaID);
           if (args != terminal || observationVersion > ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion) break;
 
+          const BrainContainerResize resize = {targetCores, targetMemoryMB, targetStorageMB, isDownscale,
+                                               graceSeconds, observationVersion, deltaID};
           if (auto it = containers.find(containerUUID); it != containers.end())
           {
-            Container *container = it->second;
-            // A Brain that assigns no deltaID gets a Neuron-local one.
-            if (deltaID == 0) deltaID = (uint64_t(1) << 63) | ++container->resizeLocalDeltaSequence;
-            ApplicationConfig target = container->plan.config;
-            applicationApplyCPUCoreTarget(target, targetCores);
-            ProdigyWire::ResourceDelta request = {};
-            request.deltaID = deltaID;
-            request.cpuMode = applicationUsesSharedCPUs(target) ? ProdigyWire::ResourceDeltaCPUMode::shared
-                                                               : ProdigyWire::ResourceDeltaCPUMode::dedicated;
-            request.nLogicalCores = targetCores;
-            request.cpuMillis = uint32_t(applicationRequestedCPUMillis(target));
-            request.memoryMB = targetMemoryMB;
-            // The request states the real target of every dimension; the
-            // Neuron's own step never shrinks a storage partition.
-            request.storageMB = targetStorageMB;
-            if (request.cpuMode == ProdigyWire::ResourceDeltaCPUMode::dedicated && container->plan.config.nLogicalCores > 0)
-            {
-              // A dedicated range always grows or shrinks from its low core
-              // (applyContainerCPUCoreTarget), so the target range is known
-              // before the container is asked.
-              request.lowCPU = container->lcores[0];
-              request.highCPU = uint16_t(container->lcores[0] + targetCores - 1);
-            }
-            request.isDownscale = isDownscale;
-            request.graceSeconds = graceSeconds;
-            admitContainerResize(container, request, observationVersion);
+            // This one is newer than any the launch still holds.
+            pendingContainerResizes.erase(containerUUID);
+            resizeContainerFromBrain(it->second, resize);
+          }
+          else if (isPendingContainerLaunch(containerUUID) && !isContainerLaunchRetired(containerUUID))
+          {
+            // The Brain sends a resize once per control stream, and this
+            // launch started at the old size.
+            pendingContainerResizes.insert_or_assign(containerUUID, resize);
           }
 
           break;
