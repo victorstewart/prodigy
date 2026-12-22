@@ -2840,11 +2840,18 @@ static void testConditionalHandoff(TestSuite& suite)
   suite.expect(BitseryEngine::serialize(bytes, request) && !BitseryEngine::deserializeSafe(bytes, decoded),
                "handoff_inactive_requires_exact_default");
 
-  for (auto phase : {Phase::prepareStandby, Phase::fenceOld, Phase::verifyReplacement, Phase::activateReplacement})
+  for (auto phase : {Phase::prepareStandby, Phase::fenceOld, Phase::verifyReplacement, Phase::activateReplacement, Phase::reopenOld})
   {
     request.phase = phase;
+    const bool toPredecessor = phase == Phase::fenceOld || phase == Phase::reopenOld;
+    if (phase == Phase::reopenOld)
+    {
+      suite.expect(!prodigyConditionalHandoffValid(request), "handoff_reopening_carries_no_fence_proof");
+      request.proof.clear();
+    }
     suite.expect(prodigyConditionalHandoffValid(request) && roundTrips(request) &&
-                     request.recipientUUID() == (phase == Phase::fenceOld ? request.predecessorUUID : request.successorUUID),
+                     request.recipientUUID() == (toPredecessor ? request.predecessorUUID : request.successorUUID) &&
+                     request.recipientMachineUUID() == (toPredecessor ? request.predecessorMachineUUID : request.successorMachineUUID),
                  "handoff_request_routes_by_phase");
     auto reply = request;
     reply.response = true;

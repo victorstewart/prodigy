@@ -12,13 +12,14 @@
 // Version 72 adds conditional handoff topics and retained serving proof.
 // Version 73 can forward a completed shard withdrawal to a restarted member.
 // Version 74 reads authority snapshots of more than 4096 container records.
-constexpr inline uint64_t ProdigyBinaryVersion = 74;
+// Version 75 can give a conditional handoff up and reopen the predecessor.
+constexpr inline uint64_t ProdigyBinaryVersion = 75;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
 constexpr inline uint64_t ProdigyContainerLaunchConfirmationMinimumVersion = 70;
 constexpr inline uint64_t ProdigyInitialLaunchReceiptMinimumVersion = 71;
-constexpr inline uint64_t ProdigyConditionalHandoffMinimumVersion = 72;
+constexpr inline uint64_t ProdigyConditionalHandoffMinimumVersion = 75;
 constexpr inline uint64_t ProdigyShardWithdrawalMinimumVersion = 73;
 constexpr inline uint64_t ProdigyLargeContainerSnapshotMinimumVersion = 74;
 // Version 72 is the first number reserved after the v45 authority snapshot,

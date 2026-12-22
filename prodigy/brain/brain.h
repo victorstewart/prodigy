@@ -15222,7 +15222,9 @@ public:
         const auto& last = authority.conditionalHandoff;
         // Do not recreate a predecessor after even an uncertain fence, or
         // bootstrap a successor with a grant it has not durably activated.
-        if (launchPlan.uuid == authority.relocationSourceUUID || launchPlan.uuid == last.predecessorUUID ||
+        // Once the move is given up, the predecessor keeps its place.
+        if (launchPlan.uuid == authority.relocationSourceUUID ||
+            (launchPlan.uuid == last.predecessorUUID && last.phase != ProdigyConditionalHandoffPhase::reopenOld) ||
             (launchPlan.uuid == last.successorUUID &&
              (last.phase != ProdigyConditionalHandoffPhase::activateReplacement || !conditionalPredecessorGone(authority))))
           return StatefulServingLaunchAdmission::rejected;
@@ -15521,11 +15523,12 @@ public:
       }
       found = true;
     }
+    const bool reopened = move.conditionalHandoff.phase == ProdigyConditionalHandoffPhase::reopenOld;
     for (const auto& prior : statefulServingRuntimeStates)
     {
       if (prior.plan.config.deploymentID() != move.deploymentID) continue;
       if (move.phase == StatefulWorkerTopologyUpgradePhase::none &&
-          prior.plan.uuid == move.conditionalHandoff.predecessorUUID) continue;
+          prior.plan.uuid == (reopened ? move.conditionalHandoff.successorUUID : move.conditionalHandoff.predecessorUUID)) continue;
       if (std::none_of(move.members.begin(), move.members.end(),
           [&](const auto& member) { return member.containerUUID == prior.plan.uuid; })) return false;
     }
@@ -15652,10 +15655,20 @@ public:
            !findContainerForDestructionReceipt(move.conditionalHandoff.predecessorUUID);
   }
 
+  // The predecessor's grant or the successor's is confirmed, and no command
+  // of this operation remains.
+  static bool conditionalHandoffFinished(const ProdigyConditionalHandoff& handoff)
+  {
+    return handoff.phase == ProdigyConditionalHandoffPhase::activateReplacement ||
+           (handoff.phase == ProdigyConditionalHandoffPhase::reopenOld && handoff.ready);
+  }
+
   // A phase-none grant still owes activation. Changing its resource target
   // here would invalidate the launch observations needed for that command.
   bool conditionalActivationSettled(const ProdigyStatefulServingAuthority& move) const
   {
+    if (move.conditionalHandoff.phase == ProdigyConditionalHandoffPhase::reopenOld)
+      return conditionalHandoffFinished(move.conditionalHandoff) && conditionalHandoffConfirmed(move);
     return !move.conditionalHandoff.operationID ||
            (move.conditionalHandoff.phase == ProdigyConditionalHandoffPhase::activateReplacement &&
             conditionalHandoffConfirmed(move) && conditionalPredecessorGone(move));
@@ -15669,12 +15682,18 @@ public:
   {
     using Phase = ProdigyConditionalHandoffPhase;
     const auto& last = move.conditionalHandoff;
-    if (!prodigyConditionalHandoffValid(last) || !last.response || !last.ready ||
+    const bool reopening = last.phase == Phase::reopenOld;
+    if (!prodigyConditionalHandoffRetained(last) || last.ready == reopening ||
         last.operationID != move.operationID || last.deploymentID != move.deploymentID ||
         last.sourceEpoch != move.sourceEpoch || last.newRevision != move.operationID) return false;
     command = last;
     command.response = command.ready = false;
-    if (move.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember)
+    if (reopening)
+    {
+      // The decision itself is the command, repeated until it is answered.
+      if (move.phase != StatefulWorkerTopologyUpgradePhase::none) return false;
+    }
+    else if (move.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember)
     {
       if (last.phase == Phase::prepareStandby) command.phase = Phase::fenceOld;
       else if (last.phase == Phase::fenceOld) command.phase = Phase::verifyReplacement;
@@ -15721,6 +15740,16 @@ public:
       return live;
     };
     const auto& last = move.conditionalHandoff;
+    if (last.phase == Phase::reopenOld)
+    {
+      auto *source = liveMember(last.predecessorUUID);
+      if (!source || !nextConditionalHandoff(move, command) || source->machine->uuid != command.predecessorMachineUUID ||
+          source->shardGroup != command.shardGroup || source->pairingAddress() != command.predecessorAddress ||
+          source->explicitStatefulTopology.conditionalSlot != command.slot ||
+          source->explicitStatefulTopology.conditionalSlotRevision != command.oldRevision) return false;
+      recipient = &source->machine->neuron;
+      return true;
+    }
     auto *target = liveMember(activating ? last.successorUUID : move.replacementContainerUUID);
     if (!target || !relocationResourcesObserved(*owner->second, move, *target)) return false;
     const auto& standby = target->explicitStatefulTopology;
@@ -15782,7 +15811,7 @@ public:
       return resumeOperation && resumeOperation == move.operationID && resumeRevision == move.revision &&
              (move.conditionalHandoff.operationID == resumeOperation ||
               (move.phase == StatefulWorkerTopologyUpgradePhase::relocatingMember && !move.conditionalHandoff.operationID)) &&
-             move.conditionalHandoff.phase != ProdigyConditionalHandoffPhase::activateReplacement;
+             !conditionalHandoffFinished(move.conditionalHandoff);
     }
   };
   bytell_hash_map<uint64_t, ConditionalHandoffSend> conditionalHandoffSends;
@@ -15794,8 +15823,7 @@ public:
   // for persistence and peer confirmation. A pending reply is not a decision.
   void noteConditionalHandoffProgress(const ProdigyStatefulServingAuthority& move)
   {
-    if (!conditionalTransfer(masterAuthorityRuntimeState, move) ||
-        move.conditionalHandoff.phase == ProdigyConditionalHandoffPhase::activateReplacement) return;
+    if (!conditionalTransfer(masterAuthorityRuntimeState, move) || conditionalHandoffFinished(move.conditionalHandoff)) return;
     auto& pending = conditionalHandoffSends[move.deploymentID];
     pending = {};
     pending.resumeOperation = move.operationID;
@@ -15924,9 +15952,19 @@ public:
            replacement->second->state == ContainerState::destroyed;
   }
 
+  // Once a standby's base is confirmed the predecessor may have fenced, even
+  // if its answer was lost. The same decision then owes it the reopening. The
+  // standby can no longer be activated: that needs this operation's cutover.
   bool abortMemberRelocation(ApplicationDeployment *deployment, const ProdigyStatefulServingAuthority& move)
   {
     auto next = move;
+    if (auto& handoff = next.conditionalHandoff; handoff.operationID)
+    {
+      handoff.phase = ProdigyConditionalHandoffPhase::reopenOld;
+      handoff.ready = false;
+      handoff.proof.clear();
+      conditionalHandoffSends.erase(move.deploymentID);
+    }
     next.revision = masterAuthorityRuntimeState.generation + 1;
     next.phase = StatefulWorkerTopologyUpgradePhase::none;
     next.targetEpoch = move.sourceEpoch;
@@ -15963,7 +16001,7 @@ public:
     const bool conditional = conditionalTransfer(masterAuthorityRuntimeState, move);
     if (conditional && (deployment->previous || deployment->next || deployment->deployingNewShardGroup ||
                         !conditionalHandoffConfirmed(move))) return false;
-    if (!conditional && weAreMaster && statefulServingRecoveryReady() && masterAuthorityRuntimeState.generation < UINT64_MAX - 1 &&
+    if (weAreMaster && statefulServingRecoveryReady() && masterAuthorityRuntimeState.generation < UINT64_MAX - 1 &&
         memberRelocationLost(move, admittedReplacement))
       return abortMemberRelocation(deployment, move);
     if (!weAreMaster || !statefulServingRecoveryReady() ||
@@ -16165,7 +16203,9 @@ public:
     if (prodigyMemberRelocationPhase(authority->phase))
       return resumeMemberRelocation(deployment, *authority);
     if (authority->conditionalHandoff.operationID &&
-        (!conditionalHandoffConfirmed(*authority) || !conditionalPredecessorGone(*authority))) return false;
+        (!conditionalHandoffConfirmed(*authority) ||
+         (authority->conditionalHandoff.phase != ProdigyConditionalHandoffPhase::reopenOld &&
+          !conditionalPredecessorGone(*authority)))) return false;
     const bool applied = deployment->applyStatefulServingPlans(*authority, statefulServingRuntimeStates);
     if (!applied || !statefulServingRecoveryReady()) return false;
     if (authority->conditionalHandoff.phase == ProdigyConditionalHandoffPhase::verifyReplacement)
@@ -16185,6 +16225,12 @@ public:
     // containers; cold restore accounting is rebuilt from indexed ownership.
     deployment->applyStatefulServingResourceTargets(*authority, statefulServingRuntimeStates);
     deployment->resumeDurableContainerSpinsAfterServingAuthority();
+    if (authority->conditionalHandoff.operationID && !conditionalHandoffFinished(authority->conditionalHandoff))
+    {
+      // Send last: a stopped predecessor must be able to start again first.
+      sendConditionalHandoff(*authority);
+      return false;
+    }
     return true;
   }
 
@@ -17702,6 +17748,7 @@ public:
            !conditionalTransferPlansPresent(authority, incoming.servingRuntimeStates, incoming.runtimeState,
                                             incoming.brainConfig.datacenterFragment))) return false;
       if (authority.phase == StatefulWorkerTopologyUpgradePhase::none && authority.conditionalHandoff.operationID &&
+          authority.conditionalHandoff.phase != ProdigyConditionalHandoffPhase::reopenOld &&
           !conditionalRetirementWitness(incomingRetirements, authority)) return false;
     }
     if (incoming.runtimeState.generation < masterAuthorityRuntimeState.generation)
@@ -17791,9 +17838,9 @@ public:
         }
         else if (prodigyMemberRelocationAbort(previous, *next))
         {
-          if (conditionalTransfer(masterAuthorityRuntimeState, previous)) return false;
           // An abort before cutover keeps every original member and retires
-          // nothing, so it carries no retirement witness.
+          // nothing, so it carries no retirement witness. The transition
+          // check above requires a prepared move to reopen its predecessor.
         }
         else
         {
