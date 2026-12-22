@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 SDK = ROOT / "prodigy" / "sdk"
 
-CURRENT = {"series": "WIRE_V3", "protocol": 6, "corpus": 9, "manifest": 2, "abi": 12, "sdk": "2.0.0"}
+CURRENT = {"series": "WIRE_V3", "protocol": 7, "corpus": 10, "manifest": 2, "abi": 12, "sdk": "2.0.0"}
 
 # Every Prodigy source that writes or reads a PRD-tagged payload outside tests.
 PRODUCTION = [

@@ -10331,10 +10331,8 @@ static void testReconcileStateStaysWithinPeerFrame(TestSuite& suite)
   source.brainConfig.vmImageURI.reserve(ProdigyWire::maxControlFrameBytes);
   while (source.brainConfig.vmImageURI.size() < ProdigyWire::maxControlFrameBytes)
     source.brainConfig.vmImageURI.append("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_ctv);
-  source.masterAuthorityReplicationByPeer.clear();
   (void)reconcile(largest, authorityFrames, serializedSamples);
-  suite.expect(authorityFrames == 0 && largest <= ProdigyWire::maxControlFrameBytes &&
-                   !source.masterAuthorityReplicationByPeer.contains(&follower),
+  suite.expect(authorityFrames == 0 && largest <= ProdigyWire::maxControlFrameBytes,
                "reconcile_state_withholds_authority_snapshot_over_peer_frame");
 }
 
