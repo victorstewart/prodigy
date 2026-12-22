@@ -52018,6 +52018,139 @@ static void testApiCredentialMasterWithoutElectionCollectsSets(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// The control stream of a machine whose inventory request waits for the
+// credential sets is healthy; once asked, a silent Neuron is reconnected.
+static void testNeuronHandshakeWaitsForCredentialCollection(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  TestBrain brain = {};
+  brain.weAreMaster = true;
+  brain.ignited = true;
+  brain.nBrains = 3;
+  brain.brainConfig.datacenterFragment = 1;
+
+  Machine machine = {};
+  machine.uuid = uint128_t(0x54023);
+  machine.fragment = 0x1236;
+  machine.neuron.machine = &machine;
+  machine.neuron.connected = true;
+  machine.neuron.hadSuccessfulConnection = true;
+  machine.neuron.reconnectAfterClose = true;
+  machine.neuron.fd = 19;
+  machine.neuron.isFixedFile = true;
+  machine.neuron.fslot = 19;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+  brain.neurons.insert(&machine.neuron);
+
+  brain.beginApiCredentialCollection();
+  brain.refreshNeuronControlHandshakeWatchdogForTest(&machine.neuron, "unit-connect");
+  TimeoutPacket *watchdog = brain.neuronControlHandshakeWatchdogForTest(&machine.neuron);
+  suite.expect(watchdog != nullptr, "neuron_handshake_collection_fixture_arms_on_connect");
+  brain.queueNeuronStateUploadForMachine(&machine);
+  if (watchdog != nullptr) brain.dispatchTimeout(watchdog);
+  suite.expect(Ring::socketIsClosing(&machine.neuron) == false && machine.neuronConnectFailStreak == 0,
+               "neuron_handshake_does_not_time_out_while_credentials_are_collected");
+  brain.refreshNeuronControlHandshakeWatchdogForTest(&machine.neuron, "unit-registration");
+  suite.expect(brain.neuronControlHandshakeWatchdogForTest(&machine.neuron) == nullptr, "neuron_handshake_is_not_timed_while_credentials_are_collected");
+
+  brain.finishApiCredentialCollection(brain.apiCredentialCollectionDeadlineMs);
+  watchdog = brain.neuronControlHandshakeWatchdogForTest(&machine.neuron);
+  suite.expect(machine.stateUploadRequestPending && watchdog != nullptr, "neuron_handshake_is_timed_once_the_inventory_is_requested");
+  if (watchdog != nullptr) brain.dispatchTimeout(watchdog);
+  suite.expect(Ring::socketIsClosing(&machine.neuron) && machine.neuronConnectFailStreak == 1,
+               "neuron_that_hangs_after_credential_collection_is_reconnected");
+
+  brain.neurons.erase(&machine.neuron);
+  brain.machinesByUUID.erase(machine.uuid);
+  brain.machines.erase(&machine);
+}
+
+// While a new master collects credential sets, a deployment that requires
+// credentials is refused with a reason; one that requires none is admitted.
+static void testSpinApplicationDuringCredentialCollection(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing ring = {};
+  StreamingTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  Mothership mothership = {};
+  brain.iaas = &iaas;
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.nBrains = 3;
+  brain.mothership = &mothership;
+  mothership.isFixedFile = true;
+  mothership.fslot = 1;
+  suite.expect(brain.activateMothershipConnection(&mothership), "spin_during_collection_fixture_activates_mothership");
+  brain.beginApiCredentialCollection();
+
+  Vector<String> refusals = {};
+  auto submit = [&](DeploymentPlan& plan, const String& name) {
+    suite.require(brain.reserveApplicationIDMapping(name, plan.config.applicationID), "spin_during_collection_reserves_application");
+    // A predecessor keeps an admitted plan queued, so that nothing launches.
+    ApplicationDeployment *previous = new ApplicationDeployment();
+    seedDeployRequestPlan(previous->plan, plan.config.applicationID);
+    previous->plan.config.versionID = 0;
+    previous->state = DeploymentState::waitingToDeploy;
+    brain.deploymentsByApp.insert_or_assign(plan.config.applicationID, previous);
+    brain.deployments.insert_or_assign(previous->plan.config.deploymentID(), previous);
+    const uint64_t deploymentID = plan.config.deploymentID();
+    ContainerStore::destroy(deploymentID);
+    String serializedPlan = {};
+    BitseryEngine::serialize(serializedPlan, plan);
+    String blob = prodigyDiscombobulatorBlobHeaderText();
+    blob.append("spin-during-credential-collection"_ctv);
+    String frame = {};
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::spinApplication, uint16_t(plan.config.applicationID), serializedPlan, blob));
+    // Admission waits for the artifact worker.
+    (void)ring.runUntil([&] { return brain.pendingMothershipSpinArtifacts.contains(deploymentID) == false || brain.deployments.contains(deploymentID); });
+    refusals.clear();
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *response) {
+      if (MothershipTopic(response->topic) != MothershipTopic::spinApplication) return;
+      uint8_t *args = response->args;
+      uint8_t code = 0;
+      String reason = {};
+      Message::extractArg<ArgumentNature::fixed>(args, code);
+      if (code != uint8_t(SpinApplicationResponseCode::invalidPlan)) return;
+      Message::extractToStringView(args, reason);
+      refusals.push_back(String(reason.data(), reason.size(), Copy::yes, reason.size()));
+    });
+    return brain.deployments.contains(deploymentID);
+  };
+
+  // The credential is registered here: only the collection refuses the plan.
+  DeploymentPlan needing = {};
+  seedDeployRequestPlan(needing, 62'046);
+  needing.apiCredentialPolicy.refreshPushEnabled = true;
+  needing.apiCredentialPolicy.requiredCredentialNames.push_back("token"_ctv);
+  ApplicationApiCredentialSet set = {};
+  set.applicationID = needing.config.applicationID;
+  set.setGeneration = 1;
+  set.credentials.push_back(ApiCredentialLifecycleFixture::credential("one", 0));
+  set.credentials[0].generation = 1;
+  brain.apiCredentialSetsByApp.insert_or_assign(set.applicationID, set);
+  suite.expect(submit(needing, "CollectionNeedsToken"_ctv) == false && refusals.size() == 1 &&
+                   textContains(refusals[0], "not known to this new master yet; retry"),
+               "spin_application_requiring_credentials_is_refused_with_an_answer_during_collection");
+  DeploymentPlan plain = {};
+  seedDeployRequestPlan(plain, 62'047);
+  suite.expect(submit(plain, "CollectionNeedsNothing"_ctv) && refusals.empty() && brain.apiCredentialSetsCollected() == false,
+               "spin_application_without_credentials_is_admitted_during_collection");
+
+  if (brain.artifactIO) { (void)quiesceArtifactIOForTest(brain.artifactIO.get()); brain.artifactIO.reset(); }
+  ContainerStore::destroy(needing.config.deploymentID());
+  ContainerStore::destroy(plain.config.deploymentID());
+  for (auto& [deploymentID, deployment] : brain.deployments)
+  {
+    (void)deploymentID;
+    delete deployment;
+  }
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+  brain.activeMotherships.erase(&mothership);
+}
+
 static void testApiCredentialFailureReports(TestSuite& suite)
 {
   using Fixture = ApiCredentialLifecycleFixture;
@@ -59037,6 +59170,8 @@ int main(void)
     testApiCredentialPushNowDuringInPlaceUpdate(suite);
     testApiCredentialRegistrationNeedsAMajority(suite);
     testApiCredentialMasterWithoutElectionCollectsSets(suite);
+    testNeuronHandshakeWaitsForCredentialCollection(suite);
+    testSpinApplicationDuringCredentialCollection(suite);
     testApiCredentialFailureReports(suite);
     testIssuedCredentialFailureForcesOneRenewal(suite);
     if (createdRing)
@@ -59150,6 +59285,8 @@ int main(void)
   testApiCredentialPushNowDuringInPlaceUpdate(suite);
   testApiCredentialRegistrationNeedsAMajority(suite);
   testApiCredentialMasterWithoutElectionCollectsSets(suite);
+  testNeuronHandshakeWaitsForCredentialCollection(suite);
+  testSpinApplicationDuringCredentialCollection(suite);
   testApiCredentialFailureReports(suite);
   testIssuedCredentialFailureForcesOneRenewal(suite);
   testTlsResumptionRotationAckCoverage(suite);

@@ -126,8 +126,17 @@ the newest credential sets of a majority of Brains, itself included. Until then 
 refuses registrations and deployments that require credentials, sends none to
 running containers, and postpones recovery launches. It waits at most 15 seconds,
 then logs an error and continues with what it holds. A confirmed registration can
-be lost only then: when the Brains holding it are unreachable for that long or are
-not upgraded yet. With `aegis` a Brain that lacks it is not elected.
+be lost in two cases:
+
+- the Brains holding it are unreachable for those 15 seconds or are not upgraded
+  yet;
+- a master that was cut off from the others accepted several registrations, each
+  answered `outcome unknown`, and the master changes once more before it rejoins.
+  Its set then has the highest generation and replaces the confirmed one.
+
+After either, compare the registered generation and expiry of each credential with
+what you last registered, and register it again if they differ. With `aegis` a
+Brain that lacks a confirmed registration is not elected.
 
 A delivery that a container does not acknowledge is repeated five times, after 5,
 10, 20, 40 and 80 minutes, and then counts as received; the Brain logs the

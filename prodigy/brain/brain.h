@@ -10942,7 +10942,9 @@ public:
     for (uint128_t machineUUID : waiting)
     {
       auto it = machinesByUUID.find(machineUUID);
-      if (it != machinesByUUID.end() && it->second != nullptr && neuronControlStreamActive(it->second)) queueNeuronStateUploadForMachine(it->second);
+      if (it == machinesByUUID.end() || it->second == nullptr || neuronControlStreamActive(it->second) == false) continue;
+      queueNeuronStateUploadForMachine(it->second);
+      refreshNeuronControlHandshakeWatchdog(&it->second->neuron, "api-credentials-collected");
     }
     redriveOwedDeploymentRecovery();
     (void)pushDueApiCredentialReplacements();
@@ -27047,6 +27049,10 @@ public:
     if (neuron->machine != nullptr && neuron->machine->stateUploadRequestPending &&
         neuron->machine->stateUploadRequestIOGeneration == neuron->ioGeneration)
       return false;
+
+    // This Brain has not asked it yet: finishApiCredentialCollection does, and
+    // arms the watchdog for the answer.
+    if (neuron->machine != nullptr && neuronStateUploadsAwaitingApiCredentials.contains(neuron->machine->uuid)) return true;
 
     return ignited == false || brainConfig.datacenterFragment == 0 || machineNeedsNeuronStateRefresh(neuron->machine) == false;
   }
