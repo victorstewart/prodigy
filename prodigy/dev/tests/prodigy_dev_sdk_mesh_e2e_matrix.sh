@@ -443,7 +443,7 @@ stage_python_sdk_dependencies()
 
 stage_python_native_extension_dependencies()
 {
-   local site_packages="$1"
+   local python_tree="$1"
    local context_root="$2"
    local library=""
 
@@ -460,7 +460,7 @@ stage_python_native_extension_dependencies()
       mkdir -p "${context_root}$(dirname "${library}")"
       cp -aL "${library}" "${context_root}${library}"
    done < <(
-      find "${site_packages}" -type f -name '*.so' -print0 \
+      find "${python_tree}" -type f -name '*.so' -print0 \
          | xargs -0 -r ldd 2>/dev/null \
          | awk '/=> \// { print $(NF - 1); next } /^\// { print $1 }' \
          | sort -u
@@ -490,7 +490,18 @@ build_python_blob()
    fi
    mkdir -p "${staged_python_stdlib}/site-packages"
    cp -aL "${staged_python_site_packages}/." "${staged_python_stdlib}/site-packages/"
-   if stage_python_native_extension_dependencies "${staged_python_site_packages}" "${staged_python_native_libs}"
+   # An extension whose own libraries this host lacks (tkinter without Tk)
+   # cannot be imported here either; the image leaves it out.
+   local extension=""
+   while IFS= read -r -d '' extension
+   do
+      if ldd "${extension}" 2>/dev/null | grep -q '=> not found'
+      then
+         rm -f "${extension}"
+      fi
+   done < <(find "${staged_python_stdlib}" -type f -name '*.so' -print0)
+   # The staged standard library now holds the site packages as well.
+   if stage_python_native_extension_dependencies "${staged_python_stdlib}" "${staged_python_native_libs}"
    then
       staged_python_native_libs_present=1
    fi
@@ -869,6 +880,11 @@ run_language_suite()
          exit 1
          ;;
    esac
+   if [[ ! -s "${blob}" ]]
+   then
+      echo "FAIL: no container artifact was built for ${language}"
+      exit 1
+   fi
 
    resolved_advertiser_plan="$(materialize_plan_for_target_arch "${advertiser_plan}" "${language}.advertiser")"
    resolved_subscriber_plan="$(materialize_plan_for_target_arch "${subscriber_plan}" "${language}.subscriber")"
