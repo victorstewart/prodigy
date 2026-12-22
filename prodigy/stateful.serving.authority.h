@@ -194,6 +194,9 @@ static inline bool prodigyConditionalHandoffTransitionValid(
     };
     if (!paired(previous)) return true;
     if (next.operationID != previous.operationID) return false;
+    // Without a confirmed base no fence was ever sent, so an abort owes the
+    // predecessor nothing.
+    if (receipt.phase == Phase::none && prodigyMemberRelocationAbort(previous, next)) return true;
     if (receipt.phase == Phase::none)
       return next.phase == previous.phase && next.replacementContainerUUID == previous.replacementContainerUUID && paired(next);
     return receipt.predecessorUUID == previous.relocationSourceUUID &&
@@ -201,7 +204,21 @@ static inline bool prodigyConditionalHandoffTransitionValid(
            receipt.successorMachineUUID == previous.relocationMachineUUID && receipt.sourceEpoch == previous.sourceEpoch;
   }
   if (next.operationID != previous.operationID)
-    return prior.phase == Phase::activateReplacement && next.operationID > previous.operationID;
+    return (prior.phase == Phase::activateReplacement || (prior.phase == Phase::reopenOld && prior.ready)) &&
+           next.operationID > previous.operationID;
+  if (receipt.phase == Phase::reopenOld)
+  {
+    // Only a move that has not cut over can be given up, and for good.
+    if (prior.phase == Phase::reopenOld ? next.phase != previous.phase || (prior.ready && !receipt.ready)
+                                        : !prodigyMemberRelocationAbort(previous, next)) return false;
+    auto expected = prior;
+    expected.phase = Phase::reopenOld;
+    expected.ready = receipt.ready;
+    expected.proof.clear();
+    return expected == receipt;
+  }
+  // An abort that leaves the predecessor fenced would keep its slot closed.
+  if (prodigyMemberRelocationAbort(previous, next)) return false;
   if (receipt.phase < prior.phase ||
       (previous.phase == StatefulWorkerTopologyUpgradePhase::none && next.phase != previous.phase) ||
       (previous.phase == StatefulWorkerTopologyUpgradePhase::retiringMember &&
@@ -279,7 +296,7 @@ static inline bool prodigyValidateStatefulServingAuthority(
   else
   {
     if (!positional || !authority.allMasters || authority.initialCohortV1 ||
-        !prodigyConditionalHandoffValid(receipt) || !receipt.response || !receipt.ready ||
+        !prodigyConditionalHandoffRetained(receipt) ||
         receipt.deploymentID != authority.deploymentID || receipt.operationID != authority.operationID ||
         receipt.sourceEpoch != authority.sourceEpoch || receipt.newRevision != authority.operationID ||
         receipt.newRevision > authority.revision || receipt.oldRevision != receipt.standbyRevision ||
@@ -292,7 +309,8 @@ static inline bool prodigyValidateStatefulServingAuthority(
           (retiring ? receipt.phase != Phase::verifyReplacement : receipt.phase > Phase::verifyReplacement)) return false;
     }
     else if (authority.phase != StatefulWorkerTopologyUpgradePhase::none || authority.targetEpoch != authority.sourceEpoch ||
-             (receipt.phase != Phase::verifyReplacement && receipt.phase != Phase::activateReplacement)) return false;
+             (receipt.phase != Phase::verifyReplacement && receipt.phase != Phase::activateReplacement &&
+              receipt.phase != Phase::reopenOld)) return false;
   }
   uint32_t movingShard = UINT32_MAX;
   bytell_hash_map<uint128_t, uint128_t> reservations;
@@ -373,8 +391,9 @@ static inline bool prodigyValidateStatefulServingAuthority(
   for (const auto& move : authority.pendingRelocations)
     if (!memberUUIDs.contains(move.sourceUUID)) return false;
 
-  if (confirmed && (!memberUUIDs.contains(receipt.successorUUID) ||
-      memberUUIDs.contains(receipt.predecessorUUID) != relocating)) return false;
+  const bool reopened = receipt.phase == Phase::reopenOld;
+  if (confirmed && (memberUUIDs.contains(receipt.successorUUID) == reopened ||
+      memberUUIDs.contains(receipt.predecessorUUID) != (relocating || reopened))) return false;
   uint8_t occupiedSlots = 0;
   for (const BrainReplicatedContainerRuntimeState& state : payload)
   {

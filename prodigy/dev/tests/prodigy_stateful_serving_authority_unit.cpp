@@ -404,6 +404,45 @@ static void testConditionalRelocation()
   check(BitseryEngine::deserializeSafe(bytes, decoded) && decoded == legacy,
         "legacy authority has no handoff and clears previous proof");
 
+  // The standby is lost before the cutover. The Brain commits the reopening
+  // with the three original members, then records the predecessor's answer.
+  {
+    const auto lost = states.back();
+    states.pop_back();
+    auto abort = move(Phase::none);
+    abort.conditionalHandoff = ack;
+    check(!valid(abort) && !prodigyConditionalHandoffTransitionValid(fenced, abort), "a fence cannot be left behind by an abort");
+    abort.conditionalHandoff.phase = Ack::reopenOld;
+    abort.conditionalHandoff.ready = false;
+    abort.conditionalHandoff.proof.clear();
+    check(valid(abort) && prodigyConditionalHandoffTransitionValid(fenced, abort) &&
+          prodigyConditionalHandoffTransitionValid(prepared, abort) && prodigyConditionalHandoffTransitionValid(paired, abort),
+          "a lost standby returns the slot to its predecessor from every earlier phase");
+    String wire;
+    ProdigyStatefulServingAuthority reread;
+    BitseryEngine::serialize(wire, abort);
+    check(BitseryEngine::deserializeSafe(wire, reread) && reread == abort, "the reopening is durable before it is answered");
+    auto other = abort;
+    other.conditionalHandoff.successorUUID++;
+    check(!prodigyConditionalHandoffTransitionValid(fenced, other), "an abort names the standby it gives up");
+    auto silent = abort;
+    silent.conditionalHandoff = {};
+    check(!prodigyConditionalHandoffTransitionValid(fenced, silent) && !prodigyConditionalHandoffTransitionValid(prepared, silent) &&
+          prodigyConditionalHandoffTransitionValid(paired, silent), "only a move without a base may end without a reopening");
+    auto later = silent;
+    later.operationID++;
+    check(!prodigyConditionalHandoffTransitionValid(abort, later), "the next move waits for the reopening");
+    auto answered = abort;
+    answered.conditionalHandoff.ready = true;
+    check(valid(answered) && prodigyConditionalHandoffTransitionValid(abort, answered) &&
+          prodigyConditionalHandoffTransitionValid(answered, later) && !prodigyConditionalHandoffTransitionValid(answered, abort),
+          "an answered reopening is final and yields to the next move");
+    check(!prodigyConditionalHandoffTransitionValid(abort, fenced) && !prodigyConditionalHandoffTransitionValid(answered, fenced),
+          "a given-up standby can never resume");
+    states.push_back(lost);
+    check(!valid(abort), "a reopened predecessor has no standby beside it");
+  }
+
   states.front().plan.advertisements.erase(99);
   auto retiring = move(Phase::retiringMember);
   retiring.conditionalHandoff = ack;
@@ -430,6 +469,15 @@ static void testConditionalRelocation()
   wrong.conditionalHandoff.baseProof[31] = 0;
   check(!prodigyConditionalHandoffTransitionValid(steady, wrong), "activation must retain the prepared base");
   check(!prodigyConditionalHandoffTransitionValid(activated, steady), "cannot regress an activation");
+  for (const auto *cutover : {&retiring, &steady, &activated})
+  {
+    auto late = *cutover;
+    late.phase = Phase::none;
+    late.conditionalHandoff.phase = Ack::reopenOld;
+    late.conditionalHandoff.ready = false;
+    late.conditionalHandoff.proof.clear();
+    check(!prodigyConditionalHandoffTransitionValid(*cutover, late), "no reopening after the cutover");
+  }
   missing.operationID++;
   check(prodigyConditionalHandoffTransitionValid(activated, missing) &&
         !prodigyConditionalHandoffTransitionValid(steady, missing), "only an activated operation may yield to a newer one");

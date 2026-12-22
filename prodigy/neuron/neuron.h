@@ -6010,9 +6010,7 @@ public:
         !prodigyConditionalHandoffValid(handoff) || handoff.recipientUUID() != uuid ||
         handoff.deploymentID != plan.config.deploymentID() || handoff.shardGroup != plan.shardGroup) return nullptr;
 
-    const uint128_t machine = handoff.phase == ProdigyConditionalHandoffPhase::fenceOld
-        ? handoff.predecessorMachineUUID : handoff.successorMachineUUID;
-    return machine == controlTransportCredentials.self.nodeUUID ? live->second : nullptr;
+    return handoff.recipientMachineUUID() == controlTransportCredentials.self.nodeUUID ? live->second : nullptr;
   }
 
   // Brain tells one local stateful member that another member of its

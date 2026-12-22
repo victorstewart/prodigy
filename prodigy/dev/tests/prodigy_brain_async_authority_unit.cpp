@@ -911,6 +911,17 @@ static void testConditionalHandoffDecisions(Suite& suite)
   --move.operationID;
   reply.phase = Phase::activateReplacement;
   suite.expect(!sent.resumes(move) && !Brain::nextConditionalHandoff(move, command), "handoff_activation_terminal");
+  reply.phase = Phase::reopenOld;
+  reply.ready = false;
+  reply.proof.clear();
+  suite.expect(sent.resumes(move) && Brain::nextConditionalHandoff(move, command) && command.phase == Phase::reopenOld &&
+               !command.response && command.recipientUUID() == reply.predecessorUUID && command.baseProof == reply.baseProof,
+               "handoff_abort_reopens_the_original");
+  move.phase = State::relocatingMember;
+  suite.expect(!Brain::nextConditionalHandoff(move, command), "handoff_reopening_follows_the_committed_abort");
+  move.phase = State::none;
+  reply.ready = true;
+  suite.expect(!sent.resumes(move) && !Brain::nextConditionalHandoff(move, command), "handoff_reopening_terminal");
 }
 
 static void testPersistedApplicationIDFrontier(Suite& suite)

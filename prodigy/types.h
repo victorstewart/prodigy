@@ -5516,7 +5516,10 @@ enum class ProdigyConditionalHandoffPhase : uint8_t {
   prepareStandby = 1,
   fenceOld = 2,
   verifyReplacement = 3,
-  activateReplacement = 4
+  activateReplacement = 4,
+  // The Brain gave the move up before its cutover. The predecessor takes its
+  // slot back at the same revision, whether or not it had fenced.
+  reopenOld = 5
 };
 
 // A single request and its reply name the same two container incarnations.
@@ -5538,16 +5541,19 @@ struct ProdigyConditionalHandoff {
 
   bool operator==(const ProdigyConditionalHandoff&) const = default;
 
-  uint128_t recipientUUID() const
+  bool addressesPredecessor() const
   {
-    return phase == ProdigyConditionalHandoffPhase::fenceOld ? predecessorUUID : successorUUID;
+    return phase == ProdigyConditionalHandoffPhase::fenceOld || phase == ProdigyConditionalHandoffPhase::reopenOld;
   }
+
+  uint128_t recipientUUID() const { return addressesPredecessor() ? predecessorUUID : successorUUID; }
+  uint128_t recipientMachineUUID() const { return addressesPredecessor() ? predecessorMachineUUID : successorMachineUUID; }
 };
 
 static inline bool prodigyConditionalHandoffValid(const ProdigyConditionalHandoff& v)
 {
   using Phase = ProdigyConditionalHandoffPhase;
-  if (v.protocolVersion != 1 || v.phase < Phase::prepareStandby || v.phase > Phase::activateReplacement ||
+  if (v.protocolVersion != 1 || v.phase < Phase::prepareStandby || v.phase > Phase::reopenOld ||
       (!v.response && v.ready) || !v.operationID || !v.deploymentID || v.shardGroup == UINT32_MAX || !v.sourceEpoch ||
       !v.predecessorUUID || !v.successorUUID || v.predecessorUUID == v.successorUUID ||
       !v.predecessorAddress || !v.successorAddress || v.predecessorAddress == v.successorAddress ||
@@ -5573,6 +5579,14 @@ static inline bool prodigyConditionalHandoffMatches(const ProdigyConditionalHand
   if (request.phase == ProdigyConditionalHandoffPhase::prepareStandby) expected.baseProof = response.baseProof;
   if (request.phase == ProdigyConditionalHandoffPhase::fenceOld) expected.proof = response.proof;
   return expected == response;
+}
+
+// What the serving authority may retain. The Brain commits an abort before it
+// tells the predecessor, so only that phase is stored without its answer.
+static inline bool prodigyConditionalHandoffRetained(const ProdigyConditionalHandoff& v)
+{
+  return prodigyConditionalHandoffValid(v) && v.response &&
+         (v.ready || v.phase == ProdigyConditionalHandoffPhase::reopenOld);
 }
 
 template <typename S>
@@ -5968,8 +5982,7 @@ static void serialize(S&& serializer, ProdigyStatefulServingAuthority& authority
   {
     serializer.object(authority.conditionalHandoff);
     if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-      if (!authority.conditionalHandoff.response || !authority.conditionalHandoff.ready ||
-          !prodigyConditionalHandoffValid(authority.conditionalHandoff))
+      if (!prodigyConditionalHandoffRetained(authority.conditionalHandoff))
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
   if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap) {
