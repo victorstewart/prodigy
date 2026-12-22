@@ -14880,6 +14880,19 @@ private:
     basics_log("resizeKvmMachine success=1 operationID=%s targetMachineUUID=%s guestBootID=%s targetCPUs=%u targetMemoryMiB=%u\n", plan.operationID.c_str(), plan.targetMachineUUID.c_str(), observedBootID.c_str(), plan.targetCPUs, plan.targetMemoryMiB);
   }
 
+  // Reads a pullClusterReport response, whose certificate list is an optional
+  // trailing argument.
+  static bool readClusterStatusReport(Message *response, String& serialized, ClusterStatusReport& report)
+  {
+    uint8_t *args = response->args;
+    String certificates = {};
+    return ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), serialized) &&
+           (args == response->terminal() ||
+            (ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), certificates) &&
+             args == response->terminal())) &&
+           BitseryEngine::deserializeSafe(serialized, report);
+  }
+
   // The certificate list is an optional trailing argument; an older Brain
   // sends none.
   static void appendPublicTlsCertificateReports(Message *response, uint8_t *args, String& text)
@@ -18397,11 +18410,10 @@ REMOTE_RUNTIME
       basics_log("recoverTestClusterFollowerBrain accepted=0 failure=%s\n", failure.empty() ? "cluster report unavailable" : failure.c_str());
       exit(EXIT_FAILURE);
     }
-    String serializedReport = {}; uint8_t *args = response->args;
-    Message::extractToStringView(args, serializedReport);
+    String serializedReport = {};
     ClusterStatusReport report = {};
     MothershipVDCBundleRecovery preflight = {};
-    bool valid = args == response->terminal() && BitseryEngine::deserializeSafe(serializedReport, report) &&
+    bool valid = readClusterStatusReport(response, serializedReport, report) &&
                  prodigyComputeSHA256Hex(serializedReport, preflight.preflightReportSHA256, &failure) &&
                  report.hasTopology && report.topology.machines.size() == 3 && report.machineReports.size() == 3 && cluster.topology.machines.size() == 3;
     uint32_t masters = 0;
@@ -18648,14 +18660,8 @@ REMOTE_RUNTIME
     Message::construct(socket.wBuffer, MothershipTopic::pullClusterReport);
     if (!socket.send()) { failure = socket.ioFailureDetail(); socket.close(); return false; }
     Message *response = socket.recvExpectedTopic(MothershipTopic::pullClusterReport, 1024);
-    bool valid = response != nullptr;
-    if (valid)
-    {
-      uint8_t *args = response->args;
-      String encoded = {};
-      valid = ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), encoded) &&
-              args == response->terminal() && BitseryEngine::deserializeSafe(encoded, report);
-    }
+    String encoded = {};
+    const bool valid = response != nullptr && readClusterStatusReport(response, encoded, report);
     socket.close();
     if (!valid) failure.assign("current whole destination cluster observation is unavailable"_ctv);
     return valid;
@@ -33185,6 +33191,12 @@ public:
                                              std::string& output)
   {
     return formatMachinePurchases(report, cluster, output);
+  }
+
+  static bool unitTestReadClusterStatusReport(Message *response, ClusterStatusReport& report)
+  {
+    String serialized = {};
+    return readClusterStatusReport(response, serialized, report);
   }
 
   static bool unitTestParseMachinePurchaseResolution(int argc, const char *const argv[], ResolveMachinePurchase& request)

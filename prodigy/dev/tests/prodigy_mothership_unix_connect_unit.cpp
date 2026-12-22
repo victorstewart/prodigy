@@ -955,6 +955,34 @@ static void testPerClusterBootstrapSSHKey(TestSuite& suite)
                "bootstrap_key_membership_generates_a_key_for_a_cluster_without_one");
 }
 
+// The Brain appends its certificate list to a cluster report only once it
+// manages a certificate, so every reader has to accept both forms.
+static void testClusterReportCertificateList(TestSuite& suite)
+{
+  ClusterStatusReport sent = {};
+  sent.hasTopology = true;
+  sent.topology.version = 6;
+  String serialized = {};
+  BitseryEngine::serialize(serialized, sent);
+  Vector<PublicTlsCertificateStatusReport> list = {};
+  list.emplace_back().identityName.assign("public-web"_ctv);
+  String certificates = {};
+  BitseryEngine::serialize(certificates, list);
+
+  auto reads = [](String& frame) {
+    ClusterStatusReport received = {};
+    return Mothership::unitTestReadClusterStatusReport(reinterpret_cast<Message *>(frame.data()), received) &&
+           received.hasTopology && received.topology.version == 6;
+  };
+  String plain = {}, listed = {}, trailing = {};
+  Message::construct(plain, MothershipTopic::pullClusterReport, serialized);
+  Message::construct(listed, MothershipTopic::pullClusterReport, serialized, certificates);
+  Message::construct(trailing, MothershipTopic::pullClusterReport, serialized, certificates, certificates);
+  suite.expect(reads(plain), "cluster_report_without_certificates_read");
+  suite.expect(reads(listed), "cluster_report_with_certificates_read");
+  suite.expect(!reads(trailing), "cluster_report_with_unknown_argument_refused");
+}
+
 int main(void)
 {
   if (prodigyTestSelectorsKnown("PRODIGY_TEST_ONLY", {
@@ -964,6 +992,7 @@ int main(void)
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   TestSuite suite;
   testPerClusterBootstrapSSHKey(suite);
+  testClusterReportCertificateList(suite);
   Mothership mothership = {};
 
   // Management endpoint (local/test cluster): reachable endpoint carries the
