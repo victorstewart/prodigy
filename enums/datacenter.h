@@ -616,7 +616,8 @@ enum class PulseTopic : uint16_t {
   sum_row,
   avg_row,
   percentile_matrix,
-  percentile_row
+  percentile_row,
+  settle = 8
 };
 
 enum class ApplicationType : uint64_t {
