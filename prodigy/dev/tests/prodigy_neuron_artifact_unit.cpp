@@ -358,6 +358,16 @@ public:
     return admitRepeatedStateUploadRestore(plan, {}, currentStateUploadRestoreRound());
   }
   bool restoreBarrierPendingForTest() const { return stateUploadRestoresPending(); }
+  uint32_t reportedPendingMemoryMBForTest(uint128_t uuid) const
+  {
+    auto pending = pendingContainerLaunchPlans.find(uuid);
+    return pending == pendingContainerLaunchPlans.end() ? 0 : pending->second.config.memoryMB;
+  }
+  size_t reportedPendingPairingsForTest(uint128_t uuid) const
+  {
+    auto pending = pendingContainerLaunchPlans.find(uuid);
+    return pending == pendingContainerLaunchPlans.end() ? SIZE_MAX : size_t(pending->second.subscriptionPairings.map.size());
+  }
   using Neuron::readStateUploadProcess;
   using Neuron::stateUploadProcessUsesRoot;
 
@@ -3455,9 +3465,17 @@ int main()
     divergent.fragment += 1;
     suite.expect(!replacementNeuron.admitRestoreReplayForTest(divergent) && replacementNeuron.restoreSubmissions == 2,
                  "neuron_state_upload_restore_divergent_plan_cannot_resume_retained_candidate");
-    suite.expect(replacementNeuron.admitRestoreReplayForTest(replay) && replacementNeuron.restoreSubmissions == 3 &&
-                     replacementNeuron.restoreBarrierPendingForTest(),
-                 "neuron_state_upload_restore_settled_candidate_resumes_only_after_matching_upload");
+    // The mesh can pair the member again while its restore waits. The restore
+    // resumes; the inventory keeps naming the pairings the process holds.
+    ContainerPlan repaired = replay;
+    repaired.subscriptionPairings.emplace(71, uint128_t(0x1001), uint128_t(0x2001), 71, 8080);
+    // Resized too: the live process keeps its grant until a resize applies it.
+    repaired.config.memoryMB += 64;
+    suite.expect(replacementNeuron.admitRestoreReplayForTest(repaired) && replacementNeuron.restoreSubmissions == 3 &&
+                     replacementNeuron.restoreBarrierPendingForTest() &&
+                     replacementNeuron.reportedPendingPairingsForTest(replay.uuid) == 0 &&
+                     replacementNeuron.reportedPendingMemoryMBForTest(replay.uuid) == replay.config.memoryMB,
+                 "neuron_state_upload_restore_settled_candidate_resumes_after_an_upload_with_new_pairings");
   }
   {
     ScopedArtifactStore leaf;

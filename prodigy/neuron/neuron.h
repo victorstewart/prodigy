@@ -397,7 +397,6 @@ protected:
   struct PendingContainerLaunchReplay final {
     ContainerPlan plan;
     NeuronContainerMetricPolicy metricPolicy;
-    String identity;
   };
   bytell_hash_map<uint128_t, PendingContainerLaunchReplay> pendingContainerLaunchReplays;
   uint64_t stateUploadRestoreEpoch = 0;
@@ -2179,38 +2178,120 @@ protected:
     }
   }
 
+  // What the Brain itself changes on a container whose launch is still
+  // pending: the mesh pairs and re-keys it, credentials and QUIC connection-ID
+  // keys rotate, a live deployment update restates its wormholes, whiteholes
+  // and network access, a canary becomes base, and the store gains a shard
+  // group. The rest is runtime status. Every other field was fixed when the
+  // launch was scheduled; a field added to the plan counts as fixed until it
+  // is named here.
+  static void copyBrainUpdatedLaunchFields(ContainerPlan& to, const ContainerPlan& from)
+  {
+    to.subscriptionPairings = from.subscriptionPairings;
+    to.advertisementPairings = from.advertisementPairings;
+    to.hasCredentialBundle = from.hasCredentialBundle;
+    to.credentialBundle = from.credentialBundle;
+    to.wormholes = from.wormholes;
+    to.whiteholes = from.whiteholes;
+    to.networkAccess = from.networkAccess;
+    to.lifetime = from.lifetime;
+    to.restartOnFailure = from.restartOnFailure; // follows the lifetime
+    to.nShardGroups = from.nShardGroups;
+    to.state = from.state;
+    to.runtimeReady = from.runtimeReady;
+    to.recoveryHeld = from.recoveryHeld;
+    to.recoveryHeldReason = from.recoveryHeldReason;
+    to.recoveryHeldSinceMs = from.recoveryHeldSinceMs;
+  }
+
+  // The grant an in-place vertical resize changes on every member, a pending
+  // one included. No process holds the old grant once the old worker drained,
+  // so the relaunch starts at the new one. Preparation of a storage image that
+  // exists never shrinks or recreates it, and refuses one smaller than the
+  // grant.
+  static void copyBrainResizedLaunchFields(ContainerPlan& to, const ContainerPlan& from)
+  {
+    to.config.nLogicalCores = from.config.nLogicalCores;
+    to.config.sharedCPUMillis = from.config.sharedCPUMillis;
+    to.config.memoryMB = from.config.memoryMB;
+    to.config.storageMB = from.config.storageMB;
+  }
+
+  // Null when both plans describe the same launch; otherwise the name of a
+  // field that differs and may not, for the rejection's error line.
+  static const char *containerLaunchIdentityMismatch(ContainerPlan admitted, ContainerPlan supplied)
+  {
+    copyBrainUpdatedLaunchFields(supplied, admitted);
+    copyBrainResizedLaunchFields(supplied, admitted);
+    canonicalizeContainerPlanIdentity(admitted);
+    canonicalizeContainerPlanIdentity(supplied);
+    String admittedIdentity = {}, suppliedIdentity = {};
+    if (!BitseryEngine::serialize(admittedIdentity, admitted) ||
+        !BitseryEngine::serialize(suppliedIdentity, supplied)) return "unserializable";
+    if (admittedIdentity == suppliedIdentity) return nullptr;
+
+    const char *mismatch = nullptr;
+    auto check = [&](const char *name, auto&& field) {
+      if (mismatch != nullptr) return;
+      ContainerPlan probe = admitted;
+      field(probe) = field(supplied);
+      String identity = {};
+      if (!BitseryEngine::serialize(identity, probe) || identity != admittedIdentity) mismatch = name;
+    };
+    check("uuid", [](ContainerPlan& plan) -> auto& { return plan.uuid; });
+    check("config.applicationID", [](ContainerPlan& plan) -> auto& { return plan.config.applicationID; });
+    check("config.versionID", [](ContainerPlan& plan) -> auto& { return plan.config.versionID; });
+    check("config.containerBlobSHA256", [](ContainerPlan& plan) -> auto& { return plan.config.containerBlobSHA256; });
+    check("config.filesystemMB", [](ContainerPlan& plan) -> auto& { return plan.config.filesystemMB; });
+    check("config", [](ContainerPlan& plan) -> auto& { return plan.config; });
+    check("applicationName", [](ContainerPlan& plan) -> auto& { return plan.applicationName; });
+    check("subscriptions", [](ContainerPlan& plan) -> auto& { return plan.subscriptions; });
+    check("advertisements", [](ContainerPlan& plan) -> auto& { return plan.advertisements; });
+    check("taskAttemptNumber", [](ContainerPlan& plan) -> auto& { return plan.taskAttemptNumber; });
+    check("fragment", [](ContainerPlan& plan) -> auto& { return plan.fragment; });
+    check("useHostNetworkNamespace", [](ContainerPlan& plan) -> auto& { return plan.useHostNetworkNamespace; });
+    check("addresses", [](ContainerPlan& plan) -> auto& { return plan.addresses; });
+    check("assignedGPUMemoryMBs", [](ContainerPlan& plan) -> auto& { return plan.assignedGPUMemoryMBs; });
+    check("assignedGPUDevices", [](ContainerPlan& plan) -> auto& { return plan.assignedGPUDevices; });
+    check("createdAtMs", [](ContainerPlan& plan) -> auto& { return plan.createdAtMs; });
+    check("shardGroup", [](ContainerPlan& plan) -> auto& { return plan.shardGroup; });
+    check("requiresDatacenterUniqueTag", [](ContainerPlan& plan) -> auto& { return plan.requiresDatacenterUniqueTag; });
+    check("isStateful", [](ContainerPlan& plan) -> auto& { return plan.isStateful; });
+    check("statefulMeshRoles", [](ContainerPlan& plan) -> auto& { return plan.statefulMeshRoles; });
+    check("statefulTopology", [](ContainerPlan& plan) -> auto& { return plan.statefulTopology; });
+    check("initialEmptyStoreAuthorized", [](ContainerPlan& plan) -> auto& { return plan.initialEmptyStoreAuthorized; });
+    return mismatch != nullptr ? mismatch : "unnamed";
+  }
+
+  // Holds the launch the current Brain stream restated until the old worker
+  // has drained. The newest restatement on that stream is the one launched.
   bool queuePendingContainerLaunchReplay(ContainerPlan plan,
-                                         NeuronContainerMetricPolicy metricPolicy)
+                                         NeuronContainerMetricPolicy metricPolicy,
+                                         const char **mismatch = nullptr)
   {
     auto pending = pendingContainerLaunchPlans.find(plan.uuid);
     if (pending == pendingContainerLaunchPlans.end())
     {
       return false;
     }
-    ContainerPlan pendingPlan = pending->second;
-    canonicalizeContainerPlanIdentity(pendingPlan);
-    NeuronContainerBootstrap bootstrap = {};
-    bootstrap.plan = plan;
-    bootstrap.metricPolicy = metricPolicy;
-    canonicalizeContainerPlanIdentity(bootstrap.plan);
-
-    String pendingIdentity = {}, suppliedIdentity = {}, replayIdentity = {};
-    if (!BitseryEngine::serialize(pendingIdentity, pendingPlan) ||
-        !BitseryEngine::serialize(suppliedIdentity, bootstrap.plan) ||
-        suppliedIdentity != pendingIdentity ||
-        !BitseryEngine::serialize(replayIdentity, bootstrap) || replayIdentity.size() == 0)
+    const char *differs = containerLaunchIdentityMismatch(pending->second, plan);
+    if (mismatch != nullptr) *mismatch = differs;
+    if (differs != nullptr)
     {
       return false;
     }
-    auto existing = pendingContainerLaunchReplays.find(plan.uuid);
-    if (existing != pendingContainerLaunchReplays.end())
-    {
-      return existing->second.identity == replayIdentity;
-    }
+    // The inventory reports this plan until the launch is published, and the
+    // Brain takes the pairings it names as the ones the process will hold.
+    copyBrainUpdatedLaunchFields(pending->second, plan);
+    copyBrainResizedLaunchFields(pending->second, plan);
+    // The restated plan already reflects every change sent before it. A
+    // change still queued from an earlier stream would undo a later one.
+    pendingAdvertisementPairings.erase(plan.uuid);
+    pendingSubscriptionPairings.erase(plan.uuid);
+    pendingCredentialRefreshes.erase(plan.uuid);
     PendingContainerLaunchReplay replay = {};
     replay.plan = std::move(plan);
     replay.metricPolicy = metricPolicy;
-    replay.identity = std::move(replayIdentity);
     const uint128_t uuid = replay.plan.uuid;
     pendingContainerLaunchReplays.insert_or_assign(uuid, std::move(replay));
     return true;
@@ -10719,15 +10800,21 @@ protected:
   }
 
   bool admitRepeatedStateUploadRestore(const ContainerPlan& plan,
-      const NeuronContainerMetricPolicy& metrics, uint64_t epoch)
+      const NeuronContainerMetricPolicy& metrics, uint64_t epoch, const char **mismatch = nullptr)
   {
     auto found = pendingStateUploadRestores.find(plan.uuid);
     if (found == pendingStateUploadRestores.end()) return true; // Existing launch owner.
     StateUploadRestoreOperation& operation = *found->second;
-    String identity;
-    if (!BitseryEngine::serialize(identity, plan)) return false;
-    if (!operation.container || identity != operation.planIdentity ||
+    ContainerPlan admitted = {};
+    if (!BitseryEngine::deserializeSafe(operation.planIdentity, admitted)) return false;
+    const char *differs = containerLaunchIdentityMismatch(std::move(admitted), plan);
+    if (mismatch != nullptr) *mismatch = differs;
+    if (!operation.container || differs != nullptr ||
         memcmp(&operation.fragment, &lcsubnet6, sizeof(lcsubnet6)) != 0) return false;
+    // The process is already running with the plan first admitted, and the
+    // inventory must name what it holds. The Brain compares that inventory
+    // with its mesh and its outstanding resizes and sends what differs, as it
+    // does for a container that is already published.
     operation.container->neuronScalingDimensionsMask = metrics.scalingDimensionsMask;
     operation.container->neuronMetricsCadenceMs = metrics.metricsCadenceMs;
     operation.requestedStream = brain;
@@ -11147,7 +11234,8 @@ public:
           // them in a separate non-inlined frame so the bounded control
           // dispatcher does not reserve that storage for every Neuron topic.
           const char *stateUploadRejection = "unknown";
-          auto applyStateUploadPlans = [this, &args, terminal, restoreEpoch, &stateUploadRejection]() __attribute__((noinline)) -> bool {
+          const char *stateUploadMismatch = nullptr;
+          auto applyStateUploadPlans = [this, &args, terminal, restoreEpoch, &stateUploadRejection, &stateUploadMismatch]() __attribute__((noinline)) -> bool {
             bool malformedStateUpload = false;
             while (args < terminal) // it's possible that some of these containers died right?
             {
@@ -11200,7 +11288,7 @@ public:
                 // pending-launch callback marks the UUID drained; no second
                 // worker may materialize the same UUID concurrently.
                 const uint128_t replayUUID = restoredPlan.uuid;
-                if (!queuePendingContainerLaunchReplay(std::move(restoredPlan), metricPolicy))
+                if (!queuePendingContainerLaunchReplay(std::move(restoredPlan), metricPolicy, &stateUploadMismatch))
                 {
                   stateUploadRejection = "pending-replay-identity";
                   malformedStateUpload = true;
@@ -11212,7 +11300,7 @@ public:
                 }
                 continue;
               }
-              if (!admitRepeatedStateUploadRestore(restoredPlan, metricPolicy, restoreEpoch))
+              if (!admitRepeatedStateUploadRestore(restoredPlan, metricPolicy, restoreEpoch, &stateUploadMismatch))
               {
                 stateUploadRejection = "repeat-restore-admission";
                 malformedStateUpload = true;
@@ -11612,8 +11700,8 @@ public:
           {
             basics_log("neuron stateUpload malformed plan payload\n");
             std::fprintf(stderr,
-                         "neuron stateUpload rejected reason=%s\n",
-                         stateUploadRejection);
+                         "neuron stateUpload rejected reason=%s field=%s\n",
+                         stateUploadRejection, stateUploadMismatch ? stateUploadMismatch : "none");
             std::fflush(stderr);
             rejectStateUpload();
           }

@@ -1619,6 +1619,18 @@ public:
     resetContainerLaunchControlForBrainReplacement();
   }
 
+  const char *pendingReplayMismatchForTest(const ContainerPlan& plan) const
+  {
+    auto pending = pendingContainerLaunchPlans.find(plan.uuid);
+    return pending == pendingContainerLaunchPlans.end() ? "absent" : containerLaunchIdentityMismatch(pending->second, plan);
+  }
+
+  const ContainerPlan *pendingLaunchPlanForTest(uint128_t uuid) const
+  {
+    auto pending = pendingContainerLaunchPlans.find(uuid);
+    return pending == pendingContainerLaunchPlans.end() ? nullptr : &pending->second;
+  }
+
   bool queuePendingContainerLaunchReplayForTest(ContainerPlan plan,
                                                 NeuronContainerMetricPolicy metricPolicy)
   {
@@ -31601,12 +31613,65 @@ static void testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay
                    pairingReplay.queuePendingContainerLaunchReplayForTest(
                        reorderedPairings, bootstrap.metricPolicy),
                "neuron_control_replacement_accepts_same_pairing_membership_in_different_vector_order");
+  // The mesh re-keys and re-pairs a member while its launch is pending. A
+  // second replay on the stream replaces the first one's pairings.
   ContainerPlan changedPairing = reorderedPairings;
   changedPairing.subscriptionPairings.map[71][0].port += 1;
-  suite.expect(!pairingReplay.queuePendingContainerLaunchReplayForTest(
+  changedPairing.advertisementPairings.map[72].pop_back();
+  changedPairing.nShardGroups += 1;
+  changedPairing.lifetime = ApplicationLifetime::canary;
+  // A change queued by an earlier stream is older than the replayed plan.
+  const String staleControl = "earlier-stream-pairing"_ctv;
+  pairingReplay.queuePendingAdvertisementPayloadForTest(pairingOrder.uuid, staleControl);
+  suite.expect(pairingReplay.queuePendingContainerLaunchReplayForTest(
                    changedPairing, bootstrap.metricPolicy) &&
-                   pairingReplay.isPendingContainerLaunch(pairingOrder.uuid),
-               "neuron_control_replacement_rejects_changed_pairing_endpoint_after_vector_canonicalization");
+                   pairingReplay.pendingAdvertisementPayloadCountForTest(pairingOrder.uuid) == 0 &&
+                   pairingReplay.launchedContainerPlansForTest == 0,
+               "neuron_control_replacement_accepts_newer_pairings_before_the_old_worker_drains");
+  suite.expect(pairingReplay.finishPendingContainerLaunch(pairingOrder.uuid, pairingAdmission) &&
+                   pairingReplay.launchedContainerPlansForTest == 1 &&
+                   pairingReplay.lastLaunchedContainerPlanForTest.subscriptionPairings.map[71].size() == 2 &&
+                   pairingReplay.lastLaunchedContainerPlanForTest.subscriptionPairings.map[71][0].port ==
+                       changedPairing.subscriptionPairings.map[71][0].port &&
+                   pairingReplay.lastLaunchedContainerPlanForTest.advertisementPairings.map[72].size() == 1 &&
+                   pairingReplay.lastLaunchedContainerPlanForTest.nShardGroups == changedPairing.nShardGroups &&
+                   pairingReplay.lastLaunchedContainerPlanForTest.lifetime == ApplicationLifetime::canary,
+               "neuron_control_replacement_launches_with_the_newest_pairings");
+
+  // What scheduling fixed stays exact, each refusal naming its field.
+  struct FixedField { const char *name; void (*change)(ContainerPlan&); };
+  const FixedField fixedFields[] = {
+      {"config.applicationID", [](ContainerPlan& plan) { plan.config.applicationID += 1; }},
+      {"config.versionID", [](ContainerPlan& plan) { plan.config.versionID += 1; }},
+      {"config.containerBlobSHA256", [](ContainerPlan& plan) { plan.config.containerBlobSHA256.assign("other"_ctv); }},
+      {"config.filesystemMB", [](ContainerPlan& plan) { plan.config.filesystemMB += 1; }},
+      {"config", [](ContainerPlan& plan) { plan.config.sTilKillable += 1; }},
+      {"fragment", [](ContainerPlan& plan) { plan.fragment += 1; }},
+      {"addresses", [](ContainerPlan& plan) { plan.addresses.emplace_back(uint128_t(0x51), uint8_t(128)); }},
+      {"shardGroup", [](ContainerPlan& plan) { plan.shardGroup += 1; }},
+      {"createdAtMs", [](ContainerPlan& plan) { plan.createdAtMs += 1; }},
+      {"isStateful", [](ContainerPlan& plan) { plan.isStateful = !plan.isStateful; }},
+      {"useHostNetworkNamespace", [](ContainerPlan& plan) { plan.useHostNetworkNamespace = !plan.useHostNetworkNamespace; }},
+      {"initialEmptyStoreAuthorized", [](ContainerPlan& plan) { plan.initialEmptyStoreAuthorized = !plan.initialEmptyStoreAuthorized; }},
+  };
+  for (const FixedField& field : fixedFields)
+  {
+    TestNeuron exact = {};
+    exact.interceptContainerLaunchForTest = true;
+    exact.seedBrainStreamForTest(false);
+    const uint64_t exactAdmission = exact.beginPendingContainerLaunch(pairingOrder);
+    exact.replaceBrainControlForPendingLaunchTest();
+    ContainerPlan altered = pairingOrder;
+    field.change(altered);
+    const char *named = exact.pendingReplayMismatchForTest(altered);
+    const bool refused = !exact.queuePendingContainerLaunchReplayForTest(altered, bootstrap.metricPolicy) &&
+        exact.finishPendingContainerLaunch(pairingOrder.uuid, exactAdmission) &&
+        exact.launchedContainerPlansForTest == 0 && exact.pendingContainerLaunchIsDrained(pairingOrder.uuid);
+    if (!refused || named == nullptr || strcmp(named, field.name) != 0)
+      std::fprintf(stderr, "fixed field %s refused=%d named=%s\n", field.name, int(refused), named ? named : "none");
+    suite.expect(refused && named != nullptr && strcmp(named, field.name) == 0,
+                 "neuron_control_replacement_refuses_a_changed_fixed_field_and_names_it");
+  }
 
   TestNeuron retained = {};
   retained.interceptContainerLaunchForTest = true;

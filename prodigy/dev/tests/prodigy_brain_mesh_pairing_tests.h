@@ -490,6 +490,87 @@ static void testLatePairingInventories(TestSuite& suite, ContainerState subscrib
   cluster.forget(&subscriber, false);
 }
 
+// A member's launch is still pending on its Neuron when the control stream is
+// replaced, and by then the mesh has paired it. The Brain resends the plan
+// with that pairing; the Neuron must launch it so, not refuse it for good.
+static void testPendingLaunchReplayCarriesNewPairings(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  MeshPairingTestCluster cluster(true);
+  Machine other = {};
+  other.uuid = uint128_t(0x62470);
+  other.fragment = 0x1262;
+  other.state = MachineState::healthy;
+  other.neuron.isFixedFile = true;
+  other.neuron.fslot = -1;
+  ContainerView advertiser = {}, starting = {};
+  cluster.seed(advertiser, 0x62471, 71, &other);
+  cluster.seed(starting, 0x62472, 72);
+  advertiser.subscriptions.clear();
+  starting.advertisements.clear();
+  starting.state = ContainerState::scheduled;
+  starting.runtimeReady = false;
+  advertiser.remainingSubscriberCapacity = 4;
+  cluster.deployment.containers.insert(&starting);
+  cluster.brain.containers.insert_or_assign(starting.uuid, &starting);
+  cluster.machine.upsertContainerIndexEntry(starting.deploymentID, &starting);
+
+  auto sentPlan = [&](NeuronContainerBootstrap& bootstrap) {
+    Vector<String> bootstraps = {};
+    return cluster.brain.collectNeuronStateUploadBootstraps(&cluster.machine, bootstraps) && bootstraps.size() == 1 &&
+        BitseryEngine::deserializeSafe(bootstraps[0], bootstrap) && bootstrap.plan.uuid == starting.uuid;
+  };
+  NeuronContainerBootstrap spun = {};
+  suite.require(sentPlan(spun) && spun.plan.subscriptionPairings.map.empty(),
+                "mesh_pending_launch_fixture_spins_without_pairings");
+
+  TestNeuron neuron = {};
+  neuron.interceptContainerLaunchForTest = true;
+  neuron.seedBrainStreamForTest(false);
+  neuron.seedLocalContainerSubnetForTest(1, cluster.machine.fragment);
+  const uint64_t admission = neuron.beginPendingContainerLaunch(spun.plan);
+  neuron.replaceBrainControlForPendingLaunchTest();
+
+  cluster.brain.mesh->advertise(meshPairingTestService, &advertiser, meshPairingTestPort, false);
+  cluster.brain.mesh->subscribe(meshPairingTestService, &starting, SubscriptionNature::any, false);
+  const uint128_t secret = cluster.brain.mesh->pairingSecretFor(&advertiser, &starting, meshPairingTestService);
+  suite.require(secret != 0, "mesh_pending_launch_fixture_pairs_while_pending");
+  // An in-place vertical resize commits to the plan every member is generated
+  // from, the pending one included.
+  ApplicationConfig& grant = cluster.deployment.plan.config;
+  applicationApplyCPUCoreTarget(grant, grant.nLogicalCores + 1);
+  grant.memoryMB += 64;
+  grant.storageMB += 32;
+
+  cluster.machine.neuron.wBuffer.clear();
+  cluster.brain.queueNeuronStateUploadForMachine(&cluster.machine);
+  uint32_t uploads = 0;
+  forEachMessageInBuffer(cluster.machine.neuron.wBuffer, [&](Message *frame) {
+    if (NeuronTopic(frame->topic) != NeuronTopic::stateUpload) return;
+    uploads += 1;
+    neuron.dispatchBrainMessageForTest(frame);
+  });
+  const ContainerPlan *reported = neuron.pendingLaunchPlanForTest(starting.uuid);
+  suite.expect(uploads == 1 && !neuron.brainCommandsRejectedForTest() && neuron.launchedContainerPlansForTest == 0 &&
+                   reported != nullptr && reported->subscriptionPairings.map.contains(meshPairingTestService),
+               "mesh_pending_launch_replay_with_new_pairing_is_admitted_and_reported");
+  const bool drained = neuron.finishPendingContainerLaunch(starting.uuid, admission);
+  const auto launched = neuron.lastLaunchedContainerPlanForTest.subscriptionPairings.map.find(meshPairingTestService);
+  suite.expect(drained && neuron.launchedContainerPlansForTest == 1 &&
+                   launched != neuron.lastLaunchedContainerPlanForTest.subscriptionPairings.map.end() &&
+                   launched->second.size() == 1 && launched->second[0].secret == secret,
+               "mesh_pending_launch_starts_with_the_pairing_made_while_it_waited");
+  const ApplicationConfig& started = neuron.lastLaunchedContainerPlanForTest.config;
+  suite.expect(started.nLogicalCores == spun.plan.config.nLogicalCores + 1 &&
+                   started.sharedCPUMillis == grant.sharedCPUMillis &&
+                   started.memoryMB == spun.plan.config.memoryMB + 64 &&
+                   started.storageMB == spun.plan.config.storageMB + 32,
+               "mesh_pending_launch_starts_at_the_size_resized_to_while_it_waited");
+
+  cluster.brain.mesh->stopAllAdvertisments(&advertiser);
+  cluster.forget(&starting, false);
+}
+
 static void testRepeatedMeshInventories(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -1004,6 +1085,7 @@ static void runMeshPairingAuthorityTests(TestSuite& suite)
   testLatePairingInventories(suite, ContainerState::scheduled);
   testLatePairingInventories(suite, ContainerState::healthy);
   testPromotionInventoryBarrier(suite);
+  testPendingLaunchReplayCarriesNewPairings(suite);
   testRepeatedMeshInventories(suite);
   testMeshPairingHalvesAreGatheredOnlyDuringRecovery(suite);
   testFollowerPairingsDoNotSurvivePromotion(suite);
