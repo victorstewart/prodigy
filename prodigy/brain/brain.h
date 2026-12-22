@@ -18872,7 +18872,13 @@ public:
     Machine *machine = findMachineForReplicatedContainerRuntimeState(state);
     if (machine == nullptr)
     {
-      return ReplicatedContainerRuntimeStateApplyResult::deferred;
+      // The container went with a machine that is retired for good, so no
+      // inventory can ever attest this row. Deferring it holds every
+      // deployment's recovery on a new master. Drop it: recovery replaces the
+      // member if the former master had not.
+      return retirementMachineGoneForGood(state.machineUUID)
+          ? ReplicatedContainerRuntimeStateApplyResult::rejected
+          : ReplicatedContainerRuntimeStateApplyResult::deferred;
     }
     // The routing revision includes the machine fragment. A legacy cold
     // restore can materialize its Machine before authenticated inventory

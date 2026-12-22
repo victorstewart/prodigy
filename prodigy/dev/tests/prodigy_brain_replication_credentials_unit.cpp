@@ -43806,6 +43806,65 @@ static void testLegacyLocalCheckpointRequiresExactRetainedWorkerTopology(TestSui
                "legacy_local_checkpoint_rejects_unbound_worker_transition");
 }
 
+// A master can die after it retired a machine whose member it replaced. The
+// next master still holds that member's row, and must not wait for a machine
+// that no longer exists.
+static void testRowOfRetiredMachineDoesNotHoldRecovery(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  TransportCredentialCohortTestBrain brain = {};
+  NoopBrainIaaS iaas = {};
+  brain.iaas = &iaas;
+  brain.nBrains = 1;
+
+  TestNeuron self = {};
+  self.uuid = uint128_t(0x521a0000);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &self;
+  BrainBase *previousBrain = thisBrain;
+  thisBrain = &brain;
+
+  ClusterMachine member = {};
+  member.uuid = self.uuid;
+  member.isBrain = true;
+  brain.authoritativeTopology.machines.push_back(member);
+  ClusterMachine lost = {};
+  lost.uuid = uint128_t(0x521a0001);
+  brain.authoritativeTopology.machines.push_back(lost);
+
+  ApplicationDeployment deployment = {};
+  deployment.plan = makeDeploymentPlan(52'191, 1);
+  const uint64_t deploymentID = deployment.plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, &deployment);
+
+  BrainReplicatedContainerRuntimeState row = {};
+  row.machineUUID = lost.uuid;
+  row.plan.uuid = uint128_t(0x521a0002);
+  row.plan.config = deployment.plan.config;
+  row.plan.state = ContainerState::healthy;
+  brain.applyReplicatedContainerRuntimeState(row);
+  brain.weAreMaster = true;
+  brain.applyPendingReplicatedContainerRuntimeStates(deploymentID);
+  suite.expect(brain.pendingReplicatedContainerRuntimeStates.contains(deploymentID),
+               "replicated_row_waits_for_a_machine_the_topology_still_names");
+
+  brain.authoritativeTopology.machines.pop_back();
+  brain.weAreMaster = false;
+  brain.applyPendingReplicatedContainerRuntimeStates(deploymentID);
+  suite.expect(brain.pendingReplicatedContainerRuntimeStates.contains(deploymentID),
+               "replicated_row_is_not_dropped_by_a_follower");
+
+  brain.weAreMaster = true;
+  brain.applyPendingReplicatedContainerRuntimeStates(deploymentID);
+  suite.expect(brain.pendingReplicatedContainerRuntimeStates.empty() && brain.containers.empty() &&
+                   deployment.containers.empty(),
+               "replicated_row_of_a_retired_machine_does_not_hold_recovery");
+
+  brain.deployments.erase(deploymentID);
+  thisBrain = previousBrain;
+  thisNeuron = previousNeuron;
+}
+
 static void testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -61889,6 +61948,7 @@ int main(void)
   testPromotedMasterCompletesInheritedWorkerTransition(suite);
   testFollowerBrainMachineCarrierLifecycle(suite);
   testBrainMachineExecSealsBoundCarrier(suite);
+  testRowOfRetiredMachineDoesNotHoldRecovery(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite);
   testBrainNeuronHandlerReportsHardwareFailureAndDecommissionsMachine(suite, true);
