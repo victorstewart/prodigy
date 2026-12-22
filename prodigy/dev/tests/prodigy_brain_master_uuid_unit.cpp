@@ -11366,7 +11366,7 @@ int main(void)
     suite.expect(installed, "self_elect_as_master_rebuilds_disconnected_machine_neuron_installs_socket");
     if (installed)
     {
-      const int staleFslot = machine.neuron.fslot;
+      const uint64_t staleGeneration = machine.neuron.ioGeneration;
       brain.testSelfElectAsMaster("unit-test");
 
       suite.expect(brain.neurons.contains(&machine.neuron), "self_elect_as_master_rebuilds_disconnected_machine_neuron_registers_neuron");
@@ -11374,7 +11374,8 @@ int main(void)
       suite.expect(machine.neuron.nConnectionAttempts == 0, "self_elect_as_master_rebuilds_disconnected_machine_neuron_resets_attempts");
       suite.expect(machine.neuron.nAttemptsBudget > 0, "self_elect_as_master_rebuilds_disconnected_machine_neuron_rearms_attempt_budget");
       suite.expect(machine.neuron.fd >= 0, "self_elect_as_master_rebuilds_disconnected_machine_neuron_recreates_socket");
-      suite.expect(machine.neuron.fslot != staleFslot, "self_elect_as_master_rebuilds_disconnected_machine_neuron_replaces_stale_fixed_slot");
+      // The stale slot is free by then, so the new socket may get its number.
+      suite.expect(machine.neuron.ioGeneration != staleGeneration, "self_elect_as_master_rebuilds_disconnected_machine_neuron_replaces_stale_generation");
       suite.expect(brain.neuronControlInstallFromBrainCalls == 1, "self_elect_as_master_rebuilds_disconnected_machine_neuron_reinstalls_socket");
     }
 
