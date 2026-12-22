@@ -118,6 +118,7 @@ public:
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
   bool applicationIDEnrollmentAcknowledged = false;
+  bool apiCredentialCollectionAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
   uint64_t authorityElectionRequestEpoch = 0;
   uint64_t authorityElectionLocalGeneration = 0;
@@ -221,6 +222,7 @@ public:
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     applicationIDEnrollmentAcknowledged = false;
+    apiCredentialCollectionAcknowledged = false;
     clearAuthorityElectionObservation();
     containerRetirementCapabilityUUID = 0;
     containerRetirementCapabilityBootNs = 0;

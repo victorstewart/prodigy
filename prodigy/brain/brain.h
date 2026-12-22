@@ -10845,6 +10845,7 @@ public:
   void commitApiCredentialSet(uint16_t applicationID, PersistenceCompletion written, std::function<void(const String& unknown)> confirmed = {})
   {
     pendingApiCredentialApplications.insert(applicationID);
+    apiCredentialApplicationsChanged.insert(applicationID);
     const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
     const uint64_t epoch = masterAuthorityEpoch;
     const uint64_t generation = masterAuthorityRuntimeState.generation + 1;
@@ -10865,6 +10866,147 @@ public:
                 confirmed(outcome == AuthorityCommitOutcome::committed ? String() : failure);
               });
         });
+  }
+
+  // Installs `candidate` for this Brain and its followers, and puts back what
+  // it replaced if it cannot be written.
+  void installApiCredentialSet(const ApplicationApiCredentialSet& candidate)
+  {
+    std::shared_ptr<ApplicationApiCredentialSet> previous = {};
+    if (auto it = apiCredentialSetsByApp.find(candidate.applicationID); it != apiCredentialSetsByApp.end())
+    {
+      previous = std::make_shared<ApplicationApiCredentialSet>(it->second);
+    }
+    apiCredentialSetsByApp.insert_or_assign(candidate.applicationID, candidate);
+    commitApiCredentialSet(candidate.applicationID,
+        [this, authorityEpoch = masterAuthorityEpoch, applicationID = candidate.applicationID, setGeneration = candidate.setGeneration, previous](bool durable) {
+          auto current = apiCredentialSetsByApp.find(applicationID);
+          if (durable || masterAuthorityEpoch != authorityEpoch || current == apiCredentialSetsByApp.end() ||
+              current->second.setGeneration != setGeneration) return;
+          if (previous) apiCredentialSetsByApp.insert_or_assign(applicationID, *previous);
+          else apiCredentialSetsByApp.erase(applicationID);
+        });
+  }
+
+  // Without an election by authority state ("tls" transport) the lowest UUID
+  // becomes master, whatever it holds. So every follower offers its credential
+  // sets to a master it adopts, ahead of its reconcileState request, and the
+  // master takes the newest before it registers, launches with or pushes any.
+  // It waits for a majority of Brains, one of which holds each confirmed set,
+  // but no longer than this: with fewer reachable, a cluster runs on with what
+  // its master holds.
+  constexpr static uint32_t apiCredentialCollectionTimeoutMs = 15'000;
+  int64_t apiCredentialCollectionDeadlineMs = 0; // 0 once collected.
+  bytell_hash_set<uint128_t> apiCredentialSetReporters;
+  bytell_hash_set<uint16_t> collectedApiCredentialApplications; // Written once collected.
+  bytell_hash_set<uint128_t> neuronStateUploadsAwaitingApiCredentials;
+  // Applications whose set this Brain changed itself since it became master.
+  bytell_hash_set<uint16_t> apiCredentialApplicationsChanged;
+  // A follower's sets that are newer than the master's, by application, and
+  // the master that sent the older one.
+  bytell_hash_map<uint16_t, uint128_t> refusedApiCredentialSets;
+
+  bool apiCredentialSetsCollected(void) const { return apiCredentialCollectionDeadlineMs == 0; }
+
+  void beginApiCredentialCollection(void)
+  {
+    apiCredentialSetReporters.clear();
+    collectedApiCredentialApplications.clear();
+    neuronStateUploadsAwaitingApiCredentials.clear();
+    apiCredentialApplicationsChanged.clear();
+    apiCredentialCollectionDeadlineMs = nBrains > 1 && authorityElectionRequired() == false ? Time::msSinceBoot() + apiCredentialCollectionTimeoutMs : 0;
+  }
+
+  void finishApiCredentialCollection(int64_t nowMs = -1)
+  {
+    if (weAreMaster == false || apiCredentialSetsCollected()) return;
+    if (nowMs < 0) nowMs = Time::msSinceBoot();
+    uint32_t heard = 1;
+    for (BrainView *peer : brains)
+    {
+      heard += peerEligibleForClusterQuorum(peer) && peer->apiCredentialCollectionAcknowledged && apiCredentialSetReporters.contains(peer->uuid) ? 1 : 0;
+    }
+    if (heard <= nBrains / 2)
+    {
+      if (nowMs < apiCredentialCollectionDeadlineMs) return;
+      std::fprintf(stderr, "prodigy error: this new master learned the API credential sets of only %u of %u Brains in %u ms; it continues with those, and a registration confirmed before may be lost\n",
+                   heard, unsigned(nBrains), apiCredentialCollectionTimeoutMs);
+    }
+    apiCredentialCollectionDeadlineMs = 0;
+    for (uint16_t applicationID : collectedApiCredentialApplications)
+    {
+      adoptApiCredentialSet(ApplicationApiCredentialSet(apiCredentialSetsByApp.find(applicationID)->second));
+    }
+    const bytell_hash_set<uint128_t> waiting = std::move(neuronStateUploadsAwaitingApiCredentials);
+    neuronStateUploadsAwaitingApiCredentials = {};
+    for (uint128_t machineUUID : waiting)
+    {
+      auto it = machinesByUUID.find(machineUUID);
+      if (it != machinesByUUID.end() && it->second != nullptr && neuronControlStreamActive(it->second)) queueNeuronStateUploadForMachine(it->second);
+    }
+    redriveOwedDeploymentRecovery();
+    (void)pushDueApiCredentialReplacements();
+  }
+
+  void adoptApiCredentialSet(const ApplicationApiCredentialSet& set)
+  {
+    installApiCredentialSet(set);
+    apiCredentialApplicationsChanged.erase(set.applicationID);
+  }
+
+  static bool apiCredentialSetNewer(const ApplicationApiCredentialSet& set, const ApplicationApiCredentialSet& than)
+  {
+    return std::pair(set.setGeneration, set.updatedAtMs) > std::pair(than.setGeneration, than.updatedAtMs);
+  }
+
+  void offerApiCredentialSets(BrainView *master, bool refusedOnly)
+  {
+    if (authorityElectionRequired() || peerCanExchangeMasterAuthorityState(master) == false) return;
+    for (const auto& [applicationID, set] : apiCredentialSetsByApp)
+    {
+      if (refusedOnly && refusedApiCredentialSets.contains(applicationID) == false) continue;
+      String serializedSet = {};
+      BitseryEngine::serialize(serializedSet, set);
+      Message::construct(master->wBuffer, BrainTopic::replicateApiCredentialSet, serializedSet);
+    }
+  }
+
+  // A set that a follower offers this master. The follower repeats a newer one
+  // until the master's is newer, so one may be passed over while a write of
+  // that application is pending.
+  void takeOfferedApiCredentialSet(BrainView *peer, const ApplicationApiCredentialSet& offered)
+  {
+    if (isActiveMaster() == false || authorityElectionRequired() || offered.applicationID == 0 || peer->isMasterBrain ||
+        brains.contains(peer) == false || peerCanExchangeMasterAuthorityState(peer) == false) return;
+    auto it = apiCredentialSetsByApp.find(offered.applicationID);
+    if (it != apiCredentialSetsByApp.end() && apiCredentialSetNewer(offered, it->second) == false) return;
+    if (apiCredentialSetsCollected() == false)
+    {
+      // Another Brain may offer a newer one before this could be written.
+      apiCredentialSetsByApp.insert_or_assign(offered.applicationID, offered);
+      collectedApiCredentialApplications.insert(offered.applicationID);
+      return;
+    }
+    if (pendingApiCredentialApplications.contains(offered.applicationID)) return;
+    if (it != apiCredentialSetsByApp.end() && apiCredentialApplicationsChanged.contains(offered.applicationID))
+    {
+      // This master has registered a set since, which a majority may have
+      // confirmed. Order that one above the offered one instead.
+      ApplicationApiCredentialSet set = it->second;
+      set.setGeneration = offered.setGeneration + 1;
+      set.updatedAtMs = Time::now<TimeResolution::ms>();
+      installApiCredentialSet(set);
+      return;
+    }
+    adoptApiCredentialSet(offered);
+  }
+
+  // Whether the follower keeps a newer set than `master` sent it. It then
+  // does not hold what an authority receipt would say it holds.
+  bool refusesApiCredentialSetOf(const BrainView *master) const
+  {
+    return authorityElectionRequired() == false && master->apiCredentialCollectionAcknowledged &&
+           std::any_of(refusedApiCredentialSets.begin(), refusedApiCredentialSets.end(), [&](const auto& entry) { return entry.second == master->uuid; });
   }
 
   // A disconnected Brain retains its seat. Only a verified transition ack
@@ -12087,6 +12229,14 @@ public:
                 reported = true;
                 if (subject.reason.empty()) subject.reason.assign(failure.reason);
               }
+              else if (failure.kind == ProdigyCredentialKind::api && failure.generation < subject.generation && container->hasPendingCredentialBundle &&
+                       container->credentialDeliveryRepeats >= apiCredentialDeliveryMaxRepeats &&
+                       credentialBundleHoldsGeneration(container->pendingCredentialBundle, subject.kind, name, subject.generation))
+              {
+                // It never took this one and fails on the one it kept.
+                reported = true;
+                if (subject.reason.empty()) subject.reason.snprintf<"a container still uses generation {itoa}: {}"_ctv>(failure.generation, failure.reason);
+              }
               if (std::find(subject.triedGenerations.begin(), subject.triedGenerations.end(), failure.generation) == subject.triedGenerations.end())
                 subject.triedGenerations.push_back(failure.generation);
             }
@@ -12266,7 +12416,7 @@ public:
 
   uint32_t advanceApiCredentialExpiryNotices(int64_t nowMs)
   {
-    if (weAreMaster == false || brainConfig.clusterUUID == 0)
+    if (weAreMaster == false || brainConfig.clusterUUID == 0 || apiCredentialSetsCollected() == false)
     {
       return 0;
     }
@@ -17181,6 +17331,14 @@ public:
           {
             return;
           }
+          if (refusesApiCredentialSetOf(currentPeer))
+          {
+            // The master repeats this revision, or sends the next one with a
+            // set that this Brain takes.
+            offerApiCredentialSets(currentPeer, true);
+            Ring::queueSend(currentPeer);
+            return;
+          }
           sendMasterAuthorityTransitionAcknowledgement(currentPeer, generation, transitionDigest);
         });
   }
@@ -19667,7 +19825,7 @@ public:
                                            const Vector<ProdigyCredentialFailure>& reported, const Vector<String>& removedNames, const String& reason)
   {
     if (containerReceivesCredentialRefreshes(container) == false || plan.hasApiCredentialPolicy == false ||
-        plan.apiCredentialPolicy.refreshPushEnabled == false)
+        plan.apiCredentialPolicy.refreshPushEnabled == false || apiCredentialSetsCollected() == false)
     {
       return false;
     }
@@ -19763,13 +19921,23 @@ public:
     const DeploymentPlan& plan = deploymentIt->second->plan;
     auto setIt = plan.hasApiCredentialPolicy ? apiCredentialSetsByApp.find(plan.apiCredentialPolicy.applicationID) : apiCredentialSetsByApp.end();
     const ApiCredential *registered = nullptr;
-    bool known = containerWasSentCredential(*container, failure.kind, failure.name, failure.generation);
+    const bool sent = containerWasSentCredential(*container, failure.kind, failure.name, failure.generation);
+    bool known = sent;
+    bool replacedInUse = false;
     if (failure.kind == ProdigyCredentialKind::api && setIt != apiCredentialSetsByApp.end() &&
         containsCredentialName(plan.apiCredentialPolicy.requiredCredentialNames, failure.name))
     {
       registered = findApiCredential(setIt->second, failure.name);
       const ApiCredential *previous = findApiCredential(setIt->second, prodigyPreviousApiCredentialName(failure.name));
       known |= (registered != nullptr && registered->generation == failure.generation) || (previous != nullptr && previous->generation == failure.generation);
+      if (registered != nullptr && failure.generation < registered->generation)
+      {
+        // It still uses a replaced generation, one this Brain may never have
+        // known. If its records say that something newer arrived, they are
+        // wrong: forget that, and the registered one is sent again.
+        replacedInUse = sent == false;
+        known = true;
+      }
     }
     if (known == false)
     {
@@ -19800,6 +19968,12 @@ public:
                      (unsigned long long)(container->uuid >> 64), (unsigned long long)container->uuid, ProdigyCredentialFailure::maxPerContainer);
       }
       return false;
+    }
+    if (replacedInUse && container->hasPendingCredentialBundle == false)
+    {
+      std::erase_if(container->credentialBundle.apiCredentials, [&](const ApiCredential& credential) {
+        return credential.name.equals(failure.name) && credential.generation <= registered->generation;
+      });
     }
     // Still on the generation it held before a delivery that counts as
     // received: that one never arrived, so send it once more.
@@ -22008,31 +22182,21 @@ public:
   void dropExpiredPreviousApiCredentials(void)
   {
     const int64_t nowMs = Time::now<TimeResolution::ms>();
-    Vector<ApplicationApiCredentialSet> previousSets = {};
+    Vector<ApplicationApiCredentialSet> candidates = {};
     for (const auto& [applicationID, set] : apiCredentialSetsByApp)
     {
       if (pendingApiCredentialApplications.contains(applicationID) == false &&
           std::any_of(set.credentials.begin(), set.credentials.end(), [&](const ApiCredential& credential) { return previousApiCredentialExpired(credential, nowMs); }))
       {
-        previousSets.push_back(set);
+        candidates.push_back(set);
       }
     }
-    for (ApplicationApiCredentialSet& previousSet : previousSets)
+    for (ApplicationApiCredentialSet& candidate : candidates)
     {
-      ApplicationApiCredentialSet candidate = previousSet;
       std::erase_if(candidate.credentials, [&](const ApiCredential& credential) { return previousApiCredentialExpired(credential, nowMs); });
       candidate.setGeneration += 1;
       candidate.updatedAtMs = nowMs;
-      apiCredentialSetsByApp.insert_or_assign(candidate.applicationID, candidate);
-      commitApiCredentialSet(candidate.applicationID,
-          [this, authorityEpoch = masterAuthorityEpoch, setGeneration = candidate.setGeneration, previousSet = std::move(previousSet)](bool durable) {
-            auto current = apiCredentialSetsByApp.find(previousSet.applicationID);
-            if (durable == false && masterAuthorityEpoch == authorityEpoch && current != apiCredentialSetsByApp.end() &&
-                current->second.setGeneration == setGeneration)
-            {
-              apiCredentialSetsByApp.insert_or_assign(previousSet.applicationID, previousSet);
-            }
-          });
+      installApiCredentialSet(candidate);
     }
   }
 
@@ -22041,7 +22205,7 @@ public:
   // how many containers were sent something.
   uint32_t pushDueApiCredentialReplacements(void)
   {
-    if (weAreMaster == false)
+    if (weAreMaster == false || apiCredentialSetsCollected() == false)
     {
       return 0;
     }
@@ -25139,6 +25303,10 @@ public:
       return true;
     }
 
+    // Nothing launches with credentials that may already be replaced.
+    if (apiCredentialSetsCollected() == false)
+      return reject("API credential sets of a majority of Brains are not known yet");
+
     // A proof conversion is visible in memory before its authority receipt.
     // Keep the existing scheduling barrier closed until that proof is durable.
     if (!recoveryAuthoritySnapshotDurable())
@@ -27495,6 +27663,7 @@ public:
     expirePersistenceCapacityWaits(Time::msSinceBoot());
     expireMasterAuthorityCommits(Time::msSinceBoot());
     if (!authorityCommitWaiters.empty()) observeAuthorityCommits();
+    finishApiCredentialCollection();
     driveMasterFailoverReachabilityCheck(Time::msSinceBoot());
     recoverPersistenceWriterAfterFailure();
     driveNonDurableStepDownRecovery(Time::msSinceBoot());
@@ -29035,6 +29204,13 @@ public:
     if (machine->stateUploadRequestPending &&
         machine->stateUploadRequestIOGeneration == machine->neuron.ioGeneration)
     {
+      return;
+    }
+
+    // The request carries credentials, and a missing one fails a deployment.
+    if (apiCredentialSetsCollected() == false)
+    {
+      neuronStateUploadsAwaitingApiCredentials.insert(machine->uuid);
       return;
     }
 
@@ -35229,6 +35405,7 @@ public:
     pendingDesignatedMasterPeerKey = 0;
     masterQuorumDegraded = false;
     hasCompletedInitialMasterElection = true;
+    beginApiCredentialCollection();
     if (promotionCommitted)
       captureDurableElasticAddressOperations();
     else
@@ -35546,6 +35723,8 @@ public:
       if (missingArtifact == false) request.deploymentIDs.push_back(plan.config.deploymentID());
     }
 
+    // Ahead of the request, which tells a new master that it has them all.
+    offerApiCredentialSets(brain, false);
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
     Message::construct(brain->wBuffer, BrainTopic::reconcileState, serializedRequest);
@@ -49476,7 +49655,9 @@ public:
     static_assert((ProdigyApplicationIDEnrollmentCapability & (aegisCapabilities | baseCapabilities |
         ProdigyConditionalSlotCapability | ProdigyConditionalHandoffCapability | ProdigyRetiredBrainCapabilityBits)) == 0);
     if (authorityEnrollment.phase != EnrollmentPhase::inactive) enabled |= ProdigyApplicationIDEnrollmentCapability;
-    return baseCapabilities | (bv->transportAEGISEnabled() ? (enabled | slots | handoff) : 0);
+    static_assert((ProdigyApiCredentialCollectionCapability & (aegisCapabilities | baseCapabilities | ProdigyConditionalSlotCapability |
+        ProdigyConditionalHandoffCapability | ProdigyApplicationIDEnrollmentCapability | ProdigyRetiredBrainCapabilityBits)) == 0);
+    return baseCapabilities | (bv->transportAEGISEnabled() ? (enabled | slots | handoff) : ProdigyApiCredentialCollectionCapability);
   }
 
   void appendReservedApplicationServices(BrainView *peer) const
@@ -50102,6 +50283,11 @@ public:
               (authorityCommitTimeoutMs && (args != message->terminal() || !peerCanExchangeMasterAuthorityState(bv))))
           {
             break;
+          }
+          if (apiCredentialSetsCollected() == false && peerCanExchangeMasterAuthorityState(bv))
+          {
+            apiCredentialSetReporters.insert(bv->uuid);
+            finishApiCredentialCollection();
           }
           bytell_hash_set<uint64_t> deploymentIDs;
           for (uint64_t deploymentID : request.deploymentIDs)
@@ -51011,8 +51197,10 @@ public:
         }
       case BrainTopic::replicateApiCredentialSet:
         {
-          // Credentials are master authority; accept them only from it.
-          if (!peerIsCurrentMasterAuthority(bv)) break;
+          // Credentials are master authority. A receipt for the authority state
+          // covers the sets too, so whoever may send that may send these.
+          const bool fromMaster = peerIsCurrentMasterAuthority(bv) || (promotionPending == false && peerCanReceiveMasterAuthoritySnapshot(bv));
+          if (fromMaster == false && (weAreMaster == false || bv == nullptr)) break;
           // set{4}
           String serializedSet;
           Message::extractToStringView(args, serializedSet);
@@ -51020,6 +51208,11 @@ public:
           ApplicationApiCredentialSet incoming;
           if (BitseryEngine::deserializeSafe(serializedSet, incoming) == false)
           {
+            break;
+          }
+          if (weAreMaster)
+          {
+            takeOfferedApiCredentialSet(bv, incoming);
             break;
           }
 
@@ -51031,8 +51224,13 @@ public:
 
           if (shouldAcceptApiCredentialSetReplication(incoming, existing, authorityElectionRequired()))
           {
+            refusedApiCredentialSets.erase(incoming.applicationID);
             apiCredentialSetsByApp.insert_or_assign(incoming.applicationID, incoming);
             persistLocalRuntimeStateAsync();
+          }
+          else if (existing != nullptr)
+          {
+            refusedApiCredentialSets.insert_or_assign(incoming.applicationID, bv->uuid);
           }
 
           break;
@@ -51067,6 +51265,8 @@ public:
           bv->applicationIDEnrollmentAcknowledged = false;
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
             bv->placementPolicyCapabilityAcknowledged = true;
+          bv->apiCredentialCollectionAcknowledged = (capabilities & ProdigyApiCredentialCollectionCapability) != 0;
+          finishApiCredentialCollection();
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(2)) != 0 &&
               bv->transportEncryptionEnabled() && bv->isTransportNegotiated() && bv->tlsPeerVerified &&
               bv->tlsPeerUUID == bv->uuid && bv->uuid != 0 && bv->boottimens != 0)
@@ -59090,6 +59290,10 @@ public:
           {
             response.failure.assign("api credential durability pending; retry"_ctv);
           }
+          else if (apiCredentialSetsCollected() == false)
+          {
+            response.failure.assign("the API credential sets of a majority of Brains are not known to this new master yet; retry"_ctv);
+          }
           else
           {
             response.applicationID = request.applicationID;
@@ -59931,6 +60135,12 @@ public:
           if (deployment->plan.hasApiCredentialPolicy == false)
           {
             rejectInvalidPlan("invalid plan: api credential policy declaration required"_ctv);
+            return;
+          }
+
+          if (apiCredentialSetsCollected() == false && deployment->plan.apiCredentialPolicy.requiredCredentialNames.empty() == false)
+          {
+            rejectInvalidPlan("the API credential sets of a majority of Brains are not known to this new master yet; retry"_ctv);
             return;
           }
 

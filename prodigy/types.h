@@ -5274,6 +5274,10 @@ static constexpr uint64_t ProdigyConditionalSlotCapability = uint64_t(1) << 33;
 static constexpr uint64_t ProdigyMachineBudgetReceiptCapability = uint64_t(1) << 34;
 // A slot-aware reader may predate conditional moves and their retained proof.
 static constexpr uint64_t ProdigyConditionalHandoffCapability = uint64_t(1) << 35;
+// Without an election by authority state, the peer offers its API credential
+// sets to a new master and, as master, takes the newer ones offered to it.
+// Bits 37 and 38 belong to authority changes that are not merged yet.
+static constexpr uint64_t ProdigyApiCredentialCollectionCapability = uint64_t(1) << 40;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |

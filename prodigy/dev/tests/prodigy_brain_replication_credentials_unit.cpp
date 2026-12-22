@@ -51817,6 +51817,207 @@ static void testApiCredentialRegistrationNeedsAMajority(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// Without an election by authority state the lowest UUID wins, so a new
+// master may lack a set that a majority confirmed. It learns the sets of a
+// majority before it registers, launches with or pushes any.
+static void testApiCredentialMasterWithoutElectionCollectsSets(TestSuite& suite)
+{
+  using Fixture = ApiCredentialLifecycleFixture;
+  ScopedAsyncMothershipRing ring = {};
+  ScopedSocketPair sockets[2];
+  if (!sockets[0].create(suite, "api_credential_collection_first_socket") || !sockets[1].create(suite, "api_credential_collection_second_socket")) return;
+  const int32_t slots[2] = {sockets[0].adoptLeftIntoFixedFileSlot(), sockets[1].adoptLeftIntoFixedFileSlot()};
+  TestNeuron self;
+  self.uuid = 0x7741;
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &self;
+
+  auto makeSet = [](const char *material, uint64_t generation, uint64_t setGeneration) {
+    ApplicationApiCredentialSet set = {};
+    set.applicationID = Fixture::applicationID;
+    set.setGeneration = setGeneration;
+    set.updatedAtMs = 1;
+    ApiCredential token = Fixture::credential(material, 0);
+    token.generation = generation;
+    set.credentials.push_back(token);
+    return set;
+  };
+  auto connect = [&](TestBrain& brain, BrainView& peer, uint32_t index) {
+    peer.uuid = 0x7742 + index;
+    peer.boottimens = 7742 + index;
+    peer.version = ProdigyBinaryVersion;
+    peer.connected = true;
+    peer.registrationFresh = true;
+    peer.isFixedFile = true;
+    peer.fslot = slots[index];
+    peer.pendingSend = true;
+    brain.brains.insert(&peer);
+  };
+  auto deliver = [](TestBrain& brain, BrainView& peer, BrainTopic topic, const auto& payload) {
+    String serialized = {};
+    String frame = {};
+    BitseryEngine::serialize(serialized, payload);
+    brain.brainHandler(&peer, buildBrainMessage(frame, topic, serialized));
+  };
+  // An artifact worker polls this ring until it is quiesced.
+  auto stopArtifacts = [](TestBrain& brain) {
+    if (brain.artifactIO == nullptr) return;
+    (void)quiesceArtifactIOForTest(brain.artifactIO.get());
+    brain.artifactIO.reset();
+  };
+  auto collects = [](TestBrain& brain, BrainView& peer) {
+    String frame = {};
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::acknowledgeCapabilities, uint64_t(1 | ProdigyApiCredentialCollectionCapability)));
+  };
+  auto masterSet = [](Fixture& app) -> const ApplicationApiCredentialSet& { return app.brain.apiCredentialSetsByApp.find(Fixture::applicationID)->second; };
+
+  {
+    // The election begins it, and recovery launches nothing until it ends.
+    char socketPath[108] = {};
+    std::snprintf(socketPath, sizeof(socketPath), "/tmp/prodigy-credential-collection-%d.sock", int(getpid()));
+    const char *oldSocketPath = std::getenv("PRODIGY_MOTHERSHIP_SOCKET");
+    const std::string savedSocketPath = oldSocketPath ? oldSocketPath : "";
+    ::setenv("PRODIGY_MOTHERSHIP_SOCKET", socketPath, 1);
+    TestBrain brain = {};
+    NoopBrainIaaS iaas = {};
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    brain.iaas = &iaas;
+    brain.nBrains = 3;
+    brain.brainConfig.clusterUUID = 0x7740;
+    DeploymentPlan plan = {};
+    seedDeployRequestPlan(plan, Fixture::applicationID);
+    brain.deploymentPlans.insert_or_assign(plan.config.deploymentID(), plan);
+    String blocker = {};
+    suite.require(brain.selfElectAsMasterForTest("credential-collection"), "api_credential_collection_fixture_elects");
+    suite.expect(brain.apiCredentialSetsCollected() == false && brain.finalizePersistedNeuronInventoryRecovery(&blocker) == false &&
+                     textContains(blocker, "API credential sets"),
+                 "api_credential_new_master_launches_nothing_before_it_knows_the_sets");
+    brain.finishApiCredentialCollection(brain.apiCredentialCollectionDeadlineMs - 1);
+    suite.expect(brain.apiCredentialSetsCollected() == false, "api_credential_collection_waits_for_unreachable_brains");
+    brain.finishApiCredentialCollection(brain.apiCredentialCollectionDeadlineMs);
+    blocker.clear();
+    (void)brain.finalizePersistedNeuronInventoryRecovery(&blocker);
+    suite.expect(brain.apiCredentialSetsCollected() && textContains(blocker, "API credential sets") == false, "api_credential_collection_wait_is_bounded");
+    brain.forfeitMasterStatus();
+    for (auto& [deploymentID, deployment] : brain.deployments)
+    {
+      (void)deploymentID;
+      delete deployment;
+    }
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+    stopArtifacts(brain);
+    ring.runFor(50); // Closes the listener.
+    thisBrain = savedBrain;
+    ::unlink(socketPath);
+    if (oldSocketPath) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", savedSocketPath.c_str(), 1);
+    else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
+  }
+  {
+    Fixture app(suite, 0);
+    app.brain.nBrains = 3;
+    BrainView peers[2];
+    connect(app.brain, peers[0], 0);
+    connect(app.brain, peers[1], 1);
+    app.brain.brainConfig.datacenterFragment = 1;
+    app.machine.fragment = 1;
+    app.brain.machinesByUUID.insert_or_assign(app.machine.uuid, &app.machine);
+    auto uploads = [&] {
+      uint32_t count = 0;
+      forEachMessageInBuffer(app.machine.neuron.wBuffer, [&](Message *frame) { count += NeuronTopic(frame->topic) == NeuronTopic::stateUpload ? 1 : 0; });
+      return count;
+    };
+
+    app.brain.beginApiCredentialCollection();
+    suite.expect(textContains(app.submit(Fixture::credential("early", 0)).failure, "not known to this new master yet; retry"),
+                 "api_credential_new_master_registers_nothing_before_it_knows_the_sets");
+    app.copies[0].credentialBundle.apiCredentials.clear();
+    suite.expect(app.brain.pushDueApiCredentialReplacements() == 0 && app.machine.neuron.wBuffer.empty(),
+                 "api_credential_new_master_pushes_nothing_before_it_knows_the_sets");
+    app.brain.queueNeuronStateUploadForMachine(&app.machine);
+    suite.expect(uploads() == 0, "api_credential_new_master_replays_no_container_before_it_knows_the_sets");
+
+    BrainView stranger;
+    stranger.uuid = 0x7799;
+    deliver(app.brain, stranger, BrainTopic::replicateApiCredentialSet, makeSet("stranger", 50, 50));
+    suite.expect(masterSet(app).setGeneration == 1, "api_credential_set_of_an_unknown_brain_is_ignored");
+    deliver(app.brain, peers[0], BrainTopic::replicateApiCredentialSet, makeSet("two", 2, 3));
+    deliver(app.brain, peers[0], BrainTopic::reconcileState, BrainReconcileStateRequest {});
+    suite.expect(app.brain.apiCredentialSetsCollected() == false, "api_credential_collection_does_not_count_an_older_brain");
+    deliver(app.brain, peers[1], BrainTopic::replicateApiCredentialSet, makeSet("one", 1, 2));
+    suite.expect(masterSet(app).setGeneration == 3, "api_credential_collection_keeps_the_newest_offer");
+    collects(app.brain, peers[0]);
+    suite.expect(app.brain.apiCredentialSetsCollected() && masterSet(app).setGeneration == 3 && app.bothHold("two"),
+                 "api_credential_new_master_adopts_the_newest_set_of_a_majority");
+    suite.expect(uploads() == 1, "api_credential_collection_resumes_container_replay");
+    app.acknowledge();
+
+    suite.expect(app.submit(Fixture::credential("three", 0)).setGeneration == 4 || masterSet(app).setGeneration == 4, "api_credential_collection_fixture_registers");
+    deliver(app.brain, peers[1], BrainTopic::replicateApiCredentialSet, makeSet("lost", 9, 9));
+    suite.expect(masterSet(app).setGeneration == 10 && app.registered()->material.equal("material-three"_ctv),
+                 "api_credential_late_unconfirmed_set_never_replaces_a_registration");
+    deliver(app.brain, peers[1], BrainTopic::replicateApiCredentialSet, makeSet("lost", 9, 9));
+    suite.expect(masterSet(app).setGeneration == 10, "api_credential_older_offered_set_changes_nothing");
+    app.brain.brains.erase(&peers[0]);
+    app.brain.brains.erase(&peers[1]);
+    app.brain.machinesByUUID.erase(app.machine.uuid);
+    stopArtifacts(app.brain);
+  }
+  for (bool collecting : {true, false})
+  {
+    // The follower: offers what it holds, and gives no receipt for a revision
+    // whose set it refused, unless that master would never resolve it.
+    TestBrain follower = {};
+    NoopBrainIaaS iaas = {};
+    follower.iaas = &iaas;
+    follower.nBrains = 3;
+    follower.boottimens = 7741;
+    BrainView master;
+    connect(follower, master, 0);
+    authorizeMasterPeerForTest(follower, master, slots[0], master.uuid, master.boottimens);
+    if (collecting) collects(follower, master);
+    follower.apiCredentialSetsByApp.insert_or_assign(Fixture::applicationID, makeSet("newer", 5, 5));
+    auto authority = [&](uint64_t generation) {
+      ProdigyMasterAuthorityStateTransition transition = {};
+      transition.runtimeState = follower.masterAuthorityRuntimeState;
+      transition.runtimeState.generation = generation;
+      transition.brainConfig = follower.brainConfig;
+      master.wBuffer.clear();
+      deliver(follower, master, BrainTopic::replicateMasterAuthorityState, transition);
+      return countTopicFrames(master.wBuffer, BrainTopic::replicateMasterAuthorityState);
+    };
+
+    bool offered = false;
+    bool ordered = false;
+    suite.expect(follower.queueSelectedMasterStateReconciliation(&master), "api_credential_follower_fixture_reconciles");
+    forEachMessageInBuffer(master.wBuffer, [&](Message *frame) {
+      if (BrainTopic(frame->topic) == BrainTopic::replicateApiCredentialSet) offered = true;
+      if (BrainTopic(frame->topic) == BrainTopic::reconcileState) ordered = offered;
+    });
+    suite.expect(ordered, "api_credential_follower_offers_its_sets_ahead_of_reconciliation");
+
+    deliver(follower, master, BrainTopic::replicateApiCredentialSet, makeSet("older", 2, 2));
+    const uint32_t receipts = authority(1);
+    const uint32_t offers = countTopicFrames(master.wBuffer, BrainTopic::replicateApiCredentialSet);
+    if (collecting == false)
+    {
+      suite.expect(receipts == 1 && offers == 0, "api_credential_refused_set_does_not_stall_an_older_master");
+      follower.brains.erase(&master);
+      stopArtifacts(follower);
+      continue;
+    }
+    suite.expect(receipts == 0 && offers == 1 && follower.apiCredentialSetsByApp.find(Fixture::applicationID)->second.setGeneration == 5,
+                 "api_credential_follower_gives_no_receipt_for_a_set_it_refused");
+    deliver(follower, master, BrainTopic::replicateApiCredentialSet, makeSet("older", 2, 6));
+    suite.expect(authority(2) == 1 && follower.apiCredentialSetsByApp.find(Fixture::applicationID)->second.setGeneration == 6,
+                 "api_credential_follower_receipt_follows_the_set_it_took");
+    follower.brains.erase(&master);
+    stopArtifacts(follower);
+  }
+  thisNeuron = previousNeuron;
+}
+
 static void testApiCredentialFailureReports(TestSuite& suite)
 {
   using Fixture = ApiCredentialLifecycleFixture;
@@ -51910,6 +52111,27 @@ static void testApiCredentialFailureReports(TestSuite& suite)
 
     suite.expect(app.rotate("three", app.startMs + 90 * dayMs) && app.bothHold("three"), "credential_failure_registered_replacement_is_pushed_at_once");
     suite.expect(app.advanceNotices() == 0 && app.failingNotice(2) && app.failingNotice(2)->resolved, "credential_failure_replacement_resolves_the_notice");
+  }
+  {
+    // A container that ignored its pushes fails on a generation that this
+    // Brain never knew, though its records say that it holds the newest.
+    Fixture app(suite, 0);
+    suite.expect(app.rotate("two", 0, true) && app.rotate("three", 0, true) && app.bothHold("three") && app.registered()->generation == 3,
+                 "credential_failure_withdrawn_fixture_rotates");
+    app.acknowledge();
+    app.report(0, 1);
+    suite.expect(app.copies[0].credentialFailures.size() == 1 && app.copies[0].hasPendingCredentialBundle && app.holds(0, "three") &&
+                     app.copies[1].hasPendingCredentialBundle == false && app.advanceNotices() == 0,
+                 "credential_failure_on_an_unknown_withdrawn_generation_is_sent_the_registered_one");
+    for (uint32_t repeat = 0; repeat < TestBrain::apiCredentialDeliveryMaxRepeats; ++repeat)
+    {
+      suite.expect(app.failingNotice(3) == nullptr, "credential_failure_withdrawn_notice_waits_for_the_last_delivery");
+      app.copies[0].pendingCredentialBundleSinceMs = 1;
+      (void)app.brain.pushDueApiCredentialReplacements();
+      (void)app.advanceNotices();
+    }
+    suite.expect(app.failingNotice(3) && textContains(app.failingNotice(3)->provider, "failing in 1 of 2 containers; reason: a container still uses generation 1: HTTP 401"),
+                 "credential_failure_on_a_withdrawn_generation_that_goes_on_notifies");
   }
   {
     // The administrator removes the generation a container fell back to.
@@ -53342,6 +53564,23 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
     follower.pendingDesignatedMasterPeerKey = selfUUID;
     rejected("handoff_rejects_nonlocal_designation");
 
+    // The old master still registers credentials during the handoff.
+    ApplicationApiCredentialSet credentialSet = {};
+    credentialSet.applicationID = 57'111;
+    credentialSet.setGeneration = 1;
+    follower.apiCredentialSetsByApp.insert_or_assign(credentialSet.applicationID, credentialSet);
+    credentialSet.setGeneration = 2;
+    String credentialBytes, credentialFrame;
+    BitseryEngine::serialize(credentialBytes, credentialSet);
+    auto heldCredentialSet = [&] { return follower.apiCredentialSetsByApp.find(credentialSet.applicationID)->second.setGeneration; };
+    follower.brains.insert(&wrongPeer);
+    follower.brainHandler(&wrongPeer, buildBrainMessage(credentialFrame, BrainTopic::replicateApiCredentialSet, credentialBytes));
+    follower.brains.erase(&wrongPeer);
+    suite.expect(heldCredentialSet() == 1, "handoff_rejects_credentials_of_another_peer");
+    follower.brainHandler(&oldMaster, buildBrainMessage(credentialFrame, BrainTopic::replicateApiCredentialSet, credentialBytes));
+    suite.expect(heldCredentialSet() == 2 && follower.masterAuthorityRuntimeState.generation == 53,
+                 "handoff_successor_stores_credentials_before_the_receipt_that_covers_them");
+
     const bool asynchronous = handoffScenario != 0;
     follower.asyncMasterAuthorityPersistence = asynchronous;
     follower.holdRuntimePersistence = asynchronous;
@@ -53426,6 +53665,7 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
                      relinquishAcks == (fenceAck ? 0u : 1u) && follower.persistCalls > 0,
                  fenceAck ? "handoff_changed_transport_suppresses_held_ack" :
                             "handoff_promotes_and_durably_acknowledges_after_matching_frontier");
+    suite.expect(heldCredentialSet() == 2 && follower.apiCredentialSetsCollected(), "handoff_elected_successor_keeps_the_credentials");
     const uint64_t promotedGeneration = follower.masterAuthorityRuntimeState.generation;
     deliver(&oldMaster);
     suite.expect(follower.masterAuthorityRuntimeState.generation == promotedGeneration,
@@ -54466,6 +54706,16 @@ static void testTransportCredentialEnrollmentOwner(TestSuite& suite, bool handof
       remote.rBuffer.clear();
       suite.require(leader.nBytesToSend() == 0,
           "brain_transport_lifecycle_catchup_starts_without_queued_response");
+      // The receipt below covers the API credential sets sent ahead of it.
+      ApplicationApiCredentialSet credentialSet = {};
+      credentialSet.applicationID = 57'112;
+      credentialSet.setGeneration = 4;
+      String credentialBytes;
+      BitseryEngine::serialize(credentialBytes, credentialSet);
+      lagging.brainHandler(&leader, buildBrainMessage(frame, BrainTopic::replicateApiCredentialSet, credentialBytes));
+      auto caughtUp = lagging.apiCredentialSetsByApp.find(credentialSet.applicationID);
+      suite.expect(caughtUp != lagging.apiCredentialSetsByApp.end() && caughtUp->second.setGeneration == 4 && !Ring::socketIsClosing(&leader),
+          "brain_transport_lifecycle_catchup_takes_the_credential_sets_its_receipt_covers");
       lagging.asyncMasterAuthorityPersistence = true;
       lagging.holdRuntimePersistence = true;
       lagging.brainHandler(&leader, buildBrainMessage(frame, BrainTopic::replicateMasterAuthorityState, encoded));
@@ -58786,6 +59036,7 @@ int main(void)
     testApiCredentialRedeliveredGenerationWorksAgain(suite);
     testApiCredentialPushNowDuringInPlaceUpdate(suite);
     testApiCredentialRegistrationNeedsAMajority(suite);
+    testApiCredentialMasterWithoutElectionCollectsSets(suite);
     testApiCredentialFailureReports(suite);
     testIssuedCredentialFailureForcesOneRenewal(suite);
     if (createdRing)
@@ -58898,6 +59149,7 @@ int main(void)
   testApiCredentialRedeliveredGenerationWorksAgain(suite);
   testApiCredentialPushNowDuringInPlaceUpdate(suite);
   testApiCredentialRegistrationNeedsAMajority(suite);
+  testApiCredentialMasterWithoutElectionCollectsSets(suite);
   testApiCredentialFailureReports(suite);
   testIssuedCredentialFailureForcesOneRenewal(suite);
   testTlsResumptionRotationAckCoverage(suite);

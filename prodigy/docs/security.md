@@ -115,7 +115,19 @@ that is not confirmed within 30 seconds, the answer is `outcome unknown; submit 
 again`: running containers may already have received it, but another master may not
 know it. A container that holds a generation the master does not know keeps it,
 unless it reports that generation failing, and takes the next registration. A new
-container starts with what the master has registered, so do submit it again.
+container starts with what the master has registered, so do submit it again. Leave
+`generation` out then, even if the first attempt set one: a new master may refuse
+a generation that a container already holds. Set `pushNow` again when replacing a
+leaked credential, because the withdrawal may be what was lost.
+
+With the `tls` internal transport, the default, the Brain with the lowest UUID
+becomes master, and it may lack a confirmed registration. It therefore first takes
+the newest credential sets of a majority of Brains, itself included. Until then it
+refuses registrations and deployments that require credentials, sends none to
+running containers, and postpones recovery launches. It waits at most 15 seconds,
+then logs an error and continues with what it holds. A confirmed registration can
+be lost only then: when the Brains holding it are unreachable for that long or are
+not upgraded yet. With `aegis` a Brain that lacks it is not elected.
 
 A delivery that a container does not acknowledge is repeated five times, after 5,
 10, 20, 40 and 80 minutes, and then counts as received; the Brain logs the
@@ -142,6 +154,9 @@ Upgrade Mothership before the Brains. A Mothership that predates `failing` rejec
 such a notice; a current master Brain withholds it, but an older Brain that takes
 over during the upgrade does not. Use `pushNow` only after every Brain is
 upgraded, or submit it again afterwards: an older Brain ignores the withdrawal.
+Until then any registration or removal can also succeed without a majority holding
+it, because an older Brain acknowledges sets that it did not take. Submit what you
+registered during the upgrade again.
 
 ### Reporting a failing credential
 
@@ -162,8 +177,13 @@ certificate, never a timeout or an outage.
 - Deploying an application whose registered credential every container reports
   failing succeeds with a warning.
 
+A container that reports a generation older than the registered one still uses it,
+whatever Prodigy had recorded: it is sent the registered one again, as long as it
+is not already on its way. If it never acknowledges that, a `failing` notice says
+which generation it still uses.
+
 Containers are untrusted: a report counts only for a generation the container was
-delivered, once each. Prodigy keeps the last four generations reported of each
+delivered or one below the registered one, once each. Prodigy keeps the last four generations reported of each
 credential, so an old report never makes room for a loop. One container's reports
 cause at most four pushes a minute; further changes follow within two minutes.
 A container may have 256 reports outstanding; further ones are refused and logged.
