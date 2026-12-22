@@ -2822,7 +2822,7 @@ public:
   ProdigyServingRuntimeStates statefulServingRuntimeStates;
   // Shares of the one frame a Brain peer accepts. The rest of the authority
   // snapshot is bounded by its own small records.
-  constexpr static uint64_t brainPeerServingRecordBytesMaximum = ProdigyWire::maxControlFrameBytes / 4 * 3;
+  uint64_t brainPeerServingRecordBytesMaximum = ProdigyWire::maxControlFrameBytes / 4 * 3;
   // One sample is 44 bytes on the wire.
   constexpr static uint64_t brainPeerMetricSnapshotSamplesMaximum = ProdigyWire::maxControlFrameBytes / 2 / 44;
   bool servingRecordRefusalLogged = false;
