@@ -9222,6 +9222,31 @@ private:
 
   bool statefulGrowthPaused = false;
 
+  // A rule is read once per evaluation interval, which spans many ticks. The
+  // report keeps its last reading until the next one is due; everything else
+  // is stated again by each tick.
+  void keepCoolingScalerStates(int64_t queryTimeMs)
+  {
+    Vector<ScalerState> kept = {};
+    auto keep = [&](const auto& scalers, const Vector<int64_t>& lastEvaluationsMs) {
+      for (size_t i = 0; i < scalers.size() && i < lastEvaluationsMs.size(); ++i)
+      {
+        const int64_t readMs = lastEvaluationsMs[i];
+        if (readMs <= 0 || queryTimeMs - readMs >= int64_t(scalers[i].minEvaluationIntervalSeconds) * 1000) continue;
+        for (ScalerState& state : lastScalerStates)
+        {
+          if (state.queryTimeMs != readMs || !state.name.equals(scalers[i].name)) continue;
+          kept.emplace_back(state.name, state.value, state.queryTimeMs);
+          state.queryTimeMs = 0; // claimed: two rules may read one metric
+          break;
+        }
+      }
+    };
+    keep(plan.horizontalScalers, lastHorizontalScalerEvaluationsMs);
+    keep(plan.verticalScalers, lastVerticalScalerEvaluationsMs);
+    lastScalerStates = std::move(kept);
+  }
+
   void loadStress(int64_t queryTimeMs)
   {
     if (isDecommissioning())
@@ -9274,7 +9299,7 @@ private:
       }
     }
     thisBrain->trimContainerMetrics(queryTimeMs);
-    lastScalerStates.clear();
+    keepCoolingScalerStates(queryTimeMs);
     autoscaleTrace("autoscale tick deploymentID=%llu hScalers=%u vScalers=%u queryMs=%llu\n",
                    (unsigned long long)plan.config.deploymentID(),
                    unsigned(plan.horizontalScalers.size()),

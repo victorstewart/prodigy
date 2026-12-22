@@ -2543,6 +2543,13 @@ struct ProdigyDeploymentTargetTestAccess {
   {
     Ring::queueCancelTimeout(&deployment.autoscaleTimer);
   }
+  // The report also keeps readings from earlier ticks until the next is due.
+  static size_t scalersReadAt(const ApplicationDeployment& deployment, int64_t queryTimeMs)
+  {
+    return std::count_if(deployment.lastScalerStates.begin(), deployment.lastScalerStates.end(),
+                         [&](const ScalerState& state) { return state.queryTimeMs == queryTimeMs; });
+  }
+
   static const Vector<ScalerState>& lastScalerStates(const ApplicationDeployment& deployment)
   {
     return deployment.lastScalerStates;
@@ -4746,22 +4753,26 @@ static void testHorizontalScalerEvaluationIntervals(TestSuite& suite)
   }
   auto evaluate = [&](int64_t milliseconds) -> size_t {
     ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now + milliseconds);
-    return ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment).size();
+    return ProdigyDeploymentTargetTestAccess::scalersReadAt(deployment, now + milliseconds);
   };
-  suite.expect(evaluate(0) == 2 && evaluate(59'999) == 0 && evaluate(60'000) == 1 &&
+  const auto& states = ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment);
+  suite.expect(evaluate(0) == 2 && evaluate(3'000) == 0 && states.size() == 2 && states[0].queryTimeMs == now &&
+                   states[1].queryTimeMs == now && states[0].value == 70. && states[1].value == 70.,
+               "scaler_report_keeps_each_reading_until_the_next_is_due");
+  ProdigyDeploymentTargetTestAccess::clearScalerStates(deployment);
+  suite.expect(evaluate(59'999) == 0 && evaluate(60'000) == 1 &&
                    evaluate(120'000) == 2 && deployment.nTargetBase == 1,
                "g5_horizontal_rules_keep_independent_intervals_and_check_the_equal_boundary");
 
   // Both windows have expired. A missing reading must leave its rule eligible
   // for the next tick, even when the new sample is exactly zero.
-  const auto& states = ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment);
   brain.metrics.record(deploymentID, 17, ProdigyMetrics::runtimeContainerCpuUtilPctKey(), now + 301'000, 42.);
-  suite.expect(evaluate(301'000) == 1 && states.front().name.equals(deployment.plan.horizontalScalers[0].name) &&
+  suite.expect(evaluate(301'000) == 1 && states.size() == 1 && states.front().name.equals(deployment.plan.horizontalScalers[0].name) &&
                    states.front().value == 42.,
                "scaler_report_omits_empty_storage_window_and_keeps_cpu_reading");
   brain.metrics.record(deploymentID, 17, ProdigyMetrics::runtimeContainerStorageUtilPctKey(), now + 302'000, 0.);
-  suite.expect(evaluate(302'000) == 1 && states.front().name.equals(deployment.plan.horizontalScalers[1].name) &&
-                   states.front().value == 0. && states.front().queryTimeMs == now + 302'000,
+  suite.expect(evaluate(302'000) == 1 && states.back().name.equals(deployment.plan.horizontalScalers[1].name) &&
+                   states.back().value == 0. && states.back().queryTimeMs == now + 302'000,
                "scaler_report_keeps_measured_zero_after_empty_window");
   suite.expect(evaluate(303'000) == 0 && deployment.nTargetBase == 1,
                "scaler_measured_zero_starts_its_evaluation_interval");
@@ -15043,7 +15054,7 @@ static void testStatelessAutoscaleDownscaleRetiresSurplus(TestSuite& suite)
   const int64_t eligibleAt = h.deployment.statelessAutoscaleClockOverrideMs + h.intervalMs;
   h.tick(eligibleAt - 1);
   suite.expect(h.deployment.nTargetSurge == 1 && h.queuedTopic(NeuronTopic::spinContainer) == 1 &&
-                   ProdigyDeploymentTargetTestAccess::lastScalerStates(h.deployment).empty(),
+                   ProdigyDeploymentTargetTestAccess::scalersReadAt(h.deployment, eligibleAt - 1) == 0,
                "stateless_autoscale_fresh_high_sample_waits_for_interval");
   h.tick(eligibleAt);
   suite.expect(h.markScheduledHealthy() == 1 && h.deployment.nTargetSurge == 2 && h.live(ApplicationLifetime::surge) == 2 &&
@@ -15319,7 +15330,7 @@ static void testStatelessSurgePromotionAndDemotion(TestSuite& suite)
   for (int64_t at = holdStart; at < t0 + 65 * h.intervalMs; at += shortTick)
   {
     h.tick(at);
-    const auto reads = ProdigyDeploymentTargetTestAccess::lastScalerStates(h.deployment).size();
+    const auto reads = ProdigyDeploymentTargetTestAccess::scalersReadAt(h.deployment, at);
     evaluated += reads == 2;
     skipped += reads == 0;
     continuous &= h.deployment.statelessDownscaleSinceMs == holdStart && h.deployment.nTargetBase == 2 &&
