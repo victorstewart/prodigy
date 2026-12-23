@@ -10,6 +10,7 @@
 #include <prodigy/stateful.shard.groups.h>
 #include <prodigy/stateful.serving.authority.h>
 #include <prodigy/brain/timing.knobs.h>
+#include <prodigy/brain/growth.watch.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -4987,6 +4988,14 @@ private:
     return plan.isStateful && plan.stateful.neverShard;
   }
 
+  // The most groups autoscaling may reach: the plan's own maximum, else what
+  // the mesh service encoding can express. It bounds growth only; a store
+  // that already holds more keeps every group.
+  uint32_t statefulShardGroupMaximum(void) const
+  {
+    return plan.stateful.maxShardGroups ? std::min(plan.stateful.maxShardGroups, maxStatefulShardGroups) : maxStatefulShardGroups;
+  }
+
   // The mesh service encoding expresses at most maxStatefulShardGroups groups
   // (services/prodigy.h).  Growth past it is refused outright: the deployment
   // keeps its current groups and no partial or clamped target is recorded.
@@ -7783,10 +7792,18 @@ public:
     const uint64_t growth = uint64_t(delta);
     if (!growth && deferred <= current) return current;
     const uint32_t maximum = statefulVerticalCeiling(resource);
-    const uint32_t ceiling = maximum ? maximum : UINT32_MAX;
+    const uint32_t ceiling = boundedByMaximum(resource, current, maximum ? maximum : UINT32_MAX);
     // A pending request is an absolute target, not another increment.
     const uint64_t requested = std::max<uint64_t>(uint64_t(current) + growth, deferred);
     return std::max(current, uint32_t(std::min<uint64_t>(requested, ceiling)));
+  }
+
+  // Growth stops at the plan's maximum. A member already past it (the maximum
+  // was lowered under a grown store) keeps what it has.
+  uint32_t boundedByMaximum(ScalingDimension resource, uint32_t current, uint32_t wanted) const
+  {
+    const uint32_t maximum = plan.verticalMaximum(resource);
+    return maximum == 0 || wanted <= current ? wanted : std::min(wanted, std::max(current, maximum));
   }
 
   bool statefulVerticalTargetFitsCounters(uint32_t cores, uint32_t memoryMB, uint32_t storageMB) const
@@ -7857,7 +7874,7 @@ public:
     shortfall = false;
     if (!thisBrain || !thisBrain->statefulServingRecoveryReady() || !plan.isStateful || plan.stateful.neverShard ||
         !nShardGroups || state == DeploymentState::failed || thisBrain->deploymentLaunchFenced(plan.config.deploymentID()) ||
-        nShardGroups >= maxStatefulShardGroups || statefulScaleIntentOwnedBySuccessor() ||
+        nShardGroups >= statefulShardGroupMaximum() || statefulScaleIntentOwnedBySuccessor() ||
         statefulWorkerTopologyUpgradePendingForAnyShardGroup() ||
         !waitingOnContainers.empty() || !toSchedule.empty() ||
         containersByShardGroup.countEntriesFor(nShardGroups) || racksByShardGroup.countEntriesFor(nShardGroups)) return false;
@@ -9222,6 +9239,151 @@ private:
 
   bool statefulGrowthPaused = false;
 
+  // Growth alerts. They name what an operator should look at and never hold
+  // or undo a step: the plan's maximums and the machine budget do that.
+  ProdigyGrowthWatch growthWatch;
+  Vector<String> announcedGrowthAlerts;
+
+  uint32_t growthSize(ProdigyGrowthWatch::Target target) const
+  {
+    using Target = ProdigyGrowthWatch::Target;
+    switch (target)
+    {
+      case Target::copies: return nTargetBase + nTargetSurge;
+      case Target::cores: return plan.config.nLogicalCores;
+      case Target::memoryMB: return plan.config.memoryMB;
+      case Target::storageMB: return plan.config.storageMB;
+      case Target::shardGroups: return nShardGroups;
+      default: return 0;
+    }
+  }
+
+  // Calls visit(target, starting size, maximum or zero, least notable growth)
+  // for everything this plan's upscale rules can grow.
+  template <typename Visitor>
+  void visitGrowthTargets(Visitor&& visit) const
+  {
+    using Target = ProdigyGrowthWatch::Target;
+    constexpr uint32_t notableSteps = 4;
+    if (!plan.isStateful && !plan.horizontalScalers.empty())
+      visit(Target::copies, plan.stateless.nBase, plan.horizontalMaximum(), notableSteps);
+    if (!plan.isStateful && !plan.horizontalScalers.empty()) return;
+    bool grows = false;
+    for (ScalingDimension resource : {ScalingDimension::cpu, ScalingDimension::memory, ScalingDimension::storage})
+    {
+      uint32_t increment = 0;
+      for (const VerticalScaler& scaler : plan.verticalScalers)
+        if (scaler.resource == resource && scaler.direction == Scaler::Direction::upscale)
+          increment = std::max(increment, scaler.increment);
+      if (increment == 0) continue;
+      grows = true;
+      visit(ProdigyGrowthWatch::targetFor(resource), plan.startingMemberResource(resource), plan.verticalMaximum(resource),
+            uint32_t(std::min<uint64_t>(UINT32_MAX, uint64_t(increment) * notableSteps)));
+    }
+    if (grows && plan.isStateful && !plan.stateful.neverShard)
+      visit(Target::shardGroups, 1u, plan.stateful.maxShardGroups, notableSteps);
+  }
+
+  template <typename T>
+  void observeGrowthRule(size_t rule, const T& scaler, double value)
+  {
+    const bool fired = value >= scaler.threshold;
+    uint64_t capacity = 0;
+    if constexpr (std::is_same_v<T, HorizontalScaler>)
+    {
+      // Copies that serve, not copies asked for: a step helps only then.
+      capacity = uint64_t(nHealthyBase) + nHealthySurge;
+      if (!fired) growthWatch.holdAtMaximum(ProdigyGrowthWatch::Target::copies, false);
+    }
+    else
+    {
+      capacity = uint64_t(plan.memberResource(scaler.resource)) * (plan.isStateful ? std::max(nShardGroups, 1u) : 1u);
+      if (!fired)
+      {
+        // A group is asked for by whichever resource is saturated; another
+        // rule that still fires on one holds it again in this tick.
+        growthWatch.holdAtMaximum(ProdigyGrowthWatch::targetFor(scaler.resource), false);
+        growthWatch.holdAtMaximum(ProdigyGrowthWatch::Target::shardGroups, false);
+      }
+    }
+    growthWatch.observeRule(rule, fired, value, capacity);
+  }
+
+  // Each alert is a stable key, which decides when it is new, and its text.
+  template <typename Visitor>
+  void visitGrowthAlerts(Visitor&& visit) const
+  {
+    visitGrowthTargets([&](ProdigyGrowthWatch::Target target, uint32_t start, uint32_t maximum, uint32_t) {
+      const uint32_t size = growthSize(target);
+      const String name(ProdigyGrowthWatch::name(target));
+      String key = {}, text = {};
+      if (maximum != 0 && size >= maximum && (size > start || growthWatch.held(target)))
+      {
+        key.snprintf<"maximum:{}"_ctv>(name);
+        text.snprintf<"growth alert: {} is at {itoa}, the plan's maximum is {itoa}; it grows no further"_ctv>(
+            name, uint64_t(size), uint64_t(maximum));
+        if (growthWatch.held(target)) text.append(" although a scaler still asks for more"_ctv);
+        visit(key, text);
+      }
+      else if (maximum != 0 && size > start && uint64_t(size) * 5 >= uint64_t(maximum) * 4)
+      {
+        key.snprintf<"near:{}"_ctv>(name);
+        text.snprintf<"growth alert: {} is at {itoa} of the plan's maximum {itoa}"_ctv>(name, uint64_t(size), uint64_t(maximum));
+        visit(key, text);
+      }
+      if (const uint32_t from = growthWatch.doubledFrom(target); from != 0)
+      {
+        key.snprintf<"doubled:{}"_ctv>(name);
+        text.snprintf<"growth alert: {} grew from {itoa} to {itoa} within an hour"_ctv>(name, uint64_t(from), uint64_t(size));
+        visit(key, text);
+      }
+    });
+    auto ineffective = [&](const auto& scalers) {
+      for (size_t rule = 0; rule < scalers.size(); ++rule)
+      {
+        double first = 0, last = 0;
+        uint32_t steps = 0;
+        if (!growthWatch.ineffective(rule, first, last, steps)) continue;
+        String key = {}, text = {};
+        key.snprintf<"ineffective:{itoa}:{}"_ctv>(uint64_t(rule), scalers[rule].name);
+        text.snprintf<"growth alert: {itoa} steps of added capacity have not lowered {}: it read {itoa}, now {itoa}"_ctv>(
+            uint64_t(steps), scalers[rule].name, uint64_t(std::max(first, 0.0)), uint64_t(std::max(last, 0.0)));
+        visit(key, text);
+      }
+    };
+    if (!plan.isStateful && !plan.horizontalScalers.empty()) ineffective(plan.horizontalScalers);
+    else ineffective(plan.verticalScalers);
+  }
+
+  // Records this tick's sizes, then says each alert once when it starts. The
+  // report repeats every current one (reportGrowthAlerts).
+  void observeGrowth(int64_t nowMs)
+  {
+    visitGrowthTargets([&](ProdigyGrowthWatch::Target target, uint32_t, uint32_t, uint32_t notable) {
+      growthWatch.observeSize(target, nowMs, growthSize(target), notable);
+    });
+    Vector<String> current = {};
+    visitGrowthAlerts([&](const String& key, const String& text) {
+      const bool announced = std::any_of(announcedGrowthAlerts.begin(), announcedGrowthAlerts.end(),
+          [&](const String& other) { return other.equals(key); });
+      current.push_back(key);
+      if (announced) return;
+      basics_log("deploymentID=%llu %.*s\n", (unsigned long long)plan.config.deploymentID(), int(text.size()),
+                 reinterpret_cast<const char *>(text.data()));
+      thisBrain->pushSpinApplicationProgressToMothership(this, text);
+    });
+    announcedGrowthAlerts = std::move(current);
+  }
+
+  void reportGrowthAlerts(DeploymentStatusReport& report) const
+  {
+    visitGrowthAlerts([&](const String&, const String& text) {
+      if (report.rolloutHold.size() + 2 + text.size() > 4096) return;
+      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(text);
+    });
+  }
+
   // A rule is read once per evaluation interval, which spans many ticks. The
   // report keeps its last reading until the next one is due; everything else
   // is stated again by each tick.
@@ -9300,6 +9462,7 @@ private:
     }
     thisBrain->trimContainerMetrics(queryTimeMs);
     keepCoolingScalerStates(queryTimeMs);
+    observeGrowth(queryTimeMs);
     autoscaleTrace("autoscale tick deploymentID=%llu hScalers=%u vScalers=%u queryMs=%llu\n",
                    (unsigned long long)plan.config.deploymentID(),
                    unsigned(plan.horizontalScalers.size()),
@@ -9741,6 +9904,8 @@ private:
         }
         lastScalerStates.emplace_back(scaler.name, value, queryTimeMs);
         lastEvaluationsMs[i] = queryTimeMs;
+        if (scaler.direction == Scaler::Direction::upscale && scaler.threshold > 0)
+          observeGrowthRule(i, scaler, value);
         if (scaler.threshold > 0 && value < scaler.threshold)
           if (auto *pressure = pressureFor(scaler)) ++pressure->below;
 
@@ -9872,9 +10037,18 @@ private:
       const int64_t growth = std::clamp<int64_t>(adjustment + diff, 0, INT32_MAX);
       return uint32_t(std::min<int64_t>(UINT32_MAX, base + growth));
     };
-    const uint32_t nextCores = target(verticalResourceBase_nLogicalCores, verticalAdjustment_nLogicalCores, cpuDiff);
-    const uint32_t nextMemoryMB = target(verticalResourceBase_memoryMB, verticalAdjustment_memoryMB, memoryDiff);
-    const uint32_t nextStorageMB = target(verticalResourceBase_storageMB, verticalAdjustment_storageMB, storageDiff);
+    auto bounded = [&](ScalingDimension resource, uint32_t wanted) {
+      const uint32_t current = plan.memberResource(resource);
+      const uint32_t next = boundedByMaximum(resource, current, wanted);
+      if (wanted > current && next == current) growthWatch.holdAtMaximum(ProdigyGrowthWatch::targetFor(resource), true);
+      return next;
+    };
+    const uint32_t nextCores = bounded(ScalingDimension::cpu,
+        target(verticalResourceBase_nLogicalCores, verticalAdjustment_nLogicalCores, cpuDiff));
+    const uint32_t nextMemoryMB = bounded(ScalingDimension::memory,
+        target(verticalResourceBase_memoryMB, verticalAdjustment_memoryMB, memoryDiff));
+    const uint32_t nextStorageMB = bounded(ScalingDimension::storage,
+        target(verticalResourceBase_storageMB, verticalAdjustment_storageMB, storageDiff));
     if (nextCores == plan.config.nLogicalCores && nextMemoryMB == plan.config.memoryMB && nextStorageMB == plan.config.storageMB)
       co_return;
 
@@ -9950,6 +10124,19 @@ private:
     {
       if (!ProdigyMetrics::maskHasScalingDimension(fired, resource)) continue;
       int64_t& diff = resource == ScalingDimension::cpu ? cpuDiff : resource == ScalingDimension::memory ? memoryDiff : storageDiff;
+      if (const uint32_t maximum = plan.verticalMaximum(resource), current = plan.memberResource(resource); maximum != 0)
+      {
+        if (current >= maximum)
+        {
+          // The plan stops this resource here. That is a decision, not a
+          // saturated machine shape: it never adds a shard group, or a leak
+          // would grow sideways instead.
+          growthWatch.holdAtMaximum(ProdigyGrowthWatch::targetFor(resource), true);
+          if (diff > 0) diff = 0;
+          continue;
+        }
+        diff = std::min<int64_t>(diff, maximum - current);
+      }
       if (!statefulVerticalAtCeiling(resource) && !statefulVerticalStepFitsNowhere(resource, diff)) continue;
       ceilingFired = true;
       if (diff > 0) diff = 0;
@@ -9966,7 +10153,7 @@ private:
       // the other resources keep growing in place.
       if (!failedVersionsHoldMembers())
       {
-        const bool groupPossible = !statefulHorizontalGrowthRefused() && nShardGroups < maxStatefulShardGroups;
+        const bool groupPossible = !statefulHorizontalGrowthRefused() && nShardGroups < statefulShardGroupMaximum();
         growStatefulShardGroups(nowMs);
         if (groupPossible) return;
       }
@@ -10116,7 +10303,7 @@ private:
     statefulShardGroupLimitReported = true;
     String message = {};
     message.snprintf<"a resource can grow no further (it is at the largest machine shape, or no machine in a fleet that cannot grow holds the next step) and the store already has the maximum of {itoa} shard groups; no further group can be added"_ctv>(
-        uint64_t(maxStatefulShardGroups));
+        uint64_t(statefulShardGroupMaximum()));
     thisBrain->pushSpinApplicationProgressToMothership(this, message);
   }
 
@@ -10133,8 +10320,10 @@ private:
     }
     // The mesh service encoding has no further group to give.
     String reason;
-    if (!statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscale"))
+    if (nShardGroups >= statefulShardGroupMaximum() ||
+        !statefulShardGroupGrowthAdmissible(uint64_t(nShardGroups) + 1u, "autoscale"))
     {
+      if (plan.stateful.maxShardGroups) growthWatch.holdAtMaximum(ProdigyGrowthWatch::Target::shardGroups, true);
       reportStatefulShardGroupLimit(nowMs);
       return;
     }
@@ -10432,19 +10621,32 @@ public:
       surgeUp = false;
     }
 
+    // The plan's maximum counts base and surge together. A base step that
+    // replaces a surge instance adds no copy, so it is never held.
+    const uint32_t maximum = plan.horizontalMaximum();
+    auto roomForCopy = [&]() -> bool {
+      const bool room = maximum == 0 || uint64_t(nTargetBase) + nTargetSurge < maximum;
+      if (!room) growthWatch.holdAtMaximum(ProdigyGrowthWatch::Target::copies, true);
+      return room;
+    };
+
     if (baseUp)
     {
-      nTargetBase += 1;
       // a base step replaces the surge instance that load added earlier
       if (nTargetSurge > 0)
       {
+        nTargetBase += 1;
         nTargetSurge -= 1;
+      }
+      else if (roomForCopy())
+      {
+        nTargetBase += 1;
       }
     }
 
     if (surgeUp)
     {
-      nTargetSurge += 1;
+      if (roomForCopy()) nTargetSurge += 1;
     }
     else if (surgeDown && nTargetSurge > 0)
     {
@@ -20700,6 +20902,7 @@ public:
     reportMemberRecovery(report);
     reportStatefulWorkerTopologyUpgrade(report, Time::now<TimeResolution::ms>());
     reportSeedlessPendingGroups(report, Time::now<TimeResolution::ms>());
+    reportGrowthAlerts(report);
 
     if (failureReports.size() <= maxFailureReports)
     {

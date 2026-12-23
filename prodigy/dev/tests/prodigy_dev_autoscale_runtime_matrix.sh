@@ -309,7 +309,7 @@ run_case()
 
 # Case 1: a stateless horizontal downscale scaler runs without shrinking the
 # application below its stateless floor.
-# NOTE(plan-schema): scalers have no plan bounds, so stateless.nBase is the
+# NOTE(plan-schema): a scaler has no plan minimum, so stateless.nBase is the
 # floor. This case previously started at nBase=2 with minValue=1 and asserted a
 # shrink to 1; that is no longer expressible. It now relies on the floor: the
 # downscale scaler is always satisfied, yet the target must stay at nBase=1.
@@ -428,8 +428,7 @@ run_case "vertical_repeated_upscale_cpu_stateless" \
    --deploy-ping-expect="pong"
 
 # Case 6: constrained vertical headroom caps growth without destabilizing runtime.
-# NOTE(plan-schema): scalers have no plan bounds; this case previously capped
-# growth with maxValue=2. Growth now continues while the scaler says so until
+# NOTE(plan-schema): this rule sets no maxValue. Growth continues while the scaler says so until
 # the fake machine's resources run out, so the case relies on machine headroom
 # as the only cap and asserts growth to at least 2 cores with a stable runtime.
 build_case_artifacts "vertical_constrained_headroom_cpu_stateless" 1 90 0.000001 "upscale" "vertical" "ScalingDimension::cpu" 1 0.5 1 256 64

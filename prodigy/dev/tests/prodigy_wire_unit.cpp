@@ -787,6 +787,45 @@ static void testRetiredScalerBoundsKeepTheLayout(TestSuite& suite)
                "scaler_retired_bounds_keep_the_layout_and_are_ignored");
 }
 
+// A maximum is written only when set, under tags an older reader refuses.
+static void testGrowthMaximumWire(TestSuite& suite)
+{
+  Scaler scaler = {};
+  scaler.name.assign("runtime.container.cpu_util_pct"_ctv);
+  scaler.percentile = 95; scaler.lookbackSeconds = 60; scaler.threshold = 80;
+  String unbounded = {};
+  BitseryEngine::serialize(unbounded, scaler);
+  for (uint32_t interval : {Scaler::defaultMinEvaluationIntervalSeconds, uint32_t(240)})
+  {
+    scaler.minEvaluationIntervalSeconds = interval;
+    scaler.maxValue = 40;
+    String bytes = {};
+    BitseryEngine::serialize(bytes, scaler);
+    Scaler restored = {};
+    suite.expect(bytes.size() == unbounded.size() && BitseryEngine::deserializeSafe(bytes, restored) && restored.maxValue == 40 &&
+                     restored.minEvaluationIntervalSeconds == interval && restored.direction == Scaler::Direction::upscale,
+                 "scaler_maximum_round_trips");
+    // An older reader masks only 0x80 and accepts directions 0 and 1.
+    const uint8_t direction = uint8_t(bytes[bytes.size() - 9]);
+    suite.expect((direction & 0x7f) > uint8_t(Scaler::Direction::downscale), "scaler_maximum_is_refused_by_an_older_reader");
+    std::memset(bytes.data() + bytes.size() - 4, 0, 4);
+    suite.expect(!BitseryEngine::deserializeSafe(bytes, restored), "scaler_maximum_lost_in_transit_fails_closed");
+  }
+
+  auto plan = makeStatefulWriterPlan();
+  plan.neverShard = false;
+  plan.writerMode = StatefulWriterMode::allMasters;
+  plan.maxShardGroups = 6;
+  String bytes = {};
+  BitseryEngine::serialize(bytes, plan);
+  StatefulDeploymentPlan restored = {};
+  suite.expect(bytes.size() == 48 && uint8_t(bytes[43]) == 0x81 && BitseryEngine::deserializeSafe(bytes, restored) &&
+                   restored.maxShardGroups == 6 && restored.writerMode == StatefulWriterMode::allMasters,
+               "shard_group_maximum_round_trips_under_a_tag_older_readers_refuse");
+  std::memset(bytes.data() + 44, 0, 4);
+  suite.expect(!BitseryEngine::deserializeSafe(bytes, restored), "shard_group_maximum_lost_in_transit_fails_closed");
+}
+
 // Independent pre-queue layout for the two constructive relocation phases.
 struct LegacyMemberMove {
   ProdigyStatefulServingAuthority value;
@@ -851,9 +890,9 @@ static void testSequentialRelocationWire(TestSuite& suite)
   }
 }
 
-// Vertical scalers carry no plan bounds. The retired maximum tag (0x40) is
-// malformed, and untagged legacy bound words stay inert.
-static void testRetiredVerticalMaximumWire(TestSuite& suite)
+// A vertical rule carries its maximum under the 0x40 tag, and untagged legacy
+// bound words stay inert.
+static void testVerticalMaximumWire(TestSuite& suite)
 {
   VerticalScaler rule = {};
   rule.name.assign("runtime.container.cpu_util_pct"_ctv);
@@ -871,12 +910,17 @@ static void testRetiredVerticalMaximumWire(TestSuite& suite)
   legacy[tag + 5] = 4;
   suite.expect(BitseryEngine::deserializeSafe(legacy, restored) &&
                restored.minEvaluationIntervalSeconds == 120, "vertical_untagged_legacy_bounds_stay_inert");
-  for (uint8_t retired : {uint8_t(0x40), uint8_t(0xc0)})
+  suite.expect(restored.maxValue == 0, "vertical_untagged_legacy_maximum_is_not_adopted");
+  for (uint8_t tagged : {uint8_t(0x40), uint8_t(0xc0)})
   {
-    auto malformed = plain;
-    malformed[tag] = retired;
-    malformed[tag + 5] = 4;
-    suite.expect(!BitseryEngine::deserializeSafe(malformed, restored), "vertical_retired_maximum_tag_is_rejected");
+    auto bounded = plain;
+    bounded[tag] = tagged;
+    bounded[tag + 1] = tagged == 0xc0 ? 60 : 0;
+    bounded[tag + 5] = 4;
+    suite.expect(BitseryEngine::deserializeSafe(bounded, restored) && restored.maxValue == 4 && restored.increment == 1,
+                 "vertical_tagged_maximum_is_read");
+    bounded[tag + 5] = 0;
+    suite.expect(!BitseryEngine::deserializeSafe(bounded, restored), "vertical_tagged_maximum_without_a_value_is_rejected");
   }
   // A main-era Brain writes the direction byte back unchanged with zeroed
   // words. The rule then decodes without an interval; the autoscaler
@@ -3092,8 +3136,9 @@ int main(int argc, char **argv)
   testContainerInPlaceUpdateIdempotenceAndCrashJournal(suite);
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);
+  testGrowthMaximumWire(suite);
   testSequentialRelocationWire(suite);
-  testRetiredVerticalMaximumWire(suite);
+  testVerticalMaximumWire(suite);
 
   {
     // A container's credential failure: one bounded frame toward the Neuron

@@ -21,7 +21,34 @@ A stateless plan may populate only one scaler array. Its replica floor is `state
 
 A stateful plan scales through vertical CPU, memory and storage upscale rules. A fired rule grows its resource in place when every member's machine has room, otherwise by moving members to machines where the larger shape fits, otherwise by requesting a larger authorized machine and waiting. A shard group is added only when a rule fires on a resource that already fills the largest authorized machine shape (off-cloud and in test clusters, the largest machine the fleet offers). A budget that blocks a larger authorized shape is a request, never a reason to add a group. A `neverShard` store never adds a group. On shared CPUs a CPU rule raises each member's shared grant (its `cpu.max` ceiling and `cpu.weight` floor, see [runtime](../runtime.md)) in place by `increment` cores' worth of millicores, bounded by the machine's cores and the shared pool, while the worker count it implies holds; a step that changes the worker count builds a new cohort, as a dedicated-CPU step does. Mothership refuses stateful horizontal rules; Prodigy disables and reports any rule without an evaluation interval. A CPU `increment` may not exceed 65,535 logical cores.
 
-Scalers have no plan bounds. Mothership rejects `minValue` and `maxValue` on every rule.
+### Growth maximums
+
+All three settings are optional. Without them, an application grows until its rules stop firing, the machine budget is spent or the fleet is full.
+
+| Setting | Limits |
+| --- | --- |
+| `horizontalScalers[].maxValue` | Total copies, base and surge together |
+| `verticalScalers[].maxValue` | One member's logical cores for a CPU rule, or MB for a memory or storage rule |
+| `stateful.maxShardGroups` | Shard groups, 1–1,022 |
+
+- `maxValue` belongs on an upscale rule. When several upscale rules grow the same thing, the lowest maximum applies to all of them.
+- Maximums bound autoscaling only. A rolling update may briefly run replacement copies above one.
+- At a maximum, growth stops and nothing running is stopped. A resource held by its `maxValue` never adds a shard group; another resource without room still can.
+- Mothership rejects a maximum below the size the plan starts with, and `maxShardGroups` on a `neverShard` store.
+- Lowering a maximum below an application's current size stops further growth and does not shrink it.
+- A plan that uses any of them is refused until every connected Brain runs a Prodigy version that reads it.
+- An older Prodigy cannot read a plan that carries a maximum. Redeploy the application without it before downgrading Prodigy.
+- Mothership rejects `minValue` on every rule. The floor is the plan's own starting size.
+
+### Growth alerts
+
+Prodigy raises a growth alert when an application:
+
+- reaches a maximum, or 80% of one;
+- at least doubles within an hour, by four or more copies, cores or shard groups, or by four or more memory or storage steps;
+- gains capacity three times while the rule that asked for it still reads at least 95% of its first value.
+
+An alert never changes scaling. Each one is written once to the Brain log and the deployment's Mothership progress when it starts, and stays in the deployment report's `rolloutHold` as `growth alert: ...` while it lasts. Prodigy sends no push notification or email for it. The one-hour and three-step histories belong to the master Brain and start again after a failover.
 
 ## Per-container sizes and child limits
 

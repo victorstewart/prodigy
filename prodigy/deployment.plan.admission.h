@@ -106,6 +106,58 @@ static inline bool prodigyValidateDeploymentPlanRequiredFields(const DeploymentP
   return failure.empty();
 }
 
+// Growth maximums bound autoscaling only, so one below what the plan itself
+// starts with contradicts the plan. A successor of a store that has already
+// grown past its maximum is admitted: it keeps its size and grows no further.
+static inline bool prodigyValidateDeploymentPlanMaximums(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  auto onDownscale = [](const Scaler& scaler) {
+    return scaler.maxValue != 0 && scaler.direction != Scaler::Direction::upscale;
+  };
+  if (std::any_of(plan.horizontalScalers.begin(), plan.horizontalScalers.end(), onDownscale) ||
+      std::any_of(plan.verticalScalers.begin(), plan.verticalScalers.end(), onDownscale))
+  {
+    failure.assign("invalid plan: maxValue belongs on an upscale rule"_ctv);
+    return false;
+  }
+  if (const uint32_t maximum = plan.horizontalMaximum(); maximum != 0 && !plan.isStateful && maximum < plan.stateless.nBase)
+  {
+    failure.snprintf<"invalid plan: horizontalScalers.maxValue {itoa} is below stateless.nBase {itoa}"_ctv>(
+        uint64_t(maximum), uint64_t(plan.stateless.nBase));
+    return false;
+  }
+  struct Resource {
+    ScalingDimension dimension;
+    const char *field;
+  };
+  for (const Resource& resource : {Resource {ScalingDimension::cpu, "nLogicalCores"},
+                                   Resource {ScalingDimension::memory, "memoryMB"},
+                                   Resource {ScalingDimension::storage, "storageMB"}})
+  {
+    const uint32_t maximum = plan.verticalMaximum(resource.dimension);
+    const uint32_t start = plan.startingMemberResource(resource.dimension);
+    if (maximum == 0 || maximum >= start) continue;
+    failure.snprintf<"invalid plan: verticalScalers.maxValue {itoa} is below config.{} {itoa}"_ctv>(
+        uint64_t(maximum), String(resource.field), uint64_t(start));
+    return false;
+  }
+  if (plan.stateful.maxShardGroups != 0)
+  {
+    if (!plan.isStateful || plan.stateful.neverShard)
+    {
+      failure.assign("invalid plan: stateful.maxShardGroups needs a stateful application that may shard"_ctv);
+      return false;
+    }
+    if (plan.stateful.maxShardGroups > maxStatefulShardGroups)
+    {
+      failure.snprintf<"invalid plan: stateful.maxShardGroups must be between 1 and {itoa}"_ctv>(uint64_t(maxStatefulShardGroups));
+      return false;
+    }
+  }
+  return true;
+}
+
 static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
 {
   failure.clear();
@@ -158,6 +210,7 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
     failure.assign("invalid plan: stateful vertical cpu increment cannot exceed 65535"_ctv);
     return false;
   }
+  if (prodigyValidateDeploymentPlanMaximums(plan, failure) == false) return false;
   if (!plan.statefulVerticalScalersKeepMemoryAndStorage())
   {
     failure.assign("invalid plan: a stateful vertical scaler cannot lower memory or storage; a smaller size is a plan update"_ctv);

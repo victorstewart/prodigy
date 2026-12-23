@@ -217,7 +217,7 @@ run_case()
    fi
 }
 
-# Scalers have no plan bounds, so this always-firing one raises cores while a
+# The scaler has no maxValue, so this always-firing one raises cores while a
 # machine can hold the old member and its larger successor side by side. Each
 # case gives its fake machines (which keep 2 cores for the system) exactly room
 # for its last named raise. The store never shards, so growth then ends and the

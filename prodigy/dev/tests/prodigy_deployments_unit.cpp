@@ -5823,6 +5823,83 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
   }
 
   {
+    // A plan's memory maximum trims the last step, then holds. Memory still
+    // fires, the machines have room and the store may shard, yet it neither
+    // grows nor adds a group: the plan said stop.
+    Fixture f(suite);
+    auto bounded = f.rule(memory, D::memory);
+    bounded.maxValue = 600;
+    f.deployment.plan.verticalScalers.push_back(bounded);
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.deployment.plan.config.memoryMB == 600 && f.brain.servingResourceCalls == 1,
+                 "stateful_vertical_maximum_trims_the_last_step");
+    // Even at the largest machine shape the maximum decides.
+    for (const bool saturated : {false, true})
+    {
+      Fixture held(suite);
+      bounded.maxValue = 512;
+      held.deployment.plan.verticalScalers.push_back(bounded);
+      if (saturated) fillLargestMachineMemory(held.brain, held.deployment);
+      for (uint32_t round = 0; round < 3; ++round)
+      {
+        held.high(memory);
+        held.tick();
+      }
+      suite.expect(held.ready && held.deployment.plan.config.memoryMB == 512 && held.deployment.nShardGroups == 1 &&
+                       !held.deployment.deployingNewShardGroup && held.brain.servingResourceCalls == 0 &&
+                       held.deployment.containers.size() == 3,
+                   saturated ? "stateful_vertical_maximum_never_shards_a_saturated_store" : "stateful_vertical_maximum_never_shards");
+      suite.expect(held.brain.progressContaining("growth alert: memory MB per member is at 512, the plan's maximum is 512") == 1 &&
+                       stringContains(held.deployment.generateReport().rolloutHold, "although a scaler still asks for more"),
+                   "stateful_vertical_maximum_is_announced_once_and_stays_in_the_report");
+    }
+  }
+
+  {
+    // Memory is held by its maximum; storage at its machine ceiling still
+    // adds a group, because only storage needs one.
+    Fixture f(suite);
+    auto bounded = f.rule(memory, D::memory);
+    bounded.maxValue = 512;
+    f.deployment.plan.verticalScalers.push_back(bounded);
+    f.deployment.plan.verticalScalers.push_back(f.rule(storage, D::storage));
+    for (Machine& machine : f.machines) machine.storageCapacity.dataMB = f.deployment.plan.config.storageMB;
+    f.high(memory);
+    f.high(storage);
+    f.tick();
+    suite.expect(f.ready && f.deployment.nShardGroups == 2 && f.deployment.plan.config.memoryMB == 512,
+                 "stateful_vertical_maximum_leaves_another_resource_free_to_shard");
+  }
+
+  for (const uint32_t maximum : {1u, 2u})
+  {
+    // The plan's own group maximum stops the growth a saturated store wants.
+    Fixture f(suite);
+    f.deployment.plan.stateful.maxShardGroups = maximum;
+    f.deployment.plan.verticalScalers.push_back(f.rule(memory, D::memory));
+    fillLargestMachineMemory(f.brain, f.deployment);
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.deployment.nShardGroups == maximum && f.deployment.plan.config.memoryMB == 512 &&
+                     f.reported("stateful.shardGroupLimit") == (maximum == 1),
+                 maximum == 1 ? "stateful_shard_group_maximum_holds_the_store" : "stateful_shard_group_maximum_admits_groups_below_it");
+  }
+
+  {
+    // A maximum lowered under a grown store: no growth, nothing taken away.
+    Fixture f(suite);
+    auto bounded = f.rule(memory, D::memory);
+    bounded.maxValue = 256;
+    f.deployment.plan.verticalScalers.push_back(bounded);
+    f.high(memory);
+    f.tick();
+    suite.expect(f.ready && f.deployment.plan.config.memoryMB == 512 && f.deployment.nShardGroups == 1 &&
+                     f.brain.servingResourceCalls == 0,
+                 "stateful_vertical_maximum_below_the_size_never_shrinks_it");
+  }
+
+  {
     // A never-sharded store at its ceiling waits; it never adds a group.
     Fixture f(suite);
     f.deployment.plan.stateful.neverShard = true;
@@ -15219,6 +15296,98 @@ static void testStatelessAutoscaleUpscaleRequestsMachines(TestSuite& suite)
                "stateless_autoscale_followup_tick_uses_new_capacity");
 }
 
+// A plan's maximum counts base and surge together. Growth stops exactly there
+// and nothing running is stopped, including after another Brain takes over.
+static void testStatelessGrowthMaximum(TestSuite& suite)
+{
+  constexpr uint32_t maximum = 3;
+  auto bounded = [](ApplicationLifetime lifetime) {
+    auto scaler = StatelessAutoscaleHarness::queueWaitScaler(Scaler::Direction::upscale, lifetime, 5000.);
+    scaler.maxValue = maximum;
+    return scaler;
+  };
+  decltype(ProdigyMasterAuthorityRuntimeState::statelessAutoscaleStates) replicated;
+  {
+    StatelessAutoscaleHarness h(suite, 31'006);
+    Machine *durable = h.addMachine(MachineLifetime::owned, 8);
+    h.seedHealthy(durable, ApplicationLifetime::base);
+    h.deployment.plan.horizontalScalers.push_back(bounded(ApplicationLifetime::surge));
+    // The other rule has no maximum of its own; the lowest one still applies.
+    h.deployment.plan.horizontalScalers.push_back(
+        StatelessAutoscaleHarness::queueWaitScaler(Scaler::Direction::upscale, ApplicationLifetime::base, 5000.));
+    h.feedHighQueueWait();
+    bool within = true;
+    for (uint32_t round = 0; round < 8; ++round)
+    {
+      h.tick(round == 0 ? 10'000 : 0);
+      h.markScheduledHealthy();
+      within = within && h.deployment.nTargetBase + h.deployment.nTargetSurge <= maximum && h.deployment.containers.size() <= maximum;
+    }
+    suite.expect(h.ready && within && h.deployment.nTargetBase + h.deployment.nTargetSurge == maximum &&
+                     h.deployment.containers.size() == maximum && h.draining() == nullptr && h.brain.requestMachinesCount == 0,
+                 "stateless_growth_stops_exactly_at_the_maximum");
+    suite.expect(h.brain.progressContaining("growth alert: copies is at 3, the plan's maximum is 3") == 1,
+                 "stateless_growth_maximum_is_announced_once");
+    replicated = h.brain.statelessAutoscaleRuntimeState;
+  }
+
+  StatelessAutoscaleHarness promoted(suite, 31'006);
+  promoted.brain.statelessAutoscaleRuntimeState = replicated;
+  Machine *durable = promoted.addMachine(MachineLifetime::owned, 8);
+  promoted.deployment.state = DeploymentState::none;
+  promoted.deployment.nTargetBase = 0;
+  const uint32_t base = replicated.empty() ? 0 : replicated[0].targetBase;
+  for (uint32_t index = 0; index < maximum; ++index)
+    promoted.seedHealthy(durable, index < base ? ApplicationLifetime::base : ApplicationLifetime::surge);
+  promoted.deployment.plan.horizontalScalers.push_back(bounded(ApplicationLifetime::surge));
+  promoted.deployment.plan.horizontalScalers.push_back(bounded(ApplicationLifetime::base));
+  promoted.deployment.recoverAfterReboot();
+  promoted.deployment.state = DeploymentState::running;
+  promoted.feedHighQueueWait();
+  bool within = true;
+  for (uint32_t round = 0; round < 4; ++round)
+  {
+    promoted.tick(round == 0 ? 10'000 + 20 * promoted.intervalMs : 0);
+    promoted.markScheduledHealthy();
+    within = within && promoted.deployment.containers.size() == maximum && promoted.draining() == nullptr;
+  }
+  suite.expect(promoted.ready && within && promoted.deployment.nTargetBase + promoted.deployment.nTargetSurge == maximum,
+               "stateless_growth_maximum_survives_failover");
+  suite.expect(stringContains(promoted.deployment.generateReport().rolloutHold, "growth alert: copies is at 3, the plan's maximum is 3"),
+               "stateless_growth_maximum_is_reported_after_failover");
+}
+
+static void testGrowthWatch(TestSuite& suite)
+{
+  using Target = ProdigyGrowthWatch::Target;
+  constexpr int64_t minute = 60'000;
+  ProdigyGrowthWatch watch;
+  watch.observeSize(Target::copies, 1 * minute, 1, 4);
+  watch.observeSize(Target::copies, 2 * minute, 2, 4);
+  suite.expect(watch.doubledFrom(Target::copies) == 0, "growth_watch_ignores_a_tiny_doubling");
+  watch.observeSize(Target::copies, 3 * minute, 6, 4);
+  suite.expect(watch.doubledFrom(Target::copies) == 1, "growth_watch_reports_a_doubling_within_the_hour");
+  watch.observeSize(Target::copies, 62 * minute, 6, 4);
+  suite.expect(watch.doubledFrom(Target::copies) == 2, "growth_watch_forgets_sizes_older_than_the_hour");
+  watch.observeSize(Target::copies, 64 * minute, 6, 4);
+  suite.expect(watch.doubledFrom(Target::copies) == 0, "growth_watch_settles_after_an_hour");
+
+  double first = 0, last = 0;
+  uint32_t steps = 0;
+  watch.observeRule(0, true, 90, 1);
+  watch.observeRule(0, true, 90, 1); // no capacity arrived: not a step
+  watch.observeRule(0, true, 91, 2);
+  watch.observeRule(0, true, 89, 3);
+  suite.expect(!watch.ineffective(0, first, last, steps), "growth_watch_needs_three_steps_without_effect");
+  watch.observeRule(0, true, 90, 4);
+  suite.expect(watch.ineffective(0, first, last, steps) && steps == 3 && first == 90 && last == 90,
+               "growth_watch_reports_steps_that_changed_nothing");
+  watch.observeRule(0, true, 80, 5);
+  suite.expect(!watch.ineffective(0, first, last, steps), "growth_watch_starts_over_when_the_reading_falls");
+  watch.observeRule(0, false, 40, 5);
+  suite.expect(!watch.ineffective(0, first, last, steps), "growth_watch_clears_below_the_threshold");
+}
+
 // Item 3: autoscaled targets replicate in master-authority state and a
 // promoted Brain resumes them instead of collapsing to plan.nBase.
 static void testStatelessAutoscaleStateSurvivesFailover(TestSuite& suite)
@@ -15466,6 +15635,8 @@ static void testStatelessCanariesWaitForNewMachine(TestSuite& suite)
 static void testStatelessAutoscale(TestSuite& suite)
 {
   testStatelessAutoscaleDownscaleRetiresSurplus(suite);
+  testStatelessGrowthMaximum(suite);
+  testGrowthWatch(suite);
   testStatelessCanariesWaitForNewMachine(suite);
   testStatelessSurplusDrainDoesNotWrapIntoSurge(suite);
   testStatelessAutoscaleUpscaleRequestsMachines(suite);

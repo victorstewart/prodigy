@@ -18494,6 +18494,19 @@ public:
     return peer && peer->registrationFresh && peer->provisioningFreezeCapabilityAcknowledged;
   }
 
+  // A connected Brain that cannot read a growth maximum would refuse the plan
+  // that carries it, so it could neither back that plan nor take over with it.
+  bool growthMaximumReadersCurrent(String& failure) const
+  {
+    for (const BrainView *peer : brains)
+    {
+      if (peer == nullptr || !peer->registrationFresh || peer->growthMaximumCapabilityAcknowledged) continue;
+      failure.assign("a connected Brain cannot read maxValue or stateful.maxShardGroups, update Prodigy on every Brain first"_ctv);
+      return false;
+    }
+    return true;
+  }
+
   bool peerCanReceiveMasterAuthorityState(BrainView *peer) const
   {
     return ownsAuthorityReplication() && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
@@ -19935,7 +19948,8 @@ public:
   bool validateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure) const
   {
     return prodigyValidateDeploymentPlanAdmission(plan, failure) && prodigyValidateDeploymentPlanRequiredFields(plan, failure) &&
-           validateDeploymentApplicationIdentity(plan, failure);
+           validateDeploymentApplicationIdentity(plan, failure) &&
+           (!plan.hasGrowthMaximum() || growthMaximumReadersCurrent(failure));
   }
 
   static bool validateTaskDeploymentPlan(const DeploymentPlan& plan, String& failure)
@@ -51232,7 +51246,8 @@ public:
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability | ProdigyLateLaunchHealthGraceCapability |
         ProdigyMachineBudgetReceiptCapability | ProdigyAuthorityElectionAbstentionCapability;
-    static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability;
+    static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability |
+        ProdigyGrowthMaximumCapability;
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     // During enrollment both peers can already decode the active schema.
     // Advertise reader support even when one peer finishes a round first.
@@ -52053,6 +52068,7 @@ public:
             bv->clearAuthorityElectionObservation();
           bv->placementPolicyCapabilityAcknowledged = false;
           bv->provisioningFreezeCapabilityAcknowledged = false;
+          bv->growthMaximumCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityAcknowledged = false;
           bv->statefulServingAuthorityCapabilityAcknowledged = false;
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -52876,6 +52892,7 @@ public:
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
             bv->placementPolicyCapabilityAcknowledged = true;
           bv->provisioningFreezeCapabilityAcknowledged = (capabilities & ProdigyProvisioningFreezeCapability) != 0;
+          bv->growthMaximumCapabilityAcknowledged = (capabilities & ProdigyGrowthMaximumCapability) != 0;
           bv->apiCredentialCollectionAcknowledged = (capabilities & ProdigyApiCredentialCollectionCapability) != 0;
           finishApiCredentialCollection();
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(2)) != 0 &&
