@@ -892,6 +892,20 @@ public:
     return db.write(credentialsColumnFamily, previous.name, serialized, failure);
   }
 
+  // Puts back a record copied out of this registry, unchanged.
+  bool restoreCredentialRecord(const MothershipProviderCredential& credential, String *failure = nullptr)
+  {
+    if (credential.name.size() == 0)
+    {
+      if (failure) failure->assign("provider credential name required"_ctv);
+      return false;
+    }
+    MothershipProviderCredential stored = credential;
+    String serialized;
+    BitseryEngine::serialize(serialized, stored);
+    return db.write(credentialsColumnFamily, stored.name, serialized, failure);
+  }
+
   bool upsertCredential(const MothershipProviderCredential& credential, MothershipProviderCredential *storedCredential = nullptr, String *failure = nullptr)
   {
     auto section = db.section();

@@ -2,6 +2,7 @@
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.acme.account.rollout.h>
+#include <prodigy/mothership/mothership.secret.store.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
@@ -1491,6 +1492,42 @@ int main(void)
     suite.expect(equalClusters(storedLocal, createdCluster), "create_local_normalized");
 
     bool createRemoteCreated = registry.createCluster(remoteCreated, &createdCluster, &failure);
+    if (createRemoteCreated)
+    {
+      // The copy kept in 1Password: stable while reports refresh the record,
+      // changed by keys and machines, and restorable into an empty registry.
+      MothershipSecretRecord first, refreshed, rekeyed, joined, restoredRecord;
+      MothershipProdigyCluster changed = createdCluster;
+      changed.lastRefreshMs = 12345;
+      changed.lastRefreshFailure.assign("later"_ctv);
+      const bool described = mothershipClusterSecretRecord(createdCluster, first) && mothershipClusterSecretRecord(changed, refreshed);
+      suite.expect(described && first.digest == refreshed.digest && !first.digest.empty(), "secret_copy_ignores_report_refreshes");
+      changed.managementEndpoint.port ^= 1;
+      suite.expect(mothershipClusterSecretRecord(changed, rekeyed) && rekeyed.digest != first.digest, "secret_copy_notices_settings");
+      changed = createdCluster;
+      changed.topology.machines.push_back(ClusterMachine {});
+      changed.topology.machines.back().uuid = 77;
+      suite.expect(mothershipClusterSecretRecord(changed, joined) && joined.digest != first.digest, "secret_copy_notices_machines");
+
+      String copyPath = {}, bytes = {}, copyFailure = {};
+      copyPath.snprintf<"{}/restored-copy"_ctv>(dbPath);
+      bytes.assign(reinterpret_cast<const uint8_t *>(first.bytes.data()), first.bytes.size());
+      MothershipClusterRegistry copy(copyPath);
+      MothershipProdigyCluster parsed = {}, restored = {};
+      suite.expect(MothershipClusterRegistry::parseClusterRecord(bytes, parsed, &copyFailure) && copy.restoreClusterRecord(parsed, &copyFailure) &&
+                       copy.restoreClusterRecord(parsed, &copyFailure) && copy.getClusterByIdentity(createdCluster.name, restored, &copyFailure) &&
+                       mothershipClusterSecretRecord(restored, restoredRecord) && restoredRecord.digest == first.digest && restoredRecord.bytes == first.bytes,
+                   "secret_copy_restores_the_exact_cluster");
+      String uuid = {};
+      uuid.assignItoh(createdCluster.clusterUUID);
+      suite.expect(copy.getClusterByIdentity(uuid, restored, &copyFailure), "restored_cluster_is_found_by_uuid");
+      parsed.name.assign("another-name"_ctv);
+      suite.expect(!copy.restoreClusterRecord(parsed, &copyFailure), "restore_refuses_a_second_name_for_one_uuid");
+      parsed.clusterUUID ^= 1;
+      suite.expect(!copy.restoreClusterRecord(parsed, &copyFailure), "restore_refuses_a_used_datacenter_tag");
+      bytes.resize(bytes.size() / 2);
+      suite.expect(!MothershipClusterRegistry::parseClusterRecord(bytes, parsed, &copyFailure), "restore_refuses_a_damaged_record");
+    }
     if (!createRemoteCreated)
     {
       basics_log("detail create_remote_created: %s\n", failure.c_str());

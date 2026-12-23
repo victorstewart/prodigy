@@ -6111,6 +6111,51 @@ public:
     return db.write(clustersColumnFamily, current.name, bytes, failure);
   }
 
+  // The stored form of one cluster, for a copy kept outside this registry.
+  static void serializeClusterRecord(const MothershipProdigyCluster& cluster, String& bytes) { serializeClusterValue(cluster, bytes); }
+  static bool parseClusterRecord(const String& bytes, MothershipProdigyCluster& cluster, String *failure = nullptr)
+  {
+    return deserializeClusterValue(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), cluster, failure);
+  }
+
+  // Puts back a record this registry format wrote, unchanged. It may replace
+  // the same cluster, but never another one's name, UUID or datacenter tag.
+  bool restoreClusterRecord(const MothershipProdigyCluster& cluster, String *failure = nullptr)
+  {
+    BGPOriginPolicyLock policyLock = {};
+    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
+    auto section = db.section();
+    if (cluster.name.size() == 0 || cluster.clusterUUID == 0)
+    {
+      if (failure) failure->assign("cluster record has no identity"_ctv);
+      return false;
+    }
+    Vector<MothershipProdigyCluster> clusters = {};
+    if (!listClusters(clusters, failure)) return false;
+    for (const MothershipProdigyCluster& other : clusters)
+    {
+      const bool sameName = other.name.equals(cluster.name), sameUUID = other.clusterUUID == cluster.clusterUUID;
+      if (sameName && sameUUID)
+      {
+        if (!other.removalCommitted) continue;
+        if (failure) failure->assign("cluster removal already committed"_ctv);
+        return false;
+      }
+      if (sameName || sameUUID || other.datacenterFragment == cluster.datacenterFragment)
+      {
+        if (failure) failure->snprintf<"cluster {} already uses this record's {}"_ctv>(other.name,
+            String(sameName ? "name" : sameUUID ? "UUID" : "datacenter tag"));
+        return false;
+      }
+    }
+    String bytes = {}, key = {};
+    serializeClusterValue(cluster, bytes);
+    renderClusterUUIDKey(cluster.clusterUUID, key);
+    // The index alone names nothing, so an interrupted restore is retried.
+    return db.write(clustersByUUIDColumnFamily, key, cluster.name, failure) &&
+           db.write(clustersColumnFamily, cluster.name, bytes, failure);
+  }
+
   bool removeClusterByIdentity(const String& identity, String *failure = nullptr)
   {
     MothershipProdigyCluster cluster = {};

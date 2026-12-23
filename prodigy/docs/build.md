@@ -80,9 +80,7 @@ ctest --test-dir .run/mothership-macos
 ```
 
 Commands that act on the machine Mothership runs on, such as local and test
-clusters and local VMs, need Linux and say so. A Mac also refuses a Prodigy
-update that changes any eBPF program, because it cannot read
-eBPF objects yet. Run that update from Linux.
+clusters and local VMs, need Linux and say so.
 
 ## Enter the macOS development guest
 

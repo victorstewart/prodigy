@@ -109,6 +109,8 @@ foreach(_test IN ITEMS cluster_registry provider_credential_registry registry_st
 endforeach()
 add_test(NAME prodigy_mothership_daemon_cli_unit
    COMMAND bash "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_daemon_cli_unit.sh" $<TARGET_FILE:mothership>)
+add_test(NAME prodigy_mothership_secret_store_unit
+   COMMAND bash "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_secret_store_unit.sh" $<TARGET_FILE:mothership>)
 
 # TidesDB links libatomic, which macOS builds into the compiler runtime. An
 # empty target of that name replaces the missing library.

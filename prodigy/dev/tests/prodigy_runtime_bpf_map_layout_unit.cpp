@@ -7,6 +7,7 @@
 #include <prodigy/runtime.bpf.map.layout.h>
 
 #include <cstdio>
+#include <unistd.h>
 
 namespace {
 
@@ -40,13 +41,74 @@ struct FlowV1 {
   uint32_t fresh;
 };
 
+bool sameRecord(const ProdigyBPFRecordLayout& a, const ProdigyBPFRecordLayout& b)
+{
+  return a.size == b.size && a.described == b.described &&
+         std::equal(a.fields.begin(), a.fields.end(), b.fields.begin(), b.fields.end(), [](const auto& x, const auto& y) {
+           return x.name == y.name && x.offset == y.offset && x.size == y.size && x.kind == y.kind && x.shape == y.shape &&
+                  x.hasDefault == y.hasDefault && x.defaultValue == y.defaultValue;
+         });
+}
+
+// Mothership on macOS reads objects without libbpf and must see the same maps.
+void portableReaderAgrees(const char *path)
+{
+  std::vector<ProdigyBPFMapLayout> expected, actual;
+  std::string expectedFailure, failure;
+  const bool readable = prodigyReadBPFObjectMapLayouts(path, expected, expectedFailure);
+  bool same = prodigyReadBPFObjectMapLayoutsPortable(path, actual, failure) == readable;
+  if (readable) same = same && expected.size() == actual.size();
+  for (size_t index = 0; same && readable && index < expected.size(); ++index)
+  {
+    const auto& a = expected[index];
+    const auto *b = find(actual, a.name.c_str());
+    same = b && a.type == b->type && a.keySize == b->keySize && a.valueSize == b->valueSize && a.maxEntries == b->maxEntries &&
+           a.flags == b->flags && a.extra == b->extra && sameRecord(a.key, b->key) && sameRecord(a.value, b->value);
+    if (!same) std::printf("  map %s differs\n", a.name.c_str());
+  }
+  std::printf("  %s maps=%zu readable=%d %s\n", path, expected.size(), int(readable), failure.c_str());
+  expect(same, "portable_reader_matches_libbpf");
+}
+
+// Truncated or corrupted objects are refused or read, never overrun.
+void portableReaderSurvivesDamage(const char *path)
+{
+  std::string bytes;
+  if (!ProdigyBPFObjectReader::readFile(path, bytes)) return expect(false, "damaged_object_fixture_reads");
+  const std::string damagedPath = "/tmp/prodigy-bpf-reader-" + std::to_string(::getpid());
+  uint32_t seed = 7;
+  bool refusedTruncation = true;
+  for (int round = 0; round < 3000; ++round)
+  {
+    seed = seed * 1664525u + 1013904223u;
+    std::string damaged = bytes;
+    const bool truncate = round % 4 == 0;
+    if (truncate) damaged.resize(seed % bytes.size());
+    else
+      for (int flips = 0; flips < 8; ++flips)
+      {
+        seed = seed * 1664525u + 1013904223u;
+        damaged[(seed >> 4) % damaged.size()] = char(seed >> 24);
+      }
+    FILE *file = std::fopen(damagedPath.c_str(), "wb");
+    if (!file || std::fwrite(damaged.data(), 1, damaged.size(), file) != damaged.size()) refusedTruncation = false;
+    if (file) std::fclose(file);
+    std::vector<ProdigyBPFMapLayout> layouts;
+    std::string failure;
+    const bool read = prodigyReadBPFObjectMapLayoutsPortable(damagedPath.c_str(), layouts, failure);
+    if (truncate && read) refusedTruncation = false;
+  }
+  ::unlink(damagedPath.c_str());
+  expect(refusedTruncation, "portable_reader_refuses_truncated_objects");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
-  if (argc != 5)
+  if (argc < 5)
   {
-    std::fprintf(stderr, "usage: %s v0.o v1.o v2.o v3.o\n", argv[0]);
+    std::fprintf(stderr, "usage: %s v0.o v1.o v2.o v3.o [object.o...]\n", argv[0]);
     return 2;
   }
   std::vector<ProdigyBPFMapLayout> generations[4];
@@ -56,6 +118,8 @@ int main(int argc, char **argv)
     expect(prodigyReadBPFObjectMapLayouts(argv[index + 1], generations[index], failure), "object_layouts_read_from_btf");
     if (!failure.empty()) std::printf("  %s\n", failure.c_str());
   }
+  for (int index = 1; index < argc; ++index) portableReaderAgrees(argv[index]);
+  portableReaderSurvivesDamage(argv[2]);
   const auto *v0 = find(generations[0], "fixture_flows"), *v1 = find(generations[1], "fixture_flows");
   const auto *v2 = find(generations[2], "fixture_flows"), *v3 = find(generations[3], "fixture_flows");
   if (!v0 || !v1 || !v2 || !v3)
@@ -95,6 +159,7 @@ int main(int argc, char **argv)
              reason.find("map type") != std::string::npos,
          "a_changed_map_type_is_a_named_refusal");
 
+#ifdef __linux__
   // Switchboard's flow_key uses several anonymous unions. Equal offsets
   // within one union are intentional, but each union is a separate field.
   struct btf *types = btf__new_empty();
@@ -116,6 +181,7 @@ int main(int argc, char **argv)
     btf__free(types);
   }
   else expect(false, "allocate_flow_key_btf");
+#endif
 
   auto changed = *v0;
   changed.flags &= ~BPF_F_RDONLY_PROG;

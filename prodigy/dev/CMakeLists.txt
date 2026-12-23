@@ -1373,7 +1373,16 @@ foreach(LAYOUT_VARIANT 0 1 2 3)
    list(APPEND RUNTIME_BPF_LAYOUT_FIXTURES "${LAYOUT_FIXTURE}")
 endforeach()
 add_custom_target(runtime_bpf_layout_fixtures DEPENDS ${RUNTIME_BPF_LAYOUT_FIXTURES})
-add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures)
+# The unit also compares Mothership's portable object reader with libbpf over
+# every program a bundle ships.
+set(SHIPPED_BPF_OBJECTS)
+foreach(SHIPPED_BPF_OBJECT balancer host.ingress.router host.ingress.router.dev host.egress.router
+        container.ingress.router container.ingress.router.declared container.egress.router container.egress.router.declared)
+   list(APPEND SHIPPED_BPF_OBJECTS "${CMAKE_BINARY_DIR}/${SHIPPED_BPF_OBJECT}.ebpf.o")
+endforeach()
+add_dependencies(prodigy_runtime_bpf_map_layout_unit runtime_bpf_layout_fixtures
+   balancer_router host_ingress_router host_egress_router host_ingress_router_dev
+   container_ingress_router container_ingress_declared_router container_egress_router container_egress_declared_router)
 add_dependencies(prodigy_runtime_bpf_delta_unit runtime_bpf_layout_fixtures)
 set(HOST_AFFINITY_FIXTURES)
 foreach(AFFINITY_RELEASE before after)
@@ -1407,7 +1416,7 @@ add_dependencies(prodigy_runtime_bpf_attach_unit tcx_next_fixture runtime_bpf_la
    balancer_router host_ingress_router host_egress_router host_ingress_router_dev
    container_ingress_router container_ingress_declared_router container_egress_router container_egress_declared_router)
 if(PROJECT_ENABLE_TESTS)
-   add_test(NAME prodigy_runtime_bpf_map_layout_unit COMMAND prodigy_runtime_bpf_map_layout_unit ${RUNTIME_BPF_LAYOUT_FIXTURES})
+   add_test(NAME prodigy_runtime_bpf_map_layout_unit COMMAND prodigy_runtime_bpf_map_layout_unit ${RUNTIME_BPF_LAYOUT_FIXTURES} ${SHIPPED_BPF_OBJECTS})
    add_test(NAME prodigy_runtime_bpf_delta_unit COMMAND prodigy_runtime_bpf_delta_unit ${RUNTIME_BPF_LAYOUT_FIXTURES})
 endif()
 
@@ -3331,6 +3340,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_daemon_cli_unit.sh ${CMAKE_BINARY_DIR}/mothership
    )
    set_tests_properties(prodigy_mothership_daemon_cli_unit PROPERTIES TIMEOUT 300)
+   add_test(
+      NAME prodigy_mothership_secret_store_unit
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_secret_store_unit.sh ${CMAKE_BINARY_DIR}/mothership
+   )
+   set_tests_properties(prodigy_mothership_secret_store_unit PROPERTIES TIMEOUT 120)
 
    add_test(
       NAME prodigy_mothership_store_owner_contract

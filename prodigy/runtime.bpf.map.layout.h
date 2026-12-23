@@ -8,6 +8,8 @@
 #include <linux/bpf.h>
 #endif
 
+#include <prodigy/runtime.bpf.object.reader.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -67,17 +69,18 @@ inline const char *fieldKindName(ProdigyBPFField::Kind kind)
   return "?";
 }
 
-#ifdef __linux__
+// These take libbpf's BTF or the portable reader's, which use the same names.
 // Declared defaults: decl tags "prodigy.default=N" on struct members.
 using Defaults = std::map<std::pair<uint32_t, int32_t>, uint64_t>;
 
-inline Defaults collectDefaults(const struct btf *btf)
+template <typename BTF>
+inline Defaults collectDefaults(const BTF *btf)
 {
   Defaults defaults;
   const uint32_t count = btf__type_cnt(btf);
   for (uint32_t id = 1; id < count; ++id)
   {
-    const struct btf_type *type = btf__type_by_id(btf, id);
+    const auto *type = btf__type_by_id(btf, id);
     if (!type || !btf_is_decl_tag(type)) continue;
     const char *tag = btf__name_by_offset(btf, type->name_off);
     constexpr const char prefix[] = "prodigy.default=";
@@ -87,7 +90,8 @@ inline Defaults collectDefaults(const struct btf *btf)
   return defaults;
 }
 
-inline bool flatten(const struct btf *btf, const Defaults& defaults, uint32_t typeID, const std::string& name,
+template <typename BTF>
+inline bool flatten(const BTF *btf, const Defaults& defaults, uint32_t typeID, const std::string& name,
                     uint32_t offset, ProdigyBPFRecordLayout& record, std::string& failure, int depth = 0)
 {
   if (depth > 16)
@@ -96,8 +100,8 @@ inline bool flatten(const struct btf *btf, const Defaults& defaults, uint32_t ty
     return false;
   }
   const int resolvedID = btf__resolve_type(btf, typeID);
-  const __s64 size = btf__resolve_size(btf, typeID);
-  const struct btf_type *type = resolvedID > 0 ? btf__type_by_id(btf, uint32_t(resolvedID)) : nullptr;
+  const int64_t size = btf__resolve_size(btf, typeID);
+  const auto *type = resolvedID > 0 ? btf__type_by_id(btf, uint32_t(resolvedID)) : nullptr;
   if (!type || size <= 0 || offset > record.size || uint64_t(size) > record.size - offset)
   {
     failure = "BTF type of " + (name.empty() ? std::string("record") : name) + " cannot be resolved";
@@ -115,7 +119,7 @@ inline bool flatten(const struct btf *btf, const Defaults& defaults, uint32_t ty
       return false;
     }
     field.shape = std::to_string(btf_int_encoding(type));
-    field.kind = (btf_int_encoding(type) & BTF_INT_SIGNED) ? ProdigyBPFField::Kind::signedInteger
+    field.kind = (btf_int_encoding(type) & 1 /* BTF_INT_SIGNED */) ? ProdigyBPFField::Kind::signedInteger
                                                             : ProdigyBPFField::Kind::unsignedInteger;
     record.fields.push_back(field);
     return true;
@@ -151,7 +155,7 @@ inline bool flatten(const struct btf *btf, const Defaults& defaults, uint32_t ty
       if (!flatten(btf, defaults, btf_array(type)->type, "", offset, nested, failure, depth + 1)) return false;
     }
     else field.shape = "union";
-    const struct btf_member *member = btf_members(type);
+    const auto *member = btf_members(type);
     for (uint16_t index = 0; index < btf_vlen(type); ++index, ++member)
     {
       if (btf_member_bitfield_size(type, index) != 0 || btf_member_bit_offset(type, index) % 8 != 0)
@@ -192,7 +196,8 @@ inline bool flatten(const struct btf *btf, const Defaults& defaults, uint32_t ty
   return false;
 }
 
-inline bool describe(const struct btf *btf, const Defaults& defaults, uint32_t typeID, uint32_t size,
+template <typename BTF>
+inline bool describe(const BTF *btf, const Defaults& defaults, uint32_t typeID, uint32_t size,
                      ProdigyBPFRecordLayout& record, std::string& failure)
 {
   record = {};
@@ -202,8 +207,38 @@ inline bool describe(const struct btf *btf, const Defaults& defaults, uint32_t t
   return flatten(btf, defaults, typeID, "", 0, record, failure);
 }
 
-#endif
 } // namespace ProdigyBPFLayoutDetail
+
+// The same result as libbpf's reader below, on any host.
+inline bool prodigyReadBPFObjectMapLayoutsPortable(const char *path, std::vector<ProdigyBPFMapLayout>& layouts, std::string& failure)
+{
+  layouts.clear();
+  ProdigyBPFObjectReader::btf types;
+  std::vector<ProdigyBPFObjectReader::MapDefinition> maps;
+  if (!ProdigyBPFObjectReader::open(path, types, maps, failure)) return false;
+  const auto defaults = ProdigyBPFLayoutDetail::collectDefaults(&types);
+  for (const auto& map : maps)
+  {
+    ProdigyBPFMapLayout layout;
+    layout.name = map.name;
+    layout.type = map.type;
+    layout.keySize = map.keySize;
+    layout.valueSize = map.valueSize;
+    layout.maxEntries = map.maxEntries;
+    layout.flags = map.flags;
+    layout.extra = map.extra;
+    std::string reason;
+    if (!ProdigyBPFLayoutDetail::describe(&types, defaults, map.keyType, layout.keySize, layout.key, reason) ||
+        !ProdigyBPFLayoutDetail::describe(&types, defaults, map.valueType, layout.valueSize, layout.value, reason))
+    {
+      layouts.clear();
+      failure = "map " + layout.name + ": " + reason;
+      return false;
+    }
+    layouts.push_back(std::move(layout));
+  }
+  return true;
+}
 
 #ifdef __linux__
 inline bool prodigyDescribeBPFObjectMaps(struct bpf_object *object, std::vector<ProdigyBPFMapLayout>& layouts, std::string& failure)
@@ -250,12 +285,9 @@ inline bool prodigyReadBPFObjectMapLayouts(const char *path, std::vector<Prodigy
   return ok;
 }
 #else
-// Fails closed: an upgrade that changes these objects is refused, not guessed.
-inline bool prodigyReadBPFObjectMapLayouts(const char *, std::vector<ProdigyBPFMapLayout>& layouts, std::string& failure)
+inline bool prodigyReadBPFObjectMapLayouts(const char *path, std::vector<ProdigyBPFMapLayout>& layouts, std::string& failure)
 {
-  layouts.clear();
-  failure = "changed eBPF map layouts can only be compared by Mothership on Linux";
-  return false;
+  return prodigyReadBPFObjectMapLayoutsPortable(path, layouts, failure);
 }
 #endif
 

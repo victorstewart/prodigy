@@ -25,6 +25,19 @@ Bootstrap credentials should be treated as operator credentials, not application
 
 After bootstrap, runtime machines should rely on provider-native identity where the provider supports it.
 
+### Keep keys and credentials in 1Password
+
+Mothership's registry holds each cluster's SSH keys, management keys and provider credentials. Losing it means losing control of the cluster. Mothership can keep a copy of each one in a 1Password vault:
+
+1. Install the 1Password CLI (`op`) and turn on **Settings > Developer > Integrate with 1Password CLI** in the 1Password app.
+2. Run `mothership configureSecretStore Prodigy`. It creates the vault if the account has none by that name and copies everything.
+
+Later commands copy what they change. If 1Password is locked or unreachable, the command still succeeds and warns on standard error; `syncSecretStore` finishes the copy. Removing a cluster or provider credential also deletes its item. Test clusters are never copied.
+
+On another Mac, run `configureSecretStore` with the same vault and then `restoreSecretStore`. Share the vault with a person to let them manage the same clusters. If two Motherships change the same record, the second copy is refused. Take the stored one with `restoreSecretStore <clusterUUID> --replace`, or overwrite it with `syncSecretStore --replace <clusterUUID>`.
+
+The copy holds the cluster record, not upgrade history or delegated IPv6 origins. Secrets are passed to `op` on standard input, never as arguments.
+
 ## Application credentials
 
 Application containers should receive only credentials explicitly delivered through the runtime protocol. The credential set should match the application service identity and should not inherit broad provider bootstrap authority by default.
