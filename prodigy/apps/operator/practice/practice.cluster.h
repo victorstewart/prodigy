@@ -496,6 +496,8 @@ private:
       machine.totalMemoryMB = machine.ownedMemoryMB = 128 * 1024;
       machine.totalStorageMB = machine.ownedStorageMB = 1900 * 1024;
       machine.runningProdigyVersion.assign("21"_ctv);
+      // One machine has no hostname, as after a bare install.
+      if (node != 1) prodigyRecordMachineHostname(machines[node].name, machine.hardware.captures);
       machine.hardware.cpu.vendor.assign("AMD"_ctv);
       machine.hardware.cpu.model.assign("AMD EPYC 9355P"_ctv);
       machine.hardware.cpu.logicalCores = machine.hardware.cpu.physicalCores = 32;

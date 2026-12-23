@@ -8811,7 +8811,13 @@ static void serialize(S&& serializer, ProdigyUpgradeRolloutReport& report)
 
 static inline void prodigyStripMachineHardwareCapturesForClusterReport(MachineHardwareProfile& hardware)
 {
-  hardware.captures.clear();
+  // Every report keeps the machine's hostname.
+  Vector<MachineToolCapture> hostnames = {};
+  for (const MachineToolCapture& capture : hardware.captures)
+  {
+    if (capture.tool.equal("hostname"_ctv)) hostnames.push_back(capture);
+  }
+  hardware.captures = std::move(hostnames);
   hardware.cpu.captures.clear();
   // The transparent hugepage result is the machine's configuration, not a raw
   // tool dump: a few short lines that every report keeps.

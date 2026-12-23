@@ -5,7 +5,7 @@
 
 use crate::client::{self, Failure, Kind, Peer, Session};
 use crate::link::Invitation;
-use crate::model::{Access, Budgets, Issue, Issues, Load, Metrics, Report, Totals};
+use crate::model::{Access, AppColors, Budgets, Issue, Issues, Load, Metrics, Report, Totals};
 use crate::{Host, Note};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -80,6 +80,7 @@ pub struct Live {
     pub device: String,
     pub report: Option<Report>,
     pub load: Option<Load>,
+    pub colors: AppColors,
     pub totals: Totals,
     pub issues: Option<Vec<Issue>>,
     pub budgets: Vec<crate::model::Budget>,
@@ -585,6 +586,7 @@ impl Runner {
             self.tell(&issues.issues);
             self.change(|state| {
                 state.live.report = Some(report);
+                state.live.color_apps();
                 state.live.issues = Some(issues.issues);
                 state.live.budgets = budgets.budgets;
             });
@@ -684,5 +686,14 @@ impl Live {
             }
         }
         self.load = Some(load);
+        self.color_apps();
+    }
+
+    fn color_apps(&mut self) {
+        let Some(report) = &self.report else { return };
+        let ids: Vec<u16> = report.applications.iter().map(|application| application.id).collect();
+        let on = |machine| report.placed(machine, self.load.as_ref()).iter().map(|row| row.application).filter(|id| ids.contains(id)).collect();
+        let machines: Vec<Vec<u16>> = report.machines.iter().map(on).collect();
+        self.colors.update(&ids, &machines);
     }
 }

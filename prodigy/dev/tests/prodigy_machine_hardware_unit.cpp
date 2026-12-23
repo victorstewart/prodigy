@@ -454,7 +454,14 @@ static void testTransparentHugepagePolicy(TestSuite& suite)
     dmidecode.tool.assign("dmidecode"_ctv);
     hardware.memory.captures.push_back(dmidecode);
     hardware.memory.captures.push_back(capture);
+    hardware.captures.push_back(dmidecode);
+    prodigyRecordMachineHostname("localhost", hardware.captures);
+    prodigyRecordMachineHostname("(none)", hardware.captures);
+    suite.expect(prodigyMachineHostname(hardware).empty(), "hostname_placeholder_is_not_recorded");
+    prodigyRecordMachineHostname("db-3.example.com", hardware.captures);
     prodigyStripMachineHardwareCapturesForBrainTransport(hardware);
+    suite.expect(hardware.captures.size() == 1 && prodigyMachineHostname(hardware) == "db-3.example.com"_ctv,
+                 "hostname_survives_report_strip");
     suite.expect(hardware.memory.captures.size() == 1 && hardware.memory.captures[0].tool == "transparent_hugepage"_ctv,
                  "transparent_hugepage_result_survives_report_strip");
     String report = {};

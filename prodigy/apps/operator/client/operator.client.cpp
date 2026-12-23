@@ -285,7 +285,7 @@ static const char *deploymentStateText(DeploymentState state)
 
 static void writeMachine(JSON& json, const MachineStatusReport& machine)
 {
-  json.open('{').field("id", idText(machine.machineUUID)).field("state", machine.state).field("brain", machine.isBrain);
+  json.open('{').field("id", idText(machine.machineUUID)).field("hostname", prodigyMachineHostname(machine.hardware)).field("state", machine.state).field("brain", machine.isBrain);
   json.field("master", machine.currentMaster).field("reachable", machine.controlPlaneReachable).field("ready", machine.runtimeReady);
   json.field("retiring", machine.decommissioning).field("rebooting", machine.rebooting).field("updatingOS", machine.updatingOS);
   json.field("hardwareFailure", machine.hardwareFailure).field("uptimeMs", machine.uptimeMs).field("backing", machine.backing);

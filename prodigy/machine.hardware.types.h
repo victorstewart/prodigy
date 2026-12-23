@@ -724,6 +724,29 @@ static void serialize(S&& serializer, MachineHardwareProfile& profile)
   serializer.container(profile.captures, UINT32_MAX);
 }
 
+// People know a machine by its hostname, so reports carry it. A name that
+// only stands for "not set" is left out.
+static inline void prodigyRecordMachineHostname(std::string_view name, Vector<MachineToolCapture>& captures)
+{
+  if (name.empty() || name == "(none)" || name == "localhost" || name.starts_with("localhost.")) return;
+  MachineToolCapture& capture = captures.emplace_back();
+  capture.tool.assign("hostname"_ctv);
+  capture.phase.assign("inventory"_ctv);
+  capture.command.assign("uname"_ctv);
+  capture.output.append(name.data(), name.size());
+  capture.attempted = capture.succeeded = true;
+}
+
+// The machine's own hostname, or empty if it has none worth showing.
+static inline String prodigyMachineHostname(const MachineHardwareProfile& profile)
+{
+  for (const MachineToolCapture& capture : profile.captures)
+  {
+    if (capture.tool.equal("hostname"_ctv) && capture.succeeded) return capture.output;
+  }
+  return {};
+}
+
 // A benchmark value is known only when the last attempt succeeded and every
 // figure is positive. A failed or never-run attempt is unknown, never zero:
 // a zero latency must not satisfy maxInternetLatencyMs.

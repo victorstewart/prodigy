@@ -6,7 +6,7 @@ use crate::link::Invitation;
 use crate::model::{self, Application, Health, Issue, Machine, Metric, Placed};
 use crate::paint::{Kind, Paint, Weight, line, rect};
 use crate::shape::{Icon, Point};
-use crate::theme::faded;
+use crate::theme::{app_color, faded};
 use crate::worker::{HISTORY, History, Link, Raise, State};
 use crate::{Action, Page, Sheet, Ui};
 use oxide_renderer_api::Color;
@@ -260,7 +260,8 @@ impl<'a> View<'a, '_> {
             self.p.press(rect(x - 8.0, y, w + 16.0, 48.0), Action::App(application.id));
             let (health, text) = application.health();
             let width = self.p.state_width(&text, 13.0);
-            self.p.text(x, y + 13.0, w - width - 34.0, &application.name, 16.0, Medium, ink);
+            self.swatch(x, y + 18.0, application.id);
+            self.p.text(x + 21.0, y + 13.0, w - width - 55.0, &application.name, 16.0, Medium, ink);
             self.p.state(x + w - width - 22.0, y + 15.0, health, &text, 13.0);
             self.p.icon(Icon::Forward, x + w - 14.0, y + 17.0, 14.0, sub);
             y += 48.0;
@@ -282,11 +283,14 @@ impl<'a> View<'a, '_> {
             (shown(model::bits_per_second(totals.bits)), "Network in and out".into()),
             (format!("{healthy} of {target}"), "Containers healthy".into()),
         ];
-        let column = w / 4.0;
+        // Two rows where four in one would be cut off.
+        let columns = if w < 760.0 { 2 } else { 4 };
+        let column = w / columns as f32;
         for (index, (value, name)) in stats.iter().enumerate() {
-            self.p.big(x + column * index as f32, y, column - 16.0, value, name, 34.0);
+            let (row, place) = (index / columns, index % columns);
+            self.p.big(x + column * place as f32, y + 76.0 * row as f32, column - 16.0, value, name, 34.0);
         }
-        y += 62.0 + 22.0;
+        y += 76.0 * (stats.len() / columns - 1) as f32 + 62.0 + 22.0;
         let (title, text, action) = self.headline();
         if !self.issues().is_empty() || matches!(state.live.link, Link::Lost(_)) {
             y = self.card(x, y, w, 14.0, |v, x, y, w| {
@@ -339,7 +343,8 @@ impl<'a> View<'a, '_> {
         for application in state.live.report.iter().flat_map(|report| &report.applications) {
             self.p.rule(x, y, w);
             self.p.press(rect(x - 8.0, y + 1.0, w + 16.0, 43.0), Action::App(application.id));
-            self.p.text(x, y + 12.0, w - 392.0, &application.name, 15.0, Medium, ink);
+            self.swatch(x, y + 16.5, application.id);
+            self.p.text(x + 20.0, y + 12.0, w - 412.0, &application.name, 15.0, Medium, ink);
             let (health, text) = application.health();
             self.p.state(columns[0], y + 12.0, health, text.trim_end_matches(" healthy"), 14.0);
             let version = application.current().map_or("–".into(), |now| now.version.to_string());
@@ -356,10 +361,32 @@ impl<'a> View<'a, '_> {
 
     fn placed(&self, machine: &Machine) -> Vec<Placed> {
         let live = &self.state.live;
-        let load = live.load.as_ref().and_then(|load| load.machines.iter().find(|row| row.id == machine.id));
-        let mut placed = live.report.as_ref().map_or_else(Vec::new, |report| report.containers_on(machine, load));
-        placed.sort_by(|a, b| a.name.cmp(&b.name).then(b.memory.cmp(&a.memory)));
-        placed
+        live.report.as_ref().map_or_else(Vec::new, |report| report.placed(machine, live.load.as_ref()))
+    }
+
+    fn app_color(&self, application: u16) -> Color {
+        self.state.live.colors.of(application).map_or(self.p.theme.past, app_color)
+    }
+
+    /// The app's color beside its name, as on the machines.
+    fn swatch(&mut self, x: f32, y: f32, application: u16) {
+        let color = self.app_color(application);
+        self.p.fill(rect(x, y, 11.0, 11.0), 3.0, color);
+    }
+
+    /// The machine's name, then its address if the name is a hostname.
+    fn machine_name(&mut self, machine: &Machine, x: f32, y: f32, w: f32, size: f32, weight: Weight) {
+        let (ink, sub) = (self.ink(), self.sub());
+        let (name, address) = (machine.name(), machine.address());
+        if name == address {
+            self.p.text(x, y, w, &name, size, weight, ink);
+            return;
+        }
+        let small = size - 2.0;
+        let room = (w - self.p.width(&address, small, Regular) - 8.0).max(w * 0.4);
+        let width = self.p.width(&name, size, weight).min(room);
+        self.p.text(x, y, width + 1.0, &name, size, weight, ink);
+        self.p.text(x + width + 8.0, y + line(size) - line(small) - 1.0, w - width - 8.0, &address, small, Regular, sub);
     }
 
     /// CPU, memory and disk in use, 0 to 1, once measured.
@@ -388,7 +415,8 @@ impl<'a> View<'a, '_> {
     /// One block for each container, as wide as its share of the memory.
     fn blocks(&mut self, placed: &[Placed], x: f32, y: f32, w: f32, h: f32, size: f32) {
         let (block, ink) = (self.p.theme.block, self.ink());
-        let (picked, on_picked) = (self.p.theme.button, self.p.theme.on_button);
+        let picked = self.ui.application.filter(|_| self.ui.page == Page::Machines);
+        let on_color = self.p.theme.on_button;
         if placed.is_empty() {
             let sub = self.sub();
             self.p.fill(rect(x, y, w, h), 6.0, faded(block, 0.45));
@@ -409,11 +437,12 @@ impl<'a> View<'a, '_> {
         }
         let mut at = x;
         for (row, width) in placed.iter().zip(widths) {
-            let on = self.ui.application == Some(row.application) && self.ui.page == Page::Machines;
+            let dim = picked.is_some_and(|id| id != row.application);
+            let color = self.app_color(row.application);
             let area = rect(at, y, width, h);
-            self.p.fill(area, 6.0, if on { picked } else { block });
+            self.p.fill(area, 6.0, if dim { faded(color, 0.3) } else { color });
             if width > 26.0 {
-                self.p.text(at + 7.0, y + (h - line(size)) * 0.5, width - 12.0, &row.name, size, Medium, if on { on_picked } else { ink });
+                self.p.text(at + 7.0, y + (h - line(size)) * 0.5, width - 12.0, &row.name, size, Medium, if dim { ink } else { on_color });
             }
             if self.wide {
                 self.p.hit(area, Action::App(row.application));
@@ -423,7 +452,7 @@ impl<'a> View<'a, '_> {
     }
 
     fn machine_strip(&mut self, machine: &Machine, x: f32, y: f32, w: f32) -> f32 {
-        let (ink, sub) = (self.ink(), self.sub());
+        let sub = self.sub();
         self.p.press(rect(x - 8.0, y + 2.0, w + 16.0, 86.0), Action::Machine(machine.id.clone()));
         let top = y + 14.0;
         let (health, text) = machine.health();
@@ -440,7 +469,7 @@ impl<'a> View<'a, '_> {
             }
             None => 0.0,
         };
-        self.p.text(x, top, w - right - 10.0, &machine.name(), 15.0, Semibold, ink);
+        self.machine_name(machine, x, top, w - right - 10.0, 15.0, Semibold);
         let placed = self.placed(machine);
         self.blocks(&placed, x, top + 29.0, w, 38.0, 12.0);
         top + 81.0
@@ -465,7 +494,7 @@ impl<'a> View<'a, '_> {
             self.p.state(x + w - width, top + 2.0, health, text, 13.0);
             width
         };
-        self.p.text(x, top, w - width - 10.0, &machine.name(), 16.0, Semibold, ink);
+        self.machine_name(machine, x, top, w - width - 10.0, 16.0, Semibold);
         let measured = self.use_of(machine);
         for (index, name) in ["CPU", "Memory"].into_iter().enumerate() {
             let y = top + 36.0 + 24.0 * index as f32;
@@ -489,7 +518,7 @@ impl<'a> View<'a, '_> {
         if !state.live.cpu.is_empty() {
             text += &format!(", {:.0}% of CPU and {:.0}% of memory in use", totals.cpu, totals.memory);
         }
-        y = self.note(x, y + 6.0, w, &format!("{text}. Each block is a container; wider means more memory.")) + 20.0;
+        y = self.note(x, y + 6.0, w, &format!("{text}. Each block is a container, colored by app; wider means more memory.")) + 20.0;
         let columns = if w >= 620.0 { 2 } else { 1 };
         let width = (w - 14.0 * (columns - 1) as f32) / columns as f32;
         for row in report.machines.chunks(columns) {
@@ -515,7 +544,8 @@ impl<'a> View<'a, '_> {
         let (health, text) = machine.health();
         let width = self.p.state(x, y, health, text, 14.0) + 12.0;
         if machine.uptime_ms > 0 {
-            self.p.text(x + width, y, w - width, &format!("up {}", model::span(machine.uptime_ms)), 14.0, Regular, sub);
+            let named = if machine.hostname.is_empty() { String::new() } else { format!("{}, ", machine.address()) };
+            self.p.text(x + width, y, w - width, &format!("{named}up {}", model::span(machine.uptime_ms)), 14.0, Regular, sub);
         }
         y += 19.0 + 18.0;
         let measured = self.use_of(machine);
@@ -542,7 +572,8 @@ impl<'a> View<'a, '_> {
                     v.p.rule(x, y, w);
                 }
                 v.p.press(rect(x - 8.0, y, w + 16.0, 44.0), Action::App(row.application));
-                v.p.text(x, y + 11.0, w - 150.0, &row.name, 16.0, Medium, ink);
+                v.swatch(x, y + 16.0, row.application);
+                v.p.text(x + 21.0, y + 11.0, w - 171.0, &row.name, 16.0, Medium, ink);
                 let cores = row.cpu_millis.map_or(String::new(), |cpu| format!("{} cores", model::cores(f64::from(cpu) / 1000.0)));
                 v.p.right(x + w - 146.0, y + 12.0, 80.0, &cores, 14.0, Regular, sub);
                 v.p.right(x + w - 60.0, y + 12.0, 60.0, &model::bytes(row.memory), 14.0, Regular, sub);
@@ -690,7 +721,7 @@ impl<'a> View<'a, '_> {
                         v.p.rule(x, y, w);
                     }
                     v.p.press(rect(x - 8.0, y, w + 16.0, 44.0), Action::Machine(machine.id.clone()));
-                    v.p.text(x, y + 11.0, w - 110.0, &machine.name(), 16.0, Medium, ink);
+                    v.machine_name(machine, x, y + 11.0, w - 110.0, 16.0, Medium);
                     v.p.right(x + w - 104.0, y + 12.0, 104.0, &plural(*count, "container"), 14.0, Regular, sub);
                     y += 44.0;
                 }

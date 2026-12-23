@@ -2603,6 +2603,8 @@ protected:
     hardwareCollectorOptions.verifyQuotaRoot = ContainerManager::containerQuotaRootSample;
     prodigyCollectMachineHardwareProfile(result.hardware, hardwareCollectorOptions);
     result.hardware.memory.captures.push_back(std::move(transparentHugepages));
+    struct utsname names = {};
+    if (uname(&names) == 0) prodigyRecordMachineHostname(names.nodename, result.hardware.captures);
     serializeMachineHardwareProfileForBrainTransport(result.hardware, result.serializedHardwareProfile);
     return result;
   }

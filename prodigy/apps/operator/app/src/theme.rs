@@ -24,6 +24,13 @@ pub struct Theme {
     pub bad: Color,
 }
 
+/// The apps' colors, the same in light and dark. White text reads on each, and
+/// every pair stays apart for color-blind people too. The gray comes last.
+pub fn app_color(index: usize) -> Color {
+    const COLORS: [u32; crate::model::APP_COLORS] = [0x9e1b32, 0x1f44a0, 0xaa641f, 0x337e65, 0xad4e9a, 0x5375be, 0x6a1a72, 0x095412, 0x5a5355];
+    hex(COLORS[index % COLORS.len()])
+}
+
 fn hex(value: u32) -> Color {
     Color::from_srgba8((value >> 16) as u8, (value >> 8) as u8, value as u8, 255)
 }

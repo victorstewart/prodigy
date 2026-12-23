@@ -1,6 +1,7 @@
 //! What the cluster reports, and what the screens say about it.
 
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -13,6 +14,7 @@ pub struct Report {
 #[serde(default, rename_all = "camelCase")]
 pub struct Machine {
     pub id: String,
+    pub hostname: String,
     pub state: String,
     pub brain: bool,
     pub master: bool,
@@ -231,8 +233,13 @@ pub enum Health {
 const GB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 impl Machine {
-    /// Machines have no names; people know them by their private address.
+    /// Its hostname, else its address.
     pub fn name(&self) -> String {
+        if self.hostname.is_empty() { self.address() } else { self.hostname.clone() }
+    }
+
+    /// The private address, the one people know a machine by.
+    pub fn address(&self) -> String {
         let private = |text: &&String| {
             text.parse::<std::net::IpAddr>().is_ok_and(|address| match address {
                 std::net::IpAddr::V4(v4) => v4.is_private(),
@@ -323,8 +330,16 @@ impl Report {
         current.fold((0, 0), |(healthy, target), now| (healthy + now.healthy, target + now.target))
     }
 
-    /// One machine's containers, from its live load or else the report.
-    pub fn containers_on(&self, machine: &Machine, load: Option<&MachineLoad>) -> Vec<Placed> {
+    /// One machine's containers in the order they are drawn.
+    pub fn placed(&self, machine: &Machine, load: Option<&Load>) -> Vec<Placed> {
+        let load = load.and_then(|load| load.machines.iter().find(|row| row.id == machine.id));
+        let mut placed = self.containers_on(machine, load);
+        placed.sort_by(|a, b| a.name.cmp(&b.name).then(b.memory.cmp(&a.memory)));
+        placed
+    }
+
+    /// From its live load or else the report.
+    fn containers_on(&self, machine: &Machine, load: Option<&MachineLoad>) -> Vec<Placed> {
         let named = |application: Option<&Application>| {
             application.map_or_else(|| ("Unknown".to_owned(), 0), |found| (found.name.clone(), found.id))
         };
@@ -357,6 +372,73 @@ pub struct Placed {
     pub application: u16,
     pub cpu_millis: Option<u32>,
     pub memory: u64,
+}
+
+/// How many colors the apps share.
+pub const APP_COLORS: usize = 9;
+
+/// A color for each app, by graph coloring: two apps that share a machine get
+/// different colors. An app keeps its color for as long as that still holds.
+#[derive(Default)]
+pub struct AppColors {
+    /// How bad it is for two apps to look alike.
+    clashes: BTreeMap<(u16, u16), u32>,
+    colors: BTreeMap<u16, usize>,
+}
+
+impl AppColors {
+    pub fn of(&self, application: u16) -> Option<usize> {
+        self.colors.get(&application).copied()
+    }
+
+    /// Takes the apps on each machine, in the order they are drawn.
+    pub fn update(&mut self, applications: &[u16], machines: &[Vec<u16>]) {
+        let mut clashes = BTreeMap::new();
+        for machine in machines {
+            for (index, one) in machine.iter().enumerate() {
+                for (apart, other) in machine[index + 1..].iter().enumerate().filter(|(_, other)| *other != one) {
+                    // With more apps on a machine than colors, at least neighbors must differ.
+                    *clashes.entry((*one.min(other), *one.max(other))).or_insert(0) += if apart == 0 { 1000 } else { 1 };
+                }
+            }
+        }
+        let known = applications.iter().all(|id| self.colors.contains_key(id)) && self.colors.len() == applications.len();
+        if known && clashes == self.clashes {
+            return;
+        }
+        self.clashes = clashes;
+        let before = std::mem::take(&mut self.colors);
+        let mut open: Vec<u16> = applications.to_vec();
+        open.retain(|id| match before.get(id) {
+            Some(color) if self.costs(*id)[*color] == 0 => self.colors.insert(*id, *color).is_some(),
+            _ => true,
+        });
+        // The app with the fewest colors left goes first, then the one with the most neighbors.
+        while let Some(next) = (0..open.len()).max_by_key(|index| {
+            let id = open[*index];
+            let taken = self.costs(id).iter().filter(|cost| **cost > 0).count();
+            (taken, self.clashes.keys().filter(|(one, other)| *one == id || *other == id).count(), std::cmp::Reverse(id))
+        }) {
+            let id = open.swap_remove(next);
+            let costs = self.costs(id);
+            // The last one is a gray, for when a machine has used up the rest.
+            let used = |color: usize| self.colors.values().filter(|other| **other == color).count();
+            let color = (0..APP_COLORS).min_by_key(|color| (costs[*color], *color == APP_COLORS - 1, used(*color))).unwrap_or(0);
+            self.colors.insert(id, color);
+        }
+    }
+
+    /// What each color would cost an app, given the ones already colored.
+    fn costs(&self, id: u16) -> [u32; APP_COLORS] {
+        let mut costs = [0; APP_COLORS];
+        for ((one, other), weight) in &self.clashes {
+            let neighbor = if *one == id { other } else if *other == id { one } else { continue };
+            if let Some(color) = self.colors.get(neighbor) {
+                costs[*color] += weight;
+            }
+        }
+        costs
+    }
 }
 
 /// The whole cluster's load.
@@ -566,6 +648,45 @@ mod tests {
         assert_eq!(more.needs(), 12);
         assert_eq!(issue("deploymentFailed", "Links version 18", "It crashed").text(), "It crashed.");
         assert_eq!(issue("credential", "Push credential apple", "Expired").title(), "Push credential apple expired");
+    }
+
+    #[test]
+    fn apps_on_one_machine_differ_in_color() {
+        let mut colors = AppColors::default();
+        let apps: Vec<u16> = (1..=11).collect();
+        let machines = vec![vec![1, 2, 3], vec![1, 4, 5, 6, 7, 8, 9], vec![1, 2, 10, 7], vec![2, 11, 11, 3, 4, 7]];
+        let differ = |colors: &AppColors, machines: &[Vec<u16>]| {
+            machines.iter().all(|machine| {
+                let ids: std::collections::BTreeSet<_> = machine.iter().collect();
+                ids.iter().map(|id| colors.of(**id).unwrap()).collect::<std::collections::BTreeSet<_>>().len() == ids.len()
+            })
+        };
+        colors.update(&apps, &machines);
+        assert!(differ(&colors, &machines));
+
+        // A new app and a moved container leave the others alone.
+        let before: Vec<_> = apps.iter().map(|id| colors.of(*id)).collect();
+        let apps: Vec<u16> = (1..=12).collect();
+        let machines = [machines, vec![vec![12, 1, 2]]].concat();
+        colors.update(&apps, &machines);
+        assert!(differ(&colors, &machines));
+        assert_eq!(before, (1..=11).map(|id| colors.of(id)).collect::<Vec<_>>());
+
+        // More apps than colors on one machine: neighbors still differ, and nothing flickers.
+        let crowd = vec![apps.clone()];
+        colors.update(&apps, &crowd);
+        assert!(crowd[0].windows(2).all(|pair| colors.of(pair[0]) != colors.of(pair[1])));
+        let settled: Vec<_> = apps.iter().map(|id| colors.of(*id)).collect();
+        colors.update(&apps, &crowd);
+        assert_eq!(settled, apps.iter().map(|id| colors.of(*id)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn machines_go_by_hostname_then_address() {
+        let mut machine = Machine { addresses: vec!["2001:db8::1".into(), "10.0.0.4".into()], ..Machine::default() };
+        assert_eq!((machine.name(), machine.address()), ("10.0.0.4".into(), "10.0.0.4".into()));
+        machine.hostname = "db-3".into();
+        assert_eq!((machine.name(), machine.address()), ("db-3".into(), "10.0.0.4".into()));
     }
 
     #[test]
