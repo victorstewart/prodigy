@@ -135,9 +135,22 @@ static inline void operatorMachineLoad(const MachineLoadSample *earlier, const M
   }
 }
 
+// How many machines of one schema the cluster may hold, and how many it does.
+struct OperatorMachineBudget {
+  static constexpr uint32_t maximumBudgets = 1024;
+  static constexpr uint32_t textLimit = 256;
+
+  String schema;
+  String providerMachineType;
+  MachineLifetime lifetime = MachineLifetime::reserved;
+  uint32_t budget = 0;
+  uint32_t machines = 0;
+};
+
 // MothershipTopic::monitorCluster, request and reply.
 struct OperatorMonitoring {
-  enum class Action : uint8_t { issues = 1, load, applicationMetrics };
+  // budgets needs the operator role, like the change it informs.
+  enum class Action : uint8_t { issues = 1, load, applicationMetrics, budgets };
   static constexpr uint32_t currentVersion = 1;
   static constexpr uint32_t failureLimit = 256;
   static constexpr uint32_t maximumRequestBytes = 64;
@@ -156,6 +169,7 @@ struct OperatorMonitoring {
   Vector<MachineLoad> machines;
   int64_t metricsAgeMs = 0;
   Vector<ProdigyApplicationMetric> metrics;
+  Vector<OperatorMachineBudget> budgets;
 };
 
 template <typename S>
@@ -178,12 +192,20 @@ static void serialize(S&& serializer, OperatorMonitoring& monitoring)
     nested.value4b(metric.stepSeconds);
     nested.container(metric.history, ProdigyApplicationMetric::maximumHistory, [](auto& point, double& value) { point.value8b(value); });
   });
+  serializer.container(monitoring.budgets, OperatorMachineBudget::maximumBudgets, [](auto& nested, OperatorMachineBudget& budget) {
+    nested.text1b(budget.schema, OperatorMachineBudget::textLimit);
+    nested.text1b(budget.providerMachineType, OperatorMachineBudget::textLimit);
+    nested.value1b(budget.lifetime);
+    nested.value4b(budget.budget);
+    nested.value4b(budget.machines);
+  });
 }
 
 static inline bool operatorMonitoringRequestValid(const OperatorMonitoring& request)
 {
   return request.version == OperatorMonitoring::currentVersion && !request.success && !request.pending && request.failure.size() == 0 &&
-         request.action >= OperatorMonitoring::Action::issues && request.action <= OperatorMonitoring::Action::applicationMetrics &&
+         request.action >= OperatorMonitoring::Action::issues && request.action <= OperatorMonitoring::Action::budgets &&
          (request.action == OperatorMonitoring::Action::applicationMetrics) == (request.applicationID != 0) &&
-         request.issues.empty() && request.machines.empty() && request.metricsAgeMs == 0 && request.metrics.empty();
+         request.issues.empty() && request.machines.empty() && request.metricsAgeMs == 0 && request.metrics.empty() &&
+         request.budgets.empty();
 }

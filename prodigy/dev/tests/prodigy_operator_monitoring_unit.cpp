@@ -209,6 +209,20 @@ static void testMetrics()
   auto *message = reinterpret_cast<Message *>(frame.data());
   expect(operatorMonitoringRequestValid(query) && serialized.size() <= OperatorMonitoring::maximumRequestBytes &&
              validateMothershipPayload(message->topic, message->args, message->terminal()), "monitor_request_passes_ingress");
+
+  query = {};
+  query.action = OperatorMonitoring::Action::budgets;
+  expect(operatorMonitoringRequestValid(query), "budgets_request_is_valid");
+  OperatorMachineBudget& budget = query.budgets.emplace_back();
+  budget.schema.assign("large"_ctv);
+  budget.budget = 5;
+  budget.machines = 3;
+  expect(!operatorMonitoringRequestValid(query), "a_request_carries_no_budgets");
+  OperatorMonitoring read = {};
+  serialized.clear();
+  BitseryEngine::serialize(serialized, query);
+  expect(BitseryEngine::deserializeSafe(serialized, read) && read.budgets.size() == 1 && read.budgets[0].schema.equals("large"_ctv) &&
+             read.budgets[0].budget == 5 && read.budgets[0].machines == 3, "budgets_round_trip");
 }
 
 int main()

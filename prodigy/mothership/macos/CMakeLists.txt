@@ -111,6 +111,14 @@ add_executable(prodigy_operator_monitoring_unit EXCLUDE_FROM_ALL "${PRODIGY_ROOT
 mothership_program(prodigy_operator_monitoring_unit)
 add_dependencies(tests prodigy_operator_monitoring_unit)
 add_test(NAME prodigy_operator_monitoring_unit COMMAND prodigy_operator_monitoring_unit)
+# The apps' device client, and the pretend cluster they are developed against.
+add_executable(prodigy_operator_client_unit EXCLUDE_FROM_ALL "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_operator_client_unit.cpp"
+   "${PRODIGY_ROOT}/prodigy/apps/operator/client/operator.client.cpp")
+mothership_program(prodigy_operator_client_unit)
+add_dependencies(tests prodigy_operator_client_unit)
+add_test(NAME prodigy_operator_client_unit COMMAND prodigy_operator_client_unit)
+add_executable(practice_cluster EXCLUDE_FROM_ALL "${PRODIGY_ROOT}/prodigy/apps/operator/practice/practice.cluster.cpp")
+mothership_program(practice_cluster)
 add_test(NAME prodigy_mothership_daemon_cli_unit
    COMMAND bash "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_daemon_cli_unit.sh" $<TARGET_FILE:mothership>)
 add_test(NAME prodigy_mothership_secret_store_unit

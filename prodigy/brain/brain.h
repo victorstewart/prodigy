@@ -36393,6 +36393,22 @@ public:
     }
   }
 
+  void answerMachineBudgets(OperatorMonitoring& monitoring) const
+  {
+    for (const ProdigyManagedMachineSchema& schema : masterAuthorityRuntimeState.machineSchemas)
+    {
+      if (monitoring.budgets.size() >= OperatorMachineBudget::maximumBudgets) break;
+      if (schema.schema.size() > OperatorMachineBudget::textLimit) continue;
+      OperatorMachineBudget& row = monitoring.budgets.emplace_back();
+      row.schema = schema.schema;
+      if (schema.providerMachineType.size() <= OperatorMachineBudget::textLimit) row.providerMachineType = schema.providerMachineType;
+      row.lifetime = schema.lifetime;
+      row.budget = schema.budget;
+      for (const Machine *machine : machines)
+        if (machine != nullptr && machine->slug.equals(schema.schema)) ++row.machines;
+    }
+  }
+
   void answerOperatorMonitoring(Mothership *stream, OperatorMonitoring& monitoring)
   {
     using Action = OperatorMonitoring::Action;
@@ -36407,6 +36423,14 @@ public:
       const OperatorDevice *device = findOperatorDevice(stream->principalID);
       const OperatorRole role = stream->principalKind == ProdigyManagementPrincipalKind::mothership ? OperatorRole::administrator :
           device ? device->role : OperatorRole::none;
+      if (monitoring.action == Action::budgets)
+      {
+        monitoring.success = role >= OperatorRole::operatorRole;
+        if (monitoring.success) answerMachineBudgets(monitoring);
+        else failure.assign("requires the operator role"_ctv);
+        monitoring.failure.assign(failure);
+        return;
+      }
       for (const OperatorIssue& issue : operatorIssuesEpoch == masterAuthorityEpoch ? operatorIssueTracker.issues : masterAuthorityRuntimeState.operatorIssues)
         if (role >= operatorRoleForIssue(issue.kind)) monitoring.issues.push_back(issue);
     }
