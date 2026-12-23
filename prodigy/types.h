@@ -10295,6 +10295,10 @@ public:
   String certName;
   String identifier;
   String validation;
+  // Records Certbot will still present for this order. Only the last one
+  // waits for DNS propagation: by then every record is published, and one
+  // full wait covers them all.
+  uint32_t remainingChallenges = 0;
 };
 
 template <typename S>
@@ -10307,6 +10311,7 @@ static void serialize(S&& serializer, AcmeDNS01ChallengeRequest& request)
   serializer.text1b(request.certName, UINT32_MAX);
   serializer.text1b(request.identifier, UINT32_MAX);
   serializer.text1b(request.validation, UINT32_MAX);
+  serializer.value4b(request.remainingChallenges);
 }
 
 class AcmeDNS01ChallengeResponse : public MothershipResponse {
@@ -10371,6 +10376,32 @@ static void serialize(S&& serializer, AcmeLineageImportResponse& response)
   serializer.text1b(response.certName, UINT32_MAX);
   serializer.value8b(response.generation);
   serializer.value8b(response.nextRenewAtMs);
+}
+
+// An application's issued public certificates, private keys included, carried
+// from a dev cluster being replaced to its replacement so the new one need not
+// order them again. A request with no certificates reads them; one with
+// certificates installs them. Mothership saves the reply as the file it later
+// sends back, so the version covers both.
+class PublicTlsCertificateTransfer : public MothershipResponse {
+public:
+
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t maximumBytes = 256 * 1024;
+
+  uint32_t version = currentVersion;
+  uint16_t applicationID = 0;
+  Vector<PublicTlsCertificateState> certificates;
+};
+
+template <typename S>
+static void serialize(S&& serializer, PublicTlsCertificateTransfer& transfer)
+{
+  serializer.value4b(transfer.version);
+  serializer.value1b(transfer.success);
+  serializer.text1b(transfer.failure, UINT32_MAX);
+  serializer.value2b(transfer.applicationID);
+  serializer.object(transfer.certificates);
 }
 
 class PrivateTlsVaultLifecycleState {

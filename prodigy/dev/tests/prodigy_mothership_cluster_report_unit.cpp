@@ -1416,6 +1416,7 @@ struct DeploymentSelectorServerState {
   Vector<uint16_t> reportedApplicationIDs;
   Vector<uint64_t> identityDeploymentIDs;
   Vector<uint64_t> sourceCutDeploymentIDs;
+  std::vector<PublicTlsCertificateTransfer> transfers;
   String failure = {};
 };
 
@@ -1515,6 +1516,34 @@ static bool serveDeploymentSelectorConnection(int clientFD, DeploymentSelectorSe
         String encoded = {};
         BitseryEngine::serialize(encoded, report);
         Message::construct(response, MothershipTopic::pullDeploymentIdentity, encoded);
+        break;
+      }
+      case MothershipTopic::transferPublicTlsCertificates:
+      {
+        String serialized = {};
+        Message::extractToStringView(args, serialized);
+        PublicTlsCertificateTransfer request = {};
+        if (BitseryEngine::deserializeSafe(serialized, request) == false)
+        {
+          state.failure.assign("certificate transfer did not decode"_ctv);
+          return false;
+        }
+        state.transfers.push_back(request);
+        PublicTlsCertificateTransfer answer = {};
+        answer.success = true;
+        answer.applicationID = request.applicationID;
+        if (request.certificates.empty())
+        {
+          PublicTlsCertificateState& certificate = answer.certificates.emplace_back();
+          certificate.spec.identityName = "inbound"_ctv;
+          certificate.spec.domains.push_back("a.example.com"_ctv);
+          certificate.spec.domains.push_back("b.example.com"_ctv);
+          certificate.identity.certPem = "saved-certificate"_ctv;
+          certificate.identity.keyPem = "saved-key"_ctv;
+        }
+        String encoded = {};
+        BitseryEngine::serialize(encoded, answer);
+        Message::construct(response, MothershipTopic::transferPublicTlsCertificates, encoded);
         break;
       }
       case MothershipTopic::statefulStoreSourceCut:
@@ -1619,6 +1648,62 @@ static void testDeploymentSelectorsOverControlSocket(TestSuite& suite, int liste
     writeFailureDetail("detail deployment_selector_unreserved_output:\n", unreservedOutput);
     writeFailureDetail("detail deployment_selector_server_failure:\n", server.failure);
   }
+}
+
+// The file one cluster's certificates are saved to is what its replacement
+// receives. It is private to its owner, and a file that is not is refused.
+static void testCertificateTransferOverControlSocket(TestSuite& suite, int listenerFD, uint128_t clusterUUID,
+                                                     const String& binaryPath, const String& dbRoot)
+{
+  DeploymentSelectorServerState server = {};
+  std::thread serverThread([&]() {
+    while (server.stopRequested.load() == false)
+    {
+      struct pollfd pollFD = {};
+      pollFD.fd = listenerFD;
+      pollFD.events = POLLIN;
+      if (::poll(&pollFD, 1, 100) <= 0 || (pollFD.revents & POLLIN) == 0) continue;
+      int clientFD = ::accept(listenerFD, nullptr, nullptr);
+      if (clientFD < 0) continue;
+      server.acceptCount += 1;
+      const bool served = serveDeploymentSelectorConnection(clientFD, server, clusterUUID);
+      (void)::shutdown(clientFD, SHUT_RDWR);
+      ::close(clientFD);
+      if (served == false) return;
+    }
+  });
+
+  const std::string path = std::string(reinterpret_cast<const char *>(dbRoot.data()), dbRoot.size()) + ".certificate";
+  String output = {};
+  auto run = [&](const char *application, const char *action) -> int {
+    int exitCode = -1;
+    return runMothershipCommand(binaryPath, dbRoot, {"transferPublicTlsCertificates", "cluster-report-test", application, action, path}, output, exitCode) ? exitCode : -1;
+  };
+
+  const int missingExit = run("Catalog", "import");
+  const int unreservedExit = run("Unreserved", "export");
+  const size_t transfersBefore = server.transfers.size();
+  const int exportExit = run("Catalog", "export");
+  const bool exportPrintsKey = stringContains(output, "saved-key");
+  struct stat metadata = {};
+  const bool privateFile = ::stat(path.c_str(), &metadata) == 0 && (metadata.st_mode & 07777) == 0600;
+  const int importExit = run("Catalog", "import");
+  (void)::chmod(path.c_str(), 0644);
+  const int exposedExit = run("Catalog", "import");
+  (void)::unlink(path.c_str());
+
+  server.stopRequested.store(true);
+  serverThread.join();
+
+  suite.expect(server.failure.size() == 0, "certificate_transfer_server_no_failure");
+  suite.expect(missingExit == EXIT_FAILURE && unreservedExit == EXIT_FAILURE && transfersBefore == 0, "certificate_transfer_needs_file_and_application");
+  suite.expect(exportExit == EXIT_SUCCESS && privateFile && exportPrintsKey == false, "certificate_transfer_saves_private_file");
+  suite.expect(importExit == EXIT_SUCCESS && server.transfers.size() == 2 && server.transfers[0].certificates.empty() &&
+                   server.transfers[1].applicationID == selectorApplicationID && server.transfers[1].success == false &&
+                   server.transfers[1].certificates.size() == 1 && server.transfers[1].certificates[0].identity.keyPem.equal("saved-key"_ctv) &&
+                   server.transfers[1].certificates[0].spec.domains.size() == 2,
+               "certificate_transfer_sends_what_was_saved");
+  suite.expect(exposedExit == EXIT_FAILURE && server.transfers.size() == 2, "certificate_transfer_refuses_exposed_file");
 }
 
 // Every other command that names a deployment resolves NAME and NAME@VERSION
@@ -2449,6 +2534,7 @@ static int runClusterReportUnit(const char *created)
   suite.expect(stringContains(legacyConfigureOutput, "operation invalid"), "legacy_configure_reports_invalid_operation");
 
   testDeploymentSelectorsOverControlSocket(suite, listener.fd, storedCluster.clusterUUID, binaryPath, dbRoot);
+  testCertificateTransferOverControlSocket(suite, listener.fd, storedCluster.clusterUUID, binaryPath, dbRoot);
   testEveryDeploymentSelectorCommandOverControlSocket(suite, listener.fd, listener.path, storedCluster, binaryPath, dbRoot);
 
   String removedHostKeyFieldRequest = {};

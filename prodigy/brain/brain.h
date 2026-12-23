@@ -6696,6 +6696,10 @@ public:
       }
     }
 
+    // A transferred certificate this first deployment did not adopt covers
+    // other names, so nothing will.
+    changed = dropUnadoptedPublicTlsCertificates(plan.config.applicationID) || changed;
+
     for (auto it = masterAuthorityRuntimeState.publicTlsCertificates.begin(); it != masterAuthorityRuntimeState.publicTlsCertificates.end();)
     {
       if (it->spec.deploymentID != plan.config.deploymentID())
@@ -6925,7 +6929,7 @@ public:
       noteMasterAuthorityRuntimeStateChanged();
     }
     pendingDNSOperations.insert_or_assign(owner, std::move(pending));
-    const uint64_t propagationDelayUs = cleanup ? 0 : uint64_t(acmeDNSPropagationDelayMs(record, *credential)) * 1000;
+    const uint64_t propagationDelayUs = cleanup || request.remainingChallenges > 0 ? 0 : uint64_t(acmeDNSPropagationDelayMs(record, *credential)) * 1000;
     if (!dnsOperations.enqueue(*provider,
                               cleanup ? ProdigyBrainDNSOperationCoordinator::Action::cleanupTXT :
                                         ProdigyBrainDNSOperationCoordinator::Action::presentTXT,
@@ -7016,6 +7020,223 @@ public:
         }, advanceGeneration);
   }
 
+  // The one check an issued certificate passes before this cluster serves it,
+  // whether Certbot just wrote it or a replaced dev cluster handed it over.
+  static bool validatePublicTlsMaterial(const PublicTlsCertificateSpec& spec, const String& leafPem, const String& keyPem, const String& chainPem,
+                                        int64_t& notBeforeMs, int64_t& notAfterMs, String& failure)
+  {
+    failure.clear();
+    notBeforeMs = 0;
+    notAfterMs = 0;
+    X509 *leafCert = VaultPem::x509FromPem(leafPem);
+    EVP_PKEY *leafKey = VaultPem::privateKeyFromPem(keyPem);
+    Vector<String> certDNSNames = {};
+    bool ok = leafCert != nullptr && leafKey != nullptr;
+    if (ok && X509_check_private_key(leafCert, leafKey) != 1)
+    {
+      failure.assign("ACME certificate does not match private key"_ctv);
+      ok = false;
+    }
+    if (ok && x509ChainLinksValid(leafCert, chainPem, failure) == false)
+    {
+      ok = false;
+    }
+    if (ok && spec.staging == false && x509ChainTrustedBySystem(leafCert, chainPem, failure) == false)
+    {
+      ok = false;
+    }
+    if (ok && publicTlsKeyMatchesSpec(leafKey, spec.keyType) == false)
+    {
+      failure.assign("ACME private key type does not match certificate spec"_ctv);
+      ok = false;
+    }
+    if (ok && x509DNSSubjectAltNames(leafCert, certDNSNames, failure) == false)
+    {
+      ok = false;
+    }
+    if (ok && publicTlsDomainSetsEqual(spec.domains, certDNSNames) == false)
+    {
+      failure.assign("ACME certificate SANs do not match certificate spec"_ctv);
+      ok = false;
+    }
+    if (ok && x509HasIPAddressSubjectAltName(leafCert))
+    {
+      failure.assign("ACME certificate contains unexpected IP SANs"_ctv);
+      ok = false;
+    }
+    if (ok && x509HasExtendedKeyUsage(leafCert, NID_server_auth) == false)
+    {
+      failure.assign("ACME certificate is not valid for server authentication"_ctv);
+      ok = false;
+    }
+    if (ok && (x509TimeToEpochMs(X509_get0_notBefore(leafCert), notBeforeMs) == false || x509TimeToEpochMs(X509_get0_notAfter(leafCert), notAfterMs) == false || notAfterMs <= notBeforeMs))
+    {
+      failure.assign("ACME certificate lifetime is invalid"_ctv);
+      ok = false;
+    }
+
+    if (leafCert)
+    {
+      X509_free(leafCert);
+    }
+    if (leafKey)
+    {
+      EVP_PKEY_free(leafKey);
+    }
+    if (ok == false && failure.size() == 0)
+    {
+      failure.assign("ACME lineage import failed"_ctv);
+    }
+    return ok;
+  }
+
+  static TlsIdentity buildPublicTlsIdentity(const PublicTlsCertificateSpec& spec, uint64_t generation, int64_t notBeforeMs, int64_t notAfterMs,
+                                            String leafPem, String keyPem, String chainPem)
+  {
+    TlsIdentity identity = {};
+    identity.name = spec.identityName;
+    identity.generation = generation;
+    identity.notBeforeMs = notBeforeMs;
+    identity.notAfterMs = notAfterMs;
+    identity.certPem = std::move(leafPem);
+    identity.keyPem = std::move(keyPem);
+    identity.chainPem = std::move(chainPem);
+    identity.dnsSans = spec.domains;
+    identity.tags.push_back("public"_ctv);
+    identity.tags.push_back(spec.issuer.size() ? spec.issuer : "letsencrypt"_ctv);
+    String wormholeTag = {};
+    wormholeTag.snprintf<"wormhole:{}"_ctv>(spec.wormholeName);
+    identity.tags.push_back(std::move(wormholeTag));
+    return identity;
+  }
+
+  // Reads an application's issued public certificates, or installs them on the
+  // cluster that replaces the one they came from. An installed certificate has
+  // no deployment (ID 0) until the application's first matching one adopts it.
+  // Private keys leave the cluster here, so only a dev cluster answers;
+  // production updates in place and keeps its certificates.
+  bool transferPublicTlsCertificates(const PublicTlsCertificateTransfer& request, PublicTlsCertificateTransfer& response, PersistenceCompletion completion)
+  {
+    response = {};
+    response.applicationID = request.applicationID;
+    if (BrainBase::controlPlaneDevModeEnabled() == false)
+    {
+      response.failure.assign("public TLS certificates transfer only between dev clusters"_ctv);
+      return false;
+    }
+    if (request.version != PublicTlsCertificateTransfer::currentVersion)
+    {
+      response.failure.assign("public TLS certificate transfer version is unsupported"_ctv);
+      return false;
+    }
+    if (reservedApplicationNamesByID.find(request.applicationID) == reservedApplicationNamesByID.end())
+    {
+      response.failure.assign("public TLS certificate transfer requires a reserved application"_ctv);
+      return false;
+    }
+
+    if (request.certificates.empty())
+    {
+      for (const PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
+      {
+        if (certificate.spec.applicationID != request.applicationID || certificate.releasePending ||
+            certificate.identity.certPem.empty() || certificate.identity.keyPem.empty() ||
+            pendingAcmeLineageImports.contains(publicTlsCertificateRuntimeKey(certificate)))
+        {
+          continue;
+        }
+        PublicTlsCertificateState& copy = response.certificates.emplace_back();
+        copy.spec = certificate.spec;
+        copy.identity = certificate.identity;
+      }
+      if (response.certificates.empty())
+      {
+        response.failure.assign("application has no issued public TLS certificate"_ctv);
+        return false;
+      }
+      response.success = true;
+      completion(true);
+      return true;
+    }
+
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    Vector<PublicTlsCertificateState> installed = {};
+    for (const PublicTlsCertificateState& offered : request.certificates)
+    {
+      if (prodigySafePathSegment(offered.spec.identityName) == false || offered.spec.domains.empty())
+      {
+        response.failure.assign("transferred public TLS certificate is incomplete"_ctv);
+        return false;
+      }
+      auto sameIdentity = [&](const PublicTlsCertificateState& other) -> bool {
+        return other.spec.applicationID == request.applicationID && other.spec.identityName.equals(offered.spec.identityName);
+      };
+      if (std::any_of(installed.begin(), installed.end(), sameIdentity) ||
+          std::any_of(masterAuthorityRuntimeState.publicTlsCertificates.begin(), masterAuthorityRuntimeState.publicTlsCertificates.end(), sameIdentity))
+      {
+        response.failure.assign("application already has this public TLS certificate"_ctv);
+        return false;
+      }
+
+      PublicTlsCertificateState state = {};
+      state.spec = offered.spec;
+      state.spec.applicationID = request.applicationID;
+      state.spec.deploymentID = 0;
+      int64_t notBeforeMs = 0;
+      int64_t notAfterMs = 0;
+      if (validatePublicTlsMaterial(state.spec, offered.identity.certPem, offered.identity.keyPem, offered.identity.chainPem,
+                                    notBeforeMs, notAfterMs, response.failure) == false)
+      {
+        return false;
+      }
+      publicTlsCertbotName(state.spec, state.certbotCertName);
+      state.generation = 1;
+      state.identity = buildPublicTlsIdentity(state.spec, state.generation, notBeforeMs, notAfterMs,
+                                              offered.identity.certPem, offered.identity.keyPem, offered.identity.chainPem);
+      state.nextRenewAtMs = certificateLifecycleJitteredRenewAtMs(
+          prodigyCertificateRenewAtMs(notBeforeMs, notAfterMs, state.spec.renewAfterLifetimePermille), publicTlsCertificateJitterSeed(state));
+      if (state.nextRenewAtMs <= nowMs)
+      {
+        response.failure.assign("transferred public TLS certificate is due for renewal"_ctv);
+        return false;
+      }
+      state.lastAttemptMs = nowMs;
+      state.lastSuccessMs = nowMs;
+      installed.push_back(std::move(state));
+    }
+
+    for (PublicTlsCertificateState& state : installed)
+    {
+      masterAuthorityRuntimeState.publicTlsCertificates.push_back(std::move(state));
+    }
+    response.success = true;
+    commitMasterAuthorityStateChangeAsync([this, applicationID = request.applicationID, completion = std::move(completion)](bool durable) {
+      if (durable == false)
+      {
+        (void)dropUnadoptedPublicTlsCertificates(applicationID);
+      }
+      completion(durable);
+    });
+    return true;
+  }
+
+  bool dropUnadoptedPublicTlsCertificates(uint16_t applicationID)
+  {
+    bool dropped = false;
+    auto& certificates = masterAuthorityRuntimeState.publicTlsCertificates;
+    for (auto it = certificates.begin(); it != certificates.end();)
+    {
+      if (it->spec.applicationID != applicationID || it->spec.deploymentID != 0)
+      {
+        ++it;
+        continue;
+      }
+      it = certificates.erase(it);
+      dropped = true;
+    }
+    return dropped;
+  }
+
   bool importACMELineage(const AcmeLineageImportRequest& request, AcmeLineageImportResponse& response,
                          PersistenceCompletion completion = {})
   {
@@ -7077,69 +7298,10 @@ public:
       return fail();
     }
 
-    X509 *leafCert = VaultPem::x509FromPem(leafPem);
-    EVP_PKEY *leafKey = VaultPem::privateKeyFromPem(keyPem);
-    Vector<String> certDNSNames = {};
     int64_t notBeforeMs = 0;
     int64_t notAfterMs = 0;
-    bool ok = leafCert != nullptr && leafKey != nullptr;
-    if (ok && X509_check_private_key(leafCert, leafKey) != 1)
+    if (validatePublicTlsMaterial(certificate->spec, leafPem, keyPem, chainPem, notBeforeMs, notAfterMs, response.failure) == false)
     {
-      response.failure.assign("ACME certificate does not match private key"_ctv);
-      ok = false;
-    }
-    if (ok && x509ChainLinksValid(leafCert, chainPem, response.failure) == false)
-    {
-      ok = false;
-    }
-    if (ok && certificate->spec.staging == false && x509ChainTrustedBySystem(leafCert, chainPem, response.failure) == false)
-    {
-      ok = false;
-    }
-    if (ok && publicTlsKeyMatchesSpec(leafKey, certificate->spec.keyType) == false)
-    {
-      response.failure.assign("ACME private key type does not match certificate spec"_ctv);
-      ok = false;
-    }
-    if (ok && x509DNSSubjectAltNames(leafCert, certDNSNames, response.failure) == false)
-    {
-      ok = false;
-    }
-    if (ok && publicTlsDomainSetsEqual(certificate->spec.domains, certDNSNames) == false)
-    {
-      response.failure.assign("ACME certificate SANs do not match certificate spec"_ctv);
-      ok = false;
-    }
-    if (ok && x509HasIPAddressSubjectAltName(leafCert))
-    {
-      response.failure.assign("ACME certificate contains unexpected IP SANs"_ctv);
-      ok = false;
-    }
-    if (ok && x509HasExtendedKeyUsage(leafCert, NID_server_auth) == false)
-    {
-      response.failure.assign("ACME certificate is not valid for server authentication"_ctv);
-      ok = false;
-    }
-    if (ok && (x509TimeToEpochMs(X509_get0_notBefore(leafCert), notBeforeMs) == false || x509TimeToEpochMs(X509_get0_notAfter(leafCert), notAfterMs) == false || notAfterMs <= notBeforeMs))
-    {
-      response.failure.assign("ACME certificate lifetime is invalid"_ctv);
-      ok = false;
-    }
-
-    if (leafCert)
-    {
-      X509_free(leafCert);
-    }
-    if (leafKey)
-    {
-      EVP_PKEY_free(leafKey);
-    }
-    if (ok == false)
-    {
-      if (response.failure.size() == 0)
-      {
-        response.failure.assign("ACME lineage import failed"_ctv);
-      }
       return fail();
     }
 
@@ -7195,22 +7357,8 @@ public:
     if (completion) import.waiters.push_back(std::move(completion));
     if (!sameLineage)
     {
-      TlsIdentity identity = {};
-      identity.name = certificate->spec.identityName;
-      identity.generation = ++generation;
-      identity.notBeforeMs = notBeforeMs;
-      identity.notAfterMs = notAfterMs;
-      identity.certPem = std::move(leafPem);
-      identity.keyPem = std::move(keyPem);
-      identity.chainPem = std::move(chainPem);
-      identity.dnsSans = certificate->spec.domains;
-      identity.tags.push_back("public"_ctv);
-      identity.tags.push_back(certificate->spec.issuer.size() ? certificate->spec.issuer : "letsencrypt"_ctv);
-      String wormholeTag = {};
-      wormholeTag.snprintf<"wormhole:{}"_ctv>(certificate->spec.wormholeName);
-      identity.tags.push_back(std::move(wormholeTag));
-
-      certificate->identity = std::move(identity);
+      certificate->identity = buildPublicTlsIdentity(certificate->spec, ++generation, notBeforeMs, notAfterMs,
+                                                     std::move(leafPem), std::move(keyPem), std::move(chainPem));
       certificate->certbotCertName = String(request.certName.data(), request.certName.size(), Copy::yes);
       certificate->lineagePath = String(request.lineagePath.data(), request.lineagePath.size(), Copy::yes);
       certificate->generation = generation;
@@ -22905,6 +23053,11 @@ public:
       if (certificate.releasePending)
       {
         (void)cleanupPublicTlsPendingDNS01Challenges(certificate);
+        continue;
+      }
+      // Transferred and not yet adopted: no deployment has configured its DNS.
+      if (certificate.spec.deploymentID == 0)
+      {
         continue;
       }
       String key = publicTlsCertificateRuntimeKey(certificate);
@@ -58660,6 +58813,39 @@ public:
           String serializedResponse;
           BitseryEngine::serialize(serializedResponse, response);
           Message::construct(mothership->wBuffer, MothershipTopic::importACMELineage, serializedResponse);
+          break;
+        }
+      case MothershipTopic::transferPublicTlsCertificates:
+        {
+          String serializedRequest;
+          Message::extractToStringView(args, serializedRequest);
+
+          PublicTlsCertificateTransfer request = {};
+          auto reply = std::make_shared<PublicTlsCertificateTransfer>();
+          const uint64_t epoch = masterAuthorityEpoch;
+          const uint64_t incarnation = mothership->connectionIncarnation;
+          auto send = [this, mothership, epoch, incarnation, reply](bool durable) {
+            if (masterAuthorityEpoch != epoch || !activeMotherships.contains(mothership) ||
+                mothership->connectionIncarnation != incarnation || !streamIsActive(mothership)) return;
+            if (reply->success && !durable)
+            {
+              reply->success = false;
+              reply->failure.assign("failed to persist transferred public TLS certificates"_ctv);
+            }
+            String serialized;
+            BitseryEngine::serialize(serialized, *reply);
+            Message::construct(mothership->wBuffer, MothershipTopic::transferPublicTlsCertificates, serialized);
+            (void)flushActiveMothershipSendBuffer(mothership, "public-tls-transfer");
+          };
+          if (BitseryEngine::deserializeSafe(serializedRequest, request) == false)
+          {
+            reply->failure.assign("invalid public TLS certificate transfer payload"_ctv);
+            send(false);
+          }
+          else if (transferPublicTlsCertificates(request, *reply, send) == false)
+          {
+            send(false);
+          }
           break;
         }
       case MothershipTopic::pullDNSBindings:

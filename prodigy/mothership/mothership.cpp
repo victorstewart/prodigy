@@ -33122,6 +33122,94 @@ LOCAL_RUNTIME
     }
   }
 
+  // Saves an application's issued public certificates, private keys included,
+  // before a dev cluster is removed, and installs them on its replacement.
+  // The file is private to its owner and its contents are never printed.
+  void runTransferPublicTlsCertificates(int argc, char *argv[])
+  {
+    const bool exporting = argc == 4 && std::strcmp(argv[2], "export") == 0;
+    if (exporting == false && (argc != 4 || std::strcmp(argv[2], "import") != 0))
+    {
+      basics_log("ex: transferPublicTlsCertificates [target: local|clusterName|clusterUUID] [application name] export|import [file]\n");
+      exit(EXIT_FAILURE);
+    }
+    const char *path = argv[3];
+    auto reject = [&](const char *reason) -> void {
+      basics_log("transferPublicTlsCertificates success=0 action=%s failure=%s\n", argv[2], reason);
+      exit(EXIT_FAILURE);
+    };
+
+    PublicTlsCertificateTransfer request = {};
+    if (exporting == false)
+    {
+      struct stat metadata = {};
+      String saved = {};
+      const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+      const bool usable = fd >= 0 && ::fstat(fd, &metadata) == 0 && S_ISREG(metadata.st_mode) && metadata.st_uid == ::geteuid() &&
+                          (metadata.st_mode & 077) == 0 && metadata.st_size > 0 && metadata.st_size <= PublicTlsCertificateTransfer::maximumBytes;
+      if (usable)
+      {
+        std::string bytes(size_t(metadata.st_size), '\0');
+        if (::read(fd, bytes.data(), bytes.size()) == ssize_t(bytes.size())) saved.assign(bytes.data(), bytes.size());
+      }
+      if (fd >= 0) ::close(fd);
+      if (saved.empty() || BitseryEngine::deserializeSafe(saved, request) == false || request.certificates.empty())
+      {
+        reject("saved certificate file is missing, not private to its owner, or invalid");
+      }
+      request.success = false;
+    }
+
+    if (configureControlTarget(argv[0]) == false)
+    {
+      exit(EXIT_FAILURE);
+    }
+    ApplicationIDReserveRequest lookup = {};
+    lookup.applicationName.assign(argv[1]);
+    ApplicationIDReserveResponse application = {};
+    if (socket.requestApplicationID(lookup, application) == false || application.success == false || application.applicationID == 0)
+    {
+      reject("application name does not exist in reserved application registry");
+    }
+    request.applicationID = application.applicationID;
+
+    PublicTlsCertificateTransfer response = {};
+    String failure = {};
+    if (requestTopicRoundTrip(MothershipTopic::transferPublicTlsCertificates, request, response, failure) == false)
+    {
+      reject(failure.c_str());
+    }
+    if (exporting)
+    {
+      String serialized = {};
+      BitseryEngine::serialize(serialized, response);
+      String temporary = {};
+      temporary.assign(path);
+      temporary.append(".tmp"_ctv);
+      (void)::unlink(temporary.c_str());
+      const int fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+      const bool written = fd >= 0 && ::write(fd, serialized.data(), serialized.size()) == ssize_t(serialized.size()) && ::fsync(fd) == 0;
+      if (fd >= 0) ::close(fd);
+      if (written == false || ::rename(temporary.c_str(), path) != 0)
+      {
+        (void)::unlink(temporary.c_str());
+        reject("cannot write the certificate file");
+      }
+    }
+
+    for (const PublicTlsCertificateState& certificate : (exporting ? response : request).certificates)
+    {
+      String domains = {};
+      for (const String& domain : certificate.spec.domains)
+      {
+        if (domains.size() > 0) domains.append(","_ctv);
+        domains.append(domain);
+      }
+      basics_log("transferPublicTlsCertificates success=1 action=%s domains=%s notAfterMs=%lld\n",
+                 argv[2], domains.c_str(), (long long)certificate.identity.notAfterMs);
+    }
+  }
+
   void runACMEDNS01ChallengeHook(MothershipTopic topic, int argc, char *argv[])
   {
     const char *target = argc > 0 ? argv[0] : "local";
@@ -33444,6 +33532,7 @@ public:
         {"stageStatefulReseedReplacement",  &Mothership::runStageStatefulReseedReplacement },
         {"surveyProviderMachineOffers",     &Mothership::runSurveyProviderMachineOffers    },
         {"taskReport",                      &Mothership::runTaskReport                     },
+        {"transferPublicTlsCertificates",   &Mothership::runTransferPublicTlsCertificates  },
         {"transportCredentialLifecycle",    &Mothership::runTransportCredentialLifecycle   },
         {"unfreezeProvisioning",            &Mothership::runUnfreezeProvisioning           },
         {"unregisterRoutableSubnet",        &Mothership::runUnregisterRoutableSubnet       },
@@ -33515,7 +33604,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33725,6 +33814,8 @@ int main(int argc, char *argv[])
     message.append("\tupsertCredentials[].pushNow: true delivers this credential to every container at once and withdraws every older generation, e.g. after a leak\n");
     message.append("mintClientTlsIdentity [target: local|clusterName|clusterUUID] [json]\n");
     message.append("\tmints a client TLS identity from an existing application vault factory\n");
+    message.append("transferPublicTlsCertificates [target: local|clusterName|clusterUUID] [application name] export|import [file]\n");
+    message.append("\tdev clusters only: saves an application's issued public certificates and keys to a private file, or installs them on the cluster that replaces it\n");
     message.append("acme-present-dns-01 [optional target]\n");
     message.append("\tCertbot auth hook: presents the exact DNS-01 TXT value through the cluster DNS provider using Prodigy and Certbot environment\n");
     message.append("acme-cleanup-dns-01 [optional target]\n");

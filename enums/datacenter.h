@@ -162,7 +162,11 @@ enum class MothershipTopic : uint16_t {
   // A cluster removal freezes (or, on failure, unfreezes) every purchase
   // path. Master only; one shared payload for request and reply. Appended
   // so an older Brain rejects the request instead of decoding it.
-  freezeProvisioning
+  freezeProvisioning,
+  // Carries an application's issued public certificates from a dev cluster
+  // being replaced to its replacement. One shared payload for request and
+  // reply. Appended so an older Brain rejects the request.
+  transferPublicTlsCertificates
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -257,6 +261,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "resolveMachinePurchase";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
+    case MothershipTopic::transferPublicTlsCertificates:
+      return "transferPublicTlsCertificates";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:

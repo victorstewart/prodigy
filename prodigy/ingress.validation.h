@@ -316,6 +316,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         FreezeProvisioning request = {};
         return extractFreezeProvisioningRequest(cursor, terminal, request);
       }
+    case MothershipTopic::transferPublicTlsCertificates:
+      return consumeVariableBounded(cursor, terminal, PublicTlsCertificateTransfer::maximumBytes) && cursor == terminal;
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
     case MothershipTopic::statefulStoreSeedPairingPreflight:

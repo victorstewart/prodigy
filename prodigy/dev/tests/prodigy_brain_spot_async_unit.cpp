@@ -53,6 +53,7 @@ int main(void)
     // A certificate overdue for renewal: only a master may attempt it.
     PublicTlsCertificateState certificate = {};
     certificate.spec.applicationID = 1;
+    certificate.spec.deploymentID = 1;  // 0 marks a transferred one no deployment has adopted
     certificate.spec.identityName = "api-public"_ctv;
     brain.masterAuthorityRuntimeState.publicTlsCertificates.push_back(certificate);
     const auto attempted = [&]() -> bool { return brain.masterAuthorityRuntimeState.publicTlsCertificates[0].failureCount > 0; };

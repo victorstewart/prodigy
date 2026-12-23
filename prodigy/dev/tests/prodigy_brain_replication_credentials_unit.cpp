@@ -26391,6 +26391,220 @@ static void testDNSBindingTopicsReserveAddressAndApplyProvider(TestSuite& suite)
   brain.deployments.erase(boundPlan6.config.deploymentID());
 }
 
+template <typename Response>
+static bool extractAsyncRequestResponse(String& buffer, MothershipTopic topic, Response& response);
+
+// Every record of an order is published before the one propagation wait.
+static void testACMEDNS01ChallengesShareOnePropagationWait(TestSuite& suite)
+{
+  TestBrain brain;
+  Mothership mothership;
+  TestDNSProvider dns;
+  brain.weAreMaster = true;
+  brain.brainConfig.clusterUUID = uint128_t(0xAC707);
+  brain.dnsProvider = &dns;
+  brain.brainConfig.dnsProvider = "cloudflare"_ctv;
+  brain.activeMotherships.insert(&mothership);
+  installACMEZoneDNSCredential(brain, 707, "cf-prod"_ctv, "example.com"_ctv);
+  brain.apiCredentialSetsByApp[707].credentials[0].metadata.insert_or_assign("acmePropagationDelayMs"_ctv, "90000"_ctv);
+
+  PublicTlsCertificateState certificate = {};
+  certificate.spec.applicationID = 707;
+  certificate.spec.deploymentID = 9002;
+  certificate.spec.wormholeName = "api"_ctv;
+  certificate.spec.identityName = "api-public"_ctv;
+  certificate.spec.domains.push_back("a.example.com"_ctv);
+  certificate.spec.domains.push_back("b.example.com"_ctv);
+  certificate.spec.dnsProvider = "cloudflare"_ctv;
+  certificate.spec.dnsCredentialName = "cf-prod"_ctv;
+  certificate.spec.dnsZone = "example.com"_ctv;
+  certificate.spec.dnsTTL = 60;
+  certificate.certbotCertName = "app707-api"_ctv;
+  brain.masterAuthorityRuntimeState.publicTlsCertificates.push_back(certificate);
+
+  std::vector<TimeoutPacket *> waits = {};
+  brain.dnsOperations.configureDelay({&waits,
+      [](void *context, TimeoutPacket *packet) { static_cast<std::vector<TimeoutPacket *> *>(context)->push_back(packet); },
+      [](void *, TimeoutPacket *) {}});
+
+  auto present = [&](const String& identifier, uint32_t remaining) -> void {
+    AcmeDNS01ChallengeRequest request = {};
+    request.clusterUUID = brain.brainConfig.clusterUUID;
+    request.applicationID = 707;
+    request.deploymentID = 9002;
+    request.wormholeName = "api"_ctv;
+    request.certName = "app707-api"_ctv;
+    request.identifier = identifier;
+    request.validation = "token"_ctv;
+    request.remainingChallenges = remaining;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, request);
+    String frame = {};
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::presentACMEDNS01Challenge, serialized));
+  };
+  auto replied = [&]() -> bool {
+    AcmeDNS01ChallengeResponse response = {};
+    return extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::presentACMEDNS01Challenge, response) && response.success;
+  };
+
+  present("a.example.com"_ctv, 1);
+  suite.expect(replied() && waits.empty() && dns.activeTXT.size() == 1, "acme_dns01_earlier_record_does_not_wait");
+  present("b.example.com"_ctv, 0);
+  suite.expect(!replied() && waits.size() == 1 && dns.activeTXT.size() == 2, "acme_dns01_last_record_waits_with_all_published");
+  if (waits.size() == 1)
+  {
+    waits[0]->dispatcher->dispatchTimeout(waits[0]);
+  }
+  suite.expect(replied() && waits.size() == 1, "acme_dns01_order_waits_once");
+}
+
+// A dev cluster's replacement starts with the certificates already issued.
+static void testPublicTlsCertificatesTransferToReplacementCluster(TestSuite& suite)
+{
+  ScopedRing ring;
+  ScopedTempDir temp;
+  if (suite.require(temp.valid(), "public_tls_transfer_temp_dir") == false)
+  {
+    return;
+  }
+  Vector<String> domains = {};
+  domains.push_back("api.example.com"_ctv);
+  domains.push_back("web.example.com"_ctv);
+  String certPem = {}, keyPem = {}, chainPem = {};
+  if (suite.require(generateACMELineage(temp.path, domains, certPem, keyPem, nullptr, true, &chainPem), "public_tls_transfer_generates_lineage") == false)
+  {
+    return;
+  }
+
+  auto prepare = [](TestBrain& brain, Mothership& mothership, uint16_t applicationID, uint128_t clusterUUID) -> void {
+    brain.weAreMaster = true;
+    mothership.isFixedFile = true;
+    mothership.fslot = 8;
+    (void)brain.activateMothershipConnection(&mothership);
+    brain.brainConfig.clusterUUID = clusterUUID;
+    brain.brainConfig.acme.accountEmail = "ops@example.com"_ctv;
+    brain.brainConfig.acme.termsAgreed = true;
+    brain.reservedApplicationIDsByName.insert_or_assign("Transfer"_ctv, applicationID);
+    brain.reservedApplicationNamesByID.insert_or_assign(applicationID, "Transfer"_ctv);
+    installACMEZoneDNSCredential(brain, applicationID, "prod-dns"_ctv, "example.com"_ctv);
+  };
+  auto exchange = [](TestBrain& brain, Mothership& mothership, PublicTlsCertificateTransfer request, PublicTlsCertificateTransfer& response) -> bool {
+    String serialized = {};
+    BitseryEngine::serialize(serialized, request);
+    String frame = {};
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::transferPublicTlsCertificates, serialized));
+    response = {};
+    return extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::transferPublicTlsCertificates, response) && response.success;
+  };
+  auto makePlan = [&](uint16_t applicationID, const Vector<String>& names) -> DeploymentPlan {
+    DeploymentPlan plan = makeDeploymentPlan(applicationID, 1);
+    Wormhole wormhole = {};
+    wormhole.name = "api"_ctv;
+    wormhole.hasDNSConfig = true;
+    wormhole.dns.provider = "cloudflare"_ctv;
+    wormhole.dns.credentialName = "prod-dns"_ctv;
+    wormhole.dns.zone = "example.com"_ctv;
+    wormhole.dns.name = names[0];
+    wormhole.dns.ttl = 60;
+    plan.wormholes.push_back(wormhole);
+    WormholePublicTLSConfig publicTLS = {};
+    publicTLS.wormholeName = wormhole.name;
+    publicTLS.identityName = "api-public"_ctv;
+    publicTLS.domains = names;
+    publicTLS.issuer = "letsencrypt"_ctv;
+    publicTLS.keyType = "ecdsa"_ctv;
+    publicTLS.staging = true;
+    plan.publicTLS.push_back(publicTLS);
+    return plan;
+  };
+
+  const char *previous = std::getenv("PRODIGY_DEV_MODE");
+  const std::string previousDevMode = previous == nullptr ? "" : previous;
+  setenv("PRODIGY_DEV_MODE", "1", 1);
+
+  TestBrain source;
+  Mothership sourceMothership;
+  prepare(source, sourceMothership, 708, uint128_t(0xAC708));
+  String failure = {};
+  suite.expect(source.reconcilePublicTlsCertificateStatesForDeployment(makePlan(708, domains), failure), "public_tls_transfer_source_registers");
+  PublicTlsCertificateTransfer request = {};
+  request.applicationID = 708;
+  PublicTlsCertificateTransfer saved = {};
+  suite.expect(!exchange(source, sourceMothership, request, saved) && saved.certificates.empty(), "public_tls_transfer_refuses_unissued_certificate");
+  PublicTlsCertificateState& issued = source.masterAuthorityRuntimeState.publicTlsCertificates[0];
+  issued.identity.name = "api-public"_ctv;
+  issued.identity.generation = 5;
+  issued.identity.certPem = certPem;
+  issued.identity.keyPem = keyPem;
+  issued.identity.chainPem = chainPem;
+  setenv("PRODIGY_DEV_MODE", "0", 1);
+  suite.expect(!exchange(source, sourceMothership, request, saved) && saved.certificates.empty(), "public_tls_transfer_refuses_production_export");
+  setenv("PRODIGY_DEV_MODE", "1", 1);
+  suite.expect(exchange(source, sourceMothership, request, saved) && saved.certificates.size() == 1 &&
+                   saved.certificates[0].identity.keyPem.equals(keyPem),
+               "public_tls_transfer_exports_issued_certificate");
+
+  // The replacement may give the application another ID.
+  TestBrain target;
+  Mothership targetMothership;
+  prepare(target, targetMothership, 709, uint128_t(0xAC709));
+  saved.success = false;
+  saved.applicationID = 710;
+  PublicTlsCertificateTransfer reply = {};
+  auto& certificates = target.masterAuthorityRuntimeState.publicTlsCertificates;
+  suite.expect(!exchange(target, targetMothership, saved, reply) && certificates.empty(), "public_tls_transfer_requires_reserved_application");
+  saved.applicationID = 709;
+  PublicTlsCertificateTransfer invalid = saved;
+  invalid.certificates[0].spec.domains.pop_back();
+  suite.expect(!exchange(target, targetMothership, invalid, reply) && certificates.empty(), "public_tls_transfer_validates_names");
+  invalid = saved;
+  invalid.version += 1;
+  suite.expect(!exchange(target, targetMothership, invalid, reply) && certificates.empty(), "public_tls_transfer_rejects_unknown_version");
+  setenv("PRODIGY_DEV_MODE", "0", 1);
+  suite.expect(!exchange(target, targetMothership, saved, reply) && certificates.empty(), "public_tls_transfer_refuses_production_import");
+  setenv("PRODIGY_DEV_MODE", "1", 1);
+  const uint32_t persisted = target.persistCalls;
+  suite.expect(exchange(target, targetMothership, saved, reply) && certificates.size() == 1 && target.persistCalls > persisted &&
+                   certificates[0].spec.applicationID == 709 && certificates[0].spec.deploymentID == 0,
+               "public_tls_transfer_installs_unadopted_certificate");
+  suite.expect(!exchange(target, targetMothership, saved, reply) && certificates.size() == 1, "public_tls_transfer_refuses_second_import");
+  if (certificates.size() == 1)
+  {
+    // Even due, it is not ordered before a deployment configures its DNS.
+    const int64_t nextRenewAtMs = certificates[0].nextRenewAtMs;
+    certificates[0].nextRenewAtMs = 1;
+    suite.expect(target.advancePublicTlsCertificateLifecycles(Time::now<TimeResolution::ms>()) == 0 && target.publicTlsCertbotJobs.empty(),
+                 "public_tls_transfer_unadopted_certificate_orders_nothing");
+    certificates[0].nextRenewAtMs = nextRenewAtMs;
+  }
+
+  const DeploymentPlan plan = makePlan(709, domains);
+  suite.expect(target.reconcilePublicTlsCertificateStatesForDeployment(plan, failure) && certificates.size() == 1 &&
+                   certificates[0].spec.deploymentID == plan.config.deploymentID() && certificates[0].identity.keyPem.equals(keyPem) &&
+                   certificates[0].nextRenewAtMs > Time::now<TimeResolution::ms>(),
+               "public_tls_transfer_first_deployment_adopts_certificate");
+  suite.expect(target.advancePublicTlsCertificateLifecycles(Time::now<TimeResolution::ms>()) == 0 && target.publicTlsCertbotJobs.empty(),
+               "public_tls_transfer_adopted_certificate_is_not_ordered_again");
+  ContainerView container = {};
+  CredentialBundle bundle = {};
+  suite.expect(target.buildCredentialBundleForContainer(plan, container, bundle) && bundle.tlsIdentities.size() == 1 &&
+                   bundle.tlsIdentities[0].certPem.equals(certPem),
+               "public_tls_transfer_first_container_starts_with_certificate");
+
+  certificates.clear();
+  Vector<String> otherNames = {};
+  otherNames.push_back("other.example.com"_ctv);
+  suite.expect(exchange(target, targetMothership, saved, reply) &&
+                   target.reconcilePublicTlsCertificateStatesForDeployment(makePlan(709, otherNames), failure) &&
+                   certificates.size() == 1 && certificates[0].identity.certPem.empty(),
+               "public_tls_transfer_drops_certificate_for_other_names");
+
+  if (previous == nullptr) unsetenv("PRODIGY_DEV_MODE");
+  else setenv("PRODIGY_DEV_MODE", previousDevMode.c_str(), 1);
+}
+
 static void testACMEDNS01ChallengeTopicsUsePublicTlsState(TestSuite& suite)
 {
   TestBrain brain;
@@ -61573,6 +61787,8 @@ int main(void)
   {
     testPublicTlsFailureRecoveryAndReporting(suite);
     testACMEDNS01ChallengeTopicsUsePublicTlsState(suite);
+    testACMEDNS01ChallengesShareOnePropagationWait(suite);
+    testPublicTlsCertificatesTransferToReplacementCluster(suite);
     testACMELineageImportValidatesAndDistributesPublicTls(suite);
     std::printf("CERTIFICATE_RECOVERY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     if (createdRing) Ring::shutdownForExec();
@@ -61640,6 +61856,8 @@ int main(void)
   if (std::getenv("PRODIGY_TEST_ACME_DNS01_LIFECYCLE") != nullptr)
   {
     testACMEDNS01ChallengeTopicsUsePublicTlsState(suite);
+    testACMEDNS01ChallengesShareOnePropagationWait(suite);
+    testPublicTlsCertificatesTransferToReplacementCluster(suite);
     dprintf(STDERR_FILENO, "%s: prodigy_brain_acme_dns01_lifecycle failed=%d\n", suite.failed == 0 ? "PASS" : "FAIL", suite.failed);
     if (createdRing)
     {
@@ -61860,6 +62078,8 @@ int main(void)
   testPullRoutableResourceLeasesTopic(suite);
   testDNSBindingTopicsReserveAddressAndApplyProvider(suite);
   testACMEDNS01ChallengeTopicsUsePublicTlsState(suite);
+  testACMEDNS01ChallengesShareOnePropagationWait(suite);
+  testPublicTlsCertificatesTransferToReplacementCluster(suite);
   testACMELineageImportValidatesAndDistributesPublicTls(suite);
   testTlsIdentityAckAndStaleState(suite);
   runMeshPairingAuthorityTests(suite);

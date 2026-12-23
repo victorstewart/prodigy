@@ -625,6 +625,13 @@ static inline bool prodigyBuildACMEDNS01ChallengeRequestFromEnv(AcmeDNS01Challen
     return false;
   }
   request.applicationID = uint16_t(app);
+  // Only Certbot's authentication hook sets this. Without a usable count the
+  // record is treated as the last one, which waits for propagation.
+  uint64_t remaining = 0;
+  if (prodigyRequiredEnvUInt64("CERTBOT_REMAINING_CHALLENGES", remaining, 0, UINT32_MAX))
+  {
+    request.remainingChallenges = uint32_t(remaining);
+  }
   return true;
 }
 

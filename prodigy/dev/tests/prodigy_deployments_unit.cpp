@@ -22286,6 +22286,13 @@ int main(void)
     suite.expect(prodigyBuildACMEDNS01ChallengeRequestFromEnv(challenge, &failure), "acme_dns01_hook_request_parses_env");
     suite.expect(challenge.clusterUUID == config.clusterUUID && challenge.applicationID == 7 && challenge.deploymentID == 12'345 && challenge.certName.equal("app7-api"_ctv) && challenge.validation.equal("txt-token"_ctv), "acme_dns01_hook_request_values");
 
+    suite.expect(challenge.remainingChallenges == 0, "acme_dns01_hook_request_without_count_waits_for_propagation");
+    setenv("CERTBOT_REMAINING_CHALLENGES", "2", 1);
+    suite.expect(prodigyBuildACMEDNS01ChallengeRequestFromEnv(challenge, &failure) && challenge.remainingChallenges == 2, "acme_dns01_hook_request_reads_remaining_challenges");
+    setenv("CERTBOT_REMAINING_CHALLENGES", "two", 1);
+    suite.expect(prodigyBuildACMEDNS01ChallengeRequestFromEnv(challenge, &failure) && challenge.remainingChallenges == 0, "acme_dns01_hook_request_with_bad_count_waits_for_propagation");
+    unsetenv("CERTBOT_REMAINING_CHALLENGES");
+
     setenv("RENEWED_LINEAGE", "/var/lib/prodigy/certbot/config/live/app7-api", 1);
     setenv("RENEWED_DOMAINS", "api.example.com *.example.com", 1);
     AcmeLineageImportRequest import = {};
