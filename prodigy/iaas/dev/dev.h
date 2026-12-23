@@ -1,5 +1,8 @@
 #include <services/crypto.h>
 #include <spawn.h>
+#include <unistd.h>
+
+extern char **environ;
 #include <prodigy/cluster.machine.helpers.h>
 #include <prodigy/netdev.detect.h>
 

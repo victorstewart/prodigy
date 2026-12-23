@@ -16,12 +16,20 @@
 // and never relays one again. A relaying Brain holds no session key: the
 // AEGIS session stays end to end between Mothership and the master.
 //
+// An operator device or an enrolling device authenticates with its own key.
+// Its decrypted stream starts with a bind frame this listener writes first,
+// which confines the stream to that device's role for its whole life. Only the
+// pinned Mothership key gets an unconfined stream.
+//
 // The listener closes any connection that has not authenticated within the
 // handshake timeout, bounds concurrent connections and rate-limits the
-// handshakes it starts.
+// handshakes it starts, per source first so one source cannot spend the
+// budget of the others.
 
 #include <atomic>
 #include <condition_variable>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -42,6 +50,22 @@ public:
     uint32_t maximumConnections = 64;
     uint32_t handshakeBurst = 32;
     uint32_t handshakesPerSecond = 16;
+    uint32_t sourceHandshakeBurst = 16;
+    uint32_t sourceHandshakesPerSecond = 4;
+    // Writes the frame that confines an authenticated device's stream. Without
+    // it no device can connect.
+    std::function<bool(const ProdigyManagementPrincipal&, String&)> bindFrame;
+  };
+
+  // What the cluster knows about a principal before it connects: a device's
+  // public key, or an open invitation's secret.
+  struct KnownPrincipal {
+    ProdigyManagementPrincipalKind kind = ProdigyManagementPrincipalKind::device;
+    uint128_t identity = 0;
+    std::array<uint8_t, 32> publicKey = {};
+    std::array<uint8_t, 32> secret = {};
+
+    bool operator==(const KnownPrincipal&) const = default;
   };
 
   struct Counters {
@@ -93,6 +117,10 @@ public:
       limiter = {};
       limiter.burst = incoming.handshakeBurst;
       limiter.perSecond = incoming.handshakesPerSecond;
+      sourceLimiters.clear();
+      config.sourceHandshakeBurst = incoming.sourceHandshakeBurst;
+      config.sourceHandshakesPerSecond = incoming.sourceHandshakesPerSecond;
+      config.bindFrame = incoming.bindFrame;
     }
     sockaddr_in6 address = {};
     address.sin6_family = AF_INET6;
@@ -146,6 +174,14 @@ public:
     port = 0;
   }
 
+  // Replaces the devices and open invitations that may authenticate.
+  void setPrincipals(std::vector<KnownPrincipal> known)
+  {
+    std::lock_guard<std::mutex> guard(stateLock);
+    for (KnownPrincipal& principal : principals) OPENSSL_cleanse(principal.secret.data(), principal.secret.size());
+    principals = std::move(known);
+  }
+
   // Master state. A master serves; a non-master relays to relayTarget.
   void setMaster(bool master) { isMaster.store(master); }
   bool master(void) const { return isMaster.load(); }
@@ -181,6 +217,9 @@ private:
   std::mutex stateLock;
   std::condition_variable drained;
   ProdigyManagementHandshakeLimiter limiter;
+  static constexpr size_t maximumSourceLimiters = 1024;
+  std::map<std::array<uint8_t, 16>, ProdigyManagementHandshakeLimiter> sourceLimiters;
+  std::vector<KnownPrincipal> principals;
   std::set<std::array<uint8_t, 16>> relayPeers;
   std::set<int> liveFDs;
   sockaddr_storage relayTarget = {};
@@ -209,7 +248,8 @@ private:
       bool admitted = false;
       {
         std::lock_guard<std::mutex> guard(stateLock);
-        if (activeConnections < config.maximumConnections && limiter.admit(prodigyManagementSteadyMs()))
+        const int64_t nowMs = prodigyManagementSteadyMs();
+        if (activeConnections < config.maximumConnections && admitSource(peer, nowMs) && limiter.admit(nowMs))
         {
           ++activeConnections;
           liveFDs.insert(fd);
@@ -224,6 +264,46 @@ private:
       }
       std::thread([this, fd, peer] { serveConnection(fd, peer); }).detach();
     }
+  }
+
+  // stateLock held. A source is an IPv4 address or an IPv6 /64. Brain peers
+  // relay for many clients, so only the shared limit applies to them. A full
+  // table of busy sources also leaves only the shared limit.
+  bool admitSource(const sockaddr_in6& peer, int64_t nowMs)
+  {
+    std::array<uint8_t, 16> key = {};
+    std::memcpy(key.data(), peer.sin6_addr.s6_addr, 16);
+    if (relayPeers.contains(key)) return true;
+    if (!IN6_IS_ADDR_V4MAPPED(&peer.sin6_addr)) std::fill(key.begin() + 8, key.end(), uint8_t(0));
+    auto found = sourceLimiters.find(key);
+    if (found == sourceLimiters.end())
+    {
+      if (sourceLimiters.size() >= maximumSourceLimiters)
+        std::erase_if(sourceLimiters, [&](const auto& entry) { return entry.second.idle(nowMs); });
+      if (sourceLimiters.size() >= maximumSourceLimiters) return true;
+      found = sourceLimiters.emplace(key, ProdigyManagementHandshakeLimiter {}).first;
+      found->second.burst = config.sourceHandshakeBurst;
+      found->second.perSecond = config.sourceHandshakesPerSecond;
+    }
+    return found->second.admit(nowMs);
+  }
+
+  // The binding that authenticates a claimed device or enrollment. Fills in a
+  // device's stored public key.
+  bool bindingForPrincipal(ProdigyManagementPrincipal& principal, ProdigyManagementBinding& binding)
+  {
+    std::lock_guard<std::mutex> guard(stateLock);
+    if (!config.bindFrame) return false;
+    for (const KnownPrincipal& known : principals)
+    {
+      if (known.kind != principal.kind || known.identity != principal.identity) continue;
+      if (known.kind == ProdigyManagementPrincipalKind::device) principal.publicKey = known.publicKey;
+      binding.clusterUUID = config.binding.clusterUUID;
+      binding.localPrivateKey = config.binding.localPrivateKey;
+      binding.peerPublicKey = principal.publicKey;
+      return prodigyManagementDevicePSK(known.kind, known.identity, known.secret, binding.psk);
+    }
+    return false;
   }
 
   void finishConnection(int fd)
@@ -374,12 +454,24 @@ private:
     ProdigyAegisSession session;
     std::array<uint8_t, prodigyManagementReplyBytes> reply = {};
     ProdigyManagementBinding binding = {};
+    ProdigyManagementPrincipal principal = {};
+    ProdigyManagementReject reject = ProdigyManagementReject::malformed;
+    if (hello[4] == prodigyManagementDeviceProtocolVersion)
     {
-      std::lock_guard<std::mutex> guard(stateLock);
-      binding = config.binding;
+      std::array<uint8_t, prodigyManagementDeviceTailBytes> tail = {};
+      if (!prodigyManagementReadExact(fd, tail.data(), tail.size(), deadlineMs)) { noteTimeoutOrClose(); return; }
+      if (prodigyManagementParseDevicePrincipal(hello, tail.data(), principal))
+        reject = !bindingForPrincipal(principal, binding) ? ProdigyManagementReject::authentication :
+            prodigyManagementServerAcceptNoise(session, binding, hello, prodigyManagementWallMs(), reply);
     }
-    const ProdigyManagementReject reject =
-        prodigyManagementServerAccept(session, binding, hello, prodigyManagementHelloBytes, prodigyManagementWallMs(), reply);
+    else
+    {
+      {
+        std::lock_guard<std::mutex> guard(stateLock);
+        binding = config.binding;
+      }
+      reject = prodigyManagementServerAccept(session, binding, hello, prodigyManagementHelloBytes, prodigyManagementWallMs(), reply);
+    }
     binding.clear();
     switch (reject)
     {
@@ -411,9 +503,24 @@ private:
         (void)prodigyManagementWriteAll(fd, closeRecord.data(), closeRecord.size(), prodigyManagementSteadyMs() + 1000);
       return;
     }
-    pumpAuthenticated(fd, control, session);
+    if (confineStream(control, principal)) pumpAuthenticated(fd, control, session);
     untrackLiveFD(control);
     ::close(control);
+  }
+
+  // The bind frame precedes every byte the peer sent, so the peer can never
+  // speak on an unconfined stream.
+  bool confineStream(int control, const ProdigyManagementPrincipal& principal)
+  {
+    if (principal.kind == ProdigyManagementPrincipalKind::mothership) return true;
+    std::function<bool(const ProdigyManagementPrincipal&, String&)> bindFrame;
+    {
+      std::lock_guard<std::mutex> guard(stateLock);
+      bindFrame = config.bindFrame;
+    }
+    String frame = {};
+    return bindFrame && bindFrame(principal, frame) && frame.size() > 0 &&
+           prodigyManagementWriteAll(control, frame.data(), frame.size(), prodigyManagementSteadyMs() + 5000);
   }
 
   void pumpAuthenticated(int fd, int control, ProdigyAegisSession& session)

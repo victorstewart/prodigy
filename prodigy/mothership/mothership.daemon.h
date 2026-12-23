@@ -1232,6 +1232,10 @@ private:
       const int fd = ::accept(listener, nullptr, nullptr);
       if (fd < 0) return;
       (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#if defined(__APPLE__)
+      // macOS copies the listener's nonblocking flag; a session blocks.
+      (void)::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+#endif
       pid_t pid = 0;
       if (!samePeer(fd, &pid))
       {

@@ -7,14 +7,11 @@
 #include <endian.h>
 #include <linux/btrfs.h>
 #include <linux/btrfs_tree.h>
+#include <prodigy/container.store.root.h>
 #include <span>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <vector>
-
-// Printed by `prodigy --container-storage prepare` once /containers is
-// on Btrfs with simple quotas. The installer requires this exact receipt.
-constexpr char prodigyContainerStorageProtocol[] = "PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1";
 
 namespace ProdigyBtrfs {
 enum class QuotaMode { unknown, disabled, traditional, simple };

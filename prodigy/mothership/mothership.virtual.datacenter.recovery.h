@@ -477,11 +477,17 @@ static inline bool mothershipVDCTerminatingProcessMatchesStat(
 
 static inline bool mothershipVDCSignal(const MothershipVDCProcessIdentity& expected, int signal)
 {
+#ifdef __linux__
   int fd = int(::syscall(SYS_pidfd_open, pid_t(expected.pid), 0));
   if (fd < 0) return false;
   bool okay = mothershipVDCProcessMatches(expected) && ::syscall(SYS_pidfd_send_signal, fd, signal, nullptr, 0) == 0;
   ::close(fd);
   return okay;
+#else
+  (void)expected;
+  (void)signal;
+  return false;
+#endif
 }
 
 static inline bool mothershipVDCWaitForStoppedState(

@@ -40,6 +40,8 @@
 #include <prodigy/netdev.detect.h>
 #include <prodigy/bundle.upgrade.h>
 #include <prodigy/mothership.management.io.h>
+#include <prodigy/mothership/mothership.operator.devices.h>
+#include <prodigy/mothership/mothership.qr.h>
 #include <prodigy/mothership/mothership.upgrade.workload.h>
 #include <prodigy/upgrade.rollout.receipts.h>
 #include <prodigy/upgrade.qualification.h>
@@ -81,10 +83,16 @@
 #include <prodigy/mothership/mothership.gcp.host.operations.h>
 #include <prodigy/mothership/mothership.ring.runtime.h>
 #include <prodigy/acme.certbot.h>
+#ifdef __linux__
 #include <prodigy/mothership/mothership.additional.ingress.retire.h>
+#endif
 #include <prodigy/mothership/mothership.machine.resize.h>
 #include <prodigy/types.h>
+#ifdef __linux__
 #include <switchboard/host.tcx.retention.h>
+#else
+#include <prodigy/mothership/mothership.linux.host.stub.h>
+#endif
 
 #include "mothership.virtual.datacenter.provider.inc"
 #include "mothership.local.vm.boundary.inc"
@@ -3714,6 +3722,26 @@ static bool resolveLocalProdigyExecutablePath(String& localProdigyPath, String *
     failure->assign("failed to locate local prodigy executable"_ctv);
   }
   return false;
+}
+
+#ifndef __linux__
+// Commands that create or change machines, containers or eBPF programs on the
+// machine Mothership itself runs on. Everything else controls remote clusters.
+static bool mothershipOperationNeedsLinuxHost(std::string_view operation)
+{
+  for (std::string_view part : {"TestCluster", "TestWorker", "LocalVM", "LocalCluster", "KvmMachine", "LocalBundle"})
+    if (operation.find(part) != std::string_view::npos) return true;
+  // Sent over SSH to run on a cluster machine.
+  return operation.ends_with("Local");
+}
+#endif
+
+// The file this process runs from, for commands that record which Mothership acted.
+static String mothershipOwnExecutablePath(void)
+{
+  String path = {};
+  path.assign(MothershipDaemon::selfExecutable().c_str());
+  return path;
 }
 
 static bool mothershipCreateSealedProviderFD(const char *name, const uint8_t *source,
@@ -7535,7 +7563,7 @@ static bool mothershipRemoteRuntimeRecoveryLocal(const String& root, const Strin
             "runtime recovery boot identity differs");
     if (!machineID.empty() && machineID[machineID.size()-1]=='\n') machineID.resize(machineID.size()-1);
     require(machineID==member->linuxMachineID,"runtime recovery machine identity differs");
-    require(prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv,sha,failure),"runtime recovery helper identity unavailable");
+    require(prodigyComputeFileSHA256Hex(mothershipOwnExecutablePath(),sha,failure),"runtime recovery helper identity unavailable");
     if(driverBundle.empty()) require(sha==request.cohort.targetMothershipSHA256,
                                     "runtime recovery helper is not the approved Mothership");
     else {
@@ -14747,7 +14775,7 @@ private:
       evidence.snprintf_add<"final handoff machine={itoa} state={itoa} phase={itoa}\n"_ctv>(
           uint64_t(handoff.machineIndex), uint64_t(handoff.state), uint64_t(handoff.record.receipt.phase));
     if (!prodigyComputeSHA256Hex(evidence, receipt.rolloutEvidenceSHA256, &failure) ||
-        !prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv, receipt.sealedByMothershipSHA256, nullptr, &failure))
+        !prodigyComputeFileSHA256Hex(mothershipOwnExecutablePath(), receipt.sealedByMothershipSHA256, nullptr, &failure))
       reject(failure.c_str());
     String encoded = {}, reason = {};
     prodigyEncodeUpgradeQualificationReceipt(receipt, encoded);
@@ -15991,7 +16019,7 @@ REMOTE_RUNTIME
       require(approved.contract.minimumHealthyBrains <= cluster.nBrains && approved.contract.requiredFreeBytes != 0,
               "recovery target quorum or capacity policy does not fit the registered cohort");
       String driverSHA={};
-      require(prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv,driverSHA,&failure),"recovery controller identity unavailable");
+      require(prodigyComputeFileSHA256Hex(mothershipOwnExecutablePath(),driverSHA,&failure),"recovery controller identity unavailable");
       if(driverInput.empty()) require(driverSHA==approved.contract.mothershipSHA256,
               "recovery must execute the target Mothership or name a separately approved compatible driver bundle");
       else {
@@ -16663,7 +16691,7 @@ REMOTE_RUNTIME
       String architectureName={};architectureName.assign(machineCpuArchitectureName(architecture));
       require(prodigyResolveBundleArtifactInput(driverInput,architecture,driverPath,&failure) &&
               prodigyApproveBundleUpgradeContract(driverPath,driver,&failure) && driver.verifyRetainedSnapshot(&failure) &&
-              prodigyComputeFileSHA256Hex("/proc/self/exe"_ctv,selfSHA,&failure) &&
+              prodigyComputeFileSHA256Hex(mothershipOwnExecutablePath(),selfSHA,&failure) &&
               prodigyValidateRuntimeRecoveryDriver(driver,selfSHA,targetIdentity,architectureName,cluster.clusterUUID,&failure),
               "abort controller is not separately approved for the immutable target");
       String canonical={};canonical.assignItoh(operation);
@@ -28765,6 +28793,13 @@ LOCAL_RUNTIME
           basics_log("createCluster.deploymentMode invalid\n");
           exit(EXIT_FAILURE);
         }
+#ifndef __linux__
+        if (request.deploymentMode != MothershipClusterDeploymentMode::remote)
+        {
+          basics_log("createCluster success=0 failure=local and test clusters run on the machine Mothership runs on and need Linux\n");
+          exit(EXIT_FAILURE);
+        }
+#endif
       }
       else if (key.equal("internalTransportProfile"_ctv))
       {
@@ -29715,7 +29750,8 @@ LOCAL_RUNTIME
   // Resend a configured cluster's unconfirmed management endpoint.  Persist
   // the wiped cluster private key only after the Brain accepts, and only onto
   // a record whose pinned endpoint is unchanged.
-  void resumeManagementEndpointDelivery(const String& identity, uint128_t requestedUUID, MothershipProdigyCluster& cluster)
+  void resumeManagementEndpointDelivery(const String& identity, uint128_t requestedUUID, MothershipProdigyCluster& cluster,
+                                        const char *operation = "resumeClusterCreation")
   {
     String failure = {};
     MothershipManagementEndpoint pinned = cluster.managementEndpoint;
@@ -29744,11 +29780,208 @@ LOCAL_RUNTIME
     if (!delivered) persistClusterRefreshFailure(cluster, failure, ClusterPersistScope::observation);
     if (!delivered || !persisted)
     {
-      basics_log("resumeClusterCreation success=0 managementEndpoint=1 failure=%s\n", failure.c_str());
+      basics_log("%s success=0 managementEndpoint=1 failure=%s\n", operation, failure.c_str());
       exit(EXIT_FAILURE);
     }
-    basics_log("resumeClusterCreation success=1 managementEndpoint=1\n");
+    basics_log("%s success=1 managementEndpoint=1\n", operation);
     printManagedCluster(cluster);
+  }
+
+  // Gives an existing cluster the endpoint createCluster could have pinned.
+  // The keys are stored before they are sent, so a lost reply is resumed with
+  // the same keys by repeating the command.
+  void runAddManagementEndpoint(int argc, char *argv[])
+  {
+    constexpr const char *operation = "addManagementEndpoint";
+    if (argc != 2)
+    {
+      basics_log("ex: addManagementEndpoint [name|clusterUUID] {\"address\":\"<global unicast IPv6>\",\"port\":<1-65535>}\n");
+      exit(EXIT_FAILURE);
+    }
+    auto fail = [&](const String& reason) {
+      String text = reason;
+      basics_log("%s success=0 failure=%s\n", operation, text.c_str());
+      exit(EXIT_FAILURE);
+    };
+    String failure = {};
+    MothershipManagementEndpoint requested = {};
+    simdjson::dom::parser parser;
+    simdjson::dom::element document;
+    if (parser.parse(argv[1], std::strlen(argv[1])).get(document) != simdjson::SUCCESS) fail("invalid endpoint JSON"_ctv);
+    if (!parseMothershipManagementEndpointJSON(document, requested, operation)) exit(EXIT_FAILURE);
+    MothershipProdigyCluster cluster = {};
+    if (!loadDeviceCluster(argv[0], cluster, failure) || !lockClusterForMutation(cluster, failure)) fail(failure);
+    if (!cluster.environmentConfigured) fail("cluster creation has not finished"_ctv);
+    if (cluster.managementEndpoint.configured())
+    {
+      // Enrolled devices pin the cluster's key, so it is never replaced here.
+      if (cluster.managementEndpoint.address != requested.address || cluster.managementEndpoint.port != requested.port)
+        fail("cluster already has another management endpoint"_ctv);
+      if (!cluster.managementEndpoint.clusterHalfPending())
+      {
+        basics_log("%s success=1 unchanged=1\n", operation);
+        return;
+      }
+    }
+    else
+    {
+      if (!mothershipPinManagementEndpoint(requested, &failure)) fail(failure);
+      auto registry = openClusterRegistry();
+      const bool stored = registry.mutateCluster(cluster.clusterUUID, cluster.name, [&](MothershipProdigyCluster& current, String *mutationFailure) {
+        if (!current.managementEndpoint.empty())
+        {
+          if (mutationFailure) mutationFailure->assign("management endpoint record changed"_ctv);
+          return false;
+        }
+        current.managementEndpoint = requested;
+        return true;
+      }, &cluster, &failure);
+      requested.clear();
+      if (!stored) fail(failure);
+    }
+    resumeManagementEndpointDelivery(cluster.name, cluster.clusterUUID, cluster, operation);
+  }
+
+  bool loadDeviceCluster(const char *identityArg, MothershipProdigyCluster& cluster, String& failure)
+  {
+    String identity = {};
+    identity.assign(identityArg);
+    MothershipClusterRegistry registry = openClusterRegistry();
+    return registry.getClusterByIdentity(identity, cluster, &failure);
+  }
+
+  // One deviceAccess round trip. Exits with the reason on failure.
+  OperatorDeviceAccess requestDeviceAccess(const char *operation, const char *identity, const OperatorDeviceAccess& request,
+                                           MothershipProdigyCluster *loaded = nullptr)
+  {
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    OperatorDeviceAccess response = {};
+    const bool ok = loadDeviceCluster(identity, cluster, failure) && socket.configureCluster(cluster, &failure) &&
+                    requestTopicRoundTrip(MothershipTopic::deviceAccess, request, response, failure);
+    if (ok && response.action != request.action) failure.assign("invalid deviceAccess response"_ctv);
+    if (!ok || failure.size() > 0)
+    {
+      basics_log("%s success=0 failure=%s\n", operation, failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    if (loaded) *loaded = std::move(cluster);
+    return response;
+  }
+
+  static bool parseDeviceID(const char *text, uint128_t& id)
+  {
+    id = 0;
+    if (std::strncmp(text, "0x", 2) == 0) text += 2;
+    if (std::strlen(text) != 32) return false;
+    for (; *text; ++text)
+    {
+      const int digit = *text >= '0' && *text <= '9' ? *text - '0' : *text >= 'a' && *text <= 'f' ? *text - 'a' + 10 : -1;
+      if (digit < 0) return false;
+      id = (id << 4) | uint128_t(digit);
+    }
+    return id != 0;
+  }
+
+  static std::string deviceIDText(uint128_t id)
+  {
+    char text[33] = {};
+    std::snprintf(text, sizeof(text), "%016llx%016llx", (unsigned long long)(id >> 64), (unsigned long long)id);
+    return text;
+  }
+
+  void runAddDevice(int argc, char *argv[])
+  {
+    OperatorDeviceAccess request = {};
+    request.action = OperatorDeviceAccess::Action::invite;
+    if (argc != 2 || !parseOperatorRole(String(argv[1]), request.role))
+    {
+      basics_log("ex: addDevice [name|clusterUUID] [viewer|operator|admin]\n");
+      exit(EXIT_FAILURE);
+    }
+    MothershipProdigyCluster cluster = {};
+    OperatorDeviceAccess invitation = requestDeviceAccess("addDevice", argv[0], request, &cluster);
+    // A cluster controlled over SSH may have an endpoint this registry never
+    // pinned; without its key a device could not verify the cluster.
+    if (!cluster.managementEndpoint.configured())
+    {
+      basics_log("addDevice success=0 failure=this Mothership does not hold the cluster's management endpoint\n");
+      exit(EXIT_FAILURE);
+    }
+    std::string link = mothershipEnrollmentLink(cluster, invitation);
+    OPENSSL_cleanse(invitation.secret.data(), invitation.secret.size());
+    MothershipQR code = {};
+    if (code.encode(link)) basics_log("%s", code.terminalText().c_str());
+    basics_log("%s\n", link.c_str());
+    basics_log("addDevice success=1 device=%s role=%s expiresInSeconds=600\n", deviceIDText(invitation.id).c_str(), argv[1]);
+    basics_log("Scan the code with the new device, then run: mothership approveDevice %s %s <code shown on the device>\n",
+               argv[0], deviceIDText(invitation.id).c_str());
+    OPENSSL_cleanse(link.data(), link.size());
+  }
+
+  void runApproveDevice(int argc, char *argv[])
+  {
+    OperatorDeviceAccess request = {};
+    request.action = OperatorDeviceAccess::Action::approve;
+    bool valid = argc == 3 && parseDeviceID(argv[1], request.id) && std::strlen(argv[2]) == 6;
+    for (int index = 0; valid && index < 6; ++index)
+    {
+      valid = argv[2][index] >= '0' && argv[2][index] <= '9';
+      request.code = request.code * 10 + uint32_t(argv[2][index] - '0');
+    }
+    if (!valid)
+    {
+      basics_log("ex: approveDevice [name|clusterUUID] [device] [six-digit code shown on the device]\n");
+      exit(EXIT_FAILURE);
+    }
+    OperatorDeviceAccess response = requestDeviceAccess("approveDevice", argv[0], request);
+    basics_log("approveDevice success=1 device=%s role=%s name=%s\n", argv[1], operatorRoleName(response.role), response.name.c_str());
+  }
+
+  void runListDevices(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("ex: listDevices [name|clusterUUID]\n");
+      exit(EXIT_FAILURE);
+    }
+    OperatorDeviceAccess request = {};
+    request.action = OperatorDeviceAccess::Action::list;
+    OperatorDeviceAccess response = requestDeviceAccess("listDevices", argv[0], request);
+    basics_log("listDevices success=1 devices=%u pending=%u\n", unsigned(response.devices.size()), unsigned(response.pending.size()));
+    for (OperatorDevice& device : response.devices)
+      basics_log("  device=%s role=%s enrolledAtMs=%lld name=%s\n", deviceIDText(device.deviceID).c_str(), operatorRoleName(device.role),
+                 (long long)device.enrolledAtMs, device.name.c_str());
+    for (OperatorDeviceAccess::Pending& row : response.pending)
+    {
+      const bool claimed = row.state == OperatorDeviceAccess::State::claimed;
+      basics_log("  pending=%s role=%s state=%s expiresAtMs=%lld name=%s\n", deviceIDText(row.invitationID).c_str(), operatorRoleName(row.role),
+                 claimed ? "awaiting-approval" : "awaiting-device", (long long)row.expiresAtMs, row.name.c_str());
+    }
+  }
+
+  // rejectDevice closes an invitation; revokeDevice removes an enrolled device.
+  void removeDevice(const char *operation, OperatorDeviceAccess::Action action, int argc, char *argv[])
+  {
+    OperatorDeviceAccess request = {};
+    request.action = action;
+    if (argc != 2 || !parseDeviceID(argv[1], request.id))
+    {
+      basics_log("ex: %s [name|clusterUUID] [device]\n", operation);
+      exit(EXIT_FAILURE);
+    }
+    (void)requestDeviceAccess(operation, argv[0], request);
+    basics_log("%s success=1 device=%s\n", operation, argv[1]);
+  }
+
+  void runRejectDevice(int argc, char *argv[])
+  {
+    removeDevice("rejectDevice", OperatorDeviceAccess::Action::reject, argc, argv);
+  }
+
+  void runRevokeDevice(int argc, char *argv[])
+  {
+    removeDevice("revokeDevice", OperatorDeviceAccess::Action::revoke, argc, argv);
   }
 
   void runResumeClusterCreation(int argc, char *argv[])
@@ -33440,8 +33673,11 @@ public:
         {"acme-cleanup-dns-01",             &Mothership::runACMECleanupDNS01ChallengeHook  },
         {"acme-import-lineage",             &Mothership::runACMELineageImportHook          },
         {"acme-present-dns-01",             &Mothership::runACMEPresentDNS01ChallengeHook  },
+        {"addDevice",                       &Mothership::runAddDevice                      },
+        {"addManagementEndpoint",           &Mothership::runAddManagementEndpoint          },
         {"adoptTestClusterSpare",            &Mothership::runAdoptTestClusterSpare           },
         {"applicationReport",               &Mothership::runApplicationReport              },
+        {"approveDevice",                   &Mothership::runApproveDevice                  },
         {"armTestWorkerExecFault",          &Mothership::runArmTestWorkerExecFault         },
         {"authorizeBGPOriginPrefix",        &Mothership::runAuthorizeBGPOriginPrefix       },
         {"bootstrapTestClusterLegacyController", &Mothership::runBootstrapTestClusterLegacyController},
@@ -33475,6 +33711,7 @@ public:
         {"inspectUpgradeBundle",            &Mothership::runInspectUpgradeBundle           },
         {"launchLocalVM",                   &Mothership::runLaunchLocalVM                  },
         {"listBGPOriginPrefixes",           &Mothership::runListBGPOriginPrefixes          },
+        {"listDevices",                     &Mothership::runListDevices                    },
         {"listMachinePurchases",            &Mothership::runListMachinePurchases           },
         {"migrateTidesDB9To10",             &Mothership::runMigrateTidesDB9To10             },
         {"mintClientTlsIdentity",           &Mothership::runMintClientTlsIdentity          },
@@ -33505,6 +33742,7 @@ public:
         {"registerLocalVMBoundary",         &Mothership::runRegisterLocalVMBoundary        },
         {"registerPublicIPv6FleetPool",     &Mothership::runRegisterPublicIPv6FleetPool    },
         {"registerRoutableSubnet",          &Mothership::runRegisterRoutableSubnet         },
+        {"rejectDevice",                    &Mothership::runRejectDevice                   },
         {"remoteRuntimeRecoveryLocal", &Mothership::runRemoteRuntimeRecoveryLocal},
         {"removeACMEAccount",               &Mothership::runRemoveACMEAccount              },
         {"removeCluster",                   &Mothership::runRemoveCluster                  },
@@ -33525,6 +33763,7 @@ public:
         {"retireAdditionalIngressLocal",    &Mothership::runRetireAdditionalIngressLocal   },
         {"revokeBGPOriginPrefix",           &Mothership::runRevokeBGPOriginPrefix          },
         {"revokeDelegatedPublicIPv6Origin", &Mothership::runRevokeDelegatedPublicIPv6Origin},
+        {"revokeDevice",                    &Mothership::runRevokeDevice                   },
         {"rotateClusterDNSCredential",      &Mothership::runRotateClusterDNSCredential     },
         {"sealUpgradeQualification",        &Mothership::runSealUpgradeQualification        },
         {"setLocalClusterMembership",       &Mothership::runSetLocalClusterMembership      },
@@ -33576,6 +33815,13 @@ public:
 
     if (lower < sizeof(commands) / sizeof(commands[0]) && std::strcmp(commands[lower].name, operationText) == 0)
     {
+#ifndef __linux__
+      if (mothershipOperationNeedsLinuxHost(operationText))
+      {
+        basics_log("%s success=0 failure=this command acts on the machine Mothership runs on and needs Linux\n", operationText);
+        exit(EXIT_FAILURE);
+      }
+#endif
       (this->*commands[lower].handler)(argc, argv);
       return;
     }
@@ -33604,7 +33850,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -33737,6 +33983,16 @@ int main(int argc, char *argv[])
     message.append("\tonly while it retains the token (about 24 hours); a Vultr retry is a new purchase, so first confirm none exists\n");
     message.append("unfreezeProvisioning [name|clusterUUID]\n");
     message.append("\tremote clusters only; reopens machine purchases that an interrupted removeCluster left frozen. Refused once the removal is committed\n");
+    message.append("addManagementEndpoint [name|clusterUUID] [json]\n");
+    message.append("\tgives an existing cluster a public IPv6 address and TCP port for direct control and for devices. Repeat it to resume an interrupted attempt\n");
+    message.append("addDevice [name|clusterUUID] viewer|operator|admin\n");
+    message.append("\tprints a QR code that lets one phone, tablet or Mac ask to enroll. It expires in 10 minutes and enrolls nothing until approveDevice\n");
+    message.append("approveDevice [name|clusterUUID] [device] [code]\n");
+    message.append("\tenrolls the waiting device after you compare the six-digit code it shows\n");
+    message.append("listDevices [name|clusterUUID]\n");
+    message.append("rejectDevice [name|clusterUUID] [device]\n");
+    message.append("revokeDevice [name|clusterUUID] [device]\n");
+    message.append("\tremoves an enrolled device and closes its connections\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
     message.append("\tremote clusters only. Supply schema and signed delta to update an existing budget and reconcile. Reductions below zero are rejected.\n");
     message.append("\tOn enabled clusters, add operationID (canonical lowercase UUID) to identify one change. Omit it for legacy behavior.\n");

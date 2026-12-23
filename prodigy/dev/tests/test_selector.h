@@ -18,6 +18,10 @@
 #include <string_view>
 #include <unistd.h>
 
+#ifdef __APPLE__
+extern char **environ;
+#endif
+
 [[nodiscard]] static inline bool prodigyTestSelectorsKnown(const char *valueVariable,
                                                            std::initializer_list<std::string_view> values,
                                                            std::initializer_list<std::string_view> flags = {})

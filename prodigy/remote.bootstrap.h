@@ -30,7 +30,9 @@
 #include <networking/time.h>
 #include <networking/ip.h>
 #include <prodigy/container.store.root.h>
+#ifdef __linux__
 #include <prodigy/neuron/container.btrfs.grow.h>
+#endif
 #include <networking/socket.h>
 #include <networking/pool.h>
 #include <macros/bytes.h>

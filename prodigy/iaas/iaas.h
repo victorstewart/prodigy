@@ -8,7 +8,7 @@
 #include <networking/msg.h>
 #include <networking/pool.h>
 #include <networking/socket.h>
-#include <networking/eth.h>
+#include <prodigy/host.device.h>
 #include <prodigy/host.http.operation.h>
 #include <prodigy/host.delay.operation.h>
 #include <prodigy/host.async.task.h>

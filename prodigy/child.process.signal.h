@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <sys/types.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 // The one way Prodigy signals a process by pid. A pid from a failed spawn, an
 // unset field or a parsed file can be -1, 0 or 1: as root, kill(-1, sig)
@@ -48,6 +51,13 @@ static inline bool prodigyProcessFinished(pid_t pid)
 {
   if (pid <= 1) return true;
   if (::kill(pid, 0) != 0 && errno == ESRCH) return true;
+#ifdef __APPLE__
+  struct kinfo_proc process = {};
+  size_t size = sizeof(process);
+  int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, int(pid)};
+  if (::sysctl(query, 4, &process, &size, nullptr, 0) != 0) return false;
+  return size == 0 || process.kp_proc.p_stat == SZOMB;
+#else
   char path[32];
   (void)::snprintf(path, sizeof(path), "/proc/%d/stat", int(pid));
   const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
@@ -63,6 +73,7 @@ static inline bool prodigyProcessFinished(pid_t pid)
   while (paren >= 0 && text[paren] != ')') --paren;
   if (paren < 0 || paren + 2 >= length) return false;
   return text[paren + 2] == 'Z' || text[paren + 2] == 'X';
+#endif
 }
 
 static inline bool prodigySigchldIsDefaultWaitable(const struct sigaction& action)

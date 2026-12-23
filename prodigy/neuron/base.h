@@ -5,7 +5,9 @@
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/machine.hardware.types.h>
 #include <prodigy/runtime.environment.h>
+#ifdef __linux__
 #include <ebpf/program.h>
+#endif
 #include <ebpf/common/structs.h>
 
 #pragma once

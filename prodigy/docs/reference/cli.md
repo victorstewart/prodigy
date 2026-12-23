@@ -13,6 +13,12 @@ updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
 listMachinePurchases [name|clusterUUID] [--provisioning]
 unfreezeProvisioning [name|clusterUUID]
+addManagementEndpoint [name|clusterUUID] [json]
+addDevice [name|clusterUUID] viewer|operator|admin
+approveDevice [name|clusterUUID] [device] [code]
+listDevices [name|clusterUUID]
+rejectDevice [name|clusterUUID] [device]
+revokeDevice [name|clusterUUID] [device]
 ```
 
 Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arguments accept inline content, `-` for standard input, or `@path`. Use `@file` in scripts to avoid shell quoting and preserve plan readability.

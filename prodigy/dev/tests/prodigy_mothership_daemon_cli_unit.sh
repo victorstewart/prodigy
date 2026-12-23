@@ -28,6 +28,9 @@ daemon_pid() { cat "$root/daemon/daemon.pid" 2>/dev/null || true; }
 # status. Check for disappearance after the read, including a failed read.
 finished() {
   [[ "$1" =~ ^[1-9][0-9]*$ ]] && {
+    if [ "$(uname -s)" = Darwin ]; then
+      case "$(ps -o stat= -p "$1")" in ''|Z*) return 0 ;; *) return 1 ;; esac
+    fi
     grep -q '^State:[[:space:]]*[ZX]' "/proc/$1/status" 2>/dev/null || [ ! -d "/proc/$1" ]
   }
 }

@@ -234,6 +234,26 @@ Cluster records support only `mothershipConnectivity.kind=ssh`; omitted connecti
 
 A cluster created with a `managementEndpoint` is controlled through that public IPv6 address and port first. The connection runs the existing AEGIS transport (Noise with a PSK, then AEGIS-128L records) and additionally proves both static keys, so only the Mothership that created the cluster and that cluster's Brain can complete it. At `createCluster` Mothership generates its own static key, the cluster's static key and the PSK, keeps its half in the registry with the same care as bootstrap SSH private keys, and delivers the cluster's half to the master Brain over the bootstrap path; Mothership wipes its copy of the cluster's private key once the Brain accepts it. If the endpoint is unreachable, times out or fails authentication, Mothership logs one line and falls back automatically to SSH and the master's unix control socket. Bootstrap control never uses the endpoint, and dev and test clusters keep SSH or the local socket unless created with one.
 
+### Operator devices
+
+A phone, tablet or Mac can view and manage a cluster with its own key. The cluster needs a management endpoint, and every Brain must run a release that supports devices.
+
+1. `addDevice` opens an invitation for one role and prints a QR code. The code holds the cluster's addresses and public key and a one-time secret. It expires in 10 minutes.
+2. The device scans it, generates its own key pair, connects and shows a six-digit code. The code depends on the device's key, so another device cannot show the same one.
+3. `approveDevice` takes that code and enrolls the device. The QR code alone enrolls nothing. If a second device uses the same QR code before approval, the invitation closes.
+
+The Brains store each device's public key, name and role, and no secret. Open invitations live only in the master Brain's memory, so a master change ends them.
+
+| Role | Can do |
+| --- | --- |
+| `viewer` | Read cluster, application, purchase, subnet and DNS reports |
+| `operator` | Also read logs and task results, change machine budgets, cancel deployments, and read or acknowledge credential notices |
+| `admin` | Also invite, approve, list and revoke devices |
+
+The master checks the role on every request. No device can deploy, change membership, upgrade Prodigy or touch credentials; those stay with Mothership's own key. `revokeDevice` closes the device's connections and refuses its key. Requests above `viewer`, and refused requests, are logged with the device's ID and name.
+
+Once a device is enrolled, the replicated state uses a format that earlier releases cannot read. Revoke every device before returning a Brain to an earlier release.
+
 ## Cleanup and residual resources
 
 Provider cleanup should remove or account for:

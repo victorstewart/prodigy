@@ -409,7 +409,7 @@ private:
   {
     auto& block = blocks[blockSlot(index)];
     if (!block) block = std::make_shared<Block>();
-    else if (!block.unique()) block = std::make_shared<Block>(*block);
+    else if (block.use_count() != 1) block = std::make_shared<Block>(*block);
     return *block;
   }
 

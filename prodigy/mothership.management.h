@@ -25,6 +25,19 @@
 //   then each side sends one AEGIS confirmation record and afterwards only
 //   AEGIS application/close records carrying the ordinary Mothership
 //   control-socket byte stream.
+// Enrolled operator devices and devices enrolling now use hello version 2:
+//   hello   = "PMME" | version(1)=2 | kind(1) | reserved(2)=0 |
+//             timestampMs(8 BE) | Noise message 1 (48)              = 64 bytes
+//   tail    = identity(16) | device public key(32)                  = 48 bytes
+// kind 1 (device) names an enrolled device; the cluster uses the public key it
+// stored for that device and the tail's key must be zero. kind 2 (enrollment)
+// names an open invitation and carries the new device's public key; the
+// invitation's one-time secret enters the PSK. Everything after the hello is
+// identical to version 1. The first 64 bytes have the version-1 length, so a
+// relaying Brain of any release forwards both versions unchanged.
+//
+// A device has no PSK of its own: it authenticates by its static key alone,
+// so a Brain stores nothing secret about it.
 // A non-master Brain relays a connection opaquely to the master Brain's
 // listener and prefixes it with "PMMR". The master accepts that prefix only
 // from a registered Brain peer address and never relays a relayed stream.
@@ -42,6 +55,8 @@
 static constexpr uint8_t prodigyManagementHelloMagic[4] = {'P', 'M', 'M', 'E'};
 static constexpr uint8_t prodigyManagementRelayMagic[4] = {'P', 'M', 'M', 'R'};
 static constexpr uint8_t prodigyManagementProtocolVersion = 1;
+static constexpr uint8_t prodigyManagementDeviceProtocolVersion = 2;
+static constexpr uint32_t prodigyManagementDeviceTailBytes = 16 + 32;
 static constexpr uint32_t prodigyManagementHelloBytes = 16 + PRODIGY_NOISE_HANDSHAKE_BYTES;
 static constexpr uint32_t prodigyManagementReplyBytes = PRODIGY_NOISE_HANDSHAKE_BYTES;
 static constexpr uint32_t prodigyManagementConfirmationBytes =
@@ -283,17 +298,118 @@ static inline bool prodigyManagementClientFinish(ProdigyAegisSession& session, c
          session.encrypt(ProdigyAegisSession::Record::confirmation, nullptr, 0, confirmation);
 }
 
-// Cluster: validate a hello and produce the Noise reply. Rejects a malformed
-// or stale hello before any key work, and a hello made without the pinned
-// PSK or the pinned Mothership static key during the Noise read.
-static inline ProdigyManagementReject prodigyManagementServerAccept(ProdigyAegisSession& session,
-    const ProdigyManagementBinding& binding, const uint8_t *hello, uint32_t size, uint64_t nowMs,
+// Who a version-2 hello claims to be.
+enum class ProdigyManagementPrincipalKind : uint8_t {
+  mothership = 0, // version 1: the pinned Mothership key
+  device = 1,
+  enrollment = 2
+};
+
+struct ProdigyManagementPrincipal {
+  ProdigyManagementPrincipalKind kind = ProdigyManagementPrincipalKind::mothership;
+  uint128_t identity = 0;
+  std::array<uint8_t, 32> publicKey = {};
+};
+
+static inline void prodigyManagementPut128(uint8_t *out, uint128_t value)
+{
+  for (unsigned i = 0; i < 16; ++i) out[i] = uint8_t(value >> (120 - 8 * i));
+}
+
+static inline uint128_t prodigyManagementGet128(const uint8_t *in)
+{
+  uint128_t value = 0;
+  for (unsigned i = 0; i < 16; ++i) value = (value << 8) | in[i];
+  return value;
+}
+
+static inline bool prodigyManagementSHA256(const uint8_t *bytes, size_t size, std::array<uint8_t, 32>& digest)
+{
+  unsigned length = 0;
+  return EVP_Digest(bytes, size, digest.data(), &length, EVP_sha256(), nullptr) == 1 && length == digest.size();
+}
+
+// The binding PSK of a version-2 hello. It binds the kind and identity into
+// the handshake. Only an enrollment has a secret; for a device it is zero and
+// authentication rests on the static key agreement.
+static inline bool prodigyManagementDevicePSK(ProdigyManagementPrincipalKind kind, uint128_t identity,
+                                              const std::array<uint8_t, 32>& secret, std::array<uint8_t, 32>& psk)
+{
+  constexpr char label[] = "prodigy/operator-device/psk-v1";
+  std::array<uint8_t, sizeof(label) + 1 + 16 + 32> input = {};
+  std::memcpy(input.data(), label, sizeof(label));
+  input[sizeof(label)] = uint8_t(kind);
+  prodigyManagementPut128(input.data() + sizeof(label) + 1, identity);
+  std::memcpy(input.data() + sizeof(label) + 17, secret.data(), 32);
+  const bool ok = prodigyManagementSHA256(input.data(), input.size(), psk);
+  OPENSSL_cleanse(input.data(), input.size());
+  return ok;
+}
+
+// The six-digit code a new device and the approving administrator compare.
+// Only a party holding the invitation secret and the device's public key can
+// compute it, so a match proves the pending request is that device's.
+static inline bool prodigyManagementEnrollmentCode(uint128_t clusterUUID, uint128_t invitationID,
+    const std::array<uint8_t, 32>& secret, const std::array<uint8_t, 32>& devicePublicKey,
+    const std::array<uint8_t, 32>& clusterPublicKey, uint32_t& code)
+{
+  constexpr char label[] = "prodigy/operator-device/code-v1";
+  std::array<uint8_t, sizeof(label) + 32 + 96> input = {};
+  uint8_t *out = input.data();
+  std::memcpy(out, label, sizeof(label)); out += sizeof(label);
+  prodigyManagementPut128(out, clusterUUID); out += 16;
+  prodigyManagementPut128(out, invitationID); out += 16;
+  std::memcpy(out, secret.data(), 32); out += 32;
+  std::memcpy(out, devicePublicKey.data(), 32); out += 32;
+  std::memcpy(out, clusterPublicKey.data(), 32);
+  std::array<uint8_t, 32> digest = {};
+  const bool ok = prodigyManagementSHA256(input.data(), input.size(), digest);
+  OPENSSL_cleanse(input.data(), input.size());
+  code = ok ? uint32_t(prodigyManagementGet64(digest.data()) % 1'000'000) : 0;
+  return ok;
+}
+
+// Device: start a session and produce the version-2 hello and its tail. The
+// binding's PSK comes from prodigyManagementDevicePSK.
+static inline bool prodigyManagementDeviceHello(ProdigyAegisSession& session, const ProdigyManagementBinding& binding,
+    ProdigyManagementPrincipalKind kind, uint128_t identity, uint64_t nowMs,
+    std::array<uint8_t, prodigyManagementHelloBytes + prodigyManagementDeviceTailBytes>& hello)
+{
+  hello.fill(0);
+  std::array<uint8_t, prodigyManagementHelloBytes> head = {};
+  if (kind == ProdigyManagementPrincipalKind::mothership || identity == 0 ||
+      !prodigyManagementClientHello(session, binding, nowMs, head)) return false;
+  std::memcpy(hello.data(), head.data(), head.size());
+  hello[4] = prodigyManagementDeviceProtocolVersion;
+  hello[5] = uint8_t(kind);
+  uint8_t *tail = hello.data() + head.size();
+  prodigyManagementPut128(tail, identity);
+  return kind == ProdigyManagementPrincipalKind::device ||
+         prodigyManagementPublicFromPrivate(binding.localPrivateKey.data(), tail + 16);
+}
+
+// Cluster: read a version-2 hello's claimed principal. The claim proves
+// nothing until the handshake completes against the binding built for it.
+static inline bool prodigyManagementParseDevicePrincipal(const uint8_t *hello, const uint8_t *tail,
+                                                         ProdigyManagementPrincipal& principal)
+{
+  principal = {};
+  if (std::memcmp(hello, prodigyManagementHelloMagic, 4) != 0 || hello[4] != prodigyManagementDeviceProtocolVersion ||
+      hello[6] != 0 || hello[7] != 0) return false;
+  principal.kind = ProdigyManagementPrincipalKind(hello[5]);
+  principal.identity = prodigyManagementGet128(tail);
+  std::memcpy(principal.publicKey.data(), tail + 16, 32);
+  const bool hasKey = prodigyManagementNonZero(principal.publicKey.data(), 32);
+  return principal.identity != 0 &&
+         ((principal.kind == ProdigyManagementPrincipalKind::device && !hasKey) ||
+          (principal.kind == ProdigyManagementPrincipalKind::enrollment && hasKey));
+}
+
+static inline ProdigyManagementReject prodigyManagementServerAcceptNoise(ProdigyAegisSession& session,
+    const ProdigyManagementBinding& binding, const uint8_t *hello, uint64_t nowMs,
     std::array<uint8_t, prodigyManagementReplyBytes>& reply)
 {
   reply.fill(0);
-  if (hello == nullptr || size != prodigyManagementHelloBytes || std::memcmp(hello, prodigyManagementHelloMagic, 4) != 0 ||
-      hello[4] != prodigyManagementProtocolVersion || hello[5] != 0 || hello[6] != 0 || hello[7] != 0)
-    return ProdigyManagementReject::malformed;
   const uint64_t timestampMs = prodigyManagementGet64(hello + 8);
   const uint64_t delta = timestampMs > nowMs ? timestampMs - nowMs : nowMs - timestampMs;
   if (delta > uint64_t(prodigyManagementHelloFreshnessMs)) return ProdigyManagementReject::stale;
@@ -306,6 +422,20 @@ static inline ProdigyManagementReject prodigyManagementServerAccept(ProdigyAegis
   if (!session.readHandshake(hello + 16, PRODIGY_NOISE_HANDSHAKE_BYTES)) return ProdigyManagementReject::authentication;
   if (!session.writeHandshake(reply) || !session.handshakeComplete()) return ProdigyManagementReject::internal;
   return ProdigyManagementReject::none;
+}
+
+// Cluster: validate a hello and produce the Noise reply. Rejects a malformed
+// or stale hello before any key work, and a hello made without the pinned
+// PSK or the pinned Mothership static key during the Noise read.
+static inline ProdigyManagementReject prodigyManagementServerAccept(ProdigyAegisSession& session,
+    const ProdigyManagementBinding& binding, const uint8_t *hello, uint32_t size, uint64_t nowMs,
+    std::array<uint8_t, prodigyManagementReplyBytes>& reply)
+{
+  reply.fill(0);
+  if (hello == nullptr || size != prodigyManagementHelloBytes || std::memcmp(hello, prodigyManagementHelloMagic, 4) != 0 ||
+      hello[4] != prodigyManagementProtocolVersion || hello[5] != 0 || hello[6] != 0 || hello[7] != 0)
+    return ProdigyManagementReject::malformed;
+  return prodigyManagementServerAcceptNoise(session, binding, hello, nowMs, reply);
 }
 
 // Either side: verify the peer's confirmation record. The cluster calls this
@@ -336,6 +466,12 @@ public:
     if (tokensMilli < 1000) return false;
     tokensMilli -= 1000;
     return true;
+  }
+
+  // Nothing is owed: dropping this limiter changes no later decision.
+  bool idle(int64_t nowMs) const
+  {
+    return lastMs == 0 || tokensMilli + (nowMs - lastMs) * int64_t(perSecond) >= int64_t(burst) * 1000;
   }
 
 private:

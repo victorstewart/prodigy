@@ -17,6 +17,7 @@
 #include <services/vault.h>
 #include <prodigy/container.contract.h>
 #include <prodigy/persistent.codec.h>
+#include <prodigy/operator.devices.h>
 #include <prodigy/transport.credentials.h>
 #include <prodigy/biphasal.key.h>
 #include <prodigy/server.state.h>
@@ -5417,6 +5418,8 @@ static constexpr uint64_t ProdigyProvisioningFreezeCapability = uint64_t(1) << 3
 // Without an election by authority state, the peer offers its API credential
 // sets to a new master and, as master, takes the newer ones offered to it.
 static constexpr uint64_t ProdigyApiCredentialCollectionCapability = uint64_t(1) << 40;
+// The peer decodes a v49 authority snapshot, which carries operator devices.
+static constexpr uint64_t ProdigyOperatorDevicesCapability = uint64_t(1) << 41;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -12657,6 +12660,8 @@ public:
   uint64_t nextResizeDeltaID = 1;
   Vector<ProdigyResizeAdoptionRecord> resizeAdoptions;
   ProdigyProvisioningFreeze provisioningFreeze;
+  // Version-49 tail: enrolled operator devices, canonical by device ID.
+  Vector<OperatorDevice> operatorDevices;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -12674,6 +12679,7 @@ public:
         deploymentVersionReservations != other.deploymentVersionReservations ||
         machineBudgetReceipts != other.machineBudgetReceipts ||
         provisioningFreeze != other.provisioningFreeze ||
+        operatorDevices != other.operatorDevices ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
@@ -14136,7 +14142,9 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t conditionalGenesisVersion = 47;
   // Version 48 appends a removal's provisioning freeze, written only while set.
   constexpr uint64_t provisioningFreezeVersion = 48;
-  constexpr uint64_t explicitVersion = provisioningFreezeVersion;
+  // Version 49 appends the operator devices, written only while any is enrolled.
+  constexpr uint64_t operatorDevicesVersion = 49;
+  constexpr uint64_t explicitVersion = operatorDevicesVersion;
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -14250,10 +14258,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     const bool conditionalGenesis = prodigyHasConditionalGenesisReservations(state.deploymentVersionReservations);
     if (!prodigyDeploymentVersionReservationsValid(state.deploymentVersionReservations)) return;
     const bool frozen = state.provisioningFreeze.active();
-    if (frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
+    if (!operatorDevicesValid(state.operatorDevices)) return;
+    const bool hasDevices = !state.operatorDevices.empty();
+    if (hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = frozen ? provisioningFreezeVersion
+      version = hasDevices ? operatorDevicesVersion
+                : frozen ? provisioningFreezeVersion
                        : conditionalGenesis ? conditionalGenesisVersion : machineBudgetReceiptVersion;
       applyVersionLayout(version);
     }
@@ -14936,9 +14947,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     serializer.value16b(state.provisioningFreeze.removalID);
     serializer.value8b(state.provisioningFreeze.frozenAtMs);
-    // Written only while a freeze holds.
+    // A v48 record exists only to carry a freeze.
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (!state.provisioningFreeze.active())
+      if (!state.provisioningFreeze.active() &&
+          (version == provisioningFreezeVersion || state.provisioningFreeze.frozenAtMs != 0))
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
@@ -14946,6 +14958,18 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.provisioningFreeze = {};
+  if (version >= operatorDevicesVersion)
+  {
+    serializer.container(state.operatorDevices, OperatorDevice::maximumDevices, [](auto& nested, OperatorDevice& device) { nested.object(device); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if ((version == operatorDevicesVersion && state.operatorDevices.empty()) || !operatorDevicesValid(state.operatorDevices))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.operatorDevices.clear();
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.

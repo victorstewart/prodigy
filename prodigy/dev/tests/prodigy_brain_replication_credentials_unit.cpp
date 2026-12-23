@@ -54958,6 +54958,195 @@ static void testProvisioningFreezeDispatch(TestSuite& suite)
   }
 }
 
+static void testOperatorDevices(TestSuite& suite)
+{
+  using Access = OperatorDeviceAccess;
+  using Action = Access::Action;
+  using Kind = ProdigyManagementPrincipalKind;
+  ScopedRing ring;
+  StreamingTestBrain brain = {};
+  ScopedSoleBrainTopology topology(brain, 0x4601);
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.masterAuthorityEpoch = 46;
+  brain.brainConfig.clusterUUID = 0x4600;
+  brain.hasCompletedInitialMasterElection = true;
+  auto& state = brain.masterAuthorityRuntimeState;
+  state.hasCompletedInitialMasterElection = true;
+  state.generation = brain.durableMasterAuthorityRuntimeStateGeneration = 460;
+  brain.masterAuthorityRuntimeStateDurable = true;
+  brain.holdRuntimePersistence = true;
+  ProdigyManagementStaticKey cluster = {}, phone = {}, thief = {};
+  if (!suite.require(prodigyManagementGenerateStaticKey(cluster) && prodigyManagementGenerateStaticKey(phone) &&
+                     prodigyManagementGenerateStaticKey(thief), "operator_device_keys")) return;
+  auto& endpoint = state.mothershipManagementEndpoint;
+  endpoint.address[0] = 0x20;
+  endpoint.port = 8443;
+  endpoint.clusterStaticPrivateKey = cluster.privateKey;
+  endpoint.mothershipStaticPublicKey.fill(1);
+  endpoint.psk.fill(2);
+
+  std::vector<std::unique_ptr<Mothership>> streams;
+  auto open = [&]() -> Mothership * {
+    auto stream = std::make_unique<Mothership>();
+    stream->isFixedFile = true;
+    stream->fslot = int(20 + streams.size());
+    stream->pendingSend = true;
+    (void)brain.activateMothershipConnection(stream.get());
+    streams.push_back(std::move(stream));
+    return streams.back().get();
+  };
+  auto send = [&](Mothership *stream, Access request) {
+    String body, frame;
+    BitseryEngine::serialize(body, request);
+    brain.mothershipHandler(stream, buildMothershipMessage(frame, MothershipTopic::deviceAccess, body));
+  };
+  auto received = [&](Mothership *stream, Access& reply) {
+    bool valid = false;
+    reply = {};
+    forEachMessageInBuffer(stream->wBuffer, [&](Message *message) {
+      String bytes;
+      uint8_t *args = message->args;
+      Message::extractToStringView(args, bytes);
+      Access decoded = {};
+      valid = MothershipTopic(message->topic) == MothershipTopic::deviceAccess && BitseryEngine::deserializeSafe(bytes, decoded);
+      reply = decoded;
+      reply.name = String(decoded.name.data(), decoded.name.size(), Copy::yes);
+      reply.failure = String(decoded.failure.data(), decoded.failure.size(), Copy::yes);
+    });
+    stream->wBuffer.clear();
+    return valid;
+  };
+  auto act = [&](Mothership *stream, Action action, uint128_t id, Access& reply) {
+    Access request = {};
+    request.action = action;
+    request.id = id;
+    if (action == Action::claim) request.name.assign("Pat phone"_ctv);
+    send(stream, request);
+    return received(stream, reply) && reply.success;
+  };
+  auto bind = [&](Kind kind, uint128_t id, const std::array<uint8_t, 32>& key) {
+    Mothership *stream = open();
+    Access request = {};
+    request.action = Action::bind;
+    request.id = id;
+    request.principalKind = uint8_t(kind);
+    request.publicKey = key;
+    send(stream, request);
+    return stream;
+  };
+
+  // The test Brain records a close instead of submitting it.
+  auto closedFor = [&](Mothership *stream, std::string_view reason) {
+    return brain.mothershipTransportCloseRequests > 0 && stream->closeReason != nullptr && reason == stream->closeReason;
+  };
+
+  Mothership *control = open();
+  Access invite = {}, reply = {};
+  invite.action = Action::invite;
+  invite.role = OperatorRole::operatorRole;
+  send(control, invite);
+  suite.expect(received(control, reply) && !reply.success, "operator_device_invite_requires_a_running_endpoint");
+  brain.managementEndpointView.running = true;
+  send(control, invite);
+  if (!suite.require(received(control, reply) && reply.success && reply.id && prodigyManagementNonZero(reply.secret.data(), 32),
+                     "operator_device_invitation_opens")) return;
+  const uint128_t id = reply.id;
+  const auto secret = reply.secret;
+  Access approve = {};
+  approve.action = Action::approve;
+  approve.id = id;
+  send(control, approve);
+  suite.expect(received(control, reply) && !reply.success, "operator_device_unclaimed_invitation_cannot_be_approved");
+
+  Mothership *enrolling = bind(Kind::enrollment, id, phone.publicKey);
+  suite.expect(act(enrolling, Action::claim, 0, reply) && reply.state == Access::State::claimed && reply.id == id,
+               "operator_device_claims_invitation");
+  suite.expect(!act(enrolling, Action::list, 0, reply) && !act(enrolling, Action::self, 0, reply),
+               "operator_device_enrollment_stream_can_only_claim");
+  suite.expect(!brain.operatorStreamMayUse(enrolling, MothershipTopic::pullClusterReport),
+               "operator_device_enrollment_stream_reads_nothing");
+  suite.expect(act(control, Action::list, 0, reply) && reply.devices.empty() && reply.pending.size() == 1 &&
+                   reply.pending[0].name.equals("Pat phone"_ctv), "operator_device_pending_claim_is_listed");
+  uint32_t code = 0;
+  if (!suite.require(prodigyManagementEnrollmentCode(0x4600, id, secret, phone.publicKey, cluster.publicKey, code),
+                     "operator_device_code")) return;
+  approve.code = (code + 1) % 1'000'000;
+  send(control, approve);
+  suite.expect(received(control, reply) && !reply.success && state.operatorDevices.empty(), "operator_device_wrong_code_enrolls_nothing");
+  approve.code = code;
+  send(control, approve);
+  suite.expect(control->wBuffer.empty() && state.operatorDevices.size() == 1, "operator_device_approval_waits_for_durability");
+  suite.expect(act(enrolling, Action::claim, 0, reply) && reply.state == Access::State::claimed,
+               "operator_device_is_not_told_of_an_undurable_approval");
+  brain.finishRuntimePersistence(true);
+  suite.expect(received(control, reply) && reply.success && state.generation == 461, "operator_device_approval_commits_once");
+  suite.expect(act(enrolling, Action::claim, 0, reply) && reply.state == Access::State::approved &&
+                   reply.role == OperatorRole::operatorRole, "operator_device_learns_its_approval");
+
+  Mothership *device = bind(Kind::device, id, phone.publicKey);
+  suite.expect(act(device, Action::self, 0, reply) && reply.id == id && reply.role == OperatorRole::operatorRole,
+               "operator_device_reads_its_own_record");
+  suite.expect(!act(device, Action::list, 0, reply) && !act(device, Action::revoke, id, reply), "operator_device_role_cannot_manage_devices");
+  auto may = [&](MothershipTopic topic) { return brain.operatorStreamMayUse(device, topic); };
+  suite.expect(may(MothershipTopic::pullClusterReport) && may(MothershipTopic::deltaMachineBudget), "operator_role_reads_and_raises_budgets");
+  state.operatorDevices[0].role = OperatorRole::viewer;
+  suite.expect(may(MothershipTopic::pullClusterReport) && !may(MothershipTopic::deltaMachineBudget) &&
+                   !may(MothershipTopic::pullContainerLogs), "viewer_role_only_reads");
+  state.operatorDevices[0].role = OperatorRole::administrator;
+  bool confined = true;
+  for (MothershipTopic topic : {MothershipTopic::configure, MothershipTopic::spinApplication, MothershipTopic::addMachines,
+                                MothershipTopic::updateProdigy, MothershipTopic::upsertApiCredentialSet, MothershipTopic::freezeProvisioning,
+                                MothershipTopic::configureManagementEndpoint, MothershipTopic::mintClientTlsIdentity,
+                                MothershipTopic::upsertMachineSchemas, MothershipTopic(60000)})
+    confined &= !may(topic);
+  suite.expect(confined, "admin_device_cannot_deploy_or_touch_credentials");
+  suite.expect(act(device, Action::list, 0, reply) && reply.devices.size() == 1, "admin_device_lists_devices");
+  Access rebind = {};
+  rebind.action = Action::bind;
+  rebind.id = 0x99;
+  rebind.publicKey.fill(3);
+  send(device, rebind);
+  suite.expect(device->principalKind == Kind::device && device->principalID == id, "operator_device_stream_cannot_be_rebound");
+
+  Mothership *impostor = bind(Kind::device, id, thief.publicKey);
+  suite.expect(impostor->principalKind == Kind::device && closedFor(impostor, "operator-device-bind-refused"), "operator_device_bind_checks_the_key");
+
+  // A second device holding the same secret ends the invitation.
+  send(control, invite);
+  if (!suite.require(received(control, reply) && reply.success, "operator_device_second_invitation_opens")) return;
+  const uint128_t leaked = reply.id;
+  (void)bind(Kind::enrollment, leaked, phone.publicKey);
+  (void)bind(Kind::enrollment, leaked, thief.publicKey);
+  suite.expect(brain.findOperatorInvitation(leaked) == nullptr, "operator_device_reused_secret_closes_the_invitation");
+
+  send(control, invite);
+  (void)received(control, reply);
+  if (auto *expiring = brain.findOperatorInvitation(reply.id)) expiring->expiresAtMs = 1;
+  brain.syncOperatorDevicePrincipals();
+  suite.expect(brain.findOperatorInvitation(reply.id) == nullptr, "operator_device_invitation_expires");
+  send(control, invite);
+  (void)received(control, reply);
+  brain.masterAuthorityEpoch += 1;
+  brain.syncOperatorDevicePrincipals();
+  suite.expect(brain.operatorInvitations.empty(), "operator_device_invitations_end_with_the_master_term");
+
+  Mothership *second = bind(Kind::device, id, phone.publicKey);
+  Access revoke = {};
+  revoke.action = Action::revoke;
+  revoke.id = id;
+  send(control, revoke);
+  suite.expect(state.operatorDevices.empty() && closedFor(second, "operator-device-revoked") && !may(MothershipTopic::pullClusterReport),
+               "operator_device_revocation_stops_live_streams");
+  brain.finishRuntimePersistence(true);
+  suite.expect(received(control, reply) && reply.success, "operator_device_revocation_commits");
+  for (auto& stream : streams)
+  {
+    brain.activeMotherships.erase(stream.get());
+    brain.closingMotherships.erase(stream.get());
+  }
+}
+
 static void testProvisioningFreezeReceipts(TestSuite& suite)
 {
   ScopedRing ring;
@@ -60497,6 +60686,7 @@ int main(void)
     TestSuite suite = {};
     testMachinePurchaseStatus(suite);
     testProvisioningFreezeDispatch(suite);
+    testOperatorDevices(suite);
     testProvisioningFreezeReceipts(suite);
     testProvisioningFreezeNeedsEveryBrainReader(suite);
     std::printf("MACHINE_PURCHASE_STATUS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -61957,6 +62147,7 @@ int main(void)
   testManagedMachineDemandUsesFundedJournal(suite);
   testPurchaseFenceFollowsItsReservation(suite);
   testProvisioningFreezeDispatch(suite);
+  testOperatorDevices(suite);
   testProvisioningFreezeReceipts(suite);
   testProvisioningFreezeNeedsEveryBrainReader(suite);
   testMachinePurchaseStatus(suite);

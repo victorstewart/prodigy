@@ -620,6 +620,8 @@ inline bool exchange(const std::string& a, const std::string& b)
 {
 #if defined(__linux__) && defined(RENAME_EXCHANGE)
   return ::renameat2(AT_FDCWD, a.c_str(), AT_FDCWD, b.c_str(), RENAME_EXCHANGE) == 0;
+#elif defined(__APPLE__)
+  return ::renamex_np(a.c_str(), b.c_str(), RENAME_SWAP) == 0;
 #else
   (void)a; (void)b;
   errno = ENOTSUP;

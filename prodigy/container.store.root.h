@@ -7,6 +7,10 @@
 #include <cstring>
 #include <string>
 
+// Printed by `prodigy --container-storage prepare` once /containers is
+// on Btrfs with simple quotas. The installer requires this exact receipt.
+constexpr char prodigyContainerStorageProtocol[] = "PRODIGY_CONTAINER_STORAGE_SIMPLE_QUOTA_V1";
+
 // The one definition of where container state lives on a machine: the
 // containers root (/containers), the app store (/containers/store), the
 // system store (/containers/system-store) and the parent of the Neuron's

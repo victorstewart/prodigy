@@ -166,7 +166,11 @@ enum class MothershipTopic : uint16_t {
   // Carries an application's issued public certificates from a dev cluster
   // being replaced to its replacement. One shared payload for request and
   // reply. Appended so an older Brain rejects the request.
-  transferPublicTlsCertificates
+  transferPublicTlsCertificates,
+  // Operator device enrollment, listing and revocation, and the first frame
+  // that confines a device's stream to its role. One shared payload for
+  // request and reply. Appended so an older Brain rejects the request.
+  deviceAccess
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -263,6 +267,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:
       return "transferPublicTlsCertificates";
+    case MothershipTopic::deviceAccess:
+      return "deviceAccess";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:

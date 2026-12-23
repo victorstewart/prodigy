@@ -1360,11 +1360,11 @@ int main(void)
       {
         struct sigaction action = {};
         action.sa_handler = SIG_DFL;
-        ::sigemptyset(&action.sa_mask);
+        sigemptyset(&action.sa_mask);
         (void)::sigaction(SIGPIPE, &action, nullptr);
         sigset_t signals = {};
-        ::sigemptyset(&signals);
-        ::sigaddset(&signals, SIGPIPE);
+        sigemptyset(&signals);
+        sigaddset(&signals, SIGPIPE);
         (void)::sigprocmask(SIG_UNBLOCK, &signals, nullptr);
         MothershipSocket socket = {};
         socket.unitTestAdoptLocalTransportFD(pair[0]);

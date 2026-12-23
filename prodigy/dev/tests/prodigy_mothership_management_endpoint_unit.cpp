@@ -296,6 +296,138 @@ static ProdigyManagementEndpointRuntime::Config runtimeConfig(const Pins& pins, 
   return config;
 }
 
+struct TestDevice {
+  ProdigyManagementStaticKey key;
+  ProdigyManagementPrincipalKind kind = ProdigyManagementPrincipalKind::device;
+  uint128_t identity = 0;
+  std::array<uint8_t, 32> secret = {};
+
+  // Handshakes, sends "ping", and returns everything read up to its echo.
+  std::string talk(uint16_t port, const Pins& pins) const
+  {
+    ProdigyManagementBinding binding;
+    binding.clusterUUID = pins.clusterUUID;
+    binding.localPrivateKey = key.privateKey;
+    binding.peerPublicKey = pins.cluster.publicKey;
+    if (!prodigyManagementDevicePSK(kind, identity, secret, binding.psk)) return {};
+    const int fd = connectLoopback(port);
+    if (fd < 0) return {};
+    const int64_t deadline = prodigyManagementSteadyMs() + 3000;
+    ProdigyAegisSession session;
+    std::array<uint8_t, prodigyManagementHelloBytes + prodigyManagementDeviceTailBytes> hello = {};
+    std::array<uint8_t, prodigyManagementReplyBytes> reply = {};
+    std::array<uint8_t, prodigyManagementConfirmationBytes> server = {};
+    String confirmation = {}, record = {}, plaintext = {};
+    std::string received;
+    const uint8_t ping[] = {'p', 'i', 'n', 'g'};
+    if (prodigyManagementDeviceHello(session, binding, kind, identity, prodigyManagementWallMs(), hello) &&
+        prodigyManagementWriteAll(fd, hello.data(), hello.size(), deadline) &&
+        prodigyManagementReadExact(fd, reply.data(), reply.size(), deadline) &&
+        prodigyManagementClientFinish(session, reply.data(), reply.size(), confirmation) &&
+        prodigyManagementWriteAll(fd, confirmation.data(), confirmation.size(), deadline) &&
+        prodigyManagementReadExact(fd, server.data(), server.size(), deadline) &&
+        prodigyManagementVerifyConfirmation(session, server.data(), server.size()) &&
+        session.encrypt(ProdigyAegisSession::Record::application, ping, sizeof(ping), record) &&
+        prodigyManagementWriteAll(fd, record.data(), record.size(), deadline))
+    {
+      ProdigyManagementRecordReader reader;
+      uint8_t buffer[4096];
+      while (received.find("ping") == std::string::npos && prodigyManagementWait(fd, POLLIN, deadline))
+      {
+        const ssize_t got = ::recv(fd, buffer, sizeof(buffer), 0);
+        if (got <= 0) break;
+        reader.inbound.append(buffer, uint64_t(got));
+        while (reader.next(session, plaintext) == ProdigyManagementRecordReader::Result::application)
+          received.append(reinterpret_cast<const char *>(plaintext.data()), plaintext.size());
+      }
+    }
+    ::close(fd);
+    return received;
+  }
+};
+
+static void runDeviceFixtures(const Pins& pins)
+{
+  EchoControlSocket control;
+  expect(control.start("devices", 'D'), "device control socket");
+  ProdigyManagementEndpointRuntime runtime;
+  auto config = runtimeConfig(pins, control.path);
+  config.sourceHandshakeBurst = 100;
+  config.handshakeBurst = 100;
+  config.bindFrame = [](const ProdigyManagementPrincipal& principal, String& frame) {
+    frame.assign(principal.kind == ProdigyManagementPrincipalKind::device ? "BIND-DEVICE" : "BIND-ENROLL");
+    return prodigyManagementNonZero(principal.publicKey.data(), 32);
+  };
+  String failure = {};
+  expect(runtime.start(config, &failure), "device runtime starts");
+  runtime.setMaster(true);
+
+  TestDevice device, enrolling, stranger;
+  expect(prodigyManagementGenerateStaticKey(device.key) && prodigyManagementGenerateStaticKey(enrolling.key) &&
+             prodigyManagementGenerateStaticKey(stranger.key) && prodigyManagementGeneratePSK(enrolling.secret), "device keys generate");
+  device.identity = stranger.identity = 0x71;
+  enrolling.kind = ProdigyManagementPrincipalKind::enrollment;
+  enrolling.identity = 0x72;
+  expect(device.talk(runtime.boundPort(), pins).empty(), "unknown device refused");
+  using Known = ProdigyManagementEndpointRuntime::KnownPrincipal;
+  runtime.setPrincipals({Known {device.kind, device.identity, device.key.publicKey, {}},
+                         Known {enrolling.kind, enrolling.identity, {}, enrolling.secret}});
+  const std::string bound = device.talk(runtime.boundPort(), pins);
+  expect(bound.starts_with("DBIND-DEVICE") && bound.ends_with("ping"), "device stream is bound before its first byte");
+  expect(enrolling.talk(runtime.boundPort(), pins).starts_with("DBIND-ENROLL"), "invitation holder reaches a bound enrollment stream");
+  expect(stranger.talk(runtime.boundPort(), pins).empty(), "another key cannot claim a device's identity");
+  TestDevice guessed = enrolling;
+  guessed.secret[0] ^= 1;
+  expect(guessed.talk(runtime.boundPort(), pins).empty(), "wrong invitation secret refused");
+  TestDevice promoted = enrolling;
+  promoted.kind = ProdigyManagementPrincipalKind::device;
+  expect(promoted.talk(runtime.boundPort(), pins).empty(), "an invitation is not a device");
+  TestDevice posing = device;
+  posing.kind = ProdigyManagementPrincipalKind::enrollment;
+  expect(posing.talk(runtime.boundPort(), pins).empty(), "a device is not an invitation");
+  expect(clientRoundTrip(runtime.boundPort(), pins.client()) == 'D', "Mothership still gets an unbound stream");
+
+  // A relaying Brain forwards a longer hello unchanged.
+  ProdigyManagementEndpointRuntime follower;
+  auto followerConfig = runtimeConfig(pins, control.path);
+  expect(follower.start(followerConfig, &failure), "device relay starts");
+  sockaddr_in target = {};
+  target.sin_family = AF_INET;
+  target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  target.sin_port = htons(runtime.boundPort());
+  sockaddr_storage storage = {};
+  std::memcpy(&storage, &target, sizeof(target));
+  follower.setRelayTarget(storage, sizeof(target));
+  in6_addr loopback = {};
+  loopback.s6_addr[10] = loopback.s6_addr[11] = 0xff;
+  loopback.s6_addr[12] = 127;
+  loopback.s6_addr[15] = 1;
+  runtime.setRelayPeers({loopback});
+  expect(device.talk(follower.boundPort(), pins).starts_with("DBIND-DEVICE"), "device reaches the master through a relay");
+  follower.stop();
+
+  runtime.setPrincipals({});
+  expect(device.talk(runtime.boundPort(), pins).empty(), "revoked device refused");
+  runtime.stop();
+
+  // One source spends its own allowance, not the shared one.
+  runtime.setRelayPeers({});
+  config.sourceHandshakeBurst = 2;
+  config.sourceHandshakesPerSecond = 1;
+  expect(runtime.start(config, &failure), "source-limited runtime starts");
+  std::vector<int> connections;
+  for (int index = 0; index < 5; ++index) connections.push_back(connectLoopback(runtime.boundPort()));
+  expect(waitCounter(runtime.counters.rejectedRate, 2), "one source is limited below the shared burst");
+  for (int fd : connections) if (fd >= 0) ::close(fd);
+  runtime.stop();
+  control.stop();
+
+  uint32_t first = 0, second = 0;
+  expect(prodigyManagementEnrollmentCode(1, 2, enrolling.secret, enrolling.key.publicKey, pins.cluster.publicKey, first) &&
+             prodigyManagementEnrollmentCode(1, 2, enrolling.secret, stranger.key.publicKey, pins.cluster.publicKey, second) &&
+             first < 1'000'000 && first != second, "enrollment code depends on the device key");
+}
+
 int main(void)
 {
   Pins pins;
@@ -563,6 +695,8 @@ int main(void)
            "stop() returns with a full control socket backlog");
     if (client >= 0) ::close(client);
   }
+
+  runDeviceFixtures(pins);
 
   master.stop();
   follower.stop();

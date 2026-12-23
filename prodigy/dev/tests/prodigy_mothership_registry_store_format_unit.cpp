@@ -4,6 +4,7 @@
 // separated stores, including one already at the cap, are repaired exactly.
 #include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
+#include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
 #include <prodigy/mothership/mothership.acme.accounts.h>
 #include <services/debug.h>
@@ -739,7 +740,8 @@ void testSecondOpenerFailsClosed(TestSuite& suite, const std::string& root)
     String failure;
     (void)registry.getCluster("absent"_ctv, cluster, &failure);
   }
-  char self[] = "/proc/self/exe";
+  std::string executable = MothershipDaemon::selfExecutable();
+  char *self = executable.data();
   char mode[] = "hold-registry";
   char *argv[] = {self, mode, const_cast<char *>(path.c_str()), const_cast<char *>(ready.c_str()), nullptr};
   pid_t holder = -1;

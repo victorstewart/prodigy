@@ -105,6 +105,7 @@ public:
   bool transitionAfterBundleAckSend = false;
   bool placementPolicyCapabilityAcknowledged = false;
   bool provisioningFreezeCapabilityAcknowledged = false;
+  bool operatorDevicesCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -216,6 +217,7 @@ public:
     transitionAfterBundleAckSend = false;
     placementPolicyCapabilityAcknowledged = false;
     provisioningFreezeCapabilityAcknowledged = false;
+    operatorDevicesCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;

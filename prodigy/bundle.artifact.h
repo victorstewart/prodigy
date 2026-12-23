@@ -27,10 +27,23 @@
 #ifdef __linux__
 #include <linux/fs.h>
 #endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 static inline bool prodigyResolveCurrentExecutablePath(String& executablePath)
 {
   char path[PATH_MAX] = {};
+#ifdef __APPLE__
+  char named[PATH_MAX] = {};
+  uint32_t capacity = sizeof(named);
+  if (_NSGetExecutablePath(named, &capacity) != 0 || ::realpath(named, path) == nullptr)
+  {
+    return false;
+  }
+  executablePath.assign(path);
+  return true;
+#else
   ssize_t result = readlink("/proc/self/exe", path, sizeof(path) - 1);
   if (result <= 0 || uint64_t(result) >= sizeof(path) - 1)
   {
@@ -40,6 +53,7 @@ static inline bool prodigyResolveCurrentExecutablePath(String& executablePath)
   path[result] = '\0';
   executablePath.assign(path);
   return true;
+#endif
 }
 
 static inline bool prodigyExecutableInstallRootPathIsValid(const String& executablePath, String& installRoot, String *failure = nullptr)

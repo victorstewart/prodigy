@@ -1,8 +1,12 @@
 #pragma once
 
+#ifdef __linux__
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
 #include <bpf/libbpf.h>
+#else
+#include <linux/bpf.h>
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -63,6 +67,7 @@ inline const char *fieldKindName(ProdigyBPFField::Kind kind)
   return "?";
 }
 
+#ifdef __linux__
 // Declared defaults: decl tags "prodigy.default=N" on struct members.
 using Defaults = std::map<std::pair<uint32_t, int32_t>, uint64_t>;
 
@@ -197,8 +202,10 @@ inline bool describe(const struct btf *btf, const Defaults& defaults, uint32_t t
   return flatten(btf, defaults, typeID, "", 0, record, failure);
 }
 
+#endif
 } // namespace ProdigyBPFLayoutDetail
 
+#ifdef __linux__
 inline bool prodigyDescribeBPFObjectMaps(struct bpf_object *object, std::vector<ProdigyBPFMapLayout>& layouts, std::string& failure)
 {
   layouts.clear();
@@ -242,6 +249,15 @@ inline bool prodigyReadBPFObjectMapLayouts(const char *path, std::vector<Prodigy
   bpf_object__close(object);
   return ok;
 }
+#else
+// Fails closed: an upgrade that changes these objects is refused, not guessed.
+inline bool prodigyReadBPFObjectMapLayouts(const char *, std::vector<ProdigyBPFMapLayout>& layouts, std::string& failure)
+{
+  layouts.clear();
+  failure = "changed eBPF map layouts can only be compared by Mothership on Linux";
+  return false;
+}
+#endif
 
 // One step of a record conversion. A copy moves srcSize bytes to a dstSize
 // field (dstSize >= srcSize), sign-extending when signedWiden.
@@ -468,6 +484,7 @@ inline bool prodigyClassifyRuntimeBPFObjectChange(const std::vector<ProdigyBPFMa
   return true;
 }
 
+#ifdef __linux__
 // The layout of a live map, from the kernel's copy of its BTF. After an exec
 // the predecessor's object file is gone; its maps still describe themselves.
 inline bool prodigyReadKernelBPFMapLayout(int mapFD, ProdigyBPFMapLayout& layout, std::string& failure)
@@ -502,3 +519,4 @@ inline bool prodigyReadKernelBPFMapLayout(int mapFD, ProdigyBPFMapLayout& layout
   if (!described) failure = "live map " + layout.name + ": " + reason;
   return described;
 }
+#endif

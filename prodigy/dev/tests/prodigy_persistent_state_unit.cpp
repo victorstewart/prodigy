@@ -3397,6 +3397,44 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                  "provisioning_freeze_legacy_decode_clears_reused_freeze");
   }
 
+  // v49 appends operator devices after the freeze, which may then be absent.
+  {
+    OperatorDevice device = {};
+    device.deviceID = 0x61;
+    device.publicKey.fill(0x62);
+    device.role = OperatorRole::viewer;
+    device.name.assign("phone"_ctv);
+    device.enrolledAtMs = 1'700'000'000'000;
+    for (bool frozen : {false, true})
+    {
+      auto enrolled = v36State;
+      if (frozen) enrolled.provisioningFreeze = {uint128_t(0x51), 1'700'000'000'000};
+      const auto before = encode(enrolled);
+      enrolled.operatorDevices.push_back(device);
+      const auto bytes = encode(enrolled);
+      ProdigyMasterAuthorityRuntimeState restored = {};
+      suite.expect(masterAuthorityRecordVersion(bytes) == 49 && decodes(bytes, &enrolled) &&
+                       BitseryEngine::deserializeSafe(bytes, restored) && restored.operatorDevices == enrolled.operatorDevices &&
+                       restored.provisioningFreeze == enrolled.provisioningFreeze,
+                   "operator_devices_v49_round_trips");
+      suite.expect(!decodes(withVersion(bytes, 48)), "operator_devices_require_their_version");
+      suite.expect(BitseryEngine::deserializeSafe(before, restored) && restored.operatorDevices.empty(),
+                   "operator_devices_earlier_decode_clears_reused_list");
+      enrolled.operatorDevices.clear();
+      suite.expect(encode(enrolled).equals(before), "operator_devices_removed_writes_the_prior_bytes");
+    }
+    Vector<OperatorDevice> list = {};
+    list.push_back(device);
+    list.push_back(device);
+    suite.expect(!operatorDevicesValid(list), "operator_devices_reject_duplicates");
+    list[1].deviceID = 0x63;
+    suite.expect(!operatorDevicesValid(list), "operator_devices_reject_a_shared_key");
+    list[1].publicKey.fill(0x64);
+    suite.expect(operatorDevicesValid(list), "operator_devices_accept_sorted_unique_devices");
+    list[1].name.assign("a\nb"_ctv);
+    suite.expect(!operatorDevicesValid(list), "operator_devices_reject_a_control_byte_in_a_name");
+  }
+
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, cleared) && cleared.statefulMemberRetirements.size() == 1 &&

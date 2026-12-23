@@ -200,8 +200,8 @@ private:
       }
 
       wakeTicket = Ring::invalidRawPollTicket;
-      uint64_t value = 0;
-      while (::read(owner.wakeFD, &value, sizeof(value)) < 0 && errno == EINTR)
+      eventfd_t value = 0;
+      while (::eventfd_read(owner.wakeFD, &value) < 0 && errno == EINTR)
       {}
       if (result < 0 && result != -ECANCELED)
       {
@@ -267,12 +267,12 @@ private:
   void wake(void)
   {
     const uint64_t value = 1;
-    ssize_t written = 0;
+    int written = 0;
     do
     {
-      written = ::write(wakeFD, &value, sizeof(value));
+      written = ::eventfd_write(wakeFD, value);
     } while (written < 0 && errno == EINTR);
-    if (written != sizeof(value))
+    if (written != 0)
     {
       std::abort();
     }

@@ -68,6 +68,22 @@ net.ipv4.tcp_fastopen = 3
 
 Kernel enablement permits TFO; runtime paths must still use TFO-capable sockets where required.
 
+## Build Mothership for macOS
+
+Mothership runs natively on macOS and controls remote clusters from there. It
+needs Xcode, CMake 3.21+, Ninja, Cargo and a Basics checkout with `platform/darwin`:
+
+```bash
+cmake -S prodigy/mothership/macos -B .run/mothership-macos -GNinja -DPRODIGY_BASICS_SOURCE_DIR=/path/to/basics
+ninja -C .run/mothership-macos mothership tests
+ctest --test-dir .run/mothership-macos
+```
+
+Commands that act on the machine Mothership runs on, such as local and test
+clusters and local VMs, need Linux and say so. A Mac also refuses a Prodigy
+update that changes any eBPF program, because it cannot read
+eBPF objects yet. Run that update from Linux.
+
 ## Enter the macOS development guest
 
 Source builds and privileged evaluation packaging run in the required Apple Containers Linux guest, not on macOS. Use your own instance file rather than a maintainer-specific path:

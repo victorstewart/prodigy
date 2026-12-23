@@ -46,7 +46,7 @@ public:
       // A last reference can die outside Ring. Only wake the original
       // eventfd, never call its owner or a subsequently reused descriptor.
       uint64_t one = 1;
-      while (::write(wake, &one, sizeof(one)) < 0 && errno == EINTR) {}
+      while (::eventfd_write(wake, one) < 0 && errno == EINTR) {}
       ::close(wake);
     }
   };
@@ -186,7 +186,7 @@ private:
   void signalRing()
   {
     uint64_t one = 1;
-    while (::write(wakeFD, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    while (::eventfd_write(wakeFD, one) < 0 && errno == EINTR) {}
   }
 
   void workerMain()
@@ -238,13 +238,8 @@ private:
 
   void drainWakeFD()
   {
-    uint64_t ignored = 0;
-    for (;;)
-    {
-      ssize_t result = ::read(wakeFD, &ignored, sizeof(ignored));
-      if (result == sizeof(ignored) || (result < 0 && errno == EINTR)) continue;
-      break;
-    }
+    eventfd_t ignored = 0;
+    while (::eventfd_read(wakeFD, &ignored) == 0 || errno == EINTR) {}
   }
 
 public:

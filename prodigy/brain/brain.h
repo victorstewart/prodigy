@@ -1390,6 +1390,10 @@ public:
   bool apiCredentialExpiryNoticesSubscribed = false;
   bool apiCredentialFailingNoticesAccepted = false;
   bytell_hash_set<uint64_t> queuedApiCredentialExpiryNoticeIDs;
+  // Set once by the management listener's bind frame. Any other kind than
+  // mothership confines this stream to what its device or invitation allows.
+  ProdigyManagementPrincipalKind principalKind = ProdigyManagementPrincipalKind::mothership;
+  uint128_t principalID = 0;
 
   Mothership()
   {
@@ -2693,6 +2697,22 @@ public:
   // A provisioning freeze or unfreeze is confirmed the same way: a promoted
   // master must never buy for a cluster its removal already froze.
   Vector<PendingAuthorityReply<FreezeProvisioning>> pendingProvisioningFreezeReplies;
+  Vector<PendingAuthorityReply<OperatorDeviceAccess>> pendingOperatorDeviceReplies;
+  // Open device invitations of this master term. Never persisted: a new
+  // master starts with none, and the administrator invites again.
+  struct OperatorInvitation {
+    uint128_t invitationID = 0;
+    std::array<uint8_t, 32> secret = {};
+    std::array<uint8_t, 32> publicKey = {};
+    OperatorRole role = OperatorRole::none;
+    OperatorDeviceAccess::State state = OperatorDeviceAccess::State::open;
+    String name;
+    uint32_t code = 0;
+    int64_t expiresAtMs = 0;
+    uint64_t approvedGeneration = 0;
+  };
+  Vector<OperatorInvitation> operatorInvitations;
+  uint64_t operatorInvitationsEpoch = 0;
   struct PendingLateLaunchHealthGraceProgress {
     uint64_t deploymentID;
     uint64_t generation;
@@ -18494,12 +18514,18 @@ public:
     return peer && peer->registrationFresh && peer->provisioningFreezeCapabilityAcknowledged;
   }
 
+  bool operatorDevicesReaderCurrent(BrainView *peer) const
+  {
+    return peer && peer->registrationFresh && peer->operatorDevicesCapabilityAcknowledged;
+  }
+
   bool peerCanReceiveMasterAuthorityState(BrainView *peer) const
   {
     return ownsAuthorityReplication() && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
            (!hasConditionalTransfer(masterAuthorityRuntimeState) || conditionalHandoffPeerCurrent(peer)) &&
            (masterAuthorityRuntimeState.machineBudgetReceipts.empty() || machineBudgetReaderCurrent(peer)) &&
            (!provisioningFrozen() || provisioningFreezeReaderCurrent(peer)) &&
+           (masterAuthorityRuntimeState.operatorDevices.empty() || operatorDevicesReaderCurrent(peer)) &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
            (!prodigyHasConditionalGenesisReservations(masterAuthorityRuntimeState.deploymentVersionReservations) ||
             (containerRetirementPeerCapabilityCurrent(peer) && peer->conditionalSlotsAcknowledged)) &&
@@ -20285,6 +20311,11 @@ public:
             pending.response.success = false;
             pending.response.failure.assign("provisioning change indeterminate, awaiting Brain receipts"_ctv);
           }
+          if constexpr (std::is_same_v<Response, OperatorDeviceAccess>)
+          {
+            pending.response.success = false;
+            pending.response.failure.assign("device change indeterminate, awaiting Brain receipts"_ctv);
+          }
         }
         sendAuthorityReply(pending, topic, reason);
       }
@@ -20300,6 +20331,8 @@ public:
                           MothershipTopic::resolveMachinePurchase, "machine-purchase-resolved", true);
     flushAuthorityReplies(pendingProvisioningFreezeReplies,
                           MothershipTopic::freezeProvisioning, "provisioning-freeze-committed", true);
+    flushAuthorityReplies(pendingOperatorDeviceReplies,
+                          MothershipTopic::deviceAccess, "operator-device-committed", true);
   }
 
   // Every live version of an application shares its service numbers, so a
@@ -35887,6 +35920,7 @@ public:
       config.binding.peerPublicKey = desired.mothershipStaticPublicKey;
       config.binding.psk = desired.psk;
       config.controlSocketPath.assign(mothershipUnixSocketPath);
+      config.bindFrame = operatorDeviceBindFrame;
       String failure = {};
       const bool started = startManagementEndpointRuntime(config, &failure);
       config.binding.clear();
@@ -35908,6 +35942,7 @@ public:
       view.running = true;
       view.relayPort = 0;
     }
+    syncOperatorDevicePrincipals();
     const bool master = weAreMaster;
     // A master (re)publishes the hosted routes and the local delivery when it
     // takes over or the endpoint changes. A non-master never programs
@@ -35947,6 +35982,291 @@ public:
     view.relayPort = relayPort;
     view.relayPeers = relayPeers;
     updateManagementEndpointRuntime(master, relayTarget, relayPort, relayPeers);
+  }
+
+  // Runs on a listener thread: touches no Brain state.
+  static bool operatorDeviceBindFrame(const ProdigyManagementPrincipal& principal, String& frame)
+  {
+    OperatorDeviceAccess bind = {};
+    bind.action = OperatorDeviceAccess::Action::bind;
+    bind.id = principal.identity;
+    bind.principalKind = uint8_t(principal.kind);
+    bind.publicKey = principal.publicKey;
+    String bytes = {};
+    BitseryEngine::serialize(bytes, bind);
+    Message::construct(frame, MothershipTopic::deviceAccess, bytes);
+    return true;
+  }
+
+  OperatorDevice *findOperatorDevice(uint128_t deviceID)
+  {
+    for (OperatorDevice& device : masterAuthorityRuntimeState.operatorDevices)
+      if (device.deviceID == deviceID) return &device;
+    return nullptr;
+  }
+
+  OperatorInvitation *findOperatorInvitation(uint128_t invitationID)
+  {
+    for (OperatorInvitation& invitation : operatorInvitations)
+      if (invitation.invitationID == invitationID) return &invitation;
+    return nullptr;
+  }
+
+  void closeOperatorInvitation(uint128_t invitationID)
+  {
+    for (uint32_t index = 0; index < operatorInvitations.size(); ++index)
+    {
+      if (operatorInvitations[index].invitationID != invitationID) continue;
+      OPENSSL_cleanse(operatorInvitations[index].secret.data(), 32);
+      operatorInvitations.erase(operatorInvitations.begin() + index);
+      return;
+    }
+  }
+
+  // Drops expired invitations and those of an earlier master term, then tells
+  // the listener which devices and invitations may authenticate.
+  void syncOperatorDevicePrincipals(void)
+  {
+    const int64_t now = managementEndpointNowMs();
+    for (uint32_t index = 0; index < operatorInvitations.size();)
+    {
+      if (weAreMaster && operatorInvitationsEpoch == masterAuthorityEpoch && now < operatorInvitations[index].expiresAtMs)
+      {
+        ++index;
+        continue;
+      }
+      closeOperatorInvitation(operatorInvitations[index].invitationID);
+    }
+    if (!managementEndpointRuntime) return;
+    std::vector<ProdigyManagementEndpointRuntime::KnownPrincipal> known;
+    known.reserve(masterAuthorityRuntimeState.operatorDevices.size() + operatorInvitations.size());
+    for (const OperatorDevice& device : masterAuthorityRuntimeState.operatorDevices)
+      known.push_back({ProdigyManagementPrincipalKind::device, device.deviceID, device.publicKey, {}});
+    for (const OperatorInvitation& invitation : operatorInvitations)
+      known.push_back({ProdigyManagementPrincipalKind::enrollment, invitation.invitationID, {}, invitation.secret});
+    managementEndpointRuntime->setPrincipals(std::move(known));
+  }
+
+  // Whether a confined stream may use a topic now. The device is looked up for
+  // every message, so revoking it stops the stream's next request.
+  bool operatorStreamMayUse(Mothership *stream, MothershipTopic topic)
+  {
+    if (stream->principalKind == ProdigyManagementPrincipalKind::mothership) return true;
+    if (stream->principalKind == ProdigyManagementPrincipalKind::enrollment) return topic == MothershipTopic::deviceAccess;
+    const OperatorDevice *device = findOperatorDevice(stream->principalID);
+    const OperatorRole required = operatorRoleForTopic(topic);
+    const bool allowed = device != nullptr && required != OperatorRole::none && device->role >= required;
+    if (allowed && required <= OperatorRole::viewer) return true;
+    String id = {};
+    id.assignItoh(stream->principalID);
+    basics_log("operator device request allowed=%d topic=%s device=%s role=%s name=%s\n", int(allowed), prodigyMothershipTopicName(topic),
+               id.c_str(), operatorRoleName(device ? device->role : OperatorRole::none), device ? String(device->name).c_str() : "");
+    return allowed;
+  }
+
+  bool bindOperatorStream(Mothership *stream, const OperatorDeviceAccess& request)
+  {
+    const auto kind = ProdigyManagementPrincipalKind(request.principalKind);
+    if (stream->principalKind != ProdigyManagementPrincipalKind::mothership) return false;
+    // Confine first: a refused bind must never leave the stream unconfined.
+    stream->principalKind = kind == ProdigyManagementPrincipalKind::device ? kind : ProdigyManagementPrincipalKind::enrollment;
+    stream->principalID = request.id;
+    if (kind == ProdigyManagementPrincipalKind::device)
+    {
+      const OperatorDevice *device = findOperatorDevice(request.id);
+      return device != nullptr && device->publicKey == request.publicKey;
+    }
+    if (kind != ProdigyManagementPrincipalKind::enrollment) return false;
+    OperatorInvitation *invitation = findOperatorInvitation(request.id);
+    if (invitation == nullptr || managementEndpointNowMs() >= invitation->expiresAtMs) return false;
+    if (!operatorDeviceKeyPresent(invitation->publicKey))
+    {
+      std::array<uint8_t, 32> clusterPublicKey = {};
+      if (!prodigyManagementPublicFromPrivate(masterAuthorityRuntimeState.mothershipManagementEndpoint.clusterStaticPrivateKey.data(),
+                                              clusterPublicKey.data()) ||
+          !prodigyManagementEnrollmentCode(brainConfig.clusterUUID, invitation->invitationID, invitation->secret,
+                                           request.publicKey, clusterPublicKey, invitation->code)) return false;
+      invitation->publicKey = request.publicKey;
+      return true;
+    }
+    if (invitation->publicKey == request.publicKey) return true;
+    // Two devices hold this one-time secret, so someone else saw it.
+    if (invitation->state != OperatorDeviceAccess::State::approved)
+    {
+      basics_log("operator device invitation closed reason=second-device\n");
+      closeOperatorInvitation(request.id);
+      syncOperatorDevicePrincipals();
+    }
+    return false;
+  }
+
+  bool operatorDevicePeersCapable(String& failure)
+  {
+    ClusterTopology topology = {};
+    if (!loadAuthoritativeClusterTopology(topology))
+    {
+      failure.assign("cluster topology is unavailable"_ctv);
+      return false;
+    }
+    for (const ClusterMachine& member : topology.machines)
+    {
+      if (!member.isBrain || clusterMachineMatchesThisBrain(member) ||
+          operatorDevicesReaderCurrent(brainPeerForTopologyMember(member))) continue;
+      String label = {};
+      member.renderIdentityLabel(label);
+      failure.snprintf<"Brain {} is unreachable or cannot store operator devices, update Prodigy on every Brain first"_ctv>(label);
+      return false;
+    }
+    return true;
+  }
+
+  // Applies one valid request. commit is set when the durable device list
+  // changed and must commit before the reply.
+  bool applyOperatorDeviceAccess(Mothership *stream, OperatorDeviceAccess& access, bool& commit, String& failure)
+  {
+    using Action = OperatorDeviceAccess::Action;
+    using State = OperatorDeviceAccess::State;
+    commit = false;
+    auto refuse = [&](auto text) -> bool { failure.assign(text); return false; };
+    auto& devices = masterAuthorityRuntimeState.operatorDevices;
+    const bool enrolling = stream->principalKind == ProdigyManagementPrincipalKind::enrollment;
+    if (enrolling != (access.action == Action::claim)) return refuse("not permitted on this connection"_ctv);
+    if (access.action == Action::self)
+    {
+      access.role = OperatorRole::administrator;
+      if (stream->principalKind != ProdigyManagementPrincipalKind::device) return true;
+      const OperatorDevice *device = findOperatorDevice(stream->principalID);
+      if (device == nullptr) return refuse("device is not enrolled"_ctv);
+      access.id = device->deviceID;
+      access.role = device->role;
+      access.name = device->name;
+      return true;
+    }
+    syncOperatorDevicePrincipals();
+    if (enrolling)
+    {
+      OperatorInvitation *invitation = findOperatorInvitation(stream->principalID);
+      if (invitation == nullptr) return refuse("invitation expired or was rejected"_ctv);
+      if (invitation->state == State::open)
+      {
+        invitation->state = State::claimed;
+        invitation->name.assign(access.name);
+      }
+      access.id = invitation->invitationID;
+      access.role = invitation->role;
+      access.name = invitation->name;
+      access.expiresAtMs = invitation->expiresAtMs;
+      const uint64_t held = boundedAuthorityEffects() ? committedAuthorityGeneration : durableMasterAuthorityRuntimeStateGeneration;
+      access.state = invitation->state == State::approved && held < invitation->approvedGeneration ? State::claimed : invitation->state;
+      return true;
+    }
+    if (stream->principalKind == ProdigyManagementPrincipalKind::device)
+    {
+      const OperatorDevice *caller = findOperatorDevice(stream->principalID);
+      if (caller == nullptr || caller->role != OperatorRole::administrator) return refuse("requires the admin role"_ctv);
+    }
+    switch (access.action)
+    {
+      case Action::list:
+        access.devices = devices;
+        for (const OperatorInvitation& invitation : operatorInvitations)
+          if (invitation.state != State::approved)
+            access.pending.push_back({invitation.invitationID, invitation.role, invitation.state, invitation.expiresAtMs,
+                                      invitation.name, invitation.state == State::claimed ? invitation.code : 0});
+        return true;
+      case Action::invite:
+      {
+        if (!masterAuthorityRuntimeState.mothershipManagementEndpoint.configured() || !managementEndpointView.running)
+          return refuse("cluster has no running management endpoint"_ctv);
+        if (devices.size() >= OperatorDevice::maximumDevices) return refuse("too many enrolled devices"_ctv);
+        if (operatorInvitations.size() >= OperatorDeviceAccess::maximumInvitations) return refuse("too many open invitations"_ctv);
+        if (!operatorDevicePeersCapable(failure)) return false;
+        OperatorInvitation invitation = {};
+        std::array<uint8_t, 16> id = {};
+        if (RAND_bytes(id.data(), int(id.size())) != 1 || !prodigyManagementGeneratePSK(invitation.secret) ||
+            (invitation.invitationID = prodigyManagementGet128(id.data())) == 0) return refuse("random source failed"_ctv);
+        invitation.role = access.role;
+        invitation.expiresAtMs = managementEndpointNowMs() + 10 * 60 * 1000;
+        access.id = invitation.invitationID;
+        access.secret = invitation.secret;
+        access.state = State::open;
+        access.expiresAtMs = invitation.expiresAtMs;
+        operatorInvitationsEpoch = masterAuthorityEpoch;
+        operatorInvitations.push_back(std::move(invitation));
+        syncOperatorDevicePrincipals();
+        return true;
+      }
+      case Action::approve:
+      {
+        OperatorInvitation *invitation = findOperatorInvitation(access.id);
+        if (invitation == nullptr) return refuse("invitation expired or was rejected"_ctv);
+        if (invitation->state == State::open) return refuse("no device has claimed this invitation"_ctv);
+        if (invitation->code != access.code) return refuse("code does not match the device"_ctv);
+        access.role = invitation->role;
+        access.name = invitation->name;
+        access.state = State::approved;
+        if (findOperatorDevice(access.id) != nullptr)
+        {
+          const uint64_t held = boundedAuthorityEffects() ? committedAuthorityGeneration : durableMasterAuthorityRuntimeStateGeneration;
+          return held >= invitation->approvedGeneration ? true : refuse("approval is still being stored, retry"_ctv);
+        }
+        if (invitation->state == State::approved) return refuse("device was revoked"_ctv);
+        if (devices.size() >= OperatorDevice::maximumDevices) return refuse("too many enrolled devices"_ctv);
+        for (const OperatorDevice& device : devices)
+          if (device.publicKey == invitation->publicKey) return refuse("device key is already enrolled"_ctv);
+        if (!operatorDevicePeersCapable(failure)) return false;
+        if (masterAuthorityGenerationExhaustedInTerm()) return refuse("master authority generation exhausted"_ctv);
+        OperatorDevice device = {};
+        device.deviceID = invitation->invitationID;
+        device.publicKey = invitation->publicKey;
+        device.role = invitation->role;
+        device.name.assign(invitation->name);
+        device.enrolledAtMs = managementEndpointNowMs();
+        uint32_t position = 0;
+        while (position < devices.size() && devices[position].deviceID < device.deviceID) ++position;
+        devices.insert(devices.begin() + position, std::move(device));
+        invitation->state = State::approved;
+        invitation->approvedGeneration = masterAuthorityRuntimeState.generation + 1;
+        commit = true;
+        break;
+      }
+      case Action::reject:
+      {
+        const OperatorInvitation *invitation = findOperatorInvitation(access.id);
+        if (invitation != nullptr && invitation->state == State::approved) return refuse("already approved, revoke the device instead"_ctv);
+        closeOperatorInvitation(access.id);
+        syncOperatorDevicePrincipals();
+        return true;
+      }
+      case Action::revoke:
+      {
+        const OperatorDevice *device = findOperatorDevice(access.id);
+        if (device == nullptr) return refuse("no such device"_ctv);
+        if (masterAuthorityGenerationExhaustedInTerm()) return refuse("master authority generation exhausted"_ctv);
+        access.role = device->role;
+        access.name = device->name;
+        devices.erase(devices.begin() + (device - &devices[0]));
+        closeOperatorInvitation(access.id);
+        Vector<Mothership *> streams = {};
+        for (Mothership *active : activeMotherships)
+          if (active->principalID == access.id) streams.push_back(active);
+        for (Mothership *active : streams)
+        {
+          active->apiCredentialExpiryNoticesSubscribed = false;
+          // A device revoking itself still gets its reply.
+          if (active != stream) queueCloseIfActive(active, "operator-device-revoked");
+        }
+        commit = true;
+        break;
+      }
+      default: return refuse("unsupported device action"_ctv);
+    }
+    syncOperatorDevicePrincipals();
+    String id = {};
+    id.assignItoh(access.id);
+    basics_log("operator device %s device=%s role=%s name=%s\n", access.action == Action::approve ? "enrolled" : "revoked",
+               id.c_str(), operatorRoleName(access.role), access.name.c_str());
+    return true;
   }
 
   bool managementEndpointDeliveryFor(Machine *machine, SwitchboardManagementEndpointDelivery& delivery) const override
@@ -51232,7 +51552,8 @@ public:
         ProdigyMemberSeedBootstrapCapability | ProdigyDormantBridgeSlotNormalizationCapability |
         ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability | ProdigyLateLaunchHealthGraceCapability |
         ProdigyMachineBudgetReceiptCapability | ProdigyAuthorityElectionAbstentionCapability;
-    static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability;
+    static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability |
+        ProdigyOperatorDevicesCapability;
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     // During enrollment both peers can already decode the active schema.
     // Advertise reader support even when one peer finishes a round first.
@@ -52053,6 +52374,7 @@ public:
             bv->clearAuthorityElectionObservation();
           bv->placementPolicyCapabilityAcknowledged = false;
           bv->provisioningFreezeCapabilityAcknowledged = false;
+          bv->operatorDevicesCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityAcknowledged = false;
           bv->statefulServingAuthorityCapabilityAcknowledged = false;
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -52876,6 +53198,7 @@ public:
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(1)) != 0)
             bv->placementPolicyCapabilityAcknowledged = true;
           bv->provisioningFreezeCapabilityAcknowledged = (capabilities & ProdigyProvisioningFreezeCapability) != 0;
+          bv->operatorDevicesCapabilityAcknowledged = (capabilities & ProdigyOperatorDevicesCapability) != 0;
           bv->apiCredentialCollectionAcknowledged = (capabilities & ProdigyApiCredentialCollectionCapability) != 0;
           finishApiCredentialCollection();
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(2)) != 0 &&
@@ -58235,6 +58558,12 @@ public:
       return;
     }
 
+    if (!operatorStreamMayUse(mothership, MothershipTopic(message->topic)))
+    {
+      queueCloseIfActive(mothership, "operator-device-not-permitted");
+      return;
+    }
+
     if (MothershipTopic(message->topic) != MothershipTopic::listMachinePurchases &&
         MothershipTopic(message->topic) != MothershipTopic::freezeProvisioning)
       replayLocalMachineHardwareProfileIfReady();
@@ -60763,6 +61092,57 @@ public:
             flushCommittedAuthorityReplies();
             if (lifetime.expired() || !durable || masterAuthorityEpoch != epoch || !isActiveMaster()) return;
             resumeProvisioningOnceUnfreezeCommits();
+          });
+          flushCommittedAuthorityReplies();
+          break;
+        }
+      case MothershipTopic::deviceAccess:
+        {
+          // request{4}
+          String serializedRequest;
+          Message::extractToStringView(args, serializedRequest);
+          PendingAuthorityReply<OperatorDeviceAccess> pending = {};
+          auto& response = pending.response;
+          if (args != message->terminal() || !BitseryEngine::deserializeSafe(serializedRequest, response) ||
+              !operatorDeviceAccessRequestValid(response))
+          {
+            queueCloseIfActive(mothership, "invalid-device-access");
+            return;
+          }
+          if (response.action == OperatorDeviceAccess::Action::bind)
+          {
+            // The listener's own frame; the peer expects no reply to it.
+            if (!bindOperatorStream(mothership, response)) queueCloseIfActive(mothership, "operator-device-bind-refused");
+            return;
+          }
+          // Text fields borrow the receive buffer, and the reply may outlive it.
+          response.name = String(response.name.data(), response.name.size(), Copy::yes);
+          bool commit = false;
+          String failure = {};
+          response.success = applyOperatorDeviceAccess(mothership, response, commit, failure);
+          if (!response.success) response.failure.assign(failure.substr(0, std::min<uint64_t>(failure.size(), OperatorDeviceAccess::failureLimit), Copy::yes));
+          if (!commit)
+          {
+            String bytes = {};
+            BitseryEngine::serialize(bytes, response);
+            Message::construct(mothership->wBuffer, MothershipTopic::deviceAccess, bytes);
+            break;
+          }
+          pending.stream = mothership;
+          pending.streamIncarnation = mothership->connectionIncarnation;
+          pending.authorityEpoch = masterAuthorityEpoch;
+          pending.requiredGeneration = masterAuthorityRuntimeState.generation + 1;
+          if (boundedAuthorityEffects())
+          {
+            commitMasterAuthorityStateChangeAsync({});
+            awaitAllAuthorityReplies(std::move(pending), MothershipTopic::deviceAccess, "operator-device-committed");
+            break;
+          }
+          pending.deadlineMs = Time::msSinceBoot() + 30000;
+          pendingOperatorDeviceReplies.push_back(std::move(pending));
+          const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+          commitMasterAuthorityStateChangeAsync([this, lifetime](bool) {
+            if (!lifetime.expired()) flushCommittedAuthorityReplies();
           });
           flushCommittedAuthorityReplies();
           break;
