@@ -1,0 +1,25 @@
+[workspace]
+members = ["app", "ios", "mac"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+oxide-host-ios = { git = "https://github.com/victorstewart/oxide", rev = "42a7f42f" }
+oxide-platform-api = { git = "https://github.com/victorstewart/oxide", rev = "42a7f42f" }
+oxide-platform-macos = { git = "https://github.com/victorstewart/oxide", rev = "42a7f42f" }
+oxide-renderer-api = { git = "https://github.com/victorstewart/oxide", rev = "42a7f42f" }
+oxide-renderer-metal = { git = "https://github.com/victorstewart/oxide", rev = "42a7f42f" }
+oxide-text = { git = "https://github.com/victorstewart/oxide", rev = "42a7f42f" }
+oxide-ui-core = { git = "https://github.com/victorstewart/oxide", rev = "42a7f42f" }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+strip = "debuginfo"

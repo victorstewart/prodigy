@@ -1,0 +1,13 @@
+[package]
+name = "prodigy-operator-ios"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+oxide-host-ios.workspace = true
+prodigy-operator-app = { path = "../app" }
