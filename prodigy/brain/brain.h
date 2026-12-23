@@ -72,6 +72,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/brain/machine.h>
 #include <prodigy/brain/mothership.management.runtime.h>
 #include <prodigy/operator.monitoring.h>
+#include <prodigy/operator.panels.h>
 #include <switchboard/common/local_container_subnet.h>
 #include <switchboard/overlay.route.h>
 
@@ -2739,6 +2740,20 @@ public:
   };
   bytell_hash_map<uint16_t, ApplicationMetricsView> applicationMetricsViews;
   uint64_t nextApplicationMetricsRequestID = 1;
+  // Panel reads a container has not answered yet.
+  struct PendingPanelRead {
+    uint64_t requestID = 0;
+    uint128_t containerUUID = 0;
+    Mothership *stream = nullptr;
+    uint64_t streamIncarnation = 0;
+    int64_t deadlineMs = 0;
+    uint32_t sequence = 0;
+    uint64_t offset = 0;
+  };
+  static constexpr uint32_t maximumPanelReadsPerStream = 16;
+  static constexpr uint32_t maximumPanelReads = 256;
+  Vector<PendingPanelRead> pendingPanelReads;
+  uint64_t nextPanelRequestID = 1;
   struct PendingLateLaunchHealthGraceProgress {
     uint64_t deploymentID;
     uint64_t generation;
@@ -18558,6 +18573,17 @@ public:
     return true;
   }
 
+  bool panelReadersCurrent(String& failure) const
+  {
+    for (const BrainView *peer : brains)
+    {
+      if (peer == nullptr || !peer->registrationFresh || peer->panelsCapabilityAcknowledged) continue;
+      failure.assign("a connected Brain cannot read panels, update Prodigy on every Brain first"_ctv);
+      return false;
+    }
+    return true;
+  }
+
   bool peerCanReceiveMasterAuthorityState(BrainView *peer) const
   {
     return ownsAuthorityReplication() && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
@@ -20001,7 +20027,8 @@ public:
   {
     return prodigyValidateDeploymentPlanAdmission(plan, failure) && prodigyValidateDeploymentPlanRequiredFields(plan, failure) &&
            validateDeploymentApplicationIdentity(plan, failure) &&
-           (!plan.hasGrowthMaximum() || growthMaximumReadersCurrent(failure));
+           (!plan.hasGrowthMaximum() || growthMaximumReadersCurrent(failure)) &&
+           (plan.panels.empty() || panelReadersCurrent(failure));
   }
 
   static bool validateTaskDeploymentPlan(const DeploymentPlan& plan, String& failure)
@@ -28868,6 +28895,7 @@ public:
     reconcileMothershipManagementEndpoint();
     observeOperatorIssues();
     forgetUnwantedOperatorMonitoring(Time::msSinceBoot());
+    expirePanelReads(Time::msSinceBoot());
     pruneOrphanLateLaunchHealthGraces();
     refreshServedDeploymentHistory();
     flushLateLaunchHealthGraceProgress();
@@ -36405,6 +36433,125 @@ public:
       view.metrics = std::move(metrics);
       return;
     }
+  }
+
+  void sendPanelReply(Mothership *stream, OperatorPanelExchange& reply)
+  {
+    String bytes = {};
+    BitseryEngine::serialize(bytes, reply);
+    Message::construct(stream->wBuffer, MothershipTopic::panel, bytes);
+  }
+
+  void finishPanelRead(const PendingPanelRead& read, OperatorPanelExchange& reply)
+  {
+    Mothership *stream = read.stream;
+    if (!activeMotherships.contains(stream) || stream->connectionIncarnation != read.streamIncarnation || !streamIsActive(stream) ||
+        Ring::socketIsClosing(stream)) return;
+    reply.action = OperatorPanelExchange::Action::read;
+    reply.sequence = read.sequence;
+    reply.offset = read.offset;
+    sendPanelReply(stream, reply);
+    Ring::queueSend(stream);
+  }
+
+  // Reads one part of a panel from a container of the deployment that declares
+  // it. The reply follows when the container answers.
+  bool startPanelRead(Mothership *stream, const OperatorPanelExchange& request, int64_t nowMs, String& failure)
+  {
+    const auto it = deploymentsByApp.find(request.applicationID);
+    const ApplicationDeployment *deployment = it == deploymentsByApp.end() ? nullptr : it->second;
+    if (deployment == nullptr || deployment->plan.panels.empty())
+    {
+      failure.assign("this application has no panels"_ctv);
+      return false;
+    }
+    const auto waiting = std::count_if(pendingPanelReads.begin(), pendingPanelReads.end(), [&](const PendingPanelRead& read) {
+      return read.stream == stream && read.streamIncarnation == stream->connectionIncarnation;
+    });
+    if (waiting >= maximumPanelReadsPerStream || pendingPanelReads.size() >= maximumPanelReads)
+    {
+      failure.assign("too many panel reads at once"_ctv);
+      return false;
+    }
+    ContainerView *container = applicationMetricsContainer(request.applicationID, 0);
+    ProdigyPanelRequest read = {};
+    read.offset = request.offset;
+    read.target = request.target;
+    String payload = {};
+    if (container == nullptr || !ProdigyWire::serializePanelRequest(payload, read))
+    {
+      failure.assign("no healthy container of this application can answer"_ctv);
+      return false;
+    }
+    pendingPanelReads.push_back({nextPanelRequestID, container->uuid, stream, stream->connectionIncarnation, nowMs + operatorSampleTimeoutMs,
+                                 request.sequence, request.offset});
+    NeuronView& neuron = container->machine->neuron;
+    Message::construct(neuron.wBuffer, NeuronTopic::panel, container->uuid, nextPanelRequestID++, payload);
+    Ring::queueSend(&neuron);
+    return true;
+  }
+
+  void notePanelAnswer(NeuronView *neuron, uint128_t containerUUID, uint64_t requestID, const String& payload)
+  {
+    const auto container = containers.find(containerUUID);
+    if (container == containers.end() || container->second == nullptr || neuron == nullptr || container->second->machine == nullptr ||
+        neuron != &container->second->machine->neuron) return;
+    for (uint32_t index = 0; index < pendingPanelReads.size(); ++index)
+    {
+      if (pendingPanelReads[index].requestID != requestID || pendingPanelReads[index].containerUUID != containerUUID) continue;
+      const PendingPanelRead read = pendingPanelReads[index];
+      pendingPanelReads.erase(pendingPanelReads.begin() + index);
+      OperatorPanelExchange reply = {};
+      ProdigyPanelAnswer answer = {};
+      reply.success = weAreMaster && ProdigyWire::deserializePanelAnswer(payload.data(), payload.size(), answer) && answer.valid(read.offset);
+      if (reply.success)
+      {
+        reply.status = answer.status;
+        reply.totalBytes = answer.totalBytes;
+        reply.bytes = std::move(answer.bytes);
+      }
+      else reply.failure.assign("the application did not answer"_ctv);
+      finishPanelRead(read, reply);
+      return;
+    }
+  }
+
+  void expirePanelReads(int64_t nowMs)
+  {
+    for (uint32_t index = 0; index < pendingPanelReads.size();)
+    {
+      if (weAreMaster && nowMs < pendingPanelReads[index].deadlineMs) { ++index; continue; }
+      const PendingPanelRead read = pendingPanelReads[index];
+      pendingPanelReads.erase(pendingPanelReads.begin() + index);
+      OperatorPanelExchange reply = {};
+      reply.failure.assign("the application did not answer in time"_ctv);
+      finishPanelRead(read, reply);
+    }
+  }
+
+  void answerPanel(Mothership *stream, const OperatorPanelExchange& request)
+  {
+    OperatorPanelExchange reply = {};
+    reply.action = request.action;
+    reply.sequence = request.sequence;
+    reply.offset = request.offset;
+    if (!isActiveMaster()) reply.failure.assign("not the active master"_ctv);
+    else if (request.action == OperatorPanelExchange::Action::read)
+    {
+      if (startPanelRead(stream, request, Time::msSinceBoot(), reply.failure)) return;
+    }
+    else
+    {
+      reply.success = true;
+      for (const auto& [applicationID, deployment] : deploymentsByApp)
+      {
+        if (deployment == nullptr) continue;
+        for (const DeploymentPanel& panel : deployment->plan.panels)
+          if (reply.panels.size() < OperatorPanelExchange::maximumPanels)
+            reply.panels.push_back({applicationID, deployment->plan.config.deploymentID(), panel.title, panel.path});
+      }
+    }
+    sendPanelReply(stream, reply);
   }
 
   void answerMachineBudgets(OperatorMonitoring& monitoring) const
@@ -51887,7 +52034,7 @@ public:
         ProdigyMemberRelocationCapability | ProdigySequentialRelocationCapability | ProdigyLateLaunchHealthGraceCapability |
         ProdigyMachineBudgetReceiptCapability | ProdigyAuthorityElectionAbstentionCapability;
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability |
-        ProdigyOperatorDevicesCapability |
+        ProdigyOperatorDevicesCapability | ProdigyPanelsCapability |
         ProdigyGrowthMaximumCapability;
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     // During enrollment both peers can already decode the active schema.
@@ -52711,6 +52858,7 @@ public:
           bv->provisioningFreezeCapabilityAcknowledged = false;
           bv->operatorDevicesCapabilityAcknowledged = false;
           bv->growthMaximumCapabilityAcknowledged = false;
+          bv->panelsCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityAcknowledged = false;
           bv->statefulServingAuthorityCapabilityAcknowledged = false;
           bv->dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -53536,6 +53684,7 @@ public:
           bv->provisioningFreezeCapabilityAcknowledged = (capabilities & ProdigyProvisioningFreezeCapability) != 0;
           bv->operatorDevicesCapabilityAcknowledged = (capabilities & ProdigyOperatorDevicesCapability) != 0;
           bv->growthMaximumCapabilityAcknowledged = (capabilities & ProdigyGrowthMaximumCapability) != 0;
+          bv->panelsCapabilityAcknowledged = (capabilities & ProdigyPanelsCapability) != 0;
           bv->apiCredentialCollectionAcknowledged = (capabilities & ProdigyApiCredentialCollectionCapability) != 0;
           finishApiCredentialCollection();
           if (bv != nullptr && bv->registrationFresh && (capabilities & uint64_t(2)) != 0 &&
@@ -61421,6 +61570,20 @@ public:
           Message::construct(mothership->wBuffer, MothershipTopic::monitorCluster, bytes);
           break;
         }
+      case MothershipTopic::panel:
+        {
+          // request{4}
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          OperatorPanelExchange request = {};
+          if (args != message->terminal() || !BitseryEngine::deserializeSafe(serialized, request) || !operatorPanelRequestValid(request))
+          {
+            queueCloseIfActive(mothership, "invalid-panel");
+            return;
+          }
+          answerPanel(mothership, request);
+          break;
+        }
       case MothershipTopic::deviceAccess:
         {
           // request{4}
@@ -65722,6 +65885,18 @@ public:
           Message::extractArg<ArgumentNature::fixed>(args, requestID);
           Message::extractToStringView(args, metrics);
           noteApplicationMetrics(neuron, containerUUID, requestID, metrics);
+          break;
+        }
+      case NeuronTopic::panel:
+        {
+          // containerUUID(16) requestID(8) answer{4}
+          uint128_t containerUUID = 0;
+          uint64_t requestID = 0;
+          String answer = {};
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, requestID);
+          Message::extractToStringView(args, answer);
+          notePanelAnswer(neuron, containerUUID, requestID, answer);
           break;
         }
       case NeuronTopic::containerCredentialFailing:

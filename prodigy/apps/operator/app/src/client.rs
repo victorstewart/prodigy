@@ -32,6 +32,15 @@ unsafe extern "C" {
         operation: *const c_char,
     ) -> *mut c_char;
     fn prodigy_operator_close(session: *mut RawSession);
+    fn prodigy_operator_read_panel(
+        session: *mut RawSession,
+        application: u16,
+        target: *const c_char,
+        bytes: *mut *mut u8,
+        length: *mut usize,
+        failure: *mut *mut c_char,
+        lost: *mut c_int,
+    ) -> c_int;
     fn prodigy_operator_free(text: *mut c_char);
 }
 
@@ -143,6 +152,23 @@ impl Session {
             return Err(Failure { why: outcome.failure, lost: outcome.lost });
         }
         serde_json::from_str(&answer).map_err(|_| unusable())
+    }
+}
+
+impl Session {
+    /// One whole file, or answer, of an application's panel.
+    pub fn read_panel(&mut self, application: u16, target: &str) -> Result<crate::panels::File, Failure> {
+        let target = CString::new(target).map_err(|_| Failure { why: "Invalid request".into(), lost: false })?;
+        let (mut bytes, mut length, mut failure, mut lost) = (std::ptr::null_mut(), 0, std::ptr::null_mut(), 0);
+        let status = unsafe {
+            prodigy_operator_read_panel(self.0.as_ptr(), application, target.as_ptr(), &mut bytes, &mut length, &mut failure, &mut lost)
+        };
+        if status <= 0 {
+            return Err(Failure { why: take(failure), lost: lost != 0 });
+        }
+        let copy = if bytes.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(bytes, length) }.to_vec() };
+        unsafe { prodigy_operator_free(bytes.cast()) };
+        Ok(crate::panels::File { status: status as u16, bytes: copy })
     }
 }
 

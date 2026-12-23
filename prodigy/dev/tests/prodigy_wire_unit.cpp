@@ -826,6 +826,36 @@ static void testGrowthMaximumWire(TestSuite& suite)
   suite.expect(!BitseryEngine::deserializeSafe(bytes, restored), "shard_group_maximum_lost_in_transit_fails_closed");
 }
 
+// Panels follow the plan only when it has some, and only under their tag.
+static void testPlanPanelsWire(TestSuite& suite)
+{
+  DeploymentPlan plan = {};
+  plan.config.applicationID = 7;
+  plan.networkAccess = ContainerNetworkAccess::declaredOnly;
+  String without = {}, with = {};
+  BitseryEngine::serialize(without, plan);
+  auto& panel = plan.panels.emplace_back();
+  panel.title.assign("Globe"_ctv);
+  panel.path.assign("/globe/"_ctv);
+  BitseryEngine::serialize(with, plan);
+  uint32_t changed = 0, at = 0;
+  for (uint32_t index = 0; index < without.size(); ++index)
+    if (without[index] != with[index]) { ++changed; at = index; }
+  suite.expect(changed == 1 && uint8_t(without[at]) == 1 && uint8_t(with[at]) == 0x81 && with.size() > without.size(),
+               "plan_panels_follow_the_established_bytes");
+  DeploymentPlan restored = {};
+  suite.expect(BitseryEngine::deserializeSafe(with, restored) && restored.panels.size() == 1 && restored.panels[0].title.equals("Globe"_ctv) &&
+                   restored.panels[0].path.equals("/globe/"_ctv) && restored.networkAccess == ContainerNetworkAccess::declaredOnly,
+               "plan_panels_round_trip");
+  suite.expect(BitseryEngine::deserializeSafe(without, restored) && restored.panels.empty(), "plan_without_panels_clears_them");
+  String untagged = with;
+  untagged[at] = 1;
+  suite.expect(!BitseryEngine::deserializeSafe(untagged, restored), "plan_panels_are_refused_by_an_older_reader");
+  String empty = without;
+  empty[at] = uint8_t(0x81);
+  suite.expect(!BitseryEngine::deserializeSafe(empty, restored), "plan_panels_lost_in_transit_fail_closed");
+}
+
 // Independent pre-queue layout for the two constructive relocation phases.
 struct LegacyMemberMove {
   ProdigyStatefulServingAuthority value;
@@ -3137,6 +3167,7 @@ int main(int argc, char **argv)
   testRetiredGlobalSingleWriterPlan(suite);
   testRetiredScalerBoundsKeepTheLayout(suite);
   testGrowthMaximumWire(suite);
+  testPlanPanelsWire(suite);
   testSequentialRelocationWire(suite);
   testVerticalMaximumWire(suite);
 

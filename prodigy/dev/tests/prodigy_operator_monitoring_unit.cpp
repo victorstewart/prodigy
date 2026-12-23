@@ -11,6 +11,7 @@
 #include <networking/ring.h>
 #include <prodigy/ingress.validation.h>
 #include <prodigy/machine.load.h>
+#include <prodigy/panel.files.h>
 
 #include <cstdio>
 
@@ -197,6 +198,81 @@ static void testMetrics()
   answer.append(bytes);
   expect(accepted(String {}, false) && accepted(answer, false) && !accepted(request, false) && accepted(request, true) && !accepted(String {}, true) &&
              !accepted(answer, true), "metrics_frames_are_validated_by_direction");
+
+  // Panels: a request and its answer, each valid in one direction only.
+  ProdigyPanelRequest target = {};
+  target.offset = 512;
+  target.target.assign("/globe/globe.wasm?v=2"_ctv);
+  ProdigyPanelAnswer part = {};
+  part.status = 200;
+  part.totalBytes = 514;
+  part.bytes.assign("ab"_ctv);
+  String panelRequest = {}, panelAnswer = {}, body = {};
+  ProdigyPanelRequest gotRequest = {};
+  ProdigyPanelAnswer gotAnswer = {};
+  bool panels = ProdigyWire::serializePanelRequest(panelRequest, target) && ProdigyWire::serializePanelAnswer(panelAnswer, part) &&
+                ProdigyWire::deserializePanelRequest(panelRequest.data(), panelRequest.size(), gotRequest) &&
+                ProdigyWire::deserializePanelAnswer(panelAnswer.data(), panelAnswer.size(), gotAnswer);
+  expect(panels && gotRequest.offset == 512 && gotRequest.target.equals(target.target) && gotAnswer.status == 200 && gotAnswer.totalBytes == 514 &&
+             gotAnswer.bytes.equals("ab"_ctv) && gotAnswer.valid(512) && !gotAnswer.valid(513), "panel_reads_round_trip");
+  bool refusedPanels = true;
+  for (const char *bad : {"", "globe", "/a b", "/a\n"})
+  {
+    target.target.assign(bad);
+    refusedPanels &= !ProdigyWire::serializePanelRequest(body, target);
+  }
+  part.totalBytes = 1;
+  refusedPanels &= !ProdigyWire::serializePanelAnswer(body, part);
+  part.totalBytes = 514;
+  part.status = 0;
+  refusedPanels &= !ProdigyWire::serializePanelAnswer(body, part);
+  expect(refusedPanels, "panel_reads_reject_malformed_values");
+  const auto panelFrame = [&](const String& encoded, bool toHub) {
+    String payload = {}, frame = {};
+    ProdigyWire::Writer(payload).u64(9);
+    payload.append(encoded);
+    ProdigyWire::constructPackedFrame(frame, ContainerTopic::panel, payload);
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return toHub ? validateContainerPayloadForHub(message->topic, message->args, message->terminal())
+                 : validateContainerPayloadForNeuron(message->topic, message->args, message->terminal());
+  };
+  expect(panelFrame(panelRequest, true) && panelFrame(panelAnswer, false) && !panelFrame(String {}, true) && !panelFrame(String {}, false),
+         "panel_frames_are_validated_by_direction");
+  OperatorPanelExchange exchange = {};
+  expect(operatorPanelRequestValid(exchange), "panel_list_request_is_valid");
+  exchange.applicationID = 3;
+  expect(!operatorPanelRequestValid(exchange), "only_a_panel_read_names_an_application");
+  exchange.action = OperatorPanelExchange::Action::read;
+  expect(!operatorPanelRequestValid(exchange), "a_panel_read_needs_a_target");
+  exchange.target.assign("/globe/"_ctv);
+  exchange.sequence = 5;
+  String exchanged = {}, exchangeFrame = {};
+  BitseryEngine::serialize(exchanged, exchange);
+  Message::construct(exchangeFrame, MothershipTopic::panel, exchanged);
+  auto *exchangeMessage = reinterpret_cast<Message *>(exchangeFrame.data());
+  expect(operatorPanelRequestValid(exchange) && validateMothershipPayload(exchangeMessage->topic, exchangeMessage->args, exchangeMessage->terminal()) &&
+             operatorRoleForTopic(MothershipTopic::panel) == OperatorRole::viewer, "panel_request_passes_ingress");
+  exchange.bytes.assign("x"_ctv);
+  expect(!operatorPanelRequestValid(exchange), "a_panel_request_carries_no_answer");
+
+  char directory[] = "/tmp/prodigy-panel-XXXXXX";
+  const std::string root = ::mkdtemp(directory);
+  (void)::mkdir((root + "/globe").c_str(), 0700);
+  if (FILE *file = std::fopen((root + "/globe/index.html").c_str(), "w")) { std::fputs("hello", file); std::fclose(file); }
+  (void)::symlink("/etc/passwd", (root + "/globe/link").c_str());
+  const auto file = [&](const char *name, uint64_t offset) {
+    String text = {};
+    text.assign(name);
+    prodigyReadPanelFile(root.c_str(), text, offset, gotAnswer);
+    return gotAnswer.status;
+  };
+  expect(file("/globe/?a=1", 2) == 200 && gotAnswer.totalBytes == 5 && gotAnswer.bytes.equals("llo"_ctv) && file("/globe/index.html", 5) == 200 &&
+             gotAnswer.bytes.size() == 0, "panel_files_are_read_in_parts");
+  expect(file("/globe/index.html", 6) == 404 && file("/globe", 0) == 404 && file("/globe/link", 0) == 404 && file("/globe/../globe/index.html", 0) == 404 &&
+             file("/none", 0) == 404, "panel_files_stay_in_their_directory");
+  for (const char *name : {"/globe/index.html", "/globe/link"}) (void)::unlink((root + name).c_str());
+  (void)::rmdir((root + "/globe").c_str());
+  (void)::rmdir(root.c_str());
 
   OperatorMonitoring query = {};
   expect(operatorMonitoringRequestValid(query), "issues_request_is_valid");

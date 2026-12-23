@@ -7,6 +7,7 @@
 // so the apps hold no second copy of either. Every call blocks and is bounded
 // by a deadline; use one session from one thread at a time. Answers are JSON.
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -51,8 +52,15 @@ ProdigyOperatorSession *prodigy_operator_connect(const ProdigyOperatorPeer *peer
 //   raise    text=schema number=change operation=UUID, the same for a retry
 //   invite   number=role                 approve  text=ID number=code
 //   reject   text=ID                     revoke   text=ID
+//   panels
 char *prodigy_operator_call(ProdigyOperatorSession *session, const char *question, const char *text, int64_t number,
                             const char *operation);
+
+// Reads all of one file, or answer, of an application's panel. Returns its HTTP
+// status and *bytes, or 0 and *failure; release either with
+// prodigy_operator_free. *lost is 1 if the connection ended.
+int prodigy_operator_read_panel(ProdigyOperatorSession *session, uint16_t application, const char *target, uint8_t **bytes,
+                                size_t *length, char **failure, int *lost);
 
 void prodigy_operator_close(ProdigyOperatorSession *session);
 void prodigy_operator_free(char *text);

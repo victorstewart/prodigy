@@ -99,7 +99,10 @@ typedef enum prodigy_container_topic {
   PRODIGY_CONTAINER_TOPIC_CREDENTIAL_FAILING = 42,
   /* An application's own metrics. This SDK does not offer them yet, so the
    * Neuron never asks; it accepts the topic and ignores the body. */
-  PRODIGY_CONTAINER_TOPIC_APPLICATION_METRICS = 43
+  PRODIGY_CONTAINER_TOPIC_APPLICATION_METRICS = 43,
+  /* A read of a panel the deployment plan declares. This SDK does not answer
+   * it yet; it accepts the topic and ignores the body. */
+  PRODIGY_CONTAINER_TOPIC_PANEL = 44
 } prodigy_container_topic;
 
 /* Which delivered credential a failure report names. The name is, in order:

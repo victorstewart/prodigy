@@ -470,6 +470,9 @@ class ContainerTopic(IntEnum):
    # An application's own metrics. This SDK does not offer them yet, so the
    # Neuron never asks; it accepts the topic and ignores the body.
    APPLICATION_METRICS = 43
+   # A read of a panel the deployment plan declares. This SDK does not answer
+   # it yet; it accepts the topic and ignores the body.
+   PANEL = 44
 
 
 class CredentialKind(IntEnum):
@@ -1993,6 +1996,7 @@ class NeuronHub:
          ContainerTopic.STATEFUL_SHARD_GROUPS,
          ContainerTopic.CONDITIONAL_HANDOFF,
          ContainerTopic.APPLICATION_METRICS,
+         ContainerTopic.PANEL,
       ):
          pass
       else:

@@ -538,7 +538,10 @@ export const ContainerTopic =
    CredentialFailing: 42,
    // An application's own metrics. This SDK does not offer them yet, so the
    // Neuron never asks; it accepts the topic and ignores the body.
-   ApplicationMetrics: 43
+   ApplicationMetrics: 43,
+   // A read of a panel the deployment plan declares. This SDK does not answer
+   // it yet; it accepts the topic and ignores the body.
+   Panel: 44
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -597,6 +600,7 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.ConditionalHandoff:
       case ContainerTopic.CredentialFailing:
       case ContainerTopic.ApplicationMetrics:
+      case ContainerTopic.Panel:
       {
          return value
       }
@@ -2509,6 +2513,7 @@ export class NeuronHub
          case ContainerTopic.StatefulShardGroups:
          case ContainerTopic.ConditionalHandoff:
          case ContainerTopic.ApplicationMetrics:
+         case ContainerTopic.Panel:
          {
             break
          }

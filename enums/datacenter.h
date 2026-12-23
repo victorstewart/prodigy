@@ -174,7 +174,11 @@ enum class MothershipTopic : uint16_t {
   // Open issues, live load and application metrics for operator devices. One
   // shared payload for request and reply. Appended so an older Brain rejects
   // the request.
-  monitorCluster
+  monitorCluster,
+  // The pages applications add to the operator apps, and their files and data
+  // (OperatorPanelExchange). One shared payload for request and reply.
+  // Appended so an older Brain rejects the request.
+  panel
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -275,6 +279,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "deviceAccess";
     case MothershipTopic::monitorCluster:
       return "monitorCluster";
+    case MothershipTopic::panel:
+      return "panel";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:
@@ -568,7 +574,12 @@ enum class NeuronTopic : uint16_t {
   // Brain -> Neuron: containerUUID(16) requestID(8), under the same rule.
   // Neuron -> Brain: containerUUID(16) requestID(8) then the container's
   // metrics unchanged, or nothing if it offers none.
-  applicationMetrics = 95
+  applicationMetrics = 95,
+  // Brain -> Neuron: containerUUID(16) requestID(8) request{4}, under the same
+  // rule and only for a container whose plan declares a panel.
+  // Neuron -> Brain: containerUUID(16) requestID(8) answer{4}. Both bodies
+  // pass unchanged between the Brain and the container.
+  panel = 96
 };
 
 enum class ContainerTopic : uint16_t {
@@ -653,7 +664,11 @@ enum class ContainerTopic : uint16_t {
   // ProdigyNeuronCapabilityApplicationMetrics. Neuron -> Container:
   // requestID(8). Container -> Neuron: requestID(8) then its metrics
   // (ProdigyWire::serializeApplicationMetrics).
-  applicationMetrics = 43
+  applicationMetrics = 43,
+  // Neuron -> Container: requestID(8) then a ProdigyPanelRequest, only if the
+  // plan declares a panel. Container -> Neuron: requestID(8) then a
+  // ProdigyPanelAnswer (ProdigyWire::serializePanelAnswer).
+  panel = 44
 };
 
 enum class PulseTopic : uint16_t {
@@ -665,7 +680,8 @@ enum class PulseTopic : uint16_t {
   avg_row,
   percentile_matrix,
   percentile_row,
-  settle = 8
+  settle = 8,
+  sum_groups
 };
 
 enum class ApplicationType : uint64_t {

@@ -106,6 +106,26 @@ static inline bool prodigyValidateDeploymentPlanRequiredFields(const DeploymentP
   return failure.empty();
 }
 
+// Panels are served by the application's running containers, which a task has
+// only until it ends.
+static inline bool prodigyValidateDeploymentPlanPanels(const DeploymentPlan& plan, String& failure)
+{
+  failure.clear();
+  if (plan.panels.empty()) return true;
+  if (plan.config.type == ApplicationType::task) failure.assign("invalid plan: a task cannot have panels"_ctv);
+  else if (plan.panels.size() > DeploymentPanel::maximumPanels)
+    failure.snprintf<"invalid plan: at most {itoa} panels"_ctv>(uint64_t(DeploymentPanel::maximumPanels));
+  for (uint32_t index = 0; index < plan.panels.size() && failure.empty(); ++index)
+  {
+    const DeploymentPanel& panel = plan.panels[index];
+    if (!panel.valid())
+      failure.assign("invalid plan: a panel needs a title of 1 to 32 bytes and an absolute path of letters, digits, '-', '_', '.' and '/'"_ctv);
+    for (uint32_t earlier = 0; earlier < index; ++earlier)
+      if (plan.panels[earlier].path.equals(panel.path)) failure.assign("invalid plan: two panels have the same path"_ctv);
+  }
+  return failure.empty();
+}
+
 // Growth maximums bound autoscaling only, so one below what the plan itself
 // starts with contradicts the plan. A successor of a store that has already
 // grown past its maximum is admitted: it keeps its size and grows no further.
@@ -211,6 +231,7 @@ static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& 
     return false;
   }
   if (prodigyValidateDeploymentPlanMaximums(plan, failure) == false) return false;
+  if (prodigyValidateDeploymentPlanPanels(plan, failure) == false) return false;
   if (!plan.statefulVerticalScalersKeepMemoryAndStorage())
   {
     failure.assign("invalid plan: a stateful vertical scaler cannot lower memory or storage; a smaller size is a plan update"_ctv);

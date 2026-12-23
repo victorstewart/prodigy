@@ -10,6 +10,7 @@ mod desk_screens;
 pub mod link;
 pub mod model;
 mod paint;
+pub mod panels;
 mod screens;
 mod shape;
 mod theme;
@@ -109,6 +110,14 @@ pub trait Host: Send + Sync {
     fn ask(&self, _form: &Form, done: Answered) {
         done(None);
     }
+    /// Panels read what they show through `asks`.
+    fn serve_panels(&self, _asks: std::sync::mpsc::Sender<panels::Ask>) {}
+    /// Shows an application's panel over the window, or none.
+    fn place_panel(&self, _place: Option<panels::Place>) {}
+    /// Why the open panel is not there.
+    fn panel_failure(&self) -> Option<String> {
+        None
+    }
     /// Puts text on the clipboard.
     fn copy(&self, _text: &str) {}
 }
@@ -122,6 +131,8 @@ pub enum Page {
     Issues,
     Budgets,
     Devices,
+    /// A page that an application adds.
+    Panel,
     // Only on a Mac that has Mothership.
     Clusters,
     Deploy,
@@ -136,6 +147,9 @@ pub(crate) enum Action {
     Page(Page),
     Machine(String),
     App(u16),
+    /// An application's panel, by its path.
+    Panel(u16, String),
+    ReloadPanel,
     Group(u16, String),
     Back,
     Retry,
@@ -184,6 +198,9 @@ pub(crate) struct Ui {
     machine: Option<String>,
     application: Option<u16>,
     group: Option<(u16, String)>,
+    panel: Option<(u16, String)>,
+    panel_loads: u64,
+    panel_failure: Option<String>,
     sheet: Option<Sheet>,
     role: i64,
     notice: String,
@@ -321,7 +338,13 @@ impl OperatorApp {
                 if stays { change(&mut self.ui) } else { self.go(change) }
                 self.side.surface.set_offset(0.0);
             }
+            Action::Panel(application, path) => self.go(|ui| {
+                (ui.page, ui.machine, ui.application, ui.group, ui.sheet) = (Page::Panel, None, None, None, None);
+                (ui.panel, ui.run) = (Some((application, path)), None);
+            }),
+            Action::ReloadPanel => self.ui.panel_loads += 1,
             Action::Group(application, name) => self.go(|ui| ui.group = Some((application, name))),
+            Action::Back if self.ui.page == Page::Panel => self.act(Action::Page(Page::Apps)),
             Action::Back => self.go(|ui| {
                 if ui.run.take().is_none() && ui.group.take().is_none() && ui.application.take().is_none() {
                     ui.machine = None;
@@ -568,6 +591,11 @@ impl OperatorApp {
         let state = worker.state();
         let desk = desk.as_ref().map(Desk::state);
         ui.zone_minutes = zone_minutes();
+        ui.panel_failure = host.panel_failure();
+        // A panel goes with its application.
+        if ui.page == Page::Panel && matches!(state.live.link, worker::Link::Online) && panels::open(ui.page, ui.panel.as_ref(), &state.live.panels).is_none() {
+            (ui.page, ui.panel) = (Page::Apps, None);
+        }
         hits.clear();
         builder.clear();
         builder.rrect(rect(0.0, 0.0, width, height), [0.0; 4], theme.bg);
@@ -654,6 +682,17 @@ impl OperatorApp {
         if *shown_part == 0.0 && goal == 0.0 {
             *shown = None;
         }
+        let open_panel = panels::open(ui.page, ui.panel.as_ref(), &state.live.panels).filter(|_| ui.run.is_none() && !alone);
+        host.place_panel(open_panel.zip(state.cluster()).map(|(panel, saved)| {
+            let head = if wide { top } else { screens::PANEL_HEAD };
+            panels::Place {
+                url: panels::url(&saved.cluster, panel),
+                load: panel.deployment.wrapping_mul(1 << 20).wrapping_add(ui.panel_loads),
+                area: rect(main.area.x, main.area.y + head, main.area.w, (main.area.h - head).max(1.0)),
+                shown: shown.is_none() && ui.panel_failure.is_none(),
+                dark: host.dark(),
+            }
+        }));
         if let Some(open) = shown.as_ref() {
             let ease = 1.0 - (1.0 - *shown_part).powi(3);
             view.p.hits.clear();

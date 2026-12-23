@@ -431,6 +431,26 @@ enum class ContainerTopic : std::uint16_t {
   // Container -> Neuron: an empty offer, or requestID and the application's
   // metrics. Neuron -> container: requestID, only after an offer.
   applicationMetrics = 43,
+  // Neuron -> container: a read of a panel the deployment plan declares.
+  // Container -> Neuron: its answer.
+  panel = 44,
+};
+
+// Part of a panel's file, or data the panel asked for. The application gives
+// the target its meaning.
+struct PanelRequest {
+  static constexpr std::size_t maximumTargetBytes = 4096;
+
+  std::uint64_t offset = 0;
+  std::string target; // an absolute path, and a query if it has one
+};
+
+struct PanelAnswer {
+  static constexpr std::size_t maximumBytes = 512u * 1024u;
+
+  std::uint16_t status = 0;     // as in HTTP: 200, or why there is nothing
+  std::uint64_t totalBytes = 0; // of the whole; the rest is read by offset
+  std::vector<std::uint8_t> bytes;
 };
 
 // One number the application reports about itself, such as today's new users.
@@ -632,6 +652,18 @@ public:
   {
     (void)hub;
     (void)requestID;
+  }
+
+  // Sent only if this deployment's plan declares a panel. The panel wants the
+  // part of target that starts at offset. Return true and pass it to
+  // queuePanelAnswer() with this requestID, now or within about ten seconds.
+  // False answers that there is no such thing.
+  virtual bool panelRequested(NeuronHub& hub, std::uint64_t requestID, const PanelRequest& request)
+  {
+    (void)hub;
+    (void)requestID;
+    (void)request;
+    return false;
   }
 
   // This member's status for its single-holder service (role, shardGroup).
@@ -1526,7 +1558,8 @@ static inline bool validTopic(std::uint16_t rawTopic)
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulShardGroups) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::conditionalHandoff) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::credentialFailing) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::applicationMetrics);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::applicationMetrics) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::panel);
 }
 } // namespace Detail
 
@@ -2006,6 +2039,23 @@ inline Result buildApplicationMetricsPayload(Bytes& output, std::uint64_t reques
     output.clear();
     return Result::argument;
   }
+  return Result::ok;
+}
+
+// requestID(8) status(2) totalBytes(8) then the bytes, to the end.
+inline Result buildPanelAnswerPayload(Bytes& output, std::uint64_t requestID, const PanelAnswer& answer)
+{
+  output.clear();
+  if (requestID == 0 || answer.status < 100 || answer.status > 599 || answer.bytes.size() > PanelAnswer::maximumBytes ||
+      answer.bytes.size() > answer.totalBytes)
+  {
+    return Result::argument;
+  }
+
+  Detail::appendU64LE(output, requestID);
+  Detail::appendU16LE(output, answer.status);
+  Detail::appendU64LE(output, answer.totalBytes);
+  output.insert(output.end(), answer.bytes.begin(), answer.bytes.end());
   return Result::ok;
 }
 
@@ -2967,6 +3017,20 @@ public:
     return result;
   }
 
+  // Queues the answer to panelRequested. Refuses more than
+  // PanelAnswer::maximumBytes: send a longer whole in parts, each when the
+  // panel asks for its offset.
+  Result queuePanelAnswer(std::uint64_t requestID, const PanelAnswer& answer)
+  {
+    Bytes payload;
+    Result result = buildPanelAnswerPayload(payload, requestID, answer);
+    if (result == Result::ok)
+    {
+      queuedResponses.push_back(MessageFrame {ContainerTopic::panel, std::move(payload)});
+    }
+    return result;
+  }
+
   Result queueTaskResult(Bytes result)
   {
     constexpr std::size_t maxTaskResultBytes = 64u * 1024u;
@@ -3086,6 +3150,26 @@ public:
           if (dispatch != nullptr)
           {
             dispatch->applicationMetricsRequested(*this, requestID);
+          }
+          return Result::ok;
+        }
+      case ContainerTopic::panel:
+        {
+          std::uint64_t requestID = 0;
+          PanelRequest request;
+          Detail::Reader reader(frame.payload.data(), frame.payload.size());
+          constexpr std::size_t headBytes = sizeof(requestID) + sizeof(request.offset);
+          if (reader.u64(requestID) == false || reader.u64(request.offset) == false || requestID == 0 ||
+              frame.payload.size() == headBytes || frame.payload.size() > headBytes + PanelRequest::maximumTargetBytes)
+          {
+            return Result::protocol;
+          }
+          request.target.assign(frame.payload.begin() + headBytes, frame.payload.end());
+          if (dispatch == nullptr || dispatch->panelRequested(*this, requestID, request) == false)
+          {
+            PanelAnswer none;
+            none.status = 404;
+            (void)queuePanelAnswer(requestID, none);
           }
           return Result::ok;
         }

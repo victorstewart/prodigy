@@ -9,6 +9,7 @@
 
 #include <prodigy/brain/mothership.management.runtime.h>
 #include <prodigy/operator.monitoring.h>
+#include <prodigy/operator.panels.h>
 #include <prodigy/ingress.validation.h>
 
 #include <cmath>
@@ -22,6 +23,9 @@ public:
   uint128_t clusterUUID = 0;
   // Claims are approved by themselves after this long; negative never does.
   int64_t approveAfterMs = -1;
+  // The first application's panel comes from a web server on this port of
+  // 127.0.0.1; 0 for none.
+  uint16_t panelPort = 0;
 
   ~PracticeCluster() { stop(); }
 
@@ -334,6 +338,14 @@ private:
       fill(monitoring, role);
       return send(topic, monitoring, reply);
     }
+    if (topic == MothershipTopic::panel)
+    {
+      OperatorPanelExchange exchange = {};
+      if (!BitseryEngine::deserializeSafe(body, exchange) || !operatorPanelRequestValid(exchange)) return false;
+      exchange.target = String(exchange.target.data(), exchange.target.size(), Copy::yes);
+      fill(exchange);
+      return send(topic, exchange, reply);
+    }
     if (topic == MothershipTopic::deltaMachineBudget)
     {
       DeltaMachineBudget change = {};
@@ -453,6 +465,56 @@ private:
     }
     publishLocked();
     return true;
+  }
+
+  static bool fetch(uint16_t port, const String& target, std::string& whole)
+  {
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    std::string ask = "GET " + std::string(reinterpret_cast<const char *>(target.data()), target.size()) + " HTTP/1.0\r\n\r\n";
+    bool ok = fd >= 0 && ::connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+              ::send(fd, ask.data(), ask.size(), 0) == ssize_t(ask.size());
+    char bytes[65536];
+    for (ssize_t got = 0; ok && (got = ::recv(fd, bytes, sizeof(bytes), 0)) != 0;)
+    {
+      ok = got > 0;
+      if (ok) whole.append(bytes, size_t(got));
+    }
+    if (fd >= 0) ::close(fd);
+    return ok;
+  }
+
+  void fill(OperatorPanelExchange& exchange) const
+  {
+    if (exchange.action == OperatorPanelExchange::Action::list)
+    {
+      exchange.success = true;
+      if (panelPort == 0) return;
+      auto& panel = exchange.panels.emplace_back();
+      panel.applicationID = 1;
+      panel.deploymentID = deploymentID(0);
+      panel.title.assign("Globe"_ctv);
+      panel.path.assign("/globe/"_ctv);
+      return;
+    }
+    std::string whole;
+    const bool answered = panelPort != 0 && fetch(panelPort, exchange.target, whole);
+    exchange.target.clear();
+    exchange.applicationID = 0;
+    const size_t head = whole.find("\r\n\r\n");
+    if (!answered || head == std::string::npos || whole.size() < 12 || exchange.offset > whole.size() - head - 4)
+    {
+      exchange.failure.assign("the application did not answer"_ctv);
+      return;
+    }
+    exchange.success = true;
+    exchange.status = uint16_t(std::atoi(whole.c_str() + 9));
+    exchange.totalBytes = whole.size() - head - 4;
+    const uint64_t part = std::min<uint64_t>(exchange.totalBytes - exchange.offset, ProdigyPanelAnswer::maximumBytes);
+    exchange.bytes = String(reinterpret_cast<uint8_t *>(whole.data()) + head + 4 + exchange.offset, part, Copy::yes);
   }
 
   void fill(ClusterStatusReport& report) const

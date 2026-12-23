@@ -292,6 +292,7 @@ Topic values:
 - `41`: `conditionalHandoff` (accepted and ignored)
 - `42`: `credentialFailing` (container -> Neuron only)
 - `43`: `applicationMetrics` (offered and answered by the C++ SDK only so far; no other SDK offers it, so its Neuron never asks)
+- `44`: `panel` (asked only of an application whose plan declares `panels`; answered by the C++ SDK only so far)
 
 Inbound semantics for the shared frame handler:
 

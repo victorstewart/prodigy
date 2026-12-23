@@ -724,6 +724,16 @@ static void testApplicationMetrics(TestSuite& suite)
   using namespace ProdigySDK;
   struct Companion : Dispatch {
     std::uint64_t asked = 0;
+    bool servesPanel = false;
+    bool panelRequested(NeuronHub& hub, std::uint64_t requestID, const PanelRequest& request) override
+    {
+      if (!servesPanel) return false;
+      PanelAnswer answer;
+      answer.status = 200;
+      answer.totalBytes = request.offset + request.target.size();
+      answer.bytes.assign(request.target.begin(), request.target.end());
+      return hub.queuePanelAnswer(requestID, answer) == Result::ok;
+    }
     void applicationMetricsRequested(NeuronHub& hub, std::uint64_t requestID) override
     {
       asked = requestID;
@@ -772,6 +782,24 @@ static void testApplicationMetrics(TestSuite& suite)
   frames = drained();
   suite.expect(frames.size() == 1 && equalBytes(frames[0], frameOf(ContainerTopic::applicationMetrics, expected)), "application metrics answer has the specified bytes");
   suite.expect(hub.handleFrame(MessageFrame {ContainerTopic::applicationMetrics, {7}}, automatic) == Result::protocol, "application metrics request is exact");
+
+  // offset(8) then the target; the answer is status(2) total(8) then bytes.
+  const Bytes read = {9, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, '/', 'a'};
+  (void)hub.handleFrame(MessageFrame {ContainerTopic::panel, read}, automatic);
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], frameOf(ContainerTopic::panel, {9, 0, 0, 0, 0, 0, 0, 0, 0x94, 1, 0, 0, 0, 0, 0, 0, 0, 0})),
+               "a panel read the application does not know is not found");
+  companion.servesPanel = true;
+  (void)hub.handleFrame(MessageFrame {ContainerTopic::panel, read}, automatic);
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], frameOf(ContainerTopic::panel, {9, 0, 0, 0, 0, 0, 0, 0, 200, 0, 4, 0, 0, 0, 0, 0, 0, 0, '/', 'a'})),
+               "a panel answer has the specified bytes");
+  suite.expect(hub.handleFrame(MessageFrame {ContainerTopic::panel, Bytes(16, 1)}, automatic) == Result::protocol, "a panel read needs a target");
+  PanelAnswer tooMuch;
+  tooMuch.status = 200;
+  tooMuch.bytes.resize(PanelAnswer::maximumBytes + 1);
+  tooMuch.totalBytes = tooMuch.bytes.size();
+  suite.expect(hub.queuePanelAnswer(1, tooMuch) == Result::argument, "a panel answer is bounded");
 
   ApplicationMetric bad;
   Bytes payload;

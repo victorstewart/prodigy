@@ -5,6 +5,7 @@
 
 use crate::client::{self, Failure, Kind, Peer, Session};
 use crate::link::Invitation;
+use crate::panels::{self, Ask};
 use crate::model::{Access, AppColors, Budgets, Issue, Issues, Load, Metrics, Report, Totals};
 use crate::{Host, Note};
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,8 @@ pub struct Live {
     pub budgets: Vec<crate::model::Budget>,
     pub metrics: BTreeMap<u16, Metrics>,
     pub access: Option<Access>,
+    /// What the deployed applications add to this app.
+    pub panels: Vec<crate::model::Panel>,
     pub cpu: History,
     pub application_cpu: HashMap<u16, History>,
     pub raise: Option<Raise>,
@@ -150,7 +153,9 @@ impl Worker {
         let state = Arc::new(Mutex::new(State::default()));
         let shared = Arc::clone(&state);
         let stays = host.device_kind() == "Mac";
-        let run = move || Runner::new(host, shared, inbox, stays).run();
+        let panels = panels::start(Arc::clone(&host), Arc::clone(&state));
+        host.serve_panels(panels.clone());
+        let run = move || Runner::new(host, shared, inbox, panels, stays).run();
         let _ = std::thread::Builder::new().name("cluster".into()).stack_size(4 << 20).spawn(run);
         Self { commands, state }
     }
@@ -183,6 +188,7 @@ struct Runner {
     host: Arc<dyn Host>,
     state: Arc<Mutex<State>>,
     inbox: Receiver<Command>,
+    panels: Sender<Ask>,
     front: bool,
     /// Keeps looking for issues with no window open.
     stays: bool,
@@ -223,12 +229,13 @@ fn remember(history: &mut History, now: Instant, value: f32) {
 }
 
 impl Runner {
-    fn new(host: Arc<dyn Host>, state: Arc<Mutex<State>>, inbox: Receiver<Command>, stays: bool) -> Self {
+    fn new(host: Arc<dyn Host>, state: Arc<Mutex<State>>, inbox: Receiver<Command>, panels: Sender<Ask>, stays: bool) -> Self {
         let now = Instant::now();
         Self {
             host,
             state,
             inbox,
+            panels,
             front: true,
             stays,
             session: None,
@@ -288,6 +295,7 @@ impl Runner {
         self.retry_at = Instant::now();
         self.seen_issues = None;
         self.raising = None;
+        let _ = self.panels.send(Ask::Cluster(None));
         self.change(|state| state.live = Live::default());
     }
 
@@ -295,6 +303,7 @@ impl Runner {
         match command {
             Command::Front(front) => {
                 self.front = front;
+                let _ = self.panels.send(Ask::Front(front));
                 if front {
                     self.retry_at = Instant::now();
                     self.retries = 0;
@@ -526,6 +535,7 @@ impl Runner {
         match connected {
             Ok((session, access)) => {
                 self.host.connected();
+                let _ = self.panels.send(Ask::Cluster(Some(Box::new(peer))));
                 self.session = Some(session);
                 self.retries = 0;
                 let now = Instant::now();

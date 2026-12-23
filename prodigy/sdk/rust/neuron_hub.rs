@@ -1454,6 +1454,9 @@ pub enum ContainerTopic
    // An application's own metrics. This SDK does not offer them yet, so the
    // Neuron never asks; it accepts the topic and ignores the body.
    ApplicationMetrics = 43,
+   // A read of a panel the deployment plan declares. This SDK does not answer
+   // it yet; it accepts the topic and ignores the body.
+   Panel = 44,
 }
 
 impl ContainerTopic
@@ -1487,6 +1490,7 @@ impl ContainerTopic
          41 => Ok(Self::ConditionalHandoff),
          42 => Ok(Self::CredentialFailing),
          43 => Ok(Self::ApplicationMetrics),
+         44 => Ok(Self::Panel),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -2277,7 +2281,8 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::StatefulShardGroups
          | ContainerTopic::ConditionalHandoff
          | ContainerTopic::CredentialFailing
-         | ContainerTopic::ApplicationMetrics => {}
+         | ContainerTopic::ApplicationMetrics
+         | ContainerTopic::Panel => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));

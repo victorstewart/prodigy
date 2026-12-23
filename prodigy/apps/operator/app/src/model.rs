@@ -3,6 +3,20 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+/// A page that a deployed application adds to this app.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Panel {
+    pub application: u16,
+    pub deployment: u64,
+    pub title: String,
+    pub path: String,
+}
+
+#[derive(Deserialize)]
+pub struct PanelList {
+    pub panels: Vec<Panel>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Report {

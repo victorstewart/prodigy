@@ -13,6 +13,8 @@ constexpr inline uint32_t ProdigyStatefulControlEnvelopeMaximumBytes = 16384;
 
 #pragma once
 
+#include <prodigy/operator.panels.h>
+
 namespace ProdigyIngressValidation {
 constexpr static uint32_t maxMetricPairsPerFrame = 1024;
 constexpr static uint32_t maxContainerMessagePayloadBytes = 1U << 20;
@@ -322,6 +324,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, OperatorDeviceAccess::maximumRequestBytes) && cursor == terminal;
     case MothershipTopic::monitorCluster:
       return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
+    case MothershipTopic::panel:
+      return consumeVariableBounded(cursor, terminal, OperatorPanelExchange::maximumRequestBytes) && cursor == terminal;
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
     case MothershipTopic::statefulStoreSeedPairingPreflight:
@@ -1113,6 +1117,14 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
             consumeVariableBounded(cursor, terminal, ProdigyApplicationMetric::maximumBytes) && cursor == terminal;
       }
+    case NeuronTopic::panel:
+      {
+        // containerUUID(16) requestID(8) answer{4}
+        uint128_t containerUUID = 0;
+        uint64_t requestID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
+            consumeVariableBounded(cursor, terminal, 10 + ProdigyPanelAnswer::maximumBytes) && cursor == terminal;
+      }
     case NeuronTopic::containerCredentialFailing:
       {
         uint128_t containerUUID = 0;
@@ -1769,6 +1781,14 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
             requestID != 0 && cursor == terminal;
       }
+    case NeuronTopic::panel:
+      {
+        // containerUUID(16) requestID(8) request{4}
+        uint128_t containerUUID = 0;
+        uint64_t requestID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
+            requestID != 0 && consumeVariableBounded(cursor, terminal, 8 + ProdigyPanelRequest::maximumTargetBytes) && cursor == terminal;
+      }
     default:
       {
         return false;
@@ -1805,6 +1825,12 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
         Vector<ProdigyApplicationMetric> metrics;
         return args == terminal || (terminal - args > 8 &&
             ProdigyWire::deserializeApplicationMetrics(args + 8, uint64_t(terminal - args) - 8, metrics));
+      }
+    case ContainerTopic::panel:
+      {
+        // requestID(8) then the answer.
+        ProdigyPanelAnswer answer;
+        return terminal - args > 8 && ProdigyWire::deserializePanelAnswer(args + 8, uint64_t(terminal - args) - 8, answer);
       }
     case ContainerTopic::statefulMemberRetired:
       {
@@ -1965,6 +1991,11 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       }
     case ContainerTopic::applicationMetrics:
       return terminal - args == 8;
+    case ContainerTopic::panel:
+      {
+        ProdigyPanelRequest request;
+        return terminal - args > 8 && ProdigyWire::deserializePanelRequest(args + 8, uint64_t(terminal - args) - 8, request);
+      }
     case ContainerTopic::resourceDelta:
       {
         ProdigyWire::ResourceDelta request = {};

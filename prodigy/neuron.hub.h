@@ -49,6 +49,11 @@ public:
   // Gather the numbers and pass them to answerApplicationMetrics() with this
   // requestID, now or within about ten seconds.
   virtual void applicationMetricsRequested(uint64_t requestID) {}
+  // Sent only if this deployment's plan declares a panel. The panel wants the
+  // part of target that starts at offset: a file, or data in a form of its
+  // own. Return true and pass it to answerPanel() with this requestID, now or
+  // within about ten seconds. False answers that there is no such thing.
+  virtual bool panelRequested(uint64_t requestID, const ProdigyPanelRequest& request) { return false; }
   // This member's status for one of its single-holder roles (its shard
   // group's `clients`).  Prodigy pairs subscribers of other applications only
   // with the holder; the generation grows on every holder change.
@@ -603,6 +608,20 @@ public:
     return queuePackedFrame(ContainerTopic::applicationMetrics, payload);
   }
 
+  // Answers panelRequested. Returns false if the answer is malformed or
+  // carries more than ProdigyPanelAnswer::maximumBytes: send a longer whole in
+  // parts, each when the panel asks for its offset.
+  bool answerPanel(uint64_t requestID, const ProdigyPanelAnswer& answer)
+  {
+    String payload = {}, encoded = {};
+    if (requestID == 0 || !ProdigyWire::serializePanelAnswer(encoded, answer)) return false;
+    // Lost with the connection it was asked on; the panel asks again.
+    if (prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot) == false) return true;
+    ProdigyWire::Writer(payload).u64(requestID);
+    payload.append(encoded);
+    return queuePackedFrame(ContainerTopic::panel, payload);
+  }
+
   void signalRuntimeReady(void)
   {
     runtimeReadyLatched = true;
@@ -915,6 +934,18 @@ public:
         {
           uint64_t requestID = 0;
           if (ProdigyWire::Reader(args, uint64_t(terminal - args)).u64(requestID)) target->applicationMetricsRequested(requestID);
+          break;
+        }
+      case ContainerTopic::panel:
+        {
+          uint64_t requestID = 0;
+          ProdigyPanelRequest request = {};
+          if (terminal - args <= 8 || !ProdigyWire::Reader(args, 8).u64(requestID) ||
+              !ProdigyWire::deserializePanelRequest(args + 8, uint64_t(terminal - args) - 8, request)) break;
+          if (target->panelRequested(requestID, request)) break;
+          ProdigyPanelAnswer none = {};
+          none.status = 404;
+          (void)answerPanel(requestID, none);
           break;
         }
       case ContainerTopic::healthy:

@@ -16,9 +16,10 @@ fn main() {
     println!("cargo:rustc-link-lib=c++");
     if target.contains("apple") {
         println!("cargo:rerun-if-changed=apple/system.m");
-        cc::Build::new().file("apple/system.m").flag("-fobjc-arc").flag("-fno-objc-exceptions").compile("prodigy_system");
+        println!("cargo:rerun-if-changed=apple/panel.m");
+        cc::Build::new().file("apple/system.m").file("apple/panel.m").flag("-fobjc-arc").flag("-fno-objc-exceptions").compile("prodigy_system");
         let interface = if target.contains("ios") { "UIKit" } else { "AppKit" };
-        for framework in ["Foundation", "CoreText", "LocalAuthentication", "Security", "UserNotifications", interface] {
+        for framework in ["Foundation", "CoreText", "LocalAuthentication", "Security", "UserNotifications", "WebKit", interface] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

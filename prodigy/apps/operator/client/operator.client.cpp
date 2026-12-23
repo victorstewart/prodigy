@@ -11,6 +11,7 @@
 #include <networking/message.h>
 #include <prodigy/types.h>
 #include <prodigy/operator.monitoring.h>
+#include <prodigy/operator.panels.h>
 #include <prodigy/ingress.validation.h>
 #include <prodigy/mothership.management.io.h>
 #include <prodigy/apps/operator/client/operator.client.h>
@@ -23,6 +24,8 @@
 static constexpr int64_t connectTimeoutMs = 4'000;
 static constexpr int64_t answerTimeoutMs = 15'000;
 static constexpr uint32_t maximumAnswerBytes = 64 * 1024 * 1024;
+static constexpr uint64_t maximumPanelFileBytes = 64 * 1024 * 1024;
+static constexpr std::string_view lostText = "The connection to the cluster ended";
 
 // Builds one JSON value. Text that is not UTF-8 or printable is escaped.
 class JSON {
@@ -443,7 +446,6 @@ static std::string failed(const String& why)
 
 static std::string ask(ProdigyOperatorSession& session, std::string_view question, const char *text, int64_t number, const char *operation)
 {
-  static constexpr std::string_view lostText = "The connection to the cluster ended";
   JSON json;
   json.open('{').field("ok", true);
   if (question == "report")
@@ -465,6 +467,17 @@ static std::string ask(ProdigyOperatorSession& session, std::string_view questio
     if (!session.roundTrip(MothershipTopic::monitorCluster, exchange) || exchange.action != asked) return failed(lostText, true);
     if (!exchange.success) return failed(exchange.failure);
     writeMonitoring(json, exchange);
+  }
+  else if (question == "panels")
+  {
+    OperatorPanelExchange exchange = {};
+    if (!session.roundTrip(MothershipTopic::panel, exchange) || exchange.action != OperatorPanelExchange::Action::list) return failed(lostText, true);
+    if (!exchange.success) return failed(exchange.failure);
+    json.key("panels").open('[');
+    for (const auto& panel : exchange.panels)
+      json.open('{').field("application", panel.applicationID).field("deployment", panel.deploymentID).field("title", panel.title)
+          .field("path", panel.path).close('}');
+    json.close(']');
   }
   else if (question == "raise")
   {
@@ -544,6 +557,42 @@ extern "C" ProdigyOperatorSession *prodigy_operator_connect(const ProdigyOperato
 extern "C" char *prodigy_operator_call(ProdigyOperatorSession *session, const char *question, const char *text, int64_t number, const char *operation)
 {
   return copied(ask(*session, question, text ? text : "", number, operation ? operation : ""));
+}
+
+extern "C" int prodigy_operator_read_panel(ProdigyOperatorSession *session, uint16_t application, const char *target, uint8_t **bytes,
+                                           size_t *length, char **failure, int *lost)
+{
+  const auto refuse = [&](const std::string& why, bool ended) { *failure = copied(why); *lost = ended; return 0; };
+  std::string whole;
+  uint64_t total = 0;
+  int status = 0;
+  do
+  {
+    OperatorPanelExchange exchange = {};
+    exchange.action = OperatorPanelExchange::Action::read;
+    exchange.applicationID = application;
+    exchange.target.assign(target);
+    exchange.offset = whole.size();
+    exchange.sequence = 1;
+    if (!operatorPanelRequestValid(exchange)) return refuse("Invalid request", false);
+    if (!session->roundTrip(MothershipTopic::panel, exchange) || exchange.action != OperatorPanelExchange::Action::read || exchange.sequence != 1 ||
+        exchange.offset != whole.size()) return refuse(std::string(lostText), true);
+    if (!exchange.success)
+      return refuse(std::string(reinterpret_cast<const char *>(exchange.failure.data()), exchange.failure.size()), false);
+    const bool first = whole.empty();
+    // Another copy of the application may have answered with another version.
+    if (!first && (exchange.totalBytes != total || exchange.status != status)) return refuse("The panel changed while it was read", false);
+    total = exchange.totalBytes;
+    status = exchange.status;
+    if (total > maximumPanelFileBytes || exchange.bytes.size() > total - whole.size() || (exchange.bytes.size() == 0 && whole.size() < total))
+      return refuse("The application sent a panel that cannot be read", false);
+    whole.append(reinterpret_cast<const char *>(exchange.bytes.data()), exchange.bytes.size());
+  } while (whole.size() < total);
+  *length = whole.size();
+  *bytes = static_cast<uint8_t *>(std::malloc(whole.size() + 1));
+  if (*bytes == nullptr) return refuse("Out of memory", false);
+  std::memcpy(*bytes, whole.data(), whole.size());
+  return status;
 }
 
 extern "C" void prodigy_operator_close(ProdigyOperatorSession *session) { delete session; }

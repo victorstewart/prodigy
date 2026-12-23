@@ -5446,6 +5446,8 @@ static constexpr uint64_t ProdigyApiCredentialCollectionCapability = uint64_t(1)
 static constexpr uint64_t ProdigyGrowthMaximumCapability = uint64_t(1) << 41;
 // The peer decodes a v49 authority snapshot, which carries operator devices.
 static constexpr uint64_t ProdigyOperatorDevicesCapability = uint64_t(1) << 42;
+// The peer decodes a plan that carries panels.
+static constexpr uint64_t ProdigyPanelsCapability = uint64_t(1) << 43;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -9660,6 +9662,34 @@ static inline const char *prodigyApplicationMetricUnitName(ProdigyApplicationMet
   constexpr static const char *names[] = {"count", "percent", "bytes", "milliseconds", "perSecond", "dollars"};
   return uint8_t(unit) < 6 ? names[uint8_t(unit)] : "unknown";
 }
+
+// One read of an application's panel (ContainerTopic::panel): part of a file,
+// or data the panel asked for. The application gives the target its meaning.
+struct ProdigyPanelRequest {
+  constexpr static uint32_t maximumTargetBytes = 4096;
+
+  uint64_t offset = 0;
+  String target; // an absolute path, and a query if it has one
+
+  static bool targetValid(const String& target)
+  {
+    return target.size() > 0 && target.size() <= maximumTargetBytes && target[0] == '/' &&
+           std::all_of(target.data(), target.data() + target.size(), [](uint8_t byte) { return byte > 0x20 && byte < 0x7f; });
+  }
+};
+
+struct ProdigyPanelAnswer {
+  constexpr static uint32_t maximumBytes = 512 * 1024;
+
+  uint16_t status = 0;     // as in HTTP: 200, or why there is nothing
+  uint64_t totalBytes = 0; // of the whole; the rest is read by offset
+  String bytes;
+
+  bool valid(uint64_t offset = 0) const
+  {
+    return status >= 100 && status <= 599 && bytes.size() <= maximumBytes && offset <= totalBytes && bytes.size() <= totalBytes - offset;
+  }
+};
 
 class ProdigyCredentialFailure {
 public:
@@ -15114,6 +15144,36 @@ static void serialize(S&& serializer, VerticalScalingFloor& floor)
   serializer.value4b(floor.storageMB);
 }
 
+// A page this application adds to the operator apps while it is deployed. Its
+// containers serve it (ContainerTopic::panel), starting with the file at path.
+struct DeploymentPanel {
+  static constexpr uint32_t maximumPanels = 8;
+  static constexpr uint32_t titleLimit = 32;
+  static constexpr uint32_t pathLimit = 128;
+
+  String title;
+  String path;
+
+  bool valid(void) const
+  {
+    const auto pathByte = [](uint8_t byte) { return std::isalnum(byte) || byte == '/' || byte == '-' || byte == '_' || byte == '.'; };
+    const auto titleByte = [](uint8_t byte) { return byte >= 0x20 && byte != 0x7f; };
+    if (title.size() == 0 || title.size() > titleLimit || path.size() == 0 || path.size() > pathLimit || path[0] != '/' ||
+        !std::all_of(title.data(), title.data() + title.size(), titleByte) ||
+        !std::all_of(path.data(), path.data() + path.size(), pathByte)) return false;
+    for (uint64_t index = 1; index < path.size(); ++index)
+      if (path[index - 1] == '/' && (path[index] == '.' || path[index] == '/')) return false;
+    return true;
+  }
+};
+
+template <typename S>
+static void serialize(S&& serializer, DeploymentPanel& panel)
+{
+  serializer.text1b(panel.title, DeploymentPanel::titleLimit);
+  serializer.text1b(panel.path, DeploymentPanel::pathLimit);
+}
+
 class DeploymentPlan {
 public:
 
@@ -15181,6 +15241,8 @@ public:
   DeploymentApiCredentialPolicy apiCredentialPolicy;
 
   VerticalScalingFloor verticalFloor;
+
+  Vector<DeploymentPanel> panels;
 
   // The most total copies (base plus surge) a stateless plan may scale to,
   // or zero for no maximum.
@@ -15284,7 +15346,15 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.publicTLS);
 
   serializer.object(plan.whiteholes);
-  serializer.value1b(plan.networkAccess);
+  // The top bit says that panels follow the plan: one without them keeps its
+  // established bytes, and a reader that does not know them refuses the rest.
+  constexpr uint8_t hasPanels = 0x80;
+  uint8_t networkAccess = uint8_t(plan.networkAccess);
+  if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    if (!plan.panels.empty()) networkAccess |= hasPanels;
+  serializer.value1b(networkAccess);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~hasPanels));
 
   serializer.value1b(plan.useHostNetworkNamespace);
 
@@ -15299,6 +15369,13 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.value1b(plan.hasApiCredentialPolicy);
   serializer.object(plan.apiCredentialPolicy);
   serializer.object(plan.verticalFloor);
+  if ((networkAccess & hasPanels) != 0)
+  {
+    serializer.container(plan.panels, DeploymentPanel::maximumPanels, [](auto& nested, DeploymentPanel& panel) { nested.object(panel); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+      if (plan.panels.empty()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.panels.clear();
 }
 
 // A plan never carries config.versionID. The master Brain assigns it per

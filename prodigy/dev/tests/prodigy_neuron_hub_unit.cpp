@@ -53,6 +53,14 @@ class TestNeuronHubDispatch final : public NeuronHubDispatch {
 public:
 
   uint64_t metricsRequested = 0;
+  ProdigyPanelRequest panelRead;
+  bool servesPanel = false;
+
+  bool panelRequested(uint64_t, const ProdigyPanelRequest& request) override
+  {
+    panelRead = request;
+    return servesPanel;
+  }
 
   void applicationMetricsRequested(uint64_t requestID) override
   {
@@ -561,6 +569,36 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
                        sent(packed(ContainerTopic::applicationMetrics, answer)), "neuron_hub_answers_a_metrics_request");
       metrics[0].name.clear();
       suite.expect(!hub.answerApplicationMetrics(77, metrics) && hub.neuron.wBuffer.size() == 0, "neuron_hub_refuses_malformed_metrics");
+
+      // A panel read reaches the application, and one it refuses is not found.
+      const auto framed = [&](const ProdigyPanelAnswer& answer) {
+        String body = {}, payload = {};
+        ProdigyWire::serializePanelAnswer(body, answer);
+        ProdigyWire::Writer(payload).u64(78);
+        payload.append(body);
+        return packed(ContainerTopic::panel, payload);
+      };
+      ProdigyPanelRequest panel = {};
+      panel.offset = 3;
+      panel.target.assign("/globe/?hours=24"_ctv);
+      String panelBody = {}, panelPayload = {};
+      ProdigyWire::serializePanelRequest(panelBody, panel);
+      ProdigyWire::Writer(panelPayload).u64(78);
+      panelPayload.append(panelBody);
+      String panelFrame = packed(ContainerTopic::panel, panelPayload);
+      ProdigyPanelAnswer panelAnswer = {};
+      panelAnswer.status = 404;
+      hub.neuronHandler(reinterpret_cast<Message *>(panelFrame.data()));
+      suite.expect(dispatch.panelRead.offset == 3 && dispatch.panelRead.target.equals(panel.target) && sent(framed(panelAnswer)),
+                   "neuron_hub_answers_an_unknown_panel_read");
+      dispatch.servesPanel = true;
+      hub.neuronHandler(reinterpret_cast<Message *>(panelFrame.data()));
+      panelAnswer.status = 200;
+      panelAnswer.totalBytes = 5;
+      panelAnswer.bytes.assign("de"_ctv);
+      suite.expect(hub.neuron.wBuffer.size() == 0 && hub.answerPanel(78, panelAnswer) && sent(framed(panelAnswer)), "neuron_hub_answers_a_panel_read");
+      panelAnswer.totalBytes = 1;
+      suite.expect(!hub.answerPanel(78, panelAnswer), "neuron_hub_refuses_a_malformed_panel_answer");
       hub.neuron.wBuffer.clear();
       ::close(client);
     }

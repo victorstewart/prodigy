@@ -50,6 +50,28 @@ Prodigy raises a growth alert when an application:
 
 An alert never changes scaling. Each one is written once to the Brain log and the deployment's Mothership progress when it starts, and stays in the deployment report's `rolloutHold` as `growth alert: ...` while it lasts. Prodigy sends no push notification or email for it. The one-hour and three-step histories belong to the master Brain and start again after a failover.
 
+## Panels
+
+An application can add pages to the Prodigy apps. Each one appears while the application is deployed and goes when it is destroyed.
+
+```json
+"panels": [
+  { "title": "Globe", "path": "/globe/" }
+]
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `panels[].title` | The page's name in the apps, 1 to 32 bytes |
+| `panels[].path` | The page's first file, an absolute path. One that ends in `/` means its `index.html` by convention |
+
+- A plan may declare up to eight panels with different paths. A task cannot have any.
+- The page is HTML and WebAssembly, usually an Oxide app. The application's own containers serve its files and data through their Neuron, so it needs no port, domain or certificate.
+- The application must answer `panelRequested` (`NeuronHub` or the C++ SDK). `prodigy/panel.files.h` serves the files from the container's image.
+- The page reads its files and data by relative URL with `GET`. It can reach nothing else, and holds none of the device's keys.
+- Every enrolled device may open a panel, as with application metrics.
+- A plan with a panel is refused until every connected Brain runs a Prodigy version that reads it. Redeploy the application without it before downgrading Prodigy.
+
 ## Per-container sizes and child limits
 
 Use JSON integers for these `config` fields. For each base size, choose one unit and specify the field only once. Mothership converts 1 GB to 1,024 MB. The ranges include both endpoints.

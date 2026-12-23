@@ -1781,6 +1781,46 @@ static bool deserializeCredentialFailurePayload(const uint8_t *input, uint64_t i
   return failure.valid();
 }
 
+// offset(8) then the target, to the end.
+static bool serializePanelRequest(String& output, const ProdigyPanelRequest& request)
+{
+  output.clear();
+  if (!ProdigyPanelRequest::targetValid(request.target)) return false;
+  Writer writer(output);
+  writer.u64(request.offset);
+  writer.raw(request.target.data(), request.target.size());
+  return true;
+}
+
+static bool deserializePanelRequest(const uint8_t *input, uint64_t inputSize, ProdigyPanelRequest& request)
+{
+  Reader reader(input, inputSize);
+  if (inputSize <= 8 || inputSize > 8 + ProdigyPanelRequest::maximumTargetBytes || !reader.u64(request.offset)) return false;
+  request.target = String(const_cast<uint8_t *>(input + 8), inputSize - 8, Copy::yes);
+  return ProdigyPanelRequest::targetValid(request.target);
+}
+
+// status(2) totalBytes(8) then the bytes, to the end.
+static bool serializePanelAnswer(String& output, const ProdigyPanelAnswer& answer)
+{
+  output.clear();
+  if (!answer.valid()) return false;
+  Writer writer(output);
+  writer.u16(answer.status);
+  writer.u64(answer.totalBytes);
+  writer.raw(answer.bytes.data(), answer.bytes.size());
+  return true;
+}
+
+static bool deserializePanelAnswer(const uint8_t *input, uint64_t inputSize, ProdigyPanelAnswer& answer)
+{
+  Reader reader(input, inputSize);
+  if (inputSize < 10 || inputSize > 10 + ProdigyPanelAnswer::maximumBytes || !reader.u16(answer.status) || !reader.u64(answer.totalBytes)) return false;
+  answer.bytes.clear();
+  if (inputSize > 10) answer.bytes = String(const_cast<uint8_t *>(input + 10), inputSize - 10, Copy::yes);
+  return answer.valid();
+}
+
 // version(1) count(2), then per metric: groupLength(1) group nameLength(1)
 // name unit(1) value(f64) stepSeconds(4) historyCount(2) history(f64 each).
 static bool serializeApplicationMetrics(String& output, const Vector<ProdigyApplicationMetric>& metrics)

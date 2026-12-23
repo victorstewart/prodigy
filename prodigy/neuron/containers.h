@@ -1636,6 +1636,9 @@ public:
   // asked: only that answer is relayed.
   bool offersApplicationMetrics = false;
   uint64_t applicationMetricsRequestID = 0;
+  // Panel reads passed to this container and not answered, oldest first.
+  static constexpr uint32_t maximumPanelRequests = 64;
+  Vector<uint64_t> panelRequestIDs;
   // One in-place relaunch per stalled recovery. Reset when the container
   // reports healthy; not persisted, so a Neuron restart permits at most one
   // more. recoveryStallRelaunchKillPending marks the kill this Neuron sent
@@ -2736,6 +2739,7 @@ public:
     credentialFailures.clear();
     offersApplicationMetrics = false;
     applicationMetricsRequestID = 0;
+    panelRequestIDs.clear();
     armHealthDeadlineIn(plan.config.msTilHealthy);
   }
 

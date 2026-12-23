@@ -415,6 +415,10 @@ const ContainerTopicCredentialFailing ContainerTopic = 42
 // and ignores the body.
 const ContainerTopicApplicationMetrics ContainerTopic = 43
 
+// ContainerTopicPanel is a read of a panel the deployment plan declares. This
+// SDK does not answer it yet; it accepts the topic and ignores the body.
+const ContainerTopicPanel ContainerTopic = 44
+
 // CredentialKind says which delivered credential a failure report names. The
 // name is, in order: ApiCredential.Name, TlsIdentity.Name and
 // TlsResumptionSnapshot.WormholeName.
@@ -869,7 +873,7 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		return outbound, nil
 	case ContainerTopicStatefulStoreSeedAuthority, ContainerTopicStatefulStoreSourceCut,
 		ContainerTopicStatefulStoreProofRecovery, ContainerTopicStatefulShardGroups,
-		ContainerTopicConditionalHandoff, ContainerTopicApplicationMetrics:
+		ContainerTopicConditionalHandoff, ContainerTopicApplicationMetrics, ContainerTopicPanel:
 		return outbound, nil
 	case ContainerTopicStop:
 		hub.shutdownRequested.Store(true)

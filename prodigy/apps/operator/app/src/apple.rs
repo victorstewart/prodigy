@@ -1,10 +1,12 @@
 //! [`Host`] on iPhone, iPad and Mac, over `apple/system.m`.
 
+use crate::panels::{self, Ask};
 use crate::{Confirmed, Host, Note};
 #[cfg(target_os = "macos")]
 use crate::{Answered, Field, FieldKind, Form};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::mpsc::Sender;
 use std::sync::{Mutex, PoisonError};
 
 unsafe extern "C" {
@@ -21,6 +23,74 @@ unsafe extern "C" {
     fn prodigy_notify(name: *const c_char, title: *const c_char, text: *const c_char);
     fn prodigy_asks_face() -> c_int;
     fn prodigy_confirm(reason: *const c_char, owner: *mut c_void, done: unsafe extern "C" fn(*mut c_void, *const c_char));
+}
+
+unsafe extern "C" {
+    fn prodigy_panel_show(url: *const c_char, load: u64, x: f32, y: f32, w: f32, h: f32, shown: c_int, dark: c_int);
+    fn prodigy_panel_hide();
+    fn prodigy_panel_answer(task: *mut c_void, status: c_int, bytes: *const u8, length: usize, failure: *const c_char);
+}
+
+/// The web view's callbacks carry no owner, and there is one app.
+struct Panels {
+    asks: Option<Sender<Ask>>,
+    wake: Option<fn()>,
+    place: Option<panels::Place>,
+    failure: Option<String>,
+}
+
+static PANELS: Mutex<Panels> = Mutex::new(Panels { asks: None, wake: None, place: None, failure: None });
+
+/// A web view's task, which only `prodigy_panel_answer` may use.
+struct Task(*mut c_void);
+
+unsafe impl Send for Task {}
+
+impl Task {
+    fn answer(self, answer: Result<panels::File, String>) {
+        let (status, bytes, failure) = match answer {
+            Ok(file) => (c_int::from(file.status), file.bytes, None),
+            Err(why) => (0, Vec::new(), Some(c(&why))),
+        };
+        let failure = failure.as_ref().map_or(std::ptr::null(), |why| why.as_ptr());
+        unsafe { prodigy_panel_answer(self.0, status, bytes.as_ptr(), bytes.len(), failure) };
+    }
+}
+
+/// # Safety
+/// `url` is a C string, and `task` is answered once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prodigy_panel_read(url: *const c_char, task: *mut c_void) {
+    let url = unsafe { CStr::from_ptr(url) }.to_string_lossy();
+    let task = Task(task);
+    let asks = PANELS.lock().unwrap_or_else(PoisonError::into_inner).asks.clone();
+    let (Some((application, target)), Some(asks)) = (panels::parse(&url), asks) else {
+        task.answer(Err("Not a panel".into()));
+        return;
+    };
+    let _ = asks.send(Ask::Read { application, target, done: Box::new(move |answer| task.answer(answer)) });
+}
+
+/// # Safety
+/// `url` is a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prodigy_panel_mime(url: *const c_char) -> *const c_char {
+    static LAST: Mutex<Option<CString>> = Mutex::new(None);
+    let url = unsafe { CStr::from_ptr(url) }.to_string_lossy();
+    let kind = c(panels::parse(&url).map_or("application/octet-stream", |(_, target)| panels::mime(&target)));
+    // Only the main thread asks, and it copies the text at once.
+    LAST.lock().unwrap_or_else(PoisonError::into_inner).insert(kind).as_ptr()
+}
+
+/// # Safety
+/// `failure` is a C string or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn prodigy_panel_state(failure: *const c_char) {
+    let mut panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+    panels.failure = (!failure.is_null()).then(|| unsafe { CStr::from_ptr(failure) }.to_string_lossy().into_owned());
+    if let Some(wake) = panels.wake {
+        wake();
+    }
 }
 
 static LINKS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -170,6 +240,36 @@ impl Host for AppleHost {
         }
         let owner = Box::into_raw(Box::new(done));
         unsafe { prodigy_confirm(c(reason).as_ptr(), owner.cast(), finish) };
+    }
+
+    fn serve_panels(&self, asks: Sender<Ask>) {
+        let mut panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+        (panels.asks, panels.wake) = (Some(asks), Some(self.wake));
+    }
+
+    fn place_panel(&self, place: Option<panels::Place>) {
+        let mut panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+        if panels.place == place {
+            return;
+        }
+        let loads = |place: &Option<panels::Place>| place.as_ref().map(|place| (place.url.clone(), place.load));
+        if loads(&panels.place) != loads(&place) {
+            panels.failure = None;
+        }
+        panels.place.clone_from(&place);
+        // The web view may call back before these return.
+        drop(panels);
+        match place {
+            Some(place) => {
+                let (area, shown, dark) = (place.area, c_int::from(place.shown), c_int::from(place.dark));
+                unsafe { prodigy_panel_show(c(&place.url).as_ptr(), place.load, area.x, area.y, area.w, area.h, shown, dark) };
+            }
+            None => unsafe { prodigy_panel_hide() },
+        }
+    }
+
+    fn panel_failure(&self) -> Option<String> {
+        PANELS.lock().unwrap_or_else(PoisonError::into_inner).failure.clone()
     }
 
     fn mothership(&self) -> Option<std::path::PathBuf> {

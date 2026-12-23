@@ -25536,6 +25536,40 @@ LOCAL_RUNTIME
           plan.advertisements.push_back(advertisement);
         }
       }
+      else if (key.equal("panels"_ctv))
+      {
+        if (field.value.type() != simdjson::dom::element_type::ARRAY)
+        {
+          deploymentFailure.assign("panels requires an array"_ctv);
+          return false;
+        }
+        for (auto item : field.value.get_array())
+        {
+          if (item.type() != simdjson::dom::element_type::OBJECT)
+          {
+            deploymentFailure.assign("panels requires objects with title and path"_ctv);
+            return false;
+          }
+          DeploymentPanel panel = {};
+          for (auto subfield : item.get_object())
+          {
+            const bool title = subfield.key == "title";
+            std::string_view text;
+            if ((!title && subfield.key != "path") || subfield.value.get(text) != simdjson::SUCCESS)
+            {
+              deploymentFailure.assign("panels requires objects with title and path"_ctv);
+              return false;
+            }
+            (title ? panel.title : panel.path).assign(text);
+          }
+          plan.panels.push_back(std::move(panel));
+        }
+        if (plan.panels.empty())
+        {
+          deploymentFailure.assign("panels must not be empty"_ctv);
+          return false;
+        }
+      }
       else if (key.equal("moveConstructively"_ctv))
       {
         if (field.value.type() != simdjson::dom::element_type::BOOL)
@@ -25804,6 +25838,12 @@ LOCAL_RUNTIME
         deploymentFailure.assign("deployment request rejected"_ctv);
         return false;
       }
+    }
+
+    if (prodigyValidateDeploymentPlanPanels(plan, deploymentFailure) == false)
+    {
+      basics_log("%s\n", deploymentFailure.c_str());
+      return false;
     }
 
     if (prodigyValidateDeploymentPlanMaximums(plan, deploymentFailure) == false)

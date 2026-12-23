@@ -68,6 +68,8 @@ static constexpr OperatorRole operatorRoleForTopic(MothershipTopic topic)
     // monitorCluster leaves out the issues a role may not see.
     case MothershipTopic::deviceAccess:
     case MothershipTopic::monitorCluster:
+    // What a panel shows is for whoever may see the application's metrics.
+    case MothershipTopic::panel:
       return OperatorRole::viewer;
     // Logs and task results are application data.
     case MothershipTopic::pullContainerLogs:

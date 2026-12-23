@@ -492,6 +492,25 @@ The container answers within about ten seconds. Payload, packed:
 
 Text is at most 64 bytes of UTF-8 without control characters. `unit` is `0` count, `1` percent, `2` bytes, `3` milliseconds, `4` per second or `5` dollars. Every `f64` is a finite little-endian IEEE 754 value. `history` is oldest first, one value every `step_seconds`, and ends before `value`; `step_seconds` is `0` exactly when it is empty. The payload after `request_id` is at most 64 KiB. The Neuron closes the stream on a malformed answer.
 
+#### `panel`
+
+Topic value: `44`. One read of a page that the application adds to the operator apps. Prodigy sends it only to a container whose deployment plan declares `panels`, and only while an operator has a panel open. Only the C++ SDK and Prodigy's own hub answer it so far; an application on another SDK must not declare a panel.
+
+The Neuron asks. Payload, packed:
+
+1. `request_id: u64`, never `0`
+2. `offset: u64`, where the part to send starts
+3. `target`, the remaining 1 to 4096 bytes: an absolute path and an optional query, printable ASCII without spaces
+
+Several requests may be open at once. The container answers each within about ten seconds, in any order. Payload, packed:
+
+1. `request_id: u64`, copied from the request
+2. `status: u16`, as in HTTP (`200`, `404`, ...), 100 to 599
+3. `total_bytes: u64`, the size of the whole
+4. the bytes from `offset`, at most 512 KiB; the panel reads the rest by offset
+
+`offset` plus the bytes never exceeds `total_bytes`. The Neuron closes the stream on a malformed answer and drops one that nobody asked for.
+
 ## Validation Requirements
 
 These checks should be enforced even in high-performance implementations.

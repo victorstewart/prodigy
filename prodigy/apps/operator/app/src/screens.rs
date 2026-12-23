@@ -86,6 +86,9 @@ fn role_text(role: &str) -> &'static str {
     }
 }
 
+/// The strip above an open panel on a narrow screen.
+pub const PANEL_HEAD: f32 = 44.0;
+
 impl<'a> View<'a, '_> {
     pub fn sub(&self) -> Color {
         self.p.theme.sub
@@ -613,13 +616,64 @@ impl<'a> View<'a, '_> {
         groups
     }
 
+    /// What is under an open panel: its name on a narrow screen, and words
+    /// while it is not there.
+    fn panel(&mut self, x: f32, y: f32, w: f32) -> f32 {
+        let state = self.state;
+        let (ink, sub) = (self.ink(), self.sub());
+        let Some(panel) = crate::panels::open(self.ui.page, self.ui.panel.as_ref(), &state.live.panels) else { return self.waiting(x, y, w) };
+        if !self.wide {
+            self.back(x, y + 12.0, "Apps");
+            self.p.text_in(rect(x + 70.0, y, w - 140.0, 0.0), &panel.title, 17.0, Semibold, ink, Align::Center);
+        }
+        let y = y + 120.0;
+        let Some(why) = &self.ui.panel_failure else {
+            self.p.text_in(rect(x, y, w, 0.0), &format!("Loading {}", panel.title), 15.0, Regular, sub, Align::Center);
+            return y;
+        };
+        let room = w.min(420.0);
+        let left = x + (w - room) * 0.5;
+        let y = y + self.p.para(left, y, room, &format!("{} could not open", panel.title), 20.0, Semibold, ink) + 6.0;
+        let y = y + self.p.para(left, y, room, why, 15.0, Regular, sub) + 18.0;
+        self.p.button(rect(left, y, 130.0, 42.0), "Try again", 15.0, Kind::Primary, None, Action::ReloadPanel);
+        y + 42.0
+    }
+
+    /// Rows that open the panels on a narrow screen, which has no side bar.
+    fn panel_rows(&mut self, x: f32, y: f32, w: f32) -> f32 {
+        let state = self.state;
+        if self.wide || state.live.panels.is_empty() {
+            return y;
+        }
+        let (ink, sub, accent) = (self.ink(), self.sub(), self.p.theme.accent);
+        let y = self.heading(x, y, w, "Panels") + 10.0;
+        self.card(x, y, w, 0.0, |v, x, y, w| {
+            let mut y = y;
+            for (index, panel) in state.live.panels.iter().enumerate() {
+                if index > 0 {
+                    v.p.rule(x, y, w);
+                }
+                v.p.press(rect(x - 8.0, y, w + 16.0, 48.0), Action::Panel(panel.application, panel.path.clone()));
+                v.p.icon(Icon::Globe, x, y + 14.0, 20.0, accent);
+                v.p.text(x + 32.0, y + 13.0, w - 60.0, &panel.title, 16.0, Medium, ink);
+                v.p.icon(Icon::Forward, x + w - 14.0, y + 17.0, 14.0, sub);
+                y += 48.0;
+            }
+            y
+        }) + 20.0
+    }
+
     fn apps(&mut self, x: f32, y: f32, w: f32) -> f32 {
         let (ink, sub) = (self.ink(), self.sub());
         let mut y = self.title(x, y, w, "Apps") + 20.0;
         if self.state.live.report.is_none() {
             return self.waiting(x, y, w);
         }
+        y = self.panel_rows(x, y, w);
         let groups = self.groups();
+        if groups.is_empty() && !self.wide && !self.state.live.panels.is_empty() {
+            y = self.heading(x, y, w, "Running") + 10.0;
+        }
         if !groups.is_empty() {
             y = self.heading(x, y, w, "Metrics") + 10.0;
             y = self.card(x, y, w, 0.0, |v, x, y, w| {
@@ -1070,6 +1124,7 @@ impl<'a> View<'a, '_> {
             Page::Issues => self.issue_list(x, y, w),
             Page::Budgets => self.budgets(x, y, w),
             Page::Devices => self.devices(x, y, w),
+            Page::Panel => self.panel(x, y, w),
             Page::Clusters | Page::Deploy | Page::Domains | Page::Credentials | Page::Update | Page::Operations => y,
         }
     }
@@ -1125,10 +1180,26 @@ impl<'a> View<'a, '_> {
         self.p.icon(Icon::Forward, w - 36.0, top + 5.0, 14.0, sub);
         let mut y = top + 40.0;
         let open = self.issues().len();
-        let mut groups: Vec<(&str, Vec<(Page, &str, Icon)>)> = Vec::new();
+        struct Item<'a> {
+            action: Action,
+            on: bool,
+            name: &'a str,
+            icon: Icon,
+        }
+        let state = self.state;
+        let current = self.ui.page;
+        let to = |(page, name, icon)| Item { action: Action::Page(page), on: page == current, name, icon };
+        let mut groups: Vec<(&str, Vec<Item>)> = Vec::new();
         let mac = self.desk.is_some();
         if self.state.cluster().is_some() {
-            groups.push((if mac { "Cluster" } else { "" }, self.pages()));
+            groups.push((if mac { "Cluster" } else { "" }, self.pages().into_iter().map(to).collect()));
+            let chosen = crate::panels::open(current, self.ui.panel.as_ref(), &state.live.panels);
+            groups.push(("Panels", state.live.panels.iter().map(|panel| Item {
+                action: Action::Panel(panel.application, panel.path.clone()),
+                on: chosen == Some(panel),
+                name: &panel.title,
+                icon: Icon::Globe,
+            }).collect()));
             let mut manage = Vec::new();
             if mac {
                 manage.push((Page::Deploy, "Deploy", Icon::Up));
@@ -1145,28 +1216,29 @@ impl<'a> View<'a, '_> {
             if mac {
                 manage.push((Page::Update, "Update Prodigy", Icon::Document));
             }
-            groups.push(("Manage", manage));
+            groups.push(("Manage", manage.into_iter().map(to).collect()));
         }
         if mac {
-            groups.push(("Mothership", vec![
+            groups.push(("Mothership", [
                 (Page::Clusters, "Clusters", Icon::Machines),
                 (Page::Credentials, "Credentials", Icon::Key),
                 (Page::Operations, "All operations", Icon::Terminal),
-            ]));
+            ].into_iter().map(to).collect()));
         }
         let working = Self::working(self.desk);
-        for (group, page, name, icon) in groups.into_iter().flat_map(|(group, items)| {
-            items.into_iter().enumerate().map(move |(at, (page, name, icon))| (if at == 0 { group } else { "" }, page, name, icon))
+        for (group, item) in groups.into_iter().flat_map(|(group, items)| {
+            items.into_iter().enumerate().map(move |(at, item)| (if at == 0 { group } else { "" }, item))
         }) {
+            let Item { action, on, name, icon } = item;
             if !group.is_empty() {
                 y += self.p.text(22.0, y + 14.0, w - 40.0, group, 12.0, Semibold, sub) + 18.0;
             }
-            let on = page == self.ui.page;
             let area = rect(12.0, y, w - 24.0, row);
             if on {
                 self.p.fill(area, 8.0, raised);
             }
-            self.p.press(area, Action::Page(page));
+            let page = if let Action::Page(page) = action { page } else { Page::Panel };
+            self.p.press(area, action);
             self.p.icon(icon, 22.0, y + (row - 18.0) * 0.5, 18.0, if on { accent } else { sub });
             let weight = if on { Semibold } else { Regular };
             self.p.text(50.0, y + (row - line(size)) * 0.5, w - 90.0, name, size, weight, ink);

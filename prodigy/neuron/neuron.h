@@ -7973,6 +7973,20 @@ public:
           queueApplicationMetricsToBrain(container->plan.uuid, requestID, metrics);
           break;
         }
+      case ContainerTopic::panel:
+        {
+          // Validated above: requestID(8) and a well-formed answer.
+          uint64_t requestID = 0;
+          (void)ProdigyWire::Reader(args, sizeof(requestID)).u64(requestID);
+          auto& asked = container->panelRequestIDs;
+          const auto it = std::find(asked.begin(), asked.end(), requestID);
+          if (it == asked.end()) break;
+          asked.erase(it);
+          String answer = {};
+          answer.setInvariant(args + sizeof(requestID), uint64_t(terminal - args) - sizeof(requestID));
+          queuePanelAnswerToBrain(container->plan.uuid, requestID, answer);
+          break;
+        }
       case ContainerTopic::healthy:
         {
           // Validated above: empty, or the resize adoption declaration.
@@ -10208,6 +10222,13 @@ protected:
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
 
+  void queuePanelAnswerToBrain(uint128_t containerUUID, uint64_t requestID, const String& answer)
+  {
+    if (brain == nullptr) return;
+    Message::construct(brain->wBuffer, NeuronTopic::panel, containerUUID, requestID, answer);
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
   void queueMachineLoadToBrain(void)
   {
     if (brain == nullptr) return;
@@ -11318,6 +11339,37 @@ public:
           String payload = {};
           ProdigyWire::Writer(payload).u64(requestID);
           (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::applicationMetrics, payload);
+          Ring::queueSend(container);
+          break;
+        }
+      case NeuronTopic::panel:
+        {
+          // containerUUID(16) requestID(8) request{4}
+          uint128_t containerUUID = 0;
+          uint64_t requestID = 0;
+          String request = {};
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, requestID);
+          Message::extractToStringView(args, request);
+          const auto it = containers.find(containerUUID);
+          Container *container = it == containers.end() ? nullptr : it->second;
+          if (container == nullptr || container->pendingDestroy || !streamIsActive(container))
+          {
+            ProdigyPanelAnswer absent = {};
+            absent.status = 503;
+            String answer = {};
+            (void)ProdigyWire::serializePanelAnswer(answer, absent);
+            queuePanelAnswerToBrain(containerUUID, requestID, answer);
+            break;
+          }
+          // The Brain gives up on a read long before this many wait.
+          auto& asked = container->panelRequestIDs;
+          if (asked.size() >= Container::maximumPanelRequests) asked.erase(asked.begin());
+          asked.push_back(requestID);
+          String payload = {};
+          ProdigyWire::Writer(payload).u64(requestID);
+          payload.append(request);
+          (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::panel, payload);
           Ring::queueSend(container);
           break;
         }

@@ -50762,6 +50762,38 @@ static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
   send(ContainerTopic::applicationMetrics, metricsAnswer);
   suite.expect(metricsAnswers(4) == int32_t(encodedMetrics.size()) && container->applicationMetricsRequestID == 0, "neuron_relays_the_asked_metrics_once");
 
+  // Panels: a read reaches the container, and only its answer goes back.
+  auto panelAnswers = [&](uint64_t requestID) {
+    uint32_t count = 0;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::panel) return;
+      uint8_t *args = frame->args;
+      uint128_t uuid = 0;
+      uint64_t answered = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, answered);
+      count += uuid == container->plan.uuid && answered == requestID;
+    });
+    return count;
+  };
+  ProdigyPanelRequest panelRead = {};
+  panelRead.target.assign("/globe/"_ctv);
+  ProdigyPanelAnswer panelPart = {};
+  panelPart.status = 200;
+  String panelBody = {}, panelReply = {}, panelPayload = {};
+  (void)ProdigyWire::serializePanelRequest(panelBody, panelRead);
+  (void)ProdigyWire::serializePanelAnswer(panelReply, panelPart);
+  ProdigyWire::Writer(panelPayload).u64(6);
+  panelPayload.append(panelReply);
+  send(ContainerTopic::panel, panelPayload);
+  suite.expect(panelAnswers(6) == 0, "neuron_drops_a_panel_answer_nobody_asked_for");
+  neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::panel, container->plan.uuid, uint64_t(5), panelBody));
+  suite.expect(panelAnswers(5) == 1 && container->panelRequestIDs.empty(), "neuron_answers_a_panel_read_for_an_absent_container");
+  container->panelRequestIDs.push_back(6);
+  send(ContainerTopic::panel, panelPayload);
+  send(ContainerTopic::panel, panelPayload);
+  suite.expect(panelAnswers(6) == 1 && container->panelRequestIDs.empty(), "neuron_relays_a_panel_answer_once");
+
   auto loadSamples = [&]() {
     uint32_t count = 0;
     forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
@@ -55244,6 +55276,76 @@ static void testOperatorDevices(TestSuite& suite)
   suite.expect(brain.machineLoadViews.empty(), "operator_load_is_forgotten_when_nobody_asks");
   OperatorMonitoring none = monitor(device, OperatorMonitoring::Action::applicationMetrics, 0x77);
   suite.expect(!none.success && none.failure.size() > 0 && brain.applicationMetricsViews.empty(), "operator_metrics_need_a_container");
+
+  // Panels: listed from the plans, read from a container, answered once.
+  auto panels = [&](Mothership *stream, uint16_t applicationID, uint32_t sequence) {
+    OperatorPanelExchange request = {};
+    request.applicationID = applicationID;
+    request.sequence = sequence;
+    if (applicationID != 0)
+    {
+      request.action = OperatorPanelExchange::Action::read;
+      request.target.assign("/globe/"_ctv);
+    }
+    String body, frame;
+    BitseryEngine::serialize(body, request);
+    stream->wBuffer.clear();
+    brain.mothershipHandler(stream, buildMothershipMessage(frame, MothershipTopic::panel, body));
+  };
+  auto panelReply = [&](Mothership *stream, OperatorPanelExchange& decoded) {
+    bool found = false;
+    forEachMessageInBuffer(stream->wBuffer, [&](Message *message) {
+      uint8_t *args = message->args;
+      String bytes;
+      Message::extractToString(args, bytes);
+      found |= MothershipTopic(message->topic) == MothershipTopic::panel && BitseryEngine::deserializeSafe(bytes, decoded);
+    });
+    stream->wBuffer.clear();
+    return found;
+  };
+  OperatorPanelExchange panel = {};
+  ApplicationDeployment shown = {};
+  shown.plan.config.applicationID = 0x77;
+  auto& declared = shown.plan.panels.emplace_back();
+  declared.title.assign("Globe"_ctv);
+  declared.path.assign("/globe/"_ctv);
+  brain.deploymentsByApp.insert_or_assign(uint16_t(0x77), &shown);
+  panels(device, 0, 0);
+  suite.expect(panelReply(device, panel) && panel.success && panel.panels.size() == 1 && panel.panels[0].applicationID == 0x77 &&
+                   panel.panels[0].title.equals("Globe"_ctv) && panel.panels[0].path.equals("/globe/"_ctv), "operator_panels_are_listed_from_the_plans");
+  panels(device, 0x77, 4);
+  suite.expect(panelReply(device, panel) && !panel.success && panel.sequence == 4 && panel.failure.size() > 0 && brain.pendingPanelReads.empty(),
+               "operator_panel_needs_a_container");
+  ContainerView globe = {};
+  globe.uuid = 0x4701;
+  globe.machine = &lost;
+  brain.containers.insert_or_assign(globe.uuid, &globe);
+  auto waitFor = [&](uint64_t requestID) {
+    brain.pendingPanelReads.push_back({requestID, globe.uuid, device, device->connectionIncarnation, Time::msSinceBoot() + 10'000, 6, 1});
+  };
+  ProdigyPanelAnswer part = {};
+  part.status = 200;
+  part.totalBytes = 3;
+  part.bytes.assign("bc"_ctv);
+  String encoded = {};
+  (void)ProdigyWire::serializePanelAnswer(encoded, part);
+  waitFor(31);
+  brain.notePanelAnswer(&lost.neuron, globe.uuid, 30, encoded);
+  suite.expect(!panelReply(device, panel) && brain.pendingPanelReads.size() == 1, "operator_panel_ignores_an_unasked_answer");
+  brain.notePanelAnswer(&lost.neuron, globe.uuid, 31, encoded);
+  suite.expect(panelReply(device, panel) && panel.success && panel.sequence == 6 && panel.offset == 1 && panel.status == 200 && panel.totalBytes == 3 &&
+                   panel.bytes.equals("bc"_ctv) && brain.pendingPanelReads.empty(), "operator_panel_answer_reaches_the_device");
+  waitFor(32);
+  brain.expirePanelReads(Time::msSinceBoot() + 20'000);
+  suite.expect(panelReply(device, panel) && !panel.success && panel.sequence == 6 && brain.pendingPanelReads.empty(), "operator_panel_read_expires");
+  waitFor(33);
+  brain.pendingPanelReads.back().streamIncarnation += 1;
+  brain.notePanelAnswer(&lost.neuron, globe.uuid, 33, encoded);
+  suite.expect(!panelReply(device, panel) && brain.pendingPanelReads.empty(), "operator_panel_answer_skips_a_reconnected_stream");
+  brain.deploymentsByApp.erase(uint16_t(0x77));
+  brain.containers.erase(globe.uuid);
+  panels(device, 0, 0);
+  suite.expect(panelReply(device, panel) && panel.success && panel.panels.empty(), "operator_panel_goes_with_its_application");
   brain.machines.erase(&lost);
   state.apiCredentialExpiryNotices.clear();
   state.operatorDevices[0].role = OperatorRole::administrator;
@@ -55484,8 +55586,12 @@ static void testGrowthMaximumNeedsEveryBrainReader(TestSuite& suite)
   String planFailure;
   (void)brain.validateDeploymentPlanAdmission(plan, planFailure);
   suite.expect(!textContains(planFailure, "maxValue"), "plan_without_a_maximum_needs_no_reader");
+  acknowledge(supported & ~ProdigyPanelsCapability);
+  suite.expect((supported & ProdigyPanelsCapability) != 0 && !brain.panelReadersCurrent(failure) &&
+                   textContains(failure, "update Prodigy on every Brain first"), "panels_refused_while_a_brain_cannot_read_them");
   acknowledge(supported);
   suite.expect(brain.growthMaximumReadersCurrent(failure), "growth_maximum_admitted_once_every_brain_reads_it");
+  suite.expect(brain.panelReadersCurrent(failure), "panels_admitted_once_every_brain_reads_them");
   brain.brains.clear();
 }
 

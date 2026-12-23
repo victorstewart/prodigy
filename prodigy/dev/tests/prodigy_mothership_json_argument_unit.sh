@@ -297,6 +297,21 @@ for tag, stateful, expected in [
     candidate = copy.deepcopy(stateful_plan)
     candidate['stateful'].update(stateful)
     cases.append(('max-shard-groups-' + tag, candidate, expected))
+globe = {'title': 'Globe', 'path': '/globe/'}
+shape = "invalid plan: a panel needs a title of 1 to 32 bytes and an absolute path of letters, digits, '-', '_', '.' and '/'"
+for tag, panels, expected in [
+        ('admitted', [globe, {'title': 'Traffic map', 'path': '/map/index.html'}], 'no file exists at containerPath provided'),
+        ('not-an-array', globe, 'deploy failed: panels requires an array'),
+        ('empty', [], 'deploy failed: panels must not be empty'),
+        ('unknown-field', [dict(globe, port=80)], 'deploy failed: panels requires objects with title and path'),
+        ('number', [dict(globe, title=1)], 'deploy failed: panels requires objects with title and path'),
+        ('relative', [dict(globe, path='globe/')], shape),
+        ('parent', [dict(globe, path='/../etc')], shape),
+        ('same-path', [globe, globe], 'invalid plan: two panels have the same path'),
+        ('too-many', [dict(globe, path=f'/{index}') for index in range(9)], 'invalid plan: at most 8 panels')]:
+    candidate = copy.deepcopy(plan)
+    candidate['panels'] = panels
+    cases.append(('panels-' + tag, candidate, expected))
 # Every stateful application is durable; the memory-only seeding flag is gone
 # whatever its value.
 for value in (True, False):

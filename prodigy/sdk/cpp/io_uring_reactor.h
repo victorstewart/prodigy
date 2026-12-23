@@ -445,7 +445,8 @@ private:
       auto held = [](const Bytes& frame) {
         const ContainerTopic topic = Detail::frameTopic(frame);
         return frame.empty() == false && topic != ContainerTopic::healthy && topic != ContainerTopic::runtimeReady &&
-               topic != ContainerTopic::credentialFailing && topic != ContainerTopic::applicationMetrics;
+               topic != ContainerTopic::credentialFailing && topic != ContainerTopic::applicationMetrics &&
+               topic != ContainerTopic::panel;
       };
       std::size_t adding = 0;
       for (const Bytes& frame : frames)
