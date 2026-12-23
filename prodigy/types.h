@@ -5100,6 +5100,11 @@ public:
   // and then also when a new application version was submitted we'd have to choose the larger of the two
   bool neverShard = false;
 
+  // The most shard groups autoscaling may grow the store to; zero leaves only
+  // Prodigy's own limit (maxStatefulShardGroups). Groups a store already has
+  // are kept whatever this says.
+  uint32_t maxShardGroups = 0;
+
   StatefulWriterMode writerMode = StatefulWriterMode::localSingleWriter;
 };
 
@@ -5123,11 +5128,28 @@ static void serialize(S&& serializer, StatefulDeploymentPlan& plan)
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
   serializer.value1b(plan.neverShard);
   // Preserve legacy local/all-masters bytes. The retired global single-writer
-  // value and anything above it fail closed.
-  serializer.value1b(plan.writerMode);
-  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
-    if (uint8_t(plan.writerMode) > uint8_t(StatefulWriterMode::allMasters))
+  // value and anything above it fail closed. The top bit says that
+  // maxShardGroups follows: a plan without one keeps its established bytes,
+  // and a reader that does not know the bit refuses the plan.
+  constexpr uint8_t hasMaxShardGroups = 0x80;
+  uint8_t writerMode = uint8_t(plan.writerMode);
+  if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    if (plan.maxShardGroups != 0) writerMode |= hasMaxShardGroups;
+  serializer.value1b(writerMode);
+  uint32_t maxShardGroups = plan.maxShardGroups;
+  if ((writerMode & hasMaxShardGroups) != 0) serializer.value4b(maxShardGroups);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
+    const bool bounded = (writerMode & hasMaxShardGroups) != 0;
+    writerMode &= ~hasMaxShardGroups;
+    if (writerMode > uint8_t(StatefulWriterMode::allMasters) || (bounded && maxShardGroups == 0))
+    {
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
+      return;
+    }
+    plan.writerMode = StatefulWriterMode(writerMode);
+    plan.maxShardGroups = bounded ? maxShardGroups : 0;
+  }
 }
 
 static inline uint64_t prodigyRuntimeStatefulServicePrefix(uint16_t applicationID, uint8_t serviceID)
@@ -5420,8 +5442,10 @@ static constexpr uint64_t ProdigyProvisioningFreezeCapability = uint64_t(1) << 3
 // Without an election by authority state, the peer offers its API credential
 // sets to a new master and, as master, takes the newer ones offered to it.
 static constexpr uint64_t ProdigyApiCredentialCollectionCapability = uint64_t(1) << 40;
+// The peer decodes a plan that carries a scaler maxValue or stateful.maxShardGroups.
+static constexpr uint64_t ProdigyGrowthMaximumCapability = uint64_t(1) << 41;
 // The peer decodes a v49 authority snapshot, which carries operator devices.
-static constexpr uint64_t ProdigyOperatorDevicesCapability = uint64_t(1) << 41;
+static constexpr uint64_t ProdigyOperatorDevicesCapability = uint64_t(1) << 42;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -12999,9 +13023,14 @@ public:
   uint32_t minEvaluationIntervalSeconds = defaultMinEvaluationIntervalSeconds;
   double threshold;
   Direction direction = Direction::upscale; // some applications (like databases) might not downscale ever
-  // A scaler has no bounds: it grows while its metric says so until the
-  // cluster runs out of resources.  Floors are the plan's own stateless.nBase
-  // and config resources, and a stateful application's current shard groups.
+  // The most an upscale rule may grow its target to: total copies for a
+  // horizontal rule, one member's cores or MB for a vertical one.  Zero is no
+  // maximum: the rule then grows until the machine budget or the fleet runs
+  // out.  The lowest maximum among a target's upscale rules applies
+  // (DeploymentPlan::horizontalMaximum and verticalMaximum).  Floors are the
+  // plan's own stateless.nBase and config resources, and a stateful
+  // application's current shard groups.
+  uint32_t maxValue = 0;
 };
 
 class ProdigyMetrics {
@@ -13236,9 +13265,12 @@ static void serialize(S&& serializer, Scaler& scaler)
   // Only 0 and 1 were valid directions. Old controllers abstain from an
   // explicitly tagged rule; old minValue/maxValue bytes never opt in.
   constexpr uint8_t hasEvaluationInterval = 0x80;
+  // The second retired word carries maxValue only under this tag.  A reader
+  // without it refuses the rule instead of scaling without the maximum.
+  constexpr uint8_t hasMaximum = 0x40;
   uint8_t direction = uint8_t(scaler.direction);
   uint32_t interval = 0;
-  uint32_t reserved = 0;
+  uint32_t maximum = 0;
   using Serializer = std::remove_cvref_t<S>;
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
@@ -13247,15 +13279,23 @@ static void serialize(S&& serializer, Scaler& scaler)
       direction |= hasEvaluationInterval;
       interval = scaler.minEvaluationIntervalSeconds;
     }
+    if (scaler.maxValue != 0)
+    {
+      direction |= hasMaximum;
+      maximum = scaler.maxValue;
+    }
   }
   serializer.value1b(direction);
   serializer.value4b(interval);
-  serializer.value4b(reserved);
+  serializer.value4b(maximum);
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
   {
     const bool tagged = (direction & hasEvaluationInterval) != 0;
-    direction &= ~hasEvaluationInterval;
-    if (direction > uint8_t(Scaler::Direction::downscale) || (tagged && reserved != 0))
+    const bool bounded = (direction & hasMaximum) != 0;
+    direction &= ~(hasEvaluationInterval | hasMaximum);
+    // A tagged maximum of zero lost its value on the way: never read it as
+    // no maximum.
+    if (direction > uint8_t(Scaler::Direction::downscale) || (bounded ? maximum == 0 : tagged && maximum != 0))
     {
       serializer.adapter().error(bitsery::ReaderError::InvalidData);
       return;
@@ -13265,6 +13305,7 @@ static void serialize(S&& serializer, Scaler& scaler)
     // Keep that rule disabled until an authority supplies its interval
     // again; the autoscaler reports every such disabled rule.
     scaler.minEvaluationIntervalSeconds = tagged ? interval : Scaler::defaultMinEvaluationIntervalSeconds;
+    scaler.maxValue = bounded ? maximum : 0;
   }
 }
 
@@ -15134,6 +15175,64 @@ public:
   DeploymentApiCredentialPolicy apiCredentialPolicy;
 
   VerticalScalingFloor verticalFloor;
+
+  // The most total copies (base plus surge) a stateless plan may scale to,
+  // or zero for no maximum.
+  uint32_t horizontalMaximum(void) const
+  {
+    uint32_t lowest = 0;
+    for (const HorizontalScaler& scaler : horizontalScalers) lowest = lowerMaximum(lowest, scaler);
+    return lowest;
+  }
+
+  // The most of one resource a member may scale to, or zero for no maximum.
+  uint32_t verticalMaximum(ScalingDimension resource) const
+  {
+    uint32_t lowest = 0;
+    for (const VerticalScaler& scaler : verticalScalers)
+      if (scaler.resource == resource) lowest = lowerMaximum(lowest, scaler);
+    return lowest;
+  }
+
+  uint32_t memberResource(ScalingDimension resource) const
+  {
+    switch (resource)
+    {
+      case ScalingDimension::cpu: return config.nLogicalCores;
+      case ScalingDimension::memory: return config.memoryMB;
+      case ScalingDimension::storage: return config.storageMB;
+      default: return 0;
+    }
+  }
+
+  // What the plan was submitted with, whatever scaling has added since.
+  uint32_t startingMemberResource(ScalingDimension resource) const
+  {
+    if (!verticalFloor.recorded()) return memberResource(resource);
+    switch (resource)
+    {
+      case ScalingDimension::cpu: return verticalFloor.nLogicalCores;
+      case ScalingDimension::memory: return verticalFloor.memoryMB;
+      case ScalingDimension::storage: return verticalFloor.storageMB;
+      default: return 0;
+    }
+  }
+
+  bool hasGrowthMaximum(void) const
+  {
+    auto bounded = [](const Scaler& scaler) { return scaler.maxValue != 0; };
+    return stateful.maxShardGroups != 0 ||
+           std::any_of(horizontalScalers.begin(), horizontalScalers.end(), bounded) ||
+           std::any_of(verticalScalers.begin(), verticalScalers.end(), bounded);
+  }
+
+private:
+
+  static uint32_t lowerMaximum(uint32_t lowest, const Scaler& scaler)
+  {
+    if (scaler.direction != Scaler::Direction::upscale || scaler.maxValue == 0) return lowest;
+    return lowest == 0 ? scaler.maxValue : std::min(lowest, scaler.maxValue);
+  }
 };
 
 // The store protocol a stateful deployment speaks follows from what its plan

@@ -1,0 +1,141 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The credentials that a hub reported as failing.
+
+#![dialect(Rust)]
+
+use prodigy_wire::{credential_failing_payload, ContainerTopic, CredentialDelta, CredentialKind, MessageFrame, WireError};
+
+/// Reports that are kept of one credential, whose oldest makes room, and in all.
+const MAX_PER_CREDENTIAL: usize = 4;
+const MAX_REPORTS: usize = 256;
+
+struct Report
+{
+   kind: CredentialKind,
+   name: String,
+   generation: u64,
+   payload: Vec<u8>,
+}
+
+impl Report
+{
+   fn is_of(&self, kind: CredentialKind, name: &str) -> bool
+   {
+      self.kind == kind && self.name.as_str() == name
+   }
+
+   fn is_redelivered(&self, delta: &CredentialDelta) -> bool
+   {
+      let same = |name: &String, generation: u64| *name == self.name && generation == self.generation;
+      match self.kind
+      {
+         CredentialKind::Api => delta.updated_api.iter().any(|it| same(&it.name, it.generation)),
+         CredentialKind::TlsIdentity => delta.updated_tls.iter().any(|it| same(&it.name, it.generation)),
+         CredentialKind::TlsResumption => {
+            delta.updated_resumption_snapshots.iter().any(|it| same(&it.wormhole_name, it.generation))
+         }
+      }
+   }
+}
+
+/// Oldest first. A new Neuron connection hears all of them again, and the first `sent` went out on this one.
+#[derive(Default)]
+pub struct CredentialFailures
+{
+   reports: Vec<Report>,
+   sent: usize,
+   has_asked: bool,
+   is_accepted: bool,
+}
+
+impl CredentialFailures
+{
+   pub fn forget_neuron(&mut self)
+   {
+      self.sent = 0;
+      self.has_asked = false;
+      self.is_accepted = false;
+   }
+
+   pub fn accept(&mut self)
+   {
+      self.is_accepted = true;
+   }
+
+   /// What this connection has yet to carry. An older Neuron closes the stream on an unknown topic, so the first report
+   /// only asks, with a ping. The reports follow a pong that names the capability.
+   pub fn take_frames(&mut self) -> Vec<MessageFrame>
+   {
+      let mut frames = Vec::new();
+      if self.sent == self.reports.len()
+      {
+         return frames;
+      }
+      if !self.is_accepted
+      {
+         if !self.has_asked
+         {
+            self.has_asked = true;
+            frames.push(MessageFrame { topic: ContainerTopic::Ping, payload: Vec::new() });
+         }
+         return frames;
+      }
+      for report in &self.reports[self.sent..]
+      {
+         frames.push(MessageFrame { topic: ContainerTopic::CredentialFailing, payload: report.payload.clone() });
+      }
+      self.sent = self.reports.len();
+      frames
+   }
+
+   pub fn report(
+      &mut self,
+      kind: CredentialKind,
+      name: &str,
+      generation: u64,
+      reason: &str,
+   ) -> Result<(), WireError>
+   {
+      let payload = credential_failing_payload(kind, name, generation, reason)?;
+      let mut oldest = None;
+      let mut count = 0;
+      for (index, report) in self.reports.iter().enumerate()
+      {
+         if report.is_of(kind, name)
+         {
+            if report.generation == generation
+            {
+               return Ok(());
+            }
+            if oldest.is_none()
+            {
+               oldest = Some(index);
+            }
+            count += 1;
+         }
+      }
+      match oldest
+      {
+         Some(index) if count == MAX_PER_CREDENTIAL => {
+            self.reports.remove(index);
+            if index < self.sent
+            {
+               self.sent -= 1;
+            }
+         }
+         _ if self.reports.len() == MAX_REPORTS => return Err(WireError::InvalidCredentialFailure),
+         _ => {}
+      }
+      self.reports.push(Report { kind, name: name.to_string(), generation, payload });
+      Ok(())
+   }
+
+   /// A credential that was delivered again may fail again.
+   pub fn forget_redelivered(&mut self, delta: &CredentialDelta)
+   {
+      self.sent = self.reports[..self.sent].iter().filter(|it| !it.is_redelivered(delta)).count();
+      self.reports.retain(|it| !it.is_redelivered(delta));
+   }
+}

@@ -1,0 +1,70 @@
+-- Copyright 2026 Victor Stewart
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An array is read one item after another.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Arrays ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.prodigy_wire.crate.needs use codec-impl-Reader-a-array_of-loop-self-preserved-goal
+from Rattle.prodigy_wire.specs use Through, array, listed
+from native.List use length
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub through_end : {A : Type 0} (step : A → List ℕ → List ℕ → Type 0) (items : List A) (last : A) {before middle after : List ℕ}
+    → Through step items before middle → step last middle after → Through step (items ++ [ last ]) before after
+through_end step [] last {after} is reads = (_, subst (λ it. step last it after) (sym is) reads, refl)
+through_end step (_ ∷ rest) last (next, first, others) reads = (next, first, through_end step rest last others reads)
+
+pub codec-impl-Reader-a-array_of-loop-self-preserved {𝓁} :
+    codec-impl-Reader-a-array_of-loop-self-preserved-goal {𝓁}
+codec-impl-Reader-a-array_of-loop-self-preserved generics k =
+    let step = generics.T-Decode.reads in
+    let all = through_end step k.loop-self.items k.in_ok-decode.field-0
+      k.loop-self.invariant.0 (k.decode.ensures.value _ k.in_ok-decode.is) in
+    (subst (λ it. Through step it k.borrow-collection_count.new k.borrow-decode.new) (sym k.push.ensures.value) all,
+      grind (auto, k.push.ensures.value, k.loop-self.invariant.1))
+
+-- Where each item's bytes are known, so are all of theirs.
+pub all_read : {A : Type 0} (step : A → List ℕ → List ℕ → Type 0) (bytes : A → List ℕ)
+    → ((it : A) (before after : List ℕ) → step it before after → before ≡ bytes it ++ after)
+    → (items : List A) (before after : List ℕ)
+    → Through step items before after → before ≡ listed bytes items ++ after
+all_read _ _ _ [] _ _ is = is
+all_read step bytes each (first ∷ rest) before after (middle, reads, others) =
+    each first before middle reads
+    ∙ ap (λ it. bytes first ++ it) (all_read step bytes each rest middle after others)
+    ∙ sym (append_assoc (bytes first) (listed bytes rest) after)
+
+pub all_written : {A : Type 0} (step : A → List ℕ → List ℕ → Type 0) (bytes : A → List ℕ)
+    → ((it : A) (before after : List ℕ) → step it before after → after ≡ before ++ bytes it)
+    → (items : List A) (before after : List ℕ)
+    → Through step items before after → after ≡ before ++ listed bytes items
+all_written _ _ _ [] before _ is = sym is ∙ sym (append-nil before)
+all_written step bytes each (first ∷ rest) before after (middle, writes, others) =
+    all_written step bytes each rest middle after others
+    ∙ ap (λ it. it ++ listed bytes rest) (each first before middle writes)
+    ∙ append_assoc before (bytes first) (listed bytes rest)
+
+pub array_read : {A : Type 0} (bytes : A → List ℕ) {step : A → List ℕ → List ℕ → Type 0}
+    → ((it : A) (before after : List ℕ) → step it before after → before ≡ bytes it ++ after)
+    → (items : List A) {before after : List ℕ}
+    → ((start : List ℕ) × (before ≡ little_endian 4 (length items) ++ start) × Through step items start after)
+    → before ≡ array bytes items ++ after
+array_read bytes {step} each items {after} (start, counted, others) =
+    counted
+    ∙ ap (λ it. little_endian 4 (length items) ++ it) (all_read step bytes each items start after others)
+    ∙ sym (append_assoc (little_endian 4 (length items)) (listed bytes items) after)
+
+pub array_written : {A : Type 0} (bytes : A → List ℕ) {step : A → List ℕ → List ℕ → Type 0}
+    → ((it : A) (before after : List ℕ) → step it before after → after ≡ before ++ bytes it)
+    → {items : List A} {before after : List ℕ}
+    → Through step items (before ++ little_endian 4 (length items)) after
+    → after ≡ before ++ array bytes items
+array_written bytes {step} each {items} {before} {after} others =
+    all_written step bytes each items _ after others
+    ∙ append_assoc before (little_endian 4 (length items)) (listed bytes items)

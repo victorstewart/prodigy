@@ -206,7 +206,7 @@ for name, value in [('integer-version', 2), ('next-version', '+1'), ('string-ver
     candidate['config']['versionID'] = value
     cases.append((name, candidate,
                   'config.versionID is assigned by Mothership and must not appear in a deployment plan'))
-# Scalers reject both bounds.
+# A scaler has no minimum; an upscale rule may carry a maximum.
 horizontal_scaler = {'name': 'pingpong.requests', 'percentile': 90, 'lookbackSeconds': 15,
                      'minEvaluationIntervalSeconds': 120, 'threshold': 0.5, 'direction': 'upscale',
                      'lifetime': 'ApplicationLifetime::base'}
@@ -230,11 +230,19 @@ for array, scaler in [('horizontalScalers', horizontal_scaler), ('verticalScaler
         expected = ('no file exists at containerPath provided' if tag == 'maximum'
                     else f'{array}.minEvaluationIntervalSeconds requires one positive uint32 integer')
         cases.append((array + '-evaluation-interval-' + tag, candidate, expected))
-    for key, value in [('minValue', 1), ('maxValue', 4)]:
+    minimum = copy.deepcopy(unbounded)
+    minimum[array][0]['minValue'] = 1
+    cases.append((array + '-minValue', minimum, array + '.minValue is removed: a scaler has no plan minimum'))
+    for tag, value in [('largest', (1 << 32) - 1), ('zero', 0), ('negative', -1), ('fractional', 1.5),
+                       ('string', '4'), ('overflow', 1 << 32)]:
         candidate = copy.deepcopy(unbounded)
-        candidate[array][0][key] = value
-        expected = array + '.' + key + ' is removed: scalers have no plan bounds'
-        cases.append((array + '-' + key, candidate, expected))
+        candidate[array][0]['maxValue'] = value
+        cases.append((array + '-maxValue-' + tag, candidate,
+                      'no file exists at containerPath provided' if tag == 'largest'
+                      else array + '.maxValue must be an integer between 1 and 4294967295'))
+    downscale_maximum = copy.deepcopy(unbounded)
+    downscale_maximum[array][0].update(direction='downscale', maxValue=4)
+    cases.append((array + '-maxValue-downscale', downscale_maximum, 'invalid plan: maxValue belongs on an upscale rule'))
 credential_application = copy.deepcopy(plan)
 credential_application['apiCredentials']['applicationID'] = 42
 cases.append(('credential-application', credential_application,
@@ -275,11 +283,20 @@ for resource, high in [('cpu', 65535), ('memory', 4294967295), ('storage', 42949
     vertical_case(resource + '-down', [dict(rule, direction='downscale')],
                   'no file exists at containerPath provided' if resource == 'cpu' else
                   'stateful deployments cannot lower memory or storage with verticalScalers.direction=downscale')
-    vertical_case(resource + '-maximum', [dict(rule, maxValue=high)],
-                  'verticalScalers.maxValue is removed: scalers have no plan bounds')
+    vertical_case(resource + '-maximum', [dict(rule, maxValue=high)])
 vertical_case('cpu-step-too-large', [dict(vertical_scaler, increment=65536)], invalid_limit)
 vertical_case('overflow-step', [dict(vertical_scaler, increment=4294967297)],
               'verticalScalers.increment must be a positive uint32 integer')
+for tag, stateful, expected in [
+        ('never-sharded', {'maxShardGroups': 2}, 'invalid plan: stateful.maxShardGroups needs a stateful application that may shard'),
+        ('zero', {'maxShardGroups': 0}, 'stateful.maxShardGroups must be a positive integer'),
+        ('past-limit', {'maxShardGroups': 1023, 'neverShard': False, 'writerMode': 'allMasters'},
+         'invalid plan: stateful.maxShardGroups must be between 1 and 1022'),
+        ('admitted', {'maxShardGroups': 4, 'neverShard': False, 'writerMode': 'allMasters'},
+         'no file exists at containerPath provided')]:
+    candidate = copy.deepcopy(stateful_plan)
+    candidate['stateful'].update(stateful)
+    cases.append(('max-shard-groups-' + tag, candidate, expected))
 # Every stateful application is durable; the memory-only seeding flag is gone
 # whatever its value.
 for value in (True, False):

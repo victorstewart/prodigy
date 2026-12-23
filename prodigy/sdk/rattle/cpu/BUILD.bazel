@@ -1,0 +1,16 @@
+# Copyright 2026 Victor Stewart
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "native",
+    srcs = ["native/prodigy_cpu.c"],
+)
+
+rattle_library(
+    name = "prodigy_cpu",
+    cc_deps = [":native"],
+    deps = ["@rattle//library/std"],
+)

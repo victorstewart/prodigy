@@ -1,0 +1,706 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The hub: it dispatches the Neuron's frames, answers them, and re-attaches to a restarted Neuron.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+
+use crate::failures::CredentialFailures;
+use crate::listener::listener_from_environment;
+use crate::process::{invalid, invalid_text, parameters_from_process};
+use prodigy_wire::{
+   build_frame, decode_retirement, parse_header, retirement_ack_payload, statistics_payload, ContainerParameters,
+   ContainerTopic, CpuMode, CredentialDelta, CredentialKind, FrameDecoder, MessageFrame, MetricPair, Pairing,
+   ReasonCode, ResizeAdoptionDeclaration, ResourceDelta, ResourceDeltaPhase, ServiceRole, SingleHolderNotice,
+   StatefulMemberRetirement, WireError,
+};
+
+/// This member's latest status for one of its single-holder services. Before the first notice it isn't known.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SingleHolderState
+{
+   pub known: bool,
+   pub generation: u64,
+   pub is_holder: bool,
+}
+
+/// What an application does with the Neuron's frames. A callback answers through the hub's `queue_` methods, and those
+/// frames go out when it returns.
+pub trait Dispatch: Sized
+{
+   fn begin_shutdown(&mut self, hub: &mut NeuronHub<Self>);
+
+   fn end_of_dynamic_args(&mut self, _hub: &mut NeuronHub<Self>) {}
+
+   fn advertisement_pairing(&mut self, _hub: &mut NeuronHub<Self>, _pairing: Pairing) {}
+
+   fn subscription_pairing(&mut self, _hub: &mut NeuronHub<Self>, _pairing: Pairing) {}
+
+   /// A resize request. A hub that declared resize adoption answers it, now or later, with `adopt_resource_delta`,
+   /// `reject_resource_delta` or `defer_resource_delta`. Otherwise the Neuron has already completed it.
+   fn resource_delta(&mut self, _hub: &mut NeuronHub<Self>, _delta: ResourceDelta) {}
+
+   fn credentials_refresh(&mut self, _hub: &mut NeuronHub<Self>, _delta: CredentialDelta) {}
+
+   fn wormholes_refresh(&mut self, _hub: &mut NeuronHub<Self>, _payload: &[u8]) {}
+
+   fn message_from_prodigy(&mut self, _hub: &mut NeuronHub<Self>, _payload: &[u8]) {}
+
+   /// Return true once this is durably applied, and the hub acknowledges it. After false, acknowledge it later. It may
+   /// come again to a new process, so apply it idempotently.
+   fn stateful_member_retired(&mut self, _hub: &mut NeuronHub<Self>, _it: StatefulMemberRetirement) -> bool
+   {
+      false
+   }
+
+   fn single_holder(&mut self, _hub: &mut NeuronHub<Self>, _notice: SingleHolderNotice) {}
+}
+
+pub struct DefaultDispatch;
+
+impl Dispatch for DefaultDispatch
+{
+   fn begin_shutdown(&mut self, _hub: &mut NeuronHub<DefaultDispatch>) {}
+}
+
+pub struct NeuronHub<D: Dispatch>
+{
+   pub parameters: ContainerParameters,
+   /// Whether each `credentials_refresh` is acknowledged once its callback returns.
+   pub acknowledges_credentials: bool,
+   stream: Option<UnixStream>,
+   listener: Option<UnixListener>,
+   dispatch: Option<D>,
+   queued: Vec<MessageFrame>,
+   is_shutting_down: bool,
+   holders: BTreeMap<(u8, u32), SingleHolderState>,
+   declaration: ResizeAdoptionDeclaration,
+   pending_resize: Option<ResourceDelta>,
+   /// The latest answer to the pending resize. Each new connection hears it again.
+   resize_answer: Option<Vec<u8>>,
+   is_ready: bool,
+   is_runtime_ready: bool,
+   failures: CredentialFailures,
+}
+
+impl<D: Dispatch> NeuronHub<D>
+{
+   /// Takes the Neuron's descriptor, and the listener that the environment names.
+   #[unconfined]
+   pub fn new(parameters: ContainerParameters, dispatch: D) -> io::Result<NeuronHub<D>>
+   {
+      if parameters.neuron_fd < 0
+      {
+         return Err(invalid_text("invalid neuron fd"));
+      }
+      let listener = listener_from_environment()?;
+      let stream = UnixStream::from(unsafe { OwnedFd::from_raw_fd(parameters.neuron_fd) });
+      let mut hub = NeuronHub::without_transport(parameters, dispatch);
+      hub.stream = Some(stream);
+      hub.listener = listener;
+      Ok(hub)
+   }
+
+   #[unconfined]
+   pub fn from_process(dispatch: D) -> io::Result<NeuronHub<D>>
+   {
+      NeuronHub::new(parameters_from_process()?, dispatch)
+   }
+
+   /// For a caller that moves the bytes itself, with `handle_bytes` and `drain_outbound_bytes`.
+   pub fn without_transport(parameters: ContainerParameters, dispatch: D) -> NeuronHub<D>
+   {
+      NeuronHub {
+         parameters,
+         acknowledges_credentials: false,
+         stream: None,
+         listener: None,
+         dispatch: Some(dispatch),
+         queued: Vec::new(),
+         is_shutting_down: false,
+         holders: BTreeMap::new(),
+         declaration: ResizeAdoptionDeclaration { timeout_seconds: None },
+         pending_resize: None,
+         resize_answer: None,
+         is_ready: false,
+         is_runtime_ready: false,
+         failures: CredentialFailures::default(),
+      }
+   }
+
+   #[unconfined]
+   pub fn set_listener(&mut self, listener: Option<UnixListener>)
+   {
+      self.listener = listener;
+   }
+
+   pub fn has_listener(&self) -> bool
+   {
+      self.listener.is_some()
+   }
+
+   pub fn raw_fd(&self) -> i32
+   {
+      match &self.stream
+      {
+         Some(stream) => stream.as_raw_fd(),
+         None => self.parameters.neuron_fd,
+      }
+   }
+
+   pub fn shutdown_requested(&self) -> bool
+   {
+      self.is_shutting_down
+   }
+
+   /// `None` only while a callback runs.
+   pub fn dispatch(&self) -> Option<&D>
+   {
+      self.dispatch.as_ref()
+   }
+
+   // ---- Receiving
+
+   /// Reads and handles one frame. False is the end of the stream.
+   #[unconfined]
+   pub fn run_once(&mut self) -> io::Result<bool>
+   {
+      let Some(stream) = &mut self.stream else {
+         return Err(invalid_text("hub has no owned transport"));
+      };
+      let Some(frame) = read_frame(stream)? else {
+         return Ok(false);
+      };
+      for outbound in self.handle_frame(&frame)?
+      {
+         self.send_frame(&outbound)?;
+      }
+      Ok(true)
+   }
+
+   /// Handles frames until `stop`. If the Neuron goes away first and there is a listener, it waits there for the
+   /// restarted one. Without a listener the end of the stream ends this too.
+   #[unconfined]
+   pub fn run_forever(&mut self) -> io::Result<()>
+   {
+      loop
+      {
+         let lost = match self.run_once()
+         {
+            Ok(true) if self.is_shutting_down => return Ok(()),
+            Ok(true) => continue,
+            Ok(false) => None,
+            Err(error) if neuron_connection_lost(&error) => Some(error),
+            Err(error) => return Err(error),
+         };
+         if self.is_shutting_down || self.listener.is_none()
+         {
+            return match lost
+            {
+               None => Ok(()),
+               Some(error) => Err(error),
+            };
+         }
+         if let Err(error) = self.reattach()
+         {
+            // If the new connection died during the replay, wait for the next.
+            if !neuron_connection_lost(&error)
+            {
+               return Err(error);
+            }
+         }
+      }
+   }
+
+   /// Closes the stream, accepts the restarted Neuron's connection and replays what it has to hear. `run_forever` does
+   /// this by itself.
+   #[unconfined]
+   pub fn reattach(&mut self) -> io::Result<()>
+   {
+      self.stream = None;
+      let Some(listener) = &self.listener else {
+         return Err(io::Error::new(ErrorKind::NotConnected, "no Neuron listener to re-attach through"));
+      };
+      listener.set_nonblocking(false)?;
+      let stream = loop
+      {
+         match listener.accept()
+         {
+            Ok((stream, _)) => break stream,
+            Err(error) => {
+               if error.kind() != ErrorKind::Interrupted && error.kind() != ErrorKind::ConnectionAborted
+               {
+                  return Err(error);
+               }
+            }
+         }
+      };
+      self.stream = Some(stream);
+      for frame in self.reattach_frames()?
+      {
+         self.send_frame(&frame)?;
+      }
+      Ok(())
+   }
+
+   /// What a new connection has to hear first, once per connection: readiness with the latest resize answer, then
+   /// runtime readiness, then a ping if a credential was reported failing.
+   pub fn reattach_frames(&mut self) -> io::Result<Vec<MessageFrame>>
+   {
+      let mut frames = if self.is_ready { self.ready_frames()? } else { Vec::new() };
+      if self.is_runtime_ready
+      {
+         frames.push(empty(ContainerTopic::RuntimeReady));
+      }
+      self.failures.forget_neuron();
+      frames.extend(self.failures.take_frames());
+      Ok(frames)
+   }
+
+   /// Handles each whole frame, and gives the encoded answers.
+   pub fn handle_bytes(&mut self, decoder: &mut FrameDecoder, bytes: &[u8]) -> io::Result<Vec<Vec<u8>>>
+   {
+      let mut outbound = Vec::new();
+      for frame in decoder.feed(bytes).map_err(invalid)?
+      {
+         outbound.extend(encode_all(&self.handle_frame(&frame)?)?);
+      }
+      Ok(outbound)
+   }
+
+   /// Handles one frame, and gives the answers and all else that was queued.
+   pub fn handle_frame(&mut self, frame: &MessageFrame) -> io::Result<Vec<MessageFrame>>
+   {
+      let payload = frame.payload.as_slice();
+      match frame.topic
+      {
+         ContainerTopic::None => self.with_dispatch(|it, hub| it.end_of_dynamic_args(hub)),
+         ContainerTopic::Ping => self.queued.push(empty(ContainerTopic::Ping)),
+         ContainerTopic::Pong => {
+            // Bit 0 of the 8 bytes says that the Neuron takes credential failures.
+            if payload.len() == 8 && payload[0] & 1 != 0
+            {
+               self.failures.accept();
+               self.queued.extend(self.failures.take_frames());
+            }
+         }
+         ContainerTopic::Stop => {
+            self.is_shutting_down = true;
+            self.with_dispatch(|it, hub| it.begin_shutdown(hub));
+         }
+         ContainerTopic::AdvertisementPairing => {
+            let pairing = Pairing::decode_payload(payload).map_err(invalid)?;
+            self.with_dispatch(|it, hub| it.advertisement_pairing(hub, pairing));
+         }
+         ContainerTopic::SubscriptionPairing => {
+            let pairing = Pairing::decode_payload(payload).map_err(invalid)?;
+            self.with_dispatch(|it, hub| it.subscription_pairing(hub, pairing));
+         }
+         ContainerTopic::Message => self.with_dispatch(|it, hub| it.message_from_prodigy(hub, payload)),
+         ContainerTopic::ResourceDelta => {
+            let delta = ResourceDelta::decode_payload(payload).map_err(invalid)?;
+            self.handle_resize(delta);
+         }
+         ContainerTopic::DatacenterUniqueTag => match payload
+         {
+            [tag] => self.parameters.datacenter_unique_tag = *tag,
+            [] => return Err(invalid(WireError::Truncated)),
+            _ => return Err(invalid(WireError::TrailingBytes)),
+         },
+         ContainerTopic::CredentialsRefresh => {
+            if !payload.is_empty()
+            {
+               let delta = CredentialDelta::decode(payload).map_err(invalid)?;
+               self.failures.forget_redelivered(&delta);
+               self.with_dispatch(|it, hub| it.credentials_refresh(hub, delta));
+               // The acknowledgement says that the callback applied it.
+               if self.acknowledges_credentials
+               {
+                  self.queue_credentials_ack();
+               }
+            }
+         }
+         ContainerTopic::WormholesRefresh => self.with_dispatch(|it, hub| it.wormholes_refresh(hub, payload)),
+         ContainerTopic::StatefulMemberRetired => {
+            let retirement = decode_retirement(payload).map_err(invalid)?;
+            if self.with_dispatch(|it, hub| it.stateful_member_retired(hub, retirement))
+            {
+               self.queue_retirement_ack(&retirement)?;
+            }
+         }
+         ContainerTopic::SingleHolder => {
+            let notice = SingleHolderNotice::decode_payload(payload).map_err(invalid)?;
+            let state = SingleHolderState { known: true, generation: notice.generation, is_holder: notice.is_holder };
+            self.holders.insert((notice.role.code(), notice.shard_group), state);
+            self.with_dispatch(|it, hub| it.single_holder(hub, notice));
+         }
+         ContainerTopic::Healthy
+         | ContainerTopic::RuntimeReady
+         | ContainerTopic::Statistics
+         | ContainerTopic::TaskResult
+         | ContainerTopic::StatefulStoreReceipt
+         | ContainerTopic::StatefulStoreSeedAuthority
+         | ContainerTopic::StatefulStoreSourceCut
+         | ContainerTopic::StatefulStoreProofRecovery
+         | ContainerTopic::StatefulShardGroups
+         | ContainerTopic::ConditionalHandoff
+         | ContainerTopic::CredentialFailing => {}
+      }
+      Ok(self.drain_outbound())
+   }
+
+   fn handle_resize(&mut self, request: ResourceDelta)
+   {
+      if request.phase != ResourceDeltaPhase::Request
+      {
+         return;
+      }
+      // Each new connection repeats a pending request, so the same id is the same resize.
+      if let Some(pending) = &self.pending_resize
+      {
+         if pending.delta_id == request.delta_id
+         {
+            if let Some(payload) = &self.resize_answer
+            {
+               self.queued.push(MessageFrame { topic: ContainerTopic::ResourceDelta, payload: payload.clone() });
+            }
+            return;
+         }
+      }
+      self.pending_resize = Some(request.clone());
+      self.resize_answer = None;
+      if self.declaration.timeout_seconds.is_none()
+      {
+         self.apply_resize(&request);
+      }
+      self.with_dispatch(|it, hub| it.resource_delta(hub, request));
+   }
+
+   fn with_dispatch<T>(&mut self, call: impl FnOnce(&mut D, &mut NeuronHub<D>) -> T) -> T
+   {
+      let mut dispatch = self.dispatch.take().expect("a callback can't handle a frame");
+      let result = call(&mut dispatch, self);
+      self.dispatch = Some(dispatch);
+      result
+   }
+
+   // ---- Readiness
+
+   /// The process can take live pairings. Signal this before waiting for the first one.
+   #[unconfined]
+   pub fn signal_runtime_ready(&mut self) -> io::Result<()>
+   {
+      // This is set first, so a frame that is lost with the Neuron is replayed.
+      self.is_runtime_ready = true;
+      self.send_frame(&empty(ContainerTopic::RuntimeReady))
+   }
+
+   pub fn queue_runtime_ready(&mut self)
+   {
+      self.is_runtime_ready = true;
+      self.queued.push(empty(ContainerTopic::RuntimeReady));
+   }
+
+   /// The application can serve.
+   #[unconfined]
+   pub fn signal_ready(&mut self) -> io::Result<()>
+   {
+      self.is_ready = true;
+      for frame in self.ready_frames()?
+      {
+         self.send_frame(&frame)?;
+      }
+      Ok(())
+   }
+
+   pub fn queue_ready(&mut self) -> io::Result<()>
+   {
+      self.is_ready = true;
+      let frames = self.ready_frames()?;
+      self.queued.extend(frames);
+      Ok(())
+   }
+
+   fn ready_frames(&self) -> io::Result<Vec<MessageFrame>>
+   {
+      let payload = self.declaration.encode_payload().map_err(invalid)?;
+      let mut frames = Vec::new();
+      frames.push(MessageFrame { topic: ContainerTopic::Healthy, payload });
+      if let Some(payload) = &self.resize_answer
+      {
+         frames.push(MessageFrame { topic: ContainerTopic::ResourceDelta, payload: payload.clone() });
+      }
+      Ok(frames)
+   }
+
+   // ---- Resizes
+
+   /// Declares, before readiness, that this container answers resizes. The Neuron waits this long, from 1 to 600
+   /// seconds, for an answer that isn't a deferral.
+   pub fn declare_resize_adoption(&mut self, timeout_seconds: u16) -> io::Result<()>
+   {
+      if !ResizeAdoptionDeclaration::is_valid_timeout(timeout_seconds)
+      {
+         return Err(invalid(WireError::InvalidResizeTimeout));
+      }
+      self.declaration = ResizeAdoptionDeclaration { timeout_seconds: Some(timeout_seconds) };
+      Ok(())
+   }
+
+   pub fn pending_resource_delta(&self) -> Option<&ResourceDelta>
+   {
+      self.pending_resize.as_ref()
+   }
+
+   /// Says what the container uses now. It may be sent again as adoption goes on.
+   #[unconfined]
+   pub fn adopt_resource_delta(
+      &mut self,
+      delta_id: u64,
+      logical_cores: u16,
+      cpu_millis: u32,
+      memory_mb: u32,
+      storage_mb: u32,
+   ) -> io::Result<()>
+   {
+      let mut answer = self.answer_to(delta_id, ResourceDeltaPhase::Adopted)?;
+      answer.logical_cores = logical_cores;
+      answer.cpu_millis = cpu_millis;
+      answer.memory_mb = memory_mb;
+      answer.storage_mb = storage_mb;
+      self.send_answer(answer)
+   }
+
+   #[unconfined]
+   pub fn reject_resource_delta(&mut self, delta_id: u64, reason: &str, code: ReasonCode) -> io::Result<()>
+   {
+      let mut answer = self.answer_to(delta_id, ResourceDeltaPhase::Rejected)?;
+      answer.reason = reason.to_string();
+      answer.reason_code = code;
+      self.send_answer(answer)
+   }
+
+   #[unconfined]
+   pub fn defer_resource_delta(&mut self, delta_id: u64, reason: &str, code: ReasonCode) -> io::Result<()>
+   {
+      let mut answer = self.answer_to(delta_id, ResourceDeltaPhase::Deferred)?;
+      answer.reason = reason.to_string();
+      answer.reason_code = code;
+      self.send_answer(answer)
+   }
+
+   fn answer_to(&self, delta_id: u64, phase: ResourceDeltaPhase) -> io::Result<ResourceDelta>
+   {
+      match &self.pending_resize
+      {
+         Some(pending) if pending.delta_id == delta_id => {
+            let mut answer = pending.clone();
+            answer.phase = phase;
+            Ok(answer)
+         }
+         _ => Err(invalid_text("no such pending resource delta")),
+      }
+   }
+
+   /// Without an owned stream the answer is queued.
+   #[unconfined]
+   fn send_answer(&mut self, answer: ResourceDelta) -> io::Result<()>
+   {
+      let payload = answer.encode_payload().map_err(invalid)?;
+      if answer.phase == ResourceDeltaPhase::Adopted
+      {
+         self.apply_resize(&answer);
+      }
+      self.resize_answer = Some(payload.clone());
+      self.send_or_queue(MessageFrame { topic: ContainerTopic::ResourceDelta, payload })
+   }
+
+   fn apply_resize(&mut self, delta: &ResourceDelta)
+   {
+      self.parameters.logical_cores = delta.logical_cores;
+      self.parameters.memory_mb = delta.memory_mb;
+      self.parameters.storage_mb = delta.storage_mb;
+      if delta.cpu_mode == CpuMode::Dedicated
+      {
+         self.parameters.low_cpu = i32::from(delta.low_cpu);
+         self.parameters.high_cpu = i32::from(delta.high_cpu);
+      }
+   }
+
+   // ---- Statistics, credentials and members
+
+   #[unconfined]
+   pub fn publish_statistics(&mut self, metrics: &[MetricPair]) -> io::Result<()>
+   {
+      self.send_frame(&MessageFrame { topic: ContainerTopic::Statistics, payload: statistics_payload(metrics) })
+   }
+
+   pub fn queue_statistics(&mut self, metrics: &[MetricPair])
+   {
+      self.queued.push(MessageFrame { topic: ContainerTopic::Statistics, payload: statistics_payload(metrics) });
+   }
+
+   #[unconfined]
+   pub fn acknowledge_credentials_refresh(&mut self) -> io::Result<()>
+   {
+      self.send_frame(&empty(ContainerTopic::CredentialsRefresh))
+   }
+
+   pub fn queue_credentials_ack(&mut self)
+   {
+      self.queued.push(empty(ContainerTopic::CredentialsRefresh));
+   }
+
+   /// Tells Prodigy that a delivered credential was refused. Never call it for a timeout or an outage. Each report goes
+   /// out once per connection, however often this is called, and its reason must hold no secret.
+   #[unconfined]
+   pub fn report_credential_failing(
+      &mut self,
+      kind: CredentialKind,
+      name: &str,
+      generation: u64,
+      reason: &str,
+   ) -> io::Result<()>
+   {
+      self.failures.report(kind, name, generation, reason).map_err(invalid)?;
+      for frame in self.failures.take_frames()
+      {
+         self.send_frame(&frame)?;
+      }
+      Ok(())
+   }
+
+   pub fn queue_credential_failing(
+      &mut self,
+      kind: CredentialKind,
+      name: &str,
+      generation: u64,
+      reason: &str,
+   ) -> io::Result<()>
+   {
+      self.failures.report(kind, name, generation, reason).map_err(invalid)?;
+      self.queued.extend(self.failures.take_frames());
+      Ok(())
+   }
+
+   #[unconfined]
+   pub fn acknowledge_retirement(&mut self, it: &StatefulMemberRetirement) -> io::Result<()>
+   {
+      let payload = retirement_ack_payload(it).map_err(invalid)?;
+      self.send_frame(&MessageFrame { topic: ContainerTopic::StatefulMemberRetired, payload })
+   }
+
+   pub fn queue_retirement_ack(&mut self, it: &StatefulMemberRetirement) -> io::Result<()>
+   {
+      let payload = retirement_ack_payload(it).map_err(invalid)?;
+      self.queued.push(MessageFrame { topic: ContainerTopic::StatefulMemberRetired, payload });
+      Ok(())
+   }
+
+   pub fn single_holder_state(&self, role: ServiceRole, shard_group: u32) -> SingleHolderState
+   {
+      match self.holders.get(&(role.code(), shard_group))
+      {
+         Some(state) => *state,
+         None => SingleHolderState { known: false, generation: 0, is_holder: false },
+      }
+   }
+
+   // ---- Sending
+
+   pub fn queue_frame(&mut self, frame: MessageFrame)
+   {
+      self.queued.push(frame);
+   }
+
+   pub fn drain_outbound(&mut self) -> Vec<MessageFrame>
+   {
+      std::mem::take(&mut self.queued)
+   }
+
+   pub fn drain_outbound_bytes(&mut self) -> io::Result<Vec<Vec<u8>>>
+   {
+      encode_all(&self.drain_outbound())
+   }
+
+   #[unconfined]
+   pub fn send_frame(&mut self, frame: &MessageFrame) -> io::Result<()>
+   {
+      let Some(stream) = &mut self.stream else {
+         return Err(invalid_text("hub has no owned transport"));
+      };
+      stream.write_all(&build_frame(frame.topic, frame.payload.as_slice()).map_err(invalid)?)
+   }
+
+   #[unconfined]
+   fn send_or_queue(&mut self, frame: MessageFrame) -> io::Result<()>
+   {
+      if self.stream.is_some()
+      {
+         return self.send_frame(&frame);
+      }
+      self.queued.push(frame);
+      Ok(())
+   }
+}
+
+fn empty(topic: ContainerTopic) -> MessageFrame
+{
+   MessageFrame { topic, payload: Vec::new() }
+}
+
+fn encode_all(frames: &[MessageFrame]) -> io::Result<Vec<Vec<u8>>>
+{
+   let mut encoded = Vec::new();
+   for frame in frames
+   {
+      encoded.push(build_frame(frame.topic, frame.payload.as_slice()).map_err(invalid)?);
+   }
+   Ok(encoded)
+}
+
+/// Whether the stream is gone, as opposed to a protocol or a local failure.
+pub fn neuron_connection_lost(error: &io::Error) -> bool
+{
+   matches!(
+      error.kind(),
+      ErrorKind::UnexpectedEof
+         | ErrorKind::ConnectionReset
+         | ErrorKind::ConnectionAborted
+         | ErrorKind::BrokenPipe
+         | ErrorKind::NotConnected
+   )
+}
+
+/// `None` if the stream ends between frames.
+#[unconfined]
+fn read_frame(stream: &mut UnixStream) -> io::Result<Option<MessageFrame>>
+{
+   let mut head = [0u8; 8];
+   let mut filled = 0;
+   while filled < 8
+   {
+      match stream.read(&mut head[filled..])
+      {
+         Ok(0) if filled == 0 => return Ok(None),
+         Ok(0) => return Err(io::Error::new(ErrorKind::UnexpectedEof, "the Neuron stream ended inside a frame")),
+         Ok(count) => filled += count,
+         Err(error) => {
+            if error.kind() != ErrorKind::Interrupted
+            {
+               return Err(error);
+            }
+         }
+      }
+   }
+   let header = parse_header(&head).map_err(invalid)?;
+   let mut payload = vec![0u8; header.payload_bytes + header.padding];
+   stream.read_exact(&mut payload)?;
+   payload.truncate(header.payload_bytes);
+   Ok(Some(MessageFrame { topic: header.topic, payload }))
+}

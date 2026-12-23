@@ -1,0 +1,42 @@
+-- Copyright 2026 Victor Stewart
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.prodigy_wire.crate.given use
+    codec-impl-Reader-a-array_of-given, codec-impl-Writer-array_of-given, control-statistics_payload-given,
+    frame-impl-FrameDecoder-feed-given
+from Rattle.prodigy_wire.specs use FrameRead, Through, listed, metric
+from native.List use length
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+-- Each turn takes a whole frame off the bytes that are left, and the frames so far took the bytes before those.
+abbrev pub frame-impl-FrameDecoder-feed {𝓁} : frame-impl-FrameDecoder-feed-given {𝓁, _}
+frame-impl-FrameDecoder-feed = record {
+  frames = λ now. Through FrameRead now.frames now.rest-initial.now now.rest.now;
+  frames-measure = λ now. length now.rest;
+}
+
+-- The items so far take the bytes from the first item's start to here.
+abbrev pub codec-impl-Reader-a-array_of {𝓁} : (generics : _) → codec-impl-Reader-a-array_of-given {𝓁, _} generics
+codec-impl-Reader-a-array_of generics = record {
+  loop-self = λ now.
+      Through generics.T-Decode.reads now.items now.self-initial.old now.self.old
+      × (length now.items ≡ now.for-counter);
+}
+
+-- Whatever writes the items that are left has then written them all.
+abbrev pub codec-impl-Writer-array_of {𝓁} : (generics : _) → codec-impl-Writer-array_of-given {𝓁, _} generics
+codec-impl-Writer-array_of generics = record {
+  loop-item = λ now. (after : List ℕ)
+      → Through generics.T-Encode.writes now.item-iterator now.self.old after
+      → Through generics.T-Encode.writes now.items.now now.self-initial.old after;
+}
+
+abbrev pub control-statistics_payload {𝓁} : control-statistics_payload-given {𝓁, _}
+control-statistics_payload = record {
+  loop-metric = λ now. now.writer ++ listed metric now.metric-iterator ≡ listed metric now.metrics.now;
+}

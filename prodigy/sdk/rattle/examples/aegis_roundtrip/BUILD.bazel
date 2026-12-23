@@ -1,0 +1,15 @@
+# Copyright 2026 Victor Stewart
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "aegis_roundtrip",
+    # The C functions keep what `ffi.rt` says of them.
+    axioms = ["prodigy_aegis"],
+    cc_deps = [],
+    deps = [
+        "//aegis:prodigy_aegis",
+        "@rattle//library/std",
+    ],
+)

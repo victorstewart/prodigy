@@ -297,7 +297,7 @@ elif mutation == "vertical-min":
 elif mutation == "vertical-max":
    plan["verticalScalers"][0]["maxValue"] = 4
 elif mutation == "stateful-vertical-max":
-   plan["verticalScalers"][0].update(direction="upscale", maxValue=4)
+   plan["verticalScalers"][0].update(direction="upscale", maxValue=1024)
 elif mutation == "stateful-horizontal-upscale":
    plan["horizontalScalers"][0]["direction"] = "upscale"
 elif mutation == "stateful-seeding-always":
@@ -438,23 +438,23 @@ run_case "reject_config_version_plus_one" "${plan_reject_config_version_plus_one
 
 plan_reject_horizontal_min="${tmpdir}/plan.reject_horizontal_min.json"
 mutate_plan "${plan_accept_90}" "${plan_reject_horizontal_min}" "horizontal-min"
-run_case "reject_horizontal_min_value" "${plan_reject_horizontal_min}" "horizontalScalers.minValue is removed: scalers have no plan bounds"
+run_case "reject_horizontal_min_value" "${plan_reject_horizontal_min}" "horizontalScalers.minValue is removed: a scaler has no plan minimum"
 
-plan_reject_horizontal_max="${tmpdir}/plan.reject_horizontal_max.json"
-mutate_plan "${plan_accept_90}" "${plan_reject_horizontal_max}" "horizontal-max"
-run_case "reject_horizontal_max_value" "${plan_reject_horizontal_max}" "horizontalScalers.maxValue is removed: scalers have no plan bounds"
+plan_accept_horizontal_max="${tmpdir}/plan.accept_horizontal_max.json"
+mutate_plan "${plan_accept_90}" "${plan_accept_horizontal_max}" "horizontal-max"
+run_case "accept_horizontal_max_value" "${plan_accept_horizontal_max}" "no file exists at containerPath provided"
 
 plan_reject_vertical_min="${tmpdir}/plan.reject_vertical_min.json"
 mutate_plan "${plan_accept_vertical_unbounded}" "${plan_reject_vertical_min}" "vertical-min"
-run_case "reject_vertical_min_value" "${plan_reject_vertical_min}" "verticalScalers.minValue is removed: scalers have no plan bounds"
+run_case "reject_vertical_min_value" "${plan_reject_vertical_min}" "verticalScalers.minValue is removed: a scaler has no plan minimum"
 
-plan_reject_stateful_vertical_max="${tmpdir}/plan.reject_stateful_vertical_max.json"
-mutate_plan "${plan_stateful_v_down}" "${plan_reject_stateful_vertical_max}" "stateful-vertical-max"
-run_case "reject_stateful_vertical_max_value" "${plan_reject_stateful_vertical_max}" "verticalScalers.maxValue is removed: scalers have no plan bounds"
+plan_accept_stateful_vertical_max="${tmpdir}/plan.accept_stateful_vertical_max.json"
+mutate_plan "${plan_stateful_v_down}" "${plan_accept_stateful_vertical_max}" "stateful-vertical-max"
+run_case "accept_stateful_vertical_max_value" "${plan_accept_stateful_vertical_max}" "no file exists at containerPath provided"
 
-plan_reject_vertical_max="${tmpdir}/plan.reject_vertical_max.json"
-mutate_plan "${plan_accept_vertical_unbounded}" "${plan_reject_vertical_max}" "vertical-max"
-run_case "reject_vertical_max_value" "${plan_reject_vertical_max}" "verticalScalers.maxValue is removed: scalers have no plan bounds"
+plan_accept_vertical_max="${tmpdir}/plan.accept_vertical_max.json"
+mutate_plan "${plan_accept_vertical_unbounded}" "${plan_accept_vertical_max}" "vertical-max"
+run_case "accept_vertical_max_value" "${plan_accept_vertical_max}" "no file exists at containerPath provided"
 
 plan_reject_stateful_horizontal="${tmpdir}/plan.reject_stateful_horizontal.json"
 mutate_plan "${plan_stateful_h_down}" "${plan_reject_stateful_horizontal}" "stateful-horizontal-upscale"

@@ -106,6 +106,7 @@ public:
   bool placementPolicyCapabilityAcknowledged = false;
   bool provisioningFreezeCapabilityAcknowledged = false;
   bool operatorDevicesCapabilityAcknowledged = false;
+  bool growthMaximumCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
   bool statefulServingAuthorityCapabilityAcknowledged = false;
   bool dormantBridgeSlotNormalizationCapabilityAcknowledged = false;
@@ -218,6 +219,7 @@ public:
     placementPolicyCapabilityAcknowledged = false;
     provisioningFreezeCapabilityAcknowledged = false;
     operatorDevicesCapabilityAcknowledged = false;
+    growthMaximumCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
     statefulServingAuthorityCapabilityAcknowledged = false;
     dormantBridgeSlotNormalizationCapabilityAcknowledged = false;

@@ -1,0 +1,18 @@
+# Copyright 2026 Victor Stewart
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# Tests, not a proof: run with the folder of shared fixtures.
+#   bazel run //conformance -- /path/to/prodigy/sdk/fixtures
+rattle_binary(
+    name = "conformance",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//aegis:prodigy_aegis",
+        "//cpu:prodigy_cpu",
+        "//sdk:prodigy_sdk",
+        "@rattle//library/std",
+    ],
+)

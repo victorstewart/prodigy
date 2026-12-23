@@ -23854,11 +23854,20 @@ LOCAL_RUNTIME
               deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
             }
-            else if (key.equal("minValue"_ctv) || key.equal("maxValue"_ctv))
+            else if (key.equal("minValue"_ctv))
             {
-              basics_log("horizontalScalers.%.*s is removed: scalers have no plan bounds\n", int(key.size()), reinterpret_cast<const char *>(key.data()));
+              basics_log("horizontalScalers.minValue is removed: a scaler has no plan minimum\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
               return false;
+            }
+            else if (key.equal("maxValue"_ctv))
+            {
+              if (mothershipParseJSONUInt32(item.value, scaler.maxValue, false) == false)
+              {
+                deploymentFailure.assign("horizontalScalers.maxValue must be an integer between 1 and 4294967295"_ctv);
+                basics_log("%s\n", deploymentFailure.c_str());
+                return false;
+              }
             }
             else if (key.equal("lifetime"_ctv))
             {
@@ -24169,12 +24178,20 @@ LOCAL_RUNTIME
 
               scaler.increment = uint32_t(value);
             }
-            else if (key.equal("minValue"_ctv) || key.equal("maxValue"_ctv))
+            else if (key.equal("minValue"_ctv))
             {
-              // The vertical ceiling is the largest authorized machine shape.
-              basics_log("verticalScalers.%.*s is removed: scalers have no plan bounds\n", int(key.size()), reinterpret_cast<const char *>(key.data()));
+              basics_log("verticalScalers.minValue is removed: a scaler has no plan minimum\n");
               deploymentFailure.assign("deployment request rejected"_ctv);
               return false;
+            }
+            else if (key.equal("maxValue"_ctv))
+            {
+              if (mothershipParseJSONUInt32(item.value, scaler.maxValue, false) == false)
+              {
+                deploymentFailure.assign("verticalScalers.maxValue must be an integer between 1 and 4294967295"_ctv);
+                basics_log("%s\n", deploymentFailure.c_str());
+                return false;
+              }
             }
             else
             {
@@ -24313,6 +24330,15 @@ LOCAL_RUNTIME
             bool b = false;
             (void)subfield.value.get(b);
             plan.stateful.neverShard = b;
+          }
+          else if (key.equal("maxShardGroups"_ctv))
+          {
+            if (mothershipParseJSONUInt32(subfield.value, plan.stateful.maxShardGroups, false) == false)
+            {
+              deploymentFailure.assign("stateful.maxShardGroups must be a positive integer"_ctv);
+              basics_log("%s\n", deploymentFailure.c_str());
+              return false;
+            }
           }
           else if (key.equal("writerMode"_ctv))
           {
@@ -25778,6 +25804,12 @@ LOCAL_RUNTIME
         deploymentFailure.assign("deployment request rejected"_ctv);
         return false;
       }
+    }
+
+    if (prodigyValidateDeploymentPlanMaximums(plan, deploymentFailure) == false)
+    {
+      basics_log("%s\n", deploymentFailure.c_str());
+      return false;
     }
 
     if (!plan.statefulVerticalScalersKeepMemoryAndStorage())

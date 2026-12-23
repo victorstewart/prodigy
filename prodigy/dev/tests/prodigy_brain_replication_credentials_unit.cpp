@@ -55454,6 +55454,41 @@ static void testProvisioningFreezeNeedsEveryBrainReader(TestSuite& suite)
   brain.brains.clear();
 }
 
+// An older Brain refuses a plan that carries a maximum, so none is admitted
+// until every connected Brain reads it. Plans without one are unaffected.
+static void testGrowthMaximumNeedsEveryBrainReader(TestSuite& suite)
+{
+  ScopedRing ring;
+  StreamingTestBrain brain = {};
+  BrainView peer = {};
+  peer.uuid = 0x3802;
+  peer.boottimens = 3802;
+  peer.version = ProdigyBinaryVersion;
+  peer.connected = peer.isFixedFile = true;
+  peer.fslot = 13;
+  brain.brains.insert(&peer);
+  auto acknowledge = [&](uint64_t capabilities) {
+    String frame;
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::acknowledgeCapabilities, capabilities));
+  };
+  String failure;
+  suite.expect(brain.growthMaximumReadersCurrent(failure), "growth_maximum_ignores_a_disconnected_brain");
+  peer.registrationFresh = true;
+  const uint64_t supported = brain.prodigyBrainSupportedCapabilities(&peer);
+  suite.expect((supported & ProdigyGrowthMaximumCapability) != 0, "growth_maximum_capability_is_offered");
+  acknowledge(supported & ~ProdigyGrowthMaximumCapability);
+  suite.expect(!brain.growthMaximumReadersCurrent(failure) && textContains(failure, "update Prodigy on every Brain first"),
+               "growth_maximum_refused_while_a_brain_cannot_read_it");
+  DeploymentPlan plan = {};
+  seedDeployRequestPlan(plan, 0x3803);
+  String planFailure;
+  (void)brain.validateDeploymentPlanAdmission(plan, planFailure);
+  suite.expect(!textContains(planFailure, "maxValue"), "plan_without_a_maximum_needs_no_reader");
+  acknowledge(supported);
+  suite.expect(brain.growthMaximumReadersCurrent(failure), "growth_maximum_admitted_once_every_brain_reads_it");
+  brain.brains.clear();
+}
+
 static void testMachinePurchaseStatus(TestSuite& suite)
 {
   using Report = ListMachinePurchases;
@@ -60806,6 +60841,7 @@ int main(void)
     testOperatorDevices(suite);
     testProvisioningFreezeReceipts(suite);
     testProvisioningFreezeNeedsEveryBrainReader(suite);
+    testGrowthMaximumNeedsEveryBrainReader(suite);
     std::printf("MACHINE_PURCHASE_STATUS_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -62267,6 +62303,7 @@ int main(void)
   testOperatorDevices(suite);
   testProvisioningFreezeReceipts(suite);
   testProvisioningFreezeNeedsEveryBrainReader(suite);
+  testGrowthMaximumNeedsEveryBrainReader(suite);
   testMachinePurchaseStatus(suite);
   testConcurrentPurchasesBothPermitted(suite);
   testPurchaseRejectionSettles(suite);

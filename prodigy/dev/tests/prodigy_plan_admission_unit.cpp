@@ -454,6 +454,58 @@ static void testPlanFieldsAreCompleteAndInRange(TestSuite& suite, Mothership& mo
   suite.expect(prodigyValidateDeploymentPlanRequiredFields(plan, failure), "plan_fields_stateful_needs_no_base_count");
 }
 
+// A maximum may not contradict the size the plan itself starts with.
+static void testGrowthMaximumAdmission(TestSuite& suite)
+{
+  String failure = {};
+  DeploymentPlan stateless = {};
+  stateless.config.type = ApplicationType::stateless;
+  stateless.stateless.nBase = 3;
+  HorizontalScaler copies = {};
+  copies.name.assign("runtime.container.cpu_util_pct"_ctv);
+  copies.maxValue = 3;
+  stateless.horizontalScalers.push_back(copies);
+  suite.expect(prodigyValidateDeploymentPlanMaximums(stateless, failure) && stateless.hasGrowthMaximum(), "growth_maximum_may_equal_the_base");
+  copies.maxValue = 8;
+  stateless.horizontalScalers.push_back(copies);
+  suite.expect(stateless.horizontalMaximum() == 3, "growth_maximum_lowest_rule_wins");
+  stateless.stateless.nBase = 4;
+  suite.expect(!prodigyValidateDeploymentPlanMaximums(stateless, failure) &&
+                   failure.equals("invalid plan: horizontalScalers.maxValue 3 is below stateless.nBase 4"_ctv),
+               "growth_maximum_below_the_base_is_refused");
+  stateless.horizontalScalers[0].direction = Scaler::Direction::downscale;
+  suite.expect(!prodigyValidateDeploymentPlanMaximums(stateless, failure) &&
+                   failure.equals("invalid plan: maxValue belongs on an upscale rule"_ctv),
+               "growth_maximum_on_a_downscale_rule_is_refused");
+
+  DeploymentPlan store = {};
+  store.isStateful = true;
+  store.config.type = ApplicationType::stateful;
+  store.config.memoryMB = 1024;
+  VerticalScaler memory = {};
+  memory.name.assign("runtime.container.memory_util_pct"_ctv);
+  memory.resource = ScalingDimension::memory;
+  memory.increment = 128;
+  memory.maxValue = 512;
+  store.verticalScalers.push_back(memory);
+  suite.expect(!prodigyValidateDeploymentPlanMaximums(store, failure) &&
+                   failure.equals("invalid plan: verticalScalers.maxValue 512 is below config.memoryMB 1024"_ctv),
+               "growth_maximum_below_the_member_size_is_refused");
+  // The store grew to 1024 from 256: a lower maximum only stops it there.
+  store.verticalFloor.nLogicalCores = 1;
+  store.verticalFloor.memoryMB = 256;
+  store.verticalFloor.storageMB = 256;
+  suite.expect(store.verticalFloor.recorded() && prodigyValidateDeploymentPlanMaximums(store, failure),
+               "growth_maximum_below_a_grown_size_is_admitted");
+  store.stateful.maxShardGroups = maxStatefulShardGroups;
+  suite.expect(prodigyValidateDeploymentPlanMaximums(store, failure), "shard_group_maximum_up_to_the_service_limit_is_admitted");
+  store.stateful.maxShardGroups += 1;
+  suite.expect(!prodigyValidateDeploymentPlanMaximums(store, failure), "shard_group_maximum_past_the_service_limit_is_refused");
+  store.stateful.maxShardGroups = 2;
+  store.stateful.neverShard = true;
+  suite.expect(!prodigyValidateDeploymentPlanMaximums(store, failure), "shard_group_maximum_on_a_never_sharded_store_is_refused");
+}
+
 // Deployment-targeted commands take NAME, NAME@VERSION or the number. The
 // ID comes from the master's report; Mothership never composes it.
 static void testDeploymentSelector(TestSuite& suite, Mothership& mothership, FakeBrainIdentity& brainIdentity)
@@ -814,6 +866,7 @@ int main(int argc, char **argv)
 #endif
     testServiceReferenceRoles(suite, mothership, brainIdentity);
     testPlanFieldsAreCompleteAndInRange(suite, mothership);
+    testGrowthMaximumAdmission(suite);
     testDeploymentSelector(suite, mothership, brainIdentity);
     testDeploymentReleaseDigests(suite, mothership, brainIdentity, directory);
     testRetiredServiceReservationTopic(suite);

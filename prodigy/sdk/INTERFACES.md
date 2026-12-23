@@ -388,6 +388,7 @@ Each SDK exposes the notice as a no-op-by-default event plus a getter keyed by `
 | Go | optional `SingleHolderDispatch` interface: `SingleHolder(hub *NeuronHub, role ServiceRole, shardGroup uint32, generation uint64, isHolder bool)` (no-op on `DispatchBase`) | `(*NeuronHub).SingleHolderState(role ServiceRole, shardGroup uint32) SingleHolderState { Known, Generation, IsHolder }` |
 | Python | `NeuronHubDispatch.single_holder(self, hub, role, shard_group, generation, is_holder)` | `NeuronHub.single_holder_state(role, shard_group) -> SingleHolderState(known, generation, is_holder)` |
 | TypeScript | `NeuronHubDispatch.singleHolder(hub, role: ServiceRole, shardGroup: number, generation: bigint, isHolder: boolean)` | `NeuronHub.singleHolderState(role: ServiceRole, shardGroup: number): SingleHolderState { known, generation, isHolder }` (also on `AsyncNeuronHandle`) |
+| Rattle | `Dispatch::single_holder(&mut self, hub, notice: SingleHolderNotice)` (default no-op) | `NeuronHub::single_holder_state(&self, ServiceRole, u32) -> SingleHolderState { known, generation, is_holder }` |
 
 Each SDK also exports a strict decoder for the 16-byte body (`prodigy_decode_single_holder_notice`, `decodeSingleHolderNotice`, `SingleHolderNotice::decode_payload`, `DecodeSingleHolderNotice`, `decode_single_holder_notice`).
 
@@ -473,6 +474,7 @@ Every SDK delivers both directions as one record with the fields `activate`, `ro
 | Go | `Pairing` (`AdvertisementPairing` and `SubscriptionPairing` are type aliases) | `ServiceRole` (`ServiceRoleClients` ...) | `NoShardGroup` |
 | Python | `Pairing` (`AdvertisementPairing` and `SubscriptionPairing` are aliases) | `ServiceRole` (`CLIENTS` ...) | `NO_SHARD_GROUP` |
 | TypeScript | `Pairing` (`AdvertisementPairing` and `SubscriptionPairing` are type aliases) | `ServiceRole` (`Clients` ...) | `NO_SHARD_GROUP` |
+| Rattle | `Pairing` | `ServiceRole` | `NO_SHARD_GROUP` |
 
 Identifying a peer:
 
@@ -540,6 +542,7 @@ SDK surface (every record carries `sequence`, `container_uuid`, `address`, `shar
 | Go | `StatefulMemberRetirement` | `Dispatch.StatefulMemberRetired` | `DecodeStatefulMemberRetirementPayload` | `BuildStatefulMemberRetiredAckPayload` / `Frame` | `NeuronHub.AcknowledgeStatefulMemberRetired` |
 | Python | `StatefulMemberRetirement` | `NeuronHubDispatch.stateful_member_retired` | `decode_stateful_member_retirement_payload` | `build_stateful_member_retired_ack_payload` / `_frame` | `NeuronHub.acknowledge_stateful_member_retired` |
 | TypeScript | `StatefulMemberRetirement` | `NeuronHubDispatch.statefulMemberRetired` | `decodeStatefulMemberRetirementPayload` | `buildStatefulMemberRetiredAckPayload` / `Frame` | `NeuronHub.acknowledgeStatefulMemberRetired` |
+| Rattle | `StatefulMemberRetirement` | `Dispatch::stateful_member_retired` | `decode_retirement` | `retirement_ack_payload` | `NeuronHub::queue_retirement_ack`, `acknowledge_retirement` |
 
 ### `credentialFailing`
 
@@ -561,6 +564,7 @@ SDK surface ([`CONTRACT.md`](./CONTRACT.md#default-frame-handler-semantics) has 
 | Go | `CredentialKind` | `NeuronHub.ReportCredentialFailing` | `NeuronHandle.ReportCredentialFailing` | `BuildCredentialFailingPayload` / `Frame` |
 | Python | `CredentialKind` | `NeuronHub.report_credential_failing` | `AsyncioNeuronHandle.report_credential_failing` | `build_credential_failing_payload` / `_frame` |
 | TypeScript | `CredentialKind` | `NeuronHub.reportCredentialFailing` | `AsyncNeuronHandle.reportCredentialFailing` | `buildCredentialFailingPayload` / `Frame` |
+| Rattle | `CredentialKind` | `NeuronHub::report_credential_failing` (inside a callback, `queue_credential_failing`) | none | `credential_failing_payload` |
 
 ### `singleHolder`
 
@@ -681,6 +685,7 @@ These are the current examples new SDK authors should copy first:
 - Go: [`go/examples/mesh_pingpong/main.go`](./go/examples/mesh_pingpong/main.go)
 - Python: [`python/examples/async_mesh_pingpong.py`](./python/examples/async_mesh_pingpong.py)
 - TypeScript: [`typescript/examples/mesh_pingpong.ts`](./typescript/examples/mesh_pingpong.ts)
+- Rattle (experimental): [`rattle/examples/mesh_pingpong/src/main.rt`](./rattle/examples/mesh_pingpong/src/main.rt)
 
 Those examples demonstrate the current intended model:
 

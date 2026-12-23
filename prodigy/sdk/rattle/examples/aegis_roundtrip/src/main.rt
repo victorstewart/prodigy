@@ -1,0 +1,41 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! Encrypts one frame with a pairing's secret, and decrypts it as the peer would.
+
+#![dialect(Rust)]
+
+use prodigy_aegis::{AegisError, AegisSession};
+
+fn main() -> u8
+{
+   match run()
+   {
+      Ok(()) => 0,
+      Err(error) => {
+         println!("{}", error.message());
+         1
+      }
+   }
+}
+
+fn run() -> Result<(), AegisError>
+{
+   // A real one comes in `Pairing::secret`.
+   let mut secret = [0u8; 16];
+   for index in 0..16
+   {
+      secret[index] = 16 + index as u8;
+   }
+   let writer = AegisSession::new(secret);
+   let reader = AegisSession::new(secret);
+
+   let mut frame = Vec::new();
+   writer.encrypt_into(b"ping from prodigy_aegis", &mut frame)?;
+   let plaintext = reader.decrypt(&frame)?;
+
+   let tfo_bytes = writer.build_tfo_data(b"mesh-aegis").len();
+   println!("pairing_hash={:#x} tfo_bytes={} frame_bytes={}", writer.pairing_hash(), tfo_bytes, frame.len());
+   println!("{}", String::from_utf8_lossy(&plaintext));
+   Ok(())
+}

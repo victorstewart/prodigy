@@ -1,0 +1,412 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! Codecs against the fixtures.
+
+use crate::Checks;
+use prodigy_sdk::*;
+
+pub fn ascending(first: u8) -> [u8; 16]
+{
+   let mut bytes = [0u8; 16];
+   for index in 0..16
+   {
+      bytes[index] = first + index as u8;
+   }
+   bytes
+}
+
+pub fn subscription() -> Pairing
+{
+   Pairing {
+      activate: true,
+      role: ServiceRole::Clients,
+      service_shard_group: 2,
+      peer_shard_group: 2,
+      port: 3210,
+      secret: ascending(0),
+      address: ascending(0x20),
+      peer_application_name: "Inventory".to_string(),
+   }
+}
+
+pub fn advertisement() -> Pairing
+{
+   Pairing { peer_shard_group: NO_SHARD_GROUP, peer_application_name: "Gateway".to_string(), ..subscription() }
+}
+
+pub fn check(checks: &mut Checks)
+{
+   frames(checks);
+   pairings(checks);
+   resizes(checks);
+   members(checks);
+   startup(checks);
+   malformed(checks);
+   hostile(checks);
+   names(checks);
+}
+
+const FRAMES: [(&str, ContainerTopic, u16, &str); 20] = [
+   ("frame.advertisement_pairing.activate.bin", ContainerTopic::AdvertisementPairing, 4, "payload.advertisement_pairing.activate.bin"),
+   ("frame.credential_failing.api.bin", ContainerTopic::CredentialFailing, 42, "payload.credential_failing.api.bin"),
+   ("frame.credentials_refresh.full.bin", ContainerTopic::CredentialsRefresh, 12, "payload.credentials_refresh.full.bin"),
+   ("frame.credentials_refresh_ack.empty.bin", ContainerTopic::CredentialsRefresh, 12, ""),
+   ("frame.datacenter_unique_tag.23.bin", ContainerTopic::DatacenterUniqueTag, 9, "payload.datacenter_unique_tag.23.bin"),
+   ("frame.healthy.declared.bin", ContainerTopic::Healthy, 6, "payload.healthy.declared.bin"),
+   ("frame.healthy.undeclared.bin", ContainerTopic::Healthy, 6, "payload.healthy.undeclared.bin"),
+   ("frame.message.demo.bin", ContainerTopic::Message, 7, "-"),
+   ("frame.ping.empty.bin", ContainerTopic::Ping, 1, ""),
+   ("frame.pong.capabilities.bin", ContainerTopic::Pong, 2, "-"),
+   ("frame.resource_delta.adopted.bin", ContainerTopic::ResourceDelta, 8, "payload.resource_delta.adopted.bin"),
+   ("frame.resource_delta.deferred.bin", ContainerTopic::ResourceDelta, 8, "payload.resource_delta.deferred.bin"),
+   ("frame.resource_delta.rejected_below_allocated.bin", ContainerTopic::ResourceDelta, 8, "payload.resource_delta.rejected_below_allocated.bin"),
+   ("frame.resource_delta.request_dedicated.bin", ContainerTopic::ResourceDelta, 8, "payload.resource_delta.request_dedicated.bin"),
+   ("frame.single_holder.holder.bin", ContainerTopic::SingleHolder, 38, "payload.single_holder.holder.bin"),
+   ("frame.stateful_member_retired.notice.bin", ContainerTopic::StatefulMemberRetired, 37, "payload.stateful_member_retired.notice.bin"),
+   ("frame.stateful_member_retired_ack.notice.bin", ContainerTopic::StatefulMemberRetired, 37, "payload.stateful_member_retired_ack.notice.bin"),
+   ("frame.statistics.demo.bin", ContainerTopic::Statistics, 10, "payload.statistics.demo.bin"),
+   ("frame.stop.empty.bin", ContainerTopic::Stop, 3, ""),
+   ("frame.subscription_pairing.activate.bin", ContainerTopic::SubscriptionPairing, 5, "payload.subscription_pairing.activate.bin"),
+];
+
+fn frames(checks: &mut Checks)
+{
+   let mut stream = Vec::new();
+   let mut expected = Vec::new();
+   for (file, topic, code, payload_file) in FRAMES
+   {
+      let bytes = checks.fixture(file);
+      checks.that(file, topic.code() == code && ContainerTopic::from_code(code) == Ok(topic));
+      let Ok(frame) = parse_frame(&bytes) else {
+         checks.that(file, false);
+         continue;
+      };
+      checks.that(file, frame.topic == topic);
+      checks.that(file, build_frame(topic, &frame.payload) == Ok(bytes.clone()));
+      if payload_file != "-"
+      {
+         let payload = if payload_file.is_empty() { Vec::new() } else { checks.fixture(payload_file) };
+         checks.that(file, frame.payload == payload);
+      }
+      stream.extend_from_slice(&bytes);
+      expected.push(frame);
+   }
+
+   // However the stream is cut, the same frames come out.
+   for step in [1usize, 7, 16, 1000, 100000]
+   {
+      let mut decoder = FrameDecoder::new();
+      let mut frames = Vec::new();
+      for chunk in stream.chunks(step)
+      {
+         match decoder.feed(chunk)
+         {
+            Ok(more) => frames.extend(more),
+            Err(_) => checks.that("feed", false),
+         }
+      }
+      checks.that(&format!("frames in chunks of {step}"), frames == expected);
+   }
+
+   let header = |size: u32, topic: u16, padding: u8, header_size: u8| {
+      let mut bytes = [0u8; 8];
+      bytes[..4].copy_from_slice(&size.to_le_bytes());
+      bytes[4..6].copy_from_slice(&topic.to_le_bytes());
+      bytes[6] = padding;
+      bytes[7] = header_size;
+      bytes
+   };
+   checks.that("good header", parse_header(&header(16, 1, 8, 8)).is_ok());
+   checks.that("largest frame", parse_header(&header(268435456, 7, 0, 8)).is_ok());
+   for (name, bytes) in [
+      ("frame over 256 MiB", header(268435472, 7, 0, 8)),
+      ("frame of 4 GiB", header(4294967280, 7, 0, 8)),
+      ("unaligned frame", header(17, 1, 8, 8)),
+      ("empty frame", header(0, 1, 0, 8)),
+      ("long header", header(16, 1, 8, 16)),
+      ("padding of 16", header(32, 1, 16, 8)),
+      ("padding past the frame", header(16, 1, 9, 8)),
+      ("topic 11", header(16, 11, 8, 8)),
+      ("topic 30", header(16, 30, 8, 8)),
+      ("topic 40", header(16, 40, 8, 8)),
+      ("topic 43", header(16, 43, 8, 8)),
+   ]
+   {
+      checks.that(name, parse_header(&bytes).is_err() && FrameDecoder::new().feed(&bytes).is_err());
+   }
+}
+
+fn pairings(checks: &mut Checks)
+{
+   for (file, expected) in [
+      ("payload.subscription_pairing.activate.bin", subscription()),
+      ("payload.advertisement_pairing.activate.bin", advertisement()),
+   ]
+   {
+      let bytes = checks.fixture(file);
+      checks.that(file, Pairing::decode_payload(&bytes) == Ok(expected.clone()));
+      checks.that(file, expected.encode_payload() == Ok(bytes));
+   }
+   let revoke = Pairing { activate: false, ..subscription() };
+   checks.that("revoke", revoke.encode_payload().and_then(|it| Pairing::decode_payload(&it)) == Ok(revoke));
+}
+
+fn dedicated() -> ResourceDelta
+{
+   ResourceDelta {
+      phase: ResourceDeltaPhase::Request,
+      delta_id: 41,
+      cpu_mode: CpuMode::Dedicated,
+      logical_cores: 6,
+      cpu_millis: 6000,
+      memory_mb: 2048,
+      storage_mb: 8192,
+      low_cpu: 2,
+      high_cpu: 7,
+      is_downscale: false,
+      grace_seconds: 45,
+      reason_code: ReasonCode::Unspecified,
+      reason: String::new(),
+   }
+}
+
+fn resizes(checks: &mut Checks)
+{
+   let answer = |phase, reason_code, reason: &str| ResourceDelta { phase, reason_code, reason: reason.to_string(), ..dedicated() };
+   for (file, expected) in [
+      ("payload.resource_delta.request_dedicated.bin", dedicated()),
+      ("payload.resource_delta.deferred.bin", answer(ResourceDeltaPhase::Deferred, ReasonCode::Unspecified, "workers quiescing")),
+      ("payload.resource_delta.rejected_below_allocated.bin", answer(ResourceDeltaPhase::Rejected, ReasonCode::BelowAllocated, "storage below allocated")),
+      ("payload.resource_delta.rejected_relaunch_required.bin", answer(ResourceDeltaPhase::Rejected, ReasonCode::RelaunchRequired, "caches sized at start")),
+      ("payload.resource_delta.rejected_unspecified.bin", answer(ResourceDeltaPhase::Rejected, ReasonCode::Unspecified, "not now")),
+   ]
+   {
+      let bytes = checks.fixture(file);
+      checks.that(file, ResourceDelta::decode_payload(&bytes) == Ok(expected.clone()));
+      checks.that(file, expected.encode_payload() == Ok(bytes));
+   }
+   for file in ["payload.resource_delta.adopted.bin", "payload.resource_delta.request_shared.bin"]
+   {
+      let bytes = checks.fixture(file);
+      checks.that(file, ResourceDelta::decode_payload(&bytes).and_then(|it| it.encode_payload()) == Ok(bytes));
+   }
+   for (name, bad) in [
+      ("resize 0", ResourceDelta { delta_id: 0, ..dedicated() }),
+      ("resize range backwards", ResourceDelta { low_cpu: 8, ..dedicated() }),
+      ("shared resize with a range", ResourceDelta { cpu_mode: CpuMode::Shared, ..dedicated() }),
+      ("request with a reason", ResourceDelta { reason: "no".to_string(), ..dedicated() }),
+      ("reason of 257 bytes", answer(ResourceDeltaPhase::Rejected, ReasonCode::Unspecified, &"r".repeat(257))),
+   ]
+   {
+      checks.that(name, bad.encode_payload().is_err());
+   }
+
+   for (file, timeout_seconds) in [("payload.healthy.declared.bin", true), ("payload.healthy.undeclared.bin", false)]
+   {
+      let bytes = checks.fixture(file);
+      let declaration = ResizeAdoptionDeclaration::decode_payload(&bytes);
+      checks.that(file, matches!(&declaration, Ok(it) if it.timeout_seconds.is_some() == timeout_seconds));
+      checks.that(file, declaration.and_then(|it| it.encode_payload()) == Ok(bytes));
+   }
+   checks.that("timeout of 0", ResizeAdoptionDeclaration::decode_payload(&[1, 1, 0, 0]).is_err());
+   checks.that("timeout of 601", ResizeAdoptionDeclaration::decode_payload(&[1, 1, 89, 2]).is_err());
+}
+
+pub fn retirement() -> StatefulMemberRetirement
+{
+   StatefulMemberRetirement {
+      sequence: 9,
+      container_uuid: ascending(0x40),
+      address: ascending(0x50),
+      shard_group: 2,
+      replacement_container_uuid: ascending(0x60),
+      replacement_address: ascending(0x70),
+   }
+}
+
+fn members(checks: &mut Checks)
+{
+   let bytes = checks.fixture("payload.stateful_member_retired.notice.bin");
+   checks.that("retirement", decode_retirement(&bytes) == Ok(retirement()));
+   let ack = checks.fixture("payload.stateful_member_retired_ack.notice.bin");
+   checks.that("retirement ack", retirement_ack_payload(&retirement()) == Ok(ack));
+   for (name, range, value) in [
+      ("retirement 0", 1..9usize, 0u8),
+      ("retirement 2^64 - 1", 1..9, 255),
+      ("retirement of nobody", 9..25, 0),
+      ("address with no replacement", 45..61, 0),
+   ]
+   {
+      let mut bad = bytes.clone();
+      bad[range].fill(value);
+      checks.that(name, decode_retirement(&bad).is_err());
+   }
+   let mut same = bytes.clone();
+   same.copy_within(9..25, 45);
+   checks.that("replaced by itself", decode_retirement(&same).is_err());
+
+   let bytes = checks.fixture("payload.single_holder.holder.bin");
+   let notice = SingleHolderNotice { role: ServiceRole::Clients, shard_group: 2, generation: 7, is_holder: true };
+   checks.that("single holder", SingleHolderNotice::decode_payload(&bytes) == Ok(notice));
+   checks.that("single holder", notice.encode_payload() == bytes);
+
+   let bytes = checks.fixture("payload.credential_failing.api.bin");
+   let api = CredentialKind::Api;
+   checks.that("credential failing", credential_failing_payload(api, "telnyx_bearer", 7, "HTTP 401") == Ok(bytes));
+   checks.that("long reason", matches!(credential_failing_payload(api, "a", 1, &"r".repeat(200)), Ok(it) if it.len() == 15 + 128));
+   checks.that("failure without a name", credential_failing_payload(api, "", 1, "").is_err());
+   checks.that("failure of generation 0", credential_failing_payload(api, "a", 0, "").is_err());
+   checks.that("failure with a long name", credential_failing_payload(api, &"a".repeat(257), 1, "").is_err());
+
+   let bytes = checks.fixture("payload.statistics.demo.bin");
+   let metrics = [MetricPair { key: 1, value: 2 }, MetricPair { key: 3, value: 4 }];
+   checks.that("statistics", statistics_payload(&metrics) == bytes);
+}
+
+fn startup(checks: &mut Checks)
+{
+   // The metadata is a map, and the fixtures' isn't sorted, so an encoding may only differ in that order.
+   let bundle_bytes = checks.fixture("startup.credential_bundle.full.bin");
+   let bundle = CredentialBundle::decode(&bundle_bytes);
+   let again = bundle.clone().and_then(|it| it.encode());
+   checks.that("credential bundle", bundle.is_ok() && again.clone().and_then(|it| CredentialBundle::decode(&it)) == bundle);
+   checks.that("credential bundle's size", again.map(|it| it.len()) == Ok(bundle_bytes.len()));
+   if let Ok(it) = &bundle
+   {
+      let metadata = it.api_credentials.first().map(|it| (it.metadata.get("scope").cloned(), it.metadata.get("region").cloned()));
+      checks.that("credential metadata", metadata == Some((Some("demo".to_string()), Some("ord".to_string()))));
+      checks.that("TLS identity", matches!(it.tls_identities.first(), Some(it) if it.name.as_str() == "demo-cert" && it.dns_sans.len() == 2));
+      checks.that("resumption keys", matches!(it.tls_resumption_snapshots.first(), Some(it) if it.wormhole_name.as_str() == "public-api-quic" && !it.key_ring.is_empty()));
+   }
+   for file in ["startup.credential_delta.full.bin", "payload.credentials_refresh.full.bin"]
+   {
+      let bytes = checks.fixture(file);
+      let delta = CredentialDelta::decode(&bytes);
+      let again = delta.clone().and_then(|it| it.encode());
+      checks.that(file, delta.is_ok() && again.clone().and_then(|it| CredentialDelta::decode(&it)) == delta);
+      checks.that(file, again.map(|it| it.len()) == Ok(bytes.len()));
+   }
+
+   let bytes = checks.fixture("startup.container_parameters.full.bin");
+   let Ok(it) = ContainerParameters::decode(&bytes) else {
+      checks.that("container parameters", false);
+      return;
+   };
+   let again = it.encode();
+   checks.that("container parameters", again.clone().and_then(|it| ContainerParameters::decode(&it)) == Ok(it.clone()));
+   checks.that("container parameters' size", again.map(|it| it.len()) == Ok(bytes.len()));
+   checks.that("parameters: identity", it.uuid == ascending(0x80) && it.application_name.as_str() == "Inventory");
+   checks.that("parameters: size", it.memory_mb == 512 && it.storage_mb == 1024 && it.logical_cores == 2);
+   checks.that("parameters: descriptors", it.isolated_child_cgroups == [7] && it.background_child_cgroup == 8 && it.neuron_fd == 3);
+   checks.that("parameters: cores", it.low_cpu == 4 && it.high_cpu == 5);
+   checks.that("parameters: roles", it.own_roles == 0x16 && it.holds_role(ServiceRole::Seeding) && !it.holds_role(ServiceRole::Cousins));
+   checks.that("parameters: shards", it.shard_group == 2 && it.shard_groups == 4);
+   checks.that("parameters: services", it.own_services == [
+      OwnService { role: ServiceRole::Clients, shard_group: 2, port: 3210 },
+      OwnService { role: ServiceRole::Siblings, shard_group: 2, port: 3211 },
+   ]);
+   checks.that("parameters: pairings", it.subscription_pairings == [subscription()] && it.advertisement_pairings == [advertisement()]);
+   checks.that("parameters: address", it.private6.address.is_ipv6 && it.private6.address.bytes[0] == 0xfd && it.private6.cidr == 64);
+   checks.that("parameters: the rest", !it.just_crashed && it.datacenter_unique_tag == 23 && it.flags == [44, 55, 66]);
+   checks.that("parameters: deployment", it.deployment_id == 0x0005000000000009 && it.task_attempt_number == 1);
+   checks.that("parameters: bundle", it.credential_bundle == bundle.ok());
+   checks.that("versions", SDK_VERSION == "2.0.0" && WIRE_SERIES == "WIRE_V3" && WIRE_PROTOCOL_VERSION == 7);
+}
+
+/// A decoder that the manifest names.
+fn is_rejected(decoder: &str, bytes: &[u8]) -> Option<bool>
+{
+   match decoder
+   {
+      "pairingPayload" => Some(Pairing::decode_payload(bytes).is_err()),
+      "containerParameters" => Some(ContainerParameters::decode(bytes).is_err()),
+      "singleHolderNotice" => Some(SingleHolderNotice::decode_payload(bytes).is_err()),
+      "statefulMemberRetiredNotice" => Some(decode_retirement(bytes).is_err()),
+      _ => None,
+   }
+}
+
+/// Each malformed entry's decoder and file. The manifest is written with one key on each line.
+fn malformed(checks: &mut Checks)
+{
+   let manifest = checks.fixture("manifest.json");
+   let manifest = String::from_utf8(manifest).unwrap_or_default();
+   let Some((_, list)) = manifest.split_once("\"malformed\"") else {
+      checks.that("the manifest's malformed list", false);
+      return;
+   };
+   let mut decoder = "";
+   let mut count = 0;
+   for line in list.lines()
+   {
+      let mut parts = line.split('"');
+      let (_, key, _, value) = (parts.next(), parts.next(), parts.next(), parts.next());
+      match (key, value)
+      {
+         (Some("decoder"), Some(value)) => decoder = value,
+         (Some("file"), Some(file)) => {
+            let bytes = checks.fixture(file);
+            checks.that(file, !bytes.is_empty() && is_rejected(decoder, &bytes) == Some(true));
+            count += 1;
+         }
+         _ => {}
+      }
+   }
+   checks.that("every malformed fixture was tried", count == list.matches("\"decoder\"").count() && count > 0);
+}
+
+/// Cuts and flips of valid input. Any answer is fine, but an answer there has to be, and a prefix is never whole.
+fn hostile(checks: &mut Checks)
+{
+   let parameters = checks.fixture("startup.container_parameters.full.bin");
+   let delta = checks.fixture("startup.credential_delta.full.bin");
+   let mut prefixes = 0;
+   for count in 0..parameters.len()
+   {
+      if ContainerParameters::decode(&parameters[..count]).is_ok()
+      {
+         prefixes += 1;
+      }
+   }
+   for count in 0..delta.len()
+   {
+      if CredentialDelta::decode(&delta[..count]).is_ok()
+      {
+         prefixes += 1;
+      }
+   }
+   checks.that("no prefix decodes", prefixes == 0);
+
+   let mut unstable = 0;
+   for index in 0..parameters.len()
+   {
+      for value in [0u8, 1, 127, 128, 255]
+      {
+         let mut changed = parameters.clone();
+         changed[index] = value;
+         if let Ok(it) = ContainerParameters::decode(&changed)
+         {
+            if it.encode().and_then(|bytes| ContainerParameters::decode(&bytes)) != Ok(it)
+            {
+               unstable += 1;
+            }
+         }
+      }
+   }
+   checks.that("what decodes encodes", unstable == 0);
+}
+
+fn names(checks: &mut Checks)
+{
+   for good in ["Inventory", "a.b-c_9", &"x".repeat(96)]
+   {
+      checks.that("good name", application_name_valid(good.as_bytes()));
+   }
+   for bad in ["", "in ventory", "in/ventory", "9lives", "é", &"x".repeat(97)]
+   {
+      checks.that("bad name", !application_name_valid(bad.as_bytes()));
+      let pairing = Pairing { peer_application_name: bad.to_string(), ..subscription() };
+      checks.that("pairing with a bad name", pairing.encode_payload().is_err());
+   }
+}

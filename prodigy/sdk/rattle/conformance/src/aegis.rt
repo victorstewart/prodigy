@@ -1,0 +1,83 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! AEGIS.md's vectors, and what a session has to refuse.
+
+use crate::Checks;
+use crate::wire::ascending;
+use prodigy_aegis::*;
+
+pub fn check(checks: &mut Checks)
+{
+   let session = AegisSession::new(ascending(0x10));
+   let hash = checks.fixture("aegis.hash.demo.bin");
+   checks.that("pairing hash", session.pairing_hash().to_le_bytes().as_slice() == hash.as_slice());
+   let tfo = checks.fixture("aegis.tfo.demo.bin");
+   checks.that("TFO data", session.build_tfo_data(b"mesh-aegis") == tfo);
+
+   let fixture = checks.fixture("aegis.frame.demo.bin");
+   let mut frame = Vec::new();
+   checks.that("encrypt", session.encrypt_with_nonce(b"frame-one", &ascending(0x80), &mut frame).is_ok());
+   checks.that("frame vector", frame == fixture);
+   checks.that("decrypt", session.decrypt(&fixture) == Ok(b"frame-one".to_vec()));
+   checks.that("another secret", session_error(&AegisSession::new(ascending(0x11)), &fixture) == Some(AegisError::Authentication));
+
+   // Any change is refused, except in the padding, which isn't authenticated.
+   let mut accepted = 0;
+   for index in 0..49usize.min(fixture.len())
+   {
+      let mut changed = fixture.clone();
+      changed[index] ^= 1;
+      if session.decrypt(&changed).is_ok()
+      {
+         accepted += 1;
+      }
+   }
+   checks.that("a changed frame", accepted == 0);
+   for count in 0..fixture.len()
+   {
+      checks.that("a cut frame", session_error(&session, &fixture[..count]) == Some(AegisError::InvalidFrame));
+   }
+
+   for count in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 1000, 65536, AEGIS_MAX_FRAME_BYTES - 40]
+   {
+      let plaintext = vec![0xa5u8; count];
+      let mut frame = Vec::new();
+      checks.that("encrypt", session.encrypt_into(&plaintext, &mut frame).is_ok());
+      checks.that("whole blocks", frame.len() % 16 == 0 && frame.len() >= AEGIS_MIN_FRAME_BYTES && frame.len() <= AEGIS_MAX_FRAME_BYTES);
+      checks.that(&format!("{count} bytes"), session.decrypt(&frame) == Ok(plaintext));
+   }
+   let mut untouched = vec![1u8, 2, 3];
+   let large = vec![0u8; AEGIS_MAX_FRAME_BYTES - 39];
+   checks.that("too much", session.encrypt_into(&large, &mut untouched) == Err(AegisError::PlaintextTooLarge) && untouched == [1, 2, 3]);
+
+   let mut writer = AegisStream::new(ascending(0x10));
+   let messages = ["one", "", "a longer message than one block of the cipher"];
+   for message in messages
+   {
+      checks.that("queue", writer.queue_encrypted(message.as_bytes()).is_ok());
+   }
+   let bytes = writer.take_outbound();
+   checks.that("taken once", writer.take_outbound().is_empty());
+   checks.that("fresh nonces", bytes[4..20] != bytes[52..68]);
+   for step in [1usize, 5, 48, 1000]
+   {
+      let mut reader = AegisStream::new(ascending(0x10));
+      let mut found = Vec::new();
+      for chunk in bytes.chunks(step)
+      {
+         match reader.receive(chunk)
+         {
+            Ok(more) => found.extend(more),
+            Err(_) => checks.that("receive", false),
+         }
+      }
+      checks.that(&format!("stream in chunks of {step}"), found.len() == 3 && found.iter().zip(messages).all(|(a, b)| a.as_slice() == b.as_bytes()));
+   }
+   checks.that("a bad size", AegisStream::new(ascending(0x10)).receive(&[255; 4]).is_err());
+}
+
+fn session_error(session: &AegisSession, frame: &[u8]) -> Option<AegisError>
+{
+   session.decrypt(frame).err()
+}

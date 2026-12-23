@@ -336,10 +336,32 @@ expect_equal(
    wire_protocol_version,
 )
 
+expect_equal(
+   "rattle module sdkVersion",
+   capture("rattle module sdkVersion", sdk / "rattle" / "MODULE.bazel", r'^    version = "([^"]+)",$'),
+   sdk_version,
+)
+expect_equal(
+   "rattle source sdkVersion",
+   capture("rattle source sdkVersion", sdk / "rattle" / "wire" / "src" / "lib.rt", r'^pub const SDK_VERSION: &str = "([^"]+)";$'),
+   sdk_version,
+)
+expect_equal(
+   "rattle source wireSeries",
+   capture("rattle source wireSeries", sdk / "rattle" / "wire" / "src" / "lib.rt", r'^pub const WIRE_SERIES: &str = "([^"]+)";$'),
+   wire_series,
+)
+expect_equal(
+   "rattle source wireProtocolVersion",
+   capture("rattle source wireProtocolVersion", sdk / "rattle" / "wire" / "src" / "lib.rt", r'^pub const WIRE_PROTOCOL_VERSION: u32 = ([0-9]+);$'),
+   wire_protocol_version,
+)
+
 for readme in [
    sdk / "go" / "README.md",
    sdk / "python" / "README.md",
    sdk / "rust" / "README.md",
+   sdk / "rattle" / "README.md",
    sdk / "typescript" / "README.md",
 ]:
    expect_equal(f"{readme.name} sdkVersion", capture(f"{readme.name} sdkVersion", readme, r'- SDK version: `([^`]+)`'), sdk_version)
@@ -388,6 +410,7 @@ topics = {
          "go": (sdk / "go" / "neuron_hub_test.go", r"ContainerTopicHealthy != ([0-9]+)"),
          "python": (sdk / "python" / "neuron_hub.py", r"^\s*HEALTHY = ([0-9]+)$"),
          "typescript": (sdk / "typescript" / "neuron_hub.ts", r"^\s*Healthy: ([0-9]+),$"),
+         "rattle": (sdk / "rattle" / "wire" / "src" / "frame.rt", r"^\s*ContainerTopic::Healthy => ([0-9]+),$"),
       },
    ),
    "resourceDelta": (
@@ -399,6 +422,7 @@ topics = {
          "go": (sdk / "go" / "neuron_hub_test.go", r"ContainerTopicResourceDelta != ([0-9]+)"),
          "python": (sdk / "python" / "neuron_hub.py", r"^\s*RESOURCE_DELTA = ([0-9]+)$"),
          "typescript": (sdk / "typescript" / "neuron_hub.ts", r"^\s*ResourceDelta: ([0-9]+),$"),
+         "rattle": (sdk / "rattle" / "wire" / "src" / "frame.rt", r"^\s*ContainerTopic::ResourceDelta => ([0-9]+),$"),
       },
    ),
    "singleHolder": (
@@ -410,6 +434,7 @@ topics = {
          "go": (sdk / "go" / "neuron_hub.go", r"^const ContainerTopicSingleHolder ContainerTopic = ([0-9]+)$"),
          "python": (sdk / "python" / "neuron_hub.py", r"^\s*SINGLE_HOLDER = ([0-9]+)$"),
          "typescript": (sdk / "typescript" / "neuron_hub.ts", r"^\s*SingleHolder: ([0-9]+),?$"),
+         "rattle": (sdk / "rattle" / "wire" / "src" / "frame.rt", r"^\s*ContainerTopic::SingleHolder => ([0-9]+),$"),
       },
    ),
 }
@@ -421,6 +446,7 @@ tests = {
    "go": [sdk / "go" / "neuron_hub_test.go"],
    "python": [sdk / "python" / "tests" / "test_neuron_hub.py"],
    "typescript": [sdk / "typescript" / "tests" / "self_test.ts"],
+   "rattle": [sdk / "rattle" / "conformance" / "src" / "wire.rt"],
 }
 
 for topic, (number, definitions) in topics.items():
@@ -692,5 +718,36 @@ run_check typescript-pack \
    bash \
    -lc \
    "mkdir -p '${TMP_DIR}/npm-pack' && cd '${SDK_DIR}/typescript' && npm pack --pack-destination '${TMP_DIR}/npm-pack'"
+
+# Rattle runs on x86-64 Linux alone, and its compiler takes hours to build, so
+# a host without one still runs the rest of the matrix.
+if [[ -n "${RATTLE_HOME:-}" ]]
+then
+   if [[ ! -x "${RATTLE_HOME}/build/rattle" ]]
+   then
+      printf 'RATTLE_HOME has no build/rattle: %s\n' "${RATTLE_HOME}" >&2
+      exit 1
+   fi
+   RATTLE_BAZEL=(
+      "${BAZEL_BIN:-bazel}"
+      "--output_user_root=${BUILD_DIR}/rattle-bazel"
+      --max_idle_secs=60
+   )
+   RATTLE_BAZEL_OPTIONS=(
+      "--override_module=rattle=${RATTLE_HOME}"
+      "--symlink_prefix=${TMP_DIR}/rattle-"
+      "--lockfile_mode=off"
+   )
+   # This also checks the proofs of the crates that have them.
+   run_check_in_dir rattle-build "${SDK_DIR}/rattle" \
+      "${RATTLE_BAZEL[@]}" build "${RATTLE_BAZEL_OPTIONS[@]}" //...
+   run_check_in_dir rattle-conformance "${SDK_DIR}/rattle" \
+      "${RATTLE_BAZEL[@]}" run "${RATTLE_BAZEL_OPTIONS[@]}" //conformance -- "${SDK_DIR}/fixtures"
+   run_check_in_dir rattle-example "${SDK_DIR}/rattle" \
+      "${RATTLE_BAZEL[@]}" run "${RATTLE_BAZEL_OPTIONS[@]}" //examples/aegis_roundtrip
+   (cd "${SDK_DIR}/rattle" && "${RATTLE_BAZEL[@]}" shutdown)
+else
+   printf 'SKIP rattle: RATTLE_HOME does not name a built Rattle checkout\n'
+fi
 
 printf 'PASS compatibility-matrix fixtures=%s\n' "${SDK_DIR}/fixtures"

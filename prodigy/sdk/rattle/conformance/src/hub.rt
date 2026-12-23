@@ -1,0 +1,248 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The hub with no transport.
+
+use crate::Checks;
+use crate::wire::{advertisement, retirement, subscription};
+use prodigy_sdk::*;
+
+#[derive(Default)]
+pub struct Recorder
+{
+   pub events: Vec<String>,
+   pub applies_retirement: bool,
+   pub rejects_resizes: bool,
+}
+
+impl Dispatch for Recorder
+{
+   fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Recorder>) { self.events.push("stop".to_string()); }
+
+   fn end_of_dynamic_args(&mut self, _hub: &mut NeuronHub<Recorder>) { self.events.push("end".to_string()); }
+
+   fn advertisement_pairing(&mut self, _hub: &mut NeuronHub<Recorder>, it: Pairing)
+   {
+      self.events.push(format!("advertisement {}", it.peer_application_name));
+   }
+
+   fn subscription_pairing(&mut self, _hub: &mut NeuronHub<Recorder>, it: Pairing)
+   {
+      self.events.push(format!("subscription {}", it.peer_application_name));
+   }
+
+   fn resource_delta(&mut self, hub: &mut NeuronHub<Recorder>, delta: ResourceDelta)
+   {
+      self.events.push(format!("resize {}", delta.delta_id));
+      if self.rejects_resizes
+      {
+         let _ = hub.reject_resource_delta(delta.delta_id, "not now", ReasonCode::Unspecified);
+      }
+   }
+
+   fn credentials_refresh(&mut self, _hub: &mut NeuronHub<Recorder>, delta: CredentialDelta)
+   {
+      self.events.push(format!("credentials {}", delta.bundle_generation));
+   }
+
+   fn message_from_prodigy(&mut self, _hub: &mut NeuronHub<Recorder>, payload: &[u8])
+   {
+      self.events.push(format!("message {}", String::from_utf8_lossy(payload)));
+   }
+
+   fn stateful_member_retired(&mut self, _hub: &mut NeuronHub<Recorder>, it: StatefulMemberRetirement) -> bool
+   {
+      self.events.push(format!("retired {}", it.sequence));
+      self.applies_retirement
+   }
+
+   fn single_holder(&mut self, _hub: &mut NeuronHub<Recorder>, it: SingleHolderNotice)
+   {
+      self.events.push(format!("holder {} {}", it.generation, it.is_holder));
+   }
+}
+
+pub fn parameters(checks: &mut Checks) -> ContainerParameters
+{
+   ContainerParameters::decode(&checks.fixture("startup.container_parameters.full.bin")).expect("startup fixture")
+}
+
+fn new_hub(checks: &mut Checks, dispatch: Recorder) -> NeuronHub<Recorder>
+{
+   NeuronHub::without_transport(parameters(checks), dispatch)
+}
+
+fn events(hub: &NeuronHub<Recorder>) -> Vec<String>
+{
+   hub.dispatch().map(|it| it.events.clone()).unwrap_or_default()
+}
+
+/// Checks what the hub answers to a fixture.
+fn give(checks: &mut Checks, hub: &mut NeuronHub<Recorder>, file: &str, expected: &[&[u8]])
+{
+   let bytes = checks.fixture(file);
+   let answers = hub.handle_bytes(&mut FrameDecoder::new(), &bytes);
+   checks.that(&format!("the answer to {file}"), matches!(&answers, Ok(it) if *it == expected));
+}
+
+fn message(topic: ContainerTopic, payload: &[u8]) -> MessageFrame
+{
+   MessageFrame { topic, payload: payload.to_vec() }
+}
+
+pub fn check(checks: &mut Checks)
+{
+   dispatches(checks);
+   resizes(checks);
+   failures(checks);
+   book(checks);
+}
+
+fn dispatches(checks: &mut Checks)
+{
+   let mut hub = new_hub(checks, Recorder { applies_retirement: true, ..Recorder::default() });
+   hub.acknowledges_credentials = true;
+   let ping = checks.fixture("frame.ping.empty.bin");
+   give(checks, &mut hub, "frame.ping.empty.bin", &[&ping]);
+   for file in ["frame.advertisement_pairing.activate.bin", "frame.subscription_pairing.activate.bin", "frame.message.demo.bin", "frame.single_holder.holder.bin"]
+   {
+      give(checks, &mut hub, file, &[]);
+   }
+   let ack = checks.fixture("frame.credentials_refresh_ack.empty.bin");
+   give(checks, &mut hub, "frame.credentials_refresh.full.bin", &[&ack]);
+   let ack = checks.fixture("frame.stateful_member_retired_ack.notice.bin");
+   give(checks, &mut hub, "frame.stateful_member_retired.notice.bin", &[&ack]);
+   checks.that("not stopped", !hub.shutdown_requested());
+   give(checks, &mut hub, "frame.stop.empty.bin", &[]);
+   checks.that("stop", hub.shutdown_requested());
+   let seen = events(&hub);
+   checks.that("callbacks", seen.len() == 7
+      && seen[..4] == ["advertisement Gateway", "subscription Inventory", "message hello-prodigy", "holder 7 true"]
+      && seen[4].starts_with("credentials ")
+      && seen[5..] == ["retired 9", "stop"]);
+
+   let held = SingleHolderState { known: true, generation: 7, is_holder: true };
+   checks.that("holder state", hub.single_holder_state(ServiceRole::Clients, 2) == held);
+   checks.that("other holder state", !hub.single_holder_state(ServiceRole::Clients, 3).known);
+
+   hub.parameters.datacenter_unique_tag = 0;
+   give(checks, &mut hub, "frame.datacenter_unique_tag.23.bin", &[]);
+   checks.that("tag", hub.parameters.datacenter_unique_tag == 23);
+
+   let mut later = new_hub(checks, Recorder::default());
+   give(checks, &mut later, "frame.stateful_member_retired.notice.bin", &[]);
+   checks.that("late ack", later.queue_retirement_ack(&retirement()).is_ok() && later.drain_outbound_bytes().ok() == Some(vec![ack]));
+
+   for (topic, payload) in [
+      (ContainerTopic::SubscriptionPairing, vec![1u8, 2, 3]),
+      (ContainerTopic::SingleHolder, Vec::new()),
+      (ContainerTopic::ResourceDelta, vec![2]),
+      (ContainerTopic::CredentialsRefresh, vec![0; 9]),
+      (ContainerTopic::DatacenterUniqueTag, vec![1, 2]),
+      (ContainerTopic::StatefulMemberRetired, vec![2]),
+   ]
+   {
+      checks.that("malformed payload is refused", later.handle_frame(&message(topic, &payload)).is_err());
+   }
+}
+
+fn resizes(checks: &mut Checks)
+{
+   let request = checks.fixture("payload.resource_delta.request_dedicated.bin");
+   let request = message(ContainerTopic::ResourceDelta, &request);
+
+   // Undeclared: the grant is already in force.
+   let mut hub = new_hub(checks, Recorder::default());
+   checks.that("undeclared resize", matches!(hub.handle_frame(&request), Ok(it) if it.is_empty()));
+   checks.that("undeclared resize applies", hub.parameters.memory_mb == 2048 && hub.parameters.logical_cores == 6 && hub.parameters.high_cpu == 7);
+   checks.that("undeclared ready", hub.queue_ready().is_ok());
+   let undeclared = checks.fixture("frame.healthy.undeclared.bin");
+   checks.that("undeclared ready", hub.drain_outbound_bytes().ok() == Some(vec![undeclared]));
+
+   // Declared: it applies on adoption, and new connections hear the latest answer.
+   let mut hub = new_hub(checks, Recorder::default());
+   checks.that("bad timeouts", hub.declare_resize_adoption(0).is_err() && hub.declare_resize_adoption(601).is_err());
+   let declared = checks.fixture("payload.healthy.declared.bin");
+   let seconds = ResizeAdoptionDeclaration::decode_payload(&declared).ok().and_then(|it| it.timeout_seconds).unwrap_or(0);
+   checks.that("declare", hub.declare_resize_adoption(seconds).is_ok());
+   checks.that("nothing replays before readiness", matches!(hub.reattach_frames(), Ok(it) if it.is_empty()));
+   checks.that("declared resize", matches!(hub.handle_frame(&request), Ok(it) if it.is_empty()) && hub.parameters.memory_mb == 512);
+   checks.that("no answer to another", hub.adopt_resource_delta(40, 1, 1000, 1, 1).is_err());
+   checks.that("defer", hub.defer_resource_delta(41, "workers quiescing", ReasonCode::Unspecified).is_ok());
+   let deferred = checks.fixture("frame.resource_delta.deferred.bin");
+   checks.that("defer", hub.drain_outbound_bytes().ok() == Some(vec![deferred.clone()]));
+   checks.that("a repeat hears the answer again", matches!(hub.handle_frame(&request), Ok(it) if it.len() == 1) && events(&hub) == ["resize 41"]);
+   checks.that("adopt", hub.adopt_resource_delta(41, 5, 5000, 2048, 8192).is_ok() && hub.parameters.logical_cores == 5);
+   let adopted = checks.fixture("frame.resource_delta.adopted.bin");
+   checks.that("adopt", hub.drain_outbound_bytes().ok() == Some(vec![adopted.clone()]));
+
+   hub.queue_runtime_ready();
+   checks.that("ready", hub.queue_ready().is_ok());
+   hub.drain_outbound();
+   let topics = hub.reattach_frames().map(|it| it.iter().map(|frame| frame.topic).collect::<Vec<_>>());
+   checks.that("replay", topics.ok() == Some(vec![ContainerTopic::Healthy, ContainerTopic::ResourceDelta, ContainerTopic::RuntimeReady]));
+
+   let mut hub = new_hub(checks, Recorder { rejects_resizes: true, ..Recorder::default() });
+   checks.that("declare", hub.declare_resize_adoption(30).is_ok());
+   let rejected = checks.fixture("payload.resource_delta.rejected_unspecified.bin");
+   checks.that("reject inside the callback", hub.handle_frame(&request).ok() == Some(vec![message(ContainerTopic::ResourceDelta, &rejected)]));
+}
+
+fn failures(checks: &mut Checks)
+{
+   let api = CredentialKind::Api;
+   let mut hub = new_hub(checks, Recorder::default());
+   let ping = message(ContainerTopic::Ping, &[]);
+   let capable = message(ContainerTopic::Pong, &[1, 0, 0, 0, 0, 0, 0, 0]);
+   let payload = checks.fixture("payload.credential_failing.api.bin");
+   let failing = message(ContainerTopic::CredentialFailing, &payload);
+
+   checks.that("report", hub.queue_credential_failing(api, "telnyx_bearer", 7, "HTTP 401").is_ok());
+   checks.that("the first report asks", hub.drain_outbound() == [ping.clone()]);
+   checks.that("an older pong is no yes", hub.handle_frame(&message(ContainerTopic::Pong, &[])).ok() == Some(Vec::new()));
+   checks.that("the report follows", hub.handle_frame(&capable).ok() == Some(vec![failing.clone()]));
+   checks.that("only once", hub.handle_frame(&capable).ok() == Some(Vec::new()));
+   checks.that("nor when repeated", hub.queue_credential_failing(api, "telnyx_bearer", 7, "again").is_ok() && hub.drain_outbound().is_empty());
+   checks.that("a new connection is asked", hub.reattach_frames().ok() == Some(vec![ping]));
+   checks.that("and hears it again", hub.handle_frame(&capable).ok() == Some(vec![failing]));
+
+   let delta = CredentialDelta {
+      bundle_generation: 1,
+      updated_api: vec![ApiCredential { name: "telnyx_bearer".to_string(), generation: 7, ..ApiCredential::default() }],
+      ..CredentialDelta::default()
+   };
+   let bytes = delta.encode().unwrap_or_default();
+   checks.that("redelivery", hub.handle_frame(&message(ContainerTopic::CredentialsRefresh, &bytes)).is_ok());
+   checks.that("then it may fail again", hub.queue_credential_failing(api, "telnyx_bearer", 7, "HTTP 401").is_ok() && hub.drain_outbound().len() == 1);
+
+   for generation in 8..20
+   {
+      checks.that("more generations", hub.queue_credential_failing(api, "telnyx_bearer", generation, "").is_ok());
+   }
+   hub.drain_outbound();
+   checks.that("only four of them stay", hub.reattach_frames().is_ok() && matches!(hub.handle_frame(&capable), Ok(it) if it.len() == 4));
+   let mut accepted = 4;
+   for index in 0..300
+   {
+      if hub.queue_credential_failing(api, &format!("full-{index}"), 1, "").is_ok()
+      {
+         accepted += 1;
+      }
+   }
+   checks.that("256 reports in all", accepted == 256);
+}
+
+fn book(checks: &mut Checks)
+{
+   let mut book = PairingBook::default();
+   let parameters = parameters(checks);
+   checks.that("seed", book.seed(&parameters) == [Activation::RegisterAdvertiser(advertisement()), Activation::ConnectSubscriber(subscription())]);
+   checks.that("replay changes nothing", book.seed(&parameters).is_empty());
+   let moved = Pairing { address: [9; 16], ..subscription() };
+   checks.that("a move", book.apply_subscription(moved.clone()) == Some(Activation::ConnectSubscriber(moved.clone())));
+   checks.that("a late revoke of the old address", book.apply_subscription(Pairing { activate: false, ..subscription() }).is_none());
+   checks.that("still held", book.subscription(&moved.secret) == Some(&moved));
+   let revoke = Pairing { activate: false, ..moved.clone() };
+   checks.that("a revoke", book.apply_subscription(revoke.clone()) == Some(Activation::DeactivateSubscriber(moved.secret)));
+   checks.that("a second revoke", book.apply_subscription(revoke).is_none() && book.subscription(&moved.secret).is_none());
+}

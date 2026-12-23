@@ -1,0 +1,652 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The payloads of the control topics.
+
+use crate::codec::{utf8, Decode, Encode, Reader, Writer};
+use crate::error::WireError;
+
+/// A stateless application's service, or a peer that has no shard group.
+pub const NO_SHARD_GROUP: u32 = 4294967295;
+
+/// The one role numbering that every Prodigy application sees.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ServiceRole
+{
+   #[default]
+   Clients,
+   Siblings,
+   Cousins,
+   Seeding,
+   Sharding,
+}
+
+impl ServiceRole
+{
+   pub fn code(self) -> u8
+      ensures { result ≡ specs.role self }
+   {
+      match self
+      {
+         ServiceRole::Clients => 1,
+         ServiceRole::Siblings => 2,
+         ServiceRole::Cousins => 3,
+         ServiceRole::Seeding => 4,
+         ServiceRole::Sharding => 5,
+      }
+   }
+
+   /// Its bit in `ContainerParameters::own_roles`.
+   pub fn bit(self) -> u8
+   {
+      match self
+      {
+         ServiceRole::Clients => 2,
+         ServiceRole::Siblings => 4,
+         ServiceRole::Cousins => 8,
+         ServiceRole::Seeding => 16,
+         ServiceRole::Sharding => 32,
+      }
+   }
+
+   pub fn from_code(code: u8) -> Result<ServiceRole, WireError>
+      ensures { (it : _) → result ≡ Ok it → code ≡ specs.role it }
+   {
+      match code
+      {
+         1 => Ok(ServiceRole::Clients),
+         2 => Ok(ServiceRole::Siblings),
+         3 => Ok(ServiceRole::Cousins),
+         4 => Ok(ServiceRole::Seeding),
+         5 => Ok(ServiceRole::Sharding),
+         _ => Err(WireError::InvalidRole),
+      }
+   }
+}
+
+/// 1 to 96 bytes of `[A-Za-z0-9_.-]`, the first not a digit.
+pub fn application_name_valid(name: &[u8]) -> bool
+{
+   let Some(first) = name.first() else {
+      return false;
+   };
+   if name.len() > 96 || first.is_ascii_digit()
+   {
+      return false;
+   }
+   for byte in name
+   {
+      if !(byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-' || *byte == b'.')
+      {
+         return false;
+      }
+   }
+   true
+}
+
+pub fn read_name(reader: &mut Reader<'_>) -> Result<String, WireError>
+   ensures { (it : _) → result ≡ Ok it → reader.old ≡ specs.name it ++ reader.new }
+{
+   let count = usize::from(reader.u8()?);
+   let name = reader.raw(count)?;
+   if !application_name_valid(name)
+   {
+      return Err(WireError::InvalidName);
+   }
+   utf8(name)
+}
+
+pub fn write_name(writer: &mut Writer, name: &str) -> Result<(), WireError>
+   ensures { result ≡ Ok tt → writer.new ≡ writer.old ++ specs.name name.now }
+{
+   let bytes = name.as_bytes();
+   if !application_name_valid(bytes)
+   {
+      return Err(WireError::InvalidName);
+   }
+   let Ok(count) = u8::try_from(bytes.len()) else {
+      return Err(WireError::InvalidName);
+   };
+   writer.u8(count);
+   writer.raw(bytes);
+   Ok(())
+}
+
+/// One pairing, in either direction: the topic, or the startup array, says which.
+///
+/// In a subscriber's pairing the peer is the advertiser. In an advertiser's, the peer is the subscriber, and `role`
+/// and `service_shard_group` name the member's own service that it is for.
+#[derive(Clone, Debug, Default, Drop, Eq, PartialEq)]
+pub struct Pairing
+{
+   pub activate: bool,
+   pub role: ServiceRole,
+   pub service_shard_group: u32,
+   pub peer_shard_group: u32,
+   /// The advertiser's port.
+   pub port: u16,
+   /// It alone identifies the pairing.
+   pub secret: [u8; 16],
+   /// The peer container's address.
+   pub address: [u8; 16],
+   pub peer_application_name: String,
+}
+
+/// The body from `role` on, as startup parameters hold it. It is active.
+impl Decode for Pairing
+{
+   ghost reads = { λ it before after. (before ≡ specs.pairing it ++ after) × (it.activate ≡ true) };
+
+   fn min_bytes() -> usize { 46 }
+
+   fn decode(reader: &mut Reader<'_>) -> Result<Pairing, WireError>
+   {
+      let role = ServiceRole::from_code(reader.u8()?)?;
+      if reader.u8()? != 0
+      {
+         return Err(WireError::InvalidReserved);
+      }
+      Ok(Pairing {
+         activate: true,
+         role,
+         service_shard_group: reader.u32()?,
+         peer_shard_group: reader.u32()?,
+         port: reader.u16()?,
+         secret: reader.array::<16>()?,
+         address: reader.array::<16>()?,
+         peer_application_name: read_name(reader)?,
+      })
+   }
+}
+
+impl Encode for Pairing
+{
+   ghost writes = { λ it before after. after ≡ before ++ specs.pairing it };
+
+   fn encode(&self, writer: &mut Writer) -> Result<(), WireError>
+   {
+      writer.u8(self.role.code());
+      writer.u8(0);
+      writer.u32(self.service_shard_group);
+      writer.u32(self.peer_shard_group);
+      writer.u16(self.port);
+      writer.raw(self.secret.as_slice());
+      writer.raw(self.address.as_slice());
+      write_name(writer, self.peer_application_name.as_str())
+   }
+}
+
+impl Pairing
+{
+   pub fn decode_payload(bytes: &[u8]) -> Result<Pairing, WireError>
+      ensures { (it : _) → result ≡ Ok it → bytes.now ≡ specs.pairing_payload it }
+   {
+      let mut reader = Reader::new(bytes);
+      reader.version(2)?;
+      let activate = reader.boolean()?;
+      let mut pairing = Pairing::decode(&mut reader)?;
+      reader.finish()?;
+      pairing.activate = activate;
+      Ok(pairing)
+   }
+
+   pub fn encode_payload(&self) -> Result<Vec<u8>, WireError>
+      ensures { (bytes : _) → result ≡ Ok bytes → bytes ≡ specs.pairing_payload self.now }
+   {
+      let mut writer = Writer::new();
+      writer.u8(2);
+      writer.boolean(self.activate);
+      self.encode(&mut writer)?;
+      Ok(writer.finish())
+   }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ResourceDeltaPhase
+{
+   #[default]
+   Request,
+   Adopted,
+   Rejected,
+   Deferred,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CpuMode
+{
+   #[default]
+   Dedicated,
+   Shared,
+}
+
+/// Why a store rejected or deferred a resize.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReasonCode
+{
+   #[default]
+   Unspecified,
+   /// Only a relaunch at the new size can do it.
+   RelaunchRequired,
+   /// The target is below what the store has allocated.
+   BelowAllocated,
+}
+
+impl ResourceDeltaPhase
+{
+   fn code(self) -> u8
+      ensures { result ≡ specs.phase self }
+   {
+      match self
+      {
+         ResourceDeltaPhase::Request => 0,
+         ResourceDeltaPhase::Adopted => 1,
+         ResourceDeltaPhase::Rejected => 2,
+         ResourceDeltaPhase::Deferred => 3,
+      }
+   }
+
+   fn from_code(code: u8) -> Result<ResourceDeltaPhase, WireError>
+      ensures { (it : _) → result ≡ Ok it → code ≡ specs.phase it }
+   {
+      match code
+      {
+         0 => Ok(ResourceDeltaPhase::Request),
+         1 => Ok(ResourceDeltaPhase::Adopted),
+         2 => Ok(ResourceDeltaPhase::Rejected),
+         3 => Ok(ResourceDeltaPhase::Deferred),
+         _ => Err(WireError::InvalidResourceDelta),
+      }
+   }
+}
+
+impl CpuMode
+{
+   fn code(self) -> u8
+      ensures { result ≡ specs.cpu_mode self }
+   {
+      match self
+      {
+         CpuMode::Dedicated => 0,
+         CpuMode::Shared => 1,
+      }
+   }
+
+   fn from_code(code: u8) -> Result<CpuMode, WireError>
+      ensures { (it : _) → result ≡ Ok it → code ≡ specs.cpu_mode it }
+   {
+      match code
+      {
+         0 => Ok(CpuMode::Dedicated),
+         1 => Ok(CpuMode::Shared),
+         _ => Err(WireError::InvalidResourceDelta),
+      }
+   }
+}
+
+impl ReasonCode
+{
+   fn code(self) -> u8
+      ensures { result ≡ specs.reason_code self }
+   {
+      match self
+      {
+         ReasonCode::Unspecified => 0,
+         ReasonCode::RelaunchRequired => 1,
+         ReasonCode::BelowAllocated => 2,
+      }
+   }
+
+   fn from_code(code: u8) -> Result<ReasonCode, WireError>
+      ensures { (it : _) → result ≡ Ok it → code ≡ specs.reason_code it }
+   {
+      match code
+      {
+         0 => Ok(ReasonCode::Unspecified),
+         1 => Ok(ReasonCode::RelaunchRequired),
+         2 => Ok(ReasonCode::BelowAllocated),
+         _ => Err(WireError::InvalidResourceDelta),
+      }
+   }
+}
+
+/// One resize. The Neuron sends a `Request`, and the container answers with the same `delta_id`.
+#[derive(Clone, Debug, Default, Drop, Eq, PartialEq)]
+pub struct ResourceDelta
+{
+   pub phase: ResourceDeltaPhase,
+   pub delta_id: u64,
+   pub cpu_mode: CpuMode,
+   /// Whole cores if dedicated, and otherwise only a hint: `cpu_millis` is the grant.
+   pub logical_cores: u16,
+   pub cpu_millis: u32,
+   pub memory_mb: u32,
+   pub storage_mb: u32,
+   /// The inclusive range of a dedicated grant. Both are 0 for a shared one.
+   pub low_cpu: u16,
+   pub high_cpu: u16,
+   pub is_downscale: bool,
+   pub grace_seconds: u32,
+   pub reason_code: ReasonCode,
+   pub reason: String,
+}
+
+impl ResourceDelta
+{
+   fn is_valid(&self) -> bool
+   {
+      let is_reasoned = self.phase == ResourceDeltaPhase::Rejected || self.phase == ResourceDeltaPhase::Deferred;
+      let is_unexplained = self.reason.is_empty() && self.reason_code == ReasonCode::Unspecified;
+      let has_range = match self.cpu_mode
+      {
+         CpuMode::Shared => self.low_cpu == 0 && self.high_cpu == 0,
+         CpuMode::Dedicated => self.low_cpu <= self.high_cpu,
+      };
+      self.delta_id != 0 && self.reason.len() <= 256 && (is_reasoned || is_unexplained) && has_range
+   }
+
+   pub fn decode_payload(bytes: &[u8]) -> Result<ResourceDelta, WireError>
+      ensures { (it : _) → result ≡ Ok it → bytes.now ≡ specs.resource_delta it }
+   {
+      let mut reader = Reader::new(bytes);
+      reader.version(2)?;
+      let phase = ResourceDeltaPhase::from_code(reader.u8()?)?;
+      let delta_id = reader.u64()?;
+      let cpu_mode = CpuMode::from_code(reader.u8()?)?;
+      let logical_cores = reader.u16()?;
+      let cpu_millis = reader.u32()?;
+      let memory_mb = reader.u32()?;
+      let storage_mb = reader.u32()?;
+      let low_cpu = reader.u16()?;
+      let high_cpu = reader.u16()?;
+      let is_downscale = reader.boolean()?;
+      let grace_seconds = reader.u32()?;
+      let reason_code = ReasonCode::from_code(reader.u8()?)?;
+      let count = usize::from(reader.u16()?);
+      let reason = utf8(reader.raw(count)?)?;
+      reader.finish()?;
+      let delta = ResourceDelta {
+         phase,
+         delta_id,
+         cpu_mode,
+         logical_cores,
+         cpu_millis,
+         memory_mb,
+         storage_mb,
+         low_cpu,
+         high_cpu,
+         is_downscale,
+         grace_seconds,
+         reason_code,
+         reason,
+      };
+      if !delta.is_valid()
+      {
+         return Err(WireError::InvalidResourceDelta);
+      }
+      Ok(delta)
+   }
+
+   pub fn encode_payload(&self) -> Result<Vec<u8>, WireError>
+      ensures { (bytes : _) → result ≡ Ok bytes → bytes ≡ specs.resource_delta self.now }
+   {
+      if !self.is_valid()
+      {
+         return Err(WireError::InvalidResourceDelta);
+      }
+      let reason = self.reason.as_bytes();
+      let Ok(count) = u16::try_from(reason.len()) else {
+         return Err(WireError::InvalidResourceDelta);
+      };
+      let mut writer = Writer::new();
+      writer.u8(2);
+      writer.u8(self.phase.code());
+      writer.u64(self.delta_id);
+      writer.u8(self.cpu_mode.code());
+      writer.u16(self.logical_cores);
+      writer.u32(self.cpu_millis);
+      writer.u32(self.memory_mb);
+      writer.u32(self.storage_mb);
+      writer.u16(self.low_cpu);
+      writer.u16(self.high_cpu);
+      writer.boolean(self.is_downscale);
+      writer.u32(self.grace_seconds);
+      writer.u8(self.reason_code.code());
+      writer.u16(count);
+      writer.raw(reason);
+      Ok(writer.finish())
+   }
+}
+
+pub const RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS: u16 = 600;
+
+/// The payload of every ready frame: how long the Neuron waits for an answer to a resize, or `None` if this container
+/// doesn't answer them.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ResizeAdoptionDeclaration
+{
+   pub timeout_seconds: Option<u16>,
+}
+
+impl ResizeAdoptionDeclaration
+{
+   pub fn is_valid_timeout(seconds: u16) -> bool
+   {
+      1 <= seconds && seconds <= RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS
+   }
+
+   /// One that isn't declared may carry any seconds.
+   pub fn decode_payload(bytes: &[u8]) -> Result<ResizeAdoptionDeclaration, WireError>
+      ensures {
+         (it : _) (seconds : ℕ) → result ≡ Ok it → it.timeout_seconds ≡ Some seconds → bytes.now ≡ specs.declaration it
+      }
+   {
+      let mut reader = Reader::new(bytes);
+      reader.version(1)?;
+      let is_declared = reader.boolean()?;
+      let seconds = reader.u16()?;
+      reader.finish()?;
+      if !is_declared
+      {
+         return Ok(ResizeAdoptionDeclaration { timeout_seconds: None });
+      }
+      if !ResizeAdoptionDeclaration::is_valid_timeout(seconds)
+      {
+         return Err(WireError::InvalidResizeTimeout);
+      }
+      Ok(ResizeAdoptionDeclaration { timeout_seconds: Some(seconds) })
+   }
+
+   pub fn encode_payload(&self) -> Result<Vec<u8>, WireError>
+      ensures { (bytes : _) → result ≡ Ok bytes → bytes ≡ specs.declaration self.now }
+   {
+      // An undeclared one carries the default.
+      let seconds = match self.timeout_seconds { Some(it) => it, None => 30 };
+      if !ResizeAdoptionDeclaration::is_valid_timeout(seconds)
+      {
+         return Err(WireError::InvalidResizeTimeout);
+      }
+      let mut writer = Writer::new();
+      writer.u8(1);
+      writer.boolean(self.timeout_seconds.is_some());
+      writer.u16(seconds);
+      Ok(writer.finish())
+   }
+}
+
+/// Another member of this container's stateful application is gone for good. A replacement that isn't zero took its
+/// place, and that member's pairings came first.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StatefulMemberRetirement
+{
+   pub sequence: u64,
+   pub container_uuid: [u8; 16],
+   pub address: [u8; 16],
+   pub shard_group: u32,
+   pub replacement_container_uuid: [u8; 16],
+   pub replacement_address: [u8; 16],
+}
+
+pub fn decode_retirement(bytes: &[u8]) -> Result<StatefulMemberRetirement, WireError>
+   ensures { (it : _) → result ≡ Ok it → bytes.now ≡ specs.retirement it }
+{
+   let mut reader = Reader::new(bytes);
+   reader.version(2)?;
+   let it = StatefulMemberRetirement {
+      sequence: reader.u64()?,
+      container_uuid: reader.array::<16>()?,
+      address: reader.array::<16>()?,
+      shard_group: reader.u32()?,
+      replacement_container_uuid: reader.array::<16>()?,
+      replacement_address: reader.array::<16>()?,
+   };
+   reader.finish()?;
+   let zero = [0u8; 16];
+   if !names_retired(&it)
+      || it.replacement_container_uuid == it.container_uuid
+      || (it.replacement_container_uuid == zero && it.replacement_address != zero)
+   {
+      return Err(WireError::InvalidRetirement);
+   }
+   Ok(it)
+}
+
+fn names_retired(it: &StatefulMemberRetirement) -> bool
+{
+   it.sequence != 0 && it.sequence != 18446744073709551615 && it.container_uuid != [0u8; 16]
+}
+
+pub fn retirement_ack_payload(it: &StatefulMemberRetirement) -> Result<Vec<u8>, WireError>
+   ensures { (bytes : _) → result ≡ Ok bytes → bytes ≡ specs.retirement_ack it.now }
+{
+   if !names_retired(it)
+   {
+      return Err(WireError::InvalidRetirement);
+   }
+   let mut writer = Writer::new();
+   writer.u8(1);
+   writer.u64(it.sequence);
+   writer.raw(it.container_uuid.as_slice());
+   Ok(writer.finish())
+}
+
+/// Whether this member holds one of its single-holder services. The generation grows with every change of holder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SingleHolderNotice
+{
+   pub role: ServiceRole,
+   pub shard_group: u32,
+   pub generation: u64,
+   pub is_holder: bool,
+}
+
+impl SingleHolderNotice
+{
+   pub fn decode_payload(bytes: &[u8]) -> Result<SingleHolderNotice, WireError>
+      ensures { (it : _) → result ≡ Ok it → bytes.now ≡ specs.single_holder it }
+   {
+      let mut reader = Reader::new(bytes);
+      reader.version(2)?;
+      let role = ServiceRole::from_code(reader.u8()?)?;
+      let is_holder = reader.boolean()?;
+      if reader.u8()? != 0
+      {
+         return Err(WireError::InvalidReserved);
+      }
+      let shard_group = reader.u32()?;
+      let generation = reader.u64()?;
+      reader.finish()?;
+      if generation == 0
+      {
+         return Err(WireError::InvalidSingleHolder);
+      }
+      Ok(SingleHolderNotice { role, shard_group, generation, is_holder })
+   }
+
+   pub fn encode_payload(&self) -> Vec<u8>
+      ensures { result ≡ specs.single_holder self.now }
+   {
+      let mut writer = Writer::new();
+      writer.u8(2);
+      writer.u8(self.role.code());
+      writer.boolean(self.is_holder);
+      writer.u8(0);
+      writer.u32(self.shard_group);
+      writer.u64(self.generation);
+      writer.finish()
+   }
+}
+
+/// Which delivered credential a failure names, by `ApiCredential::name`, `TlsIdentity::name` or
+/// `TlsResumptionSnapshot::wormhole_name`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CredentialKind
+{
+   Api,
+   TlsIdentity,
+   TlsResumption,
+}
+
+pub const CREDENTIAL_FAILURE_MAX_REASON_BYTES: usize = 128;
+
+/// The reason is cut to 128 bytes.
+pub fn credential_failing_payload(
+   kind: CredentialKind,
+   name: &str,
+   generation: u64,
+   reason: &str,
+) -> Result<Vec<u8>, WireError>
+   ensures {
+      (bytes : _) → result ≡ Ok bytes → bytes ≡ specs.credential_failure kind name.now generation (take 128 reason.now)
+   }
+{
+   let name = name.as_bytes();
+   if generation == 0 || name.is_empty() || name.len() > 256
+   {
+      return Err(WireError::InvalidCredentialFailure);
+   }
+   let Ok(name_bytes) = u16::try_from(name.len()) else {
+      return Err(WireError::InvalidCredentialFailure);
+   };
+   let whole = reason.as_bytes();
+   let reason = match whole.split_at_checked(CREDENTIAL_FAILURE_MAX_REASON_BYTES)
+   {
+      Some((start, _)) => start,
+      None => whole,
+   };
+   let Ok(reason_bytes) = u16::try_from(reason.len()) else {
+      return Err(WireError::InvalidCredentialFailure);
+   };
+   let mut writer = Writer::new();
+   writer.u8(1);
+   writer.u8(match kind
+   {
+      CredentialKind::Api => 1,
+      CredentialKind::TlsIdentity => 2,
+      CredentialKind::TlsResumption => 3,
+   });
+   writer.u64(generation);
+   writer.u16(name_bytes);
+   writer.raw(name);
+   writer.u16(reason_bytes);
+   writer.raw(reason);
+   Ok(writer.finish())
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MetricPair
+{
+   pub key: u64,
+   pub value: u64,
+}
+
+pub fn statistics_payload(metrics: &[MetricPair]) -> Vec<u8>
+   ensures { result ≡ specs.listed specs.metric metrics.now }
+{
+   let mut writer = Writer::new();
+   for metric in metrics
+   {
+      writer.u64(metric.key);
+      writer.u64(metric.value);
+   }
+   writer.finish()
+}

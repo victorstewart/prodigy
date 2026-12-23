@@ -1,0 +1,12 @@
+# Copyright 2026 Victor Stewart
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "prodigy_wire",
+    deps = [
+        "@rattle//library/alloc",
+        "@rattle//library/std",
+    ],
+)

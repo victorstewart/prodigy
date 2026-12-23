@@ -1,0 +1,184 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The blocking hub over real sockets: the owned loop, re-attaching, and the listener's validation.
+
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::thread;
+use std::time::Duration;
+
+use crate::Checks;
+use crate::hub::{Recorder, parameters};
+use prodigy_sdk::*;
+
+pub fn check(checks: &mut Checks)
+{
+   if let Err(error) = listeners(checks)
+   {
+      checks.that(&format!("listeners: {error}"), false);
+   }
+   if let Err(error) = restarts(checks)
+   {
+      checks.that(&format!("restarts: {error}"), false);
+   }
+   if let Err(error) = ends(checks)
+   {
+      checks.that(&format!("ends: {error}"), false);
+   }
+}
+
+fn temporary(name: &str) -> String
+{
+   let folder = match std::env::var("TEST_TMPDIR")
+   {
+      Ok(it) => it.to_string(),
+      Err(_) => "/tmp".to_string(),
+   };
+   format!("{folder}/prodigy-rattle-{}-{name}", std::process::id())
+}
+
+fn open(path: &str) -> io::Result<UnixListener>
+{
+   let _ = std::fs::remove_file(path);
+   UnixListener::bind(path)
+}
+
+fn named(descriptor: i32) -> io::Result<Option<UnixListener>>
+{
+   listener_from_value(Some(format!("{descriptor}").as_bytes()))
+}
+
+fn listeners(checks: &mut Checks) -> io::Result<()>
+{
+   checks.that("no listener", matches!(listener_from_value(None), Ok(None)) && matches!(listener_from_value(Some(b"")), Ok(None)));
+   for bad in ["-1", "x", "3x", " 3", "99999", "99999999999999"]
+   {
+      checks.that(&format!("listener {bad:?}"), listener_from_value(Some(bad.as_bytes())).is_err());
+   }
+
+   let path = temporary("listener");
+   let listener = open(&path)?;
+   checks.that("listener", matches!(named(listener.as_raw_fd()), Ok(Some(_))));
+   checks.that("the inherited descriptor stays open", listener.local_addr().is_ok());
+   // One with a connection waiting is still a listener.
+   let waiting = UnixStream::connect(path.as_str())?;
+   checks.that("busy listener", matches!(named(listener.as_raw_fd()), Ok(Some(_))));
+
+   let (first, second) = UnixStream::pair()?;
+   checks.that("a connected stream", named(first.as_raw_fd()).is_err());
+   drop(second);
+   checks.that("a stream whose peer left", named(first.as_raw_fd()).is_err());
+   checks.that("a client", named(waiting.as_raw_fd()).is_err());
+   checks.that("a datagram socket", named(UnixDatagram::unbound()?.as_raw_fd()).is_err());
+   checks.that("a TCP listener", named(std::net::TcpListener::bind("127.0.0.1:0")?.as_raw_fd()).is_err());
+   checks.that("a file", named(std::fs::File::open("/dev/null")?.as_raw_fd()).is_err());
+   std::fs::remove_file(path.as_str())
+}
+
+/// The Neuron's side: the topics of the next `count` frames.
+fn topics(stream: &mut UnixStream, count: usize) -> io::Result<Vec<ContainerTopic>>
+{
+   stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+   let mut decoder = FrameDecoder::new();
+   let mut found = Vec::new();
+   let mut buffer = [0u8; 16];
+   while found.len() < count
+   {
+      stream.read_exact(&mut buffer)?;
+      for frame in decoder.feed(&buffer).map_err(invalid)?
+      {
+         found.push(frame.topic);
+      }
+   }
+   Ok(found)
+}
+
+fn send(stream: &mut UnixStream, topic: ContainerTopic, payload: &[u8]) -> io::Result<()>
+{
+   stream.write_all(&build_frame(topic, payload).map_err(invalid)?)
+}
+
+fn restarts(checks: &mut Checks) -> io::Result<()>
+{
+   let path = temporary("restart");
+   let listener = open(&path)?;
+   let (ours, theirs) = UnixStream::pair()?;
+   let mut start = parameters(checks);
+   start.neuron_fd = ours.into_raw_fd();
+   let mut hub = NeuronHub::new(start, Recorder::default())?;
+   hub.set_listener(Some(listener));
+
+   let address = path.clone();
+   let neuron = thread::spawn(move || -> io::Result<bool> {
+      use ContainerTopic::{Healthy, Ping, RuntimeReady};
+
+      let mut stream = theirs;
+      let mut good = topics(&mut stream, 2)? == [RuntimeReady, Healthy];
+      send(&mut stream, Ping, &[])?;
+      good = good && topics(&mut stream, 1)? == [Ping];
+      // It dies inside a frame.
+      stream.write_all(&[16, 0, 0, 0, 1])?;
+      drop(stream);
+
+      let mut stream = UnixStream::connect(address.as_str())?;
+      good = good && topics(&mut stream, 2)? == [Healthy, RuntimeReady];
+      drop(stream);
+
+      // Next it dies between frames, and one connection dies before it hears anything.
+      drop(UnixStream::connect(address.as_str())?);
+      let mut stream = UnixStream::connect(address.as_str())?;
+      good = good && topics(&mut stream, 2)? == [Healthy, RuntimeReady];
+      send(&mut stream, Ping, &[])?;
+      good = good && topics(&mut stream, 1)? == [Ping];
+      send(&mut stream, ContainerTopic::Stop, &[])?;
+      // `stop` ends the loop while the stream is open.
+      let mut rest = Vec::new();
+      stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+      stream.read_to_end(&mut rest)?;
+      Ok(good && rest.is_empty())
+   });
+
+   hub.signal_runtime_ready()?;
+   hub.signal_ready()?;
+   let result = hub.run_forever();
+   checks.that("the loop outlives its Neuron", result.is_ok() && hub.shutdown_requested());
+   drop(hub);
+   checks.that("the Neuron's side", matches!(neuron.join(), Ok(Ok(true))));
+   std::fs::remove_file(path.as_str())
+}
+
+fn ends(checks: &mut Checks) -> io::Result<()>
+{
+   // Without a listener, a clean end is Ok and one inside a frame is an error.
+   for (bytes, is_clean) in [(vec![], true), (vec![16u8, 0, 0], false), (vec![16u8, 0, 0, 0, 1, 0, 8, 8, 0], false)]
+   {
+      let (ours, mut theirs) = UnixStream::pair()?;
+      let mut start = parameters(checks);
+      start.neuron_fd = ours.into_raw_fd();
+      let mut hub = NeuronHub::new(start, DefaultDispatch)?;
+      theirs.write_all(&bytes)?;
+      drop(theirs);
+      let result = hub.run_forever();
+      let is_lost = matches!(&result, Err(error) if neuron_connection_lost(error));
+      checks.that("the end without a listener", result.is_ok() == is_clean && is_lost != is_clean);
+   }
+
+   // A protocol error is no lost connection, so even a listener doesn't hide it.
+   let path = temporary("protocol");
+   let (ours, mut theirs) = UnixStream::pair()?;
+   let mut start = parameters(checks);
+   start.neuron_fd = ours.into_raw_fd();
+   let mut hub = NeuronHub::new(start, DefaultDispatch)?;
+   hub.set_listener(Some(open(&path)?));
+   send(&mut theirs, ContainerTopic::SubscriptionPairing, &[2, 1])?;
+   let result = hub.run_forever();
+   checks.that("a truncated payload is an error", matches!(&result, Err(error) if !neuron_connection_lost(error)));
+   std::fs::remove_file(path.as_str())?;
+
+   let mut start = parameters(checks);
+   start.neuron_fd = -1;
+   checks.that("no Neuron", NeuronHub::new(start, DefaultDispatch).is_err());
+   Ok(())
+}

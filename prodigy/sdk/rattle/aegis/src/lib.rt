@@ -1,0 +1,19 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prodigy's paired-service AEGIS-128L frames.
+//!
+//! The cipher, the pairing hash and the nonces come from C (`native/prodigy_aegis.c` and libaegis), so a program that
+//! uses this crate has to name `prodigy_aegis` in its `axioms`. The framing around them is Rattle.
+
+#![targets("x86_64-linux")]
+
+mod ffi;
+mod session;
+mod stream;
+
+pub use session::{
+   decode_header, AegisError, AegisHeader, AegisSession, AEGIS_HEADER_BYTES, AEGIS_MAX_FRAME_BYTES,
+   AEGIS_MIN_FRAME_BYTES, AEGIS_TAG_BYTES,
+};
+pub use stream::AegisStream;

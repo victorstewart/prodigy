@@ -1,0 +1,254 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The control stream's frames: size u32, topic u16, padding u8, header size u8, payload, zero padding to 16.
+
+use crate::codec::{Reader, Writer};
+use crate::error::WireError;
+
+pub const FRAME_HEADER_BYTES: usize = 8;
+pub const FRAME_ALIGNMENT: usize = 16;
+/// The Neuron's own ceiling. A larger frame is refused before its body is buffered.
+pub const MAX_MESSAGE_FRAME_BYTES: usize = 268435456;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContainerTopic
+{
+   None,
+   Ping,
+   Pong,
+   Stop,
+   AdvertisementPairing,
+   SubscriptionPairing,
+   Healthy,
+   Message,
+   ResourceDelta,
+   DatacenterUniqueTag,
+   Statistics,
+   CredentialsRefresh,
+   WormholesRefresh,
+   RuntimeReady,
+   TaskResult,
+   StatefulStoreReceipt,
+   StatefulStoreSeedAuthority,
+   StatefulStoreSourceCut,
+   StatefulStoreProofRecovery,
+   StatefulMemberRetired,
+   SingleHolder,
+   StatefulShardGroups,
+   ConditionalHandoff,
+   CredentialFailing,
+}
+
+impl ContainerTopic
+{
+   pub fn code(self) -> u16
+      ensures { result ≡ specs.topic self }
+   {
+      match self
+      {
+         ContainerTopic::None => 0,
+         ContainerTopic::Ping => 1,
+         ContainerTopic::Pong => 2,
+         ContainerTopic::Stop => 3,
+         ContainerTopic::AdvertisementPairing => 4,
+         ContainerTopic::SubscriptionPairing => 5,
+         ContainerTopic::Healthy => 6,
+         ContainerTopic::Message => 7,
+         ContainerTopic::ResourceDelta => 8,
+         ContainerTopic::DatacenterUniqueTag => 9,
+         ContainerTopic::Statistics => 10,
+         ContainerTopic::CredentialsRefresh => 12,
+         ContainerTopic::WormholesRefresh => 13,
+         ContainerTopic::RuntimeReady => 14,
+         ContainerTopic::TaskResult => 15,
+         ContainerTopic::StatefulStoreReceipt => 22,
+         ContainerTopic::StatefulStoreSeedAuthority => 23,
+         ContainerTopic::StatefulStoreSourceCut => 27,
+         ContainerTopic::StatefulStoreProofRecovery => 28,
+         ContainerTopic::StatefulMemberRetired => 37,
+         ContainerTopic::SingleHolder => 38,
+         ContainerTopic::StatefulShardGroups => 39,
+         ContainerTopic::ConditionalHandoff => 41,
+         ContainerTopic::CredentialFailing => 42,
+      }
+   }
+
+   /// Retired and Prodigy-internal topics are refused as unknown.
+   pub fn from_code(code: u16) -> Result<ContainerTopic, WireError>
+      ensures { (it : _) → result ≡ Ok it → code ≡ specs.topic it }
+   {
+      match code
+      {
+         0 => Ok(ContainerTopic::None),
+         1 => Ok(ContainerTopic::Ping),
+         2 => Ok(ContainerTopic::Pong),
+         3 => Ok(ContainerTopic::Stop),
+         4 => Ok(ContainerTopic::AdvertisementPairing),
+         5 => Ok(ContainerTopic::SubscriptionPairing),
+         6 => Ok(ContainerTopic::Healthy),
+         7 => Ok(ContainerTopic::Message),
+         8 => Ok(ContainerTopic::ResourceDelta),
+         9 => Ok(ContainerTopic::DatacenterUniqueTag),
+         10 => Ok(ContainerTopic::Statistics),
+         12 => Ok(ContainerTopic::CredentialsRefresh),
+         13 => Ok(ContainerTopic::WormholesRefresh),
+         14 => Ok(ContainerTopic::RuntimeReady),
+         15 => Ok(ContainerTopic::TaskResult),
+         22 => Ok(ContainerTopic::StatefulStoreReceipt),
+         23 => Ok(ContainerTopic::StatefulStoreSeedAuthority),
+         27 => Ok(ContainerTopic::StatefulStoreSourceCut),
+         28 => Ok(ContainerTopic::StatefulStoreProofRecovery),
+         37 => Ok(ContainerTopic::StatefulMemberRetired),
+         38 => Ok(ContainerTopic::SingleHolder),
+         39 => Ok(ContainerTopic::StatefulShardGroups),
+         41 => Ok(ContainerTopic::ConditionalHandoff),
+         42 => Ok(ContainerTopic::CredentialFailing),
+         _ => Err(WireError::UnknownTopic),
+      }
+   }
+}
+
+#[derive(Clone, Debug, Drop, Eq, PartialEq)]
+pub struct MessageFrame
+{
+   pub topic: ContainerTopic,
+   pub payload: Vec<u8>,
+}
+
+/// A header that was checked. `payload_bytes` and `padding` make up the whole body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameHeader
+{
+   pub topic: ContainerTopic,
+   pub payload_bytes: usize,
+   pub padding: usize,
+}
+
+pub fn parse_header(bytes: &[u8; 8]) -> Result<FrameHeader, WireError>
+   ensures bounded { (it : _) → result ≡ Ok it → 8 + it.payload_bytes + it.padding ≤ 268435456 }
+   ensures aligned { (it : _) → result ≡ Ok it → (8 + it.payload_bytes + it.padding) % 16 ≡ 0 }
+   ensures padding { (it : _) → result ≡ Ok it → it.padding < 16 }
+   ensures read {
+      (it : _) → result ≡ Ok it →
+         bytes.now ≡ specs.header it.topic (8 + it.payload_bytes + it.padding) it.padding
+   }
+{
+   let mut reader = Reader::new(bytes.as_slice());
+   let size = reader.length_u32()?;
+   let topic = ContainerTopic::from_code(reader.u16()?)?;
+   let padding = usize::from(reader.u8()?);
+   let header_size = usize::from(reader.u8()?);
+   if size > MAX_MESSAGE_FRAME_BYTES
+   {
+      return Err(WireError::FrameTooLarge);
+   }
+   if header_size != 8 || padding >= 16 || size % 16 != 0 || size < 8 + padding
+   {
+      return Err(WireError::InvalidFrameHeader);
+   }
+   Ok(FrameHeader { topic, payload_bytes: size - 8 - padding, padding })
+}
+
+/// Encodes a frame. It is a whole number of 16-byte blocks, with the payload right after the header.
+pub fn build_frame(topic: ContainerTopic, payload: &[u8]) -> Result<Vec<u8>, WireError>
+   ensures aligned { (frame : _) → result ≡ Ok frame → length frame % 16 ≡ 0 }
+   ensures written { (frame : _) → result ≡ Ok frame → frame ≡ specs.frame topic payload.now }
+{
+   if payload.len() > MAX_MESSAGE_FRAME_BYTES - 8
+   {
+      return Err(WireError::FrameTooLarge);
+   }
+   let used = 8 + payload.len();
+   let padding = (16 - used % 16) % 16;
+   let mut writer = Writer::new();
+   writer.u32((used + padding) as u32);
+   writer.u16(topic.code());
+   writer.u8(padding as u8);
+   writer.u8(8);
+   writer.raw(payload);
+   let zeros = [0u8; 16];
+   writer.raw(zeros.as_slice().split_at(padding).0);
+   Ok(writer.finish())
+}
+
+/// One whole frame, with nothing after it.
+pub fn parse_frame(bytes: &[u8]) -> Result<MessageFrame, WireError>
+   ensures {
+      (it : _) → result ≡ Ok it → specs.FrameRead it bytes.now []
+   }
+{
+   let mut reader = Reader::new(bytes);
+   let header = parse_header(&reader.array::<8>()?)?;
+   let payload = reader.raw(header.payload_bytes)?;
+   reader.raw(header.padding)?;
+   reader.finish()?;
+   Ok(MessageFrame { topic: header.topic, payload: payload.to_vec() })
+}
+
+/// Cuts a stream into frames, however its bytes arrive.
+#[derive(Default, Drop)]
+pub struct FrameDecoder
+{
+   buffer: Vec<u8>,
+}
+
+impl FrameDecoder
+{
+   pub fn new() -> FrameDecoder
+   {
+      FrameDecoder { buffer: Vec::new() }
+   }
+
+   /// Forgets a partial frame, as when its stream was lost.
+   pub fn clear(&mut self)
+   {
+      self.buffer.clear();
+   }
+
+   /// Adds bytes, and takes every frame that is now whole. The rest waits for more.
+   pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<MessageFrame>, WireError>
+      ensures {
+         (frames : _) → result ≡ Ok frames →
+            specs.Through specs.FrameRead frames (self.old.buffer ++ bytes.now) self.new.buffer
+      }
+   {
+      self.buffer.extend_from_slice(bytes);
+      let mut frames = Vec::new();
+      let mut rest = self.buffer.as_slice();
+      'frames: loop
+      {
+         match first_frame(rest)?
+         {
+            Some((frame, after)) => {
+               frames.push(frame);
+               rest = after;
+            }
+            None => break,
+         }
+      }
+      let kept = rest.to_vec();
+      self.buffer = kept;
+      Ok(frames)
+   }
+}
+
+/// The frame that the bytes start with, and what follows it. `None` if it isn't whole yet.
+fn first_frame(bytes: &[u8]) -> Result<Option<(MessageFrame, &[u8])>, WireError>
+   ensures shorter { (it : _) → result ≡ Ok (Some it) → length it.1.now < length bytes.now }
+   ensures read { (it : _) → result ≡ Ok (Some it) → specs.FrameRead it.0 bytes.now it.1.now }
+{
+   let mut reader = Reader::new(bytes);
+   let Ok(head) = reader.array::<8>() else {
+      return Ok(None);
+   };
+   let header = parse_header(&head)?;
+   let Ok(payload) = reader.raw(header.payload_bytes) else {
+      return Ok(None);
+   };
+   let Ok(_padding) = reader.raw(header.padding) else {
+      return Ok(None);
+   };
+   let frame = MessageFrame { topic: header.topic, payload: payload.to_vec() };
+   Ok(Some((frame, reader.rest())))
+}

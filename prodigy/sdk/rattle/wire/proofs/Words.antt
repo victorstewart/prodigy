@@ -1,0 +1,26 @@
+-- Copyright 2026 Victor Stewart
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two's complement loses nothing. These proofs are from Rattle's library/core/proofs/Numbers/Integers/Types.antt.
+
+from Prim.Native.Nat use suc, ℕ, ◌-◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Int use signed, unsigned
+from RattleIntegers.Integer use difference, modulo, negsuc, pos
+from native.Bool use leb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+either_way : (is_plain : Bool) (limit n : ℕ) → n < limit
+    → modulo (cond is_plain (pos n) (difference n limit)) limit ≡ n
+either_way true _ _ below = mod-eq_of_lt below
+either_way false limit n below =
+    let short : leb limit n ≡ false = grind_qf only below in
+    let far : limit - suc n < limit = omega only below in
+    ap (λ it. modulo (cond it (pos (n - limit)) (negsuc (limit - suc n))) limit) short
+    ∙ ap (λ it. limit - suc it) (mod-eq_of_lt far)
+    ∙ omega only below
+
+pub unsigned_signed : (bits n : ℕ) → n < 2 ^ bits → unsigned bits (signed bits n) ≡ n
+unsigned_signed bits n = either_way _ (2 ^ bits) n
