@@ -241,15 +241,21 @@ uint8_t *prodigy_font(int fixed, size_t *length) {
     *length = 0;
     CTFontRef font =
         CTFontCreateUIFontForLanguage(fixed ? kCTFontUIFontUserFixedPitch : kCTFontUIFontSystem, 17, NULL);
-#if TARGET_OS_IPHONE
     if (fixed) {
       if (font != NULL) CFRelease(font);
+#if TARGET_OS_IPHONE
       font = (CTFontRef)CFBridgingRetain([UIFont monospacedSystemFontOfSize:17 weight:UIFontWeightRegular]);
-    }
+#else
+      font = (CTFontRef)CFBridgingRetain([NSFont monospacedSystemFontOfSize:17 weight:NSFontWeightRegular]);
 #endif
+    }
     if (font == NULL) return NULL;
     NSURL *url = CFBridgingRelease(CTFontCopyAttribute(font, kCTFontURLAttribute));
     CFRelease(font);
+#if !TARGET_OS_IPHONE
+    // The Mac does not say where its own fixed-width font is.
+    if (fixed && url == nil) url = [NSURL fileURLWithPath:@"/System/Library/Fonts/SFNSMono.ttf"];
+#endif
     NSData *data = url == nil ? nil : [NSData dataWithContentsOfURL:url];
     return copyData(data, length);
   }

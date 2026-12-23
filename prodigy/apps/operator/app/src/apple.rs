@@ -1,6 +1,8 @@
 //! [`Host`] on iPhone, iPad and Mac, over `apple/system.m`.
 
 use crate::{Confirmed, Host, Note};
+#[cfg(target_os = "macos")]
+use crate::{Answered, Field, FieldKind, Form};
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::{Mutex, PoisonError};
@@ -55,10 +57,32 @@ fn take_bytes(bytes: *mut u8, length: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn prodigy_ask(form: *const c_char, owner: *mut c_void, done: unsafe extern "C" fn(*mut c_void, *const c_char));
+    fn prodigy_copy(text: *const c_char);
+}
+
+#[cfg(target_os = "macos")]
+fn form_json(form: &Form) -> String {
+    let field = |field: &Field| {
+        let (kind, choices) = match &field.kind {
+            FieldKind::Line => ("line", &[][..]),
+            FieldKind::Long => ("long", &[][..]),
+            FieldKind::File => ("file", &[][..]),
+            FieldKind::Choice(choices) => ("choice", choices.as_slice()),
+        };
+        serde_json::json!({"label": field.label, "kind": kind, "value": field.value, "optional": field.optional, "choices": choices})
+    };
+    let fields: Vec<_> = form.fields.iter().map(field).collect();
+    serde_json::json!({"title": form.title, "text": form.text, "verb": form.verb, "grave": form.grave, "fields": fields}).to_string()
+}
+
 pub struct AppleHost {
     /// Asks the platform's window for a frame, from any thread.
     pub wake: fn(),
     pub scan: fn(),
+    pub mothership: Option<std::path::PathBuf>,
 }
 
 impl Host for AppleHost {
@@ -141,5 +165,25 @@ impl Host for AppleHost {
         }
         let owner = Box::into_raw(Box::new(done));
         unsafe { prodigy_confirm(c(reason).as_ptr(), owner.cast(), finish) };
+    }
+
+    fn mothership(&self) -> Option<std::path::PathBuf> {
+        self.mothership.clone()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ask(&self, form: &Form, done: Answered) {
+        unsafe extern "C" fn finish(owner: *mut c_void, answers: *const c_char) {
+            let done = unsafe { Box::from_raw(owner.cast::<Answered>()) };
+            let read = |text| serde_json::from_slice(unsafe { CStr::from_ptr(text) }.to_bytes()).ok();
+            done(if answers.is_null() { None } else { read(answers) });
+        }
+        let owner = Box::into_raw(Box::new(done));
+        unsafe { prodigy_ask(c(&form_json(form)).as_ptr(), owner.cast(), finish) };
+    }
+
+    #[cfg(target_os = "macos")]
+    fn copy(&self, text: &str) {
+        unsafe { prodigy_copy(c(text).as_ptr()) };
     }
 }

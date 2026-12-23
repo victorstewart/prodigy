@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const HISTORY: Duration = Duration::from_secs(180);
 const LOAD_EVERY: Duration = Duration::from_secs(2);
 const REPORT_EVERY: Duration = Duration::from_secs(4);
+/// How often a Mac whose window is closed still looks for new issues.
+const QUIET_REPORT_EVERY: Duration = Duration::from_secs(30);
 const DEVICES_EVERY: Duration = Duration::from_secs(2);
 
 pub fn now_ms() -> i64 {
@@ -146,7 +148,8 @@ impl Worker {
         let (commands, inbox) = channel();
         let state = Arc::new(Mutex::new(State::default()));
         let shared = Arc::clone(&state);
-        let run = move || Runner::new(host, shared, inbox).run();
+        let stays = host.device_kind() == "Mac";
+        let run = move || Runner::new(host, shared, inbox, stays).run();
         let _ = std::thread::Builder::new().name("cluster".into()).stack_size(4 << 20).spawn(run);
         Self { commands, state }
     }
@@ -180,6 +183,8 @@ struct Runner {
     state: Arc<Mutex<State>>,
     inbox: Receiver<Command>,
     front: bool,
+    /// Keeps looking for issues with no window open.
+    stays: bool,
     session: Option<Session>,
     /// The unlocked key, so that a dropped connection comes back by itself.
     key: Option<([u8; 16], [u8; 32])>,
@@ -217,13 +222,14 @@ fn remember(history: &mut History, now: Instant, value: f32) {
 }
 
 impl Runner {
-    fn new(host: Arc<dyn Host>, state: Arc<Mutex<State>>, inbox: Receiver<Command>) -> Self {
+    fn new(host: Arc<dyn Host>, state: Arc<Mutex<State>>, inbox: Receiver<Command>, stays: bool) -> Self {
         let now = Instant::now();
         Self {
             host,
             state,
             inbox,
             front: true,
+            stays,
             session: None,
             key: None,
             retry_at: now,
@@ -291,7 +297,8 @@ impl Runner {
                 if front {
                     self.retry_at = Instant::now();
                     self.retries = 0;
-                } else {
+                    (self.load_at, self.report_at) = (self.retry_at, self.retry_at);
+                } else if !self.stays {
                     self.session = None;
                 }
             }
@@ -539,7 +546,7 @@ impl Runner {
             None => Duration::from_secs(60),
         };
         let Some(saved) = self.cluster() else { return wait };
-        if !self.front {
+        if !self.front && !self.stays {
             return wait;
         }
         if self.session.is_none() {
@@ -555,10 +562,11 @@ impl Runner {
             return Duration::ZERO;
         }
         let now = Instant::now();
-        for due in [self.load_at, self.report_at] {
-            wait = wait.min(due.saturating_duration_since(now));
+        wait = wait.min(self.report_at.saturating_duration_since(now));
+        if self.front {
+            wait = wait.min(self.load_at.saturating_duration_since(now));
         }
-        if self.devices {
+        if self.front && self.devices {
             wait = wait.min(self.devices_at.saturating_duration_since(now));
         }
         wait
@@ -569,7 +577,7 @@ impl Runner {
         let now = Instant::now();
         let mut session = self.session.take().ok_or(Failure { why: "Not connected".into(), lost: true })?;
         if now >= self.report_at {
-            self.report_at = now + REPORT_EVERY;
+            self.report_at = now + if self.front { REPORT_EVERY } else { QUIET_REPORT_EVERY };
             let report: Report = session.ask("report")?;
             let issues: Issues = session.ask("issues")?;
             let operates = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).live.operates();
@@ -581,7 +589,7 @@ impl Runner {
                 state.live.budgets = budgets.budgets;
             });
         }
-        if now >= self.load_at {
+        if self.front && now >= self.load_at {
             self.load_at = now + LOAD_EVERY;
             let load: Load = session.ask("load")?;
             self.change(|state| state.live.take_load(load, now));
@@ -589,7 +597,7 @@ impl Runner {
                 self.ask_metrics(&mut session)?;
             }
         }
-        if self.devices && now >= self.devices_at {
+        if self.front && self.devices && now >= self.devices_at {
             self.devices_at = now + DEVICES_EVERY;
             match session.ask::<Access>("devices") {
                 Ok(answer) => self.change(|state| {

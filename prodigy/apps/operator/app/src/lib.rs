@@ -5,6 +5,8 @@
 #[cfg(target_vendor = "apple")]
 pub mod apple;
 pub mod client;
+mod desk;
+mod desk_screens;
 pub mod link;
 pub mod model;
 mod paint;
@@ -22,7 +24,9 @@ use oxide_text::{Font, FontVariation};
 use oxide_ui_core::DrawListBuilder;
 use oxide_ui_core::vertical_scroll::VerticalScrollSurface;
 use paint::{Hit, Kit, Paint, Upload, contains, rect};
+use desk::Desk;
 use screens::View;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use theme::Theme;
 use worker::{Command, Worker, now_ms};
@@ -34,6 +38,38 @@ pub struct Note {
     pub title: String,
     pub text: String,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Line,
+    /// Several lines, such as JSON.
+    Long,
+    /// A path, with a button that picks one.
+    File,
+    Choice(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub label: String,
+    pub kind: FieldKind,
+    pub value: String,
+    pub optional: bool,
+}
+
+/// Questions in the system's own controls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Form {
+    pub title: String,
+    pub text: String,
+    pub verb: String,
+    pub fields: Vec<Field>,
+    /// It destroys or interrupts something.
+    pub grave: bool,
+}
+
+/// Hears one answer for each field, or `None` if the person cancelled.
+pub type Answered = Box<dyn FnOnce(Option<Vec<String>>) + Send>;
 
 /// Hears whether the owner confirmed, or why not (no words if they declined).
 pub type Confirmed = Box<dyn FnOnce(Result<(), String>) + Send>;
@@ -66,6 +102,15 @@ pub trait Host: Send + Sync {
     fn asks_face(&self) -> bool;
     /// Makes sure the device's owner is the one asking.
     fn confirm(&self, reason: &str, done: Confirmed);
+    /// The `mothership` program, on a Mac that has it.
+    fn mothership(&self) -> Option<PathBuf> {
+        None
+    }
+    fn ask(&self, _form: &Form, done: Answered) {
+        done(None);
+    }
+    /// Puts text on the clipboard.
+    fn copy(&self, _text: &str) {}
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,6 +122,13 @@ pub enum Page {
     Issues,
     Budgets,
     Devices,
+    // Only on a Mac that has Mothership.
+    Clusters,
+    Deploy,
+    Domains,
+    Credentials,
+    Update,
+    Operations,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +155,17 @@ pub(crate) enum Action {
     AskRevoke(String, String),
     Revoke(String),
     Close,
+    Connect(String),
+    Operation(String),
+    OpenRun(u64),
+    StopRun(u64),
+    CopyRun(u64),
+    ChoosePlan,
+    ChooseContainer,
+    Deploy,
+    ClearDeploy,
+    Refresh,
+    ClearFilter,
     Nothing,
 }
 
@@ -129,6 +192,10 @@ pub(crate) struct Ui {
     zone_minutes: i64,
     device_kind: &'static str,
     asks_face: bool,
+    /// The Mothership run whose output is open.
+    run: Option<u64>,
+    /// What was typed to search the operations.
+    filter: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,6 +228,7 @@ const SIDE_BAR: f32 = 220.0;
 pub struct OperatorApp {
     host: Arc<dyn Host>,
     worker: Worker,
+    desk: Option<Desk>,
     ui: Ui,
     kit: Kit,
     builder: DrawListBuilder,
@@ -179,10 +247,14 @@ pub struct OperatorApp {
 impl OperatorApp {
     pub fn new(host: Arc<dyn Host>) -> Self {
         let worker = Worker::start(Arc::clone(&host));
+        let desk = host.mothership().map(|program| {
+            Desk::start(program, Arc::clone(&host), Arc::clone(&worker.state), worker.commands.clone())
+        });
         let ui = Ui { role: 2, device_kind: host.device_kind(), asks_face: host.asks_face(), ..Ui::default() };
         Self {
             host,
             worker,
+            desk,
             ui,
             kit: Kit::default(),
             builder: DrawListBuilder::default(),
@@ -218,9 +290,14 @@ impl OperatorApp {
 
     fn act(&mut self, action: Action) {
         match action {
-            Action::Page(page) => self.go(|ui| {
-                (ui.page, ui.machine, ui.application, ui.group, ui.sheet) = (page, None, None, None, None);
-            }),
+            Action::Page(page) => {
+                self.go(|ui| {
+                    (ui.page, ui.machine, ui.application, ui.group, ui.sheet) = (page, None, None, None, None);
+                    ui.run = None;
+                    ui.filter.clear();
+                });
+                self.refresh();
+            }
             Action::Machine(id) => {
                 let wide = self.wide();
                 let change = |ui: &mut Ui| {
@@ -246,7 +323,7 @@ impl OperatorApp {
             }
             Action::Group(application, name) => self.go(|ui| ui.group = Some((application, name))),
             Action::Back => self.go(|ui| {
-                if ui.group.take().is_none() && ui.application.take().is_none() {
+                if ui.run.take().is_none() && ui.group.take().is_none() && ui.application.take().is_none() {
                     ui.machine = None;
                 }
             }),
@@ -294,7 +371,122 @@ impl OperatorApp {
                 self.confirmed("Revoke the device", Command::Revoke(id));
             }
             Action::Close => self.ui.sheet = None,
+            Action::Connect(uuid) => {
+                self.ui.notice.clear();
+                if let Some(desk) = &self.desk {
+                    desk.connect(uuid);
+                }
+            }
+            Action::Operation(name) => self.operation(&name),
+            Action::OpenRun(id) => self.go(|ui| ui.run = Some(id)),
+            Action::StopRun(id) => {
+                if let Some(desk) = &self.desk {
+                    desk.stop(id);
+                }
+            }
+            Action::CopyRun(id) => {
+                let text = self.desk.as_ref().and_then(|desk| desk.state().run(id).map(|run| run.lines.join("\n")));
+                self.host.copy(&text.unwrap_or_default());
+            }
+            Action::ChoosePlan => self.choose("Choose the deployment plan", |deploy, path| {
+                deploy.plan = Some(desk::read_plan(path)?);
+                Ok(())
+            }),
+            Action::ChooseContainer => self.choose("Choose the container", |deploy, path| {
+                deploy.artifact = Some(desk::read_artifact(path)?);
+                Ok(())
+            }),
+            Action::Deploy => self.deploy(),
+            Action::ClearDeploy => {
+                if let Some(desk) = &self.desk {
+                    desk.change(|state| state.deploy = desk::Deploying::default());
+                }
+            }
+            Action::Refresh => self.refresh(),
+            Action::ClearFilter => self.ui.filter.clear(),
             Action::Nothing => {}
+        }
+    }
+
+    /// How Mothership knows the open cluster, if this Mac manages it.
+    fn target(&self) -> Option<String> {
+        let desk = self.desk.as_ref()?;
+        let cluster = self.worker.state().cluster()?.cluster;
+        desk.state().registered(&cluster).map(|entry| entry.uuid.clone())
+    }
+
+    /// Reads again what the open page lists.
+    fn refresh(&self) {
+        let Some(desk) = &self.desk else { return };
+        match self.ui.page {
+            Page::Credentials => desk.refresh_credentials(),
+            Page::Domains => {
+                if let Some(target) = self.target() {
+                    desk.refresh_domains(&target);
+                }
+            }
+            Page::Clusters | Page::Deploy | Page::Update => desk.refresh_clusters(),
+            _ => {}
+        }
+    }
+
+    /// Asks for an operation's arguments, then runs it.
+    fn operation(&self, name: &str) {
+        let Some(desk) = &self.desk else { return };
+        let Some(operation) = desk.state().operations.iter().find(|operation| operation.name == name).cloned() else { return };
+        let upgrade = if ["planUpgrade", "updateProdigy"].contains(&name) { desk.upgrade_id() } else { String::new() };
+        let title = desk_screens::offer_title(name).unwrap_or(name);
+        let form = desk::form(&operation, title, &self.target().unwrap_or_default(), &upgrade);
+        let (desk, host) = (desk.clone(), Arc::clone(&self.host));
+        self.host.ask(&form.clone(), Box::new(move |answers| {
+            if let Some(answers) = answers {
+                run_operation(&desk, &host, operation, form, &answers);
+            }
+        }));
+    }
+
+    fn choose(&self, title: &str, take: fn(&mut desk::Deploying, &Path) -> Result<(), String>) {
+        let Some(desk) = self.desk.clone() else { return };
+        let field = Field { label: String::new(), kind: FieldKind::File, value: String::new(), optional: false };
+        let form = Form { title: title.into(), text: String::new(), verb: "Choose".into(), fields: vec![field], grave: false };
+        self.host.ask(&form, Box::new(move |answers| {
+            let Some(path) = answers.and_then(|answers| answers.into_iter().next()) else { return };
+            desk.change(|state| state.deploy.notice = take(&mut state.deploy, Path::new(&path)).err().unwrap_or_default());
+        }));
+    }
+
+    fn deploy(&self) {
+        let (Some(desk), Some(target)) = (self.desk.clone(), self.target()) else { return };
+        let chosen = desk.change_quietly(|state| (state.deploy.plan.clone(), state.deploy.artifact.clone()));
+        let (Some(plan), Some(artifact)) = chosen else { return };
+        let reason = format!("Deploy {} to {}", plan.name, self.worker.state().cluster().map_or("", |saved| &saved.name));
+        let cluster = Arc::clone(&self.worker.state);
+        self.host.confirm(&reason, Box::new(move |confirmed| {
+            if let Err(why) = confirmed {
+                desk.change(|state| state.deploy.notice = why);
+                return;
+            }
+            let newest = {
+                let state = cluster.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let deployments = state.live.report.iter().flat_map(|report| &report.applications).filter(|application| application.name == plan.name).flat_map(|application| &application.deployments);
+                deployments.map(|deployment| deployment.version).max().unwrap_or(0)
+            };
+            let id = desk.launch(vec!["deploy".into(), target, format!("@{}", plan.path), artifact.path], None);
+            desk.change(|state| {
+                state.deploy.notice.clear();
+                (state.deploy.run, state.deploy.before) = (Some(id), newest);
+            });
+        }));
+    }
+
+    /// Shows the run that was just started from a form.
+    fn follow_new_run(&mut self) {
+        if self.desk.as_ref().is_some_and(|desk| desk.change_quietly(|state| std::mem::take(&mut state.arrived))) && self.ui.page == Page::Clusters {
+            self.ui.page = Page::Overview;
+        }
+        let started = self.desk.as_ref().and_then(|desk| desk.change_quietly(|state| state.show.take()));
+        if let Some(id) = started {
+            self.go(|ui| (ui.run, ui.sheet) = (Some(id), None));
         }
     }
 
@@ -369,11 +561,12 @@ impl OperatorApp {
     }
 
     fn draw(&mut self, ctx: &FrameContext, uploader: &mut dyn RuntimeImageUploader) -> bool {
-        let Self { host, worker, ui, kit, builder, hits, press, main, side, sheet, shown, shown_part, safe } = self;
+        let Self { host, worker, desk, ui, kit, builder, hits, press, main, side, sheet, shown, shown_part, safe } = self;
         let theme = Theme::new(host.dark());
         let (width, height) = (ctx.viewport.w, ctx.viewport.h);
         let [_, top, _, bottom] = *safe;
         let state = worker.state();
+        let desk = desk.as_ref().map(Desk::state);
         ui.zone_minutes = zone_minutes();
         hits.clear();
         builder.clear();
@@ -387,13 +580,18 @@ impl OperatorApp {
             scroll.surface.advance_to(ctx.target_timestamp_ns);
         }
 
-        let alone = state.joining.is_some() || state.clusters.is_empty();
+        // A Mac that is joining its own cluster shows that on the clusters page.
+        let joining = state.joining.is_some() && desk.as_ref().is_none_or(|desk| desk.connecting.is_none());
+        if desk.is_some() && state.clusters.is_empty() && !matches!(ui.page, Page::Credentials | Page::Operations) {
+            ui.page = Page::Clusters;
+        }
+        let alone = joining || (state.clusters.is_empty() && desk.is_none());
         let bar = if wide && !alone { SIDE_BAR } else { 0.0 };
         ui.beside = wide && width >= 1000.0 && matches!(ui.page, Page::Machines | Page::Apps);
         let picked = ui.beside && ui.group.is_none() && (ui.application.is_some() || ui.machine.is_some());
         let inspector = if picked && !alone { 340.0 } else { 0.0 };
         let tabs = if wide || alone { 0.0 } else { 50.0 + bottom };
-        let foot = if state.joining.is_some() { 50.0 + 44.0f32.max(bottom + 10.0) } else { 0.0 };
+        let foot = if joining { 50.0 + 44.0f32.max(bottom + 10.0) } else { 0.0 };
         main.area = rect(bar, if wide { 0.0 } else { top }, width - bar - inspector, height - tabs - foot - if wide { 0.0 } else { top });
         side.area = if inspector > 0.0 { rect(width - inspector, 0.0, inspector, height) } else { rect(0.0, 0.0, 0.0, 0.0) };
 
@@ -401,21 +599,22 @@ impl OperatorApp {
             p: Paint::new(builder, kit, &mut upload, theme, ctx.scale, hits, pressed),
             state: &state,
             ui,
+            desk: desk.as_deref(),
             now_ms: now_ms(),
             wide,
         };
         if state.loaded {
             let margin = if wide { 28.0 } else { 20.0 };
-            let readable = matches!(ui.page, Page::Issues | Page::Budgets | Page::Apps) || alone;
+            let readable = (matches!(ui.page, Page::Issues | Page::Budgets | Page::Apps | Page::Clusters | Page::Domains | Page::Credentials | Page::Update | Page::Operations) && ui.run.is_none()) || alone;
             let room = main.area.w - margin * 2.0;
             let content = if wide && readable { room.min(if alone { 460.0 } else { 760.0 }) } else { room };
             let left = if alone { main.area.x + (main.area.w - content) * 0.5 } else { main.area.x + margin };
             let start = if wide { top.max(24.0) + 12.0 } else { top + 10.0 };
             view.p.clip(main.area);
             let from = start - main.surface.offset();
-            let end = if state.joining.is_some() {
+            let end = if joining {
                 view.joining(left, from + 26.0, content)
-            } else if state.clusters.is_empty() {
+            } else if alone {
                 view.welcome(left, from + height * 0.22, content)
             } else {
                 view.page(left, from, content)
@@ -434,7 +633,7 @@ impl OperatorApp {
                 view.p.unclip();
                 again |= side.surface.update_extents(end - from + start, height);
             }
-            if state.joining.is_some() {
+            if joining {
                 let y = main.area.y + main.area.h;
                 view.p.button(rect(left, y, content, 50.0), "Cancel", 17.0, paint::Kind::Plain, None, Action::CancelJoin);
             } else if bar > 0.0 {
@@ -494,6 +693,47 @@ impl OperatorApp {
     }
 }
 
+/// Runs what a form asked for, after the owner confirms a grave one.
+fn run_operation(desk: &Desk, host: &Arc<dyn Host>, operation: desk::Operation, form: Form, answers: &[String]) {
+    let (words, input) = match desk::arguments(&operation, answers) {
+        Ok(ready) => ready,
+        Err(why) => {
+            // Asks again with what was already typed.
+            let mut form = form;
+            for (field, answer) in form.fields.iter_mut().zip(answers) {
+                field.value.clone_from(answer);
+            }
+            let mut shown = form.clone();
+            shown.text = why;
+            let (desk, again) = (desk.clone(), Arc::clone(host));
+            host.ask(&shown, Box::new(move |answers| {
+                if let Some(answers) = answers {
+                    run_operation(&desk, &again, operation, form, &answers);
+                }
+            }));
+            return;
+        }
+    };
+    let desk = desk.clone();
+    let start = move || {
+        let updates = words.first().is_some_and(|name| name == "updateProdigy");
+        let id = desk.launch(words, input);
+        if updates {
+            desk.forget_upgrade_after(id);
+        }
+        desk.change(|state| state.show = Some(id));
+    };
+    if form.grave {
+        host.confirm(&form.title, Box::new(move |confirmed| {
+            if confirmed.is_ok() {
+                start();
+            }
+        }));
+    } else {
+        start();
+    }
+}
+
 /// Minutes east of UTC, now.
 fn zone_minutes() -> i64 {
     let now = now_ms() / 1000;
@@ -502,9 +742,11 @@ fn zone_minutes() -> i64 {
     if filled.is_null() { 0 } else { unsafe { local.assume_init() }.tm_gmtoff / 60 }
 }
 
-impl App for OperatorApp {
-    fn init(&mut self, _ctx: &mut InitContext) {
+impl OperatorApp {
+    /// Loads the system's fonts. A host that never calls `init` calls this.
+    pub fn load_fonts(&mut self) {
         let [text, mono] = self.host.fonts();
+        let mono = mono.map(|font| &*Box::leak(font.into_boxed_slice()));
         let vary = |weight: f32, size: f32| {
             [FontVariation { tag: *b"wght", value: weight }, FontVariation { tag: *b"opsz", value: size }]
         };
@@ -514,10 +756,16 @@ impl App for OperatorApp {
         for (weight, size) in cuts {
             fonts.add_font(Font::from_static_bytes_with_variations(text, &vary(weight, size)));
         }
-        fonts.add_font(mono.map_or_else(|| Font::from_static_bytes(text), Font::from_bytes));
+        fonts.add_font(Font::from_static_bytes_with_variations(mono.unwrap_or(text), &vary(400.0, 17.0)));
         for (weight, size) in [(600.0, 28.0), (700.0, 28.0)] {
             fonts.add_font(Font::from_static_bytes_with_variations(text, &vary(weight, size)));
         }
+    }
+}
+
+impl App for OperatorApp {
+    fn init(&mut self, _ctx: &mut InitContext) {
+        self.load_fonts();
     }
 
     fn event(&mut self, event: AppEvent, _ctx: &mut UpdateContext) {
@@ -533,7 +781,18 @@ impl App for OperatorApp {
                 let surface = &mut self.scroll(pane).surface;
                 surface.set_offset(surface.offset() - pointer.dy);
             }
-            AppEvent::Input(InputEvent::Key(key)) if key.code == KeyCode::Escape => self.ui.sheet = None,
+            AppEvent::Input(InputEvent::Key(key)) if key.code == KeyCode::Escape => {
+                self.ui.sheet = None;
+                self.ui.filter.clear();
+            }
+            AppEvent::Input(InputEvent::Key(key)) if self.ui.page == Page::Operations && self.ui.run.is_none() => {
+                if key.code == KeyCode::Backspace {
+                    self.ui.filter.pop();
+                } else {
+                    self.ui.filter.extend(key.chars.iter().flat_map(|text| text.chars()).filter(|letter| letter.is_ascii_graphic() || *letter == ' '));
+                }
+                self.main.surface.set_offset(0.0);
+            }
             _ => return,
         }
         self.host.wake();
@@ -543,6 +802,7 @@ impl App for OperatorApp {
         while let Some(link) = self.host.take_link() {
             self.joined_by(&link);
         }
+        self.follow_new_run();
         if self.draw(&ctx, uploader) { FrameDemand::NextVsync } else { FrameDemand::Idle }
     }
 

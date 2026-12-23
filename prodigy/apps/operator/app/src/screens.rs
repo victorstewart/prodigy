@@ -1,6 +1,7 @@
 //! What each page shows. Every function draws from `y` down and returns where
 //! it ended.
 
+use crate::desk::DeskState;
 use crate::link::Invitation;
 use crate::model::{self, Application, Health, Issue, Machine, Metric, Placed};
 use crate::paint::{Kind, Paint, Weight, line, rect};
@@ -16,11 +17,13 @@ pub struct View<'a, 'u> {
     pub p: Paint<'a, 'u, Action>,
     pub state: &'a State,
     pub ui: &'a Ui,
+    /// Set on a Mac that has Mothership.
+    pub desk: Option<&'a DeskState>,
     pub now_ms: i64,
     pub wide: bool,
 }
 
-fn plural(count: usize, one: &str) -> String {
+pub fn plural(count: usize, one: &str) -> String {
     format!("{count} {one}{}", if count == 1 { "" } else { "s" })
 }
 
@@ -84,11 +87,11 @@ fn role_text(role: &str) -> &'static str {
 }
 
 impl<'a> View<'a, '_> {
-    fn sub(&self) -> Color {
+    pub fn sub(&self) -> Color {
         self.p.theme.sub
     }
 
-    fn ink(&self) -> Color {
+    pub fn ink(&self) -> Color {
         self.p.theme.text
     }
 
@@ -110,7 +113,7 @@ impl<'a> View<'a, '_> {
         open
     }
 
-    fn cluster_name(&self) -> String {
+    pub fn cluster_name(&self) -> String {
         self.state.cluster().map(|saved| saved.name.clone()).unwrap_or_default()
     }
 
@@ -122,7 +125,7 @@ impl<'a> View<'a, '_> {
         })
     }
 
-    fn title(&mut self, x: f32, y: f32, w: f32, text: &str) -> f32 {
+    pub fn title(&mut self, x: f32, y: f32, w: f32, text: &str) -> f32 {
         let size = if self.wide { 30.0 } else { 34.0 };
         let ink = self.ink();
         y + self.p.para(x, y, w, text, size, Bold, ink)
@@ -133,12 +136,12 @@ impl<'a> View<'a, '_> {
         y + self.p.text(x, y, w, text, 15.0, Semibold, ink)
     }
 
-    fn note(&mut self, x: f32, y: f32, w: f32, text: &str) -> f32 {
+    pub fn note(&mut self, x: f32, y: f32, w: f32, text: &str) -> f32 {
         let sub = self.sub();
         y + self.p.para(x, y, w, text, 14.0, Regular, sub)
     }
 
-    fn back(&mut self, x: f32, y: f32, label: &str) -> f32 {
+    pub fn back(&mut self, x: f32, y: f32, label: &str) -> f32 {
         let accent = self.p.theme.accent;
         let width = self.p.width(label, 17.0, Regular);
         self.p.icon(Icon::Back, x - 6.0, y - 9.0, 22.0, accent);
@@ -823,7 +826,7 @@ impl<'a> View<'a, '_> {
 
     fn budgets(&mut self, x: f32, y: f32, w: f32) -> f32 {
         let (ink, sub) = (self.ink(), self.sub());
-        let mut y = self.title(x, y, w, "Budgets") + 6.0;
+        let mut y = self.title(x, y, w, "Machine budgets") + 6.0;
         y = self.note(x, y, w, "Prodigy adds machines when apps need them, up to these budgets.") + 20.0;
         let live = &self.state.live;
         if live.report.is_none() {
@@ -1001,6 +1004,9 @@ impl<'a> View<'a, '_> {
     /// The page that is open, or the detail opened on a narrow screen.
     pub fn page(&mut self, x: f32, y: f32, w: f32) -> f32 {
         let ui = self.ui;
+        if let Some(end) = self.desk_page(x, y, w) {
+            return end;
+        }
         let detail = !self.wide || !ui.beside;
         if detail {
             let label = match ui.page {
@@ -1033,6 +1039,7 @@ impl<'a> View<'a, '_> {
             Page::Issues => self.issue_list(x, y, w),
             Page::Budgets => self.budgets(x, y, w),
             Page::Devices => self.devices(x, y, w),
+            Page::Clusters | Page::Deploy | Page::Domains | Page::Credentials | Page::Update | Page::Operations => y,
         }
     }
 
@@ -1081,22 +1088,47 @@ impl<'a> View<'a, '_> {
             (self.p.theme.panel, self.p.theme.accent, self.sub(), self.ink(), self.p.theme.raised, self.p.theme.warn, self.p.theme.line);
         self.p.fill(rect(0.0, 0.0, w, h), 0.0, panel);
         self.p.fill(rect(w - 1.0, 0.0, 1.0, h), 0.0, edge);
-        let name = self.cluster_name();
+        let name = if self.state.cluster().is_some() { self.cluster_name() } else { "Prodigy".into() };
         self.p.press(rect(12.0, top - 8.0, w - 24.0, 40.0), Action::Clusters);
         self.p.text(22.0, top, w - 64.0, &name, 17.0, Bold, ink);
         self.p.icon(Icon::Forward, w - 36.0, top + 5.0, 14.0, sub);
         let mut y = top + 40.0;
         let open = self.issues().len();
-        let mut items: Vec<(Page, &str, Icon)> = self.pages();
-        if self.state.live.operates() {
-            items.push((Page::Budgets, "Budgets", Icon::Plus));
+        let mut groups: Vec<(&str, Vec<(Page, &str, Icon)>)> = Vec::new();
+        let mac = self.desk.is_some();
+        if self.state.cluster().is_some() {
+            groups.push((if mac { "Cluster" } else { "" }, self.pages()));
+            let mut manage = Vec::new();
+            if mac {
+                manage.push((Page::Deploy, "Deploy", Icon::Up));
+            }
+            if self.state.live.operates() {
+                manage.push((Page::Budgets, if mac { "Machine budgets" } else { "Budgets" }, Icon::Plus));
+            }
+            if mac {
+                manage.push((Page::Domains, "Domains and TLS", Icon::Globe));
+            }
+            if self.state.live.administers() {
+                manage.push((Page::Devices, "Devices", Icon::Phone));
+            }
+            if mac {
+                manage.push((Page::Update, "Update Prodigy", Icon::Document));
+            }
+            groups.push(("Manage", manage));
         }
-        if self.state.live.administers() {
-            items.push((Page::Devices, "Devices", Icon::Phone));
+        if mac {
+            groups.push(("Mothership", vec![
+                (Page::Clusters, "Clusters", Icon::Machines),
+                (Page::Credentials, "Credentials", Icon::Key),
+                (Page::Operations, "All operations", Icon::Terminal),
+            ]));
         }
-        for (index, (page, name, icon)) in items.into_iter().enumerate() {
-            if index == 4 {
-                y += self.p.text(22.0, y + 16.0, w - 40.0, "Manage", 12.0, Semibold, sub) + 20.0;
+        let working = Self::working(self.desk);
+        for (group, page, name, icon) in groups.into_iter().flat_map(|(group, items)| {
+            items.into_iter().enumerate().map(move |(at, (page, name, icon))| (if at == 0 { group } else { "" }, page, name, icon))
+        }) {
+            if !group.is_empty() {
+                y += self.p.text(22.0, y + 14.0, w - 40.0, group, 12.0, Semibold, sub) + 18.0;
             }
             let on = page == self.ui.page;
             let area = rect(12.0, y, w - 24.0, row);
@@ -1109,6 +1141,9 @@ impl<'a> View<'a, '_> {
             self.p.text(50.0, y + (row - line(size)) * 0.5, w - 90.0, name, size, weight, ink);
             if page == Page::Issues && open > 0 {
                 self.p.right(w - 60.0, y + (row - line(13.0)) * 0.5, 38.0, &open.to_string(), 13.0, Semibold, warn);
+            }
+            if page == Page::Operations && working {
+                self.p.fill(rect(w - 32.0, y + row * 0.5 - 3.5, 7.0, 7.0), 3.5, accent);
             }
             y += row + 2.0;
         }
@@ -1262,8 +1297,16 @@ impl<'a> View<'a, '_> {
                     self.p.button(rect(x, y, w, 48.0), "Devices", 16.0, Kind::Plain, None, Action::Page(Page::Devices));
                     y += 58.0;
                 }
-                self.p.button(rect(x, y, w, 48.0), "Join another cluster", 16.0, Kind::Plain, None, Action::Scan);
+                let join = if self.desk.is_some() { "Join with a link" } else { "Join another cluster" };
+                if self.desk.is_some() {
+                    self.p.button(rect(x, y, w, 48.0), "Clusters on this Mac", 16.0, Kind::Plain, None, Action::Page(Page::Clusters));
+                    y += 58.0;
+                }
+                self.p.button(rect(x, y, w, 48.0), join, 16.0, Kind::Plain, None, Action::Scan);
                 y += 58.0;
+                if state.clusters.is_empty() {
+                    return y - 10.0;
+                }
                 let text = format!("Remove {} from this {}", self.cluster_name(), self.ui.device_kind);
                 self.p.button(rect(x, y, w, 48.0), &text, 16.0, Kind::Plain, None, Action::AskLeave);
                 y + 48.0

@@ -740,6 +740,14 @@ dependencies = [
 [[package]]
 name = "prodigy-operator-mac"
 version = "0.1.0"
+dependencies = [
+ "cc",
+ "oxide-platform-api",
+ "oxide-renderer-api",
+ "oxide-renderer-metal",
+ "png",
+ "prodigy-operator-app",
+]
 
 [[package]]
 name = "qrcodegen"
