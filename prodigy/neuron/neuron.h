@@ -60,6 +60,7 @@
 #include <prodigy/storage.usage.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/machine.hardware.h>
+#include <prodigy/machine.load.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/transport.artifact.h>
 #include <switchboard/overlay.route.h>
@@ -7925,7 +7926,7 @@ public:
       case ContainerTopic::ping:
         {
           String capabilities = {};
-          ProdigyWire::Writer(capabilities).u64(ProdigyNeuronCapabilityCredentialFailing);
+          ProdigyWire::Writer(capabilities).u64(ProdigyNeuronCapabilityCredentialFailing | ProdigyNeuronCapabilityApplicationMetrics);
           (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::pong, capabilities);
           if (streamIsActive(container))
           {
@@ -7951,6 +7952,23 @@ public:
           ProdigyCredentialFailure failure = {};
           if (ProdigyWire::deserializeCredentialFailurePayload(args, uint64_t(terminal - args), failure))
             noteContainerCredentialFailure(container, std::move(failure));
+          break;
+        }
+      case ContainerTopic::applicationMetrics:
+        {
+          // Validated above: empty, or requestID(8) and well-formed metrics.
+          if (args == terminal)
+          {
+            container->offersApplicationMetrics = true;
+            break;
+          }
+          uint64_t requestID = 0;
+          (void)ProdigyWire::Reader(args, sizeof(requestID)).u64(requestID);
+          if (requestID == 0 || requestID != container->applicationMetricsRequestID) break;
+          container->applicationMetricsRequestID = 0;
+          String metrics = {};
+          metrics.setInvariant(args + sizeof(requestID), uint64_t(terminal - args) - sizeof(requestID));
+          queueApplicationMetricsToBrain(container->plan.uuid, requestID, metrics);
           break;
         }
       case ContainerTopic::healthy:
@@ -10180,6 +10198,37 @@ protected:
     Message::finish(brain->wBuffer, headerOffset);
   }
 
+  // Empty metrics say that the container offers none.
+  void queueApplicationMetricsToBrain(uint128_t containerUUID, uint64_t requestID, const String& metrics)
+  {
+    if (brain == nullptr) return;
+    Message::construct(brain->wBuffer, NeuronTopic::applicationMetrics, containerUUID, requestID, metrics);
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
+  void queueMachineLoadToBrain(void)
+  {
+    if (brain == nullptr) return;
+    MachineLoadSample sample = {};
+    sample.monotonicMs = Time::msSinceBoot();
+    prodigySampleMachineLoad(eth.name, ContainerStoreRoot::containers(), sample);
+    for (const auto& [uuid, container] : containers)
+    {
+      if (container == nullptr || container->pendingDestroy || sample.containers.size() >= MachineLoadSample::maximumContainers) continue;
+      MachineLoadSample::Container row = {};
+      row.uuid = uuid;
+      row.offersMetrics = container->offersApplicationMetrics;
+      // Unreadable once the process is gone; such a container uses nothing.
+      if (!readContainerCpuUsageUsec(container, row.cpuUsec)) continue;
+      (void)readContainerMemoryWorkingSetBytes(container, row.memoryBytes);
+      sample.containers.push_back(row);
+    }
+    String serialized = {};
+    BitseryEngine::serialize(serialized, sample);
+    Message::construct(brain->wBuffer, NeuronTopic::machineLoad, serialized);
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
   // Once the Brain asks, and after every state upload to it.
   void replayCredentialFailuresToBrain(void)
   {
@@ -11242,6 +11291,32 @@ public:
             replayCredentialFailuresToBrain();
             if (brain->wBuffer.outstandingBytes() > 0 && streamIsActive(brain)) Ring::queueSend(brain);
           }
+          break;
+        }
+      case NeuronTopic::machineLoad:
+        {
+          queueMachineLoadToBrain();
+          break;
+        }
+      case NeuronTopic::applicationMetrics:
+        {
+          // containerUUID(16) requestID(8)
+          uint128_t containerUUID = 0;
+          uint64_t requestID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, requestID);
+          const auto it = containers.find(containerUUID);
+          Container *container = it == containers.end() ? nullptr : it->second;
+          if (container == nullptr || container->pendingDestroy || !container->offersApplicationMetrics || !streamIsActive(container))
+          {
+            queueApplicationMetricsToBrain(containerUUID, requestID, {});
+            break;
+          }
+          container->applicationMetricsRequestID = requestID;
+          String payload = {};
+          ProdigyWire::Writer(payload).u64(requestID);
+          (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::applicationMetrics, payload);
+          Ring::queueSend(container);
           break;
         }
       case NeuronTopic::stateUpload:

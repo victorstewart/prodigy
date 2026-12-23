@@ -410,6 +410,11 @@ const ContainerTopicConditionalHandoff ContainerTopic = 41
 // credential does not work.
 const ContainerTopicCredentialFailing ContainerTopic = 42
 
+// ContainerTopicApplicationMetrics carries an application's own metrics. This
+// SDK does not offer them yet, so the Neuron never asks; it accepts the topic
+// and ignores the body.
+const ContainerTopicApplicationMetrics ContainerTopic = 43
+
 // CredentialKind says which delivered credential a failure report names. The
 // name is, in order: ApiCredential.Name, TlsIdentity.Name and
 // TlsResumptionSnapshot.WormholeName.
@@ -864,7 +869,7 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 		return outbound, nil
 	case ContainerTopicStatefulStoreSeedAuthority, ContainerTopicStatefulStoreSourceCut,
 		ContainerTopicStatefulStoreProofRecovery, ContainerTopicStatefulShardGroups,
-		ContainerTopicConditionalHandoff:
+		ContainerTopicConditionalHandoff, ContainerTopicApplicationMetrics:
 		return outbound, nil
 	case ContainerTopicStop:
 		hub.shutdownRequested.Store(true)

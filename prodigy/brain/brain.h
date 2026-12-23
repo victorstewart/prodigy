@@ -71,6 +71,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/brain/rack.h>
 #include <prodigy/brain/machine.h>
 #include <prodigy/brain/mothership.management.runtime.h>
+#include <prodigy/operator.monitoring.h>
 #include <switchboard/common/local_container_subnet.h>
 #include <switchboard/overlay.route.h>
 
@@ -2713,6 +2714,31 @@ public:
   };
   Vector<OperatorInvitation> operatorInvitations;
   uint64_t operatorInvitationsEpoch = 0;
+  // Open issues of this master term, and what devices are looking at now.
+  OperatorIssueTracker operatorIssueTracker;
+  uint64_t operatorIssuesEpoch = 0;
+  int64_t operatorIssuesSinceMs = 0;
+  int64_t operatorIssuesObservedAtMs = 0;
+  struct MachineLoadView {
+    MachineLoadSample earlier, latest;
+    bool hasEarlier = false, hasLatest = false;
+    int64_t receivedAtMs = 0;
+    int64_t requestedAtMs = 0; // 0 when nothing is outstanding
+  };
+  bytell_hash_map<uint128_t, MachineLoadView> machineLoadViews;
+  int64_t machineLoadWantedAtMs = 0;
+  struct ApplicationMetricsView {
+    uint128_t containerUUID = 0;
+    uint64_t requestID = 0; // 0 when nothing is outstanding
+    int64_t requestedAtMs = 0;
+    int64_t receivedAtMs = 0;
+    int64_t wantedAtMs = 0;
+    bool answered = false;
+    bool offered = false;
+    Vector<ProdigyApplicationMetric> metrics;
+  };
+  bytell_hash_map<uint16_t, ApplicationMetricsView> applicationMetricsViews;
+  uint64_t nextApplicationMetricsRequestID = 1;
   struct PendingLateLaunchHealthGraceProgress {
     uint64_t deploymentID;
     uint64_t generation;
@@ -28826,6 +28852,8 @@ public:
     flushCommittedAuthorityReplies();
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
+    observeOperatorIssues();
+    forgetUnwantedOperatorMonitoring(Time::msSinceBoot());
     pruneOrphanLateLaunchHealthGraces();
     refreshServedDeploymentHistory();
     flushLateLaunchHealthGraceProgress();
@@ -36120,6 +36148,271 @@ public:
     return true;
   }
 
+  String operatorApplicationName(uint16_t applicationID)
+  {
+    String name = {};
+    if (const auto it = reservedApplicationNamesByID.find(applicationID); it != reservedApplicationNamesByID.end()) name.assign(it->second);
+    else name.snprintf<"application {itoa}"_ctv>(applicationID);
+    return name;
+  }
+
+  static String operatorMachineName(const Machine& machine)
+  {
+    String name = {};
+    const String& address = machine.privateAddress.size() ? machine.privateAddress : machine.publicAddress;
+    if (address.size()) name.assign(address);
+    else name.assignItoh(machine.uuid);
+    return name;
+  }
+
+  // What is wrong with the cluster now.
+  void collectOperatorIssueConditions(Vector<OperatorIssueTracker::Condition>& conditions)
+  {
+    using Kind = OperatorIssue::Kind;
+    const auto add = [&](Kind kind, uint16_t applicationID, int64_t holdMs, const String& subject, const String& detail) {
+      conditions.push_back({kind, applicationID, subject, detail, holdMs});
+    };
+    for (Machine *machine : machines)
+    {
+      if (machine == nullptr || machine->uuid == 0) continue;
+      const String name = operatorMachineName(*machine);
+      if (machine->state == MachineState::hardwareFailure || machine->hardwareFailureReport.size() > 0)
+        add(Kind::machineHardware, 0, 0, name, machine->hardwareFailureReport.size() ? machine->hardwareFailureReport : String("Hardware failure"_ctv));
+      const bool expected = machine->state != MachineState::deploying && machine->state != MachineState::updatingOS &&
+          machine->state != MachineState::decommissioning && machine->state != MachineState::hardwareFailure && !machine->inBinaryUpdate;
+      if (expected && !neuronControlStreamActive(machine))
+      {
+        String detail = {};
+        detail.snprintf<"Not answering, state {}"_ctv>(String(machineStateName(machine->state)));
+        add(Kind::machineUnavailable, 0, 2 * 60 * 1000, name, detail);
+      }
+    }
+    for (const auto& [deploymentID, deployment] : deployments)
+    {
+      if (deployment == nullptr) continue;
+      const uint16_t applicationID = deployment->plan.config.applicationID;
+      const String name = operatorApplicationName(applicationID);
+      for (ApplicationLifetime lifetime : {ApplicationLifetime::base, ApplicationLifetime::surge, ApplicationLifetime::canary})
+      {
+        const auto *demand = deployment->machineCapacityDemand(lifetime);
+        if (demand == nullptr) continue;
+        String subject = {}, detail = {};
+        subject.snprintf<"{} on {}"_ctv>(name, demand->schema);
+        detail.snprintf<"Needs {itoa} more, the budget has {itoa} left"_ctv>(demand->machinesNeeded, demand->machinesAvailable);
+        add(Kind::machineBudget, applicationID, 10 * 1000, subject, detail);
+      }
+      const uint32_t healthy = deployment->nHealthy(), wanted = deployment->nTarget();
+      if (deployment->state == DeploymentState::running && deployment->plan.config.type != ApplicationType::task && healthy < wanted)
+      {
+        String detail = {};
+        detail.snprintf<"{itoa} of {itoa} containers healthy"_ctv>(healthy, wanted);
+        add(Kind::applicationDegraded, applicationID, 2 * 60 * 1000, name, detail);
+      }
+    }
+    // A failure stands until the application has a later deployment.
+    for (const auto& [deploymentID, failed] : failedDeployments)
+    {
+      if (failed.hasOperatorCancellation) continue;
+      const auto current = deploymentsByApp.find(failed.applicationID);
+      if (current != deploymentsByApp.end() && current->second && current->second->plan.config.deploymentID() > deploymentID) continue;
+      String subject = {};
+      subject.snprintf<"{} version {itoa}"_ctv>(operatorApplicationName(failed.applicationID), deploymentID & ((uint64_t(1) << 48) - 1));
+      add(Kind::deploymentFailed, failed.applicationID, 0, subject, failed.reason);
+    }
+    for (const ApiCredentialExpiryNotice& notice : masterAuthorityRuntimeState.apiCredentialExpiryNotices)
+    {
+      if (notice.resolved) continue;
+      String subject = {}, detail = {};
+      subject.snprintf<"{} credential {}"_ctv>(operatorApplicationName(notice.applicationID), notice.name);
+      if (notice.severity == ApiCredentialExpirySeverity::failing) detail.snprintf<"Failing: {}"_ctv>(notice.provider);
+      else if (notice.severity == ApiCredentialExpirySeverity::expired) detail.assign("Expired"_ctv);
+      else detail.assign("Expires soon"_ctv);
+      add(Kind::credential, notice.applicationID, 0, subject, detail);
+    }
+  }
+
+  // The master looks every few seconds. What it finds becomes durable only
+  // while a device is enrolled to see it.
+  void observeOperatorIssues(void)
+  {
+    static constexpr int64_t everyMs = 5 * 1000, settleMs = 3 * 60 * 1000;
+    if (!isActiveMaster())
+    {
+      operatorIssuesEpoch = 0;
+      return;
+    }
+    const int64_t now = Time::msSinceBoot();
+    auto& kept = masterAuthorityRuntimeState.operatorIssues;
+    if (operatorIssuesEpoch != masterAuthorityEpoch)
+    {
+      operatorIssueTracker.clear();
+      operatorIssueTracker.issues = kept;
+      operatorIssuesEpoch = masterAuthorityEpoch;
+      operatorIssuesSinceMs = now;
+      operatorIssuesObservedAtMs = 0;
+    }
+    if (operatorIssuesObservedAtMs != 0 && now - operatorIssuesObservedAtMs < everyMs) return;
+    operatorIssuesObservedAtMs = now;
+    Vector<OperatorIssueTracker::Condition> conditions;
+    collectOperatorIssueConditions(conditions);
+    const bool changed = operatorIssueTracker.observe(conditions, Time::now<TimeResolution::ms>(), now - operatorIssuesSinceMs >= settleMs);
+    if (!changed || masterAuthorityRuntimeState.operatorDevices.empty() || masterAuthorityGenerationExhaustedInTerm()) return;
+    kept = operatorIssueTracker.issues;
+    commitMasterAuthorityStateChangeAsync({});
+  }
+
+  // Everything gathered for devices goes once none has asked for a while.
+  void forgetUnwantedOperatorMonitoring(int64_t nowMs)
+  {
+    static constexpr int64_t keepMs = 30 * 1000;
+    if (!weAreMaster || nowMs - machineLoadWantedAtMs > keepMs) machineLoadViews.clear();
+    for (auto it = applicationMetricsViews.begin(); it != applicationMetricsViews.end();)
+    {
+      if (!weAreMaster || nowMs - it->second.wantedAtMs > keepMs) it = applicationMetricsViews.erase(it);
+      else ++it;
+    }
+  }
+
+  static constexpr int64_t operatorSampleFreshMs = 2 * 1000;
+  static constexpr int64_t operatorSampleTimeoutMs = 10 * 1000;
+
+  bool machineAnswersMonitoring(const Machine *machine) const
+  {
+    return machine != nullptr && machine->uuid != 0 && machine->neuron.answersMonitoring && neuronControlStreamActive(machine);
+  }
+
+  // Answers from memory, and asks each machine whose sample is old for one.
+  void answerMachineLoad(OperatorMonitoring& monitoring, int64_t nowMs)
+  {
+    machineLoadWantedAtMs = nowMs;
+    for (Machine *machine : machines)
+    {
+      if (!machineAnswersMonitoring(machine)) continue;
+      MachineLoadView& view = machineLoadViews[machine->uuid];
+      const bool waiting = view.requestedAtMs != 0 && nowMs - view.requestedAtMs < operatorSampleTimeoutMs;
+      if (!waiting && (!view.hasLatest || nowMs - view.receivedAtMs >= operatorSampleFreshMs))
+      {
+        view.requestedAtMs = nowMs;
+        Message::construct(machine->neuron.wBuffer, NeuronTopic::machineLoad);
+        Ring::queueSend(&machine->neuron);
+      }
+      if (!view.hasEarlier) monitoring.pending = true;
+      if (!view.hasLatest || monitoring.machines.size() >= OperatorMonitoring::maximumMachines) continue;
+      MachineLoad& load = monitoring.machines.emplace_back();
+      load.machineUUID = machine->uuid;
+      load.ageMs = nowMs - view.receivedAtMs;
+      operatorMachineLoad(view.hasEarlier ? &view.earlier : nullptr, view.latest, load);
+      for (MachineLoad::Container& row : load.containers)
+        if (const auto it = containers.find(row.uuid); it != containers.end() && it->second) row.deploymentID = it->second->deploymentID;
+    }
+  }
+
+  void noteMachineLoad(Machine *machine, MachineLoadSample&& sample)
+  {
+    const auto it = machine ? machineLoadViews.find(machine->uuid) : machineLoadViews.end();
+    if (it == machineLoadViews.end() || it->second.requestedAtMs == 0) return;
+    MachineLoadView& view = it->second;
+    view.requestedAtMs = 0;
+    view.receivedAtMs = Time::msSinceBoot();
+    view.hasEarlier = view.hasLatest;
+    if (view.hasLatest) view.earlier = std::move(view.latest);
+    view.latest = std::move(sample);
+    view.hasLatest = true;
+  }
+
+  // A healthy container of the application, and another one than the last if
+  // that did not answer.
+  ContainerView *applicationMetricsContainer(uint16_t applicationID, uint128_t avoid)
+  {
+    const auto it = deploymentsByApp.find(applicationID);
+    if (it == deploymentsByApp.end() || it->second == nullptr) return nullptr;
+    ContainerView *chosen = nullptr;
+    for (ContainerView *container : it->second->containers)
+    {
+      if (container == nullptr || container->state != ContainerState::healthy || !machineAnswersMonitoring(container->machine)) continue;
+      if (container->uuid != avoid) return container;
+      chosen = container;
+    }
+    return chosen;
+  }
+
+  bool answerApplicationMetrics(OperatorMonitoring& monitoring, int64_t nowMs, String& failure)
+  {
+    auto it = applicationMetricsViews.find(monitoring.applicationID);
+    const bool known = it != applicationMetricsViews.end();
+    const bool waiting = known && it->second.requestID != 0 && nowMs - it->second.requestedAtMs < operatorSampleTimeoutMs;
+    if (!waiting && (!known || !it->second.answered || nowMs - it->second.receivedAtMs >= operatorSampleFreshMs))
+    {
+      const bool unanswered = known && it->second.requestID != 0;
+      ContainerView *container = applicationMetricsContainer(monitoring.applicationID, unanswered ? it->second.containerUUID : 0);
+      if (container == nullptr)
+      {
+        failure.assign("no healthy container of this application can answer"_ctv);
+        return false;
+      }
+      if (!known) it = applicationMetricsViews.insert_or_assign(monitoring.applicationID, ApplicationMetricsView {}).first;
+      it->second.containerUUID = container->uuid;
+      it->second.requestID = nextApplicationMetricsRequestID++;
+      it->second.requestedAtMs = nowMs;
+      NeuronView& neuron = container->machine->neuron;
+      Message::construct(neuron.wBuffer, NeuronTopic::applicationMetrics, container->uuid, it->second.requestID);
+      Ring::queueSend(&neuron);
+    }
+    ApplicationMetricsView& view = it->second;
+    view.wantedAtMs = nowMs;
+    if (view.answered && !view.offered)
+    {
+      failure.assign("this application reports no metrics"_ctv);
+      return false;
+    }
+    monitoring.pending = !view.answered;
+    if (view.answered)
+    {
+      monitoring.metrics = view.metrics;
+      monitoring.metricsAgeMs = nowMs - view.receivedAtMs;
+    }
+    return true;
+  }
+
+  void noteApplicationMetrics(NeuronView *neuron, uint128_t containerUUID, uint64_t requestID, const String& payload)
+  {
+    const auto container = containers.find(containerUUID);
+    if (container == containers.end() || container->second == nullptr || neuron == nullptr ||
+        container->second->machine == nullptr || neuron != &container->second->machine->neuron) return;
+    for (auto& [applicationID, view] : applicationMetricsViews)
+    {
+      if (view.requestID != requestID || view.containerUUID != containerUUID) continue;
+      Vector<ProdigyApplicationMetric> metrics;
+      if (payload.size() > 0 && !ProdigyWire::deserializeApplicationMetrics(payload.data(), payload.size(), metrics)) return;
+      view.requestID = 0;
+      view.receivedAtMs = Time::msSinceBoot();
+      view.answered = true;
+      view.offered = payload.size() > 0;
+      view.metrics = std::move(metrics);
+      return;
+    }
+  }
+
+  void answerOperatorMonitoring(Mothership *stream, OperatorMonitoring& monitoring)
+  {
+    using Action = OperatorMonitoring::Action;
+    const int64_t now = Time::msSinceBoot();
+    String failure = {};
+    monitoring.success = isActiveMaster();
+    if (!monitoring.success) failure.assign("not the active master"_ctv);
+    else if (monitoring.action == Action::load) answerMachineLoad(monitoring, now);
+    else if (monitoring.action == Action::applicationMetrics) monitoring.success = answerApplicationMetrics(monitoring, now, failure);
+    else
+    {
+      const OperatorDevice *device = findOperatorDevice(stream->principalID);
+      const OperatorRole role = stream->principalKind == ProdigyManagementPrincipalKind::mothership ? OperatorRole::administrator :
+          device ? device->role : OperatorRole::none;
+      for (const OperatorIssue& issue : operatorIssuesEpoch == masterAuthorityEpoch ? operatorIssueTracker.issues : masterAuthorityRuntimeState.operatorIssues)
+        if (role >= operatorRoleForIssue(issue.kind)) monitoring.issues.push_back(issue);
+    }
+    monitoring.failure.assign(failure);
+  }
+
   // Applies one valid request. commit is set when the durable device list
   // changed and must commit before the reply.
   bool applyOperatorDeviceAccess(Mothership *stream, OperatorDeviceAccess& access, bool& commit, String& failure)
@@ -36225,6 +36518,8 @@ public:
         uint32_t position = 0;
         while (position < devices.size() && devices[position].deviceID < device.deviceID) ++position;
         devices.insert(devices.begin() + position, std::move(device));
+        // The first device makes the issues known so far durable.
+        if (operatorIssuesEpoch == masterAuthorityEpoch) masterAuthorityRuntimeState.operatorIssues = operatorIssueTracker.issues;
         invitation->state = State::approved;
         invitation->approvedGeneration = masterAuthorityRuntimeState.generation + 1;
         commit = true;
@@ -36246,6 +36541,7 @@ public:
         access.role = device->role;
         access.name = device->name;
         devices.erase(devices.begin() + (device - &devices[0]));
+        if (devices.empty()) masterAuthorityRuntimeState.operatorIssues.clear();
         closeOperatorInvitation(access.id);
         Vector<Mothership *> streams = {};
         for (Mothership *active : activeMotherships)
@@ -59285,36 +59581,6 @@ public:
               }
           }
 
-          auto machineStateName = [](MachineState state) -> const char * {
-            switch (state)
-            {
-              case MachineState::deploying:
-                return "deploying";
-              case MachineState::unknown:
-                return "unknown";
-              case MachineState::healthy:
-                return "healthy";
-              case MachineState::missing:
-                return "missing";
-              case MachineState::unresponsive:
-                return "unresponsive";
-              case MachineState::neuronRebooting:
-                return "neuronRebooting";
-              case MachineState::hardRebooting:
-                return "hardRebooting";
-              case MachineState::updatingOS:
-                return "updatingOS";
-              case MachineState::hardwareFailure:
-                return "hardwareFailure";
-              case MachineState::unreachable:
-                return "unreachable";
-              case MachineState::decommissioning:
-                return "decommissioning";
-            }
-
-            return "unknown";
-          };
-
           auto machineSourceName = [&](const Machine *machine) -> const char * {
             if (machine == nullptr)
             {
@@ -61094,6 +61360,24 @@ public:
             resumeProvisioningOnceUnfreezeCommits();
           });
           flushCommittedAuthorityReplies();
+          break;
+        }
+      case MothershipTopic::monitorCluster:
+        {
+          // request{4}
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          OperatorMonitoring monitoring = {};
+          if (args != message->terminal() || !BitseryEngine::deserializeSafe(serialized, monitoring) ||
+              !operatorMonitoringRequestValid(monitoring))
+          {
+            queueCloseIfActive(mothership, "invalid-monitor-cluster");
+            return;
+          }
+          answerOperatorMonitoring(mothership, monitoring);
+          String bytes = {};
+          BitseryEngine::serialize(bytes, monitoring);
+          Message::construct(mothership->wBuffer, MothershipTopic::monitorCluster, bytes);
           break;
         }
       case MothershipTopic::deviceAccess:
@@ -64279,6 +64563,7 @@ public:
           {
             Message::construct(neuron->wBuffer, NeuronTopic::machineHardwareInventoryFailure);
             Message::construct(neuron->wBuffer, NeuronTopic::containerCredentialFailing);
+            neuron->answersMonitoring = true;
             if (neuronControlStreamActive(machine))
             {
               Ring::queueSend(neuron);
@@ -65376,6 +65661,26 @@ public:
           auto deploymentIt = deployments.find(container->deploymentID);
           if (deploymentIt == deployments.end() || deploymentIt->second == nullptr) break;
           deploymentIt->second->noteRecoveryProgress(container, frame, lastAdvanceMs);
+          break;
+        }
+      case NeuronTopic::machineLoad:
+        {
+          String serialized = {};
+          Message::extractToStringView(args, serialized);
+          MachineLoadSample sample = {};
+          if (BitseryEngine::deserializeSafe(serialized, sample)) noteMachineLoad(neuron->machine, std::move(sample));
+          break;
+        }
+      case NeuronTopic::applicationMetrics:
+        {
+          // containerUUID(16) requestID(8) metrics{4}
+          uint128_t containerUUID = 0;
+          uint64_t requestID = 0;
+          String metrics = {};
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractArg<ArgumentNature::fixed>(args, requestID);
+          Message::extractToStringView(args, metrics);
+          noteApplicationMetrics(neuron, containerUUID, requestID, metrics);
           break;
         }
       case NeuronTopic::containerCredentialFailing:

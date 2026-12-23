@@ -291,6 +291,7 @@ Topic values:
 - `39`: `statefulShardGroups` (Neuron -> container only; accepted and ignored)
 - `41`: `conditionalHandoff` (accepted and ignored)
 - `42`: `credentialFailing` (container -> Neuron only)
+- `43`: `applicationMetrics` (offered and answered by the C++ SDK only so far; no other SDK offers it, so its Neuron never asks)
 
 Inbound semantics for the shared frame handler:
 
@@ -303,7 +304,7 @@ Inbound semantics for the shared frame handler:
   - meaning: keepalive
   - handler behavior: return exactly one empty `ping` response frame and do not surface a callback by default
 - `pong`
-  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`)
+  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`, bit 1: `applicationMetrics`)
   - meaning: the answer to a container's `ping`
   - handler behavior: with bit 0 set, send the unsent credential failure reports; otherwise no-op
 - `stop`

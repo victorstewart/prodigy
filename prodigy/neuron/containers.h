@@ -1632,6 +1632,10 @@ public:
   // to every master.
   Vector<ProdigyCredentialFailure> credentialFailures;
   bool credentialFailureRefusalLogged = false;
+  // The started process answers metric requests, and the one it was last
+  // asked: only that answer is relayed.
+  bool offersApplicationMetrics = false;
+  uint64_t applicationMetricsRequestID = 0;
   // One in-place relaunch per stalled recovery. Reset when the container
   // reports healthy; not persisted, so a Neuron restart permits at most one
   // more. recoveryStallRelaunchKillPending marks the kill this Neuron sent
@@ -2730,6 +2734,8 @@ public:
     recoveryLastAdvanceMs = 0;
     recoveryRelayPending = false;
     credentialFailures.clear();
+    offersApplicationMetrics = false;
+    applicationMetricsRequestID = 0;
     armHealthDeadlineIn(plan.config.msTilHealthy);
   }
 

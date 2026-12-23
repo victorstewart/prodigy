@@ -107,6 +107,10 @@ foreach(_test IN ITEMS cluster_registry provider_credential_registry registry_st
    add_dependencies(tests ${_name})
    add_test(NAME ${_name} COMMAND ${_name})
 endforeach()
+add_executable(prodigy_operator_monitoring_unit EXCLUDE_FROM_ALL "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_operator_monitoring_unit.cpp")
+mothership_program(prodigy_operator_monitoring_unit)
+add_dependencies(tests prodigy_operator_monitoring_unit)
+add_test(NAME prodigy_operator_monitoring_unit COMMAND prodigy_operator_monitoring_unit)
 add_test(NAME prodigy_mothership_daemon_cli_unit
    COMMAND bash "${PRODIGY_ROOT}/prodigy/dev/tests/prodigy_mothership_daemon_cli_unit.sh" $<TARGET_FILE:mothership>)
 add_test(NAME prodigy_mothership_secret_store_unit

@@ -50707,7 +50707,7 @@ static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
   forEachMessageInBuffer(container->wBuffer, [&](Message *frame) {
     if (ContainerTopic(frame->topic) == ContainerTopic::pong && frame->terminal() - frame->args == 8) memcpy(&capabilities, frame->args, 8);
   });
-  suite.expect(capabilities == ProdigyNeuronCapabilityCredentialFailing, "neuron_pong_names_the_credential_failure_capability");
+  suite.expect(capabilities == (ProdigyNeuronCapabilityCredentialFailing | ProdigyNeuronCapabilityApplicationMetrics), "neuron_pong_names_its_capabilities");
 
   report("token"_ctv, 7);
   report("token"_ctv, 7);
@@ -50726,6 +50726,57 @@ static void testNeuronRelaysContainerCredentialFailures(TestSuite& suite)
   delta.updatedApi.push_back(token);
   suite.expect(prodigyForgetRedeliveredCredentialFailures(container->credentialFailures, delta, 1) == 1 && container->credentialFailures.size() == 1,
                "neuron_forgets_the_failure_of_a_redelivered_generation");
+
+  // Metrics: relayed only as the answer to the request last passed on.
+  auto metricsAnswers = [&](uint64_t requestID) {
+    int32_t bytes = -1;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::applicationMetrics) return;
+      uint8_t *args = frame->args;
+      uint128_t uuid = 0;
+      uint64_t answered = 0;
+      String metrics = {};
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractArg<ArgumentNature::fixed>(args, answered);
+      Message::extractToStringView(args, metrics);
+      if (uuid == container->plan.uuid && answered == requestID) bytes = int32_t(metrics.size());
+    });
+    return bytes;
+  };
+  auto ask = [&](uint64_t requestID) {
+    neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::applicationMetrics, container->plan.uuid, requestID));
+  };
+  ask(3);
+  suite.expect(metricsAnswers(3) == 0, "neuron_answers_for_a_container_that_offers_no_metrics");
+  send(ContainerTopic::applicationMetrics, String {});
+  suite.expect(container->offersApplicationMetrics, "neuron_notes_a_metrics_offer");
+  Vector<ProdigyApplicationMetric> metrics;
+  metrics.emplace_back().name.assign("Users"_ctv);
+  String encodedMetrics = {}, metricsAnswer = {};
+  (void)ProdigyWire::serializeApplicationMetrics(encodedMetrics, metrics);
+  ProdigyWire::Writer(metricsAnswer).u64(4);
+  metricsAnswer.append(encodedMetrics);
+  send(ContainerTopic::applicationMetrics, metricsAnswer);
+  suite.expect(metricsAnswers(4) == -1, "neuron_drops_metrics_nobody_asked_for");
+  container->applicationMetricsRequestID = 4;
+  send(ContainerTopic::applicationMetrics, metricsAnswer);
+  suite.expect(metricsAnswers(4) == int32_t(encodedMetrics.size()) && container->applicationMetricsRequestID == 0, "neuron_relays_the_asked_metrics_once");
+
+  auto loadSamples = [&]() {
+    uint32_t count = 0;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *frame) {
+      if (NeuronTopic(frame->topic) != NeuronTopic::machineLoad) return;
+      uint8_t *args = frame->args;
+      String serialized = {};
+      Message::extractToStringView(args, serialized);
+      MachineLoadSample sample = {};
+      if (BitseryEngine::deserializeSafe(serialized, sample) && sample.monotonicMs > 0 && sample.cpuTotalTicks > 0 && sample.memoryTotalBytes > 0) count += 1;
+    });
+    return count;
+  };
+  const uint32_t unasked = loadSamples();
+  neuron.dispatchBrainMessageForTest(buildNeuronMessage(buffer, NeuronTopic::machineLoad));
+  suite.expect(unasked == 0 && loadSamples() == 1, "neuron_samples_load_only_when_asked");
   for (uint64_t generation = 9; generation < 20; ++generation) report("token"_ctv, generation);
   suite.expect(container->credentialFailures.size() == ProdigyCredentialFailure::maxPerCredential && container->credentialFailures[0].generation == 8,
                "neuron_bounds_reports_of_generations_its_bundle_does_not_name");
@@ -55131,6 +55182,72 @@ static void testOperatorDevices(TestSuite& suite)
   brain.syncOperatorDevicePrincipals();
   suite.expect(brain.operatorInvitations.empty(), "operator_device_invitations_end_with_the_master_term");
 
+  // Issues: durable while a device is enrolled, and shown by role.
+  auto monitor = [&](Mothership *stream, OperatorMonitoring::Action action, uint16_t applicationID = 0) {
+    OperatorMonitoring request = {}, decoded = {};
+    request.action = action;
+    request.applicationID = applicationID;
+    String body, frame;
+    BitseryEngine::serialize(body, request);
+    stream->wBuffer.clear();
+    brain.mothershipHandler(stream, buildMothershipMessage(frame, MothershipTopic::monitorCluster, body));
+    forEachMessageInBuffer(stream->wBuffer, [&](Message *message) {
+      uint8_t *args = message->args;
+      String bytes;
+      Message::extractToString(args, bytes);
+      if (MothershipTopic(message->topic) != MothershipTopic::monitorCluster || !BitseryEngine::deserializeSafe(bytes, decoded)) decoded = {};
+    });
+    stream->wBuffer.clear();
+    return decoded;
+  };
+  ApiCredentialExpiryNotice notice = {};
+  notice.stableID = 1;
+  notice.applicationID = 0x77;
+  notice.name.assign("push"_ctv);
+  notice.provider.assign("HTTP 401"_ctv);
+  notice.severity = ApiCredentialExpirySeverity::failing;
+  state.apiCredentialExpiryNotices.push_back(notice);
+  Machine lost = {};
+  lost.uuid = 0x4699;
+  lost.privateAddress.assign("10.0.0.9"_ctv);
+  lost.state = MachineState::hardwareFailure;
+  brain.machines.insert(&lost);
+  const uint64_t beforeIssues = state.generation;
+  brain.observeOperatorIssues();
+  brain.finishRuntimePersistence(true);
+  suite.expect(state.operatorIssues.size() == 2 && state.generation == beforeIssues + 1, "operator_issues_are_durable_with_a_device");
+  brain.operatorIssuesObservedAtMs = 0;
+  brain.observeOperatorIssues();
+  suite.expect(state.generation == beforeIssues + 1, "operator_issues_unchanged_write_nothing");
+  suite.expect(monitor(device, OperatorMonitoring::Action::issues).issues.size() == 2, "operator_issues_reach_an_administrator");
+  state.operatorDevices[0].role = OperatorRole::viewer;
+  OperatorMonitoring seen = monitor(device, OperatorMonitoring::Action::issues);
+  suite.expect(seen.success && seen.issues.size() == 1 && seen.issues[0].kind == OperatorIssue::Kind::machineHardware &&
+                   seen.issues[0].subject.equals("10.0.0.9"_ctv), "operator_issues_hide_credentials_from_a_viewer");
+  brain.masterAuthorityEpoch += 1;
+  brain.operatorIssueTracker.clear();
+  brain.observeOperatorIssues();
+  suite.expect(brain.operatorIssueTracker.issues.size() == 2, "operator_issues_survive_a_change_of_master");
+
+  // Load and metrics: gathered only for a request, and forgotten after.
+  lost.state = MachineState::healthy;
+  suite.expect(monitor(device, OperatorMonitoring::Action::load).machines.empty() && brain.machineLoadViews.empty(),
+               "operator_load_never_asks_a_machine_that_cannot_answer");
+  brain.machineLoadViews[lost.uuid].requestedAtMs = 1;
+  MachineLoadSample sample = {};
+  sample.monotonicMs = 1'000;
+  sample.cpuTotalTicks = 100;
+  brain.noteMachineLoad(&lost, MachineLoadSample(sample));
+  brain.noteMachineLoad(&lost, MachineLoadSample(sample));
+  suite.expect(brain.machineLoadViews[lost.uuid].hasLatest && !brain.machineLoadViews[lost.uuid].hasEarlier, "operator_load_ignores_an_unasked_sample");
+  brain.forgetUnwantedOperatorMonitoring(brain.machineLoadWantedAtMs + 30'001);
+  suite.expect(brain.machineLoadViews.empty(), "operator_load_is_forgotten_when_nobody_asks");
+  OperatorMonitoring none = monitor(device, OperatorMonitoring::Action::applicationMetrics, 0x77);
+  suite.expect(!none.success && none.failure.size() > 0 && brain.applicationMetricsViews.empty(), "operator_metrics_need_a_container");
+  brain.machines.erase(&lost);
+  state.apiCredentialExpiryNotices.clear();
+  state.operatorDevices[0].role = OperatorRole::administrator;
+
   Mothership *second = bind(Kind::device, id, phone.publicKey);
   Access revoke = {};
   revoke.action = Action::revoke;
@@ -55139,7 +55256,7 @@ static void testOperatorDevices(TestSuite& suite)
   suite.expect(state.operatorDevices.empty() && closedFor(second, "operator-device-revoked") && !may(MothershipTopic::pullClusterReport),
                "operator_device_revocation_stops_live_streams");
   brain.finishRuntimePersistence(true);
-  suite.expect(received(control, reply) && reply.success, "operator_device_revocation_commits");
+  suite.expect(received(control, reply) && reply.success && state.operatorIssues.empty(), "operator_device_revocation_commits");
   for (auto& stream : streams)
   {
     brain.activeMotherships.erase(stream.get());

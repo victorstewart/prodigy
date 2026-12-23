@@ -96,7 +96,10 @@ typedef enum prodigy_container_topic {
    * conditional routing. The SDK accepts it and ignores the body. */
   PRODIGY_CONTAINER_TOPIC_CONDITIONAL_HANDOFF = 41,
   /* Container -> Neuron only: a delivered credential does not work. */
-  PRODIGY_CONTAINER_TOPIC_CREDENTIAL_FAILING = 42
+  PRODIGY_CONTAINER_TOPIC_CREDENTIAL_FAILING = 42,
+  /* An application's own metrics. This SDK does not offer them yet, so the
+   * Neuron never asks; it accepts the topic and ignores the body. */
+  PRODIGY_CONTAINER_TOPIC_APPLICATION_METRICS = 43
 } prodigy_container_topic;
 
 /* Which delivered credential a failure report names. The name is, in order:

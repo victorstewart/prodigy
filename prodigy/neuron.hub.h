@@ -45,6 +45,10 @@ public:
   // NeuronHub::acknowledgeStatefulMemberRetirement later.
   virtual bool statefulMemberRetired(const ProdigyStatefulMemberRetirementNotice&) { return false; }
   virtual void messageFromProdigy(Message *message) {}
+  // Sent only after offerApplicationMetrics(), while someone is looking.
+  // Gather the numbers and pass them to answerApplicationMetrics() with this
+  // requestID, now or within about ten seconds.
+  virtual void applicationMetricsRequested(uint64_t requestID) {}
   // This member's status for one of its single-holder roles (its shard
   // group's `clients`).  Prodigy pairs subscribers of other applications only
   // with the holder; the generation grows on every holder change.
@@ -156,9 +160,14 @@ private:
   uint32_t nCredentialFailuresSent = 0;
   bool neuronCapabilitiesAsked = false;
   bool neuronAcceptsCredentialFailures = false;
+  bool neuronAcceptsApplicationMetrics = false;
+  bool applicationMetricsOffered = false;
+  bool applicationMetricsOfferSent = false;
 
   void forgetNeuronCapabilities(void)
   {
+    neuronAcceptsApplicationMetrics = false;
+    applicationMetricsOfferSent = false;
     nCredentialFailuresSent = 0;
     neuronCapabilitiesAsked = false;
     neuronAcceptsCredentialFailures = false;
@@ -184,6 +193,14 @@ private:
       if (ProdigyWire::serializeCredentialFailurePayload(payload, credentialFailures[nCredentialFailuresSent]))
         (void)queuePackedFrame(ContainerTopic::credentialFailing, payload);
     }
+  }
+
+  void sendApplicationMetricsOffer(void)
+  {
+    if (applicationMetricsOffered == false || applicationMetricsOfferSent ||
+        prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot) == false) return;
+    if (neuronAcceptsApplicationMetrics) applicationMetricsOfferSent = queueEmptyFrame(ContainerTopic::applicationMetrics);
+    else if (neuronCapabilitiesAsked == false) neuronCapabilitiesAsked = queueEmptyFrame(ContainerTopic::ping);
   }
 
   bool queuePackedFrame(ContainerTopic topic, const String& payload)
@@ -359,6 +376,7 @@ private:
     }
 
     sendCredentialFailures();
+    sendApplicationMetricsOffer();
 
     if (prodigyNeuronHubShouldFlushBufferedNeuronFrames(
             prodigyNeuronHubCanQueueToNeuron(Ring::socketIsClosing(&neuron), neuron.isFixedFile, neuron.fslot),
@@ -560,6 +578,29 @@ public:
   void signalReadyToNeuron(void)
   {
     signalReady();
+  }
+
+  // Tell Prodigy that this container reports numbers about its application,
+  // for the operator apps. Call it once; every new Neuron connection hears it
+  // again. Usually a small companion application does this: it reads the
+  // application's databases when asked. Nothing is asked while nobody looks.
+  void offerApplicationMetrics(void)
+  {
+    applicationMetricsOffered = true;
+    sendApplicationMetricsOffer();
+  }
+
+  // Answers applicationMetricsRequested. Returns false if a metric is
+  // malformed, or all of them exceed 128 or 64 KiB.
+  bool answerApplicationMetrics(uint64_t requestID, const Vector<ProdigyApplicationMetric>& metrics)
+  {
+    String payload = {}, encoded = {};
+    if (requestID == 0 || !ProdigyWire::serializeApplicationMetrics(encoded, metrics)) return false;
+    // Lost with the connection it was asked on; the next request asks again.
+    if (neuronAcceptsApplicationMetrics == false) return true;
+    ProdigyWire::Writer(payload).u64(requestID);
+    payload.append(encoded);
+    return queuePackedFrame(ContainerTopic::applicationMetrics, payload);
   }
 
   void signalRuntimeReady(void)
@@ -857,11 +898,23 @@ public:
         {
           uint64_t capabilities = 0;
           ProdigyWire::Reader reader(args, uint64_t(terminal - args));
-          if (reader.u64(capabilities) && (capabilities & ProdigyNeuronCapabilityCredentialFailing) != 0)
+          if (reader.u64(capabilities) == false) break;
+          if ((capabilities & ProdigyNeuronCapabilityCredentialFailing) != 0)
           {
             neuronAcceptsCredentialFailures = true;
             sendCredentialFailures();
           }
+          if ((capabilities & ProdigyNeuronCapabilityApplicationMetrics) != 0)
+          {
+            neuronAcceptsApplicationMetrics = true;
+            sendApplicationMetricsOffer();
+          }
+          break;
+        }
+      case ContainerTopic::applicationMetrics:
+        {
+          uint64_t requestID = 0;
+          if (ProdigyWire::Reader(args, uint64_t(terminal - args)).u64(requestID)) target->applicationMetricsRequested(requestID);
           break;
         }
       case ContainerTopic::healthy:

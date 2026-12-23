@@ -467,6 +467,9 @@ class ContainerTopic(IntEnum):
    CONDITIONAL_HANDOFF = 41
    # Container -> Neuron only: a delivered credential does not work.
    CREDENTIAL_FAILING = 42
+   # An application's own metrics. This SDK does not offer them yet, so the
+   # Neuron never asks; it accepts the topic and ignores the body.
+   APPLICATION_METRICS = 43
 
 
 class CredentialKind(IntEnum):
@@ -1989,6 +1992,7 @@ class NeuronHub:
          ContainerTopic.STATEFUL_STORE_PROOF_RECOVERY,
          ContainerTopic.STATEFUL_SHARD_GROUPS,
          ContainerTopic.CONDITIONAL_HANDOFF,
+         ContainerTopic.APPLICATION_METRICS,
       ):
          pass
       else:

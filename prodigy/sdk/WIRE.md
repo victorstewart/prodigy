@@ -475,6 +475,23 @@ An older Neuron closes the stream on this topic. Send it only after a `pong` on 
 
 Fixtures: `payload.credential_failing.api.bin`, `frame.credential_failing.api.bin` and `frame.pong.capabilities.bin`.
 
+#### `applicationMetrics`
+
+Topic value: `43`. Numbers an application reports about itself, for the operator apps. Only the C++ SDK and Prodigy's own hub send it so far.
+
+The container offers metrics with an empty payload, once per Neuron connection, and only after a `pong` on that connection carried 8 bytes with bit 1 set. An older Neuron closes the stream on this topic.
+
+The Neuron asks with `request_id: u64`, never `0`, and only while an operator is looking. A new request replaces an unanswered one.
+
+The container answers within about ten seconds. Payload, packed:
+
+1. `request_id: u64`, copied from the request
+2. `version: u8`, always `1`
+3. `metric_count: u16`, at most 128
+4. per metric: `group_length: u8`, `group`, `name_length: u8` (at least 1), `name`, `unit: u8`, `value: f64`, `step_seconds: u32`, `history_count: u16` (at most 366), then `history_count` values of `f64`
+
+Text is at most 64 bytes of UTF-8 without control characters. `unit` is `0` count, `1` percent, `2` bytes, `3` milliseconds, `4` per second or `5` dollars. Every `f64` is a finite little-endian IEEE 754 value. `history` is oldest first, one value every `step_seconds`, and ends before `value`; `step_seconds` is `0` exactly when it is empty. The payload after `request_id` is at most 64 KiB. The Neuron closes the stream on a malformed answer.
+
 ## Validation Requirements
 
 These checks should be enforced even in high-performance implementations.

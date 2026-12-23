@@ -535,7 +535,10 @@ export const ContainerTopic =
    // conditional routing. The SDK accepts it and ignores the body.
    ConditionalHandoff: 41,
    // Container -> Neuron only: a delivered credential does not work.
-   CredentialFailing: 42
+   CredentialFailing: 42,
+   // An application's own metrics. This SDK does not offer them yet, so the
+   // Neuron never asks; it accepts the topic and ignores the body.
+   ApplicationMetrics: 43
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -593,6 +596,7 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.StatefulShardGroups:
       case ContainerTopic.ConditionalHandoff:
       case ContainerTopic.CredentialFailing:
+      case ContainerTopic.ApplicationMetrics:
       {
          return value
       }
@@ -2504,6 +2508,7 @@ export class NeuronHub
          case ContainerTopic.StatefulStoreProofRecovery:
          case ContainerTopic.StatefulShardGroups:
          case ContainerTopic.ConditionalHandoff:
+         case ContainerTopic.ApplicationMetrics:
          {
             break
          }

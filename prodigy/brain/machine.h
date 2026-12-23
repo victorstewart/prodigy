@@ -38,6 +38,37 @@ enum class MachineState : uint8_t {
   decommissioning
 };
 
+static inline const char *machineStateName(MachineState state)
+{
+  switch (state)
+  {
+    case MachineState::deploying:
+      return "deploying";
+    case MachineState::unknown:
+      return "unknown";
+    case MachineState::healthy:
+      return "healthy";
+    case MachineState::missing:
+      return "missing";
+    case MachineState::unresponsive:
+      return "unresponsive";
+    case MachineState::neuronRebooting:
+      return "neuronRebooting";
+    case MachineState::hardRebooting:
+      return "hardRebooting";
+    case MachineState::updatingOS:
+      return "updatingOS";
+    case MachineState::hardwareFailure:
+      return "hardwareFailure";
+    case MachineState::unreachable:
+      return "unreachable";
+    case MachineState::decommissioning:
+      return "decommissioning";
+  }
+
+  return "unknown";
+}
+
 class NeuronView : public RingInterface, public ProdigyArtifactStream, public CoroutineStack, public Reconnector {
 public:
 
@@ -110,6 +141,9 @@ public:
   bool transportPeerProjectionCapable = false;
   bool transportCredentialLifecycleCapable = false;
   uint64_t transportPeerProjectionIOGeneration = 0;
+  // This stream's Neuron runs the Brain's own bundle, so it answers
+  // machineLoad and applicationMetrics.
+  bool answersMonitoring = false;
   uint64_t transportPeerProjectionAuthorityEpoch = 0;
   uint128_t transportPeerProjectionNonce = 0;
   uint64_t transportPeerProjectionGeneration = 0;
@@ -127,6 +161,7 @@ public:
     transportPeerProjectionCapable = false;
     transportCredentialLifecycleCapable = false;
     transportPeerProjectionIOGeneration = 0;
+    answersMonitoring = false;
     transportPeerProjectionAuthorityEpoch = 0;
     transportPeerProjectionNonce = 0;
     transportPeerProjectionGeneration = 0;

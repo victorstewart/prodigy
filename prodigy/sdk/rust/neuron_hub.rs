@@ -1451,6 +1451,9 @@ pub enum ContainerTopic
    ConditionalHandoff = 41,
    // Container -> Neuron only: a delivered credential does not work.
    CredentialFailing = 42,
+   // An application's own metrics. This SDK does not offer them yet, so the
+   // Neuron never asks; it accepts the topic and ignores the body.
+   ApplicationMetrics = 43,
 }
 
 impl ContainerTopic
@@ -1483,6 +1486,7 @@ impl ContainerTopic
          39 => Ok(Self::StatefulShardGroups),
          41 => Ok(Self::ConditionalHandoff),
          42 => Ok(Self::CredentialFailing),
+         43 => Ok(Self::ApplicationMetrics),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -2272,7 +2276,8 @@ impl<D: Dispatch> NeuronHub<D> {
          | ContainerTopic::StatefulStoreProofRecovery
          | ContainerTopic::StatefulShardGroups
          | ContainerTopic::ConditionalHandoff
-         | ContainerTopic::CredentialFailing => {}
+         | ContainerTopic::CredentialFailing
+         | ContainerTopic::ApplicationMetrics => {}
          ContainerTopic::Stop => {
             self.shutdown_requested = true;
             self.with_dispatch(|dispatch, hub| dispatch.begin_shutdown(hub));

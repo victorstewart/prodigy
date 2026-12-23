@@ -52,6 +52,13 @@ public:
 class TestNeuronHubDispatch final : public NeuronHubDispatch {
 public:
 
+  uint64_t metricsRequested = 0;
+
+  void applicationMetricsRequested(uint64_t requestID) override
+  {
+    metricsRequested = requestID;
+  }
+
   void beginShutdown(void) override
   {}
 };
@@ -459,7 +466,7 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
         hub.neuronHandler(reinterpret_cast<Message *>(pongFrame.data()));
       };
       pong(0, true);
-      pong(uint64_t(2), false);
+      pong(uint64_t(1) << 40, false);
       suite.expect(hub.reportCredentialFailing(refused, reason) && hub.neuron.wBuffer.size() == 0,
                    "neuron_hub_credential_failure_is_never_sent_to_an_older_neuron");
 
@@ -524,6 +531,36 @@ static void testNeuronHubAcceptedReconnectReplaysLatchedReadiness(TestSuite& sui
         accepted = hub.reportCredentialFailing(ProdigyCredentialKind::api, name, 1, ""_ctv);
       }
       suite.expect(accepted == false, "neuron_hub_credential_failure_refuses_when_full");
+
+      // Metrics are offered once, only to a Neuron that names them, and
+      // answered with the request's own ID.
+      const auto packed = [](ContainerTopic topic, const String& payload) {
+        String frame = {};
+        ProdigyWire::constructPackedFrame(frame, topic, payload);
+        return frame;
+      };
+      hub.neuron.wBuffer.clear();
+      hub.offerApplicationMetrics();
+      const bool quiet = hub.neuron.wBuffer.size() == 0;
+      pong(ProdigyNeuronCapabilityApplicationMetrics, false);
+      suite.expect(quiet && sent(packed(ContainerTopic::applicationMetrics, String {})), "neuron_hub_offers_metrics_after_the_capability");
+      pong(ProdigyNeuronCapabilityApplicationMetrics, false);
+      hub.offerApplicationMetrics();
+      suite.expect(hub.neuron.wBuffer.size() == 0, "neuron_hub_offers_metrics_once");
+      String request = {}, answer = {}, metricsPayload = {};
+      ProdigyWire::Writer(request).u64(77);
+      String requestFrame = packed(ContainerTopic::applicationMetrics, request);
+      hub.neuronHandler(reinterpret_cast<Message *>(requestFrame.data()));
+      Vector<ProdigyApplicationMetric> metrics;
+      metrics.emplace_back().name.assign("Users"_ctv);
+      metrics.back().value = 12;
+      ProdigyWire::serializeApplicationMetrics(metricsPayload, metrics);
+      answer.append(request);
+      answer.append(metricsPayload);
+      suite.expect(dispatch.metricsRequested == 77 && hub.answerApplicationMetrics(77, metrics) &&
+                       sent(packed(ContainerTopic::applicationMetrics, answer)), "neuron_hub_answers_a_metrics_request");
+      metrics[0].name.clear();
+      suite.expect(!hub.answerApplicationMetrics(77, metrics) && hub.neuron.wBuffer.size() == 0, "neuron_hub_refuses_malformed_metrics");
       hub.neuron.wBuffer.clear();
       ::close(client);
     }

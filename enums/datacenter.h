@@ -170,7 +170,11 @@ enum class MothershipTopic : uint16_t {
   // Operator device enrollment, listing and revocation, and the first frame
   // that confines a device's stream to its role. One shared payload for
   // request and reply. Appended so an older Brain rejects the request.
-  deviceAccess
+  deviceAccess,
+  // Open issues, live load and application metrics for operator devices. One
+  // shared payload for request and reply. Appended so an older Brain rejects
+  // the request.
+  monitorCluster
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -269,6 +273,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "transferPublicTlsCertificates";
     case MothershipTopic::deviceAccess:
       return "deviceAccess";
+    case MothershipTopic::monitorCluster:
+      return "monitorCluster";
     case MothershipTopic::commitDeploymentPlacementPolicy:
       return "commitDeploymentPlacementPolicy";
     case MothershipTopic::updateProdigyAdmitted:
@@ -554,7 +560,15 @@ enum class NeuronTopic : uint16_t {
   // Neuron running the Brain's own bundle. Neuron -> Brain, only once asked on
   // this connection: containerUUID(16) and the container's
   // ProdigyCredentialFailure, sent again to every master.
-  containerCredentialFailing = 93
+  containerCredentialFailing = 93,
+  // Brain -> Neuron, empty: answer with this machine's load now; sent only to
+  // a Neuron running the Brain's own bundle, and only while an operator
+  // device keeps asking. Neuron -> Brain: one MachineLoadSample.
+  machineLoad = 94,
+  // Brain -> Neuron: containerUUID(16) requestID(8), under the same rule.
+  // Neuron -> Brain: containerUUID(16) requestID(8) then the container's
+  // metrics unchanged, or nothing if it offers none.
+  applicationMetrics = 95
 };
 
 enum class ContainerTopic : uint16_t {
@@ -633,7 +647,13 @@ enum class ContainerTopic : uint16_t {
   // An older Neuron closes the stream on it, so a container sends it only
   // after this connection's Neuron answered a ping with a pong naming
   // ProdigyNeuronCapabilityCredentialFailing. No reply.
-  credentialFailing = 42
+  credentialFailing = 42,
+  // Container -> Neuron, empty: this container answers metric requests. Like
+  // credentialFailing it is sent only after a pong naming
+  // ProdigyNeuronCapabilityApplicationMetrics. Neuron -> Container:
+  // requestID(8). Container -> Neuron: requestID(8) then its metrics
+  // (ProdigyWire::serializeApplicationMetrics).
+  applicationMetrics = 43
 };
 
 enum class PulseTopic : uint16_t {

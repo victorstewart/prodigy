@@ -719,6 +719,80 @@ static void testCredentialFailing(TestSuite& suite)
   suite.expect(kept == Result::argument, "credential failing refuses when full");
 }
 
+static void testApplicationMetrics(TestSuite& suite)
+{
+  using namespace ProdigySDK;
+  struct Companion : Dispatch {
+    std::uint64_t asked = 0;
+    void applicationMetricsRequested(NeuronHub& hub, std::uint64_t requestID) override
+    {
+      asked = requestID;
+      ApplicationMetric users;
+      users.group = "Users";
+      users.name = "New today";
+      users.value = 42;
+      users.stepSeconds = 86400;
+      users.history = {30, 35.5};
+      (void)hub.queueApplicationMetrics(requestID, {users});
+    }
+  } companion;
+  NeuronHub hub(&companion, ContainerParameters {});
+  std::vector<MessageFrame> automatic;
+  auto drained = [&] {
+    std::vector<Bytes> frames;
+    (void)hub.drainQueuedResponseBytes(frames);
+    return frames;
+  };
+  auto frameOf = [](ContainerTopic topic, const Bytes& payload) {
+    Bytes frame;
+    (void)buildMessageFrame(frame, topic, payload);
+    return frame;
+  };
+  const Bytes ping = frameOf(ContainerTopic::ping, {}), offer = frameOf(ContainerTopic::applicationMetrics, {});
+  auto pong = [&](std::uint8_t capabilities) {
+    (void)hub.handleFrame(MessageFrame {ContainerTopic::pong, {capabilities, 0, 0, 0, 0, 0, 0, 0}}, automatic);
+  };
+  hub.offerApplicationMetrics();
+  hub.offerApplicationMetrics();
+  std::vector<Bytes> frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], ping), "application metrics ask the neuron first");
+  pong(1);
+  suite.expect(drained().empty(), "application metrics are never offered to an older neuron");
+  pong(3);
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], offer), "application metrics offer follows the capability");
+  pong(3);
+  suite.expect(drained().empty(), "application metrics are offered once");
+
+  suite.expect(hub.handleFrame(MessageFrame {ContainerTopic::applicationMetrics, {7, 0, 0, 0, 0, 0, 0, 0}}, automatic) == Result::ok && companion.asked == 7,
+               "application metrics request reaches the application");
+  const Bytes expected = {7, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 5, 'U', 's', 'e', 'r', 's', 9, 'N', 'e', 'w', ' ', 't', 'o', 'd', 'a', 'y', 0,
+                          0, 0, 0, 0, 0, 0, 0x45, 0x40, 0x80, 0x51, 1, 0, 2, 0,
+                          0, 0, 0, 0, 0, 0, 0x3e, 0x40, 0, 0, 0, 0, 0, 0xc0, 0x41, 0x40};
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], frameOf(ContainerTopic::applicationMetrics, expected)), "application metrics answer has the specified bytes");
+  suite.expect(hub.handleFrame(MessageFrame {ContainerTopic::applicationMetrics, {7}}, automatic) == Result::protocol, "application metrics request is exact");
+
+  ApplicationMetric bad;
+  Bytes payload;
+  bool refused = buildApplicationMetricsPayload(payload, 1, {bad}) == Result::argument;
+  bad.name = "a";
+  refused &= buildApplicationMetricsPayload(payload, 0, {bad}) == Result::argument;
+  bad.value = std::numeric_limits<double>::quiet_NaN();
+  refused &= buildApplicationMetricsPayload(payload, 1, {bad}) == Result::argument;
+  bad.value = 0;
+  bad.stepSeconds = 60;
+  refused &= buildApplicationMetricsPayload(payload, 1, {bad}) == Result::argument;
+  bad.history.assign(366, 1);
+  refused &= buildApplicationMetricsPayload(payload, 1, std::vector<ApplicationMetric>(128, bad)) == Result::argument;
+  suite.expect(refused && buildApplicationMetricsPayload(payload, 1, {bad}) == Result::ok, "application metrics are bounded");
+
+  hub.queueReplayForNewConnection();
+  frames = drained();
+  pong(3);
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], ping) && drained().size() == 1, "application metrics are offered to a new neuron again");
+}
+
 // The canonical fixture pairing: activate, role clients, serviceShardGroup 2,
 // port 3210, secret starting at 0x00 and address starting at 0x20.
 static bool expectCanonicalPairing(const ProdigySDK::Pairing& pairing, std::uint32_t peerShardGroup, const char *peerName)
@@ -869,6 +943,7 @@ int main(void)
   testStartupVersions(suite);
   testStatefulMemberRetired(suite);
   testCredentialFailing(suite);
+  testApplicationMetrics(suite);
   testCollectionLimits(suite);
   testFrameSizeLimit(suite);
 

@@ -320,6 +320,8 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, PublicTlsCertificateTransfer::maximumBytes) && cursor == terminal;
     case MothershipTopic::deviceAccess:
       return consumeVariableBounded(cursor, terminal, OperatorDeviceAccess::maximumRequestBytes) && cursor == terminal;
+    case MothershipTopic::monitorCluster:
+      return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
     case MothershipTopic::statefulStoreSeedPairingPreflight:
@@ -1101,6 +1103,16 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return ProdigyWire::deserializeRecoveryProgressRelayPayload(args, uint64_t(terminal - args), containerUUID,
                                                                    progress, lastAdvanceMs);
       }
+    case NeuronTopic::machineLoad:
+      return consumeVariable(cursor, terminal) && cursor == terminal;
+    case NeuronTopic::applicationMetrics:
+      {
+        // containerUUID(16) requestID(8) metrics{4}
+        uint128_t containerUUID = 0;
+        uint64_t requestID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
+            consumeVariableBounded(cursor, terminal, ProdigyApplicationMetric::maximumBytes) && cursor == terminal;
+      }
     case NeuronTopic::containerCredentialFailing:
       {
         uint128_t containerUUID = 0;
@@ -1746,8 +1758,16 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::machineHardwareInventoryFailure:
     case NeuronTopic::containerCredentialFailing:
+    case NeuronTopic::machineLoad:
       {
         return (cursor == terminal);
+      }
+    case NeuronTopic::applicationMetrics:
+      {
+        uint128_t containerUUID = 0;
+        uint64_t requestID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, requestID) &&
+            requestID != 0 && cursor == terminal;
       }
     default:
       {
@@ -1778,6 +1798,13 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
       {
         ProdigyCredentialFailure failure = {};
         return ProdigyWire::deserializeCredentialFailurePayload(args, uint64_t(terminal - args), failure);
+      }
+    case ContainerTopic::applicationMetrics:
+      {
+        // Empty: an offer. Otherwise requestID(8) and the metrics.
+        Vector<ProdigyApplicationMetric> metrics;
+        return args == terminal || (terminal - args > 8 &&
+            ProdigyWire::deserializeApplicationMetrics(args + 8, uint64_t(terminal - args) - 8, metrics));
       }
     case ContainerTopic::statefulMemberRetired:
       {
@@ -1936,6 +1963,8 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
         ProdigySingleHolderNotice notice = {};
         return prodigyDecodeSingleHolderNotice(args, uint64_t(terminal - args), notice);
       }
+    case ContainerTopic::applicationMetrics:
+      return terminal - args == 8;
     case ContainerTopic::resourceDelta:
       {
         ProdigyWire::ResourceDelta request = {};

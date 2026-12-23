@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cctype>
 #include <cstring>
 #include <memory>
@@ -18,6 +19,7 @@
 #include <prodigy/container.contract.h>
 #include <prodigy/persistent.codec.h>
 #include <prodigy/operator.devices.h>
+#include <prodigy/operator.issues.h>
 #include <prodigy/transport.credentials.h>
 #include <prodigy/biphasal.key.h>
 #include <prodigy/server.state.h>
@@ -9589,6 +9591,45 @@ enum class ProdigyCredentialKind : uint8_t {
 // Capabilities a Neuron names in the 8-byte payload of its pong. Containers
 // that predate them ignore a pong's payload.
 constexpr static uint64_t ProdigyNeuronCapabilityCredentialFailing = uint64_t(1) << 0;
+constexpr static uint64_t ProdigyNeuronCapabilityApplicationMetrics = uint64_t(1) << 1;
+
+// One number an application reports about itself, such as today's new users
+// (ContainerTopic::applicationMetrics). Prodigy passes it on without reading
+// a meaning into it and never stores it.
+class ProdigyApplicationMetric {
+public:
+  enum class Unit : uint8_t { count = 0, percent, bytes, milliseconds, perSecond, dollars };
+  constexpr static uint8_t currentVersion = 1;
+  constexpr static uint32_t maximumMetrics = 128;
+  constexpr static uint32_t maximumHistory = 366;
+  constexpr static uint32_t maximumBytes = 64 * 1024;
+  constexpr static uint32_t textLimit = 64;
+
+  String group; // metrics of one group are shown together
+  String name;
+  Unit unit = Unit::count;
+  double value = 0;
+  // Earlier values, oldest first, one every stepSeconds and ending before
+  // value. Empty if the application keeps none.
+  uint32_t stepSeconds = 0;
+  Vector<double> history;
+
+  bool valid(void) const
+  {
+    const auto printable = [](const String& text) {
+      return std::all_of(text.data(), text.data() + text.size(), [](uint8_t byte) { return byte >= 0x20 && byte != 0x7f; });
+    };
+    return group.size() <= textLimit && name.size() > 0 && name.size() <= textLimit && printable(group) && printable(name) &&
+           unit <= Unit::dollars && std::isfinite(value) && history.size() <= maximumHistory && (stepSeconds > 0) == !history.empty() &&
+           std::all_of(history.begin(), history.end(), [](double point) { return std::isfinite(point); });
+  }
+};
+
+static inline const char *prodigyApplicationMetricUnitName(ProdigyApplicationMetric::Unit unit)
+{
+  constexpr static const char *names[] = {"count", "percent", "bytes", "milliseconds", "perSecond", "dollars"};
+  return uint8_t(unit) < 6 ? names[uint8_t(unit)] : "unknown";
+}
 
 class ProdigyCredentialFailure {
 public:
@@ -12662,6 +12703,8 @@ public:
   ProdigyProvisioningFreeze provisioningFreeze;
   // Version-49 tail: enrolled operator devices, canonical by device ID.
   Vector<OperatorDevice> operatorDevices;
+  // Also v49: issues shown to those devices, kept only while any is enrolled.
+  Vector<OperatorIssue> operatorIssues;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -12680,6 +12723,7 @@ public:
         machineBudgetReceipts != other.machineBudgetReceipts ||
         provisioningFreeze != other.provisioningFreeze ||
         operatorDevices != other.operatorDevices ||
+        operatorIssues != other.operatorIssues ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
@@ -14258,7 +14302,8 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     const bool conditionalGenesis = prodigyHasConditionalGenesisReservations(state.deploymentVersionReservations);
     if (!prodigyDeploymentVersionReservationsValid(state.deploymentVersionReservations)) return;
     const bool frozen = state.provisioningFreeze.active();
-    if (!operatorDevicesValid(state.operatorDevices)) return;
+    if (!operatorDevicesValid(state.operatorDevices) || !operatorIssuesValid(state.operatorIssues) ||
+        (state.operatorDevices.empty() && !state.operatorIssues.empty())) return;
     const bool hasDevices = !state.operatorDevices.empty();
     if (hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
     {
@@ -14961,15 +15006,20 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   if (version >= operatorDevicesVersion)
   {
     serializer.container(state.operatorDevices, OperatorDevice::maximumDevices, [](auto& nested, OperatorDevice& device) { nested.object(device); });
+    serializer.container(state.operatorIssues, OperatorIssue::maximumIssues, [](auto& nested, OperatorIssue& issue) { nested.object(issue); });
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if ((version == operatorDevicesVersion && state.operatorDevices.empty()) || !operatorDevicesValid(state.operatorDevices))
+      if ((version == operatorDevicesVersion && state.operatorDevices.empty()) || !operatorDevicesValid(state.operatorDevices) ||
+          !operatorIssuesValid(state.operatorIssues) || (state.operatorDevices.empty() && !state.operatorIssues.empty()))
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
       }
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
     state.operatorDevices.clear();
+    state.operatorIssues.clear();
+  }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.

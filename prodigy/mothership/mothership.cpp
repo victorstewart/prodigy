@@ -41,6 +41,7 @@
 #include <prodigy/bundle.upgrade.h>
 #include <prodigy/mothership.management.io.h>
 #include <prodigy/mothership/mothership.operator.devices.h>
+#include <prodigy/operator.monitoring.h>
 #include <prodigy/mothership/mothership.secret.store.h>
 #include <prodigy/mothership/mothership.qr.h>
 #include <prodigy/mothership/mothership.upgrade.workload.h>
@@ -12256,7 +12257,8 @@ private:
     }
 
     Message *responseMessage = nullptr;
-    if constexpr (std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning>)
+    if constexpr (std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning> ||
+                  std::is_same_v<Response, OperatorMonitoring>)
       // As with clusterReport, a valid large report can exceed the default
       // number of receive calls. The payload bound is checked separately.
       responseMessage = socket.recvExpectedTopic(topic, 1024);
@@ -30184,6 +30186,109 @@ LOCAL_RUNTIME
     removeDevice("revokeDevice", OperatorDeviceAccess::Action::revoke, argc, argv);
   }
 
+  // One monitorCluster round trip, repeated while the cluster is still
+  // gathering the newest sample. Exits with the reason on failure.
+  OperatorMonitoring requestMonitoring(const char *operation, const char *identity, OperatorMonitoring request, const char *application = nullptr)
+  {
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    OperatorMonitoring response = {};
+    bool ok = loadDeviceCluster(identity, cluster, failure) && socket.configureCluster(cluster, &failure);
+    if (ok && application != nullptr)
+    {
+      uint64_t number = 0;
+      const char *end = application + std::strlen(application);
+      const auto parsed = std::from_chars(application, end, number);
+      if (parsed.ec == std::errc() && parsed.ptr == end && number > 0 && number <= UINT16_MAX) request.applicationID = uint16_t(number);
+      else
+      {
+        ApplicationIDReserveRequest lookup = {};
+        ApplicationIDReserveResponse found = {};
+        lookup.applicationName.assign(application);
+        lookup.createIfMissing = false;
+        ok = requestTopicRoundTrip(MothershipTopic::reserveApplicationID, lookup, found, failure) && found.applicationID != 0;
+        request.applicationID = found.applicationID;
+        if (!ok && failure.size() == 0) failure.assign("no such application"_ctv);
+      }
+    }
+    // Load needs two samples two seconds apart; a companion has ten seconds.
+    for (int attempt = 0; ok && attempt < 12; ++attempt)
+    {
+      if (attempt > 0) ::usleep(1000 * 1000);
+      ok = requestTopicRoundTrip(MothershipTopic::monitorCluster, request, response, failure);
+      if (!ok || !response.pending) break;
+    }
+    if (ok && (response.version != request.version || response.action != request.action)) failure.assign("invalid monitorCluster response"_ctv);
+    if (!ok || failure.size() > 0)
+    {
+      basics_log("%s success=0 failure=%s\n", operation, failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    return response;
+  }
+
+  void runListIssues(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("ex: listIssues [name|clusterUUID]\n");
+      exit(EXIT_FAILURE);
+    }
+    OperatorMonitoring request = {};
+    OperatorMonitoring response = requestMonitoring("listIssues", argv[0], request);
+    const auto open = std::count_if(response.issues.begin(), response.issues.end(), [](const OperatorIssue& issue) { return issue.resolvedAtMs == 0; });
+    basics_log("listIssues success=1 open=%lld resolved=%lld\n", (long long)open, (long long)(response.issues.size() - open));
+    for (OperatorIssue& issue : response.issues)
+      basics_log("  issue=%llu kind=%s state=%s openedAtMs=%lld resolvedAtMs=%lld subject=%s detail=%s\n", (unsigned long long)issue.id,
+                 operatorIssueKindName(issue.kind), issue.resolvedAtMs ? "resolved" : "open", (long long)issue.openedAtMs,
+                 (long long)issue.resolvedAtMs, issue.subject.c_str(), issue.detail.c_str());
+  }
+
+  void runClusterLoad(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("ex: clusterLoad [name|clusterUUID]\n");
+      exit(EXIT_FAILURE);
+    }
+    OperatorMonitoring request = {};
+    request.action = OperatorMonitoring::Action::load;
+    OperatorMonitoring response = requestMonitoring("clusterLoad", argv[0], request);
+    basics_log("clusterLoad success=1 machines=%u complete=%u\n", unsigned(response.machines.size()), unsigned(!response.pending));
+    const auto mb = [](uint64_t bytes) { return (unsigned long long)(bytes / (1024 * 1024)); };
+    for (MachineLoad& load : response.machines)
+    {
+      basics_log("  machine=%s cpu=%u.%u%% memoryMB=%llu/%llu storageMB=%llu/%llu receivedBytesPerSecond=%llu sentBytesPerSecond=%llu ageMs=%lld\n",
+                 deviceIDText(load.machineUUID).c_str(), load.cpuPermille / 10, load.cpuPermille % 10, mb(load.memoryUsedBytes),
+                 mb(load.memoryTotalBytes), mb(load.storageUsedBytes), mb(load.storageTotalBytes), (unsigned long long)load.receivedBytesPerSecond,
+                 (unsigned long long)load.sentBytesPerSecond, (long long)load.ageMs);
+      for (const MachineLoad::Container& row : load.containers)
+        basics_log("    container=%s deploymentID=%llu cpuMillis=%u memoryMB=%llu offersMetrics=%u\n", deviceIDText(row.uuid).c_str(),
+                   (unsigned long long)row.deploymentID, row.cpuMillis, mb(row.memoryBytes), unsigned(row.offersMetrics));
+    }
+  }
+
+  void runApplicationMetrics(int argc, char *argv[])
+  {
+    if (argc != 2)
+    {
+      basics_log("ex: applicationMetrics [name|clusterUUID] [application name or ID]\n");
+      exit(EXIT_FAILURE);
+    }
+    OperatorMonitoring request = {};
+    request.action = OperatorMonitoring::Action::applicationMetrics;
+    OperatorMonitoring response = requestMonitoring("applicationMetrics", argv[0], request, argv[1]);
+    if (response.pending)
+    {
+      basics_log("applicationMetrics success=0 failure=the application did not answer in time\n");
+      exit(EXIT_FAILURE);
+    }
+    basics_log("applicationMetrics success=1 metrics=%u ageMs=%lld\n", unsigned(response.metrics.size()), (long long)response.metricsAgeMs);
+    for (ProdigyApplicationMetric& metric : response.metrics)
+      basics_log("  group=%s name=%s value=%.15g unit=%s history=%u stepSeconds=%u\n", metric.group.c_str(), metric.name.c_str(), metric.value,
+                 prodigyApplicationMetricUnitName(metric.unit), unsigned(metric.history.size()), metric.stepSeconds);
+  }
+
   void runResumeClusterCreation(int argc, char *argv[])
   {
     if ((argc != 1 && argc != 2) || std::strlen(argv[0]) != 34 || std::strncmp(argv[0], "0x", 2) != 0)
@@ -33878,6 +33983,7 @@ public:
         {"addDevice",                       &Mothership::runAddDevice                      },
         {"addManagementEndpoint",           &Mothership::runAddManagementEndpoint          },
         {"adoptTestClusterSpare",            &Mothership::runAdoptTestClusterSpare           },
+        {"applicationMetrics",              &Mothership::runApplicationMetrics             },
         {"applicationReport",               &Mothership::runApplicationReport              },
         {"approveDevice",                   &Mothership::runApproveDevice                  },
         {"armTestWorkerExecFault",          &Mothership::runArmTestWorkerExecFault         },
@@ -33887,6 +33993,7 @@ public:
         {"captureBrainState",               &Mothership::runCaptureBrainState              },
         {"captureBrainStateLocal",          &Mothership::runCaptureBrainStateLocal         },
         {"checkClusterProviderPlan",        &Mothership::runCheckClusterProviderPlan       },
+        {"clusterLoad",                     &Mothership::runClusterLoad                    },
         {"clusterReport",                   &Mothership::runClusterReport                  },
         {"compareDeploymentPlan",           &Mothership::runCompareDeploymentPlan          },
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },
@@ -33915,6 +34022,7 @@ public:
         {"launchLocalVM",                   &Mothership::runLaunchLocalVM                  },
         {"listBGPOriginPrefixes",           &Mothership::runListBGPOriginPrefixes          },
         {"listDevices",                     &Mothership::runListDevices                    },
+        {"listIssues",                      &Mothership::runListIssues                     },
         {"listMachinePurchases",            &Mothership::runListMachinePurchases           },
         {"migrateTidesDB9To10",             &Mothership::runMigrateTidesDB9To10             },
         {"mintClientTlsIdentity",           &Mothership::runMintClientTlsIdentity          },
@@ -34056,7 +34164,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -34205,6 +34313,12 @@ int main(int argc, char *argv[])
     message.append("rejectDevice [name|clusterUUID] [device]\n");
     message.append("revokeDevice [name|clusterUUID] [device]\n");
     message.append("\tremoves an enrolled device and closes its connections\n");
+    message.append("listIssues [name|clusterUUID]\n");
+    message.append("\topen problems, and those resolved in the last week: machine budgets, machines, deployments, applications, credentials\n");
+    message.append("clusterLoad [name|clusterUUID]\n");
+    message.append("\tsamples every machine and container now; nothing is sampled or stored between requests\n");
+    message.append("applicationMetrics [name|clusterUUID] [application name or ID]\n");
+    message.append("\tasks an application for the numbers it reports about itself\n");
     message.append("deltaMachineBudget [name|clusterUUID] [json]\n");
     message.append("\tremote clusters only. Supply schema and signed delta to update an existing budget and reconcile. Reductions below zero are rejected.\n");
     message.append("\tOn enabled clusters, add operationID (canonical lowercase UUID) to identify one change. Omit it for legacy behavior.\n");

@@ -64,8 +64,10 @@ static constexpr OperatorRole operatorRoleForTopic(MothershipTopic topic)
     case MothershipTopic::pullRoutableResourceLeases:
     case MothershipTopic::pullDNSBindings:
     case MothershipTopic::listMachinePurchases:
-    // Every action inside deviceAccess checks its own role.
+    // Every action inside deviceAccess checks its own role, and
+    // monitorCluster leaves out the issues a role may not see.
     case MothershipTopic::deviceAccess:
+    case MothershipTopic::monitorCluster:
       return OperatorRole::viewer;
     // Logs and task results are application data.
     case MothershipTopic::pullContainerLogs:

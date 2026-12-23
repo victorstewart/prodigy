@@ -1,6 +1,7 @@
 #pragma once
 
 #include <limits.h>
+#include <bit>
 #include <cstring>
 #include <limits>
 
@@ -1778,6 +1779,70 @@ static bool deserializeCredentialFailurePayload(const uint8_t *input, uint64_t i
   if (nameBytes) failure.name.assign(const_cast<uint8_t *>(name), nameBytes);
   if (reasonBytes) failure.reason.assign(const_cast<uint8_t *>(reason), reasonBytes);
   return failure.valid();
+}
+
+// version(1) count(2), then per metric: groupLength(1) group nameLength(1)
+// name unit(1) value(f64) stepSeconds(4) historyCount(2) history(f64 each).
+static bool serializeApplicationMetrics(String& output, const Vector<ProdigyApplicationMetric>& metrics)
+{
+  output.clear();
+  if (metrics.size() > ProdigyApplicationMetric::maximumMetrics) return false;
+  Writer writer(output);
+  writer.u8(ProdigyApplicationMetric::currentVersion);
+  writer.u16(uint16_t(metrics.size()));
+  for (const ProdigyApplicationMetric& metric : metrics)
+  {
+    if (!metric.valid()) { output.clear(); return false; }
+    writer.u8(uint8_t(metric.group.size()));
+    writer.raw(metric.group.data(), metric.group.size());
+    writer.u8(uint8_t(metric.name.size()));
+    writer.raw(metric.name.data(), metric.name.size());
+    writer.u8(uint8_t(metric.unit));
+    writer.u64(std::bit_cast<uint64_t>(metric.value));
+    writer.u32(metric.stepSeconds);
+    writer.u16(uint16_t(metric.history.size()));
+    for (double point : metric.history) writer.u64(std::bit_cast<uint64_t>(point));
+  }
+  if (output.size() <= ProdigyApplicationMetric::maximumBytes) return true;
+  output.clear();
+  return false;
+}
+
+static bool deserializeApplicationMetrics(const uint8_t *input, uint64_t inputSize, Vector<ProdigyApplicationMetric>& metrics)
+{
+  metrics.clear();
+  if (inputSize > ProdigyApplicationMetric::maximumBytes) return false;
+  Reader reader(input, inputSize);
+  uint8_t version = 0;
+  uint16_t count = 0;
+  if (!reader.u8(version) || version != ProdigyApplicationMetric::currentVersion || !reader.u16(count) ||
+      count > ProdigyApplicationMetric::maximumMetrics) return false;
+  const auto text = [&](String& target) {
+    uint8_t length = 0;
+    const uint8_t *bytes = nullptr;
+    if (!reader.u8(length) || !reader.raw(bytes, length)) return false;
+    if (length > 0) target = String(const_cast<uint8_t *>(bytes), length, Copy::yes);
+    return true;
+  };
+  for (uint16_t index = 0; index < count; ++index)
+  {
+    ProdigyApplicationMetric metric = {};
+    uint8_t unit = 0;
+    uint64_t value = 0;
+    uint16_t points = 0;
+    if (!text(metric.group) || !text(metric.name) || !reader.u8(unit) || !reader.u64(value) || !reader.u32(metric.stepSeconds) ||
+        !reader.u16(points) || points > ProdigyApplicationMetric::maximumHistory) return false;
+    metric.unit = ProdigyApplicationMetric::Unit(unit);
+    metric.value = std::bit_cast<double>(value);
+    for (uint16_t point = 0; point < points; ++point)
+    {
+      if (!reader.u64(value)) return false;
+      metric.history.push_back(std::bit_cast<double>(value));
+    }
+    if (!metric.valid()) return false;
+    metrics.push_back(std::move(metric));
+  }
+  return reader.done();
 }
 
 // Neuron -> Brain: containerUUID(16) <the container's payload>

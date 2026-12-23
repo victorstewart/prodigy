@@ -2,8 +2,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -425,6 +428,27 @@ enum class ContainerTopic : std::uint16_t {
   conditionalHandoff = 41,
   // Container -> Neuron only: a delivered credential does not work.
   credentialFailing = 42,
+  // Container -> Neuron: an empty offer, or requestID and the application's
+  // metrics. Neuron -> container: requestID, only after an offer.
+  applicationMetrics = 43,
+};
+
+// One number the application reports about itself, such as today's new users.
+struct ApplicationMetric {
+  enum class Unit : std::uint8_t { count = 0, percent, bytes, milliseconds, perSecond, dollars };
+  static constexpr std::size_t maximumMetrics = 128;
+  static constexpr std::size_t maximumHistory = 366;
+  static constexpr std::size_t maximumBytes = 64u * 1024u;
+  static constexpr std::size_t maximumTextBytes = 64;
+
+  std::string group; // metrics of one group are shown together
+  std::string name;
+  Unit unit = Unit::count;
+  double value = 0;
+  // Earlier values, oldest first, one every stepSeconds and ending before
+  // value. Leave both empty if there are none.
+  std::uint32_t stepSeconds = 0;
+  std::vector<double> history;
 };
 
 // Which delivered credential a failure report names. The name is, in order:
@@ -439,6 +463,7 @@ enum class CredentialKind : std::uint8_t {
 // A bit of the 8 little-endian bytes in the Neuron's pong, which name what it
 // accepts. An older Neuron's pong is empty.
 constexpr inline std::uint64_t NeuronCapabilityCredentialFailing = std::uint64_t(1) << 0;
+constexpr inline std::uint64_t NeuronCapabilityApplicationMetrics = std::uint64_t(1) << 1;
 constexpr inline std::size_t CredentialFailureMaxNameBytes = 256;
 constexpr inline std::size_t CredentialFailureMaxReasonBytes = 128;
 // Reports a hub keeps of one credential, whose oldest makes room, and in all.
@@ -598,6 +623,15 @@ public:
     (void)hub;
     (void)retirement;
     return false;
+  }
+
+  // Sent only after offerApplicationMetrics(), while someone is looking.
+  // Gather the numbers and pass them to queueApplicationMetrics() with this
+  // requestID, now or within about ten seconds.
+  virtual void applicationMetricsRequested(NeuronHub& hub, std::uint64_t requestID)
+  {
+    (void)hub;
+    (void)requestID;
   }
 
   // This member's status for its single-holder service (role, shardGroup).
@@ -1491,7 +1525,8 @@ static inline bool validTopic(std::uint16_t rawTopic)
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::singleHolder) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::statefulShardGroups) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::conditionalHandoff) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::credentialFailing);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::credentialFailing) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::applicationMetrics);
 }
 } // namespace Detail
 
@@ -1923,6 +1958,57 @@ inline Result buildCredentialFailingPayload(
   return Result::ok;
 }
 
+// version(1) count(2), then per metric: groupLength(1) group nameLength(1)
+// name unit(1) value(f64) stepSeconds(4) historyCount(2) history(f64 each).
+inline Result buildApplicationMetricsPayload(Bytes& output, std::uint64_t requestID, const std::vector<ApplicationMetric>& metrics)
+{
+  auto text = [](const std::string& value) {
+    return value.size() <= ApplicationMetric::maximumTextBytes && std::all_of(value.begin(), value.end(), [](char byte) {
+             return static_cast<unsigned char>(byte) >= 0x20 && byte != 0x7f;
+           });
+  };
+  output.clear();
+  if (requestID == 0 || metrics.size() > ApplicationMetric::maximumMetrics)
+  {
+    return Result::argument;
+  }
+
+  Detail::appendU64LE(output, requestID);
+  Detail::appendU8(output, 1);
+  Detail::appendU16LE(output, static_cast<std::uint16_t>(metrics.size()));
+  for (const ApplicationMetric& metric : metrics)
+  {
+    if (text(metric.group) == false || text(metric.name) == false || metric.name.empty() || metric.unit > ApplicationMetric::Unit::dollars ||
+        std::isfinite(metric.value) == false || metric.history.size() > ApplicationMetric::maximumHistory ||
+        (metric.stepSeconds > 0) != (metric.history.empty() == false) ||
+        std::all_of(metric.history.begin(), metric.history.end(), [](double point) { return std::isfinite(point); }) == false)
+    {
+      output.clear();
+      return Result::argument;
+    }
+
+    Detail::appendU8(output, static_cast<std::uint8_t>(metric.group.size()));
+    output.insert(output.end(), metric.group.begin(), metric.group.end());
+    Detail::appendU8(output, static_cast<std::uint8_t>(metric.name.size()));
+    output.insert(output.end(), metric.name.begin(), metric.name.end());
+    Detail::appendU8(output, static_cast<std::uint8_t>(metric.unit));
+    Detail::appendU64LE(output, std::bit_cast<std::uint64_t>(metric.value));
+    Detail::appendU32LE(output, metric.stepSeconds);
+    Detail::appendU16LE(output, static_cast<std::uint16_t>(metric.history.size()));
+    for (double point : metric.history)
+    {
+      Detail::appendU64LE(output, std::bit_cast<std::uint64_t>(point));
+    }
+  }
+
+  if (output.size() > sizeof(requestID) + ApplicationMetric::maximumBytes)
+  {
+    output.clear();
+    return Result::argument;
+  }
+  return Result::ok;
+}
+
 inline Result decodeResourceDeltaPayload(const std::uint8_t *payload, std::size_t payloadSize, ResourceDelta& delta)
 {
   if (payload == nullptr && payloadSize > 0)
@@ -2347,6 +2433,28 @@ private:
   std::size_t credentialFailuresQueued = 0;
   bool neuronCapabilitiesAsked = false;
   bool neuronAcceptsCredentialFailures = false;
+  bool neuronAcceptsApplicationMetrics = false;
+  bool applicationMetricsOffered = false;
+  bool applicationMetricsOfferQueued = false;
+
+  void queueApplicationMetricsOffer(void)
+  {
+    if (applicationMetricsOffered == false || applicationMetricsOfferQueued)
+    {
+      return;
+    }
+
+    if (neuronAcceptsApplicationMetrics)
+    {
+      applicationMetricsOfferQueued = true;
+      queuedResponses.push_back(MessageFrame {ContainerTopic::applicationMetrics, {}});
+    }
+    else if (neuronCapabilitiesAsked == false)
+    {
+      neuronCapabilitiesAsked = true;
+      queuedResponses.push_back(MessageFrame {ContainerTopic::ping, {}});
+    }
+  }
 
   // An older Neuron closes the stream on an unknown topic, so the first
   // report asks with a ping; the reports follow a pong that names the
@@ -2759,7 +2867,10 @@ public:
     credentialFailuresQueued = 0;
     neuronCapabilitiesAsked = false;
     neuronAcceptsCredentialFailures = false;
+    neuronAcceptsApplicationMetrics = false;
+    applicationMetricsOfferQueued = false;
     queueCredentialFailures();
+    queueApplicationMetricsOffer();
   }
 
 private:
@@ -2830,6 +2941,30 @@ public:
     credentialFailures.push_back(std::move(failure));
     queueCredentialFailures();
     return Result::ok;
+  }
+
+  // Tell Prodigy that this container reports numbers about its application,
+  // for the operator apps. Call it once; every new Neuron connection hears it
+  // again. Usually a small companion application does this: it reads the
+  // application's databases when asked. Nothing is asked while nobody looks.
+  void offerApplicationMetrics(void)
+  {
+    applicationMetricsOffered = true;
+    queueApplicationMetricsOffer();
+  }
+
+  // Queues the answer to applicationMetricsRequested. Refuses a malformed
+  // metric, and more than 128 metrics or 64 KiB.
+  Result queueApplicationMetrics(std::uint64_t requestID, const std::vector<ApplicationMetric>& metrics)
+  {
+    Bytes payload;
+    Result result = buildApplicationMetricsPayload(payload, requestID, metrics);
+    // Lost with the connection it was asked on; the next request asks again.
+    if (result == Result::ok && neuronAcceptsApplicationMetrics)
+    {
+      queuedResponses.push_back(MessageFrame {ContainerTopic::applicationMetrics, std::move(payload)});
+    }
+    return result;
   }
 
   Result queueTaskResult(Bytes result)
@@ -2924,10 +3059,33 @@ public:
         {
           std::uint64_t capabilities = 0;
           Detail::Reader reader(frame.payload.data(), frame.payload.size());
-          if (reader.u64(capabilities) && reader.done() && (capabilities & NeuronCapabilityCredentialFailing) != 0)
+          if (reader.u64(capabilities) == false || reader.done() == false)
+          {
+            return Result::ok;
+          }
+          if ((capabilities & NeuronCapabilityCredentialFailing) != 0)
           {
             neuronAcceptsCredentialFailures = true;
             queueCredentialFailures();
+          }
+          if ((capabilities & NeuronCapabilityApplicationMetrics) != 0)
+          {
+            neuronAcceptsApplicationMetrics = true;
+            queueApplicationMetricsOffer();
+          }
+          return Result::ok;
+        }
+      case ContainerTopic::applicationMetrics:
+        {
+          std::uint64_t requestID = 0;
+          Detail::Reader reader(frame.payload.data(), frame.payload.size());
+          if (reader.u64(requestID) == false || reader.done() == false || requestID == 0)
+          {
+            return Result::protocol;
+          }
+          if (dispatch != nullptr)
+          {
+            dispatch->applicationMetricsRequested(*this, requestID);
           }
           return Result::ok;
         }

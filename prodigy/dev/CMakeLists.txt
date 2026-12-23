@@ -699,6 +699,7 @@ set_target_properties(${PRODIGY_CONTAINER_WORKLOAD_TARGETS} PROPERTIES PRODIGY_C
 add_executable(prodigy_gpu_device_mount_smoke ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_gpu_device_mount_smoke.cpp)
 add_executable(prodigy_shared_cpu_affinity_seccomp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_shared_cpu_affinity_seccomp_unit.cpp)
 add_executable(prodigy_metrics_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_metrics_unit.cpp)
+add_executable(prodigy_operator_monitoring_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_operator_monitoring_unit.cpp)
 add_executable(prodigy_wire_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_wire_unit.cpp)
 add_executable(prodigy_sdk_c_selftest ${PRODIGY_ROOT}/prodigy/sdk/c/prodigy_neuron_hub_selftest.c)
 add_executable(prodigy_sdk_cpp_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_sdk_cpp_unit.cpp)
@@ -860,6 +861,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_gpu_device_mount_smoke
    prodigy_shared_cpu_affinity_seccomp_unit
    prodigy_metrics_unit
+   prodigy_operator_monitoring_unit
    prodigy_wire_unit
    prodigy_sdk_cpp_unit
    prodigy_mesh_unit
@@ -1168,6 +1170,7 @@ target_compile_definitions(prodigy_pingpong_container_google_egress PUBLIC PRODI
 target_compile_definitions(prodigy_gpu_device_mount_smoke PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_shared_cpu_affinity_seccomp_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_metrics_unit PUBLIC PRODIGY_DEBUG=1)
+target_compile_definitions(prodigy_operator_monitoring_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_wire_unit PUBLIC PRODIGY_DEBUG=1 PRODIGY_SDK_FIXTURE_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
 target_compile_definitions(prodigy_sdk_c_selftest PUBLIC PRODIGY_SDK_FIXTURES_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
 target_compile_definitions(prodigy_sdk_cpp_unit PUBLIC PRODIGY_DEBUG=1 PRODIGY_SDK_FIXTURE_DIR="${PRODIGY_ROOT}/prodigy/sdk/fixtures")
@@ -1215,6 +1218,7 @@ target_compile_options(prodigy_public_tls_probe_container PUBLIC -O2)
 target_compile_options(prodigy_gpu_device_mount_smoke PUBLIC -O2)
 target_compile_options(prodigy_shared_cpu_affinity_seccomp_unit PUBLIC -O2)
 target_compile_options(prodigy_metrics_unit PUBLIC -O2)
+target_compile_options(prodigy_operator_monitoring_unit PUBLIC -O2)
 target_compile_options(prodigy_wire_unit PUBLIC -O2)
 target_compile_options(prodigy_sdk_c_selftest PUBLIC -O2)
 target_compile_options(prodigy_sdk_cpp_unit PUBLIC -O2)
@@ -2272,6 +2276,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(
       NAME prodigy_dev_metrics_unit
       COMMAND ${CMAKE_BINARY_DIR}/prodigy_metrics_unit
+   )
+
+   add_test(
+      NAME prodigy_operator_monitoring_unit
+      COMMAND ${CMAKE_BINARY_DIR}/prodigy_operator_monitoring_unit
    )
 
    add_test(

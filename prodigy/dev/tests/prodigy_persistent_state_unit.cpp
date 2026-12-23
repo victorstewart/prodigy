@@ -3418,6 +3418,20 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                        restored.provisioningFreeze == enrolled.provisioningFreeze,
                    "operator_devices_v49_round_trips");
       suite.expect(!decodes(withVersion(bytes, 48)), "operator_devices_require_their_version");
+      auto troubled = enrolled;
+      OperatorIssue issue = {};
+      issue.id = 5;
+      issue.applicationID = 9;
+      issue.subject.assign("web on large"_ctv);
+      issue.detail.assign("Needs 1 more"_ctv);
+      issue.openedAtMs = 1'700'000'000'000;
+      troubled.operatorIssues.push_back(issue);
+      const auto troubledBytes = encode(troubled);
+      suite.expect(decodes(troubledBytes, &troubled) && BitseryEngine::deserializeSafe(troubledBytes, restored) &&
+                       restored.operatorIssues == troubled.operatorIssues, "operator_issues_round_trip_with_devices");
+      suite.expect(BitseryEngine::deserializeSafe(before, restored) && restored.operatorIssues.empty(), "operator_issues_earlier_decode_clears_reused_list");
+      troubled.operatorIssues.push_back(issue);
+      suite.expect(!operatorIssuesValid(troubled.operatorIssues), "operator_issues_reject_duplicates");
       suite.expect(BitseryEngine::deserializeSafe(before, restored) && restored.operatorDevices.empty(),
                    "operator_devices_earlier_decode_clears_reused_list");
       enrolled.operatorDevices.clear();

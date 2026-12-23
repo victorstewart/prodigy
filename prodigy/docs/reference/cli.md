@@ -19,6 +19,12 @@ approveDevice [name|clusterUUID] [device] [code]
 listDevices [name|clusterUUID]
 rejectDevice [name|clusterUUID] [device]
 revokeDevice [name|clusterUUID] [device]
+listIssues [name|clusterUUID]
+clusterLoad [name|clusterUUID]
+applicationMetrics [name|clusterUUID] [application name or ID]
+configureSecretStore [1Password vault] [1Password account]
+syncSecretStore [--replace cluster|clusterUUID|credential/name]
+restoreSecretStore [clusterUUID|credential/name] [--replace]
 ```
 
 Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arguments accept inline content, `-` for standard input, or `@path`. Use `@file` in scripts to avoid shell quoting and preserve plan readability.
