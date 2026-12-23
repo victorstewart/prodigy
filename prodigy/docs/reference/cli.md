@@ -14,7 +14,7 @@ removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardo
 listMachinePurchases [name|clusterUUID] [--provisioning]
 unfreezeProvisioning [name|clusterUUID]
 addManagementEndpoint [name|clusterUUID] [json]
-addDevice [name|clusterUUID] viewer|operator|admin
+addDevice [name|clusterUUID] viewer|operator|admin [optional forwarders: address:port,...]
 approveDevice [name|clusterUUID] [device] [code]
 listDevices [name|clusterUUID]
 rejectDevice [name|clusterUUID] [device]

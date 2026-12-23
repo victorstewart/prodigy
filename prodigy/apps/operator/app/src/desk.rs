@@ -722,7 +722,7 @@ mod tests {
         \t--wait waits for the deployment's outcome\n\
         queryOrigin [site cluster] | revokeOrigin [site cluster]\n\
         \tone line for two\n\
-        addDevice [name|clusterUUID] viewer|operator|admin\n\
+        addDevice [name|clusterUUID] viewer|operator|admin [optional forwarders: address:port,...]\n\
         syncSecretStore [optional --replace cluster|clusterUUID|credential/name]\n\
         faultMachine [machineUUID] hard-reboot\n\
         removeCluster [name|clusterUUID] [--resume|--offline]\n\
@@ -746,7 +746,8 @@ mod tests {
     #[test]
     fn asks_for_what_an_operation_takes() {
         let form = form(&named("addDevice"), "Add", "prod", "");
-        assert_eq!((form.fields.len(), form.fields[0].value.as_str()), (3, "prod"));
+        assert_eq!((form.fields.len(), form.fields[0].value.as_str()), (4, "prod"));
+        assert!(form.fields[2].optional);
         assert_eq!(form.fields[1].kind, FieldKind::Choice(answers(&["viewer", "operator", "admin"])));
         let (words, _) = arguments(&named("faultMachine"), &answers(&["7", ""])).unwrap_or_default();
         assert_eq!(words, ["faultMachine", "7", "hard-reboot"]);

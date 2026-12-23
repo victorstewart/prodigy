@@ -8,7 +8,7 @@ use oxide_platform_api::{
 use oxide_renderer_api::{Damage, FrameTarget, ImageHandle, Insets, RectF, Renderer, RuntimeImageUploader};
 use oxide_renderer_metal::{MetalRenderer, MetalRendererConfig};
 use prodigy_operator_app::OperatorApp;
-use prodigy_operator_app::apple::AppleHost;
+use prodigy_operator_app::apple::{AppleHost, setting};
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::PathBuf;
@@ -68,10 +68,13 @@ fn send(event: AppEvent) {
     with(|window| window.app.event(event, &mut window.update));
 }
 
-/// The bundled program, or another one named for development.
+/// The bundled program, or another one: `PRODIGY_MOTHERSHIP` names it for one
+/// run, and `defaults write io.prodigy.operator mothership PATH` for good. A
+/// script there can run the Mothership of a computer that owns other clusters.
 fn mothership() -> Option<PathBuf> {
     let beside = || Some(std::env::current_exe().ok()?.parent()?.join("mothership"));
-    std::env::var_os("PRODIGY_MOTHERSHIP").map(PathBuf::from).or_else(beside).filter(|program| program.is_file())
+    let named = std::env::var_os("PRODIGY_MOTHERSHIP").or_else(|| setting("mothership").map(Into::into));
+    named.map(PathBuf::from).or_else(beside).filter(|program| program.is_file())
 }
 
 /// Draws one frame into `drawable`. Returns 1 to draw again at once, 0 to

@@ -251,7 +251,7 @@ A cluster created with a `managementEndpoint` is controlled through that public 
 
 A phone, tablet or Mac can view and manage a cluster with its own key. The cluster needs a management endpoint, and every Brain must run a release that supports devices.
 
-1. `addDevice` opens an invitation for one role and prints a QR code. The code holds the cluster's addresses and public key and a one-time secret. It expires in 10 minutes.
+1. `addDevice` opens an invitation for one role and prints a QR code. The code holds the cluster's addresses and public key and a one-time secret. It expires in 10 minutes. If a device's network cannot route to the cluster, name up to four TCP forwarders to the endpoint port, for example `addDevice dev admin 192.0.2.7:43143`; the device tries them first. A forwarder needs no trust: it carries only encrypted traffic, and the device still checks the cluster's key.
 2. The device scans it, generates its own key pair, connects and shows a six-digit code. The code depends on the device's key, so another device cannot show the same one.
 3. `approveDevice` takes that code and enrolls the device. The QR code alone enrolls nothing. If a second device uses the same QR code before approval, the invitation closes.
 

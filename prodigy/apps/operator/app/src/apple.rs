@@ -78,6 +78,11 @@ fn form_json(form: &Form) -> String {
     serde_json::json!({"title": form.title, "text": form.text, "verb": form.verb, "grave": form.grave, "fields": fields}).to_string()
 }
 
+/// One of the app's settings, for a host that needs it before the app runs.
+pub fn setting(name: &str) -> Option<String> {
+    take_text(unsafe { prodigy_setting_load(c(name).as_ptr()) })
+}
+
 pub struct AppleHost {
     /// Asks the platform's window for a frame, from any thread.
     pub wake: fn(),
@@ -91,7 +96,7 @@ impl Host for AppleHost {
     }
 
     fn load(&self, name: &str) -> Option<String> {
-        take_text(unsafe { prodigy_setting_load(c(name).as_ptr()) })
+        setting(name)
     }
 
     fn save(&self, name: &str, text: &str) {

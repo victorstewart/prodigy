@@ -66,7 +66,7 @@ impl Invitation {
             base64url_text(&self.id),
             base64url_text(&self.secret),
             self.expires_at_ms,
-            self.addresses
+            self.addresses.replace('[', "%5B").replace(']', "%5D")
         )
     }
 }
@@ -99,7 +99,7 @@ pub fn parse(link: &str) -> Option<Invitation> {
         let value = found.next()?.1;
         found.next().is_none().then_some(value)
     };
-    let addresses = field("a")?;
+    let addresses = percent_decode(field("a")?)?;
     let numeric = |address: &str| address.parse::<std::net::SocketAddr>().is_ok();
     if field("v")? != "1" || !addresses.split(',').all(numeric) {
         return None;
@@ -111,7 +111,7 @@ pub fn parse(link: &str) -> Option<Invitation> {
         secret: base64url(field("s")?)?,
         expires_at_ms: field("e")?.parse().ok()?,
         name: percent_decode(field("n")?)?,
-        addresses: addresses.to_owned(),
+        addresses,
     })
 }
 
@@ -119,7 +119,7 @@ pub fn parse(link: &str) -> Option<Invitation> {
 mod tests {
     use super::*;
 
-    const LINK: &str = "prodigy-enroll:?v=1&c=AAECAwQFBgcICQoLDA0ODw&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE&i=AAAAAAAAAAAAAAAAAAAAAg&s=__________________________________________8&e=1700000000000&n=My%20cluster&a=[2001:db8::1]:443,10.0.0.1:443";
+    const LINK: &str = "prodigy-enroll:?v=1&c=AAECAwQFBgcICQoLDA0ODw&k=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE&i=AAAAAAAAAAAAAAAAAAAAAg&s=__________________________________________8&e=1700000000000&n=My%20cluster&a=%5B2001:db8::1%5D:443,10.0.0.1:443";
 
     #[test]
     fn reads_every_field() {
@@ -131,6 +131,7 @@ mod tests {
         assert_eq!(link.name, "My cluster");
         assert_eq!(link.addresses, "[2001:db8::1]:443,10.0.0.1:443");
         assert_eq!(link.link(), LINK);
+        assert_eq!(parse(&LINK.replace("%5B", "[").replace("%5D", "]")), Some(link));
     }
 
     #[test]

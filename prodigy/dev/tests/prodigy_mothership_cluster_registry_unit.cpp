@@ -2,6 +2,7 @@
 #include <prodigy/dev/tests/test_signal.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.acme.account.rollout.h>
+#include <prodigy/mothership/mothership.operator.devices.h>
 #include <prodigy/mothership/mothership.secret.store.h>
 #include <services/debug.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
@@ -3041,6 +3042,29 @@ int main(void)
                    "public_ipv6_normal_onboarding_rejects_other_site_slice");
     }
 
+  }
+
+  {
+    for (const char *good : {"10.0.0.18:43143", "[2001:db8::7]:1", "10.0.0.18:1,100.96.0.2:2,[::1]:3,10.0.0.1:4"})
+      suite.expect(mothershipForwardersValid(good), good);
+    for (const char *bad : {"", ",", "10.0.0.18", "10.0.0.18:0", "10.0.0.18:70000", "2001:db8::7", "host.example:1", "10.0.0.18:1,",
+                            "10.0.0.18:1&k=x", "1.1.1.1:1,1.1.1.1:2,1.1.1.1:3,1.1.1.1:4,1.1.1.1:5"})
+      suite.expect(!mothershipForwardersValid(bad), bad);
+
+    MothershipProdigyCluster linked = {};
+    linked.name.assign("dev"_ctv);
+    suite.expect(mothershipManagementEndpointParseAddress("2001:db8::42"_ctv, linked.managementEndpoint.address), "enrollment_link_endpoint");
+    linked.managementEndpoint.port = 43143;
+    ClusterMachine brain = {};
+    brain.isBrain = true;
+    ClusterMachineAddress address = {};
+    address.address.assign("2001:db8::a"_ctv);
+    brain.addresses.publicAddresses.push_back(address);
+    linked.topology.machines.push_back(brain);
+    const std::string own = "&a=%5B2001:db8::42%5D:43143,%5B2001:db8::a%5D:43143";
+    suite.expect(mothershipEnrollmentLink(linked, {}).ends_with(own), "enrollment_link_names_the_endpoint_then_brains");
+    suite.expect(mothershipEnrollmentLink(linked, {}, "10.0.0.18:43143").ends_with("&a=10.0.0.18:43143," + own.substr(3)),
+                 "enrollment_link_puts_forwarders_first");
   }
 
   std::error_code cleanupError;

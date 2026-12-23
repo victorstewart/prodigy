@@ -30128,9 +30128,10 @@ LOCAL_RUNTIME
   {
     OperatorDeviceAccess request = {};
     request.action = OperatorDeviceAccess::Action::invite;
-    if (argc != 2 || !parseOperatorRole(String(argv[1]), request.role))
+    const std::string forwarders = argc == 3 ? argv[2] : "";
+    if (argc < 2 || argc > 3 || !parseOperatorRole(String(argv[1]), request.role) || (argc == 3 && !mothershipForwardersValid(forwarders)))
     {
-      basics_log("ex: addDevice [name|clusterUUID] [viewer|operator|admin]\n");
+      basics_log("ex: addDevice [name|clusterUUID] [viewer|operator|admin] [optional forwarders: address:port,...]\n");
       exit(EXIT_FAILURE);
     }
     MothershipProdigyCluster cluster = {};
@@ -30142,7 +30143,7 @@ LOCAL_RUNTIME
       basics_log("addDevice success=0 failure=this Mothership does not hold the cluster's management endpoint\n");
       exit(EXIT_FAILURE);
     }
-    std::string link = mothershipEnrollmentLink(cluster, invitation);
+    std::string link = mothershipEnrollmentLink(cluster, invitation, forwarders);
     OPENSSL_cleanse(invitation.secret.data(), invitation.secret.size());
     MothershipQR code = {};
     if (code.encode(link)) basics_log("%s", code.terminalText().c_str());
@@ -34337,7 +34338,7 @@ int main(int argc, char *argv[])
     message.append("\tremote clusters only; reopens machine purchases that an interrupted removeCluster left frozen. Refused once the removal is committed\n");
     message.append("addManagementEndpoint [name|clusterUUID] [json]\n");
     message.append("\tgives an existing cluster a public IPv6 address and TCP port for direct control and for devices. Repeat it to resume an interrupted attempt\n");
-    message.append("addDevice [name|clusterUUID] viewer|operator|admin\n");
+    message.append("addDevice [name|clusterUUID] viewer|operator|admin [optional forwarders: address:port,...]\n");
     message.append("\tprints a QR code that lets one phone, tablet or Mac ask to enroll. It expires in 10 minutes and enrolls nothing until approveDevice\n");
     message.append("approveDevice [name|clusterUUID] [device] [code]\n");
     message.append("\tenrolls the waiting device after you compare the six-digit code it shows\n");
