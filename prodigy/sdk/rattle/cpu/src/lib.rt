@@ -1,0 +1,10 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! A dedicated container's cores, and pinning a thread to one of them. Both calls are C's.
+
+#![targets("x86_64-linux")]
+
+mod affinity;
+
+pub use affinity::{container_current_cpu_range, pin_this_thread_to_container_cpu_index, ContainerCpuRange};

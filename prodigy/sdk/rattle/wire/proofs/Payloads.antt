@@ -1,0 +1,70 @@
+-- Copyright 2026 Victor Stewart
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A resize has too many fields for the default tactic, so its reads are joined here one by one.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Payloads ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.prodigy_wire.crate.needs use control-impl-ResourceDelta-decode_payload-returns-goal
+from Rattle.prodigy_wire.crate.proofs.Lists use and_then, ok_same
+from Rattle.prodigy_wire.specs use cpu_mode, flag, phase, reason_code, resource_delta
+from native.List use length
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub control-impl-ResourceDelta-decode_payload-returns {𝓁} : control-impl-ResourceDelta-decode_payload-returns-goal {𝓁}
+control-impl-ResourceDelta-decode_payload-returns k it is =
+    let start : k.args.bytes.now ≡ [ 2 ] ++ k.borrow-version.new =
+      grind_qf only (k.new-reader.ensures.value, k.version.ensures.value, k.in_ok-version.is) in
+    let phase_is : k.borrow-version.new ≡ [ phase k.in_ok-phase.field-0 ] ++ k.borrow-u8.new =
+      k.u8.ensures.value _ k.in_ok-u8.is
+      ∙ ap (λ code. [ code ] ++ k.borrow-u8.new) (k.from_code-phase.ensures.value _ k.in_ok-phase.is) in
+    let mode_is : k.borrow-u64.new ≡ [ cpu_mode k.in_ok-cpu_mode.field-0 ] ++ k.borrow-u8-2.new =
+      k.u8-2.ensures.value _ k.in_ok-u8-2.is
+      ∙ ap (λ code. [ code ] ++ k.borrow-u8-2.new) (k.from_code-cpu_mode.ensures.value _ k.in_ok-cpu_mode.is) in
+    let code_is : k.borrow-u32-4.new ≡ [ reason_code k.in_ok-reason_code.field-0 ] ++ k.borrow-u8-3.new =
+      k.u8-3.ensures.value _ k.in_ok-u8-3.is
+      ∙ ap (λ code. [ code ] ++ k.borrow-u8-3.new) (k.from_code-reason_code.ensures.value _ k.in_ok-reason_code.is) in
+    let text_is = k.utf8-reason.ensures.value _ k.in_ok-reason.is in
+    let reason_is : k.borrow-u16-4.new ≡ k.in_ok-reason.field-0 ++ [] =
+      grind_qf only
+        (k.raw.ensures.value, k.in_ok-raw.is, text_is, k.finish.ensures.value, k.in_ok-finish.is) in
+    let counted_bytes : length k.in_ok-raw.field-0.now ≡ k.in_ok-u16.field-0 =
+      grind_qf only (k.raw.ensures.value, k.in_ok-raw.is, k.from-count.ensures.value) in
+    let count_is : k.in_ok-u16.field-0 ≡ length k.in_ok-reason.field-0 =
+      sym counted_bytes ∙ ap length (sym text_is) in
+    let counted : k.borrow-u8-3.new ≡ little_endian 2 (length k.in_ok-reason.field-0) ++ k.borrow-u16-4.new =
+      k.u16.ensures.value _ k.in_ok-u16.is ∙ ap (λ n. little_endian 2 n ++ k.borrow-u16-4.new) count_is in
+    let bytes_0 : List ℕ = [ 2 ] in
+    let bytes_1 = bytes_0 ++ [ phase k.in_ok-phase.field-0 ] in
+    let read_1 = and_then bytes_0 [ phase k.in_ok-phase.field-0 ] start phase_is in
+    let bytes_2 = bytes_1 ++ (little_endian 8 k.in_ok-delta_id.field-0) in
+    let read_2 = and_then bytes_1 (little_endian 8 k.in_ok-delta_id.field-0) read_1 (k.u64-delta_id.ensures.value _ k.in_ok-delta_id.is) in
+    let bytes_3 = bytes_2 ++ [ cpu_mode k.in_ok-cpu_mode.field-0 ] in
+    let read_3 = and_then bytes_2 [ cpu_mode k.in_ok-cpu_mode.field-0 ] read_2 mode_is in
+    let bytes_4 = bytes_3 ++ (little_endian 2 k.in_ok-logical_cores.field-0) in
+    let read_4 = and_then bytes_3 (little_endian 2 k.in_ok-logical_cores.field-0) read_3 (k.u16-logical_cores.ensures.value _ k.in_ok-logical_cores.is) in
+    let bytes_5 = bytes_4 ++ (little_endian 4 k.in_ok-cpu_millis.field-0) in
+    let read_5 = and_then bytes_4 (little_endian 4 k.in_ok-cpu_millis.field-0) read_4 (k.u32-cpu_millis.ensures.value _ k.in_ok-cpu_millis.is) in
+    let bytes_6 = bytes_5 ++ (little_endian 4 k.in_ok-memory_mb.field-0) in
+    let read_6 = and_then bytes_5 (little_endian 4 k.in_ok-memory_mb.field-0) read_5 (k.u32-memory_mb.ensures.value _ k.in_ok-memory_mb.is) in
+    let bytes_7 = bytes_6 ++ (little_endian 4 k.in_ok-storage_mb.field-0) in
+    let read_7 = and_then bytes_6 (little_endian 4 k.in_ok-storage_mb.field-0) read_6 (k.u32-storage_mb.ensures.value _ k.in_ok-storage_mb.is) in
+    let bytes_8 = bytes_7 ++ (little_endian 2 k.in_ok-low_cpu.field-0) in
+    let read_8 = and_then bytes_7 (little_endian 2 k.in_ok-low_cpu.field-0) read_7 (k.u16-low_cpu.ensures.value _ k.in_ok-low_cpu.is) in
+    let bytes_9 = bytes_8 ++ (little_endian 2 k.in_ok-high_cpu.field-0) in
+    let read_9 = and_then bytes_8 (little_endian 2 k.in_ok-high_cpu.field-0) read_8 (k.u16-high_cpu.ensures.value _ k.in_ok-high_cpu.is) in
+    let bytes_10 = bytes_9 ++ [ flag k.in_ok-is_downscale.field-0 ] in
+    let read_10 = and_then bytes_9 [ flag k.in_ok-is_downscale.field-0 ] read_9 (k.boolean-is_downscale.ensures.value _ k.in_ok-is_downscale.is) in
+    let bytes_11 = bytes_10 ++ (little_endian 4 k.in_ok-grace_seconds.field-0) in
+    let read_11 = and_then bytes_10 (little_endian 4 k.in_ok-grace_seconds.field-0) read_10 (k.u32-grace_seconds.ensures.value _ k.in_ok-grace_seconds.is) in
+    let bytes_12 = bytes_11 ++ [ reason_code k.in_ok-reason_code.field-0 ] in
+    let read_12 = and_then bytes_11 [ reason_code k.in_ok-reason_code.field-0 ] read_11 code_is in
+    let bytes_13 = bytes_12 ++ (little_endian 2 (length k.in_ok-reason.field-0)) in
+    let read_13 = and_then bytes_12 (little_endian 2 (length k.in_ok-reason.field-0)) read_12 counted in
+    let bytes_14 = bytes_13 ++ k.in_ok-reason.field-0 in
+    let read_14 = and_then bytes_13 k.in_ok-reason.field-0 read_13 reason_is in
+    read_14 ∙ append-nil _ ∙ ap resource_delta (ok_same is)

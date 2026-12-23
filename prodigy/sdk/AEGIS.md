@@ -51,6 +51,10 @@ Current Tier 1 SDK shapes:
   - `prodigy_sdk::aegis::AegisSession`
   - `prodigy_sdk::opinionated::AegisStream`
   - `prodigy_sdk::opinionated::PairingBook`
+- Rattle (experimental):
+  - `prodigy_aegis::AegisSession`
+  - `prodigy_aegis::AegisStream`
+  - `prodigy_sdk::PairingBook`
 - C++:
   - transport-neutral control surface in [`cpp/neuron_hub.h`](./cpp/neuron_hub.h)
   - transport-neutral paired-service surface in [`cpp/aegis_session.h`](./cpp/aegis_session.h)
@@ -218,6 +222,8 @@ Reference examples:
   - [`python/examples/aegis_roundtrip.py`](./python/examples/aegis_roundtrip.py)
 - TypeScript transport-neutral Aegis example:
   - [`typescript/examples/aegis_roundtrip.ts`](./typescript/examples/aegis_roundtrip.ts)
+- Rattle transport-neutral Aegis example:
+  - [`rattle/examples/aegis_roundtrip/src/main.rt`](./rattle/examples/aegis_roundtrip/src/main.rt)
 - Rust control-plane example:
   - [`rust/examples/mesh_pingpong.rs`](./rust/examples/mesh_pingpong.rs)
 - C++ control-plane example:

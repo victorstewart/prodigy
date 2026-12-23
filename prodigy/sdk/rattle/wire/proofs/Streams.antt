@@ -1,0 +1,19 @@
+-- Copyright 2026 Victor Stewart
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A stream is cut into frames, one after another.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Streams ⦃this_target : ThisTarget⦄ where
+
+from Rattle.prodigy_wire.crate.needs use frame-impl-FrameDecoder-feed-frames-preserved-goal
+from Rattle.prodigy_wire.crate.proofs.Arrays use through_end
+from Rattle.prodigy_wire.specs use FrameRead, Through
+from std.Path use subst, sym
+
+pub frame-impl-FrameDecoder-feed-frames-preserved {𝓁} : frame-impl-FrameDecoder-feed-frames-preserved-goal {𝓁}
+frame-impl-FrameDecoder-feed-frames-preserved k =
+    let it = k.in-Some.field-0 in
+    let found = k.first_frame.ensures.read it (grind_qf only (k.in_ok-first_frame.is, k.in-Some.is)) in
+    let all = through_end FrameRead k.frames.frames it.0 k.frames.invariant found in
+    subst (λ frames. Through FrameRead frames k.as_slice-rest.result.now it.1.now) (sym k.push.ensures.value) all

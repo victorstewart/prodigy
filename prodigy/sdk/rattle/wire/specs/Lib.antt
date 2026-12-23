@@ -1,0 +1,197 @@
+-- Copyright 2026 Victor Stewart
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each value's bytes are.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from RattleIntegers.Integer use ℤ
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.prodigy_wire.types use
+    control-CpuMode as CpuMode, control-CredentialKind as CredentialKind, control-MetricPair as MetricPair,
+    control-Pairing as Pairing, control-ReasonCode as ReasonCode,
+    control-ResizeAdoptionDeclaration as ResizeAdoptionDeclaration, control-ResourceDelta as ResourceDelta,
+    control-ResourceDeltaPhase as ResourceDeltaPhase, control-ServiceRole as ServiceRole,
+    control-SingleHolderNotice as SingleHolderNotice, control-StatefulMemberRetirement as StatefulMemberRetirement,
+    credentials-IpAddress as IpAddress, credentials-IpPrefix as IpPrefix,
+    credentials-TlsIdentity as TlsIdentity, credentials-TlsResumptionKeyEpoch as TlsResumptionKeyEpoch,
+    credentials-TlsResumptionSnapshot as TlsResumptionSnapshot, frame-ContainerTopic as ContainerTopic,
+    frame-MessageFrame as MessageFrame,
+    parameters-OwnService as OwnService
+from native.List use length, replicate
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub flag : Bool → ℕ
+flag it = cond it 1 0
+
+-- Two's complement.
+abbrev pub signed_word : (count : ℕ) → ℤ → List ℕ
+signed_word count it = little_endian count (unsigned (8 * count) it)
+
+abbrev pub text : List ℕ → List ℕ
+text it = little_endian 4 (length it) ++ it
+
+-- Each item in turn takes the bytes from what came before it to what comes after.
+abbrev pub Through : {A : Type 0} → (A → List ℕ → List ℕ → Type 0) → List A → (before after : List ℕ) → Type 0
+Through step [] before after = before ≡ after
+Through step (first ∷ rest) before after =
+    (middle : List ℕ) × step first before middle × Through step rest middle after
+
+abbrev pub listed : {A : Type 0} → (A → List ℕ) → List A → List ℕ
+listed _ [] = []
+listed bytes (first ∷ rest) = bytes first ++ listed bytes rest
+
+-- An array is its count and then its items.
+abbrev pub array : {A : Type 0} → (A → List ℕ) → List A → List ℕ
+array bytes items = little_endian 4 (length items) ++ listed bytes items
+
+-- ---- Frames
+
+abbrev pub topic : ContainerTopic → ℕ
+topic ContainerTopic.None = 0
+topic ContainerTopic.Ping = 1
+topic ContainerTopic.Pong = 2
+topic ContainerTopic.Stop = 3
+topic ContainerTopic.AdvertisementPairing = 4
+topic ContainerTopic.SubscriptionPairing = 5
+topic ContainerTopic.Healthy = 6
+topic ContainerTopic.Message = 7
+topic ContainerTopic.ResourceDelta = 8
+topic ContainerTopic.DatacenterUniqueTag = 9
+topic ContainerTopic.Statistics = 10
+topic ContainerTopic.CredentialsRefresh = 12
+topic ContainerTopic.WormholesRefresh = 13
+topic ContainerTopic.RuntimeReady = 14
+topic ContainerTopic.TaskResult = 15
+topic ContainerTopic.StatefulStoreReceipt = 22
+topic ContainerTopic.StatefulStoreSeedAuthority = 23
+topic ContainerTopic.StatefulStoreSourceCut = 27
+topic ContainerTopic.StatefulStoreProofRecovery = 28
+topic ContainerTopic.StatefulMemberRetired = 37
+topic ContainerTopic.SingleHolder = 38
+topic ContainerTopic.StatefulShardGroups = 39
+topic ContainerTopic.ConditionalHandoff = 41
+topic ContainerTopic.CredentialFailing = 42
+
+abbrev pub header : ContainerTopic → (size padding : ℕ) → List ℕ
+header it size padding = little_endian 4 size ++ little_endian 2 (topic it) ++ [ padding, 8 ]
+
+-- What makes a payload of that length end on a 16-byte boundary.
+abbrev pub padding_after : ℕ → ℕ
+padding_after count = (16 - (8 + count) % 16) % 16
+
+abbrev pub frame : ContainerTopic → (payload : List ℕ) → List ℕ
+frame it payload =
+    header it (8 + length payload + padding_after (length payload)) (padding_after (length payload))
+    ++ payload
+    ++ replicate (padding_after (length payload)) 0
+
+-- A frame takes these bytes, whatever its padding holds.
+abbrev pub FrameRead : MessageFrame → (before after : List ℕ) → Type 0
+FrameRead it before after =
+    (padding : List ℕ) × (length padding < 16)
+    × (before ≡ header it.topic (8 + length it.payload + length padding) (length padding) ++ it.payload ++ padding ++ after)
+
+-- ---- The control payloads
+
+abbrev pub role : ServiceRole → ℕ
+role ServiceRole.Clients = 1
+role ServiceRole.Siblings = 2
+role ServiceRole.Cousins = 3
+role ServiceRole.Seeding = 4
+role ServiceRole.Sharding = 5
+
+-- An application's name has at most 96 bytes.
+abbrev pub name : List ℕ → List ℕ
+name it = length it ∷ it
+
+abbrev pub pairing : Pairing → List ℕ
+pairing it =
+    [ role it.role, 0 ] ++ little_endian 4 it.service_shard_group ++ little_endian 4 it.peer_shard_group
+    ++ little_endian 2 it.port ++ it.secret ++ it.address ++ name it.peer_application_name
+
+abbrev pub pairing_payload : Pairing → List ℕ
+pairing_payload it = [ 2, flag it.activate ] ++ pairing it
+
+abbrev pub phase : ResourceDeltaPhase → ℕ
+phase ResourceDeltaPhase.Request = 0
+phase ResourceDeltaPhase.Adopted = 1
+phase ResourceDeltaPhase.Rejected = 2
+phase ResourceDeltaPhase.Deferred = 3
+
+abbrev pub cpu_mode : CpuMode → ℕ
+cpu_mode CpuMode.Dedicated = 0
+cpu_mode CpuMode.Shared = 1
+
+abbrev pub reason_code : ReasonCode → ℕ
+reason_code ReasonCode.Unspecified = 0
+reason_code ReasonCode.RelaunchRequired = 1
+reason_code ReasonCode.BelowAllocated = 2
+
+abbrev pub resource_delta : ResourceDelta → List ℕ
+resource_delta it =
+    [ 2, phase it.phase ] ++ little_endian 8 it.delta_id ++ [ cpu_mode it.cpu_mode ]
+    ++ little_endian 2 it.logical_cores ++ little_endian 4 it.cpu_millis ++ little_endian 4 it.memory_mb
+    ++ little_endian 4 it.storage_mb ++ little_endian 2 it.low_cpu ++ little_endian 2 it.high_cpu
+    ++ [ flag it.is_downscale ] ++ little_endian 4 it.grace_seconds ++ [ reason_code it.reason_code ]
+    ++ little_endian 2 (length it.reason) ++ it.reason
+
+-- One that isn't declared carries the default.
+abbrev pub declaration : ResizeAdoptionDeclaration → List ℕ
+declaration it = elim it.timeout_seconds [
+    some seconds ↦ [ 1, 1 ] ++ little_endian 2 seconds
+  | none ↦ [ 1, 0 ] ++ little_endian 2 30
+]
+
+abbrev pub retirement : StatefulMemberRetirement → List ℕ
+retirement it =
+    [ 2 ] ++ little_endian 8 it.sequence ++ it.container_uuid ++ it.address ++ little_endian 4 it.shard_group
+    ++ it.replacement_container_uuid ++ it.replacement_address
+
+abbrev pub retirement_ack : StatefulMemberRetirement → List ℕ
+retirement_ack it = [ 1 ] ++ little_endian 8 it.sequence ++ it.container_uuid
+
+abbrev pub single_holder : SingleHolderNotice → List ℕ
+single_holder it =
+    [ 2, role it.role, flag it.is_holder, 0 ] ++ little_endian 4 it.shard_group ++ little_endian 8 it.generation
+
+abbrev pub credential_kind : CredentialKind → ℕ
+credential_kind CredentialKind.Api = 1
+credential_kind CredentialKind.TlsIdentity = 2
+credential_kind CredentialKind.TlsResumption = 3
+
+abbrev pub credential_failure : CredentialKind → (credential : List ℕ) (generation : ℕ) (reason : List ℕ) → List ℕ
+credential_failure kind credential generation reason =
+    [ 1, credential_kind kind ] ++ little_endian 8 generation ++ little_endian 2 (length credential) ++ credential
+    ++ little_endian 2 (length reason) ++ reason
+
+abbrev pub metric : MetricPair → List ℕ
+metric it = little_endian 8 it.key ++ little_endian 8 it.value
+
+abbrev pub own_service : OwnService → List ℕ
+own_service it = [ role it.role ] ++ little_endian 4 it.shard_group ++ little_endian 2 it.port
+
+-- ---- Credentials
+
+abbrev pub ip_address : IpAddress → List ℕ
+ip_address it = it.bytes ++ [ flag it.is_ipv6 ]
+
+abbrev pub ip_prefix : IpPrefix → List ℕ
+ip_prefix it = ip_address it.address ++ [ it.cidr ]
+
+abbrev pub key_epoch : TlsResumptionKeyEpoch → List ℕ
+key_epoch it =
+    little_endian 8 it.generation ++ [ it.role ] ++ it.key_id ++ it.master_secret
+    ++ signed_word 8 it.issue_until_ms ++ signed_word 8 it.accept_until_ms
+
+abbrev pub tls_identity : TlsIdentity → List ℕ
+tls_identity it =
+    text it.name ++ little_endian 8 it.generation ++ signed_word 8 it.not_before_ms ++ signed_word 8 it.not_after_ms
+    ++ text it.cert_pem ++ text it.key_pem ++ text it.chain_pem
+    ++ array text it.dns_sans ++ array ip_address it.ip_sans ++ array text it.tags
+
+abbrev pub snapshot : TlsResumptionSnapshot → List ℕ
+snapshot it = little_endian 8 it.generation ++ text it.wormhole_name ++ array key_epoch it.key_ring

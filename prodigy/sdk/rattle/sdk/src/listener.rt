@@ -1,0 +1,100 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The listener that a restarted Neuron connects to.
+
+#![dialect(Rust)]
+
+use std::env;
+use std::io::{self, ErrorKind};
+use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::linux;
+use std::os::unix::net::UnixListener;
+
+use crate::process::{invalid_text, parse_descriptor};
+
+pub const NEURON_LISTENER_FD_ENV: &str = "PRODIGY_NEURON_LISTENER_FD";
+
+/// `None` if the variable is unset or empty. If it names anything but a listening Unix stream socket, this fails.
+#[unconfined]
+pub fn listener_from_environment() -> io::Result<Option<UnixListener>>
+{
+   listener_from_value(env::var_bytes(NEURON_LISTENER_FD_ENV.as_bytes()))
+}
+
+/// The result is a close-on-exec duplicate, so the inherited descriptor is never closed.
+#[unconfined]
+pub fn listener_from_value(value: Option<&[u8]>) -> io::Result<Option<UnixListener>>
+{
+   let value = match value
+   {
+      Some(value) if !value.is_empty() => value,
+      _ => return Ok(None),
+   };
+   let refusal = "PRODIGY_NEURON_LISTENER_FD does not name a listening unix stream socket";
+   let Some(descriptor) = parse_descriptor(value) else {
+      return Err(invalid_text(refusal));
+   };
+   let Ok(owned) = unsafe { BorrowedFd::borrow_raw(descriptor) }.try_clone_to_owned() else {
+      return Err(invalid_text(refusal));
+   };
+   let listener = UnixListener::from(owned);
+   if !is_listening(&listener)
+   {
+      return Err(invalid_text(refusal));
+   }
+   Ok(Some(listener))
+}
+
+/// Rattle's library can't ask for SO_ACCEPTCONN. A Unix stream socket that listens has no peer, is never writable and
+/// hasn't hung up. One that is connected has a peer, and one that is neither has hung up.
+#[unconfined]
+fn is_listening(listener: &UnixListener) -> bool
+{
+   let descriptor = listener.as_raw_fd().cast_unsigned();
+   if listener.local_addr().is_err() || !is_stream(descriptor)
+   {
+      return false;
+   }
+   let has_no_peer = match unsafe { peer_of(listener) }
+   {
+      Ok(()) => false,
+      Err(error) => error.kind() == ErrorKind::NotConnected,
+   };
+   has_no_peer && !is_writable_or_closed(descriptor)
+}
+
+#[unconfined]
+unsafe fn peer_of(listener: &UnixListener) -> io::Result<()>
+{
+   use std::os::unix::net::UnixStream;
+
+   UnixStream::from(std::os::fd::OwnedFd::from(listener.try_clone()?)).peer_addr()?;
+   Ok(())
+}
+
+#[unconfined]
+fn is_stream(descriptor: u32) -> bool
+{
+   const SOL_SOCKET: u32 = 1;
+   const SO_TYPE: u32 = 3;
+   const SOCK_STREAM: u8 = 1;
+
+   let mut value = [0u8; 128];
+   let mut length = [128u8, 0, 0, 0];
+   let answer = linux::getsockopt_type(descriptor, SOL_SOCKET, SO_TYPE, value.as_mut_slice(), length.as_mut_slice());
+   answer == 0 && value[0] == SOCK_STREAM && value[1] == 0 && value[2] == 0 && value[3] == 0
+}
+
+#[unconfined]
+fn is_writable_or_closed(descriptor: u32) -> bool
+{
+   const POLLOUT: u8 = 4;
+   // POLLOUT, POLLERR, POLLHUP and POLLNVAL.
+   const ANY: u8 = 4 | 8 | 16 | 32;
+
+   let [a, b, c, d] = descriptor.to_le_bytes();
+   let mut entry = [a, b, c, d, POLLOUT, 0, 0, 0];
+   let answer = linux::poll(entry.as_mut_slice(), 1, 0);
+   answer < 0 || entry[6] & ANY != 0
+}

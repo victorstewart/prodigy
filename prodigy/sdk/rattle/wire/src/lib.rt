@@ -1,0 +1,37 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prodigy's packed wire format. Everything here is total: no input makes a decoder panic or loop, and none
+//! of it does IO.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod codec;
+mod control;
+mod credentials;
+mod error;
+mod frame;
+mod parameters;
+
+pub use codec::{Decode, Encode, Reader, Writer, MAX_WIRE_COLLECTION_ELEMENTS};
+pub use control::{
+   application_name_valid, credential_failing_payload, decode_retirement, retirement_ack_payload, statistics_payload,
+   CpuMode, CredentialKind, MetricPair, Pairing, ReasonCode, ResizeAdoptionDeclaration, ResourceDelta,
+   ResourceDeltaPhase, ServiceRole, SingleHolderNotice, StatefulMemberRetirement,
+   CREDENTIAL_FAILURE_MAX_REASON_BYTES, NO_SHARD_GROUP, RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS,
+};
+pub use credentials::{
+   ApiCredential, CredentialBundle, CredentialDelta, IpAddress, IpPrefix, TlsIdentity, TlsResumptionKeyEpoch,
+   TlsResumptionSnapshot,
+};
+pub use error::WireError;
+pub use frame::{
+   build_frame, parse_frame, parse_header, ContainerTopic, FrameDecoder, FrameHeader, MessageFrame, FRAME_ALIGNMENT,
+   FRAME_HEADER_BYTES, MAX_MESSAGE_FRAME_BYTES,
+};
+pub use parameters::{ContainerParameters, OwnService};
+
+pub const SDK_VERSION: &str = "2.0.0";
+pub const WIRE_SERIES: &str = "WIRE_V3";
+pub const WIRE_PROTOCOL_VERSION: u32 = 7;

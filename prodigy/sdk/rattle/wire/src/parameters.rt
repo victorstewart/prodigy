@@ -1,0 +1,222 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! `PRDPAR04`, what a container starts with.
+
+use crate::codec::{Decode, Encode, Reader, Writer};
+use crate::control::{read_name, write_name, Pairing, ServiceRole};
+use crate::credentials::{CredentialBundle, IpPrefix};
+use crate::error::WireError;
+
+/// One service that this member advertises.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OwnService
+{
+   pub role: ServiceRole,
+   pub shard_group: u32,
+   pub port: u16,
+}
+
+impl Decode for OwnService
+{
+   ghost reads = { λ it before after. before ≡ specs.own_service it ++ after };
+
+   fn min_bytes() -> usize { 7 }
+
+   fn decode(reader: &mut Reader<'_>) -> Result<OwnService, WireError>
+   {
+      Ok(OwnService {
+         role: ServiceRole::from_code(reader.u8()?)?,
+         shard_group: reader.u32()?,
+         port: reader.u16()?,
+      })
+   }
+}
+
+impl Encode for OwnService
+{
+   ghost writes = { λ it before after. after ≡ before ++ specs.own_service it };
+
+   fn encode(&self, writer: &mut Writer) -> Result<(), WireError>
+   {
+      writer.u8(self.role.code());
+      writer.u32(self.shard_group);
+      writer.u16(self.port);
+      Ok(())
+   }
+}
+
+#[derive(Clone, Debug, Drop, Eq, PartialEq)]
+pub struct ContainerParameters
+{
+   pub uuid: [u8; 16],
+   pub memory_mb: u32,
+   pub storage_mb: u32,
+   pub logical_cores: u16,
+   /// Inherited descriptors, each at least 3.
+   pub isolated_child_cgroups: Vec<i32>,
+   /// Another, or -1 if there is no background child.
+   pub background_child_cgroup: i32,
+   pub neuron_fd: i32,
+   /// The cores that a dedicated container launched on, or -1. The Neuron may move them later.
+   pub low_cpu: i32,
+   pub high_cpu: i32,
+   pub application_name: String,
+   /// A bit for each role that this member holds. See `ServiceRole::bit`.
+   pub own_roles: u8,
+   pub shard_group: u32,
+   /// 0 if stateless.
+   pub shard_groups: u32,
+   pub own_services: Vec<OwnService>,
+   pub subscription_pairings: Vec<Pairing>,
+   pub advertisement_pairings: Vec<Pairing>,
+   pub private6: IpPrefix,
+   pub just_crashed: bool,
+   pub datacenter_unique_tag: u8,
+   pub flags: Vec<u64>,
+   pub credential_bundle: Option<CredentialBundle>,
+   pub deployment_id: u64,
+   pub task_attempt_number: u32,
+}
+
+/// Bits 0, 6 and 7 name no role.
+fn are_roles(bits: u8) -> bool
+{
+   bits % 2 == 0 && bits < 64
+}
+
+fn is_background_child(descriptor: i32) -> bool
+{
+   descriptor == -1 || descriptor >= 3
+}
+
+impl ContainerParameters
+{
+   pub fn holds_role(&self, role: ServiceRole) -> bool
+   {
+      self.own_roles & role.bit() != 0
+   }
+
+   pub fn decode(bytes: &[u8]) -> Result<ContainerParameters, WireError>
+   {
+      let mut reader = Reader::new(bytes);
+      reader.magic(b"PRDPAR04")?;
+      let uuid = reader.array::<16>()?;
+      let memory_mb = reader.u32()?;
+      let storage_mb = reader.u32()?;
+      let logical_cores = reader.u16()?;
+      let count = reader.u8()?;
+      if count > 64
+      {
+         return Err(WireError::CollectionTooLarge);
+      }
+      let mut isolated_child_cgroups = Vec::new();
+      for _ in 0..count
+      {
+         let descriptor = reader.i32()?;
+         if descriptor < 3
+         {
+            return Err(WireError::InvalidDescriptor);
+         }
+         isolated_child_cgroups.push(descriptor);
+      }
+      let background_child_cgroup = reader.i32()?;
+      if !is_background_child(background_child_cgroup)
+      {
+         return Err(WireError::InvalidDescriptor);
+      }
+      let neuron_fd = reader.i32()?;
+      let low_cpu = reader.i32()?;
+      let high_cpu = reader.i32()?;
+      let application_name = read_name(&mut reader)?;
+      let own_roles = reader.u8()?;
+      if !are_roles(own_roles)
+      {
+         return Err(WireError::InvalidRole);
+      }
+      let parameters = ContainerParameters {
+         uuid,
+         memory_mb,
+         storage_mb,
+         logical_cores,
+         isolated_child_cgroups,
+         background_child_cgroup,
+         neuron_fd,
+         low_cpu,
+         high_cpu,
+         application_name,
+         own_roles,
+         shard_group: reader.u32()?,
+         shard_groups: reader.u32()?,
+         own_services: reader.array_of::<OwnService>()?,
+         subscription_pairings: reader.array_of::<Pairing>()?,
+         advertisement_pairings: reader.array_of::<Pairing>()?,
+         private6: IpPrefix::decode(&mut reader)?,
+         just_crashed: reader.boolean()?,
+         datacenter_unique_tag: reader.u8()?,
+         flags: reader.array_of::<u64>()?,
+         credential_bundle: if reader.boolean()? { Some(CredentialBundle::read_fields(&mut reader)?) } else { None },
+         deployment_id: reader.u64()?,
+         task_attempt_number: reader.u32()?,
+      };
+      reader.finish()?;
+      Ok(parameters)
+   }
+
+   pub fn encode(&self) -> Result<Vec<u8>, WireError>
+   {
+      let mut writer = Writer::new();
+      writer.raw(b"PRDPAR04".as_slice());
+      writer.raw(self.uuid.as_slice());
+      writer.u32(self.memory_mb);
+      writer.u32(self.storage_mb);
+      writer.u16(self.logical_cores);
+      let Ok(count) = u8::try_from(self.isolated_child_cgroups.len()) else {
+         return Err(WireError::CollectionTooLarge);
+      };
+      if count > 64
+      {
+         return Err(WireError::CollectionTooLarge);
+      }
+      writer.u8(count);
+      for descriptor in &self.isolated_child_cgroups
+      {
+         if *descriptor < 3
+         {
+            return Err(WireError::InvalidDescriptor);
+         }
+         writer.i32(*descriptor);
+      }
+      if !is_background_child(self.background_child_cgroup)
+      {
+         return Err(WireError::InvalidDescriptor);
+      }
+      writer.i32(self.background_child_cgroup);
+      writer.i32(self.neuron_fd);
+      writer.i32(self.low_cpu);
+      writer.i32(self.high_cpu);
+      write_name(&mut writer, self.application_name.as_str())?;
+      if !are_roles(self.own_roles)
+      {
+         return Err(WireError::InvalidRole);
+      }
+      writer.u8(self.own_roles);
+      writer.u32(self.shard_group);
+      writer.u32(self.shard_groups);
+      writer.array_of(self.own_services.as_slice())?;
+      writer.array_of(self.subscription_pairings.as_slice())?;
+      writer.array_of(self.advertisement_pairings.as_slice())?;
+      self.private6.encode(&mut writer)?;
+      writer.boolean(self.just_crashed);
+      writer.u8(self.datacenter_unique_tag);
+      writer.array_of(self.flags.as_slice())?;
+      writer.boolean(self.credential_bundle.is_some());
+      if let Some(bundle) = &self.credential_bundle
+      {
+         bundle.write_fields(&mut writer)?;
+      }
+      writer.u64(self.deployment_id);
+      writer.u32(self.task_attempt_number);
+      Ok(writer.finish())
+   }
+}

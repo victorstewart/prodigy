@@ -1,0 +1,61 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! A paired connection's bytes in both directions. The caller owns the socket.
+
+use crate::session::{declared_size, AegisError, AegisSession};
+
+#[derive(Drop)]
+pub struct AegisStream
+{
+   session: AegisSession,
+   outbound: Vec<u8>,
+   inbound: Vec<u8>,
+}
+
+impl AegisStream
+{
+   pub fn new(secret: [u8; 16]) -> AegisStream
+   {
+      AegisStream { session: AegisSession::new(secret), outbound: Vec::new(), inbound: Vec::new() }
+   }
+
+   pub fn session(&self) -> &AegisSession
+   {
+      &self.session
+   }
+
+   pub fn queue_encrypted(&mut self, plaintext: &[u8]) -> Result<(), AegisError>
+   {
+      self.session.encrypt_into(plaintext, &mut self.outbound)
+   }
+
+   /// The frames to write. The caller has to write all of them, in order.
+   pub fn take_outbound(&mut self) -> Vec<u8>
+   {
+      core::mem::replace(&mut self.outbound, Vec::new())
+   }
+
+   /// Adds bytes from the peer, and decrypts every frame that is now whole. After an error the stream can't go on.
+   pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<Vec<u8>>, AegisError>
+   {
+      self.inbound.extend_from_slice(bytes);
+      let mut messages = Vec::new();
+      let mut rest = self.inbound.as_slice();
+      'frames: loop
+      {
+         let Some(head) = rest.first_chunk::<4>() else {
+            break;
+         };
+         let size = declared_size(head)?;
+         let Some((frame, after)) = rest.split_at_checked(size) else {
+            break;
+         };
+         messages.push(self.session.decrypt(frame)?);
+         rest = after;
+      }
+      let kept = rest.to_vec();
+      self.inbound = kept;
+      Ok(messages)
+   }
+}

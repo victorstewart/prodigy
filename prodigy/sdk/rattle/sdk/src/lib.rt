@@ -1,0 +1,20 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The Prodigy SDK for Rattle: a container's side of the Neuron control stream.
+//!
+//! It calls no foreign code. AEGIS is in the crate `prodigy_aegis`, and CPU pinning in `prodigy_cpu`.
+
+#![targets("x86_64-linux")]
+
+mod failures;
+mod hub;
+mod listener;
+mod pairings;
+mod process;
+
+pub use hub::{neuron_connection_lost, DefaultDispatch, Dispatch, NeuronHub, SingleHolderState};
+pub use listener::{listener_from_environment, listener_from_value, NEURON_LISTENER_FD_ENV};
+pub use pairings::{Activation, PairingBook};
+pub use process::{invalid, parameters_from_process};
+pub use prodigy_wire::*;

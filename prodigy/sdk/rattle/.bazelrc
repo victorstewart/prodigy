@@ -1,0 +1,9 @@
+# Copyright 2026 Victor Stewart
+# SPDX-License-Identifier: Apache-2.0
+
+build --@rules_rust//rust/toolchain/channel=nightly
+build --incompatible_strict_action_env
+build --sandbox_default_allow_network=false
+test --test_output=errors
+# Machine-local options, such as --override_module=rattle=/path/to/rattle.
+try-import %workspace%/user.bazelrc

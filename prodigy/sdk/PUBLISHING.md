@@ -12,6 +12,7 @@ This repo ships all Prodigy SDKs from one source tree, but each language should 
 - Go: repo subdirectory tags like `prodigy/sdk/go/v2.0.0`
 - Python: PyPI
 - TypeScript: npm as `@victorstewart/prodigy-sdk`
+- Rattle: not published. Rattle has no package registry, so use [`rattle/`](./rattle/) from a checkout.
 
 Important current package contract:
 

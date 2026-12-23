@@ -1,0 +1,90 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+#![dialect(Rust)]
+
+use std::io::{self, ErrorKind};
+use std::thread;
+
+unsafe extern "C" {
+   #[link_name = "prodigy_cpu_set_affinity"]
+   safe fn set_affinity(mask: &[u8; 128]) -> i32;
+
+   #[link_name = "prodigy_cpu_get_affinity"]
+   safe fn get_affinity(mask: &mut [u8; 128]) -> i32;
+}
+
+const EINVAL: i32 = 22;
+
+/// The cores that the kernel grants now, both inclusive. The startup parameters only have those at launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContainerCpuRange
+{
+   pub low_cpu: i32,
+   pub high_cpu: i32,
+}
+
+/// A short-lived thread asks for every core, and the kernel cuts that to the container's. A container with shared cores
+/// may not ask, so there the thread reads the cores that it has.
+#[unconfined]
+pub fn container_current_cpu_range() -> io::Result<ContainerCpuRange>
+{
+   let Ok((code, granted)) = thread::spawn(|| {
+      let _ = set_affinity(&[255; 128]);
+      let mut mask = [0u8; 128];
+      let code = get_affinity(&mut mask);
+      (code, mask)
+   })
+   .join();
+   if code != 0
+   {
+      return Err(io::Error::from_raw_os_error(code));
+   }
+   let mut range: Option<ContainerCpuRange> = None;
+   for cpu in 0..1024i32
+   {
+      if granted[(cpu / 8) as usize] & (1u8 << (cpu % 8)) == 0
+      {
+         continue;
+      }
+      range = match range
+      {
+         None => Some(ContainerCpuRange { low_cpu: cpu, high_cpu: cpu }),
+         Some(it) if cpu == it.high_cpu + 1 => Some(ContainerCpuRange { low_cpu: it.low_cpu, high_cpu: cpu }),
+         Some(_) => {
+            return Err(io::Error::new(ErrorKind::InvalidData, "the container's cores are not one contiguous range"));
+         }
+      };
+   }
+   range.ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "the container has no cores"))
+}
+
+/// Pins this thread to the container's core at `index`, and gives that core. If the Neuron moves the cores meanwhile, it
+/// pins again. The Neuron follows any later move by itself.
+#[unconfined]
+pub fn pin_this_thread_to_container_cpu_index(index: u32) -> io::Result<i32>
+{
+   for _ in 0..16
+   {
+      let before = container_current_cpu_range()?;
+      if i64::from(index) > i64::from(before.high_cpu - before.low_cpu)
+      {
+         return Err(io::Error::new(ErrorKind::InvalidInput, "the index is past the container's last core"));
+      }
+      let cpu = before.low_cpu + index as i32;
+      let mut mask = [0u8; 128];
+      mask[(cpu / 8) as usize] = 1u8 << (cpu % 8);
+      match set_affinity(&mask)
+      {
+         0 => {}
+         // The core left the container after it was read.
+         EINVAL => continue,
+         code => return Err(io::Error::from_raw_os_error(code)),
+      }
+      if container_current_cpu_range()? == before
+      {
+         return Ok(cpu);
+      }
+   }
+   Err(io::Error::new(ErrorKind::WouldBlock, "the container's cores kept moving"))
+}

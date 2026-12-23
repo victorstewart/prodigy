@@ -1,0 +1,27 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pinning, on whatever cores this process has.
+
+use crate::Checks;
+use prodigy_cpu::*;
+
+pub fn check(checks: &mut Checks)
+{
+   // Cores with a gap aren't a container's, and are refused.
+   let Ok(range) = container_current_cpu_range() else {
+      println!("SKIP pinning: this process's cores are not one range");
+      return;
+   };
+   checks.that("range", 0 <= range.low_cpu && range.low_cpu <= range.high_cpu);
+   let last = (range.high_cpu - range.low_cpu) as u32;
+   // A thread of its own is pinned, so the rest of the process isn't.
+   let Ok(pinned) = std::thread::spawn(move || {
+      let cpu = pin_this_thread_to_container_cpu_index(last);
+      (cpu.ok(), container_current_cpu_range().ok(), pin_this_thread_to_container_cpu_index(last + 1).is_err())
+   })
+   .join();
+   checks.that("pin", pinned.0 == Some(range.high_cpu));
+   checks.that("the range is still the container's", pinned.1 == Some(range));
+   checks.that("an index past the end", pinned.2);
+}

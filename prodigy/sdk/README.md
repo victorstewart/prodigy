@@ -14,6 +14,7 @@ Start with an Aegis roundtrip in your language. These examples are standalone: t
 | Go | [example](go/examples/aegis_roundtrip/main.go) | `go run ./examples/aegis_roundtrip` from `prodigy/sdk/go/` |
 | Python | [example](python/examples/aegis_roundtrip.py) | `PYTHONPATH=. python examples/aegis_roundtrip.py` from `prodigy/sdk/python/` |
 | TypeScript | [example](typescript/examples/aegis_roundtrip.ts) | See [TypeScript SDK](typescript/README.md) |
+| Rattle (experimental) | [example](rattle/examples/aegis_roundtrip/src/main.rt) | See [Rattle SDK](rattle/README.md) |
 
 Next, read your language's mesh example. It is the runtime-integrated reference: every deployed workload must load startup parameters from `PRODIGY_PARAMS_FD` or `argv[1]`, seed local state, handle live pairing changes, apply resource and credential updates, and send `healthy` only after it is ready. Mesh examples need a real Prodigy deployment; they are not a substitute for the standalone first run.
 
@@ -25,7 +26,7 @@ boundary](WIRE.md#containerparameters) before choosing an integration path.
 ## Startup compatibility
 
 Build the launcher and every container with the same [wire definitions](./versioning.json).
-This tree uses `WIRE_V3`, protocol 6, fixture corpus 9 and C ABI 12.
+This tree uses `WIRE_V3`, protocol 7, fixture corpus 10 and C ABI 12.
 Public SDKs read `PRDPAR04`. The native full format is `PRDPBF04`.
 Replace older binaries together. Earlier startup records are rejected.
 
@@ -47,7 +48,7 @@ The canonical implementation order is: primitive readers/writers, startup loadin
 
 The protocol favors borrowed transport, incremental parsing of arbitrary chunks, packed binary frames, bounded hot-path allocation, and batching. This is a performance policy for SDK implementers, not a requirement for application authors to understand before their first example.
 
-Use the [fixtures](fixtures/README.md) and `compatibility_matrix.sh` when changing an SDK or protocol surface. The matrix verifies fixtures, version metadata, language implementations, and installed C/C++ consumer boundaries. Version and release details live in [VERSIONING.md](VERSIONING.md) and [PUBLISHING.md](PUBLISHING.md); implementation sequencing notes remain in [NATIVE_ROADMAP.md](NATIVE_ROADMAP.md).
+Use the [fixtures](fixtures/README.md) and `compatibility_matrix.sh` when changing an SDK or protocol surface. The matrix verifies fixtures, version metadata, language implementations, and installed C/C++ consumer boundaries. It runs the Rattle SDK only when `RATTLE_HOME` names a built Rattle checkout. Version and release details live in [VERSIONING.md](VERSIONING.md) and [PUBLISHING.md](PUBLISHING.md); implementation sequencing notes remain in [NATIVE_ROADMAP.md](NATIVE_ROADMAP.md).
 
 ## Scope
 

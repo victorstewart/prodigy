@@ -1,0 +1,60 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+/// Why bytes were refused, or why a value has no encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireError
+{
+   Truncated,
+   TrailingBytes,
+   InvalidMagic,
+   InvalidVersion,
+   InvalidBoolean,
+   InvalidUtf8,
+   CollectionTooLarge,
+   InvalidRole,
+   InvalidReserved,
+   InvalidName,
+   InvalidDescriptor,
+   InvalidResourceDelta,
+   InvalidResizeTimeout,
+   InvalidRetirement,
+   InvalidSingleHolder,
+   InvalidKeyRole,
+   InvalidCredentialFailure,
+   UnknownTopic,
+   InvalidFrameHeader,
+   FrameTooLarge,
+   ValueTooLarge,
+}
+
+impl WireError
+{
+   pub fn message(self) -> &'static str
+   {
+      match self
+      {
+         WireError::Truncated => "truncated input",
+         WireError::TrailingBytes => "trailing bytes",
+         WireError::InvalidMagic => "invalid wire magic",
+         WireError::InvalidVersion => "unsupported payload version",
+         WireError::InvalidBoolean => "invalid bool value",
+         WireError::InvalidUtf8 => "invalid utf-8 string",
+         WireError::CollectionTooLarge => "wire collection exceeds limit or remaining payload",
+         WireError::InvalidRole => "invalid service role",
+         WireError::InvalidReserved => "reserved byte must be zero",
+         WireError::InvalidName => "invalid application name",
+         WireError::InvalidDescriptor => "invalid child cgroup fd",
+         WireError::InvalidResourceDelta => "invalid resource delta",
+         WireError::InvalidResizeTimeout => "resize adoption timeout must be 1..600 seconds",
+         WireError::InvalidRetirement => "invalid stateful member retirement",
+         WireError::InvalidSingleHolder => "invalid single holder notice",
+         WireError::InvalidKeyRole => "invalid tls resumption key role",
+         WireError::InvalidCredentialFailure => "invalid credential failure",
+         WireError::UnknownTopic => "unknown container topic",
+         WireError::InvalidFrameHeader => "invalid frame header",
+         WireError::FrameTooLarge => "frame exceeds limit",
+         WireError::ValueTooLarge => "value exceeds its wire field",
+      }
+   }
+}

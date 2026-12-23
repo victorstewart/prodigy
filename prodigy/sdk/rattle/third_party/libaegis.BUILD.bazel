@@ -1,0 +1,18 @@
+# Copyright 2026 Victor Stewart
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "libaegis",
+    srcs = glob([
+        "src/**/*.c",
+        "src/**/*.h",
+    ]),
+    hdrs = glob(["src/include/*.h"]),
+    copts = ["-w"],
+    includes = ["src/include"],
+    visibility = ["//visibility:public"],
+    # common.c picks the fastest implementation in a constructor, which nothing refers to.
+    alwayslink = True,
+)

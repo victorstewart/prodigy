@@ -1,0 +1,23 @@
+-- Copyright 2026 Victor Stewart
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod Arrays
+pub mod Credentials
+pub mod Lists
+pub mod Payloads
+pub mod Streams
+pub mod Words
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.prodigy_wire.crate.needs use frame-build_frame-returns-clause-written-goal
+from Rattle.prodigy_wire.crate.proofs.Lists use zeros
+from Rattle.prodigy_wire.crate.proofs.Words use unsigned_signed
+from native.List use take-append-drop
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (auto, append-nil, append_assoc, take-append-drop, unsigned_signed)
+
+pub frame-build_frame-returns-clause-written {𝓁} : frame-build_frame-returns-clause-written-goal {𝓁}
+frame-build_frame-returns-clause-written known = grind (auto, append_assoc, zeros)

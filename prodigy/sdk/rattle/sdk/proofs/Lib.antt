@@ -1,0 +1,16 @@
+-- Copyright 2026 Victor Stewart
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.prodigy_sdk.crate.needs use listener-is_writable_or_closed-poll-answer-requires-clause-buffer_1_form-goal
+from RattleSpecs.SystemCalls use AreUnanswered, next_entry, no_entries
+from std.Path use subst, sym
+
+-- The entry ends in the two zeros where `poll` puts its answer.
+pub listener-is_writable_or_closed-poll-answer-requires-clause-buffer_1_form {𝓁} :
+    listener-is_writable_or_closed-poll-answer-requires-clause-buffer_1_form-goal {𝓁}
+listener-is_writable_or_closed-poll-answer-requires-clause-buffer_1_form known =
+    subst AreUnanswered (sym known.as_mut_slice.ensures.before) (next_entry no_entries)

@@ -1,0 +1,63 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks the SDK against the shared fixtures, and the hub over socketpairs. Its argument is the fixtures' folder.
+
+#![dialect(Rust)]
+
+mod aegis;
+mod cpu;
+mod hub;
+mod transport;
+mod wire;
+
+pub struct Checks
+{
+   folder: String,
+   passed: usize,
+   failed: usize,
+}
+
+impl Checks
+{
+   pub fn that(&mut self, name: &str, holds: bool)
+   {
+      if holds
+      {
+         self.passed += 1;
+      }
+      else
+      {
+         self.failed += 1;
+         println!("FAIL {name}");
+      }
+   }
+
+   pub fn fixture(&mut self, name: &str) -> Vec<u8>
+   {
+      match std::fs::read(format!("{}/{name}", self.folder).as_str())
+      {
+         Ok(bytes) => bytes,
+         Err(error) => {
+            self.that(&format!("read {name}: {error}"), false);
+            Vec::new()
+         }
+      }
+   }
+}
+
+fn main() -> u8
+{
+   let Some(folder) = std::env::args().nth(1) else {
+      println!("usage: conformance FIXTURES");
+      return 2;
+   };
+   let mut checks = Checks { folder: folder.to_string(), passed: 0, failed: 0 };
+   wire::check(&mut checks);
+   hub::check(&mut checks);
+   transport::check(&mut checks);
+   aegis::check(&mut checks);
+   cpu::check(&mut checks);
+   println!("{} checks passed, {} failed", checks.passed, checks.failed);
+   if checks.failed == 0 { 0 } else { 1 }
+}

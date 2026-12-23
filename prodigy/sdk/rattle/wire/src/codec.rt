@@ -1,0 +1,389 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! Little-endian readers and writers.
+
+use crate::error::WireError;
+use std::marker::Model;
+
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian };
+
+/// The most elements any array or map may have, checked before anything is allocated for it.
+pub const MAX_WIRE_COLLECTION_ELEMENTS: usize = 16384;
+
+/// The bytes that are left to read. A contract sees it as that list.
+#[derive(Drop)]
+pub struct Reader<'a>
+{
+   rest: &'a [u8],
+}
+
+impl<'a> Model for Reader<'a>
+{
+   ghost Value = { List ℕ };
+   ghost Reader = { λ rest. rest.now };
+}
+
+impl<'a> Reader<'a>
+{
+   pub fn new(bytes: &'a [u8]) -> Reader<'a>
+      ensures { result ≡ bytes.now }
+   {
+      Reader { rest: bytes }
+   }
+
+   pub fn remaining(&self) -> usize
+      ensures { result ≡ length self.now }
+   {
+      self.rest.len()
+   }
+
+   pub fn rest(&self) -> &'a [u8]
+      ensures { result.now ≡ self.now }
+   {
+      self.rest
+   }
+
+   /// The next `count` bytes. If fewer are left it takes none.
+   pub fn raw(&mut self, count: usize) -> Result<&'a [u8], WireError>
+      ensures {
+         elim result [
+            | Ok bytes ↦ (length bytes.now ≡ count) × (self.old ≡ bytes.now ++ self.new)
+            | Err _ ↦ (length self.old < count) × (self.new ≡ self.old)
+         ]
+      }
+   {
+      let rest = self.rest;
+      match rest.split_at_checked(count)
+      {
+         Some((bytes, after)) => {
+            self.rest = after;
+            Ok(bytes)
+         }
+         None => Err(WireError::Truncated),
+      }
+   }
+
+   pub fn array<const N: usize>(&mut self) -> Result<[u8; N], WireError>
+      ensures {
+         elim result [
+            | Ok bytes ↦ (length bytes ≡ N) × (self.old ≡ bytes ++ self.new)
+            | Err _ ↦ (length self.old < N) × (self.new ≡ self.old)
+         ]
+      }
+   {
+      let rest = self.rest;
+      match rest.split_first_chunk::<N>()
+      {
+         Some((bytes, after)) => {
+            self.rest = after;
+            Ok(*bytes)
+         }
+         None => Err(WireError::Truncated),
+      }
+   }
+
+   pub fn magic(&mut self, expected: &[u8; 8]) -> Result<(), WireError>
+      ensures { result ≡ Ok tt → self.old ≡ expected.now ++ self.new }
+   {
+      if self.array::<8>()? == *expected { Ok(()) } else { Err(WireError::InvalidMagic) }
+   }
+
+   pub fn version(&mut self, expected: u8) -> Result<(), WireError>
+      ensures { result ≡ Ok tt → self.old ≡ [ expected ] ++ self.new }
+   {
+      if self.u8()? == expected { Ok(()) } else { Err(WireError::InvalidVersion) }
+   }
+
+   /// Every byte has to have been read.
+   pub fn finish(&self) -> Result<(), WireError>
+      ensures { result ≡ Ok tt → self.now ≡ [] }
+   {
+      if self.rest.is_empty() { Ok(()) } else { Err(WireError::TrailingBytes) }
+   }
+
+   pub fn u8(&mut self) -> Result<u8, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ [ it ] ++ self.new }
+   {
+      Ok(u8::from_le_bytes(self.array::<1>()?))
+   }
+
+   pub fn boolean(&mut self) -> Result<bool, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ [ specs.flag it ] ++ self.new }
+   {
+      match self.u8()?
+      {
+         0 => Ok(false),
+         1 => Ok(true),
+         _ => Err(WireError::InvalidBoolean),
+      }
+   }
+
+   pub fn u16(&mut self) -> Result<u16, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ little_endian 2 it ++ self.new }
+   {
+      Ok(u16::from_le_bytes(self.array::<2>()?))
+   }
+
+   pub fn u32(&mut self) -> Result<u32, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ little_endian 4 it ++ self.new }
+   {
+      Ok(u32::from_le_bytes(self.array::<4>()?))
+   }
+
+   pub fn i32(&mut self) -> Result<i32, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ specs.signed_word 4 it ++ self.new }
+   {
+      Ok(self.u32()?.cast_signed())
+   }
+
+   pub fn u64(&mut self) -> Result<u64, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ little_endian 8 it ++ self.new }
+   {
+      Ok(u64::from_le_bytes(self.array::<8>()?))
+   }
+
+   pub fn i64(&mut self) -> Result<i64, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ specs.signed_word 8 it ++ self.new }
+   {
+      Ok(self.u64()?.cast_signed())
+   }
+
+   pub fn length_u32(&mut self) -> Result<usize, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ little_endian 4 it ++ self.new }
+   {
+      match usize::try_from(self.u32()?)
+      {
+         Ok(count) => Ok(count),
+         Err(_) => Err(WireError::ValueTooLarge),
+      }
+   }
+
+   pub fn string(&mut self) -> Result<String, WireError>
+      ensures { (it : _) → result ≡ Ok it → self.old ≡ specs.text it ++ self.new }
+   {
+      let count = self.length_u32()?;
+      utf8(self.raw(count)?)
+   }
+
+   /// A collection's count, which is within the limit and fits in the bytes that are left.
+   pub fn collection_count(&mut self, min_element_bytes: usize) -> Result<usize, WireError>
+      requires { 0 < min_element_bytes }
+      ensures bounded { (count : ℕ) → result ≡ Ok count → count ≤ 16384 }
+      ensures present { (count : ℕ) → result ≡ Ok count → count ≤ length self.new / min_element_bytes }
+      ensures read { (count : ℕ) → result ≡ Ok count → self.old ≡ little_endian 4 count ++ self.new }
+   {
+      let count = self.length_u32()?;
+      if count > MAX_WIRE_COLLECTION_ELEMENTS || count > self.rest.len() / min_element_bytes
+      {
+         return Err(WireError::CollectionTooLarge);
+      }
+      Ok(count)
+   }
+
+   /// Grows only as elements decode, so a hostile count is never an allocation.
+   pub fn array_of<T: Decode + Drop>(&mut self) -> Result<Vec<T>, WireError>
+      ensures {
+         (items : _) → result ≡ Ok items → (start : List ℕ)
+            × (self.old ≡ little_endian 4 (length items) ++ start)
+            × specs.Through T-Decode.reads items start self.new
+      }
+   {
+      let count = self.collection_count(T::min_bytes())?;
+      let mut items = Vec::new();
+      for _ in 0..count
+      {
+         items.push(T::decode(self)?);
+      }
+      Ok(items)
+   }
+}
+
+pub fn utf8(bytes: &[u8]) -> Result<String, WireError>
+   ensures { (text : _) → result ≡ Ok text → text ≡ bytes.now }
+{
+   match String::from_utf8(bytes.to_vec())
+   {
+      Ok(text) => Ok(text),
+      Err(_) => Err(WireError::InvalidUtf8),
+   }
+}
+
+pub trait Decode
+{
+   /// How the value relates the bytes before it was read and those after.
+   ghost reads: { Self → List ℕ → List ℕ → Type 0 } = { λ _ _ _. ⊤ };
+
+   /// The fewest bytes that one takes.
+   fn min_bytes() -> usize
+      ensures { 0 < result };
+
+   fn decode(reader: &mut Reader<'_>) -> Result<Self, WireError>
+      ensures { (it : _) → result ≡ Ok it → reads it reader.old reader.new };
+}
+
+pub trait Encode
+{
+   /// How the value relates the bytes before it was written and those after.
+   ghost writes: { Self → List ℕ → List ℕ → Type 0 } = { λ _ _ _. ⊤ };
+
+   fn encode(&self, writer: &mut Writer) -> Result<(), WireError>
+      ensures { result ≡ Ok tt → writes self.now writer.old writer.new };
+}
+
+/// A contract sees the bytes that were written.
+#[derive(Drop)]
+pub struct Writer
+{
+   bytes: Vec<u8>,
+}
+
+impl Model for Writer
+{
+   ghost Value = { List ℕ };
+   ghost Writer = { λ bytes. bytes };
+}
+
+impl Writer
+{
+   pub fn new() -> Writer
+      ensures { result ≡ [] }
+   {
+      Writer { bytes: Vec::new() }
+   }
+
+   pub fn finish(self) -> Vec<u8>
+      ensures { result ≡ self }
+   {
+      self.bytes
+   }
+
+   pub fn raw(&mut self, bytes: &[u8])
+      ensures { self.new ≡ self.old ++ bytes.now }
+   {
+      self.bytes.extend_from_slice(bytes);
+   }
+
+   pub fn u8(&mut self, value: u8)
+      ensures { self.new ≡ self.old ++ [ value ] }
+   {
+      self.bytes.push(value);
+   }
+
+   pub fn boolean(&mut self, value: bool)
+      ensures { self.new ≡ self.old ++ [ specs.flag value ] }
+   {
+      self.u8(if value { 1 } else { 0 });
+   }
+
+   pub fn u16(&mut self, value: u16)
+      ensures { self.new ≡ self.old ++ little_endian 2 value }
+   {
+      self.raw(&value.to_le_bytes());
+   }
+
+   pub fn u32(&mut self, value: u32)
+      ensures { self.new ≡ self.old ++ little_endian 4 value }
+   {
+      self.raw(&value.to_le_bytes());
+   }
+
+   pub fn i32(&mut self, value: i32)
+      ensures { self.new ≡ self.old ++ specs.signed_word 4 value }
+   {
+      self.raw(&value.to_le_bytes());
+   }
+
+   pub fn u64(&mut self, value: u64)
+      ensures { self.new ≡ self.old ++ little_endian 8 value }
+   {
+      self.raw(&value.to_le_bytes());
+   }
+
+   pub fn i64(&mut self, value: i64)
+      ensures { self.new ≡ self.old ++ specs.signed_word 8 value }
+   {
+      self.raw(&value.to_le_bytes());
+   }
+
+   pub fn length_u32(&mut self, count: usize) -> Result<(), WireError>
+      ensures { result ≡ Ok tt → self.new ≡ self.old ++ little_endian 4 count }
+   {
+      match u32::try_from(count)
+      {
+         Ok(count) => {
+            self.u32(count);
+            Ok(())
+         }
+         Err(_) => Err(WireError::ValueTooLarge),
+      }
+   }
+
+   pub fn string(&mut self, value: &str) -> Result<(), WireError>
+      ensures { result ≡ Ok tt → self.new ≡ self.old ++ specs.text value.now }
+   {
+      let bytes = value.as_bytes();
+      self.length_u32(bytes.len())?;
+      self.raw(bytes);
+      Ok(())
+   }
+
+   pub fn array_of<T: Encode>(&mut self, items: &[T]) -> Result<(), WireError>
+      ensures {
+         result ≡ Ok tt → specs.Through T-Encode.writes items.now
+            (self.old ++ little_endian 4 (length items.now)) self.new
+      }
+   {
+      self.length_u32(items.len())?;
+      for item in items
+      {
+         item.encode(self)?;
+      }
+      Ok(())
+   }
+}
+
+impl Decode for String
+{
+   ghost reads = { λ it before after. before ≡ specs.text it ++ after };
+
+   fn min_bytes() -> usize { 4 }
+
+   fn decode(reader: &mut Reader<'_>) -> Result<String, WireError>
+   {
+      reader.string()
+   }
+}
+
+impl Encode for String
+{
+   ghost writes = { λ it before after. after ≡ before ++ specs.text it };
+
+   fn encode(&self, writer: &mut Writer) -> Result<(), WireError>
+   {
+      writer.string(self.as_str())
+   }
+}
+
+impl Decode for u64
+{
+   ghost reads = { λ it before after. before ≡ little_endian 8 it ++ after };
+
+   fn min_bytes() -> usize { 8 }
+
+   fn decode(reader: &mut Reader<'_>) -> Result<u64, WireError>
+   {
+      reader.u64()
+   }
+}
+
+impl Encode for u64
+{
+   ghost writes = { λ it before after. after ≡ before ++ little_endian 8 it };
+
+   fn encode(&self, writer: &mut Writer) -> Result<(), WireError>
+   {
+      writer.u64(*self);
+      Ok(())
+   }
+}

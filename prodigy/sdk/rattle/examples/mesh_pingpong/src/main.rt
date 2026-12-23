@@ -1,0 +1,166 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! Two applications that exchange three pings. The advertiser serves role `clients`, and the subscriber finds it by its
+//! application name. It speaks the same lines as the other SDKs' mesh examples.
+//!
+//! One thread does everything, so a `stop` that comes during the exchange waits for it to end.
+
+#![dialect(Rust)]
+
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use prodigy_sdk::{Dispatch, NeuronHub, Pairing, ServiceRole};
+
+const ADVERTISER_APPLICATION: &str = "RattleMeshPingPongAdvertiser";
+const ROUNDS: u32 = 3;
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_FOR: Duration = Duration::from_secs(45);
+
+struct Mesh
+{
+   peer: Option<Pairing>,
+}
+
+impl Mesh
+{
+   fn consider(&mut self, pairing: Pairing)
+   {
+      if pairing.role != ServiceRole::Clients || pairing.peer_application_name.as_str() != ADVERTISER_APPLICATION
+      {
+         return;
+      }
+      self.peer = if pairing.activate { Some(pairing) } else { None };
+   }
+}
+
+impl Dispatch for Mesh
+{
+   fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Mesh>) {}
+
+   fn subscription_pairing(&mut self, _hub: &mut NeuronHub<Mesh>, pairing: Pairing)
+   {
+      self.consider(pairing);
+   }
+}
+
+fn main() -> io::Result<()>
+{
+   let mut hub = NeuronHub::from_process(Mesh { peer: None })?;
+   hub.acknowledges_credentials = true;
+   let own = hub.parameters.own_services.iter().find(|it| it.role == ServiceRole::Clients).copied();
+   if let Some(service) = own
+   {
+      let listener = TcpListener::bind(SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), service.port))?;
+      hub.signal_runtime_ready()?;
+      hub.signal_ready()?;
+      thread::spawn(move || {
+         loop
+         {
+            if let Ok((stream, _)) = listener.accept()
+            {
+               // A peer that breaks off can try again.
+               let _ = serve(stream);
+            }
+         }
+      });
+      return hub.run_forever();
+   }
+
+   let mut peer = hub.parameters.subscription_pairings.iter().find(|it| {
+      it.role == ServiceRole::Clients && it.peer_application_name.as_str() == ADVERTISER_APPLICATION
+   }).cloned();
+   // It can take live pairings before its advertiser exists.
+   hub.signal_runtime_ready()?;
+   while peer.is_none()
+   {
+      if !hub.run_once()?
+      {
+         if !hub.has_listener()
+         {
+            return Ok(());
+         }
+         hub.reattach()?;
+      }
+      if hub.shutdown_requested()
+      {
+         return Ok(());
+      }
+      peer = hub.dispatch().and_then(|it| it.peer.clone());
+   }
+   if let Some(pairing) = peer
+   {
+      exchange(connect(&pairing)?)?;
+   }
+   hub.signal_ready()?;
+   hub.run_forever()
+}
+
+fn connect(pairing: &Pairing) -> io::Result<TcpStream>
+{
+   let target = SocketAddr::new(Ipv6Addr::from(pairing.address).into(), pairing.port);
+   let start = Instant::now();
+   loop
+   {
+      match TcpStream::connect_timeout(&target, Duration::from_secs(1))
+      {
+         Ok(stream) => return Ok(stream),
+         Err(error) => {
+            if start.elapsed() >= CONNECT_FOR
+            {
+               return Err(error);
+            }
+         }
+      }
+      thread::sleep(Duration::from_millis(250));
+   }
+}
+
+fn serve(stream: TcpStream) -> io::Result<()>
+{
+   limit(&stream)?;
+   let mut writer = stream.try_clone()?;
+   let mut reader = BufReader::new(stream);
+   for round in 0..ROUNDS
+   {
+      expect(&mut reader, "ping", round)?;
+      writer.write_all(format!("pong {round}\n").as_bytes())?;
+   }
+   Ok(())
+}
+
+fn exchange(stream: TcpStream) -> io::Result<()>
+{
+   limit(&stream)?;
+   let mut writer = stream.try_clone()?;
+   let mut reader = BufReader::new(stream);
+   for round in 0..ROUNDS
+   {
+      writer.write_all(format!("ping {round}\n").as_bytes())?;
+      expect(&mut reader, "pong", round)?;
+   }
+   Ok(())
+}
+
+fn limit(stream: &TcpStream) -> io::Result<()>
+{
+   stream.set_read_timeout(Some(IO_TIMEOUT))?;
+   stream.set_write_timeout(Some(IO_TIMEOUT))
+}
+
+fn expect(reader: &mut BufReader<TcpStream>, word: &str, round: u32) -> io::Result<()>
+{
+   let mut line = String::new();
+   if reader.read_line(&mut line)? == 0
+   {
+      return Err(io::Error::new(ErrorKind::UnexpectedEof, "the mesh peer closed the connection"));
+   }
+   if line.trim_end() != format!("{word} {round}")
+   {
+      return Err(io::Error::new(ErrorKind::InvalidData, format!("unexpected line: {line:?}")));
+   }
+   Ok(())
+}

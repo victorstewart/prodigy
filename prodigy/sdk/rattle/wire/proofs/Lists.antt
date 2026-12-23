@@ -1,0 +1,27 @@
+-- Copyright 2026 Victor Stewart
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a prefix of a list and the rest of it make up.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleGenerated.Prelude use Ok, Result
+
+from native.List use drop, length, length-take_of_le, replicate, take, take-append-drop, take-replicate
+from std.List use List, append_assoc, ◌++◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub zeros : (count : ℕ) → count ≤ 16 → take {A = ℕ} count (replicate 16 0) ≡ replicate count 0
+zeros count few = take-replicate count 16 0 ∙ ap (λ n. replicate n 0) (grind only few)
+
+-- A read after others takes the next part.
+pub and_then : (front part : List ℕ) {all next rest : List ℕ}
+    → all ≡ front ++ next → next ≡ part ++ rest → all ≡ (front ++ part) ++ rest
+and_then front part {rest} so_far is = so_far ∙ ap (λ it. front ++ it) is ∙ sym (append_assoc front part rest)
+
+pub ok_same : {A E : Type 0} {x y : A} → ◌≡◌ {A = Result A E} (Ok x) (Ok y) → x ≡ y
+ok_same is = cc only is
+
+-- And a write after others adds it.
+pub and_also : (start front part : List ℕ) {middle after : List ℕ}
+    → middle ≡ start ++ front → after ≡ middle ++ part → after ≡ start ++ (front ++ part)
+and_also start front part so_far is = is ∙ ap (λ it. it ++ part) so_far ∙ append_assoc start front part

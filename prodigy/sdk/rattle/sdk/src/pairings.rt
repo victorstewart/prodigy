@@ -1,0 +1,98 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! The pairings that a container holds, and what a change of them asks for.
+
+#![dialect(Rust)]
+
+use std::collections::BTreeMap;
+
+use prodigy_wire::{ContainerParameters, Pairing};
+
+/// The secret alone names a pairing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Activation
+{
+   RegisterAdvertiser(Pairing),
+   ConnectSubscriber(Pairing),
+   DeactivateAdvertiser([u8; 16]),
+   DeactivateSubscriber([u8; 16]),
+}
+
+#[derive(Default)]
+pub struct PairingBook
+{
+   advertisements: BTreeMap<[u8; 16], Pairing>,
+   subscriptions: BTreeMap<[u8; 16], Pairing>,
+}
+
+impl PairingBook
+{
+   pub fn advertisement(&self, secret: &[u8; 16]) -> Option<&Pairing>
+   {
+      self.advertisements.get(secret)
+   }
+
+   pub fn subscription(&self, secret: &[u8; 16]) -> Option<&Pairing>
+   {
+      self.subscriptions.get(secret)
+   }
+
+   pub fn seed(&mut self, parameters: &ContainerParameters) -> Vec<Activation>
+   {
+      let mut actions = Vec::new();
+      for pairing in &parameters.advertisement_pairings
+      {
+         actions.extend(self.apply_advertisement(pairing.clone()));
+      }
+      for pairing in &parameters.subscription_pairings
+      {
+         actions.extend(self.apply_subscription(pairing.clone()));
+      }
+      actions
+   }
+
+   pub fn apply_advertisement(&mut self, pairing: Pairing) -> Option<Activation>
+   {
+      let secret = pairing.secret;
+      if !apply(&mut self.advertisements, &pairing)
+      {
+         return None;
+      }
+      Some(if pairing.activate { Activation::RegisterAdvertiser(pairing) } else { Activation::DeactivateAdvertiser(secret) })
+   }
+
+   pub fn apply_subscription(&mut self, pairing: Pairing) -> Option<Activation>
+   {
+      let secret = pairing.secret;
+      if !apply(&mut self.subscriptions, &pairing)
+      {
+         return None;
+      }
+      Some(if pairing.activate { Activation::ConnectSubscriber(pairing) } else { Activation::DeactivateSubscriber(secret) })
+   }
+}
+
+/// Whether the pairing changed anything. A new connection replays the pairings that are held, which changes nothing.
+/// Nor does a revoke for an address that isn't held: when a peer moves, its old address is revoked under the same secret.
+fn apply(held: &mut BTreeMap<[u8; 16], Pairing>, pairing: &Pairing) -> bool
+{
+   let current = held.get(&pairing.secret);
+   if pairing.activate
+   {
+      if current == Some(pairing)
+      {
+         return false;
+      }
+      held.insert(pairing.secret, pairing.clone());
+      return true;
+   }
+   match current
+   {
+      Some(it) if it.address == pairing.address => {
+         held.remove(&pairing.secret);
+         true
+      }
+      _ => false,
+   }
+}

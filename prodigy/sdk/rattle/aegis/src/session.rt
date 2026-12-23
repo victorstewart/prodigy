@@ -1,0 +1,175 @@
+// Copyright 2026 Victor Stewart
+// SPDX-License-Identifier: Apache-2.0
+
+//! One frame: size u32, nonce 16, encrypted size u32, ciphertext, tag 16, zero padding to 16.
+
+use crate::ffi;
+
+pub const AEGIS_HEADER_BYTES: usize = 24;
+pub const AEGIS_TAG_BYTES: usize = 16;
+pub const AEGIS_MIN_FRAME_BYTES: usize = 48;
+pub const AEGIS_MAX_FRAME_BYTES: usize = 2097152;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AegisError
+{
+   /// A frame's length isn't its declared size, or its sizes are out of bounds.
+   InvalidFrame,
+   PlaintextTooLarge,
+   /// The frame wasn't made with this secret, or was changed.
+   Authentication,
+   Cipher,
+   Random,
+}
+
+impl AegisError
+{
+   #[total]
+   pub fn message(self) -> &'static str
+   {
+      match self
+      {
+         AegisError::InvalidFrame => "invalid Aegis frame",
+         AegisError::PlaintextTooLarge => "Aegis plaintext exceeds the frame limit",
+         AegisError::Authentication => "Aegis authentication failed",
+         AegisError::Cipher => "Aegis encryption failed",
+         AegisError::Random => "nonce generation failed",
+      }
+   }
+}
+
+/// A header that was checked: `plaintext_bytes` and the tag fit in the frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AegisHeader
+{
+   pub frame_bytes: usize,
+   pub nonce: [u8; 16],
+   pub plaintext_bytes: usize,
+}
+
+/// The size that a frame declares, if a frame may have it.
+#[total]
+pub fn declared_size(head: &[u8; 4]) -> Result<usize, AegisError>
+   ensures bounded { (size : ℕ) → result ≡ Ok size → (48 ≤ size) × (size ≤ 2097152) × (size % 16 ≡ 0) }
+{
+   let size = u32::from_le_bytes(*head) as usize;
+   if size < AEGIS_MIN_FRAME_BYTES || size > AEGIS_MAX_FRAME_BYTES || size % 16 != 0
+   {
+      return Err(AegisError::InvalidFrame);
+   }
+   Ok(size)
+}
+
+/// Checks a whole frame's header, before anything is decrypted.
+#[total]
+pub fn decode_header(frame: &[u8]) -> Result<AegisHeader, AegisError>
+   ensures whole { (it : _) → result ≡ Ok it → length frame.now ≡ it.frame_bytes }
+   ensures small { (it : _) → result ≡ Ok it → it.frame_bytes < 2 ^ 32 }
+   ensures fits { (it : _) → result ≡ Ok it → 24 + it.plaintext_bytes + 16 ≤ length frame.now }
+{
+   let Some((head, rest)) = frame.split_first_chunk::<4>() else {
+      return Err(AegisError::InvalidFrame);
+   };
+   let frame_bytes = declared_size(head)?;
+   let Some((nonce, rest)) = rest.split_first_chunk::<16>() else {
+      return Err(AegisError::InvalidFrame);
+   };
+   let Some((encrypted, _)) = rest.split_first_chunk::<4>() else {
+      return Err(AegisError::InvalidFrame);
+   };
+   let encrypted_bytes = u32::from_le_bytes(*encrypted) as usize;
+   if frame.len() != frame_bytes || encrypted_bytes < 16 || encrypted_bytes > frame_bytes - 24
+   {
+      return Err(AegisError::InvalidFrame);
+   }
+   Ok(AegisHeader { frame_bytes, nonce: *nonce, plaintext_bytes: encrypted_bytes - 16 })
+}
+
+/// The secret of one pairing. Both of its sides have the same.
+#[derive(Clone, Drop)]
+pub struct AegisSession
+{
+   secret: [u8; 16],
+}
+
+impl AegisSession
+{
+   #[total]
+   pub fn new(secret: [u8; 16]) -> AegisSession
+   {
+      AegisSession { secret }
+   }
+
+   #[total]
+   pub fn pairing_hash(&self) -> u64
+   {
+      ffi::pairing_hash(&self.secret)
+   }
+
+   /// What goes in a TCP Fast Open SYN: the pairing hash, and then `aux` as it is.
+   #[total]
+   pub fn build_tfo_data(&self, aux: &[u8]) -> Vec<u8>
+   {
+      let mut bytes = Vec::new();
+      bytes.extend_from_slice(self.pairing_hash().to_le_bytes().as_slice());
+      bytes.extend_from_slice(aux);
+      bytes
+   }
+
+   /// Appends one frame to `out`, under a fresh random nonce. On failure `out` is as it was.
+   pub fn encrypt_into(&self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<(), AegisError>
+   {
+      let mut nonce = [0u8; 16];
+      if !ffi::random_nonce(&mut nonce)
+      {
+         return Err(AegisError::Random);
+      }
+      self.encrypt_with_nonce(plaintext, &nonce, out)
+   }
+
+   /// Never use a nonce twice with one secret. Only tests should pick it.
+   #[total]
+   pub fn encrypt_with_nonce(&self, plaintext: &[u8], nonce: &[u8; 16], out: &mut Vec<u8>) -> Result<(), AegisError>
+   {
+      if plaintext.len() > AEGIS_MAX_FRAME_BYTES - 40
+      {
+         return Err(AegisError::PlaintextTooLarge);
+      }
+      let used = 40 + plaintext.len();
+      let padding = (16 - used % 16) % 16;
+      let size = ((used + padding) as u32).to_le_bytes();
+      let mut sealed = plaintext.to_vec();
+      let mut tag = [0u8; 16];
+      if !ffi::seal(sealed.as_mut_slice(), &mut tag, &size, nonce, &self.secret)
+      {
+         return Err(AegisError::Cipher);
+      }
+      out.extend_from_slice(size.as_slice());
+      out.extend_from_slice(nonce.as_slice());
+      out.extend_from_slice(((plaintext.len() + 16) as u32).to_le_bytes().as_slice());
+      out.extend_from_slice(sealed.as_slice());
+      out.extend_from_slice(tag.as_slice());
+      let zeros = [0u8; 16];
+      out.extend_from_slice(zeros.as_slice().split_at(padding).0);
+      Ok(())
+   }
+
+   /// The plaintext of one whole frame. Nothing of it is given unless it is authentic.
+   #[total]
+   pub fn decrypt(&self, frame: &[u8]) -> Result<Vec<u8>, AegisError>
+   {
+      let header = decode_header(frame)?;
+      let size = (header.frame_bytes as u32).to_le_bytes();
+      let body = frame.split_at(24).1;
+      let (sealed, rest) = body.split_at(header.plaintext_bytes);
+      let Some(tag) = rest.first_chunk::<16>() else {
+         return Err(AegisError::InvalidFrame);
+      };
+      let mut plaintext = sealed.to_vec();
+      if !ffi::open(plaintext.as_mut_slice(), tag, &size, &header.nonce, &self.secret)
+      {
+         return Err(AegisError::Authentication);
+      }
+      Ok(plaintext)
+   }
+}
