@@ -2312,6 +2312,9 @@ public:
   // Scheduling from a partial upload creates replacement UUIDs which become
   // duplicate runtimes when the remaining Neurons report their live copies.
   bool recoveringPersistedNeuronInventory = false;
+  // The master this Brain last saw go missing without a handoff. Its Prodigy
+  // process is gone, so its machine's replicas may be gone with it.
+  uint128_t lostFormerMasterUUID = 0;
   bool persistedMachineInventoryEnumerated = false;
   // A runtime-ready Neuron has acknowledged its network assignment, but only
   // stateUpload establishes its authoritative live-container inventory. Keep
@@ -19408,6 +19411,7 @@ public:
         pendingReplicatedContainerRuntimeStates[state.plan.config.deploymentID()].push_back(state);
       }
     }
+    withdrawLostFormerMasterReplicas();
     (void)replayRestoredContainerInventory();
   }
 
@@ -29309,6 +29313,7 @@ public:
           // The latter must enter the same quorum-gated recovery path: registrations
           // otherwise continue to defer derivation while the unavailable designation
           // remains persisted.
+          if (peerWasCurrentMaster && pendingDesignatedMasterPeerKey == 0) lostFormerMasterUUID = brain->uuid;
           startMasterMissingRecovery(brain, "brain-missing-local-vote");
         }
 
@@ -37695,6 +37700,7 @@ public:
       (void)deployment;
       applyPendingReplicatedContainerRuntimeStates(deploymentID);
     }
+    withdrawLostFormerMasterReplicas();
 
     // Deployment recovery still waits for healthy machine state transitions, but
     // interrupted addMachines journaling can resume immediately on promotion.
@@ -37891,6 +37897,7 @@ public:
 
     noMasterYet = false;
     pendingHandoffAuthoritySource = {};
+    lostFormerMasterUUID = 0;
     peerMasterIdentityPublicationPending = true;
     pendingDesignatedMasterPeerKey = 0;
     brain->isMasterBrain = true;
@@ -43800,6 +43807,36 @@ public:
       if (withdrawReplicaFromNewFlowRings(container, reason)) ++withdrawn;
     }
     return withdrawn;
+  }
+
+  // A successor elected because the master went missing already knows that
+  // machine's Prodigy process is gone. Waiting for its connect budget, its
+  // return or its inventory would keep sending new flows to replicas that may
+  // have died with it. Move them to a healthy replica elsewhere now. A
+  // replica with no such sibling stays admitted: its process may have
+  // survived, and nothing else could serve its flows.
+  void withdrawLostFormerMasterReplicas(void)
+  {
+    if (weAreMaster == false || lostFormerMasterUUID == 0) return;
+    const auto lost = machinesByUUID.find(lostFormerMasterUUID);
+    if (lost == machinesByUUID.end() || lost->second == nullptr) return;
+    Vector<ContainerView *> served = {};
+    for (const auto& [deploymentID, hosted] : lost->second->containersByDeploymentID)
+    {
+      const auto owner = deployments.find(deploymentID);
+      if (owner == deployments.end() || owner->second == nullptr) continue;
+      const bool sibling = std::any_of(owner->second->containers.begin(), owner->second->containers.end(),
+          [&](const ContainerView *container) {
+            return container != nullptr && container->machine != nullptr && container->machine != lost->second &&
+                container->machine->state != MachineState::hardwareFailure &&
+                container->machine->state != MachineState::decommissioning &&
+                container->state == ContainerState::healthy && !container->switchboardAdmissionWithheld &&
+                container->replacementTCPDrain == 0;
+          });
+      if (!sibling) continue;
+      for (ContainerView *container : hosted) served.push_back(container);
+    }
+    for (ContainerView *container : served) withdrawReplicaFromNewFlowRings(container, "master-lost");
   }
 
   // A Neuron process replaced by a planned in-place transition keeps its
@@ -52854,6 +52891,9 @@ public:
           bv->registrationFresh = true;
           if (!peerRegistrationWasFresh || bv->uuid != previousPeerUUID || bv->boottimens != previousPeerBootNs)
             bv->clearAuthorityElectionObservation();
+          // The same process answered again: only its link was lost.
+          if (!weAreMaster && bv->uuid == lostFormerMasterUUID && bv->uuid == previousPeerUUID &&
+              bv->boottimens == previousPeerBootNs) lostFormerMasterUUID = 0;
           bv->placementPolicyCapabilityAcknowledged = false;
           bv->provisioningFreezeCapabilityAcknowledged = false;
           bv->operatorDevicesCapabilityAcknowledged = false;
@@ -65693,6 +65733,7 @@ public:
             persistedMachineStateUploadPlansByMachine.insert_or_assign(
                 neuron->machine->uuid, std::move(acceptedStateUploadPlans));
             persistedMachineInventoryUploaded.insert(neuron->machine->uuid);
+            if (lostFormerMasterUUID == neuron->machine->uuid) lostFormerMasterUUID = 0;
             ContainerRetirementInventory retirementInventory = {};
             retirementInventory.authorityEpoch = masterAuthorityEpoch;
             retirementInventory.ioGeneration = neuron->ioGeneration;

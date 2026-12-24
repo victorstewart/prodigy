@@ -60402,6 +60402,103 @@ static void testNewFlowRingWithdrawsLostReplicaDuringPromotedRecovery(TestSuite&
                "new_flow_ring_withdrawn_replica_is_not_republished_before_health");
 }
 
+// A successor elected because the master went missing already knows that
+// machine's Prodigy process is gone: it moves new flows to healthy siblings
+// at promotion, not when a connect budget, a return or an inventory says so.
+static void testNewFlowRingWithdrawsLostFormerMasterReplicaAtPromotion(TestSuite& suite)
+{
+  constexpr int64_t boot = 1'700'000'000'000'000'000;
+  auto registerPeer = [](NewFlowRingFixture& f, BrainView& peer, int64_t bootNs) {
+    String buffer = {};
+    f.brain.brainHandler(&peer, buildBrainMessage(buffer, BrainTopic::registration, peer.uuid, bootNs,
+        uint64_t(ProdigyBinaryVersion), uint128_t(0), "linux-7.0.0"_ctv, "fedora"_ctv, "44"_ctv));
+  };
+  // The follower loses the master, then is promoted. Machines are inherited
+  // unready, as after a real election.
+  auto loseMaster = [&](NewFlowRingFixture& f, BrainView& peer) {
+    f.brain.nBrains = 3;
+    f.brain.weAreMaster = false;
+    peer.uuid = f.lost.uuid;
+    peer.boottimens = boot;
+    peer.machine = &f.lost;
+    peer.isMasterBrain = true;
+    f.brain.brains.insert(&peer);
+    f.brain.brainMissing(&peer);
+  };
+  auto promote = [](NewFlowRingFixture& f) {
+    f.brain.weAreMaster = true;
+    f.brain.recoveringPersistedNeuronInventory = true;
+    f.brain.withdrawLostFormerMasterReplicas();
+  };
+  {
+    ScopedRing scopedRing = {};
+    NewFlowRingFixture f = {};
+    BrainView peer = {};
+    loseMaster(f, peer);
+    suite.expect(f.brain.lostFormerMasterUUID == f.lost.uuid && !f.replica.switchboardAdmissionWithheld,
+                 "new_flow_ring_follower_records_the_lost_master_without_withdrawing");
+    promote(f);
+    suite.expect(f.replica.switchboardAdmissionWithheld &&
+                     NewFlowRingFixture::routeEvents(f.router, f.replica).equals("C"_ctv),
+                 "new_flow_ring_promotion_closes_the_lost_masters_replica_on_other_routers");
+    suite.expect(!f.sibling.switchboardAdmissionWithheld &&
+                     NewFlowRingFixture::routeEvents(f.router, f.sibling).size() == 0,
+                 "new_flow_ring_promotion_keeps_the_sibling_admitted");
+    // A router whose control stream comes up later must not be told to open it.
+    f.clearBuffers();
+    f.brain.sendNeuronSwitchboardStateSync(&f.router);
+    suite.expect(NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0 &&
+                     NewFlowRingFixture::routeEvents(f.router, f.sibling).equals("O"_ctv),
+                 "new_flow_ring_promotion_withholds_the_replica_from_a_late_router");
+    // If its container survived, its own health receipt re-admits it.
+    f.clearBuffers();
+    f.deployment.containerIsHealthy(&f.replica);
+    suite.expect(!f.replica.switchboardAdmissionWithheld &&
+                     NewFlowRingFixture::routeEvents(f.router, f.replica).equals("O"_ctv),
+                 "new_flow_ring_lost_masters_surviving_replica_is_readmitted_on_health");
+    f.brain.brains.erase(&peer);
+  }
+  {
+    // Nothing else can serve: a container that outlived Prodigy still might.
+    ScopedRing scopedRing = {};
+    NewFlowRingFixture f = {};
+    BrainView peer = {};
+    f.sibling.state = ContainerState::scheduled;
+    loseMaster(f, peer);
+    promote(f);
+    suite.expect(!f.replica.switchboardAdmissionWithheld &&
+                     NewFlowRingFixture::routeEvents(f.router, f.replica).size() == 0,
+                 "new_flow_ring_promotion_keeps_the_last_replica_admitted");
+    f.brain.brains.erase(&peer);
+  }
+  {
+    // A planned handoff execs in place and keeps its containers.
+    ScopedRing scopedRing = {};
+    NewFlowRingFixture f = {};
+    BrainView peer = {};
+    f.brain.noMasterYet = true;
+    f.brain.pendingDesignatedMasterPeerKey = uint128_t(0x71A9);
+    loseMaster(f, peer);
+    promote(f);
+    suite.expect(f.brain.lostFormerMasterUUID == 0 && !f.replica.switchboardAdmissionWithheld,
+                 "new_flow_ring_planned_handoff_keeps_the_former_masters_replica");
+    f.brain.brains.erase(&peer);
+  }
+  for (const bool sameProcess : {true, false})
+  {
+    // Only the same process answering again proves nothing was lost.
+    ScopedRing scopedRing = {};
+    NewFlowRingFixture f = {};
+    BrainView peer = {};
+    loseMaster(f, peer);
+    registerPeer(f, peer, sameProcess ? boot : boot + 1);
+    suite.expect((f.brain.lostFormerMasterUUID == 0) == sameProcess,
+                 sameProcess ? "new_flow_ring_same_master_process_return_clears_the_loss"
+                             : "new_flow_ring_restarted_master_return_keeps_the_loss");
+    f.brain.brains.erase(&peer);
+  }
+}
+
 static void testNewFlowRingWithdrawsReplicaOnNeuronBootChange(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -60541,6 +60638,7 @@ static void testNewFlowRingReadmitsWithdrawnReplicaOnHealth(TestSuite& suite)
 static void runNewFlowRingWithdrawalTests(TestSuite& suite)
 {
   testNewFlowRingWithdrawsLostReplicaDuringPromotedRecovery(suite);
+  testNewFlowRingWithdrawsLostFormerMasterReplicaAtPromotion(suite);
   testNewFlowRingWithdrawsReplicaOnNeuronBootChange(suite);
   testNewFlowRingRecoveryDoesNotAdmitScheduledReplica(suite);
   testNewFlowRingReadmitsWithdrawnReplicaOnHealth(suite);
