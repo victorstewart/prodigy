@@ -181,6 +181,9 @@ public:
 
 class TestBrain : public BrainBase {
 public:
+  Vector<uint64_t> retiredInPlaceVersions = {};
+  void retireHaltedInPlaceVersion(uint64_t deploymentID) override { retiredInPlaceVersions.push_back(deploymentID); }
+
 
   uint32_t scaleRequests = 0, minimumMachines = 0;
   ApplicationConfig requestedScale;
@@ -9272,7 +9275,11 @@ static void testFailedStatefulRolloutRecoversWithACorrectedPlan(TestSuite& suite
                    updated->state == ContainerState::healthy && updated->runtimeReady,
                "failed_stateful_rollout_first_member_serves_the_new_version");
   if (!updated || !refused) return;
+  suite.expect(fixture.brain.retiredInPlaceVersions.empty(), "stateful_rollout_keeps_its_version_until_it_halts");
   failed->containerInPlaceUpdateReceipt(refused, ContainerInPlaceUpdateResult::refused, "neuron refused"_ctv);
+  suite.expect(fixture.brain.retiredInPlaceVersions.size() == 1 &&
+                   fixture.brain.retiredInPlaceVersions[0] == failed->plan.config.deploymentID(),
+               "halted_stateful_rollout_retires_its_version");
 
   // The halted version keeps its member; the predecessor serves the other
   // two again and autoscales, counting the updated member as holding its slot.

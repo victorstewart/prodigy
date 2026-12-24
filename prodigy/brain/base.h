@@ -803,6 +803,9 @@ public:
   void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);
   void sendSingleHolderStatus(ContainerView *member);
   void noteSingleHolderMemberChanged(ContainerView *container);
+  // A same-container rollout of this deployment halted: a resubmission of its
+  // release is a new attempt and needs a new version ID.
+  virtual void retireHaltedInPlaceVersion(uint64_t deploymentID) { (void)deploymentID; }
   void reconcileSingleHolderService(uint64_t service, ContainerView *changedMember = nullptr);
   void reconcileAllSingleHolderServices(void);
   void noteSingleHolderMachineStreamLost(const Machine *machine);
