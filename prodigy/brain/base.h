@@ -1995,6 +1995,9 @@ public:
     (void)suppressed;
     return true;
   }
+  // A router that still holds another master's exec carrier refuses every route
+  // until its bound reset; the replay after that reset delivers them all.
+  virtual bool carrierResetOwesRoutes(const Machine *) const { return false; }
   void sendNeuronSwitchboardStateSync(Machine *machine, bool replayContainerRoutes = true,
       const bytell_hash_set<uint128_t> *checkpointLocalOwners = nullptr);
   void buildSwitchboardFleetRoutableSubnets(Vector<DistributableExternalSubnet>& subnets) const;

@@ -4781,6 +4781,14 @@ public:
     });
   }
 
+  // The master closed an owner of the sealed set instead of re-opening it.
+  void releaseRetainedWorkerWormholeOwner(uint32_t containerID)
+  {
+    if (!retainedWorkerWormholeOwners.erase(containerID) || !retainedWorkerWormholeOwners.empty()) return;
+    syncBoundaryMaps();
+    requestRuntimeRoutingReconciliation();
+  }
+
   void closeWormholesToContainer(uint32_t containerID)
   {
     noteRuntimeContainerAccounted(containerID);

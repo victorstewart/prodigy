@@ -594,6 +594,10 @@ public:
     return -1;
   }
 
+  // The exec carrier this Brain machine's Neuron inherited and has not
+  // retired, whichever master issued it.
+  virtual const struct ProdigyWorkerBundleTransitionBinding *inheritedBrainMachineCarrier(void) const { return nullptr; }
+
   // Drops a sealed carrier whose exec attempt was cancelled.
   virtual void cancelBrainMachineBundleExecCarrier(const char *) {}
 };

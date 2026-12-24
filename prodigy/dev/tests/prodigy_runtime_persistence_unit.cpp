@@ -179,6 +179,17 @@ public:
     installedBundleDigestReady = true;
   }
 
+  void sealReplicatedOwnerForTest(uint32_t containerID)
+  {
+    auto& row = inheritedWorkerExecSnapshot->replicatedEndpoints.emplace_back();
+    row.containerID = containerID;
+  }
+
+  size_t sealedReplicatedOwnersForTest() const
+  {
+    return inheritedWorkerExecSnapshot ? inheritedWorkerExecSnapshot->replicatedEndpoints.size() : 0;
+  }
+
   void dropWorkerExecCarrierForTest()
   {
     inheritedWorkerExecSnapshot.reset();
@@ -4750,6 +4761,52 @@ static void testPromotedMasterRebindsInheritedWorkerCarrier(TestSuite& suite)
       suite.expect(keepsCrashed(neuron) && stream.wBuffer.size() == 0, refusal.name);
     });
   }
+  // The master closes a replica instead of re-opening it: the carrier must not
+  // keep waiting for that owner, before or after the re-bind.
+  withWorker("worker_carrier_close_authenticates", [&](auto& neuron, auto& stream) {
+    neuron.sealReplicatedOwnerForTest(0x05000013);
+    neuron.sealReplicatedOwnerForTest(0x06000013);
+    deliver(neuron, NeuronTopic::closeSwitchboardWormholesToContainer, uint32_t(0x07000013));
+    suite.expect(neuron.sealedReplicatedOwnersForTest() == 2, "close_of_another_replica_keeps_the_sealed_owners");
+    deliver(neuron, NeuronTopic::closeSwitchboardWormholesToContainer, uint32_t(0x05000013));
+    suite.expect(neuron.sealedReplicatedOwnersForTest() == 1, "close_releases_the_sealed_owner");
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+            encode(promoted));
+    deliver(neuron, NeuronTopic::closeSwitchboardWormholesToContainer, uint32_t(0x06000013));
+    deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::solicitWorkerBundleResetReceipt);
+    stream.wBuffer.clear();
+    deliver(neuron, NeuronTopic::resetSwitchboardState, boundReset(promoted));
+    suite.expect(neuron.sealedReplicatedOwnersForTest() == 0 && !neuron.brainCommandsRejectedForTest() &&
+                     stream.wBuffer.size() > 0,
+                 "reset_succeeds_once_every_sealed_owner_is_closed");
+  });
+
+  // A Brain machine is asked from the rollout record; it says it holds nothing.
+  for (const bool brainMachine : {true, false})
+    withWorker("brain_machine_without_carrier_authenticates", [&](auto& neuron, auto& stream) {
+      neuron.dropWorkerExecCarrierForTest();
+      neuron.isBrain = brainMachine;
+      deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+              encode(promoted));
+      bool answered = false;
+      if (stream.wBuffer.size() >= sizeof(Message))
+      {
+        auto *message = reinterpret_cast<Message *>(stream.wBuffer.data());
+        uint8_t *args = message->args;
+        bool success = true;
+        String digest, status;
+        Message::extractArg<ArgumentNature::fixed>(args, success);
+        Message::extractToStringView(args, digest);
+        Message::extractToStringView(args, status);
+        answered = NeuronTopic(message->topic) == NeuronTopic::updateBundle && !success &&
+            digest == promoted.targetBundleSHA256 &&
+            status == ProdigyIngressValidation::workerBundlePreparationRefusal(promoted.operationID);
+      }
+      suite.expect(brainMachine ? answered : stream.wBuffer.size() == 0,
+                   brainMachine ? "brain_machine_without_a_carrier_answers_the_rebind"
+                                : "worker_without_a_carrier_stays_silent");
+    });
+
   withWorker("rebind_refuses_without_an_inherited_carrier", [&](auto& neuron, auto& stream) {
     neuron.dropWorkerExecCarrierForTest();
     deliver(neuron, NeuronTopic::transitionToNewBundle, ProdigyIngressValidation::rebindWorkerBundleResetCarrier,

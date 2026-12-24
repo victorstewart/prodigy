@@ -5950,6 +5950,11 @@ public:
     return inheritedWorkerExecSnapshot ? &inheritedWorkerExecSnapshot->binding : nullptr;
   }
 
+  const ProdigyWorkerBundleTransitionBinding *inheritedBrainMachineCarrier() const override
+  {
+    return isBrain ? inheritedWorkerBundleResetBinding() : nullptr;
+  }
+
   const ProdigyWorkerBundleTransitionBinding *inheritedWorkerBundleTransitionBinding() const
   {
     return inheritedWorkerExecResumedSource ? nullptr : inheritedWorkerBundleResetBinding();
@@ -6036,6 +6041,21 @@ public:
     inheritedWorkerExecSnapshot.reset();
     inheritedWorkerExecEndpointsTaken.clear();
     inheritedWorkerReplicatedOwnersTaken.clear();
+  }
+
+  // The Brain's terminal close of a replica on another machine also ends its
+  // place in the sealed set. Kept there, a row nobody will re-open would hold
+  // every later route and the carrier's retirement.
+  void releaseInheritedReplicatedOwner(uint32_t containerID)
+  {
+    if (!inheritedWorkerExecSnapshot) return;
+    auto& rows = inheritedWorkerExecSnapshot->replicatedEndpoints;
+    const auto kept = std::remove_if(rows.begin(), rows.end(),
+        [containerID](const auto& row) { return row.containerID == containerID; });
+    if (kept == rows.end()) return;
+    rows.erase(kept, rows.end());
+    inheritedWorkerReplicatedOwnersTaken.erase(containerID);
+    if (switchboard) switchboard->releaseRetainedWorkerWormholeOwner(containerID);
   }
 
   void retireInheritedEndpointProcess(uint128_t containerUUID)
@@ -8815,6 +8835,20 @@ public:
     {
       std::fprintf(stderr, "neuron refused worker carrier re-bind operation=%s: %s\n",
                    String::toHex(offered.operationID).c_str(), refusal);
+      // A Brain machine is asked from the rollout record, which cannot say
+      // whether its carrier already retired. Answer, so its reset need not
+      // wait out the solicitation.
+      const auto *evidence = currentWorkerBundleResetEvidence();
+      if (isBrain && !inheritedWorkerExecSnapshot && !(evidence && *evidence == offered) && brain &&
+          !brain->commandsRejected && !brain->transportLifecycleCandidate && !Ring::socketIsClosing(brain) &&
+          controlTransportCredentials.enabled &&
+          transportPeerProjectionControlCurrent(brain, brain->ioGeneration, offered.masterUUID) &&
+          controlPeerCurrentlyAuthorized(offered.masterUUID))
+      {
+        const String status = ProdigyIngressValidation::workerBundlePreparationRefusal(offered.operationID);
+        Message::construct(brain->wBuffer, NeuronTopic::updateBundle, false, offered.targetBundleSHA256, status);
+        Ring::queueSend(brain);
+      }
       return;
     }
     // The endpoint proofs stay exactly those the predecessor process sealed;
@@ -12771,6 +12805,7 @@ public:
 
           ensureSwitchboard()->setLocalContainerSubnet(lcsubnet6);
           ensureSwitchboard()->closeWormholesToContainer(containerID);
+          releaseInheritedReplicatedOwner(containerID);
           syncWhiteholeContainerWormholeRoutes();
           // Brain sends terminal close after consuming the exact exit proof.
           // Ordered control delivery allows Neuron to retire its replay copy.

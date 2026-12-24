@@ -60499,6 +60499,351 @@ static void testNewFlowRingWithdrawsLostFormerMasterReplicaAtPromotion(TestSuite
   }
 }
 
+// A follower Brain machine execs into the target, and its coordinator crashes
+// before that machine's carrier retired. Whichever Brain is promoted must take
+// the carrier over, on its own machine as on another one.
+static void testPromotedMasterTakesOverBrainMachineCarriers(TestSuite& suite)
+{
+  constexpr uint128_t clusterUUID = uint128_t(0x7c21);
+  constexpr uint128_t promotedUUID = uint128_t(0x7d20);
+  constexpr uint128_t crashedUUID = uint128_t(0x7d21);
+  constexpr uint128_t otherUUID = uint128_t(0x7d22);
+  const String source = "1111111111111111111111111111111111111111111111111111111111111111"_ctv;
+  const String target = "2222222222222222222222222222222222222222222222222222222222222222"_ctv;
+  enum class Case { own, other, otherRetired };
+  for (const Case which : {Case::own, Case::other, Case::otherRetired})
+  {
+    const std::string prefix = which == Case::own ? "takeover_own_" : which == Case::other ? "takeover_other_" : "takeover_retired_";
+    std::vector<std::string> names; // the suite keeps the pointers
+    names.reserve(64);
+    auto name = [&](const char *text) { return names.emplace_back(prefix + text).c_str(); };
+    ScopedFreshRing ring = {};
+    ScopedSocketPair sockets = {};
+    if (!sockets.create(suite, name("creates_socket"))) return;
+    struct CommittingBrain final : TestBrain {
+      mutable ProdigyPersistentMasterAuthorityPackage committed;
+      const ProdigyPersistentMasterAuthorityPackage *committedWorkerTransitionPackage() const override
+      {
+        committed.runtimeState = masterAuthorityRuntimeState;
+        return &committed;
+      }
+    } brain;
+    NoopBrainIaaS iaas = {};
+    TestNeuron local = {}, remoteNeuron = {};
+    BrainBase *previousBrain = thisBrain;
+    NeuronBase *previousNeuron = thisNeuron;
+    thisBrain = &brain;
+    thisNeuron = &local;
+    brain.iaas = &iaas;
+    local.uuid = promotedUUID;
+    local.isBrain = true;
+    local.setInstalledBundleDigestForTest(target);
+    remoteNeuron.uuid = otherUUID;
+    remoteNeuron.isBrain = true;
+    remoteNeuron.setInstalledBundleDigestForTest(target);
+    TestNeuron& holder = which == Case::own ? local : remoteNeuron;
+    const uint128_t machineUUID = holder.uuid;
+
+    brain.weAreMaster = true;
+    brain.noMasterYet = false;
+    brain.nBrains = 1;
+    brain.brainConfig.clusterUUID = clusterUUID;
+    brain.brainConfig.datacenterFragment = 1;
+    brain.boottimens = 2000;
+    brain.masterAuthorityEpoch = 7;
+    brain.masterAuthorityRuntimeState.generation = 21;
+    brain.durableMasterAuthorityRuntimeStateGeneration = 21;
+    brain.masterAuthorityRuntimeStateDurable = true;
+
+    ProdigyWorkerBundleTransitionBinding crashed = {};
+    crashed.operationID = uint128_t(0x5e1a20f0);
+    crashed.sourceBundleSHA256 = source;
+    crashed.targetBundleSHA256 = target;
+    crashed.clusterUUID = clusterUUID;
+    crashed.masterUUID = crashedUUID;
+    crashed.masterBootNs = 1000;
+    crashed.authorityGeneration = 11;
+    auto& record = brain.masterAuthorityRuntimeState.upgradeRolloutCoordinator;
+    record.operationID = crashed.operationID;
+    record.sourceBundleSHA256 = source;
+    record.targetBundleSHA256 = target;
+    record.coordinatorUUID = crashedUUID;
+    record.coordinatorBootNs = 1000;
+    record.phase = uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::followers);
+    record.followerBrainUUIDs = {promotedUUID, otherUUID};
+    if (which != Case::otherRetired) holder.inheritWorkerExecCarrierForTest(crashed, target);
+
+    Machine machine = {};
+    machine.uuid = machineUUID;
+    machine.isThisMachine = which == Case::own;
+    machine.fragment = 18;
+    machine.state = MachineState::healthy;
+    machine.runtimeReady = true;
+    machine.neuron.machine = &machine;
+    machine.neuron.isFixedFile = true;
+    machine.neuron.fslot = sockets.adoptLeftIntoFixedFileSlot();
+    machine.neuron.connected = machine.neuron.fslot >= 0;
+    machine.neuron.ioGeneration = 3;
+    ProdigyTransportTLSStream peer = {};
+    reserveTransportStream(machine.neuron);
+    reserveTransportStream(peer);
+    std::array<uint8_t, 32> psk = {};
+    psk.fill(45);
+    suite.require(machine.neuron.beginTransportAEGIS(true, psk.data(), "takeover-carrier"_ctv, promotedUUID, machineUUID) &&
+                      peer.beginTransportAEGIS(false, psk.data(), "takeover-carrier"_ctv, machineUUID, promotedUUID) &&
+                      completeTransportHandshake(machine.neuron, peer),
+                  name("authenticates_master_side_stream"));
+    machine.neuron.pendingSend = true;
+    brain.machines.insert(&machine);
+    brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+    auto *control = new NeuronBrainControlStream(); // a closed stream's address must never be reused
+    ProdigyTransportTLSStream remote = {};
+    reserveTransportStream(*control);
+    reserveTransportStream(remote);
+    suite.require(beginInheritedWorkerControlStream(holder, *control, remote, machineUUID, promotedUUID, clusterUUID),
+                  name("authenticates_neuron_side_stream"));
+    control->connected = true;
+    control->tlsPeerVerified = true;
+    control->tlsPeerUUID = promotedUUID;
+    control->fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    control->isFixedFile = false;
+    control->pendingSend = true;
+    holder.brain = control;
+
+    // Three replicas elsewhere: one served, one the promotion already
+    // withdrew, and one withdrawn after the take-over.
+    Rack rack = {};
+    rack.uuid = 72'001;
+    Machine host = {};
+    NewFlowRingFixture::activate(host, uint128_t(0x7d29), 19, 73, rack);
+    brain.machines.insert(&host);
+    brain.machinesByUUID.insert_or_assign(host.uuid, &host);
+    ApplicationDeployment deployment = {};
+    deployment.plan = makeDeploymentPlan(7'201, 720'010'001ULL);
+    deployment.state = DeploymentState::running;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+    ContainerView served = {}, withdrawn = {}, later = {};
+    const std::array<ContainerView *, 3> replicas = {&served, &withdrawn, &later};
+    for (size_t index = 0; index < replicas.size(); ++index)
+    {
+      ContainerView& container = *replicas[index];
+      NewFlowRingFixture::place(container, uint128_t(0x7dc0 + index), uint8_t(5 + index), ContainerState::healthy,
+                                deployment, host, brain);
+      Wormhole wormhole = {};
+      wormhole.externalAddress = IPAddress("2602:fac0:0:12ab:34cd::71", true);
+      wormhole.externalPort = 443;
+      wormhole.containerPort = 8443;
+      wormhole.layer4 = IPPROTO_TCP;
+      wormhole.source = ExternalAddressSource::registeredRoutablePrefix;
+      container.wormholes.push_back(wormhole);
+    }
+
+    // Routes sent before the take-over were refused through every retry.
+    brain.sendNeuronOpenSwitchboardWormholes(&served, served.wormholes);
+    served.wormholeRuntimePendingMachines.clear();
+    served.wormholeRuntimeFailedMachines = {machine.fragment};
+    served.wormholeRuntimeFailure.assign("wormhole routing acknowledgement timed out"_ctv);
+    suite.expect(!served.runtimeReady && served.wormholeRuntimeRevision.size() == 64, name("fixture_route_is_refused"));
+    withdrawn.switchboardAdmissionWithheld = true;
+    machine.neuron.wBuffer.clear();
+
+    auto topics = [&](NeuronTopic topic) {
+      uint32_t count = 0;
+      forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) { count += NeuronTopic(message->topic) == topic; });
+      return count;
+    };
+    auto transitionMarkers = [&] {
+      std::vector<uint8_t> markers;
+      forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::transitionToNewBundle || message->args == message->terminal()) return;
+        markers.push_back(*message->args);
+      });
+      return markers;
+    };
+    auto deliver = [&] {
+      String pending = machine.neuron.wBuffer;
+      machine.neuron.wBuffer.clear();
+      forEachMessageInBuffer(pending, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::transitionToNewBundle) return;
+        String frame = {};
+        frame.append(reinterpret_cast<uint8_t *>(message), message->size);
+        holder.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+      });
+    };
+    auto returnAnswers = [&] {
+      uint32_t returned = 0;
+      String pending = control->wBuffer;
+      control->wBuffer.clear();
+      forEachMessageInBuffer(pending, [&](Message *message) {
+        String frame = {};
+        frame.append(reinterpret_cast<uint8_t *>(message), message->size);
+        brain.neuronHandler(&machine.neuron, reinterpret_cast<Message *>(frame.data()));
+        returned += 1;
+      });
+      return returned;
+    };
+    using CarrierPhase = Brain::BrainMachineBundleCarrier::Phase;
+    auto carrier = [&]() -> const Brain::BrainMachineBundleCarrier * {
+      const auto it = brain.brainMachineBundleCarriers.find(machineUUID);
+      return it == brain.brainMachineBundleCarriers.end() ? nullptr : &it->second;
+    };
+    auto verify = [&](const String& installed) {
+      machine.neuron.bootstrapRegistrationGeneration = machine.neuron.ioGeneration;
+      machine.neuron.verifiedInstalledBundleSHA256 = installed;
+      machine.neuron.verifiedInstalledBundleIOGeneration = machine.neuron.ioGeneration;
+      machine.neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+    };
+
+    if (which != Case::own)
+    {
+      verify(source);
+      brain.adoptInheritedBrainMachineCarriers();
+      suite.expect(carrier() == nullptr, name("machine_still_on_the_source_is_left_alone"));
+      verify(target);
+      record.phase = uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::bundleStaging);
+      brain.adoptInheritedBrainMachineCarriers();
+      suite.expect(carrier() == nullptr, name("rollout_without_follower_execs_is_left_alone"));
+      record.phase = uint8_t(ProdigyUpgradeRolloutCoordinatorPhase::followers);
+    }
+    verify(target);
+    brain.adoptInheritedBrainMachineCarriers();
+    ProdigyWorkerBundleTransitionBinding taken = crashed;
+    taken.masterUUID = promotedUUID;
+    taken.masterBootNs = brain.boottimens;
+    taken.authorityGeneration = 21;
+    suite.expect(carrier() && carrier()->rebind && carrier()->phase == CarrierPhase::stored && carrier()->binding == taken,
+                 name("carrier_is_reissued_under_the_promoted_master"));
+    suite.expect(served.runtimeReady && served.wormholeRuntimeFailedMachines.empty() && served.wormholeRuntimeFailure.empty(),
+                 name("refused_routes_no_longer_hold_the_replica"));
+    brain.sendNeuronOpenSwitchboardWormholes(&served, served.wormholes);
+    suite.expect(topics(NeuronTopic::openSwitchboardWormholes) == 0 &&
+                     !served.wormholeRuntimePendingMachines.contains(machine.fragment) &&
+                     served.wormholeRuntimePendingMachines.contains(host.fragment),
+                 name("routes_wait_for_the_reset_on_this_router_only"));
+    served.wormholeRuntimePendingMachines.clear();
+    served.wormholeRuntimePendingIOGenerations.clear();
+    served.runtimeReady = true;
+    served.wormholeRuntimeFailureSuppressedReady = false;
+    machine.neuron.wBuffer.clear();
+
+    brain.driveBrainMachineCarrierResets();
+    brain.driveBrainMachineCarrierResets();
+    suite.expect(transitionMarkers() == std::vector<uint8_t>({ProdigyIngressValidation::rebindWorkerBundleResetCarrier,
+                                                              ProdigyIngressValidation::solicitWorkerBundleResetReceipt}) &&
+                     topics(NeuronTopic::resetSwitchboardState) == 0,
+                 name("rebind_and_solicitation_go_out_once_and_no_unbound_reset"));
+    deliver();
+    if (which == Case::otherRetired)
+    {
+      suite.expect(returnAnswers() == 1 && carrier() && carrier()->phase == CarrierPhase::unbound &&
+                       brain.updateSelfWorkerFailure.empty() && !machine.switchboardStateSyncPending,
+                   name("machine_without_a_carrier_continues_at_once"));
+      brain.adoptInheritedBrainMachineCarriers();
+      suite.expect(carrier()->phase == CarrierPhase::unbound, name("machine_is_asked_once_per_term"));
+    }
+    else
+    {
+      suite.expect(holder.inheritedWorkerCarrierBindingForTest() && *holder.inheritedWorkerCarrierBindingForTest() == taken &&
+                       !holder.brainCommandsRejectedForTest(),
+                   name("neuron_accepts_the_new_owner"));
+      suite.expect(returnAnswers() == 1 && machine.neuron.workerBundleResetReadyOperation == crashed.operationID,
+                   name("neuron_answers_the_new_owner"));
+      const_cast<Brain::BrainMachineBundleCarrier *>(carrier())->solicitationDeadlineMs = 1;
+      brain.expireBrainMachineCarrierDeadlines();
+      suite.expect(carrier()->phase == CarrierPhase::stored, name("answered_carrier_never_expires"));
+
+      // A replica withdrawn now and re-admitted before the reset.
+      later.wormholeRuntimeRevision = served.wormholeRuntimeRevision;
+      suite.expect(brain.withdrawReplicaFromNewFlowRings(&later, "test") && carrier()->withdrawnOwners.contains(later.uuid),
+                   name("withdrawal_is_recorded_on_the_carrier"));
+      later.switchboardAdmissionWithheld = false;
+      machine.neuron.wBuffer.clear();
+      auto& states = brain.committed.containerRuntimeStates;
+      for (ContainerView *container : replicas)
+      {
+        auto& state = states.emplace_back();
+        state.machineUUID = host.uuid;
+        state.plan.uuid = container->uuid;
+        state.plan.fragment = container->fragment;
+        state.plan.config.applicationID = deployment.plan.config.applicationID;
+        state.plan.config.versionID = deployment.plan.config.versionID;
+        state.plan.wormholes = container->wormholes;
+        state.plan.state = ContainerState::healthy;
+        state.plan.runtimeReady = true;
+        state.wormholeRuntimeRevision = served.wormholeRuntimeRevision;
+        state.wormholeRuntimeDesired = served.wormholeRuntimeDesired;
+      }
+      auto& inventory = brain.containerRetirementInventoryByMachine[machineUUID];
+      inventory.authorityEpoch = brain.masterAuthorityEpoch;
+      inventory.ioGeneration = machine.neuron.ioGeneration;
+      machine.runtimeReady = true;
+      String encoded = {};
+      bool applied = false, suppressed = false;
+      const bool ready = brain.prepareWorkerBundleSwitchboardReset(&machine, encoded, applied, suppressed);
+      ProdigyBoundWorkerSwitchboardReset proof = {};
+      suite.expect(ready && !encoded.empty() && BitseryEngine::deserializeSafe(encoded, proof) && proof.binding == taken &&
+                       proof.owners.owners.empty() && proof.replicatedOwners.size() == 1 &&
+                       proof.replicatedOwners[0].containerUUID == served.uuid,
+                   name("reset_names_only_the_replicas_this_router_kept"));
+      std::vector<uint32_t> closed;
+      forEachMessageInBuffer(machine.neuron.wBuffer, [&](Message *message) {
+        if (NeuronTopic(message->topic) != NeuronTopic::closeSwitchboardWormholesToContainer) return;
+        uint8_t *args = message->args;
+        uint32_t containerID = 0;
+        Message::extractArg<ArgumentNature::fixed>(args, containerID);
+        closed.push_back(containerID);
+      });
+      std::sort(closed.begin(), closed.end());
+      suite.expect(closed == std::vector<uint32_t>({withdrawn.generateContainerID(), later.generateContainerID()}) &&
+                       topics(NeuronTopic::openSwitchboardWormholes) == 1,
+                   name("reset_is_preceded_by_the_closes_it_relies_on"));
+      ProdigyIngressValidation::WorkerBundleResetReceipt receipt = {};
+      receipt.marker = ProdigyIngressValidation::workerBundleResetResult;
+      receipt.binding = taken;
+      receipt.sequence = machine.neuron.workerBundleResetSequence;
+      receipt.applied = true;
+      machine.neuron.wBuffer.clear();
+      machine.switchboardStateSyncPending = true;
+      machine.switchboardStateSyncReplayContainerRoutes = true;
+      machine.switchboardStateSyncIOGeneration = machine.neuron.ioGeneration;
+      brain.receiveWorkerBundleResetReceipt(&machine.neuron, receipt);
+      suite.expect(machine.neuron.workerBundleResetAppliedOperation == crashed.operationID && !brain.carrierResetOwesRoutes(&machine) &&
+                       topics(NeuronTopic::resetSwitchboardState) == 0 && topics(NeuronTopic::openSwitchboardWormholes) >= 1 &&
+                       served.wormholeRuntimePendingMachines.contains(machine.fragment),
+                   name("applied_reset_replays_the_routes_this_router_was_owed"));
+      machine.neuron.workerBundleRetirementPending = true;
+      machine.neuron.workerBundleRetirementSequence = receipt.sequence;
+      receipt.marker = ProdigyIngressValidation::workerBundleResetRetirementResult;
+      brain.receiveWorkerBundleResetReceipt(&machine.neuron, receipt);
+      suite.expect(carrier() == nullptr, name("carrier_retires"));
+      if (which == Case::other)
+      {
+        brain.adoptInheritedBrainMachineCarriers();
+        suite.expect(carrier() == nullptr, name("retired_carrier_is_not_asked_for_again"));
+      }
+    }
+
+    for (ContainerView *container : replicas)
+    {
+      prodigyCancelWormholeRuntimeAckDeadline(container);
+      host.removeContainerIndexEntry(container->deploymentID, container);
+      deployment.containers.erase(container);
+      brain.containers.erase(container->uuid);
+    }
+    brain.deployments.erase(deployment.plan.config.deploymentID());
+    brain.containerRetirementInventoryByMachine.erase(machineUUID);
+    for (Machine *each : {&machine, &host})
+    {
+      brain.machinesByUUID.erase(each->uuid);
+      brain.machines.erase(each);
+    }
+    holder.brain = nullptr;
+    thisNeuron = previousNeuron;
+    thisBrain = previousBrain;
+  }
+}
+
 static void testNewFlowRingWithdrawsReplicaOnNeuronBootChange(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -61815,6 +62160,7 @@ int main(void)
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "brain-machine-carrier-lifecycle") == 0)
   {
     testFollowerBrainMachineCarrierLifecycle(suite);
+    testPromotedMasterTakesOverBrainMachineCarriers(suite);
     std::printf("BRAIN_MACHINE_CARRIER_LIFECYCLE_RESULT failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -62781,6 +63127,7 @@ int main(void)
   testPeerBundleDroppedOnMasterChangeForcesResend(suite);
   testPromotedMasterCompletesInheritedWorkerTransition(suite);
   testFollowerBrainMachineCarrierLifecycle(suite);
+  testPromotedMasterTakesOverBrainMachineCarriers(suite);
   testBrainMachineExecSealsBoundCarrier(suite);
   testRowOfRetiredMachineDoesNotHoldRecovery(suite);
   testRecoveredRuntimeDefersStatelessRecoveryUntilInventoryBarrier(suite);
