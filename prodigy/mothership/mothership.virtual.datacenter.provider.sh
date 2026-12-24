@@ -2196,6 +2196,65 @@ fresh_provider_netns_handles()
 adopted_mode=0
 adopted_runtime_identity=""
 adopted_operation_dir=""
+# A machine's storage image is itself a file on this host. Where the host's
+# filesystem is XFS, attach the image as Neuron attaches container storage:
+# through a descriptor that leaves its timestamps alone, so a flush does not
+# also commit the host filesystem's log. Otherwise attach it ordinarily.
+mount_xfs_storage_image()
+{
+   python3 - "$1" "$2" <<'PYXFSIMAGE'
+import ctypes
+import errno
+import fcntl
+import os
+import struct
+import subprocess
+import sys
+
+image, target = sys.argv[1:]
+# fs/xfs/libxfs/xfs_fs.h and linux/loop.h
+XFS_IOC_FD_TO_HANDLE, XFS_IOC_OPEN_BY_HANDLE = 0xC038586A, 0xC038586B
+LOOP_CONFIGURE, LOOP_CTL_GET_FREE, LO_FLAGS_AUTOCLEAR = 0x4C0A, 0x4C82, 4
+
+def without_timestamps(backing):
+    handle, length = ctypes.create_string_buffer(64), ctypes.c_uint32(64)
+    def request(fd, flags, source, size):
+        return bytearray(struct.pack("@IPIPIPP", fd, 0, flags, source, size,
+                                     ctypes.addressof(handle), ctypes.addressof(length)))
+    try:
+        fcntl.ioctl(backing, XFS_IOC_FD_TO_HANDLE, request(backing, 0, 0, 0))
+        directory = os.open(os.path.dirname(image), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        quiet = fcntl.ioctl(directory, XFS_IOC_OPEN_BY_HANDLE,
+                            request(0, os.O_RDWR, ctypes.addressof(handle), length.value))
+        os.close(directory)
+    except OSError:
+        return backing
+    os.set_inheritable(quiet, False)
+    same = os.fstat(quiet)[1:3] == os.fstat(backing)[1:3]
+    return quiet if same else backing
+
+backing = without_timestamps(os.open(image, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC))
+control = os.open("/dev/loop-control", os.O_RDWR | os.O_CLOEXEC)
+for attempt in range(16):
+    device = "/dev/loop%d" % fcntl.ioctl(control, LOOP_CTL_GET_FREE)
+    loop = os.open(device, os.O_RDWR | os.O_CLOEXEC)
+    config = bytearray(304)
+    struct.pack_into("=II", config, 0, backing, 0)
+    struct.pack_into("=I", config, 60, LO_FLAGS_AUTOCLEAR)
+    try:
+        fcntl.ioctl(loop, LOOP_CONFIGURE, config)
+        break
+    except OSError as error:
+        os.close(loop)
+        if error.errno != errno.EBUSY:
+            raise
+else:
+    raise SystemExit("no free loop device for " + image)
+# The mount holds the loop once this process closes its own descriptor.
+raise SystemExit(subprocess.run(["mount", "-t", "xfs", device, target]).returncode)
+PYXFSIMAGE
+}
+
 # A replacement test machine has its own private mount namespace. Its applications
 # can still hold the original Btrfs /data subvolumes in their child namespaces.
 recover_storage_mounts()
@@ -3114,7 +3173,16 @@ fi
 [[ "$spare_machine_count" == 0 || ( "$storage_device_count" == 0 && "$fake_boundary" == 0 ) ]]
 required=(btrfs find findmnt flock install ip mkfs.btrfs mount mountpoint mv python3 realpath rm rmdir seq setsid stat sysctl tr truncate umount unshare xargs)
 [[ "$spare_machine_count" == 0 ]] || required+=(awk cp du mknod pivot_root ss touch)
-[[ "${storage_device_count}" -eq 0 ]] || required+=(mkfs.ext4)
+# Each container flush passes through this filesystem. ext4 commits its journal
+# for every one, which made a durable write several times slower than on XFS.
+# XFS needs its own log, so small fixture devices keep ext4's lower overhead.
+storage_filesystem=ext4
+if [[ "${storage_device_count}" -ne 0 && "${storage_device_mb}" -ge 1024 ]] && command -v mkfs.xfs >/dev/null &&
+   { grep -qw xfs /proc/filesystems || modprobe xfs 2>/dev/null; }
+then
+   storage_filesystem=xfs
+fi
+[[ "${storage_device_count}" -eq 0 ]] || required+=("mkfs.${storage_filesystem}")
 if [[ "${fake_boundary}" == "1" ]]
 then
    # ethtool disables TX checksum offload on the owned boundary edge.
@@ -3263,6 +3331,7 @@ vdc_owned_resources_absent()
    [[ ! -e "${filesystem_root}" && ! -L "${filesystem_root}" &&
       ! -e "${filesystem_image}" && ! -L "${filesystem_image}" ]] || return 1
    compgen -G "${workspace}/machine*.storage*.ext4" >/dev/null && return 1
+   compgen -G "${workspace}/machine*.storage*.xfs" >/dev/null && return 1
    [[ ! -e "${control_socket_path}" && ! -L "${control_socket_path}" &&
       ! -e "${control_socket_path%/*}" && ! -L "${control_socket_path%/*}" ]] || return 1
 
@@ -3403,7 +3472,7 @@ cleanup()
    done
    mountpoint -q "${filesystem_root}" && umount "${filesystem_root}" >/dev/null 2>&1 || true
    rm -rf "${filesystem_root}" >/dev/null 2>&1 || true
-   rm -f "${filesystem_image}" "${workspace}"/machine*.storage*.ext4 >/dev/null 2>&1 || true
+   rm -f "${filesystem_image}" "${workspace}"/machine*.storage*.ext4 "${workspace}"/machine*.storage*.xfs >/dev/null 2>&1 || true
 
    [[ -z "${cgroup_control}" || ! -w "${cgroup_control}/cgroup.procs" ]] || printf '%s\n' "${pid}" > "${cgroup_control}/cgroup.procs" 2>/dev/null || true
    if [[ -n "${cgroup_root}" ]]; then
@@ -3513,11 +3582,17 @@ do
    for device in $(seq 1 "${storage_device_count}")
    do
       storage_mount="${storage_root}/${device}"
-      storage_image="${workspace}/machine${index}.storage${device}.ext4"
+      storage_image="${workspace}/machine${index}.storage${device}.${storage_filesystem}"
       mkdir "${storage_mount}"
       truncate -s "$((storage_device_mb * 1048576))" "${storage_image}"
-      mkfs.ext4 -F "${storage_image}" >/dev/null
-      mount -o loop "${storage_image}" "${storage_mount}"
+      if [[ "${storage_filesystem}" == xfs ]]
+      then
+         mkfs.xfs -q -f "${storage_image}"
+         mount_xfs_storage_image "${storage_image}" "${storage_mount}"
+      else
+         mkfs.ext4 -F "${storage_image}" >/dev/null
+         mount -o loop "${storage_image}" "${storage_mount}"
+      fi
       storage_mounts+=("${storage_mount}")
    done
    printf '%s %s\n' "$((machine_logical_cores * 100000))" 100000 > "${cgroup_root}/machine${index}/cpu.max"

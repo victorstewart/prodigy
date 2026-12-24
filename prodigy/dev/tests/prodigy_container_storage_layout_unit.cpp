@@ -1,6 +1,7 @@
 #include <networking/includes.h>
 #include <services/debug.h>
 
+#include <prodigy/neuron/container.storage.backing.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.btrfs.grow.h>
 #define PRODIGY_STORAGE_OWNERSHIP_TESTING 1
@@ -15,6 +16,7 @@
 #include <thread>
 #include <linux/capability.h>
 #include <prodigy/dev/tests/test_btrfs_fixture.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 
@@ -494,12 +496,66 @@ static void storageUsageWalkTests(TestSuite& suite)
   std::filesystem::remove_all(root, ignored);
 }
 
+// Only XFS can leave a backing file's timestamps alone. Elsewhere the caller
+// must be told to keep its ordinary descriptor.
+static void quietBackingRefusalTests(TestSuite& suite)
+{
+  ProdigyBundleArtifactFD memory;
+  memory = memfd_create("quiet-backing", MFD_CLOEXEC);
+  errno = 0;
+  const ProdigyBundleArtifactFD quiet = prodigyOpenXFSBackingWithoutTimestamps(memory, "/");
+  suite.expect(memory >= 0 && quiet < 0 && errno == EOPNOTSUPP, "container_storage_quiet_backing_refuses_other_filesystems");
+}
+
+// Needs root and a directory on XFS. An ordinary write moves the file's
+// modified time; a write through the quiet descriptor must not, yet it must
+// reach the same inode and be there for a reader that bypasses the cache.
+static void quietBackingXFSTests(TestSuite& suite, const char *directory)
+{
+  const std::string path = std::string(directory) + "/quiet-backing";
+  constexpr size_t block = 4096;
+  ProdigyBundleArtifactFD backing;
+  backing = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  alignas(block) static char written[block], read[block];
+  std::memset(written, 'a', block);
+  suite.expect(backing >= 0 && ::fallocate(backing, 0, 0, 1 << 20) == 0 && ::pwrite(backing, written, block, 0) == ssize_t(block) &&
+                   ::fsync(backing) == 0, "container_storage_quiet_backing_fixture_is_reserved");
+  auto modified = [&] {
+    struct stat status = {};
+    return ::fstat(backing, &status) == 0 ? status.st_mtim.tv_sec * 1'000'000'000LL + status.st_mtim.tv_nsec : -1LL;
+  };
+  ProdigyBundleArtifactFD quiet = prodigyOpenXFSBackingWithoutTimestamps(backing, directory);
+  suite.expect(quiet >= 0 && (::fcntl(quiet, F_GETFD) & FD_CLOEXEC), "container_storage_quiet_backing_opens_on_xfs");
+
+  const long long before = modified();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  std::memset(written, 'b', block);
+  suite.expect(::pwrite(quiet, written, block, 0) == ssize_t(block) && ::fsync(quiet) == 0, "container_storage_quiet_backing_writes_and_syncs");
+  suite.expect(before > 0 && modified() == before, "container_storage_quiet_backing_keeps_the_modified_time");
+  ProdigyBundleArtifactFD direct;
+  direct = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+  suite.expect(direct >= 0 && ::pread(direct, read, block, 0) == ssize_t(block) && !std::memcmp(read, written, block),
+               "container_storage_quiet_backing_reaches_the_same_file");
+  suite.expect(::pwrite(backing, written, block, 0) == ssize_t(block) && modified() > before,
+               "container_storage_ordinary_backing_moves_the_modified_time");
+  errno = 0;
+  suite.expect(prodigyOpenXFSBackingWithoutTimestamps(backing, "/proc") < 0 && errno, "container_storage_quiet_backing_refuses_a_foreign_directory");
+  ::unlink(path.c_str());
+}
+
 int main(int argc, char **argv)
 {
   if (argc < 1 || argc > 3 || (argc > 1 && (!argv[1][0] || argv[1][0] == '-'))) return EXIT_FAILURE;
   TestSuite suite = {};
   if (argc == 3)
   {
+    if (!std::strcmp(argv[2], "--xfs"))
+    {
+      quietBackingXFSTests(suite, argv[1]);
+      if (suite.failed) return EXIT_FAILURE;
+      std::fprintf(stderr, "storage-fixture mode=xfs ok=1\n");
+      return EXIT_SUCCESS;
+    }
     StorageFixture mode;
     if (!std::strcmp(argv[2], "--receive-only")) mode = StorageFixture::receiveOnly;
     else if (!std::strcmp(argv[2], "--swap-ownership")) mode = StorageFixture::swapOwnership;
@@ -513,6 +569,7 @@ int main(int argc, char **argv)
   receiveCapacityTests(suite);
   storageOwnershipUnitTests(suite);
   storageUsageWalkTests(suite);
+  quietBackingRefusalTests(suite);
   if (argc == 2) storageOwnershipBtrfsTests(suite, argv[1], StorageFixture::combined);
 
   {

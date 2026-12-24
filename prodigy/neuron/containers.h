@@ -66,6 +66,7 @@
 #include <prodigy/neuron/container.memory.limit.h>
 #include <prodigy/neuron/container.cpu.quota.h>
 #include <prodigy/neuron/resize.adoption.h>
+#include <prodigy/neuron/container.storage.backing.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.storage.ownership.h>
 #include <prodigy/neuron/container.receive.h>
@@ -8023,8 +8024,22 @@ private:
     ProdigyBundleArtifactFD control;
     control = open("/dev/loop-control", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (control < 0) return fail("no temporary receive loop is available");
+    // Container storage carries database logs, so its flushes must not also
+    // commit the outer filesystem's log for a timestamp. The loop holds its
+    // own reference to whichever descriptor it is configured with.
+    ProdigyBundleArtifactFD quiet;
+    if (backingPath)
+    {
+      std::string parent(reinterpret_cast<const char *>(backingPath->data()), backingPath->size());
+      const size_t slash = parent.rfind('/');
+      parent = slash == std::string::npos ? "." : slash == 0 ? "/" : parent.substr(0, slash);
+      quiet = prodigyOpenXFSBackingWithoutTimestamps(backing, parent.c_str());
+      if (quiet < 0 && errno != EOPNOTSUPP)
+        basics_log("container storage flushes stay slow path=%s reason=%s\n",
+                   std::string(reinterpret_cast<const char *>(backingPath->data()), backingPath->size()).c_str(), strerror(errno));
+    }
     struct loop_config config = {};
-    config.fd = backing;
+    config.fd = quiet >= 0 ? int(quiet) : backing;
     config.info.lo_flags = LO_FLAGS_AUTOCLEAR;
     for (unsigned attempt = 0; attempt < 16; ++attempt)
     {

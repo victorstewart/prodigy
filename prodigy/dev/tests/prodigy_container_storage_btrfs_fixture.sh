@@ -5,13 +5,15 @@
 # root is that mount, first the image's top level (a native Btrfs root) and
 # then a child subvolume (the layout of a test-cluster machine); the unit is
 # told its path and never names the host's /containers.
+# With --xfs the unit gets a private XFS image instead, for the storage
+# backing files that Neuron keeps on a data mount.
 # Privileged: only as root on a disposable Linux guest or sacrificial host.
 set -euo pipefail
 
 unit="${1:-}"
-if [[ ! -x "${unit}" || ( $# != 1 && ( $# != 2 || ( "${2:-}" != --split-receive && "${2:-}" != --containers ) ) ) ]]
+if [[ ! -x "${unit}" || ( $# != 1 && ( $# != 2 || ( "${2:-}" != --split-receive && "${2:-}" != --containers && "${2:-}" != --xfs ) ) ) ]]
 then
-   echo "usage: $0 /path/to/unit [--split-receive|--containers]" >&2
+   echo "usage: $0 /path/to/unit [--split-receive|--containers|--xfs]" >&2
    exit 2
 fi
 marker="${PRODIGY_DEV_DISPOSABLE_LINUX_MARKER:-/run/prodigy-disposable-linux}"
@@ -70,6 +72,22 @@ run_containers_fixture()
    ' _ "$dir" "$unit" "$layout"
 }
 
+run_xfs_fixture()
+{
+   local dir="$1"
+   truncate -s 512M "$dir/fixture.xfs"
+   mkfs.xfs -q -f "$dir/fixture.xfs"
+   mkdir "$dir/mount"
+   unshare --mount --propagation private -- bash -c '
+      set -euo pipefail
+      mount -o loop "$1/fixture.xfs" "$1/mount"
+      status=0
+      "$2" "$1/mount" --xfs || status=$?
+      umount "$1/mount"
+      exit "$status"
+   ' _ "$dir" "$unit"
+}
+
 work="$(mktemp -d)"
 trap 'rm -rf -- "${work}"' EXIT
 if [[ "${2:-}" == --containers ]]; then
@@ -79,6 +97,13 @@ if [[ "${2:-}" == --containers ]]; then
       mkdir "$work/$layout"
       run_containers_fixture "$work/$layout" "$layout"
    done
+elif [[ "${2:-}" == --xfs ]]; then
+   if ! command -v mkfs.xfs >/dev/null; then
+      echo "SKIP: the XFS backing fixture needs mkfs.xfs"
+      exit 77
+   fi
+   trap 'rc=$?; rm -rf -- "${work}"; if (( rc == 77 )); then exit 1; fi' EXIT
+   run_xfs_fixture "$work"
 elif (( $# == 1 )); then
    run_fixture "$work"
 else

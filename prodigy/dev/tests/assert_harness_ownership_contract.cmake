@@ -282,6 +282,7 @@ function(_scenario_provider_violation _out _scenario_source)
       foreach(_forbidden IN ITEMS
          "PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS="
          "mkfs.ext4"
+         "mkfs.xfs"
          "losetup"
          "ip netns add"
          "nft -f"

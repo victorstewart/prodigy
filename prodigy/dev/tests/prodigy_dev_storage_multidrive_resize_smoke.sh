@@ -945,7 +945,7 @@ devices = set()
 for number in (1, 2):
     target = f'/mnt/prodigy-storage/{number}'
     mount, = (line for line in mounts if line.split()[4] == target)
-    assert ' - ext4 ' in mount
+    assert ' - ext4 ' in mount or ' - xfs ' in mount
     path = brain / 'root' / target[1:]
     devices.add(path.stat().st_dev)
     fs = os.statvfs(path)
