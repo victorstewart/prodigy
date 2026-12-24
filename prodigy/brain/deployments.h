@@ -17250,6 +17250,7 @@ public:
   {
     routineStatefulSuccessorFailed = true;
     failRoutineStatefulVersionChange(reason);
+    if (thisBrain != nullptr) thisBrain->retireHaltedInPlaceVersion(plan.config.deploymentID());
     if (container != nullptr) waitingOnContainers.erase(container);
     if (inPlaceUpdateQueueing == false && waitingOnContainers.empty() && schedulingStack.execution)
     {

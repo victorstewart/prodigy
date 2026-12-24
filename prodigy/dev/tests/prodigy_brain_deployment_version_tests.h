@@ -174,6 +174,25 @@ static void testDeploymentVersionReservationSingleBrain(TestSuite& suite)
                      brain.lastPersistedMasterAuthorityState.deploymentVersionReservations[0].highWaterVersionID == 21,
                  "deployment_version_reservation_is_persisted_master_authority_state");
 
+    // A halted in-place rollout spends its version: resubmitting the same
+    // release is a new attempt under the next ID, the same one every time,
+    // and a repeated halt or an older version's changes nothing.
+    const uint64_t haltedDeploymentID = (uint64_t(applicationID) << 48) | 21;
+    brain.retireHaltedInPlaceVersion(haltedDeploymentID);
+    brain.finishRuntimePersistence(true);
+    suite.expect(brain.lastPersistedMasterAuthorityState.deploymentVersionReservations.size() == 1 &&
+                     brain.lastPersistedMasterAuthorityState.deploymentVersionReservations[0].highWaterVersionID == 22,
+                 "halted_in_place_version_retirement_is_persisted");
+    brain.retireHaltedInPlaceVersion(haltedDeploymentID);
+    for (uint32_t attempt = 0; attempt < 2; ++attempt)
+    {
+      sendDeploymentVersionReservation(brain, mothership, applicationID, '7', '8');
+      replies = takeDeploymentVersionReplies(mothership);
+      suite.expect(replies.size() == 1 && replies[0].success && !replies[0].created && replies[0].versionID == 22 &&
+                       brain.pendingRuntimePersistence.empty(),
+                   "resubmission_after_a_halted_in_place_rollout_gets_the_next_version_once");
+    }
+
     // Requests the master cannot satisfy fail without changing the mark.
     sendDeploymentVersionReservation(brain, mothership, uint16_t(applicationID + 1), 'a', 'b');
     replies = takeDeploymentVersionReplies(mothership);
@@ -189,7 +208,7 @@ static void testDeploymentVersionReservationSingleBrain(TestSuite& suite)
       BitseryEngine::serialize(serialized, malformed);
       brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::reserveDeploymentVersionID, serialized));
       replies = takeDeploymentVersionReplies(mothership);
-      suite.expect(replies.size() == 1 && !replies[0].success && brain.deploymentVersionReservation(applicationID)->highWaterVersionID == 21,
+      suite.expect(replies.size() == 1 && !replies[0].success && brain.deploymentVersionReservation(applicationID)->highWaterVersionID == 22,
                    "deployment_version_requires_canonical_release_digests");
     }
     brain.deploymentVersionReservation(applicationID)->highWaterVersionID = prodigyDeploymentVersionMaximumID;

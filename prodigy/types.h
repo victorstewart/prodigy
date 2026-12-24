@@ -12257,7 +12257,9 @@ static void serialize(S&& serializer, ProdigyAuthorityEnrollment& enrollment)
 // One application's deployment version high-water mark. The master hands out
 // every version ID from it: a new release gets one above every version the
 // cluster knows, and the release that holds the mark is recorded so an exact
-// resubmission of the latest release gets its ID back. Any other release,
+// resubmission of the latest release gets its ID back. When that release's
+// in-place rollout halts, its record moves to the next ID, so a resubmission
+// is a new attempt. Any other release,
 // including an older one deployed again, gets a new, higher ID. Records are
 // never removed, so an ID is never handed out twice.
 constexpr static uint64_t prodigyDeploymentVersionMaximumID = (uint64_t(1) << 48) - 1;

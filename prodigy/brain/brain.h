@@ -20245,6 +20245,24 @@ public:
     return true;
   }
 
+  // Each Neuron answers a repeated in-place update command from the outcome it
+  // recorded for that deployment ID, so a halted rollout resubmitted under the
+  // same ID would only replay the old refusal, long after the failure record
+  // and its cause are gone. Move the release's reservation to the next ID:
+  // the exact resubmission then gets that ID, and still gets only that one
+  // however often it is repeated.
+  void retireHaltedInPlaceVersion(uint64_t deploymentID) override
+  {
+    if (weAreMaster == false) return;
+    ProdigyDeploymentVersionReservation *reservation =
+        deploymentVersionReservation(ApplicationConfig::extractApplicationID(deploymentID));
+    if (reservation == nullptr ||
+        reservation->highWaterVersionID != (deploymentID & prodigyDeploymentVersionMaximumID) ||
+        reservation->highWaterVersionID >= prodigyDeploymentVersionMaximumID) return;
+    reservation->highWaterVersionID += 1;
+    commitMasterAuthorityStateChangeAsync({});
+  }
+
   // Every Brain in the authoritative topology other than this one has
   // acknowledged a master authority generation at least this new.
   bool masterAuthorityGenerationAcknowledgedByTopologyPeers(uint64_t generation, bool requireCurrentBrainSet = false) const
