@@ -55,9 +55,11 @@ An alert never changes scaling. Each one is written once to the Brain log and th
 An application can add pages to the Prodigy apps. Each one appears while the application is deployed and goes when it is destroyed.
 
 ```json
-"panels": [
-  { "title": "Globe", "path": "/globe/" }
-]
+{
+  "panels": [
+    { "title": "Globe", "path": "/globe/" }
+  ]
+}
 ```
 
 | Setting | Meaning |
