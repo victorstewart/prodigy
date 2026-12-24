@@ -2725,6 +2725,13 @@ static void testXFSStorageGrant(TestSuite& suite, const char *mount)
 {
   ::setenv("PRODIGY_DEV_MODE", "1", 1);
   ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", mount, 1);
+  // Data mounts are looked up only on behalf of a Neuron.
+  TestNeuron neuron = {};
+  struct RestoreNeuron {
+    NeuronBase *saved;
+    ~RestoreNeuron() { thisNeuron = saved; }
+  } restore {thisNeuron};
+  thisNeuron = &neuron;
   const std::filesystem::path grants = std::filesystem::path(mount) / ".prodigy/container-storage";
   String failure;
   auto member = [&](Container& container, uint128_t uuid, uint8_t fragment, uint32_t storageMB, bool xfs = true) {
@@ -2868,7 +2875,8 @@ static void testXFSStorageGrant(TestSuite& suite, const char *mount)
   const uint32_t project = ProdigyXFSStorage::inheritedProject(other);
   suite.expect(project >= ProdigyXFSStorage::firstProject && project != ProdigyXFSStorage::inheritedProject(one),
                "xfs_storage_grants_have_their_own_projects");
-  one = other = -1;
+  one = -1;
+  other = -1;
 
   // Both kinds under one name prove nothing about which holds the data.
   Vector<ProdigyContainerStorageDevicePlan> plans;
