@@ -2718,6 +2718,190 @@ static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
   ::unsetenv("PRODIGY_DEV_MODE");
 }
 
+// A directory grant's whole life on a real XFS mount with project quotas:
+// limit, growth, adoption, handoff to a successor with other host IDs, space
+// promised to its neighbours, interrupted creation and deletion.
+static void testXFSStorageGrant(TestSuite& suite, const char *mount)
+{
+  ::setenv("PRODIGY_DEV_MODE", "1", 1);
+  ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", mount, 1);
+  const std::filesystem::path grants = std::filesystem::path(mount) / ".prodigy/container-storage";
+  String failure;
+  auto member = [&](Container& container, uint128_t uuid, uint8_t fragment, uint32_t storageMB, bool xfs = true) {
+    container.plan.uuid = uuid;
+    container.plan.fragment = fragment;
+    container.plan.isStateful = true;
+    container.plan.config.applicationID = 62'992;
+    container.plan.config.versionID = 1;
+    container.plan.config.storageMB = storageMB;
+    container.plan.config.storageXFS = xfs;
+    container.name.assignItoa(uuid);
+    return prodigyDeriveContainerHostIDs(container.plan, container.userID, container.executionHostID);
+  };
+  auto report = [&](bool ok, const char *name) {
+    if (!ok) std::fprintf(stderr, "XFS_STORAGE %s failure=%s errno=%s\n", name, failure.c_str(), std::strerror(errno));
+    suite.expect(ok, name);
+    failure.clear();
+    return ok;
+  };
+  auto nativePath = [](const String& path) { return std::string(reinterpret_cast<const char *>(path.data()), path.size()); };
+  auto grantPath = [&](const Container& container) { return grants / (nativePath(container.name) + ".xfs"); };
+  auto fill = [](const std::string& path, uint64_t megabytes) {
+    ProdigyBundleArtifactFD file;
+    file = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    static const std::vector<char> block(1 << 20, 'x');
+    uint64_t written = 0;
+    while (file >= 0 && written < megabytes && ::write(file, block.data(), block.size()) == ssize_t(block.size())) ++written;
+    if (file >= 0) (void)::fsync(file);
+    return written;
+  };
+
+  Container first = {};
+  if (!report(member(first, 0x5d5801, 7, 64) && ContainerManager::prepareGrantedContainerStorage(&first, &failure),
+              "xfs_storage_grant_created_and_mounted")) return;
+  const std::string payload = nativePath(first.storagePayloadPath);
+  struct stat root = {}, parent = {}, onDisk = {};
+  suite.expect(::stat(payload.c_str(), &root) == 0 && root.st_uid == first.executionHostID && root.st_gid == first.executionHostID &&
+                   ::stat((grantPath(first) / "data").c_str(), &onDisk) == 0 && onDisk.st_uid == 0 && onDisk.st_gid == 0 &&
+                   ::stat(grants.c_str(), &parent) == 0 && parent.st_uid == 0 && (parent.st_mode & 07777) == 0700,
+               "xfs_storage_owner_is_mapped_and_the_parent_is_private");
+  struct statvfs space = {};
+  suite.expect(::statvfs(payload.c_str(), &space) == 0 && uint64_t(space.f_blocks) * space.f_frsize == (64u << 20),
+               "xfs_storage_statvfs_reports_the_grant");
+  // The container's own user, not Neuron, writes from here on.
+  auto asMember = [&](const Container& container, const std::function<bool()>& run) {
+    const pid_t child = ::fork();
+    if (child == 0)
+    {
+      const uid_t id = container.executionHostID;
+      ::_exit(::setgroups(0, nullptr) == 0 && ::setresgid(id, id, id) == 0 && ::setresuid(id, id, id) == 0 && run() ? 0 : 1);
+    }
+    int status = -1;
+    return child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+  };
+  suite.expect(asMember(first, [&] {
+                 const uint64_t written = fill(payload + "/large", 100);
+                 return written >= 60 && written <= 64 && ::truncate((payload + "/large").c_str(), 8 << 20) == 0 &&
+                        ::mkdir((payload + "/journal").c_str(), 0700) == 0 && fill(payload + "/journal/log", 1) == 1;
+               }), "xfs_storage_member_writes_up_to_its_limit_and_no_further");
+
+  report(ContainerManager::resizeContainerStorage(&first, 96, &failure), "xfs_storage_grows_while_mounted");
+  first.plan.config.storageMB = 96;
+  suite.expect(asMember(first, [&] {
+                 const uint64_t written = fill(payload + "/more", 100);
+                 return written >= 80 && written <= 88 && ::unlink((payload + "/more").c_str()) == 0;
+               }), "xfs_storage_member_uses_the_growth");
+  suite.expect(!ContainerManager::resizeContainerStorage(&first, 1u << 20, &failure) && failure.size(),
+               "xfs_storage_growth_beyond_the_mount_is_refused");
+  failure.clear();
+
+  // A restarted Neuron adopts the mount as it finds it, and only with its limit.
+  Container adopted = {};
+  (void)member(adopted, first.plan.uuid, 7, 96);
+  report(ContainerManager::hydrateObservedContainerStorageBackend(&adopted, &failure) && adopted.storageUsesLoopFilesystem &&
+             ContainerManager::storageIsDirectory(adopted.storageLoopDevices), "xfs_storage_adopted_after_restart");
+  report(ContainerManager::verifyWarmRestartStorage(&adopted, &failure), "xfs_storage_warm_restart_verified");
+  Container wrong = {};
+  (void)member(wrong, first.plan.uuid, 7, 95);
+  suite.expect(!ContainerManager::hydrateObservedContainerStorageBackend(&wrong, &failure), "xfs_storage_adoption_refuses_another_limit");
+  failure.clear();
+
+  // The kind belongs to the grant, whatever a later plan asks for.
+  adopted.plan.config.storageXFS = false;
+  suite.expect(ContainerManager::prepareGrantedContainerStorage(&adopted, &failure, true) &&
+                   ContainerManager::storageIsDirectory(adopted.storageLoopDevices), "xfs_storage_existing_grant_keeps_its_kind");
+  failure.clear();
+
+  // Handoff: other UUID, other host IDs, larger grant, same inodes on disk.
+  ContainerManager::RetainedStorage retained;
+  struct stat logBefore = {}, logAfter = {};
+  suite.expect(::stat((grantPath(first) / "data/journal/log").c_str(), &logBefore) == 0 &&
+                   ContainerManager::pinRetainedStorage(first.storageLoopDevices, retained, &failure), "xfs_storage_predecessor_pinned");
+  Container second = {};
+  (void)member(second, 0x5d5802, 9, 128);
+  report(ContainerManager::resizeContainerStorage(&first, 128, &failure, true) &&
+             ContainerManager::enforcePayloadQuota(first.storageRootPath, first.storagePayloadPath, 96, false, &failure),
+         "xfs_storage_successor_growth_checked_without_raising_the_limit");
+  first.deleteStorageOnCleanUp = false;
+  const uint128_t predecessor = first.plan.uuid;
+  ContainerManager::teardownContainerStorage(&first);
+  suite.expect(std::filesystem::is_directory(grantPath(second).parent_path()) && !std::filesystem::exists(payload),
+               "xfs_storage_predecessor_unmounted");
+  report(ContainerManager::renameContainerStorageArtifacts(predecessor, second.plan.uuid, &failure) &&
+             ContainerManager::prepareGrantedContainerStorage(&second, &failure, true, &retained), "xfs_storage_successor_takes_the_grant");
+  const std::string successor = nativePath(second.storagePayloadPath);
+  suite.expect(::stat((grantPath(second) / "data/journal/log").c_str(), &logAfter) == 0 && logBefore.st_ino == logAfter.st_ino &&
+                   logBefore.st_ctim.tv_sec == logAfter.st_ctim.tv_sec && logBefore.st_ctim.tv_nsec == logAfter.st_ctim.tv_nsec &&
+                   ::stat((successor + "/journal/log").c_str(), &logAfter) == 0 && logAfter.st_uid == second.executionHostID,
+               "xfs_storage_successor_owns_every_file_without_one_being_touched");
+  suite.expect(asMember(second, [&] { return fill(successor + "/journal/log", 2) == 2; }) &&
+                   !asMember(adopted, [&] { return fill(successor + "/journal/log", 1) == 1; }),
+               "xfs_storage_successor_writes_and_the_predecessor_id_cannot");
+
+  // Unused parts of grants are not free space: neither to a directory grant
+  // nor to a loop image on the same mount.
+  struct statvfs whole = {};
+  (void)::statvfs(mount, &whole);
+  const uint32_t freeMB = uint32_t(uint64_t(whole.f_bavail) * whole.f_frsize >> 20);
+  Container greedy = {}, image = {}, fits = {};
+  (void)member(greedy, 0x5d5803, 10, freeMB - 60);
+  suite.expect(!ContainerManager::prepareGrantedContainerStorage(&greedy, &failure) && !std::filesystem::exists(grantPath(greedy)),
+               "xfs_storage_refuses_space_promised_to_a_neighbour");
+  ContainerManager::teardownContainerStorage(&greedy);
+  (void)member(image, 0x5d5804, 11, freeMB - 60, false);
+  suite.expect(!ContainerManager::prepareGrantedContainerStorage(&image, &failure), "loop_storage_refuses_space_promised_to_a_directory");
+  ContainerManager::teardownContainerStorage(&image);
+  failure.clear();
+
+  // What a crash leaves half made or half deleted is swept by the next grant.
+  for (const char *leaf : {".new-1.xfs", ".dead-2.xfs"})
+  {
+    std::filesystem::create_directories(grants / leaf / "data/deep");
+    (void)fill((grants / leaf / "data/deep/file").string(), 1);
+  }
+  report(member(fits, 0x5d5805, 12, 32) && ContainerManager::prepareGrantedContainerStorage(&fits, &failure) &&
+             !std::filesystem::exists(grants / ".new-1.xfs") && !std::filesystem::exists(grants / ".dead-2.xfs"),
+         "xfs_storage_sweeps_interrupted_grants");
+  ProdigyBundleArtifactFD one, other;
+  one = ::open(successor.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  other = ::open(nativePath(fits.storagePayloadPath).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  const uint32_t project = ProdigyXFSStorage::inheritedProject(other);
+  suite.expect(project >= ProdigyXFSStorage::firstProject && project != ProdigyXFSStorage::inheritedProject(one),
+               "xfs_storage_grants_have_their_own_projects");
+  one = other = -1;
+
+  // Both kinds under one name prove nothing about which holds the data.
+  Vector<ProdigyContainerStorageDevicePlan> plans;
+  const std::filesystem::path twin = grants / (nativePath(fits.name) + ".btrfs.loop");
+  (void)fill(twin.string(), 1);
+  suite.expect(ContainerManager::collectEligibleStorageDevicePlans(fits.name, 32, plans) && plans.empty(),
+               "xfs_storage_ambiguous_backing_plans_nothing");
+  std::filesystem::remove(twin);
+
+  for (Container *container : {&second, &fits})
+  {
+    const std::filesystem::path grant = grantPath(*container);
+    const std::string mounted = nativePath(container->storageRootPath);
+    container->deleteStorageOnCleanUp = true;
+    ContainerManager::teardownContainerStorage(container);
+    suite.expect(!std::filesystem::exists(grant) && !std::filesystem::exists(mounted), "xfs_storage_grant_deleted");
+  }
+  const int directory = ::open(mount, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  ProdigyXFSStorage::Usage usage;
+  // XFS returns an unlinked file's blocks in the background.
+  bool released = false;
+  for (int attempt = 0; attempt < 50 && !released; ++attempt)
+  {
+    struct timespec pause = {0, 100'000'000};
+    if (attempt) (void)::nanosleep(&pause, nullptr);
+    released = ::syncfs(directory) == 0 && ProdigyXFSStorage::readUsage(directory, project, usage) && !usage.limit && !usage.used;
+  }
+  suite.expect(released, "xfs_storage_deleted_project_is_free");
+  ::close(directory);
+  ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+  ::unsetenv("PRODIGY_DEV_MODE");
+}
+
 static void testBtrfsImageInstall(TestSuite& suite)
 {
   struct statfs fs = {};
@@ -3188,7 +3372,8 @@ int main()
         "isolated-core-defrag-live",
         "post-exec-digest-fault",
         "storage-telemetry",
-        "worker-exec-carrier"}) == false) return 2;
+        "worker-exec-carrier",
+        "xfs-storage"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "isolated-core-defrag-live") == 0)
   {
@@ -3213,6 +3398,20 @@ int main()
     testWorkerExecCarrier(suite);
     std::fprintf(stderr, "WORKER_EXEC_CARRIER failed_assertions=%d\n", suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "xfs-storage") == 0)
+  {
+    const char *mount = std::getenv("PRODIGY_TEST_XFS_STORAGE_MOUNT");
+    if (!mount || !mount[0])
+    {
+      std::fprintf(stderr, "XFS_STORAGE needs PRODIGY_TEST_XFS_STORAGE_MOUNT naming the fixture's private mount\n");
+      return EXIT_FAILURE;
+    }
+    if (ContainerStoreTestRoot::requireIsolated("xfs storage") == false) return EXIT_FAILURE;
+    TestSuite suite = {};
+    testXFSStorageGrant(suite, mount);
+    std::fprintf(stderr, "XFS_STORAGE passed=%d failed=%d\n", suite.passed, suite.failed);
+    return suite.failed == 0 && suite.passed ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "btrfs-image-install") == 0)
   {

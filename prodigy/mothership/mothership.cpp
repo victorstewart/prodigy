@@ -23354,6 +23354,16 @@ LOCAL_RUNTIME
       return false;
             }
           }
+          else if (subkey.equal("storageFilesystem"_ctv))
+          {
+            String failure = {};
+            if (mothershipParseApplicationStorageFilesystem(subfield.value, plan.config, "config"_ctv, &failure) == false)
+            {
+              basics_log("%s\n", failure.c_str());
+              deploymentFailure.assign("deployment request rejected"_ctv);
+      return false;
+            }
+          }
           else if (subkey.equal("allowedMachineTypes"_ctv))
           {
             basics_log("config.allowedMachineTypes removed; scheduling is resource-based\n");

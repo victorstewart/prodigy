@@ -69,6 +69,7 @@
 #include <prodigy/neuron/container.storage.backing.h>
 #include <prodigy/neuron/container.storage.layout.h>
 #include <prodigy/neuron/container.storage.ownership.h>
+#include <prodigy/neuron/container.storage.xfs.h>
 #include <prodigy/neuron/container.receive.h>
 #include <prodigy/neuron/container.inplace.root.h>
 #include <prodigy/neuron/container.default.route.mtu.h>
@@ -1510,6 +1511,8 @@ public:
     dev_t loopDevice = 0, backingDevice = 0;
     ino_t backingInode = 0;
     bool legacyLoop = false;
+    // backingFilePath is an XFS directory grant; it has no loop device.
+    bool directory = false;
   };
 
   enum class ResourceDeltaMode : uint8_t {
@@ -9725,7 +9728,19 @@ public:
     }
   }
 
-  static bool collectEligibleStorageDevicePlans(const String& containerName, uint32_t targetStorageMB, Vector<ProdigyContainerStorageDevicePlan>& devices)
+  static std::string nativeStoragePath(const String& path)
+  {
+    return std::string(reinterpret_cast<const char *>(path.data()), path.size());
+  }
+
+  static bool storageIsDirectory(const Vector<Container::StorageLoopDevice>& devices)
+  {
+    return devices.size() == 1 && devices[0].directory;
+  }
+
+  // xfs selects the kind of a new grant only.
+  static bool collectEligibleStorageDevicePlans(const String& containerName, uint32_t targetStorageMB, Vector<ProdigyContainerStorageDevicePlan>& devices,
+                                                bool xfs = false)
   {
     devices.clear();
 
@@ -9781,6 +9796,21 @@ public:
       eligiblePaths.push_back(mountPath);
     }
 
+    if (xfs)
+    {
+      // Brain charges a grant evenly to every data mount, and a directory
+      // lives on one. Join several drives underneath a single mount instead.
+      if (eligiblePaths.size() == 1 && targetStorageMB && ProdigyXFSStorage::enforcesProjectQuota(nativeStoragePath(eligiblePaths[0])))
+      {
+        ProdigyContainerStorageDevicePlan plan = {};
+        plan.mountPath = eligiblePaths[0];
+        prodigyContainerStorageDirectoryPathForMount(plan.mountPath, containerName, plan.backingFilePath);
+        plan.sizeMB = targetStorageMB;
+        plan.directory = true;
+        devices.push_back(std::move(plan));
+      }
+      return true;
+    }
     prodigyBuildContainerStorageDevicePlan(eligiblePaths, containerName, targetStorageMB, devices);
     return true;
   }
@@ -9796,6 +9826,7 @@ public:
       device.mountPath = plan.mountPath;
       device.backingFilePath = plan.backingFilePath;
       device.sizeMB = plan.sizeMB;
+      device.directory = plan.directory;
       loopDevices.push_back(std::move(device));
     }
   }
@@ -9910,6 +9941,9 @@ public:
       return false;
     }
 
+    if (storageIsDirectory(container->storageLoopDevices))
+      return mountDirectoryStorage(container, existingBackend, failureReport);
+
     pins.resize(container->storageLoopDevices.size());
     // Claim all files exclusively before attaching any. On a partial fresh
     // failure ordinary teardown owns only the prefix created by this attempt.
@@ -9917,6 +9951,12 @@ public:
     {
       const auto& device = container->storageLoopDevices[index];
       const uint64_t bytes = storageBytesForMB(device.sizeMB);
+      ProdigyXFSStorage::Grants claim;
+      if (!existingBackend && !claimLoopBackingSpace(device, bytes, claim, failureReport))
+      {
+        container->storageLoopDevices.resize(index);
+        return false;
+      }
       if (!ensureSizedBackingFile(device.backingFilePath, bytes, failureReport, existingBackend ? bytes : 0,
                                   !existingBackend, &pins[index].backing))
       {
@@ -10022,6 +10062,78 @@ public:
     }
 
     return true;
+  }
+
+  // A loop image takes its whole grant at once, and to it the unused part of
+  // a directory grant on the same mount looks free. Hold that mount's grants
+  // until the image is allocated. Mounts without project quotas have none.
+  static bool claimLoopBackingSpace(const Container::StorageLoopDevice& device, uint64_t bytes,
+                                    ProdigyXFSStorage::Grants& claim, String *failureReport)
+  {
+    const std::string mountPath = nativeStoragePath(device.mountPath);
+    if (!ProdigyXFSStorage::enforcesProjectQuota(mountPath)) return true;
+    const char *error = nullptr;
+    if (claim.open(mountPath, true, error) && claim.fits(bytes, error)) return true;
+    return ProdigyStorageOwnership::fail(failureReport, error);
+  }
+
+  // The directory counterpart of the loop image: create the grant if it is
+  // new, then mount it with the container's host IDs mapped over its own.
+  static bool mountDirectoryStorage(Container *container, bool existingBackend, String *failureReport)
+  {
+    auto& device = container->storageLoopDevices[0];
+    const std::string grant = nativeStoragePath(device.backingFilePath);
+    auto fail = [&](const char *reason) {
+      if (failureReport) failureReport->snprintf<"{}: {}"_ctv>(String(reason), String(strerror(errno)));
+      return false;
+    };
+    const char *error = nullptr;
+    if (!existingBackend && !ProdigyXFSStorage::create(grant, storageBytesForMB(device.sizeMB), error))
+    {
+      // Nothing was claimed under this name: teardown must not touch it.
+      container->storageLoopDevices.clear();
+      return fail(error);
+    }
+    struct stat backing = {};
+    if (lstat(grant.c_str(), &backing) != 0 || !S_ISDIR(backing.st_mode)) return fail("could not identify XFS container storage");
+    device.backingDevice = backing.st_dev;
+    device.backingInode = backing.st_ino;
+    if (!ProdigyXFSStorage::mountGrant(grant, nativeStoragePath(container->storageRootPath), container->userID, error))
+      return fail(error);
+    return true;
+  }
+
+  // Mounted storage is this grant, on one private-flagged mount, and nothing
+  // is mounted over it. Its limit is proven separately.
+  static bool verifyMountedDirectory(String& root, Vector<Container::StorageLoopDevice>& devices, String *failureReport)
+  {
+    auto fail = [&](const char *reason) { return ProdigyStorageOwnership::fail(failureReport, reason); };
+    auto& device = devices[0];
+    FILE *mounts = setmntent("/proc/thread-self/mounts", "r");
+    if (!mounts) return fail("could not inspect container storage mounts");
+    struct mntent entry = {};
+    char buffer[8192];
+    unsigned matches = 0;
+    bool safe = true;
+    while (getmntent_r(mounts, &entry, buffer, sizeof(buffer)))
+    {
+      if (strcmp(entry.mnt_dir, root.c_str()) != 0) continue;
+      ++matches;
+      safe = !strcmp(entry.mnt_type, "xfs") && !hasmntopt(&entry, "ro") && hasmntopt(&entry, "nosuid") && hasmntopt(&entry, "nodev");
+    }
+    endmntent(mounts);
+    if (matches != 1 || !safe) return fail("container storage requires a single writable XFS mount");
+    struct stat mounted = {}, backing = {};
+    if (stat(root.c_str(), &mounted) != 0 || lstat(device.backingFilePath.c_str(), &backing) != 0 || !S_ISDIR(backing.st_mode) ||
+        mounted.st_dev != backing.st_dev || mounted.st_ino != backing.st_ino)
+      return fail("mounted storage is not this container's XFS directory");
+    if (!device.backingInode)
+    {
+      device.backingDevice = backing.st_dev;
+      device.backingInode = backing.st_ino;
+    }
+    return (device.backingDevice == backing.st_dev && device.backingInode == backing.st_ino) ||
+           fail("mounted storage directory identity changed");
   }
 
   // The legacy direct layout remains recognizable for ownership recovery
@@ -10139,16 +10251,21 @@ public:
     const int fd = open(payload.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     uint128_t parentFS = 0, payloadFS = 0;
     struct stat expected = {}, actual = {};
-    const bool ready = parent >= 0 && fd >= 0 &&
-        ProdigyStorageOwnership::filesystemID(parent, parentFS) &&
-        ProdigyStorageOwnership::filesystemID(fd, payloadFS) && parentFS == payloadFS &&
-        fstatat(parent, "data", &expected, AT_SYMLINK_NOFOLLOW) == 0 &&
+    struct statfs filesystem = {};
+    bool ready = parent >= 0 && fd >= 0 && fstatat(parent, "data", &expected, AT_SYMLINK_NOFOLLOW) == 0 &&
         fstat(fd, &actual) == 0 && expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino &&
-        ProdigyBtrfs::enforceSimpleLimit(fd, storageBytesForMB(targetStorageMB), apply);
+        fstatfs(fd, &filesystem) == 0;
+    if (ready && filesystem.f_type == XFS_SUPER_MAGIC)
+      ready = ProdigyXFSStorage::inheritedProject(parent) == ProdigyXFSStorage::inheritedProject(fd) &&
+          ProdigyXFSStorage::enforceLimit(fd, storageBytesForMB(targetStorageMB), apply);
+    else
+      ready = ready && ProdigyStorageOwnership::filesystemID(parent, parentFS) &&
+          ProdigyStorageOwnership::filesystemID(fd, payloadFS) && parentFS == payloadFS &&
+          ProdigyBtrfs::enforceSimpleLimit(fd, storageBytesForMB(targetStorageMB), apply);
     if (fd >= 0) close(fd);
     if (parent >= 0) close(parent);
     if (!ready && failureReport)
-      failureReport->assign("failed to enforce container storage quota: expected /data subvolume and exact simple quota"_ctv);
+      failureReport->assign("failed to enforce container storage quota: expected /data with its exact simple or project quota"_ctv);
     return ready;
   }
 
@@ -10511,6 +10628,7 @@ public:
       if (failureReport) failureReport->assign(reason);
       return false;
     };
+    if (storageIsDirectory(devices)) return verifyMountedDirectory(root, devices, failureReport);
     if (!storageMountWithoutDiscard(root)) return fail("container storage requires a single Btrfs mount without discard");
 
     ProdigyBundleArtifactFD rootFD;
@@ -10711,13 +10829,15 @@ public:
       for (const String& mountPath : configuredMountPaths)
       {
         String backing = {};
-        prodigyContainerStorageBackingFilePathForMount(mountPath, container->name, backing);
+        if (device.directory) prodigyContainerStorageDirectoryPathForMount(mountPath, container->name, backing);
+        else prodigyContainerStorageBackingFilePathForMount(mountPath, container->name, backing);
         configured |= device.backingFilePath.equals(backing);
       }
       struct stat backingIdentity = {};
       const auto backingPath = prodigyFilesystemPathFromString(device.backingFilePath);
       if (device.backingFilePath.empty() || device.sizeMB == 0 || configured == false ||
-          lstat(backingPath.c_str(), &backingIdentity) != 0 || S_ISREG(backingIdentity.st_mode) == false)
+          lstat(backingPath.c_str(), &backingIdentity) != 0 ||
+          (device.directory ? !S_ISDIR(backingIdentity.st_mode) : !S_ISREG(backingIdentity.st_mode)))
         return fail("observed container loop storage backing is unavailable");
     }
     // A legacy process remains under normal lifecycle supervision on failure.
@@ -10748,8 +10868,9 @@ public:
 
   static bool prepareLoopStorageOwnership(Container *container, String *failureReport = nullptr)
   {
+    // A directory grant is mapped to the container's host IDs at mount.
     if (!container || !container->storageUsesLoopFilesystem || !container->plan.isStateful ||
-        container->plan.config.runAsID != 0) return true;
+        container->plan.config.runAsID != 0 || storageIsDirectory(container->storageLoopDevices)) return true;
     String expectedName, expectedRoot, expectedPayload;
     expectedName.assignItoa(container->plan.uuid);
     prodigyContainerStorageRootPathForName(expectedName, expectedRoot);
@@ -10783,7 +10904,7 @@ public:
   static void retireStorageOwnershipSourceAsync(Container *container)
   {
     if (container == nullptr || !container->storageUsesLoopFilesystem || !container->plan.isStateful ||
-        container->storageRootPath.empty()) co_return;
+        container->storageRootPath.empty() || storageIsDirectory(container->storageLoopDevices)) co_return;
     StorageTurn turn(container);
     if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
     String root = container->storageRootPath;
@@ -10821,7 +10942,8 @@ public:
     for (size_t index = 0; complete && index < devices.size(); ++index)
     {
       struct stat pinned = {}, current = {};
-      complete = fstat(retained.files[index], &pinned) == 0 && S_ISREG(pinned.st_mode) && pinned.st_nlink == 1 &&
+      complete = fstat(retained.files[index], &pinned) == 0 &&
+                 (devices[index].directory ? S_ISDIR(pinned.st_mode) : S_ISREG(pinned.st_mode) && pinned.st_nlink == 1) &&
                  lstat(devices[index].backingFilePath.c_str(), &current) == 0 &&
                  pinned.st_dev == current.st_dev && pinned.st_ino == current.st_ino;
     }
@@ -10887,7 +11009,7 @@ public:
     }
 
     Vector<ProdigyContainerStorageDevicePlan> devicePlans;
-    if (collectEligibleStorageDevicePlans(container->name, container->plan.config.storageMB, devicePlans) == false)
+    if (collectEligibleStorageDevicePlans(container->name, container->plan.config.storageMB, devicePlans, container->plan.config.storageXFS) == false)
     {
       if (failureReport)
       {
@@ -11107,8 +11229,9 @@ public:
       Vector<String> ownerMountPaths;
       for (const auto& device : owner->storageLoopDevices) ownerMountPaths.push_back(device.mountPath);
       Vector<ProdigyContainerStorageDevicePlan> devices;
+      const bool directory = storageIsDirectory(owner->storageLoopDevices);
       (void)prodigyBuildExistingContainerStorageDevicePlan(ownerMountPaths, name, target,
-          [](const String&) { return true; }, devices);
+          [directory](const String& path) { return nativeStoragePath(path).ends_with(ProdigyXFSStorage::grantSuffix) == directory; }, devices);
       if (devices.empty() || devices.size() != owner->storageLoopDevices.size())
       {
         failureReport->assign("replacement would change the mounted storage layout"_ctv);
@@ -11179,7 +11302,18 @@ public:
     // A grant below the loop minimum grows inside its backing first; only
     // a larger backing grows the devices. The quota always takes the grant.
     Vector<uint64_t> newSizes;
-    if (prodigyContainerStorageBackingMB(targetStorageMB) > prodigyContainerStorageBackingMB(currentStorageMB))
+    const bool directory = storageIsDirectory(container->storageLoopDevices);
+    if (directory)
+    {
+      const char *error = nullptr;
+      if (targetStorageMB > currentStorageMB &&
+          !ProdigyXFSStorage::growthFits(nativeStoragePath(container->storageLoopDevices[0].backingFilePath),
+                                         storageBytesForMB(targetStorageMB), error))
+        return ProdigyStorageOwnership::fail(failureReport, error);
+      // Its limit is its size in both directions.
+      newSizes.push_back(targetStorageMB);
+    }
+    else if (prodigyContainerStorageBackingMB(targetStorageMB) > prodigyContainerStorageBackingMB(currentStorageMB))
     {
       if (prodigySplitContainerStorageBacking(targetStorageMB, uint32_t(container->storageLoopDevices.size()), newSizes) == false)
       {
@@ -11212,7 +11346,8 @@ public:
       return false;
 
     for (uint32_t index = 0; index < newSizes.size(); ++index)
-      container->storageLoopDevices[index].sizeMB = std::max(container->storageLoopDevices[index].sizeMB, newSizes[index]);
+      container->storageLoopDevices[index].sizeMB =
+          directory ? newSizes[index] : std::max(container->storageLoopDevices[index].sizeMB, newSizes[index]);
 
     return true;
   }
@@ -11230,6 +11365,10 @@ public:
     for (uint32_t index = 0; index < devices.size(); ++index)
     {
       const auto& device = devices[index];
+      ProdigyXFSStorage::Grants claim;
+      if (newSizes[index] > device.sizeMB &&
+          !claimLoopBackingSpace(device, storageBytesForMB(newSizes[index] - device.sizeMB), claim, failureReport))
+        return false;
       if (!ensureSizedBackingFile(device.backingFilePath, storageBytesForMB(newSizes[index]),
                                   failureReport, storageBytesForMB(device.sizeMB)))
         return false;
@@ -11346,7 +11485,14 @@ public:
       // can already name another owner's mapping by this point.
       for (Container::StorageLoopDevice& device : devices)
       {
-        if (container->deleteStorageOnCleanUp)
+        if (container->deleteStorageOnCleanUp && device.directory)
+        {
+          const char *error = nullptr;
+          if (!ProdigyXFSStorage::destroy(nativeStoragePath(device.backingFilePath), error))
+            basics_log("container storage directory not deleted uuid=%llu reason=%s\n",
+                       (unsigned long long)container->plan.uuid, error);
+        }
+        else if (container->deleteStorageOnCleanUp)
         {
           (void)Filesystem::eraseFile(device.backingFilePath);
         }
@@ -11464,6 +11610,10 @@ public:
       {
         paths.emplace_back(prodigyFilesystemPathFromString(oldBackingPath), prodigyFilesystemPathFromString(newBackingPath));
       }
+      prodigyContainerStorageDirectoryPathForMount(mountPath, oldName, oldBackingPath);
+      prodigyContainerStorageDirectoryPathForMount(mountPath, newName, newBackingPath);
+      if (pathExists(oldBackingPath))
+        paths.emplace_back(prodigyFilesystemPathFromString(oldBackingPath), prodigyFilesystemPathFromString(newBackingPath));
     }
     return renameStorageArtifactPaths(paths, failureReport);
   }
@@ -12901,13 +13051,14 @@ public:
         for (const String& mountPath : configuredMountPaths)
         {
           String expectedBacking;
-          prodigyContainerStorageBackingFilePathForMount(mountPath, predecessor->name, expectedBacking);
+          if (device.directory) prodigyContainerStorageDirectoryPathForMount(mountPath, predecessor->name, expectedBacking);
+          else prodigyContainerStorageBackingFilePathForMount(mountPath, predecessor->name, expectedBacking);
           configured |= device.backingFilePath.equals(expectedBacking);
         }
         struct stat backing = {};
         const auto backingPath = prodigyFilesystemPathFromString(device.backingFilePath);
         if (device.backingFilePath.size() == 0 || device.sizeMB == 0 || !configured ||
-            lstat(backingPath.c_str(), &backing) != 0 || !S_ISREG(backing.st_mode))
+            lstat(backingPath.c_str(), &backing) != 0 || !(device.directory ? S_ISDIR(backing.st_mode) : S_ISREG(backing.st_mode)))
           return fail("observed crash-backoff loop storage backing identity is unavailable");
       }
       renameLoopArtifacts = true;
@@ -16964,11 +17115,13 @@ public:
       String successorName;
       successorName.assignItoa(plan.uuid);
       Vector<ProdigyContainerStorageDevicePlan> quotaDevices;
-      if (collectEligibleStorageDevicePlans(successorName, plan.config.storageMB, quotaDevices) == false ||
+      if (collectEligibleStorageDevicePlans(successorName, plan.config.storageMB, quotaDevices, plan.config.storageXFS) == false ||
           quotaDevices.empty())
       {
         String quotaFailure;
         (void)refuseUnquotedContainerStorage(&quotaFailure);
+        if (plan.config.storageXFS)
+          quotaFailure.assign("storageFilesystem xfs requires exactly one data mount, on XFS mounted with prjquota"_ctv);
         reportSpinContainerFailure(plan, quotaFailure);
         co_return;
       }

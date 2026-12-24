@@ -47,6 +47,17 @@ Neuron allocates every backing file on an eligible data mount before service and
 
 Each selected loop device is at least 128 MiB, the smallest Btrfs loop filesystem Prodigy creates. A positive grant below 128 MiB launches on exactly one 128 MiB device, and its `data` simple quota stays at exactly `storageMB`. Brain charges the machine and the device for that backing, `max(storageMB, 128)`, through placement, claims, vertical growth, in-place funding, recovery and capacity reports. Growth inside the backing only raises the quota. Disposable VDC tests must supply `storageDeviceCount` and sufficient `storageDeviceMB`, including outer filesystem overhead. A zero-device fixture cannot launch positive storage through the direct legacy layout. A plan without a payload grant still requires a bounded root filesystem.
 
+#### XFS directory grants
+
+A plan can set `config.storageFilesystem` to `"xfs"` (the default is `"btrfs"`). A **new** data grant is then a directory on the data mount instead of a loop image, so a synced write passes through one filesystem and needs one drive flush. An existing grant keeps the kind it was created with; to move a store, replace its members one at a time and let each refill from its siblings.
+
+- **Data mount:** exactly one, on XFS, mounted with `prjquota`. Neuron refuses the launch otherwise, including after a reboot that lost the mount option. Join several drives below that mount, because Brain charges a grant to every data mount evenly and a directory lives on one.
+- **Limit:** each grant is one XFS project whose hard block limit is `storageMB`. Growth raises the limit while the container runs. `statvfs` on `/storage` reports the grant.
+- **Space:** a limit reserves nothing. Neuron admits a grant or a growth only when the free space also covers the unused part of every other directory grant on the mount. Keep other writers off the mount.
+- **Ownership:** files hold the container's own IDs on disk, and Neuron maps them to its host IDs at mount. A same-machine replacement takes the directory by rename, whatever its size, without reading or changing a file. The parent `.prodigy/container-storage` stays `0700`, because a file owned by a container's root belongs to host root there.
+- **Corruption:** XFS checksums its metadata, not file data. Use it only for stores that checksum what they write.
+- **Rollout:** update every Brain and Neuron before submitting such a plan. An older one reads the field as a grant too large for any machine.
+
 Runtime tests manipulate namespaces, BPF, cgroups, mounts, and containers. On macOS use the approved Apple Container launcher; on Linux use the supported disposable boundary. The [test-cluster manual flow](../dev/tests/manual/test/README.md) owns setup and cleanup.
 
 ## Control-plane commit outcomes

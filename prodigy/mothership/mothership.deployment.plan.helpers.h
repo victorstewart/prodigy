@@ -952,6 +952,32 @@ static inline bool mothershipParseApplicationIsolationField(
   return true;
 }
 
+// The kind of a new data grant: a Btrfs loop image (the default), or a
+// directory with a project quota on an XFS data mount.
+static inline bool mothershipParseApplicationStorageFilesystem(
+    const simdjson::dom::element& value,
+    ApplicationConfig& config,
+    const String& contextPrefix,
+    String *failure = nullptr)
+{
+  std::string_view kind;
+  if (value.type() != simdjson::dom::element_type::STRING || value.get(kind) != simdjson::SUCCESS ||
+      (kind != "btrfs" && kind != "xfs"))
+  {
+    if (failure)
+    {
+      failure->snprintf<"{}.storageFilesystem must be \"btrfs\" or \"xfs\""_ctv>(contextPrefix);
+    }
+    return false;
+  }
+  config.storageXFS = kind == "xfs";
+  if (failure)
+  {
+    failure->clear();
+  }
+  return true;
+}
+
 static inline bool mothershipParseServiceUserCapacity(
     const simdjson::dom::element& value,
     ServiceUserCapacity& capacity,

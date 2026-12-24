@@ -573,6 +573,26 @@ int main(int argc, char **argv)
   if (argc == 2) storageOwnershipBtrfsTests(suite, argv[1], StorageFixture::combined);
 
   {
+    // An existing directory grant is one whole device; with any other backing
+    // under the same name nothing says which holds the data.
+    Vector<String> mounts;
+    mounts.push_back("/mnt/a"_ctv);
+    mounts.push_back("/mnt/b"_ctv);
+    Vector<ProdigyContainerStorageDevicePlan> devices;
+    const auto only = [](std::initializer_list<const char *> paths) {
+      return [paths = std::vector<std::string>(paths.begin(), paths.end())](const String& path) {
+        return std::find(paths.begin(), paths.end(), std::string(reinterpret_cast<const char *>(path.data()), path.size())) != paths.end();
+      };
+    };
+    suite.expect(prodigyBuildExistingContainerStorageDevicePlan(mounts, "7"_ctv, 4096, only({"/mnt/b/.prodigy/container-storage/7.xfs"}), devices) &&
+                     devices.size() == 1 && devices[0].directory && devices[0].sizeMB == 4096 && devices[0].mountPath == "/mnt/b"_ctv,
+                 "container_storage_existing_directory_is_one_device");
+    suite.expect(prodigyBuildExistingContainerStorageDevicePlan(mounts, "7"_ctv, 4096,
+                     only({"/mnt/b/.prodigy/container-storage/7.xfs", "/mnt/b/.prodigy/container-storage/7.btrfs.loop"}), devices) && devices.empty(),
+                 "container_storage_two_kinds_of_backing_plan_nothing");
+  }
+
+  {
     Vector<MachineDiskHardwareProfile> disks;
     disks.push_back(makeDisk("/"));
     disks.push_back(makeDisk("/boot"));

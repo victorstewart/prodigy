@@ -411,6 +411,13 @@ static inline bool mothershipParsePricingPlanningApplicationConfigJSON(
         return false;
       }
     }
+    else if (key.equal("storageFilesystem"_ctv))
+    {
+      if (mothershipParseApplicationStorageFilesystem(field.value, config, "applications[].config"_ctv, failure) == false)
+      {
+        return false;
+      }
+    }
     else
     {
       String sizeFailure = {};

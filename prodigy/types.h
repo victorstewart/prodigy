@@ -4418,6 +4418,9 @@ public:
   // but eventaully it will come into sync
   uint32_t filesystemMB = 0;
   uint32_t storageMB = 0; // always mounted at /storage
+  // Create a new data grant as a directory on an XFS data mount with project
+  // quotas, not as a Btrfs loop image. A grant that exists keeps its kind.
+  bool storageXFS = false;
 
   // What the machine reserves: the image grant plus the data backing,
   // which is never below the loop minimum for a positive storageMB.
@@ -4582,7 +4585,17 @@ static void serialize(S&& serializer, ApplicationConfig& config)
   serializer.text1b(config.containerBlobSHA256, 64);
   serializer.value8b(config.containerBlobBytes);
   serializer.value4b(config.filesystemMB);
-  serializer.value4b(config.storageMB);
+  // The top bit carries storageXFS: every other plan keeps its established
+  // bytes, and a reader that does not know the bit sees a grant no machine
+  // can fit, so it refuses the plan instead of creating the wrong storage.
+  constexpr uint32_t xfsStorage = uint32_t(1) << 31;
+  uint32_t storage = config.storageMB | (config.storageXFS && config.storageMB ? xfsStorage : 0);
+  serializer.value4b(storage);
+  if constexpr (requires { serializer.adapter().isCompletedSuccessfully(); })
+  {
+    config.storageMB = storage & ~xfsStorage;
+    config.storageXFS = (storage & xfsStorage) != 0;
+  }
   serializer.value4b(config.memoryMB);
   serializer.value4b(config.nLogicalCores);
   serializer.value4b(config.isolatedChildMemoryMB);

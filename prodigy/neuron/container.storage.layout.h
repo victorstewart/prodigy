@@ -22,8 +22,9 @@ class ProdigyContainerStorageDevicePlan {
 public:
 
   String mountPath;
-  String backingFilePath;
+  String backingFilePath; // the loop image, or the grant's own directory
   uint64_t sizeMB = 0;
+  bool directory = false; // an XFS directory grant, see container.storage.xfs.h
 };
 
 static inline bool prodigyContainerStorageMountPathIsReserved(const String& mountPath)
@@ -149,10 +150,16 @@ static inline void prodigyContainerStorageBackingFilePathForMount(const String& 
   path.snprintf<"{}/.prodigy/container-storage/{}.btrfs.loop"_ctv>(mountPath, containerName);
 }
 
+static inline void prodigyContainerStorageDirectoryPathForMount(const String& mountPath, const String& containerName, String& path)
+{
+  path.snprintf<"{}/.prodigy/container-storage/{}.xfs"_ctv>(mountPath, containerName);
+}
+
 // An existing grant keeps the devices it was created with: a grant created
 // with one device and grown in place stays on that device, so its layout is
 // the backing files it already has, never a fresh count derived from its
-// current size. True when any backing file of this container exists; the
+// current size. A directory grant is one device and stands alone; a name with
+// both kinds of backing, or two directories, plans nothing. True when any backing file of this container exists; the
 // plan then names exactly those devices, sized from the grant's backing.
 template <typename Exists>
 static inline bool prodigyBuildExistingContainerStorageDevicePlan(const Vector<String>& mountPaths, const String& containerName,
@@ -160,14 +167,28 @@ static inline bool prodigyBuildExistingContainerStorageDevicePlan(const Vector<S
                                                                   Vector<ProdigyContainerStorageDevicePlan>& devices)
 {
   devices.clear();
+  bool directory = false;
   for (const String& mountPath : mountPaths)
   {
     ProdigyContainerStorageDevicePlan plan = {};
     plan.mountPath = mountPath;
+    prodigyContainerStorageDirectoryPathForMount(plan.mountPath, containerName, plan.backingFilePath);
+    if (backingExists(plan.backingFilePath))
+    {
+      plan.directory = directory = true;
+      devices.push_back(plan);
+    }
+    plan.directory = false;
     prodigyContainerStorageBackingFilePathForMount(plan.mountPath, containerName, plan.backingFilePath);
     if (backingExists(plan.backingFilePath)) devices.push_back(std::move(plan));
   }
   if (devices.empty()) return false;
+  if (directory)
+  {
+    if (devices.size() > 1) devices.clear();
+    else devices[0].sizeMB = targetStorageMB;
+    return true;
+  }
   Vector<uint64_t> perDeviceMB;
   if (prodigySplitContainerStorageBacking(targetStorageMB, uint32_t(devices.size()), perDeviceMB) == false)
   {

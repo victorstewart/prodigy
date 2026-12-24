@@ -1440,6 +1440,31 @@ static void testSmallStorageGrantChargesBacking(TestSuite& suite)
   suite.expect(bare.storagePoolFit(config, UINT32_MAX, {}) == 0, "small_storage_grant_needs_a_data_device");
 }
 
+// The XFS choice shares the storageMB word: plans without it keep their
+// bytes, and a reader that takes the word as a plain size can fit it nowhere.
+static void testXFSStorageGrantEncoding(TestSuite& suite)
+{
+  ApplicationConfig config = {};
+  config.storageMB = 4096;
+  String plain = {}, chosen = {};
+  BitseryEngine::serialize(plain, config);
+  config.storageXFS = true;
+  BitseryEngine::serialize(chosen, config);
+  uint32_t differing = 0;
+  for (uint64_t index = 0; index < std::min(plain.size(), chosen.size()); ++index) differing += plain[index] != chosen[index];
+  ApplicationConfig fromPlain = {}, fromChosen = {};
+  fromPlain.storageXFS = true;
+  suite.expect(plain.size() == chosen.size() && differing == 1 && BitseryEngine::deserializeSafe(plain, fromPlain) &&
+                   BitseryEngine::deserializeSafe(chosen, fromChosen) && fromPlain.storageMB == 4096 && !fromPlain.storageXFS &&
+                   fromChosen.storageMB == 4096 && fromChosen.storageXFS,
+               "xfs_storage_choice_takes_one_bit_of_the_storage_word");
+  config.storageMB = 0;
+  String none = {};
+  BitseryEngine::serialize(none, config);
+  suite.expect(BitseryEngine::deserializeSafe(none, fromChosen) && !fromChosen.storageMB && !fromChosen.storageXFS,
+               "xfs_storage_choice_needs_storage");
+}
+
 // A data volume cannot satisfy a rootfs grant, or vice versa. Use the
 // inventory collector's existing stat seam and keep the combined size fixed.
 static void testStoragePoolPlacement(TestSuite& suite)
@@ -17242,6 +17267,7 @@ int main(void)
   {
     testStoragePoolPlacement(suite);
     testSmallStorageGrantChargesBacking(suite);
+    testXFSStorageGrantEncoding(suite);
     dprintf(STDOUT_FILENO, "storage_pool_placement passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -29422,6 +29448,7 @@ int main(void)
   testDeploymentAuditFixes(suite);
   testQueuedInPlaceReservation(suite);
   testSmallStorageGrantChargesBacking(suite);
+  testXFSStorageGrantEncoding(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);

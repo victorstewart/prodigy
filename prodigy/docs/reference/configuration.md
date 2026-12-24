@@ -82,6 +82,8 @@ Use JSON integers for these `config` fields. For each base size, choose one unit
 | Storage | `storageMB` 0–1,048,576 | `storageGB` 0–1,024 |
 | Filesystem | `filesystemMB` 1–1,024 | `filesystemGB` 1 |
 
+Set `config.storageFilesystem` to `"xfs"` to create new data grants as [XFS directories](../runtime.md#xfs-directory-grants). The default is `"btrfs"`.
+
 Prodigy sets every container cgroup's `pids.max` to 4096. `config.maxPids` is removed, and Mothership rejects it as an unknown field.
 
 For isolated children, set `config.isolatedChildMemoryMB` to 1–1,024 MB per child and `config.isolatedChildCgroups` to 1–64. Both fields default to zero. If either is zero, the other must also be zero.

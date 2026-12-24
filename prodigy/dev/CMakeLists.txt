@@ -2641,6 +2641,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_container_storage_xfs_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
    add_test(
+      NAME prodigy_container_storage_xfs_grant_fixture
+      COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh $<TARGET_FILE:prodigy_neuron_artifact_unit> --xfs-storage
+   )
+   set_tests_properties(prodigy_container_storage_xfs_grant_fixture PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
       NAME prodigy_container_image_install_btrfs_fixture
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_container_storage_btrfs_fixture.sh $<TARGET_FILE:prodigy_neuron_artifact_unit> --containers
    )

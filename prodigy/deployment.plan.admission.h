@@ -181,6 +181,11 @@ static inline bool prodigyValidateDeploymentPlanMaximums(const DeploymentPlan& p
 static inline bool prodigyValidateDeploymentPlanAdmission(const DeploymentPlan& plan, String& failure)
 {
   failure.clear();
+  if (plan.config.storageXFS && !plan.config.storageMB)
+  {
+    failure.assign("invalid plan: config.storageFilesystem xfs needs a positive config.storageMB"_ctv);
+    return false;
+  }
   // Role prefixes are never authored: only the canonical derivation from the
   // application ID is admitted, and a stateless plan carries none.
   if (plan.isStateful ? !prodigyStatefulServicePrefixesDerived(plan.stateful, plan.config.applicationID)
