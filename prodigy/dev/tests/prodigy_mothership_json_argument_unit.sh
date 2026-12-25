@@ -60,6 +60,21 @@ then
 fi
 grep -Eqx 'invalid json for createProviderCredential' "${workdir}/invalid-json.log"
 
+# Valid JSON of the wrong kind is refused like malformed JSON, not aborted on.
+for operation in reserveApplicationID registerRoutableSubnet upsertApiCredentialSet
+do
+   if PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/not-an-object.tidesdb" \
+      "${mothership_bin}" "${operation}" local '[]' >"${workdir}/not-an-object.log" 2>&1
+   then
+      echo "${operation} accepted JSON that is not an object" >&2
+      exit 1
+   fi
+   grep -Eqx "invalid json for ${operation}" "${workdir}/not-an-object.log" || {
+      cat "${workdir}/not-an-object.log" >&2
+      exit 1
+   }
+done
+
 if PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/missing.tidesdb" \
    "${mothership_bin}" reserveApplicationID local "@${workdir}/missing.json" >"${workdir}/missing.log" 2>&1
 then

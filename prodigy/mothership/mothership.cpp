@@ -10243,7 +10243,12 @@ private:
     std::string failure;
     MothershipSecretStore store;
     if (store.configured() == false) return;
-    if (store.open(failure) && store.remove(key, failure)) return;
+    bool kept = false;
+    if (store.open(failure) && store.remove(key, kept, failure))
+    {
+      if (kept) std::fprintf(stderr, "warning: 1Password still holds %s: another Mothership stored a different copy\n", key.c_str());
+      return;
+    }
     std::fprintf(stderr, "warning: %s is still in 1Password (%s); run syncSecretStore to delete it\n", key.c_str(), failure.c_str());
   }
 
@@ -12955,8 +12960,7 @@ private:
       if (cluster.provider == MothershipClusterProvider::gcp)
       {
         const MultiCurlClient::TimePoint deadline =
-            MultiCurlClient::Clock::now() +
-            std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs);
+            MultiCurlClient::Clock::now() + mothershipSeedProvisioningJobTimeout;
         ProdigyRuntimeEnvironmentConfig sourceEnvironment = {};
         sourceEnvironment.kind = ProdigyEnvironmentKind::gcp;
         sourceEnvironment.providerScope = cluster.providerScope;
@@ -13046,8 +13050,7 @@ private:
       const bool provisioned = mothershipRunProviderHostJob(
           owner->hostRuntime,
           runtimeEnvironment,
-          MultiCurlClient::Clock::now() +
-              std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs),
+          MultiCurlClient::Clock::now() + mothershipSeedProvisioningJobTimeout,
           "seed provisioning",
           localFailure,
           [&](CoroutineStack *coro, BrainIaaS& provider, bool& completed, String& jobFailure) -> void {
@@ -23116,7 +23119,7 @@ LOCAL_RUNTIME
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc))
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false)
     {
       basics_log("invalid deployment plan json\n");
       deploymentFailure.assign("deployment request rejected"_ctv);
@@ -28196,6 +28199,7 @@ LOCAL_RUNTIME
         continue;
       }
 
+      mothershipPruneDominatedOffers(targetOffers);
       for (const MothershipProviderMachineOffer& offer : targetOffers)
       {
         offers.push_back(offer);
@@ -28255,7 +28259,7 @@ LOCAL_RUNTIME
 
     for (MothershipProviderMachineOffer& offer : offers)
     {
-      basics_log("  provider=%s providerScope=%s country=%s region=%s zone=%s type=%s kind=%s billingModel=%s freeTierEligible=%d computeHourlyUSD=%.6f extraStorageUSDPerGBHour=%.6f ingressUSDPerGB=%.6f egressUSDPerGB=%.6f priceCompleteness=%u cores=%u memoryGB=%u storageGBDefault=%u gpuCount=%u gpuMemoryGBPerDevice=%u nicSpeedMbps=%u hostPublic4=%d hostPublic6=%d\n",
+      basics_log("  provider=%s providerScope=%s country=%s region=%s zone=%s type=%s kind=%s billingModel=%s architecture=%s freeTierEligible=%d computeHourlyUSD=%.6f extraStorageUSDPerGBHour=%.6f ingressUSDPerGB=%.6f egressUSDPerGB=%.6f priceCompleteness=%u cores=%u memoryGB=%u storageGBDefault=%u gpuCount=%u gpuMemoryGBPerDevice=%u nicSpeedMbps=%u hostPublic4=%d hostPublic6=%d\n",
                  mothershipClusterProviderName(offer.provider),
                  offer.providerScope.c_str(),
                  offer.country.c_str(),
@@ -28264,6 +28268,7 @@ LOCAL_RUNTIME
                  offer.providerMachineType.c_str(),
                  machineKindName(offer.kind),
                  providerMachineBillingModelName(offer.billingModel),
+                 machineCpuArchitectureName(offer.architecture),
                  int(offer.freeTierEligible),
                  mothershipMicrousdToUSD(offer.hourlyMicrousd),
                  mothershipMicrousdToUSD(offer.extraStorageMicrousdPerGBHour),
@@ -28795,7 +28800,7 @@ LOCAL_RUNTIME
                  providerMachineType.c_str(),
                  machineKindName(selection.kind),
                  unsigned(selection.count),
-                 unsigned(selection.storageMB / 1024u));
+                 unsigned((uint64_t(selection.storageMB) + 1023u) / 1024u));
     }
     printPricingDiagnostics(diagnostics, countryFilteredTargets, targetFailures);
   }
@@ -31516,7 +31521,7 @@ LOCAL_RUNTIME
     simdjson::dom::parser parser; simdjson::dom::element doc;
     ProdigyDeploymentPlacementPolicy request = {};
     bool sawApp = false, sawVersion = false, sawOperation = false, sawMachines = false;
-    if (parser.parse(json.data(), json.size()).get(doc)) { basics_log("invalid placement policy json\n"); exit(EXIT_FAILURE); }
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false) { basics_log("invalid placement policy json\n"); exit(EXIT_FAILURE); }
     for (auto field : doc.get_object())
     {
       String key = {}; key.setInvariant(field.key.data(), field.key.size());
@@ -31588,7 +31593,7 @@ LOCAL_RUNTIME
     bool sawSuccessorVersionID = false;
     bool sawOperationID = false;
     bool sawReason = false;
-    if (parser.parse(json.data(), json.size()).get(doc))
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false)
     {
       basics_log("invalid json for cancelDeployment\n");
       exit(EXIT_FAILURE);
@@ -31886,7 +31891,7 @@ LOCAL_RUNTIME
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc))
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false)
     {
       basics_log("invalid json for reserveApplicationID\n");
       exit(EXIT_FAILURE);
@@ -32201,7 +32206,7 @@ LOCAL_RUNTIME
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc))
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false)
     {
       basics_log("invalid json for registerRoutableSubnet\n");
       exit(EXIT_FAILURE);
@@ -32837,7 +32842,7 @@ LOCAL_RUNTIME
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc))
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false)
     {
       basics_log("invalid json for %s\n", operation);
       exit(EXIT_FAILURE);
@@ -33103,7 +33108,7 @@ LOCAL_RUNTIME
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc))
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false)
     {
       basics_log("invalid json for upsertTlsVaultFactory\n");
       exit(EXIT_FAILURE);
@@ -33296,7 +33301,7 @@ LOCAL_RUNTIME
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc))
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false)
     {
       basics_log("invalid json for upsertApiCredentialSet\n");
       exit(EXIT_FAILURE);
@@ -33418,32 +33423,14 @@ LOCAL_RUNTIME
                 credential.metadata.insert_or_assign(metadataKey, metadataValue);
               }
             }
-            else if (credKey.equal("generation"_ctv))
+            else if (credKey.equal("generation"_ctv) || credKey.equal("expiresAtMs"_ctv) || credKey.equal("activeFromMs"_ctv) || credKey.equal("sunsetAtMs"_ctv))
             {
-              int64_t value = 0;
-              (void)credField.value.get(value);
-              if (value > 0)
+              String failure = {};
+              if (mothershipParseApiCredentialNumberField(credential, credKey, credField.value, failure) == false)
               {
-                credential.generation = uint64_t(value);
+                basics_log("upsertApiCredentialSet.upsertCredentials[].%s\n", failure.c_str());
+                exit(EXIT_FAILURE);
               }
-            }
-            else if (credKey.equal("expiresAtMs"_ctv))
-            {
-              int64_t value = 0;
-              (void)credField.value.get(value);
-              credential.expiresAtMs = value;
-            }
-            else if (credKey.equal("activeFromMs"_ctv))
-            {
-              int64_t value = 0;
-              (void)credField.value.get(value);
-              credential.activeFromMs = value;
-            }
-            else if (credKey.equal("sunsetAtMs"_ctv))
-            {
-              int64_t value = 0;
-              (void)credField.value.get(value);
-              credential.sunsetAtMs = value;
             }
             else if (credKey.equal("refreshBeforeExpiryMs"_ctv) || credKey.equal("pushNow"_ctv))
             {
@@ -33551,7 +33538,7 @@ LOCAL_RUNTIME
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
-    if (parser.parse(json.data(), json.size()).get(doc))
+    if (parser.parse(json.data(), json.size()).get(doc) || doc.is_object() == false)
     {
       basics_log("invalid json for mintClientTlsIdentity\n");
       exit(EXIT_FAILURE);

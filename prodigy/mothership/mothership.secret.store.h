@@ -540,7 +540,10 @@ public:
     for (const std::string& key : deleting)
     {
       Outcome outcome = {key, "deleted", {}};
-      if (!erase(key, remotes, outcome.failure)) complete = false;
+      bool kept = false;
+      if (!erase(key, remotes, kept, outcome.failure)) complete = false;
+      else if (kept) outcome.action = "kept";
+      else remotes.erase(key); // a record created again since then needs a new item
       outcomes.push_back(std::move(outcome));
     }
     for (const auto& record : records)
@@ -587,13 +590,15 @@ public:
   }
 
   // The cluster or credential is gone. Its item goes too, now or at the next
-  // sync if 1Password cannot be reached.
-  bool remove(const std::string& key, std::string& failure)
+  // sync if 1Password cannot be reached. `kept` answers that the item is
+  // another Mothership's copy, which stays.
+  bool remove(const std::string& key, bool& kept, std::string& failure)
   {
+    kept = false;
     std::map<std::string, Remote> remotes;
     entries[key].deleting = true; // durable first, so a failure below is retried
     if (!save(failure) || !list(remotes, failure)) return false;
-    return erase(key, remotes, failure);
+    return erase(key, remotes, kept, failure);
   }
 
   // Hands every selected item to `import` unless this Mac's own copy changed.
@@ -649,11 +654,29 @@ public:
 
 private:
 
-  bool erase(const std::string& key, const std::map<std::string, Remote>& remotes, std::string& failure)
+  // Deletes only the copy this Mothership stored or took: another one sharing
+  // the vault may hold a different record under the same key, and this item can
+  // be its only backup.
+  bool erase(const std::string& key, const std::map<std::string, Remote>& remotes, bool& kept, std::string& failure)
   {
-    std::string output;
-    if (const auto remote = remotes.find(key); remote != remotes.end() &&
-        !call({"item", "delete", remote->second.id, "--vault", vault}, {}, output, failure)) return false;
+    if (const auto remote = remotes.find(key); remote != remotes.end())
+    {
+      const auto known = entries.find(key);
+      bool ours = known != entries.end() && known->second.id == remote->second.id;
+      if (ours && known->second.version != remote->second.version)
+      {
+        // Editing the title or notes also makes a new version.
+        uint64_t version = 0;
+        std::string digest, bytes;
+        const bool fetched = fetch(remote->second.id, version, digest, bytes, nullptr, failure);
+        OPENSSL_cleanse(bytes.data(), bytes.size());
+        if (!fetched) return false;
+        ours = digest == known->second.digest;
+      }
+      std::string output;
+      if (ours && !call({"item", "delete", remote->second.id, "--vault", vault}, {}, output, failure)) return false;
+      kept = !ours;
+    }
     entries.erase(key);
     return save(failure);
   }

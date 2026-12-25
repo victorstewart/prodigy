@@ -760,6 +760,12 @@ static inline uint32_t mothershipClusterPurchasesBeyondSeed(const MothershipProd
   return uint32_t(std::min<uint64_t>(purchases > 1 ? purchases - 1 : 0, UINT32_MAX));
 }
 
+// The provider bounds its readiness wait by the provisioning timeout. The job
+// around it also prepares the provider's network and, when the wait runs out,
+// deletes the machine it bought, so it lasts longer.
+constexpr inline std::chrono::milliseconds mothershipSeedProvisioningJobTimeout =
+    std::chrono::milliseconds(prodigyMachineProvisioningTimeoutMs) + std::chrono::minutes(5);
+
 static inline void mothershipProvisionCreatedSeedMachine(
     CoroutineStack *coro,
     const MothershipProdigyCluster& cluster,

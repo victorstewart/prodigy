@@ -74,6 +74,9 @@ expect "a_stale_mothership_does_not_recreate_it" "$(at a syncSecretStore --repla
 at a removeProviderCredential first >/dev/null
 at b createProviderCredential "$(credential shared FROM-B)" >/dev/null
 expect "a_different_copy_is_a_conflict" "$(at a createProviderCredential "$(credential shared FROM-A)")" "stored by another Mothership"
+expect "removal_reports_anothers_copy" "$(at a removeProviderCredential shared)" "another Mothership stored a different copy"
+expect "removal_keeps_anothers_copy" "$(cat "$FAKE_OP_VAULT")" "FROM-B"
+at a createProviderCredential "$(credential shared FROM-A)" >/dev/null
 expect "restore_keeps_local_changes" "$(at a restoreSecretStore credential/shared)" "changes 1Password lacks"
 expect "restore_replace_takes_the_stored_copy" "$(at a restoreSecretStore credential/shared --replace)" "credential/shared restored"
 expect "sync_replace_stores_this_copy" "$(at a syncSecretStore --replace credential/shared)" "credential/shared updated"
@@ -83,6 +86,14 @@ touch "$FAKE_OP_VAULT.locked"
 expect "a_locked_1password_only_warns" "$(at a removeProviderCredential shared)" "success=1 removed=1"
 rm "$FAKE_OP_VAULT.locked"
 expect "sync_finishes_the_deletion" "$(at a syncSecretStore)" "credential/shared deleted"
+
+# Created again before its deletion is finished: one sync does both.
+at a createProviderCredential "$(credential again BEFORE)" >/dev/null
+touch "$FAKE_OP_VAULT.locked"
+at a removeProviderCredential again >/dev/null
+at a createProviderCredential "$(credential again AFTER)" >/dev/null
+rm "$FAKE_OP_VAULT.locked"
+expect "a_recreated_credential_is_stored_by_the_same_sync" "$(at a syncSecretStore)" "credential/again created"
 rm "$scratch/bin/op"
 if ! command -v op >/dev/null; then
   expect "a_missing_cli_is_named" "$(at a syncSecretStore --replace credential/second)" "is not installed"

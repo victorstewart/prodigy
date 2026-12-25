@@ -346,6 +346,143 @@ static MothershipProviderMachineOffer makeSurveyedOffer(const String& type, Mach
   return offer;
 }
 
+static bool selectionVectorContainsType(const Vector<MothershipMachineOfferSelection>& selections, const String& providerMachineType, uint32_t expectedCount);
+
+static MothershipPlanningApplication makePlanningApplication(const char *architecture)
+{
+  String json = {};
+  json.snprintf<"[{\"name\":\"web\",\"instances\":1,\"config\":{\"architecture\":\"{}\",\"nLogicalCores\":1,\"memoryMB\":512,\"filesystemMB\":512}}]"_ctv>(String(architecture));
+  json.need(simdjson::SIMDJSON_PADDING);
+  simdjson::dom::parser parser;
+  simdjson::dom::element doc;
+  Vector<MothershipPlanningApplication> applications = {};
+  if (parser.parse(json.data(), json.size()).get(doc) != simdjson::SUCCESS ||
+      mothershipParsePricingPlanningApplicationsJSON(doc, applications, nullptr) == false || applications.size() != 1)
+  {
+    return {};
+  }
+  return applications[0];
+}
+
+// Applications parsed from a request always name an architecture, so offers
+// that do not carry theirs can never host one.
+static void testPricingArchitecture(TestSuite& suite)
+{
+  auto parse = [](simdjson::dom::parser& parser, const char *text, simdjson::dom::element& value) {
+    return parser.parse(std::string(text)).get(value) == simdjson::SUCCESS;
+  };
+  simdjson::dom::parser parser;
+  simdjson::dom::element value;
+  suite.expect(parse(parser, R"({"physicalProcessor":"AWS Graviton3 Processor","processorArchitecture":"64-bit"})", value) &&
+                   mothershipAwsOfferArchitecture(value) == MachineCpuArchitecture::aarch64,
+               "pricing_aws_graviton_is_aarch64");
+  suite.expect(parse(parser, R"json({"physicalProcessor":"Intel Xeon Platinum 8259 (Cascade Lake)"})json", value) &&
+                   mothershipAwsOfferArchitecture(value) == MachineCpuArchitecture::x86_64,
+               "pricing_aws_xeon_is_x86_64");
+  suite.expect(parse(parser, R"({"processorArchitecture":"64-bit"})", value) &&
+                   mothershipAwsOfferArchitecture(value) == MachineCpuArchitecture::unknown,
+               "pricing_aws_without_processor_is_unknown");
+  suite.expect(parse(parser, R"({"capabilities":[{"name":"vCPUs","value":"4"},{"name":"CpuArchitectureType","value":"Arm64"}]})", value) &&
+                   mothershipAzureOfferArchitecture(value) == MachineCpuArchitecture::aarch64,
+               "pricing_azure_arm64_is_aarch64");
+  suite.expect(parse(parser, R"({"capabilities":[{"name":"CpuArchitectureType","value":"x64"}]})", value) &&
+                   mothershipAzureOfferArchitecture(value) == MachineCpuArchitecture::x86_64,
+               "pricing_azure_x64_is_x86_64");
+
+  MothershipProviderScopeTarget target = {};
+  target.provider = MothershipClusterProvider::aws;
+  target.providerScope = "us-east-1"_ctv;
+
+  MothershipProviderMachineOffer arm = makeSurveyedOffer("m7g.2xlarge"_ctv, MachineConfig::MachineKind::vm, 300'000);
+  arm.architecture = MachineCpuArchitecture::aarch64;
+  MothershipProviderMachineOffer x86 = makeSurveyedOffer("m5.2xlarge"_ctv, MachineConfig::MachineKind::vm, 384'000);
+  x86.architecture = MachineCpuArchitecture::x86_64;
+  MothershipProviderMachineOffer cheaperX86 = x86;
+  cheaperX86.providerMachineType = "m7a.2xlarge"_ctv;
+  cheaperX86.hourlyMicrousd = 380'000;
+  Vector<MothershipProviderMachineOffer> offers = {};
+  offers.push_back(arm);
+  offers.push_back(x86);
+  offers.push_back(cheaperX86);
+
+  MothershipClusterRecommendationRequest request = {};
+  request.country = "United States"_ctv;
+  request.minMachines = 3;
+  request.applications.push_back(makePlanningApplication("x86_64"));
+  MothershipClusterRecommendation recommendation = {};
+  suite.expect(mothershipRecommendClusterForApplications(request, offers, target, recommendation) &&
+                   recommendation.machineSelections.size() == 1 &&
+                   selectionVectorContainsType(recommendation.machineSelections, "m7a.2xlarge"_ctv, 3),
+               "pricing_recommendation_keeps_one_architecture");
+
+  request.applications.push_back(makePlanningApplication("aarch64"));
+  suite.expect(mothershipRecommendClusterForApplications(request, offers, target, recommendation) == false && recommendation.failure.size() > 0,
+               "pricing_recommendation_refuses_mixed_architectures");
+
+  // The estimate names a type the recommendation would never pick.
+  MothershipClusterCostEstimateRequest estimated = {};
+  estimated.country = "United States"_ctv;
+  estimated.applications.push_back(makePlanningApplication("x86_64"));
+  MothershipMachineOfferSelection selection = {};
+  selection.providerMachineType = "m5.2xlarge"_ctv;
+  selection.count = 1;
+  estimated.machines.push_back(selection);
+  MothershipClusterHourlyEstimate estimate = {};
+  suite.expect(mothershipEstimateClusterHourlyCost(estimated, offers, estimate) && estimate.fits, "pricing_estimate_fits_matching_architecture");
+  estimated.machines[0].providerMachineType = "m7g.2xlarge"_ctv;
+  estimate = {};
+  suite.expect((mothershipEstimateClusterHourlyCost(estimated, offers, estimate) && estimate.fits) == false, "pricing_estimate_refuses_other_architecture");
+}
+
+static void testGcpOffers(TestSuite& suite)
+{
+  Vector<String> machineTypes = {};
+  machineTypes.push_back(R"({"items":[
+    {"name":"n2-standard-4","guestCpus":4,"memoryMb":16384,"architecture":"X86_64"},
+    {"name":"n2d-standard-4","guestCpus":4,"memoryMb":16384,"architecture":"X86_64"},
+    {"name":"n2-highcpu-4","guestCpus":4,"memoryMb":4096,"architecture":"X86_64"},
+    {"name":"t2a-standard-4","guestCpus":4,"memoryMb":16384,"architecture":"ARM64"}]})"_ctv);
+  auto sku = [](const char *description, const char *nanos) {
+    String text = {};
+    text.snprintf<"{\"description\":\"{}\",\"serviceRegions\":[\"us-central1\"],\"category\":{\"usageType\":\"OnDemand\"},\"pricingInfo\":[{\"pricingExpression\":{\"tieredRates\":[{\"unitPrice\":{\"units\":\"0\",\"nanos\":{}}}]}}]}"_ctv>(String(description), String(nanos));
+    return text;
+  };
+  String billing = {};
+  billing.assign("{\"skus\":["_ctv);
+  bool first = true;
+  for (const auto& [description, nanos] : {std::pair {"N2 Instance Core running in Americas", "40000000"}, std::pair {"N2 Instance Ram running in Americas", "4000000"},
+                                           std::pair {"N2D AMD Instance Core running in Americas", "30000000"}, std::pair {"N2D AMD Instance Ram running in Americas", "3000000"},
+                                           std::pair {"T2A Arm Instance Core running in Americas", "20000000"}, std::pair {"T2A Arm Instance Ram running in Americas", "2000000"}})
+  {
+    if (!first) billing.append(","_ctv);
+    first = false;
+    billing.append(sku(description, nanos));
+  }
+  billing.append("]}"_ctv);
+  Vector<String> billingPages = {};
+  billingPages.push_back(billing);
+
+  MothershipProviderScopeTarget target = {};
+  target.provider = MothershipClusterProvider::gcp;
+  target.providerScope = "projects/p/zones/us-central1-a"_ctv;
+  MothershipProviderOfferSurveyRequest request = {};
+  request.country = "United States"_ctv;
+  request.machineKindsMask = providerMachineKindMaskAll();
+  Vector<MothershipProviderMachineOffer> offers = {};
+  String failure = {};
+  const bool built = mothershipBuildGcpOffers(target, request, machineTypes, billingPages, offers, failure);
+  if (built == false) basics_log("gcp offers: %s\n", failure.c_str());
+  auto offerNamed = [&](const String& type) -> const MothershipProviderMachineOffer * {
+    const MothershipProviderMachineOffer *offer = nullptr;
+    return mothershipLookupOfferByType(offers, type, MachineConfig::MachineKind::vm, offer) ? offer : nullptr;
+  };
+  const MothershipProviderMachineOffer *n2 = offerNamed("n2-standard-4"_ctv), *n2d = offerNamed("n2d-standard-4"_ctv), *t2a = offerNamed("t2a-standard-4"_ctv);
+  suite.expect(built && offers.size() == 4 && offerNamed("n2-highcpu-4"_ctv), "pricing_gcp_survey_keeps_dominated_types_for_estimates");
+  suite.expect(n2 && n2->hourlyMicrousd == 224'000 && n2d && n2d->hourlyMicrousd == 168'000, "pricing_gcp_families_do_not_share_prices");
+  suite.expect(n2 && n2->architecture == MachineCpuArchitecture::x86_64 && t2a && t2a->architecture == MachineCpuArchitecture::aarch64,
+               "pricing_gcp_offers_carry_architecture");
+}
+
 static bool selectionVectorContainsType(
     const Vector<MothershipMachineOfferSelection>& selections,
     const String& providerMachineType,
@@ -787,6 +924,8 @@ int main(void)
   TestSuite suite = {};
 
   testGcpPricingHttp(suite);
+  testPricingArchitecture(suite);
+  testGcpOffers(suite);
   testMachinePurchaseStatus(suite);
   testMachinePurchaseResolutionCli(suite);
   testPricingBounds(suite);
@@ -1000,6 +1139,20 @@ int main(void)
     String failure = {};
     suite.expect(mothershipParsePricingPlanningApplicationConfigJSON(doc, config, &failure) == false, "pricing_application_config_rejects_internet_criteria");
     suite.expect(failure.equals("applications[].config.minInternetDownloadMbps is not supported for planning"_ctv), "pricing_application_config_rejects_internet_criteria_reason");
+  }
+
+  // Provider price lists do not say which ISA features a type has.
+  {
+    simdjson::dom::parser parser;
+    simdjson::dom::element doc;
+    String json = {};
+    suite.expect(parseJSON("{\"architecture\":\"x86_64\",\"nLogicalCores\":2,\"memoryGB\":2,\"requiredIsaFeatures\":[\"avx2\"]}", json, doc, parser), "pricing_application_config_rejects_isa_features_json");
+
+    ApplicationConfig config = {};
+    String failure = {};
+    suite.expect(mothershipParsePricingPlanningApplicationConfigJSON(doc, config, &failure) == false &&
+                     failure.equals("applications[].config.requiredIsaFeatures is not supported for planning"_ctv),
+                 "pricing_application_config_rejects_isa_features");
   }
 
   {

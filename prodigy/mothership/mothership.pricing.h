@@ -1519,6 +1519,15 @@ static inline bool mothershipJsonGetString(simdjson::dom::element object, const 
   return true;
 }
 
+// For a nested lookup. Converting the result of a lookup that found nothing to
+// an element throws, so an absent parent has to be read as an absent value.
+static inline bool mothershipJsonGetString(simdjson::simdjson_result<simdjson::dom::element> object, const char *key, String& value)
+{
+  value.clear();
+  simdjson::dom::element element;
+  return object.get(element) == simdjson::SUCCESS && mothershipJsonGetString(element, key, value);
+}
+
 static inline bool mothershipJsonGetUInt32StringOrNumber(simdjson::dom::element object, const char *key, uint32_t& value)
 {
   value = 0;
@@ -1604,6 +1613,13 @@ static inline bool mothershipJsonMoneyMicrousd(simdjson::dom::element money, uin
   }
 
   return false;
+}
+
+static inline bool mothershipJsonMoneyMicrousd(simdjson::simdjson_result<simdjson::dom::element> money, uint64_t& microusd)
+{
+  microusd = 0;
+  simdjson::dom::element element;
+  return money.get(element) == simdjson::SUCCESS && mothershipJsonMoneyMicrousd(element, microusd);
 }
 
 static inline void mothershipOfferSelectionKey(const String& providerMachineType, MachineConfig::MachineKind kind, String& key)
@@ -1724,6 +1740,7 @@ static inline Machine mothershipBuildSyntheticMachineFromOffer(
   machine.publicAddress.clear();
   machine.privateAddress.clear();
   machine.hasInternetAccess = true;
+  machine.hardware.cpu.architecture = offer.architecture;
   machine.totalLogicalCores = offer.nLogicalCores;
   machine.totalMemoryMB = offer.nMemoryMB;
   machine.totalStorageMB = storageMB > 0 ? storageMB : offer.nStorageMBDefault;
@@ -2324,7 +2341,7 @@ static inline uint64_t mothershipOfferRepresentativeExtraStorageMicrousdPerGBHou
 
 static inline bool mothershipOfferDominates(const MothershipProviderMachineOffer& lhs, const MothershipProviderMachineOffer& rhs)
 {
-  if (lhs.provider != rhs.provider || lhs.providerScope.equals(rhs.providerScope) == false)
+  if (lhs.provider != rhs.provider || lhs.providerScope.equals(rhs.providerScope) == false || lhs.architecture != rhs.architecture)
   {
     return false;
   }
@@ -2389,6 +2406,19 @@ static inline void mothershipPruneDominatedOffers(Vector<MothershipProviderMachi
   });
 
   offers = std::move(pruned);
+}
+
+// "AWS Graviton3 Processor", "Intel Xeon Platinum 8259 (Cascade Lake)",
+// "AMD EPYC 9R14 Processor". processorArchitecture says only "64-bit".
+static inline MachineCpuArchitecture mothershipAwsOfferArchitecture(simdjson::dom::element attributes)
+{
+  String processor = {};
+  if (mothershipJsonGetString(attributes, "physicalProcessor", processor) == false || processor.empty())
+  {
+    return MachineCpuArchitecture::unknown;
+  }
+
+  return mothershipTextContains(processor, "Graviton") ? MachineCpuArchitecture::aarch64 : MachineCpuArchitecture::x86_64;
 }
 
 static inline bool mothershipExtractAwsBestUnitPriceMicrousd(
@@ -2553,8 +2583,8 @@ static ProdigyHostTask<bool> mothershipSurveyAwsGp3StorageMicrousdPerGBHour(
       continue;
     }
 
-    simdjson::dom::element attributes = entry["product"]["attributes"];
-    if (attributes.is_object() == false)
+    simdjson::dom::element attributes;
+    if (entry["product"]["attributes"].get(attributes) != simdjson::SUCCESS || attributes.is_object() == false)
     {
       continue;
     }
@@ -2620,8 +2650,8 @@ static ProdigyHostTask<bool> mothershipSurveyAwsInternetTransferMicrousdPerGB(
       continue;
     }
 
-    simdjson::dom::element attributes = entry["product"]["attributes"];
-    if (attributes.is_object() == false)
+    simdjson::dom::element attributes;
+    if (entry["product"]["attributes"].get(attributes) != simdjson::SUCCESS || attributes.is_object() == false)
     {
       continue;
     }
@@ -3531,8 +3561,8 @@ static ProdigyHostTask<bool> mothershipSurveyAwsOffers(
         continue;
       }
 
-      simdjson::dom::element attributes = entry["product"]["attributes"];
-      if (attributes.is_object() == false)
+      simdjson::dom::element attributes;
+      if (entry["product"]["attributes"].get(attributes) != simdjson::SUCCESS || attributes.is_object() == false)
       {
         continue;
       }
@@ -3559,6 +3589,7 @@ static ProdigyHostTask<bool> mothershipSurveyAwsOffers(
       offer.providerMachineType = instanceType;
       offer.billingModel = request.billingModel;
       offer.kind = mothershipTextEndsWith(instanceType, ".metal") ? MachineConfig::MachineKind::bareMetal : MachineConfig::MachineKind::vm;
+      offer.architecture = mothershipAwsOfferArchitecture(attributes);
       offer.nLogicalCores = vcpu;
       offer.nMemoryMB = memoryMB;
       offer.nStorageMBDefault = 0;
@@ -3643,7 +3674,6 @@ static ProdigyHostTask<bool> mothershipSurveyAwsOffers(
     offers.push_back(offer);
   }
 
-  mothershipPruneDominatedOffers(offers);
   if (offers.empty())
   {
     failure.assign("aws pricing survey produced no offers"_ctv);
@@ -3677,7 +3707,8 @@ static inline void mothershipGcpMachineFamilyFromType(const String& machineType,
   }
 }
 
-static inline bool mothershipTextContainsUpper(const String& haystack, const String& needle)
+// Whole words only: "N2D AMD Instance Core" prices N2D machines, not N2.
+static inline bool mothershipTextContainsWord(const String& haystack, const String& needle)
 {
   if (needle.size() == 0 || haystack.size() < needle.size())
   {
@@ -3686,7 +3717,10 @@ static inline bool mothershipTextContainsUpper(const String& haystack, const Str
 
   for (uint64_t index = 0; index + needle.size() <= haystack.size(); ++index)
   {
-    if (memcmp(haystack.data() + index, needle.data(), needle.size()) == 0)
+    const uint64_t end = index + needle.size();
+    if (memcmp(haystack.data() + index, needle.data(), needle.size()) == 0 &&
+        (index == 0 || std::isalnum(static_cast<unsigned char>(haystack[index - 1])) == 0) &&
+        (end == haystack.size() || std::isalnum(static_cast<unsigned char>(haystack[end])) == 0))
     {
       return true;
     }
@@ -3861,7 +3895,7 @@ static inline bool mothershipBuildGcpOffers(
         {
           String familyKey = {};
           familyKey.assign(family);
-          if (mothershipTextContainsUpper(description, familyKey) == false)
+          if (mothershipTextContainsWord(description, familyKey) == false)
           {
             continue;
           }
@@ -3967,6 +4001,13 @@ static inline bool mothershipBuildGcpOffers(
       offer.providerMachineType = name;
       offer.billingModel = request.billingModel;
       offer.kind = MachineConfig::MachineKind::vm;
+      String architecture = {};
+      if (mothershipJsonGetString(item, "architecture", architecture))
+      {
+        offer.architecture = architecture.equal("ARM64"_ctv) ? MachineCpuArchitecture::aarch64
+                             : architecture.equal("X86_64"_ctv) ? MachineCpuArchitecture::x86_64
+                                                               : MachineCpuArchitecture::unknown;
+      }
       offer.nLogicalCores = guestCpus;
       offer.nMemoryMB = memoryMB;
       offer.nStorageMBDefault = 20u * 1024u;
@@ -3991,7 +4032,6 @@ static inline bool mothershipBuildGcpOffers(
     }
   }
 
-  mothershipPruneDominatedOffers(offers);
   if (offers.empty())
   {
     failure.assign("gcp pricing survey produced no offers"_ctv);
@@ -4092,6 +4132,28 @@ static inline bool mothershipSurveyGcpOffers(
     failure.assign("GCP pricing host Ring unavailable"_ctv);
   }
   return ran && completed && failure.empty();
+}
+
+static inline MachineCpuArchitecture mothershipAzureOfferArchitecture(simdjson::dom::element sku)
+{
+  if (sku["capabilities"].is_array() == false)
+  {
+    return MachineCpuArchitecture::unknown;
+  }
+
+  for (auto capability : sku["capabilities"].get_array())
+  {
+    String name = {};
+    String text = {};
+    if (mothershipJsonGetString(capability, "name", name) && name.equal("CpuArchitectureType"_ctv) && mothershipJsonGetString(capability, "value", text))
+    {
+      return text.equal("Arm64"_ctv) ? MachineCpuArchitecture::aarch64
+             : text.equal("x64"_ctv) ? MachineCpuArchitecture::x86_64
+                                     : MachineCpuArchitecture::unknown;
+    }
+  }
+
+  return MachineCpuArchitecture::unknown;
 }
 
 static inline bool mothershipAzureCapabilityUInt32(simdjson::dom::element sku, const char *capabilityName, uint32_t& value)
@@ -4282,6 +4344,7 @@ static inline ProdigyHostTask<bool> mothershipSurveyAzureOffers(
         offer.providerMachineType = name;
         offer.billingModel = request.billingModel;
         offer.kind = MachineConfig::MachineKind::vm;
+        offer.architecture = mothershipAzureOfferArchitecture(sku);
         offer.nLogicalCores = vcpus;
         offer.nMemoryMB = memoryGB * 1024u;
         offer.nStorageMBDefault = 30u * 1024u;
@@ -4438,7 +4501,6 @@ static inline ProdigyHostTask<bool> mothershipSurveyAzureOffers(
     }
   }
 
-  mothershipPruneDominatedOffers(offers);
   if (offers.empty())
   {
     failure.assign("azure pricing survey produced no offers"_ctv);
@@ -4579,7 +4641,7 @@ static inline bool mothershipEstimateClusterHourlyCost(
 
 static inline bool mothershipRecommendClusterForApplications(
     const MothershipClusterRecommendationRequest& request,
-    const Vector<MothershipProviderMachineOffer>& offers,
+    const Vector<MothershipProviderMachineOffer>& surveyedOffers,
     const MothershipProviderScopeTarget& target,
     MothershipClusterRecommendation& recommendation)
 {
@@ -4587,6 +4649,33 @@ static inline bool mothershipRecommendClusterForApplications(
   recommendation.target = target;
   recommendation.country = request.country;
   recommendation.billingModel = request.billingModel;
+
+  // Every machine of a cluster has the cluster's one CPU architecture.
+  MachineCpuArchitecture architecture = MachineCpuArchitecture::unknown;
+  for (const MothershipPlanningApplication& application : request.applications)
+  {
+    if (application.config.architecture == MachineCpuArchitecture::unknown || application.config.architecture == architecture)
+    {
+      continue;
+    }
+
+    if (architecture != MachineCpuArchitecture::unknown)
+    {
+      recommendation.failure.assign("applications require different CPU architectures, which one cluster cannot run"_ctv);
+      return false;
+    }
+    architecture = application.config.architecture;
+  }
+
+  Vector<MothershipProviderMachineOffer> offers = {};
+  for (const MothershipProviderMachineOffer& offer : surveyedOffers)
+  {
+    if (architecture == MachineCpuArchitecture::unknown || offer.architecture == architecture)
+    {
+      offers.push_back(offer);
+    }
+  }
+  mothershipPruneDominatedOffers(offers);
 
   if (offers.empty())
   {

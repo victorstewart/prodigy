@@ -301,6 +301,27 @@ static inline bool mothershipParseStringArray(
   return true;
 }
 
+// upsertCredentials[].generation, .expiresAtMs, .activeFromMs and .sunsetAtMs.
+// Zero means unset, so a value that is not read exactly must be refused: an
+// expiry silently read as zero never expires.
+static inline bool mothershipParseApiCredentialNumberField(
+    ApiCredential& credential, const String& key, const simdjson::dom::element& value, String& failure)
+{
+  failure.clear();
+  int64_t number = 0;
+  if (value.type() != simdjson::dom::element_type::INT64 || value.get(number) != simdjson::SUCCESS || number < 0)
+  {
+    failure.snprintf<"{} requires an integer of zero or more"_ctv>(key);
+    return false;
+  }
+
+  if (key.equal("generation"_ctv)) credential.generation = uint64_t(number);
+  else if (key.equal("expiresAtMs"_ctv)) credential.expiresAtMs = number;
+  else if (key.equal("activeFromMs"_ctv)) credential.activeFromMs = number;
+  else credential.sunsetAtMs = number;
+  return true;
+}
+
 // upsertCredentials[].refreshBeforeExpiryMs and .pushNow travel as reserved
 // metadata, so the request layout an older Brain reads does not change.
 static inline bool mothershipParseApiCredentialRefreshField(
