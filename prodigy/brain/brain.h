@@ -13467,6 +13467,29 @@ public:
       }
     }
 
+    // Only the operator can replace an imported authority, and every private
+    // certificate of the application ends with it.
+    for (const PrivateTlsVaultLifecycleState& vault : masterAuthorityRuntimeState.privateTlsVaultLifecycles)
+    {
+      const int64_t deadlineMs = prodigyEarliestPositiveMs(vault.rootNotAfterMs, vault.intermediateNotAfterMs);
+      if (vault.mode == ProdigyCertificateLifecycleMode::managed || deadlineMs <= 0 || deadlineMs > nowMs + 30LL * 24 * 60 * 60 * 1000)
+      {
+        continue;
+      }
+      ApiCredential subject = {};
+      subject.name.assign("private-tls-authority"_ctv);
+      subject.provider.assign("imported"_ctv);
+      subject.generation = 1; // the vault's own generation moves with every leaf renewal
+      ApiCredentialExpiryNotice notice = {};
+      if (buildApiCredentialExpiryNotice(
+              vault.applicationID, subject, deadlineMs, nowMs,
+              deadlineMs <= nowMs ? ApiCredentialExpirySeverity::expired : ApiCredentialExpirySeverity::warning, notice) &&
+          seenNoticeIDs.insert(notice.stableID).second)
+      {
+        desired.push_back(std::move(notice));
+      }
+    }
+
     ProdigyMasterAuthorityRuntimeState previous = masterAuthorityRuntimeState;
     const bool previousDurable = masterAuthorityRuntimeStateDurable;
     const uint64_t previousDurableGeneration = durableMasterAuthorityRuntimeStateGeneration;
@@ -19864,13 +19887,24 @@ public:
     state.mode = factory.keySourceMode == 0 ? ProdigyCertificateLifecycleMode::managed : ProdigyCertificateLifecycleMode::externalManual;
     state.leafNotBeforeMs = leafNotBeforeMs;
     state.leafNotAfterMs = leafNotBeforeMs + int64_t(leafValidityDays) * 24 * 60 * 60 * 1000;
-    int64_t rootRenewAtMs = privateTlsVaultRenewAtMs(factory, state.rootNotBeforeMs, state.rootNotAfterMs, 0xA11CE001ULL);
-    int64_t intermediateRenewAtMs = privateTlsVaultRenewAtMs(factory, state.intermediateNotBeforeMs, state.intermediateNotAfterMs, 0xA11CE002ULL);
     state.leafNextRenewAtMs = privateTlsVaultRenewAtMs(factory, state.leafNotBeforeMs, state.leafNotAfterMs, 0xA11CE003ULL);
-    state.nextRenewAtMs = prodigyEarliestPositiveMs(
-        prodigyEarliestPositiveMs(rootRenewAtMs, intermediateRenewAtMs),
-        state.leafNextRenewAtMs);
+    state.nextRenewAtMs = privateTlsVaultNextRenewAtMs(state);
     return true;
+  }
+
+  // Only the operator can renew an imported authority. While it is valid it
+  // keeps signing leaves, so theirs is the only deadline.
+  static int64_t privateTlsVaultNextRenewAtMs(const PrivateTlsVaultLifecycleState& state)
+  {
+    if (state.mode != ProdigyCertificateLifecycleMode::managed)
+    {
+      return state.leafNextRenewAtMs;
+    }
+    return prodigyEarliestPositiveMs(
+        prodigyEarliestPositiveMs(
+            privateTlsVaultRenewAtMs(state, state.rootNotBeforeMs, state.rootNotAfterMs, 0xA11CE001ULL),
+            privateTlsVaultRenewAtMs(state, state.intermediateNotBeforeMs, state.intermediateNotAfterMs, 0xA11CE002ULL)),
+        state.leafNextRenewAtMs);
   }
 
   uint32_t privateTlsLeafValidityDays(const ApplicationTlsVaultFactory& factory) const
@@ -19902,11 +19936,7 @@ public:
     }
     lifecycle.leafNotAfterMs = leafNotAfterMs;
     lifecycle.leafNextRenewAtMs = leafNextRenewAtMs;
-    lifecycle.nextRenewAtMs = prodigyEarliestPositiveMs(
-        prodigyEarliestPositiveMs(
-            privateTlsVaultRenewAtMs(lifecycle, lifecycle.rootNotBeforeMs, lifecycle.rootNotAfterMs, 0xA11CE001ULL),
-            privateTlsVaultRenewAtMs(lifecycle, lifecycle.intermediateNotBeforeMs, lifecycle.intermediateNotAfterMs, 0xA11CE002ULL)),
-        lifecycle.leafNextRenewAtMs);
+    lifecycle.nextRenewAtMs = privateTlsVaultNextRenewAtMs(lifecycle);
     return true;
   }
 
@@ -23074,6 +23104,12 @@ public:
     return privateTlsAuthorityRenewalDueAt(lifecycle, lifecycle.nextRenewAtMs);
   }
 
+  static bool privateTlsAuthorityExpiredAt(const PrivateTlsVaultLifecycleState& lifecycle, int64_t nowMs)
+  {
+    const int64_t notAfterMs = prodigyEarliestPositiveMs(lifecycle.rootNotAfterMs, lifecycle.intermediateNotAfterMs);
+    return notAfterMs > 0 && notAfterMs <= nowMs;
+  }
+
   uint32_t reapPublicTlsCertbotProcesses(int64_t nowMs)
   {
     uint32_t reaped = 0;
@@ -23476,14 +23512,21 @@ public:
         continue;
       }
       ApplicationTlsVaultFactory factory = factoryIt->second;
-      bool rotateAuthority = privateTlsAuthorityRenewalDueAt(lifecycle, nowMs);
-      if (rotateAuthority && (lifecycle.mode != ProdigyCertificateLifecycleMode::managed || factory.keySourceMode != 0))
+      const bool importedAuthority = lifecycle.mode != ProdigyCertificateLifecycleMode::managed || factory.keySourceMode != 0;
+      const bool authorityDue = privateTlsAuthorityRenewalDueAt(lifecycle, nowMs);
+      const bool rotateAuthority = authorityDue && importedAuthority == false;
+      String authorityWarning = {};
+      if (authorityDue && importedAuthority)
       {
-        String failure = {};
-        failure.assign("external tls vault authority material requires operator refresh"_ctv);
-        noteCertificateFailure(lifecycle, failure);
-        noteMasterAuthorityRuntimeStateChanged();
-        continue;
+        authorityWarning.assign("external tls vault authority material requires operator refresh"_ctv);
+        // Nothing an expired authority signs is valid.
+        if (privateTlsAuthorityExpiredAt(lifecycle, nowMs))
+        {
+          noteCertificateFailure(lifecycle, authorityWarning);
+          noteMasterAuthorityRuntimeStateChanged();
+          continue;
+        }
+        basics_log("private TLS vault applicationID=%u: %s\n", unsigned(lifecycle.applicationID), authorityWarning.c_str());
       }
 
       factory.updatedAtMs = nowMs;
@@ -23520,6 +23563,7 @@ public:
       next.lastAttemptMs = nowMs;
       next.lastSuccessMs = nowMs;
       next.failureCount = 0;
+      next.lastFailure = authorityWarning;
       lifecycle = std::move(next);
       noteMasterAuthorityRuntimeStateChanged();
       if (pushDelta)

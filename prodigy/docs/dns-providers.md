@@ -160,10 +160,11 @@ two-thirds-lifetime deadline plus bounded deterministic jitter. Refreshed
 private leafs are distributed through the existing `CredentialDelta.updatedTls`
 path. Deployment-level `tls.leafValidityDays` overrides shorten that leaf
 schedule for the shared vault. Managed private vaults rotate root/intermediate
-material when those authorities reach their renewal deadline; imported/manual
-vaults still refresh generated leafs automatically, but record a failure when
-imported authority material reaches its renewal deadline until the operator
-refreshes that material.
+material when those authorities reach their renewal deadline. Prodigy cannot
+renew an imported authority, so imported/manual vaults keep refreshing generated
+leafs until that authority expires. From its renewal deadline each refresh logs
+that the operator must replace it, and 30 days before it expires Mothership shows
+a `private-tls-authority` expiry notice.
 
 The master brain owns renewal. Its periodic lifecycle tick starts Certbot
 asynchronously for due public certificates so DNS and import hooks can call

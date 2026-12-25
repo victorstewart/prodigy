@@ -22945,10 +22945,36 @@ static void testCertificateLifecycleSchedulers(TestSuite& suite)
     PrivateTlsVaultLifecycleState& lifecycle = brain.masterAuthorityRuntimeState.privateTlsVaultLifecycles[0];
     lifecycle.nextRenewAtMs = TestBrain::certificateLifecycleJitteredRenewAtMs(prodigyCertificateRenewAtMs(lifecycle.rootNotBeforeMs, lifecycle.rootNotAfterMs, prodigyDefaultCertificateRenewAfterLifetimePermille), TestBrain::privateTlsVaultJitterSeed(lifecycle) ^ 0xA11CE001ULL);
     machine.neuron.wBuffer.clear();
-    suite.expect(brain.advancePrivateTlsVaultLifecycles(lifecycle.nextRenewAtMs, true) == 0, "private_tls_scheduler_imported_blocks_authority_lifecycle");
-    suite.expect(brain.masterAuthorityRuntimeState.privateTlsVaultLifecycles[0].lastFailure.equal("external tls vault authority material requires operator refresh"_ctv), "private_tls_scheduler_imported_authority_requires_operator");
-    suite.expect(brain.masterAuthorityRuntimeState.privateTlsVaultLifecycles[0].failureCount == 1, "private_tls_scheduler_imported_authority_records_failure_count");
-    suite.expect(brain.advancePrivateTlsVaultLifecycles(lifecycle.nextRenewAtMs, true) == 0, "private_tls_scheduler_imported_authority_backoff_blocks_same_tick_retry");
+    // Past its own renewal deadline the authority still signs: leaves keep
+    // renewing on their schedule, and the operator is told.
+    const int64_t authorityDueMs = lifecycle.nextRenewAtMs;
+    const String importedRoot = brain.tlsVaultFactoriesByApp[factory.applicationID].rootCertPem;
+    suite.expect(brain.advancePrivateTlsVaultLifecycles(authorityDueMs, true) == 1 && extractQueuedCredentialDelta(machine, refreshedContainer, delta), "private_tls_scheduler_imported_renews_leaves_past_the_authority_deadline");
+    suite.expect(brain.tlsVaultFactoriesByApp[factory.applicationID].rootCertPem.equals(importedRoot), "private_tls_scheduler_imported_keeps_the_authority");
+    suite.expect(lifecycle.lastFailure.equal("external tls vault authority material requires operator refresh"_ctv) && lifecycle.failureCount == 0, "private_tls_scheduler_imported_authority_requires_operator");
+    suite.expect(lifecycle.nextRenewAtMs == lifecycle.leafNextRenewAtMs && lifecycle.nextRenewAtMs > authorityDueMs &&
+                     brain.advancePrivateTlsVaultLifecycles(lifecycle.nextRenewAtMs - 1, true) == 0,
+                 "private_tls_scheduler_imported_waits_for_the_next_leaf_deadline");
+
+    const int64_t expiryMs = std::min(lifecycle.rootNotAfterMs, lifecycle.intermediateNotAfterMs);
+    brain.weAreMaster = true;
+    brain.brainConfig.clusterUUID = uint128_t(0x60012);
+    auto openNotices = [&](ApiCredentialExpirySeverity severity) -> uint32_t {
+      uint32_t count = 0;
+      for (const ApiCredentialExpiryNotice& notice : brain.masterAuthorityRuntimeState.apiCredentialExpiryNotices)
+        count += notice.applicationID == factory.applicationID && notice.name.equal("private-tls-authority"_ctv) && notice.severity == severity && notice.resolved == false;
+      return count;
+    };
+    (void)brain.advanceApiCredentialExpiryNotices(expiryMs - 31LL * 24 * 60 * 60 * 1000);
+    const uint32_t early = openNotices(ApiCredentialExpirySeverity::warning);
+    (void)brain.advanceApiCredentialExpiryNotices(expiryMs - 29LL * 24 * 60 * 60 * 1000);
+    (void)brain.advanceApiCredentialExpiryNotices(expiryMs - 28LL * 24 * 60 * 60 * 1000);
+    suite.expect(early == 0 && openNotices(ApiCredentialExpirySeverity::warning) == 1, "private_tls_scheduler_imported_warns_once_a_month_before_expiry");
+    (void)brain.advanceApiCredentialExpiryNotices(expiryMs);
+    suite.expect(openNotices(ApiCredentialExpirySeverity::expired) == 1 && openNotices(ApiCredentialExpirySeverity::warning) == 0, "private_tls_scheduler_imported_reports_expiry");
+
+    suite.expect(brain.advancePrivateTlsVaultLifecycles(expiryMs, true) == 0 && lifecycle.failureCount == 1, "private_tls_scheduler_imported_expired_authority_records_failure_count");
+    suite.expect(brain.advancePrivateTlsVaultLifecycles(expiryMs, true) == 0 && lifecycle.failureCount == 1, "private_tls_scheduler_imported_authority_backoff_blocks_same_tick_retry");
   }
 }
 
