@@ -16902,6 +16902,308 @@ static void testCanaryLifetimeRestartsAfterAnIgnoredExpiry(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// What Brain::requestMachines leaves when no schema has a machine ready.
+static MachineTicket *failLastMachineTicket(TestBrain& brain)
+{
+  MachineTicket *ticket = std::exchange(brain.lastMachineTicket, nullptr);
+  if (ticket == nullptr) return nullptr;
+  ticket->nMore = 0;
+  ticket->nNow = 0;
+  ticket->machineNow = nullptr;
+  ticket->coro->co_consume();
+  return ticket; // freed: only tells that there was one
+}
+
+// The target drops while two claimed machines are on their way. The first
+// fills the last slot; the second still uses the ticket, and its reservation
+// goes back.
+static void testLoweredTargetTakesEveryClaimedMachine(TestSuite& suite, bool rollout)
+{
+  StatelessAutoscaleHarness h(suite, rollout ? 31'130 : 31'131);
+  h.addMachine(MachineLifetime::owned, 0); // nothing fits
+  if (rollout)
+  {
+    h.deployment.state = DeploymentState::none;
+    h.deployment.plan.stateless.nBase = 2;
+    h.deployment.deploy();
+  }
+  else
+  {
+    h.deployment.nTargetBase = 2;
+    h.deployment.spinStatelessForAutoscale();
+  }
+  MachineTicket *ticket = h.brain.lastMachineTicket;
+  suite.expect(h.ready && ticket != nullptr && h.brain.lastRequestedMachines == 2, "lowered_target_requests_two_machines");
+  if (ticket == nullptr) return;
+
+  Machine *arriving[2] = {h.addMachine(MachineLifetime::owned, 1), h.addMachine(MachineLifetime::owned, 1)};
+  suite.expect(h.deployment.nFitOnMachineClaim(ticket, arriving[0], 2) == 1 && h.deployment.nFitOnMachineClaim(ticket, arriving[1], 1) == 1 &&
+                   arriving[0]->claims.size() == 1 && arriving[1]->claims.size() == 1,
+               "lowered_target_claims_both_machines");
+  h.deployment.nTargetBase = 1;
+  scribbleStackBelowCaller();
+  for (Machine *machine : arriving)
+  {
+    // What Brain::resumeMachineClaimsIfSchedulingReady does for a claim.
+    Machine::Claim claim = machine->claims[0];
+    machine->claims.clear();
+    ticket->nNow = claim.nFit;
+    ticket->machineNow = machine;
+    ticket->coro->co_consume();
+  }
+  suite.expect(h.liveOn(arriving[0], ApplicationLifetime::base) == 1 && h.liveOn(arriving[1], ApplicationLifetime::base) == 0 &&
+                   h.deployment.nDeployedBase == 1 && countQueuedNeuronTopic(*arriving[0], NeuronTopic::spinContainer) == 1,
+               "lowered_target_places_only_what_is_short");
+  suite.expect(h.deployment.countPerMachine[arriving[1]] == 0 && arriving[1]->memoryMB_available == 8192 &&
+                   arriving[1]->nLogicalCores_available == int32_t(h.deployment.plan.config.nLogicalCores),
+               "lowered_target_returns_the_unused_claim");
+  // The child exits here without unwinding the deployment.
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class CanaryEnd { neverPlaced, hostLost, crashed };
+
+// A canary that no machine can take, or that no machine can take back, ends
+// the stage after the canary lifetime: the rollout fails by name and its
+// predecessor keeps serving. One that crashes before it was ever healthy
+// ends the stage at once, from inside the scheduler that waits for it.
+static void testCanaryStageEndsShort(TestSuite& suite, CanaryEnd end)
+{
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  StatelessAutoscaleHarness h(suite, uint16_t(31'132 + uint32_t(end)));
+  Machine *servingMachine = h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(servingMachine, ApplicationLifetime::base);
+  Machine *canaryMachine = end == CanaryEnd::neverPlaced ? nullptr : h.addMachine(MachineLifetime::owned, 1);
+
+  // The rollback deletes it.
+  ApplicationDeployment *successor = new ApplicationDeployment();
+  successor->plan = h.deployment.plan;
+  successor->plan.config.versionID = 2;
+  successor->plan.canaryCount = 1;
+  successor->previous = &h.deployment;
+  h.deployment.next = successor;
+  const uint16_t applicationID = successor->plan.config.applicationID;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  h.brain.deployments.insert_or_assign(successorID, successor);
+  h.brain.deploymentsByApp.insert_or_assign(applicationID, successor);
+  ProdigyDeploymentTargetTestAccess::expireCanaryTimer(*successor);
+  successor->deploy();
+
+  if (canaryMachine != nullptr)
+  {
+    ContainerView *canary = successor->containers.size() == 1 ? *successor->containers.begin() : nullptr;
+    suite.expect(h.ready && canary != nullptr && canary->machine == canaryMachine && canary->state == ContainerState::scheduled,
+                 "canary_short_stage_launches_its_canary");
+    if (canary == nullptr) return;
+    if (end == CanaryEnd::crashed)
+    {
+      successor->containerFailed(canary, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+    }
+    else
+    {
+      successor->containerIsRuntimeReady(canary);
+      successor->containerIsHealthy(canary);
+      canaryMachine->state = MachineState::hardwareFailure;
+      successor->drainMachine(canaryMachine, true);
+    }
+  }
+  if (end != CanaryEnd::crashed)
+  {
+    suite.expect(h.ready && failLastMachineTicket(h.brain) != nullptr && h.brain.deployments.contains(successorID) &&
+                     successor->state == DeploymentState::canaries && successor->containers.empty(),
+                 "canary_short_stage_waits_for_its_lifetime");
+    RingRunUntil until([&] { return h.brain.deployments.contains(successorID) == false; }, 5'000);
+    Ring::exit = false;
+    Ring::start();
+    suite.expect(h.brain.progressContaining("canaries failed: no machine can take 1 of 1") == 1, "canary_short_stage_names_its_failure");
+  }
+  suite.expect(h.brain.deployments.contains(successorID) == false && h.brain.deploymentsByApp[applicationID] == &h.deployment &&
+                   h.deployment.next == nullptr && h.deployment.state == DeploymentState::running &&
+                   h.liveOn(servingMachine, ApplicationLifetime::base) == 1,
+               "canary_short_stage_returns_to_the_predecessor");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// The provider is bringing a machine for a canary. Its lifetime expiry asks
+// again instead of failing, and the machine's arrival places the canary.
+static void testCanaryWaitsForManagedSupply(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'135);
+  h.addMachine(MachineLifetime::owned, 0); // nothing fits
+  h.deployment.state = DeploymentState::none;
+  h.deployment.plan.canaryCount = 1;
+  h.deployment.plan.canariesMustLiveForMinutes = 5;
+  h.deployment.deploy();
+  h.deployment.waitingForManagedSupply = true; // as Brain::requestMachines
+  suite.expect(h.ready && failLastMachineTicket(h.brain) != nullptr && h.deployment.state == DeploymentState::canaries,
+               "canary_supply_wait_starts");
+
+  TimeoutPacket lifetime = {};
+  lifetime.flags = uint64_t(DeploymentTimeoutFlags::canariesMinimumLifetime);
+  h.deployment.dispatchTimeout(&lifetime);
+  suite.expect(h.deployment.state == DeploymentState::canaries && h.brain.requestMachinesCount == 2, "canary_supply_wait_asks_again");
+  h.deployment.waitingForManagedSupply = true;
+  failLastMachineTicket(h.brain);
+
+  Machine *arrived = h.addMachine(MachineLifetime::owned, 2);
+  h.deployment.retryManagedPlacement();
+  suite.expect(h.liveOn(arrived, ApplicationLifetime::canary) == 1 && h.deployment.nDeployedCanary == 1 &&
+                   !h.deployment.waitingForManagedSupply && countQueuedNeuronTopic(*arrived, NeuronTopic::spinContainer) == 1,
+               "canary_supply_wait_places_on_the_new_machine");
+  h.markScheduledHealthy();
+  h.deployment.dispatchTimeout(&lifetime);
+  suite.expect(h.deployment.state == DeploymentState::running && h.deployment.nDeployedBase == 1 && h.deployment.nHealthyBase == 1,
+               "canary_supply_wait_completes_the_rollout");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A dead replica no machine took keeps its view while its host may bring it
+// back, and gives it up once the host is gone for good. One that never
+// launched gives it up at once. The deployment places the slot again as soon
+// as a machine can take it, without a scaler or a new version.
+static void testLostReplicaLeavesWithItsHost(TestSuite& suite, bool launched)
+{
+  StatelessAutoscaleHarness h(suite, launched ? 31'136 : 31'137);
+  Machine *lost = h.addMachine(MachineLifetime::owned, 1);
+  const int32_t cores = int32_t(h.deployment.plan.config.nLogicalCores);
+  if (launched) h.seedHealthy(lost, ApplicationLifetime::base);
+  else
+  {
+    prodigyDebitMachineScalarResources(lost, h.deployment.plan.config, 1);
+    h.deployment.toSchedule.push_back(h.deployment.planStatelessConstruction(lost, ApplicationLifetime::base));
+    h.deployment.nDeployedBase = 1;
+    h.deployment.countPerMachine[lost] = 1;
+    h.deployment.countPerRack[lost->rack] = 1;
+  }
+  lost->state = MachineState::missing;
+  h.deployment.drainMachine(lost, true);
+  h.deployment.waitingForManagedSupply = true; // as Brain::requestMachines
+  suite.expect(h.ready && failLastMachineTicket(h.brain) != nullptr && h.deployment.nDeployedBase == 0 && h.deployment.toSchedule.empty() &&
+                   h.deployment.containers.size() == (launched ? 1u : 0u),
+               "lost_replica_waits_only_for_a_process_that_may_return");
+  lost->state = MachineState::hardwareFailure;
+  h.deployment.releaseLostReplicas();
+  suite.expect(h.deployment.containers.empty() && h.brain.containers.empty() && lost->nLogicalCores_available == cores &&
+                   h.deployment.countPerMachine[lost] == 0,
+               "lost_replica_leaves_with_its_host");
+
+  Machine *arrived = h.addMachine(MachineLifetime::owned, 1);
+  ProdigyDeploymentTargetTestAccess::evaluateAt(h.deployment, Time::now<TimeResolution::ms>());
+  suite.expect(h.liveOn(arrived, ApplicationLifetime::base) == 1 && h.deployment.nDeployedBase == 1 &&
+                   !h.deployment.waitingForManagedSupply && countQueuedNeuronTopic(*arrived, NeuronTopic::spinContainer) == 1,
+               "lost_replica_is_replaced_when_a_machine_arrives");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// Compaction frees a machine by moving another application's replica away.
+// What it frees counts once, whether that replica leaves at once or after its
+// replacement is healthy, and for a rollout and a serving deployment alike.
+static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, bool constructive)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'140 + (rollout ? 2 : 0) + (constructive ? 1 : 0)));
+  h.deployment.plan.config.memoryMB = 1500;
+  Machine *host = h.addMachine(MachineLifetime::owned, 4);     // eight cores
+  Machine *receiver = h.addMachine(MachineLifetime::owned, 2); // four cores
+  receiver->memoryMB_available = 1200;                         // room for the moved replica only
+
+  // Two four-core replicas fill the host. Only the donor's may move.
+  ApplicationDeployment fixed, donor;
+  for (ApplicationDeployment *owner : {&fixed, &donor})
+  {
+    seedCommonPlan(*owner, false);
+    owner->plan.config.applicationID = owner == &donor ? 31'145 : 31'144;
+    owner->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+    owner->plan.config.nLogicalCores = 4;
+    owner->plan.stateless.nBase = 1;
+    owner->plan.stateless.moveableDuringCompaction = owner == &donor;
+    owner->plan.moveConstructively = constructive;
+    owner->state = DeploymentState::running;
+    owner->nTargetBase = owner->nDeployedBase = owner->nHealthyBase = 1;
+    owner->countPerMachine[host] = 1;
+    owner->countPerRack[host->rack] = 1;
+    h.brain.deployments.insert_or_assign(owner->plan.config.deploymentID(), owner);
+    ContainerView *replica = new ContainerView();
+    replica->uuid = h.nextUUID++;
+    replica->deploymentID = owner->plan.config.deploymentID();
+    replica->applicationID = owner->plan.config.applicationID;
+    replica->machine = host;
+    replica->lifetime = ApplicationLifetime::base;
+    replica->state = ContainerState::healthy;
+    replica->runtimeReady = true;
+    owner->containers.insert(replica);
+    h.brain.containers.insert_or_assign(replica->uuid, replica);
+    host->upsertContainerIndexEntry(replica->deploymentID, replica);
+    prodigyDebitMachineScalarResources(host, owner->plan.config, 1);
+  }
+  suite.expect(h.ready && host->nLogicalCores_available == 0, "compaction_once_fills_the_host");
+
+  // Four two-core instances are wanted. The donor's cores hold two.
+  if (rollout)
+  {
+    h.deployment.state = DeploymentState::none;
+    h.deployment.plan.stateless.nBase = 4;
+    h.deployment.deploy();
+  }
+  else
+  {
+    h.deployment.nTargetBase = 4;
+    h.deployment.spinStatelessForAutoscale();
+  }
+  uint32_t donorsOnReceiver = 0;
+  for (ContainerView *container : donor.containers) donorsOnReceiver += container->machine == receiver ? 1 : 0;
+  suite.expect(donorsOnReceiver == 1 && h.deployment.waitingOnCompactions, "compaction_once_moves_the_donor");
+  suite.expect(h.liveOn(host, ApplicationLifetime::base) == 2 && h.deployment.nDeployedBase == 2 && h.brain.lastRequestedMachines == 2,
+               "compaction_once_places_what_the_donor_frees");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A rollout that waits on a held member goes on when that member is gone, as
+// it does when the member is released.
+static void testDestroyedHeldMemberReleasesTheRollout(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'146);
+  Machine *host = h.addMachine(MachineLifetime::owned, 1);
+  ApplicationDeployment predecessor, successor;
+  for (ApplicationDeployment *version : {&predecessor, &successor})
+  {
+    seedCommonPlan(*version, true);
+    version->plan.config.type = ApplicationType::stateful;
+    version->plan.config.applicationID = 31'147;
+    version->plan.config.versionID = version == &successor ? 2 : 1;
+    version->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+    h.brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+  }
+  predecessor.state = DeploymentState::running;
+  predecessor.nShardGroups = 1;
+  predecessor.next = &successor;
+  successor.previous = &predecessor;
+  h.brain.deploymentsByApp.insert_or_assign(predecessor.plan.config.applicationID, &successor);
+  prodigyDebitMachineScalarResources(host, predecessor.plan.config, 1);
+  ContainerView *held = predecessor.planStatefulConstruction(host, 0u, DataStrategy::seeding)->getBase()->container;
+  predecessor.cancelDeploymentWork(held->plannedWork);
+  held->state = ContainerState::scheduled;
+  held->recoveryHeld = true;
+  held->recoveryHeldReason.assign("journal corrupt; operator restore required"_ctv);
+
+  successor.deploy();
+  suite.expect(h.ready && successor.deployWaitingOnHeldMember && successor.state == DeploymentState::none,
+               "destroyed_held_member_first_holds_the_rollout");
+  // The fence ends the resumed rollout at its first step.
+  h.brain.launchFenced = true;
+  predecessor.destructContainer(held);
+  predecessor.containerDestroyed(held);
+  suite.expect(predecessor.containers.empty() && !successor.deployWaitingOnHeldMember, "destroyed_held_member_releases_the_rollout");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // Regression tests for the deployment, rollout and scaling audit fixes.
 // The newest shard group loses a member's health during its grace period.
 // The cull waits, and growth with it; the group can become whole again
@@ -17130,6 +17432,21 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "abandoned_compaction", testAbandonedCompactionReleasesItsOrchestrator);
   expectChildScenario(suite, "restarting_instance_is_replaced", testRestartingInstanceIsReplacedWithItsMachine);
   expectChildScenario(suite, "replacements_charge_only_what_they_place", testReplacementsChargeOnlyWhatTheyPlace);
+  for (bool rollout : {false, true})
+  {
+    expectChildScenario(suite, rollout ? "claimed_machine_order_survives_a_lowered_rollout_target" : "claimed_machine_order_survives_a_lowered_target",
+                        [=](TestSuite& local) { testLoweredTargetTakesEveryClaimedMachine(local, rollout); });
+    for (bool constructive : {false, true})
+      expectChildScenario(suite, rollout ? "compaction_counts_once_for_a_rollout" : "compaction_counts_once_for_a_serving_deployment",
+                          [=](TestSuite& local) { testCompactionCountsWhatItFreesOnce(local, rollout, constructive); });
+  }
+  expectChildScenario(suite, "canary_stage_ends_when_no_machine_fits", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::neverPlaced); });
+  expectChildScenario(suite, "canary_stage_ends_when_a_lost_canary_has_no_machine", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::hostLost); });
+  expectChildScenario(suite, "canary_stage_ends_when_a_canary_crashes_first", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::crashed); });
+  expectChildScenario(suite, "canary_stage_waits_for_managed_supply", testCanaryWaitsForManagedSupply);
+  expectChildScenario(suite, "lost_replica_leaves_with_its_host", [](TestSuite& local) { testLostReplicaLeavesWithItsHost(local, true); });
+  expectChildScenario(suite, "lost_planned_replica_leaves_at_once", [](TestSuite& local) { testLostReplicaLeavesWithItsHost(local, false); });
+  expectChildScenario(suite, "destroyed_held_member_releases_the_rollout", testDestroyedHeldMemberReleasesTheRollout);
 }
 
 // DeploymentApiCredentialPolicy as Brains before previous-generation support
@@ -18077,6 +18394,30 @@ int main(void)
     suite.expect(rejected && parse("pushNow", "1", untouched) == false && untouched.metadata.empty(), "api_credential_refresh_fields_reject_invalid_values");
   }
 
+  // Zero means "never expires", so a number that is not read exactly is
+  // refused, never taken as zero.
+  {
+    auto parse = [](const char *key, const char *input, ApiCredential& credential) {
+      String json(input);
+      json.need(simdjson::SIMDJSON_PADDING);
+      simdjson::dom::parser parser;
+      simdjson::dom::element value;
+      String failure = {};
+      return parser.parse(json.data(), json.size()).get(value) == simdjson::SUCCESS &&
+             mothershipParseApiCredentialNumberField(credential, String(key), value, failure) && failure.empty();
+    };
+    ApiCredential credential = {};
+    suite.expect(parse("generation", "7", credential) && parse("expiresAtMs", "1798761600000", credential) &&
+                     parse("activeFromMs", "1000", credential) && parse("sunsetAtMs", "0", credential) &&
+                     credential.generation == 7 && credential.expiresAtMs == 1'798'761'600'000 && credential.activeFromMs == 1000 && credential.sunsetAtMs == 0,
+                 "api_credential_number_fields_parse");
+    bool rejected = true;
+    for (const char *key : {"generation", "expiresAtMs", "activeFromMs", "sunsetAtMs"})
+      for (const char *invalid : {"-1", "18446744073709551615", "1798761600000.5", "\"1798761600000\"", "true", "null"})
+        rejected &= parse(key, invalid, credential) == false;
+    suite.expect(rejected && credential.generation == 7 && credential.expiresAtMs == 1'798'761'600'000, "api_credential_number_fields_reject_invalid_values");
+  }
+
   // Exercise the CLI's parser directly; this path needs no runtime resources.
   {
     auto parse = [](const char *input, DeploymentPlan& plan, String& failure) {
@@ -18742,10 +19083,34 @@ int main(void)
 
     RecordingRoute53DNSProvider route53TTLMismatch = {};
     route53TTLMismatch.responses.push_back("<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>api.example.com.</Name><Type>A</Type><TTL>301</TTL><ResourceRecords><ResourceRecord><Value>203.0.113.10</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"_ctv);
-    suite.expect(testDNSUpsert(route53TTLMismatch, record, credential, failure) == false,
-                 "dns_provider_route53_rejects_existing_different_ttl");
-    suite.expect(route53TTLMismatch.requests.size() == 1,
-                 "dns_provider_route53_ttl_conflict_does_not_write");
+    suite.expect(testDNSUpsert(route53TTLMismatch, record, credential, failure) &&
+                     route53TTLMismatch.requests.size() == 2 &&
+                     stringContains(route53TTLMismatch.body, "<Action>UPSERT</Action>") &&
+                     stringContains(route53TTLMismatch.body, "<TTL>300</TTL>"),
+                 "dns_provider_route53_upsert_replaces_live_ttl");
+
+    RecordingRoute53DNSProvider route53TTLRemove = {};
+    route53TTLRemove.responses.push_back(route53TTLMismatch.responses[0]);
+    suite.expect(testDNSRemove(route53TTLRemove, record, credential, failure) &&
+                     route53TTLRemove.requests.size() == 2 &&
+                     stringContains(route53TTLRemove.body, "<Action>DELETE</Action>") &&
+                     stringContains(route53TTLRemove.body, "<TTL>301</TTL>"),
+                 "dns_provider_route53_remove_names_live_ttl");
+
+    // Route53 writes the wildcard label as \052.
+    ProdigyDNSRecordBinding wildcard = record;
+    wildcard.name = "*.example.com."_ctv;
+    RecordingRoute53DNSProvider route53Wildcard = {};
+    route53Wildcard.responses.push_back("<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>\\052.example.com.</Name><Type>A</Type><TTL>300</TTL><ResourceRecords><ResourceRecord><Value>203.0.113.10</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"_ctv);
+    suite.expect(testDNSUpsert(route53Wildcard, wildcard, credential, failure) && route53Wildcard.requests.size() == 1,
+                 "dns_provider_route53_recognizes_escaped_wildcard");
+
+    // The list answers a missing record with the zone's next one; an alias has no TTL.
+    RecordingRoute53DNSProvider route53NextAlias = {};
+    route53NextAlias.responses.push_back("<ListResourceRecordSetsResponse><ResourceRecordSets><ResourceRecordSet><Name>www.example.com.</Name><Type>A</Type><AliasTarget><HostedZoneId>Z2</HostedZoneId><DNSName>lb.example.com.</DNSName><EvaluateTargetHealth>false</EvaluateTargetHealth></AliasTarget></ResourceRecordSet></ResourceRecordSets></ListResourceRecordSetsResponse>"_ctv);
+    suite.expect(testDNSUpsert(route53NextAlias, record, credential, failure) &&
+                     route53NextAlias.requests.size() == 2 && stringContains(route53NextAlias.body, "<Action>CREATE</Action>"),
+                 "dns_provider_route53_creates_before_alias_record");
 
     RecordingGcpCloudDNSProvider gcp = {};
     record.provider = "gcp-cloud-dns"_ctv;
@@ -22338,6 +22703,15 @@ int main(void)
     suite.expect(hasAdjacent("--key-type"_ctv, "ecdsa"_ctv), "certbot_certonly_command_key_type");
     suite.expect(hasAdjacent("-d"_ctv, "api.example.com"_ctv) && hasAdjacent("-d"_ctv, "*.example.com"_ctv), "certbot_certonly_command_domains");
     suite.expect(hasArg("--manual"_ctv) && hasArg("--agree-tos"_ctv) && hasArg("--test-cert"_ctv) && hasArg("--force-renewal"_ctv) && hasArg("--no-directory-hooks"_ctv), "certbot_certonly_command_modes");
+    suite.expect(hasArg("--break-my-certs"_ctv), "certbot_certonly_staging_command_replaces_production_lineage");
+    PublicTlsCertificateState productionCert = cert;
+    productionCert.spec.staging = false;
+    ProdigyCertbotCommand productionCommand = {};
+    suite.expect(prodigyBuildCertbotCertonlyCommand(config, productionCert, {}, productionCommand, &failure) &&
+                     std::none_of(productionCommand.argv.begin(), productionCommand.argv.end(), [](const String& arg) -> bool {
+                       return arg.equal("--test-cert"_ctv) || arg.equal("--break-my-certs"_ctv);
+                     }),
+                 "certbot_certonly_production_command_keeps_production_lineage");
     suite.expect(hasAdjacent("--config-dir"_ctv, expectedConfigDir), "certbot_certonly_command_default_config_dir");
     suite.expect(hasAdjacent("--logs-dir"_ctv, expectedLogsDir), "certbot_certonly_command_default_logs_dir");
     suite.expect(hasEnv("PRODIGY_CONTROL_SOCKET=/run/prodigy/control.sock"_ctv), "certbot_certonly_env_control_socket");

@@ -274,6 +274,15 @@ public:
     neuronHandler(reinterpret_cast<Message*>(frame.data()));
   }
 
+  // Resolves this machine's BGP settings from provider, as a new runtime
+  // environment does.
+  void refreshBGPFrom(NeuronIaaS& provider)
+  {
+    iaas = &provider;
+    beginRuntimeEnvironmentReconfiguration();
+    scheduleRuntimeEnvironmentBGPRefresh();
+  }
+
   void attachIdleBrain(void) { brain = new NeuronBrainControlStream(); }
   String brainOutput(void) const
   {
@@ -557,6 +566,17 @@ static String retainedBootstrap(uint128_t uuid, uint8_t fragment, bool withWhite
   return serialized;
 }
 
+static String retainedBootstrapWith(uint128_t uuid, uint8_t fragment, const std::function<void(ContainerPlan&)>& adjust)
+{
+  String retained = retainedBootstrap(uuid, fragment);
+  NeuronContainerBootstrap bootstrap = {};
+  (void)BitseryEngine::deserializeSafe(retained, bootstrap);
+  adjust(bootstrap.plan);
+  String serialized = {};
+  BitseryEngine::serialize(serialized, bootstrap);
+  return serialized;
+}
+
 // A machine can hold one retained container per container fragment. Every
 // one of them must be re-adopted from a single state upload after a Neuron
 // restart; a fixed queue of 64 rejected the whole upload of a fuller machine.
@@ -583,6 +603,120 @@ static void testStateUploadAdoptsEveryRetainedContainer(TestSuite& suite)
     suite.expect(neuron.commandsRejected() == false, "state upload of 200 retained containers is not rejected");
     suite.expect(neuron.publishedCount() == count, "state upload re-adopts all 200 retained containers");
     neuron.forgetContainers();
+  }
+  Ring::shutdownForExec();
+}
+
+// A retained container keeps running on its dedicated cores while the Neuron
+// restarts. The new Neuron must book them, or its next launch is given the
+// same cores.
+static void testAdoptedIsolatedCoresAreBooked(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "adopted cores scratch created") == false) return;
+  const uint128_t uuid = uint128_t(0x6210'0001u);
+  String name = {};
+  name.assignItoa(uuid);
+  suite.require(writeRetainedCgroup(scratch.root, uuid, ::getpid()), "adopted cores cgroup written");
+  const auto slice = std::filesystem::path(scratch.root) / (std::string(name.c_str()) + ".slice");
+  std::ofstream(slice / "cpuset.cpus") << "2-3\n";
+  std::ofstream(slice / "cpuset.cpus.effective") << "2-3\n";
+  {
+    RetainedRestoreNeuron neuron = {};
+    NeuronBase *previousNeuron = std::exchange(thisNeuron, &neuron);
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.restore = true;
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrapWith(uuid, 1, [](ContainerPlan& plan) {
+      plan.config.cpuMode = ApplicationCPUMode::isolated;
+      plan.config.nLogicalCores = 2;
+    }));
+    neuron.receiveUpload(bootstraps);
+    auto adopted = neuron.containers.find(uuid);
+    if (suite.require(adopted != neuron.containers.end() && adopted->second->lcores[0] == 2 && adopted->second->lcores[1] == 3,
+                      "a retained dedicated-core container is adopted on its own cores"))
+    {
+      // The first launch reads the machine's CPU set: eight cores, the first
+      // two reserved for the host.
+      neuron.lcoreCount = 8;
+      neuron.lcores[0] = neuron.lcores[1] = 0xFFFF;
+      Container next = {};
+      next.plan.config.nLogicalCores = 2;
+      suite.expect(ContainerManager::findAvailableCoreSpan(&next) && next.lcores[0] == 4 && next.lcores[1] == 5,
+                   "a launch after adoption is given cores no retained container holds");
+      ContainerManager::releaseIsolatedCores(adopted->second);
+      suite.expect(ContainerManager::findAvailableCoreSpan(&next) && next.lcores[0] == 2 && next.lcores[1] == 3,
+                   "an adopted container's cores are free again once it releases them");
+    }
+    neuron.forgetContainers();
+    thisNeuron = previousNeuron;
+  }
+  Ring::shutdownForExec();
+}
+
+// An adopted container runs on its deployment's image like a launched one. If
+// it does not count, the next launch to end deletes the image under it, and
+// its own end leaves the image behind.
+static void testAdoptedContainerHoldsItsImage(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "adopted image scratch created") == false) return;
+  const uint128_t uuid = uint128_t(0x6211'0001u);
+  suite.require(writeRetainedCgroup(scratch.root, uuid, ::getpid()), "adopted image cgroup written");
+  const bool previousAutoDestroy = std::exchange(ContainerStore::autoDestroy, true);
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.restore = true;
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrapWith(uuid, 1, [](ContainerPlan& plan) { plan.config.applicationID = 0x6211; }));
+    neuron.receiveUpload(bootstraps);
+    auto adopted = neuron.containers.find(uuid);
+    if (suite.require(adopted != neuron.containers.end(), "a retained container is adopted"))
+    {
+      const uint64_t deploymentID = adopted->second->plan.config.deploymentID();
+      String imagePath = ContainerStore::pathForContainerImage(deploymentID);
+      const std::filesystem::path image(imagePath.c_str());
+      std::filesystem::create_directories(image.parent_path());
+      std::ofstream(image) << "image";
+      suite.require(std::filesystem::exists(image), "the deployment's image is stored");
+      {
+        ContainerRegistryLaunchReference launch(deploymentID);
+      }
+      suite.expect(std::filesystem::exists(image), "a launch that ends keeps the image an adopted container runs on");
+      ContainerRegistry::pop(adopted->second);
+      suite.expect(std::filesystem::exists(image) == false, "the image goes with its last container");
+    }
+    neuron.forgetContainers();
+  }
+  ContainerStore::autoDestroy = previousAutoDestroy;
+  Ring::shutdownForExec();
+}
+
+// A provider can fail one account read (429, 5xx, a timeout). Nothing else
+// asks it again until the control stream or the environment changes, so
+// without a retry the machine never advertises its prefixes.
+static void testFailedBGPProviderRefreshIsRetried(TestSuite& suite)
+{
+  class FailingProvider final : public NeuronIaaS {
+  public:
+    uint32_t reads = 0;
+    void gatherSelfData(CoroutineStack *, uint128_t&, String&, bool&, EthDevice&, IPAddress&) override {}
+    ProdigyHostTask<bool> refreshBGPConfiguration(CoroutineStack *) override
+    {
+      reads += 1;
+      co_return false;
+    }
+  } provider;
+  createFreshTestRing();
+  {
+    RetainedRestoreNeuron neuron = {};
+    neuron.routeOwnTimers();
+    neuron.refreshBGPFrom(provider);
+    suite.expect(provider.reads == 1, "a new environment reads the provider account once");
+    suite.expect(runRingUntil([&] { return provider.reads >= 2; }, 5000), "a failed provider account read is retried");
   }
   Ring::shutdownForExec();
 }
@@ -930,6 +1064,40 @@ static void testStalledImageReceiverHonoursTimeBound(TestSuite& suite)
     return received == false;
   }, 8'000);
   suite.expect(bounded, "a stalled image receiver is stopped within the relay's time bound");
+}
+
+// A launch names its failed step with errno. The relay must report the call
+// that failed rather than what reaping its pipeline left behind, and no errno
+// when the pipeline merely refused the image.
+static void testImageRelayReportsItsOwnErrno(TestSuite& suite)
+{
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "image relay errno scratch created") == false) return;
+  const std::filesystem::path bin = std::filesystem::path(scratch.root) / "bin";
+  const std::filesystem::path absent = std::filesystem::path(scratch.root) / "absent";
+  std::filesystem::create_directories(bin);
+  std::ofstream(bin / "zstd") << "#!/bin/sh\nexec cat\n";
+  std::ofstream(bin / "btrfs") << "#!/bin/sh\ncat >/dev/null\nexit 1\n";
+  std::filesystem::permissions(bin / "zstd", std::filesystem::perms::owner_all);
+  std::filesystem::permissions(bin / "btrfs", std::filesystem::perms::owner_all);
+  const std::filesystem::path payloadPath = std::filesystem::path(scratch.root) / "payload";
+  std::ofstream(payloadPath, std::ios::binary) << "image stream";
+  auto failsWithErrno = [&](const std::string& path, int expected) {
+    return runBoundedChild([&] {
+      ::setenv("PATH", path.c_str(), 1);
+      const int payload = ::open(payloadPath.c_str(), O_RDONLY | O_CLOEXEC);
+      const int store = ::open(scratch.root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      String workspace = {};
+      workspace.assign(scratch.root.c_str());
+      String failure = {};
+      errno = ENOTTY;
+      const bool received = ContainerManagerStorageTestAccess::receiveCappedImageStream(
+          payload, workspace, 64ull << 20, store, &failure, 5'000, 10'000);
+      return received == false && errno == expected;
+    }, 20'000);
+  };
+  suite.expect(failsWithErrno(bin.string() + ":/usr/bin:/bin", 0), "an image its receiver refuses carries no errno");
+  suite.expect(failsWithErrno(absent.string(), ENOENT), "a receiver that cannot start carries its own errno");
 }
 
 // A member adopted before the hardware inventory names its storage mounts
@@ -1894,6 +2062,12 @@ static void testSpinDuringAnotherStartKeepsTheBrainStream(TestSuite& suite)
                "a spin during another container's start is launched and keeps the Brain stream");
   neuron.finishPendingContainerLaunch(uuid, admission);
   suite.expect(!neuron.inventoryComplete(), "a starting process no launch owns is not accounted for");
+  neuron.abandonStartingContainerProcess(::getpid());
+  neuron.forgetStartingContainerProcess(::getpid());
+  suite.expect(neuron.inventoryComplete(), "a failed start's dying child is accounted for until it is reaped");
+  neuron.reapedStartingContainerProcess(::getpid());
+  suite.expect(!neuron.inventoryComplete(), "a reaped child accounts for nothing");
+  note(neuron, ::getpid(), uuid, "7301"_ctv);
   suite.require(neuron.beginPendingContainerLaunch(plan) != 0, "the launch is admitted again");
   forget(neuron, ::getpid());
   neuron.receiveSpin(7304);
@@ -1909,6 +2083,9 @@ int main()
   TestSuite suite = {};
   testContainerLogFifoDoesNotBlock(suite);
   testStateUploadAdoptsEveryRetainedContainer(suite);
+  testAdoptedIsolatedCoresAreBooked(suite);
+  testAdoptedContainerHoldsItsImage(suite);
+  testFailedBGPProviderRefreshIsRetried(suite);
   testFailedRetainedNetworkRestoreIsWatched(suite);
   testFailedCreateReapsPopulatedCgroupTree(suite);
   testCgroupTreeRemovalSparesReplacementTree(suite);
@@ -1924,6 +2101,7 @@ int main()
   testEmptyBundleUpdateIsRefused(suite);
   testFailureArtifactCopyRefusesDirectoryLink(suite);
   testStalledImageReceiverHonoursTimeBound(suite);
+  testImageRelayReportsItsOwnErrno(suite);
   testAdoptedStorageProofAwaitsInventory(suite);
   testAdoptionRereadsLeafMembership(suite);
   testUnrestoredCandidateOutcomeByFailureScope(suite);

@@ -92,6 +92,27 @@ static inline bool prodigyDNSDecodeRoute53XMLText(const String& text, String& de
   return true;
 }
 
+// Route53 returns a name's bytes other than letters, digits, '-', '_' and '.'
+// as \ooo octal escapes, so a wildcard reads back as \052.example.com.
+static inline void prodigyDNSDecodeRoute53Name(const String& text, String& name)
+{
+  auto octal = [&](uint64_t index, uint8_t highest) -> bool {
+    return index < text.size() && text[index] >= '0' && text[index] <= highest;
+  };
+  name.clear();
+  name.reserve(text.size());
+  for (uint64_t index = 0; index < text.size(); ++index)
+  {
+    if (text[index] == '\\' && octal(index + 1, '3') && octal(index + 2, '7') && octal(index + 3, '7'))
+    {
+      name.append(uint8_t(((text[index + 1] - '0') << 6) | ((text[index + 2] - '0') << 3) | (text[index + 3] - '0')));
+      index += 3;
+      continue;
+    }
+    name.append(uint8_t(text[index]));
+  }
+}
+
 static inline void prodigyDNSCollectRoute53ResourceRecords(const String& row, Vector<String>& blocks)
 {
   blocks.clear();
@@ -129,15 +150,24 @@ static inline bool prodigyDNSCollectRoute53RecordValues(const String& response,
   }
 
   String row = response.substr(open, close - open, Copy::yes);
+  String xmlName = {};
   String escapedName = {};
   String name = {};
   String type = {};
-  if (awsExtractXMLValue(row, "Name", escapedName) == false ||
-      prodigyDNSDecodeRoute53XMLText(escapedName, name) == false ||
+  if (awsExtractXMLValue(row, "Name", xmlName) == false ||
+      prodigyDNSDecodeRoute53XMLText(xmlName, escapedName) == false ||
       awsExtractXMLValue(row, "Type", type) == false)
   {
     failure.assign("route53 dns list response parse failed"_ctv);
     return false;
+  }
+  prodigyDNSDecodeRoute53Name(escapedName, name);
+  // The list starts at the wanted name, so a missing record answers with the
+  // next one, which has no TTL when it is an alias.
+  if (routableResourceDNSPartEquals(name, record.name, true) == false || routableResourceDNSPartEquals(type, record.type, false) == false)
+  {
+    failure.clear();
+    return true;
   }
   if (ttl)
   {
@@ -156,11 +186,6 @@ static inline bool prodigyDNSCollectRoute53RecordValues(const String& response,
       }
     }
     *ttl = ttlText.toNumber<uint32_t>();
-  }
-  if (routableResourceDNSPartEquals(name, record.name, true) == false || routableResourceDNSPartEquals(type, record.type, false) == false)
-  {
-    failure.clear();
-    return true;
   }
 
   Vector<String> blocks = {};
@@ -182,9 +207,10 @@ static inline bool prodigyDNSCollectRoute53RecordValues(const String& response,
   return true;
 }
 
-static inline bool prodigyDNSFindRoute53Record(const String& response, const ProdigyDNSRecordBinding& record, ProdigyDNSRecordPresence& presence, String& failure)
+static inline bool prodigyDNSFindRoute53Record(const String& response, const ProdigyDNSRecordBinding& record, ProdigyDNSRecordPresence& presence, uint32_t& liveTTL, String& failure)
 {
   presence = ProdigyDNSRecordPresence::missing;
+  liveTTL = 0;
   String recordValue = {};
   if (prodigyDNSRecordSingleValue(record, recordValue, failure) == false)
   {
@@ -193,8 +219,7 @@ static inline bool prodigyDNSFindRoute53Record(const String& response, const Pro
 
   Vector<String> values = {};
   bool found = false;
-  uint32_t ttl = 0;
-  if (prodigyDNSCollectRoute53RecordValues(response, record, values, found, failure, &ttl) == false)
+  if (prodigyDNSCollectRoute53RecordValues(response, record, values, found, failure, &liveTTL) == false)
   {
     return false;
   }
@@ -203,7 +228,7 @@ static inline bool prodigyDNSFindRoute53Record(const String& response, const Pro
     failure.clear();
     return true;
   }
-  if (ttl != record.ttl || values.size() != 1 ||
+  if (values.size() != 1 ||
       prodigyDNSProviderValueEquals(record, values[0], recordValue) == false)
   {
     return prodigyDNSExistingRecordConflict(failure);
@@ -364,19 +389,13 @@ private:
       co_return false;
     }
     ProdigyDNSRecordPresence presence = {};
-    if (co_await findRecord(coro, record, credential, zone, region, presence, failure) == false)
+    uint32_t liveTTL = 0;
+    if (co_await findRecord(coro, record, credential, zone, region, presence, liveTTL, failure) == false)
     {
       co_return false;
     }
-    if (presence == ProdigyDNSRecordPresence::missing)
-    {
-      if (removing)
-      {
-        failure.clear();
-        co_return true;
-      }
-    }
-    else if (removing == false)
+    const bool exists = presence == ProdigyDNSRecordPresence::exact;
+    if (removing ? !exists : exists && liveTTL == record.ttl)
     {
       failure.clear();
       co_return true;
@@ -388,10 +407,11 @@ private:
     }
     Vector<String> values = {};
     values.push_back(value);
+    // Only the TTL can differ here: UPSERT replaces it, and DELETE must name it.
     co_return co_await changeRecordSet(coro,
-                                       removing ? "DELETE" : "CREATE",
+                                       removing ? "DELETE" : exists ? "UPSERT" : "CREATE",
                                        record,
-                                       record.ttl,
+                                       removing ? liveTTL : record.ttl,
                                        credential,
                                        zone,
                                        region,
@@ -527,6 +547,7 @@ private:
                                    const String& zone,
                                    const String& region,
                                    ProdigyDNSRecordPresence& presence,
+                                   uint32_t& liveTTL,
                                    String& failure)
   {
     String response = {};
@@ -534,7 +555,7 @@ private:
     {
       co_return false;
     }
-    co_return prodigyDNSFindRoute53Record(response, record, presence, failure);
+    co_return prodigyDNSFindRoute53Record(response, record, presence, liveTTL, failure);
   }
 
   ProdigyHostTask<bool> listRecordSets(CoroutineStack *coro,

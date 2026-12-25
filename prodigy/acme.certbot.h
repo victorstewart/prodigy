@@ -368,6 +368,9 @@ static inline bool prodigyBuildCertbotCertonlyCommand(
   if (spec.staging)
   {
     prodigyCertbotAppendArg(command.argv, "--test-cert");
+    // Staging and production share one lineage. Certbot refuses to replace a
+    // production certificate with a staging one unless told to.
+    prodigyCertbotAppendArg(command.argv, "--break-my-certs");
   }
   prodigyCertbotAppendArg(command.argv, "--config-dir");
   prodigyCertbotAppendArg(command.argv, configDir);

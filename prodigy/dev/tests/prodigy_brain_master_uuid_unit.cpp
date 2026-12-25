@@ -3353,6 +3353,68 @@ static void runCompactionDonorFixtures(TestSuite& suite)
     suite.expect(fx.donorRetirementJournaled(), "compaction_donor_retirement_is_journaled");
   }
 
+  // A moved member takes its GPU on the target. A planned one returns the
+  // donor's; a serving one keeps it until it is destroyed.
+  for (bool serving : {false, true})
+  {
+    CompactionDonorFixture fx(62'015);
+    ApplicationConfig& config = fx.deployment->plan.config;
+    config.minGPUs = 1;
+    config.gpuMemoryGB = 8;
+    for (Machine *machine : {&fx.target, &fx.donor})
+    {
+      for (const char *busAddress : {"0000:17:00.0", "0000:65:00.0"})
+      {
+        MachineGpuHardwareProfile gpu = {};
+        gpu.vendor = "nvidia"_ctv;
+        gpu.model = "A10"_ctv;
+        gpu.busAddress.assign(busAddress);
+        gpu.memoryMB = 16 * 1024u;
+        machine->hardware.gpus.push_back(gpu);
+      }
+      machine->resetAvailableGPUMemoryMBsFromHardware();
+    }
+    const uint32_t members = serving ? 1 : 2;
+    fx.deployment->plan.stateless.nBase = fx.deployment->nTargetBase = members;
+    for (uint32_t index = 0; index < members; ++index)
+    {
+      Vector<uint32_t> memoryMBs = {};
+      Vector<AssignedGPUDevice> devices = {};
+      suite.expect(prodigyReserveMachineGPUsForInstance(&fx.donor, config, memoryMBs, &devices), "compaction_gpu_fixture_reserves");
+      prodigyDebitMachineScalarResources(&fx.donor, config, 1);
+      fx.deployment->nDeployedBase += 1;
+      fx.deployment->countPerMachine[&fx.donor] += 1;
+      fx.deployment->countPerRack[&fx.donorRack] += 1;
+      if (serving)
+      {
+        fx.deployment->nHealthyBase += 1;
+        ContainerView *member = fx.addDonorMember(0x6201501 + index, ContainerState::healthy);
+        member->assignedGPUMemoryMBs = memoryMBs;
+        member->assignedGPUDevices = devices;
+      }
+      else
+      {
+        fx.deployment->toSchedule.push_back(
+            fx.deployment->planStatelessConstruction(&fx.donor, ApplicationLifetime::base, std::move(memoryMBs), std::move(devices)));
+      }
+    }
+
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+
+    Vector<ContainerView *> moved;
+    for (ContainerView *container : fx.deployment->containers)
+      if (container->machine == &fx.target) moved.push_back(container);
+    bool ownDevices = moved.size() == members;
+    for (ContainerView *container : moved)
+      ownDevices &= container->assignedGPUMemoryMBs.size() == 1 && container->assignedGPUDevices.size() == 1;
+    if (ownDevices && members == 2)
+      ownDevices = !moved[0]->assignedGPUDevices[0].busAddress.equals(moved[1]->assignedGPUDevices[0].busAddress);
+    suite.expect(ownDevices && fx.target.availableGPUCount() == 2 - members,
+                 serving ? "compaction_serving_move_takes_a_target_gpu" : "compaction_planned_moves_take_target_gpus");
+    suite.expect(fx.donor.availableGPUCount() == (serving ? 1u : 2u),
+                 serving ? "compaction_serving_member_keeps_its_donor_gpu" : "compaction_planned_moves_return_donor_gpus");
+  }
+
   // A donor is destroyed once it drains, so a Brain never donates, whether
   // it is a peer or this one.
   for (bool self : {false, true})

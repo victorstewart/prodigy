@@ -624,6 +624,8 @@ public:
            prodigyComputeSHA256Hex(storedBlob, storedDigest) && expectedDigest == storedDigest;
   }
 
+  bool brainControlClosing(void) const { return brain == nullptr || Ring::socketIsClosing(brain); }
+
   bool artifactFinished(void) const { return artifactFinishes > 0; }
   void runFailedContainerArtifactGCForTest(void) { cleanupExpiredFailedContainerArtifacts(); }
 
@@ -892,12 +894,14 @@ class ArtifactMaterializationTask final {
 public:
   bool completed = false;
   bool result = true;
+  int error = 0;
   String failure = {};
 
   void start(Container *container, const String& path, uint64_t admissionGeneration)
   {
     result = co_await ContainerManager::materializeContainerArtifactAsync(
         container, path.substr(0, path.size(), Copy::yes), admissionGeneration, &failure);
+    error = errno;
     completed = true;
   }
 };
@@ -1001,6 +1005,20 @@ static void testContainerMaterializationYieldsRingAndFencesRetirement(TestSuite&
                "container_materialization_valid_admission_reports_worker_failure_without_retiring_launch");
   neuron.finishPendingContainerLaunch(valid.plan.uuid, validGeneration);
 
+  // The launch names the failed step with errno. The step ran on the worker
+  // thread, so its errno must be carried over rather than read on the Ring.
+  ring.timedOut = false;
+  {
+    ScopedContainersRoot absentRoot(String((ContainerStoreTestRoot::path() + "/absent-containers").c_str()));
+    const uint64_t absentGeneration = neuron.beginPendingContainerLaunch(valid.plan);
+    ArtifactMaterializationTask absentTask = {};
+    absentTask.start(&valid, "/prodigy-unit-intentionally-absent-image"_ctv, absentGeneration);
+    runRingUntil(ring, [&] { return absentTask.completed; });
+    suite.expect(ring.timedOut == false && absentTask.completed && !absentTask.result && absentTask.error == ENOENT,
+                 "container_materialization_failure_carries_the_worker_errno");
+    neuron.finishPendingContainerLaunch(valid.plan.uuid, absentGeneration);
+  }
+
   ring.timedOut = false;
   Container stale = {};
   stale.plan.uuid = uint128_t(0xc011a002);
@@ -1025,6 +1043,76 @@ static void testContainerMaterializationYieldsRingAndFencesRetirement(TestSuite&
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
   suite.expect(ring.timedOut == false, "container_materialization_test_quiesces_artifact_worker_before_ring_shutdown");
+  thisNeuron = savedNeuron;
+}
+
+// An adopted member can be destroyed before the hardware inventory names its
+// storage mounts. Its grant is not proved yet, so the teardown must wait for
+// the inventory instead of finishing without it and leaving the grant behind.
+static void testAdoptedStorageDestroyedBeforeInventory(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  const bool started = store.root.size() != 0 && neuron.startForArtifactTest(store.root);
+  suite.expect(started, "unproven_storage_test_starts_artifact_worker");
+  if (!started)
+  {
+    thisNeuron = savedNeuron;
+    return;
+  }
+
+  Container adopted = {};
+  adopted.plan.uuid = uint128_t(0xc011a101);
+  adopted.name.assignItoa(adopted.plan.uuid);
+  adopted.plan.config.applicationID = 62'903;
+  adopted.plan.config.versionID = 1;
+  adopted.plan.config.storageMB = 64;
+  String storageRoot = {}, failure = {};
+  prodigyContainerStorageRootPathForName(adopted.name, storageRoot);
+  const std::filesystem::path grant(storageRoot.c_str());
+  std::filesystem::create_directories(grant);
+  std::ofstream(grant / "payload") << "member data";
+  suite.expect(ContainerManager::writeDirectStorageProvenance(&adopted, &failure), "unproven_storage_test_records_the_grant");
+
+  ContainerManager::hydrateObservedContainerStorageBackendAsync(&adopted);
+  ContainerManager::teardownContainerStorage(&adopted);
+  suite.expect(adopted.storageTurnHeld == false && std::filesystem::exists(grant / "payload") &&
+                   ContainerManager::unprovenStorageTeardowns.size() == 1,
+               "adopted_storage_destroyed_before_inventory_waits_for_its_proof");
+
+  neuron.prepareBrainReplyBuffer();
+  neuron.finishHardwareProbeForTest(true);
+  suite.expect(neuron.completeDeferredHardwareInventoryIfReady() && ContainerManager::unprovenStorageTeardowns.empty(),
+               "hardware_inventory_resumes_the_waiting_storage_teardown");
+  runRingUntil(ring, [&] { return !std::filesystem::exists(grant); });
+  suite.expect(ring.timedOut == false && !std::filesystem::exists(grant),
+               "adopted_storage_destroyed_before_inventory_is_deleted_once_proved");
+
+  // The same member restored after its process had already exited: nothing
+  // looked its storage up before the teardown.
+  std::filesystem::create_directories(grant);
+  std::ofstream(grant / "payload") << "member data";
+  Container exited = {};
+  exited.plan = adopted.plan;
+  exited.plan.config.type = ApplicationType::task;
+  exited.name.assign(adopted.name);
+  suite.expect(ContainerManager::writeDirectStorageProvenance(&exited, &failure), "unobserved_storage_test_records_the_grant");
+  ContainerManager::noteUnobservedMemberStorage(&exited);
+  ContainerManager::teardownContainerStorage(&exited);
+  runRingUntil(ring, [&] { return !std::filesystem::exists(grant); });
+  suite.expect(ring.timedOut == false && !std::filesystem::exists(grant), "storage_of_a_task_gone_at_restore_is_deleted");
+  exited.plan.config.type = ApplicationType::stateful;
+  ContainerManager::noteUnobservedMemberStorage(&exited);
+  suite.expect(exited.storageHydrationAwaitsInventory == false, "stateful_storage_gone_at_restore_is_kept");
+
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(ring.timedOut == false, "unproven_storage_test_quiesces_artifact_worker");
+  std::error_code error = {};
+  std::filesystem::remove_all(grant, error);
   thisNeuron = savedNeuron;
 }
 
@@ -2422,6 +2510,12 @@ static void testFailedStartChildIsReapedOnTheRing(TestSuite& suite)
   const pid_t child = forkSlowDyingChild();
   if (!suite.require(child > 1, "failed_start_child_started")) return;
   int pidfd = int(syscall(SYS_pidfd_open, child, 0));
+  // The start recorded its child, and forgets it when it returns. Until the
+  // kill completes the child still populates its cgroup, and an inventory
+  // that cannot name it withholds every other launch on the machine.
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = std::exchange(thisNeuron, &neuron);
+  neuron.noteStartingContainerProcess(child, uint128_t(0xc011a201), "3222381057"_ctv);
   began = std::chrono::steady_clock::now();
   errno = ETIMEDOUT;
   ContainerManager::abandonStartupChild(child, pidfd);
@@ -2430,7 +2524,11 @@ static void testFailedStartChildIsReapedOnTheRing(TestSuite& suite)
   std::fprintf(stderr, "FAILED_START_CHILD ring handoff callMs=%.3f\n", callMs);
   suite.expect(callMs < 5 && pidfd == -1 && preservedErrno == ETIMEDOUT && ProdigyKilledChildReaper::live() == 1,
                "failed_start_hands_its_child_to_the_reaper_without_waiting");
+  neuron.forgetStartingContainerProcess(child);
+  suite.expect(neuron.startingContainerProcesses.contains(child), "failed_start_child_stays_recorded_until_it_is_reaped");
   runRingUntil(ring, [&] { return ProdigyKilledChildReaper::live() == 0; }, 5000);
+  suite.expect(neuron.startingContainerProcesses.empty(), "reaped_failed_start_child_is_forgotten");
+  thisNeuron = savedNeuron;
   siginfo_t info = {};
   suite.expect(!ring.timedOut && ::waitid(P_PID, id_t(child), &info, WEXITED | WNOHANG) == -1 && errno == ECHILD,
                "failed_start_child_is_reaped_on_the_ring");
@@ -3313,6 +3411,7 @@ int main()
     }
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
+  testAdoptedStorageDestroyedBeforeInventory(suite);
   testFailedContainerArtifactGCRunsOnWorker(suite);
   testCgroupTreeRemovalRetriesOnTheRing(suite);
   testStartupHandshakeWaitsOnTheRing(suite);
@@ -3575,7 +3674,6 @@ int main()
     candidate->pid = child;
     candidate->pidfd = child > 0 ? int(syscall(SYS_pidfd_open, child, 0)) : -1;
     ContainerPlan replay = candidate->plan;
-    ContainerRegistry::retain(candidate->plan.config.deploymentID());
 
     suite.expect(child > 0 && candidate->pidfd >= 0 &&
                      restoreKillNeuron.beginStateUploadRestoreForTest(std::move(candidate), 12),
@@ -3905,6 +4003,17 @@ int main()
       suite.expect(neuron.pendingDownloadRequests(staleDeploymentID) == 1,
                    "neuron_artifact_replacement_requeues_retained_download_on_accepted_control_stream");
     }
+
+    // The Brain answers a request for a culled deployment with no image. Its
+    // waiters resume and fail on their own; the control stream stays up.
+    constexpr uint64_t culledDeploymentID = 0xE71F03ULL;
+    neuron.prepareBrainForArtifactTest();
+    neuron.retainPendingDownload(culledDeploymentID);
+    String culledReply = {}, noImage = {};
+    Message::construct(culledReply, NeuronTopic::requestContainerBlob, culledDeploymentID, noImage);
+    neuron.neuronHandler(reinterpret_cast<Message *>(culledReply.data()));
+    suite.expect(neuron.hasPendingDownload(culledDeploymentID) == false && neuron.brainControlClosing() == false,
+                 "neuron_artifact_culled_image_settles_its_waiters_and_keeps_the_control_stream");
   }
 
   ring.timedOut = false;

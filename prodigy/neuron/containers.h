@@ -4117,10 +4117,36 @@ public:
   // A same-container update moves one reference between deployments.
   static void release(uint64_t deploymentID)
   {
-    if (--log[deploymentID] == 0 && ContainerStore::autoDestroy)
+    auto held = log.find(deploymentID);
+    if (held == log.end()) return;
+    held->second -= 1;
+    if (held->second > 0) return;
+    log.erase(held);
+    if (ContainerStore::autoDestroy)
     {
       ContainerStore::destroy(deploymentID);
     }
+  }
+};
+
+// A launch's own hold on its image. The Container it creates takes a
+// reference for itself, so a launch that ends without one leaves none behind.
+class ContainerRegistryLaunchReference {
+private:
+
+  uint64_t deploymentID;
+
+public:
+
+  explicit ContainerRegistryLaunchReference(uint64_t requestedDeploymentID) : deploymentID(requestedDeploymentID)
+  {
+    ContainerRegistry::retain(deploymentID);
+  }
+  ContainerRegistryLaunchReference(const ContainerRegistryLaunchReference&) = delete;
+  ContainerRegistryLaunchReference& operator=(const ContainerRegistryLaunchReference&) = delete;
+  ~ContainerRegistryLaunchReference()
+  {
+    ContainerRegistry::release(deploymentID);
   }
 };
 
@@ -11283,6 +11309,43 @@ public:
     delete container;
   }
 
+  // Grants of adopted members that were destroyed before the hardware
+  // inventory named their storage mounts. Its arrival resumes them.
+  static inline std::vector<std::shared_ptr<Container>> unprovenStorageTeardowns;
+
+  static void resumeUnprovenStorageTeardowns(void)
+  {
+    if (storageMountsAwaitInventory()) return;
+    auto teardowns = std::exchange(unprovenStorageTeardowns, {});
+    for (auto& snapshot : teardowns) teardownUnprovenStorage(std::move(snapshot));
+  }
+
+  // Proves the grant as adoption would have, then tears down exactly what was
+  // proved. Storage that cannot be proved stays, as after a failed adoption.
+  static void teardownUnprovenStorage(std::shared_ptr<Container> snapshot)
+  {
+    String failure;
+    if (!co_await runStorageStepOnWorker(
+            [snapshot](String *stepFailure) {
+              if (!hydrateObservedContainerStorageBackend(snapshot.get(), stepFailure)) return false;
+              teardownContainerStorageNow(snapshot.get());
+              return true;
+            }, &failure))
+    {
+      std::fprintf(stderr, "destroyContainer retained unproven storage uuid=%llu reason=%s\n",
+                   (unsigned long long)snapshot->plan.uuid, failure.c_str());
+    }
+  }
+
+  // A member whose process was already gone when it was restored never had its
+  // storage looked up. Its teardown proves the grant first, or the grant would
+  // stay mounted and on disk. Stateful data outlives its process anyway.
+  static void noteUnobservedMemberStorage(Container *container)
+  {
+    container->storageHydrationAwaitsInventory =
+        container->plan.config.storageMB > 0 && container->plan.config.type != ApplicationType::stateful;
+  }
+
   // Unmounting, deleting the grant's subvolume or backing files and erasing
   // its tree grow with the member's data, so they run on the artifact worker
   // after every earlier storage step of this container, on a snapshot taken
@@ -11298,6 +11361,16 @@ public:
     auto snapshot = storageSnapshot(container);
     snapshot->deleteStorageOnCleanUp = deleteStorage;
     if (container->storageUsesLoopFilesystem) container->storageLoopDevices.clear();
+    if (container->storageHydrationAwaitsInventory)
+    {
+      // Adopted, then destroyed before its storage was proved: the snapshot
+      // names no mount or backing file, so tearing it down now would leave
+      // the whole grant mounted and on disk.
+      container->storageHydrationAwaitsInventory = false;
+      unprovenStorageTeardowns.push_back(std::move(snapshot));
+      resumeUnprovenStorageTeardowns();
+      co_return;
+    }
     String failure;
     if (thisNeuron == nullptr || thisNeuron->containerArtifactIO() == nullptr)
     {
@@ -11663,12 +11736,12 @@ public:
 
     thisNeuron->lcoreCount = effectiveCPUs.maxPlusOne;
     containerCPUSet = availableCPUs;
-    // Initialize all cores as unavailable, then expose only the effective,
-    // non-reserved CPUs as available to the container scheduler.
+    // Only the effective, non-reserved CPUs are available to the container
+    // scheduler. The table starts empty and already holds the spans of the
+    // members adopted before this first launch.
     for (uint16_t cpu = 0; cpu < 256; ++cpu)
     {
-      thisNeuron->lcores[cpu] =
-          containerCPUSet.contains[cpu] ? 0 : 0xFFFF;
+      if (containerCPUSet.contains[cpu] == 0) thisNeuron->lcores[cpu] = 0xFFFF;
     }
 #if PRODIGY_DEBUG
     basics_log("seed_root_cgroupv2_subtree_controllers complete range=%s lcoreCount=%u\n", cpusRange.c_str(), unsigned(thisNeuron->lcoreCount));
@@ -12280,6 +12353,21 @@ public:
     container->isolatedCoresHeld = true;
   }
 
+  // Books the span a retained process already runs on, read back from its
+  // cpuset. A core outside the containers' CPU set stays unavailable: this
+  // Neuron may reserve more cores for the host than the one that granted it.
+  static void adoptIsolatedCoreSpan(Container *container)
+  {
+    container->isolatedCoresHeld = true;
+    if (thisNeuron == nullptr) return;
+    const uint32_t heldCores = container->plan.logicalCores();
+    for (uint32_t index = 0; index < heldCores && index < 256; index++)
+    {
+      const uint16_t lcore = container->lcores[index];
+      if (lcore < 256 && thisNeuron->lcores[lcore] != 0xFFFF) thisNeuron->lcores[lcore] = uint16_t(heldCores);
+    }
+  }
+
   // One defrag at a time; later requesters wait for it, then look again.
   static inline bool isolatedCoreDefragRunning = false;
   static inline std::deque<std::pair<std::shared_ptr<bool>, std::function<void(bool)>>> isolatedCoreDefragWaiters;
@@ -12408,7 +12496,7 @@ public:
     for (uint16_t index = 0; index < container->plan.logicalCores() && index < 256; index++)
     {
       uint16_t lcore = container->lcores[index];
-      if (lcore < thisNeuron->lcoreCount && lcore < 256)
+      if (lcore < 256 && thisNeuron->lcores[lcore] != 0xFFFF)
       {
         thisNeuron->lcores[lcore] = 0;
       }
@@ -13384,6 +13472,9 @@ public:
     }
     String target;
     target.assign(workspace);
+    // The failing call's errno. Reaping the pipeline below replaces it, and a
+    // pipeline that merely exits non-zero has none.
+    int relayErrno = 0;
     auto spawn = [&](pid_t& pid, const char *program, char *const argv[], int input, int output) {
       posix_spawn_file_actions_t actions;
       posix_spawn_file_actions_init(&actions);
@@ -13392,7 +13483,11 @@ public:
       if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, store, store);
       if (!rc) rc = posix_spawnp(&pid, program, &actions, nullptr, argv, environ);
       posix_spawn_file_actions_destroy(&actions);
-      if (rc) pid = -1;
+      if (rc)
+      {
+        pid = -1;
+        relayErrno = rc;
+      }
       return rc == 0;
     };
     pid_t receiver = -1, decompressor = -1;
@@ -13431,13 +13526,21 @@ public:
       struct pollfd fds[1] = {};
       fds[0] = pending == offset ? pollfd{decompressed[0], POLLIN, 0} : pollfd{received[1], POLLOUT, 0};
       const int ready = poll(fds, 1, 1'000);
-      if (ready < 0 && errno != EINTR) problem = "image receive poll failed";
+      if (ready < 0 && errno != EINTR)
+      {
+        relayErrno = errno;
+        problem = "image receive poll failed";
+      }
       if (ready <= 0) continue;
       if (pending == offset)
       {
         const ssize_t count = read(decompressed[0], buffer.data(), buffer.size());
         if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        if (count < 0) problem = "image decompression read failed";
+        if (count < 0)
+        {
+          relayErrno = errno;
+          problem = "image decompression read failed";
+        }
         else if (count == 0) eof = true;
         else if (uint64_t(count) > cap - std::min(cap, total)) problem = "image stream exceeds its filesystemMB grant";
         else
@@ -13451,7 +13554,11 @@ public:
       }
       const ssize_t count = write(received[1], buffer.data() + offset, pending - offset);
       if (count < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-      if (count <= 0) problem = "btrfs receive stopped reading the image stream";
+      if (count <= 0)
+      {
+        if (count < 0) relayErrno = errno;
+        problem = "btrfs receive stopped reading the image stream";
+      }
       else
       {
         offset += size_t(count);
@@ -13473,6 +13580,7 @@ public:
     const int64_t deadline = Time::now<TimeResolution::ms>() + externalCommandTimeoutMs;
     const bool zstdOK = decompressor > 0 && waitBoundedChild(decompressor, zstdStatus, deadline);
     const bool receiveOK = receiver > 0 && waitBoundedChild(receiver, receiveStatus, deadline);
+    errno = relayErrno;
     if (problem) return fail(problem);
     if (!zstdOK || !receiveOK)
     {
@@ -13516,13 +13624,16 @@ public:
     workspace.append(String(intent.name().c_str()));
     workspace.append("/workspace"_ctv);
     const bool completed = materializeInReceiveDirectory(container, compressedContainerPath, workspace, pool, store, failure);
+    const int receiveErrno = errno;
     // A failed receive leaves its subvolume in the workspace; retire both.
     String retireFailure;
     if (!ProdigyReceive::finish(store, intent, &retireFailure))
     {
       if (completed && failure) failure->assign(retireFailure);
+      if (!completed) errno = receiveErrno;
       return false;
     }
+    if (!completed) errno = receiveErrno; // the step that failed, not its cleanup
     return completed;
   }
 
@@ -14005,6 +14116,7 @@ public:
     }
     struct Result {
       bool prepared = false;
+      int error = 0; // the worker thread's errno, which callers name the failed step with
       String failure;
     };
     auto result = std::make_shared<Result>();
@@ -14012,7 +14124,9 @@ public:
         [io, container, compressedContainerPath = std::move(compressedContainerPath), result](auto complete) {
           if (!io->submitFinal(0,
               [container, compressedContainerPath, result] {
+                errno = 0;
                 result->prepared = materializeContainerArtifact(container, compressedContainerPath, &result->failure);
+                if (!result->prepared) result->error = errno;
               },
               [complete] { complete(true); },
               [result, complete](std::exception_ptr) {
@@ -14032,7 +14146,9 @@ public:
       if (failure) failure->assign(retiredReport);
       co_return false;
     }
-    co_return submitted && result->prepared;
+    const bool prepared = submitted && result->prepared;
+    if (!prepared) errno = result->error;
+    co_return prepared;
   }
 
   static ProdigyHostTask<bool> createContainer(ContainerPlan& plan,
@@ -14113,6 +14229,10 @@ public:
         co_return false;
       }
     }
+
+    // Returned by whichever path retires this container from here on: its
+    // destruction or cleanupContainerAfterFailedCreate.
+    ContainerRegistry::retain(container->plan.config.deploymentID());
 
     String rejectedArtifactJanitorFailure = {};
     if (co_await runStorageStepOnWorker(
@@ -15627,7 +15747,14 @@ public:
   static void abandonStartupChild(pid_t childPid, int& pidfd)
   {
     const int stepErrno = errno;
-    (void)ProdigyKilledChildReaper::killAndReap(childPid, "container startup child");
+    // The machine's inventory keeps naming the child until it is reaped: its
+    // cgroup stays populated while the kernel finishes the kill, and an
+    // unexplained process there withholds every launch.
+    NeuronBase *neuron = thisNeuron;
+    if (neuron != nullptr) neuron->abandonStartingContainerProcess(childPid);
+    (void)ProdigyKilledChildReaper::killAndReap(childPid, "container startup child", [neuron, childPid] {
+      if (neuron != nullptr && neuron == thisNeuron) neuron->reapedStartingContainerProcess(childPid);
+    });
     if (pidfd > 0)
     {
       close(pidfd);
@@ -16947,7 +17074,7 @@ public:
       reportSpinContainerFailure(plan, blobVerificationFailure);
       co_return;
     }
-    ContainerRegistry::retain(deploymentID);
+    ContainerRegistryLaunchReference launchReference(deploymentID);
     prodigyTraceContainerStage("neuron-artifact-verified", deploymentID, plan.uuid);
 
     // Declared storage must be quota-backed. Refuse before stopping any

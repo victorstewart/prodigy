@@ -9351,6 +9351,25 @@ static inline const IPAddress& wormholeSwitchboardAddress(const Wormhole& wormho
   return wormhole.deliveryAddress.isNull() ? wormhole.externalAddress : wormhole.deliveryAddress;
 }
 
+// Switchboard publishes one owner per IPv4 address, container port and
+// transport, and that owner names one external port. Two versions served at
+// the same time therefore cannot map that endpoint to different external
+// ports. IPv6 owners are per container and have no such limit.
+static inline const Wormhole *wormholeExternalPortConflict(const Vector<Wormhole>& live, const Wormhole& successor)
+{
+  const IPAddress& address = wormholeSwitchboardAddress(successor);
+  if (address.is6 || address.isNull()) return nullptr;
+  for (const Wormhole& wormhole : live)
+  {
+    if (wormhole.containerPort == successor.containerPort && wormhole.layer4 == successor.layer4 &&
+        wormhole.externalPort != successor.externalPort && wormholeSwitchboardAddress(wormhole).equals(address))
+    {
+      return &wormhole;
+    }
+  }
+  return nullptr;
+}
+
 static inline bool distributableExternalSubnetIsHostPrefix(const DistributableExternalSubnet& subnet)
 {
   return subnet.subnet.cidr == (subnet.subnet.network.is6 ? 128 : 32);
@@ -11144,6 +11163,27 @@ public:
   // Version-three master-authority records capture every commissioned machine under
   // one master-authority transaction. Payload bytes remain sidecar secrets.
   Vector<ProdigyPersistentUpdateSelfMachineRecoveryWitness> machineRecoveryWitnesses;
+
+  bool workerCohortCompleted(void) const
+  {
+    return workerMachineUUIDs.empty() == false && workerStateUploadedMachineUUIDs.size() == workerMachineUUIDs.size();
+  }
+
+  // The binding names the cohort's target, so the two are only ever dropped
+  // together: a snapshot whose binding disagrees with the expected bundle
+  // does not load.
+  void clearWorkerCohort(void)
+  {
+    workerBundleTransition = {};
+    bootstrapCheckpointSHA256.clear();
+    workerRetirementAuthorizedMachineUUIDs.clear();
+    workerFailure.clear();
+    workerMachineUUIDs.clear();
+    workerStagedMachineUUIDs.clear();
+    workerTransitionIssuedMachineUUIDs.clear();
+    workerRebootedMachineUUIDs.clear();
+    workerStateUploadedMachineUUIDs.clear();
+  }
 
   bool active(void) const
   {

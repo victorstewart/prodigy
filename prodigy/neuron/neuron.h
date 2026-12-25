@@ -3320,6 +3320,15 @@ protected:
         if (container && container->storageHydrationAwaitsInventory && !container->pendingDestroy)
           ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
       }
+      // A member still restoring its network is not published yet.
+      for (auto& [containerUUID, operation] : pendingStateUploadRestores)
+      {
+        (void)containerUUID;
+        Container *container = operation ? operation->container.get() : nullptr;
+        if (container && container->storageHydrationAwaitsInventory && !container->pendingDestroy)
+          ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
+      }
+      ContainerManager::resumeUnprovenStorageTeardowns();
     }
 
     // Networking may start before the local hardware inventory arrives.
@@ -9757,10 +9766,12 @@ public:
 
     // A start suspended between its clone and publication. The inventory names
     // its plan from the pending launch, the restart or the container itself.
+    // A failed start's child outlives all three until its kill completes.
     if (const auto starting = startingContainerProcesses.find(pid);
         starting != startingContainerProcesses.end() &&
         starting->second.name.equal(String(name.c_str())) &&
-        (isPendingContainerLaunch(starting->second.uuid) || containers.contains(starting->second.uuid) ||
+        (starting->second.abandoned ||
+         isPendingContainerLaunch(starting->second.uuid) || containers.contains(starting->second.uuid) ||
          containerRestartInFlight(starting->second.uuid))) return true;
 
     // An authenticated Brain bootstrap creates this unpublished owner before
@@ -10824,6 +10835,26 @@ protected:
     (void)operation.runner->advance();
   }
 
+  // One timer and one attempt count serve both reasons to ask the provider
+  // again, so a generation's retries stay bounded whichever it alternates in.
+  void queueBGPRefreshRetry(uint64_t generation, const char *reason)
+  {
+    bgpIPv6ReadinessRetryPendingGeneration = generation;
+    if (bgpIPv6ReadinessRetryQueued) return;
+    bgpIPv6ReadinessRetryTick.clear();
+    bgpIPv6ReadinessRetryTick.flags = uint64_t(NeuronTimeoutFlags::bgpIPv6ReadinessRetry);
+    bgpIPv6ReadinessRetryTick.identifier = generation;
+    bgpIPv6ReadinessRetryTick.originator = this;
+    const uint32_t delayMs = prodigyBGPIPv6ReadinessRetryDelayMs(bgpIPv6ReadinessRetryAttempts++);
+    bgpIPv6ReadinessRetryTick.setTimeoutMs(delayMs);
+    bgpIPv6ReadinessRetryQueued = true;
+    std::fprintf(stderr,
+                 "neuron BGP %s retry scheduled generation=%llu attempt=%u delayMs=%u\n",
+                 reason, (unsigned long long)generation,
+                 unsigned(bgpIPv6ReadinessRetryAttempts), unsigned(delayMs));
+    Ring::queueTimeout(&bgpIPv6ReadinessRetryTick);
+  }
+
   CoroutineGenerator<uint8_t> refreshRuntimeEnvironmentBGP(
       std::weak_ptr<uint8_t> lifetime,
       uint64_t generation)
@@ -10870,22 +10901,7 @@ protected:
                    true, bgpConfig, configurationRetry,
                    bgpIPv6ReadinessRetryAttempts))
       {
-        bgpIPv6ReadinessRetryPendingGeneration = generation;
-        if (bgpIPv6ReadinessRetryQueued == false)
-        {
-          bgpIPv6ReadinessRetryTick.clear();
-          bgpIPv6ReadinessRetryTick.flags = uint64_t(NeuronTimeoutFlags::bgpIPv6ReadinessRetry);
-          bgpIPv6ReadinessRetryTick.identifier = generation;
-          bgpIPv6ReadinessRetryTick.originator = this;
-          const uint32_t delayMs = prodigyBGPIPv6ReadinessRetryDelayMs(bgpIPv6ReadinessRetryAttempts++);
-          bgpIPv6ReadinessRetryTick.setTimeoutMs(delayMs);
-          bgpIPv6ReadinessRetryQueued = true;
-          std::fprintf(stderr,
-                       "neuron BGP IPv6 readiness retry scheduled generation=%llu attempt=%u delayMs=%u\n",
-                       (unsigned long long)generation,
-                       unsigned(bgpIPv6ReadinessRetryAttempts), unsigned(delayMs));
-          Ring::queueTimeout(&bgpIPv6ReadinessRetryTick);
-        }
+        queueBGPRefreshRetry(generation, "IPv6 readiness");
       }
       else
       {
@@ -10896,6 +10912,14 @@ protected:
     {
       std::fprintf(stderr, "neuron BGP provider refresh failed generation=%llu\n",
                    (unsigned long long)generation);
+      if (prodigyBGPProviderRefreshRetryEligible(ready, bgpIPv6ReadinessRetryAttempts))
+      {
+        queueBGPRefreshRetry(generation, "provider refresh");
+      }
+      else
+      {
+        bgpIPv6ReadinessRetryPendingGeneration = 0;
+      }
     }
     operation->settled = true;
 
@@ -11000,6 +11024,7 @@ protected:
         launchAdmissionGeneration == 0)
     {
       finishPendingContainerLaunch(container->plan.uuid, launchAdmissionGeneration);
+      ContainerManager::releaseIsolatedCores(container.get());
       container->abandonRetainedNetworkForNeuronReplacement();
       return false;
     }
@@ -11015,8 +11040,12 @@ protected:
     if (!BitseryEngine::serialize(operation->planIdentity, operation->container->plan))
     {
       finishPendingContainerLaunch(containerUUID, launchAdmissionGeneration);
+      ContainerManager::releaseIsolatedCores(operation->container.get());
       return false;
     }
+    // The restore owns the member from here: whichever way it ends, its
+    // destruction returns this reference.
+    ContainerRegistry::retain(operation->container->plan.config.deploymentID());
     pendingStateUploadRestores.insert_or_assign(containerUUID, std::move(operation));
     StateUploadRestoreOperation& retainedOperation = *pendingStateUploadRestores.find(containerUUID)->second;
     resumeStateUploadRestore(retainedOperation, containerUUID, epoch);
@@ -11463,6 +11492,15 @@ public:
           const char *stateUploadMismatch = nullptr;
           auto applyStateUploadPlans = [this, &args, terminal, restoreEpoch, &stateUploadRejection, &stateUploadMismatch]() __attribute__((noinline)) -> bool {
             bool malformedStateUpload = false;
+            // Members whose process is gone. Restarting one allocates cores,
+            // so it waits until every running member of this upload has
+            // booked the cores it already holds.
+            struct AbsentMember {
+              Container *container = nullptr;
+              int cgroupLookupErrno = 0;
+              NeuronContainerMetricPolicy metricPolicy;
+            };
+            std::vector<AbsentMember> absentMembers;
             while (args < terminal) // it's possible that some of these containers died right?
             {
             String buffer;
@@ -11565,6 +11603,13 @@ public:
               // and reports its own outcome. A second one would book more
               // cores, fail on the first one's cgroup and, cleaning up after
               // itself, kill the process the first had just started.
+              continue;
+            }
+            if (std::any_of(absentMembers.begin(), absentMembers.end(), [&](const AbsentMember& absent) {
+                  return absent.container->plan.uuid == restoredPlan.uuid;
+                }))
+            {
+              // Repeated within this upload; its first entry settles it.
               continue;
             }
             if (auto quarantined = quarantinedContainerNetworks.find(restoredPlan.uuid);
@@ -11724,7 +11769,7 @@ public:
                 malformedStateUpload = true;
                 break;
               }
-              container->isolatedCoresHeld = true;
+              ContainerManager::adoptIsolatedCoreSpan(container);
             }
 
             if (processPresent && container->plan.usesSharedCPUs())
@@ -11821,6 +11866,7 @@ public:
               }
               container->setSocketPath(container->neuronListenerPath.c_str());
               restoreLocalIngressAdmission(container);
+              ContainerRegistry::retain(container->plan.config.deploymentID());
               pushContainer(container);
               ContainerManager::adoptContainerInPlaceRetirement(container);
               noteTaskAttemptRunning(container->plan);
@@ -11830,6 +11876,13 @@ public:
             }
             else
             {
+              absentMembers.push_back({container, cgroupLookupErrno, metricPolicy});
+            }
+            }
+
+            for (AbsentMember& absent : absentMembers)
+            {
+              Container *container = absent.container;
               if (container->plan.config.type == ApplicationType::task)
               {
                 TaskTermination termination = {};
@@ -11837,12 +11890,14 @@ public:
                 termination.observedAtMs = Time::now<TimeResolution::ms>();
                 termination.summary.assign("task process missing during neuron restore"_ctv);
                 (void)noteTaskAttemptTerminal(container->plan, termination);
+                ContainerRegistry::retain(container->plan.config.deploymentID());
+                ContainerManager::noteUnobservedMemberStorage(container);
                 ContainerManager::destroyContainer(container);
               }
               else
               {
                 const auto ownerProof = ContainerManager::proveMissingScheduledStateUploadOwner(
-                    container->plan, container->cgroup, cgroupLookupErrno);
+                    container->plan, container->cgroup, absent.cgroupLookupErrno);
                 if (container->plan.restartOnFailure &&
                     ContainerManager::canFreshLaunchMissingScheduledStateUpload(container->plan, ownerProof))
                 {
@@ -11852,10 +11907,11 @@ public:
                   // restart.  spinContainer owns its UUID deduplication.
                   ContainerPlan freshPlan = std::move(container->plan);
                   delete container;
-                  launchContainerFromBrain(std::move(freshPlan), 0, metricPolicy);
+                  launchContainerFromBrain(std::move(freshPlan), 0, absent.metricPolicy);
                   continue;
                 }
 
+                ContainerRegistry::retain(container->plan.config.deploymentID());
                 bool restarted = false;
                 uint128_t restoredUUID = container->plan.uuid;
                 String restartFailure = {};
@@ -11894,6 +11950,7 @@ public:
                 }
                 else
                 {
+                  ContainerManager::noteUnobservedMemberStorage(container);
                   ContainerManager::destroyContainer(container, ContainerManager::DestroyCause::processFailure);
                 }
 
@@ -11905,9 +11962,11 @@ public:
                   // owner which Brain will no longer track.
                   if (retireContainerLaunch(restoredUUID) == false)
                   {
+                    // The rejected upload is sent again; the members after
+                    // this one still settle now, as each owns a Container.
                     stateUploadRejection = "terminal-launch-retirement";
                     malformedStateUpload = true;
-                    break;
+                    continue;
                   }
                 }
                 if (restarted == false && restartFailure.size() == 0)
@@ -11916,7 +11975,6 @@ public:
                 }
                 reportContainerFailed(restoredUUID, 0, 0, restartFailure, restarted);
               }
-            }
             }
             return malformedStateUpload == false;
           };
@@ -12160,6 +12218,17 @@ public:
                        (unsigned long long)(pendingContainerDownloads.contains(deploymentID) ? pendingContainerDownloads.countEntriesFor(deploymentID) : 0));
           PRODIGY_DEBUG_FLUSH();
 
+          if (containerBlob.size() == 0 && pendingContainerDownloads.contains(deploymentID))
+          {
+            // The Brain no longer has this image: its deployment was culled
+            // while the request was on its way. Every waiter resumes without
+            // it and its launch or update reports the failure.
+            std::fprintf(stderr, "neuron requestContainerBlob image unavailable at the Brain deploymentID=%llu\n",
+                         (unsigned long long)deploymentID);
+            resumeStoredContainerDownload(deploymentID);
+            break;
+          }
+
           String ownedBlob = containerBlob.substr(0, containerBlob.size(), Copy::yes);
           if (queueReceivedContainerArtifact(brain, deploymentID, std::move(ownedBlob)) == false)
           {
@@ -12351,9 +12420,19 @@ public:
               container->plan.config.deploymentID() != deploymentID ||
               generateLocalContainerID(container->plan.fragment) != containerID ||
               !container->replacementTCPDrainPublished ||
-              container->replacementTCPSuccessorDeploymentID != successorID ||
-              !retireContainerLaunch(containerUUID))
+              container->replacementTCPSuccessorDeploymentID != successorID)
           {
+            break;
+          }
+          if (retireContainerLaunch(containerUUID) == false)
+          {
+            // The fence is full, as for killContainer below: without a new
+            // stream the Brain would repeat this stop forever.
+            if (brain != nullptr)
+            {
+              brain->commandsRejected = true;
+              queueCloseIfActive(brain);
+            }
             break;
           }
 
@@ -13929,7 +14008,7 @@ public:
       // restart a superseded provider configuration.
       if (bgpIPv6ReadinessRetryPendingGeneration == runtimeEnvironmentGeneration)
       {
-        std::fprintf(stderr, "neuron BGP IPv6 readiness retry start generation=%llu attempt=%u\n",
+        std::fprintf(stderr, "neuron BGP refresh retry start generation=%llu attempt=%u\n",
                      (unsigned long long)runtimeEnvironmentGeneration,
                      unsigned(bgpIPv6ReadinessRetryAttempts));
         scheduleRuntimeEnvironmentBGPRefresh();

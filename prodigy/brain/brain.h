@@ -5501,6 +5501,9 @@ public:
     }
     for (const TlsIdentity& identity : container->pendingCredentialBundle.tlsIdentities)
     {
+      // The pending bundle also carries identities the container already
+      // acknowledged; a renewal's ACK names only what the delta delivered.
+      if (container->hasCredentialBundle && credentialBundleHasTlsIdentityGeneration(container->credentialBundle, identity.name, identity.generation)) continue;
       bool found = false;
       for (const TlsIdentityApplyResult& result : ack.tlsResults)
       {
@@ -5600,7 +5603,10 @@ public:
   {
     for (const String& domain : certificate.spec.domains)
     {
-      if (routableResourceDNSPartEquals(domain, identifier, true))
+      // Certbot names a wildcard's challenge by its base domain.
+      const bool wildcard = domain.size() > 2 && domain[0] == '*' && domain[1] == '.';
+      if (routableResourceDNSPartEquals(domain, identifier, true) ||
+          (wildcard && routableResourceDNSPartEquals(domain.substr(2, domain.size() - 2, Copy::no), identifier, true)))
       {
         return true;
       }
@@ -6558,6 +6564,33 @@ public:
     return nullptr;
   }
 
+  // The state containers are served from. An import that is not durable yet
+  // still serves the certificate before it.
+  const PublicTlsCertificateState& servedPublicTlsCertificateState(const PublicTlsCertificateState& certificate) const
+  {
+    const auto pending = pendingAcmeLineageImports.find(publicTlsCertificateRuntimeKey(certificate));
+    return pending != pendingAcmeLineageImports.end() &&
+                   pending->second.certificateGeneration == certificate.generation ?
+               pending->second.previous :
+               certificate;
+  }
+
+  // The latest issued certificate any version of the application holds for spec.
+  const PublicTlsCertificateState *findIssuedPublicTlsCertificateState(const PublicTlsCertificateSpec& spec) const
+  {
+    const PublicTlsCertificateState *issued = nullptr;
+    for (const PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
+    {
+      const PublicTlsCertificateState& served = servedPublicTlsCertificateState(certificate);
+      if (served.identity.keyPem.size() > 0 && publicTlsCertificateTransferCompatible(served, spec) &&
+          (issued == nullptr || served.identity.notAfterMs > issued->identity.notAfterMs))
+      {
+        issued = &served;
+      }
+    }
+    return issued;
+  }
+
   static const Wormhole *findDeploymentWormholeByName(const DeploymentPlan& plan, const String& name)
   {
     for (const Wormhole& wormhole : plan.wormholes)
@@ -6729,11 +6762,29 @@ public:
       if (existing == nullptr)
       {
         PublicTlsCertificateState state = {};
-        state.spec = spec;
-        state.certbotCertName = certName;
+        if (const PublicTlsCertificateState *issued = findIssuedPublicTlsCertificateState(spec); issued != nullptr)
+        {
+          // An unfinished order or challenge cleanup stays with the version
+          // that began it. The certificate it already has still serves.
+          state = *issued;
+          state.pendingDNS01Challenges.clear();
+        }
+        else
+        {
+          state.spec = spec;
+          state.certbotCertName = certName;
+        }
         masterAuthorityRuntimeState.publicTlsCertificates.push_back(std::move(state));
+        existing = &masterAuthorityRuntimeState.publicTlsCertificates.back();
         changed = true;
-        continue;
+      }
+
+      // The same deployment submitted again takes back a certificate that was
+      // only waiting for its challenge cleanup.
+      if (existing->releasePending)
+      {
+        existing->releasePending = false;
+        changed = true;
       }
 
       bool keepIdentity = existing->identity.certPem.size() > 0 &&
@@ -7611,12 +7662,26 @@ public:
     return true;
   }
 
+  // Whether completing a DNS removal erases this lease.
+  bool routableResourceLeaseRemovalPending(const RoutableResourceLease& lease) const
+  {
+    if (lease.kind == RoutableResourceLeaseKind::dnsRecord)
+    {
+      return lease.dnsDeletePending;
+    }
+    return lease.kind == RoutableResourceLeaseKind::wormholeAddress &&
+           std::any_of(routableResourceLeaseRuntimeState.begin(), routableResourceLeaseRuntimeState.end(), [&](const RoutableResourceLease& record) -> bool {
+             return record.kind == RoutableResourceLeaseKind::dnsRecord && record.dnsDeletePending && record.owner == lease.owner && record.address.equals(lease.address);
+           });
+  }
+
   bool reserveDeploymentWormholeAddressLeases(const DeploymentPlan& plan, String& failure, bool commit)
   {
     failure.clear();
     RoutableResourceLeaseOwner owner = deploymentRoutableResourceLeaseOwner(plan);
 
     Vector<RoutableResourceLease> leases = {};
+    Vector<RoutableResourceLease> replaced = {};
     auto reserveLease = [&](RoutableResourceLease&& lease, StringType auto&& conflictFailure, StringType auto&& duplicateFailure) -> bool {
       if (lease.registeredPrefixUUID != 0 && routablePrefixReleasePending(lease.registeredPrefixUUID))
       {
@@ -7628,6 +7693,17 @@ public:
       {
         if (existing.kind == lease.kind && routableResourceLeaseResourcesIntersect(existing, lease) && routableResourceLeaseOwnersCompatible(existing.owner, lease.owner))
         {
+          if (routableResourceLeaseRemovalPending(existing))
+          {
+            // A retired version's removal would take this lease with it, so the
+            // plan gets its own. That replaces the removal unless the record
+            // still points at another address and has to go first.
+            if (existing.address.equals(lease.address))
+            {
+              replaced.push_back(existing);
+            }
+            continue;
+          }
           present = true;
           break;
         }
@@ -7714,6 +7790,11 @@ public:
           lease.dnsIntentRevision = mintDNSIntentRevision();
         }
       }
+      routableResourceLeaseRuntimeState.erase(
+          std::remove_if(routableResourceLeaseRuntimeState.begin(), routableResourceLeaseRuntimeState.end(), [&](const RoutableResourceLease& existing) -> bool {
+            return std::find(replaced.begin(), replaced.end(), existing) != replaced.end();
+          }),
+          routableResourceLeaseRuntimeState.end());
       routableResourceLeaseRuntimeState.insert(routableResourceLeaseRuntimeState.end(), leases.begin(), leases.end());
       noteRoutableResourceLeaseRuntimeStateChanged();
       (void)applyDeploymentDNSRecordLeases(leases, failure);
@@ -17516,6 +17597,23 @@ public:
         updateSelfTransitionIssuedPeerKeys.empty() && updateSelfFollowerReadyPeerKeys.empty() &&
         localBundleRecoveryWitnessRetiredByAuthority(incoming, localUpdateCoordinator);
     if (retiredLocalCoordinator) localUpdateCoordinator = {};
+    // A former master that restarted before its successor's authority arrived
+    // still carries the worker cohort of the rollout it handed over. A
+    // finished cohort, or one whose rollout the successor has completed, has
+    // no work left; kept, it would pin the old witness against every later
+    // upgrade.
+    const bool incomingHasRecoveryWitness = incomingRecoveryWitness.localMachineUUID != 0 ||
+        !incomingRecoveryWitness.machineRecoveryWitnesses.empty();
+    if (!weAreMaster && localContinuationsIdle &&
+        incoming.generation > masterAuthorityRuntimeState.generation &&
+        localUpdateCoordinator.state == uint8_t(UpdateSelfState::idle) &&
+        localUpdateCoordinator.expectedEchos == 0 &&
+        !localUpdateCoordinator.workerMachineUUIDs.empty() &&
+        hasUpdateSelfRecoveryWitness(localUpdateCoordinator) &&
+        (localUpdateCoordinator.workerCohortCompleted() || !incomingHasRecoveryWitness))
+    {
+      localUpdateCoordinator.clearWorkerCohort();
+    }
     const ProdigyPersistentUpdateSelfState preProjectionLocalUpdateCoordinator =
         localUpdateCoordinator;
     const ProdigyPersistentUpdateSelfState localRecoveryWitness =
@@ -17538,6 +17636,15 @@ public:
     if (completedLocalWitnessSuperseded)
     {
       localUpdateCoordinator = projectUpdateSelfRecoveryWitness(incomingRecoveryWitness);
+    }
+
+    // A cohort left by a coordinator that lost its authority during the worker
+    // phase belongs to the target it was admitted for, not to this one.
+    if (incomingHasRecoveryWitness &&
+        !localUpdateCoordinator.workerExpectedBundleSHA256.equals(incomingRecoveryWitness.workerExpectedBundleSHA256) &&
+        (!localUpdateCoordinator.workerMachineUUIDs.empty() || !localUpdateCoordinator.workerBundleTransition.empty()))
+    {
+      localUpdateCoordinator.clearWorkerCohort();
     }
 
     if (incomingHasAllMachineWitness)
@@ -20439,6 +20546,31 @@ public:
     return true;
   }
 
+  // Versions of one application may share a wormhole address, and both serve
+  // during a rollout. A successor that moves a listener to another external
+  // port must be routable beside every live predecessor; a failed version
+  // that holds no containers serves nothing.
+  bool wormholeSuccessorPortsCompatible(const DeploymentPlan& plan, String& failure) const
+  {
+    failure.clear();
+    auto head = deploymentsByApp.find(plan.config.applicationID);
+    if (head == deploymentsByApp.end()) return true;
+    for (const ApplicationDeployment *live = head->second; live != nullptr; live = live->previous)
+    {
+      if (live->state == DeploymentState::failed && live->lifecycleIsUnmaterialized()) continue;
+      for (const Wormhole& wormhole : plan.wormholes)
+      {
+        const Wormhole *served = wormholeExternalPortConflict(live->plan.wormholes, wormhole);
+        if (served == nullptr) continue;
+        failure.snprintf<"wormhole {} maps container port {itoa} to external port {itoa}, but live version {itoa} maps it to external port {itoa} at the same IPv4 address and both would serve during the rollout; give the new external port its own container port"_ctv>(
+            wormhole.name, uint64_t(wormhole.containerPort), uint64_t(wormhole.externalPort),
+            uint64_t(live->plan.config.versionID), uint64_t(served->externalPort));
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool deploymentIDAdmissionAllowed(const DeploymentPlan& plan) const
   {
     const uint64_t deploymentID = plan.config.deploymentID();
@@ -21488,17 +21620,32 @@ public:
   bool buildPublicTlsBundleForContainer(const DeploymentPlan& deploymentPlan, CredentialBundle& bundle, uint64_t& bundleGeneration) const
   {
     bool produced = false;
-    for (const PublicTlsCertificateState& certificate : masterAuthorityRuntimeState.publicTlsCertificates)
-    {
-      if (!publicTlsCertificateMatchesDeployment(deploymentPlan, certificate)) continue;
-      const auto pending = pendingAcmeLineageImports.find(publicTlsCertificateRuntimeKey(certificate));
-      const TlsIdentity& identity = pending != pendingAcmeLineageImports.end() &&
-          pending->second.certificateGeneration == certificate.generation
-              ? pending->second.previous.identity : certificate.identity;
-      if (identity.certPem.empty() || identity.keyPem.empty()) continue;
+    auto serve = [&](const TlsIdentity& identity) -> void {
+      if (identity.certPem.empty() || identity.keyPem.empty()) return;
       bundle.tlsIdentities.push_back(identity);
       produced = true;
       bundleGeneration = std::max(bundleGeneration, identity.generation);
+    };
+    const auto& certificates = masterAuthorityRuntimeState.publicTlsCertificates;
+    for (const PublicTlsCertificateState& certificate : certificates)
+    {
+      if (!publicTlsCertificateMatchesDeployment(deploymentPlan, certificate)) continue;
+      serve(servedPublicTlsCertificateState(certificate).identity);
+    }
+    // Admitting a successor hands it the certificate while this version still
+    // runs. Until it retires, it is served the certificate from there.
+    for (const WormholePublicTLSConfig& config : deploymentPlan.publicTLS)
+    {
+      if (std::any_of(certificates.begin(), certificates.end(), [&](const PublicTlsCertificateState& certificate) -> bool {
+            return certificate.spec.deploymentID == deploymentPlan.config.deploymentID() &&
+                   certificate.spec.wormholeName.equals(config.wormholeName) && certificate.spec.identityName.equals(config.identityName);
+          })) continue;
+      PublicTlsCertificateSpec spec = {};
+      String certName = {};
+      String failure = {};
+      if (buildPublicTlsCertificateSpecForDeployment(deploymentPlan, config, spec, certName, failure) == false) continue;
+      const PublicTlsCertificateState *issued = findIssuedPublicTlsCertificateState(spec);
+      if (issued != nullptr) serve(issued->identity);
     }
     return produced;
   }
@@ -23200,8 +23347,9 @@ public:
       {
         continue;
       }
-      // update_account holds the same Certbot directories; issue after it.
-      if (accountContactUpdateRunning)
+      // update_account and every other certificate's run hold the same Certbot
+      // directories, which Certbot itself locks; issue after them.
+      if (accountContactUpdateRunning || publicTlsCertbotJobs.empty() == false)
       {
         continue;
       }
@@ -33727,6 +33875,8 @@ public:
               retiredMachineIdentities = std::move(previousRetirements);
             }
             armMachineRetirementRecheck();
+            // The machine no longer counts against its schema's budget.
+            if (durable && masterAuthorityEpoch == authorityEpoch) retryManagedDeploymentSupply();
           });
     }
   }
@@ -38708,6 +38858,10 @@ public:
                    (unsigned long long)config.deploymentID(),
                    unsigned(lifetime),
                    unsigned(nMore));
+        // Nothing can be bought here, but a machine the operator adds, or one
+        // that comes back, can still take what a serving deployment lost.
+        // Without scalers nothing else would look again.
+        if (deployment->state == DeploymentState::running && !deployment->plan.isStateful) deployment->waitingForManagedSupply = true;
         failMachineTicket(ticket, nMore, "provider-lacks-durable-provisioning-retry-identity");
         return;
       }
@@ -38731,8 +38885,8 @@ public:
         // No new autonomous operation. Fail only the unsatisfied portion
         // of this pass. Never retain a ticket across a managed bootstrap.
         const auto result = requestManagedSupply(*deployment, config, lifetime, nMore, minimumMachines, false);
-        if (result != MachineSupply::ineligible && deployment->state == DeploymentState::deploying)
-          deployment->waitingForManagedSupply = true;
+        // A serving deployment that lost replicas waits as a rollout does.
+        if (result != MachineSupply::ineligible) deployment->waitingForManagedSupply = true;
         failMachineTicket(ticket, nMore, "managed-supply-not-ready");
       }
     }
@@ -40037,6 +40191,20 @@ public:
     // machine that is only missing can return, and is asked again then.
     if (holdStatefulMembers == false)
     {
+      // Replicas lost while the machine was only missing already left its
+      // index, and no other machine may have taken them.
+      deploymentIDs.clear();
+      for (const auto& [deploymentID, deployment] : deployments)
+      {
+        if (deployment == nullptr || deployment->plan.isStateful || deployment->lifecycleAwaitingPromotionResume()) continue;
+        if (std::any_of(deployment->containers.begin(), deployment->containers.end(), [&](const ContainerView *container) -> bool {
+              return container != nullptr && container->processLost && container->machine == machine;
+            })) deploymentIDs.push_back(deploymentID);
+      }
+      for (uint64_t deploymentID : deploymentIDs)
+      {
+        if (auto it = deployments.find(deploymentID); it != deployments.end() && it->second) it->second->releaseLostReplicas();
+      }
       for (uint128_t uuid : outstandingKills(machine)) completeContainerDestructionAcknowledgement(uuid);
     }
     // The deployment drain removes its old entries. A replacement may already
@@ -44058,11 +44226,8 @@ public:
                                   prodigyCreditMachineScalarResources(donor, plan.config, 1);
 
                                   WorkBase *work = container->plannedWork->getBase();
-                                  donor->removeContainerIndexEntry(container->deploymentID, container);
-
-                                  work->machine = machine;
-                                  work->container->machine = machine;
-                                  machine->upsertContainerIndexEntry(container->deploymentID, container);
+                                  // Its GPUs move with it.
+                                  ApplicationDeployment::reassignPlannedContainer(*work, machine, nullptr, nullptr, plan.config);
 
                                   if (work->lifecycle == LifecycleOp::replaceOnMachine)
                                   {
@@ -44176,17 +44341,22 @@ public:
                                 container->state = ContainerState::aboutToDestroy;
                                 deployment->handleContainerStateChange(container, true);
 
+                                Vector<uint32_t> assignedGPUMemoryMBs = {};
+                                Vector<AssignedGPUDevice> assignedGPUDevices = {};
+                                bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, nullptr, nullptr, plan.config, assignedGPUMemoryMBs, assignedGPUDevices);
+                                assert(assignedGPUs && "a move onto a new machine must reserve GPUs");
+
                                 if (plan.isStateful)
                                 {
                                   DeploymentWork *dwork = deployment->planStatefulDestruction(container);
-                                  DeploymentWork *cwork = deployment->planStatefulConstruction(machine, container->shardGroup, DataStrategy::seeding);
+                                  DeploymentWork *cwork = deployment->planStatefulConstruction(machine, container->shardGroup, DataStrategy::seeding, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
 
                                   deployment->scheduleConstructionDestruction(cwork, dwork);
                                 }
                                 else
                                 {
                                   DeploymentWork *dwork = deployment->planStatelessDestruction(container);
-                                  DeploymentWork *cwork = deployment->planStatelessConstruction(machine, container->lifetime);
+                                  DeploymentWork *cwork = deployment->planStatelessConstruction(machine, container->lifetime, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
 
                                   deployment->scheduleConstructionDestruction(cwork, dwork);
                                 }
@@ -45171,6 +45341,7 @@ public:
       return;
     }
     clearUpgradeRolloutResume();
+    if (updateSelfPersistenceFailed) retireUpdateSelfPersistenceBatch();
     updateSelfResumedFromCoordinatorUUID = record.coordinatorUUID;
     updateSelfResumedFromCoordinatorBootNs = record.coordinatorBootNs;
     updateSelfResumedTargetBundleSHA256 = record.targetBundleSHA256;
@@ -45373,10 +45544,10 @@ public:
     });
   }
 
-  void resetUpdateSelfState(bool clearBundleBlob = true)
+  // A queued tick may still arrive, but it cannot submit the old batch or
+  // deliver its continuations. A new operation can reuse that wakeup.
+  void retireUpdateSelfPersistenceBatch(void)
   {
-    // A queued tick may still arrive, but it cannot submit the old batch or
-    // deliver its continuations. A new operation can reuse that wakeup.
     ++updateSelfPersistenceVersion;
     updateSelfPersistenceQueued = false;
     updateSelfPersistenceReady = false;
@@ -45384,6 +45555,26 @@ public:
     updateSelfPersistenceFailed = false;
     updateSelfPersistenceBackpressureWakeQueued = false;
     updateSelfDurableContinuations.clear();
+  }
+
+  // The finished worker phase of a rollout whose Brains have all moved.
+  void retireCompletedWorkerCohort(void)
+  {
+    updateSelfWorkerBundleTransition = {};
+    updateSelfBootstrapCheckpointSHA256.clear();
+    updateSelfWorkerRetirementAuthorizedMachineUUIDs.clear();
+    updateSelfWorkerFailure.clear();
+    updateSelfWorkerMachineUUIDs.clear();
+    updateSelfWorkerStagedMachineUUIDs.clear();
+    updateSelfWorkerTransitionIssuedMachineUUIDs.clear();
+    updateSelfWorkerRebootedMachineUUIDs.clear();
+    updateSelfWorkerStateUploadedMachineUUIDs.clear();
+    workerBundleSourceRecoveryRetryCount.clear();
+  }
+
+  void resetUpdateSelfState(bool clearBundleBlob = true)
+  {
+    retireUpdateSelfPersistenceBatch();
     updateSelfState = UpdateSelfState::idle;
     updateSelfExpectedEchos = 0;
     updateSelfBundleEchos = 0;
@@ -51859,6 +52050,9 @@ public:
       // the already-approved exec after the newer authority is durable.
       persistUpdateSelfProgress([this] {
         resetUpdateSelfState();
+        // The exec snapshot outlives this process. The digest and witness stay
+        // for a re-adoption; the workers finished before the Brains moved.
+        retireCompletedWorkerCohort();
         transitionToNewBundle();
       });
     });
@@ -61331,6 +61525,9 @@ public:
             waitingForWorkers = requestedWorkers.empty() == false;
             if (waitingForWorkers)
             {
+              // The fence of a batch that never became durable stops that
+              // batch's commands. This admission persists its own.
+              if (updateSelfPersistenceFailed) retireUpdateSelfPersistenceBatch();
               // A same-digest command is a durable resume, not a second
               // rollout. A different digest cannot overwrite a partial one.
               if (updateSelfWorkerExpectedBundleSHA256.equals(expectedWorkerDigest) == false ||
@@ -63102,6 +63299,12 @@ public:
             return;
           }
 
+          if (wormholeSuccessorPortsCompatible(deployment->plan, planFailure) == false)
+          {
+            rejectInvalidPlanFailure(planFailure, "wormhole external port conflicts with a live version"_ctv);
+            return;
+          }
+
           String wormholeLeaseFailure = {};
           if (reserveDeploymentWormholeAddressLeases(deployment->plan, wormholeLeaseFailure, false) == false)
           {
@@ -64365,8 +64568,23 @@ public:
     return revalidated;
   }
 
+  // A culled deployment's image is gone for good. An empty image tells the
+  // Neuron to fail the launches waiting for it, where closing the stream would
+  // only have it ask again on the next one. A Neuron too old to know this
+  // closes the stream itself, which is what the Brain did for it before.
+  bool answerCulledNeuronArtifactRequest(NeuronView *neuron, uint64_t deploymentID)
+  {
+    if (!weAreMaster || deployments.contains(deploymentID) || deploymentPlans.contains(deploymentID)) return false;
+    std::fprintf(stderr, "neuron requested the image of a culled deployment deploymentID=%llu\n", (unsigned long long)deploymentID);
+    String unavailable = {};
+    Message::construct(neuron->wBuffer, NeuronTopic::requestContainerBlob, deploymentID, unavailable);
+    Ring::queueSend(neuron);
+    return true;
+  }
+
   bool queueNeuronStoredArtifact(NeuronView *neuron, uint64_t deploymentID)
   {
+    if (answerCulledNeuronArtifactRequest(neuron, deploymentID)) return true;
     auto plan = deploymentPlans.find(deploymentID);
     auto live = deployments.find(deploymentID);
     if (!ensureArtifactIO()) return false;
@@ -64377,6 +64595,20 @@ public:
     if (expectedBytes > ProdigyWire::maxControlFrameBytes) return false;
     const uint64_t generation = neuron->ioGeneration;
     const uint64_t authorityEpoch = masterAuthorityEpoch;
+    const ProdigyArtifactIO::Admission admission = artifactIO->admission(expectedBytes * 2);
+    if (admission == ProdigyArtifactIO::Admission::jobCapacity || admission == ProdigyArtifactIO::Admission::byteCapacity)
+    {
+      // Other images hold the worker, as when many machines start one
+      // deployment. Closing the stream would cost this Neuron every launch
+      // on it, so its request waits for them instead.
+      const std::weak_ptr<uint8_t> lifetime = persistenceLifetime;
+      artifactIO->whenAdmissionMayChange([this, lifetime, neuron, generation, authorityEpoch, deploymentID](bool available) {
+        if (lifetime.expired() || !neurons.contains(neuron) || neuron->ioGeneration != generation ||
+            masterAuthorityEpoch != authorityEpoch || !streamIsActive(neuron)) return;
+        if (!available || !queueNeuronStoredArtifact(neuron, deploymentID)) queueCloseIfActive(neuron);
+      });
+      return true;
+    }
     struct Result { String frame; bool success = false; };
     auto result = std::make_shared<Result>();
     return artifactIO->submit(expectedBytes * 2,
@@ -64387,9 +64619,11 @@ public:
           Message::construct(result->frame, NeuronTopic::requestContainerBlob, deploymentID, blob);
           result->success = true;
         },
-        [this, neuron, generation, authorityEpoch, result] {
+        [this, neuron, generation, authorityEpoch, deploymentID, result] {
           if (!neurons.contains(neuron) || neuron->ioGeneration != generation ||
               masterAuthorityEpoch != authorityEpoch || !streamIsActive(neuron)) return;
+          // The deployment can be culled while its image waits to be read.
+          if (!result->success && answerCulledNeuronArtifactRequest(neuron, deploymentID)) return;
           String failure;
           if (!result->success || !neuron->queueArtifactMessage(std::move(result->frame), &failure))
           {
@@ -65518,6 +65752,8 @@ public:
               container->clearStatefulTopologyCutoverBarrier();
             }
             container->machine = neuron->machine;
+            // A lost replica its Neuron still runs holds its slot again.
+            if (plan.isStateful == false) container->processLost = false;
             container->createdAtMs = plan.createdAtMs;
             container->taskAttemptNumber = plan.taskAttemptNumber;
             // The projected plan governs desired service/configuration; these
