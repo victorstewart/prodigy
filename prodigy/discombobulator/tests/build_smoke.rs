@@ -1883,6 +1883,43 @@ fn remote_fetch_uses_cached_imports_and_refreshes_explicitly() {
 }
 
 #[test]
+fn remote_fetch_replaces_an_import_unpacked_by_an_older_build() {
+    let registry = FakeRegistry::new();
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    add_named_remote(project, "fixture", &registry.host());
+    let fetch = || {
+        let output = remote_fetch(project, "fixture", "sample:latest", "x86_64");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+    };
+    let root = fetch();
+
+    // Older builds named the import after the manifest digest alone.
+    let import = root.parent().unwrap();
+    let name = import.file_name().unwrap().to_str().unwrap();
+    let older = import.with_file_name(name.split_once('-').unwrap().1);
+    fs::rename(import, &older).unwrap();
+    fs::write(older.join("rootfs/app/hello"), "incomplete\n").unwrap();
+    open_registry(project)
+        .execute(
+            "UPDATE oci_imports SET path=?1",
+            params![older.to_str().unwrap()],
+        )
+        .unwrap();
+
+    assert_eq!(fetch(), root);
+    assert_eq!(
+        fs::read_to_string(root.join("app/hello")).unwrap(),
+        "version-one\n"
+    );
+}
+
+#[test]
 fn remote_fetch_rejects_oversized_declared_layer_before_download() {
     let config =
         br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#

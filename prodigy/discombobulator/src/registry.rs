@@ -11,6 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LOCK_EXCLUSIVE: i32 = 2;
 const LOCK_UNLOCK: i32 = 8;
+// Bump when the same manifest unpacks to a different tree, so that an import an
+// older build unpacked is fetched again instead of reused.
+const OCI_IMPORT_VERSION: &str = "v2";
 const STREAMING_SHA256_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -75,9 +78,10 @@ impl StorageRoot {
     }
 
     pub fn import_root(&self, arch: &str, manifest_digest: &str) -> PathBuf {
-        self.imports_dir()
-            .join(arch)
-            .join(manifest_digest.replace(':', "_"))
+        self.imports_dir().join(arch).join(format!(
+            "{OCI_IMPORT_VERSION}-{}",
+            manifest_digest.replace(':', "_")
+        ))
     }
 
     pub fn artifact_dir(&self, kind: &str, arch: &str) -> PathBuf {

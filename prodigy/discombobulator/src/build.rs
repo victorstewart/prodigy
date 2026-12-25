@@ -10,7 +10,7 @@ use crate::registry::{
 };
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use metalor::runtime::{
     build_unshare_reexec_command, prepare_runtime_emulator,
     run_isolated_container_command, ContainerRunCommand, RUN_HELPER_DIR,
@@ -39,7 +39,7 @@ use tempfile::TempDir;
 use walkdir::WalkDir;
 use zstd::stream::read::Decoder as ZstdDecoder;
 
-const STEP_CACHE_VERSION: &str = "discombobulator-step-cache-v2";
+const STEP_CACHE_VERSION: &str = "discombobulator-step-cache-v3";
 const ARTIFACT_CACHE_VERSION: &str = "discombobulator-artifact-cache-v6";
 const METALOR_RUNTIME_DIR_NAME: &str = ".metalor-runtime";
 const SESSION_STALE_AFTER: Duration = Duration::from_secs(6 * 60 * 60);
@@ -1291,7 +1291,14 @@ fn compute_step_cache_key(
                 resolve_context_matches_for_copy(contexts, copy_match_cache, copy)?;
             hasher.update(b"\nstep\nCOPY\n");
             hasher.update(serde_json::to_vec(copy)?);
+            let into_directory = copies_into_directory(&matches, &copy.destination);
             for source in matches {
+                if into_directory {
+                    // For a context root this is the context directory's own
+                    // name, which the hashed relative path does not contain.
+                    hasher.update(b"\ntarget\n");
+                    hasher.update(copy_target_name(&source).as_bytes());
+                }
                 hash_copy_source(&mut hasher, &context_root, &source)?;
             }
         }
@@ -1589,7 +1596,9 @@ fn materialize_remote_base_root(
         if let Some(import_record) =
             registry.lookup_oci_import(remote_name, image, arch.as_str())?
         {
-            let rootfs = Path::new(&import_record.path).join("rootfs");
+            let rootfs = storage
+                .import_root(arch.as_str(), &import_record.manifest_digest)
+                .join("rootfs");
             if rootfs.exists() {
                 registry.touch_remote_last_used(remote_name)?;
                 registry.touch_oci_import_last_used(remote_name, image, arch.as_str())?;
@@ -1613,7 +1622,9 @@ fn materialize_remote_base_root(
         if let Some(import_record) =
             registry.lookup_oci_import(remote_name, image, arch.as_str())?
         {
-            let rootfs = Path::new(&import_record.path).join("rootfs");
+            let rootfs = storage
+                .import_root(arch.as_str(), &import_record.manifest_digest)
+                .join("rootfs");
             if rootfs.exists() {
                 registry.touch_remote_last_used(remote_name)?;
                 registry.touch_oci_import_last_used(remote_name, image, arch.as_str())?;
@@ -2000,11 +2011,12 @@ impl RegistryHttpClient {
         if let Some(value) = accept {
             request = request.header(ACCEPT, value);
         }
-        if let Some((username, password)) = &self.basic_auth {
-            request = request.basic_auth(username, Some(password));
-        }
+        // The token stands in for the credentials that obtained it.  Sending
+        // both would put two Authorization headers on the request.
         if let Some(token) = bearer_token {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        } else if let Some((username, password)) = &self.basic_auth {
+            request = request.basic_auth(username, Some(password));
         }
         request.send().context("registry request failed")
     }
@@ -2542,6 +2554,80 @@ mod run_emulator_tests {
 }
 
 #[cfg(test)]
+mod registry_authorization_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+
+    // Answers like a registry that trades credentials for a bearer token, and
+    // returns the Authorization headers of every request it saw.
+    fn serve_token_registry(listener: TcpListener) -> Vec<Vec<String>> {
+        let realm = format!("http://{}/token", listener.local_addr().unwrap());
+        let challenge = format!("WWW-Authenticate: Bearer realm=\"{realm}\"\r\n");
+        let token = r#"{"token":"issued"}"#;
+        let mut authorizations = Vec::new();
+        for (status, header, body) in [
+            ("401 Unauthorized", challenge.as_str(), ""),
+            ("200 OK", "", token),
+            ("200 OK", "", "blob"),
+        ] {
+            let mut reader = BufReader::new(listener.accept().unwrap().0);
+            let mut seen = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(": ") {
+                    if name.eq_ignore_ascii_case("authorization") {
+                        seen.push(value.to_string());
+                    }
+                }
+            }
+            authorizations.push(seen);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\n{header}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        authorizations
+    }
+
+    #[test]
+    fn bearer_token_replaces_the_credentials_that_obtained_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = RegistryHttpClient::new(&RemoteRecord {
+            name: "fixture".to_string(),
+            registry_host: format!("http://{}", listener.local_addr().unwrap()),
+            repository_prefix: None,
+        })
+        .unwrap();
+        client.basic_auth = Some(("builder".to_string(), "s3cret".to_string()));
+        let server = std::thread::spawn(move || serve_token_registry(listener));
+        let response = client
+            .get_bytes("/v2/sample/blobs/layer", None, 16)
+            .unwrap();
+        assert_eq!(response.bytes, b"blob");
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("builder:s3cret")
+        );
+        assert_eq!(
+            server.join().unwrap(),
+            [
+                vec![basic.clone()],
+                vec![basic],
+                vec!["Bearer issued".to_string()]
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod manifest_digest_tests {
     use super::*;
 
@@ -2801,7 +2887,9 @@ fn open_oci_layer_decoder(path: &Path, media_type: Option<&str>) -> Result<Box<d
         .map(|value| value.contains("+gzip") || value.contains(".gzip"))
         .unwrap_or_else(|| magic.starts_with(&[0x1f, 0x8b]));
     if gzip {
-        Ok(Box::new(GzDecoder::new(std::io::BufReader::new(file))))
+        // A layer may be several gzip members back to back, one per file in
+        // eStargz images.
+        Ok(Box::new(MultiGzDecoder::new(std::io::BufReader::new(file))))
     } else {
         Ok(Box::new(std::io::BufReader::new(file)))
     }
@@ -2813,6 +2901,7 @@ fn apply_oci_archive<R: Read>(
     entry_limit: u64,
 ) -> Result<u64> {
     let mut entries = 0_u64;
+    let mut written = BTreeSet::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         entries += 1;
@@ -2825,9 +2914,10 @@ fn apply_oci_archive<R: Read>(
         }
 
         if let Some(action) = classify_whiteout(&relative) {
-            apply_whiteout(rootfs, action)?;
+            apply_whiteout(rootfs, action, &written)?;
             continue;
         }
+        written.insert(relative.clone());
 
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
@@ -2988,7 +3078,11 @@ fn classify_whiteout(path: &Path) -> Option<WhiteoutAction> {
     Some(WhiteoutAction::Remove(parent.join(removed)))
 }
 
-fn apply_whiteout(rootfs: &Path, action: WhiteoutAction) -> Result<()> {
+fn apply_whiteout(
+    rootfs: &Path,
+    action: WhiteoutAction,
+    written: &BTreeSet<PathBuf>,
+) -> Result<()> {
     match action {
         WhiteoutAction::Remove(path) => {
             let target = prepare_rootfs_destination(rootfs, &path)?;
@@ -3004,17 +3098,38 @@ fn apply_whiteout(rootfs: &Path, action: WhiteoutAction) -> Result<()> {
                             path.display()
                         );
                     }
-                    for entry in fs::read_dir(&directory)? {
-                        let entry = entry?;
-                        remove_existing_path(&entry.path())?;
-                    }
-                    Ok(())
+                    remove_lower_layer_entries(rootfs, &path, written)
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 Err(error) => Err(error.into()),
             }
         }
     }
+}
+
+// An opaque whiteout hides what lower layers left in the directory, wherever it
+// stands in its own archive, so entries this layer has already written stay.
+fn remove_lower_layer_entries(
+    rootfs: &Path,
+    directory: &Path,
+    written: &BTreeSet<PathBuf>,
+) -> Result<()> {
+    for entry in fs::read_dir(rootfs.join(directory))? {
+        let entry = entry?;
+        let relative = directory.join(entry.file_name());
+        // Paths order by component, so whatever lies beneath `relative` sorts
+        // directly after it.
+        let kept = written
+            .range(relative.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&relative));
+        if kept == false {
+            remove_existing_path(&entry.path())?;
+        } else if entry.file_type()?.is_dir() {
+            remove_lower_layer_entries(rootfs, &relative, written)?;
+        }
+    }
+    Ok(())
 }
 
 fn remove_existing_path(path: &Path) -> Result<()> {
@@ -3052,7 +3167,7 @@ fn copy_context_matches(
     matches: &[PathBuf],
     destination: &str,
 ) -> Result<()> {
-    let destination_is_directory = matches.len() > 1 || destination.ends_with('/');
+    let destination_is_directory = copies_into_directory(matches, destination);
     let destination = Path::new(destination);
     if destination_is_directory {
         confined_workspace_path(workspace_root, destination, true, true)?;
@@ -3071,7 +3186,7 @@ fn copy_context_matches(
         }
 
         let target = if destination_is_directory {
-            destination.join(source.file_name().unwrap_or_else(|| OsStr::new("copy")))
+            destination.join(copy_target_name(source))
         } else {
             destination.to_path_buf()
         };
@@ -3080,6 +3195,14 @@ fn copy_context_matches(
     }
 
     Ok(())
+}
+
+fn copies_into_directory(matches: &[PathBuf], destination: &str) -> bool {
+    matches.len() > 1 || destination.ends_with('/')
+}
+
+fn copy_target_name(source: &Path) -> &OsStr {
+    source.file_name().unwrap_or_else(|| OsStr::new("copy"))
 }
 
 // Resolve the absolute container `path` beneath `workspace_root` the way the
@@ -4107,6 +4230,12 @@ fn copy_runtime_path(
         bail!("target runtime symlink cycle at {}", normalized.display());
     }
     let source_path = workspace_runtime_path(workspace_root, &normalized, false)?;
+    if let Some(target) = projected_link_target(workspace_root, final_tree, &normalized)? {
+        copy_runtime_path(workspace_root, &target, final_tree, copied, copying)?;
+        copying.remove(&normalized);
+        copied.insert(normalized.clone());
+        return Ok(normalized);
+    }
     let destination = runtime_destination_path(final_tree, &normalized)?;
     let canonical = Path::new("/").join(source_path.strip_prefix(workspace_root)?);
     if canonical != normalized {
@@ -4179,6 +4308,35 @@ fn copy_runtime_path(
     copying.remove(&normalized);
     copied.insert(normalized.clone());
     Ok(normalized)
+}
+
+// SURVIVE copies symlinks as they are, so the artifact may already hold the
+// workspace's own link at `path` or at one of its parents.  Return where that
+// link leads: only its target can still be missing.  Any other symlink there is
+// left for runtime_destination_path to reject.
+fn projected_link_target(
+    workspace_root: &Path,
+    final_tree: &Path,
+    path: &Path,
+) -> Result<Option<PathBuf>> {
+    let mut components = path.strip_prefix("/")?.components();
+    let mut parent = PathBuf::new();
+    while let Some(component) = components.next() {
+        let current = parent.join(component);
+        let projected = fs::read_link(final_tree.join(&current)).ok();
+        if projected != fs::read_link(workspace_root.join(&current)).ok() {
+            return Ok(None);
+        }
+        if let Some(target) = projected {
+            let target = Path::new("/")
+                .join(&parent)
+                .join(target)
+                .join(components.as_path());
+            return Ok(Some(PathBuf::from(normalize_absolute_path(&target)?)));
+        }
+        parent = current;
+    }
+    Ok(None)
 }
 
 fn runtime_destination_path(final_tree: &Path, path: &Path) -> Result<PathBuf> {
@@ -4281,6 +4439,25 @@ mod runtime_closure_tests {
             assert_eq!(fs::read_link(projected.join("link")).unwrap(), Path::new("../other"));
             assert_eq!(output.path().join("other").exists(), pattern == "/");
         }
+    }
+
+    #[test]
+    fn wildcard_matches_names_that_repeat_its_last_literal() {
+        let workspace = tempfile::tempdir().unwrap();
+        for name in ["config.json.js", "config.js", "config.json", "js"] {
+            fs::write(workspace.path().join(name), name).unwrap();
+        }
+        let expected = ["config.js", "config.json.js"].map(|name| workspace.path().join(name));
+        assert_eq!(
+            resolve_survivors(workspace.path(), &["/*.js".into()]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            resolve_context_matches(workspace.path(), "./*.js").unwrap(),
+            expected
+        );
+        assert!(component_matches("a*a", "a") == false);
+        assert!(component_matches("lib*.so*", "libfoo.so.1"));
     }
 
     #[test]
@@ -4682,6 +4859,45 @@ mod runtime_closure_tests {
     }
 
     #[test]
+    fn runtime_closure_follows_workspace_links_a_survivor_projected() {
+        let workspace = tempfile::tempdir().unwrap();
+        fs::create_dir_all(workspace.path().join("usr/lib")).unwrap();
+        fs::write(workspace.path().join("usr/lib/libfoo.so.1.2"), b"foo").unwrap();
+        symlink(
+            "libfoo.so.1.2",
+            workspace.path().join("usr/lib/libfoo.so.1"),
+        )
+        .unwrap();
+        symlink("usr/lib", workspace.path().join("lib")).unwrap();
+        for (pattern, dependency) in [
+            ("/usr/lib", "/usr/lib/libfoo.so.1"),
+            ("/usr/lib/libfoo.so.1", "/usr/lib/libfoo.so.1"),
+            ("/", "/lib/libfoo.so.1"),
+            ("/lib", "/lib/libfoo.so.1"),
+        ] {
+            let output = tempfile::tempdir().unwrap();
+            let patterns = [pattern.to_string()];
+            let matched = resolve_survivors(workspace.path(), &patterns).unwrap();
+            copy_survivors(workspace.path(), output.path(), &matched, &patterns).unwrap();
+            copy_runtime_path(
+                workspace.path(),
+                Path::new(dependency),
+                output.path(),
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            )
+            .unwrap();
+            let library = output.path().join(dependency.trim_start_matches('/'));
+            assert_eq!(fs::read(&library).unwrap(), b"foo", "{pattern}");
+            assert_eq!(
+                fs::read_link(&library).unwrap(),
+                Path::new("libfoo.so.1.2"),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
     fn runtime_closure_rejects_inherited_destination_symlinks() {
         let workspace = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
@@ -4809,6 +5025,48 @@ mod workspace_confinement_tests {
     }
 
     #[test]
+    fn copy_replaces_an_inherited_hard_link_instead_of_writing_through_it() {
+        let fixture = fixture();
+        let bin = fixture.workspace.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("busybox"), b"busybox").unwrap();
+        fs::hard_link(bin.join("busybox"), bin.join("wget")).unwrap();
+        copy_context_matches(
+            &fixture.workspace,
+            &fixture.context,
+            &[fixture.context.join("payload.txt")],
+            "/bin/wget",
+        )
+        .unwrap();
+        assert_eq!(fs::read(bin.join("wget")).unwrap(), b"payload");
+        assert_eq!(fs::read(bin.join("busybox")).unwrap(), b"busybox");
+    }
+
+    // `COPY {src} . /app/` lands under the context directory's own name, so
+    // two contexts that differ only in that name must not share a cached step.
+    #[test]
+    fn context_root_name_is_part_of_the_copy_step_key() {
+        let fixture = fixture();
+        let renamed = fixture.context.with_file_name("renamed");
+        fs::create_dir(&renamed).unwrap();
+        fs::write(renamed.join("payload.txt"), b"payload").unwrap();
+        let key = |context: &Path, source: &str| {
+            let step = ResolvedBuildStep::Copy(crate::plan::ResolvedCopy {
+                context: "src".to_string(),
+                source: source.to_string(),
+                destination: "/app/".to_string(),
+            });
+            let contexts = BTreeMap::from([("src".to_string(), context.to_path_buf())]);
+            compute_step_cache_key("parent", Architecture::X86_64, &step, &contexts, None).unwrap()
+        };
+        assert_ne!(key(&fixture.context, "."), key(&renamed, "."));
+        assert_eq!(
+            key(&fixture.context, "payload.txt"),
+            key(&renamed, "payload.txt")
+        );
+    }
+
+    #[test]
     fn workdir_creation_resolves_absolute_symlinks_inside_the_workspace() {
         let fixture = fixture();
         let created = confined_workspace_path(
@@ -4872,8 +5130,9 @@ fn copy_context_entry(
     }
 
     let destination = confined_workspace_path(workspace_root, destination, false, false)?;
-    // Replace an inherited leaf symlink; never write through it.
-    if fs::symlink_metadata(&destination).is_ok_and(|existing| existing.file_type().is_symlink()) {
+    // Replace an inherited leaf; never write through a symlink, nor into the
+    // other names of a hard link.
+    if fs::symlink_metadata(&destination).is_ok_and(|existing| existing.is_dir() == false) {
         fs::remove_file(&destination)?;
     }
     fs::copy(source, &destination)?;
@@ -5096,6 +5355,11 @@ fn component_matches(pattern: &str, candidate: &str) -> bool {
             offset += part.len();
             first = false;
             continue;
+        }
+
+        // The last literal must end the name, however often it occurs before.
+        if parts.peek().is_none() {
+            return candidate[offset..].ends_with(part);
         }
 
         if let Some(index) = candidate[offset..].find(part) {
@@ -5511,6 +5775,53 @@ mod oci_import_budget_tests {
             ),
             "OCI image exceeds its archive entry budget",
         );
+    }
+
+    #[test]
+    fn gzip_layer_of_several_members_is_unpacked_whole() {
+        let archive = tar_with_files(&[("first", 1), ("second", 1)]);
+        // Each file takes a header block and a data block.
+        let mut layer = gzip(&archive[..1024]);
+        layer.extend(gzip(&archive[1024..]));
+        let mut fixture = Fixture::new();
+        fixture
+            .unpack(&layer, "application/vnd.oci.image.layer.v1.tar+gzip")
+            .unwrap();
+        assert!(fixture.rootfs.join("first").exists());
+        assert!(fixture.rootfs.join("second").exists());
+    }
+
+    #[test]
+    fn opaque_whiteout_keeps_what_its_own_layer_already_wrote() {
+        let lower = tar_with_files(&[
+            ("home/.profile", 1),
+            ("home/sub/old", 1),
+            ("home/sub-old/file", 1),
+            ("other/file", 1),
+        ]);
+        let upper = tar_with_files(&[
+            ("home/.bashrc", 1),
+            ("home/sub/new", 1),
+            ("home/.wh..wh..opq", 0),
+            ("home/zshrc", 1),
+        ]);
+        let mut fixture = Fixture::new();
+        for layer in [lower, upper] {
+            fixture
+                .unpack(&layer, "application/vnd.oci.image.layer.v1.tar")
+                .unwrap();
+        }
+        for (path, kept) in [
+            ("home/.profile", false),
+            ("home/sub/old", false),
+            ("home/sub-old", false),
+            ("other/file", true),
+            ("home/.bashrc", true),
+            ("home/sub/new", true),
+            ("home/zshrc", true),
+        ] {
+            assert_eq!(fixture.rootfs.join(path).exists(), kept, "{path}");
+        }
     }
 
     #[test]
