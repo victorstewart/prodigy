@@ -97,6 +97,12 @@ For a single forked child that works in the background, such as writing a copy o
 - **Metrics:** the child's working set and the container's peak usage while the child runs are separate metrics. Memory samples taken while the child is running stay out of memory scaling, unless it has run for longer than one 300-second scaler window.
 - **Crash-backoff handoff:** before storage passes to a successor, Neuron kills whatever remains anywhere in the predecessor's slice (the background child or isolated children) and waits for the slice to empty.
 
+## Network access
+
+`networkAccess` is `unrestricted` (the default) or `declaredOnly`. A `declaredOnly` container reaches only its declared pairings and whiteholes.
+
+Prodigy forgets a `declaredOnly` container's TCP connection after 5 minutes without traffic. The side that opened the connection can resume it by sending; data the other side sends first is dropped. If a connection can stay quiet for that long, have the client send a TCP or application keepalive more often than every 5 minutes.
+
 ## Single holder per shard group
 
 `stateful.writerMode` decides who other applications are paired with. There is no other plan key for it.
