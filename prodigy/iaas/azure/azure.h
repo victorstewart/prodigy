@@ -1109,7 +1109,9 @@ private:
     return lowerPattern == lowerAction;
   }
 
-  static bool azureActionArrayMatches(simdjson::dom::element array, const char *action)
+  // Takes the lookup itself: Azure may leave either list out of a permission,
+  // and an absent list matches nothing.
+  static bool azureActionArrayMatches(simdjson::simdjson_result<simdjson::dom::element> array, const char *action)
   {
     if (array.is_array() == false)
     {
@@ -2522,15 +2524,31 @@ private:
     co_return privateAddress.size() > 0;
   }
 
+  // ARM compares IDs case-insensitively and may return the resource group in
+  // another case, as the VM list does. The machine identity is the ID's exact
+  // text, so every reply takes the case of the configured scope.
+  String scopedVMID(std::string_view resourceID) const
+  {
+    String cloudID = {};
+    cloudID.assign(resourceID);
+    String prefix = {};
+    prefix.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachines/"_ctv>(subscriptionID, resourceGroup);
+    if (cloudID.size() > prefix.size() && azureHasPrefix(azureVMKey(cloudID), azureVMKey(prefix)))
+    {
+      std::memcpy(cloudID.data(), prefix.data(), size_t(prefix.size()));
+    }
+    return cloudID;
+  }
+
   ProdigyHostTask<Machine *> buildMachineFromVM(CoroutineStack *coro, simdjson::dom::element vm)
   {
     Machine *machine = new Machine();
     std::string_view resourceID;
     (void)vm["id"].get(resourceID);
-    machine->cloudID.assign(resourceID);
-    for (char c : resourceID)
+    machine->cloudID = scopedVMID(resourceID);
+    for (uint64_t index = 0; index < machine->cloudID.size(); ++index)
     {
-      machine->uuid = (machine->uuid * 131) + uint8_t(c);
+      machine->uuid = (machine->uuid * 131) + uint8_t(machine->cloudID[index]);
     }
 
     std::string_view vmSize;
@@ -4009,8 +4027,7 @@ public:
       {
         std::string_view appTag, priority, state, id;
         if (vm["id"].get(id) || id.empty()) co_return;
-        String cloudID = {};
-        cloudID.assign(id);
+        String cloudID = scopedVMID(id);
         if (!missing.empty()) missing.erase(azureVMKey(cloudID));
         if (vm["tags"]["app"].get(appTag) || appTag != "prodigy" || carriesClusterMembership(vm) == false ||
             vm["properties"]["priority"].get(priority) || priority != "Spot")

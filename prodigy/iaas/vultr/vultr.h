@@ -1160,6 +1160,9 @@ private:
   String bootstrapSSHPublicKey;
   Vault::SSHKeyPackage bootstrapSSHHostKeyPackage;
   String recoveryExpectedSeedID;
+  // Label of each VM whose destroy has not finished, by cloud ID. Vultr
+  // forgets the label with the VM, and its boot block is found only by it.
+  bytell_hash_map<String, String> destroyingVMLabels;
   // Helpers
   static uint128_t hash_uuid(std::string_view s)
   {
@@ -2615,25 +2618,25 @@ private:
       return true;
     };
 
+    // The machines are already gone, so once this gives up a later destroy no
+    // longer sees their labels. A failed request costs one attempt, not the
+    // whole cleanup.
     VultrHttpTransport client = transport();
     for (uint32_t attempt = 0; attempt < 30; ++attempt)
     {
       deletableBlockIDs.clear();
       hasAttachedBlocks = false;
-      if (co_await visitListPages(coro, "blocks"_ctv, "vultr block list failed"_ctv,
-                                  "vultr block list parse failed"_ctv, collectMatchingBlocks, error) == false)
-      {
-        co_return false;
-      }
+      error.reset();
+      bool requestsSucceeded = co_await visitListPages(coro, "blocks"_ctv, "vultr block list failed"_ctv,
+                                                       "vultr block list parse failed"_ctv, collectMatchingBlocks, error);
       Vector<String> blockIDs = std::move(deletableBlockIDs);
       deletableBlockIDs = {};
 
-      if (hasAttachedBlocks == false && blockIDs.empty())
+      if (requestsSucceeded && hasAttachedBlocks == false && blockIDs.empty())
       {
         co_return true;
       }
 
-      bool deletedAny = false;
       for (const String& blockID : blockIDs)
       {
         String url = {};
@@ -2643,22 +2646,27 @@ private:
         if (VultrHttpTransport::succeeded(response) == false)
         {
           error.assign("vultr delete boot block failed"_ctv);
-          co_return false;
+          requestsSucceeded = false;
         }
-
-        deletedAny = true;
       }
 
-      if (deletedAny == false || hasAttachedBlocks)
+      if (requestsSucceeded == false || hasAttachedBlocks)
       {
         if (co_await client.wait(coro, std::chrono::seconds(2)) == false)
         {
+          if (error.empty())
+          {
+            error.assign("vultr boot block cleanup interrupted"_ctv);
+          }
           co_return false;
         }
       }
     }
 
-    error.assign("timed out waiting for vultr boot blocks to delete"_ctv);
+    if (error.empty())
+    {
+      error.assign("timed out waiting for vultr boot blocks to delete"_ctv);
+    }
     co_return false;
   }
 
@@ -3519,7 +3527,6 @@ public:
       failure.assign("vultr auth failed"_ctv);
       co_return;
     }
-    Vector<String> vmLabels = {};
     for (MachineConfig::MachineKind kind : {MachineConfig::MachineKind::bareMetal, MachineConfig::MachineKind::vm})
     {
       String detailResponse;
@@ -3560,7 +3567,7 @@ public:
           co_return;
         }
       }
-      if (!label.empty()) vmLabels.push_back(std::move(label));
+      if (!label.empty()) destroyingVMLabels.insert_or_assign(cloudID, std::move(label));
       String url;
       url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(kind)), cloudID);
       MultiCurlClient::Result response = co_await client.send(
@@ -3595,10 +3602,13 @@ public:
         failure.assign("timed out waiting for vultr machine deletion"_ctv);
         co_return;
       }
-      if (!vmLabels.empty()) {
-        if (!(co_await destroyBootBlocksForMachineLabels(coro, vmLabels, failure))) co_return;
-        vmLabels.clear();
-      }
+    }
+    if (auto destroying = destroyingVMLabels.find(cloudID); destroying != destroyingVMLabels.end())
+    {
+      Vector<String> vmLabels = {};
+      vmLabels.push_back(destroying->second);
+      if (!(co_await destroyBootBlocksForMachineLabels(coro, vmLabels, failure))) co_return;
+      destroyingVMLabels.erase(cloudID);
     }
     co_return;
   }

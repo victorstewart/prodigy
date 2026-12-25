@@ -706,6 +706,33 @@ static void testFullCompensationRestoresPriorAndSource(TestSuite& suite)
                    contains(http.requests[6].url, "requestId=") &&
                    contains(http.requests[10].url, "requestId="),
                "full_compensation_detaches_desired_and_restores_target_and_source");
+
+  // The source instance was deleted after prepare: nothing is left to restore
+  // there, so the compensation completes instead of failing on every retry.
+  ScriptedHttpClient goneHttp;
+  ScriptedDelayQueue goneDelay;
+  goneHttp.add(200, address("allocated"_ctv, "34.1.2.3"_ctv));
+  goneHttp.add(200, target("35.1.1.1"_ctv, "STANDARD"_ctv));
+  goneHttp.add(404, "{}"_ctv);
+  GcpElasticAddressTransaction goneTx = transaction(goneHttp, goneDelay);
+  String goneFailure;
+  CoroutineStack goneStack;
+  goneTx.compensate(&goneStack, plan, goneFailure);
+  suite.expect(drive(goneStack, goneHttp, goneDelay) && goneFailure.empty() && goneHttp.requests.size() == 3,
+               "compensation_completes_when_source_instance_is_gone");
+
+  // An unanswered source lookup proves nothing about the instance.
+  ScriptedHttpClient unknownHttp;
+  ScriptedDelayQueue unknownDelay;
+  unknownHttp.add(200, address("allocated"_ctv, "34.1.2.3"_ctv));
+  unknownHttp.add(200, target("35.1.1.1"_ctv, "STANDARD"_ctv));
+  unknownHttp.add(503, "{}"_ctv);
+  GcpElasticAddressTransaction unknownTx = transaction(unknownHttp, unknownDelay);
+  String unknownFailure;
+  CoroutineStack unknownStack;
+  unknownTx.compensate(&unknownStack, plan, unknownFailure);
+  suite.expect(drive(unknownStack, unknownHttp, unknownDelay) && unknownFailure.empty() == false,
+               "compensation_retries_when_source_lookup_fails");
 }
 
 static void testReleaseAbsentAndIdentityMismatch(TestSuite& suite)

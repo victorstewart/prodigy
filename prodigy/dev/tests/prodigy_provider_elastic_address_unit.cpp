@@ -308,6 +308,63 @@ protected:
   }
 };
 
+// Answers each GCP request by URL, before submit returns.
+class FakeGcpElasticIaaS : public GcpBrainIaaS {
+private:
+
+  uint64_t submitted = 0;
+
+  static ProdigyHostHttpOperation::Ticket submit(void *context,
+                                                 ProdigyHostHttpOperation::Request&& request,
+                                                 ProdigyHostHttpOperation::Callback callback)
+  {
+    FakeGcpElasticIaaS& gcp = *static_cast<FakeGcpElasticIaaS *>(context);
+    const ProdigyHostHttpOperation::Ticket ticket = {++gcp.submitted, 1};
+    ProdigyHostHttpOperation::Result result = {};
+    result.status = MultiCurlClient::Status::success;
+    result.statusCode = 200;
+    if (stringContains(request.url, "/computeMetadata/v1/project/project-id"_ctv))
+    {
+      result.body.assign("test-project"_ctv);
+    }
+    else if (stringContains(request.url, "/computeMetadata/v1/instance/zone"_ctv))
+    {
+      result.body.assign("projects/7/zones/us-central1-a"_ctv);
+    }
+    else if (stringContains(request.url, "filter=id%3D42"_ctv))
+    {
+      result.body.assign("{\"items\":[{\"id\":\"42\",\"name\":\"target\"}]}"_ctv);
+    }
+    else if (stringContains(request.url, "/instances/target?"_ctv))
+    {
+      result.body.assign("{\"id\":\"42\",\"networkInterfaces\":[{\"name\":\"nic0\"}]}"_ctv);
+    }
+    else if (stringContains(request.url, "/addresses/"_ctv))
+    {
+      result.statusCode = 404;
+      result.body.assign("{}"_ctv);
+    }
+    else
+    {
+      result.body.assign("{\"items\":[]}"_ctv);
+    }
+    callback.function(callback.context, ticket, std::move(result));
+    return ticket;
+  }
+
+  static bool cancel(void *, ProdigyHostHttpOperation::Ticket)
+  {
+    return true;
+  }
+
+protected:
+
+  ProdigyHostHttpOperation::Submission hostHttpSubmission(void) override
+  {
+    return {this, submit, cancel};
+  }
+};
+
 static void testAwsParseProcessCredentialMaterial(TestSuite& suite)
 {
   AwsCredentialMaterial credential = {};
@@ -417,6 +474,62 @@ static void testAwsFailedLaunchDoesNotResubmit(TestSuite& suite)
     suite.expect(!stack.hasSuspendedCoroutines() && !call.settled() && machines.empty() &&
                      aws.nextExpected == aws.expected.size() && stringContains(failure, "reconciliation inconclusive"_ctv),
                  "aws_failed_purchase_holds_after_one_create_and_inventory_only");
+  }
+}
+
+static void testAwsLaunchResizesRootVolume(TestSuite& suite)
+{
+  for (const char *root : {"/dev/xvda", "/dev/sda1", ""})
+  {
+    FakeAwsElasticIaaS aws = {};
+    aws.suite = &suite;
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::aws;
+    runtime.aws.bootstrapLaunchTemplateName = "fixture"_ctv;
+    runtime.aws.bootstrapLaunchTemplateVersion = "1"_ctv;
+    aws.configureRuntimeEnvironment(runtime);
+    const bool known = root[0] != '\0';
+    String image;
+    image.append("<DescribeImagesResponse><imagesSet><item><imageId>ami-123</imageId><blockDeviceMapping>"
+                 "<item><deviceName>/dev/sdb</deviceName><virtualName>ephemeral0</virtualName></item></blockDeviceMapping>"_ctv);
+    if (known)
+    {
+      image.append("<rootDeviceName>"_ctv);
+      image.append(root);
+      image.append("</rootDeviceName>"_ctv);
+    }
+    image.append("</item></imagesSet></DescribeImagesResponse>"_ctv);
+    aws.expected.push_back({"Action=DescribeImages&Version=2016-11-15&ImageId.1=ami-123"_ctv, 200, true, image});
+    if (known)
+    {
+      scriptAwsBootstrapPlacement(aws);
+      aws.expected.push_back({"Action=AuthorizeSecurityGroupIngress"_ctv, 200, true, {}});
+      aws.expected.push_back({"Action=AuthorizeSecurityGroupIngress"_ctv, 200, true, {}});
+      aws.expected.push_back({"Action=DescribeLaunchTemplates"_ctv, 200, true,
+                              "<launchTemplateSet><item><launchTemplateId>lt-1</launchTemplateId></item></launchTemplateSet>"_ctv});
+      String mapping;
+      mapping.append("BlockDeviceMapping.1.DeviceName="_ctv);
+      mapping.append(std::strcmp(root, "/dev/xvda") == 0 ? "%2Fdev%2Fxvda" : "%2Fdev%2Fsda1");
+      mapping.append("&BlockDeviceMapping.1.Ebs.VolumeSize=40&"_ctv);
+      aws.expected.push_back({mapping, 503, true, {}});
+      aws.expected.push_back({"Filter.1.Name=tag%3Aprodigy_launch_token"_ctv, 200, true, "<instancesSet/>"_ctv});
+    }
+
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.vmImageURI = "ami-123"_ctv;
+    config.providerMachineType = "t3.micro"_ctv;
+    config.nStorageMB = 40 * 1024;
+    CoroutineStack stack = {};
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    bytell_hash_set<Machine *> machines;
+    String failure;
+    aws.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && machines.empty() && !failure.empty() &&
+                     aws.nextExpected == aws.expected.size(),
+                 known ? "aws_launch_resizes_the_root_device_of_the_image" :
+                         "aws_launch_without_a_root_device_name_creates_nothing");
   }
 }
 
@@ -770,6 +883,48 @@ static void testAzurePreflightHonorsNotActions(TestSuite& suite)
   suite.expect(azure.nextExpected == azure.expected.size(), "azure_preflight_not_actions_consumed_calls");
 }
 
+static void testAzurePreflightAcceptsAbsentPermissionLists(TestSuite& suite)
+{
+  for (const bool grants : {true, false})
+  {
+    FakeAzureElasticIaaS azure = {};
+    azure.suite = &suite;
+
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::azure;
+    runtime.providerScope = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/locations/eastus"_ctv;
+    runtime.providerCredentialMaterial = "test-token"_ctv;
+    azure.configureRuntimeEnvironment(runtime);
+
+    FakeAzureElasticIaaS::ExpectedCall call = {};
+    call.method = "GET"_ctv;
+    call.urlContains = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Authorization/permissions?api-version=2022-04-01"_ctv;
+    if (grants)
+    {
+      call.response = "{\"value\":[{\"actions\":[\"*\"]}]}"_ctv;
+    }
+    else
+    {
+      call.response = "{\"value\":[{\"dataActions\":[\"*\"]}]}"_ctv;
+    }
+    azure.expected.push_back(call);
+
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.vmImageURI = "Canonical:ubuntu-24_04-lts:server:latest"_ctv;
+    config.providerMachineType = "Standard_B1s"_ctv;
+    BrainIaaSClusterCreatePreflight preflight = {};
+    preflight.azureManagedIdentityResourceID = "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/prodigy-controller"_ctv;
+    preflight.configs.push_back(config);
+
+    String error = {};
+    runClusterCreatePreflight(azure, preflight, error);
+    suite.expect(stringContains(error, "roleAssignments/write"_ctv) != grants,
+                 grants ? "azure_preflight_absent_not_actions_excludes_nothing" :
+                          "azure_preflight_absent_actions_grants_nothing");
+  }
+}
+
 static void testAzurePreflightListsMissingPermissions(TestSuite& suite)
 {
   FakeAzureElasticIaaS azure = {};
@@ -812,6 +967,69 @@ static void testUnprovenElasticProvidersFailClosed(TestSuite& suite)
                "aws_transactional_elastic_addresses_fail_closed");
   suite.expect(azure.supportsTransactionalElasticAddresses() == false,
                "azure_transactional_elastic_addresses_fail_closed");
+}
+
+// A Brain restart or master change leaves the journaled plan to a provider
+// object that has run no elastic operation of its own.
+static void testGcpNewMasterAcceptsJournaledElasticPlan(TestSuite& suite)
+{
+  for (const bool configuredScope : {true, false})
+  {
+    ProdigyRuntimeEnvironmentConfig runtime = {};
+    runtime.kind = ProdigyEnvironmentKind::gcp;
+    if (configuredScope)
+    {
+      runtime.providerScope = "projects/test-project/zones/us-central1-a"_ctv;
+    }
+    runtime.providerCredentialMaterial = "test-token"_ctv;
+    FakeGcpElasticIaaS oldMaster;
+    FakeGcpElasticIaaS newMaster;
+    for (FakeGcpElasticIaaS *gcp : {&oldMaster, &newMaster})
+    {
+      ProdigyProviderServices services = {};
+      services.http = {gcp, [](void *, ProdigyHostHttpOperation::Request&&, ProdigyHostHttpOperation::Callback) {
+                         return ProdigyHostHttpOperation::Ticket {};
+                       },
+                       [](void *, ProdigyHostHttpOperation::Ticket) { return true; }};
+      gcp->configureProviderServices(services);
+      gcp->configureRuntimeEnvironment(runtime);
+    }
+
+    ProviderElasticAddressRequest request;
+    request.cloudID.assign("42"_ctv);
+    request.family = ExternalAddressFamily::ipv4;
+    request.intent = ElasticPrefixIntent::create;
+    request.deliveryPrefix.network = IPAddress("10.0.0.4", false);
+    request.deliveryPrefix.cidr = 32;
+    const uint128_t nonce = 0x1234;
+    ProviderElasticAddressPlan plan;
+    String failure;
+    CoroutineStack prepareStack;
+    oldMaster.prepareProviderElasticAddress(&prepareStack, request, nonce, plan, failure);
+    suite.expect(prepareStack.hasSuspendedCoroutines() == false && failure.empty() &&
+                     oldMaster.validateProviderElasticAddressPlan(plan, request, nonce),
+                 "gcp_elastic_plan_validates_on_the_master_that_prepared_it");
+
+    bytell_hash_set<Machine *> machines;
+    CoroutineStack inventoryStack;
+    newMaster.getMachines(&inventoryStack, {}, machines, failure);
+    suite.expect(inventoryStack.hasSuspendedCoroutines() == false && machines.empty() &&
+                     newMaster.validateProviderElasticAddressPlan(plan, request, nonce),
+                 configuredScope ? "gcp_elastic_plan_validates_on_a_new_master" :
+                                   "gcp_elastic_plan_validates_on_a_new_master_with_metadata_zone");
+
+    CoroutineStack compensateStack;
+    newMaster.compensateProviderElasticAddress(&compensateStack, plan, failure);
+    suite.expect(compensateStack.hasSuspendedCoroutines() == false && failure.empty(),
+                 "gcp_elastic_plan_compensates_on_a_new_master");
+
+    runtime.providerScope = "projects/test-project/zones/europe-west1-b"_ctv;
+    newMaster.configureRuntimeEnvironment(runtime);
+    CoroutineStack movedStack;
+    newMaster.getMachines(&movedStack, {}, machines, failure);
+    suite.expect(newMaster.validateProviderElasticAddressPlan(plan, request, nonce) == false,
+                 "gcp_elastic_plan_of_another_region_stays_refused");
+  }
 }
 
 static void testAwsInventoryCompleteness(TestSuite& suite)
@@ -905,14 +1123,17 @@ int main(void)
   testAwsParseMetadataCredentialMaterial(suite);
   testAwsPreflightRequiresInstanceProfile(suite);
   testAwsFailedLaunchDoesNotResubmit(suite);
+  testAwsLaunchResizesRootVolume(suite);
   testAwsBoundPurchase(suite);
   testAwsInventoryCompleteness(suite);
   testAwsPreflightChecksProfileAndDryRuns(suite);
   testAwsPreflightListsDryRunFailures(suite);
   testGcpPreflightRequiresServiceAccount(suite);
+  testGcpNewMasterAcceptsJournaledElasticPlan(suite);
   testAzurePreflightRequiresManagedIdentity(suite);
   testAzurePreflightChecksPermissions(suite);
   testAzurePreflightHonorsNotActions(suite);
+  testAzurePreflightAcceptsAbsentPermissionLists(suite);
   testAzurePreflightListsMissingPermissions(suite);
   testUnprovenElasticProvidersFailClosed(suite);
 

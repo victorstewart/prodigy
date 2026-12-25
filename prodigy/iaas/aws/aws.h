@@ -1590,6 +1590,33 @@ private:
     co_return true;
   }
 
+  ProdigyHostTask<bool> describeImageRootDeviceName(CoroutineStack *coro, const String& imageID, String& rootDeviceName, String& failure)
+  {
+    rootDeviceName.clear();
+    bool first = true;
+    String body = {};
+    awsAppendQueryParam(body, "Action"_ctv, "DescribeImages"_ctv, first);
+    awsAppendQueryParam(body, "Version"_ctv, "2016-11-15"_ctv, first);
+    awsAppendQueryParam(body, "ImageId.1"_ctv, imageID, first);
+
+    String response = {};
+    if (co_await request(coro, body, response, failure) == false)
+    {
+      co_return false;
+    }
+
+    Vector<String> imageBlocks;
+    awsCollectSetItemBlocks(response, "imagesSet", imageBlocks);
+    if (imageBlocks.size() != 1 || awsExtractXMLValue(imageBlocks[0], "rootDeviceName", rootDeviceName) == false ||
+        rootDeviceName.empty())
+    {
+      failure.assign("aws image root device name missing"_ctv);
+      co_return false;
+    }
+
+    co_return true;
+  }
+
   Machine *buildMachineFromInstanceBlock(const String& block, const AwsInventoryIdentity *inventory = nullptr)
   {
     Machine *machine = new Machine();
@@ -3244,6 +3271,15 @@ public:
       co_return;
     }
 
+    // Only a mapping under the image's own root device name (/dev/xvda,
+    // /dev/sda1, ...) resizes the root volume. EC2 attaches any other name as
+    // an extra empty volume.
+    String rootDeviceName = {};
+    if (config.nStorageMB > 0 && co_await describeImageRootDeviceName(coro, imageID, rootDeviceName, error) == false)
+    {
+      co_return;
+    }
+
     String launchTemplateName = {};
     String launchTemplateVersion = {};
     String launchTemplateID;
@@ -3345,7 +3381,7 @@ public:
         }
         String diskSize = {};
         diskSize.assignItoa(diskGB);
-        awsAppendQueryParam(body, "BlockDeviceMapping.1.DeviceName"_ctv, "/dev/xvda"_ctv, first);
+        awsAppendQueryParam(body, "BlockDeviceMapping.1.DeviceName"_ctv, rootDeviceName, first);
         awsAppendQueryParam(body, "BlockDeviceMapping.1.Ebs.VolumeSize"_ctv, diskSize, first);
         awsAppendQueryParam(body, "BlockDeviceMapping.1.Ebs.DeleteOnTermination"_ctv, "true"_ctv, first);
       }

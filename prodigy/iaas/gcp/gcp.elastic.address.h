@@ -2031,12 +2031,8 @@ public:
       {
         co_await coro->suspendAtIndex(suspendIndex);
       }
-      if (failure.empty() == false || sourceExists == false)
+      if (failure.empty() == false)
       {
-        if (failure.empty())
-        {
-          failure.assign("gcp elastic compensation source instance disappeared"_ctv);
-        }
         co_return;
       }
       if (sourceCurrent.present() &&
@@ -2046,7 +2042,9 @@ public:
         failure.assign("gcp elastic compensation source changed"_ctv);
         co_return;
       }
-      if (sourceCurrent.present() == false)
+      // A source instance that no longer exists has nothing to restore. The
+      // address stays reserved and unattached.
+      if (sourceExists && sourceCurrent.present() == false)
       {
         AccessConfig sourcePrior;
         sourcePrior.nic.assign(plan.sourceNic);
