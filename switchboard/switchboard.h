@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cstdio>
 #include <services/debug.h>
+#include <map>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -215,6 +216,7 @@ public:
 
   switchboard_wormhole_egress4_key key = {};
   switchboard_wormhole_egress_binding binding = {};
+  uint32_t containerID = 0;
 };
 
 static inline bool switchboardGenerateWormholeOwnerGeneration(uint64_t& generation)
@@ -814,6 +816,12 @@ private:
   bool runtimeRoutingDirty = false;
   bool runtimeDesiredPending = false;
   bool runtimeRoutingFailed = false;
+  // One published row serves every endpoint that shares an IPv4 address,
+  // container port and transport. Rows whose maps disagree are left as found,
+  // and endpoints that do not own their row are not routed: only their own
+  // receipts fail.
+  std::unordered_set<std::string> runtimeHeldEgress4;
+  std::unordered_set<uint32_t> runtimeConflictedContainers;
 
   template<class T> static std::string routingBytes(const T& value)
   { return std::string(reinterpret_cast<const char *>(&value), sizeof(value)); }
@@ -898,9 +906,11 @@ private:
     // A failed asynchronous publication can have reached some programs. It is
     // not a successful transaction or a proven rollback; force a fresh retry.
     if (!ok) wormholeRevisionByContainer.clear();
+    for (uint32_t containerID : runtimeConflictedContainers) wormholeRevisionByContainer.erase(containerID);
     auto ready = std::move(ringWaiters);
     ringWaiters.clear();
-    for (auto& [id, completion] : ready) { (void)id; completion(ok); }
+    // The low half of a waiter's key is its container.
+    for (auto& [id, completion] : ready) completion(ok && !runtimeConflictedContainers.contains(uint32_t(id)));
   }
 
   void preparePendingRings()
@@ -1625,7 +1635,9 @@ private:
     // replacing it while adding a canary strands live rows under the prior
     // generation.  Retain the actual adopted value when every active map
     // agrees.  A newly created group chooses one member only after proving the
-    // members differ in no field other than endpoint generation.
+    // members differ in no field other than endpoint generation.  Members that
+    // publish another external port are another portal: the row holds one of
+    // the two, and a row that no current member matches belongs to nobody.
     auto sameIPv4PortalBinding = [](const switchboard_wormhole_egress_binding& lhs,
                                     const switchboard_wormhole_egress_binding& rhs) {
       return lhs.owner_generation && rhs.owner_generation && lhs.is_ipv6 == 0 && rhs.is_ipv6 == 0 &&
@@ -1633,70 +1645,70 @@ private:
              lhs.proto == rhs.proto && lhs.reserved_admission_profile == 0 && rhs.reserved_admission_profile == 0 &&
              lhs.reserved_admission == 0 && rhs.reserved_admission == 0;
     };
-    RuntimeEntries egress4Candidates = {};
+    std::unordered_map<std::string, std::map<uint16_t, std::string>> egress4Candidates = {};
     for (const auto& entry : egress4)
     {
-      const std::string key = routingBytes(entry.key);
       const std::string value = routingBytes(entry.binding);
-      const auto [it, inserted] = egress4Candidates.emplace(key, value);
-      if (!inserted)
-      {
-        switchboard_wormhole_egress_binding prior = {};
-        if (it->second.size() != sizeof(prior))
-        {
-          runtimeRoutingFailed = true;
-          return;
-        }
-        std::memcpy(&prior, it->second.data(), sizeof(prior));
-        if (sameIPv4PortalBinding(prior, entry.binding) == false)
-        {
-          runtimeRoutingFailed = true;
-          return;
-        }
-        // Cold creation has no adopted value.  Pick a stable bytewise minimum
-        // rather than the incidental hash-table iteration order.
-        if (value < it->second) it->second = value;
-      }
+      const auto [it, inserted] = egress4Candidates[routingBytes(entry.key)].emplace(ntohs(entry.binding.port), value);
+      // Cold creation has no adopted value.  Pick a stable bytewise minimum
+      // rather than the incidental hash-table iteration order.
+      if (!inserted && value < it->second) it->second = value;
     }
-    for (const auto& [key, candidate] : egress4Candidates)
+    RuntimeEntries& desired4 = desired[size_t(RuntimeMap::egress4)];
+    std::unordered_set<std::string> held = {};
+    for (const auto& [key, portalCandidates] : egress4Candidates)
     {
       std::string adopted = {};
-      bool haveAdopted = false;
+      bool disagreement = false;
       auto consider = [&](const std::string& value) {
-        if (value.size() != sizeof(switchboard_wormhole_egress_binding))
-        {
-          runtimeRoutingFailed = true;
-          return;
-        }
         switchboard_wormhole_egress_binding binding = {};
         switchboard_wormhole_egress_binding member = {};
+        if (value.size() != sizeof(binding)) return;
         std::memcpy(&binding, value.data(), sizeof(binding));
-        std::memcpy(&member, candidate.data(), sizeof(member));
-        if (sameIPv4PortalBinding(binding, member) == false ||
-            (haveAdopted && adopted != value))
-        {
-          runtimeRoutingFailed = true;
-          return;
-        }
+        const auto candidate = portalCandidates.find(ntohs(binding.port));
+        if (candidate == portalCandidates.end()) return;
+        std::memcpy(&member, candidate->second.data(), sizeof(member));
+        if (sameIPv4PortalBinding(binding, member) == false) return;
+        disagreement = disagreement || (!adopted.empty() && adopted != value);
         adopted = value;
-        haveAdopted = true;
       };
       for (uint32_t id : runtimeActiveMapIDs)
       {
         const auto& state = runtimeMaps.at(id);
         if (const auto observed = state.published.find(key); observed != state.published.end()) consider(observed->second);
       }
-      if (runtimeRoutingFailed) return;
-      if (!haveAdopted)
+      if (disagreement)
+      {
+        held.insert(key);
+        continue;
+      }
+      if (adopted.empty())
         if (const auto prior = runtimeDesired[size_t(RuntimeMap::egress4)].find(key);
             prior != runtimeDesired[size_t(RuntimeMap::egress4)].end())
           consider(prior->second);
-      if (runtimeRoutingFailed) return;
       // A cold group legitimately has no published owner yet.  Its first
       // publication uses the stable candidate chosen above; a reattach must
       // populate runtimeMaps before this point so an existing kernel value is
       // adopted above.
-      desired[size_t(RuntimeMap::egress4)].emplace(key, haveAdopted ? std::move(adopted) : candidate);
+      desired4.emplace(key, adopted.empty() ? portalCandidates.begin()->second : adopted);
+    }
+    std::unordered_set<uint32_t> conflicted = {};
+    for (const auto& entry : egress4)
+    {
+      switchboard_wormhole_egress_binding owner = {};
+      if (const auto row = desired4.find(routingBytes(entry.key)); row != desired4.end())
+        std::memcpy(&owner, row->second.data(), sizeof(owner));
+      if (owner.port != entry.binding.port) conflicted.insert(entry.containerID);
+    }
+    if (conflicted != runtimeConflictedContainers)
+      for (uint32_t containerID : conflicted)
+        std::fprintf(stderr, "Switchboard IPv4 wormhole not routed: conflicting owner of its address and container port ifidx=%u containerID=%u\n",
+                     eth.ifidx, containerID);
+    runtimeConflictedContainers = std::move(conflicted);
+    if (held != runtimeHeldEgress4)
+    {
+      runtimeHeldEgress4 = std::move(held);
+      ++runtimeGeneration;
     }
     if (desired != runtimeDesired)
     {
@@ -1842,6 +1854,7 @@ private:
           }
         for (const auto& [key, value] : state.published)
         {
+          if (kind == RuntimeMap::egress4 && runtimeHeldEgress4.contains(key)) continue;
           const auto expected = desired.find(key);
           if (expected == desired.end() || (retiringPortals && expected->second != value)) state.dirty.push_back(key);
         }
@@ -2157,6 +2170,7 @@ private:
                                                   wormhole->ownerGeneration,
                                                   desired4.binding))
         {
+          desired4.containerID = wormhole->containerID;
           desiredBindings4.push_back(desired4);
         }
       }
@@ -4654,6 +4668,8 @@ public:
     if (QuicCidReconcileWake *wake = std::exchange(quicCidReconcileWake, nullptr)) wake->cancel();
     runtimeMaps.clear();
     for (auto& desired : runtimeDesired) desired.clear();
+    runtimeHeldEgress4.clear();
+    runtimeConflictedContainers.clear();
     runtimeProgramIdentities.clear();
     runtimeActiveMapIDs.clear();
     runtimeProgramCursor = runtimeMapCursor = 0;

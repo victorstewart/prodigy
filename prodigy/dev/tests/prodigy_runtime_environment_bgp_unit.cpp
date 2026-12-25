@@ -509,6 +509,27 @@ static void testBGPPeerReconnectBackoffIsBounded(TestSuite& suite)
   suite.expect(BGPHub::reconnectDelayMs(UINT32_MAX) == 64'000, "bgp_reconnect_large_failure_cap");
 }
 
+static void testBGPPeersReconnectIndependently(TestSuite& suite)
+{
+  constexpr int64_t startMs = 1'000'000;
+  BGPPeer unreachable;
+  BGPPeer dropped;
+  unreachable.reconnectFailures = 6;
+  BGPHub::scheduleReconnect(unreachable, startMs);
+  BGPHub::scheduleReconnect(dropped, startMs + 5000);
+  suite.expect(dropped.reconnectFailures == 1 && BGPHub::reconnectDue(dropped, startMs + 5999) == false &&
+                   BGPHub::reconnectDue(dropped, startMs + 6000),
+               "bgp_reconnect_dropped_peer_ignores_unreachable_peer_backoff");
+  suite.expect(unreachable.reconnectFailures == 7 && BGPHub::reconnectDue(unreachable, startMs + 6000) == false &&
+                   BGPHub::reconnectDue(unreachable, startMs + 63'999) == false &&
+                   BGPHub::reconnectDue(unreachable, startMs + 64'000),
+               "bgp_reconnect_unreachable_peer_keeps_its_own_backoff");
+  // Its socket is still closing, or a connect is already in flight.
+  dropped.awaitingReconnect = false;
+  suite.expect(BGPHub::reconnectDue(dropped, startMs + 6000) == false,
+               "bgp_reconnect_waits_for_the_close_completion");
+}
+
 int main(void)
 {
   TestSuite suite = {};
@@ -522,6 +543,7 @@ int main(void)
   testBGPEndOfRibEncoding(suite);
   testBGPIPv6WithdrawalEncoding(suite);
   testBGPPeerReconnectBackoffIsBounded(suite);
+  testBGPPeersReconnectIndependently(suite);
   testPublicExportTracksSwitchboard(suite);
 
   prodigySetPrimaryNetworkDeviceOverride("lo");
@@ -685,6 +707,13 @@ int main(void)
                        true, vultrCloud,
                        NeuronBGPConfigurationRetry::none, 0) == false,
                "bgp_ipv6_readiness_retry_rejects_exhausted_unready_and_enabled_configs");
+  suite.expect(prodigyBGPProviderRefreshRetryEligible(false, 0) &&
+                   prodigyBGPProviderRefreshRetryEligible(
+                       false, prodigyBGPIPv6ReadinessRetryMaximumAttempts - 1) &&
+                   prodigyBGPProviderRefreshRetryEligible(
+                       false, prodigyBGPIPv6ReadinessRetryMaximumAttempts) == false &&
+                   prodigyBGPProviderRefreshRetryEligible(true, 0) == false,
+               "bgp_failed_provider_refresh_retries_on_the_same_finite_schedule");
 
   {
     FakeVultrBGPHttp http = {};

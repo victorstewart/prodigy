@@ -1950,15 +1950,106 @@ static void runIPv4SharedOwnerPublication(TestSuite& suite)
   conflicting.owner_generation = 77;
   (void)bpf_map_update_elem(routerEgress4MapFD, &key, &conflicting, BPF_ANY);
   SwitchboardRingTestAccess::forgetAdoptedState(board);
-  bool rejected = false, rejectedValue = true;
-  board.whenRingsReady(9803, [&](bool ready) { rejected = true; rejectedValue = ready; });
+  bool rejected = false, rejectedValue = true, unrelated = false, unrelatedValue = false;
+  board.whenRingsReady(second, [&](bool ready) { rejected = true; rejectedValue = ready; });
+  board.whenRingsReady(9803, [&](bool ready) { unrelated = true; unrelatedValue = ready; });
   SwitchboardRingTestAccess::syncPeerRuntime(board, router);
   SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
-  suite.expect(ring.runUntil([&] { return rejected; }, 1500) && !rejectedValue,
+  suite.expect(ring.runUntil([&] { return rejected && unrelated; }, 1500) && !rejectedValue &&
+                   fakeKernel.routingValueEquals(routerEgress4MapFD, key, conflicting) &&
+                   fakeKernel.routingValueEquals(ingressEgress4MapFD, key, cold),
                "switchboard_ipv4_shared_owner_conflicting_retained_maps_fail_closed");
+  suite.expect(unrelatedValue, "switchboard_ipv4_shared_owner_conflict_fails_only_its_own_portal");
   SwitchboardRingTestAccess::removeReplica(board, portal, second);
   suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
                "switchboard_ipv4_shared_owner_group_removal_quiesces");
+  SwitchboardRingTestAccess::useSecondEgressProgram(board, nullptr);
+  SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
+}
+
+// A successor that moves a listener to another external port shares the
+// predecessor's address, container port and transport, and so its one owner
+// row. Brain refuses that overlap; a router that meets it anyway keeps the
+// published owner, fails only the endpoint it cannot route, and hands the row
+// over once the predecessor is gone.
+static void runIPv4ExternalPortChange(TestSuite& suite)
+{
+  Wormhole live = {};
+  live.externalAddress = IPAddress("198.18.0.163", false);
+  live.externalPort = 443;
+  live.containerPort = 8443;
+  live.layer4 = IPPROTO_TCP;
+  const Vector<Wormhole> served = {live};
+  Wormhole moved = live;
+  suite.expect(wormholeExternalPortConflict(served, moved) == nullptr,
+               "wormhole_unchanged_external_port_has_no_conflict");
+  moved.externalPort = 8443;
+  suite.expect(wormholeExternalPortConflict(served, moved) == &served[0],
+               "wormhole_moved_ipv4_external_port_conflicts_with_live_version");
+  Wormhole separate = moved;
+  separate.containerPort = 9443;
+  Wormhole otherTransport = moved;
+  otherTransport.layer4 = IPPROTO_UDP;
+  Wormhole otherAddress = moved;
+  otherAddress.externalAddress = IPAddress("198.18.0.164", false);
+  suite.expect(wormholeExternalPortConflict(served, separate) == nullptr &&
+                   wormholeExternalPortConflict(served, otherTransport) == nullptr &&
+                   wormholeExternalPortConflict(served, otherAddress) == nullptr,
+               "wormhole_moved_external_port_with_its_own_endpoint_has_no_conflict");
+  Wormhole live6 = live, moved6 = moved;
+  live6.externalAddress = moved6.externalAddress = IPAddress("2001:db8::163", true);
+  const Vector<Wormhole> served6 = {live6};
+  suite.expect(wormholeExternalPortConflict(served6, moved6) == nullptr,
+               "wormhole_moved_ipv6_external_port_has_no_conflict");
+
+  TestRing ring = {};
+  BPFProgram router = {}, ingress = {};
+  EthDevice eth = {};
+  Switchboard board(eth);
+  SwitchboardRingTestAccess::installPrograms(board, router, ingress);
+  fakeKernel.reset();
+  SwitchboardRingTestAccess::useSecondEgressProgram(board, &router);
+  constexpr uint32_t predecessor = 0x030000a3u, successor = 0x040000a3u, unrelated = 9821;
+  const uint16_t port = uint16_t(8000 + (predecessor & 0xff));
+  std::map<uint32_t, bool> receipts = {};
+  auto settle = [&](const std::vector<uint32_t>& owners) {
+    receipts.clear();
+    for (uint32_t owner : owners)
+      board.whenRingsReady(owner, [&receipts, owner](bool ready) { receipts.insert_or_assign(owner, ready); });
+    SwitchboardRingTestAccess::syncPeerRuntime(board, router);
+    SwitchboardRingTestAccess::syncPeerRuntime(board, ingress);
+    return ring.runUntil([&] { return receipts.size() == owners.size(); }, 1500);
+  };
+  auto publishedOwner = [&](const switchboard_wormhole_egress4_key& key,
+                            const switchboard_wormhole_egress_binding& binding) {
+    return fakeKernel.routingValueEquals(routerEgress4MapFD, key, binding) &&
+           fakeKernel.routingValueEquals(ingressEgress4MapFD, key, binding);
+  };
+  const IPAddress address("198.18.0.163", false);
+  auto *oldPortal = SwitchboardRingTestAccess::addPortal(board, predecessor, 443);
+  SwitchboardRingTestAccess::setPortalAddress(board, oldPortal, address);
+  switchboard_wormhole_egress4_key key = {};
+  switchboard_wormhole_egress_binding oldOwner = {}, newOwner = {};
+  suite.expect(SwitchboardRingTestAccess::egress4Key(board, address, port, IPPROTO_TCP, key) &&
+                   switchboardBuildWormholeEgressBinding(address, 443, IPPROTO_TCP, 1, oldOwner) &&
+                   switchboardBuildWormholeEgressBinding(address, 8443, IPPROTO_TCP, 1, newOwner) &&
+                   SwitchboardRingTestAccess::generate(board, oldPortal) && settle({predecessor}) &&
+                   receipts[predecessor] && publishedOwner(key, oldOwner),
+               "switchboard_ipv4_port_change_publishes_predecessor");
+  auto *newPortal = SwitchboardRingTestAccess::addPortal(board, successor, 8443);
+  newPortal->slot = 10;
+  SwitchboardRingTestAccess::setPortalAddress(board, newPortal, address);
+  suite.expect(SwitchboardRingTestAccess::generate(board, newPortal) &&
+                   settle({predecessor, successor, unrelated}) && receipts[predecessor] && receipts[unrelated],
+               "switchboard_ipv4_port_change_leaves_other_routing_ready");
+  suite.expect(receipts[successor] == false && publishedOwner(key, oldOwner),
+               "switchboard_ipv4_port_change_fails_only_the_successor");
+  SwitchboardRingTestAccess::removeReplica(board, oldPortal, predecessor);
+  suite.expect(settle({successor, unrelated}) && receipts[successor] && receipts[unrelated] &&
+                   publishedOwner(key, newOwner),
+               "switchboard_ipv4_port_change_hands_the_row_over_after_the_predecessor");
+  suite.expect(ring.runUntil([&] { return board.quiesceRingPreparationForExec(); }),
+               "switchboard_ipv4_port_change_drains_before_teardown");
   SwitchboardRingTestAccess::useSecondEgressProgram(board, nullptr);
   SwitchboardRingTestAccess::detachFakePrograms(board, router, ingress);
 }
@@ -3225,6 +3316,7 @@ int main()
   runOwnerFailuresRetry(suite, PublicationFailure::Metadata);
   runNonQuicBalancerOptionalEgressMaps(suite);
   runIPv4SharedOwnerPublication(suite);
+  runIPv4ExternalPortChange(suite);
   runUDPRetirementPublication(suite);
   runIPv6EgressBindingPublication(suite);
   runLocalIngressAdmissionFollowsNeuronVerdict(suite);

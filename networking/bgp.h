@@ -825,6 +825,8 @@ public:
   // The hub's close completion has run (or no socket could be connected) and
   // the bounded reconnect owner will retry; no socket operation is in flight.
   bool awaitingReconnect = false;
+  // When that retry is due, on sessionClockMs().
+  int64_t reconnectDueMs = 0;
 
   bool socketReadyToConnect(void) const
   {
@@ -1157,18 +1159,11 @@ private:
 
   bytell_hash_set<BGPPeer *> peers;
   bool shuttingDown = false;
-  TimeoutPacket reconnectTimer = {};
-  bool reconnectTimerQueued = false;
-  bool reconnectTimerCancellationQueued = false;
-  // One periodic tick drives every peer's RFC 4271 hold and keepalive timers.
+  // One periodic tick drives every peer's RFC 4271 hold and keepalive timers
+  // and its reconnects. It runs for as long as any peer is registered.
   TimeoutPacket sessionTimer = {};
   bool sessionTimerQueued = false;
   bool sessionTimerCancellationQueued = false;
-
-  bool timersQueued(void) const
-  {
-    return reconnectTimerQueued || sessionTimerQueued;
-  }
 
   void armSessionTimer(void)
   {
@@ -1193,18 +1188,14 @@ private:
         ::close(peer->fd);
         peer->fd = -1;
       }
-      peer->state = BGPState::failed;
-      peer->awaitingReconnect = true;
-      scheduleReconnect(peer);
+      scheduleReconnect(*peer, BGPPeer::sessionClockMs());
       return;
     }
     peer->awaitingReconnect = false;
     Ring::installFDIntoFixedFileSlot(peer);
     if (!Ring::queueConnect(peer))
     {
-      peer->state = BGPState::failed;
-      peer->awaitingReconnect = true;
-      scheduleReconnect(peer);
+      scheduleReconnect(*peer, BGPPeer::sessionClockMs());
     }
   }
 
@@ -1216,27 +1207,21 @@ private:
     connectOrRetry(peer);
   }
 
-  void scheduleReconnect(BGPPeer *peer)
+  void reconnectDuePeers(int64_t nowMs)
   {
-    if (shuttingDown || reconnectTimerQueued)
+    for (BGPPeer *peer : peers)
     {
-      return;
+      if (reconnectDue(*peer, nowMs) == false) continue;
+      basics_log("BGP peer reconnect attempt failures=%u\n", unsigned(peer->reconnectFailures));
+      // The closed TCP session may have left a partial frame or unsent data.
+      peer->clearSessionBuffers();
+      peer->recreateSocket();
+      // Socket recreation can fail, and so can re-applying the MD5 key to
+      // the new socket. No close CQE exists in either case, so schedule
+      // another bounded retry instead of submitting fd=-1 or connecting
+      // without authentication.
+      connectOrRetry(peer);
     }
-
-    if (peer->reconnectFailures < 7)
-    {
-      peer->reconnectFailures += 1;
-    }
-    reconnectTimer.clear();
-    reconnectTimer.originator = this;
-    reconnectTimer.setTimeoutMs(reconnectDelayMs(peer->reconnectFailures));
-    reconnectTimerQueued = true;
-    reconnectTimerCancellationQueued = false;
-    RingDispatcher::installMultiplexee(this, this);
-    basics_log("BGP peer reconnect scheduled failures=%u delayMs=%u\n",
-               unsigned(peer->reconnectFailures),
-               unsigned(reconnectDelayMs(peer->reconnectFailures)));
-    Ring::queueTimeout(&reconnectTimer);
   }
 
 public:
@@ -1282,6 +1267,29 @@ public:
     constexpr uint32_t maximumExponent = 6;
     const uint32_t exponent = failures > 0 ? std::min(failures - 1, maximumExponent) : 0;
     return initialDelayMs << exponent;
+  }
+
+  // Each peer backs off on its own: a peer that stays unreachable never
+  // delays the retry of another one whose session just dropped.
+  static void scheduleReconnect(BGPPeer& peer, int64_t nowMs)
+  {
+    peer.state = BGPState::failed;
+    peer.awaitingReconnect = true;
+    if (peer.reconnectFailures < 7)
+    {
+      peer.reconnectFailures += 1;
+    }
+    const uint32_t delayMs = reconnectDelayMs(peer.reconnectFailures);
+    peer.reconnectDueMs = nowMs + delayMs;
+    basics_log("BGP peer reconnect scheduled failures=%u delayMs=%u\n",
+               unsigned(peer.reconnectFailures), unsigned(delayMs));
+  }
+
+  // A failed peer whose close is still in flight is reconnected after its
+  // close completion schedules the retry; its socket is not ours yet.
+  static bool reconnectDue(const BGPPeer& peer, int64_t nowMs)
+  {
+    return peer.state == BGPState::failed && peer.awaitingReconnect && nowMs >= peer.reconnectDueMs;
   }
 
   void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& srcAddress)
@@ -1557,7 +1565,7 @@ public:
         peers.erase(peer);
         RingDispatcher::eraseMultiplexee(peer);
         delete peer;
-        if (peers.empty() && !timersQueued())
+        if (peers.empty() && !sessionTimerQueued)
         {
           hasShutdownBGP();
         }
@@ -1565,9 +1573,7 @@ public:
       else
       {
         peer->stopSessionTimers();
-        peer->state = BGPState::failed;
-        peer->awaitingReconnect = true;
-        scheduleReconnect(peer);
+        scheduleReconnect(*peer, BGPPeer::sessionClockMs());
       }
     }
     else
@@ -1579,64 +1585,29 @@ public:
 
   void timeoutHandler(TimeoutPacket *packet, int result) override
   {
-    if (packet == &sessionTimer)
-    {
-      sessionTimerQueued = false;
-      sessionTimerCancellationQueued = false;
-      if (!timersQueued()) RingDispatcher::eraseMultiplexee(this);
-      if (result == -ECANCELED || shuttingDown)
-      {
-        if (shuttingDown && peers.empty() && !timersQueued()) hasShutdownBGP();
-        return;
-      }
-      (void)serviceSessionTimers(BGPPeer::sessionClockMs());
-      armSessionTimer();
-      return;
-    }
-
-    if (packet != &reconnectTimer)
+    if (packet != &sessionTimer)
     {
       return;
     }
 
-    reconnectTimerQueued = false;
-    reconnectTimerCancellationQueued = false;
-    if (!timersQueued()) RingDispatcher::eraseMultiplexee(this);
+    sessionTimerQueued = false;
+    sessionTimerCancellationQueued = false;
+    RingDispatcher::eraseMultiplexee(this);
     if (result == -ECANCELED || shuttingDown)
     {
-      if (shuttingDown && peers.empty() && !timersQueued()) hasShutdownBGP();
+      if (shuttingDown && peers.empty()) hasShutdownBGP();
       return;
     }
 
-    for (BGPPeer *peer : peers)
-    {
-      // A failed peer whose close is still in flight is reconnected after its
-      // close completion schedules the retry; its socket is not ours yet.
-      if (peer->state == BGPState::failed && peer->awaitingReconnect)
-      {
-        basics_log("BGP peer reconnect attempt failures=%u\n", unsigned(peer->reconnectFailures));
-        // The closed TCP session may have left a partial frame or unsent data.
-        peer->clearSessionBuffers();
-        peer->recreateSocket();
-        // Socket recreation can fail, and so can re-applying the MD5 key to
-        // the new socket. No close CQE exists in either case, so re-arm the
-        // existing bounded reconnect owner instead of submitting fd=-1 or
-        // connecting without authentication.
-        connectOrRetry(peer);
-      }
-    }
+    const int64_t nowMs = BGPPeer::sessionClockMs();
+    (void)serviceSessionTimers(nowMs);
+    reconnectDuePeers(nowMs);
     armSessionTimer();
   }
 
   void shutdown(void)
   {
     shuttingDown = true;
-
-    if (reconnectTimerQueued && !reconnectTimerCancellationQueued)
-    {
-      reconnectTimerCancellationQueued = true;
-      Ring::queueCancelTimeout(&reconnectTimer);
-    }
 
     if (sessionTimerQueued && !sessionTimerCancellationQueued)
     {
