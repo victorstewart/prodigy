@@ -17381,6 +17381,44 @@ static void testAbandonedCompactionReleasesItsOrchestrator(TestSuite& suite)
                "abandoned_compaction_wait_leaves_its_ticket_to_the_donor");
   donor.cancelDeploymentWork(move);
   suite.expect(donor.toSchedule.empty(), "abandoned_compaction_donor_finishes_after_the_wait");
+
+  // Either side is retired while a donor container is still stopping.
+  for (const bool retireDonor : {true, false})
+  {
+    ApplicationDeployment *sides[2] = {new ApplicationDeployment(), new ApplicationDeployment()};
+    for (ApplicationDeployment *deployment : sides)
+    {
+      seedCommonPlan(*deployment, false);
+      deployment->plan.config.applicationID = applicationID++;
+      deployment->plan.config.versionID = 1;
+      deployment->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+      deployment->plan.config.nLogicalCores = 1;
+      deployment->state = DeploymentState::deploying;
+      brain.deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment);
+    }
+    auto& [waiter, stopper] = sides;
+    ContainerView stopping = {};
+    ticket = new CompactionTicket();
+    ticket->orchestrator = waiter;
+    ticket->pendingCompactions[stopper] = 1;
+    stopper->compactionStops.insert_or_assign(&stopping, ticket);
+    waiter->scheduleCompactionWait(ticket);
+    waiter->schedule(nullptr);
+    if (retireDonor)
+    {
+      delete std::exchange(stopper, nullptr);
+      RingRunUntil released([&] { return waiter->toSchedule.empty(); }, 5'000);
+      Ring::exit = false;
+      Ring::start();
+      suite.expect(waiter->toSchedule.empty() && !waiter->waitingOnCompactions, "retired_compaction_donor_releases_its_orchestrator");
+    }
+    else
+    {
+      delete std::exchange(waiter, nullptr);
+      suite.expect(ticket->orchestrator == nullptr, "retired_compaction_orchestrator_leaves_its_ticket_to_the_donor");
+      delete std::exchange(stopper, nullptr); // finishes the ticket without the orchestrator
+    }
+  }
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -27221,6 +27259,15 @@ int main(void)
         }
       }
 
+      // The donor holds its cores until its process has exited.
+      suite.expect(donorOriginal->state == ContainerState::destroying && deployment.waitingOnCompactions &&
+                       (pinnedContainer == nullptr || pinnedContainer->state == ContainerState::planned),
+                   "deploy_single_machine_prefix_compaction_waits_for_the_donor_to_stop");
+      donor.containerDestroyed(donorOriginal);
+      donorOriginal = nullptr;
+      suite.expect(deployment.compactionsReleasedTimerArmed, "deploy_single_machine_prefix_compaction_resumes_when_the_donor_is_gone");
+      deployment.dispatchTimeout(&deployment.compactionsReleasedTimer);
+
       suite.expect(deployment.waitingOnCompactions == false, "deploy_single_machine_prefix_compaction_ticket_releases_orchestrator");
       suite.expect(pinnedContainer != nullptr, "deploy_single_machine_prefix_compaction_creates_pinned_container");
       suite.expect(pinnedContainer == nullptr || pinnedContainer->state == ContainerState::scheduled, "deploy_single_machine_prefix_compaction_dispatches_pinned_container");
@@ -27231,12 +27278,6 @@ int main(void)
         deployment.containerIsHealthy(pinnedContainer);
         deployment.destructContainer(pinnedContainer);
         deployment.containerDestroyed(pinnedContainer);
-      }
-
-      if (donorOriginal != nullptr && donorOriginal->state == ContainerState::destroying)
-      {
-        donor.containerDestroyed(donorOriginal);
-        donorOriginal = nullptr;
       }
 
       if (donorReplacement != nullptr && donor.containers.contains(donorReplacement))

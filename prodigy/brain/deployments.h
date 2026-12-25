@@ -4738,6 +4738,19 @@ private:
     completeCompactionTicketWork(ticket, true);
   }
 
+  // A donor's stop is complete once its container is gone: until then the
+  // machine still runs it on the cores the orchestrator's launch needs. The
+  // caller may be walking the machine's containers, so the orchestrator
+  // resumes from the ring.
+  void completeCompactionStop(ContainerView *container)
+  {
+    auto stop = compactionStops.find(container);
+    if (stop == compactionStops.end()) return;
+    CompactionTicket *ticket = stop->second;
+    compactionStops.erase(stop);
+    completeCompactionTicketWork(ticket, true);
+  }
+
   void resumeAfterCompactions(void)
   {
     if (schedulingStack.execution)
@@ -4750,7 +4763,7 @@ private:
     }
   }
 
-  void completeCompactionTicketWork(CompactionTicket *ticket, bool abandoned = false)
+  void completeCompactionTicketWork(CompactionTicket *ticket, bool resumeFromRing = false)
   {
     if (ticket == nullptr)
     {
@@ -4781,7 +4794,7 @@ private:
       return;
     }
 
-    if (abandoned == false)
+    if (resumeFromRing == false)
     {
       orchestrator->resumeAfterCompactions();
     }
@@ -10544,6 +10557,10 @@ public:
       return;
     }
 
+    // Neither side of a compaction may outlive the other in its ticket.
+    for (DeploymentWork *work : toSchedule) releaseCompactionTicket(work);
+    while (compactionStops.empty() == false) completeCompactionStop(compactionStops.begin()->first);
+
     // A failed version a corrected successor is still taking over can be
     // retired early (retention, once it holds no member): the successor stops
     // counting its slots.
@@ -13280,6 +13297,7 @@ public:
   bool waitingOnCompactions = false; // if true, can't use this deployment in further compactions because it's blocked and won't be making progress on any work
 
   bytell_hash_map<ContainerView *, ContainerState> waitingOnContainers; // when creating or destroying, before we can make scheduling progress
+  bytell_hash_map<ContainerView *, CompactionTicket *> compactionStops; // our containers stopping to make room for the ticket's orchestrator
 
   // Who may touch a queued work item. schedule() executes the front of
   // toSchedule. While it runs without suspending, that item is
@@ -15111,6 +15129,7 @@ public:
   {
     // Prevent double-destroy; out-of-band confirmations after a forced local destroy should not re-enter.
     assert(container->state != ContainerState::destroyed && "containerDestroyed called on an already-destroyed container");
+    completeCompactionStop(container);
     FailedMemberChangeResume resume{this};
     retainedStatefulWhiteholeTransfers.erase(container);
     rejectedStatefulWhiteholeTransfers.erase(container);
@@ -15242,6 +15261,7 @@ public:
     const ApplicationConfig reserved = reservedConfigForContainer(container);
 
     waitingOnContainers.erase(container);
+    completeCompactionStop(container);
     for (auto transfer = pendingStatefulWhiteholeTransfers.begin();
          transfer != pendingStatefulWhiteholeTransfers.end();)
     {
@@ -16400,7 +16420,9 @@ public:
       {
         if (work.ticket)
         {
-          completeCompactionTicketWork(std::exchange(work.ticket, nullptr));
+          CompactionTicket *ticket = std::exchange(work.ticket, nullptr);
+          if (work.lifecycle == LifecycleOp::destruct) compactionStops.insert_or_assign(work.oldContainer, ticket);
+          else completeCompactionTicketWork(ticket);
         }
       }
     };
