@@ -27,6 +27,8 @@ discombobulator build \
   --kind app
 ```
 
+In a build description, `COPY {app} . /dir/` puts the contents of the context in `/dir/`. The name of the context directory on your machine does not matter. A named directory keeps its name: `COPY {app} ./assets /dir/` creates `/dir/assets`.
+
 `--file` and `--context` must point to a real Discombobulator build description and build context. This page deliberately does not invent one: use a checked-in workload example or your project's build description. The resulting blob is the input to `mothership deploy` together with a deployment plan. The artifact contract fails closed when its header, digest, or size is unsupported or mismatched.
 
 ## Deployment handoff

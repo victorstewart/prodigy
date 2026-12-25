@@ -1291,14 +1291,7 @@ fn compute_step_cache_key(
                 resolve_context_matches_for_copy(contexts, copy_match_cache, copy)?;
             hasher.update(b"\nstep\nCOPY\n");
             hasher.update(serde_json::to_vec(copy)?);
-            let into_directory = copies_into_directory(&matches, &copy.destination);
             for source in matches {
-                if into_directory {
-                    // For a context root this is the context directory's own
-                    // name, which the hashed relative path does not contain.
-                    hasher.update(b"\ntarget\n");
-                    hasher.update(copy_target_name(&source).as_bytes());
-                }
                 hash_copy_source(&mut hasher, &context_root, &source)?;
             }
         }
@@ -3174,6 +3167,21 @@ fn copy_context_matches(
     }
 
     for source in matches {
+        // The context root has no name of its own: only its contents go into
+        // the directory, whatever the host calls it.
+        if destination_is_directory && is_context_root(context_root, source) {
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                copy_context_entry(
+                    context_root,
+                    &entry.path(),
+                    workspace_root,
+                    &destination.join(entry.file_name()),
+                )?;
+            }
+            continue;
+        }
+
         let metadata = fs::symlink_metadata(&source)?;
         if metadata.file_type().is_socket() {
             bail!("COPY rejects sockets: {}", source.display());
@@ -3199,6 +3207,12 @@ fn copy_context_matches(
 
 fn copies_into_directory(matches: &[PathBuf], destination: &str) -> bool {
     matches.len() > 1 || destination.ends_with('/')
+}
+
+fn is_context_root(context_root: &Path, source: &Path) -> bool {
+    source
+        .strip_prefix(context_root)
+        .is_ok_and(|relative| relative.components().all(|part| part == Component::CurDir))
 }
 
 fn copy_target_name(source: &Path) -> &OsStr {
@@ -5042,14 +5056,46 @@ mod workspace_confinement_tests {
         assert_eq!(fs::read(bin.join("busybox")).unwrap(), b"busybox");
     }
 
-    // `COPY {src} . /app/` lands under the context directory's own name, so
-    // two contexts that differ only in that name must not share a cached step.
+    // `COPY {src} . /app/` puts the context's contents in `/app`, so what the
+    // host calls the context directory reaches neither the image nor the key.
     #[test]
-    fn context_root_name_is_part_of_the_copy_step_key() {
+    fn context_root_copy_ignores_the_host_directory_name() {
         let fixture = fixture();
+        fs::create_dir(fixture.context.join("sub")).unwrap();
+        fs::write(fixture.context.join("sub/.hidden"), b"hidden").unwrap();
+        fs::set_permissions(&fixture.context, fs::Permissions::from_mode(0o700)).unwrap();
+        for (source, destination) in [(".", "/app/"), ("./", "/")] {
+            let destination_root = fixture.workspace.join(&destination[1..]);
+            fs::create_dir_all(&destination_root).unwrap();
+            fs::set_permissions(&destination_root, fs::Permissions::from_mode(0o755)).unwrap();
+            copy_context_matches(
+                &fixture.workspace,
+                &fixture.context,
+                &resolve_context_matches(&fixture.context, source).unwrap(),
+                destination,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(destination_root.join("payload.txt")).unwrap(),
+                b"payload"
+            );
+            assert_eq!(
+                fs::read(destination_root.join("sub/.hidden")).unwrap(),
+                b"hidden"
+            );
+            assert!(!destination_root.join("context").exists());
+            let mode = fs::metadata(&destination_root)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+
         let renamed = fixture.context.with_file_name("renamed");
-        fs::create_dir(&renamed).unwrap();
+        fs::create_dir_all(renamed.join("sub")).unwrap();
         fs::write(renamed.join("payload.txt"), b"payload").unwrap();
+        fs::write(renamed.join("sub/.hidden"), b"hidden").unwrap();
+        fs::set_permissions(&renamed, fs::Permissions::from_mode(0o700)).unwrap();
         let key = |context: &Path, source: &str| {
             let step = ResolvedBuildStep::Copy(crate::plan::ResolvedCopy {
                 context: "src".to_string(),
@@ -5059,7 +5105,7 @@ mod workspace_confinement_tests {
             let contexts = BTreeMap::from([("src".to_string(), context.to_path_buf())]);
             compute_step_cache_key("parent", Architecture::X86_64, &step, &contexts, None).unwrap()
         };
-        assert_ne!(key(&fixture.context, "."), key(&renamed, "."));
+        assert_eq!(key(&fixture.context, "."), key(&renamed, "."));
         assert_eq!(
             key(&fixture.context, "payload.txt"),
             key(&renamed, "payload.txt")
