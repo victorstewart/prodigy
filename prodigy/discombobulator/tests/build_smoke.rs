@@ -113,7 +113,7 @@ fn scratch_build_emits_btrfs_blob_with_private_launch_metadata() {
         &discombobulator_file,
         recipe_with_runtime_closure(
             r#"
-      FROM scratch for x86_64
+      FROM scratch for HOST_ARCH
       COPY {src} ./hello /app/hello
       SURVIVE /app/hello
       EXECUTE ["/app/hello"]
@@ -257,7 +257,7 @@ fn app_artifact_envelope_is_traversable_under_a_restrictive_builder_umask() {
         &recipe,
         recipe_with_runtime_closure(
             r#"
-      FROM scratch for x86_64
+      FROM scratch for HOST_ARCH
       COPY {src} ./true /app/true
       SURVIVE /app/true
       EXECUTE ["/app/true"]
@@ -373,7 +373,7 @@ fn app_survive_projection_excludes_undeclared_files_and_keeps_private_metadata_o
         &discombobulator_file,
         recipe_with_runtime_closure(
             r#"
-      FROM scratch for x86_64
+      FROM scratch for HOST_ARCH
       COPY {src} ./hello /app/hello
       COPY {src} ./config.json /app/config.json
       COPY {src} ./.secret-env /app/.secret-env
@@ -419,7 +419,10 @@ fn app_survive_projection_excludes_undeclared_files_and_keeps_private_metadata_o
     assert!(metadata.contains("\"--config\""));
     assert!(metadata.contains("\"/app/config.json\""));
     assert!(metadata.contains("\"execute_cwd\": \"/app\""));
-    assert!(metadata.contains("\"execute_arch\": \"x86_64\""));
+    assert!(metadata.contains(&format!(
+        "\"execute_arch\": \"{}\"",
+        current_build_architecture()
+    )));
     assert!(metadata.contains("\"MODE=prod\""));
 }
 
@@ -674,7 +677,7 @@ fn survive_wildcards_skip_hidden_entries_and_expand_deterministically() {
         &discombobulator_file,
         recipe_with_runtime_closure(
             r#"
-      FROM scratch for x86_64
+      FROM scratch for HOST_ARCH
       COPY {src} ./hello /app/hello
       COPY {src} ./assets /app/assets
       SURVIVE /app/hello
@@ -760,7 +763,7 @@ fn published_local_base_can_seed_a_follow_on_build() {
         &base_file,
         recipe_with_runtime_closure(
             r#"
-      FROM scratch for x86_64
+      FROM scratch for HOST_ARCH
       COPY {src} ./hello /app/hello
       "#,
             &runtime,
@@ -797,10 +800,11 @@ fn published_local_base_can_seed_a_follow_on_build() {
     fs::write(
         &app_file,
         r#"
-      FROM hello-base:latest for x86_64
+      FROM hello-base:latest for HOST_ARCH
       SURVIVE /app/hello
       EXECUTE ["/app/hello"]
-      "#,
+      "#
+        .replace("HOST_ARCH", current_build_architecture()),
     )
     .unwrap();
 
@@ -826,14 +830,24 @@ fn published_local_base_can_seed_a_follow_on_build() {
     assert!(app_blob.exists());
 
     let connection = open_registry(project);
-    let base_row = query_named_artifact(&connection, "base", "hello-base", "latest", "x86_64");
+    let base_row = query_named_artifact(
+        &connection,
+        "base",
+        "hello-base",
+        "latest",
+        current_build_architecture(),
+    );
     assert_eq!(base_row.kind, "base");
-    assert_eq!(base_row.arch, "x86_64");
+    assert_eq!(base_row.arch, current_build_architecture());
     assert_eq!(base_row.name.as_deref(), Some("hello-base"));
     assert_eq!(base_row.tag.as_deref(), Some("latest"));
     let base_cached_path = PathBuf::from(&base_row.path);
     assert!(base_cached_path.exists());
-    assert!(base_cached_path.starts_with(project.join(".discombobulator/artifacts/bases/x86_64")));
+    assert!(base_cached_path.starts_with(
+        project
+            .join(".discombobulator/artifacts/bases")
+            .join(current_build_architecture())
+    ));
     assert_eq!(
         base_row.size_bytes,
         fs::metadata(&base_cached_path).unwrap().len() as i64
@@ -850,12 +864,16 @@ fn published_local_base_can_seed_a_follow_on_build() {
     assert_eq!(app_rows.len(), 1);
     let app_row = &app_rows[0];
     assert_eq!(app_row.kind, "app");
-    assert_eq!(app_row.arch, "x86_64");
+    assert_eq!(app_row.arch, current_build_architecture());
     assert!(app_row.name.is_none());
     assert!(app_row.tag.is_none());
     let app_cached_path = PathBuf::from(&app_row.path);
     assert!(app_cached_path.exists());
-    assert!(app_cached_path.starts_with(project.join(".discombobulator/artifacts/apps/x86_64")));
+    assert!(app_cached_path.starts_with(
+        project
+            .join(".discombobulator/artifacts/apps")
+            .join(current_build_architecture())
+    ));
     assert_eq!(
         app_row.size_bytes,
         fs::metadata(&app_cached_path).unwrap().len() as i64
@@ -911,7 +929,7 @@ fn repeated_identical_app_build_reuses_cached_local_artifact_blob() {
         &discombobulator_file,
         recipe_with_runtime_closure(
             r#"
-      FROM scratch for x86_64
+      FROM scratch for HOST_ARCH
       COPY {src} ./hello /app/hello
       SURVIVE /app/hello
       EXECUTE ["/app/hello"]
@@ -935,13 +953,17 @@ fn repeated_identical_app_build_reuses_cached_local_artifact_blob() {
     assert_eq!(first_rows.len(), 1);
     let first_cached_path = PathBuf::from(&first_rows[0].path);
     assert!(first_cached_path.exists());
-    assert!(first_cached_path.starts_with(project.join(".discombobulator/artifacts/apps/x86_64")));
+    assert!(first_cached_path.starts_with(
+        project
+            .join(".discombobulator/artifacts/apps")
+            .join(current_build_architecture())
+    ));
     let first_modified = fs::metadata(&first_cached_path)
         .unwrap()
         .modified()
         .unwrap();
     assert_eq!(
-        count_cached_artifacts(project, "app", "x86_64"),
+        count_cached_artifacts(project, "app", current_build_architecture()),
         1,
         "expected one cached app artifact after first build"
     );
@@ -972,7 +994,7 @@ fn repeated_identical_app_build_reuses_cached_local_artifact_blob() {
         .unwrap();
     assert_eq!(second_modified, first_modified);
     assert_eq!(
-        count_cached_artifacts(project, "app", "x86_64"),
+        count_cached_artifacts(project, "app", current_build_architecture()),
         1,
         "expected repeated build to reuse cached app artifact"
     );
@@ -5093,7 +5115,9 @@ fn stage_host_runtime_closure_for_scratch(
     lines
 }
 
+// The staged runtime is this host's, so such a recipe builds for HOST_ARCH.
 fn recipe_with_runtime_closure(recipe: &str, runtime: &str) -> String {
+    let recipe = recipe.replace("HOST_ARCH", current_build_architecture());
     let mut out = String::new();
     let mut inserted = false;
     for line in recipe.split_inclusive('\n') {
@@ -6930,7 +6954,7 @@ fn app_closure_finds_the_loader_under_a_translated_builder_locale() {
     fs::write(
         &file,
         recipe_with_runtime_closure(
-            "FROM scratch for x86_64\nCOPY {src} ./loader /opt/loader\nCOPY {src} ./hello /app/hello\nSURVIVE /app/hello\nEXECUTE [\"/app/hello\"]\n",
+            "FROM scratch for HOST_ARCH\nCOPY {src} ./loader /opt/loader\nCOPY {src} ./hello /app/hello\nSURVIVE /app/hello\nEXECUTE [\"/app/hello\"]\n",
             &runtime,
         ),
     )
