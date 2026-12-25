@@ -82,6 +82,16 @@ int main(void)
   expect(has(ask(session, "raise", "large", 1, operation), "\"budget\":7"), "budget_is_raised");
   expect(has(ask(session, "raise", "large", 1, operation), "\"budget\":7"), "a_retry_raises_it_once");
   expect(has(ask(session, "raise", "large", 1, "no"), "\"ok\":false"), "a_raise_needs_an_operation");
+  // The change commits but the Brain cannot say so: the app must repeat this
+  // operation, as after a lost connection, and not start another.
+  operation = "11111111-2222-4333-8444-666666666666";
+  cluster.unsureRaises = 1;
+  expect(has(ask(session, "raise", "large", 1, operation), "\"lost\":true"), "an_unknown_raise_is_not_a_refusal");
+  prodigy_operator_close(session);
+  session = connect(admin);
+  if (!session) return 1;
+  expect(has(ask(session, "raise", "large", 1, operation), "\"budget\":8"), "repeating_an_unknown_raise_raises_it_once");
+  expect(has(ask(session, "raise", "small", 1, operation), "\"lost\":false"), "a_refused_raise_is_final");
 
   // A second device waits for this administrator.
   cluster.approveAfterMs = -1;

@@ -488,7 +488,13 @@ static std::string ask(ProdigyOperatorSession& session, std::string_view questio
     if (number == 0 || exchange.schema.empty() || !prodigyCanonicalOperationUUID(exchange.operationID)) return failed("Invalid request", false);
     const String asked = exchange.operationID;
     if (!session.roundTrip(MothershipTopic::deltaMachineBudget, exchange) || !exchange.operationID.equals(asked)) return failed(lostText, true);
-    if (!exchange.success) return failed(exchange.failure);
+    if (!exchange.success)
+    {
+      // The Brain says this when the change may already be in force. It is no
+      // refusal: a new operation could raise the budget a second time.
+      const std::string_view why = {reinterpret_cast<const char *>(exchange.failure.data()), size_t(exchange.failure.size())};
+      return failed(why.empty() ? "The cluster refused" : why, why.find("Retry with the same") != why.npos);
+    }
     json.field("schema", exchange.schema).field("budget", exchange.budget);
   }
   else

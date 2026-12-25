@@ -23,6 +23,8 @@ public:
   uint128_t clusterUUID = 0;
   // Claims are approved by themselves after this long; negative never does.
   int64_t approveAfterMs = -1;
+  // How many raises commit and then answer that their outcome is unknown.
+  int unsureRaises = 0;
   // The first application's panel comes from a web server on this port of
   // 127.0.0.1; 0 for none.
   uint16_t panelPort = 0;
@@ -361,6 +363,12 @@ private:
         raises.emplace(operation, budget);
         if (budget > 6 && raisedAtMs == 0) raisedAtMs = prodigyManagementSteadyMs();
         change.budget = budget;
+        if (unsureRaises > 0)
+        {
+          --unsureRaises;
+          change.success = false;
+          change.failure.assign("machine budget outcome is indeterminate. Retry with the same machine budget operation ID"_ctv);
+        }
       }
       return send(topic, change, reply);
     }
