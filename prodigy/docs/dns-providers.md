@@ -344,6 +344,10 @@ deployment can consume it without restating the IP:
 ```
 
 Inline `dns` records are deployment-owned and removed with the deployment.
+A new version may keep the name and change the address. The record stays on the
+old address until the new version is healthy and the old one has stopped, then
+Prodigy replaces it. Clients that cached the old address fail until `ttl` runs
+out, so lower `ttl` in an earlier version first, or keep the address.
 `dns.bindingName` consumes an operator-owned binding until `deleteDNSBinding`
 removes it. Use cluster DNS for public API names, customer-facing wormholes, or
 any route Prodigy should own. Skip it for internal-only tests, raw-IP testing,

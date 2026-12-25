@@ -7802,6 +7802,72 @@ public:
     return true;
   }
 
+  // The record `lease` names, as `wormhole` of `target` declares it.
+  bool dnsRecordLeaseDeclaredBy(
+      const RoutableResourceLease& lease, const DeploymentPlan& target,
+      const Wormhole& wormhole, RoutableResourceLease& declared) const
+  {
+    String dnsType = {};
+    if (wormhole.hasDNSConfig == false || wormholeDNSRecordType(wormhole, dnsType) == false)
+    {
+      return false;
+    }
+
+    declared = lease;
+    declared.dnsProvider = wormhole.dns.provider;
+    declared.dnsCredentialName = wormhole.dns.credentialName;
+    declared.dnsZone = wormhole.dns.zone;
+    declared.dnsName = wormhole.dns.name;
+    declared.dnsType = dnsType;
+    declared.dnsTTL = wormhole.dns.ttl;
+    declared.owner = deploymentRoutableResourceLeaseOwner(target);
+    declared.owner.name = wormhole.name;
+    declared.registeredPrefixUUID = wormhole.routablePrefixUUID;
+    declared.address = wormhole.externalAddress;
+    return routableResourceDNSIdentityMatches(lease, declared);
+  }
+
+  // The version replacing `lease`'s owner may serve the same name at another
+  // address. It was admitted without a record of its own, because the name
+  // was still in use, so it takes one when the old record goes.
+  bool dnsRecordLeaseForMovedAddress(const RoutableResourceLease& lease, RoutableResourceLease& moved)
+  {
+    auto appIt = deploymentsByApp.find(lease.owner.applicationID);
+    if (appIt == deploymentsByApp.end())
+    {
+      return false;
+    }
+    // A newer version may already be queued behind the one now serving.
+    const ApplicationDeployment *successor = appIt->second;
+    for (const ApplicationDeployment *link = successor; link != nullptr && link->previous != nullptr; link = link->previous)
+    {
+      if (link->previous->plan.config.deploymentID() == lease.owner.deploymentID)
+      {
+        successor = link;
+        break;
+      }
+    }
+    if (successor == nullptr || successor->plan.config.deploymentID() == lease.owner.deploymentID ||
+        routableResourceLeaseOwnersCompatible(lease.owner, deploymentRoutableResourceLeaseOwner(successor->plan)) == false ||
+        std::any_of(routableResourceLeaseRuntimeState.begin(), routableResourceLeaseRuntimeState.end(), [&](const RoutableResourceLease& other) -> bool {
+          return other.kind == RoutableResourceLeaseKind::dnsRecord && other.dnsDeletePending == false &&
+                 other.owner.deploymentID != lease.owner.deploymentID && routableResourceDNSIdentityMatches(other, lease);
+        }))
+    {
+      return false;
+    }
+    for (const Wormhole& wormhole : successor->plan.wormholes)
+    {
+      if (dnsRecordLeaseDeclaredBy(lease, successor->plan, wormhole, moved))
+      {
+        moved.dnsDeletePending = false;
+        moved.dnsIntentRevision = mintDNSIntentRevision();
+        return true;
+      }
+    }
+    return false;
+  }
+
   bool routableResourceLeaseCanTransferToDeployment(
       const RoutableResourceLease& lease, const DeploymentPlan& target,
       RoutableResourceLease& transferred) const
@@ -7824,36 +7890,16 @@ public:
       {
         continue;
       }
-      transferred = lease;
       if (lease.kind == RoutableResourceLeaseKind::dnsRecord)
       {
-        String dnsType = {};
-        if (wormhole.hasDNSConfig == false || wormholeDNSRecordType(wormhole, dnsType) == false)
+        if (dnsRecordLeaseDeclaredBy(lease, target, wormhole, transferred) == false)
         {
           continue;
         }
-
-        RoutableResourceLease candidate = {};
-        candidate.kind = RoutableResourceLeaseKind::dnsRecord;
-        candidate.dnsProvider = wormhole.dns.provider;
-        candidate.dnsCredentialName = wormhole.dns.credentialName;
-        candidate.dnsZone = wormhole.dns.zone;
-        candidate.dnsName = wormhole.dns.name;
-        candidate.dnsType = dnsType;
-        candidate.dnsTTL = wormhole.dns.ttl;
-        if (routableResourceDNSIdentityMatches(lease, candidate) == false)
-        {
-          continue;
-        }
-
-        transferred.dnsProvider = candidate.dnsProvider;
-        transferred.dnsCredentialName = candidate.dnsCredentialName;
-        transferred.dnsZone = candidate.dnsZone;
-        transferred.dnsName = candidate.dnsName;
-        transferred.dnsType = candidate.dnsType;
-        transferred.dnsTTL = candidate.dnsTTL;
+        return true;
       }
 
+      transferred = lease;
       transferred.owner = owner;
       transferred.owner.name = wormhole.name;
       transferred.registeredPrefixUUID = wormhole.routablePrefixUUID;
@@ -8346,6 +8392,7 @@ public:
     uint32_t publicTlsChanged = releasePublicTlsCertificatesForDeployment(deploymentID);
     uint32_t changed = 0;
     bool dnsChanged = false;
+    Vector<RoutableResourceLease> moved = {};
     for (RoutableResourceLease& lease : routableResourceLeaseRuntimeState)
     {
       if (lease.owner.deploymentID == deploymentID && transferRoutableResourceLeaseToApplicationHead(lease))
@@ -8363,11 +8410,18 @@ public:
 
       if (lease.dnsDeletePending == false)
       {
+        if (RoutableResourceLease successor = {}; dnsRecordLeaseForMovedAddress(lease, successor))
+        {
+          moved.push_back(std::move(successor));
+        }
         lease.dnsDeletePending = true;
         lease.dnsIntentRevision = mintDNSIntentRevision();
         dnsChanged = true;
       }
     }
+    // DNS operations run in this order, and a provider refuses a second value
+    // for a name: the old record goes first.
+    routableResourceLeaseRuntimeState.insert(routableResourceLeaseRuntimeState.end(), moved.begin(), moved.end());
 
     for (auto it = routableResourceLeaseRuntimeState.begin(); it != routableResourceLeaseRuntimeState.end();)
     {

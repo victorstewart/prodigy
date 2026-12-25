@@ -15063,6 +15063,47 @@ static void testWormholeDNSLeasesAndCredentialValidation(TestSuite& suite)
     suite.expect(lease.owner.deploymentID == current.config.deploymentID(), "wormhole_dns_transfer_targets_current_deployment");
   }
 
+  // The next version serves the name at another address. It waits for the
+  // name while the old version runs, then gets it, though a newer version is
+  // already queued.
+  TestBrain movedBrain = {};
+  TestDNSProvider movedDNS = {};
+  movedBrain.weAreMaster = true;
+  movedBrain.dnsProvider = &movedDNS;
+  addPrefixAndCredential(movedBrain, 61'408);
+  {
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &movedBrain;
+    ApplicationDeployment oldVersion = {}, newVersion = {}, queuedVersion = {};
+    oldVersion.plan = makePlan(61'408, 1, "203.0.113.50");
+    newVersion.plan = makePlan(61'408, 2, "203.0.113.51");
+    queuedVersion.plan = makePlan(61'408, 3, "203.0.113.52");
+    queuedVersion.previous = &newVersion;
+    newVersion.previous = &oldVersion;
+    movedBrain.deploymentsByApp.insert_or_assign(uint16_t(61'408), &queuedVersion);
+    suite.expect(movedBrain.reserveDeploymentWormholeAddressLeases(oldVersion.plan, failure, true) &&
+                     movedBrain.reserveDeploymentWormholeAddressLeases(newVersion.plan, failure, true) &&
+                     movedBrain.routableResourceLeaseRuntimeState.size() == 3 && movedDNS.upsertCalls == 1,
+                 "wormhole_dns_moved_address_keeps_name_on_the_serving_version");
+    movedDNS.failRemove = true;
+    (void)movedBrain.releaseRoutableResourceLeasesForDeployment(oldVersion.plan.config.deploymentID());
+    (void)movedBrain.releaseRoutableResourceLeasesForDeployment(oldVersion.plan.config.deploymentID());
+    movedDNS.failRemove = false;
+    movedBrain.reconcileAuthoritativeDNSState();
+    const Vector<RoutableResourceLease>& leases = movedBrain.routableResourceLeaseRuntimeState;
+    suite.expect(leases.size() == 2 && std::all_of(leases.begin(), leases.end(), [&](const RoutableResourceLease& lease) -> bool {
+                   return lease.owner.deploymentID == newVersion.plan.config.deploymentID() && lease.dnsDeletePending == false &&
+                          lease.address.equals(newVersion.plan.wormholes[0].externalAddress);
+                 }),
+                 "wormhole_dns_moved_address_gives_the_name_to_the_new_version_once");
+    suite.expect(movedDNS.removes.back().values[0].equal("203.0.113.50"_ctv) && movedDNS.upserts.back().values[0].equal("203.0.113.51"_ctv) &&
+                     movedBrain.deploymentDNSReady(newVersion.plan.config.deploymentID()),
+                 "wormhole_dns_moved_address_replaces_the_record");
+    movedBrain.deploymentsByApp.clear();
+    queuedVersion.previous = newVersion.previous = nullptr;
+    thisBrain = savedBrain;
+  }
+
   TestBrain failBrain = {};
   TestDNSProvider failDNS = {};
   failDNS.failUpsert = true;
