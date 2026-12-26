@@ -325,6 +325,62 @@ static void testStatefulServingAuthorityTransitionFences(TestSuite& suite)
                "serving_authority_transition_rejects_legacy_payload_version");
 }
 
+// A repair's record ends with the repair. A follower that holds the record takes
+// that from the master that wrote it, and from no one else.
+static void testMemberRepairRecordEndsOnFollowers(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  Cluster cluster({Cluster::A, Cluster::B, Cluster::C});
+  const auto plan = makeDeploymentPlan(3, 112);
+  ProdigyStatefulServingAuthority repair = {};
+  repair.deploymentID = plan.config.deploymentID(); repair.applicationID = 3;
+  repair.phase = StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap;
+  repair.targetConfig = plan.config; repair.allMasters = true;
+  auto& binding = repair.allMastersSeedBootstrap;
+  binding.sourceClusterUUID = binding.targetClusterUUID = Cluster::clusterUUID; binding.targetDeploymentID = repair.deploymentID;
+  binding.qualificationRunUUID = 0x90; binding.successorOperationUUID = 0x92; binding.expectedSeedGeneration = 5;
+  repair.replacementContainerUUID = 0x91;
+
+  const auto held = [&] {
+    auto state = cluster.brain.masterAuthorityRuntimeState;
+    repair.revision = ++state.generation;
+    state.statefulServingAuthorities.push_back(repair);
+    return state;
+  }();
+  auto accepts = [&](const ProdigyMasterAuthorityRuntimeState& after, bool elected = true) {
+    TestBrain follower;
+    follower.brainConfig.clusterUUID = Cluster::clusterUUID;
+    follower.masterAuthorityRuntimeState = held;
+    follower.hasCompletedInitialMasterElection = elected;
+    follower.nBrains = 3;
+    ProdigyMasterAuthorityStateTransition next = {};
+    next.version = 5;
+    next.runtimeState = after;
+    next.brainConfig = follower.brainConfig;
+    Brain::PreparedMasterAuthorityTransition prepared = {};
+    return follower.prepareReplicatedMasterAuthorityTransition(next, prepared);
+  };
+
+  auto kept = held; ++kept.generation;
+  suite.expect(accepts(kept), "member_repair_record_is_kept_by_later_revisions");
+  auto ended = kept; ended.statefulServingAuthorities.clear();
+  suite.expect(accepts(ended), "member_repair_record_ends_on_followers");
+  suite.expect(!accepts(ended, false), "member_repair_record_stays_without_an_elected_master");
+
+  // A follower that was away sees the next repair of the same member at once.
+  auto another = kept;
+  auto& next = another.statefulServingAuthorities.front();
+  next.revision = another.generation;
+  next.replacementContainerUUID = 0x93; next.allMastersSeedBootstrap.successorOperationUUID = 0x94;
+  suite.expect(accepts(another), "member_repair_record_yields_to_the_next_repair");
+  auto rewritten = another;
+  rewritten.statefulServingAuthorities.front().replacementContainerUUID = repair.replacementContainerUUID;
+  suite.expect(!accepts(rewritten), "member_repair_record_cannot_be_rewritten");
+  auto older = another;
+  older.statefulServingAuthorities.front().revision = repair.revision;
+  suite.expect(!accepts(older), "member_repair_record_does_not_yield_to_its_own_revision");
+}
+
 static void testStatefulServingAuthorityAsyncReceipt(TestSuite& suite)
 {
   ScopedRing scopedRing = {};

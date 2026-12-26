@@ -1015,6 +1015,8 @@ static void testRuntimeAwareBrainDefersProviderReplacementAcrossSuspension(TestS
                "runtime_provider_reconfiguration_retry_applies_after_cancellation");
 }
 
+#include <prodigy/dev/tests/runtime_provider_fence_tests.h>
+
 static void testRuntimeAwareNeuronActivatesOnlyTheAsyncPersistenceOwner(TestSuite& suite)
 {
   const ProdigyPersistentBootState boot = runtimePersistenceBootState();
@@ -5238,6 +5240,7 @@ int main(void)
   testRuntimeAwareBrainActivatesOnlyTheAsyncPersistenceOwner(suite);
   testRuntimeProvisioningCallsStayIndependent(suite);
   testRuntimeAwareBrainDefersProviderReplacementAcrossSuspension(suite);
+  testRuntimeProviderFences(suite);
   testRuntimeAwareNeuronActivatesOnlyTheAsyncPersistenceOwner(suite);
   testBootPersistenceAdmissionRejectionHasNoReceipt(suite);
   testWorkerNeuronRecoversPersistence(suite);

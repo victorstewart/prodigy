@@ -207,6 +207,8 @@ public:
   uint64_t launchEpoch = 1;
   bool holdsAuthority = true;
   bool canControlNeurons() const override { return holdsAuthority; }
+  bool inventoriesOutstanding = false;
+  bool deploymentLifecycleRecoveryPending() const override { return inventoriesOutstanding; }
   uint64_t containerLaunchAuthorityEpoch() const override { return canControlNeurons() ? launchEpoch : 0; }
   std::vector<std::string> progressLog;
 
@@ -8610,15 +8612,17 @@ static void testStatefulShardHandoffGraceSafety(TestSuite& suite)
 // Keep the failed placement excluded until the scheduler finds a destination.
 static void testPlannedContainerMoves(TestSuite& suite)
 {
-  enum class Move { voluntary, failed, waitingForSeed };
+  enum class Move { voluntary, failed, waitingForSeed, siblingLaunching, beforeFirstLaunch };
   for (bool stateful : {false, true})
-  for (Move move : {Move::voluntary, Move::failed, Move::waitingForSeed})
+  for (Move move : {Move::voluntary, Move::failed, Move::waitingForSeed, Move::siblingLaunching, Move::beforeFirstLaunch})
   {
     const bool failed = move != Move::voluntary;
-    const bool waiting = move == Move::waitingForSeed;
-    if (waiting && !stateful) continue;
+    const bool sibling = move == Move::siblingLaunching;
+    const bool waiting = move == Move::waitingForSeed || sibling;
+    const bool unlaunched = move == Move::beforeFirstLaunch;
+    if ((waiting || unlaunched) && !stateful) continue;
     const std::string prefix = std::string(stateful ? "spin_stateful_" : "spin_stateless_") +
-        (waiting ? "held_move_" : failed ? "failed_move_" : "move_");
+        (sibling ? "held_move_beside_a_launch_" : waiting ? "held_move_" : unlaunched ? "unlaunched_growth_move_" : failed ? "failed_move_" : "move_");
     auto expect = [&](bool condition, const char *name) {
       suite.expect(condition, (prefix + name).c_str());
     };
@@ -8661,11 +8665,12 @@ static void testPlannedContainerMoves(TestSuite& suite)
     {
       deployment.nShardGroups = group + 1;
       deployment.racksByShardGroup[group].insert(&rackA);
-      deployment.deployingNewShardGroup = waiting;
+      deployment.deployingNewShardGroup = waiting || unlaunched;
+      deployment.shardGroupCountAnnouncementPending = unlaunched || sibling;
     }
 
     DeploymentWork *work = stateful
-        ? deployment.planStatefulConstruction(&machineA, group, DataStrategy::seeding)
+        ? deployment.planStatefulConstruction(&machineA, group, unlaunched ? DataStrategy::sharding : DataStrategy::seeding)
         : deployment.planStatelessConstruction(&machineA, ApplicationLifetime::base);
     ContainerView *container = work ? work->getBase()->container : nullptr;
     expect(container && container->state == ContainerState::planned, "creates_planned_container");
@@ -8673,6 +8678,12 @@ static void testPlannedContainerMoves(TestSuite& suite)
 
     deployment.countPerMachine[&machineA] = 1;
     deployment.countPerRack[&rackA] = 1;
+    // Its launch record may be on its way already.
+    ContainerView launching = {};
+    launching.isStateful = true;
+    launching.shardGroup = group;
+    launching.state = ContainerState::scheduled;
+    if (sibling) deployment.containersByShardGroup.insert(group, &launching);
     if (failed) machineA.state = MachineState::hardwareFailure;
     deployment.drainMachine(&machineA, failed);
 
@@ -8683,10 +8694,21 @@ static void testPlannedContainerMoves(TestSuite& suite)
       expect(container && container->machine == &machineA && container->processLost &&
                  !container->runtimeReady && !deployment.statefulSeedSourceAvailable(group),
              "keeps_lost_placement_excluded");
+      expect(stringContains(deployment.generateReport().rolloutHold, sibling ? "once one of its 1 starting members is healthy"
+                                                                             : "lost all 1 members before one was healthy"),
+             "reports_the_held_group");
+      if (sibling) deployment.containersByShardGroup.eraseEntry(group, &launching);
     }
     else
     {
       expect(container && container->machine == &machineB, "retargets_container_machine");
+      if (unlaunched)
+      {
+        // Never launched, it keeps its share of the earlier groups' data as its source.
+        const uint64_t earlier = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0).sharding;
+        expect(container && container->subscriptions.contains(earlier), "still_starts_first");
+        expect(deployment.generateReport().rolloutHold.empty(), "holds_nothing");
+      }
       expect(container && !machineA.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "removes_source_machine_index");
       expect(container && machineB.containersByDeploymentID.hasEntryFor(container->deploymentID, container), "indexes_target_machine");
       if (failed)
@@ -12412,6 +12434,15 @@ public:
     else arm();
   }
 };
+
+// A rollback of failed canaries runs from the ring and deletes the version.
+template <typename Brain>
+static void runRingUntilRemoved(Brain& brain, uint64_t deploymentID)
+{
+  RingRunUntil until([&] { return brain.deployments.contains(deploymentID) == false; }, 5'000);
+  Ring::exit = false;
+  Ring::start();
+}
 
 // Let a second serial upgrade retire the owner before either short v2
 // deadline. Count completions at the Ring boundary without dereferencing
@@ -17503,6 +17534,10 @@ static void testExpiredWindowsWaitForTheAuthority(TestSuite& suite)
   // A restarted lifetime would now last its whole length again.
   h.deployment.plan.canariesMustLiveForMinutes = 60;
   h.brain.holdsAuthority = true;
+  h.brain.inventoriesOutstanding = true;
+  run([&] { return canaryStack.consumed > 0; }, 1'500);
+  suite.expect(canaryStack.consumed == 0, "canary_lifetime_ends_no_stage_before_the_inventories_are_in");
+  h.brain.inventoriesOutstanding = false;
   run([&] { return canaryStack.consumed > 0; }, 5'000);
   suite.expect(canaryStack.consumed == 1, "canary_lifetime_is_judged_once_the_authority_is_back");
   std::fflush(stdout);
@@ -17569,13 +17604,17 @@ static void testLoweredTargetTakesEveryClaimedMachine(TestSuite& suite, bool rol
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
-enum class CanaryEnd { neverPlaced, hostLost, crashed, refused, refusedAtLaunch };
+enum class CanaryEnd { neverPlaced, hostLost, crashed, refused, refusedAtLaunch, routedLate, routesNeverApplied };
 
 // A canary that no machine can take, or that no machine can take back, ends
 // the stage after the canary lifetime: the rollout fails by name and its
 // predecessor keeps serving. One that crashes before it was ever healthy
 // ends the stage at once, from inside the scheduler that waits for it. One
-// whose launch is refused fails the stage before it waits for anything.
+// whose launch is refused fails the stage before it waits for anything. One
+// whose routes are not confirmed in time fails the rollout, and ends the stage
+// when they are confirmed after all or when a newer version waits behind it.
+// Whoever reports any of this still uses the version, which the rollback
+// deletes: it runs from the ring.
 static void testCanaryStageEndsShort(TestSuite& suite, CanaryEnd end)
 {
   RingDispatcher dispatcher;
@@ -17599,6 +17638,8 @@ static void testCanaryStageEndsShort(TestSuite& suite, CanaryEnd end)
   h.brain.deploymentsByApp.insert_or_assign(applicationID, successor);
   ProdigyDeploymentTargetTestAccess::expireCanaryTimer(*successor);
   const bool refused = end == CanaryEnd::refused || end == CanaryEnd::refusedAtLaunch;
+  const bool routed = end == CanaryEnd::routedLate || end == CanaryEnd::routesNeverApplied;
+  ApplicationDeployment *newer = nullptr;
   h.brain.credentialLaunchAvailable = end != CanaryEnd::refused;
   h.brain.credentialBundleAvailable = end != CanaryEnd::refusedAtLaunch;
   successor->deploy();
@@ -17627,6 +17668,33 @@ static void testCanaryStageEndsShort(TestSuite& suite, CanaryEnd end)
     {
       successor->containerFailed(canary, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
     }
+    else if (routed)
+    {
+      canary->wormholes.emplace_back();
+      successor->containerIsRuntimeReady(canary);
+      successor->containerIsHealthy(canary);
+      canary->wormholeRuntimeAwaitingSinceMs = 1'000;
+      successor->expireRolloutRouteWait(2'000, 1'000);
+      suite.expect(successor->state == DeploymentState::failed && h.brain.failureCount == 1 && successor->containers.contains(canary),
+                   "canary_unconfirmed_routes_fail_the_rollout");
+      if (end == CanaryEnd::routedLate)
+      {
+        canary->wormholes.clear();
+        successor->containerWormholeRoutesSettled(canary);
+      }
+      else
+      {
+        newer = new ApplicationDeployment();
+        newer->plan = h.deployment.plan;
+        newer->plan.config.versionID = 3;
+        newer->state = DeploymentState::waitingToDeploy;
+        newer->previous = successor;
+        successor->next = newer;
+        h.brain.deployments.insert_or_assign(newer->plan.config.deploymentID(), newer);
+        h.brain.deploymentsByApp.insert_or_assign(applicationID, newer);
+        successor->startSuccessorQueuedBehindFailure();
+      }
+    }
     else
     {
       successor->containerIsRuntimeReady(canary);
@@ -17635,7 +17703,14 @@ static void testCanaryStageEndsShort(TestSuite& suite, CanaryEnd end)
       successor->drainMachine(canaryMachine, true);
     }
   }
-  if (end != CanaryEnd::crashed && refused == false)
+  if (end == CanaryEnd::crashed || routed)
+  {
+    suite.expect(h.brain.deployments.contains(successorID) && successor->state == DeploymentState::failed &&
+                     (newer == nullptr || newer->state == DeploymentState::waitingToDeploy),
+                 "canary_short_stage_outlives_its_report");
+    runRingUntilRemoved(h.brain, successorID);
+  }
+  else if (refused == false)
   {
     suite.expect(h.ready && failLastMachineTicket(h.brain) != nullptr && h.brain.deployments.contains(successorID) &&
                      successor->state == DeploymentState::canaries && successor->containers.empty(),
@@ -17645,10 +17720,16 @@ static void testCanaryStageEndsShort(TestSuite& suite, CanaryEnd end)
     Ring::start();
     suite.expect(h.brain.progressContaining("canaries failed: no machine can take 1 of 1") == 1, "canary_short_stage_names_its_failure");
   }
-  suite.expect(h.brain.deployments.contains(successorID) == false && h.brain.deploymentsByApp[applicationID] == &h.deployment &&
-                   h.deployment.next == nullptr && h.deployment.state == DeploymentState::running &&
-                   h.liveOn(servingMachine, ApplicationLifetime::base) == 1,
-               "canary_short_stage_returns_to_the_predecessor");
+  if (newer != nullptr)
+    suite.expect(h.brain.deployments.contains(successorID) == false && h.brain.deploymentsByApp[applicationID] == newer &&
+                     newer->previous == &h.deployment && h.deployment.next == newer && newer->state == DeploymentState::deploying &&
+                     h.liveOn(canaryMachine, ApplicationLifetime::canary) == 0,
+                 "canary_short_stage_starts_the_version_behind_it");
+  else
+    suite.expect(h.brain.deployments.contains(successorID) == false && h.brain.deploymentsByApp[applicationID] == &h.deployment &&
+                     h.deployment.next == nullptr && h.deployment.state == DeploymentState::running &&
+                     h.liveOn(servingMachine, ApplicationLifetime::base) == 1,
+                 "canary_short_stage_returns_to_the_predecessor");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -19740,6 +19821,181 @@ static void testVersionQueuedDuringARouteWaitStarts(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// A Brain that was master before holds its running version since then. The
+// version that another master accepted meanwhile starts with its recovery.
+static void testReElectedMasterStartsTheQueuedVersion(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'260);
+  h.seedHealthy(h.addMachine(MachineLifetime::owned, 2), ApplicationLifetime::base);
+  ApplicationDeployment *queued = new ApplicationDeployment();
+  queued->plan = h.deployment.plan;
+  queued->plan.config.versionID = 2;
+  queued->state = DeploymentState::waitingToDeploy; // as the recovery of the application leaves it
+  queued->previous = &h.deployment;
+  h.deployment.next = queued;
+  h.brain.deployments.insert_or_assign(queued->plan.config.deploymentID(), queued);
+  h.brain.deploymentsByApp.insert_or_assign(queued->plan.config.applicationID, queued);
+  h.deployment.recoverAfterReboot();
+  suite.expect(h.ready && h.deployment.state == DeploymentState::decommissioning && queued->state == DeploymentState::deploying,
+               "re_elected_master_starts_the_queued_version");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A new master finds the canaries of a stage that ended with the former one.
+// It runs the stage again while the older version serves, which it recovers
+// first: with every replica there, or with one to place. The canaries then
+// complete the rollout, or fail it and leave the older version as it was.
+enum class FoundCanaries { live, crash, crashEarly };
+
+static void testNewMasterRunsTheCanaryStageAgain(TestSuite& suite, FoundCanaries found)
+{
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  StatelessAutoscaleHarness h(suite, uint16_t(31'261 + uint32_t(found)));
+  h.deployment.plan.stateless.nBase = 3;
+  ApplicationDeployment *versions[2] = {};
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    ApplicationDeployment *version = versions[index] = new ApplicationDeployment();
+    version->plan = h.deployment.plan;
+    version->plan.config.versionID = index + 2;
+    h.brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+  }
+  auto [old, current] = versions;
+  current->plan.canaryCount = 1;
+  current->plan.canariesMustLiveForMinutes = 5;
+  old->next = current;
+  current->previous = old;
+  const uint16_t applicationID = current->plan.config.applicationID;
+  const uint64_t currentID = current->plan.config.deploymentID();
+  h.brain.deploymentsByApp.insert_or_assign(applicationID, current);
+  auto restore = [&](ApplicationDeployment *version, Machine *machine, ApplicationLifetime lifetime) {
+    ContainerView *container = h.seedHealthy(machine, lifetime);
+    h.deployment.containers.erase(container);
+    machine->removeContainerIndexEntry(container->deploymentID, container);
+    container->deploymentID = version->plan.config.deploymentID();
+    machine->upsertContainerIndexEntry(container->deploymentID, container);
+    version->containers.insert(container);
+    return container;
+  };
+  auto turnHealthy = [](ApplicationDeployment *version) {
+    for (ContainerView *container : Vector<ContainerView *>(version->containers.begin(), version->containers.end()))
+    {
+      if (container->state != ContainerState::scheduled) continue;
+      version->containerIsRuntimeReady(container);
+      version->containerIsHealthy(container);
+    }
+  };
+  Machine *hosts[3] = {};
+  for (Machine *& host : hosts) host = h.addMachine(MachineLifetime::owned, 4);
+  for (uint32_t index = 0; index < (found == FoundCanaries::crashEarly ? 2 : 3); ++index)
+    restore(old, hosts[index], ApplicationLifetime::base);
+  ContainerView *canary = restore(current, hosts[0], ApplicationLifetime::canary);
+
+  current->recoverAfterReboot();
+  suite.expect(h.ready && current->containers.size() == 1 && current->nHealthyCanary == 1 && old->containers.size() == 3 &&
+                   h.queuedTopic(NeuronTopic::killContainer) == 0 &&
+                   (found == FoundCanaries::crashEarly
+                        ? current->state == DeploymentState::waitingToDeploy && old->state == DeploymentState::deploying
+                        : current->state == DeploymentState::canaries && old->state == DeploymentState::running),
+               "new_master_runs_the_canary_stage_while_the_old_version_serves");
+  if (found != FoundCanaries::live)
+  {
+    current->containerFailed(canary, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+    RingRunUntil until([&] { return h.brain.deployments.contains(currentID) == false; }, 5'000);
+    Ring::exit = false;
+    Ring::start();
+    turnHealthy(old);
+    suite.expect(h.brain.deployments.contains(currentID) == false && h.brain.deploymentsByApp[applicationID] == old &&
+                     old->next == nullptr && old->state == DeploymentState::running && old->nHealthy() == 3 && h.brain.failureCount == 1,
+                 "new_master_rolls_failed_canaries_back");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+
+  TimeoutPacket lifetime = {};
+  lifetime.flags = uint64_t(DeploymentTimeoutFlags::canariesMinimumLifetime);
+  current->dispatchTimeout(&lifetime);
+  suite.expect(canary->lifetime == ApplicationLifetime::base && h.queuedTopic(NeuronTopic::changeContainerLifetime) == 1 &&
+                   current->state == DeploymentState::deploying && old->state == DeploymentState::decommissioning,
+               "new_master_ends_the_canary_stage");
+  for (uint32_t step = 0; step < 12 && current->state != DeploymentState::running; ++step)
+  {
+    turnHealthy(current);
+    Vector<ContainerView *> retired;
+    for (const auto& [container, awaited] : current->waitingOnContainers)
+      if (awaited == ContainerState::destroyed) retired.push_back(container);
+    for (ContainerView *container : retired) current->containerDestroyed(container);
+  }
+  suite.expect(current->state == DeploymentState::running && current->previous == nullptr && current->nHealthyBase == 3 &&
+                   current->containers.size() == 3 && h.queuedTopic(NeuronTopic::killContainer) == 3,
+               "new_master_completes_the_rollout_after_the_canary_stage");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A Brain that lost the role during a canary stage holds it again after
+// another master ended the stage and placed the other replicas. It completes
+// the rollout with those, and places none beside them.
+static void testReElectedMasterFindsTheCanaryStageEnded(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'264);
+  Machine *hosts[3] = {};
+  for (Machine *& host : hosts) host = h.addMachine(MachineLifetime::owned, 2);
+  h.deployment.state = DeploymentState::none;
+  h.deployment.plan.stateless.nBase = 3;
+  h.deployment.plan.canaryCount = 1;
+  h.deployment.plan.canariesMustLiveForMinutes = 5;
+  h.deployment.deploy();
+  suite.expect(h.ready && h.markScheduledHealthy() == 1 && h.deployment.state == DeploymentState::canaries, "canary_stage_runs_in_the_first_term");
+
+  ContainerView *promoted = *h.deployment.containers.begin();
+  promoted->lifetime = ApplicationLifetime::base;
+  for (Machine *host : hosts)
+    if (host != promoted->machine) h.seedHealthy(host, ApplicationLifetime::base);
+  // An inventory counts nothing.
+  h.deployment.nDeployedBase = h.deployment.nHealthyBase = 0;
+  h.deployment.recoverAfterReboot();
+  suite.expect(h.deployment.state == DeploymentState::running && h.deployment.nHealthyBase == 3 && h.deployment.nDeployedCanary == 0 &&
+                   h.deployment.containers.size() == 3 && h.queuedTopic(NeuronTopic::spinContainer) == 1,
+               "re_elected_master_completes_what_another_one_placed");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// The order that made a canary a base replica never reached its Neuron, which
+// reports a canary to the next master. The version serves: the canary is a
+// base replica, and one that exits is replaced instead of failing the version,
+// also before this master has recovered it.
+static void testServingVersionKeepsNoCanary(TestSuite& suite, bool recovered)
+{
+  StatelessAutoscaleHarness h(suite, recovered ? 31'265 : 31'266);
+  Machine *host = h.addMachine(MachineLifetime::owned, 4);
+  h.deployment.state = DeploymentState::none;
+  h.deployment.plan.canaryCount = 1;
+  h.deployment.plan.canariesMustLiveForMinutes = 5;
+  h.brain.deploymentsByApp.insert_or_assign(h.deployment.plan.config.applicationID, &h.deployment);
+  h.brain.noteDeploymentServed(h.deployment.plan.config.deploymentID());
+  ContainerView *canary = h.seedHealthy(host, ApplicationLifetime::canary);
+  if (recovered)
+  {
+    h.deployment.recoverAfterReboot();
+    suite.expect(h.ready && canary->lifetime == ApplicationLifetime::base && h.deployment.state == DeploymentState::running &&
+                     h.deployment.nHealthyBase == 1 && h.deployment.nDeployedCanary == 0 &&
+                     h.queuedTopic(NeuronTopic::changeContainerLifetime) == 1,
+                 "serving_version_takes_its_canary_as_a_base_replica");
+  }
+  h.deployment.containerFailed(canary, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  if (recovered == false) h.deployment.recoverAfterReboot();
+  suite.expect(h.brain.failureCount == 0 && h.queuedTopic(NeuronTopic::spinContainer) == 1 && h.live(ApplicationLifetime::base) == 1 &&
+                   h.deployment.state != DeploymentState::failed,
+               "serving_version_replaces_an_exited_canary");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A version queued behind one that failed with members takes over from it
 // once the failure's retention ends: at the first version, which a new master
 // can find in this state, and beside an older one that serves.
@@ -19816,6 +20072,9 @@ enum class QueuedTakeover { fromAFirstVersion, withTheOlderVersion, acrossAMaste
 
 static void testQueuedStatelessVersionTakesOverAFailedOne(TestSuite& suite, QueuedTakeover takeover)
 {
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
   StatelessAutoscaleHarness h(suite, uint16_t(31'176 + uint32_t(takeover) * 3));
   Machine *host = h.addMachine(MachineLifetime::owned, 12);
   h.deployment.plan.moveConstructively = true;
@@ -19890,6 +20149,7 @@ static void testQueuedStatelessVersionTakesOverAFailedOne(TestSuite& suite, Queu
   if (takeover == QueuedTakeover::canariesFail)
   {
     if (ContainerView *canary = launched()) queued->containerFailed(canary, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+    runRingUntilRemoved(h.brain, ids[2]);
     suite.expect(h.brain.deployments.contains(ids[2]) == false && h.brain.deploymentsByApp[applicationID] == failed &&
                      failed->previous == older && older->next == failed && failed->next == nullptr &&
                      older->containers.size() == 2 && failed->containers.size() == 2,
@@ -20018,6 +20278,9 @@ enum class CorrectedTakeover { firstVersion, restoredPredecessor, firstVersionFa
 static void testCorrectedStatelessVersionTakesOverAFailedOne(TestSuite& suite, CorrectedTakeover takeover)
 {
   constexpr uint32_t target = 4;
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
   StatelessAutoscaleHarness h(suite, uint16_t(31'240 + uint32_t(takeover)));
   Machine *host = h.addMachine(MachineLifetime::owned, 16);
   h.deployment.plan.moveConstructively = true;
@@ -20196,6 +20459,7 @@ static void testCorrectedStatelessVersionTakesOverAFailedOne(TestSuite& suite, C
       if (container->state == ContainerState::scheduled) canary = container;
     need(corrected->state == DeploymentState::canaries && canary != nullptr, "corrected_stateless_version_starts_its_canary");
     corrected->containerFailed(canary, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+    runRingUntilRemoved(h.brain, correctedID);
     suite.expect(h.brain.deployments.contains(correctedID) == false && h.brain.deploymentsByApp[applicationID] == failed &&
                      failed->state == DeploymentState::failed && failed->next == nullptr && serving() == servedAtFirst,
                  "corrected_stateless_version_without_canaries_leaves_the_failed_one_as_it_was");
@@ -20360,6 +20624,8 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "canary_stage_ends_when_a_canary_crashes_first", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::crashed); });
   expectChildScenario(suite, "canary_stage_ends_when_its_launch_is_refused", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::refused); });
   expectChildScenario(suite, "canary_stage_ends_when_a_launch_bundle_is_refused", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::refusedAtLaunch); });
+  expectChildScenario(suite, "canary_stage_ends_when_its_routes_come_too_late", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::routedLate); });
+  expectChildScenario(suite, "canary_stage_ends_for_the_version_behind_it", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::routesNeverApplied); });
   expectChildScenario(suite, "canary_stage_waits_for_managed_supply", testCanaryWaitsForManagedSupply);
   expectChildScenario(suite, "lost_replica_leaves_with_its_host", [](TestSuite& local) { testLostReplicaLeavesWithItsHost(local, true); });
   expectChildScenario(suite, "lost_planned_replica_leaves_at_once", [](TestSuite& local) { testLostReplicaLeavesWithItsHost(local, false); });
@@ -20415,6 +20681,13 @@ static void testDeploymentAuditFixes(TestSuite& suite)
     expectChildScenario(suite, "new_master_retires_the_old_version",
                         [=](TestSuite& local) { testNewMasterRetiresTheOldVersion(local, found); });
   expectChildScenario(suite, "version_queued_during_a_route_wait_starts", testVersionQueuedDuringARouteWaitStarts);
+  expectChildScenario(suite, "re_elected_master_starts_the_queued_version", testReElectedMasterStartsTheQueuedVersion);
+  for (FoundCanaries found : {FoundCanaries::live, FoundCanaries::crash, FoundCanaries::crashEarly})
+    expectChildScenario(suite, "new_master_runs_the_canary_stage_again",
+                        [=](TestSuite& local) { testNewMasterRunsTheCanaryStageAgain(local, found); });
+  expectChildScenario(suite, "re_elected_master_finds_the_canary_stage_ended", testReElectedMasterFindsTheCanaryStageEnded);
+  for (bool recovered : {true, false})
+    expectChildScenario(suite, "serving_version_keeps_no_canary", [=](TestSuite& local) { testServingVersionKeepsNoCanary(local, recovered); });
   for (bool olderServes : {false, true})
     expectChildScenario(suite, "queued_version_takes_over_a_failed_one",
                         [=](TestSuite& local) { testQueuedVersionTakesOverAFailedOne(local, olderServes); });
@@ -29671,6 +29944,17 @@ int main(void)
     subnet.subnet.cidr = 24;
     subnet.subnet.canonicalize();
     subnet.usage = ExternalSubnetUsage::whiteholes;
+    subnet.ingressScope = RoutableIngressScope::singleMachine;
+    subnet.machineUUID = worker.uuid;
+    // An earlier version registered this one. Any machine of the fleet gets
+    // its replies, so nothing new is placed on it.
+    DistributableExternalSubnet fleet = subnet;
+    fleet.uuid = uint128_t(0x78020002);
+    fleet.name = "whitehole-fleet"_ctv;
+    fleet.subnet = IPPrefix("198.18.7.0", false, 24);
+    fleet.ingressScope = RoutableIngressScope::switchboardFleet;
+    fleet.machineUUID = 0;
+    brain.brainConfig.distributableExternalSubnets.push_back(fleet);
     brain.brainConfig.distributableExternalSubnets.push_back(subnet);
 
     ApplicationDeployment deployment;
@@ -29710,9 +29994,28 @@ int main(void)
     suite.expect(second.sourcePort == uint16_t(first.sourcePort + 1), "whitehole_registered_prefix_shares_address_with_unique_port");
     suite.expect(deployment.reserveWhiteholeAddressPortLease(second, ownerB), "whitehole_registered_prefix_reserves_shared_ip_distinct_port");
 
-    brain.brainConfig.distributableExternalSubnets[0].usage = ExternalSubnetUsage::wormholes;
+    // A member already placed on the fleet prefix keeps its lease there.
+    Whitehole placed = whitehole;
+    placed.hasAddress = true;
+    placed.address = IPAddress("198.18.7.1", false);
+    placed.sourcePort = 50'000;
+    suite.expect(deployment.reserveWhiteholeAddressPortLease(placed, ownerA) &&
+                     brain.routableResourceLeaseRuntimeState.back().registeredPrefixUUID == fleet.uuid,
+                 "whitehole_fleet_prefix_keeps_placed_lease");
+
+    brain.brainConfig.distributableExternalSubnets[1].usage = ExternalSubnetUsage::wormholes;
+    brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
     fit = ApplicationDeployment::nFitOnMachine(&deployment, &worker, 1);
     suite.expect(fit == 0, "nFitOnMachine_whitehole_registered_prefix_rejects_wormhole_only_prefix_usage");
+    suite.expect(deployment.unusableWhiteholePrefixReported, "whitehole_fleet_prefix_reports_why_members_wait");
+    String reason = {};
+    describeMissingWhiteholePrefix(brain.brainConfig, ExternalAddressFamily::ipv4, reason);
+    suite.expect(std::strstr(reason.c_str(), "prefix 'whitehole-fleet' has ingressScope switchboardFleet") != nullptr,
+                 "whitehole_fleet_prefix_is_named_as_the_reason");
+    describeMissingWhiteholePrefix(brain.brainConfig, ExternalAddressFamily::ipv6, reason);
+    suite.expect(reason.equals("no registered routable ipv6 prefix usable for whiteholes"_ctv),
+                 "whitehole_missing_prefix_reason_without_fleet_prefix");
+    brain.deployments.erase(deployment.plan.config.deploymentID());
 
     thisBrain = savedBrain;
   }
@@ -29774,6 +30077,8 @@ int main(void)
     subnet6.subnet = IPPrefix("2602:fac0:0:12ab:34cd::", true, 80);
     subnet6.subnet.canonicalize();
     subnet6.usage = ExternalSubnetUsage::both;
+    subnet6.ingressScope = RoutableIngressScope::singleMachine;
+    subnet6.machineUUID = worker.uuid;
     brain.brainConfig.distributableExternalSubnets.push_back(subnet6);
 
     DistributableExternalSubnet subnet4 = {};
@@ -29782,6 +30087,8 @@ int main(void)
     subnet4.subnet = IPPrefix("198.18.1.0", false, 30);
     subnet4.subnet.canonicalize();
     subnet4.usage = ExternalSubnetUsage::whiteholes;
+    subnet4.ingressScope = RoutableIngressScope::singleMachine;
+    subnet4.machineUUID = worker.uuid;
     brain.brainConfig.distributableExternalSubnets.push_back(subnet4);
 
     RoutableResourceLeaseOwner owner = {};

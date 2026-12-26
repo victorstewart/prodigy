@@ -115,6 +115,10 @@ public:
   bool retainedContainersCapabilityAcknowledged = false;
   // It reconciled with this master and has not been told which containers exist.
   bool retainedContainersDue = false;
+  bool issuedOSUpdatesCapabilityAcknowledged = false;
+  // It reconciled with this master in its current term, so it is told about
+  // every OS update that begins or ends.
+  bool issuedOSUpdatesFollowed = false;
   bool growthMaximumCapabilityAcknowledged = false;
   bool panelsCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
@@ -240,6 +244,8 @@ public:
     transportCredentialCompactionCapabilityAcknowledged = false;
     retainedContainersCapabilityAcknowledged = false;
     retainedContainersDue = false;
+    issuedOSUpdatesCapabilityAcknowledged = false;
+    issuedOSUpdatesFollowed = false;
     growthMaximumCapabilityAcknowledged = false;
     panelsCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
@@ -1054,7 +1060,10 @@ public:
     reason->snprintf_add<"; this Brain runs version {itoa}"_ctv>(ProdigyBinaryVersion);
     return true;
   }
-  // Called when a Neuron registers: rollouts held by
+  // Set when a container's reservation on a machine ended; the heartbeat
+  // offers the room to deployments that wait for some.
+  bool machineCapacityFreed = false;
+  // Called when a Neuron registers and on the heartbeat: rollouts held by
   // neuronsBehindBinaryVersion re-check it.
   void resumeInPlaceRolloutsHeldForNeuronVersions(void);
   // A durable snapshot can outlive its unconfirmed boot-state follow-up.
@@ -1263,6 +1272,13 @@ public:
   // A member-reseed authority names a quarantined predecessor which remains
   // locally retained for evidence, but must not rejoin the serving mesh.
   virtual bool statefulReseedPredecessorExcluded(const ContainerView *) const { return false; }
+  // The open member repair that this member belongs to, as its predecessor or
+  // as its replacement.
+  virtual const ProdigyStatefulServingAuthority *statefulReseedRepairOf(const ContainerView *) const { return nullptr; }
+  // Why repairs of this deployment stay open although their replacement is gone.
+  virtual String lostStatefulReseedHold(uint64_t) const { return {}; }
+  // Ends the seed-bootstrap mode of a healthy member that no repair names.
+  virtual void settleStatefulSeededMember(ContainerView *) {}
   // A member whose stale store the master has recorded never holds a
   // single-holder role and is never paired as one.
   virtual bool singleHolderReseedFenced(const ContainerView *) const { return false; }

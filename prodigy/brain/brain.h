@@ -4892,6 +4892,11 @@ public:
         malformedStateUpload = true;
         return false;
       }
+      // Its Neuron keeps the plan of the launch until it starts the member again.
+      if (plan.isStateful && statefulSeededMemberSettled(plan.uuid, plan.state) &&
+          prodigyStatefulSeededMemberBecomesOrdinary(plan.statefulTopology, plan.subscriptions, plan.advertisements,
+                                                     plan.statefulMeshRoles))
+        plan.initialEmptyStoreAuthorized = false;
       validated.plan = std::move(plan);
       validatedPlans.push_back(std::move(validated));
     }
@@ -10850,6 +10855,10 @@ public:
   bool restoreMissingManagedBrains(void)
   {
     if (!managedBrainMissing()) return false;
+    // Before the provider can dispatch, an attempt sends nothing. It must not
+    // lengthen the delay of the one that can.
+    const auto binding = purchaseBinding();
+    if (!binding.cloud || !binding.generation) return false;
     const int64_t nowMs = Time::msSinceBoot();
     if (managedBrainRestoreAttempts && nowMs < managedBrainRestoreDueMs) return false;
     managedBrainRestoreDueMs = nowMs + int64_t(std::min(managedBrainRestoreMaximumDelayMs,
@@ -14746,6 +14755,34 @@ public:
     });
   }
 
+  // Only its repair's record admits a member in seed-bootstrap mode. A healthy
+  // one that no record names is the product of a finished repair; left in that
+  // mode, its updates and moves would be refused.
+  bool statefulSeededMemberSettled(uint128_t containerUUID, ContainerState state) const
+  {
+    return weAreMaster && state == ContainerState::healthy &&
+        std::none_of(masterAuthorityRuntimeState.statefulServingAuthorities.begin(),
+            masterAuthorityRuntimeState.statefulServingAuthorities.end(), [&](const auto& authority) {
+          return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+              authority.replacementContainerUUID == containerUUID;
+        });
+  }
+
+  void settleStatefulSeededMember(ContainerView *container) override
+  {
+    if (!container || !container->isStateful || !statefulSeededMemberSettled(container->uuid, container->state)) return;
+    auto owner = deployments.find(container->deploymentID);
+    if (owner == deployments.end() || !owner->second) return;
+    const StatefulMeshRoles roles = container->effectiveStatefulMeshRoles(owner->second->plan);
+    if (!prodigyStatefulSeededMemberBecomesOrdinary(container->explicitStatefulTopology, container->subscriptions,
+                                                    container->advertisements, roles)) return;
+    container->initialEmptyStoreAuthorized = false;
+    // Its other pairings are active at healthy already.
+    if (mesh && container->subscriptions.contains(roles.seeding))
+      mesh->subscribe(roles.seeding, container, SubscriptionNature::all, true);
+    replicateContainerRuntimeStateToFollowers(container);
+  }
+
   bool statefulReseedReplacementVerified(const ContainerView *replacement,
                                          const ProdigyStatefulStoreReceipt& receipt,
                                          bool requireRepairAuthority = true) const
@@ -14792,27 +14829,47 @@ public:
     auto owner = deployments.find(report.targetDeploymentID);
     if (receipt == statefulStoreReceiptCaches.end() || owner == deployments.end() || !owner->second) return false;
     if (repair == masterAuthorityRuntimeState.statefulServingAuthorities.end()) {
-      BrainReplicatedContainerRuntimeState runtime = {};
+      // The record is gone, and with it the replacement's seed-bootstrap mode.
+      // The authority that seeded it still names the operation, and the
+      // replacement's own receipt proves the store against that authority.
+      const auto seed = std::find_if(statefulStoreSeedAuthorityCaches.begin(), statefulStoreSeedAuthorityCaches.end(),
+          [&](const auto& cached) { return cached.authority.targetContainerUUID == report.targetContainerUUID; });
       if (masterAuthorityPersistencePending || !masterAuthorityRuntimeStateDurable ||
-          !captureReplicatedContainerRuntimeState(replacement->second, runtime) ||
-          !prodigyStatefulTopologyIsLocalMemberSeedBootstrap(runtime.plan.statefulTopology)) return false;
-      const auto& binding = runtime.plan.statefulTopology.allMastersSeedBootstrap;
-      if (binding.sourceClusterUUID != report.bootstrapSourceClusterUUID ||
-          binding.targetClusterUUID != report.targetClusterUUID ||
-          binding.successorOperationUUID != report.bootstrapOperationUUID ||
-          binding.expectedSeedGeneration != report.bootstrapSeedGeneration ||
-          binding.shardGroup != report.shardGroup || binding.targetDeploymentID != report.targetDeploymentID ||
-          containers.contains(binding.qualificationRunUUID) || owner->second->containers.size() != statefulShardGroupReplicaCount ||
+          seed == statefulStoreSeedAuthorityCaches.end() ||
+          seed->authority.sourceClusterUUID != report.bootstrapSourceClusterUUID ||
+          seed->authority.targetClusterUUID != report.targetClusterUUID ||
+          seed->authority.operationUUID != report.bootstrapOperationUUID ||
+          seed->authority.seedGeneration != report.bootstrapSeedGeneration ||
+          seed->authority.shardGroup != report.shardGroup || seed->authority.targetDeploymentID != report.targetDeploymentID ||
+          replacement->second->deploymentID != report.targetDeploymentID || replacement->second->shardGroup != report.shardGroup ||
+          owner->second->containers.size() != statefulShardGroupReplicaCount ||
           !owner->second->waitingOnContainers.empty() ||
           !statefulReseedReplacementVerified(replacement->second, receipt->receipt, false)) return false;
       return true;
     }
-    auto stale = containers.find(repair->allMastersSeedBootstrap.qualificationRunUUID);
-    if (stale == containers.end() || !stale->second ||
-        !statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return false;
+    if (!statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return false;
+    const uint128_t staleUUID = repair->allMastersSeedBootstrap.qualificationRunUUID;
+    auto stale = containers.find(staleUUID);
+    if (stale == containers.end() || !stale->second)
+    {
+      // It is gone, but the replacement's proof was not current when its kill
+      // was acknowledged, or its machine was retired. Nothing else repeats
+      // that step. An inventory still being recovered may yet name it.
+      if (statefulServingRecoveryReady()) completeStatefulReseedPredecessorRetirement(staleUUID);
+      return false; // The next query confirms the durable removal.
+    }
     if (statefulReseedRequired(stale->second))
       (void)owner->second->retireStatefulReseedPredecessor(stale->second, replacement->second);
     return false; // Neuron's kill acknowledgement is still pending.
+  }
+
+  // A connected Brain of an earlier version would refuse every revision that
+  // follows the end of a repair, and the master could lose its majority.
+  bool memberRepairEndReadersCurrent() const
+  {
+    return std::none_of(brains.begin(), brains.end(), [](const BrainView *peer) {
+      return peer && peer->registrationFresh && peer->version < ProdigyMemberRepairEndMinimumVersion;
+    });
   }
 
   void completeStatefulReseedPredecessorRetirement(uint128_t staleContainerUUID)
@@ -14829,16 +14886,204 @@ public:
     auto receipt = std::find_if(statefulStoreReceiptCaches.begin(), statefulStoreReceiptCaches.end(),
         [&](const auto& cached) { return cached.receipt.localContainerUUID == replacementUUID; });
     if (replacement == containers.end() || !replacement->second || receipt == statefulStoreReceiptCaches.end() ||
-        !statefulReseedReplacementVerified(replacement->second, receipt->receipt)) return;
+        !statefulReseedReplacementVerified(replacement->second, receipt->receipt) ||
+        !memberRepairEndReadersCurrent()) return;
     authorities.erase(repair);
     auto nextServing = statefulServingRuntimeStates.get();
     std::erase_if(nextServing, [&](const auto& state) {
       return state.plan.config.deploymentID() == deploymentID && state.plan.uuid == replacementUUID;
     });
     statefulServingRuntimeStates = std::move(nextServing);
+    // The commit below records the member as an ordinary one, with the record gone.
+    settleStatefulSeededMember(replacement->second);
     // The predecessor's normal kill ACK is the physical-retirement boundary.
     // Only now may a retry stop fencing this exact stale incarnation.
     commitMasterAuthorityStateChangeAsync({});
+  }
+
+  const ProdigyStatefulServingAuthority *statefulReseedRepairOf(const ContainerView *container) const override
+  {
+    if (!container || !container->isStateful) return nullptr;
+    for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
+      if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+          (authority.replacementContainerUUID == container->uuid ||
+           authority.allMastersSeedBootstrap.qualificationRunUUID == container->uuid)) return &authority;
+    return nullptr;
+  }
+
+  // Repairs whose replacement is gone: the epoch in which this master learned
+  // it from the Neuron, if it did, and what keeps the repair open.
+  struct LostStatefulReseed
+  {
+    uint64_t deploymentID = 0;
+    uint64_t killedInEpoch = 0;
+    String hold;
+  };
+  bytell_hash_map<uint128_t, LostStatefulReseed> lostStatefulReseeds;
+
+  String lostStatefulReseedHold(uint64_t deploymentID) const override
+  {
+    String holds = {};
+    for (const auto& [replacementUUID, lost] : lostStatefulReseeds)
+    {
+      if (lost.deploymentID != deploymentID || lost.hold.empty()) continue;
+      if (holds.size()) holds.append("; "_ctv);
+      holds.append(lost.hold);
+    }
+    return holds;
+  }
+
+  // Whether no process of a replacement without a view is left. A retired
+  // machine cannot return with it. Any other machine is asked once its current
+  // inventory lacks the replacement: its Neuron retires the UUID for good
+  // before it answers.
+  bool statefulReseedReplacementGone(const ProdigyStatefulServingAuthority& repair)
+  {
+    // Only a sealed plan is ever launched. Without one the predecessor's next
+    // repair request launches the replacement, so it is not lost yet.
+    if (repair.members.empty()) return !containers.contains(repair.allMastersSeedBootstrap.qualificationRunUUID);
+    const uint128_t machineUUID = repair.members.front().machineUUID;
+    Machine *machine = findMachineByUUID(machineUUID);
+    if (!machine) return retirementMachineGoneForGood(machineUUID);
+    if (retirementMachineGoneForGood(machineUUID)) return true;
+    const auto known = lostStatefulReseeds.find(repair.replacementContainerUUID);
+    if (known != lostStatefulReseeds.end() && known->second.killedInEpoch == masterAuthorityEpoch) return true;
+    const auto inventory = containerRetirementInventoryByMachine.find(machineUUID);
+    if (inventory == containerRetirementInventoryByMachine.end() || inventory->second.authorityEpoch != masterAuthorityEpoch ||
+        inventory->second.ioGeneration != machine->neuron.ioGeneration ||
+        inventory->second.present.contains(repair.replacementContainerUUID)) return false;
+    if (containerRetirementNeuronAuthorized(&machine->neuron, machineUUID) && machine->neuron.wBuffer.empty() &&
+        machine->neuron.queuedSendOutstandingBytes() == 0)
+    {
+      Message::construct(machine->neuron.wBuffer, NeuronTopic::killContainer, repair.replacementContainerUUID);
+      Ring::queueSend(&machine->neuron);
+    }
+    return false;
+  }
+
+  void noteStatefulReseedReplacementKilled(const NeuronView *neuron, uint128_t containerUUID)
+  {
+    if (!neuron || !neuron->machine || containers.contains(containerUUID)) return;
+    for (const auto& repair : masterAuthorityRuntimeState.statefulServingAuthorities)
+    {
+      if (repair.phase != StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap ||
+          repair.replacementContainerUUID != containerUUID || repair.members.empty() ||
+          repair.members.front().machineUUID != neuron->machine->uuid) continue;
+      auto& lost = lostStatefulReseeds[containerUUID];
+      lost.deploymentID = repair.deploymentID;
+      lost.killedInEpoch = masterAuthorityEpoch;
+      resumeStatefulReseedRepairs();
+      return;
+    }
+  }
+
+  // What keeps a repair open whose replacement is gone. Neither of its own two
+  // members counts as a holder of the group's data.
+  const char *lostStatefulReseedRefusal(const ProdigyStatefulServingAuthority& repair, ApplicationDeployment& owner,
+                                        const ContainerView *predecessor) const
+  {
+    // The record keeps the predecessor out of the mesh. Without it, only its
+    // own current report does.
+    if (predecessor && !statefulReseedRequired(predecessor))
+      return "its predecessor has not reported its stale store to this master";
+    if (std::none_of(owner.containers.begin(), owner.containers.end(), [&](ContainerView *member) {
+          return member && member->isStateful && member->shardGroup == repair.allMastersSeedBootstrap.shardGroup &&
+              member != predecessor && member->uuid != repair.replacementContainerUUID &&
+              member->state == ContainerState::healthy && member->runtimeReady && !member->processLost && !member->recoveryHeld &&
+              member->effectiveStatefulTopology(owner.plan).servingMode == StatefulTopologyServingMode::serve &&
+              neuronControlStreamActive(member->machine) && !statefulReseedRequired(member) &&
+              !statefulReseedPredecessorExcluded(member);
+        })) return "no other member of the group is known to hold its data; bring one back";
+    if (!memberRepairEndReadersCurrent()) return "a connected Brain runs an earlier version; update Prodigy on every Brain";
+    return nullptr;
+  }
+
+  void holdLostStatefulReseed(const ProdigyStatefulServingAuthority& repair, const char *reason)
+  {
+    String uuidText = {}, reasonText = {}, hold = {};
+    uuidText.assignItoh(repair.replacementContainerUUID);
+    reasonText.assign(reason);
+    hold.snprintf<"the repair of shard group {itoa} lost its replacement {} and stays open: {}"_ctv>(
+        repair.allMastersSeedBootstrap.shardGroup, uuidText, reasonText);
+    auto& lost = lostStatefulReseeds[repair.replacementContainerUUID];
+    lost.deploymentID = repair.deploymentID;
+    if (lost.hold.equals(hold)) return;
+    basics_log("statefulReseed deploymentID=%llu %s\n", (unsigned long long)repair.deploymentID, hold.c_str());
+    lost.hold = std::move(hold);
+  }
+
+  // The replacement is gone before the repair finished. The repair ends without
+  // it. A predecessor that is still there stays as it was before the repair and
+  // can be repaired again; if it is gone too, the slot is an ordinary lost one.
+  void endLostStatefulReseed(uint128_t replacementUUID)
+  {
+    auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
+    auto repair = std::find_if(authorities.begin(), authorities.end(), [&](const auto& authority) {
+      return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+          authority.replacementContainerUUID == replacementUUID;
+    });
+    if (repair == authorities.end()) return;
+    const uint64_t deploymentID = repair->deploymentID;
+    const uint32_t shardGroup = repair->allMastersSeedBootstrap.shardGroup;
+    auto owner = deployments.find(deploymentID);
+    if (owner == deployments.end() || !owner->second) return;
+    auto known = containers.find(repair->allMastersSeedBootstrap.qualificationRunUUID);
+    const ContainerView *predecessor = known == containers.end() ? nullptr : known->second;
+    // An ordered stop decides first whether the predecessor is still there.
+    if (predecessor && (predecessor->state == ContainerState::aboutToDestroy || predecessor->state == ContainerState::destroying)) return;
+    if (const char *refusal = lostStatefulReseedRefusal(*repair, *owner->second, predecessor))
+    {
+      holdLostStatefulReseed(*repair, refusal);
+      return;
+    }
+    authorities.erase(repair);
+    auto nextServing = statefulServingRuntimeStates.get();
+    std::erase_if(nextServing, [&](const auto& state) {
+      return state.plan.config.deploymentID() == deploymentID && state.plan.uuid == replacementUUID;
+    });
+    statefulServingRuntimeStates = std::move(nextServing);
+    lostStatefulReseeds.erase(replacementUUID);
+    String uuidText = {};
+    uuidText.assignItoh(replacementUUID);
+    basics_log("statefulReseed deploymentID=%llu shardGroup=%u ends without its lost replacement %s, predecessor %s\n",
+               (unsigned long long)deploymentID, unsigned(shardGroup), uuidText.c_str(), predecessor ? "kept" : "gone");
+    if (!predecessor) owner->second->refillLostRepairSlot(shardGroup);
+    commitMasterAuthorityStateChangeAsync({});
+  }
+
+  // Every open repair, on the heartbeat: end it once its predecessor or its
+  // replacement is gone. Nothing else repeats either step.
+  void resumeStatefulReseedRepairs()
+  {
+    Vector<std::pair<uint128_t, uint128_t>> repairs; // replacement, predecessor
+    for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
+      if (authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap)
+        repairs.emplace_back(authority.replacementContainerUUID, authority.allMastersSeedBootstrap.qualificationRunUUID);
+    if (!isActiveMaster() || repairs.empty())
+    {
+      lostStatefulReseeds.clear();
+      return;
+    }
+    if (!statefulServingRecoveryReady() || masterAuthorityPersistencePending || !containerRetirementAuthorityAcknowledged()) return;
+    for (const auto& [replacementUUID, predecessorUUID] : repairs)
+    {
+      if (masterAuthorityPersistencePending) return; // One durable step at a time.
+      if (containers.contains(replacementUUID))
+      {
+        lostStatefulReseeds.erase(replacementUUID);
+        if (!containers.contains(predecessorUUID)) completeStatefulReseedPredecessorRetirement(predecessorUUID);
+        continue;
+      }
+      const auto& authorities = masterAuthorityRuntimeState.statefulServingAuthorities;
+      const auto repair = std::find_if(authorities.begin(), authorities.end(), [&](const auto& authority) {
+        return authority.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+            authority.replacementContainerUUID == replacementUUID;
+      });
+      if (repair == authorities.end()) continue;
+      if (statefulReseedReplacementGone(*repair)) endLostStatefulReseed(replacementUUID);
+      else if (!repair->members.empty())
+        holdLostStatefulReseed(*repair, "its machine has not confirmed that it is gone; bring the machine back or remove it");
+    }
   }
 
   // A held member can accept the seed authority as soon as its Neuron
@@ -18332,6 +18577,16 @@ public:
                prodigyMasterAuthorityTerm(masterAuthorityRuntimeState.generation);
   }
 
+  // An elected term has one master. Once this Brain holds a revision of that
+  // term, the same master wrote every record held here, so a later revision
+  // of the term that lacks one says that the master ended it.
+  bool laterRevisionOfSameMaster(uint64_t incomingGeneration) const
+  {
+    return authorityElectionRequired() && incomingGeneration > masterAuthorityRuntimeState.generation &&
+           prodigyMasterAuthorityTerm(incomingGeneration) ==
+               prodigyMasterAuthorityTerm(masterAuthorityRuntimeState.generation);
+  }
+
   bool replicatedHistoryAcceptable(const ProdigyMasterAuthorityRuntimeState& incoming, uint8_t datacenterFragment) const
   {
     if (laterTermReplacesLocalHistory(incoming.generation) &&
@@ -18962,6 +19217,13 @@ public:
               next == incoming.runtimeState.statefulServingAuthorities.end() ? nullptr : &*next)) return false;
         continue;
       }
+      // A repair's record ends with the repair, and the same member can be
+      // repaired again before this Brain hears of either.
+      if (previous.phase == StatefulWorkerTopologyUpgradePhase::memberSeedBootstrap &&
+          laterRevisionOfSameMaster(incoming.runtimeState.generation) &&
+          (next == incoming.runtimeState.statefulServingAuthorities.end() ||
+           (next->revision > previous.revision &&
+            next->replacementContainerUUID != previous.replacementContainerUUID))) continue;
       if (next == incoming.runtimeState.statefulServingAuthorities.end() || next->initialCohortV1 ||
           next->revision < previous.revision ||
           (next->revision == previous.revision && *next != previous)) return false;
@@ -28503,6 +28765,8 @@ public:
         continue;
       }
 
+      if (machineAwayEmptyForOSUpdate(machine)) continue;
+
       if (machine->uuid == 0 || machine->runtimeReady == false ||
           persistedMachineInventoryUploaded.contains(machine->uuid) == false)
       {
@@ -28674,6 +28938,13 @@ public:
     // State sync marks recovered wormholes pending on every live Switchboard.
     // Keep scheduling stopped until those exact desired-state revisions have
     // been acknowledged; a rejected or timed-out route must remain fail closed.
+    // A machine away for its OS update gets every route again on its return.
+    bytell_hash_set<uint32_t> awayFragments;
+    for (Machine *machine : machines)
+      if (machine != nullptr && machine->fragment != 0 && machineAwayEmptyForOSUpdate(machine)) awayFragments.insert(machine->fragment);
+    const auto owedByMachineInReach = [&](const auto& fragments) {
+      return std::any_of(fragments.begin(), fragments.end(), [&](uint32_t fragment) { return awayFragments.contains(fragment) == false; });
+    };
     for (const auto& [uuid, container] : containers)
     {
       if (container == nullptr || persistedInventoryConfirmedAbsentContainers.contains(uuid) ||
@@ -28682,8 +28953,8 @@ public:
       {
         continue;
       }
-      if (container->wormholeRuntimePendingMachines.empty() == false ||
-          container->wormholeRuntimeFailedMachines.empty() == false)
+      if (owedByMachineInReach(container->wormholeRuntimePendingMachines) ||
+          owedByMachineInReach(container->wormholeRuntimeFailedMachines))
       {
         return reject("recovered wormhole runtime acknowledgement is pending or failed");
       }
@@ -28924,6 +29195,23 @@ public:
     return !receipt->completed || !receipt->durable;
   }
 
+  // A queued successor becomes the application index head before the
+  // predecessor has recovered. Skip empty queued or failed successors and
+  // recover the first runtime-bearing predecessor exactly once. A restored
+  // in-place planner reservation retains accounting but cannot supply that
+  // topology; its ordinary healthy-predecessor handoff rebinds the work.
+  static ApplicationDeployment *versionToRecover(ApplicationDeployment *head)
+  {
+    while (head->previous != nullptr &&
+           (head->state == DeploymentState::none || head->state == DeploymentState::waitingToDeploy ||
+            (head->state == DeploymentState::failed && head->lifecycleIsUnmaterialized())))
+    {
+      if (!head->lifecycleIsUnmaterialized() && !head->restoredReservationsAwaitHandoff()) break;
+      head = head->previous;
+    }
+    return head;
+  }
+
   void recoverDeploymentsAfterNeuronState(void)
   {
     if (weAreMaster) deploymentRecoveryOwed = true;
@@ -29034,18 +29322,7 @@ public:
         return;
       }
 
-      // A queued successor becomes the application index head before the
-      // predecessor has recovered. Skip empty queued or failed successors and
-      // recover the first runtime-bearing predecessor exactly once. A restored
-      // in-place planner reservation retains accounting but cannot supply that
-      // topology; its ordinary healthy-predecessor handoff rebinds the work.
-      while (head->previous != nullptr &&
-             (head->state == DeploymentState::none || head->state == DeploymentState::waitingToDeploy ||
-              (head->state == DeploymentState::failed && head->lifecycleIsUnmaterialized())))
-      {
-        if (!head->lifecycleIsUnmaterialized() && !head->restoredReservationsAwaitHandoff()) break;
-        head = head->previous;
-      }
+      head = versionToRecover(head);
       if (startsAfterOperatorCancellation(head->plan.config.deploymentID()))
       {
         continue;
@@ -31047,6 +31324,10 @@ public:
     expireWormholeRouteWaits(Time::msSinceBoot());
     replaceReplicasLostByFailedSuccessors();
     retryUnrecordedLaunches();
+    // The last older Neuron can also leave: its stream closes or its machine
+    // is retired, and no registration follows.
+    if (weAreMaster) resumeInPlaceRolloutsHeldForNeuronVersions();
+    offerFreedMachineCapacity();
     retryDeferredMachineFragmentAssignments();
     retryDeferredRecoveryPersistence();
     redriveOwedDeploymentRecovery();
@@ -31066,6 +31347,7 @@ public:
     }
     driveTransportCredentialEnrollmentOperations();
     resumeStatefulTopologyRetirements();
+    resumeStatefulReseedRepairs();
     // Registration can establish the conflicting claims before the first
     // authority-frontier replies arrive. Revisit the same qualified recovery
     // owner on the heartbeat so those replies complete a live split rather
@@ -39766,6 +40048,10 @@ public:
 #endif
     // The unix control socket is armed above: the endpoint can now serve.
     reconcileMothershipManagementEndpoint();
+    // Before anything can miss a machine that is only rebooting for its update.
+    for (BrainView *peer : brains)
+      if (peer != nullptr) peer->issuedOSUpdatesFollowed = false;
+    inheritIssuedOSUpdates(false);
 
     if (deploymentPlans.empty() == false || lacksNamedCopies())
     {
@@ -39884,6 +40170,7 @@ public:
 
     awaitSelfElectionMachineInventoryIfNeeded(coro, suspendIndex);
     persistedMachineInventoryEnumerated = true;
+    inheritIssuedOSUpdates(true);
     adoptInheritedBrainMachineCarriers();
     armSpotDecommissionChecker();
 
@@ -40087,6 +40374,9 @@ public:
 
     // Ahead of the request, which tells a new master that it has them all.
     offerApiCredentialSets(brain, false);
+    // Also ahead of it: the reply replaces this Brain's list.
+    if (brain->issuedOSUpdatesCapabilityAcknowledged && issuedOSUpdates.empty() == false && issuedOSUpdatesFrom != brain->uuid)
+      appendIssuedOSUpdates(brain);
     String serializedRequest = {};
     BitseryEngine::serialize(serializedRequest, request);
     Message::construct(brain->wBuffer, BrainTopic::reconcileState, serializedRequest);
@@ -40257,6 +40547,7 @@ public:
     pendingDesignatedMasterPeerKey = 0;
     withdrawMasterMissingVote();
     brain->isMasterBrain = true;
+    forgetIssuedOSUpdatesUnder(brain);
     hasCompletedInitialMasterElection = true;
     String masterUUIDText = {};
     masterUUIDText.snprintf<"{itoa}"_ctv>(brain->uuid);
@@ -40920,6 +41211,27 @@ public:
       if (owner && !owner->pendingReplacementGroups.empty()) waiting.push_back(id);
     for (uint64_t id : waiting)
       if (const auto it = deployments.find(id); it != deployments.end() && it->second) it->second->placePendingReplacements();
+  }
+
+  // Room that another application's containers leave on a ready machine is no
+  // machine event. Offer it once to every deployment that is short.
+  void offerFreedMachineCapacity()
+  {
+    if (!isActiveMaster() || recoveringPersistedNeuronInventory || !std::exchange(machineCapacityFreed, false)) return;
+    placePendingReplacements();
+    retryManagedDeploymentSupply();
+    Vector<uint64_t> waiting;
+    for (const auto& [applicationID, head] : deploymentsByApp)
+    {
+      (void)applicationID;
+      if (head == nullptr || head->plan.config.type != ApplicationType::stateless) continue;
+      ApplicationDeployment *version = versionToRecover(head);
+      // One still scheduling places what it is short of itself.
+      if (version->state == DeploymentState::deploying && version->nUnplaced() > 0 &&
+          version->unlaunchedPlannerReservationsQuiescent()) waiting.push_back(version->plan.config.deploymentID());
+    }
+    for (uint64_t id : waiting)
+      if (const auto it = deployments.find(id); it != deployments.end() && it->second) it->second->recoverAfterReboot();
   }
 
   void retryManagedDeploymentSupply()
@@ -42118,6 +42430,7 @@ public:
     discardPersistedMachineStateUploadInventory(machine);
     machinesAwaitingPostCloseInventory.erase(machine->uuid);
     restoredContainerInventoryReplayByMachine.erase(machine->uuid);
+    noteOSUpdateEnded(machine->uuid);
 
     machines.erase(machine);
     for (auto indexed = machinesByUUID.begin(); indexed != machinesByUUID.end();)
@@ -42866,6 +43179,160 @@ public:
     commitMasterAuthorityStateChangeAsync({});
   }
 
+  // The machines with an OS update command out, or about to be. The master
+  // lists them to every Brain before the command leaves, so that the next
+  // master waits for such a machine instead of repairing it as a lost one. In
+  // memory only: if all Brains restart at once, it is an ordinary loss.
+  struct IssuedOSUpdate {
+    String osID;
+    String fromVersionID;
+    uint8_t unchangedReturns = 0;
+    // A later master took it over and gave it the whole window again. That
+    // happens once, so a dead machine still fails in bounded time.
+    bool windowRestarted = false;
+    int64_t awayUntilMs = 0; // on this Brain's own clock
+    // Brains that also hold it from a former master.
+    bytell_hash_set<uint128_t> alsoHeldBy;
+  };
+  bytell_hash_map<uint128_t, IssuedOSUpdate> issuedOSUpdates;
+  uint128_t issuedOSUpdatesFrom = 0; // the master whose list this is
+
+  int64_t osUpdateWholeWindowMs(void) const
+  {
+    return normalizedOSUpdateCommandRebootDeadlineMs() + int64_t(prodigyBrainOSUpdateRebootWatchdogMs);
+  }
+
+  // A window of an update that was taken over twice ends with the update.
+  int64_t osUpdateWindowMs(const Machine *machine, int64_t wholeMs) const
+  {
+    const auto update = issuedOSUpdates.find(machine->uuid);
+    if (update == issuedOSUpdates.end() || update->second.windowRestarted == false) return wholeMs;
+    const int64_t leftMs = std::max<int64_t>(update->second.awayUntilMs - Time::msSinceBoot(), prodigyBrainHardRebootWatchdogMs);
+    return std::min(wholeMs, leftMs);
+  }
+
+  void appendIssuedOSUpdates(BrainView *peer)
+  {
+    const int64_t nowMs = Time::msSinceBoot();
+    BrainIssuedOSUpdates list = {};
+    for (const auto& [uuid, update] : issuedOSUpdates)
+    {
+      if (update.awayUntilMs <= nowMs) continue;
+      BrainIssuedOSUpdate& entry = list.updates.emplace_back();
+      entry.machineUUID = uuid;
+      entry.osID.assign(update.osID);
+      entry.fromVersionID.assign(update.fromVersionID);
+      entry.awayForMs = uint32_t(std::min<int64_t>(update.awayUntilMs - nowMs, UINT32_MAX));
+      entry.unchangedReturns = update.unchangedReturns;
+      entry.windowRestarted = update.windowRestarted;
+    }
+    String serialized = {};
+    BitseryEngine::serialize(serialized, list);
+    Message::construct(peer->wBuffer, BrainTopic::replicateIssuedOSUpdates, serialized);
+  }
+
+  void sendIssuedOSUpdates(BrainView *peer)
+  {
+    if (isActiveMaster() == false || peer == nullptr || peer->issuedOSUpdatesFollowed == false || peer->registrationFresh == false ||
+        peer->issuedOSUpdatesCapabilityAcknowledged == false || peerSocketActive(peer) == false) return;
+    appendIssuedOSUpdates(peer);
+    Ring::queueSend(peer);
+  }
+
+  void noteOSUpdateIssued(const Machine *machine)
+  {
+    IssuedOSUpdate update = {};
+    update.osID.assign(machine->osID);
+    update.fromVersionID.assign(machine->osVersionID);
+    update.unchangedReturns = machine->osUpdateUnchangedReturns;
+    update.awayUntilMs = Time::msSinceBoot() + osUpdateWholeWindowMs();
+    issuedOSUpdates.insert_or_assign(machine->uuid, std::move(update));
+    issuedOSUpdatesFrom = selfBrainUUID();
+    for (BrainView *peer : brains) sendIssuedOSUpdates(peer);
+  }
+
+  void noteOSUpdateEnded(uint128_t machineUUID)
+  {
+    if (issuedOSUpdates.erase(machineUUID) == 0) return;
+    for (BrainView *peer : brains) sendIssuedOSUpdates(peer);
+  }
+
+  void takeIssuedOSUpdates(BrainView *from, const BrainIssuedOSUpdates& list)
+  {
+    if (peerIsCurrentMasterAuthority(from) == false)
+    {
+      for (const BrainIssuedOSUpdate& entry : list.updates)
+        if (auto held = issuedOSUpdates.find(entry.machineUUID); held != issuedOSUpdates.end()) held->second.alsoHeldBy.insert(from->uuid);
+      return;
+    }
+    issuedOSUpdates.clear();
+    issuedOSUpdatesFrom = from->uuid;
+    for (const BrainIssuedOSUpdate& entry : list.updates)
+    {
+      if (entry.machineUUID == 0) continue;
+      IssuedOSUpdate update = {};
+      update.osID.assign(entry.osID);
+      update.fromVersionID.assign(entry.fromVersionID);
+      update.unchangedReturns = entry.unchangedReturns;
+      update.windowRestarted = entry.windowRestarted;
+      update.awayUntilMs = Time::msSinceBoot() + std::min<int64_t>(entry.awayForMs, osUpdateWholeWindowMs());
+      issuedOSUpdates.insert_or_assign(entry.machineUUID, std::move(update));
+    }
+  }
+
+  // A master on an earlier release settles these machines without a word.
+  void forgetIssuedOSUpdatesUnder(const BrainView *master)
+  {
+    if (master->placementPolicyCapabilityAcknowledged && master->issuedOSUpdatesCapabilityAcknowledged == false) issuedOSUpdates.clear();
+  }
+
+  // This Brain became master: the updates under way go on as if it had sent
+  // their commands itself.
+  void inheritIssuedOSUpdates(bool machinesEnumerated)
+  {
+    const int64_t nowMs = Time::msSinceBoot();
+    Vector<uint128_t> settled = {};
+    for (auto& [uuid, update] : issuedOSUpdates)
+    {
+      Machine *machine = findMachineByUUID(uuid);
+      if (machine == nullptr && machinesEnumerated == false) continue;
+      if (machine != nullptr && machine->osUpdateCommandIssued) continue;
+      if (machine == nullptr || update.awayUntilMs <= nowMs || machine->state == MachineState::hardwareFailure ||
+          machine->state == MachineState::decommissioning || machineIdentityIsRetiring(*machine))
+      {
+        settled.push_back(uuid);
+        continue;
+      }
+      if (update.windowRestarted == false) update.awayUntilMs = nowMs + osUpdateWholeWindowMs();
+      update.windowRestarted = true;
+      // Its policy is found by the OS, which this Brain may not have heard yet.
+      if (machine->osID.size() == 0) machine->osID.assign(update.osID);
+      if (machine->osVersionID.size() == 0) machine->osVersionID.assign(update.fromVersionID);
+      machine->osUpdateFromVersionID.assign(update.fromVersionID);
+      machine->osUpdateUnchangedReturns = update.unchangedReturns;
+      machine->osUpdateRefusal.clear();
+      machine->osUpdateCommandIssued = true;
+      machine->state = MachineState::updatingOS;
+      armOSUpdateCommandWatchdog(machine);
+      basics_log("os update inherited uuid=%llu private4=%u leftMs=%lld\n",
+                 (unsigned long long)machine->uuid, unsigned(machine->private4), (long long)(update.awayUntilMs - nowMs));
+    }
+    for (uint128_t uuid : settled) issuedOSUpdates.erase(uuid);
+    issuedOSUpdatesFrom = selfBrainUUID();
+  }
+
+  // The former master emptied the machine before its command, so an absent
+  // inventory holds back nothing while it reboots. A Brain that was cut off
+  // can have missed the end of the update, and what was placed there since.
+  // Every master acts with a majority, so a majority must still hold it.
+  bool machineAwayEmptyForOSUpdate(Machine *machine) const
+  {
+    const auto update = issuedOSUpdates.find(machine->uuid);
+    return update != issuedOSUpdates.end() && machine->osUpdateCommandIssued && neuronControlStreamActive(machine) == false &&
+           (machine->state == MachineState::updatingOS || machine->state == MachineState::hardRebooting) &&
+           machine->indexedContainerCount() == 0 && update->second.alsoHeldBy.size() + 1 >= uint32_t(nBrains / 2) + 1;
+  }
+
   // The first failed OS update ends the rollout: the same command would
   // likely fail on the next machine too. The switched-off setting is part of
   // the replicated configuration, so a later master, on any version, starts
@@ -42976,6 +43443,8 @@ public:
     osID.assign(policy->osID); version.assign(policy->targetVersionID); command.assign(policy->command);
     machine->state = MachineState::updatingOS;
     machine->osUpdateCommandIssued = true;
+    // Ahead of the command, which waits for the write below.
+    noteOSUpdateIssued(machine);
     persistLocalRuntimeStateAsync([this, lifetime, epoch, uuid, current = machine, streamGeneration, previousState,
         osID = std::move(osID), version = std::move(version), command = std::move(command)](bool durable) {
       if (lifetime.expired() || masterAuthorityEpoch != epoch) return;
@@ -42989,6 +43458,7 @@ public:
       {
         current->osUpdateCommandIssued = false;
         current->state = previousState;
+        noteOSUpdateEnded(uuid);
         armOSUpdateWakeup(normalizedMachineUpdateCadenceMs());
         return;
       }
@@ -43324,6 +43794,7 @@ public:
       machine->osUpdateCommandIssued = false;
       machine->osUpdateRefusal.clear();
       cancelOSUpdateCommandWatchdog(machine);
+      noteOSUpdateEnded(machine->uuid);
     }
   }
 
@@ -43629,7 +44100,7 @@ public:
     timeout->identifier = machine->uuid;
     timeout->originator = machine;
     timeout->dispatcher = this;
-    timeout->setTimeoutMs(normalizedOSUpdateCommandRebootDeadlineMs());
+    timeout->setTimeoutMs(osUpdateWindowMs(machine, normalizedOSUpdateCommandRebootDeadlineMs()));
     RingDispatcher::installMultiplexee(timeout, this);
     Ring::queueTimeout(timeout);
     machine->osUpdateCommandWatchdog = timeout;
@@ -43901,10 +44372,11 @@ public:
       return;
     }
 
-    Vector<ContainerView *> settledContainers = {};
+    // Restored readiness can launch or destroy members, which changes
+    // `containers`: act on the settled ones only after the sweep, by UUID.
+    Vector<uint128_t> settledContainers = {};
     for (const auto& [uuid, container] : containers)
     {
-      (void)uuid;
       if (container == nullptr)
       {
         continue;
@@ -43918,31 +44390,37 @@ public:
       {
         continue;
       }
-      const bool settled = container->wormholeRuntimePendingMachines.empty() &&
-          container->wormholeRuntimeFailedMachines.empty();
-      if (settled)
+      if (container->wormholeRuntimePendingMachines.empty() && container->wormholeRuntimeFailedMachines.empty())
       {
-        container->wormholeRuntimeFailure.clear();
-        if (container->wormholeRuntimeFailureSuppressedReady)
-        {
-          restoreWormholeRuntimeReadiness(container);
-        }
+        settledContainers.push_back(uuid);
+        continue;
       }
       armWormholeRuntimeAckDeadline(container);
       replicateContainerRuntimeStateToFollowers(container);
-      if (settled)
+    }
+    for (uint128_t uuid : settledContainers)
+    {
+      auto settled = containers.find(uuid);
+      if (settled == containers.end() || settled->second == nullptr) continue;
+      ContainerView *container = settled->second;
+      container->wormholeRuntimeFailure.clear();
+      if (container->wormholeRuntimeFailureSuppressedReady)
       {
-        settledContainers.push_back(container);
+        restoreWormholeRuntimeReadiness(container);
       }
+      armWormholeRuntimeAckDeadline(container);
+      replicateContainerRuntimeStateToFollowers(container);
     }
     // A retired machine no longer has to apply anything: release the rollout
-    // steps and completions that waited only on it, after the sweep.
-    for (ContainerView *container : settledContainers)
+    // steps and completions that waited only on it.
+    for (uint128_t uuid : settledContainers)
     {
-      if (auto owner = deployments.find(container->deploymentID);
+      auto settled = containers.find(uuid);
+      if (settled == containers.end() || settled->second == nullptr) continue;
+      if (auto owner = deployments.find(settled->second->deploymentID);
           owner != deployments.end() && owner->second != nullptr)
       {
-        owner->second->containerWormholeRoutesSettled(container);
+        owner->second->containerWormholeRoutesSettled(settled->second);
       }
     }
   }
@@ -43975,10 +44453,21 @@ public:
       handleMachineStateChange(machine, MachineState::missing);
       return;
     }
+    const bool changed = machine->osUpdateFromVersionID.size() > 0 && !machine->osVersionID.equals(machine->osUpdateFromVersionID);
+    // The master that began this update may have died before its command left,
+    // or before it read a refusal. Ask once more: a running command is joined.
+    if (const auto update = issuedOSUpdates.find(machine->uuid); changed == false && update != issuedOSUpdates.end() &&
+        update->second.windowRestarted && osUpdateWithdrawn(machine) == false && osUpdatePolicyForMachine(machine) != nullptr)
+    {
+      onDrainCompleteForOSUpdate(machine);
+      isMachineDrained(machine);
+      return;
+    }
     // The update command ran and the machine is still up on its old system.
     // That says nothing about the machine, so it keeps its place.
     String why = {};
-    why.snprintf<"the update command did not reboot it within {itoa} seconds"_ctv>(normalizedOSUpdateCommandRebootDeadlineMs() / 1000);
+    if (changed) why = osUpdateReturnedOn(machine); // it had rebooted before this Brain became master
+    else why.snprintf<"the update command did not reboot it within {itoa} seconds"_ctv>(normalizedOSUpdateCommandRebootDeadlineMs() / 1000);
     stopOSUpdates(machine, why);
     returnMachineAfterFailedOSUpdate(machine);
   }
@@ -44458,6 +44947,13 @@ public:
               armMachineNeuronReconnect(machine, prodigyBrainHardRebootReconnectWindowMs);
             }
           }
+          else if (bundleTransitionPending(machine) && neuronControlStreamActive(machine))
+          {
+            // Back inside a bundle step, which ends with its own receipts.
+            cancelMachineSSHRemediation(machine);
+            cancelMachineSoftWatchdog(machine);
+            machine->state = MachineState::neuronRebooting;
+          }
           else if (machine->osUpdateCommandIssued && (neuronControlStreamActive(machine) || machine->inventoryQuarantined))
           {
             // Back, but not on the target version or not ready to serve.
@@ -44524,10 +45020,16 @@ public:
             break;
           }
 
-          // Owned process transitions keep their own bounded owners.
-          if (machineHasCurrentAuthenticatedBrainReturn(machine) || machine->inBinaryUpdate ||
-              workerBundleUpgradeTransitionPending(machine) || updateSelfFollowerTransitionPending(machine))
+          if (machineHasCurrentAuthenticatedBrainReturn(machine))
           {
+            break;
+          }
+
+          // Its Neuron is back inside a bundle step, which ends with its own
+          // receipts. The state lets a later loss start remediation again.
+          if (bundleTransitionPending(machine) && neuronControlStreamActive(machine))
+          {
+            machine->state = MachineState::neuronRebooting;
             break;
           }
 
@@ -46465,14 +46967,21 @@ public:
     for (ContainerView *container : served) withdrawReplicaFromNewFlowRings(container, "master-lost");
   }
 
+  // The machine was told to exec its new bundle and has not finished that step.
+  bool bundleTransitionPending(const Machine *machine) const
+  {
+    return machine != nullptr &&
+           (machine->inBinaryUpdate || workerBundleUpgradeTransitionPending(machine) ||
+            updateSelfFollowerTransitionPending(machine));
+  }
+
   // A Neuron process replaced by a planned in-place transition keeps its
   // containers, so its changed boot identity alone does not prove them gone.
   // Its fresh inventory decides instead.
   bool machineInPlannedInPlaceTransition(const Machine *machine) const
   {
     return machine != nullptr &&
-           (machine->inBinaryUpdate || workerBundleUpgradeTransitionPending(machine) ||
-            updateSelfFollowerTransitionPending(machine) || inheritedBundleExecPending(machine));
+           (bundleTransitionPending(machine) || inheritedBundleExecPending(machine));
   }
 
   void handleMachineStateChange(Machine *machine, MachineState newState)
@@ -46887,9 +47396,11 @@ public:
             for (const auto& [applicationID, head] : deploymentsByApp)
             {
               (void)applicationID;
+              // A version queued behind a rollout starts when that one ends,
+              // so the machine is offered to the rollout.
               if (head && !head->plan.isStateful)
               {
-                head->recoverAfterReboot();
+                versionToRecover(head)->recoverAfterReboot();
               }
             }
           }
@@ -46937,11 +47448,13 @@ public:
               }
             case MachineState::updatingOS:
               {
-                basics_log("machine os update reboot wait uuid=%llu private4=%u watchdogMs=%u reconnectWindowMs=%u\n",
+                const int64_t watchdogMs = osUpdateWindowMs(machine, prodigyBrainOSUpdateRebootWatchdogMs);
+                const int64_t reconnectWindowMs = watchdogMs - (prodigyBrainOSUpdateRebootWatchdogMs - prodigyBrainOSUpdateReconnectWindowMs);
+                basics_log("machine os update reboot wait uuid=%llu private4=%u watchdogMs=%lld reconnectWindowMs=%lld\n",
                            (unsigned long long)machine->uuid,
                            unsigned(machine->private4),
-                           unsigned(prodigyBrainOSUpdateRebootWatchdogMs),
-                           unsigned(prodigyBrainOSUpdateReconnectWindowMs));
+                           (long long)watchdogMs,
+                           (long long)reconnectWindowMs);
                 cancelOSUpdateCommandWatchdog(machine);
                 machine->state = MachineState::hardRebooting;
                 machine->lastHardRebootMs = Time::now<TimeResolution::ms>();
@@ -46950,7 +47463,7 @@ public:
 
                 if (isActiveMaster())
                 {
-                  armMachineNeuronReconnect(machine, prodigyBrainOSUpdateReconnectWindowMs);
+                  armMachineNeuronReconnect(machine, reconnectWindowMs);
                 }
 
                 if (machine->brain)
@@ -46963,7 +47476,7 @@ public:
                 timeout->identifier = machine->uuid;
                 timeout->originator = machine;
                 timeout->dispatcher = this;
-                timeout->setTimeoutMs(prodigyBrainOSUpdateRebootWatchdogMs);
+                timeout->setTimeoutMs(watchdogMs);
                 RingDispatcher::installMultiplexee(timeout, this);
                 Ring::queueTimeout(timeout);
                 machine->hardRebootWatchdog = timeout;
@@ -47023,9 +47536,13 @@ public:
           // If we transitioned here during a binary update, give it space (state will be neuronRebooting).
           // A Brain follower uses the same rule only after its exact durable
           // transition command was issued; an arbitrary follower loss must
-          // still enter ordinary remediation.
-          if (machine->inBinaryUpdate || workerBundleUpgradeTransitionPending(machine) ||
-              updateSelfFollowerTransitionPending(machine))
+          // still enter ordinary remediation. The space is one bounded
+          // reconnect window: a machine that stays away longer is lost, and
+          // only its recovery or retirement lets the update go on.
+          const bool remediationStarted =
+              oldState == MachineState::neuronRebooting || oldState == MachineState::hardRebooting ||
+              machine->softWatchdog != nullptr || machine->hardRebootWatchdog != nullptr;
+          if (remediationStarted == false && bundleTransitionPending(machine))
           {
             if (updateSelfFollowerTransitionPending(machine))
             {
@@ -47038,6 +47555,7 @@ public:
               PRODIGY_DEBUG_FLUSH();
             }
             machine->state = MachineState::neuronRebooting;
+            armMachineNeuronReconnect(machine, prodigyBrainBundleStepReconnectWindowMs);
             break;
           }
 
@@ -47392,6 +47910,7 @@ public:
               preparation->stagedBundlePath, preparation->installRoot, approved.bundleSHA256,
               approved.contract.prodigySHA256, *preparation->install,
               &preparation->failure, "/proc/self/exe"_ctv);
+          if (preparation->ready) prodigyReadStagedContainerControlHandoff(*preparation->install);
         },
         [this, preparation, lifetime] {
           if (lifetime.expired()) return;
@@ -47514,6 +48033,9 @@ public:
       basics_log("transitionToNewBundle publication failed; restarting incumbent: %s\n",
                  failure.c_str());
     }
+    // Either image reads them: the successor said so, or this one resumes.
+    Vector<int> controlFDs;
+    if (thisNeuron) thisNeuron->exposeContainerControlsForBundleExec(controlFDs);
     Ring::shutdownForExec();
 
     long maxFD = sysconf(_SC_OPEN_MAX);
@@ -47524,7 +48046,8 @@ public:
     for (int fd = 3; fd < maxFD; ++fd)
     {
       if (fd != bundleExecInstall->sourceRootFD &&
-          fd != bundleExecInstall->stageRootFD && fd != carrierFD) close(fd);
+          fd != bundleExecInstall->stageRootFD && fd != carrierFD &&
+          std::find(controlFDs.begin(), controlFDs.end(), fd) == controlFDs.end()) close(fd);
     }
 
     if (haveArguments) execv(binaryPathText.c_str(), argv.data());
@@ -54793,7 +55316,7 @@ public:
         updateSelfWorkerFailure.assign("worker staging acknowledgement lacks bound transition capability"_ctv);
       else
       {
-        updateSelfWorkerFailure = status;
+        updateSelfWorkerFailure.assign(status);
         if (updateSelfWorkerFailure.empty() || (success && transitionCapable))
           updateSelfWorkerFailure.assign("worker staging acknowledgement digest mismatch"_ctv);
       }
@@ -55708,7 +56231,7 @@ public:
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability |
         ProdigyOperatorDevicesCapability | ProdigyPanelsCapability | ProdigyOSUpdateStopCapability |
         ProdigyGrowthMaximumCapability | ProdigyTransportCredentialCompactionCapability |
-        ProdigyRetainedContainersCapability;
+        ProdigyRetainedContainersCapability | ProdigyIssuedOSUpdatesCapability;
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     // During enrollment both peers can already decode the active schema.
     // Advertise reader support even when one peer finishes a round first.
@@ -55815,6 +56338,7 @@ public:
         incomingTopic != BrainTopic::peerAddressCandidates && incomingTopic != BrainTopic::peerHeartbeat &&
         incomingTopic != BrainTopic::masterMissing && incomingTopic != BrainTopic::observeAuthorityElection &&
         incomingTopic != BrainTopic::advertiseCapabilities && incomingTopic != BrainTopic::acknowledgeCapabilities &&
+        incomingTopic != BrainTopic::replicateIssuedOSUpdates &&
         incomingTopic != BrainTopic::replicateMasterAuthorityState && incomingTopic != BrainTopic::relinquishMasterStatus)
       return;
     uint8_t *args = message->args;
@@ -56066,6 +56590,14 @@ public:
             break;
           }
           forgetContainersNotRetained(serialized);
+          break;
+        }
+      case BrainTopic::replicateIssuedOSUpdates:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          BrainIssuedOSUpdates list = {};
+          if (bv != nullptr && bv->registrationFresh && BitseryEngine::deserializeSafe(serialized, list)) takeIssuedOSUpdates(bv, list);
           break;
         }
       case BrainTopic::replicateMetricsSnapshot:
@@ -56385,6 +56917,8 @@ public:
             finishApiCredentialCollection();
           }
           bv->retainedContainersDue = true;
+          bv->issuedOSUpdatesFollowed = true;
+          sendIssuedOSUpdates(bv);
           copyInventoryReporters.insert(bv->uuid);
           bytell_hash_set<uint64_t> deploymentIDs;
           for (uint64_t deploymentID : request.deploymentIDs)
@@ -56573,6 +57107,7 @@ public:
           bv->osUpdateStopCapabilityAcknowledged = false;
           bv->transportCredentialCompactionCapabilityAcknowledged = false;
           bv->retainedContainersCapabilityAcknowledged = false;
+          bv->issuedOSUpdatesCapabilityAcknowledged = false;
           bv->growthMaximumCapabilityAcknowledged = false;
           bv->panelsCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityAcknowledged = false;
@@ -57400,6 +57935,9 @@ public:
           settleOSUpdateStopRecord();
           bv->transportCredentialCompactionCapabilityAcknowledged = (capabilities & ProdigyTransportCredentialCompactionCapability) != 0;
           bv->retainedContainersCapabilityAcknowledged = (capabilities & ProdigyRetainedContainersCapability) != 0;
+          bv->issuedOSUpdatesCapabilityAcknowledged = (capabilities & ProdigyIssuedOSUpdatesCapability) != 0;
+          if (peerIsCurrentMasterAuthority(bv)) forgetIssuedOSUpdatesUnder(bv);
+          sendIssuedOSUpdates(bv);
           bv->growthMaximumCapabilityAcknowledged = (capabilities & ProdigyGrowthMaximumCapability) != 0;
           bv->panelsCapabilityAcknowledged = (capabilities & ProdigyPanelsCapability) != 0;
           bv->apiCredentialCollectionAcknowledged = (capabilities & ProdigyApiCredentialCollectionCapability) != 0;
@@ -58372,7 +58910,7 @@ public:
     termination.observedAtMs = approxTimeMs > 0 ? approxTimeMs : Time::now<TimeResolution::ms>();
     if (report.size() > 0)
     {
-      termination.summary = report;
+      termination.summary.assign(report);
     }
     else
     {
@@ -63611,6 +64149,7 @@ public:
           if (args != message->terminal() || BitseryEngine::deserializeSafe(encoded, request) == false ||
               upgradeAdmissionCapacityRequestIsValid(request) == false)
           {
+            queueCloseIfActive(mothership, "upgrade-admission-invalid-request");
             break;
           }
           if (pendingMothershipUpgradeAdmissionReport != nullptr)
@@ -63648,7 +64187,11 @@ public:
         }
       case MothershipTopic::pullUpgradeRolloutReport:
         {
-          if (args != message->terminal()) break;
+          if (args != message->terminal())
+          {
+            queueCloseIfActive(mothership, "upgrade-rollout-invalid-request");
+            break;
+          }
           ProdigyUpgradeRolloutReport report = {};
           collectUpgradeRolloutReport(report);
           String serialized = {};
@@ -66347,6 +66890,7 @@ public:
           {
             std::fprintf(stderr, "brain statefulStoreReseed mothership query dropped reason=invalid-request\n");
             std::fflush(stderr);
+            queueCloseIfActive(mothership, "stateful-reseed-invalid-request");
             break;
           }
           const char *targetFailure = nullptr;
@@ -66399,7 +66943,11 @@ public:
           String encoded = {}; Message::extractToStringView(args, encoded);
           ProdigyStatefulStoreProofRecovery request = {};
           if (args != message->terminal() || !BitseryEngine::deserializeSafe(encoded, request) || request.response ||
-              !prodigyStatefulStoreProofRecoveryValid(request)) break;
+              !prodigyStatefulStoreProofRecoveryValid(request))
+          {
+            queueCloseIfActive(mothership, "stateful-proof-recovery-invalid-request");
+            break;
+          }
           request.accepted = recoverStatefulStoreProof(request); request.response = true;
           String reply; BitseryEngine::serialize(reply, request);
           Message::construct(mothership->wBuffer, MothershipTopic::statefulStoreProofRecovery, reply);
@@ -66486,16 +67034,12 @@ public:
           uint16_t applicationID;
           Message::extractArg<ArgumentNature::fixed>(args, applicationID);
 
-          if (unlikely(applicationID == 0))
-          {
-            return;
-          }
-
           String serializedPlan;
-          Message::extractToStringView(args, serializedPlan);
+          if (applicationID != 0) Message::extractToStringView(args, serializedPlan);
 
           if (unlikely(serializedPlan.size() == 0))
           {
+            queueCloseIfActive(mothership, "spin-application-invalid-request");
             return;
           }
 
@@ -66899,15 +67443,10 @@ public:
                       brainConfig,
                       whitehole.family) == nullptr)
               {
-                if (whitehole.family == ExternalAddressFamily::ipv6)
-                {
-                  rejectInvalidPlan("invalid plan: no registered routable ipv6 prefix usable for whiteholes"_ctv);
-                }
-                else
-                {
-                  rejectInvalidPlan("invalid plan: no registered routable ipv4 prefix usable for whiteholes"_ctv);
-                }
-
+                String reason, failure;
+                describeMissingWhiteholePrefix(brainConfig, whitehole.family, reason);
+                failure.snprintf<"invalid plan: {}"_ctv>(reason);
+                rejectInvalidPlan(failure);
                 return;
               }
 
@@ -68045,7 +68584,9 @@ public:
       // }
       default:
         // Unknown and reserved (retired) topics are rejected without side
-        // effects; no case may decode a reserved slot.
+        // effects; no case may decode a reserved slot. The close tells a
+        // Mothership of another version, which may wait without a deadline.
+        queueCloseIfActive(mothership, "unknown-topic");
         break;
     }
   }
@@ -68712,6 +69253,88 @@ public:
     }
   }
 
+  // A container's process ended on its machine, or restarts there.
+  void noteContainerEnded(NeuronView *neuron, uint128_t containerUUID, int64_t approxTimeMs, int signal, const String& report, bool restarted)
+  {
+    auto it = containers.find(containerUUID);
+    if (it == containers.end()) return;
+    ContainerView *container = it->second;
+    Machine *machine = container->machine;
+    // The UUID survives process restart. Only the machine that owns
+    // this replica can report its exit or change its recovery state.
+    if (!machine || !neuron || neuron->machine != machine || neuron != &machine->neuron)
+    {
+      basics_log("brain rejected container failure from a different machine uuid=%llu\n",
+                 (unsigned long long)containerUUID);
+      return;
+    }
+    const bool restoredInventoryProgress =
+        noteRestoredContainerInventoryReplayProgress(containerUUID, machine);
+
+    ApplicationDeployment *deployment = nullptr;
+    if (auto deploymentIt = deployments.find(container->deploymentID); deploymentIt != deployments.end())
+    {
+      deployment = deploymentIt->second;
+    }
+
+    // is it possible we'd ever destroy an application and orphan the containers? no right?
+    uint16_t applicationID = ApplicationConfig::extractApplicationID(container->deploymentID);
+    if (deployment == nullptr)
+    {
+      auto deploymentIt = deploymentsByApp.find(applicationID);
+      if (deploymentIt != deploymentsByApp.end())
+      {
+        deployment = deploymentIt->second;
+      }
+    }
+
+    if (deployment == nullptr)
+    {
+      return;
+    }
+
+    if (deployment->plan.config.type == ApplicationType::task && container->taskAttemptNumber > 0)
+    {
+      // A task launch or restore failure reaches Brain here; it is a
+      // failed attempt under the task's retry policy, never a crash
+      // that leaves the attempt "running".
+      // A held in-place recovery is not a terminal attempt.
+      if (restarted == false && signal != prodigyContainerRecoveryHeldSignal &&
+          deployment->plan.config.deploymentID() == container->deploymentID)
+      {
+        noteTaskAttemptTerminal(deployment, container, taskTerminationForContainerFailure(approxTimeMs, signal, report));
+      }
+      return;
+    }
+
+    deployment->containerFailed(container, approxTimeMs, signal, report, restarted);
+
+    if (restoredInventoryProgress)
+    {
+      recoverDeploymentsAfterNeuronState();
+    }
+
+    if (restarted == false)
+    {
+      isMachineDrained(machine);
+    }
+  }
+
+  // A kill takes its container out of the deployment before the Neuron
+  // answers. This one is still a member, so a former master ordered the kill
+  // and this one learned of it only now: its process ended for good.
+  bool noteMemberStoppedForFormerMaster(NeuronView *neuron, uint128_t containerUUID)
+  {
+    auto it = containers.find(containerUUID);
+    if (it == containers.end() || it->second == nullptr) return false;
+    ContainerView *container = it->second;
+    auto owner = deployments.find(container->deploymentID);
+    if (owner == deployments.end() || owner->second == nullptr || owner->second->containers.contains(container) == false) return false;
+    noteContainerLaunchSettled(containerUUID, neuron);
+    noteContainerEnded(neuron, containerUUID, Time::now<TimeResolution::ms>(), 0, "stopped on the order of a former master"_ctv, false);
+    return true;
+  }
+
   void neuronHandler(NeuronView *neuron, Message *message)
   {
     const auto *lifecycle = neuron && neuron->machine ? unfinishedTransportCredentialLifecycle(neuron->machine->uuid) : nullptr;
@@ -68896,6 +69519,7 @@ public:
           {
             Message::construct(neuron->wBuffer, NeuronTopic::machineHardwareInventoryFailure);
             Message::construct(neuron->wBuffer, NeuronTopic::containerCredentialFailing);
+            Message::construct(neuron->wBuffer, NeuronTopic::containerControlAbsent);
             neuron->answersMonitoring = true;
             if (neuronControlStreamActive(machine))
             {
@@ -69345,6 +69969,7 @@ public:
             uint32_t previousShardGroup = container->shardGroup;
             Machine *previousMachine = container->machine;
             ContainerState previousState = container->state;
+            const ApplicationLifetime previousLifetime = container->lifetime;
             bool previousRuntimeReady = container->runtimeReady;
             ContainerState uploadedState = plan.state;
             const bool continuingProcess = previousMachine == neuron->machine &&
@@ -69442,6 +70067,13 @@ public:
               container->clearStatefulTopologyCutoverBarrier();
             }
             container->machine = neuron->machine;
+            if (previousDeploymentID == container->deploymentID && previousLifetime == ApplicationLifetime::base &&
+                container->lifetime == ApplicationLifetime::canary)
+            {
+              // Its canary stage ended while this Neuron's stream was down.
+              container->lifetime = ApplicationLifetime::base;
+              container->proxySend(NeuronTopic::changeContainerLifetime, container->uuid, ApplicationLifetime::base);
+            }
             container->createdAtMs = plan.createdAtMs;
             container->taskAttemptNumber = plan.taskAttemptNumber;
             // The projected plan governs desired service/configuration; these
@@ -70099,6 +70731,27 @@ public:
           (void)noteContainerCredentialFailure(container, failure);
           break;
         }
+      case NeuronTopic::containerControlAbsent:
+        {
+          // containerUUID(16) reason{4}
+          uint128_t containerUUID = 0;
+          String reason = {};
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractToStringView(args, reason);
+          if (containerRuntimeStateRetired(masterAuthorityRuntimeState, containerUUID)) break;
+          auto it = containers.find(containerUUID);
+          if (it == containers.end() || it->second == nullptr) break;
+          ContainerView *container = it->second;
+          if (!container->machine || !neuron || neuron->machine != container->machine || neuron != &container->machine->neuron)
+          {
+            basics_log("brain rejected a control connection report from a different machine uuid=%llu\n", (unsigned long long)containerUUID);
+            break;
+          }
+          auto deployment = deployments.find(container->deploymentID);
+          if (deployment != deployments.end() && deployment->second != nullptr)
+            deployment->second->noteControlAbsence(container, reason);
+          break;
+        }
       case NeuronTopic::containerRuntimeReady:
         {
           uint128_t containerUUID = 0;
@@ -70135,9 +70788,12 @@ public:
           {
             break;
           }
-          for (const auto& [uuid, container] : containers)
+          for (const auto& [uuid, indexed] : containers)
           {
-            (void)uuid;
+            // Restored readiness can launch or destroy members, which moves
+            // this index entry.
+            const uint128_t containerUUID = uuid;
+            ContainerView *container = indexed;
             if (container == nullptr || container->machine == nullptr ||
                 container->generateContainerID() != operation.containerID ||
                 container->wormholeRuntimeRevision.equals(operation.revision) == false)
@@ -70240,6 +70896,8 @@ public:
             {
               recoverDeploymentsAfterNeuronState();
             }
+            if (auto live = containers.find(containerUUID);
+                live == containers.end() || live->second != container) break;
             // Once every target machine applied the routes the container is
             // reachable from outside: release a rollout step or completion
             // waiting on that. Last, after the receipt's own bookkeeping.
@@ -70546,7 +71204,9 @@ public:
             (void)noteContainerRetirementTerminal(containerUUID, neuron);
             break;
           }
+          if (noteMemberStoppedForFormerMaster(neuron, containerUUID)) break;
           completeContainerDestructionAcknowledgement(containerUUID);
+          noteStatefulReseedReplacementKilled(neuron, containerUUID);
           break;
         }
       case NeuronTopic::taskAttemptTerminal:
@@ -70684,71 +71344,7 @@ public:
           Message::extractArg<ArgumentNature::fixed>(args, restarted);
           noteContainerLaunchSettled(containerUUID, neuron);
 
-          if (auto it = containers.find(containerUUID); it != containers.end())
-          {
-            ContainerView *container = it->second;
-
-            Machine *machine = container->machine;
-            // The UUID survives process restart. Only the machine that owns
-            // this replica can report its exit or change its recovery state.
-            if (!machine || !neuron || neuron->machine != machine || neuron != &machine->neuron)
-            {
-              basics_log("brain rejected container failure from a different machine uuid=%llu\n",
-                         (unsigned long long)containerUUID);
-              break;
-            }
-            const bool restoredInventoryProgress =
-                noteRestoredContainerInventoryReplayProgress(containerUUID, machine);
-
-            ApplicationDeployment *deployment = nullptr;
-            if (auto deploymentIt = deployments.find(container->deploymentID); deploymentIt != deployments.end())
-            {
-              deployment = deploymentIt->second;
-            }
-
-            // is it possible we'd ever destroy an application and orphan the containers? no right?
-            uint16_t applicationID = ApplicationConfig::extractApplicationID(container->deploymentID);
-            if (deployment == nullptr)
-            {
-              auto deploymentIt = deploymentsByApp.find(applicationID);
-              if (deploymentIt != deploymentsByApp.end())
-              {
-                deployment = deploymentIt->second;
-              }
-            }
-
-            if (deployment == nullptr)
-            {
-              break;
-            }
-
-            if (deployment->plan.config.type == ApplicationType::task && container->taskAttemptNumber > 0)
-            {
-              // A task launch or restore failure reaches Brain here; it is a
-              // failed attempt under the task's retry policy, never a crash
-              // that leaves the attempt "running".
-              // A held in-place recovery is not a terminal attempt.
-              if (restarted == false && signal != prodigyContainerRecoveryHeldSignal &&
-                  deployment->plan.config.deploymentID() == container->deploymentID)
-              {
-                noteTaskAttemptTerminal(deployment, container, taskTerminationForContainerFailure(approxTimeMs, signal, report));
-              }
-              break;
-            }
-
-            deployment->containerFailed(container, approxTimeMs, signal, report, restarted);
-
-            if (restoredInventoryProgress)
-            {
-              recoverDeploymentsAfterNeuronState();
-            }
-
-            if (restarted == false)
-            {
-              isMachineDrained(machine);
-            }
-          }
-
+          noteContainerEnded(neuron, containerUUID, approxTimeMs, signal, report, restarted);
           break;
         }
       case NeuronTopic::requestContainerBlob:

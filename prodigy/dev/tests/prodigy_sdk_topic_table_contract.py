@@ -145,6 +145,9 @@ def neuron_sent_topics():
     """Every ContainerTopic the Neuron writes to a container's stream."""
     sent = set()
     for path in sorted((ROOT / "prodigy/neuron").glob("*.h")):
+        # It rebuilds frames that containers sent, for the next Neuron to read.
+        if path.name == "container.control.handover.h":
+            continue
         for line in path.read_text().splitlines():
             code = line.split("//")[0]
             if "case ContainerTopic::" in code:

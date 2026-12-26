@@ -1944,8 +1944,10 @@ public:
 
   bool quiesceProcessForBundleExec(void) override
   {
+    const bool successorAdopts = bundleExecInstall &&
+        prodigyTargetAdoptsContainerControls(bundleExecInstall->containerControlHandoffVersion);
     const bool containerControlsQuiesced = thisNeuron == nullptr ||
-                                         thisNeuron->quiesceContainerControlSocketsForBundleExec();
+                                         thisNeuron->quiesceContainerControlSocketsForBundleExec(successorAdopts);
     const bool neuronArtifactsQuiesced = thisNeuron == nullptr || thisNeuron->quiesceArtifactIOForBundleExec();
     const bool retainedPidfdsQuiesced = ContainerManager::quiesceRetainedNonChildPidfdPollsForBundleExec();
     const bool hostControlQuiesced = hostControlNetwork.shutdown();

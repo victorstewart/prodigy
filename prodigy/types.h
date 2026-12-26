@@ -720,6 +720,40 @@ static bool prodigySerializeRetiredSystemContainerPlan(S&& serializer)
   return true;
 }
 
+// An OS update whose command a master sent, or is about to send. The time is
+// what is left of it: no Brain can read another one's clock.
+struct BrainIssuedOSUpdate {
+  uint128_t machineUUID = 0;
+  String osID;
+  String fromVersionID;
+  uint32_t awayForMs = 0;
+  uint8_t unchangedReturns = 0;
+  bool windowRestarted = false;
+};
+
+template <typename S>
+static void serialize(S&& serializer, BrainIssuedOSUpdate& update)
+{
+  serializer.value16b(update.machineUUID);
+  serializer.text1b(update.osID, UINT32_MAX);
+  serializer.text1b(update.fromVersionID, UINT32_MAX);
+  serializer.value4b(update.awayForMs);
+  serializer.value1b(update.unchangedReturns);
+  serializer.value1b(update.windowRestarted);
+}
+
+class BrainIssuedOSUpdates {
+public:
+
+  Vector<BrainIssuedOSUpdate> updates;
+};
+
+template <typename S>
+static void serialize(S&& serializer, BrainIssuedOSUpdates& list)
+{
+  serializer.object(list.updates);
+}
+
 class BrainReconcileStateRequest {
 public:
 
@@ -5556,6 +5590,8 @@ static constexpr uint64_t ProdigyRetainedContainersCapability = uint64_t(1) << 4
 // The peer reads election response 3: a frontier whose sender lacks the plan
 // or image of a version that its state names, and so yields a tie.
 static constexpr uint64_t ProdigyAuthorityElectionYieldCapability = uint64_t(1) << 47;
+// The peer takes a master's list of the machines that are out for an OS update.
+static constexpr uint64_t ProdigyIssuedOSUpdatesCapability = uint64_t(1) << 48;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -9544,6 +9580,14 @@ static inline bool externalSubnetUsageIsValid(ExternalSubnetUsage usage)
 {
   return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both ||
       usage == ExternalSubnetUsage::interCluster;
+}
+
+// Any machine of the fleet can receive the replies to a whitehole on a fleet
+// prefix, and only the machine that hosts the container can deliver them. An
+// earlier version registered such prefixes: what is placed on them stays.
+static inline bool distributableExternalSubnetSplitsWhiteholeReplies(const DistributableExternalSubnet& subnet)
+{
+  return distributableExternalSubnetAllowsWhiteholes(subnet) && subnet.ingressScope == RoutableIngressScope::switchboardFleet;
 }
 
 static inline bool routableIngressScopeIsValid(RoutableIngressScope scope)
@@ -16259,6 +16303,30 @@ static inline void prodigyStatefulSeedingSubscribesFromScheduled(bytell_hash_map
   if (auto it = subscriptions.find(seeding); seeding != 0 && it != subscriptions.end() &&
       it->second.startAt == ContainerState::healthy)
     it->second.startAt = ContainerState::scheduled;
+}
+
+// A member repair builds its replacement in seed-bootstrap mode, which only the
+// repair's record admits. Once the replacement has served and the record is
+// gone, it is a member like any other: its siblings and feeders are there from
+// scheduled, and a launch follows the ordinary path.
+static inline bool prodigyStatefulSeededMemberBecomesOrdinary(StatefulTopology& topology,
+                                                              bytell_hash_map<uint64_t, Subscription>& subscriptions,
+                                                              bytell_hash_map<uint64_t, Advertisement>& advertisements,
+                                                              const StatefulMeshRoles& roles)
+{
+  if (topology.servingMode != StatefulTopologyServingMode::allMastersSeedBootstrap) return false;
+  topology.servingMode = StatefulTopologyServingMode::serve;
+  topology.allMastersSeedBootstrap = {};
+  if (auto it = subscriptions.find(roles.sibling); roles.sibling != 0 && it != subscriptions.end())
+    it->second.startAt = ContainerState::scheduled;
+  if (auto it = advertisements.find(roles.sibling); roles.sibling != 0 && it != advertisements.end())
+    it->second.startAt = ContainerState::scheduled;
+  if (auto it = subscriptions.find(roles.seeding); roles.seeding != 0 && it != subscriptions.end())
+  {
+    it->second.startAt = ContainerState::scheduled;
+    it->second.nature = SubscriptionNature::all;
+  }
+  return true;
 }
 
 static inline StatefulInitialStoreDisposition prodigyStatefulInitialStoreDispositionForPlan(

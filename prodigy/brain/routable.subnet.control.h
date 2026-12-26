@@ -2211,6 +2211,7 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
         }
       }
 
+      bool unchanged = false;
       // Registering a name again replaces that registration. Only an
       // operator-declared BGP prefix may be replaced, only under its own
       // identity, and while resources are leased from it only its owning
@@ -2239,6 +2240,7 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
         else
         {
           request.subnet.uuid = existing.uuid;
+          unchanged = prodigyDistributableExternalSubnetsExactlyMatch(existing, request.subnet);
           DistributableExternalSubnet moved;
           prodigyOwnDistributableExternalSubnet(existing, moved);
           if (existing.ingressScope == RoutableIngressScope::singleMachine) moved.machineUUID = request.subnet.machineUUID;
@@ -2254,6 +2256,12 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
             response.failure.snprintf<"routable prefix '{}' has live whiteholes on its machine; move or stop their containers first"_ctv>(existing.name);
           }
         }
+      }
+
+      // Repeating a registration of an earlier version changes nothing.
+      if (response.failure.empty() && unchanged == false && distributableExternalSubnetSplitsWhiteholeReplies(request.subnet))
+      {
+        response.failure.assign("switchboardFleet routable prefixes cannot serve whiteholes: replies can reach a machine that does not host the container; use ingressScope singleMachine, or usage wormholes"_ctv);
       }
 
       if (response.failure.empty())

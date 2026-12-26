@@ -138,6 +138,10 @@ public:
   uint32_t credentialFailurePushes = 0;
   uint32_t credentialDeliveryRepeats = 0;
   bool credentialFailureRefusalLogged = false;
+  // Why its Neuron has no control connection to it, or empty: it runs and
+  // serves, but nothing reaches it from the Neuron. Soft state, sent again to
+  // a new master.
+  String controlAbsenceReason;
   // Restored from the revision-bound desired bytes, never from a terminal ACK.
   uint64_t replacementTCPDrain = 0;
   bytell_hash_map<uint32_t, uint64_t> replacementTCPRouterAcks;
