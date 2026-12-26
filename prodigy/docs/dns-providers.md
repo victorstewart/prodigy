@@ -290,8 +290,9 @@ Repeating this keeps the root and the intermediate. It issues new leaves with
 the settings given and leaves the others as they are. `"mode": "import"` installs
 the authority in `importRootCertPem`, `importRootKeyPem`,
 `importIntermediateCertPem` and `importIntermediateKeyPem`; without these it
-changes the settings of a vault that was imported. `"generate"` is refused for
-such a vault. `"mode": "rotate"`, which needs a `scheme`, replaces the authority
+changes the settings of a vault that was imported. An import holds private keys,
+so pass it to `upsertTlsVaultFactory` as `@path` or, with `-`, on standard input,
+and keep the file private. `"generate"` is refused for such a vault. `"mode": "rotate"`, which needs a `scheme`, replaces the authority
 of either kind of vault with a new generated one.
 
 A new authority takes over in steps, so that containers keep accepting each

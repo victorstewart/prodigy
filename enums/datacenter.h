@@ -425,7 +425,10 @@ enum class BrainTopic : uint16_t {
   // Request and response share the application ID enrollment envelope.
   enrollApplicationIDs,
   // Every container the master has, for a peer that reconciled with it.
-  retainContainerRuntimeStates
+  retainContainerRuntimeStates,
+  // Every machine with an OS update command out, from the master to a peer
+  // that reconciled with it, and once from that peer to the next master.
+  replicateIssuedOSUpdates
 };
 
 enum class NeuronTopic : uint16_t {
@@ -599,7 +602,12 @@ enum class NeuronTopic : uint16_t {
   // bundle. Neuron -> Brain: containerUUID(16) retiring(16) confirmed(1): 1
   // when the container is done with that pairing, 0 at once when it does not
   // take part in handovers.
-  pairingHandover = 97
+  pairingHandover = 97,
+  // Brain -> Neuron, empty: this Brain accepts the topic back; sent only to a
+  // Neuron running the Brain's own bundle. Neuron -> Brain, only once asked on
+  // this connection: containerUUID(16) reason{4}. The running container has
+  // had no control connection for some time, and why; empty once it has one.
+  containerControlAbsent = 98
 };
 
 enum class ContainerTopic : uint16_t {

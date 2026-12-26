@@ -1207,6 +1207,25 @@ private:
     return parseAzureProviderScope(runtimeEnvironment.providerScope, subscriptionID, resourceGroup, location, &failure);
   }
 
+  // Every cluster of this resource group shares these resources with the others
+  // and with what the operator keeps there. A PUT sets the whole resource: it
+  // resets tags and added rules, and removes or fails on added subnets. So it
+  // only creates one that is not there. response holds the resource.
+  ProdigyHostTask<bool> createSharedResource(CoroutineStack *coro, const String& url, const String& body, String& response, String& failure)
+  {
+    long httpCode = 0;
+    if (co_await sendARM(coro, MultiCurlClient::Method::get, url, nullptr, response, failure, &httpCode))
+    {
+      co_return true;
+    }
+    if (httpCode != 404)
+    {
+      co_return false;
+    }
+    response.clear();
+    co_return co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure);
+  }
+
   ProdigyHostTask<bool> ensureResourceGroup(CoroutineStack *coro, String& failure)
   {
     failure.clear();
@@ -1224,7 +1243,7 @@ private:
     body.snprintf<"{\"location\":\"{}\"}"_ctv>(location);
 
     String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
+    if (co_await createSharedResource(coro, url, body, response, failure) == false)
     {
       co_return false;
     }
@@ -2235,24 +2254,30 @@ private:
       co_return false;
     }
 
-    networkSecurityGroupID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/networkSecurityGroups/prodigy-nsg"_ctv>(
+    String id = {};
+    id.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/networkSecurityGroups/prodigy-nsg"_ctv>(
         subscriptionID,
         resourceGroup);
 
     String url = {};
-    url.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(networkSecurityGroupID);
+    url.snprintf<"https://management.azure.com{}?api-version=2024-05-01"_ctv>(id);
 
     String body = {};
     body.snprintf<
         "{\"location\":\"{}\",\"properties\":{\"securityRules\":[{\"name\":\"allow-ssh-inbound\",\"properties\":{\"protocol\":\"Tcp\",\"sourcePortRange\":\"*\",\"destinationPortRange\":\"22\",\"sourceAddressPrefix\":\"*\",\"destinationAddressPrefix\":\"*\",\"access\":\"Allow\",\"priority\":1000,\"direction\":\"Inbound\"}}]}}"_ctv>(location);
 
     String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
+    if (co_await createSharedResource(coro, url, body, response, failure) == false)
     {
       co_return false;
     }
 
-    co_return co_await waitForNetworkSecurityGroupState(coro, networkSecurityGroupID, failure);
+    if (co_await waitForNetworkSecurityGroupState(coro, id, failure) == false)
+    {
+      co_return false;
+    }
+    networkSecurityGroupID.assign(id);
+    co_return true;
   }
 
   ProdigyHostTask<bool> detachPublicIPAddressAssociation(CoroutineStack *coro,
@@ -2352,7 +2377,8 @@ private:
 
     const String vnetName = "prodigy-vnet"_ctv;
     const String subnetName = "prodigy-subnet"_ctv;
-    subnetID.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/virtualNetworks/{}/subnets/{}"_ctv>(subscriptionID, resourceGroup, vnetName, subnetName);
+    String id = {};
+    id.snprintf<"/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/virtualNetworks/{}/subnets/{}"_ctv>(subscriptionID, resourceGroup, vnetName, subnetName);
 
     String url = {};
     url.snprintf<"https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/virtualNetworks/{}?api-version=2024-05-01"_ctv>(subscriptionID, resourceGroup, vnetName);
@@ -2362,7 +2388,7 @@ private:
         "{\"location\":\"{}\",\"properties\":{\"addressSpace\":{\"addressPrefixes\":[\"10.250.0.0/16\"]},\"subnets\":[{\"name\":\"{}\",\"properties\":{\"addressPrefix\":\"10.250.0.0/20\"}}]}}"_ctv>(location, subnetName);
 
     String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
+    if (co_await createSharedResource(coro, url, body, response, failure) == false)
     {
       co_return false;
     }
@@ -2386,7 +2412,20 @@ private:
       (void)vnet["properties"]["provisioningState"].get(provisioningState);
       if (provisioningState == "Succeeded")
       {
-        co_return true;
+        if (simdjson::dom::array subnets = {}; vnet["properties"]["subnets"].get(subnets) == simdjson::SUCCESS)
+        {
+          for (auto subnet : subnets)
+          {
+            std::string_view name = {};
+            if (!subnet["name"].get(name) && subnetName.equals(String(name)))
+            {
+              subnetID.assign(id);
+              co_return true;
+            }
+          }
+        }
+        failure.snprintf<"azure virtual network '{}' has no subnet '{}'; add it or remove the network"_ctv>(vnetName, subnetName);
+        co_return false;
       }
 
       if (provisioningState == "Failed")
@@ -3107,7 +3146,7 @@ public:
     body.snprintf<"{\"location\":\"{}\"}"_ctv>(location);
 
     String response = {};
-    if (co_await sendARM(coro, MultiCurlClient::Method::put, url, &body, response, failure) == false)
+    if (co_await createSharedResource(coro, url, body, response, failure) == false)
     {
       co_return false;
     }
@@ -4307,15 +4346,20 @@ private:
 
     destroyed = uint32_t(cloudIDs.size());
 
+    // One machine that ARM will not delete, such as a locked one, must not
+    // keep the rest running. It is reported once they are gone.
+    String refusals = {};
     for (const String& cloudID : cloudIDs)
     {
       String url = {};
       url.snprintf<"https://management.azure.com{}?api-version=2025-04-01"_ctv>(cloudID);
       String response = {};
-      if (co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, error) == false)
-      {
-        co_return false;
-      }
+      String machineFailure = {};
+      long httpCode = 0;
+      if (co_await sendARM(coro, MultiCurlClient::Method::delete_, url, nullptr, response, machineFailure, &httpCode) || httpCode == 404) continue;
+      noteMachineDestroyFailure(refusals, cloudID, machineFailure, true);
+      skipCloudIDs.insert(azureVMKey(cloudID));
+      --destroyed;
     }
 
     for (uint32_t attempt = 0; attempt < 60; ++attempt)
@@ -4327,7 +4371,8 @@ private:
 
       if (cloudIDs.size() == 0)
       {
-        co_return true;
+        error.assign(refusals);
+        co_return refusals.empty();
       }
 
       AzureHttpTransport transport(providerServices.http, providerServices.delay, providerServices.operationDeadline);
@@ -4339,6 +4384,11 @@ private:
     }
 
     error.assign("timed out waiting for azure cluster machines to terminate"_ctv);
+    if (!refusals.empty())
+    {
+      error.append("; "_ctv);
+      error.append(refusals);
+    }
     co_return false;
   }
 

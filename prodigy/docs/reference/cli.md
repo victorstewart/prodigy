@@ -53,6 +53,16 @@ A retired machine loses its internal credentials, and a retired Brain its vote o
 
 Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command never deletes a machine at the provider.
 
+### Machines removed from a local cluster
+
+`setLocalClusterMembership` and `removeCluster` wipe each machine that leaves a local cluster over SSH. A machine that cannot be reached keeps the cluster's keys and state. The command then wipes the others, fails, and names what is left. Make the machine reachable and repeat the command.
+
+If the machine will never return, run `confirmMachineGone <cluster> <machineUUID>` and repeat the command. This is your statement that the machine is gone; a failed connection never counts as one. Nothing was wiped on that machine, so it must not be started or adopted again before you wipe it. A cluster record is removed only when each of its machines was wiped or confirmed gone.
+
+If the cluster has a DNS provider, the first `removeCluster` already removed its DNS records. Repeat it with the cluster UUID and `--resume-after-dns-teardown`.
+
+`includeLocalMachine` cannot add the machine that runs Mothership to an existing cluster. List that machine in `machines`, with an SSH address that the cluster's Brains can reach.
+
 ## Other commands
 
 Additional commands manage provider credentials, machine schemas, budgets, application ID reservations, routable subnets, DNS bindings, TLS vault factories, and API credentials. `credentialExpiryNotifications` lists API credentials near expiry and credentials that containers report failing; see [Security](../security.md#notices-for-the-administrator). Follow the task pages before invoking those operations.

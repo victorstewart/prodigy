@@ -287,7 +287,15 @@ static inline bool mothershipBuildDesiredClusterReconcileRequest(
 
       if (desiredCluster.includeLocalMachine && localMachineKnown == false)
       {
-        request.readyMachines.push_back(*localMachine);
+        // A member needs credentials that only the cluster's Brain can issue,
+        // and it installs them over SSH. Installing Prodigy here without them
+        // would replace local state and then never join.
+        if (failure)
+        {
+          failure->assign("includeLocalMachine cannot add this machine to an existing cluster; list it in machines, with an SSH address the cluster's Brains can reach, and leave includeLocalMachine false"_ctv);
+        }
+        request = {};
+        return false;
       }
       else if (desiredCluster.includeLocalMachine == false && localMachineKnown)
       {
@@ -302,7 +310,7 @@ static inline bool mothershipBuildDesiredClusterReconcileRequest(
     mothershipAppendRemovedAdoptedClusterMachines(desiredCluster, topology, request);
   }
 
-  changed = request.adoptedMachines.empty() == false || request.readyMachines.empty() == false || request.removedMachines.empty() == false;
+  changed = request.adoptedMachines.empty() == false || request.removedMachines.empty() == false;
 
   return true;
 }

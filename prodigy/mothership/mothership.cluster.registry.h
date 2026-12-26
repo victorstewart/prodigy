@@ -3408,6 +3408,84 @@ public:
     return true;
   }
 
+  // An uncommitted cleanup belongs to a request whose outcome Mothership never
+  // recorded. The Brain's current topology settles it: machines that are still
+  // members leave the record, and the others left the cluster and must be
+  // wiped. open is set when a committed record with machines remains.
+  bool settleLocalMembershipCleanup(uint128_t clusterUUID, const ClusterTopology& topology,
+                                    MothershipLocalMembershipCleanupRecord& recorded,
+                                    bool& open, String *failure = nullptr)
+  {
+    recorded = {}; open = false;
+    G6OperationLock lock;
+    String loadFailure = {};
+    if (!lockG6Operations(lock, failure)) return false;
+    if (!loadLocalMembershipCleanup(clusterUUID, recorded, &loadFailure))
+    {
+      const bool absent = loadFailure.equal("record not found"_ctv);
+      if (failure) { if (absent) failure->clear(); else *failure = loadFailure; }
+      return absent;
+    }
+    if (recorded.membershipCommitted)
+    { open = true; if (failure) failure->clear(); return true; }
+    auto left = recorded;
+    left.membershipCommitted = true;
+    left.machines.clear();
+    for (const auto& entry : recorded.machines)
+      if (std::none_of(topology.machines.begin(), topology.machines.end(),
+                       [&](const ClusterMachine& member) { return member.uuid == entry.machine.uuid; }))
+        left.machines.push_back(entry);
+    String key = {}, encoded = {}; key.assignItoh(clusterUUID);
+    if (left.machines.empty())
+    {
+      if (!db.remove(localMembershipCleanupColumnFamily, key, failure)) return false;
+      recorded = {};
+    }
+    else
+    {
+      recorded = left;
+      BitseryEngine::serialize(encoded, left);
+      if (!db.write(localMembershipCleanupColumnFamily, key, encoded, failure)) return false;
+      open = true;
+    }
+    if (failure) failure->clear();
+    return true;
+  }
+
+  // A removed local cluster has no Brain left to ask, so each machine that
+  // could not be wiped joins the committed cleanup record. It stays there
+  // until it is wiped or the operator confirms that it is gone.
+  bool recordUnwipedLocalClusterMachines(uint128_t clusterUUID, const String& desiredSpecSHA256,
+                                         const Vector<MothershipProdigyClusterMachine>& machines,
+                                         MothershipLocalMembershipCleanupRecord& recorded, String *failure = nullptr)
+  {
+    G6OperationLock lock;
+    String loadFailure = {};
+    if (!lockG6Operations(lock, failure)) return false;
+    if (!loadLocalMembershipCleanup(clusterUUID, recorded, &loadFailure))
+    {
+      if (!loadFailure.equal("record not found"_ctv)) { if (failure) *failure = loadFailure; return false; }
+      recorded.clusterUUID = clusterUUID;
+      recorded.desiredSpecSHA256 = desiredSpecSHA256;
+    }
+    recorded.membershipCommitted = true;
+    for (const auto& machine : machines)
+      if (std::none_of(recorded.machines.begin(), recorded.machines.end(),
+                       [&](const auto& entry) { return entry.machine.uuid == machine.uuid; }))
+      {
+        MothershipLocalMembershipCleanupMachine entry = {};
+        entry.machine = machine;
+        recorded.machines.push_back(std::move(entry));
+      }
+    if (!mothershipLocalMembershipCleanupRecordValid(recorded))
+    { if (failure) failure->assign("local cluster removal cleanup is invalid"_ctv); return false; }
+    String key = {}, encoded = {}; key.assignItoh(clusterUUID);
+    auto copy = recorded; BitseryEngine::serialize(encoded, copy);
+    if (!db.write(localMembershipCleanupColumnFamily, key, encoded, failure)) return false;
+    if (failure) failure->clear();
+    return true;
+  }
+
   bool completeLocalMembershipCleanupMachine(uint128_t clusterUUID, const String& desiredSpecSHA256,
                                              uint32_t machineIndex,
                                              MothershipLocalMembershipCleanupRecord& recorded,
@@ -4706,6 +4784,16 @@ public:
     bool found = false;
     const auto target = proposed.intent.stale.targetContainerUUID;
     if (!loadStatefulReseed(target, current, found, failure)) return false;
+    // A stage of another operation replaces the earlier one only once the Brain
+    // ended that repair (supersedeStatefulReseedStage), and its job with it.
+    bool superseded = false;
+    if (found && current.intent.source.operationUUID != proposed.intent.source.operationUUID) {
+      MothershipStatefulReseedStageRecord stage;
+      bool stageFound = false;
+      if (!loadStatefulReseedStage(target, stage, stageFound, failure)) return false;
+      superseded = stageFound && stage.replacementContainerUUID != current.intent.replacementContainerUUID &&
+          mothershipStatefulReseedStageMatchesIntent(stage, proposed.intent);
+    }
     if (found && current.intent == proposed.intent) {
       if (current.manifestVersion != proposed.manifestVersion || current.donors != proposed.donors) {
         if (failure) failure->assign("reseed donor manifest differs from durable job"_ctv);
@@ -4758,7 +4846,8 @@ public:
       if (failure) failure->assign("reseed is already admitted; only a proven renewal may move its source-cut deadline"_ctv);
       return false;
     } else if (proposed.cut.protocolVersion || proposed.receipt.protocolVersion ||
-               (found && (current.authorityDispatched || current.intent.source.retainUntilMilliseconds > Time::now<TimeResolution::ms>()))) {
+               (found && !superseded &&
+                (current.authorityDispatched || current.intent.source.retainUntilMilliseconds > Time::now<TimeResolution::ms>()))) {
       if (failure) failure->assign("reseed already owns the target or dispatched authority"_ctv);
       return false;
     }
@@ -4884,6 +4973,27 @@ public:
     String key = statefulReseedStageKey(target), encoded;
     return statefulReseedStageAuthorized(proposed, failure) && BitseryEngine::serialize(encoded, proposed) &&
         db.write(statefulReseedColumnFamily, key, encoded, failure);
+  }
+
+  // The Brain stages another repair of a member only after the earlier one has
+  // ended. `proposed` names the replacement that it staged for this operation,
+  // which proves that the earlier one, `endedOperationUUID`, lost its own.
+  bool supersedeStatefulReseedStage(const MothershipStatefulReseedStageRecord& proposed, uint128_t endedOperationUUID,
+                                    String *failure = nullptr) {
+    G6OperationLock lock;
+    if (!lockG6Operations(lock, failure) || !statefulReseedStageAuthorized(proposed, failure)) return false;
+    MothershipStatefulReseedStageRecord current; bool found = false;
+    const auto target = proposed.intent.stale.targetContainerUUID;
+    if (!loadStatefulReseedStage(target, current, found, failure)) return false;
+    if (!found || current.intent.source.operationUUID != endedOperationUUID ||
+        proposed.intent.source.operationUUID == endedOperationUUID || !proposed.replacementContainerUUID ||
+        proposed.replacementContainerUUID == current.replacementContainerUUID) {
+      if (failure) failure->assign("reseed staging does not follow the earlier repair of the stale target"_ctv);
+      return false;
+    }
+    auto record = proposed;
+    String key = statefulReseedStageKey(target), encoded;
+    return BitseryEngine::serialize(encoded, record) && db.write(statefulReseedColumnFamily, key, encoded, failure);
   }
 
 private:
@@ -6017,27 +6127,53 @@ public:
     return upsertClusterWithBGPOriginPolicyMode(cluster, true, &heldPolicyLock, storedCluster, failure);
   }
 
-  bool createCluster(const MothershipProdigyCluster& cluster, MothershipProdigyCluster *storedCluster = nullptr, String *failure = nullptr)
+  // A lost daemon connection can hide that the record was written, so a
+  // failure reads it back: a record with this name and UUID is this creation's
+  // own, and the creation finishes it. mayBeStored tells the caller that the
+  // record could not be read back, so it must not undo what the cluster needs.
+  bool createCluster(const MothershipProdigyCluster& cluster, MothershipProdigyCluster *storedCluster = nullptr, String *failure = nullptr,
+                     const BGPOriginPolicyLock *heldPolicyLock = nullptr, bool *mayBeStored = nullptr)
   {
-    BGPOriginPolicyLock policyLock = {};
-    if (!lockBGPOriginPolicy(policyLock, failure)) return false;
-    auto section = db.section();
-    bool exists = false;
-    if (clusterExists(cluster.name, exists, failure) == false)
+    if (mayBeStored) *mayBeStored = false;
+    BGPOriginPolicyLock ownedPolicyLock = {};
+    if (heldPolicyLock == nullptr)
     {
-      return false;
+      if (!lockBGPOriginPolicy(ownedPolicyLock, failure)) return false;
+      heldPolicyLock = &ownedPolicyLock;
     }
-
-    if (exists)
+    MothershipProdigyCluster requested = cluster;
+    ensureClusterUUID(requested);
     {
-      if (failure)
+      auto section = db.section();
+      bool exists = false;
+      if (clusterExists(requested.name, exists, failure) == false)
       {
-        failure->assign("cluster already exists");
+        return false;
       }
-      return false;
+
+      if (exists)
+      {
+        if (failure)
+        {
+          failure->assign("cluster already exists");
+        }
+        return false;
+      }
+
+      if (upsertClusterWithBGPOriginPolicyMode(requested, false, heldPolicyLock, storedCluster, failure)) return true;
     }
 
-    return upsertClusterWithBGPOriginPolicyMode(cluster, false, &policyLock, storedCluster, failure);
+    MothershipProdigyCluster written = {};
+    String readFailure = {};
+    if (getCluster(requested.name, written, &readFailure) == false)
+    {
+      if (mayBeStored) *mayBeStored = readFailure.equal("record not found"_ctv) == false;
+      return false;
+    }
+    if (written.clusterUUID != requested.clusterUUID) return false;
+    const bool finished = upsertClusterWithBGPOriginPolicyMode(written, false, heldPolicyLock, storedCluster, failure);
+    if (mayBeStored) *mayBeStored = finished == false;
+    return finished;
   }
 
   // Serializes one cluster's scoped mutations (read the record, a Brain round
@@ -6204,7 +6340,9 @@ public:
     }
     current.lastRefreshMs = observed.lastRefreshMs;
     current.lastRefreshFailure = observed.lastRefreshFailure;
-    if (includesTopology) current.topology = observed.topology;
+    // The Brain raises the version with every change: a lower one was read
+    // before the topology another command stored meanwhile.
+    if (includesTopology && observed.topology.version >= current.topology.version) current.topology = observed.topology;
     return upsertClusterWithBGPOriginPolicyMode(current, false, &policyLock, storedCluster, failure);
   }
 

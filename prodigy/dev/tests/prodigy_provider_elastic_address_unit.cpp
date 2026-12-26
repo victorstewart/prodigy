@@ -537,9 +537,10 @@ static void testAwsBoundPurchase(TestSuite& suite)
 {
   // reject is a refused durable receipt. rejected and the remaining provider
   // replies cover what RunInstances returned once the request was sent.
-  enum class Scenario { accept, reject, lostAuthority, rejected, serverError, tokenMismatch, unparsed, noReply };
+  enum class Scenario { accept, reject, lostAuthority, rejected, capacity, hostCapacity, reservedCapacity, serverError, serverQuota, tokenMismatch, unparsed, noReply };
   for (Scenario scenario : {Scenario::accept, Scenario::reject, Scenario::lostAuthority, Scenario::rejected,
-                            Scenario::serverError, Scenario::tokenMismatch, Scenario::unparsed, Scenario::noReply})
+                            Scenario::capacity, Scenario::hostCapacity, Scenario::reservedCapacity, Scenario::serverError,
+                            Scenario::serverQuota, Scenario::tokenMismatch, Scenario::unparsed, Scenario::noReply})
   {
     FakeAwsElasticIaaS aws;
     aws.suite = &suite;
@@ -608,6 +609,15 @@ static void testAwsBoundPurchase(TestSuite& suite)
       };
       if (scenario == Scenario::rejected)
         aws.expected.push_back({"Action=RunInstances"_ctv, 400, true, error("InstanceLimitExceeded")});
+      if (scenario == Scenario::capacity)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 500, true, error("InsufficientInstanceCapacity")});
+      if (scenario == Scenario::hostCapacity)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 503, true, error("InsufficientHostCapacity")});
+      if (scenario == Scenario::reservedCapacity)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 500, true, error("InsufficientReservedInstanceCapacity")});
+      // A code that settles a client error settles no server error.
+      if (scenario == Scenario::serverQuota)
+        aws.expected.push_back({"Action=RunInstances"_ctv, 500, true, error("InstanceLimitExceeded")});
       if (scenario == Scenario::serverError)
         aws.expected.push_back({"Action=RunInstances"_ctv, 500, true, error("InternalError")});
       if (scenario == Scenario::tokenMismatch)
@@ -620,18 +630,29 @@ static void testAwsBoundPurchase(TestSuite& suite)
     }, [&] { ++validated; return scenario != Scenario::lostAuthority; });
     aws.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
     const bool sent = scenario != Scenario::reject && scenario != Scenario::lostAuthority;
-    const bool rejected = scenario == Scenario::rejected;
+    const char *rejection = scenario == Scenario::rejected ? "InstanceLimitExceeded" :
+        scenario == Scenario::capacity ? "InsufficientInstanceCapacity" :
+        scenario == Scenario::hostCapacity ? "InsufficientHostCapacity" :
+        scenario == Scenario::reservedCapacity ? "InsufficientReservedInstanceCapacity" : nullptr;
+    const bool rejected = rejection != nullptr;
     suite.expect(!stack.hasSuspendedCoroutines() && !failure.empty() && call.settled() == rejected && machines.empty() &&
                      saved == 1 && validated == unsigned(scenario != Scenario::reject) &&
                      call.purchaseIssued() == sent && call.purchaseUnsent() == !sent &&
                      progress.accepted == unsigned(scenario == Scenario::accept) && !progress.ready &&
                      aws.nextExpected == aws.expected.size() && !call.takePurchasePermit(0),
                  "aws_bound_issue_once_or_hold");
-    // Only a complete client error naming a code settles the purchase. Every
-    // other reply keeps the outcome unknown and names nothing it echoed.
+    // Only a complete client error naming a code, or a server error naming
+    // missing capacity, settles the purchase. Every other reply keeps the
+    // outcome unknown and names nothing it echoed.
+    String expected;
+    if (rejected)
+    {
+      expected.assign("aws RunInstances rejected code="_ctv);
+      expected.append(rejection);
+    }
+    else expected.assign("aws RunInstances dispatch failed or unconfirmed"_ctv);
     if (scenario != Scenario::accept && sent)
-      suite.expect(rejected ? failure == "aws RunInstances rejected code=InstanceLimitExceeded"_ctv
-                            : failure == "aws RunInstances dispatch failed or unconfirmed"_ctv,
+      suite.expect(failure.equals(expected),
                    rejected ? "aws_bound_definitive_rejection_settles" : "aws_bound_ambiguous_reply_stays_unsettled");
   }
 }

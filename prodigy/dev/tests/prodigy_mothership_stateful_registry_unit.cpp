@@ -177,6 +177,42 @@ static void testStatefulReseedRenewal(MothershipClusterRegistry& registry, const
   }
 
   {
+    // The replacement was lost after its authority left, and the Brain ended
+    // that repair: only then does it stage another operation for the member.
+    auto lost = admit(Record::donorDispatchVersion);
+    const auto target = lost.intent.stale.targetContainerUUID;
+    lost.donorsDispatched = true;
+    for (uint32_t index = 0; index < 2; ++index) lost.donorEvidence[index].cut = cutFrom(lost.donors[index].source, index);
+    lost.cut = lost.donorEvidence[0].cut;
+    lost.authorityDispatched = true;
+    assert(registry.persistStatefulReseed(lost, &failure));
+    Record next = fixture;
+    next.intent.stale.targetContainerUUID = target;
+    ++next.intent.source.operationUUID;
+    ++next.intent.replacementContainerUUID;
+    auto nextStage = storedStage(target);
+    nextStage.intent.source.operationUUID = next.intent.source.operationUUID;
+    nextStage.replacementContainerUUID = next.intent.replacementContainerUUID;
+    assert(!registry.persistStatefulReseedStage(nextStage, resumed, &failure) && !registry.persistStatefulReseed(next, &failure));
+    // The answer must name another operation and another replacement.
+    auto refused = nextStage;
+    refused.replacementContainerUUID = lost.intent.replacementContainerUUID;
+    assert(!registry.supersedeStatefulReseedStage(refused, lost.intent.source.operationUUID, &failure));
+    (refused = nextStage).replacementContainerUUID = 0;
+    assert(!registry.supersedeStatefulReseedStage(refused, lost.intent.source.operationUUID, &failure));
+    assert(!registry.supersedeStatefulReseedStage(nextStage, lost.intent.source.operationUUID + 9, &failure));
+    assert(registry.supersedeStatefulReseedStage(nextStage, lost.intent.source.operationUUID, &failure));
+    auto stray = next;
+    ++stray.intent.replacementContainerUUID;
+    assert(!registry.persistStatefulReseed(stray, &failure));
+    assert(stored(target).intent == lost.intent);
+    assert(registry.persistStatefulReseed(next, &failure) && stored(target).intent == next.intent);
+    auto again = lost;
+    assert(!registry.persistStatefulReseed(again, &failure));
+    std::printf("PASS: stateful_reseed_follows_a_repair_that_lost_its_replacement\n");
+  }
+
+  {
     // Records of older versions do not say whether a donor was asked.
     auto record = admit(Record::donorEvidenceVersion);
     assert(stored(record.intent.stale.targetContainerUUID).donorsDispatched);

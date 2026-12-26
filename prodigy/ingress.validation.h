@@ -19,6 +19,8 @@ constexpr inline uint32_t ProdigyStatefulControlEnvelopeMaximumBytes = 16384;
 namespace ProdigyIngressValidation {
 constexpr static uint32_t maxMetricPairsPerFrame = 1024;
 constexpr static uint32_t maxContainerMessagePayloadBytes = 1U << 20;
+// The Neuron words the reason itself; it carries no text of the container.
+constexpr static uint32_t prodigyContainerControlAbsenceReasonMaxBytes = 256;
 // No container topic's payload exceeds maxContainerMessagePayloadBytes; the
 // header and alignment padding add far less than a page. Neuron refuses a
 // larger declared container frame before buffering it.
@@ -569,6 +571,7 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
       }
     case BrainTopic::replicateContainerRuntimeState:
     case BrainTopic::retainContainerRuntimeStates:
+    case BrainTopic::replicateIssuedOSUpdates:
       {
         if (consumeVariable(cursor, terminal) == false)
         {
@@ -1155,6 +1158,13 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         uint128_t containerUUID = 0;
         ProdigyCredentialFailure failure = {};
         return ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure);
+      }
+    case NeuronTopic::containerControlAbsent:
+      {
+        // containerUUID(16) reason{4}
+        uint128_t containerUUID = 0;
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+            consumeVariableBounded(cursor, terminal, prodigyContainerControlAbsenceReasonMaxBytes) && cursor == terminal;
       }
     case NeuronTopic::pairingActivationRefused:
       {
@@ -1795,6 +1805,7 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
       }
     case NeuronTopic::machineHardwareInventoryFailure:
     case NeuronTopic::containerCredentialFailing:
+    case NeuronTopic::containerControlAbsent:
     case NeuronTopic::machineLoad:
       {
         return (cursor == terminal);

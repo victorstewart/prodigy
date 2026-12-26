@@ -597,6 +597,21 @@ static inline void mothershipBuildMachineSchemaPatches(const MothershipProdigyCl
   }
 }
 
+static inline uint32_t mothershipClusterPurchasesBeyondSeed(const MothershipProdigyCluster& cluster);
+
+// Must match supportsDurableProvisioningRetryIdentity() of the providers: on the
+// others Prodigy buys the seed machine only.
+static inline bool mothershipProviderRetriesPurchases(MothershipClusterProvider provider)
+{
+  return provider == MothershipClusterProvider::aws || provider == MothershipClusterProvider::vultr;
+}
+
+static inline void mothershipRefuseUnbuyableCluster(const MothershipProdigyCluster& cluster, String& failure)
+{
+  failure.snprintf<"provider can create only the seed machine: Prodigy cannot yet safely retry a machine purchase on it, and this cluster needs {itoa} more; adopt the other machines, or use nBrains 1 and a total machine schema budget of 1"_ctv>(
+      mothershipClusterPurchasesBeyondSeed(cluster));
+}
+
 // Apply only to new requests. Stored and adopted clusters retain their own shape.
 static inline bool mothershipPrepareNewCloudBrainSchema(
     MothershipProdigyCluster& cluster, bool hasBrainCount, const String& brainMachineSchema, String& failure)
@@ -615,10 +630,22 @@ static inline bool mothershipPrepareNewCloudBrainSchema(
     return false;
   }
 
-  constexpr uint32_t brainCount = 3;
+  // Without a second machine there is no quorum to build: the seed is the only
+  // Brain. The request must say so, because it gives up the redundancy.
+  const bool seedOnly = !mothershipProviderRetriesPurchases(cluster.provider);
+  const uint32_t brainCount = seedOnly ? 1 : 3;
+  if (seedOnly && !hasBrainCount)
+  {
+    cluster.nBrains = 3;
+  }
+  if (seedOnly && mothershipClusterPurchasesBeyondSeed(cluster) > 0)
+  {
+    mothershipRefuseUnbuyableCluster(cluster, failure);
+    return false;
+  }
   if (hasBrainCount && cluster.nBrains != brainCount)
   {
-    failure.assign("new cloud clusters require nBrains=3 including the seed"_ctv);
+    failure.snprintf<"new cloud clusters on this provider require nBrains={itoa} including the seed"_ctv>(brainCount);
     return false;
   }
 
@@ -638,7 +665,7 @@ static inline bool mothershipPrepareNewCloudBrainSchema(
   }
   if (chosen == schemas.end())
   {
-    failure.assign("brainMachineSchema must name a reserved or ondemand machine schema with providerMachineType and budget >= 3 including the seed"_ctv);
+    failure.snprintf<"brainMachineSchema must name a reserved or ondemand machine schema with providerMachineType and budget >= {itoa} including the seed"_ctv>(brainCount);
     return false;
   }
 
@@ -892,8 +919,7 @@ static inline void mothershipProvisionCreatedSeedMachine(
   {
     if (failure)
     {
-      failure->snprintf<"provider can create only the seed machine: Prodigy cannot yet safely retry a machine purchase on it, and this cluster needs {itoa} more; adopt the other machines, or use nBrains 1 and a total machine schema budget of 1"_ctv>(
-          mothershipClusterPurchasesBeyondSeed(cluster));
+      mothershipRefuseUnbuyableCluster(cluster, *failure);
     }
     finalizeTiming();
     co_return;

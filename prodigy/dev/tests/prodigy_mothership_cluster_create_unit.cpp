@@ -918,6 +918,29 @@ static void testNewCloudBrainSchema(TestSuite& suite)
   cluster.machineSchemas[0] = workers;
   cluster.nBrains = 0;
   suite.expect(!mothershipPrepareNewCloudBrainSchema(cluster, true, {}, failure), "cloud_brain_explicit_zero_rejected");
+  // On a provider that sells the seed only, one Brain with a total budget of
+  // one is the whole cluster. Any other shape is refused with that advice.
+  for (auto provider : {MothershipClusterProvider::gcp, MothershipClusterProvider::azure})
+  {
+    struct Shape { bool hasCount; uint32_t brains, budget, workerBudget; bool accepted; };
+    for (const Shape& shape : {Shape {true, 1, 1, 0, true}, Shape {false, 1, 1, 0, false}, Shape {true, 3, 1, 0, false},
+                               Shape {true, 3, 3, 0, false}, Shape {true, 1, 2, 0, false}, Shape {true, 1, 1, 1, false}})
+    {
+      MothershipProdigyCluster single = {};
+      single.deploymentMode = MothershipClusterDeploymentMode::remote;
+      single.provider = provider;
+      single.nBrains = shape.brains;
+      single.machineSchemas.push_back(workers);
+      single.machineSchemas[0].budget = shape.workerBudget;
+      single.machineSchemas.push_back(brains);
+      single.machineSchemas[1].budget = shape.budget;
+      const bool accepted = mothershipPrepareNewCloudBrainSchema(single, shape.hasCount, {}, failure);
+      suite.expect(accepted == shape.accepted &&
+                       (accepted ? single.nBrains == 1 && single.machineSchemas[0].schema.equals(brains.schema) && failure.empty() :
+                                   std::strstr(failure.c_str(), "use nBrains 1 and a total machine schema budget of 1") != nullptr),
+                   "cloud_brain_seed_only_provider_takes_one_brain");
+    }
+  }
   cluster.nBrains = 5;
   MothershipProdigyClusterMachine adopted = {};
   adopted.isBrain = true;
@@ -3350,7 +3373,7 @@ int main(void)
         "c7i.large"_ctv);
     hooks.fetchedTopology.machines.push_back(hooks.createdSeedMachine);
     hooks.finalTopology.machines.push_back(hooks.createdSeedMachine);
-    hooks.finalTopology.machines.push_back(makeAdoptedMachine("aws-worker-vm"_ctv, "10.5.0.30"_ctv, false, ClusterMachineBacking::cloud));
+    hooks.finalTopology.machines.push_back(makeTopologyMachine("aws-worker-vm"_ctv, "10.5.0.30"_ctv, false, ClusterMachineSource::adopted, ClusterMachineBacking::cloud));
     hooks.createSeedTiming.providerWaitNs = 11;
     hooks.createSeedTiming.runtimeOwnedNs = 7;
     hooks.remoteBootstrapTiming.providerWaitNs = 5;

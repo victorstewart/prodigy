@@ -85,6 +85,12 @@ if (NOT _authority_state_reader_definition MATCHES "inline constexpr uint32_t pr
 endif()
 set(MASTER_AUTHORITY_STATE_READER_VERSION "${CMAKE_MATCH_1}")
 
+file(READ "${CMAKE_CURRENT_LIST_DIR}/../neuron/container.control.handover.h" _container_control_definition)
+if (NOT _container_control_definition MATCHES "inline constexpr uint8_t prodigyContainerControlHandoffVersion = ([0-9]+);")
+   message(FATAL_ERROR "missing container control handoff version")
+endif()
+set(CONTAINER_CONTROL_HANDOFF_VERSION "${CMAKE_MATCH_1}")
+
 file(SHA256 "${PRODIGY_BINARY}" PRODIGY_SHA256)
 file(SHA256 "${MOTHERSHIP_BINARY}" MOTHERSHIP_SHA256)
 
@@ -99,6 +105,7 @@ if (NOT DEFINED RELEASE_POLICY OR RELEASE_POLICY STREQUAL "")
 "  \"masterAuthorityStateVersion\": ${MASTER_AUTHORITY_STATE_READER_VERSION},\n"
 "  \"primaryBalancerHandoffVersion\": 1,\n"
 "  \"runtimeBPFHandoffVersion\": 1,\n"
+"  \"containerControlHandoffVersion\": ${CONTAINER_CONTROL_HANDOFF_VERSION},\n"
 "  \"mothershipSHA256\": \"${MOTHERSHIP_SHA256}\",\n"
 "  \"architecture\": \"${ARCHITECTURE}\",\n"
 "  \"binaryVersion\": \"unknown\",\n"
@@ -244,6 +251,7 @@ file(WRITE "${OUTPUT}"
 "  \"masterAuthorityStateVersion\": ${MASTER_AUTHORITY_STATE_READER_VERSION},\n"
 "  \"primaryBalancerHandoffVersion\": 1,\n"
 "  \"runtimeBPFHandoffVersion\": 1,\n"
+"  \"containerControlHandoffVersion\": ${CONTAINER_CONTROL_HANDOFF_VERSION},\n"
 "  \"mothershipSHA256\": \"${MOTHERSHIP_SHA256}\",\n"
 "  \"architecture\": \"${ARCHITECTURE}\",\n"
 "  \"binaryVersion\": \"${_binary_version}\",\n"

@@ -204,6 +204,38 @@ static bool stringContains(const String& haystack, const char *needle)
   return haystackView.find(needle) != std::string_view::npos;
 }
 
+static void testVultrVPCCreateOwnsItsConnection(TestSuite& suite)
+{
+  uint64_t previous = 0;
+  for (int attempt = 0; attempt < 2; ++attempt)
+  {
+    ScriptedVultrHttp http = {};
+    VultrBrainIaaS provider = {};
+    configureVultrProviderForTest(provider, http, "ewr"_ctv);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.slug = "recovery-metal"_ctv;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    config.vmImageURI = "os:387"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, false, machines, failure);
+    http.complete(MultiCurlClient::Status::success, 200, R"json({"vpcs":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+    const bool sent = http.requests.size() == 2 && http.requests.back().method == MultiCurlClient::Method::post &&
+        http.requests.back().url.equals("https://api.vultr.com/v2/vpcs"_ctv);
+    const uint64_t connection = sent ? http.requests.back().identityGeneration : 0;
+    suite.expect(sent && connection >= (uint64_t(1) << 63) && connection != previous &&
+                     http.requests.front().identityGeneration == 0,
+                 "vultr_vpc_create_never_reuses_a_connection");
+    previous = connection;
+    if (sent) http.complete(MultiCurlClient::Status::transportFailure, 0);
+    suite.expect(!stack.hasSuspendedCoroutines() && http.requests.size() == 2 && machines.empty() &&
+                     stringContains(failure, "vultr vpc create failed"), "vultr_vpc_create_is_sent_once");
+  }
+}
+
 static void testVultrFailedPurchase(TestSuite& suite)
 {
   enum class VultrCreateCut { recovered, missingMeta, interrupted, siblingMissing, siblingCreated, siblingAlias };
@@ -438,6 +470,7 @@ int main(void)
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY"); only && std::strcmp(only, "vultr-failed-purchase") == 0)
   {
     testVultrFailedPurchase(suite);
+    testVultrVPCCreateOwnsItsConnection(suite);
     testVultrBoundPurchase(suite);
     std::fprintf(stderr, "SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
@@ -1318,6 +1351,7 @@ int main(void)
   }
 
   testVultrFailedPurchase(suite);
+  testVultrVPCCreateOwnsItsConnection(suite);
   testVultrBoundPurchase(suite);
 
   {

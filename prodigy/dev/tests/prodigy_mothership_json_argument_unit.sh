@@ -61,7 +61,7 @@ fi
 grep -Eqx 'invalid json for createProviderCredential' "${workdir}/invalid-json.log"
 
 # Valid JSON of the wrong kind is refused like malformed JSON, not aborted on.
-for operation in reserveApplicationID registerRoutableSubnet upsertApiCredentialSet
+for operation in reserveApplicationID registerRoutableSubnet upsertApiCredentialSet upsertTlsVaultFactory
 do
    if PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/not-an-object.tidesdb" \
       "${mothership_bin}" "${operation}" local '[]' >"${workdir}/not-an-object.log" 2>&1
@@ -104,6 +104,9 @@ help="$(${mothership_bin} help)"
 [[ "${help}" == *'reserveApplicationID [target: local|clusterName|clusterUUID] [json|-|@path]'* ]]
 [[ "${help}" != *'reserveServiceID'* ]]
 [[ "${help}" == *'upsertApiCredentialSet [target: local|clusterName|clusterUUID] [json|-|@path]'* ]]
+[[ "${help}" == *'upsertTlsVaultFactory [target: local|clusterName|clusterUUID] [json|-|@path]'* ]]
+[[ "${help}" == *'surveyProviderMachineOffers [json|-|@path]'* ]]
+[[ "${help}" == *'destroyProviderMachines [provider] [providerCredentialName|providerCredentialOverride json|-|@path]'* ]]
 
 export PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/public-ingress.tidesdb"
 for invalid in 198.18.0.1 198.18.0.1/31 198.18.0.1/32,198.18.0.1/32 198.18.0.2/32,198.18.0.1/32 198.19.0.1/32; do
@@ -154,6 +157,31 @@ for source in - "@${invalid_file}"; do
    fi
    grep -Eqx 'invalid json for upsertApiCredentialSet' "${output}"
 done
+
+# An imported vault factory carries private keys, and a provider credential
+# override carries its secret. All of them can be read from a file or stdin.
+vault_file="${workdir}/vault-request.json"
+printf '%s\n' '{"applicationID":15,"mode":"import","scheme":"p256","importRootKeyPem":"not-a-secret"}' >"${vault_file}"
+for source in - "@${vault_file}"; do
+   output="${workdir}/vault.log"
+   PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/vault.tidesdb" \
+      "${mothership_bin}" upsertTlsVaultFactory local "${source}" <"${vault_file}" >"${output}" 2>&1 && exit 1
+   grep -Eq '^failed to configure local control target:' "${output}"
+   ! grep -q 'not-a-secret' "${output}"
+done
+missing_file="${workdir}/missing-secret.json"
+for arguments in 'surveyProviderMachineOffers' 'estimateClusterHourlyCost' 'recommendClusterForApplications' 'upsertTlsVaultFactory local'; do
+   # shellcheck disable=SC2086 # An operation and its target.
+   PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/secret.tidesdb" \
+      "${mothership_bin}" ${arguments} "@${missing_file}" >"${workdir}/secret.log" 2>&1 && exit 1
+   grep -Eqx "${arguments%% *} failed to read json file" "${workdir}/secret.log"
+done
+PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/secret.tidesdb" \
+   "${mothership_bin}" destroyProviderMachines vultr "@${missing_file}" scope '["1"]' >"${workdir}/secret.log" 2>&1 && exit 1
+grep -Eqx 'destroyProviderMachines failed to read json file' "${workdir}/secret.log"
+PRODIGY_MOTHERSHIP_TIDESDB_PATH="${workdir}/secret.tidesdb" \
+   "${mothership_bin}" destroyProviderClusterMachines vultr - scope 0x2a <"${invalid_file}" >"${workdir}/secret.log" 2>&1 && exit 1
+grep -Eqx 'invalid json for destroyProviderClusterMachines.providerCredentialOverride' "${workdir}/secret.log"
 
 oversize_file="${workdir}/api-oversize.json"
 truncate -s $((4 * 1024 * 1024 + 1)) "${oversize_file}"
@@ -258,6 +286,18 @@ for array, scaler in [('horizontalScalers', horizontal_scaler), ('verticalScaler
     downscale_maximum = copy.deepcopy(unbounded)
     downscale_maximum[array][0].update(direction='downscale', maxValue=4)
     cases.append((array + '-maxValue-downscale', downscale_maximum, 'invalid plan: maxValue belongs on an upscale rule'))
+# A misspelled field is refused instead of silently deploying its default.
+advertisement = {'service': '${service:JsonArgumentApp/clients}', 'startAt': 'ContainerState::healthy',
+                 'stopAt': 'ContainerState::aboutToDestroy', 'port': 65535}
+subscription = {'service': '${service:JsonArgumentApp/clients}', 'startAt': 'ContainerState::scheduled',
+                'stopAt': 'ContainerState::destroying', 'nature': 'SubscriptionNature::all'}
+for array, entry, misspelled in [('advertisements', advertisement, 'userCapacty'), ('subscriptions', subscription, 'natur')]:
+    cases.append((array + '-largest', dict(copy.deepcopy(plan), **{array: [entry]}), 'no file exists at containerPath provided'))
+    cases.append((array + '-unknown-field', dict(copy.deepcopy(plan), **{array: [dict(entry, **{misspelled: 1})]}),
+                  array[:-1] + ' invalid field ' + misspelled))
+for port in (0, 65536):
+    cases.append(('advertisements-port-%d' % port, dict(copy.deepcopy(plan), advertisements=[dict(advertisement, port=port)]),
+                  'advertisement.port value invalid'))
 credential_application = copy.deepcopy(plan)
 credential_application['apiCredentials']['applicationID'] = 42
 cases.append(('credential-application', credential_application,

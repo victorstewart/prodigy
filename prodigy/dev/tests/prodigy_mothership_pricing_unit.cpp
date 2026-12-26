@@ -1081,7 +1081,7 @@ static void testClusterStandUpHoldsMutationLock(TestSuite& suite)
   std::ostringstream text;
   text << std::ifstream(std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() / "mothership" / "mothership.cpp").rdbuf();
   const std::string source = text.str();
-  const size_t stored = source.find("clusterRegistry.createCluster(request, &stored, &failure)");
+  const size_t stored = source.find("clusterRegistry.createCluster(request, &stored, &failure");
   const size_t locked = source.find("lockClusterForMutation(stored, failure)", stored);
   const size_t standUp = source.find("mothershipStandUpCluster(stored, ", stored);
   suite.expect(stored != std::string::npos && locked != std::string::npos && standUp != std::string::npos && locked < standUp,
@@ -1104,6 +1104,17 @@ static void testClusterStandUpHoldsMutationLock(TestSuite& suite)
 // Budgets and prices past the uint64 microusd range must be rejected, not
 // wrapped into small values, and a storage request bigger than the biggest
 // priced tier must never be priced as that tier.
+// createCluster decides from this list, before it opens a provider, which
+// clusters it can buy.
+static void testPurchaseRetryListMatchesProviders(TestSuite& suite)
+{
+  suite.expect(mothershipProviderRetriesPurchases(MothershipClusterProvider::aws) == AwsBrainIaaS().supportsDurableProvisioningRetryIdentity() &&
+                   mothershipProviderRetriesPurchases(MothershipClusterProvider::gcp) == GcpBrainIaaS().supportsDurableProvisioningRetryIdentity() &&
+                   mothershipProviderRetriesPurchases(MothershipClusterProvider::azure) == AzureBrainIaaS().supportsDurableProvisioningRetryIdentity() &&
+                   mothershipProviderRetriesPurchases(MothershipClusterProvider::vultr) == VultrBrainIaaS().supportsDurableProvisioningRetryIdentity(),
+               "purchase_retry_list_matches_providers");
+}
+
 static void testPricingBounds(TestSuite& suite)
 {
   auto parseUSD = [](const char *json, uint64_t& microusd) -> bool {
@@ -1187,6 +1198,7 @@ int main(void)
   testMachinePurchaseResolutionCli(suite);
   testMachineGoneCli(suite);
   testPricingBounds(suite);
+  testPurchaseRetryListMatchesProviders(suite);
   testCreateClusterRefusalKeepsStoredCredentials(suite);
   testClusterStandUpHoldsMutationLock(suite);
 

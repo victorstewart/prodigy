@@ -1508,9 +1508,15 @@ int main(void)
                    "bootstrap_ssh_config_is_key_only");
       suite.expect(stringContains(*rendered, "\"$SSHD\" -t && (systemctl restart sshd"), "bootstrap_ssh_config_validates_before_restart");
     }
-    suite.expect(stringContains(bootstrapUserData, "/etc/ssh/sshd_config.d/99-prodigy-bootstrap.conf") &&
-                     stringContains(bootstrapUserData, "1i Include /etc/ssh/sshd_config.d/*.conf"),
+    // Before 50-cloud-init.conf and the like: sshd keeps the first value.
+    suite.expect(stringContains(bootstrapUserData, "cat > /etc/ssh/sshd_config.d/00-prodigy-bootstrap.conf") &&
+                     stringContains(bootstrapUserData, "1i Include /etc/ssh/sshd_config.d/*.conf") &&
+                     stringContains(bootstrapCloudConfig, "  - path: /etc/ssh/sshd_config.d/00-prodigy-bootstrap.conf\n"),
                  "bootstrap_user_data_writes_included_drop_in");
+    String commentedCloudConfig = {};
+    prodigyBuildBootstrapSSHCloudConfig("ubuntu"_ctv, "ssh-ed25519 AAAA ops: bob's #1\n"_ctv, bootstrapHostKeyPackage, commentedCloudConfig);
+    suite.expect(stringContains(commentedCloudConfig, "    ssh_authorized_keys:\n      - 'ssh-ed25519 AAAA ops: bob''s #1'\n"),
+                 "bootstrap_cloud_config_quotes_the_key_comment");
     for (const String *rendered : {&nonRootBootstrapUserData, &nonRootBootstrapCloudConfig})
     {
       suite.expect(stringContains(*rendered, "PermitRootLogin no") && stringContains(*rendered, "AuthenticationMethods publickey"),

@@ -122,7 +122,6 @@ private:
   std::unique_ptr<BrainIaaS> providerDelegate;
   uint128_t clusterUUID = 0;
   uint64_t inventoryGeneration = 0;
-  bool inventoryRefreshDeclined = false;
 
   void advanceInventoryGeneration()
   {
@@ -149,6 +148,17 @@ private:
     return providerDelegate ? providerDelegate.get() : static_cast<const BrainIaaS *>(&bootstrapDelegate);
   }
 
+  // A retirement or an elastic address saga must finish in the account that
+  // holds its machine or address. A fence therefore pins the provider and its
+  // scope, but not the credential: a rotated one may be the only one that can
+  // still finish the work.
+  bool fencedAccountChange(const ProdigyRuntimeEnvironmentConfig& requested) const
+  {
+    return providerDelegate && (elasticAddressReleaseFenceActive || providerReconfigurationFenceActive) &&
+           (requested.kind != runtimeEnvironment.kind ||
+            requested.providerScope.equals(runtimeEnvironment.providerScope) == false);
+  }
+
   void applyRuntimeEnvironment(void)
   {
     inventoryGeneration = 0;
@@ -164,19 +174,18 @@ private:
     }
     advanceInventoryGeneration();
     providerReconfigurationPending = false;
+    pendingRuntimeEnvironment = {};
   }
 
   void applyPendingRuntimeEnvironment(BrainIaaS *completedDelegate)
   {
     if (completedDelegate != nullptr && providerReconfigurationPending &&
         activeDelegatedOperations == 0 &&
-        elasticAddressOperationBatchActive == false && elasticAddressReleaseFenceActive == false &&
-        providerReconfigurationFenceActive == false &&
+        elasticAddressOperationBatchActive == false && fencedAccountChange(pendingRuntimeEnvironment) == false &&
         completedDelegate == providerDelegate.get() &&
         completedDelegate->hasActiveControlOperations() == false)
     {
       prodigyOwnRuntimeEnvironmentConfig(pendingRuntimeEnvironment, runtimeEnvironment);
-      pendingRuntimeEnvironment = {};
       applyRuntimeEnvironment();
       persistBootState();
     }
@@ -324,7 +333,7 @@ public:
 
   MachineInventoryBinding machineInventoryBinding() const override
   {
-    if (providerDelegate && (providerReconfigurationPending || inventoryRefreshDeclined)) return {};
+    if (providerDelegate && providerReconfigurationPending) return {};
     return {inventoryGeneration, inventoryGeneration != 0 && providerDelegate != nullptr};
   }
 
@@ -355,21 +364,18 @@ public:
 
   void configureRuntimeEnvironment(const ProdigyRuntimeEnvironmentConfig& config) override
   {
-    if (elasticAddressReleaseFenceActive || providerReconfigurationFenceActive)
-    {
-      // Releasing a fence cannot attest a configuration we never applied.
-      inventoryRefreshDeclined = true;
-      return;
-    }
-    inventoryRefreshDeclined = false;
     ProdigyRuntimeEnvironmentConfig requestedEnvironment;
     prodigyOwnRuntimeEnvironmentConfig(config, requestedEnvironment);
     prodigyStripManagedCloudBootstrapCredentials(requestedEnvironment);
     prodigyApplyInternalRuntimeEnvironmentDefaults(requestedEnvironment);
+    const bool fenced = fencedAccountChange(requestedEnvironment);
     if (providerDelegate &&
-        (activeDelegatedOperations > 0 || providerDelegate->hasActiveControlOperations() ||
+        (fenced || activeDelegatedOperations > 0 || providerDelegate->hasActiveControlOperations() ||
          elasticAddressOperationBatchActive))
     {
+      // The newest configuration replaces one that still waits. Until it is
+      // applied the inventory binding stays empty, so nothing new is bought.
+      if (fenced) basics_log("provider configuration waits until machine retirements and elastic address changes in the current scope finish\n");
       prodigyOwnRuntimeEnvironmentConfig(requestedEnvironment, pendingRuntimeEnvironment);
       providerReconfigurationPending = true;
       return;
@@ -663,6 +669,13 @@ public:
     {
       plan = {};
       error.assign("provider elastic address prepare coroutine required"_ctv);
+      co_return;
+    }
+    if (providerReconfigurationPending)
+    {
+      // A new address in the old account would hold back the replacement.
+      plan = {};
+      error.assign("a provider configuration change is pending; retry the elastic address when it is applied"_ctv);
       co_return;
     }
 

@@ -538,6 +538,67 @@ int main()
         cleanupIntent.clusterUUID, storedCleanup, &failure) &&
         failure.equal("record not found"_ctv));
 
+    // A request whose outcome was never recorded is settled by the Brain's
+    // topology: members leave the record, machines that left are committed.
+    ClusterTopology settledTopology = {};
+    settledTopology.machines.emplace_back().uuid = 0xa02;
+    settledTopology.machines.emplace_back().uuid = 0xa03;
+    bool cleanupOpen = true;
+    assert(registry.settleLocalMembershipCleanup(
+        cleanupIntent.clusterUUID, settledTopology, storedCleanup, cleanupOpen, &failure) && !cleanupOpen);
+    assert(registry.admitLocalMembershipCleanup(
+        cleanupIntent, storedCleanup, resumed, &failure) && !resumed);
+    assert(registry.settleLocalMembershipCleanup(
+        cleanupIntent.clusterUUID, settledTopology, storedCleanup, cleanupOpen, &failure) && !cleanupOpen);
+    assert(!registry.loadLocalMembershipCleanup(
+        cleanupIntent.clusterUUID, storedCleanup, &failure) &&
+        failure.equal("record not found"_ctv));
+    // Another specification is admitted after that.
+    auto laterIntent = cleanupIntent;
+    laterIntent.desiredSpecSHA256 = digest('b');
+    assert(registry.admitLocalMembershipCleanup(
+        laterIntent, storedCleanup, resumed, &failure) && !resumed);
+    settledTopology.machines.erase(settledTopology.machines.begin());
+    assert(registry.settleLocalMembershipCleanup(
+        cleanupIntent.clusterUUID, settledTopology, storedCleanup, cleanupOpen, &failure) && cleanupOpen);
+    assert(storedCleanup.membershipCommitted && storedCleanup.machines.size() == 1 &&
+           storedCleanup.machines[0].machine.uuid == 0xa02 && storedCleanup.machines[0].machine.rackUUID == 17 &&
+           !storedCleanup.machines[0].cleaned);
+    // Once committed, no topology drops a machine that still has to be wiped.
+    settledTopology.machines.emplace_back().uuid = 0xa02;
+    assert(registry.settleLocalMembershipCleanup(
+        cleanupIntent.clusterUUID, settledTopology, storedCleanup, cleanupOpen, &failure) && cleanupOpen &&
+        storedCleanup.machines.size() == 1);
+
+    // A removal that cannot wipe a machine keeps it beside the open ones, and
+    // a confirmed machine stays confirmed.
+    assert(registry.completeLocalMembershipCleanupMachine(
+        cleanupIntent.clusterUUID, storedCleanup.desiredSpecSHA256, 0,
+        storedCleanup, resumed, &failure) && !resumed);
+    Vector<MothershipProdigyClusterMachine> unwiped = {};
+    unwiped.push_back(cleanupIntent.machines[0].machine);
+    unwiped.push_back(cleanupIntent.machines[1].machine);
+    assert(registry.recordUnwipedLocalClusterMachines(
+        cleanupIntent.clusterUUID, digest('c'), unwiped, storedCleanup, &failure));
+    assert(registry.loadLocalMembershipCleanup(cleanupIntent.clusterUUID, storedCleanup, &failure) &&
+           storedCleanup.membershipCommitted && storedCleanup.desiredSpecSHA256 == digest('b') &&
+           storedCleanup.machines.size() == 2 && storedCleanup.machines[0].cleaned &&
+           storedCleanup.machines[1].machine.uuid == 0xa03 && !storedCleanup.machines[1].cleaned);
+    assert(!registry.clearCompletedLocalMembershipCleanup(
+        cleanupIntent.clusterUUID, storedCleanup.desiredSpecSHA256, &failure));
+    assert(registry.completeLocalMembershipCleanupMachine(
+        cleanupIntent.clusterUUID, storedCleanup.desiredSpecSHA256, 1,
+        storedCleanup, resumed, &failure) && !resumed);
+    assert(registry.clearCompletedLocalMembershipCleanup(
+        cleanupIntent.clusterUUID, storedCleanup.desiredSpecSHA256, &failure));
+    assert(registry.recordUnwipedLocalClusterMachines(
+        cleanupIntent.clusterUUID, digest('c'), unwiped, storedCleanup, &failure) &&
+        storedCleanup.machines.size() == 2 && storedCleanup.desiredSpecSHA256 == digest('c'));
+    unwiped[0].uuid = 0;
+    unwiped.erase(unwiped.begin() + 1);
+    assert(!registry.recordUnwipedLocalClusterMachines(
+        cleanupIntent.clusterUUID, digest('c'), unwiped, storedCleanup, &failure));
+
     MothershipLocalVMBoundaryDescriptor localBoundary = {};
     localBoundary.vmBoundaryUUID = 0x801; localBoundary.clusterUUID = sourceClusterUUID;
     localBoundary.machineUUID = selectorMachineUUID; localBoundary.taskID = "g6-local-1"_ctv;

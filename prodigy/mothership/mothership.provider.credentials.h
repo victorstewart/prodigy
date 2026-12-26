@@ -955,6 +955,10 @@ public:
       {
         stored.material = existing.material;
       }
+      if (stored.allowPropagateOmitted && existing.allowPropagateToProdigy)
+      {
+        stored.allowPropagateToProdigy = true;
+      }
       for (const auto& [key, value] : existing.metadata)
       {
         if (stored.metadata.find(key) == stored.metadata.end())

@@ -627,6 +627,100 @@ static void assignFixtureBootstrapSSHKeyPackage(MothershipProdigyCluster& cluste
 // writes the record back.  The write-back must never recreate a cluster that
 // was removed meanwhile, nor overwrite a different cluster that took its name,
 // and the per-cluster mutation lock must make a second command wait.
+// Serves one store as the daemon does, and loses the connection right after the
+// daemon has carried out a write: that write and every further request of the
+// same section fail, although the record is stored.
+class LosingBackend final : public MothershipStoreBackend {
+private:
+
+  std::unique_ptr<MothershipInlineTidesDB> db;
+  bool lost = false;
+
+  bool open(const MothershipStoreIdentity& store, String *failure)
+  {
+    if (lost)
+    {
+      if (failure) failure->assign("Mothership daemon connection lost"_ctv);
+      return false;
+    }
+    if (db == nullptr)
+    {
+      String path = {};
+      path.assign(store.path.data(), store.path.size());
+      db = std::make_unique<MothershipInlineTidesDB>(path, TidesDB::Durability(store.durability), store.families,
+                                                     MothershipInlineTidesDB::Role::owner);
+    }
+    return true;
+  }
+
+public:
+
+  uint32_t loseAfterWrites = 0;
+  bool staysLost = false;
+
+  bool attach(const MothershipStoreIdentity& store, String *failure) override { return open(store, failure); }
+  bool repair(const MothershipStoreIdentity&, bool, MothershipInlineTidesDBReport&, String *) override { return false; }
+  bool read(const MothershipStoreIdentity& store, const String& family, const String& key, String& value, String *failure) override
+  {
+    return open(store, failure) && db->read(family, key, value, failure);
+  }
+  bool write(const MothershipStoreIdentity& store, const String& family, const String& key, const String& value, String *failure) override
+  {
+    if (open(store, failure) == false || db->write(family, key, value, failure) == false) return false;
+    if (loseAfterWrites == 0 || --loseAfterWrites > 0) return true;
+    lost = true;
+    return open(store, failure);
+  }
+  bool remove(const MothershipStoreIdentity& store, const String& family, const String& key, String *failure) override
+  {
+    return open(store, failure) && db->remove(family, key, failure);
+  }
+  bool listValues(const MothershipStoreIdentity& store, const String& family, Vector<String>& values, String *failure) override
+  {
+    return open(store, failure) && db->listValues(family, values, failure);
+  }
+  bool beginSection(String *) override { return true; }
+  void endSection(void) override { lost = lost && staysLost; }
+};
+
+static void testClusterCreationSurvivesLostStoreAnswer(TestSuite& suite, const String& directory, MothershipProdigyCluster cluster)
+{
+  LosingBackend backend = {};
+  MothershipInlineTidesDBStore::backend() = &backend;
+  {
+    String path = {}, failure = {};
+    path.snprintf<"{}/lost-answer"_ctv>(directory);
+    MothershipClusterRegistry registry(path);
+    MothershipProdigyCluster stored = {}, read = {};
+    String uuid = {};
+    bool mayBeStored = true;
+    for (uint32_t lostWrite : {1u, 2u})
+    {
+      cluster.name.snprintf<"lost-answer-{itoa}"_ctv>(lostWrite);
+      backend.loseAfterWrites = lostWrite;
+      const bool created = registry.createCluster(cluster, &stored, &failure, nullptr, &mayBeStored);
+      uuid.assignItoh(stored.clusterUUID);
+      suite.expect(created && mayBeStored == false && stored.clusterUUID != 0 &&
+                       registry.getClusterByIdentity(uuid, read, &failure) && read.name.equals(cluster.name) &&
+                       registry.removeCluster(cluster.name, &failure),
+                   lostWrite == 1 ? "create_cluster_finishes_a_record_whose_answer_was_lost" : "create_cluster_finishes_an_index_entry_whose_answer_was_lost");
+    }
+
+    // Nothing answers any more: the caller learns that it must not undo.
+    backend.loseAfterWrites = 1;
+    backend.staysLost = true;
+    suite.expect(registry.createCluster(cluster, &stored, &failure, nullptr, &mayBeStored) == false && mayBeStored &&
+                     failure.equals("Mothership daemon connection lost"_ctv),
+                 "create_cluster_tells_when_the_record_may_be_stored");
+    backend.staysLost = false;
+    { MothershipStoreSection section; }
+    suite.expect(registry.createCluster(cluster, &stored, &failure, nullptr, &mayBeStored) == false && mayBeStored == false &&
+                     failure.equals("cluster already exists"_ctv),
+                 "create_cluster_refusal_is_certain");
+  }
+  MothershipInlineTidesDBStore::backend() = nullptr;
+}
+
 static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& directory)
 {
   String path = {};
@@ -654,6 +748,22 @@ static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& d
   if (!created) basics_log("detail scoped_mutation_create: %s\n", failure.c_str());
   suite.expect(created && stored.clusterUUID != 0, "scoped_mutation_cluster_created");
   if (!created) return;
+
+  // Observations finish in any order; the older topology does not win.
+  {
+    MothershipProdigyCluster observed = stored, kept = {};
+    observed.topology.version = 5;
+    const bool newer = registry.persistClusterObservation(observed, true, &kept, &failure) && kept.topology.version == 5;
+    observed.topology.version = 4;
+    observed.lastRefreshMs = 77;
+    suite.expect(newer && registry.persistClusterObservation(observed, true, &kept, &failure) &&
+                     kept.topology.version == 5 && kept.lastRefreshMs == 77,
+                 "observation_never_puts_back_an_older_topology");
+    observed.topology.version = 6;
+    suite.expect(registry.persistClusterObservation(observed, true, &kept, &failure) && kept.topology.version == 6,
+                 "observation_applies_a_newer_topology");
+  }
+  testClusterCreationSurvivesLostStoreAnswer(suite, directory, local);
 
   // Two commands read the same record; each persists only what it changed.
   MothershipProdigyCluster first = stored;

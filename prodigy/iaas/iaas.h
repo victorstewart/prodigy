@@ -463,7 +463,7 @@ protected:
 
   // The canonical membership value (the assignItoh form of the cluster UUID)
   // that every provider writes on the machines it creates. Once configured,
-  // inventory, brain discovery, spot checks, reboot and destroy act only on
+  // inventory, brain discovery, reboot and destroy act only on
   // machines carrying it, so two clusters sharing one account and region can
   // never adopt, reboot or destroy each other's machines. Empty means the
   // caller is not a cluster (account-wide Mothership tooling).
@@ -596,6 +596,9 @@ public:
     (void)active;
     return true;
   }
+  // Names reclaimed spot machines. A provider that has already dropped a
+  // machine's tags may name one of another cluster, so the caller acts only on
+  // the IDs of its own machines.
   virtual void checkForSpotTerminations(CoroutineStack *coro, Vector<String>& decommissionedIDs) = 0;
   virtual void destroyMachine(CoroutineStack *coro, const String& cloudID, String& failure) = 0;
   // Exact roster only. Providers that can overlap shutdowns may wait for the

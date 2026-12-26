@@ -5,6 +5,7 @@
 #include <prodigy/iaas/gcp/gcp.compute.transaction.h>
 #include <prodigy/json.h>
 #include <prodigy/types.h>
+#include <services/random.h>
 
 class GcpMachineProvisioningTransaction final
 {
@@ -22,6 +23,7 @@ public:
   constexpr static uint32_t maximumRequestsPerWave = ProdigyHostHttpAdmission::defaultCapacity;
   constexpr static uint32_t maximumObservations = 1200;
   constexpr static uint64_t pollDelayUs = 500 * 1000;
+  constexpr static uint32_t lostCreateDeletes = 10;
   constexpr static size_t responseBytes = 1024 * 1024;
 
 private:
@@ -161,6 +163,13 @@ private:
     GcpComputeTransaction::appendPercentEncoded(url, project);
     url.append("/global/instanceTemplates/"_ctv);
     GcpComputeTransaction::appendPercentEncoded(url, templateName);
+    // libcurl sends a request again when a reused connection dies before it
+    // answers. Without an ID the second copy reports a name collision with the
+    // machine that the first one created.
+    String requestID = {};
+    GcpComputeTransaction::buildRequestID(Random::generateNumberWithNBits<128, uint128_t>(), requestID);
+    url.append("&requestId="_ctv);
+    url.append(requestID);
     return request(MultiCurlClient::Method::post, std::move(url), &spec.body);
   }
 
@@ -442,6 +451,16 @@ private:
     Vector<String> deleteOperations;
     absent.resize(states.size(), 0);
     deleteOperations.resize(states.size());
+    // A create without a usable answer may have taken effect, or may still.
+    // The name was drawn for this attempt alone and a collision is a clear
+    // rejection, so whatever carries the name is this attempt's machine.
+    Vector<uint8_t> lost;
+    lost.reserve(states.size());
+    for (const State& state : states)
+    {
+      lost.push_back(state.mutation == MutationState::ambiguous ||
+                     (state.mutation == MutationState::accepted && state.operation.empty()));
+    }
 
     if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
           settleCreateOperations(coro, states);
@@ -450,17 +469,37 @@ private:
       co_await coro->suspendAtIndex(suspendIndex);
     }
 
-    if (MultiCurlClient::Clock::now() < deadline)
+    // A lost create that cannot be found yet is asked for again: it may only
+    // now be taking effect. One that never shows up stays in the report.
+    for (uint32_t round = 0; round < lostCreateDeletes && MultiCurlClient::Clock::now() < deadline; ++round)
     {
       Vector<uint32_t> indices;
       Vector<MultiCurlClient::Request> requests;
       for (uint32_t index = 0; index < states.size(); ++index)
       {
-        if (states[index].mutation == MutationState::accepted && states[index].operationDone)
+        if (lost[index] || (round == 0 && states[index].mutation == MutationState::accepted && states[index].operationDone))
         {
           indices.push_back(index);
           requests.push_back(request(MultiCurlClient::Method::delete_,
                                      instancesUrl(&states[index].name)));
+        }
+      }
+      if (indices.empty())
+      {
+        break;
+      }
+      if (round > 0)
+      {
+        bool delayComplete = false;
+        if (uint32_t suspendIndex = coro->nextSuspendIndex(); coro->didSuspend([&](void) -> void {
+              GcpComputeTransaction::wait(delay, coro, pollDelayUs, delayComplete);
+            }))
+        {
+          co_await coro->suspendAtIndex(suspendIndex);
+        }
+        if (delayComplete == false)
+        {
+          break;
         }
       }
       Vector<MultiCurlClient::Result> results;
@@ -479,11 +518,14 @@ private:
           const MultiCurlClient::Result& result = results[resultIndex];
           if (result.status == MultiCurlClient::Status::success && result.statusCode == 404)
           {
-            absent[index] = 1;
+            absent[index] = lost[index] == 0;
           }
           else if (result.status == MultiCurlClient::Status::success &&
                    result.statusCode >= 200 && result.statusCode < 300)
           {
+            lost[index] = 0;
+            states[index].mutation = MutationState::accepted;
+            states[index].operationDone = true;
             String ignored;
             (void)GcpComputeTransaction::parseOperationName(result.body,
                                                             deleteOperations[index],

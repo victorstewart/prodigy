@@ -332,6 +332,23 @@ int main(void)
                                     !reader.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::primaryBalancer))),
                  "runtime_bpf_capability_is_explicit_versioned_and_independent");
   }
+  const String executable = contract.prodigySHA256;
+  suite.expect(prodigyContractContainerControlHandoffVersion(json, executable) == 0,
+               "missing_container_control_handoff_is_an_older_release");
+  for (const ReaderCase& sample : {ReaderCase {"0", 0}, ReaderCase {"1", 1}, ReaderCase {"7", 7}, ReaderCase {"-1", 0},
+                                   ReaderCase {"\"1\"", 0}, ReaderCase {"null", 0}})
+  {
+    std::string modified(reinterpret_cast<const char *>(json.data()), json.size());
+    modified.insert(modified.rfind('}'), std::string(",\"containerControlHandoffVersion\":") + sample.jsonValue);
+    String declared = {}; declared.assign(modified.data(), modified.size());
+    MothershipUpgradeContract reader = {};
+    suite.expect(prodigyContractContainerControlHandoffVersion(declared, executable) == uint32_t(sample.expected),
+                 "container_control_handoff_reads_future_versions_and_refuses_malformed_ones");
+    suite.expect(prodigyContractContainerControlHandoffVersion(declared, contract.mothershipSHA256) == 0,
+                 "container_control_handoff_is_bound_to_the_contract_executable");
+    suite.expect(mothershipParseUpgradeContract(declared, validEnvelope(declared), reader, &failure),
+                 "container_control_handoff_never_refuses_a_bundle");
+  }
   MothershipUpgradeEnvelope wrong = envelope; wrong.contractSHA256 = "1111111111111111111111111111111111111111111111111111111111111111"_ctv;
   suite.expect(!mothershipParseUpgradeContract(json, wrong, contract, &failure), "reject_envelope_contract_digest_mismatch");
   String changedBytes = json; changedBytes.append(' ');

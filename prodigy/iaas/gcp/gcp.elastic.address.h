@@ -672,24 +672,7 @@ private:
     constexpr uint128_t multiplier = (uint128_t(0x9e3779b97f4a7c15ULL) << 64) |
                                      uint128_t(0xf39cc0605cedc835ULL);
     uint128_t value = requestNonce ^ (uint128_t(uint8_t(step)) * multiplier);
-    if (value == 0)
-    {
-      value = 1;
-    }
-    value = (value & ~(uint128_t(0xf) << 76)) | (uint128_t(4) << 76);
-    value = (value & ~(uint128_t(0xc) << 60)) | (uint128_t(8) << 60);
-    constexpr static char hex[] = "0123456789abcdef";
-    char rendered[36];
-    uint32_t output = 0;
-    for (int32_t nibble = 31; nibble >= 0; --nibble)
-    {
-      if (output == 8 || output == 13 || output == 18 || output == 23)
-      {
-        rendered[output++] = '-';
-      }
-      rendered[output++] = hex[uint8_t((value >> (nibble * 4)) & 0xf)];
-    }
-    outputID.assign(rendered, sizeof(rendered));
+    GcpComputeTransaction::buildRequestID(value, outputID);
   }
 
   String addressBaseUrl(const String *name = nullptr) const

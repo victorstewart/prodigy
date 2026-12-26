@@ -192,6 +192,8 @@ public:
     return true;
   }
 
+  String unreachableAddress = {};
+
   // Machines each destroy call's cluster tag sweep finds beyond the named
   // ones, by call; past the end, 0, or sweepAlwaysFinds when set.
   Vector<uint32_t> sweepFindsByCall = {};
@@ -251,7 +253,7 @@ public:
     stoppedAdoptedSSHAddresses.push_back(machine.ssh.address);
     callOrder.push_back("adopted"_ctv);
     fullOrder.push_back("wipe"_ctv);
-    if (failAdoptedWipe)
+    if (failAdoptedWipe || (unreachableAddress.size() > 0 && machine.ssh.address.equals(unreachableAddress)))
     {
       if (failure)
       {
@@ -609,6 +611,28 @@ esac
   const bool nativeCleanup = lines.find("btrfs-delete") != std::string::npos;
   bool okay = stop != std::string::npos && success == expectSuccess && (unmount != std::string::npos) == expectUnmount && (wipe != std::string::npos) == expectWipe && nativeCleanup == expectNativeCleanup && killOrder && (expectedUnmountCalls < 0 || unmountCalls == expectedUnmountCalls);
   (void)::system(("/bin/rm -rf " + shellQuote(root)).c_str());
+  return okay;
+}
+
+// The whole removal is one shell script, and after the storage cleanup it finds
+// retained backups and drop-ins by pattern. Runs the rendered loop detach, with
+// its host commands replaced, and then expands a pattern in the same shell.
+static bool loopDetachKeepsPatternExpansion(const String& rendered)
+{
+  String renderedCopy = rendered;
+  const std::string command(renderedCopy.c_str());
+  const size_t begin = command.find("if [ -n \"$loop\" ]; then\n  sources=");
+  const size_t end = begin == std::string::npos ? begin : command.find("\nfi;\n", begin);
+  std::string root = prodigyTestScratchTemplate("prodigy-remove-glob-XXXXXX");
+  if (end == std::string::npos || ::mkdtemp(root.data()) == nullptr) return false;
+  std::ofstream(root + "/kept").put('x');
+  const std::string script = "loop=/dev/loop7; findmnt() { echo /dev/sda; }; losetup() { :; }; query_owned_loop() { loop=; }; cd " + shellQuote(root) + ";\n" +
+                             command.substr(begin, end - begin + 5) + "for entry in k*; do echo \"$entry\"; done";
+  FILE *pipe = ::popen(("/bin/sh -c " + shellQuote(script)).c_str(), "r");
+  char output[64] = {};
+  const bool okay = pipe != nullptr && std::fgets(output, sizeof(output), pipe) != nullptr && std::string(output) == "kept\n";
+  if (pipe != nullptr) (void)::pclose(pipe);
+  std::filesystem::remove_all(root);
   return okay;
 }
 
@@ -998,6 +1022,7 @@ int main(void)
     mothershipBuildProdigyStateWipeCommand("/var/lib/prodigy/state"_ctv, command);
     suite.expect(runStorageCleanupScript(command, "autoclear", true, true, true), "remove_owned_loop_autoclear_before_wipe");
     suite.expect(runStorageCleanupScript(command, "detach", true, true, true), "remove_owned_loop_explicit_detach_before_wipe");
+    suite.expect(loopDetachKeepsPatternExpansion(command), "remove_owned_loop_detach_keeps_pattern_expansion");
     suite.expect(runStorageCleanupScript(command, "external", false, false, false), "remove_external_containers_refuse_wipe");
     suite.expect(runStorageCleanupScript(command, "native", true, false, true, false, true), "remove_native_btrfs_children_and_owned_storage_after_drain");
     suite.expect(runStorageCleanupScript(command, "nativeabsentruntime", true, false, true, false, true), "remove_native_btrfs_initializes_missing_runtime_root");
@@ -1295,6 +1320,20 @@ int main(void)
     suite.expect(hooks.stopAdoptedCalls == 1, "remove_local_cluster_adopted_called_once");
     suite.expect(hooks.destroyCreatedCalls == 0, "remove_local_cluster_destroy_not_called");
     suite.expect(equalStrings(hooks.callOrder, {"dns", "local", "adopted"}), "remove_local_cluster_call_order");
+
+    // One dead machine does not keep the others from being wiped, and the
+    // removal then fails with its name and the way to settle it.
+    cluster.name = "site"_ctv;
+    cluster.machines[0].uuid = 0x2a;
+    cluster.machines.push_back(makeAdoptedMachine("10.0.0.21"_ctv, true));
+    hooks = {};
+    hooks.unreachableAddress = "10.0.0.20"_ctv;
+    ok = mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure);
+    suite.expect(!ok && hooks.stopAdoptedCalls == 2 && summary.wipedAdoptedMachines == 1, "remove_local_cluster_goes_on_past_an_unreachable_machine");
+    suite.expect(summary.unwipedAdoptedMachines.size() == 1 && summary.unwipedAdoptedMachines[0].machine.uuid == 0x2a &&
+                     stringContains(failure, "10.0.0.20 machineUUID=") && stringContains(failure, "adopted wipe failed") &&
+                     stringContains(failure, "confirmMachineGone site [machineUUID]") && !stringContains(failure, "10.0.0.21"),
+                 "remove_local_cluster_names_what_was_not_wiped");
   }
 
   {

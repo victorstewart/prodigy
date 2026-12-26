@@ -113,6 +113,9 @@ public:
   bool allowPropagateToProdigy = false;
   int64_t createdAtMs = 0;
   int64_t updatedAtMs = 0;
+  // Not stored: a request that does not mention allowPropagateToProdigy keeps
+  // the value of the record it updates.
+  bool allowPropagateOmitted = false;
 };
 
 template <typename S>

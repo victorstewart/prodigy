@@ -3,6 +3,7 @@
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 class TestSuite {
@@ -389,12 +390,14 @@ int main(void)
         &failure,
         &localMachine,
         false);
-    suite.expect(built, "reconcile_local_add_builds");
-    suite.expect(failure.size() == 0, "reconcile_local_add_no_failure");
-    suite.expect(changed, "reconcile_local_add_changed");
-    suite.expect(request.readyMachines.size() == 1, "reconcile_local_add_marks_ready_machine");
-    suite.expect(request.readyMachines[0].sameIdentityAs(localMachine), "reconcile_local_add_matches_local_machine");
-    suite.expect(request.removedMachines.size() == 0, "reconcile_local_add_no_removed_machine");
+    // Only the Brain can issue the credentials that a new member needs.
+    suite.expect(built == false && changed == false, "reconcile_local_add_to_existing_cluster_refused");
+    suite.expect(request.readyMachines.empty() && request.adoptedMachines.empty(), "reconcile_local_add_requests_nothing");
+    suite.expect(std::strstr(failure.c_str(), "list it in machines") != nullptr, "reconcile_local_add_names_the_way_to_add_it");
+
+    built = mothershipBuildDesiredClusterReconcileRequest(
+        localControlCluster, localDesiredCluster, remoteOnlyTopology, request, changed, &failure, &localMachine, true);
+    suite.expect(built && changed == false && failure.empty(), "reconcile_local_member_needs_no_change");
   }
 
   {

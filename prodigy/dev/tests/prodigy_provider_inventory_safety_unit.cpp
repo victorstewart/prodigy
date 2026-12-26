@@ -636,6 +636,36 @@ static void testVultrPagination(TestSuite& suite)
                  "vultr_plan_match_without_metadata_is_incomplete");
   }
 
+  // Bare metal plans live in their own catalog, which names a CPU model and no
+  // vendor. A model that is not known is refused by its name.
+  for (const auto& [model, architecture] : {std::pair {"E3-1270v6", MachineCpuArchitecture::x86_64},
+                                            std::pair {"EPYC 7443P", MachineCpuArchitecture::x86_64},
+                                            std::pair {"Ampere Altra Q80-30", MachineCpuArchitecture::aarch64},
+                                            std::pair {"Mystery-9", MachineCpuArchitecture::unknown}})
+  {
+    ScriptedHttp http;
+    VultrBrainIaaS provider;
+    configureVultr(provider, http);
+    CoroutineStack stack;
+    String failure;
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::bareMetal;
+    config.providerMachineType = "vbm-4c-32gb"_ctv;
+    MachineSchemaCpuCapability capability = {};
+    provider.inferMachineSchemaCpuCapability(&stack, config, capability, failure);
+    const bool catalog = stringContains(http.last().url, "https://api.vultr.com/v2/plans-metal?per_page=100");
+    http.ok(R"json({"plans_metal":[{"id":"vbm-other","cpu_model":"Mystery-9","type":"SSD"}],"meta":{"total":2,"links":{"next":"two"}}})json"_ctv);
+    const bool paged = stringContains(http.last().url, "/v2/plans-metal?per_page=100&cursor=two");
+    String page = {};
+    page.snprintf<"{\"plans_metal\":[{\"id\":\"vbm-4c-32gb\",\"cpu_model\":\"{}\",\"type\":\"SSD\"}],\"meta\":{\"total\":2,\"links\":{\"next\":\"\"}}}"_ctv>(String(model));
+    http.ok(page);
+    const bool known = architecture != MachineCpuArchitecture::unknown;
+    suite.expect(catalog && paged && !stack.hasSuspendedCoroutines() && http.requests.size() == 2 &&
+                     capability.architecture == architecture && failure.empty() == known &&
+                     (known || stringContains(failure, model)),
+                 "vultr_bare_metal_plan_is_read_from_the_bare_metal_catalog");
+  }
+
   // Discovery spans both machine kinds. Do not publish bare-metal peers
   // when the VM list is incomplete.
   for (bool complete : {false, true})
@@ -1591,6 +1621,62 @@ static String awsClusterInventoryPair(const char *first, const char *second)
   return body;
 }
 
+static void testClusterSweepSurvivesARefusedMachine(TestSuite& suite)
+{
+  {
+    // EC2 answers the joint request with one error and terminates neither.
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAws(provider, nullptr, &delay);
+    provider.script("DescribeInstances", awsClusterInventoryPair("i-locked", "i-live"));
+    provider.script("TerminateInstances", awsError("OperationNotPermitted"), 400);
+    provider.script("TerminateInstances", awsError("OperationNotPermitted"), 400);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsClusterInventory("i-locked", "running"));
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && destroyed == 1 && provider.replies.empty() && !delay.scheduled &&
+                     stringContains(failure, "i-locked: ") && !stringContains(failure, "i-live"),
+                 "aws_cluster_sweep_terminates_the_rest_and_names_the_refused_instance");
+  }
+  {
+    // An instance that EC2 forgot after the listing refuses the joint request too.
+    ScriptedAws provider = {};
+    ScriptedDelay delay = {};
+    configureAws(provider, nullptr, &delay);
+    provider.script("DescribeInstances", awsClusterInventoryPair("i-gone", "i-live"));
+    provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    provider.script("TerminateInstances", awsError("InvalidInstanceID.NotFound"), 400);
+    provider.script("TerminateInstances", String(awsTerminateOK));
+    provider.script("DescribeInstances", awsClusterInventory("i-live", "terminated"));
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && failure.empty() && provider.replies.empty(),
+                 "aws_cluster_sweep_forgotten_instance_does_not_keep_the_rest_running");
+  }
+  {
+    ScriptedAzure provider = {};
+    configureAzure(provider);
+    const String locked = azureVM("vm-locked", "0x1234");
+    provider.script(azurePage({locked, azureVM("vm-gone", "0x1234"), azureVM("vm-live", "0x1234")}));
+    provider.script(R"json({"error":{"code":"ScopeLocked","message":"locked"}})json"_ctv, 409);
+    provider.script(R"json({"error":{"code":"ResourceNotFound","message":"gone"}})json"_ctv, 404);
+    provider.script({}, 202);
+    provider.script(azurePage({locked}));
+    CoroutineStack stack = {};
+    String failure = {};
+    uint32_t destroyed = 0;
+    provider.destroyClusterMachines(&stack, "0x1234"_ctv, destroyed, failure);
+    suite.expect(!stack.hasSuspendedCoroutines() && destroyed == 2 && provider.count(MultiCurlClient::Method::delete_) == 3 &&
+                     stringContains(failure, "/virtualMachines/vm-locked: ") && !stringContains(failure, "vm-live"),
+                 "azure_cluster_sweep_deletes_the_rest_and_names_the_refused_machine");
+  }
+}
+
 static void testClusterSweepSkipsCloudIDs(TestSuite& suite)
 {
   {
@@ -1744,7 +1830,10 @@ static void testAwsClusterScoping(TestSuite& suite)
       provider.getBrains(&stack, 0, self, brains, failure);
       suite.expect(failure.empty() && !self && brains.size() == expected, "aws_legacy_brains_respect_cluster_tag");
       provider.checkForSpotTerminations(&stack, ids);
-      suite.expect(ids.size() == expected, "aws_spot_reports_respect_cluster_tag");
+      // A reclaimed instance loses its tags before its record, so neither the
+      // request nor a missing tag may hide it. A foreign tag still does.
+      suite.expect(ids.size() == (cluster ? expected : 1) && !stringContains(provider.bodies.back(), "tag%3A"),
+                   "aws_spot_reports_reclaimed_instance_without_tags");
       for (Machine *machine : machines) delete machine;
       for (BrainView *brain : brains) delete brain;
     }
@@ -2013,6 +2102,8 @@ struct ScriptedReply {
 
 // Answers every outstanding request through responder(request), completing
 // delays whenever no request is pending.
+static const char *azureSharedNetwork = R"json({"properties":{"provisioningState":"Succeeded","subnets":[{"name":"prodigy-subnet"}]}})json";
+
 template <typename Responder>
 static void serve(ScriptedHttp& http, ScriptedDelay& delay, Responder responder, uint32_t maximumSteps = 500)
 {
@@ -2519,7 +2610,7 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
     provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 2, false, machines, failure);
     serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
       if (stringContains(request.url, "/virtualNetworks/") || stringContains(request.url, "/networkSecurityGroups/"))
-        return {200, R"json({"properties":{"provisioningState":"Succeeded"}})json"_ctv};
+        return {200, String(azureSharedNetwork)};
       if (stringContains(request.url, "/skus"))
         return {200, R"json({"value":[{"resourceType":"virtualMachines","name":"Standard_D2s_v5","capabilities":[{"name":"vCPUs","value":"2"},{"name":"MemoryGB","value":"8"}]}]})json"_ctv};
       if (stringContains(request.url, "/networkInterfaces/"))
@@ -2566,6 +2657,57 @@ static void testRollbackKeepsReportedMachines(TestSuite& suite)
 
 // A failed seed create leaves no record of its VM, so a rollback that cannot
 // confirm the VM is gone must name it and say why.
+// The network and its security group belong to every cluster and operator of
+// the resource group: they are created once and never written again.
+static void testAzureSharedNetworkIsOnlyCreated(TestSuite& suite)
+{
+  enum class Network { missing, present, foreignShape, bare, unreadable };
+  for (Network network : {Network::missing, Network::present, Network::foreignShape, Network::bare, Network::unreadable})
+  {
+    ScriptedHttp http = {};
+    ScriptedDelay delay = {};
+    AzureBrainIaaS provider = {};
+    configureAzure(provider, &http, &delay);
+    BrainIaaSProvisioningCall call{0x1234, 7, 0};
+    MachineConfig config = {};
+    config.kind = MachineConfig::MachineKind::vm;
+    config.slug = "fixture"_ctv;
+    config.providerMachineType = "Standard_D2s_v5"_ctv;
+    config.vmImageURI = "Canonical:ubuntu:24_04-lts:latest"_ctv;
+    CoroutineStack stack = {};
+    bytell_hash_set<Machine *> machines = {};
+    String failure = {};
+    uint32_t networkWrites = 0, groupWrites = 0;
+    provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, true, machines, failure);
+    serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
+      const bool vnet = stringContains(request.url, "/virtualNetworks/prodigy-vnet?");
+      if (vnet || stringContains(request.url, "/networkSecurityGroups/prodigy-nsg?"))
+      {
+        uint32_t& writes = vnet ? networkWrites : groupWrites;
+        if (request.method == MultiCurlClient::Method::put) ++writes;
+        else if (network == Network::missing && !writes)
+          return {404, R"json({"error":{"code":"ResourceNotFound","message":"missing"}})json"_ctv};
+        else if (network == Network::unreadable)
+          return {403, R"json({"error":{"code":"AuthorizationFailed","message":"denied"}})json"_ctv};
+        else if (network == Network::foreignShape && vnet)
+          return {200, R"json({"properties":{"provisioningState":"Succeeded","subnets":[{"name":"operator-subnet"}]}})json"_ctv};
+        else if (network == Network::bare && vnet)
+          return {200, R"json({"properties":{"provisioningState":"Succeeded"}})json"_ctv};
+        return {200, String(azureSharedNetwork)};
+      }
+      if (stringContains(request.url, "/skus"))
+        return {200, R"json({"value":[{"resourceType":"virtualMachines","name":"Standard_D2s_v5","capabilities":[{"name":"vCPUs","value":"2"},{"name":"MemoryGB","value":"8"}]}]})json"_ctv};
+      return {403, R"json({"error":{"code":"AuthorizationFailed","message":"stop here"}})json"_ctv};
+    });
+    const uint32_t expected = network == Network::missing ? 1 : 0;
+    suite.expect(!stack.hasSuspendedCoroutines() && networkWrites == expected && groupWrites == expected,
+                 "azure_shared_network_is_created_only_when_it_is_missing");
+    suite.expect(network == Network::foreignShape || network == Network::bare ? stringContains(failure, "has no subnet 'prodigy-subnet'") :
+                     network == Network::unreadable ? stringContains(failure, "denied") : stringContains(failure, "stop here"),
+                 "azure_shared_network_problem_is_named");
+  }
+}
+
 static void testAzureRollbackReportsSurvivingVM(TestSuite& suite)
 {
   struct Case {
@@ -2612,7 +2754,7 @@ static void testAzureRollbackReportsSurvivingVM(TestSuite& suite)
     provider.spinMachinesForCall(call, &stack, MachineLifetime::ondemand, config, 1, true, machines, failure);
     serve(http, delay, [&](const MultiCurlClient::Request& request) -> ScriptedReply {
       if (stringContains(request.url, "/virtualNetworks/") || stringContains(request.url, "/networkSecurityGroups/"))
-        return {200, R"json({"properties":{"provisioningState":"Succeeded"}})json"_ctv};
+        return {200, String(azureSharedNetwork)};
       if (stringContains(request.url, "/skus"))
         return {200, R"json({"value":[{"resourceType":"virtualMachines","name":"Standard_D2s_v5","capabilities":[{"name":"vCPUs","value":"2"},{"name":"MemoryGB","value":"8"}]}]})json"_ctv};
       if (request.method == MultiCurlClient::Method::put)
@@ -2998,6 +3140,7 @@ int main(void)
   testAwsClusterSweepWaitsForShuttingDown(suite);
   testAwsClusterSweepInventory(suite);
   testClusterSweepSkipsCloudIDs(suite);
+  testClusterSweepSurvivesARefusedMachine(suite);
   testAwsClusterScoping(suite);
   testVultrClusterScoping(suite);
   testAzureClusterScoping(suite);
@@ -3006,6 +3149,7 @@ int main(void)
   testSSHReadiness(suite);
   testRollbackKeepsReportedMachines(suite);
   testAzureRollbackReportsSurvivingVM(suite);
+  testAzureSharedNetworkIsOnlyCreated(suite);
   testVultrCreateRejection(suite);
   testAzureMachineIdentityIgnoresIDCase(suite);
   testAzureTokenRefresh(suite);

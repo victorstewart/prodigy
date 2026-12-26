@@ -920,6 +920,23 @@ int main(void)
     suite.expect(restored == false && storedMaterial("rotated-cred", material) && material.equals("rotated-secret"_ctv),
                  "credential_restore_never_undoes_a_later_rotation");
 
+    // A request that does not mention allowPropagateToProdigy keeps the stored
+    // value; one that says false clears it.
+    MothershipProviderCredential silent = inlineCredential("rotated-cred", "rotated-secret");
+    silent.allowPropagateToProdigy = true;
+    const bool allowed = registry.upsertCredential(silent, nullptr, &failure);
+    silent.allowPropagateToProdigy = false;
+    silent.allowPropagateOmitted = true;
+    MothershipProviderCredential silentStored, silentPrevious, silentWritten;
+    bool silentExisted = false;
+    suite.expect(allowed && registry.previewCredentialUpsert(silent, silentStored, silentExisted, silentPrevious, &failure) &&
+                     registry.commitCredentialUpsert(silentStored, silentExisted, silentPrevious, silentWritten, &failure) &&
+                     silentWritten.allowPropagateToProdigy,
+                 "credential_upsert_keeps_propagation_the_request_does_not_mention");
+    silent.allowPropagateOmitted = false;
+    suite.expect(registry.upsertCredential(silent, &silentStored, &failure) && silentStored.allowPropagateToProdigy == false,
+                 "credential_upsert_clears_propagation_on_request");
+
     // With nothing changed since, the restore puts the previous record back,
     // or removes a record the command created.
     const MothershipProviderCredential replacement = inlineCredential("rotated-cred", "replacement-secret");

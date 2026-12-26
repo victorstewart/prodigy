@@ -217,11 +217,11 @@ static inline void prodigyResolveBootstrapSSHUser(const String& configuredUser, 
 
 static inline auto prodigyBootstrapSSHDropInPath(void)
 {
-  return "/etc/ssh/sshd_config.d/99-prodigy-bootstrap.conf"_ctv;
+  return "/etc/ssh/sshd_config.d/00-prodigy-bootstrap.conf"_ctv;
 }
 
-// Key-only sshd. The drop-in sorts before the distribution's main settings
-// (sshd keeps the first value it reads), so these win. Root may log in only
+// Key-only sshd. sshd keeps the first value it reads, so the drop-in sorts
+// before those of the distribution and of cloud-init. Root may log in only
 // with a key, and only when root is the bootstrap user.
 static inline void prodigyBuildBootstrapSSHHardeningDirectives(bool rootUser, String& directives)
 {
@@ -376,12 +376,20 @@ static inline void prodigyBuildBootstrapSSHCloudConfig(const String& configuredU
   }
   config.append("    lock_passwd: true\n"_ctv);
   config.append("    ssh_authorized_keys:\n"_ctv);
-  config.append("      - "_ctv);
-  config.append(publicKey);
-  config.append("\n"_ctv);
+  // Quoted: the key's comment is free text and may contain ": " or " #".
+  config.append("      - '"_ctv);
+  for (uint64_t index = 0; index < publicKey.size(); ++index)
+  {
+    if (publicKey[index] == '\n' || publicKey[index] == '\r') continue;
+    if (publicKey[index] == '\'') config.append("'"_ctv);
+    config.append(publicKey[index]);
+  }
+  config.append("'\n"_ctv);
 
   config.append("write_files:\n"_ctv);
-  config.append("  - path: /etc/ssh/sshd_config.d/99-prodigy-bootstrap.conf\n"_ctv);
+  config.append("  - path: "_ctv);
+  config.append(prodigyBootstrapSSHDropInPath());
+  config.append("\n"_ctv);
   config.append("    owner: root:root\n"_ctv);
   config.append("    permissions: '0644'\n"_ctv);
   config.append("    content: |\n"_ctv);

@@ -15,6 +15,7 @@
 #include <services/filesystem.h>
 #include <services/random.h>
 #include <simdjson.h>
+#include <algorithm>
 #include <cerrno>
 #include <cctype>
 #include <cstdio>
@@ -286,6 +287,22 @@ static inline bool vultrInferArchitectureFromText(std::string_view text, Machine
   }
 
   return false;
+}
+
+// Bare metal plans name a CPU model and no vendor. An unknown model keeps its
+// own name as the vendor, so that the refusal shows it.
+static inline void vultrVendorFromCPUModel(std::string_view model, String& vendor)
+{
+  std::string lower(model);
+  for (char& ch : lower) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+  const auto names = [&](std::initializer_list<std::string_view> families) {
+    return std::any_of(families.begin(), families.end(), [&](std::string_view family) { return lower.find(family) != lower.npos; });
+  };
+  if (names({"epyc", "ryzen", "threadripper", "amd"})) vendor.assign("amd"_ctv);
+  else if (names({"ampere", "altra", "grace", "gh200"})) vendor.assign("arm64"_ctv);
+  else if (names({"xeon", "intel", "platinum", "gold", "silver", "bronze"}) || lower.starts_with("e-2") || lower.starts_with("e3-") ||
+           lower.starts_with("e5-") || lower.starts_with("e7-")) vendor.assign("intel"_ctv);
+  else vendor.assign(model);
 }
 
 static inline simdjson::dom::array vultrGetMachineArray(simdjson::dom::element doc, MachineConfig::MachineKind kind)
@@ -892,14 +909,17 @@ static inline bool vultrAppendURLEncodedQueryValue(String& output, const String&
   return true;
 }
 
-static inline bool vultrBuildPlansLookupURL(const String& cursor, String& url, String *error = nullptr)
+static inline bool vultrBuildPlansLookupURL(const String& cursor, String& url, String *error = nullptr,
+                                            MachineConfig::MachineKind kind = MachineConfig::MachineKind::vm)
 {
   if (error)
   {
     error->clear();
   }
 
-  url.assign("https://api.vultr.com/v2/plans?per_page=100"_ctv);
+  // Each kind of machine has its own catalog; neither lists the other's plans.
+  if (kind == MachineConfig::MachineKind::bareMetal) url.assign("https://api.vultr.com/v2/plans-metal?per_page=100"_ctv);
+  else url.assign("https://api.vultr.com/v2/plans?per_page=100"_ctv);
   if (cursor.size() == 0)
   {
     return true;
@@ -917,7 +937,8 @@ static inline bool vultrExtractPlanMetadata(
     String& cpuVendor,
     bool& found,
     String& nextCursor,
-    String *error = nullptr)
+    String *error = nullptr,
+    MachineConfig::MachineKind kind = MachineConfig::MachineKind::vm)
 {
   storageType.clear();
   planType.clear();
@@ -930,7 +951,7 @@ static inline bool vultrExtractPlanMetadata(
   }
 
   simdjson::dom::array plans = {};
-  if (doc["plans"].get(plans) != simdjson::SUCCESS)
+  if (doc[kind == MachineConfig::MachineKind::bareMetal ? "plans_metal" : "plans"].get(plans) != simdjson::SUCCESS)
   {
     if (error)
     {
@@ -972,6 +993,10 @@ static inline bool vultrExtractPlanMetadata(
     if (plan["cpu_vendor"].get(extractedCpuVendor) == simdjson::SUCCESS && extractedCpuVendor.size() > 0)
     {
       cpuVendor.assign(extractedCpuVendor);
+    }
+    else if (std::string_view model = {}; plan["cpu_model"].get(model) == simdjson::SUCCESS && model.size() > 0)
+    {
+      vultrVendorFromCPUModel(model, cpuVendor);
     }
 
     break;
@@ -1308,6 +1333,7 @@ private:
 
   ProdigyHostTask<bool> lookupPlanMetadata(CoroutineStack *coro,
                                            const String& planID,
+                                           MachineConfig::MachineKind kind,
                                            String& storageType,
                                            String& planType,
                                            String& cpuVendor,
@@ -1329,7 +1355,7 @@ private:
     for (uint32_t page = 0; page < 16; ++page)
     {
       String url = {};
-      if (vultrBuildPlansLookupURL(cursor, url, &error) == false)
+      if (vultrBuildPlansLookupURL(cursor, url, &error, kind) == false)
       {
         co_return false;
       }
@@ -1357,7 +1383,7 @@ private:
 
       bool found = false;
       String nextCursor = {};
-      if (vultrExtractPlanMetadata(doc, planID, storageType, planType, cpuVendor, found, nextCursor, &error) == false)
+      if (vultrExtractPlanMetadata(doc, planID, storageType, planType, cpuVendor, found, nextCursor, &error, kind) == false)
       {
         co_return false;
       }
@@ -1975,8 +2001,8 @@ private:
     body.append("}"_ctv);
 
     const String createURL = "https://api.vultr.com/v2/vpcs"_ctv;
-    MultiCurlClient::Result createResult = co_await client.send(
-        coro, client.request(MultiCurlClient::Method::post, createURL, &body));
+    // A second VPC with this description makes every later lookup ambiguous.
+    MultiCurlClient::Result createResult = co_await client.send(coro, client.createRequest(createURL, body));
     if (VultrHttpTransport::succeeded(createResult) == false)
     {
       error.snprintf<"vultr vpc create failed http={itoa} body={}"_ctv>(uint32_t(createResult.statusCode), createResult.body);
@@ -2536,7 +2562,7 @@ private:
     String storageType = {};
     String planType = {};
     String cpuVendor = {};
-    if (co_await lookupPlanMetadata(coro, config.providerMachineType,
+    if (co_await lookupPlanMetadata(coro, config.providerMachineType, config.kind,
                                     storageType, planType, cpuVendor, error) == false)
     {
       co_return false;
@@ -2771,7 +2797,7 @@ public:
     String storageType = {};
     String planType = {};
     String cpuVendor = {};
-    if (co_await lookupPlanMetadata(coro, config.providerMachineType,
+    if (co_await lookupPlanMetadata(coro, config.providerMachineType, config.kind,
                                     storageType, planType, cpuVendor, error) == false)
     {
       co_return;

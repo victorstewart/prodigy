@@ -6,6 +6,28 @@
 #include <prodigy/mothership/mothership.cluster.types.h>
 #include <prodigy/persistent.state.h>
 
+// A machine that is no longer in its cluster but could not be wiped, and why.
+class MothershipUnwipedMachine {
+public:
+  MothershipProdigyClusterMachine machine = {};
+  String failure = {};
+};
+
+// A connection that fails never proves that a machine is gone, so the operator
+// either makes it reachable or states that it will not return.
+static inline void mothershipDescribeUnwipedMachines(const Vector<MothershipUnwipedMachine>& unwiped, const String& clusterName, String& failure)
+{
+  failure.assign("not wiped, so these machines still hold the cluster's keys and state:"_ctv);
+  for (const MothershipUnwipedMachine& entry : unwiped)
+  {
+    String uuid = {};
+    if (entry.machine.uuid != 0) uuid.assignItoh(entry.machine.uuid);
+    else uuid.assign("unknown"_ctv);
+    failure.snprintf_add<" {} machineUUID={} ({});"_ctv>(entry.machine.ssh.address, uuid, entry.failure);
+  }
+  failure.snprintf_add<" repeat the command once they answer. For a machine that will never return, run confirmMachineGone {} [machineUUID] first"_ctv>(clusterName);
+}
+
 class MothershipClusterRemoveSummary {
 public:
 
@@ -13,6 +35,8 @@ public:
   bool stoppedLocalMachine = false;
   uint32_t removedDNSRecords = 0;
   uint32_t wipedAdoptedMachines = 0;
+  // Adopted machines of a local cluster that could not be wiped.
+  Vector<MothershipUnwipedMachine> unwipedAdoptedMachines = {};
   uint32_t clearedAdoptedProviderTags = 0;
   uint32_t destroyedCreatedCloudMachines = 0;
   // A freeze never changes machine schema budgets.
@@ -397,6 +421,8 @@ if [ -n "$loop" ]; then
   for source in $sources; do
     case "$source" in "$loop"|"$loop"\[*) echo 'refusing loop still mounted outside /containers' >&2; exit 1;; esac;
   done;
+  # Later steps of this same shell find backups and drop-ins by pattern.
+  set +f;
   losetup -d "$loop" || { echo 'failed to detach owned /containers loop' >&2; exit 1; };
   query_owned_loop;
   [ -z "$loop" ] || { echo 'owned /containers loop remained attached' >&2; exit 1; };
@@ -1526,8 +1552,19 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   Vector<String> releasedCloudIDs;
   for (const MothershipProdigyClusterMachine& machine : adoptedMachines)
   {
-    if (hooks.stopAndWipeAdoptedMachine(cluster, machine, failure) == false)
+    String wipeFailure = {};
+    if (hooks.stopAndWipeAdoptedMachine(cluster, machine, &wipeFailure) == false)
     {
+      // A local cluster may have lost its Brain by now. One dead machine must
+      // not keep the others from being wiped.
+      if (cluster.deploymentMode == MothershipClusterDeploymentMode::local)
+      {
+        MothershipUnwipedMachine& unwiped = summary.unwipedAdoptedMachines.emplace_back();
+        unwiped.machine = machine;
+        unwiped.failure = wipeFailure;
+        continue;
+      }
+      if (failure) *failure = wipeFailure;
       return false;
     }
 
@@ -1551,7 +1588,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
 
   if (cluster.deploymentMode != MothershipClusterDeploymentMode::remote)
   {
-    return true;
+    if (summary.unwipedAdoptedMachines.empty()) return true;
+    if (failure) mothershipDescribeUnwipedMachines(summary.unwipedAdoptedMachines, cluster.name, *failure);
+    return false;
   }
 
   Vector<ClusterMachine> createdCloudMachines = {};

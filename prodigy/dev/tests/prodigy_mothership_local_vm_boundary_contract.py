@@ -219,7 +219,7 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
 
     def test_authority_recovery_seed_uses_only_stored_topology_and_fails_closed(self):
         begin = MOTHERSHIP.index("bool findLocalAuthorityRecoverySeedMachine")
-        end = MOTHERSHIP.index("bool bootstrapLocalClusterMachine", begin)
+        end = MOTHERSHIP.index("bool stopLocalProdigyInstance", begin)
         helper = MOTHERSHIP[begin:end]
         self.assertIn("prodigyCollectLocalPeerAddressCandidates", helper)
         self.assertIn("matches == 0", helper)

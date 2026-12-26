@@ -19,6 +19,11 @@ if (NOT AUTHORITY_READER_DEFINITION MATCHES "inline constexpr uint32_t prodigyMa
    message(FATAL_ERROR "missing master authority state reader version")
 endif()
 set(EXPECTED_AUTHORITY_READER "${CMAKE_MATCH_1}")
+file(READ "${PRODIGY_ROOT}/prodigy/neuron/container.control.handover.h" CONTROL_HANDOFF_DEFINITION)
+if (NOT CONTROL_HANDOFF_DEFINITION MATCHES "inline constexpr uint8_t prodigyContainerControlHandoffVersion = ([0-9]+);")
+   message(FATAL_ERROR "missing container control handoff version")
+endif()
+set(EXPECTED_CONTROL_HANDOFF "${CMAKE_MATCH_1}")
 
 set(WORK "${CMAKE_CURRENT_BINARY_DIR}/upgrade-compatibility-contract-producer-unit")
 file(REMOVE_RECURSE "${WORK}")
@@ -71,6 +76,10 @@ endif()
 string(JSON DEFAULT_RUNTIME_HANDOFF GET "${DEFAULT_CONTRACT}" runtimeBPFHandoffVersion)
 if (NOT DEFAULT_RUNTIME_HANDOFF EQUAL 1)
    message(FATAL_ERROR "missing runtime BPF handoff capability")
+endif()
+string(JSON DEFAULT_CONTROL_HANDOFF GET "${DEFAULT_CONTRACT}" containerControlHandoffVersion)
+if (NOT DEFAULT_CONTROL_HANDOFF EQUAL EXPECTED_CONTROL_HANDOFF)
+   message(FATAL_ERROR "missing container control handoff capability")
 endif()
 if (NOT DEFAULT_RELEASE STREQUAL "local-build-unqualified" OR NOT DEFAULT_DISPOSITION STREQUAL "unsupported" OR
     NOT DEFAULT_IDENTITY_MODE STREQUAL "unsupported" OR NOT DEFAULT_AXIS STREQUAL "unknown" OR NOT DEFAULT_PRODIGY_SHA STREQUAL PRODIGY_SHA256 OR
@@ -128,6 +137,10 @@ endif()
 string(JSON QUALIFIED_RUNTIME_HANDOFF GET "${QUALIFIED_CONTRACT}" runtimeBPFHandoffVersion)
 if (NOT QUALIFIED_RUNTIME_HANDOFF EQUAL 1)
    message(FATAL_ERROR "missing runtime BPF handoff capability")
+endif()
+string(JSON QUALIFIED_CONTROL_HANDOFF GET "${QUALIFIED_CONTRACT}" containerControlHandoffVersion)
+if (NOT QUALIFIED_CONTROL_HANDOFF EQUAL EXPECTED_CONTROL_HANDOFF)
+   message(FATAL_ERROR "missing container control handoff capability")
 endif()
 if (NOT QUALIFIED_RELEASE STREQUAL "v0.4.13" OR NOT QUALIFIED_DISPOSITION STREQUAL "same-cluster-rollout" OR
     NOT QUALIFIED_PRODIGY_SHA STREQUAL PRODIGY_SHA256 OR NOT QUALIFIED_MOTHERSHIP_SHA STREQUAL MOTHERSHIP_SHA256 OR
