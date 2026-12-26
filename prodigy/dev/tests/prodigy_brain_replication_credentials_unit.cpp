@@ -35820,7 +35820,7 @@ static void testNeuronRelaysFleetClustersAndProgress(TestSuite& suite)
     return count;
   };
   neuron.replaceBrainControlForPendingLaunchTest();
-  neuron.seedBrainStreamForTest(false);
+  neuron.seedBrainStreamForTest(true);
   neuron.brainOutboundForTest().clear();
   report();
   suite.expect(relayed() == 0, "neuron_keeps_cousin_progress_from_a_brain_that_sent_no_fleet");

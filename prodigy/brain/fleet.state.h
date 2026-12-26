@@ -566,10 +566,7 @@ private:
     take(next, std::move(parsed));
     OPENSSL_cleanse(next.clusterPrivateKey.data(), next.clusterPrivateKey.size());
     confirmed.clear();
-    std::vector<ProdigyFleetHost::BrainPeer> peers;
-    host.fleetBrainPeers(peers);
-    for (const auto& peer : peers)
-      if (peer.capable) sendState(peer.uuid);
+    resendState(host.fleetNowMs());
     if (active && localTag != 0) refreshLinks();
     reconcile();
     if (tellContainers) host.fleetContainersOutdated();
