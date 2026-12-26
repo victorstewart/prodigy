@@ -828,6 +828,8 @@ target_compile_definitions(prodigy_mothership_fleet_command_unit PRIVATE PRODIGY
 add_executable(prodigy_fleet_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_state_unit.cpp)
 add_executable(prodigy_fleet_link_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_link_unit.cpp)
 add_executable(prodigy_fleet_datapath_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_datapath_unit.cpp)
+add_executable(prodigy_fleet_neuron_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_neuron_unit.cpp)
+add_executable(prodigy_fleet_netns_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_netns_unit.cpp)
 add_executable(prodigy_transport_crypto_benchmark ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_crypto_benchmark.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_unit.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_command_unit.cpp)
@@ -983,6 +985,8 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_fleet_link_unit
    prodigy_fleet_state_unit
    prodigy_fleet_datapath_unit
+   prodigy_fleet_neuron_unit
+   prodigy_fleet_netns_unit
    prodigy_transport_crypto_benchmark
    prodigy_mothership_tidesdb_migration_unit
    prodigy_mothership_tidesdb_migration_command_unit
@@ -1204,6 +1208,8 @@ target_compile_definitions(prodigy_brain_replication_credentials_unit PUBLIC
 )
 target_compile_definitions(prodigy_pairing_parser_adversarial_unit PUBLIC PRODIGY_DEBUG=1)
 target_compile_definitions(prodigy_fleet_datapath_unit PUBLIC PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
+target_compile_definitions(prodigy_fleet_neuron_unit PUBLIC PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
+target_compile_definitions(prodigy_fleet_netns_unit PUBLIC PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
 target_compile_definitions(prodigy_container_overlay_sync_unit PUBLIC PRODIGY_DEBUG=1 PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
 target_compile_definitions(prodigy_switchboard_whitehole_unit PUBLIC PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}" PRIVATE BASICS_DEBUG=1)
 if (PRODIGY_ENABLE_FUZZ_TESTS)
@@ -1535,6 +1541,19 @@ add_dependencies(prodigy_fleet_datapath_unit
    balancer_router
    container_egress_router
    container_ingress_router
+   host_egress_router
+   host_ingress_router)
+
+add_dependencies(prodigy_fleet_neuron_unit
+   balancer_router
+   container_egress_declared_router
+   container_ingress_declared_router
+   host_ingress_router)
+
+add_dependencies(prodigy_fleet_netns_unit
+   balancer_router
+   container_egress_declared_router
+   container_ingress_declared_router
    host_egress_router
    host_ingress_router)
 
@@ -3473,6 +3492,12 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_mothership_fleet_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_mothership_fleet_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_command_unit>)
    set_tests_properties(prodigy_mothership_fleet_command_unit PROPERTIES TIMEOUT 120)
+   add_test(NAME prodigy_fleet_datapath_unit COMMAND $<TARGET_FILE:prodigy_fleet_datapath_unit>)
+   set_tests_properties(prodigy_fleet_datapath_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+   add_test(NAME prodigy_fleet_neuron_unit COMMAND $<TARGET_FILE:prodigy_fleet_neuron_unit>)
+   set_tests_properties(prodigy_fleet_neuron_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+   add_test(NAME prodigy_fleet_netns_unit COMMAND $<TARGET_FILE:prodigy_fleet_netns_unit>)
+   set_tests_properties(prodigy_fleet_netns_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
    add_test(NAME prodigy_fleet_link_unit COMMAND $<TARGET_FILE:prodigy_fleet_link_unit>)
    set_tests_properties(prodigy_fleet_link_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_state_unit COMMAND $<TARGET_FILE:prodigy_fleet_state_unit>)

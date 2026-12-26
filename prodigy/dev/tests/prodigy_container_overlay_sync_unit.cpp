@@ -2673,45 +2673,33 @@ static void testPairingForwardingTables(TestSuite& suite)
   const uint128_t sameSite = address("fdf8:d94c:7c33:e26e:ca4b:f501:0:b01");
   const uint128_t remote = address("fdf8:d94c:7c33:e26e:ca4b:f502:0:c01");
   const auto exact = switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayMachineIdentity(1, 11));
-  const auto site = switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayDatacenterRouteKey(2));
-  constexpr uint64_t service = 0x7182, otherService = 0x7183;
-  const SubscriptionPairing localPair(1, sameSite, service, 43000);
-  const SubscriptionPairing first(2, remote, service, 43000), second(3, remote, otherService, 43001);
+  constexpr uint64_t service = 0x7182;
+  const SubscriptionPairing localPair(1, sameSite, service, 43000), remotePair(2, remote, service, 43000);
   container.plan.applySubscriptionPairing(localPair, true);
-  container.plan.applySubscriptionPairing(first, true);
-  container.plan.applySubscriptionPairing(second, true);
+  container.plan.applySubscriptionPairing(remotePair, true);
   suite.expect(!container.pairingForwardingReady(sameSite) && !container.pairingForwardingReady(remote),
-               "pairing_table_missing_machine_and_site_keep_pairing_pending");
+               "pairing_table_missing_machine_and_cluster_keep_pairing_pending");
 
   SwitchboardOverlayMachineRoute machine = {};
   machine.machineFragment = exact.fragment; machine.sourceAddress = IPAddress("fd00:1::1", true);
   machine.nextHop = IPAddress("fd00:1::b", true); machine.useGatewayMAC = true;
+  config.machineRoutes = {machine}; neuron.seedOverlayRoutingConfigForTest(config);
+  switchboard_overlay_machine_route actual = {};
+  suite.expect(container.pairingForwardingReady(sameSite) && lookupProgramMapElement(egress, "ovl_mach_full"_ctv, exact, actual) &&
+               !std::memcmp(actual.next_hop6, machine.nextHop.v6, 16),
+               "pairing_table_accepts_installed_machine");
+  suite.expect(deleteProgramMapElement(egress, "ovl_mach_full"_ctv, exact) && container.pairingForwardingReady(sameSite) &&
+               lookupProgramMapElement(egress, "ovl_mach_full"_ctv, exact, actual),
+               "pairing_replay_repairs_missing_entry_in_same_loaded_map");
+
+  // A machine route to a datacenter never carries a packet to another cluster:
+  // only the fleet's wrapper does (prodigy_fleet_neuron_unit).
   SwitchboardOverlayMachineRoute gateway = {};
-  gateway.machineFragment = site.fragment; gateway.sourceAddress = IPAddress("2001:db8:1::1", true);
+  gateway.machineFragment = switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayDatacenterRouteKey(2)).fragment;
+  gateway.sourceAddress = IPAddress("2001:db8:1::1", true);
   gateway.nextHop = IPAddress("2001:db8:2::1", true); gateway.useGatewayMAC = true;
   config.machineRoutes = {machine, gateway}; neuron.seedOverlayRoutingConfigForTest(config);
-  suite.expect(container.pairingForwardingReady(sameSite) && container.pairingForwardingReady(remote),
-               "pairing_table_accepts_installed_machine_and_site");
-  switchboard_overlay_machine_route actual = {};
-  switchboard_overlay_site_route_set sites = {};
-  suite.expect(lookupProgramMapElement(egress, "ovl_mach_full"_ctv, exact, actual) &&
-               !std::memcmp(actual.next_hop6, machine.nextHop.v6, 16) &&
-               lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites) && sites.count == 1 &&
-               !std::memcmp(sites.candidates[0].next_hop6, gateway.nextHop.v6, 16),
-               "pairing_table_selects_expected_underlay_and_remote_gateway");
-  suite.expect(deleteProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site) &&
-               container.pairingForwardingReady(remote) &&
-               lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites),
-               "pairing_replay_repairs_missing_entry_in_same_loaded_map");
-  container.plan.applySubscriptionPairing(first, false);
-  suite.expect(container.syncPeerOverlayRoutingProgram() &&
-               lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites),
-               "pairing_table_retains_site_for_second_consumer");
-  container.plan.applySubscriptionPairing(second, false);
-  suite.expect(container.syncPeerOverlayRoutingProgram() &&
-               !lookupProgramMapElement(egress, "ovl_site_rts_v2"_ctv, site, sites) &&
-               lookupProgramMapElement(egress, "ovl_mach_full"_ctv, exact, actual),
-               "pairing_table_retires_site_preserves_unrelated_machine");
+  suite.expect(!container.pairingForwardingReady(remote), "pairing_table_site_route_does_not_reach_another_cluster");
   container.plan.applySubscriptionPairing(localPair, false);
   suite.expect(container.syncPeerOverlayRoutingProgram() &&
                !lookupProgramMapElement(egress, "ovl_mach_full"_ctv, exact, actual),

@@ -276,6 +276,10 @@ protected:
   SwitchboardManagementEndpointDelivery managementEndpointDelivery;
   SwitchboardManagementEndpointDelivery installedManagementEndpointAddress;
   ProdigyOverlayPresenceMirror<switchboard_host_management6_key> installedHostManagementKeys;
+  // The fleet link address, held on lo by the master's machine only.
+  IPAddress installedFleetLink = {};
+  IPAddress absentFleetLink = {}; // the address lo is known not to hold
+  uint64_t unconfirmedFleetRouting = 0;
   ProdigyOverlayEgressDeviceMirror installedIngressOverlayEgressDevices;
   ProdigyOverlayEgressDeviceMirror installedEgressOverlayEgressDevices;
   ProdigyOverlayEgressDeviceMirror installedBalancerOverlayEgressDevices;
@@ -1033,6 +1037,48 @@ protected:
     }
   };
   GatewayMACRefresh *gatewayMACRefresh = nullptr;
+
+  // Wrapper keys follow the clock and the outer source address follows the
+  // machine's routes, so look at both for as long as this Neuron runs.
+  class FleetRoutingRefresh final : public TimeoutDispatcher {
+    static constexpr uint32_t intervalMs = 15'000;
+
+    Neuron *owner;
+    TimeoutPacket tick;
+
+    void arm(void)
+    {
+      tick.clear();
+      tick.dispatcher = this;
+      tick.setTimeoutMs(intervalMs);
+      Ring::queueTimeout(&tick);
+    }
+
+  public:
+    explicit FleetRoutingRefresh(Neuron *neuron) : owner(neuron)
+    {
+      arm();
+    }
+
+    void stop(void)
+    {
+      owner = nullptr;
+      Ring::queueCancelTimeout(&tick);
+    }
+
+    void dispatchTimeout(TimeoutPacket *packet) override
+    {
+      if (packet != &tick) return;
+      if (owner == nullptr)
+      {
+        delete this;
+        return;
+      }
+      (void)owner->syncFleetRouting();
+      arm();
+    }
+  };
+  FleetRoutingRefresh *fleetRoutingRefresh = nullptr;
   TimeoutPacket failedContainerArtifactGCTick;
   bool failedContainerArtifactGCTickQueued = false;
   bool failedContainerArtifactGCInFlight = false;
@@ -1772,6 +1818,13 @@ protected:
       key.port = htons(managementEndpointDelivery.port);
       keys.push_back(key);
     }
+    if (const IPAddress& link = fleetDatapath.routing().link; !link.isNull())
+    {
+      switchboard_host_management6_key key = {};
+      std::memcpy(key.address, link.v6, sizeof(key.address));
+      key.port = htons(uint16_t(ReservedPorts::fleet));
+      keys.push_back(key);
+    }
     bool converged = prodigySyncOverlayPresenceMap(tcx_ingress_program, "host_mgmt6"_ctv, installedHostManagementKeys,
                                                    keys, hostManagementKeyLess);
     if ((installedManagementEndpointAddress == managementEndpointDelivery) == false)
@@ -1804,6 +1857,90 @@ protected:
                  unsigned(managementEndpointDelivery.port), int(removed), int(installed));
     }
     return converged;
+  }
+
+  // The master's machine holds the fleet link address on lo, as it holds the
+  // management endpoint. A machine that is not told to hold it makes sure that
+  // it does not: a former master's address survives a restart of the Neuron.
+  bool syncFleetLinkAddress(void)
+  {
+    const ProdigyFleetRouting& routing = fleetDatapath.routing();
+    auto prefixOf = [](const IPAddress& address) -> IPPrefix {
+      IPPrefix prefix = {};
+      prefix.network = address;
+      prefix.cidr = 128;
+      return prefix;
+    };
+    if (!installedFleetLink.isNull() && !installedFleetLink.equals(routing.link))
+    {
+      if (!removeManagementEndpointLoopbackAddress(prefixOf(installedFleetLink))) return false;
+      absentFleetLink = installedFleetLink;
+      installedFleetLink = {};
+    }
+    if (!routing.link.isNull())
+    {
+      if (installedFleetLink.equals(routing.link)) return true;
+      if (!installManagementEndpointLoopbackAddress(prefixOf(routing.link))) return false;
+      installedFleetLink = routing.link;
+      absentFleetLink = {};
+      return true;
+    }
+    if (routing.tag == 0) return true;
+    IPAddress link = routing.gateway; // the two differ in the last byte (prodigyFleetLinkAddress)
+    link.v6[15] = 2;
+    if (!absentFleetLink.equals(link))
+    {
+      if (!removeManagementEndpointLoopbackAddress(prefixOf(link))) return false;
+      absentFleetLink = link;
+    }
+    return true;
+  }
+
+  // Brings every program in line with the fleet routing the Brain gave, the
+  // clock and the machine's routes. The Brain hears of a routing once, when the
+  // host programs first hold it.
+  bool syncFleetRouting(void)
+  {
+    if (!fleetDatapath.received()) return false;
+    fleetDatapath.refresh(Time::now<TimeResolution::ms>());
+    const bool host = fleetDatapath.syncHost(tcx_ingress_program, switchboard ? switchboard->boundaryRouterProgram() : nullptr);
+    const bool link = syncFleetLinkAddress();
+    const bool delivery = syncManagementEndpointDelivery();
+    bool converged = host && link && delivery;
+    for (const auto& [uuid, container] : containers)
+    {
+      (void)uuid;
+      if (container == nullptr || container->pendingDestroy || container->plan.useHostNetworkNamespace || container->peer_program == nullptr) continue;
+      if (container->fleetGrantsUnsettled) converged = container->syncFleetGrants() && converged;
+      const bool routed = container->syncFleetRoutes();
+      converged = routed && converged;
+      if (routed && hasPendingStartupPairings(uuid)) applyPendingPairings(container);
+    }
+    if (host && unconfirmedFleetRouting != 0 && brain != nullptr && streamIsActive(brain))
+    {
+      Message::construct(brain->wBuffer, NeuronTopic::fleetRouting, unconfirmedFleetRouting);
+      Ring::queueSend(brain);
+      unconfirmedFleetRouting = 0;
+    }
+    return converged;
+  }
+
+  void configureFleetRouting(const String& serialized)
+  {
+    ProdigyFleetRouting routing = {};
+    String copy = serialized;
+    if (!BitseryEngine::deserializeSafe(copy, routing) || !fleetDatapath.adopt(routing, lcsubnet6.dpfx))
+    {
+      basics_log("neuron refused a fleet routing localTag=%u\n", unsigned(lcsubnet6.dpfx));
+      return;
+    }
+    unconfirmedFleetRouting = routing.generation;
+    basics_log("neuron fleet routing generation=%llu tag=%u clusters=%u link=%d\n", (unsigned long long)routing.generation,
+               unsigned(routing.tag), unsigned(routing.routes.size()), int(!routing.link.isNull()));
+    (void)syncFleetRouting();
+    if (fleetDatapath.unreachable() != 0)
+      basics_log("neuron has no route with a global source address to %u clusters of its fleet\n", fleetDatapath.unreachable());
+    if (fleetRoutingRefresh == nullptr && Ring::getRingFD() > 0) fleetRoutingRefresh = new FleetRoutingRefresh(this);
   }
 
   bool syncOverlayRoutingPrograms(void)
@@ -1844,6 +1981,7 @@ protected:
     converged = syncSwitchboardBalancerOverlayRoutingProgram() && converged;
     converged = syncContainerOverlayRoutingPrograms() && converged;
     converged = syncManagementEndpointDelivery() && converged;
+    (void)syncFleetRouting(); // a program loaded since then starts with empty maps
     publishOrdinaryPublicForwardingPrefixes();
     return converged;
   }
@@ -7197,6 +7335,12 @@ public:
     {
       GatewayMACRefresh *refresh = gatewayMACRefresh;
       gatewayMACRefresh = nullptr;
+      refresh->stop();
+    }
+    if (fleetRoutingRefresh)
+    {
+      FleetRoutingRefresh *refresh = fleetRoutingRefresh;
+      fleetRoutingRefresh = nullptr;
       refresh->stop();
     }
     detachAdditionalIngressForShutdown();
@@ -13747,6 +13891,13 @@ public:
           }
           managementEndpointDelivery = delivery;
           (void)syncManagementEndpointDelivery();
+          break;
+        }
+      case NeuronTopic::fleetRouting:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          configureFleetRouting(serialized);
           break;
         }
       case NeuronTopic::openSwitchboardWormholes:
