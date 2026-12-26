@@ -26,6 +26,8 @@
 //   Growth.      A new shard group pairs with every group that its keys come
 //                from. The old pairings go only when the copy is over and the
 //                other cluster has all writes from before (settledShardGroups).
+//   New copy.    An empty store first adds the shard groups that the others
+//                have, and pairs after that.
 //
 // The order of one pairing is in prodigy/fleet.link.h: the advertiser is told
 // first, then the subscriber; the subscriber is told first when it ends.
@@ -135,6 +137,14 @@ public:
   // could not be sent; it is tried again.
   virtual bool subscription(const FleetPairingMember& member, const FleetHeldPairing& pairing, bool activate) = 0;
   virtual bool advertisement(const FleetPairingMember& member, const FleetHeldPairing& pairing, bool activate) = 0;
+  // Whether this store is still adding shard groups that the other clusters
+  // have. One that has never paired adds them first, while it is empty: its
+  // first groups may be too small for all of the data.
+  virtual bool addsMissingGroups(uint16_t applicationID) const
+  {
+    (void)applicationID;
+    return false;
+  }
 };
 
 class FleetPairing final : public ProdigyFleetLinkUser {
@@ -242,8 +252,9 @@ public:
     host.members(members.all);
     for (FleetPairingMember& member : members.all) members.byUUID[member.uuid] = &member;
 
-    settleShardGroups(members, nowMs);
     observeSubscriptions(members, nowMs);
+    findEmptyStores(members);
+    settleShardGroups(members, nowMs);
     checkStreams(members);
     chooseStreams(members, nowMs);
     deliverSubscriptions(members, nowMs);
@@ -325,6 +336,8 @@ private:
   uint8_t localTag = 0;
   bool idle = false;
   bool leftovers = false;
+  std::set<uint16_t> empty;    // stores that add shard groups before they pair
+  std::set<uint16_t> unpaired; // those, until their first pairing
   std::map<uint8_t, Peer> peers;
   std::map<uint128_t, Stream> streams;
   // Members, here or there, that could not be paired just now, and until when
@@ -387,6 +400,8 @@ private:
   {
     peers.clear();
     streams.clear();
+    empty.clear();
+    unpaired.clear();
     passedOver.clear();
     refusedAdvertisers.clear();
     idle = false;
@@ -436,6 +451,19 @@ private:
 
   // ---- shard group counts
 
+  void findEmptyStores(const Members& members)
+  {
+    empty.clear();
+    std::set<uint16_t> paired = {};
+    for (const auto& [secret, stream] : streams) paired.insert(stream.applicationID);
+    for (const FleetPairingMember& member : members.all)
+      if (!member.advertisements.empty()) paired.insert(member.applicationID);
+    for (const FleetPairingMember& member : members.all)
+      if (!paired.contains(member.applicationID) && host.addsMissingGroups(member.applicationID)) empty.insert(member.applicationID);
+    unpaired.insert(empty.begin(), empty.end());
+    std::erase_if(unpaired, [&](uint16_t applicationID) { return paired.contains(applicationID); });
+  }
+
   // The count each cluster is told, for each application. A larger one waits
   // until that cluster has all writes of the groups before, because it then
   // leaves the pairings that carried them.
@@ -456,7 +484,8 @@ private:
         auto [it, first] = peer.settled.try_emplace(applicationID);
         SettledGroups& stated = it->second;
         if (first) stated.groups = countBeforeTakeover(members, applicationID, tag, groups);
-        if (groups <= stated.groups)
+        // Nothing was written through a pairing yet, so nothing is on its way.
+        if (groups <= stated.groups || unpaired.contains(applicationID))
         {
           stated = {groups, 0, 0};
           continue;
@@ -625,7 +654,7 @@ private:
     // Application and group, with the members that may subscribe or do.
     std::map<std::pair<uint16_t, uint32_t>, Vector<const FleetPairingMember *>> here = {};
     for (const FleetPairingMember& member : members.all)
-      if (member.alive && member.cousinPrefix != 0) here[{member.applicationID, member.shardGroup}].push_back(&member);
+      if (member.alive && member.cousinPrefix != 0 && !empty.contains(member.applicationID)) here[{member.applicationID, member.shardGroup}].push_back(&member);
 
     for (auto& [tag, peer] : peers)
     {
@@ -841,7 +870,8 @@ private:
     Vector<ProdigyFleetMember> listed = {};
     for (const FleetPairingMember& member : members.all)
     {
-      if (!member.alive || !member.advertises || member.cousinPort == 0 || !replicates(member, peer.tag)) continue;
+      if (!member.alive || !member.advertises || member.cousinPort == 0 || !replicates(member, peer.tag) ||
+          empty.contains(member.applicationID)) continue;
       ProdigyFleetMember entry = {};
       entry.containerUUID = member.uuid;
       entry.address = member.address;

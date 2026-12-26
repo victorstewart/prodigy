@@ -33,6 +33,7 @@ struct Cluster final : FleetPairingHost, ProdigyFleetLinks {
   uint8_t tag;
   FleetPairingStanding now = FleetPairingStanding::settled;
   bool inFleet = true;
+  bool addingGroups = false; // that the others have
   std::map<uint128_t, StoreMember> containers;
   std::set<uint128_t> cutOff;    // machines whose Neuron is out of reach
   std::set<uint128_t> unrouted;  // machines that have not confirmed the routing
@@ -145,6 +146,8 @@ struct Cluster final : FleetPairingHost, ProdigyFleetLinks {
     if (!activate) ++withdrawnAdvertisements;
     return change(containers.at(member.uuid).member.advertisements, pairing, activate);
   }
+
+  bool addsMissingGroups(uint16_t) const override { return addingGroups; }
 
   // ProdigyFleetLinks
   const ProdigyFleetRoster *fleetRoster(void) const override { return inFleet ? &roster : nullptr; }
@@ -708,6 +711,34 @@ static void growth(void)
   expect(pairsOf(world) == after && world.withdrawn() == withdrawn, "a_settled_count_survives_a_new_master");
 }
 
+// A cluster that joins has one small group, and the others have three.
+static void emptyStore(void)
+{
+  World world(3);
+  world[1].grow(3);
+  world[2].grow(3);
+  world[3].grow(1);
+  world[3].addingGroups = true;
+  world.run(30);
+  const Pairs older = pairsOf(world);
+  expect(older.size() == 6 && std::none_of(older.begin(), older.end(), [](const auto& pair) { return pair.first.from == 3 || pair.first.to == 3; }),
+         "an_empty_store_does_not_pair_before_it_has_the_groups");
+  for (uint32_t index = 0; index < 3; ++index) world[3].add(1, index, 1);
+  world.run(5);
+  world[3].settle(2);
+  for (uint32_t index = 0; index < 3; ++index) world[3].add(2, index, 2);
+  world.run(5);
+  // The Brain learns both in one turn.
+  world[3].settle(3);
+  world[3].addingGroups = false;
+  world.run(20);
+  expect(world.settledExactly() && pairsOf(world).size() == 18, "then_each_group_pairs_with_its_number_only");
+  world[3].addingGroups = true;
+  world[1].add(0, 3, 3);
+  world.run(20);
+  expect(world.settledExactly() && pairsOf(world).size() == 18 && world.withdrawn() == 0, "a_store_that_has_paired_stays_paired_while_it_adds_groups");
+}
+
 static void refusals(void)
 {
   World world(2);
@@ -873,6 +904,7 @@ int main(void)
   firstCopy();
   forwardingAndNeurons();
   growth();
+  emptyStore();
   refusals();
   clusterLeaves();
   largeSets();
