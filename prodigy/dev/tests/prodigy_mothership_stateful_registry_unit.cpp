@@ -27,6 +27,214 @@ static String digest(char value)
 }
 
 
+// An admitted reseed may move its expired deadline only while its own record
+// proves that no request reached a donor or the target.
+static void testStatefulReseedRenewal(MothershipClusterRegistry& registry, const MothershipStatefulReseedRecord& fixture,
+                                      const MothershipStatefulReseedStageRecord& stageFixture)
+{
+  using Record = MothershipStatefulReseedRecord;
+  String failure;
+  bool resumed = false;
+  uint128_t nextTarget = 0x600;
+  const uint64_t admittedUntil = fixture.intent.source.retainUntilMilliseconds, renewedUntil = admittedUntil + 10'000;
+  auto cutFrom = [&](const ProdigyStatefulStoreSourceCut& source, uint64_t salt) {
+    auto cut = source;
+    cut.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion;
+    cut.response = cut.ready = true;
+    cut.memberRequestUUID = 0x700 + salt; cut.cutUUID = 0x800 + salt; cut.cutGeneration = 1;
+    cut.contentSHA256 = digest('a'); cut.headsSHA256 = digest('b'); cut.manifestSHA256 = digest('c');
+    return cut;
+  };
+  auto stored = [&](uint128_t target) {
+    Record record;
+    bool found = false;
+    assert(registry.loadStatefulReseed(target, record, found, &failure) && found);
+    return record;
+  };
+  auto storedStage = [&](uint128_t target) {
+    MothershipStatefulReseedStageRecord record;
+    bool found = false;
+    assert(registry.loadStatefulReseedStage(target, record, found, &failure) && found);
+    return record;
+  };
+  // Stages and admits a two-donor reseed, exactly as reseedStatefulStore does.
+  auto admit = [&](uint32_t version) {
+    Record record = fixture;
+    record.intent.stale.targetContainerUUID = nextTarget++;
+    auto stage = stageFixture;
+    stage.intent.stale.targetContainerUUID = record.intent.stale.targetContainerUUID;
+    assert(registry.persistStatefulReseedStage(stage, resumed, &failure) && !resumed);
+    record.manifestVersion = version;
+    auto second = record.intent.source;
+    second.sourceContainerUUID = 0x31a; second.requestUUID = 0x31f;
+    record.donors.push_back({record.intent.source, 0, 0, 0});
+    record.donors.push_back({second, 0, 0, 0});
+    for (uint32_t index = 0; index < 2; ++index) {
+      MothershipStatefulReseedDonorEvidence evidence;
+      evidence.pairingID = 0x900 + index;
+      record.donorEvidence.push_back(evidence);
+    }
+    record.donorsDispatched = version != Record::donorDispatchVersion;
+    assert(registry.persistStatefulReseed(record, &failure));
+    return record;
+  };
+  auto withDeadline = [&](MothershipStatefulReseedIntent intent, uint64_t deadline) {
+    intent.source.retainUntilMilliseconds = deadline;
+    return intent;
+  };
+  auto renewStage = [&](const Record& record, uint64_t deadline, uint64_t now) {
+    auto stage = storedStage(record.intent.stale.targetContainerUUID);
+    stage.intent.source.retainUntilMilliseconds = deadline;
+    return registry.persistStatefulReseedStage(stage, resumed, &failure, now);
+  };
+  auto renew = [&](const Record& record, uint64_t deadline, uint64_t now) {
+    Record renewed;
+    return registry.renewStatefulReseed(withDeadline(record.intent, deadline), renewed, &failure, now);
+  };
+  auto bytes = [](Record record) { String encoded; assert(BitseryEngine::serialize(encoded, record)); return encoded; };
+
+  {
+    auto record = admit(Record::donorDispatchVersion);
+    const auto target = record.intent.stale.targetContainerUUID;
+    const auto before = stored(target);
+    assert(mothershipStatefulReseedUntouched(before));
+    // Neither step works early, out of order, for another operation, or with
+    // a deadline that is itself unusable.
+    assert(!renewStage(record, renewedUntil, admittedUntil - 1));
+    assert(!renew(record, renewedUntil, admittedUntil));
+    assert(renewStage(record, renewedUntil, admittedUntil) && resumed);
+    assert(!renew(record, renewedUntil, admittedUntil - 1));
+    assert(!renew(record, admittedUntil, admittedUntil));
+    assert(!renew(record, admittedUntil + 3'600'001, admittedUntil));
+    auto other = record;
+    ++other.intent.source.operationUUID;
+    assert(!renew(other, renewedUntil, admittedUntil));
+    ++(other = record).intent.replacementContainerUUID;
+    assert(!renew(other, renewedUntil, admittedUntil));
+    // An ordinary write never moves the deadline.
+    auto bypass = record;
+    bypass.intent = withDeadline(record.intent, renewedUntil);
+    for (auto& donor : bypass.donors) donor.source.retainUntilMilliseconds = renewedUntil;
+    assert(!registry.persistStatefulReseed(bypass, &failure));
+    assert(bytes(stored(target)) == bytes(before));
+
+    // A stop between the two steps repeats either of them.
+    assert(renewStage(record, renewedUntil, admittedUntil) && resumed);
+    Record renewed;
+    assert(registry.renewStatefulReseed(withDeadline(record.intent, renewedUntil), renewed, &failure, admittedUntil));
+    auto expected = before;
+    expected.intent = withDeadline(before.intent, renewedUntil);
+    for (auto& donor : expected.donors) donor.source.retainUntilMilliseconds = renewedUntil;
+    assert(bytes(renewed) == bytes(expected) && bytes(stored(target)) == bytes(expected));
+    assert(mothershipStatefulReseedSameSessions(renewed, renewed.donors, renewed.donorEvidence));
+    auto sessions = renewed.donorEvidence;
+    ++sessions[1].pairingID;
+    assert(!mothershipStatefulReseedSameSessions(renewed, renewed.donors, sessions));
+    auto donors = renewed.donors;
+    donors.pop_back();
+    assert(!mothershipStatefulReseedSameSessions(renewed, donors, renewed.donorEvidence));
+
+    // The command that still holds the old deadline can no longer dispatch.
+    auto late = before;
+    late.donorsDispatched = true;
+    assert(!registry.persistStatefulReseed(late, &failure));
+    assert(bytes(stored(target)) == bytes(expected));
+    // The renewed one dispatches, and that ends every later renewal.
+    renewed.donorsDispatched = true;
+    assert(registry.persistStatefulReseed(renewed, &failure));
+    assert(stored(target).donorsDispatched && !mothershipStatefulReseedUntouched(stored(target)));
+    assert(!renewStage(record, renewedUntil + 10'000, renewedUntil));
+    assert(!renew(record, renewedUntil + 10'000, renewedUntil));
+    std::printf("PASS: stateful_reseed_renews_only_the_deadline_of_an_untouched_reseed\n");
+  }
+
+  {
+    // An admission repeated after the first request cannot clear the mark.
+    auto record = admit(Record::donorDispatchVersion);
+    auto dispatched = record;
+    dispatched.donorsDispatched = true;
+    assert(registry.persistStatefulReseed(dispatched, &failure));
+    auto repeated = record;
+    assert(registry.persistStatefulReseed(repeated, &failure) && repeated.donorsDispatched);
+    assert(!renewStage(record, renewedUntil, admittedUntil) && !renew(record, renewedUntil, admittedUntil));
+    // One donor's cut, then the job's cut, then the dispatched authority.
+    dispatched.donorEvidence[0].cut = cutFrom(dispatched.donors[0].source, 0);
+    assert(registry.persistStatefulReseed(dispatched, &failure));
+    assert(!renewStage(record, renewedUntil, admittedUntil) && !renew(record, renewedUntil, admittedUntil));
+    dispatched.donorEvidence[1].cut = cutFrom(dispatched.donors[1].source, 1);
+    dispatched.cut = dispatched.donorEvidence[0].cut;
+    assert(registry.persistStatefulReseed(dispatched, &failure));
+    assert(!renewStage(record, renewedUntil, admittedUntil) && !renew(record, renewedUntil, admittedUntil));
+    dispatched.authorityDispatched = true;
+    assert(registry.persistStatefulReseed(dispatched, &failure));
+    assert(!renewStage(record, renewedUntil, admittedUntil) && !renew(record, renewedUntil, admittedUntil));
+    assert(stored(record.intent.stale.targetContainerUUID).intent == record.intent);
+    // A record can never claim both a cut and no request.
+    auto impossible = dispatched;
+    impossible.donorsDispatched = false;
+    assert(!mothershipStatefulReseedRecordValid(impossible));
+    std::printf("PASS: stateful_reseed_refuses_renewal_after_any_dispatch_or_cut\n");
+  }
+
+  {
+    // Records of older versions do not say whether a donor was asked.
+    auto record = admit(Record::donorEvidenceVersion);
+    assert(stored(record.intent.stale.targetContainerUUID).donorsDispatched);
+    assert(!renewStage(record, renewedUntil, admittedUntil) && !renew(record, renewedUntil, admittedUntil));
+    auto claims = record;
+    claims.donorsDispatched = false;
+    assert(!mothershipStatefulReseedRecordValid(claims));
+    std::printf("PASS: stateful_reseed_refuses_renewal_of_an_older_record\n");
+  }
+
+  {
+    // Once its deadline has passed, an untouched record cannot be marked, so a
+    // renewal that saw it untouched stays right.
+    Record record = fixture;
+    record.intent.stale.targetContainerUUID = nextTarget++;
+    record.intent.source.retainUntilMilliseconds = Time::now<TimeResolution::ms>() + 100;
+    record.manifestVersion = Record::donorDispatchVersion;
+    record.donors.push_back({record.intent.source, 0, 0, 0});
+    MothershipStatefulReseedDonorEvidence evidence;
+    evidence.pairingID = 0x900;
+    record.donorEvidence.push_back(evidence);
+    record.donorsDispatched = false;
+    assert(registry.persistStatefulReseed(record, &failure));
+    ::usleep(150'000);
+    auto late = record;
+    late.donorsDispatched = true;
+    assert(!registry.persistStatefulReseed(late, &failure));
+    assert(failure == "reseed deadline expired before its first donor request"_ctv);
+    assert(mothershipStatefulReseedUntouched(stored(record.intent.stale.targetContainerUUID)));
+    std::printf("PASS: stateful_reseed_cannot_dispatch_after_its_deadline\n");
+  }
+}
+
+// The renewal rule holds only if the command records its first donor request
+// before sending it. Only a live cluster runs that path, so pin its order.
+static void testStatefulReseedRecordsDispatchFirst()
+{
+  std::string path = __FILE__;
+  const size_t root = path.rfind("/dev/tests/");
+  assert(root != std::string::npos);
+  path.resize(root);
+  path += "/mothership/mothership.cpp";
+  String source;
+  Filesystem::openReadAtClose(-1, String(path.c_str()), source);
+  const std::string_view text(reinterpret_cast<const char *>(source.data()), source.size());
+  size_t at = text.find("bool reseedStatefulStore(MothershipStatefulReseedRecord& record");
+  assert(at != std::string_view::npos);
+  const size_t firstRequest = text.find("MothershipTopic::statefulStoreSourceCut", at);
+  for (const char *step : {"renewStatefulReseed(intent, existing", "!resumed || !record.donorsDispatched",
+                           "mothershipStatefulReseedSameSessions(record, qualified, proven)", "if (!record.donorsDispatched)",
+                           "record.donorsDispatched = true;", "persistStatefulReseed(record, &failure)"})
+  {
+    at = text.find(step, at + 1);
+    assert(at != std::string_view::npos && at < firstRequest);
+  }
+  std::printf("PASS: stateful_reseed_records_its_first_donor_request_before_sending_it\n");
+}
+
 static int testStatefulReseedRegistry(const char *mothership = nullptr)
 {
   auto directory = (std::filesystem::temp_directory_path() / "prodigy-stateful-reseed-XXXXXX").string();
@@ -66,6 +274,53 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
   missingCommitments.manifestVersion = MothershipStatefulReseedRecord::donorEvidenceVersion;
   missingCommitments.donors.push_back({donor, 0, 0, 0});
   assert(!mothershipStatefulReseedRecordValid(missingCommitments));
+
+  // A reseed from several donors keeps each donor's cut as it arrives, so a
+  // later donor or a resumed command still has the earlier ones.
+  {
+    auto pool = missingCommitments;
+    pool.intent.stale.targetContainerUUID = 0x511;
+    auto second = donor;
+    second.sourceContainerUUID = 0x31a; second.requestUUID = 0x31f;
+    pool.donors.push_back({second, 0, 0, 0});
+    for (uint32_t index = 0; index < 2; ++index) {
+      MothershipStatefulReseedDonorEvidence evidence;
+      evidence.pairingID = 0x900 + index;
+      pool.donorEvidence.push_back(evidence);
+    }
+    const auto admittedPool = pool;
+    auto cutFrom = [&](const ProdigyStatefulStoreSourceCut& source, uint64_t salt) {
+      auto cut = source;
+      cut.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion;
+      cut.response = cut.ready = true;
+      cut.memberRequestUUID = 0x500 + salt; cut.cutUUID = 0x600 + salt; cut.cutGeneration = 1;
+      cut.contentSHA256 = digest('a'); cut.headsSHA256 = digest('b'); cut.manifestSHA256 = digest('c');
+      return cut;
+    };
+    auto storedPool = [&]() {
+      MothershipStatefulReseedRecord stored;
+      bool found = false;
+      assert(registry->loadStatefulReseed(pool.intent.stale.targetContainerUUID, stored, found, &failure) && found);
+      return stored;
+    };
+    assert(registry->persistStatefulReseed(pool, &failure));
+    pool.donorEvidence[0].cut = cutFrom(donor, 0);
+    assert(registry->persistStatefulReseed(pool, &failure));
+    assert(pool.donorEvidence[0].cut == cutFrom(donor, 0) && !pool.cut.protocolVersion);
+    assert(storedPool().donorEvidence[0].cut == cutFrom(donor, 0));
+    auto resumedPool = admittedPool;
+    assert(registry->persistStatefulReseed(resumedPool, &failure));
+    assert(resumedPool.donorEvidence[0].cut == cutFrom(donor, 0));
+    auto changedCut = pool;
+    ++changedCut.donorEvidence[0].cut.cutGeneration;
+    assert(!registry->persistStatefulReseed(changedCut, &failure));
+    pool.donorEvidence[1].cut = cutFrom(second, 1);
+    pool.cut = pool.donorEvidence[0].cut;
+    assert(registry->persistStatefulReseed(pool, &failure));
+    ProdigyStatefulStoreSeedAuthority poolAuthority;
+    assert(mothershipStatefulReseedAuthority(storedPool(), poolAuthority) && poolAuthority.candidateAuthorizations.size() == 2);
+    std::printf("PASS: stateful_reseed_keeps_each_donor_cut\n");
+  }
 
   // The retired cross-cluster route and gateway slots must stay zero.
   auto localWithRoute = recovery; localWithRoute.seedRouteUUID = 0x31b;
@@ -333,10 +588,12 @@ static int testStatefulReseedRegistry(const char *mothership = nullptr)
     registry = std::make_unique<MothershipClusterRegistry>(path);
   }
   assert(registry->persistStatefulReseed(reseed, &failure));
+  // This record does not say whether a donor was asked, so it stays refused.
   auto postAdmissionRenewal = heldRenewal;
   postAdmissionRenewal.intent.source.retainUntilMilliseconds += 10'000;
   assert(!registry->persistStatefulReseedStage(postAdmissionRenewal, resumed, &failure,
                                               donor.retainUntilMilliseconds));
+  testStatefulReseedRenewal(*registry, reseed, heldRenewal);
   auto changed = reseed;
   ++changed.intent.replacementContainerUUID;
   assert(!registry->persistStatefulReseed(changed, &failure));
@@ -438,7 +695,10 @@ int main(int argc, char **argv)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--stateful-reseed-only")
+  {
+    testStatefulReseedRecordsDispatchFirst();
     return testStatefulReseedRegistry(argc == 3 ? argv[2] : nullptr);
+  }
   std::fprintf(stderr, "usage: %s --stateful-reseed-only [mothership]\n", argc ? argv[0] : "prodigy_mothership_stateful_registry_unit");
   return EXIT_FAILURE;
 }

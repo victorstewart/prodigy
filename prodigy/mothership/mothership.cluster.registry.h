@@ -3437,6 +3437,45 @@ public:
            lhs.targetBundleSHA256 == rhs.targetBundleSHA256 && lhs.targetContractSHA256 == rhs.targetContractSHA256;
   }
 
+  // A recovery operation seals the SHA-256 of its upgrade admission and checks
+  // it on every resume, abort and withdrawal, so that admission is not
+  // replaced under it.
+  bool upgradeAdmissionSealedByRecovery(uint128_t clusterUUID, uint128_t operationID, bool& sealed, String *failure)
+  {
+    sealed = false;
+    String key = {}, encoded = {}, readFailure = {};
+    remoteRuntimeRecoveryKey(clusterUUID, operationID, key);
+    if (db.read(remoteRuntimeRecoveryCohortsColumnFamily, key, encoded, &readFailure))
+    {
+      sealed = true;
+      return true;
+    }
+    if (!readFailure.equal("record not found"_ctv))
+    {
+      if (failure) *failure = readFailure;
+      return false;
+    }
+    // A handoff is written before its child cohort.
+    Vector<String> handoffs = {};
+    if (!db.listValues(remoteRuntimeRecoveryHandoffsColumnFamily, handoffs, failure)) return false;
+    for (const String& bytes : handoffs)
+    {
+      MothershipRemoteRuntimeRecoveryHandoffRecord handoff = {};
+      if (BitseryEngine::deserializeSafe(bytes, handoff) && handoff.clusterUUID == clusterUUID &&
+          handoff.childOperationID == operationID) sealed = true;
+    }
+    Vector<String> cohorts = {};
+    if (!db.listValues(localAuthorityRecoveryCohortsColumnFamily, cohorts, failure)) return false;
+    for (const String& bytes : cohorts)
+    {
+      MothershipLocalAuthorityRecoveryCohortRecord cohort = {};
+      if (BitseryEngine::deserializeSafe(bytes, cohort) && cohort.request.clusterUUID == clusterUUID &&
+          cohort.request.runtime.upgradeOperationUUID == operationID &&
+          cohort.phase != MothershipLocalAuthorityRecoveryPhase::recovered) sealed = true;
+    }
+    return true;
+  }
+
   bool recordUpgradeAdmission(const MothershipUpgradeAdmissionRecord& requested,
                               MothershipUpgradeAdmissionRecord& recorded,
                               bool& resumed,
@@ -3489,6 +3528,13 @@ public:
         resumed = true;
         if (failure) failure->clear();
         return true;
+      }
+      bool sealed = false;
+      if (!upgradeAdmissionSealedByRecovery(requested.clusterUUID, requested.operationID, sealed, failure)) return false;
+      if (sealed)
+      {
+        if (failure) failure->assign("a runtime recovery operation sealed this upgrade admission; resume that operation or plan with a new operation ID"_ctv);
+        return false;
       }
       MothershipUpgradeAdmissionRecord replacement = requested;
       replacement.rejectedObservations = recorded.rejectedObservations;
@@ -3995,6 +4041,9 @@ public:
     return true;
   }
 
+  // A handed-off parent stays superseded in every phase of its child, also
+  // after the child is withdrawn or aborted: a frozen parent's source was
+  // proven restored before the handoff, and the child left it running.
   bool remoteRuntimeRecoveryParentSuperseded(
       const MothershipRemoteRuntimeRecoveryCohortRecord& parent, bool& superseded, String *failure = nullptr)
   {
@@ -4056,9 +4105,7 @@ public:
         (!activatedParent && (childAdmission.sourceBundleSHA256 != child.sourceBundleSHA256 || childAdmission.sourceContractSHA256 != child.sourceContractSHA256 ||
         childAdmission.sourceProdigySHA256 != child.sourceProdigySHA256 || childAdmission.sourceMothershipSHA256 != child.sourceMothershipSHA256)) ||
         child.topologySHA256 != observedSHA256 ||
-        !remoteRuntimeRecoveryInitialCohortDigest(child, childSHA256, failure) || childSHA256 != handoff.childCohortSHA256 ||
-        child.phase == MothershipRemoteRuntimeRecoveryPhase::withdrawnBeforeFence ||
-        child.phase == MothershipRemoteRuntimeRecoveryPhase::abortedBeforeInstallation)
+        !remoteRuntimeRecoveryInitialCohortDigest(child, childSHA256, failure) || childSHA256 != handoff.childCohortSHA256)
     { if (failure && failure->empty()) failure->assign("remote runtime recovery child handoff differs"_ctv); return false; }
     for (uint32_t index = 0; index < parent.members.size(); ++index)
       if (parent.members[index].machineUUID != child.members[index].machineUUID ||
@@ -4589,9 +4636,32 @@ public:
         if (failure) failure->assign("reseed conflicts with the durable target or source cut"_ctv);
         return false;
       }
+      // Donors deliver their cuts one at a time. Each one is kept as it first
+      // became durable, and the job's own cut follows only with the last.
+      bool addsDonorCut = false;
+      for (size_t index = 0; index < current.donorEvidence.size(); ++index) {
+        const auto& retained = current.donorEvidence[index];
+        auto& offered = proposed.donorEvidence[index];
+        if (!offered.cut.protocolVersion) { offered = retained; continue; }
+        if (offered.pairingID != retained.pairingID || offered.leaseGeneration != retained.leaseGeneration ||
+            (retained.cut.protocolVersion && retained.cut != offered.cut)) {
+          if (failure) failure->assign("reseed conflicts with a durable donor source cut"_ctv);
+          return false;
+        }
+        addsDonorCut |= !retained.cut.protocolVersion;
+      }
+      // The first donor request follows this write. Refusing it once the
+      // deadline has passed keeps an untouched expired reseed untouched, so a
+      // renewal cannot cross a request that is about to leave.
+      const bool marksDispatch = proposed.donorsDispatched && !current.donorsDispatched;
+      if (marksDispatch && proposed.intent.source.retainUntilMilliseconds <= uint64_t(Time::now<TimeResolution::ms>())) {
+        if (failure) failure->assign("reseed deadline expired before its first donor request"_ctv);
+        return false;
+      }
+      proposed.donorsDispatched |= current.donorsDispatched;
       // The first verified cut and completion receipt remain authoritative,
       // but the terminal retirement acknowledgement is a monotonic later bit.
-      if (!proposed.cut.protocolVersion) {
+      if (!proposed.cut.protocolVersion && !addsDonorCut && !marksDispatch) {
         proposed = std::move(current);
         return true;
       }
@@ -4605,6 +4675,9 @@ public:
         proposed.retirementConfirmed |= confirm;
       }
       proposed.authorityDispatched |= current.authorityDispatched;
+    } else if (found && mothershipStatefulReseedSameOperation(current.intent, proposed.intent)) {
+      if (failure) failure->assign("reseed is already admitted; only a proven renewal may move its source-cut deadline"_ctv);
+      return false;
     } else if (proposed.cut.protocolVersion || proposed.receipt.protocolVersion ||
                (found && (current.authorityDispatched || current.intent.source.retainUntilMilliseconds > Time::now<TimeResolution::ms>()))) {
       if (failure) failure->assign("reseed already owns the target or dispatched authority"_ctv);
@@ -4623,6 +4696,41 @@ public:
     }
     String key = statefulReseedRecordKey(target), encoded;
     return BitseryEngine::serialize(encoded, proposed) && db.write(statefulReseedColumnFamily, key, encoded, failure);
+  }
+
+  // Gives an admitted reseed a new deadline and changes nothing else. The
+  // stored record, read again under the lock, must prove that its deadline
+  // expired before any request reached a donor or the target.
+  bool renewStatefulReseed(const MothershipStatefulReseedIntent& proposed, MothershipStatefulReseedRecord& renewed,
+                           String *failure = nullptr, uint64_t now = 0) {
+    G6OperationLock lock;
+    auto reject = [&](const char *message) { if (failure) failure->assign(message); return false; };
+    if (!lockG6Operations(lock, failure)) return false;
+    const auto target = proposed.stale.targetContainerUUID;
+    MothershipStatefulReseedRecord current;
+    bool found = false;
+    if (!loadStatefulReseed(target, current, found, failure)) return false;
+    if (!found || !mothershipStatefulReseedSameOperation(current.intent, proposed))
+      return reject("reseed renewal does not name the admitted operation");
+    if (!mothershipStatefulReseedUntouched(current))
+      return reject("reseed may already have reached a donor or its target; its source-cut deadline is fixed");
+    if (!now) now = Time::now<TimeResolution::ms>();
+    const auto deadline = proposed.source.retainUntilMilliseconds;
+    if (current.intent.source.retainUntilMilliseconds > now) return reject("reseed deadline has not expired");
+    if (!mothershipStatefulReseedDeadlineValid(deadline, now))
+      return reject("reseed renewal requires a source-cut deadline within the next hour");
+    MothershipStatefulReseedStageRecord staged;
+    bool stagedFound = false;
+    if (!loadStatefulReseedStage(target, staged, stagedFound, failure)) return false;
+    if (stagedFound && !mothershipStatefulReseedStageMatchesIntent(staged, proposed))
+      return reject("reseed renewal differs from the active stage");
+    current.intent.source.retainUntilMilliseconds = deadline;
+    for (auto& donor : current.donors) donor.source.retainUntilMilliseconds = deadline;
+    if (!mothershipStatefulReseedRecordValid(current)) return reject("reseed renewal produced an invalid record");
+    String key = statefulReseedRecordKey(target), encoded;
+    if (!BitseryEngine::serialize(encoded, current) || !db.write(statefulReseedColumnFamily, key, encoded, failure)) return false;
+    renewed = std::move(current);
+    return true;
   }
 
   bool statefulReseedStageAuthorized(const MothershipStatefulReseedStageRecord& record, String *failure) {
@@ -4669,13 +4777,19 @@ public:
           return false;
         }
         // Brain's member-stage binding does not contain the source-cut deadline.
-        // Only an operation that has yet to enter reseeding may renew it.
+        // Once admitted, only a reseed that renewStatefulReseed will also
+        // accept may renew it.
         MothershipStatefulReseedRecord admitted;
         bool admittedFound = false;
         if (!loadStatefulReseed(target, admitted, admittedFound, failure)) return false;
         if (admittedFound) {
-          if (failure) failure->assign("reseed is already admitted; its source-cut deadline is fixed"_ctv);
-          return false;
+          current.intent.source.retainUntilMilliseconds = admitted.intent.source.retainUntilMilliseconds;
+          if (!mothershipStatefulReseedUntouched(admitted) ||
+              !mothershipStatefulReseedStageMatchesIntent(current, admitted.intent) ||
+              admitted.intent.source.retainUntilMilliseconds > now) {
+            if (failure) failure->assign("reseed is already admitted and may have reached a donor or its target; its source-cut deadline is fixed"_ctv);
+            return false;
+          }
         }
       }
       resumed = true;

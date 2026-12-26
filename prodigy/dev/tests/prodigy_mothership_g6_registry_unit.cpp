@@ -301,6 +301,10 @@ static void localAdmittedRuntimeRecoveryRegressions(const String& path)
     assert(mothershipLocalAuthorityRecoveryCohortRequestValid(future,&failure));
     MothershipLocalAuthorityRecoveryCohortRecord futureRecord;
     assert(registry.admitLocalAuthorityRecoveryCohort(future,futureRecord,resumed,&failure) && !resumed);
+    // The unfinished recovery sealed its admission's digest.
+    auto replanned=futureAdmission;replanned.observationReportSHA256=digest('4');
+    assert(!registry.recordUpgradeAdmission(replanned,stored,resumed,&failure));
+    assert(registry.admitLocalAuthorityRecoveryCohort(future,futureRecord,resumed,&failure) && resumed);
   }
 }
 

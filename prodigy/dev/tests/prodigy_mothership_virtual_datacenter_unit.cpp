@@ -413,11 +413,8 @@ static void testLegacyRecoveryV6Codec(TestSuite& suite)
   std::filesystem::remove_all(root);
 }
 
-static void testLegacySourceRestoreV1Codec(TestSuite& suite)
+static MothershipVDCLegacyBootstrapSourceRestore legacySourceRestoreFixture()
 {
-  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-source-restore-v1-XXXXXX"); char *temporary = temporaryPath.data();
-  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_v1_fixture"); return; }
-  const std::filesystem::path root(temporary);
   MothershipVDCLegacyBootstrapSourceRestore restore = {};
   restore.protocolVersion = 1;
   restore.clusterUUID = 0x8100; restore.sourceOperationID = 0x8101; restore.restoreOperationID = 0x8102;
@@ -436,6 +433,15 @@ static void testLegacySourceRestoreV1Codec(TestSuite& suite)
   restore.providerArguments[0].assign("/tmp/vdc"_ctv);
   restore.workerBindings.push_back({2, 0x8104, {105, 51, 52, 53, 54},
       "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"_ctv});
+  return restore;
+}
+
+static void testLegacySourceRestoreV1Codec(TestSuite& suite)
+{
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-source-restore-v1-XXXXXX"); char *temporary = temporaryPath.data();
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_v1_fixture"); return; }
+  const std::filesystem::path root(temporary);
+  MothershipVDCLegacyBootstrapSourceRestore restore = legacySourceRestoreFixture();
   String failure = {}; MothershipVDCLegacyBootstrapSourceRestore decoded = {};
   suite.expect(mothershipVDCLegacyBootstrapSourceRestoreValid(restore) &&
                    mothershipVDCWriteLegacyBootstrapSourceRestore(String(temporary), restore, &failure) &&
@@ -464,6 +470,147 @@ static void testLegacySourceRestoreV1Codec(TestSuite& suite)
   restore.workerBindings[0].machineUUID = 0;
   suite.expect(!mothershipVDCLegacyBootstrapSourceRestoreValid(restore), "source_restore_v1_rejects_worker_identity_drift");
   std::filesystem::remove_all(root);
+}
+
+// Stop the restore after every durable journal phase, then ask what a retry
+// may do with the journal it finds.
+static void testLegacySourceRestoreRetryEntry(TestSuite& suite)
+{
+  using Phase = MothershipVDCLegacyBootstrapSourceRestorePhase;
+  using Entry = MothershipVDCLegacyBootstrapRestoreEntry;
+  std::string temporaryPath = prodigyTestScratchTemplate("prodigy-vdc-source-restore-entry-XXXXXX"); char *temporary = temporaryPath.data();
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "source_restore_entry_fixture"); return; }
+  const std::filesystem::path root(temporary);
+  const String directory(temporary);
+  auto retryAfter = [&](Phase stopped) {
+    MothershipVDCLegacyBootstrapSourceRestore restore = legacySourceRestoreFixture(), found = {};
+    restore.phase = stopped;
+    if (stopped < Phase::ready) restore.adopter = {};
+    if (stopped < Phase::replaced) restore.replacement = {};
+    if (!mothershipVDCWriteLegacyBootstrapSourceRestore(directory, restore, nullptr) ||
+        !mothershipVDCReadLegacyBootstrapSourceRestore(directory, found) || found.phase != stopped) return Entry::refuse;
+    return mothershipVDCLegacyBootstrapRestoreEntry(found, true, mothershipVDCLegacyBootstrapRestoreHandoffBegan(directory));
+  };
+  auto retryWithoutJournal = [&]() {
+    return mothershipVDCLegacyBootstrapRestoreEntry({}, false, mothershipVDCLegacyBootstrapRestoreHandoffBegan(directory));
+  };
+  const Vector<Phase> precommit = {Phase::accepted, Phase::frozen, Phase::ready};
+  const Vector<Phase> committed = {Phase::committed, Phase::workerStopped, Phase::workerKilled, Phase::rootRestored,
+      Phase::bootRestored, Phase::launchRequested, Phase::replaced};
+
+  bool proves = retryWithoutJournal() == Entry::prove;
+  for (Phase phase : precommit) proves = proves && retryAfter(phase) == Entry::prove;
+  suite.expect(proves, "source_restore_stopped_before_commit_repeats_its_proof");
+  bool advances = true;
+  for (Phase phase : committed) advances = advances && retryAfter(phase) == Entry::advance;
+  suite.expect(advances && retryAfter(Phase::complete) == Entry::finish,
+               "source_restore_stopped_after_commit_only_goes_forward");
+
+  bool refuses = true, forward = true;
+  for (const char *receipt : {"commit", "launch", "replaced", "complete"})
+  {
+    const auto path = root / receipt;
+    { std::ofstream(path) << "restore"; }
+    refuses = refuses && retryWithoutJournal() == Entry::refuse;
+    for (Phase phase : precommit) refuses = refuses && retryAfter(phase) == Entry::refuse;
+    for (Phase phase : committed) forward = forward && retryAfter(phase) == Entry::advance;
+    std::filesystem::remove(path);
+    // A link that leads nowhere is still a receipt nobody explained.
+    std::filesystem::create_symlink(root / "missing", path);
+    refuses = refuses && retryAfter(Phase::ready) == Entry::refuse;
+    std::filesystem::remove(path);
+  }
+  suite.expect(refuses, "source_restore_handoff_receipt_refuses_a_precommit_retry");
+  suite.expect(forward && retryAfter(Phase::ready) == Entry::prove,
+               "source_restore_handoff_receipt_does_not_stop_a_committed_retry");
+  std::filesystem::remove_all(root);
+}
+
+static void testLegacySourceRestoreRepeatedProof(TestSuite& suite)
+{
+  using Restore = MothershipVDCLegacyBootstrapSourceRestore;
+  Restore sealed = legacySourceRestoreFixture();
+  sealed.protocolVersion = 2;
+  sealed.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::ready;
+  sealed.noConsumptionAuthorityRecordsSHA256.assign(
+      "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"_ctv);
+  Restore repeated = sealed;
+  repeated.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::accepted;
+  repeated.adopter = {203, 61, 62, 63, 64};
+  repeated.replacement = {};
+  suite.expect(mothershipVDCLegacyBootstrapRestoreProofMatches(sealed, sealed) &&
+                   mothershipVDCLegacyBootstrapRestoreProofMatches(sealed, repeated),
+               "source_restore_repeated_proof_may_replace_only_its_own_adopter");
+
+  const std::vector<std::pair<const char *, void (*)(Restore&)>> drifts = {
+      {"cluster", [](Restore& r) { r.clusterUUID += 1; }},
+      {"source_operation", [](Restore& r) { r.sourceOperationID += 1; }},
+      {"restore_operation", [](Restore& r) { r.restoreOperationID += 1; }},
+      {"protocol", [](Restore& r) { r.protocolVersion = 1; }},
+      {"runtime", [](Restore& r) { r.runtimeIdentity += 1; }},
+      {"machine", [](Restore& r) { r.machineIndex = 2; }},
+      {"provider", [](Restore& r) { r.provider.startTime += 1; }},
+      {"worker", [](Restore& r) { r.worker.startTime += 1; }},
+      {"source_journal", [](Restore& r) { r.sourceJournalSHA256.assign("changed"_ctv); }},
+      {"source_bundle", [](Restore& r) { r.sourceBundleSHA256.assign("changed"_ctv); }},
+      {"successor_bundle", [](Restore& r) { r.successorBundleSHA256.assign("changed"_ctv); }},
+      {"source_executable", [](Restore& r) { r.sourceExecutableSHA256.assign("changed"_ctv); }},
+      {"successor_executable", [](Restore& r) { r.successorExecutableSHA256.assign("changed"_ctv); }},
+      {"source_boot", [](Restore& r) { r.sourceBootSHA256.assign("changed"_ctv); }},
+      {"successor_boot", [](Restore& r) { r.successorBootSHA256.assign("changed"_ctv); }},
+      {"checkpoint", [](Restore& r) { r.checkpointSHA256.assign("changed"_ctv); }},
+      {"snapshot", [](Restore& r) { r.noConsumptionSnapshotSHA256.assign("changed"_ctv); }},
+      {"authority_records", [](Restore& r) { r.noConsumptionAuthorityRecordsSHA256.assign("changed"_ctv); }},
+      {"authority_generation", [](Restore& r) { r.noConsumptionAuthorityGeneration += 1; }},
+      {"state_device", [](Restore& r) { r.stateDevice += 1; }},
+      {"state_inode", [](Restore& r) { r.stateInode += 1; }},
+      {"secrets_device", [](Restore& r) { r.secretsDevice += 1; }},
+      {"secrets_inode", [](Restore& r) { r.secretsInode += 1; }},
+      {"provider_cgroup", [](Restore& r) { r.providerCgroup.append("x"_ctv); }},
+      {"worker_cgroup", [](Restore& r) { r.workerCgroup.append("x"_ctv); }},
+      {"provider_argument", [](Restore& r) { r.providerArguments[11].append("x"_ctv); }},
+      {"worker_binding", [](Restore& r) { r.workerBindings[0].process.startTime += 1; }},
+      {"worker_cohort", [](Restore& r) { r.workerBindings.clear(); }}};
+  for (const auto& [name, drift] : drifts)
+  {
+    Restore changed = repeated;
+    drift(changed);
+    suite.expect(!mothershipVDCLegacyBootstrapRestoreProofMatches(sealed, changed),
+                 (std::string("source_restore_repeated_proof_refuses_changed_") + name).c_str());
+  }
+}
+
+// The stops, proofs and adopter need Linux processes. Pin the order in which
+// their only owner uses them.
+static void testLegacySourceRestoreRepeatsProofBeforeCommit(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  String source = {};
+  if (root != std::string::npos)
+  {
+    sourcePath.resize(root);
+    sourcePath += "/mothership/mothership.cpp";
+    (void)mothershipVDCRead(String(sourcePath.c_str()), source, 16 * 1024 * 1024);
+  }
+  const std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  size_t at = text.find("static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(");
+  bool ordered = at != std::string::npos;
+  for (const char *step : {
+           "::flock(lock.fd, LOCK_EX | LOCK_NB)", "= mothershipVDCLegacyBootstrapRestoreEntry(",
+           "Entry::refuse)", "Entry::prove)", "guard->freeze(", "providerGuard->freeze(",
+           "mothershipVDCProveLegacyBootstrapNonConsumption(", "exactSourcesStopped()",
+           "mothershipVDCLegacyBootstrapRestoreProofMatches(sealed, restore)", "Phase::ready;", "exactSourcesStopped()",
+           "Phase::committed;", "workerGuard->holdStopped(", "Entry::advance", "recorded failed successor is gone",
+           "mothershipVDCProveLegacyBootstrapNonConsumption(",
+           "mothershipVDCLegacyBootstrapRestoreProofMatches(sealed, repeated)",
+           "mothershipVDCSignal(restore.provider, SIGKILL)", "(restoreDirectory, \"commit\", restoreName"})
+  {
+    if (ordered) at = text.find(step, at + 1);
+    ordered = ordered && at != std::string::npos;
+    if (!ordered) { suite.expect(false, (std::string("source_restore_owner_step_missing: ") + step).c_str()); break; }
+  }
+  suite.expect(ordered, "source_restore_repeats_stops_and_proof_before_any_commit");
 }
 
 static void testLegacySourceRestoreAtomicExchange(TestSuite& suite)
@@ -1883,6 +2030,49 @@ vdc_boundary_pair_owned() { return 1; }
   std::filesystem::remove_all(temporary, error);
 }
 
+// The transport repair runs in its own shell inside the provider's mount
+// namespace, so that shell knows only the functions passed to it.
+static void testTransportRepairShellReceivesItsFunctions(TestSuite& suite)
+{
+  std::string sourcePath = __FILE__;
+  const size_t root = sourcePath.rfind("/dev/tests/");
+  if (root == std::string::npos) { suite.expect(false, "transport_repair_fixture_locates_provider_owner"); return; }
+  sourcePath.resize(root); sourcePath += "/mothership/mothership.virtual.datacenter.provider.sh";
+  String source = {};
+  if (!mothershipVDCRead(String(sourcePath.c_str()), source, 1024 * 1024))
+  { suite.expect(false, "transport_repair_fixture_reads_provider_owner"); return; }
+  std::string text(reinterpret_cast<const char *>(source.data()), source.size());
+  const size_t begin = text.find("vdc_interface_suffix()\n{\n");
+  const size_t end = text.find("\nvalid_control_socket_path()\n", begin);
+  const std::string declare = "{ declare -f ";
+  const size_t repair = text.find("\nrepair_transport()\n{\n");
+  const size_t names = repair == std::string::npos ? repair : text.find(declare, repair);
+  const size_t namesEnd = names == std::string::npos ? names : text.find("; cat <<'VDC_REPAIR'; }", names);
+  suite.expect(begin != std::string::npos && end != std::string::npos && namesEnd != std::string::npos,
+               "transport_repair_fixture_extracts_provider_owner");
+  if (begin == std::string::npos || end == std::string::npos || namesEnd == std::string::npos) return;
+  // No such runtime exists, so the checksum step stops at its ownership proof
+  // and reports nothing unless one of its functions is missing.
+  const std::string script = "set -uo pipefail\n" + text.substr(begin, end - begin) + "\n{ declare -f " +
+      text.substr(names + declare.size(), namesEnd - names - declare.size()) + R"TEST(
+printf '%s\n' 'disable_owned_boundary_host_tx_checksum 1981 pvd-p-1981'; } | bash -s 2>errors
+[[ "$?" -eq 1 && ! -s errors ]]
+)TEST";
+  char temporary[] = "./vdc-transport-repair-unit.XXXXXX";
+  if (::mkdtemp(temporary) == nullptr) { suite.expect(false, "transport_repair_fixture_creates_directory"); return; }
+  String path = {}, failure = {};
+  mothershipVirtualDatacenterPath(String(temporary), "probe.sh", path);
+  const bool written = mothershipVirtualDatacenterWriteFile(path, String(script.c_str()), 0700, &failure);
+  const pid_t child = written ? ::fork() : -1;
+  if (child == 0) { if (::chdir(temporary) != 0) _exit(125); ::execl("/bin/bash", "bash", "probe.sh", static_cast<char *>(nullptr)); _exit(127); }
+  int status = 0; pid_t waited = -1;
+  if (child > 0) do { waited = ::waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
+  suite.expect(written && child > 0 && waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+               "transport_repair_shell_receives_every_function_it_calls");
+  std::error_code error;
+  std::filesystem::remove_all(temporary, error);
+}
+
 static void testFrozenServiceCgroupUsesOwnedFixtureRoot(TestSuite& suite)
 {
   MothershipVDCProcessIdentity self = {};
@@ -2075,6 +2265,9 @@ int main(void)
     testLegacyRecoveryV6Codec(suite);
     testLegacyCheckpointUsesFencedStoreCopy(suite);
     testLegacySourceRestoreV1Codec(suite);
+    testLegacySourceRestoreRetryEntry(suite);
+    testLegacySourceRestoreRepeatedProof(suite);
+    testLegacySourceRestoreRepeatsProofBeforeCommit(suite);
     testLegacySourceRestoreAtomicExchange(suite);
     testLegacySourceRestoreCommittedHold(suite);
     testLegacySourceRestoreTerminationFence(suite);
@@ -2085,6 +2278,9 @@ int main(void)
   testRegisteredPublicIngressBindings(suite);
   testPublicIngressReceiptFencesRegistryGap(suite);
   testLegacyCheckpointUsesFencedStoreCopy(suite);
+  testLegacySourceRestoreRetryEntry(suite);
+  testLegacySourceRestoreRepeatedProof(suite);
+  testLegacySourceRestoreRepeatsProofBeforeCommit(suite);
   testPublicationPreservesSelectedMachine(suite);
   testTwoPhaseStartGate(suite);
   testRuntimeReceiptFailureReturnsProviderEvidence(suite);
@@ -2102,6 +2298,7 @@ int main(void)
   testProviderTeardownSurvivesSignalsAndKills(suite);
   testAbsentCgroupScopeRestorationIsIdempotent(suite);
   testShortRuntimeBoundaryNamesRemainOwned(suite);
+  testTransportRepairShellReceivesItsFunctions(suite);
   testFrozenServiceCgroupUsesOwnedFixtureRoot(suite);
 
   testWorkspaceIsDerivedFromClusterUUID(suite);

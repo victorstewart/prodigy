@@ -508,8 +508,8 @@ for dropin in "$dropin_directory"/99-tidesdb-migration-????????????????.conf; do
     */migration/guest/writers-fenced) ;;
     /var/lib/prodigy/mothership-local-authority-runtime/*/writers-fenced)
       operation=${fence#/var/lib/prodigy/mothership-local-authority-runtime/}; operation=${operation%/writers-fenced};
-      case "$operation" in 0x*) operation=${operation#0x};; *) echo 'refusing non-migration drop-in' >&2; exit 1;; esac;
-      test "${#operation}" = 32 || { echo 'refusing non-migration drop-in' >&2; exit 1; };
+      case "$operation" in 0x?*) operation=${operation#0x};; *) echo 'refusing non-migration drop-in' >&2; exit 1;; esac;
+      test "${#operation}" -le 32 || { echo 'refusing non-migration drop-in' >&2; exit 1; };
       case "$operation" in *[!0123456789abcdef]*) echo 'refusing non-migration drop-in' >&2; exit 1;; esac;;
     *) echo 'refusing non-migration drop-in' >&2; exit 1;;
   esac;
@@ -524,7 +524,8 @@ if test "$removed_migration_dropin" = 1; then sync -f "$dropin_directory"; syste
 // A remote runtime-recovery fence lives outside /var/lib/prodigy in a
 // systemd drop-in.  Preserve the operation directory before the ordinary
 // uninstall removes its state, and remove only a drop-in whose contents bind
-// to that directory's immutable request.  This is intentionally narrower
+// to that directory's immutable request.  Operation names are written without
+// leading zeros, so they can be shorter than 32 digits.  This is intentionally narrower
 // than the migration cleanup above: an unrelated prodigy.service.d policy is
 // never a cluster-removal artifact.
 static inline void mothershipAppendRemoteRuntimeRecoveryCleanupCommand(uint128_t clusterUUID, String& command)
@@ -547,7 +548,8 @@ if test -e "$recovery_root"; then
     test -e "$operation_root" || test ! -L "$operation_root" || { echo 'refusing runtime recovery operation symlink' >&2; exit 1; };
     test -e "$operation_root" || continue;
     operation=${operation_root##*/}; operation_hex=${operation#0x};
-    case "$operation" in 0x????????????????????????????????) ;; *) echo 'invalid runtime recovery operation name' >&2; exit 1;; esac;
+    case "$operation" in 0x?*) ;; *) echo 'invalid runtime recovery operation name' >&2; exit 1;; esac;
+    test "${#operation_hex}" -le 32 || { echo 'invalid runtime recovery operation name' >&2; exit 1; };
     case "$operation_hex" in *[!0123456789abcdef]*) echo 'invalid runtime recovery operation name' >&2; exit 1;; esac;
     test -d "$operation_root" && test ! -L "$operation_root" && test -O "$operation_root" && test "$(stat -c '%a' "$operation_root")" = 700 || { echo 'unsafe runtime recovery operation root' >&2; exit 1; };
     destination="$retained_recovery_root/$operation";

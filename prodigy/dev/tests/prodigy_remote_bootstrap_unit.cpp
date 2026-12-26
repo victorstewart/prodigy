@@ -1902,6 +1902,90 @@ int main(void)
         suite.expect(!runGuard("not-found", "0"), "recovery_guard_rejects_process");
         suite.expect(!runGuard("not-found", "2"), "recovery_guard_rejects_ambiguous_process_check");
       }
+
+      // What an earlier bootstrap leaves before its install changes anything
+      // is its staging directory; everything else is Prodigy's.
+      stubs = stubs && stub("ls", "#!/bin/sh\nexec /bin/ls \"$@\"\n") &&
+              stub("flock", "#!/bin/sh\nexit \"$TEST_FLOCK_STATUS\"\n") && stub("true", "#!/bin/sh\nexit 0\n");
+      suite.expect(stubs, "recovery_guard_staging_stubs_created");
+      suite.expect(String(prodigyRemoteBootstrapStageDirectory).equals("/var/lib/prodigy/remote-bootstrap"_ctv), "recovery_guard_knows_the_staging_directory");
+      String verdict = {};
+      auto fresh = [&](const char *load, const char *processStatus, const char *lockStatus) {
+        verdict.clear();
+        int out[2] = {-1, -1};
+        if (::pipe(out) != 0) return false;
+        pid_t child = ::fork();
+        if (child == 0)
+        {
+          ::dup2(out[1], STDOUT_FILENO);
+          ::close(out[0]);
+          ::close(out[1]);
+          ::setenv("PATH", root, 1);
+          ::setenv("TEST_LOAD_STATE", load, 1);
+          ::setenv("TEST_PGREP_STATUS", processStatus, 1);
+          ::setenv("TEST_FLOCK_STATUS", lockStatus, 1);
+          ::execl("/bin/sh", "sh", "-c", isolated.recoveryFreshGuestCommand.c_str(), nullptr);
+          _exit(127);
+        }
+        ::close(out[1]);
+        String output = {};
+        char buffer[512];
+        for (ssize_t n = 0; (n = ::read(out[0], buffer, sizeof(buffer))) > 0;) output.append(reinterpret_cast<const uint8_t *>(buffer), uint64_t(n));
+        ::close(out[0]);
+        int status = 0;
+        const bool ran = child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        return prodigyRemoteBootstrapGuestIsFresh(ran, output, String(ran ? "" : "remote command failed"), &verdict);
+      };
+      auto says = [&](const char *text) { return strstr(verdict.c_str(), text) != nullptr; };
+      if (stubs)
+      {
+        const std::string state = base + "/var/lib/prodigy";
+        const std::string stage = state + "/remote-bootstrap";
+        auto touch = [&](const std::string& path) {
+          FILE *file = ::fopen(path.c_str(), "w");
+          return file != nullptr && ::fclose(file) == 0;
+        };
+        suite.expect(fresh("not-found", "1", "1") && verdict.empty(), "recovery_guard_verdict_accepts_fresh_guest");
+        std::filesystem::create_directories(state);
+        suite.expect(fresh("not-found", "1", "1"), "recovery_guard_accepts_empty_state_directory");
+        std::filesystem::create_directories(stage);
+        suite.expect(fresh("not-found", "1", "1"), "recovery_guard_accepts_empty_staging_directory");
+        suite.expect(touch(stage + "/install.lock") && touch(stage + "/payload.0123.tar") && fresh("not-found", "1", "0"),
+                     "recovery_guard_accepts_an_interrupted_upload");
+        suite.expect(!fresh("not-found", "1", "75") && says("already on this server") && says("install that is still running"),
+                     "recovery_guard_rejects_and_names_a_running_install");
+        suite.expect(!fresh("not-found", "1", "66") && says("could not establish") && says("install.lock"),
+                     "recovery_guard_rejects_an_unreadable_install_lock");
+        suite.expect(touch(stage + "/unexpected") && !fresh("not-found", "1", "0") && says("remote-bootstrap/unexpected"),
+                     "recovery_guard_rejects_foreign_staging_entry");
+        std::filesystem::remove(stage + "/unexpected");
+        for (const char *entry : {"/boot.json", "/transport.tls.json", "/.hidden", "/tidesdb"})
+        {
+          suite.expect(touch(state + entry) && !fresh("not-found", "1", "0") && says("found:") && says(entry),
+                       "recovery_guard_rejects_and_names_persistent_state");
+          std::filesystem::remove(state + entry);
+        }
+        suite.expect(fresh("not-found", "1", "0"), "recovery_guard_accepts_the_staging_directory_again");
+        std::filesystem::remove_all(state);
+        suite.expect(::symlink("missing-target", state.c_str()) == 0 && !fresh("not-found", "1", "0") && says("/var/lib/prodigy"),
+                     "recovery_guard_rejects_linked_state_directory");
+        std::filesystem::remove(state);
+        suite.expect(touch(state) && !fresh("not-found", "1", "0") && says("could not establish"), "recovery_guard_rejects_state_that_is_not_a_directory");
+        std::filesystem::remove(state);
+        suite.expect(::mkdir(install.c_str(), 0700) == 0 && !fresh("loaded", "0", "0") && says("prodigy.service (loaded)") &&
+                         says("a running prodigy process") && says("/install"),
+                     "recovery_guard_names_everything_it_found");
+        ::rmdir(install.c_str());
+        suite.expect(!fresh("", "1", "0") && says("could not establish") && says("prodigy.service"), "recovery_guard_rejects_unknown_service_state");
+        suite.expect(!fresh("not-found", "2", "0") && says("could not establish") && says("running processes"), "recovery_guard_rejects_unknown_process_state");
+      }
+      // A check that did not reach its last line proves nothing.
+      suite.expect(!prodigyRemoteBootstrapGuestIsFresh(true, ""_ctv, ""_ctv, &verdict) && says("the check did not finish"), "recovery_guard_verdict_needs_its_last_line");
+      suite.expect(!prodigyRemoteBootstrapGuestIsFresh(false, "prodigy-guest=fresh\n"_ctv, "timed out"_ctv, &verdict) && says("timed out"),
+                   "recovery_guard_verdict_needs_a_finished_command");
+      suite.expect(!prodigyRemoteBootstrapGuestIsFresh(true, "prodigy-guest-found=/x\nprodigy-guest=fresh\n"_ctv, ""_ctv, &verdict) && says("/x"),
+                   "recovery_guard_verdict_never_overrides_a_finding");
+      suite.expect(!prodigyRemoteBootstrapGuestIsFresh(true, "prodigy-guest=fresh\nmore\n"_ctv, ""_ctv), "recovery_guard_verdict_must_be_last");
       std::filesystem::remove_all(base);
     }
   }
@@ -2042,11 +2126,18 @@ int main(void)
     suite.expect(prodigyFileReadable(extractedPath), "prepared_stage_payload_bundle_present");
     suite.expect(prodigyMeasureLocalFileSize(extractedPath) == prepared.bundleBytes, "prepared_stage_payload_bundle_size_matches");
 
+    // The key pair arrives beside its final paths, which a machine that
+    // refuses the install keeps.
+    String deliveredPath = {};
     appendRootedPath(payloadExtractRoot, plan.remoteBootstrapSSHPrivateKeyPath, extractedPath);
+    suite.expect(!std::filesystem::exists(extractedPath.c_str()), "prepared_stage_payload_leaves_the_final_private_key_path_alone");
+    prodigyRemoteBootstrapStagedSSHKeyPath(plan.remoteBootstrapSSHPrivateKeyPath, deliveredPath);
+    appendRootedPath(payloadExtractRoot, deliveredPath, extractedPath);
     suite.expect(prodigyFileReadable(extractedPath), "prepared_stage_payload_bootstrap_private_key_present");
     suite.expect(prodigyMeasureLocalFileSize(extractedPath) == plan.bootstrapSshKeyPackage.privateKeyOpenSSH.size(), "prepared_stage_payload_bootstrap_private_key_size_matches");
 
-    appendRootedPath(payloadExtractRoot, plan.remoteBootstrapSSHPublicKeyPath, extractedPath);
+    prodigyRemoteBootstrapStagedSSHKeyPath(plan.remoteBootstrapSSHPublicKeyPath, deliveredPath);
+    appendRootedPath(payloadExtractRoot, deliveredPath, extractedPath);
     suite.expect(prodigyFileReadable(extractedPath), "prepared_stage_payload_bootstrap_public_key_present");
     suite.expect(prodigyMeasureLocalFileSize(extractedPath) == plan.bootstrapSshKeyPackage.publicKeyOpenSSH.size(), "prepared_stage_payload_bootstrap_public_key_size_matches");
 
@@ -2524,7 +2615,7 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "/opt/prodigy-root.new"), "plan_install_command_install_root_temp");
   suite.expect(stringContains(singleSeedPlan.installCommand, "/opt/prodigy-root.prev"), "plan_install_command_install_root_previous");
   suite.expect(stringContains(singleSeedPlan.installCommand, "/opt/prodigy-root.new/prodigy.bundle.tar.zst"), "plan_install_command_installed_bundle_path");
-  suite.expect(stringContains(singleSeedPlan.installCommand, "LD_LIBRARY_PATH='/opt/prodigy-root/lib'"), "plan_install_command_ld_library_path");
+  suite.expect(stringContains(singleSeedPlan.installCommand, "LD_LIBRARY_PATH='/opt/prodigy-root.new/lib' '/opt/prodigy-root.new/prodigy' --persist-only"), "plan_install_command_ld_library_path");
   suite.expect(stringContains(singleSeedPlan.installCommand, "/etc/systemd/system/prodigy.service"), "plan_install_command_unit_path");
   suite.expect(stringContains(singleSeedPlan.installCommand, "--persist-only --reset-brain-snapshot --boot-json-path="), "plan_install_command_persist_only");
   suite.expect(stringContains(singleSeedPlan.installCommand, "/var/lib/prodigy/boot.json"), "plan_install_command_boot_json_path");
@@ -2572,6 +2663,111 @@ int main(void)
   suite.expect(stringContains(singleSeedPlan.installCommand, "python3 -c"), "plan_install_command_waits_for_control_socket_with_python");
   suite.expect(stringContains(singleSeedPlan.installCommand, "/run/prodigy/control.sock"), "plan_install_command_waits_for_control_socket_path");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl restart prodigy && python3 -c"), "plan_install_command_restart_waits_for_socket");
+  {
+    // Runs the plan's own steps from the stop to the published install root,
+    // against stub binaries and with every path inside a scratch directory.
+    std::string scratchTemplate = prodigyTestScratchTemplate("prodigy-install-refusal-XXXXXX");
+    const char *scratchRaw = ::mkdtemp(scratchTemplate.data());
+    const std::string planned(singleSeedPlan.installCommand.c_str());
+    const size_t from = planned.find("prodigy_install_was=");
+    const size_t to = planned.find("; mkdir -p /usr/lib/prodigy", from == std::string::npos ? 0 : from);
+    suite.expect(scratchRaw != nullptr && from != std::string::npos && to != std::string::npos, "install_refusal_fixture");
+    if (scratchRaw != nullptr && from != std::string::npos && to != std::string::npos)
+    {
+      namespace fs = std::filesystem;
+      const std::string root(scratchRaw);
+      std::string steps = "set -eu; " + planned.substr(from, to - from);
+      // Every absolute path the steps name is quoted: move each one under the
+      // scratch directory, and run nothing if one is left outside it.
+      std::string moved = {};
+      bool inside = false;
+      for (size_t at = 0; at < steps.size(); ++at)
+      {
+        moved.push_back(steps[at]);
+        if (steps[at] != '\'') continue;
+        inside = !inside;
+        if (inside && at + 1 < steps.size() && steps[at + 1] == '/') moved.append(root);
+      }
+      steps = std::move(moved);
+      const bool contained = inside == false && steps.find(" /") == std::string::npos && steps.find("=/") == std::string::npos;
+      suite.expect(contained, "install_refusal_fixture_stays_in_its_scratch_directory");
+      auto put = [&](const std::string& path, const std::string& contents, mode_t mode = 0600) {
+        std::error_code error = {};
+        fs::create_directories(fs::path(path).parent_path(), error);
+        String text = {};
+        text.assign(contents.c_str());
+        String target = {};
+        target.assign(path.c_str());
+        return writeFileWithMode(target, text, mode);
+      };
+      auto contentsOf = [&](const std::string& path) {
+        String target = {}, text = {};
+        target.assign(path.c_str());
+        return readFile(target, text) ? std::string(text.c_str()) : std::string("absent");
+      };
+      const std::string privateKey = root + singleSeedPlan.remoteBootstrapSSHPrivateKeyPath.c_str();
+      const std::string publicKey = root + singleSeedPlan.remoteBootstrapSSHPublicKeyPath.c_str();
+      const bool hasKeys = singleSeedPlan.remoteBootstrapSSHPrivateKeyPath.size() > 0;
+      auto install = [&](const char *state, int accepted, int startStatus, std::string& calls) {
+        std::error_code error = {};
+        for (const char *entry : {"/opt", "/var", "/etc", "/calls"}) fs::remove_all(root + entry, error);
+        const std::string stub = "#!/bin/sh\necho \"${0##*/} $1\" >> '" + root + "/calls'\n";
+        bool ready = put(root + "/bin/systemctl", stub + "case \"$1\" in show) echo " + state + " ;; start) exit " + std::to_string(startStatus) + " ;; esac\n", 0700) &&
+            put(root + "/bin/sync", "#!/bin/sh\nexit 0\n", 0700) &&
+            put(root + "/opt/prodigy-root/prodigy", "earlier install", 0700) &&
+            put(root + "/opt/prodigy-root.new/prodigy", stub + "exit " + std::to_string(accepted) + "\n", 0700) &&
+            put(root + "/opt/prodigy.service.tmp", "new unit") && put(root + "/etc/systemd/system/prodigy.service", "earlier unit") &&
+            put(root + "/opt/prodigy.bundle.tar.zst.tmp", "bundle") &&
+            put(root + "/var/lib/prodigy/boot.json", "seed") && put(root + "/var/lib/prodigy/transport.tls.json", "seed");
+        if (hasKeys) ready = ready && put(privateKey, "earlier key") && put(publicKey, "earlier key") &&
+            put(privateKey + ".new", "new key") && put(publicKey + ".new", "new key");
+        const pid_t child = ready && contained ? ::fork() : -1;
+        if (child == 0)
+        {
+          ::setenv("PATH", (root + "/bin:/usr/bin:/bin").c_str(), 1);
+          const int quiet = ::open("/dev/null", O_WRONLY);
+          if (quiet >= 0) ::dup2(quiet, STDERR_FILENO);
+          ::execl("/bin/sh", "sh", "-c", steps.c_str(), nullptr);
+          _exit(127);
+        }
+        int status = -1;
+        if (child < 0 || ::waitpid(child, &status, 0) != child || !WIFEXITED(status)) return -1;
+        calls = contentsOf(root + "/calls");
+        return int(WEXITSTATUS(status));
+      };
+      auto earlierInstallKept = [&] {
+        return contentsOf(root + "/opt/prodigy-root/prodigy") == "earlier install" &&
+            contentsOf(root + "/etc/systemd/system/prodigy.service") == "earlier unit" &&
+            (!hasKeys || (contentsOf(privateKey) == "earlier key" && contentsOf(publicKey) == "earlier key"));
+      };
+      auto seedRemoved = [&] {
+        for (const std::string& path : {root + "/var/lib/prodigy/boot.json", root + "/var/lib/prodigy/transport.tls.json",
+                                        privateKey + ".new", publicKey + ".new", root + "/opt/prodigy-root.new"})
+          if (fs::exists(path)) return false;
+        return true;
+      };
+      std::string calls = {};
+      const int refusedRunning = install("active", 1, 0, calls);
+      suite.expect(refusedRunning == 1 && earlierInstallKept() && seedRemoved() &&
+                       calls == "systemctl show\nsystemctl stop\nprodigy --persist-only\nsystemctl start\n",
+                   "install_refused_by_the_machine_keeps_its_prodigy_and_starts_it_again");
+      const int refusedLooping = install("activating", 1, 1, calls);
+      suite.expect(refusedLooping == 1 && earlierInstallKept() && seedRemoved() && calls.find("systemctl start\n") != std::string::npos,
+                   "install_refused_by_the_machine_cleans_up_when_its_prodigy_does_not_start");
+      const int refusedStopped = install("inactive", 1, 0, calls);
+      suite.expect(refusedStopped == 1 && earlierInstallKept() && seedRemoved() && calls.find("systemctl start\n") == std::string::npos,
+                   "install_refused_by_the_machine_leaves_a_stopped_prodigy_stopped");
+      const int accepted = install("active", 0, 0, calls);
+      suite.expect(accepted == 0 && contentsOf(root + "/opt/prodigy-root/prodigy") != "earlier install" &&
+                       contentsOf(root + "/opt/prodigy-root.prev/prodigy") == "earlier install" &&
+                       contentsOf(root + "/etc/systemd/system/prodigy.service") == "new unit" &&
+                       (!hasKeys || (contentsOf(privateKey) == "new key" && contentsOf(publicKey) == "new key")) &&
+                       calls == "systemctl show\nsystemctl stop\nprodigy --persist-only\n",
+                   "install_accepted_by_the_machine_replaces_its_prodigy");
+      std::error_code cleanup = {};
+      fs::remove_all(root, cleanup);
+    }
+  }
   // Exercise only the command's inert file boundary, never a real daemon,
   // filesystem, SSH session or system service.
   std::string storageMockScratchTemplate = prodigyTestScratchTemplate("prodigy-container-storage-mock-XXXXXX");

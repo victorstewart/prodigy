@@ -1214,20 +1214,36 @@ static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyC
     return true;
   }
 
-  // A retained adopted seed is not a provider recovery.  Admit only the
-  // durable, failed-before-configuration shape: one exact selected adopted
-  // seed among declared machines that are all adopted.  The declared machine
-  // count is the operator's choice and does not change resume safety.
   if (expectedSeedCloudID.empty() || cluster.lastRefreshFailure.empty() ||
       cluster.topology.machines.size() != 1 ||
-      cluster.machines.empty() ||
-      cluster.topology.machines[0].source != ClusterMachineSource::adopted ||
       cluster.topology.machines[0].cloud.cloudID != expectedSeedCloudID)
   {
     return false;
   }
 
   MothershipClusterSeedPlan seedPlan = {};
+  // A resume that failed after it found the created seed recorded it.  The
+  // same recovery path may run again for exactly that seed: the provider hook
+  // finds it again and never buys or deletes one, and its bootstrap refuses a
+  // server that already holds Prodigy.
+  if (cluster.machines.empty())
+  {
+    const ClusterMachine& seed = cluster.topology.machines[0];
+    return seed.source == ClusterMachineSource::created && seed.backing == ClusterMachineBacking::cloud &&
+        seed.isBrain && mothershipSelectClusterSeedPlan(cluster, seedPlan) &&
+        seedPlan.mode == MothershipClusterSeedMode::created &&
+        seed.cloud.schema.equals(seedPlan.createInstruction.cloud.schema);
+  }
+
+  // A retained adopted seed is not a provider recovery.  Admit only the
+  // durable, failed-before-configuration shape: one exact selected adopted
+  // seed among declared machines that are all adopted.  The declared machine
+  // count is the operator's choice and does not change resume safety.
+  if (cluster.topology.machines[0].source != ClusterMachineSource::adopted)
+  {
+    return false;
+  }
+
   if (!mothershipSelectClusterSeedPlan(cluster, seedPlan) ||
       seedPlan.mode != MothershipClusterSeedMode::adopted ||
       seedPlan.seedMachine.cloud.cloudID != expectedSeedCloudID ||
@@ -1242,8 +1258,15 @@ static inline bool mothershipCanResumeVultrSeedCreation(const MothershipProdigyC
   });
 }
 
+// Whether a resume admitted above recovers a provider-created seed.  Its hooks
+// must then be bound to the seed's cloud ID, or they could buy a second one.
+static inline bool mothershipVultrSeedResumeIsProviderRecovery(const MothershipProdigyCluster& cluster)
+{
+  return cluster.machines.empty();
+}
+
 // Reading the seed is possible before stand-up has configured its environment.
-// Preserve the failed creation while that exact adopted seed is still alone.
+// Preserve the failed creation while that exact seed is still alone.
 static inline void mothershipApplyObservedClusterTopology(MothershipProdigyCluster& cluster,
                                                          const ClusterTopology *observed)
 {

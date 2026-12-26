@@ -579,7 +579,7 @@ esac
   return okay;
 }
 
-static bool runMigrationResetCleanupFixture(const char *scenario)
+static bool runMigrationResetCleanupFixture(const char *scenario, const std::string& operation = "0x0123456789abcdef0123456789abcdef")
 {
   std::string templatePathPath = prodigyTestScratchTemplate("prodigy-migration-reset-unit-XXXXXX"); char *templatePath = templatePathPath.data();
   char *rootPath = ::mkdtemp(templatePath);
@@ -595,10 +595,11 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
   std::ofstream systemctl(fake + "/systemctl"); systemctl << "#!/bin/sh\necho \"$*\" >>\"$MIGRATION_TEST_ROOT/systemctl.log\"\n"; systemctl.close();
   ::chmod((fake + "/systemctl").c_str(), 0700);
   std::ofstream crashEvidence(dropins + "/20-crash-evidence.conf"); crashEvidence << "[Service]\nEnvironment=keep=1\n"; crashEvidence.close();
+  const bool invalidOperation = std::string(scenario) == "local-authority-invalid-operation";
   const bool localAuthorityFence = std::string(scenario) == "local-authority";
   std::ofstream migrationFence(dropins + "/99-tidesdb-migration-0123456789abcdef.conf");
   migrationFence << "[Unit]\nConditionPathExists=!" <<
-    (localAuthorityFence ? state + "/mothership-local-authority-runtime/0x0123456789abcdef0123456789abcdef/writers-fenced" : root + "/migration/guest/writers-fenced") << "\n";
+    (localAuthorityFence || invalidOperation ? state + "/mothership-local-authority-runtime/" + operation + "/writers-fenced" : root + "/migration/guest/writers-fenced") << "\n";
   migrationFence.close();
 
   if (std::string(scenario) == "symlink")
@@ -644,6 +645,10 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
   {
     okay = first == false && ::access(source.c_str(), F_OK) == 0 && ::access(destination.c_str(), F_OK) != 0;
   }
+  else if (invalidOperation)
+  {
+    okay = first == false && ::access((dropins + "/99-tidesdb-migration-0123456789abcdef.conf").c_str(), F_OK) == 0;
+  }
   else
   {
     okay = first == false && ::access(source.c_str(), F_OK) == 0 && ::access(destination.c_str(), F_OK) == 0;
@@ -653,13 +658,13 @@ static bool runMigrationResetCleanupFixture(const char *scenario)
   return okay;
 }
 
-static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOnly = false, bool partialDropinArchive = false, const char *rejection = "")
+static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOnly = false, bool partialDropinArchive = false, const char *rejection = "",
+                                            const std::string& operation = "0x0123456789abcdef0123456789abcdef")
 {
   std::string templatePathPath = prodigyTestScratchTemplate("prodigy-runtime-recovery-remove-XXXXXX"); char *templatePath = templatePathPath.data();
   char *rootPath = ::mkdtemp(templatePath);
   if (rootPath == nullptr) return false;
   std::string root(rootPath), state = root + "/varlib", retained = root + "/retained", dropins = root + "/dropins", fake = root + "/fake";
-  const std::string operation = "0x0123456789abcdef0123456789abcdef";
   const std::string operationRoot = state + "/runtime-recovery/" + operation;
   ::mkdir(state.c_str(), 0700); ::mkdir((state + "/runtime-recovery").c_str(), 0700); ::mkdir(operationRoot.c_str(), 0700);
   ::mkdir(dropins.c_str(), 0700); ::mkdir(fake.c_str(), 0700);
@@ -697,7 +702,8 @@ static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOn
     std::filesystem::create_directory_symlink(operationRoot + ".original", operationRoot);
   }
   const bool first = invoke();
-  const bool okay = malformedDropin || collision || symlink
+  const bool invalidOperation = std::string(rejection) == "operation";
+  const bool okay = malformedDropin || collision || symlink || invalidOperation
       ? !first && ::access(operationRoot.c_str(), F_OK) == 0 && ::access(dropin.c_str(), F_OK) == 0
       : first && ::access(operationRoot.c_str(), F_OK) != 0 && ::access(archivedDropin.c_str(), F_OK) == 0 &&
           ::access(dropin.c_str(), F_OK) != 0 && invoke();
@@ -985,9 +991,20 @@ int main(void)
   {
     suite.expect(runMigrationResetCleanupFixture("normal"), "remove_reset_preserves_backup_bytes_and_inode_removes_only_fence_and_is_idempotent");
     suite.expect(runMigrationResetCleanupFixture("local-authority"), "remove_reset_accepts_exact_local_authority_migration_fence");
+    // Operation IDs are written without leading zeros.
+    suite.expect(runMigrationResetCleanupFixture("local-authority", "0x2026122501"), "remove_reset_accepts_short_operation_local_authority_migration_fence");
+    bool invalidFencesKept = true;
+    for (const char *operation : {"0x", "2026122501", "0x2026122G01", "0xABCDEF", "0x12/../34", "0x100000000000000000000000000000000"})
+      invalidFencesKept = runMigrationResetCleanupFixture("local-authority-invalid-operation", operation) && invalidFencesKept;
+    suite.expect(invalidFencesKept, "remove_reset_rejects_invalid_operation_local_authority_fence");
     suite.expect(runMigrationResetCleanupFixture("symlink"), "remove_reset_rejects_retained_backup_symlink");
     suite.expect(runMigrationResetCleanupFixture("collision"), "remove_reset_rejects_retained_backup_collision");
     suite.expect(runRemoteRecoveryCleanupFixture(false), "remove_remote_runtime_recovery_archives_authenticated_fence_and_evidence_idempotently");
+    suite.expect(runRemoteRecoveryCleanupFixture(false, false, false, "", "0x2026122501"), "remove_remote_runtime_recovery_archives_short_operation_evidence");
+    bool invalidOperationsKept = true;
+    for (const char *operation : {"0x", "2026122501", "0x2026122G01", "0xABCDEF", "0x100000000000000000000000000000000"})
+      invalidOperationsKept = runRemoteRecoveryCleanupFixture(false, false, false, "operation", operation) && invalidOperationsKept;
+    suite.expect(invalidOperationsKept, "remove_remote_runtime_recovery_rejects_invalid_operation_names");
     suite.expect(runRemoteRecoveryCleanupFixture(true), "remove_remote_runtime_recovery_rejects_unowned_fence_before_wipe");
     suite.expect(runRemoteRecoveryCleanupFixture(false, true), "remove_remote_runtime_recovery_preserves_staging_only_evidence");
     suite.expect(runRemoteRecoveryCleanupFixture(false, false, true), "remove_remote_runtime_recovery_resumes_after_own_dropin_archive");

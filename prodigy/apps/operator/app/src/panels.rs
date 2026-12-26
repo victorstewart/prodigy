@@ -24,7 +24,8 @@ pub struct File {
 pub type Read = Box<dyn FnOnce(Result<File, String>) + Send>;
 
 pub enum Ask {
-    /// The cluster this device is connected to now.
+    /// The cluster this device is connected to now, sent on every connect;
+    /// none when the person leaves it or chooses another.
     Cluster(Option<Box<Peer>>),
     Front(bool),
     Read { application: u16, target: String, done: Read },
@@ -102,9 +103,14 @@ impl Runner {
             let wait = if waiting { self.list_at.saturating_duration_since(Instant::now()) } else { Duration::from_secs(3600) };
             match inbox.recv_timeout(wait) {
                 Ok(Ask::Cluster(peer)) => {
+                    // A new connection to the same cluster keeps its panels,
+                    // and the open one, until the cluster answers again.
+                    let left = peer.is_none();
                     (self.peer, self.session) = (peer, None);
                     self.list_at = Instant::now();
-                    self.found(Vec::new());
+                    if left {
+                        self.found(Vec::new());
+                    }
                 }
                 Ok(Ask::Front(front)) => {
                     self.front = front;
@@ -201,6 +207,74 @@ mod tests {
         assert_eq!(mime("/globe/"), "text/html");
         assert_eq!(mime("/a.b/app.wasm?v=1.js"), "application/wasm");
         assert_eq!(mime("/a.b/data"), "application/octet-stream");
+    }
+
+    struct Quiet;
+
+    impl Host for Quiet {
+        fn wake(&self) {}
+        fn load(&self, _name: &str) -> Option<String> {
+            None
+        }
+        fn save(&self, _name: &str, _text: &str) {}
+        fn store_key(&self, _name: &str, _key: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn load_key(&self, _name: &str) -> Result<Vec<u8>, String> {
+            Err("No key".into())
+        }
+        fn delete_key(&self, _name: &str) {}
+        fn device_name(&self) -> String {
+            String::new()
+        }
+        fn device_kind(&self) -> &'static str {
+            "Mac"
+        }
+        fn notify(&self, _note: &crate::Note) {}
+        fn fonts(&self) -> [Option<Vec<u8>>; 2] {
+            [None, None]
+        }
+        fn dark(&self) -> bool {
+            false
+        }
+        fn scan(&self) {}
+        fn take_link(&self) -> Option<String> {
+            None
+        }
+        fn connected(&self) {}
+        fn asks_face(&self) -> bool {
+            false
+        }
+        fn confirm(&self, _reason: &str, _done: crate::Confirmed) {}
+    }
+
+    #[test]
+    fn a_new_connection_keeps_the_panels_and_another_cluster_does_not() {
+        let state = Arc::new(Mutex::new(State::default()));
+        let panels = vec![Panel { application: 7, deployment: 1, title: "Globe".into(), path: "/globe/".into() }];
+        state.lock().unwrap().live.panels = panels.clone();
+        let asks = start(Arc::new(Quiet), state.clone());
+        let after = |ask: Ask| {
+            asks.send(ask).unwrap();
+            // The answer to a read says that the ask before it was handled.
+            let (done, answered) = channel();
+            let read = Ask::Read { application: 7, target: "/globe/".into(), done: Box::new(move |_| done.send(()).unwrap()) };
+            asks.send(read).unwrap();
+            answered.recv().unwrap();
+            state.lock().unwrap().live.panels.clone()
+        };
+        // Nowhere to connect to, so no list can arrive.
+        let peer = Peer {
+            kind: crate::client::Kind::Device,
+            cluster: [1; 16],
+            cluster_key: [2; 32],
+            identity: [3; 16],
+            secret: [0; 32],
+            private_key: [4; 32],
+            addresses: String::new(),
+        };
+        assert_eq!(after(Ask::Cluster(Some(Box::new(peer)))), panels);
+        assert_eq!(after(Ask::Cluster(None)), []);
     }
 
     #[test]

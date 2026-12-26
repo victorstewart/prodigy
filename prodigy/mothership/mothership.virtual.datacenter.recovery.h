@@ -1013,6 +1013,47 @@ static inline bool mothershipVDCLegacyBootstrapRestoreMayAdvance(const Mothershi
   return mothershipVDCLegacyBootstrapSourceRestoreValid(restore) && restore.phase == expected;
 }
 
+// The adopter takes the provider over as soon as it reads `commit`. That
+// receipt, or any later one, proves a handoff began whatever the journal says.
+static inline bool mothershipVDCLegacyBootstrapRestoreHandoffBegan(const String& directory)
+{
+  for (const char *receipt : {"commit", "launch", "replaced", "complete"})
+  {
+    String path = {}; struct stat metadata = {};
+    mothershipVirtualDatacenterPath(directory, receipt, path);
+    if (::lstat(path.c_str(), &metadata) == 0 || errno != ENOENT) return true;
+  }
+  return false;
+}
+
+enum class MothershipVDCLegacyBootstrapRestoreEntry : uint8_t { refuse, prove, advance, finish };
+
+// Nothing changes hands before `committed`, so a restore stopped earlier
+// repeats its whole proof. From then on a retry only goes forward.
+static inline MothershipVDCLegacyBootstrapRestoreEntry mothershipVDCLegacyBootstrapRestoreEntry(
+    const MothershipVDCLegacyBootstrapSourceRestore& restore, bool exists, bool handoffBegan)
+{
+  using Phase = MothershipVDCLegacyBootstrapSourceRestorePhase;
+  using Entry = MothershipVDCLegacyBootstrapRestoreEntry;
+  if (exists && restore.phase == Phase::complete) return Entry::finish;
+  if (exists && restore.phase >= Phase::committed) return Entry::advance;
+  return handoffBegan ? Entry::refuse : Entry::prove;
+}
+
+// A repeated proof must reach every fact the journal sealed. Only the phase
+// and the two processes this operation starts itself may differ.
+static inline bool mothershipVDCLegacyBootstrapRestoreProofMatches(
+    MothershipVDCLegacyBootstrapSourceRestore sealed, MothershipVDCLegacyBootstrapSourceRestore repeated)
+{
+  repeated.phase = sealed.phase;
+  repeated.adopter = sealed.adopter;
+  repeated.replacement = sealed.replacement;
+  String sealedBytes = {}, repeatedBytes = {};
+  BitseryEngine::serialize(sealedBytes, sealed);
+  BitseryEngine::serialize(repeatedBytes, repeated);
+  return sealedBytes == repeatedBytes;
+}
+
 // Exchange two owned directories without a delete/recreate window. Refuse
 // links, cross-device names, or parents that cannot both be durably synced.
 static inline bool mothershipVDCAtomicExchangeDirectories(String first, String second, String *failure = nullptr)

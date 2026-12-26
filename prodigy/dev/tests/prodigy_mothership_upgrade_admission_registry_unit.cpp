@@ -765,6 +765,86 @@ int main(void)
   assert(handoffLoaded.parentCohortSHA256 == parentSHA256 && handoffLoaded.observedTopology == observedTopology);
   bool parentSuperseded = false;
   assert(registry.remoteRuntimeRecoveryParentSuperseded(handoffParent, parentSuperseded, &failure) && parentSuperseded);
+  // The child sealed its admission's digest, so a fresh plan of the same
+  // operation may not replace that record.
+  auto replannedChild = handoffAdmission;
+  replannedChild.observationReportSHA256 = digest('8');
+  assert(!registry.recordUpgradeAdmission(replannedChild, recorded, resumed, &failure));
+  assert(failure == "a runtime recovery operation sealed this upgrade admission; resume that operation or plan with a new operation ID"_ctv);
+  assert(registry.recordUpgradeAdmission(handoffAdmission, recorded, resumed, &failure) && resumed);
+  // A withdrawn or aborted child left its source running, so the handed-off
+  // parent stays superseded: nothing is pending and a corrected release may
+  // be admitted.
+  for (const bool aborted : {false, true})
+  {
+    std::string terminalTemplate = prodigyTestScratchTemplate("prodigy-upgrade-admission-terminal-child-XXXXXX");
+    assert(::mkdtemp(terminalTemplate.data()) != nullptr);
+    ScopedTestDirectory terminalDirectory {terminalTemplate};
+    MothershipClusterRegistry terminal(String(terminalTemplate.c_str()));
+    const auto recordAdmission = [&](uint128_t operationID, String& sha256) {
+      auto admission = expectedEligibleAdmission;
+      admission.operationID = operationID;
+      assert(terminal.recordUpgradeAdmission(admission, recorded, resumed, &failure));
+      String bytes = {};
+      assert(BitseryEngine::serialize(bytes, admission) && prodigyComputeSHA256Hex(bytes, sha256));
+    };
+    const auto advanceToFrozen = [&]() {
+      for (const auto nextPhase : {MothershipRemoteRuntimeRecoveryPhase::staged, MothershipRemoteRuntimeRecoveryPhase::fenced,
+                                   MothershipRemoteRuntimeRecoveryPhase::frozen})
+      {
+        auto next = recoveryStored;
+        next.phase = nextPhase;
+        addPhaseReceipts(next);
+        if (nextPhase == MothershipRemoteRuntimeRecoveryPhase::frozen)
+          for (uint32_t index = 0; index < next.members.size(); ++index)
+          {
+            next.members[index].stateSHA256 = handoffParent.members[index].stateSHA256;
+            next.members[index].secretsSHA256 = handoffParent.members[index].secretsSHA256;
+            next.members[index].containerInventorySHA256 = handoffParent.members[index].containerInventorySHA256;
+            next.members[index].privateLoaderSHA256 = handoffParent.members[index].privateLoaderSHA256;
+            next.members[index].retainedNetworkSHA256 = handoffParent.members[index].retainedNetworkSHA256;
+          }
+        assert(terminal.advanceRemoteRuntimeRecoveryCohort(next, nextPhase, recoveryStored, resumed, &failure));
+      }
+    };
+    String admissionDigest = {};
+    recordAdmission(handoffParent.operationID, admissionDigest);
+    recordAdmission(handoffChild.operationID, admissionDigest);
+    auto parentCluster = remote;
+    parentCluster.topology = parentTopology;
+    auto parentAdmitted = handoffParent;
+    parentAdmitted.phase = MothershipRemoteRuntimeRecoveryPhase::admitted;
+    for (auto& member : parentAdmitted.members)
+    {
+      member.stateSHA256.clear(); member.secretsSHA256.clear(); member.containerInventorySHA256.clear();
+      member.privateLoaderSHA256.clear(); member.retainedNetworkSHA256.clear(); member.phaseReceipts.clear();
+    }
+    assert(terminal.admitRemoteRuntimeRecoveryCohort(parentAdmitted, parentCluster, recoveryStored, resumed, &failure));
+    advanceToFrozen();
+    assert(terminal.admitRemoteRuntimeRecoveryHandoff(handoff, remote, handoffChild, handoffStored, recoveryStored, resumed, &failure));
+    if (aborted)
+    {
+      advanceToFrozen();
+      auto abortedChild = recoveryStored;
+      abortedChild.phase = MothershipRemoteRuntimeRecoveryPhase::abortedBeforeInstallation;
+      addAbortReceipts(abortedChild);
+      assert(terminal.abortRemoteRuntimeRecoveryCohort(abortedChild, recoveryStored, &failure));
+    }
+    else assert(terminal.withdrawRemoteRuntimeRecoveryCohort(remote.clusterUUID, handoffChild.operationID, recoveryStored, &failure));
+    parentSuperseded = false;
+    recoveryPending = true;
+    assert(terminal.remoteRuntimeRecoveryParentSuperseded(handoffParent, parentSuperseded, &failure) && parentSuperseded);
+    assert(terminal.remoteRuntimeRecoveryPending(remote.clusterUUID, recoveryPending, &failure) && !recoveryPending);
+    auto correctedRelease = parentAdmitted;
+    correctedRelease.operationID = uint128_t(0xD35);
+    recordAdmission(correctedRelease.operationID, correctedRelease.admissionRecordSHA256);
+    String declaredBytes = {};
+    auto declaredCopy = remote.topology;
+    assert(BitseryEngine::serialize(declaredBytes, declaredCopy));
+    assert(prodigyComputeSHA256Hex(declaredBytes, correctedRelease.topologySHA256));
+    assert(terminal.admitRemoteRuntimeRecoveryCohort(correctedRelease, remote, recoveryStored, resumed, &failure) && !resumed);
+    std::printf("PASS: %s_handoff_child_leaves_nothing_pending\n", aborted ? "aborted" : "withdrawn");
+  }
   auto supersededAbort = handoffParent;
   supersededAbort.phase = MothershipRemoteRuntimeRecoveryPhase::abortedBeforeInstallation;
   addAbortReceipts(supersededAbort);

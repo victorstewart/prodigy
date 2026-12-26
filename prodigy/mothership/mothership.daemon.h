@@ -2046,6 +2046,15 @@ public:
 // daemon serves it; call this before any store access.
 inline void installClient(const char *mothershipExecutable = nullptr)
 {
+  // A command may start with stdin, stdout or stderr closed. What it opens next
+  // would then take that number: a lock that a child's own redirections close
+  // before it is handed on, or a socket that the command's output lands in.
+  for (int descriptor = ::open("/dev/null", O_RDWR); descriptor >= 0; descriptor = ::open("/dev/null", O_RDWR))
+    if (descriptor > STDERR_FILENO)
+    {
+      ::close(descriptor);
+      break;
+    }
   if (mothershipExecutable && mothershipExecutable[0] != 0) namedDaemonExecutable() = mothershipExecutable;
   static ClientBackend client;
   MothershipInlineTidesDBStore::backend() = &client;

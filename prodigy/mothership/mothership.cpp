@@ -6196,8 +6196,16 @@ static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(
       restore.protocolVersion != (sourceOperation.version == 8 ? 2 : 1)))
     return reject("legacy source restore durable identity differs from its immutable source");
 
-  if (restoreExists && restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::complete)
+  const MothershipVDCLegacyBootstrapSourceRestore sealed = restore;
+  const auto entry = mothershipVDCLegacyBootstrapRestoreEntry(
+      restore, restoreExists, mothershipVDCLegacyBootstrapRestoreHandoffBegan(restoreDirectory));
+  if (entry == MothershipVDCLegacyBootstrapRestoreEntry::refuse)
+    return reject("legacy source restore has a handoff receipt but no committed journal; refusing to repeat it");
+  if (entry == MothershipVDCLegacyBootstrapRestoreEntry::finish)
   {
+    // The adopter supervises machine 1 again only once it reads `complete`, so
+    // write it here too: the first run may have stopped after its last save.
+    if (!mothershipVDCDurableWrite(restoreDirectory, "complete", restoreName, failure)) return false;
     if (active != sourceName && !mothershipVDCDurableWrite(recoveryRoot, "active", sourceName, failure)) return false;
     if (completedRestore) *completedRestore = restore;
     if (failure) failure->clear();
@@ -6213,7 +6221,7 @@ static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(
   // the private VDC silently stopped.
   std::unique_ptr<MothershipVDCProcessResumeGuard> workerGuard;
   std::unique_ptr<MothershipVDCProcessResumeGuard> providerGuard;
-  if (!restoreExists || restore.phase < MothershipVDCLegacyBootstrapSourceRestorePhase::committed)
+  if (entry == MothershipVDCLegacyBootstrapRestoreEntry::prove)
   {
     struct PrecommitAdopterCleanup {
       MothershipVDCLegacyBootstrapSourceRestore& restore;
@@ -6223,6 +6231,33 @@ static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(
           (void)mothershipVDCSignal(restore.adopter, SIGKILL);
       }
     } precommitCleanup {restore};
+    String readyPath = {};
+    mothershipVirtualDatacenterPath(restoreDirectory, "ready", readyPath);
+    auto readReady = [&]() {
+      String receipt = {};
+      if (!mothershipVDCRead(readyPath, receipt, 256)) return false;
+      unsigned long long pid = 0, start = 0, mount = 0, runtime = 0;
+      char extra = 0;
+      if (std::sscanf(receipt.c_str(), "%llu %llu %llu %llu %c", &pid, &start, &mount, &runtime, &extra) != 4 ||
+          runtime != restore.runtimeIdentity || mount != restore.provider.mountNamespace) return false;
+      MothershipVDCProcessIdentity observed = {};
+      Vector<String> adopterArguments = {};
+      String adopterCanonical[12] = {};
+      if (!mothershipVDCReadProcess(pid, observed) || observed.startTime != start ||
+          observed.mountNamespace != mount || observed.networkNamespace != restore.provider.networkNamespace ||
+          observed.cgroupNamespace != restore.provider.cgroupNamespace ||
+          !mothershipVDCReadArguments(pid, adopterArguments) || adopterArguments.size() < 17 ||
+          adopterArguments.size() > 19 || adopterArguments[2] != "--serve-adopt"_ctv ||
+          adopterArguments[4] != restoreDirectory ||
+          !mothershipVDCProviderArguments(adopterArguments, cluster.test.workspaceRoot,
+                                          restore.runtimeIdentity, adopterCanonical)) return false;
+      for (uint64_t i = 0; i < 12; ++i) if (adopterCanonical[i] != restore.providerArguments[i]) return false;
+      restore.adopter = observed;
+      return true;
+    };
+    // A killed controller leaves its adopter waiting for a commit, with the
+    // workspace locked. Bind it first, so a refused retry ends it too.
+    if (restoreExists) (void)readReady();
     uint64_t providerPID = 0, runtimeIdentity = 0;
     MothershipVDCProcessIdentity provider = {};
     Vector<String> arguments = {};
@@ -6291,30 +6326,29 @@ static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(
         !mothershipVDCSameProcess(frozenProcesses[0], worker))
       return reject("legacy source restore cohort changed while its provider was frozen");
 
+    // A retry keeps its operation ID and phase, and derives every other fact
+    // again to compare it with the sealed journal below.
     if (!restoreExists)
     {
-      restore.protocolVersion = sourceOperation.version == 8 ? 2 : 1;
       do { restore.restoreOperationID = Random::generateNumberWithNBits<128, uint128_t>(); }
       while (restore.restoreOperationID == 0 || restore.restoreOperationID == sourceOperation.operationID);
-      restore.clusterUUID = cluster.clusterUUID;
-      restore.sourceOperationID = sourceOperation.operationID;
-      restore.runtimeIdentity = sourceOperation.runtimeIdentity;
-      restore.machineIndex = 1;
-      restore.sourceJournalSHA256 = sourceJournalSHA256;
-      restore.sourceBundleSHA256 = sourceOperation.expectedOldBundle;
-      restore.successorBundleSHA256 = sourceOperation.successorBundle;
-      restore.sourceExecutableSHA256 = sourceOperation.oldExecutable;
-      restore.successorExecutableSHA256 = sourceOperation.successorExecutable;
-      restore.sourceBootSHA256 = sourceOperation.previousBootSHA256;
-      restore.successorBootSHA256 = sourceOperation.successorBootSHA256;
-      restore.workerBindings = sourceOperation.legacyWorkerBindings;
       restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::accepted;
     }
-    else if (restore.phase > MothershipVDCLegacyBootstrapSourceRestorePhase::frozen)
-      return reject("legacy source restore precommit journal cannot safely reacquire its stopped source");
+    restore.protocolVersion = sourceOperation.version == 8 ? 2 : 1;
+    restore.clusterUUID = cluster.clusterUUID;
+    restore.sourceOperationID = sourceOperation.operationID;
+    restore.runtimeIdentity = sourceOperation.runtimeIdentity;
+    restore.machineIndex = 1;
+    restore.sourceJournalSHA256 = sourceJournalSHA256;
+    restore.sourceBundleSHA256 = sourceOperation.expectedOldBundle;
+    restore.successorBundleSHA256 = sourceOperation.successorBundle;
+    restore.sourceExecutableSHA256 = sourceOperation.oldExecutable;
+    restore.successorExecutableSHA256 = sourceOperation.successorExecutable;
+    restore.sourceBootSHA256 = sourceOperation.previousBootSHA256;
+    restore.successorBootSHA256 = sourceOperation.successorBootSHA256;
+    restore.workerBindings = sourceOperation.legacyWorkerBindings;
     restore.provider = provider;
     restore.worker = worker;
-    restore.adopter = {};
     restore.replacement = {};
     restore.providerCgroup = providerCgroup;
     restore.workerCgroup = workerCgroup;
@@ -6342,35 +6376,16 @@ static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(
             sourceOperation, worker, sourceDirectory, restoreDirectory, restore, failure)) return false;
     if (!exactSourcesStopped())
       return reject("legacy source restore watchdog fence elapsed during no-consumption proof");
-    if (!save()) return false;
+    if (restoreExists && !mothershipVDCLegacyBootstrapRestoreProofMatches(sealed, restore))
+      return reject("legacy source restore repeated proof differs from its sealed journal; refusing to continue");
+    if (!restoreExists && !save()) return false;
     if (!mothershipVDCDurableWrite(recoveryRoot, "active", restoreName, failure)) return false;
-    restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::frozen;
-    if (!save()) return false;
+    if (restore.phase < MothershipVDCLegacyBootstrapSourceRestorePhase::frozen)
+    {
+      restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::frozen;
+      if (!save()) return false;
+    }
 
-    String readyPath = {};
-    mothershipVirtualDatacenterPath(restoreDirectory, "ready", readyPath);
-    auto readReady = [&]() {
-      String receipt = {};
-      if (!mothershipVDCRead(readyPath, receipt, 256)) return false;
-      unsigned long long pid = 0, start = 0, mount = 0, runtime = 0;
-      char extra = 0;
-      if (std::sscanf(receipt.c_str(), "%llu %llu %llu %llu %c", &pid, &start, &mount, &runtime, &extra) != 4 ||
-          runtime != restore.runtimeIdentity || mount != restore.provider.mountNamespace) return false;
-      MothershipVDCProcessIdentity observed = {};
-      Vector<String> adopterArguments = {};
-      String adopterCanonical[12] = {};
-      if (!mothershipVDCReadProcess(pid, observed) || observed.startTime != start ||
-          observed.mountNamespace != mount || observed.networkNamespace != restore.provider.networkNamespace ||
-          observed.cgroupNamespace != restore.provider.cgroupNamespace ||
-          !mothershipVDCReadArguments(pid, adopterArguments) || adopterArguments.size() < 17 ||
-          adopterArguments.size() > 19 || adopterArguments[2] != "--serve-adopt"_ctv ||
-          adopterArguments[4] != restoreDirectory ||
-          !mothershipVDCProviderArguments(adopterArguments, cluster.test.workspaceRoot,
-                                          restore.runtimeIdentity, adopterCanonical)) return false;
-      for (uint64_t i = 0; i < 12; ++i) if (adopterCanonical[i] != restore.providerArguments[i]) return false;
-      restore.adopter = observed;
-      return true;
-    };
     if (!readReady())
     {
       int providerFD = -1;
@@ -6467,11 +6482,21 @@ static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(
     if (!exactSourcesStopped())
       return reject("legacy source restore watchdog fence elapsed before provider commit");
     restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::ready;
-    if (!save() || !mothershipVDCProcessMatches(restore.adopter)) return false;
+    if (!save()) return false;
+    if (!mothershipVDCProcessMatches(restore.adopter))
+      return reject("legacy source restore provider adopter exited before its commit");
     if (!exactSourcesStopped())
       return reject("legacy source restore source identities resumed after ready receipt");
     restore.phase = MothershipVDCLegacyBootstrapSourceRestorePhase::committed;
-    if (!save()) return false;
+    if (!save())
+    {
+      // A failed directory sync can still leave the committed journal in
+      // place. A retry then only goes forward, and needs this adopter.
+      MothershipVDCLegacyBootstrapSourceRestore written = {};
+      precommitCleanup.committed = mothershipVDCReadLegacyBootstrapSourceRestore(restoreDirectory, written) &&
+          written.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::committed;
+      return false;
+    }
     precommitCleanup.committed = true;
     if (workerGuard && !workerGuard->holdStopped(failure))
     {
@@ -6482,6 +6507,28 @@ static bool mothershipRestoreVirtualDatacenterLegacyControllerSource(
 
   if (!mothershipVDCProcessMatches(restore.adopter))
     return reject("committed legacy source restore provider adopter is unavailable");
+  if (entry == MothershipVDCLegacyBootstrapRestoreEntry::advance &&
+      restore.phase == MothershipVDCLegacyBootstrapSourceRestorePhase::committed)
+  {
+    // A controller killed just after its commit lets the watchdog resume the
+    // failed successor. Prove again that it consumed nothing before it ends.
+    char state = 0;
+    if (!executableMatches(restore.worker, restore.successorExecutableSHA256) ||
+        !mothershipVDCProcessMatches(restore.worker, &state))
+      return reject("committed legacy source restore cannot repeat its proof: the recorded failed successor is gone");
+    if (state != 'T' && state != 't')
+    {
+      workerGuard = std::make_unique<MothershipVDCProcessResumeGuard>(restore.worker);
+      if (!workerGuard->freeze(failure)) return false;
+    }
+    MothershipVDCLegacyBootstrapSourceRestore repeated = restore;
+    if (!mothershipVDCProveLegacyBootstrapNonConsumption(
+            sourceOperation, restore.worker, sourceDirectory, restoreDirectory, repeated, failure)) return false;
+    if (!mothershipVDCLegacyBootstrapRestoreProofMatches(sealed, repeated))
+      return reject("committed legacy source restore repeated proof differs from its sealed journal");
+    if (workerGuard && !workerGuard->holdStopped(failure)) return false;
+    workerGuard.reset();
+  }
   if (mothershipVDCProcessMatches(restore.provider) && !mothershipVDCSignal(restore.provider, SIGKILL))
     return reject("cannot retire exact failed-successor provider during source restore");
   for (unsigned attempt = 0; attempt < 100 && mothershipVDCProcessMatches(restore.provider); ++attempt) ::usleep(10000);
@@ -13079,7 +13126,13 @@ private:
           });
       if (provisioned == false)
       {
-        if (failure) failure->assign(localFailure);
+        if (failure && recoveryExpectedSeedID.empty()) failure->assign(localFailure);
+        else if (failure) failure->snprintf<"seed server {}: {}"_ctv>(recoveryExpectedSeedID, localFailure);
+        return false;
+      }
+      if (!recoveryExpectedSeedID.empty() && seedMachine.cloud.cloudID != recoveryExpectedSeedID)
+      {
+        if (failure) failure->snprintf<"provider returned server {} instead of the recorded seed {}"_ctv>(seedMachine.cloud.cloudID, recoveryExpectedSeedID);
         return false;
       }
       if (failure) failure->clear();
@@ -13335,8 +13388,16 @@ private:
       if (ok) {
         auto registry = owner->openClusterRegistry();
         ok = registry.recordApprovedClusterBundle(cluster.clusterUUID, prepared.bundleSHA256, prepared.bundleBytes, failure);
+        // The payload holds the cluster's private keys, and only execution removes it.
+        if (ok == false) prodigyCleanupPreparedRemoteBootstrapPayload(prepared);
       }
       if (ok) ok = prodigyExecutePreparedRemoteBootstrapPlanBlocking(prepared, failure);
+      if (ok == false && failure && !recoveryExpectedSeedID.empty())
+      {
+        String detail = {};
+        detail.assign(*failure);
+        failure->snprintf<"seed server {} at {}: {}"_ctv>(recoveryExpectedSeedID, plan.ssh.address, detail);
+      }
       finalizeTiming();
       return ok;
     }
@@ -20055,7 +20116,7 @@ LOCAL_RUNTIME
           }
           for(uint32_t index=0;index<observedWorkloads.size();++index)
             if(!mothershipLocalRecoveryWorkloadCanRecoverTo(
-                observedWorkloads[index],prior.request.admittedRuntime.workloads[index])) {
+                observedWorkloads[index],prior.request.admittedRuntime.workloads[index],planBoundRuntime)) {
               failure.assign("superseding local runtime recovery exceeds or substitutes the predecessor workload intent"_ctv);
               return false;
             }
@@ -21213,6 +21274,8 @@ LOCAL_RUNTIME
         return false;
       }
       if (!registry.loadStatefulReseed(intent.stale.targetContainerUUID, existing, resumed, &failure)) return false;
+      if (resumed && !(existing.intent == intent) && mothershipStatefulReseedSameOperation(existing.intent, intent) &&
+          !registry.renewStatefulReseed(intent, existing, &failure)) return false;
       resumed = resumed && existing.intent == intent;
       if (resumed) record = std::move(existing);
       if (!resumed) {
@@ -21316,7 +21379,9 @@ LOCAL_RUNTIME
       return false;
     }
 
-    if (!resumed) {
+    // Until the first donor request leaves, a resumed or renewed reseed proves
+    // its donors and their seeding sessions again.
+    if (!resumed || !record.donorsDispatched) {
       Vector<MothershipStatefulReseedDonor> requested = record.donors;
       if (requested.empty())
         requested.push_back({intent.source, intent.seedRouteUUID, intent.targetGatewayMachineUUID, intent.sourceGatewayMachineUUID});
@@ -21362,15 +21427,23 @@ LOCAL_RUNTIME
             asked.targetGatewayMachineUUID != attested.targetGatewayMachineUUID || asked.sourceGatewayMachineUUID != attested.sourceGatewayMachineUUID ||
             !attested.pairingID || asked.sourceClusterUUID != target.clusterUUID || attested.leaseGeneration != 0) return false;
       }
-      record.manifestVersion = MothershipStatefulReseedRecord::donorEvidenceVersion;
-      record.donors = std::move(qualified);
-      record.donorEvidence.clear();
+      Vector<MothershipStatefulReseedDonorEvidence> proven;
       for (size_t index = 0; index < reply.pairingIDs.size(); ++index) {
         const auto& attested = reply.authority.candidateAuthorizations[index];
         if (!reply.pairingIDs[index] || reply.pairingIDs[index] != attested.pairingID) return false;
         MothershipStatefulReseedDonorEvidence evidence;
         evidence.pairingID = attested.pairingID; evidence.leaseGeneration = attested.leaseGeneration;
-        record.donorEvidence.push_back(evidence);
+        proven.push_back(evidence);
+      }
+      if (!resumed) {
+        record.manifestVersion = MothershipStatefulReseedRecord::donorDispatchVersion;
+        record.donors = std::move(qualified);
+        record.donorEvidence = std::move(proven);
+        record.donorsDispatched = false;
+      }
+      else if (!mothershipStatefulReseedSameSessions(record, qualified, proven)) {
+        failure.assign("an admitted donor or its seeding session changed before the first donor request"_ctv);
+        return false;
       }
     }
     if (!resumed && !durableStage) {
@@ -21388,7 +21461,7 @@ LOCAL_RUNTIME
       if (!registry.persistStatefulReseed(record, &failure)) return false;
     }
     const auto deadline = intent.source.retainUntilMilliseconds;
-    const bool verifiedRoster = record.manifestVersion == MothershipStatefulReseedRecord::donorEvidenceVersion;
+    const bool verifiedRoster = record.carriesDonorEvidence();
     const size_t donorCount = verifiedRoster ? record.donors.size() : 1;
     Vector<ProdigyStatefulStoreSourceCut> currentQueries;
     auto donorControl = [&](uint128_t clusterUUID, MothershipProdigyCluster& donor) {
@@ -21397,11 +21470,19 @@ LOCAL_RUNTIME
     };
     for (size_t index = 0; index < donorCount; ++index) {
       auto request = verifiedRoster ? record.donors[index].source : intent.source;
-      auto& retained = verifiedRoster ? record.donorEvidence[index].cut : record.cut;
+      // A copy: persisting can replace the record, and with it its evidence.
+      auto retained = verifiedRoster ? record.donorEvidence[index].cut : record.cut;
       if (verifiedRoster) request.protocolVersion = ProdigyStatefulStoreSourceCut::manifestVersion;
       MothershipProdigyCluster donor = {};
       if (!donorControl(request.sourceClusterUUID, donor) || !validateStatefulReseedDonor(donor, request, failure)) return false;
       while (!retained.protocolVersion && Time::now<TimeResolution::ms>() < deadline) {
+        if (!record.donorsDispatched) {
+          // This is the first request that can reach a donor. Record it first:
+          // from here on the deadline can no longer be renewed.
+          record.donorsDispatched = true;
+          auto registry = openClusterRegistry();
+          if (!registry.persistStatefulReseed(record, &failure)) return false;
+        }
         ProdigyStatefulStoreSourceCut observed;
         if (!configureControlTarget(donor.name.c_str(), &failure) ||
             !requestTopicRoundTrip(MothershipTopic::statefulStoreSourceCut, request, observed, failure)) return false;
@@ -21413,6 +21494,7 @@ LOCAL_RUNTIME
         }
         if (!observed.ready) { ::usleep(100'000); continue; }
         retained = observed;
+        (verifiedRoster ? record.donorEvidence[index].cut : record.cut) = observed;
         if (verifiedRoster && index && observed.manifestSHA256 != record.donorEvidence[0].cut.manifestSHA256) {
           failure.assign("donor retained a different base manifest"_ctv);
           return false;
@@ -21421,7 +21503,11 @@ LOCAL_RUNTIME
         auto registry = openClusterRegistry();
         if (!registry.persistStatefulReseed(record, &failure)) return false;
       }
-      if (!retained.ready) { failure.assign("verified donor cut expired"_ctv); return false; }
+      if (!retained.ready) {
+        failure.assign(record.donorsDispatched ? "verified donor cut expired"
+            : "reseed deadline expired before its first donor request; stage it again with a new deadline");
+        return false;
+      }
       request.action = ProdigyStatefulStoreSourceCutAction::query;
       request.memberRequestUUID = retained.memberRequestUUID;
       request.cutUUID = retained.cutUUID;
@@ -29957,6 +30043,14 @@ LOCAL_RUNTIME
       }
     }
 
+    // The stand-up writes the whole record when it ends, so no other command
+    // may change or remove the cluster until then.
+    if (lockClusterForMutation(stored, failure) == false)
+    {
+      basics_log("createCluster success=0 created=1 name=%s failure=%s\n", stored.name.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+
     // Before any machine trusts these keys, so a failed creation keeps them.
     copySecretsAfterCommand();
 
@@ -30369,14 +30463,12 @@ LOCAL_RUNTIME
 
   void runResumeClusterCreation(int argc, char *argv[])
   {
-    if ((argc != 1 && argc != 2) || std::strlen(argv[0]) != 34 || std::strncmp(argv[0], "0x", 2) != 0)
-    { basics_log("usage: resumeClusterCreation [exact 0x cluster UUID] [expected seed cloud UUID|approved test bundle.zst]\n"); exit(EXIT_FAILURE); }
-    for (unsigned i = 2; i < 34; ++i)
-      if (!((argv[0][i] >= '0' && argv[0][i] <= '9') || (argv[0][i] >= 'a' && argv[0][i] <= 'f')))
-      { basics_log("resumeClusterCreation invalid cluster UUID\n"); exit(EXIT_FAILURE); }
-    String failure = {}, identity = {}; identity.assign(argv[0]);
-    MothershipProdigyCluster cluster = {};
+    String failure = {}, identity = {};
     uint128_t requestedUUID = 0;
+    if (argc == 1 || argc == 2) identity.assign(argv[0]);
+    if (prodigyParseCanonicalHex128(identity, requestedUUID) == false)
+    { basics_log("usage: resumeClusterCreation [exact 0x cluster UUID] [expected seed cloud UUID|approved test bundle.zst]\n"); exit(EXIT_FAILURE); }
+    MothershipProdigyCluster cluster = {};
     bool found = false;
     { auto registry = openClusterRegistry(); found = registry.getClusterByIdentity(identity, cluster, &failure); }
     if (prodigyParseCanonicalHex128(identity, requestedUUID) && found &&
@@ -30393,6 +30485,10 @@ LOCAL_RUNTIME
     }
     if (argc != 2)
     { basics_log("resumeClusterCreation success=0 failure=only an unconfirmed management endpoint resumes without a seed cloud UUID or approved test bundle\n"); exit(EXIT_FAILURE); }
+    // As in creation: a second resume or a removal waits for this one, and
+    // eligibility below is judged on the record as it is under the lock.
+    if (found && lockClusterForMutation(cluster, failure) == false)
+    { basics_log("resumeClusterCreation success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
     if (prodigyParseCanonicalHex128(identity, requestedUUID) && found &&
         cluster.deploymentMode == MothershipClusterDeploymentMode::test)
     {
@@ -30444,10 +30540,10 @@ LOCAL_RUNTIME
         !validateClusterDNSProviderCredentialReference(cluster, failure, &dnsCredential))
     { basics_log("resumeClusterCreation success=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
     ClusterCreateHooks hooks(this);
-    // The empty retained shape has no adopted seed.  Preserve its existing
-    // provider-create recovery binding; an adopted retained seed must instead
+    // A provider-created seed keeps its recovery binding on every resume, also
+    // once a failed one recorded it; an adopted retained seed must instead
     // use the normal bootstrap owner after exact admission above.
-    if (cluster.topology.machines.empty()) hooks.requireRecoverySeedID(String(argv[1]));
+    if (mothershipVultrSeedResumeIsProviderRecovery(cluster)) hooks.requireRecoverySeedID(String(argv[1]));
     MothershipClusterCreateTimingSummary timing = {};
     const auto *dns = cluster.dnsProvider == MothershipClusterProvider::unknown ? nullptr : &dnsCredential;
     if (!mothershipStandUpCluster(cluster, &credential, hooks, &timing, &failure, dns, true))

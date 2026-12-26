@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -370,10 +371,14 @@ public:
   }
 };
 
-// Streams every record of one family.  When target is set each record is also
-// written there; batches commit every 512 records or 16 MiB.
-inline bool copyFamily(tidesdb_t *source, const std::string& name, tidesdb_t *target, FamilyDigest& digest, std::string& why)
+// Tests only: true stops the pass before this record as if TidesDB were busy.
+inline bool (*copyContentionOverride)(const std::string& family, uint64_t record) = nullptr;
+
+// One pass over a family. rc is the last TidesDB result, so a caller can tell
+// a pass that contention stopped from one that found a real problem.
+inline bool copyFamilyOnce(tidesdb_t *source, const std::string& name, tidesdb_t *target, FamilyDigest& digest, std::string& why, int& rc)
 {
+  rc = TDB_SUCCESS;
   digest = {};
   digest.name = name;
   tidesdb_column_family_t *family = tidesdb_get_column_family(source, name.c_str());
@@ -384,7 +389,6 @@ inline bool copyFamily(tidesdb_t *source, const std::string& name, tidesdb_t *ta
   tidesdb_iter_t *iterator = nullptr;
   uint64_t batchRecords = 0, batchBytes = 0;
   bool ok = false;
-  int rc = TDB_SUCCESS;
   auto commit = [&]() -> bool {
     if (write == nullptr) return true;
     rc = tidesdb_txn_commit(write);
@@ -403,6 +407,12 @@ inline bool copyFamily(tidesdb_t *source, const std::string& name, tidesdb_t *ta
   if (rc != TDB_SUCCESS && rc != TDB_ERR_NOT_FOUND) { why = "cannot seek " + name + ": " + describe(rc); goto done; }
   while (tidesdb_iter_valid(iterator))
   {
+    if (copyContentionOverride && copyContentionOverride(name, digest.records))
+    {
+      rc = TDB_ERR_LOCKED;
+      why = "cannot read a record of " + name + ": " + describe(rc);
+      goto done;
+    }
     uint8_t *key = nullptr, *value = nullptr;
     size_t keySize = 0, valueSize = 0;
     time_t expiry = -1;
@@ -446,6 +456,23 @@ done:
   if (iterator) tidesdb_iter_free(iterator);
   if (read) { (void)tidesdb_txn_rollback(read); tidesdb_txn_free(read); }
   return ok;
+}
+
+// Streams every record of one family.  When target is set each record is also
+// written there; batches commit every 512 records or 16 MiB.  TidesDB's own
+// background work can leave a scan unservable for a moment on a busy machine,
+// which it reports as locked.  The source does not change, so the whole family
+// starts again and writes the same records; that must not fail a store repair.
+inline bool copyFamily(tidesdb_t *source, const std::string& name, tidesdb_t *target, FamilyDigest& digest, std::string& why)
+{
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (;;)
+  {
+    int rc = TDB_SUCCESS;
+    if (copyFamilyOnce(source, name, target, digest, why, rc)) { why.clear(); return true; }
+    if (rc != TDB_ERR_LOCKED || std::chrono::steady_clock::now() >= deadline) return false;
+    ::usleep(20'000);
+  }
 }
 
 inline bool digestStore(tidesdb_t *db, const std::vector<std::string>& families, std::vector<FamilyDigest>& digests, std::string& why)

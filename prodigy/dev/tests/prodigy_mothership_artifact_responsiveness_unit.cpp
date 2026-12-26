@@ -259,6 +259,7 @@ static void seedPlan(DeploymentPlan& plan, uint16_t applicationID)
   plan.config.storageMB = 64;
   plan.config.msTilHealthy = 15'000;
   plan.canaryCount = 1;
+  plan.canariesMustLiveForMinutes = 1; // no machine takes the canary; zero would fail its stage at once
   plan.stateless.nBase = 1;
   plan.stateless.maxPerRackRatio = 1.0f;
   plan.stateless.maxPerMachineRatio = 1.0f;

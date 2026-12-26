@@ -243,6 +243,13 @@ void testProviderCredentialsStayBounded(TestSuite& suite, const std::string& roo
   suite.expect(ok && segments(path) <= 2, "provider credential store stays bounded across many opens");
 }
 
+uint32_t busyPasses = 0;
+
+bool storeBusyTwice(const std::string& family, uint64_t record)
+{
+  return family == "clusters_by_uuid" && record == 100 && busyPasses < 2 && ++busyPasses;
+}
+
 void testLegacyStoreRewrite(TestSuite& suite, const std::string& root)
 {
   const std::string path = root + "/legacy";
@@ -258,8 +265,11 @@ void testLegacyStoreRewrite(TestSuite& suite, const std::string& root)
   String failure;
   {
     MothershipInlineTidesDB db(dbPath, TidesDB::Durability::full, declared);
+    MothershipInlineTidesDBStore::copyContentionOverride = storeBusyTwice;
     const bool prepared = db.prepare(&failure, false, &report);
+    MothershipInlineTidesDBStore::copyContentionOverride = nullptr;
     if (!prepared) std::fprintf(stderr, "rewrite: %s\n", failure.c_str());
+    suite.expect(prepared && busyPasses == 2, "a store that is busy for a moment is still rewritten");
     String pinned;
     suite.expect(prepared && report.rewritten && !report.mergedAtCap, "legacy store with value-log history is rewritten");
     suite.expect(db.read("clusters"_ctv, "pinned"_ctv, pinned, &failure) &&

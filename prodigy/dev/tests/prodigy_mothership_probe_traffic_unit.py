@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-local behavior test for the provider's embedded persistent traffic worker."""
+"""Host-local behavior test for the provider's embedded probe and persistent traffic worker."""
 import json
 import socket
 import subprocess
@@ -97,5 +97,25 @@ with tempfile.TemporaryDirectory() as directory:
     assert completed.returncode != 0 and summary["attempts"] == 240 and summary["failures"] == 240
     assert {(item["client"], item["sequence"]) for item in requests} == {(client, sequence) for client in range(4) for sequence in range(60)}
     assert time.monotonic() - started < .8
+
+# The single probe. An empty expected response skips the reply, never the connection.
+probe_start = text.index("bash -c '\n", text.index("\nprobe_datacenter()")) + len("bash -c '")
+probe = text[probe_start:text.index("\n   ' _ ", probe_start)]
+
+def probe_status(port, expected):
+    return subprocess.run(["bash", "-c", probe, "_", "127.0.0.1", str(port), "ping", expected],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8).returncode
+
+for mode, expected, succeeds in (("timeout", "", True), ("pong", "pong", True), ("pong", "other", False)):
+    server = Server(mode)
+    try:
+        assert (probe_status(server.port, expected) == 0) == succeeds
+    finally:
+        server.close()
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as unserved:
+    # Bound but not listening, so nothing else can take the port and answer.
+    unserved.bind(("127.0.0.1", 0))
+    assert probe_status(unserved.getsockname()[1], "pong") != 0
+    assert probe_status(unserved.getsockname()[1], "") != 0, "refused probe reported success"
 
 print("prodigy_mothership_probe_traffic_unit: PASS")

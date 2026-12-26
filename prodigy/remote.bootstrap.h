@@ -2429,6 +2429,14 @@ static inline bool prodigyRemoteBootstrapAbsolutePathCanonical(const String& pat
 // The root-owned 0700 directory remote bootstrap stages its payload in, and
 // holds its install lock in.
 static constexpr auto prodigyRemoteBootstrapStageDirectory = "/var/lib/prodigy/remote-bootstrap"_ctv;
+
+// The payload delivers the cluster's SSH key pair beside its final paths. The
+// install publishes it once the machine has accepted the new state.
+static inline void prodigyRemoteBootstrapStagedSSHKeyPath(const String& path, String& staged)
+{
+  staged.assign(path);
+  staged.append(".new"_ctv);
+}
 // The install step's SSH command timeout.
 static constexpr uint32_t prodigyRemoteBootstrapInstallTimeoutMs = 600'000;
 // How long an install waits for an earlier one on the machine to finish:
@@ -2841,8 +2849,51 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   plan.installCommand.append("; "_ctv);
   prodigyAppendRemoteContainerRootCommand(plan.installCommand, candidate.binaryPath, candidate.libraryDirectory);
   // The running Prodigy is stopped only now, once the candidate is
-  // validated, right before the unit and install root are replaced.
-  plan.installCommand.append("; systemctl stop prodigy || true; mv "_ctv);
+  // validated. It holds its state open, so only a stopped Prodigy lets the
+  // candidate judge whom this machine belongs to. The candidate stores the
+  // new state before the unit and install root are replaced: a machine that
+  // refuses it, because another cluster owns it for one, still has its whole
+  // earlier install, which is started again if it was running.
+  plan.installCommand.append("; prodigy_install_was=$(systemctl show -p ActiveState --value prodigy 2>/dev/null || true); systemctl stop prodigy || true; "_ctv);
+  plan.installCommand.append("LD_LIBRARY_PATH="_ctv);
+  prodigyAppendShellSingleQuoted(plan.installCommand, candidate.libraryDirectory);
+  plan.installCommand.append(" "_ctv);
+  prodigyAppendShellSingleQuoted(plan.installCommand, candidate.binaryPath);
+  plan.installCommand.append(" --persist-only --reset-brain-snapshot --boot-json-path="_ctv);
+  prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteBootJSONPath);
+  plan.installCommand.append(" --transport-tls-json-path="_ctv);
+  prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteTransportTLSJSONPath);
+  // Start it before anything else here can fail: the client, and with it
+  // stderr, may be gone.
+  plan.installCommand.append(" || { case \"$prodigy_install_was\" in active|activating|reloading) if systemctl start prodigy; then echo 'the Prodigy already on this server was kept and runs again' >&2 || true; else echo 'the Prodigy already on this server was kept but did not start again' >&2 || true; fi ;; esac; rm -rf "_ctv);
+  prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.installRootTemp);
+  for (const String *path : {&plan.remoteBootJSONPath, &plan.remoteTransportTLSJSONPath, &plan.remoteUnitTempPath,
+                             &plan.installPaths.bundleTempPath, &plan.installPaths.bundleSHA256TempPath})
+  {
+    plan.installCommand.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(plan.installCommand, *path);
+  }
+  for (const String *path : {&plan.remoteBootstrapSSHPrivateKeyPath, &plan.remoteBootstrapSSHPublicKeyPath})
+  {
+    if (path->empty()) continue;
+    String staged = {};
+    prodigyRemoteBootstrapStagedSSHKeyPath(*path, staged);
+    plan.installCommand.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(plan.installCommand, staged);
+  }
+  plan.installCommand.append("; exit 1; }; "_ctv);
+  for (const String *path : {&plan.remoteBootstrapSSHPrivateKeyPath, &plan.remoteBootstrapSSHPublicKeyPath})
+  {
+    if (path->empty()) continue;
+    String staged = {};
+    prodigyRemoteBootstrapStagedSSHKeyPath(*path, staged);
+    plan.installCommand.append("mv -f "_ctv);
+    prodigyAppendShellSingleQuoted(plan.installCommand, staged);
+    plan.installCommand.append(" "_ctv);
+    prodigyAppendShellSingleQuoted(plan.installCommand, *path);
+    plan.installCommand.append("; "_ctv);
+  }
+  plan.installCommand.append("mv "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteUnitTempPath);
   plan.installCommand.append(" "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteUnitPath);
@@ -2872,16 +2923,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
     prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.toolsDirectory);
     plan.installCommand.append("/$hook /usr/lib/prodigy/$hook; done"_ctv);
   }
-  plan.installCommand.append("; "_ctv);
-  plan.installCommand.append("LD_LIBRARY_PATH="_ctv);
-  prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.libraryDirectory);
-  plan.installCommand.append(" "_ctv);
-  prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.binaryPath);
-  plan.installCommand.append(" --persist-only --reset-brain-snapshot --boot-json-path="_ctv);
-  prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteBootJSONPath);
-  plan.installCommand.append(" --transport-tls-json-path="_ctv);
-  prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteTransportTLSJSONPath);
-  plan.installCommand.append(" && rm -f "_ctv);
+  plan.installCommand.append("; rm -f "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteBootJSONPath);
   plan.installCommand.append(" "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteTransportTLSJSONPath);
@@ -3287,13 +3329,15 @@ static inline bool prodigyBuildPreparedRemoteBootstrapPayload(ProdigyPreparedRem
 
   if (prodigyBootstrapSSHKeyPackageConfigured(prepared.plan.bootstrapSshKeyPackage))
   {
-    String stagedPath = {};
-    if (prodigyBuildRemoteBootstrapStagePath(stagingRoot, prepared.plan.remoteBootstrapSSHPrivateKeyPath, stagedPath, failure) == false || prodigyWriteLocalFile(stagedPath, prepared.plan.bootstrapSshKeyPackage.privateKeyOpenSSH, 0600, failure) == false)
+    String stagedPath = {}, deliveredPath = {};
+    prodigyRemoteBootstrapStagedSSHKeyPath(prepared.plan.remoteBootstrapSSHPrivateKeyPath, deliveredPath);
+    if (prodigyBuildRemoteBootstrapStagePath(stagingRoot, deliveredPath, stagedPath, failure) == false || prodigyWriteLocalFile(stagedPath, prepared.plan.bootstrapSshKeyPackage.privateKeyOpenSSH, 0600, failure) == false)
     {
       return failBuild();
     }
 
-    if (prodigyBuildRemoteBootstrapStagePath(stagingRoot, prepared.plan.remoteBootstrapSSHPublicKeyPath, stagedPath, failure) == false || prodigyWriteLocalFile(stagedPath, prepared.plan.bootstrapSshKeyPackage.publicKeyOpenSSH, 0644, failure) == false)
+    prodigyRemoteBootstrapStagedSSHKeyPath(prepared.plan.remoteBootstrapSSHPublicKeyPath, deliveredPath);
+    if (prodigyBuildRemoteBootstrapStagePath(stagingRoot, deliveredPath, stagedPath, failure) == false || prodigyWriteLocalFile(stagedPath, prepared.plan.bootstrapSshKeyPackage.publicKeyOpenSSH, 0644, failure) == false)
     {
       return failBuild();
     }
@@ -4272,6 +4316,62 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlans(
   return true;
 }
 
+// Reads the verdict of prodigyRequireFreshRemoteBootstrapGuest's check. Only
+// its last line proves that the server holds nothing of Prodigy: a check that
+// found something, or that did not finish, refuses and says which.
+static inline bool prodigyRemoteBootstrapGuestIsFresh(bool ran, const String& output, const String& commandFailure, String *failure = nullptr)
+{
+  constexpr std::string_view foundMarker = "prodigy-guest-found=";
+  constexpr std::string_view unknownMarker = "prodigy-guest-unknown=";
+  constexpr uint64_t detailLimit = 512;
+  String found = {};
+  String unknown = {};
+  bool fresh = false;
+  auto describe = [&](String& detail, std::string_view value) -> void {
+    if (detail.size() >= detailLimit) return;
+    if (detail.size() > 0) detail.append(", "_ctv);
+    for (char c : value.substr(0, detailLimit))
+    {
+      detail.append(std::isprint(static_cast<unsigned char>(c)) ? c : '?');
+    }
+  };
+  std::string_view text(reinterpret_cast<const char *>(output.data()), size_t(output.size()));
+  while (text.empty() == false)
+  {
+    const size_t end = text.find('\n');
+    const std::string_view line = text.substr(0, end);
+    text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+    if (line.starts_with(foundMarker)) describe(found, line.substr(foundMarker.size()));
+    else if (line.starts_with(unknownMarker)) describe(unknown, line.substr(unknownMarker.size()));
+    fresh = line == "prodigy-guest=fresh";
+  }
+
+  if (ran && fresh && found.empty() && unknown.empty())
+  {
+    if (failure) failure->clear();
+    return true;
+  }
+  if (failure)
+  {
+    if (found.size() > 0)
+    {
+      failure->snprintf<"Prodigy is already on this server, so it was not installed again and nothing there was changed; found: {}"_ctv>(found);
+      if (unknown.size() > 0)
+      {
+        failure->append("; could not check: "_ctv);
+        failure->append(unknown);
+      }
+    }
+    else
+    {
+      if (unknown.empty()) unknown.assign(commandFailure);
+      if (unknown.empty()) unknown.assign("the check did not finish"_ctv);
+      failure->snprintf<"could not establish whether Prodigy is already on this server, so nothing there was installed or changed; could not check: {}"_ctv>(unknown);
+    }
+  }
+  return false;
+}
+
 static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPreparedRemoteBootstrapPlan& prepared, String *failure = nullptr)
 {
   if (failure)
@@ -4302,7 +4402,7 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPrep
                                             ? &prepared.plan.bootstrapSshKeyPackage
                                             : nullptr;
   String connectFailure = {};
-  int64_t connectDeadlineMs = Time::now<TimeResolution::ms>() + int64_t(prepared.plan.connectRetryBudgetMs);
+  int64_t connectDeadlineMs = Time::msSinceBoot() + int64_t(prepared.plan.connectRetryBudgetMs);
   while (prodigyConnectBlockingSSHSession(
              prepared.plan.ssh.address,
              prepared.plan.ssh.port,
@@ -4314,7 +4414,7 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPrep
              fd,
              &connectFailure) == false)
   {
-    if (prepared.plan.connectRetryBudgetMs == 0 || Time::now<TimeResolution::ms>() >= connectDeadlineMs)
+    if (prepared.plan.connectRetryBudgetMs == 0 || Time::msSinceBoot() >= connectDeadlineMs)
     {
       if (failure)
       {
@@ -4331,10 +4431,15 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPrep
   bundleDetail.snprintf<"localBundle={} bytes={itoa} sha256={}"_ctv>(prepared.plan.localBundlePath, prepared.bundleBytes, prepared.bundleSHA256);
   prodigyLogRemoteBootstrapStep("ok", "resolve-bundle", prepared.plan, &bundleDetail);
 
-  if (!prepared.plan.recoveryFreshGuestCommand.empty() &&
-      !prodigyRunBlockingSSHCommand(session, fd, prepared.plan.recoveryFreshGuestCommand, failure, 120'000))
+  if (!prepared.plan.recoveryFreshGuestCommand.empty())
   {
-    return fail("recovery-fresh-guest", session, fd);
+    String guestOutput = {};
+    String guestFailure = {};
+    const bool ran = prodigyRunBlockingSSHCommand(session, fd, prepared.plan.recoveryFreshGuestCommand, &guestOutput, &guestFailure, 120'000);
+    if (prodigyRemoteBootstrapGuestIsFresh(ran, guestOutput, guestFailure, failure) == false)
+    {
+      return fail("recovery-fresh-guest", session, fd);
+    }
   }
 
   if (!prepared.plan.stageCommand.empty() &&
@@ -4369,27 +4474,46 @@ static inline bool prodigyExecutePreparedRemoteBootstrapPlanBlocking(ProdigyPrep
   return true;
 }
 
-// Recovery is permitted only before any Prodigy installation or persistent state exists.
+// Recovery is permitted only before any Prodigy installation or persistent
+// state exists. An earlier bootstrap that stopped before its install changed
+// the server may have left the staging directory, with its install lock and
+// undelivered payloads: that alone is not Prodigy state. The check changes
+// nothing; it names what it found, or prints its last line when it found
+// nothing.
 static inline void prodigyRequireFreshRemoteBootstrapGuest(ProdigyRemoteBootstrapPlan& plan)
 {
   String& command = plan.recoveryFreshGuestCommand;
-  command.assign("set -eu; test \"$(systemctl show prodigy.service --property=LoadState --value)\" = not-found; "_ctv);
+  command.assign("set -u; prodigy_found=0; "_ctv);
+  command.append("prodigy_report() { prodigy_found=1; echo \"prodigy-guest-found=$1\"; }; "_ctv);
+  command.append("prodigy_unknown() { echo \"prodigy-guest-unknown=$1\"; exit 2; }; "_ctv);
+  command.append("prodigy_absent() { if [ -e \"$1\" ] || [ -L \"$1\" ]; then prodigy_report \"$1\"; fi; }; "_ctv);
+  command.append("prodigy_load=$(systemctl show prodigy.service --property=LoadState --value) || prodigy_unknown prodigy.service; "_ctv);
+  command.append("case \"$prodigy_load\" in not-found) ;; '') prodigy_unknown prodigy.service ;; *) prodigy_report \"prodigy.service ($prodigy_load)\" ;; esac; "_ctv);
+  command.append("prodigy_status=0; pgrep -x prodigy >/dev/null 2>&1 || prodigy_status=$?; "_ctv);
+  command.append("case $prodigy_status in 0) prodigy_report 'a running prodigy process' ;; 1) ;; *) prodigy_unknown 'running processes' ;; esac; "_ctv);
   for (const String *path : {&plan.installPaths.installRoot, &plan.installPaths.installRootTemp,
-                             &plan.installPaths.installRootPrevious, &plan.remoteUnitPath,
-                             &plan.remoteStagePayloadPath})
+                             &plan.installPaths.installRootPrevious, &plan.remoteUnitPath})
   {
-    command.append("test ! -e "_ctv); prodigyAppendShellSingleQuoted(command, *path);
-    command.append("; test ! -L "_ctv); prodigyAppendShellSingleQuoted(command, *path);
+    command.append("prodigy_absent "_ctv);
+    prodigyAppendShellSingleQuoted(command, *path);
     command.append("; "_ctv);
   }
-  for (const char *suffix : {"/var/lib/prodigy", "/containers", "/etc/systemd/system/prodigy.service.d"})
-  {
-    String path = {}; path.assign(suffix);
-    command.append("test ! -e "_ctv); prodigyAppendShellSingleQuoted(command, path);
-    command.append("; test ! -L "_ctv); prodigyAppendShellSingleQuoted(command, path);
-    command.append("; "_ctv);
-  }
-  command.append("if pgrep -x prodigy >/dev/null 2>&1; then exit 1; else test $? -eq 1; fi"_ctv);
+  command.append("prodigy_absent '/containers'; prodigy_absent '/etc/systemd/system/prodigy.service.d'; "_ctv);
+  // The second directory is prodigyRemoteBootstrapStageDirectory.
+  command.append("prodigy_state='/var/lib/prodigy'; prodigy_stage=\"$prodigy_state/remote-bootstrap\"; "_ctv);
+  command.append("for prodigy_directory in \"$prodigy_state\" \"$prodigy_stage\"; do "_ctv);
+  command.append("if [ -L \"$prodigy_directory\" ]; then prodigy_report \"$prodigy_directory\"; break; fi; "_ctv);
+  command.append("[ -e \"$prodigy_directory\" ] || break; "_ctv);
+  command.append("ls -A \"$prodigy_directory/\" >/dev/null 2>&1 || prodigy_unknown \"$prodigy_directory\"; "_ctv);
+  command.append("for prodigy_entry in \"$prodigy_directory\"/* \"$prodigy_directory\"/.[!.]* \"$prodigy_directory\"/..?*; do "_ctv);
+  command.append("case \"$prodigy_entry\" in \"$prodigy_stage\"|\"$prodigy_stage/install.lock\"|\"$prodigy_stage\"/payload.*.tar) ;; "_ctv);
+  command.append("*) prodigy_absent \"$prodigy_entry\" ;; esac; done; done; "_ctv);
+  // An install whose client is gone keeps running, and holds this lock.
+  command.append("if [ -e \"$prodigy_stage/install.lock\" ]; then "_ctv);
+  command.append("prodigy_status=0; flock -n -E 75 \"$prodigy_stage/install.lock\" true 2>/dev/null || prodigy_status=$?; "_ctv);
+  command.append("case $prodigy_status in 0) ;; 75) prodigy_report 'a Prodigy install that is still running' ;; "_ctv);
+  command.append("*) prodigy_unknown \"$prodigy_stage/install.lock\" ;; esac; fi; "_ctv);
+  command.append("if [ \"$prodigy_found\" != 0 ]; then exit 3; fi; echo prodigy-guest=fresh"_ctv);
 }
 
 static inline bool prodigyExecuteRemoteBootstrapPlan(const ProdigyRemoteBootstrapPlan& plan, String *failure = nullptr)

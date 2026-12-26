@@ -110,7 +110,7 @@ int main(void)
                    localRecoveryIntent.find("--supersede-released-runtime=") != std::string::npos &&
                    localRecoveryIntent.find("admittedRuntimeSupersedingUpgradeVersion") != std::string::npos &&
                    localRecoveryIntent.find("mothershipLocalRecoveryWorkloadCanRecoverTo") != std::string::npos &&
-                   localRecoveryIntent.find("prior.request.admittedRuntime.workloads") != std::string::npos,
+                   localRecoveryIntent.find("prior.request.admittedRuntime.workloads[index],planBoundRuntime)") != std::string::npos,
                "local_runtime_recovery_cli_binds_released_predecessor_and_frozen_workloads");
   // Main is single-cluster: local authority recovery owns no cross-cluster
   // gateway authority, secret redelivery or gateway runtime restoration.
@@ -357,6 +357,29 @@ int main(void)
       MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeUpgradeVersion;
   suite.expect(!mothershipLocalRecoveryWorkloadsCanRecoverTo(terminalCohort, terminalReport),
                "authority_recovery_v3_source_rejects_cold_zero_shard_derivation");
+
+  // The predecessor was admitted before any counts were known; they are known now.
+  auto unknownWorkload = expectedWorkload;
+  unknownWorkload.shardGroups = unknownWorkload.target = unknownWorkload.targetBase = 0;
+  auto unknownCohort = terminalCohort;
+  unknownCohort.protocolVersion =
+      MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimePlanBoundSupersedingUpgradeVersion;
+  unknownCohort.admittedRuntime.workloads[0] = unknownWorkload;
+  auto countedReport = terminalReport;
+  auto& countedDeployment = countedReport.applicationReports[0].deploymentReports[0];
+  countedDeployment.nShardGroups = expectedWorkload.shardGroups;
+  countedDeployment.nTarget = expectedWorkload.target;
+  countedDeployment.nTargetBase = expectedWorkload.targetBase;
+  suite.expect(mothershipLocalRecoveryWorkloadCanRecoverTo(expectedWorkload, unknownWorkload, true) &&
+                   mothershipLocalRecoveryWorkloadsCanRecoverTo(unknownCohort, terminalReport) &&
+                   mothershipLocalRecoveryWorkloadsCanRecoverTo(unknownCohort, countedReport),
+               "authority_recovery_plan_bound_unknown_counts_can_be_superseded_once_known");
+  unknownCohort.protocolVersion =
+      MothershipLocalAuthorityRecoveryCohortRequest::admittedRuntimeSupersedingUpgradeVersion;
+  suite.expect(!mothershipLocalRecoveryWorkloadsCanRecoverTo(unknownCohort, countedReport) &&
+                   !mothershipLocalRecoveryWorkloadCanRecoverTo(expandedWorkload, expectedWorkload, true) &&
+                   !mothershipLocalRecoveryWorkloadCanRecoverTo(substitutedWorkload, unknownWorkload, true),
+               "authority_recovery_known_or_unbound_counts_still_reject_expansion");
 
   ClusterTopology recoveryTopology = {};
   recoveryTopology.version = cohort.topologyVersion;

@@ -91,6 +91,32 @@ done
 check "16 concurrent commands all succeed" test "$concurrent_failures" -eq 0
 check "the concurrent commands shared the one daemon" test "$(starts)" -eq 1
 
+# --- closed streams --------------------------------------------------------------
+# A supervisor may start a command without stdin, stdout or stderr. The daemon it
+# starts must still own the lock: without it a second one could open the stores.
+lock_held() {
+  python3 - "$root/daemon/lock" <<'PY'
+import fcntl, sys
+with open(sys.argv[1], "r+") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+closed_failures=0
+for closed in '<&-' '>&-' '2>&-' '<&- >&- 2>&-'; do
+  "$mothership" stop > /dev/null 2>&1
+  eval "timeout 60 \"\$mothership\" printClusters $closed" > "$root/closed.out" 2>&1 && lock_held || {
+    echo "printClusters $closed failed, or its daemon does not hold the lock" >&2
+    cat "$root/closed.out" >&2
+    closed_failures=$((closed_failures + 1))
+  }
+done
+check "a command without standard streams starts a daemon that holds the lock" test "$closed_failures" -eq 0
+starts_before=$(starts)
+
 # --- version mismatch ----------------------------------------------------------
 cp "$mothership" "$root/mothership-next" &&
   printf '\n' >> "$root/mothership-next" &&
@@ -101,7 +127,7 @@ check "a different binary's command succeeds" test "$?" -eq 0
 check "it drained the old daemon" grep -q '^drain requested' "$daemon_log"
 for _ in $(seq 1 200); do finished "$old_pid" && break; sleep 0.05; done
 check "the old daemon exited" finished "$old_pid"
-check "a new daemon started for the new binary" test "$(starts)" -eq 2
+check "a new daemon started for the new binary" test "$(starts)" -eq $((starts_before + 1))
 new_sha="$(sha256sum "$root/mothership-next" | cut -d' ' -f1)"
 check "the new daemon runs the new binary" grep -q "sha256=$new_sha" "$daemon_log"
 
