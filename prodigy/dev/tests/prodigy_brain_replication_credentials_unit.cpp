@@ -594,6 +594,7 @@ public:
   bool inspectedRemoveExactLease = false;
   std::function<void()> duringRemove;
   std::function<void()> inspectPresent;
+  std::function<void()> duringCleanup;
 
   bool supportsProvider(const String& provider) const override
   {
@@ -682,6 +683,7 @@ public:
     (void)credential;
     cleanupTXTCalls += 1;
     cleanedTXT.push_back(record);
+    if (duringCleanup) std::exchange(duringCleanup, {})();
     if (failRemove)
     {
       failure.assign("injected DNS remove failure"_ctv);
@@ -8692,6 +8694,36 @@ static void testServingDeploymentWaitsForAnAdoptedMachine(TestSuite& suite)
   ticket.nMore = 1;
   brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 1);
   suite.expect(!deployment.waitingForManagedSupply && ticket.nMore == 0, "rollout_without_a_provider_reports_its_shortage");
+}
+
+// The approved machines are all too small for an application that runs on
+// larger machines the operator added. Nothing can be bought for a replica it
+// lost, and only a machine that returns or gets room again can take it.
+static void testServingDeploymentTooLargeForApprovedMachinesWaits(TestSuite& suite)
+{
+  ProvisioningTicketFixture fixture(62'029);
+  fixture.approveShape();
+  auto& brain = fixture.brain;
+  auto& deployment = fixture.deployment;
+  brain.deployments.clear();
+  brain.deploymentsByApp.clear();
+  deployment.plan = makeDeploymentPlan(62'029, 1);
+  deployment.plan.config.type = ApplicationType::stateless;
+  deployment.plan.config.architecture = brain.brainConfig.architecture;
+  deployment.plan.config.storageMB = 0;
+  deployment.plan.config.memoryMB = 4'000'000;
+  deployment.nShardGroups = 0;
+  deployment.nTargetBase = 1;
+  deployment.state = DeploymentState::running;
+  brain.deployments.insert_or_assign(deployment.plan.config.deploymentID(), &deployment);
+  brain.deploymentsByApp.insert_or_assign(deployment.plan.config.applicationID, &deployment);
+
+  deployment.spinStatelessForAutoscale();
+  suite.expect(deployment.waitingForManagedSupply && fixture.provider.spinCalls == 0 && deployment.nUnplaced() == 1,
+               "serving_deployment_too_large_for_approved_machines_waits_for_another");
+  brain.retryManagedDeploymentSupply();
+  suite.expect(deployment.waitingForManagedSupply && fixture.provider.spinCalls == 0,
+               "serving_deployment_too_large_for_approved_machines_keeps_waiting");
 }
 
 // A purchase in flight when its master is replaced may have reached the
@@ -29538,6 +29570,135 @@ static void testACMEDNS01ChallengesShareOnePropagationWait(TestSuite& suite)
     waits[0]->dispatcher->dispatchTimeout(waits[0]);
   }
   suite.expect(replied() && waits.size() == 1, "acme_dns01_order_waits_once");
+}
+
+// An ACME server can hand out an unanswered challenge again, so an earlier
+// cleanup of the same record must not remove what a new order presents.
+static void testACMEDNS01PresentOutlivesEarlierCleanup(TestSuite& suite)
+{
+  auto run = [&](auto&& body) -> void {
+    TestBrain brain;
+    TestDNSProvider dns;
+    brain.weAreMaster = true;
+    brain.brainConfig.clusterUUID = uint128_t(0xAC711);
+    brain.dnsProvider = &dns;
+    brain.brainConfig.dnsProvider = "cloudflare"_ctv;
+    installACMEZoneDNSCredential(brain, 711, "cf-prod"_ctv, "example.com"_ctv);
+    brain.apiCredentialSetsByApp[711].credentials[0].metadata.insert_or_assign("acmePropagationDelayMs"_ctv, "0"_ctv);
+    auto& certificates = brain.masterAuthorityRuntimeState.publicTlsCertificates;
+    for (uint64_t deploymentID : {9001, 9002})
+    {
+      PublicTlsCertificateState certificate = {};
+      certificate.spec.applicationID = 711;
+      certificate.spec.deploymentID = deploymentID;
+      certificate.spec.wormholeName = "api"_ctv;
+      certificate.spec.identityName = "api-public"_ctv;
+      certificate.spec.domains.push_back("api.example.com"_ctv);
+      certificate.spec.dnsProvider = "cloudflare"_ctv;
+      certificate.spec.dnsCredentialName = "cf-prod"_ctv;
+      certificate.spec.dnsZone = "example.com"_ctv;
+      certificate.spec.dnsTTL = deploymentID == 9001 ? 60 : 45;
+      certificate.certbotCertName = "app711-api"_ctv;
+      certificates.push_back(certificate);
+    }
+    auto ask = [&](uint64_t deploymentID, bool cleanup) -> bool {
+      AcmeDNS01ChallengeRequest request = {};
+      request.clusterUUID = brain.brainConfig.clusterUUID;
+      request.applicationID = 711;
+      request.deploymentID = deploymentID;
+      request.wormholeName = "api"_ctv;
+      request.certName = "app711-api"_ctv;
+      request.identifier = "api.example.com"_ctv;
+      request.validation = "token"_ctv;
+      AcmeDNS01ChallengeResponse response = {};
+      return brain.applyACMEDNS01Challenge(request, cleanup, response);
+    };
+    body(brain, dns, certificates, ask);
+  };
+
+  run([&](TestBrain& brain, TestDNSProvider& dns, auto& certificates, auto& ask) -> void {
+    dns.failRemove = true;
+    suite.expect(ask(9001, false) && ask(9001, true) && brain.publicTlsDNS01CleanupIntents.size() == 1, "acme_dns01_failed_cleanup_waits");
+    dns.failRemove = false;
+    suite.expect(ask(9001, false), "acme_dns01_same_challenge_presented_again");
+    brain.reconcileAuthoritativeDNSState();
+    suite.expect(dns.activeTXT.size() == 1 && dns.cleanupTXTCalls == 1 && brain.publicTlsDNS01CleanupIntents.empty() &&
+                     certificates[0].pendingDNS01Challenges.size() == 1,
+                 "acme_dns01_present_cancels_queued_cleanup");
+    suite.expect(ask(9001, true) && dns.activeTXT.empty() && certificates[0].pendingDNS01Challenges.empty(),
+                 "acme_dns01_present_again_is_cleaned_up_afterwards");
+  });
+
+  for (bool fails : {false, true})
+  {
+    run([&](TestBrain& brain, TestDNSProvider& dns, auto& certificates, auto& ask) -> void {
+      (void)ask(9001, false);
+      dns.failRemove = fails;
+      dns.duringCleanup = [&]() -> void {
+        (void)ask(9001, false);
+      };
+      dns.inspectPresent = [&]() -> void {
+        dns.failRemove = false;
+        suite.expect(certificates[0].pendingDNS01Challenges.size() == 1, "acme_dns01_cleanup_in_flight_keeps_the_new_record_known");
+      };
+      (void)ask(9001, true);
+      brain.reconcileAuthoritativeDNSState();
+      suite.expect(dns.presentTXTCalls == 2 && dns.cleanupTXTCalls == 1 && dns.activeTXT.size() == 1 &&
+                       brain.publicTlsDNS01CleanupIntents.empty() && certificates[0].pendingDNS01Challenges.size() == 1,
+                   "acme_dns01_present_outlives_cleanup_in_flight");
+    });
+  }
+
+  // Certbot ends while the earlier cleanup still runs: the record that was
+  // presented after it is cleaned up too.
+  run([&](TestBrain& brain, TestDNSProvider& dns, auto& certificates, auto& ask) -> void {
+    (void)ask(9001, false);
+    dns.duringCleanup = [&]() -> void {
+      (void)ask(9001, false);
+      (void)brain.cleanupPublicTlsPendingDNS01Challenges(certificates[0]);
+    };
+    (void)ask(9001, true);
+    suite.expect(dns.activeTXT.empty() && dns.cleanupTXTCalls == 2 && brain.publicTlsDNS01CleanupIntents.empty() &&
+                     certificates[0].pendingDNS01Challenges.empty(),
+                 "acme_dns01_cleanup_after_present_still_runs");
+  });
+
+  // A present that finds no room in the queue changes nothing at the provider,
+  // so the earlier record still has to go.
+  run([&](TestBrain& brain, TestDNSProvider& dns, auto& certificates, auto& ask) -> void {
+    dns.failRemove = true;
+    (void)ask(9001, false);
+    (void)ask(9001, true);
+    dns.duringCleanup = [&]() -> void {
+      ProdigyDNSRecordBinding other = dns.cleanedTXT.back();
+      while (brain.dnsOperations.canEnqueue())
+      {
+        (void)brain.dnsOperations.enqueue(dns, ProdigyBrainDNSOperationCoordinator::Action::upsert, other, 711, 0);
+      }
+      suite.expect(ask(9001, false) == false && brain.publicTlsDNS01CleanupIntents.size() == 1, "acme_dns01_refused_present_restores_cleanup");
+    };
+    brain.reconcileAuthoritativeDNSState();
+    dns.failRemove = false;
+    brain.reconcileAuthoritativeDNSState();
+    suite.expect(dns.presentTXTCalls == 1 && dns.activeTXT.empty() && brain.publicTlsDNS01CleanupIntents.empty() &&
+                     certificates[0].pendingDNS01Challenges.empty(),
+                 "acme_dns01_refused_present_leaves_no_record");
+  });
+
+  // The released certificate of an older deployment waits for its cleanup
+  // while the newer deployment's certificate gets the same challenge.
+  run([&](TestBrain& brain, TestDNSProvider& dns, auto& certificates, auto& ask) -> void {
+    (void)ask(9001, false);
+    dns.failRemove = true;
+    certificates[0].releasePending = true;
+    (void)brain.cleanupPublicTlsPendingDNS01Challenges(certificates[0]);
+    dns.failRemove = false;
+    suite.expect(ask(9002, false), "acme_dns01_newer_deployment_presents");
+    brain.reconcileAuthoritativeDNSState();
+    suite.expect(dns.activeTXT.size() == 1 && brain.publicTlsDNS01CleanupIntents.empty() && certificates.size() == 1 &&
+                     certificates[0].spec.deploymentID == 9002 && certificates[0].pendingDNS01Challenges.size() == 1,
+                 "acme_dns01_newer_deployment_takes_the_record_over");
+  });
 }
 
 // A dev cluster's replacement starts with the certificates already issued.
@@ -68366,6 +68527,7 @@ int main(void)
     testPurchaseRejectionSettles(suite);
     testServingDeploymentRequestsManagedMachines(suite);
     testServingDeploymentWaitsForAnAdoptedMachine(suite);
+    testServingDeploymentTooLargeForApprovedMachinesWaits(suite);
     testPurchaseNotRepeatedAcrossPromotion(suite);
     testMachinePurchaseResolutionMatrix(suite);
     std::printf("MANAGED_MACHINE_DEMAND_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -68505,6 +68667,10 @@ int main(void)
     testReplacementTCPRetirementDesiredContract(suite);
     testReplacementTCPDrainAppliesToEveryApplication(suite);
     testReplacementTCPRetirementSuccessor(suite);
+    testPlannedRetirementIsPlannedAgainByTheNextMaster(suite);
+    testInheritedDrainHoldsNoSlot(suite);
+    testFailedRolloutKeepsItsDrainingReplica(suite);
+    testInheritedDrainOfAFailedRolloutEnds(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "upgrade-incomplete-report") == 0)
@@ -69082,6 +69248,10 @@ int main(void)
     testNeuronDrainKillsRogueContainerAtBoundAndReleasesRollout(suite);
     testReplacementTCPDrainAppliesToEveryApplication(suite);
     testReplacementTCPRetirementSuccessor(suite);
+    testPlannedRetirementIsPlannedAgainByTheNextMaster(suite);
+    testInheritedDrainHoldsNoSlot(suite);
+    testFailedRolloutKeepsItsDrainingReplica(suite);
+    testInheritedDrainOfAFailedRolloutEnds(suite);
     testReplacementTCPDrainBoundsRouterWithdrawal(suite);
     testReplacementDrainCoversUDPOnlySource(suite);
     testReplacementDrainRestoresOnSuccessorLoss(suite);
@@ -69563,6 +69733,7 @@ int main(void)
     testPublicTlsFailureRecoveryAndReporting(suite);
     testACMEDNS01ChallengeTopicsUsePublicTlsState(suite);
     testACMEDNS01ChallengesShareOnePropagationWait(suite);
+    testACMEDNS01PresentOutlivesEarlierCleanup(suite);
     testPublicTlsCertificatesTransferToReplacementCluster(suite);
     testACMELineageImportValidatesAndDistributesPublicTls(suite);
     std::printf("CERTIFICATE_RECOVERY_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
@@ -69609,6 +69780,7 @@ int main(void)
     testSupersededMemberReturningIsStopped(suite);
     testLostStatefulMemberIsProvenGone(suite);
     testRestartedShardGrowthIsAdmitted(suite);
+    testMembersWithoutAClientListenerAreReplaced(suite);
     testBrainStatefulMemberRetirementDurableDelivery(suite);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -69644,6 +69816,7 @@ int main(void)
   {
     testACMEDNS01ChallengeTopicsUsePublicTlsState(suite);
     testACMEDNS01ChallengesShareOnePropagationWait(suite);
+    testACMEDNS01PresentOutlivesEarlierCleanup(suite);
     testPublicTlsCertificatesTransferToReplacementCluster(suite);
     dprintf(STDERR_FILENO, "%s: prodigy_brain_acme_dns01_lifecycle failed=%d\n", suite.failed == 0 ? "PASS" : "FAIL", suite.failed);
     if (createdRing)
@@ -69767,6 +69940,7 @@ int main(void)
   testPurchaseRejectionSettles(suite);
   testServingDeploymentRequestsManagedMachines(suite);
   testServingDeploymentWaitsForAnAdoptedMachine(suite);
+  testServingDeploymentTooLargeForApprovedMachinesWaits(suite);
   testPurchaseNotRepeatedAcrossPromotion(suite);
   testMachinePurchaseResolutionMatrix(suite);
   testLegacyProvisioningReservationSurvivesRestart(suite);
@@ -69903,6 +70077,7 @@ int main(void)
   testDNSBindingTopicsReserveAddressAndApplyProvider(suite);
   testACMEDNS01ChallengeTopicsUsePublicTlsState(suite);
   testACMEDNS01ChallengesShareOnePropagationWait(suite);
+  testACMEDNS01PresentOutlivesEarlierCleanup(suite);
   testPublicTlsCertificatesTransferToReplacementCluster(suite);
   testACMELineageImportValidatesAndDistributesPublicTls(suite);
   testTlsIdentityAckAndStaleState(suite);
@@ -69994,6 +70169,7 @@ int main(void)
   testSupersededMemberReturningIsStopped(suite);
   testLostStatefulMemberIsProvenGone(suite);
   testRestartedShardGrowthIsAdmitted(suite);
+  testMembersWithoutAClientListenerAreReplaced(suite);
   testBrainStatefulMemberRetirementDurableDelivery(suite);
   testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(suite);
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);

@@ -2426,10 +2426,6 @@ static inline bool prodigyRemoteBootstrapAbsolutePathCanonical(const String& pat
   return true;
 }
 
-// The root-owned 0700 directory remote bootstrap stages its payload in, and
-// holds its install lock in.
-static constexpr auto prodigyRemoteBootstrapStageDirectory = "/var/lib/prodigy/remote-bootstrap"_ctv;
-
 // The payload delivers the cluster's SSH key pair beside its final paths. The
 // install publishes it once the machine has accepted the new state.
 static inline void prodigyRemoteBootstrapStagedSSHKeyPath(const String& path, String& staged)
@@ -2886,8 +2882,11 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   // new state before the unit and install root are replaced: a machine that
   // refuses it, because another cluster owns it for one, still has its whole
   // earlier install, which is started again if it was running.
-  plan.installCommand.append("; prodigy_install_was=$(systemctl show -p ActiveState --value prodigy 2>/dev/null || true); systemctl stop prodigy || true; "_ctv);
-  plan.installCommand.append("LD_LIBRARY_PATH="_ctv);
+  plan.installCommand.append("; prodigy_install_was=$(systemctl show -p ActiveState --value prodigy 2>/dev/null || true); systemctl stop prodigy || true; { "_ctv);
+  // The stopped Prodigy held the install root lock if it was preparing an
+  // update, and a stuck one would never have released it.
+  prodigyAppendInstallRootLockCommand(plan.installPaths.installRoot, plan.installCommand);
+  plan.installCommand.append("; } && LD_LIBRARY_PATH="_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, candidate.libraryDirectory);
   plan.installCommand.append(" "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, candidate.binaryPath);
@@ -2927,6 +2926,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.installRoot);
   plan.installCommand.append("; prodigy_install_files=new; sync -f "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, remoteRootParent);
+  plan.installCommand.append("; exec 9>&-"_ctv);
   if (plan.acme.configured())
   {
     plan.installCommand.append("; "_ctv);

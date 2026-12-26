@@ -680,6 +680,137 @@ static void testShardGrowthWithoutAShardingRole(TestSuite& suite)
   }
 }
 
+// A member of a running deployment that can't start again leaves a slot, which
+// a healthy member of its group fills.
+static void testFailedStatefulMemberIsReplaced(TestSuite& suite)
+{
+  for (const StatefulWriterMode mode : {StatefulWriterMode::allMasters, StatefulWriterMode::localSingleWriter})
+  {
+    const std::string writer = mode == StatefulWriterMode::allMasters ? "all_masters_" : "single_writer_";
+    const auto expect = [&](bool condition, const char *name) { suite.expect(condition, ("failed_member_" + writer + name).c_str()); };
+    GrowthFixture fx(suite, mode);
+    auto& deployment = *fx.deployment;
+    int64_t failures = 0;
+    const auto fail = [&](ContainerView *member) { deployment.containerFailed(member, ++failures, SIGABRT, "failed"_ctv, false); };
+    const auto members = [&] {
+      std::vector<ContainerView *> found;
+      deployment.containersByShardGroup.forEntries(0, [&](ContainerView *member) { found.push_back(member); });
+      return found;
+    };
+    const auto starting = [&]() -> ContainerView * {
+      for (ContainerView *member : members())
+        if (member->state != ContainerState::healthy) return member;
+      return nullptr;
+    };
+    const uint64_t seeding = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0).seeding;
+    fail(fx.earlier[0]);
+    expect(members().size() == 2 && deployment.nDeployed() == 2 && fx.brain.machineCapacityFreed, "leaves_an_open_slot");
+    deployment.placePendingReplacements();
+    ContainerView *next = starting();
+    expect(members().size() == 3 && deployment.nDeployed() == 3 && next != nullptr && !next->initialEmptyStoreAuthorized &&
+               next->subscriptions.contains(seeding) && deployment.pendingReplacementGroups.empty(), "is_replaced_from_its_group");
+
+    // The next ones fail as well: at first at once, then with a pause.
+    uint32_t tries = 1;
+    while (next != nullptr && tries < 20)
+    {
+      fail(next);
+      deployment.placePendingReplacements();
+      next = starting();
+      if (next != nullptr) ++tries;
+    }
+    expect(tries == deployment.nTarget() * 2 && members().size() == 2 && deployment.pendingReplacementGroups.size() == 1 &&
+               fx.brain.progressContaining("the next replacement attempt is in") == 1, "pauses_after_repeated_failures");
+    TimeoutPacket expiry = {};
+    expiry.flags = uint64_t(DeploymentTimeoutFlags::servedReplacementBackoff);
+    fx.brain.machineCapacityFreed = false;
+    deployment.dispatchTimeout(&expiry);
+    expect(fx.brain.machineCapacityFreed, "asks_for_room_again_after_the_pause");
+    deployment.placePendingReplacements();
+    next = starting();
+    expect(next != nullptr && members().size() == 3, "is_tried_again_after_the_pause");
+    if (next == nullptr) continue;
+
+    // Nobody is left to seed one.
+    for (ContainerView *member : members()) fail(member);
+    deployment.dispatchTimeout(&expiry);
+    deployment.placePendingReplacements();
+    expect(members().empty() && deployment.pendingReplacementGroups.size() == 3 && fx.reports("none is created empty"),
+           "is_never_replaced_by_an_empty_one");
+  }
+}
+
+// The same in a rollout that no longer awaits the member, and before a new
+// master has resumed the deployment. Neither ever starts an empty one, also
+// if this version never completed a rollout.
+static void testFailedStatefulMemberIsReplacedInEveryState(TestSuite& suite)
+{
+  for (const DeploymentState state : {DeploymentState::deploying, DeploymentState::none})
+    for (const StatefulWriterMode mode : {StatefulWriterMode::allMasters, StatefulWriterMode::localSingleWriter})
+      for (const bool completed : {true, false})
+      {
+        const std::string prefix = std::string("failed_member_") + (state == DeploymentState::none ? "after_a_master_change_" : "in_a_rollout_") +
+            (mode == StatefulWriterMode::allMasters ? "all_masters_" : "single_writer_") + (completed ? "" : "first_version_");
+        const auto expect = [&](bool condition, const char *name) { suite.expect(condition, (prefix + name).c_str()); };
+        GrowthFixture fx(suite, mode);
+        auto& deployment = *fx.deployment;
+        if (!completed) fx.brain.servedDeploymentIDs.clear();
+        deployment.state = state;
+        const auto members = [&] {
+          std::vector<ContainerView *> found;
+          deployment.containersByShardGroup.forEntries(0, [&](ContainerView *member) { found.push_back(member); });
+          return found;
+        };
+        // The two others restart, so nobody can seed the next one yet.
+        for (uint32_t index : {1u, 2u}) deployment.containerFailed(fx.earlier[index], int64_t(index), SIGABRT, "crashed"_ctv, true);
+        deployment.containerFailed(fx.earlier[0], 3, SIGABRT, "failed"_ctv, false);
+        expect(deployment.state == state && members().size() == 2 && fx.brain.failureCount == 0 &&
+                   (state == DeploymentState::none ? fx.brain.recoveryRechecks == 1 : fx.brain.machineCapacityFreed), "leaves_an_open_slot");
+        if (state == DeploymentState::none) deployment.recoverAfterReboot();
+        deployment.placePendingReplacements();
+        if (state == DeploymentState::deploying) deployment.architect(nullptr, false, false, false);
+        expect(members().size() == 2 && deployment.pendingReplacementGroups.size() == 1 && fx.reports("none is created empty"),
+               "waits_for_a_healthy_member");
+
+        const uint64_t seeding = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0).seeding;
+        fx.healthy(fx.earlier[1]);
+        deployment.placePendingReplacements();
+        ContainerView *next = nullptr;
+        for (ContainerView *member : members())
+          if (member != fx.earlier[1] && member != fx.earlier[2]) next = member;
+        expect(members().size() == 3 && deployment.nDeployed() == 3 && next != nullptr && !next->initialEmptyStoreAuthorized &&
+                   next->subscriptions.contains(seeding), "is_replaced_from_its_group");
+        if (next == nullptr) continue;
+        if (completed)
+        {
+          // The next ones fail as well: at first at once, then with a pause.
+          uint32_t tries = 0;
+          for (; next != nullptr && tries < 20; ++tries)
+          {
+            deployment.containerFailed(next, 10 + tries, SIGABRT, "failed"_ctv, false);
+            deployment.placePendingReplacements();
+            next = nullptr;
+            for (ContainerView *member : members())
+              if (member != fx.earlier[1] && member != fx.earlier[2]) next = member;
+          }
+          expect(tries <= deployment.nTarget() * 2 + 1 && members().size() == 2 && deployment.state == DeploymentState::deploying &&
+                     fx.brain.progressContaining("the next replacement attempt is in") == 1, "pauses_after_repeated_failures");
+          TimeoutPacket expiry = {};
+          expiry.flags = uint64_t(DeploymentTimeoutFlags::servedReplacementBackoff);
+          deployment.dispatchTimeout(&expiry);
+          deployment.placePendingReplacements();
+          for (ContainerView *member : members())
+            if (member != fx.earlier[1] && member != fx.earlier[2]) next = member;
+          expect(next != nullptr && members().size() == 3 && !next->initialEmptyStoreAuthorized, "is_tried_again_after_the_pause");
+          if (next == nullptr) continue;
+        }
+        fx.healthy(fx.earlier[2]);
+        fx.healthy(next);
+        expect(deployment.state == DeploymentState::running && deployment.nHealthy() == 3 && deployment.pendingReplacementGroups.empty(),
+               "completes_the_deployment");
+      }
+}
+
 // The end of a growth is recorded in the term of the master that tells the
 // earlier groups to delete their copy.
 static void testShardGrowthClosesInTheCurrentTerm(TestSuite& suite)

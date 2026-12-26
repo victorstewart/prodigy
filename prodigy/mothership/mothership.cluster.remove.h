@@ -773,6 +773,31 @@ static inline bool mothershipValidateClusterRemovalPaths(const MothershipProdigy
   return true;
 }
 
+// Appends a find that selects what Brains and workers staged beside this
+// install root for an update: real directories with exactly the name an
+// installer gives them, owned by the caller and not a mount. The caller adds
+// the action: with -exec in it, find prints nothing by itself.
+static inline void mothershipAppendInstallStageSearch(const String& installRoot, String& command)
+{
+  String parent = {}, pattern = {};
+  prodigyDirname(installRoot, parent);
+  uint64_t leaf = installRoot.size();
+  while (leaf > 0 && installRoot[leaf - 1] != '/') --leaf;
+  for (; leaf < installRoot.size(); ++leaf)
+  {
+    const char c = installRoot[leaf];
+    if (c == '*' || c == '?' || c == '[' || c == '\\') pattern.append('\\');
+    pattern.append(c);
+  }
+  pattern.append(".incoming."_ctv);
+  for (uint32_t index = 0; index < 6; ++index) pattern.append("[A-Za-z0-9]"_ctv);
+  command.append("LC_ALL=C find "_ctv);
+  prodigyAppendShellSingleQuoted(command, parent);
+  command.append(" -mindepth 1 -maxdepth 1 -type d -uid \"$(id -u)\" -name "_ctv);
+  prodigyAppendShellSingleQuoted(command, pattern);
+  command.append(" ! -exec mountpoint -q {} \\;"_ctv);
+}
+
 static inline bool mothershipBuildRemoteProdigyUninstallCommand(const MothershipProdigyCluster& cluster, String& command, String *failure = nullptr)
 {
   command.clear();
@@ -824,7 +849,10 @@ static inline bool mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   prodigyAppendShellSingleQuoted(command, remoteUnitTempPath);
   command.append(" "_ctv);
   prodigyAppendShellSingleQuoted(command, remoteBundleTempPath);
-  command.append(" /root/prodigy.bundle.new.tar.zst"_ctv);
+  command.append(" /root/prodigy.bundle.new.tar.zst "_ctv);
+  String installLockPath = {};
+  prodigyInstallRootLockPath(remoteProdigyPath, installLockPath);
+  prodigyAppendShellSingleQuoted(command, installLockPath);
   if (controlSocketPath.size() > 0)
   {
     // A control record is connection metadata, not ownership of an arbitrary
@@ -841,6 +869,9 @@ static inline bool mothershipBuildRemoteProdigyUninstallCommand(const Mothership
   prodigyAppendShellSingleQuoted(command, installPaths.installRootTemp);
   command.append(" "_ctv);
   prodigyAppendShellSingleQuoted(command, installPaths.installRootPrevious);
+  command.append("; "_ctv);
+  mothershipAppendInstallStageSearch(remoteProdigyPath, command);
+  command.append(" -exec rm -rf -- {} +"_ctv);
   Vector<String> durableParents = {"/run"_ctv, "/var/lib"_ctv, "/var/log"_ctv, "/etc/systemd/system"_ctv, "/root"_ctv};
   if (remoteRootParent.size() > 0) durableParents.push_back(remoteRootParent);
   if (controlSocketPath.size() > 0)
@@ -903,6 +934,10 @@ done;
     command.append(" "_ctv);
     prodigyAppendShellSingleQuoted(command, remoteBundleTempPath);
     command.append(" /root/prodigy.bundle.new.tar.zst "_ctv);
+    String installLockPath = {};
+    prodigyInstallRootLockPath(remoteProdigyPath, installLockPath);
+    prodigyAppendShellSingleQuoted(command, installLockPath);
+    command.append(" "_ctv);
     prodigyAppendShellSingleQuoted(command, installPaths.installRoot);
     command.append(" "_ctv);
     prodigyAppendShellSingleQuoted(command, installPaths.installRootTemp);
@@ -911,6 +946,10 @@ done;
     command.append(R"SH(; do
   test ! -e "$removed_path" && test ! -L "$removed_path" || { echo "prodigy removal left $removed_path" >&2; exit 1; };
 done;
+removed_path=$()SH"_ctv);
+    mothershipAppendInstallStageSearch(remoteProdigyPath, command);
+    command.append(R"SH( -print);
+test -z "$removed_path" || { echo "prodigy removal left $removed_path" >&2; exit 1; };
 systemctl daemon-reload;
 load=$(systemctl show --property=LoadState --value prodigy) || { echo 'failed to query removed prodigy service' >&2; exit 1; };
 [ "$load" = not-found ] || { echo 'prodigy service unit remains installed' >&2; exit 1; };

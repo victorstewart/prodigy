@@ -6827,6 +6827,110 @@ static void testSharedCPUStatelessVerticalScalingStepsInPlace(TestSuite& suite)
   }
 }
 
+// One replica refused the last memory step and keeps the smaller grant, which
+// is what its machine is charged. The next step asks it for the new grant like
+// every other replica, so its machine ends up charged for that grant in full.
+// A step without room leaves it on the grant it has.
+static void testStatelessStepChargesARefusedReplicaInFull(TestSuite& suite)
+{
+  enum class Step { up, down, noRoom };
+  for (const Step step : {Step::up, Step::down, Step::noRoom})
+  {
+    ScopedFreshRing ring;
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    Rack rack;
+    rack.uuid = 0x19780000 + uint32_t(step) * 0x1000;
+    Machine machine;
+    ScopedSocketPair sockets;
+    const bool ready = sockets.create(suite, "stateless_refused_step_socket") &&
+        seedSchedulableMachine(brain, rack, machine, rack.uuid + 0x100, 0x0a000a11, "stateless-refused-step"_ctv, sockets);
+    brain.racks.insert_or_assign(rack.uuid, &rack);
+
+    ApplicationDeployment deployment {};
+    seedCommonPlan(deployment, false);
+    deployment.state = DeploymentState::running;
+    const uint64_t deploymentID = deployment.plan.config.deploymentID();
+    brain.deployments.insert_or_assign(deploymentID, &deployment);
+    const ApplicationConfig base = deployment.plan.config;
+    ContainerView *members[2] = {};
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      ContainerView *member = members[index] = new ContainerView();
+      member->uuid = rack.uuid + 0x200 + index;
+      member->deploymentID = deploymentID;
+      member->applicationID = base.applicationID;
+      member->machine = &machine;
+      member->lifetime = ApplicationLifetime::base;
+      member->state = ContainerState::healthy;
+      member->runtime_nLogicalCores = uint16_t(applicationSharedCPUCoreHint(base));
+      member->runtime_memoryMB = base.totalMemoryMB();
+      member->runtime_storageMB = base.totalStorageMB();
+      deployment.containers.insert(member);
+      brain.containers.insert_or_assign(member->uuid, member);
+      machine.upsertContainerIndexEntry(deploymentID, member);
+    }
+    const int32_t before = machine.memoryMB_available = 4'096;
+
+    VerticalScaler rule = sharedCPUScaler(Scaler::Direction::upscale, 0.50, 128);
+    rule.name.assign(ProdigyMetrics::runtimeContainerMemoryUtilPctName);
+    rule.resource = ScalingDimension::memory;
+    rule.minEvaluationIntervalSeconds = 1;
+    deployment.plan.verticalScalers.push_back(rule);
+    int64_t nowMs = Time::now<TimeResolution::ms>();
+    auto evaluate = [&] {
+      nowMs += 120'000;
+      brain.metrics.record(deploymentID, members[1]->uuid, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), nowMs - 1'000, 0.99);
+      ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, nowMs);
+    };
+
+    evaluate();
+    const bool raised = deployment.plan.config.memoryMB == base.memoryMB + 128 && machine.memoryMB_available == before - 256;
+    deployment.refuseVerticalResize(members[0], uint16_t(applicationSharedCPUCoreHint(base)), base.memoryMB, base.storageMB,
+                                    true, nowMs);
+    deployment.observeVerticalResize(members[1], uint16_t(applicationSharedCPUCoreHint(base)),
+                                     deployment.plan.config.totalMemoryMB(), base.totalStorageMB(), nowMs);
+    const bool returned = machine.memoryMB_available == before - 128;
+
+    if (step == Step::down)
+    {
+      deployment.plan.verticalScalers[0].direction = Scaler::Direction::downscale;
+      deployment.plan.verticalScalers[0].threshold = 1.0;
+    }
+    if (step == Step::noRoom) machine.memoryMB_available = 128;
+    evaluate();
+    if (step == Step::up)
+      suite.expect(ready && raised && returned && deployment.plan.config.memoryMB == base.memoryMB + 256 &&
+                       machine.memoryMB_available == before - 512,
+                   "stateless_step_up_charges_a_refused_replica_in_full");
+    else if (step == Step::down)
+      suite.expect(ready && raised && returned && deployment.plan.config.memoryMB == base.memoryMB &&
+                       machine.memoryMB_available == before,
+                   "stateless_step_down_leaves_a_refused_replica_charged_for_its_grant");
+    else
+    {
+      ApplicationConfig reserved = {};
+      suite.expect(ready && raised && returned && deployment.plan.config.memoryMB == base.memoryMB + 128 &&
+                       machine.memoryMB_available == 128 && deployment.refusedResizeReservation(members[0], reserved) &&
+                       reserved.memoryMB == base.memoryMB,
+                   "stateless_step_without_room_does_not_recharge_a_refused_replica");
+    }
+
+    for (ContainerView *member : members)
+    {
+      deployment.containers.erase(member);
+      machine.removeContainerIndexEntry(member->deploymentID, member);
+      brain.containers.erase(member->uuid);
+      delete member;
+    }
+    brain.deployments.erase(deploymentID);
+    brain.machines.erase(&machine);
+    brain.racks.erase(rack.uuid);
+    thisBrain = savedBrain;
+  }
+}
+
 // A machine hosting a dedicated and a shared deployment keeps every in-place
 // step of either: both move the machine's CPU commitments, and both pools'
 // availability is recomputed from those commitments, so a shared step cannot
@@ -12708,6 +12812,58 @@ static void testRoutineStatefulConstructiveAllMastersSeedsThenRetires(TestSuite&
   fixture.source = nullptr;
 }
 
+// The first new member serves, and then fails for good: while the rollout goes
+// on, or once nothing else of it is left. A holder of the data seeds another
+// one. No further member goes down before that one is healthy, and the rollout
+// completes.
+static void testRoutineStatefulServingSuccessorLostIsReplaced(TestSuite& suite, bool last)
+{
+  const std::string prefix = last ? "routine_successor_lost_at_the_end_" : "routine_successor_lost_midway_";
+  const auto expect = [&](bool condition, const char *name) { suite.expect(condition, (prefix + name).c_str()); };
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true, 3);
+  ApplicationDeployment *successor = fixture.successor;
+  expect(fixture.ready, "fixture_ready");
+  if (!fixture.ready) return;
+  fixture.fillPredecessorMachines();
+  successor->plan.config.memoryMB *= 2;
+  successor->deploy();
+
+  uint32_t fewest = 3;
+  const auto serve = [&](ContainerView *member) {
+    ContainerView *held = fixture.heldRetirement();
+    successor->containerIsHealthy(member);
+    successor->containerIsRuntimeReady(member);
+    fewest = std::min(fewest, fixture.healthyMembers());
+    if (held != nullptr && held->state == ContainerState::destroying) fixture.acknowledgeRetired(held);
+  };
+  ContainerView *first = fixture.launchedSuccessor();
+  expect(first != nullptr, "launches_the_first");
+  if (first == nullptr) return;
+  serve(first);
+  if (last) serve(fixture.launchedSuccessor());
+  ContainerView *awaited = fixture.launchedSuccessor();
+  const uint32_t predecessors = fixture.livePredecessors();
+  successor->containerFailed(first, 1, SIGSEGV, "failed"_ctv, false);
+  expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 && successor->nDeployed() == 2 &&
+             successor->pendingReplacementGroups.size() == 1 && fixture.brain.machineCapacityFreed, "leaves_an_open_slot");
+  if (last) serve(awaited);
+  successor->placePendingReplacements();
+  if (!last)
+  {
+    serve(awaited);
+    expect(fixture.livePredecessors() == predecessors, "takes_no_other_member_down_first");
+  }
+  ContainerView *next = fixture.launchedSuccessor();
+  expect(next != nullptr && next != awaited && !next->initialEmptyStoreAuthorized && next->subscriptions.contains(fixture.roles.seeding),
+         "is_replaced_from_its_group");
+  for (uint32_t step = 0; step < 4 && fixture.launchedSuccessor() != nullptr; ++step) serve(fixture.launchedSuccessor());
+  expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 && successor->previous == nullptr &&
+             successor->nHealthy() == 3 && successor->containers.size() == 3, "completes_the_version_change");
+  expect(fewest >= 2, "keeps_the_majority");
+  fixture.source = nullptr;
+}
+
 // Neither replacement mode, an in-place-only plan that cannot update a member
 // in place, and a queue that would retire members ahead of their successors
 // (a whole-set replacement) are all refused without retiring anything.
@@ -17314,6 +17470,80 @@ static void testExitCrossingAKill(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// A replica that leaves a drained machine crashes for good before its
+// replacement serves. The move gave its slot away when it was planned, so the
+// loss opens no second one and does not end a rollout.
+static void testMovingReplicaThatFailsKeepsItsReplacementOnly(TestSuite& suite, DeploymentState state)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'240 + uint32_t(state)));
+  h.deployment.plan.moveConstructively = true;
+  h.deployment.plan.stateless.nBase = h.deployment.nTargetBase = 2;
+  Machine *drained = h.addMachine(MachineLifetime::owned, 1);
+  Machine *kept = h.addMachine(MachineLifetime::owned, 1);
+  Machine *spare = h.addMachine(MachineLifetime::owned, 2);
+  ContainerView *moving = h.seedHealthy(drained, ApplicationLifetime::base);
+  h.seedHealthy(kept, ApplicationLifetime::base);
+  h.deployment.state = state;
+  drained->state = MachineState::decommissioning;
+  h.deployment.drainMachine(drained, false);
+  suite.expect(h.ready && moving->state == ContainerState::aboutToDestroy && h.deployment.nDeployedBase == 2 &&
+                   h.liveOn(spare, ApplicationLifetime::base) == 1 && h.deployment.countPerMachine[drained] == 0,
+               "moving_replica_hands_its_slot_to_its_replacement");
+  if (moving->state != ContainerState::aboutToDestroy) return;
+
+  h.deployment.containerFailed(moving, 1, SIGSEGV, "crashed"_ctv, true);
+  h.deployment.containerFailed(moving, 2, 0, "startup failed"_ctv, false);
+  suite.expect(h.deployment.state == state && h.brain.failureCount == 0 && h.deployment.nDeployedBase == 2 &&
+                   h.deployment.countPerMachine[drained] == 0 && h.deployment.countPerRack[drained->rack] == 0 &&
+                   h.liveOn(spare, ApplicationLifetime::base) == 1 && h.live(ApplicationLifetime::base) == 2,
+               "moving_replica_that_fails_opens_no_second_slot");
+  h.markScheduledHealthy();
+  suite.expect(h.deployment.nDeployedBase == 2 && h.deployment.nHealthyBase == 2 && h.live(ApplicationLifetime::base) == 2 &&
+                   h.deployment.waitingOnContainers.empty() && h.deployment.state == DeploymentState::running,
+               "moving_replica_that_fails_leaves_exactly_the_target");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// Of two replicas a rollout launched together, one serves, then crashes for
+// good while the other is still awaited. It is replaced, and the rollout ends.
+static void testServingReplicaLostDuringARolloutIsReplaced(TestSuite& suite, bool afterTheOthers)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'250 + afterTheOthers));
+  ApplicationDeployment& deployment = h.deployment;
+  deployment.plan.stateless.nBase = deployment.nTargetBase = 2;
+  h.addMachine(MachineLifetime::owned, 2);
+  h.addMachine(MachineLifetime::owned, 2);
+  deployment.state = DeploymentState::deploying;
+  deployment.architect(nullptr, false, false, false);
+  deployment.schedule(nullptr);
+  Vector<ContainerView *> launched;
+  for (ContainerView *container : deployment.containers)
+    if (container->state == ContainerState::scheduled) launched.push_back(container);
+  suite.expect(h.ready && launched.size() == 2 && deployment.nDeployedBase == 2, "rollout_launches_two_replicas");
+  if (launched.size() != 2) return;
+
+  auto healthy = [&](ContainerView *container) {
+    deployment.containerIsRuntimeReady(container);
+    deployment.containerIsHealthy(container);
+  };
+  healthy(launched[0]);
+  deployment.containerFailed(launched[0], 1, SIGSEGV, "crashed"_ctv, true);
+  if (afterTheOthers) healthy(launched[1]);
+  suite.expect(deployment.state == DeploymentState::deploying, "rollout_waits_for_the_replica_that_restarts");
+  deployment.containerFailed(launched[0], 2, 0, "startup failed"_ctv, false);
+  suite.expect(deployment.state == DeploymentState::deploying && h.brain.failureCount == 0 && deployment.nDeployedBase == 2 &&
+                   h.live(ApplicationLifetime::base) == 2,
+               "rollout_replaces_a_replica_that_served_and_is_lost");
+  h.markScheduledHealthy(); // one still awaited launches the queued replacement
+  h.markScheduledHealthy();
+  suite.expect(deployment.state == DeploymentState::running && deployment.nDeployedBase == 2 && deployment.nHealthyBase == 2 &&
+                   h.live(ApplicationLifetime::base) == 2,
+               "rollout_ends_once_the_replacement_serves");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A member that is down when its retirement is planned is in no healthy count.
 // It crashes, recovers and leaves without disturbing the others' count.
 static void testDownMemberIsRetiredUncounted(TestSuite& suite)
@@ -18346,6 +18576,55 @@ static void testMemberReportedLateKeepsItsSlot(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// The master changes after a rollout has replaced one member, and the new
+// member fails for good before the new master resumed the rollout. It is
+// replaced first, from the two old members, and the rollout goes on.
+static void testServingSuccessorLostAfterAMasterChange(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, true, 3);
+  ApplicationDeployment *successor = fixture.successor;
+  ContainerView *replaced = fixture.members[0];
+  fixture.brain.mesh->stopAllAdvertisments(replaced);
+  replaced->machine->removeContainerIndexEntry(replaced->deploymentID, replaced);
+  fixture.source->containers.erase(replaced);
+  fixture.source->containersByShardGroup.eraseEntry(0, replaced);
+  fixture.source->nDeployedBase = fixture.source->nHealthyBase = 2;
+  fixture.brain.containers.erase(replaced->uuid);
+  fixture.members[0] = nullptr;
+  restorePlannedMembers(fixture, 3);
+  fixture.brain.machinesWithoutIt.insert(&fixture.machines[4]);
+  fixture.brain.machinesWithoutIt.insert(&fixture.machines[5]);
+  successor->releaseUnpairedReservationsInChain(false);
+  ContainerView *serving = fixture.brain.containers.at(uint128_t(restoredMemberUUID));
+  serving->state = ContainerState::healthy;
+  serving->runtimeReady = true;
+  serving->fragment = 40;
+  successor->state = DeploymentState::none;
+  successor->containerFailed(serving, 1, SIGSEGV, "failed"_ctv, false);
+  suite.expect(fixture.ready && successor->state == DeploymentState::none && successor->containers.empty() &&
+                   fixture.brain.recoveryRechecks == 1 && fixture.brain.failureCount == 0,
+               "successor_lost_after_a_master_change_asks_for_recovery");
+  successor->recoverAfterReboot();
+  ContainerView *next = fixture.launchedSuccessor();
+  suite.expect(successor->state == DeploymentState::deploying && next != nullptr && !next->initialEmptyStoreAuthorized &&
+                   next->subscriptions.contains(fixture.roles.seeding) && fixture.livePredecessors() == 2,
+               "successor_lost_after_a_master_change_is_replaced");
+  uint32_t fewest = 3;
+  for (uint32_t step = 0; step < 4 && (next = fixture.launchedSuccessor()) != nullptr; ++step)
+  {
+    successor->containerIsHealthy(next);
+    successor->containerIsRuntimeReady(next);
+    fewest = std::min(fewest, fixture.healthyMembers());
+    if (ContainerView *retiring = fixture.destroyingPredecessor()) fixture.acknowledgeRetired(retiring);
+  }
+  suite.expect(successor->state == DeploymentState::running && successor->nHealthy() == 3 && successor->previous == nullptr &&
+                   fixture.brain.failureCount == 0 && fewest == 3,
+               "successor_lost_after_a_master_change_completes_the_rollout");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A master change during a constructive rollout: its planned members are on
 // machines of their own and take over nobody. While it is not certain that no
 // Neuron launched them, the rollout waits and says so once. Two machines then
@@ -18615,6 +18894,28 @@ static void testStoppedRolloutReturnsToItsPredecessor(TestSuite& suite, RolloutS
 
 enum class PartialRolloutStop { crashed, launchRefused, launchRecordLost, routeWait };
 
+// A new master has recovered a complete deployment and waits only for its
+// routes. A replica that fails for good meanwhile is replaced once it runs.
+static void testReplicaLostDuringARestoredRouteWaitIsReplaced(TestSuite& suite, bool routesConfirmed)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'260 + routesConfirmed));
+  ApplicationDeployment& serving = h.deployment;
+  serving.plan.stateless.nBase = serving.nTargetBase = 2;
+  ContainerView *lost = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  ContainerView *staying = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  serving.state = DeploymentState::none;
+  serving.restoredRunningAwaitsWormholeRoutes = true;
+  serving.restoredRunningAwaitingSinceMs = 1'000;
+
+  serving.containerFailed(lost, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  suite.expect(h.ready && serving.state == DeploymentState::none, "restored_route_wait_goes_on_after_a_loss");
+  if (routesConfirmed) serving.completeRestoredRunning();
+  else suite.expect(serving.expireRestoredRunningRouteWait(2'000, 1'000), "restored_route_wait_expires");
+  suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == 1 && serving.containers.size() == 2 && serving.containers.contains(staying) &&
+                   serving.nDeployedBase == 2 && serving.nTarget() == 2,
+               "restored_route_wait_replaces_the_replica_it_lost");
+}
+
 // A rollout that fails after some of its replicas serve hands back to its
 // predecessor all the same. Those that serve keep doing so and hold their
 // slots, and the predecessor fills the others, now and whenever one is lost.
@@ -18666,6 +18967,7 @@ static void testPartialRolloutReturnsToItsPredecessor(TestSuite& suite, PartialR
   ContainerView *remaining = nullptr;
   for (ContainerView *container : serving.containers)
     if (container != retired) remaining = container;
+  Machine *vacated = retired->machine;
   if (replicaLost)
   {
     serving.containerFailed(remaining, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
@@ -18734,6 +19036,8 @@ static void testPartialRolloutReturnsToItsPredecessor(TestSuite& suite, PartialR
                "partial_rollout_stops_no_replica_that_serves");
   suite.expect(live(serving) == (replicaLost ? 2 - held : 1) && serving.nTarget() == 2 && serving.nWanted() == 2 - held,
                "partial_rollout_fills_only_the_slots_left_open");
+  suite.expect(serving.countPerMachine[vacated] == h.liveOn(vacated, ApplicationLifetime::base),
+               "partial_rollout_returns_the_place_of_a_replaced_replica");
   const DeploymentStatusReport report = serving.generateReport();
   suite.expect(stringContains(report.rolloutHold, "still serves"), "partial_rollout_reports_the_slots_the_failed_version_holds");
 
@@ -19366,6 +19670,60 @@ static void testCompactionCountsWhatItFreesOnce(TestSuite& suite, bool rollout, 
   suite.expect(donorsOnReceiver == 1 && h.deployment.waitingOnCompactions, "compaction_once_moves_the_donor");
   suite.expect(h.liveOn(host, ApplicationLifetime::base) == 2 && h.deployment.nDeployedBase == 2 && h.brain.lastRequestedMachines == 2,
                "compaction_once_places_what_the_donor_frees");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// Compaction restarts another application's replica to make room, so it does
+// that only on a machine the short instance may take. A base instance never
+// runs on a spot machine, whatever the deployment's surge count is.
+static void testCompactionMakesRoomOnlyWhereAnInstanceMayGo(TestSuite& suite, bool surgeIsShort)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'150 + (surgeIsShort ? 1 : 0)));
+  h.deployment.plan.config.memoryMB = 1500;
+  Machine *spot = h.addMachine(MachineLifetime::spot, 3);      // six cores
+  Machine *receiver = h.addMachine(MachineLifetime::owned, 2); // four cores
+  receiver->memoryMB_available = 1200;                         // room for the moved replica only
+
+  ApplicationDeployment donor;
+  seedCommonPlan(donor, false);
+  donor.plan.config.applicationID = 31'152;
+  donor.plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+  donor.plan.config.nLogicalCores = 4;
+  donor.plan.stateless.nBase = 1;
+  donor.plan.stateless.moveableDuringCompaction = true;
+  donor.plan.moveConstructively = true;
+  donor.state = DeploymentState::running;
+  donor.nTargetSurge = donor.nDeployedSurge = donor.nHealthySurge = 1;
+  donor.countPerMachine[spot] = 1;
+  donor.countPerRack[spot->rack] = 1;
+  h.brain.deployments.insert_or_assign(donor.plan.config.deploymentID(), &donor);
+  ContainerView *replica = new ContainerView();
+  replica->uuid = h.nextUUID++;
+  replica->deploymentID = donor.plan.config.deploymentID();
+  replica->applicationID = donor.plan.config.applicationID;
+  replica->machine = spot;
+  replica->lifetime = ApplicationLifetime::surge;
+  replica->state = ContainerState::healthy;
+  replica->runtimeReady = true;
+  donor.containers.insert(replica);
+  h.brain.containers.insert_or_assign(replica->uuid, replica);
+  spot->upsertContainerIndexEntry(replica->deploymentID, replica);
+  prodigyDebitMachineScalarResources(spot, donor.plan.config, 1);
+
+  // A promotion turned both surge targets into base targets. One instance
+  // still runs on the spot machine, which is now full.
+  h.seedHealthy(spot, ApplicationLifetime::surge);
+  h.deployment.nTargetBase = surgeIsShort ? 0 : 2;
+  h.deployment.nTargetSurge = surgeIsShort ? 2 : 0;
+  suite.expect(h.ready && spot->nLogicalCores_available == 0, "compaction_room_fills_the_spot_machine");
+  h.deployment.spinStatelessForAutoscale();
+
+  const bool moved = donor.containers.size() > 1 || donor.toSchedule.empty() == false;
+  suite.expect(moved == surgeIsShort, "compaction_room_moves_a_replica_only_for_an_instance_that_may_go_there");
+  suite.expect(h.deployment.waitingOnCompactions == surgeIsShort, "compaction_room_waits_only_for_a_useful_move");
+  suite.expect(h.deployment.nDeployedSurge == (surgeIsShort ? 2 : 1) && h.deployment.nDeployedBase == 0, "compaction_room_places_only_surge_on_spot");
+  suite.expect(surgeIsShort || h.brain.lastRequestedMachines == 2, "compaction_room_asks_for_durable_machines");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -20617,6 +20975,9 @@ static void testDeploymentAuditFixes(TestSuite& suite)
       expectChildScenario(suite, rollout ? "compaction_counts_once_for_a_rollout" : "compaction_counts_once_for_a_serving_deployment",
                           [=](TestSuite& local) { testCompactionCountsWhatItFreesOnce(local, rollout, constructive); });
   }
+  for (bool surgeIsShort : {false, true})
+    expectChildScenario(suite, surgeIsShort ? "compaction_makes_room_for_surge_on_spot" : "compaction_makes_no_room_for_base_on_spot",
+                        [=](TestSuite& local) { testCompactionMakesRoomOnlyWhereAnInstanceMayGo(local, surgeIsShort); });
   expectChildScenario(suite, "canary_stage_ends_when_no_machine_fits", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::neverPlaced); });
   expectChildScenario(suite, "canary_stage_ends_when_a_lost_canary_has_no_machine", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::hostLost); });
   expectChildScenario(suite, "canary_stage_ends_when_a_canary_crashes_first", [](TestSuite& local) { testCanaryStageEndsShort(local, CanaryEnd::crashed); });
@@ -20644,6 +21005,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "paired_reservations_keep_their_handoff", testPairedReservationsKeepTheirHandoff);
   expectChildScenario(suite, "restored_first_rollout_starts_over", testRestoredFirstRolloutStartsOver);
   expectChildScenario(suite, "member_reported_late_keeps_its_slot", testMemberReportedLateKeepsItsSlot);
+  expectChildScenario(suite, "successor_lost_after_a_master_change", testServingSuccessorLostAfterAMasterChange);
   expectChildScenario(suite, "restored_constructive_rollout_starts_over", testRestoredConstructiveRolloutStartsOver);
   expectChildScenario(suite, "drain_waits_for_the_proof_of_a_restored_member", testDrainWaitsForTheProofOfARestoredMember);
   expectChildScenario(suite, "refused_launch_leaves_with_its_machine", testRefusedLaunchLeavesWithItsMachine);
@@ -20669,6 +21031,17 @@ static void testDeploymentAuditFixes(TestSuite& suite)
     expectChildScenario(suite, "refused_stateful_rollout_returns_to_its_predecessor",
                         [=](TestSuite& local) { testRefusedStatefulRolloutReturnsToItsPredecessor(local, inPlace); });
   expectChildScenario(suite, "down_member_is_retired_uncounted", testDownMemberIsRetiredUncounted);
+  for (bool routesConfirmed : {false, true})
+    expectChildScenario(suite, "replica_lost_during_a_restored_route_wait_is_replaced",
+                        [=](TestSuite& local) { testReplicaLostDuringARestoredRouteWaitIsReplaced(local, routesConfirmed); });
+  expectChildScenario(suite, "moving_replica_that_fails",
+                      [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::running); });
+  expectChildScenario(suite, "moving_replica_that_fails_in_a_rollout",
+                      [](TestSuite& local) { testMovingReplicaThatFailsKeepsItsReplacementOnly(local, DeploymentState::deploying); });
+  expectChildScenario(suite, "serving_replica_lost_in_a_rollout",
+                      [](TestSuite& local) { testServingReplicaLostDuringARolloutIsReplaced(local, false); });
+  expectChildScenario(suite, "serving_replica_lost_at_the_end_of_a_rollout",
+                      [](TestSuite& local) { testServingReplicaLostDuringARolloutIsReplaced(local, true); });
   expectChildScenario(suite, "stalled_successor_is_not_the_last_data_holder", testStalledSuccessorIsNotTheLastDataHolder);
   expectChildScenario(suite, "rollout_reuses_the_machines_it_frees", testRolloutReusesTheMachinesItFrees);
   expectChildScenario(suite, "destroyed_held_member_releases_the_rollout",
@@ -20829,6 +21202,7 @@ int main(void)
   if (std::getenv("PRODIGY_TEST_SHARED_CPU_VERTICAL_ONLY") != nullptr)
   {
     testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
+    testStatelessStepChargesARefusedReplicaInFull(suite);
     testMixedCPUModesStepOnOneMachine(suite);
     testDedicatedPlacementNeverOvercommitsSharedPool(suite);
     testCPUDecreaseStopsAtTheDurableFloor(suite);
@@ -26813,6 +27187,7 @@ int main(void)
   testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
   testAllSubscriberFollowsEveryAllMastersMember(suite);
   testSharedCPUStatelessVerticalScalingStepsInPlace(suite);
+  testStatelessStepChargesARefusedReplicaInFull(suite);
   testDedicatedPlacementNeverOvercommitsSharedPool(suite);
   testMixedCPUModesStepOnOneMachine(suite);
   testCPUDecreaseStopsAtTheDurableFloor(suite);
@@ -26824,6 +27199,10 @@ int main(void)
   testLostShardGrowthWithUnfinishedReplacements(suite);
   testGrowthSlotIsNeverFilledEmpty(suite);
   testShardGrowthWithoutAShardingRole(suite);
+  testFailedStatefulMemberIsReplaced(suite);
+  testFailedStatefulMemberIsReplacedInEveryState(suite);
+  testRoutineStatefulServingSuccessorLostIsReplaced(suite, false);
+  testRoutineStatefulServingSuccessorLostIsReplaced(suite, true);
   testShardGrowthClosesInTheCurrentTerm(suite);
   {
     ScopedFreshRing ring;

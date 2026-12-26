@@ -1504,8 +1504,10 @@ public:
                 break;
               }
 
+              // notifySubscriber speaks for the new subscriber alone: the
+              // donor runs on and must be told what it lost.
               MeshNode *adv = *advIt;
-              destroyPairing("exclusiveSome-rebalance-donor", adv, donor, service, true /* notifyAdvertiser */, notifySubscriber, true /* eraseFromAdvertiser */, false /* eraseFromSubscriber */);
+              destroyPairing("exclusiveSome-rebalance-donor", adv, donor, service, true /* notifyAdvertiser */, true /* notifySubscriber */, true /* eraseFromAdvertiser */, false /* eraseFromSubscriber */);
               donorSet.erase(advIt);
               createPairing(adv, subscriber, service, true /* notifyAdvertiser */, notifySubscriber);
             }
@@ -1597,7 +1599,9 @@ public:
           subscriber->subscribedTo.eraseAllEntriesAfter(service, [&](MeshNode *advertiser) -> void {
             destroyPairing("stopSubscription-exclusiveSome-redistribute", advertiser, subscriber, service, true /* notifyAdvertiser */, notifySubscriber, true /* eraseFromAdvertiser */, false /* eraseFromSubscriber */);
 
-            createPairing(advertiser, somes[recipientIndex], service, true /* notifyAdvertiser */, notifySubscriber);
+            // The recipient runs on, even when the leaving subscriber's
+            // process is already gone and is told nothing.
+            createPairing(advertiser, somes[recipientIndex], service, true /* notifyAdvertiser */, true /* notifySubscriber */);
 
             recipientIndex = (recipientIndex + 1) % somes.size();
           });

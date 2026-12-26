@@ -383,6 +383,8 @@ static void testProtectedBundleInstall(TestSuite& suite, const String& bundlePat
                    retainedSuccessor.st_dev == publishedSuccessor.st_dev &&
                    retainedSuccessor.st_ino == publishedSuccessor.st_ino && fileExists(sentinelFile),
                "transaction_authenticated_retirement_removes_only_exact_predecessor");
+  // An exec forgets the published transaction and releases its install lock.
+  prodigyClearPreparedBundleInstall(completed);
 
   // Ordinary Brain exec retains exactly one predecessor across successor
   // startup. It is released only while a later update is being prepared,
@@ -408,6 +410,7 @@ static void testProtectedBundleInstall(TestSuite& suite, const String& bundlePat
   liveRecordPath.append(prodigySelfExecBundleRetirementRecordName);
   suite.expect(fileExists(selfExecPredecessor) && fileExists(liveRecordPath),
                "self_exec_success_retains_one_rollback_root_and_record");
+  prodigyClearPreparedBundleInstall(selfExec);
 
   ProdigyPreparedBundleInstall overlapping = {};
   suite.expect(!prodigyPrepareSelfExecBundleInstall(bundlePath, installRoot,

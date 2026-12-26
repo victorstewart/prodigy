@@ -2564,6 +2564,12 @@ int main(void)
     std::printf("REMOTE_INSTALL order lock=%zu python=%zu preflight=%zu stop=%zu recovery=%zu removeOld=%zu lineage=%zu\n",
                 lock, python, preflight, stop, recovered, removed, lineage);
     suite.expect(lock != std::string::npos && lock < at("command -v zstd") && lock < stop, "plan_install_command_holds_the_machine_install_lock");
+    // A stuck Prodigy never releases the install root lock, so the stop comes
+    // first; the Prodigy that starts at the end must find it free.
+    const size_t rootLock = at("flock -w " + std::to_string(prodigyInstallRootLockWaitSeconds) + " 9"), store = at(" --persist-only "),
+                 rootFree = at("exec 9>&-");
+    suite.expect(stop < rootLock && rootLock < store && store < rootFree && rootFree < restart && restart != std::string::npos,
+                 "plan_install_command_replaces_the_root_under_its_lock");
     suite.expect(python != std::string::npos && python < stop, "plan_install_command_checks_python3_before_stopping_prodigy");
     suite.expect(recovered != std::string::npos && removed != std::string::npos && recovered < removed,
                  "plan_install_command_recovers_an_interrupted_install_before_removing_root_prev");

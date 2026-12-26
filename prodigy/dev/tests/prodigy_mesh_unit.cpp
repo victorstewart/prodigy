@@ -468,6 +468,38 @@ static void testExclusiveSomePaths(TestSuite& suite)
   suite.expect(a4.advertisingTo.countEntriesFor(meshService) == 0, "mesh_some_advertiser4_cleared_after_last_subscriber_stop");
 }
 
+// A subscriber that starts or is destroyed is told nothing about its own
+// pairings, but the subscribers it takes advertisers from, or leaves them to,
+// keep running and must hear of every change.
+static void testExclusiveSomePeersHearOfSilentChanges(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode advertisers[4];
+  TestMeshNode running;
+  TestMeshNode starting;
+  for (uint32_t index = 0; index < 4; ++index)
+  {
+    initNode(advertisers[index], uint16_t(41 + index), 0x41 + index);
+    configureAdvertisement(advertisers[index], meshService, meshPort);
+  }
+  initNode(running, 51, 0x51);
+  initNode(starting, 52, 0x52);
+  configureSubscription(running, meshService, SubscriptionNature::exclusiveSome);
+  configureSubscription(starting, meshService, SubscriptionNature::exclusiveSome);
+
+  mesh.subscribe(meshService, &running, SubscriptionNature::exclusiveSome, true);
+  for (TestMeshNode& advertiser : advertisers) mesh.advertise(meshService, &advertiser, meshPort, true);
+  suite.expect(running.subscriptionActivateCalls == 4, "mesh_some_running_subscriber_told_of_all_advertisers");
+
+  mesh.subscribe(meshService, &starting, SubscriptionNature::exclusiveSome, false);
+  suite.expect(starting.subscribedTo.countEntriesFor(meshService) == 2 && starting.subscriptionActivateCalls == 0, "mesh_some_starting_subscriber_takes_its_share_silently");
+  suite.expect(running.subscriptionDeactivateCalls == 2, "mesh_some_donor_told_of_pairings_a_starting_subscriber_took");
+
+  mesh.stopAllSubscriptions(&starting);
+  suite.expect(starting.subscriptionDeactivateCalls == 0, "mesh_some_destroyed_subscriber_told_nothing");
+  suite.expect(running.subscribedTo.countEntriesFor(meshService) == 4 && running.subscriptionActivateCalls == 6, "mesh_some_recipient_told_of_pairings_a_destroyed_subscriber_left");
+}
+
 static void testAllAndStopAllPaths(TestSuite& suite)
 {
   Mesh mesh;
@@ -1382,6 +1414,7 @@ int main(void)
   testAnyUnpairedStartupPath(suite);
   testStopAdvertisementPreservesSubscriberDeactivatePort(suite);
   testExclusiveSomePaths(suite);
+  testExclusiveSomePeersHearOfSilentChanges(suite);
   testAllAndStopAllPaths(suite);
   testAllSubscriptionSkipsSelfPairing(suite);
   testAllStatefulStartupSequencePairsEveryReplica(suite);
