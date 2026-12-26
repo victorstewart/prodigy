@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <deque>
+#include <thread>
 
 // Two clusters pair a store with real container views and deployments
 // (prodigy/brain/fleet.stores.h): what reaches the containers of each, in
@@ -233,8 +234,7 @@ Side::Side(Fleet& _fleet, uint8_t _tag, uint32_t groups) : fleet(_fleet), tag(_t
     cluster.name.assign(std::string_view(other == 1 ? "home" : "denver"));
     roster.clusters.push_back(cluster);
   }
-  stores = std::make_unique<FleetStores>(brain);
-  stores->use(this);
+  stores = std::make_unique<FleetStores>(brain, this);
 }
 
 Side::~Side()
@@ -324,8 +324,7 @@ static void pairs(void)
   fleet.link(false);
   fleet.a.own();
   fleet.a.stores.reset();
-  fleet.a.stores = std::make_unique<FleetStores>(fleet.a.brain);
-  fleet.a.stores->use(&fleet.a);
+  fleet.a.stores = std::make_unique<FleetStores>(fleet.a.brain, &fleet.a);
   fleet.a.brain.collecting = true;
   fleet.a.clearControls();
   fleet.b.clearControls();
@@ -449,6 +448,170 @@ static void definitions(void)
          "only_a_stores_own_cousin_role_needs_no_declaration");
 }
 
+// The Brain of one cluster as its fleet owner sees it: a single Brain, whose
+// machines confirm their routing at once when told to.
+struct Linked final : ProdigyFleetHost {
+  Side& side;
+  ProdigyManagementStaticKey key;
+  uint16_t *ports; // by cluster
+  bool confirms = false;
+  std::vector<std::pair<uint128_t, uint64_t>> routed;
+  ProdigyFleetControl control {*this};
+
+  Linked(Side& _side, uint16_t *_ports) : side(_side), ports(_ports)
+  {
+    prodigyManagementGenerateStaticKey(key);
+    side.own();
+    side.stores.reset();
+    side.stores = std::make_unique<FleetStores>(side.brain, &control);
+  }
+
+  ~Linked()
+  {
+    side.own();
+    side.stores.reset();
+  }
+
+  static ProdigyFleetLinkRuntime::Endpoint loopback(uint16_t port)
+  {
+    return ProdigyFleetLinkRuntime::Endpoint::of(IPAddress("127.0.0.1", false), port);
+  }
+
+  static uint16_t freePort(void)
+  {
+    auto address = loopback(0);
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    (void)::bind(fd, address.raw(), address.length);
+    (void)::getsockname(fd, address.raw(), &address.length);
+    ::close(fd);
+    return address.port();
+  }
+
+  void pump(void)
+  {
+    side.own();
+    control.drain();
+    control.reconcile();
+    if (confirms)
+      for (auto [machine, generation] : std::exchange(routed, {})) control.machineConfirmed(machine, generation);
+    side.stores->tick();
+  }
+
+  bool configure(const ProdigyFleetConfigure& asked)
+  {
+    ProdigyFleetConfigure request = asked;
+    auto applied = std::make_shared<bool>(false);
+    side.own();
+    control.configure(request, [applied](ProdigyFleetConfigure& reply) { *applied = reply.success; });
+    for (int round = 0; round < 1000 && !*applied; ++round)
+    {
+      pump();
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return *applied;
+  }
+
+  int64_t fleetNowMs(void) const override { return prodigyManagementSteadyMs(); }
+  int64_t fleetWallMs(void) const override { return int64_t(prodigyManagementWallMs()); }
+  bool fleetMaster(void) const override { return true; }
+  uint128_t fleetClusterUUID(void) const override { return 100 + side.tag; }
+  uint8_t fleetDatacenterTag(void) const override { return side.tag; }
+  uint128_t fleetBrainUUID(void) const override { return 1000 * side.tag; }
+  void fleetBrainPeers(std::vector<BrainPeer>&) const override {}
+  void persistFleetState(const ProdigyFleetState&, std::function<void(bool)> done) override { done(true); }
+  void sendFleetState(uint128_t, const String&) override {}
+  void fleetMachines(std::vector<uint128_t>& machines) const override
+  {
+    for (const Machine& machine : side.machines) machines.push_back(machine.uuid);
+  }
+  void sendFleetRouting(uint128_t machine, ProdigyFleetRouting& routing) override { routed.emplace_back(machine, routing.generation); }
+  void fleetContainersOutdated(void) override {}
+  void startFleetWake(int) override {}
+  void stopFleetWake(void) override {}
+  ProdigyFleetLinkRuntime::Config fleetLinkConfig(const ProdigyFleetRoster&, uint8_t localTag) const override
+  {
+    ProdigyFleetLinkRuntime::Config config = {};
+    config.localTag = localTag;
+    config.address = [ports = ports](uint8_t tag, ProdigyFleetLinkRuntime::Endpoint& endpoint) {
+      if (tag != 1 && tag != 2) return false;
+      endpoint = loopback(ports[tag]);
+      return true;
+    };
+    config.admits = [](const ProdigyFleetLinkRuntime::Endpoint& source) { return source.host() == loopback(0).host(); };
+    config.minimumRetryMs = 20;
+    config.maximumRetryMs = 100;
+    return config;
+  }
+};
+
+// The same over the real, encrypted link between two masters.
+static void linked(void)
+{
+  Fleet fleet(2, 2);
+  uint16_t ports[3] = {0, Linked::freePort(), Linked::freePort()};
+  Linked a(fleet.a, ports), b(fleet.b, ports);
+  const auto until = [&](const std::function<bool()>& done, int64_t limitMs) {
+    const int64_t deadlineMs = prodigyManagementSteadyMs() + limitMs;
+    for (;;)
+    {
+      a.pump();
+      b.pump();
+      if (done()) return true;
+      if (prodigyManagementSteadyMs() >= deadlineMs) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  };
+  std::array<uint8_t, 32> signingKey = {}, fleetKey = {};
+  prodigyFleetGenerateSigningKey(signingKey, fleetKey);
+  ProdigyFleetRoster roster = {};
+  roster.fleetUUID = 9;
+  roster.generation = 1;
+  roster.aggregate.network = IPAddress("2600:1:2::", true);
+  roster.aggregate.cidr = 40;
+  roster.aggregate = roster.aggregate.canonicalized();
+  for (Linked *each : {&a, &b})
+  {
+    ProdigyFleetCluster cluster = {};
+    cluster.tag = each->side.tag;
+    cluster.clusterUUID = each->fleetClusterUUID();
+    cluster.name.assign(std::string_view(each == &a ? "home" : "denver"));
+    cluster.publicKey = each->key.publicKey;
+    roster.clusters.push_back(cluster);
+  }
+  bool joined = true;
+  for (Linked *each : {&a, &b})
+  {
+    ProdigyFleetConfigure request = {};
+    request.fleetPublicKey = fleetKey;
+    request.clusterPrivateKey = each->key.privateKey;
+    prodigySignFleetRoster(roster, signingKey, request.roster);
+    joined &= each->configure(request);
+  }
+  expect(joined && until([&] { return a.control.fleetPeerConnected(2) && b.control.fleetPeerConnected(1); }, 5'000), "two_masters_link_up");
+  expect(!until([&] { return fleet.a.held(0, false) + fleet.a.held(0, true) + fleet.b.held(0, false) + fleet.b.held(0, true) != 0; }, 300),
+         "nothing_is_paired_before_the_machines_reach_the_other_cluster");
+  a.confirms = b.confirms = true;
+  expect(until([&] { return paired(fleet, 2); }, 5'000), "they_pair_the_store_over_the_link");
+  ProdigyFleetPeerStatus status = {};
+  status.tag = 2;
+  fleet.a.brain.fleetPairing->fleetPeerStatus(status);
+  expect(status.pairings == 4 && status.pairingsWaiting == 0, "and_count_their_pairings");
+
+  // A leaves while one of its machines is away.
+  Machine& away = *fleet.a.holder(0, false)->machine;
+  const int slot = std::exchange(away.neuron.fslot, -1);
+  ProdigyFleetConfigure leave = {};
+  const auto heldBy = [&](bool counts) {
+    uint32_t count = 0;
+    for (auto& view : fleet.a.views)
+      if ((view->machine == &away) == counts) count += view->heldSubscriptionPairings.size() + view->heldAdvertisementPairings.size();
+    return count;
+  };
+  expect(a.configure(leave) && until([&] { return heldBy(false) == 0; }, 3'000) && heldBy(true) != 0, "a_cluster_that_leaves_takes_its_pairings_back");
+  away.neuron.fslot = slot;
+  expect(until([&] { return heldBy(true) == 0; }, 3'000), "also_from_a_machine_that_returns_later");
+}
+
 int main(void)
 {
   // Control streams count as active only while a ring exists.
@@ -457,6 +620,7 @@ int main(void)
   pairs();
   failover();
   growing();
+  linked();
   std::printf("%s\n", failures == 0 ? "all passed" : "FAILED");
   return failures == 0 ? 0 : 1;
 }

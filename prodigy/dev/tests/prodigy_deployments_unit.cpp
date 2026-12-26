@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/fleet_growth_link.h>
 #include <prodigy/containerstore.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
@@ -4063,49 +4064,6 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
-// The link to one other cluster, whose words this test speaks.
-struct GrowthLink final : ProdigyFleetLinks {
-  ProdigyFleetRoster roster;
-  ProdigyFleetLinkUser *growth = nullptr;
-  ProdigyFleetGrowthReport last;
-  bool up = false;
-
-  GrowthLink()
-  {
-    for (uint8_t tag : {1, 2})
-    {
-      ProdigyFleetCluster cluster = {};
-      cluster.tag = tag;
-      cluster.name.assign(std::string_view(tag == 1 ? "home" : "denver"));
-      roster.clusters.push_back(cluster);
-    }
-  }
-
-  const ProdigyFleetRoster *fleetRoster(void) const override { return &roster; }
-  uint8_t fleetTag(void) const override { return 1; }
-  bool fleetPeerConnected(uint8_t) const override { return up; }
-  bool fleetPeersTried(void) const override { return true; }
-  bool fleetMachineReaches(uint128_t, uint8_t) const override { return false; }
-  const ProdigyFleetReportedProgress *fleetProgress(uint16_t, uint32_t, uint8_t, uint8_t) const override { return nullptr; }
-  void useFleetTopic(ProdigyFleetTopic topic, ProdigyFleetLinkUser *user) override { if (topic == ProdigyFleetTopic::growth) growth = user; }
-  bool sendFleetBody(uint8_t, ProdigyFleetTopic topic, const String& body) override
-  {
-    if (topic == ProdigyFleetTopic::growth) readFleet(body, last);
-    return up;
-  }
-
-  bool says(uint16_t applicationID, uint32_t groups, uint32_t wanted, ProdigyFleetGrowthRoom room, uint32_t missing = 0)
-  {
-    ProdigyFleetGrowthReport report = {};
-    report.applications.push_back({applicationID, groups, wanted, room, missing});
-    String body = {};
-    BitseryEngine::serialize(body, report);
-    return growth->fleetMessage(2, ProdigyFleetTopic::growth, body);
-  }
-
-  const ProdigyFleetGrowth *said(void) const { return last.applications.size() == 1 ? &last.applications[0] : nullptr; }
-};
-
 // The rule of a store that is copied to another cluster fires. No group is
 // added before the other cluster has room, and then the ordinary one is.
 template <typename Unchanged>
@@ -4119,10 +4077,9 @@ static void growWithFleet(TestSuite& suite, TestBrain& brain, ApplicationDeploym
   brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
   deployment.plan.fleet.scope = DeploymentFleetScope::every;
   deployment.plan.fleet.replicate = true;
-  GrowthLink link;
+  FleetGrowthLink link;
   {
-    FleetStores stores(brain);
-    stores.use(&link);
+    FleetStores stores(brain, &link);
     link.up = true;
     link.growth->fleetPeerUp(2);
     suite.expect(link.says(applicationID, 1, 1, Room::unknown) && unchanged(), "fleet_growth_waits_for_a_rule");

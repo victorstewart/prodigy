@@ -8815,7 +8815,7 @@ public:
   bool growsWithFleet(void) const
   {
     return thisBrain != nullptr && thisBrain->fleetGrowth != nullptr && plan.isStateful && !plan.stateful.neverShard &&
-           thisBrain->fleetGrowth->governs(plan.fleet);
+           thisBrain->fleetGrowth->governs(thisBrain->currentFleet(plan));
   }
 
   // Asks the clusters that copy this store for one more group. It stands

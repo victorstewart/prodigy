@@ -1864,10 +1864,12 @@ public:
   {
     if (container == nullptr || container->machine == nullptr || !isActiveMaster() || !neuronTakesFleet(container->machine)) return;
     const auto deployment = deployments.find(container->deploymentID);
-    if (deployment == deployments.end() || deployment->second == nullptr || deployment->second->plan.fleet.absent()) return;
+    if (deployment == deployments.end() || deployment->second == nullptr) return;
+    const DeploymentFleet shared = currentFleet(deployment->second->plan);
+    if (shared.absent()) return;
     ProdigyFleetContainerNotice notice = {};
     String body = {};
-    if (!fleet.control.containerNotice(deployment->second->plan.fleet, notice) || !prodigyEncodeFleetContainerNotice(notice, body)) return;
+    if (!fleet.control.containerNotice(shared, notice) || !prodigyEncodeFleetContainerNotice(notice, body)) return;
     container->machine->queueSend(NeuronTopic::fleetClusters, container->uuid, body);
   }
 
@@ -1878,9 +1880,8 @@ public:
       if (container != nullptr && container->machine == machine) sendFleetClusters(container);
   }
 
-  // Pairs and grows stores together with other clusters. It does nothing until
-  // it is given the links to them (FleetStores::use).
-  FleetStores fleetStores {*this};
+  // Pairs and grows stores together with other clusters.
+  FleetStores fleetStores {*this, &fleet.control};
 
   class StatefulStoreReceiptCache {
   public:
@@ -32357,6 +32358,7 @@ public:
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
     fleet.tick();
+    fleetStores.tick();
     observeOperatorIssues();
     forgetUnwantedOperatorMonitoring(Time::msSinceBoot());
     expirePanelReads(Time::msSinceBoot());

@@ -7,6 +7,7 @@
 #include <dirent.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/fleet_growth_link.h>
 #include <prodigy/iaas/runtime/runtime.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
@@ -1592,7 +1593,7 @@ public:
   // process, reduced to the binding the reset authority checks.
   void inheritWorkerExecCarrierForTest(const ProdigyWorkerBundleTransitionBinding& binding, const String& installed)
   {
-    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot = WorkerExecSnapshot {};
     // This fixture has no on-disk install root, so it carries no predecessor
     // stage root for retirement to re-check; the Neuron artifact unit covers
     // that check.
@@ -14956,6 +14957,49 @@ static void testOSUpdateNotStartedKeepsTheMachine(TestSuite& suite)
   suite.expect(machine.state == MachineState::healthy && !machine.osUpdateCommandIssued && machine.neuron.wBuffer.empty() &&
                    machine.osUpdateRefusal.empty() && iaas.reportHardwareFailureCalls == 0,
                "os_update_not_started_returns_the_machine_when_updates_end");
+}
+
+// Which cluster keeps a store from growing, and how many machines it lacks.
+static void testFleetGrowthShortageIsAnOperatorIssue(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  ResumableAddMachinesBrain brain = {};
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.ignited = true;
+  brain.brainConfig.datacenterFragment = 1;
+  BrainBase *previousBrain = std::exchange(thisBrain, &brain);
+  constexpr uint16_t applicationID = 4321;
+  brain.reservedApplicationNamesByID.insert_or_assign(applicationID, "Inventory"_ctv);
+  ApplicationDeployment deployment = {};
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.applicationID = applicationID;
+  deployment.plan.config.versionID = 1;
+  deployment.plan.isStateful = true;
+  deployment.plan.fleet.scope = DeploymentFleetScope::every;
+  deployment.plan.fleet.replicate = true;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  const auto told = [&](uint32_t missing) {
+    String detail = {};
+    detail.snprintf<"needs {itoa} more machines for shard group 2 than its budget has, and the clusters that copy the store wait for it"_ctv>(missing);
+    Vector<OperatorIssueTracker::Condition> conditions = {};
+    brain.collectOperatorIssueConditions(conditions);
+    return std::count_if(conditions.begin(), conditions.end(), [&](const auto& condition) {
+      return condition.subject == "Inventory in denver"_ctv && condition.detail == detail;
+    });
+  };
+  {
+    FleetGrowthLink link;
+    FleetStores stores(brain, &link);
+    link.up = true;
+    link.growth->fleetPeerUp(2);
+    suite.expect(link.says(applicationID, 1, 2, ProdigyFleetGrowthRoom::machines, 2) && told(2) == 1, "fleet_growth_shortage_names_the_cluster_and_the_machines");
+    suite.expect(link.says(applicationID, 1, 2, ProdigyFleetGrowthRoom::fits) && told(2) == 0, "fleet_growth_shortage_ends_with_the_machines");
+  }
+  brain.deploymentsByApp.erase(applicationID);
+  thisBrain = previousBrain;
 }
 
 static void testOSUpdateBrainPeerCloseMarksExpectedReboot(TestSuite& suite)
@@ -70351,6 +70395,7 @@ int main(void)
   testOSUpdateFailures(suite);
   testOSUpdateTakeover(suite);
   testOSUpdateNotStartedKeepsTheMachine(suite);
+  testFleetGrowthShortageIsAnOperatorIssue(suite);
   testOSUpdateBrainPeerCloseMarksExpectedReboot(suite);
   testOSUpdateBrainRegistrationCompletesHardRebootedPeer(suite);
   testNeuronOSUpdateParsingAndDispatch(suite);

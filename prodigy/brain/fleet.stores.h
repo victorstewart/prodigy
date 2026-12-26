@@ -10,10 +10,14 @@
 class FleetStores final : private FleetPairingHost, private FleetGrowthHost {
 public:
 
-  explicit FleetStores(BrainBase& _brain) : brain(_brain), pairing(*this), growth(*this)
+  // The links to the other clusters drive everything from here on. Growth
+  // comes first: it says whether a store adds shard groups before it pairs.
+  FleetStores(BrainBase& _brain, ProdigyFleetLinks *_links) : brain(_brain), links(_links), pairing(*this), growth(*this)
   {
     brain.fleetPairing = &pairing;
     brain.fleetGrowth = &growth;
+    growth.use(links);
+    pairing.use(links);
   }
 
   ~FleetStores()
@@ -25,13 +29,13 @@ public:
   FleetStores(const FleetStores&) = delete;
   FleetStores& operator=(const FleetStores&) = delete;
 
-  // The links to the other clusters, which drive everything from here on.
-  // Growth comes first: it says whether a store adds shard groups before it
-  // pairs.
-  void use(ProdigyFleetLinks *links)
+  // A cluster that left its fleet has no links to drive this. It still takes
+  // back what its containers hold, also from a machine that returns later.
+  void tick(void)
   {
-    growth.use(links);
-    pairing.use(links);
+    if (links->fleetRoster() != nullptr || nowMs() - lastTickMs < tickMs) return;
+    lastTickMs = nowMs();
+    pairing.fleetTick(lastTickMs);
   }
 
   // A Neuron refused to hand a pairing to a container.
@@ -42,7 +46,14 @@ public:
 
 private:
 
+  static constexpr int64_t tickMs = 1'000;
+
   BrainBase& brain;
+  ProdigyFleetLinks *links;
+  int64_t lastTickMs = 0;
+  // Whom each application shares with, as last read. The engines point into it.
+  std::map<uint64_t, DeploymentFleet> pairingFleets;
+  std::map<uint64_t, DeploymentFleet> growthFleets;
   FleetPairing pairing;
   FleetGrowth growth;
 
@@ -64,9 +75,11 @@ private:
 
   void members(Vector<FleetPairingMember>& members) override
   {
+    pairingFleets.clear();
     for (const auto& [deploymentID, deployment] : brain.deployments)
     {
       if (deployment == nullptr || !deployment->plan.isStateful) continue;
+      const DeploymentFleet& fleet = pairingFleets.emplace(deploymentID, brain.currentFleet(deployment->plan)).first->second;
       for (ContainerView *container : deployment->containers)
       {
         if (container == nullptr || container->state == ContainerState::planned || container->state == ContainerState::none) continue;
@@ -75,8 +88,9 @@ private:
         held(container->heldAdvertisementPairings, member.advertisements);
         // One that does not copy to other clusters matters only for what it
         // still holds from when it did.
-        if (!deployment->plan.fleet.replicate && member.subscriptions.empty() && member.advertisements.empty()) continue;
+        if (!fleet.replicate && member.subscriptions.empty() && member.advertisements.empty()) continue;
         describe(*deployment, *container, member);
+        member.fleet = &fleet;
         members.push_back(member);
       }
     }
@@ -93,7 +107,6 @@ private:
     member.settledShardGroups = deployment.nShardGroups - (deployment.deployingNewShardGroup && deployment.nShardGroups > 1 ? 1 : 0);
     member.cousinPrefix = container.effectiveStatefulMeshRoles(deployment.plan).cousin == 0 ? 0 : deployment.plan.stateful.cousinPrefix;
     member.cousinPort = container.advertisedPort(member.cousin());
-    member.fleet = &deployment.plan.fleet;
     member.alive = container.state != ContainerState::destroying && container.state != ContainerState::destroyed && !container.processLost &&
                    !container.singleHolderStreamDemoted && container.machine != nullptr;
     member.healthy = container.state == ContainerState::healthy;
@@ -159,13 +172,16 @@ private:
 
   void growthStores(Vector<FleetGrowthStore>& stores) override
   {
+    growthFleets.clear();
     for (const auto& [applicationID, head] : brain.deploymentsByApp)
     {
       const ApplicationDeployment *deployment = growing(applicationID);
-      if (deployment == nullptr || !deployment->plan.isStateful || !deployment->plan.fleet.replicate || deployment->plan.stateful.neverShard ||
+      if (deployment == nullptr || !deployment->plan.isStateful || deployment->plan.stateful.neverShard ||
           deployment->nShardGroups == 0 || deployment->state == DeploymentState::failed ||
           deployment->state == DeploymentState::decommissioning) continue;
-      stores.push_back({applicationID, &deployment->plan.fleet, deployment->nShardGroups, deployment->deployingNewShardGroup,
+      const DeploymentFleet& fleet = growthFleets.emplace(applicationID, brain.currentFleet(deployment->plan)).first->second;
+      if (!fleet.replicate) continue;
+      stores.push_back({applicationID, &fleet, deployment->nShardGroups, deployment->deployingNewShardGroup,
                         deployment->wantsShardGroupWithFleet()});
     }
   }

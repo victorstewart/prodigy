@@ -1006,6 +1006,9 @@ public:
   // them (prodigy/brain/fleet.stores.h).
   FleetPairing *fleetPairing = nullptr;
   FleetGrowth *fleetGrowth = nullptr;
+  // The clusters that an application here shares with now. While one joins or
+  // leaves, the plan that runs names others than its next version does.
+  virtual DeploymentFleet currentFleet(const DeploymentPlan& plan) const { return plan.fleet; }
   // Whether a new master still gathers from the Neurons which pairings exist.
   virtual bool collectingRecoveredPairingHalves(void) const { return false; }
   MetricsStore metrics;
