@@ -397,7 +397,7 @@ static inline bool mothershipParsePricingPlanningApplicationConfigJSON(
         return false;
       }
     }
-    else if (key.equal("rootFilesystemReadOnly"_ctv) || key.equal("runAsID"_ctv))
+    else if (key.equal("rootFilesystemReadOnly"_ctv) || key.equal("allowNestedNamespaces"_ctv) || key.equal("runAsID"_ctv))
     {
       if (mothershipParseApplicationIsolationField(key, field.value, config, "applications[].config"_ctv, failure) == false)
       {

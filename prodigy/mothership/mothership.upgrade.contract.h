@@ -88,6 +88,7 @@ struct MothershipUpgradeContract {
   uint32_t manifestVersion = 0;
   uint32_t minimumHealthyBrains = 0;
   uint32_t containerRetirementJournalVersion = 0;
+  uint32_t masterAuthorityStateVersion = 0;
   uint32_t primaryBalancerHandoffVersion = 0;
   uint32_t runtimeBPFHandoffVersion = 0;
   uint64_t requiredFreeBytes = 0;
@@ -315,6 +316,17 @@ static inline bool mothershipParseUpgradeContract(const String& json,
       return false;
     }
     contract.containerRetirementJournalVersion = uint32_t(value);
+  }
+  const auto authorityStateVersion = document["masterAuthorityStateVersion"];
+  if (authorityStateVersion.error() != simdjson::NO_SUCH_FIELD)
+  {
+    uint64_t value = 0;
+    if (authorityStateVersion.get_uint64().get(value) != simdjson::SUCCESS || value > UINT16_MAX)
+    {
+      if (failure) failure->assign("unsupported master authority state reader"_ctv);
+      return false;
+    }
+    contract.masterAuthorityStateVersion = uint32_t(value);
   }
 
   String disposition;

@@ -14,6 +14,7 @@
 // Secrets reach `op` on standard input, never as arguments. 1Password asks the
 // user to approve access; Mothership holds no 1Password password or key.
 
+#include <prodigy/child.process.signal.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
 #include <services/base64.h>
@@ -144,7 +145,7 @@ static inline bool mothershipRunSecretTool(const std::vector<std::string>& argum
     if (oversized) break;
   }
   closeAll();
-  if (timedOut || oversized) ::kill(child, SIGKILL);
+  if (timedOut || oversized) (void)prodigySignalProcess(child, SIGKILL);
   int status = 0;
   while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {}
   sigset_t pending;

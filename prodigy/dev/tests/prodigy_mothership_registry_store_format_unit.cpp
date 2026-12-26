@@ -703,6 +703,25 @@ void testRetiredFamilyStoreOpens(TestSuite& suite, const std::string& root)
   suite.expect(intact, "retired families and their records are left intact");
 }
 
+void testReadPastContention(TestSuite& suite)
+{
+  int reads = 0;
+  String failure;
+  bool ok = MothershipInlineTidesDBStore::readPastContention([&](String *why) {
+    if (++reads == 3) return true;
+    why->assign("tidesdb read failed: locked (-12)"_ctv);
+    return false;
+  }, &failure);
+  suite.expect(ok && reads == 3 && failure.empty(), "a read that loses its source for a moment is asked again");
+  reads = 0;
+  ok = MothershipInlineTidesDBStore::readPastContention([&](String *why) {
+    ++reads;
+    why->assign("record not found"_ctv);
+    return false;
+  }, &failure);
+  suite.expect(!ok && reads == 1 && failure == "record not found"_ctv, "a missing record is not asked for again");
+}
+
 void testUndeclaredFamilyRefused(TestSuite& suite, const std::string& root)
 {
   String dbPath; dbPath.assign((root + "/undeclared").c_str());
@@ -825,6 +844,7 @@ int main(int argc, char **argv)
     testRegistryManyOpensStayBounded(suite, root, cycles);
     testProviderCredentialsStayBounded(suite, root);
     testACMEAccountStoreInline(suite, root);
+    testReadPastContention(suite);
     testUndeclaredFamilyRefused(suite, root);
     testRetiredFamilyStoreOpens(suite, root);
     testSmallLegacyStoreConvertedInPlace(suite, root);

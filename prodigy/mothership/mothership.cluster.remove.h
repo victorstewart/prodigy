@@ -42,6 +42,13 @@ public:
   // Registry-created machines the frozen report does not name. They may be
   // long gone or reassigned, so removal leaves them alone and names them.
   Vector<String> unreportedCreatedCloudIDs = {};
+  // Elastic addresses the cluster registered but did not allocate. They stay
+  // reserved at the provider.
+  Vector<DistributableExternalSubnet> keptElasticPrefixes = {};
+  uint32_t releasedElasticPrefixes = 0;
+  // Why the registered elastic addresses are unknown (only with
+  // brainsUnreachable).
+  String elasticPrefixFailure = {};
 };
 
 class MothershipClusterRemoveHooks {
@@ -68,6 +75,10 @@ public:
   // Answers the topology the cluster's Brain holds now, which can include
   // machines bought after the registry's snapshot.  Changes nothing.
   virtual bool readLiveClusterTopology(const MothershipProdigyCluster& cluster, ClusterTopology& liveTopology, String *failure = nullptr) = 0;
+  // Answers every routable prefix the cluster registered. Changes nothing.
+  virtual bool readRoutableSubnets(const MothershipProdigyCluster& cluster, Vector<DistributableExternalSubnet>& subnets, String *failure = nullptr) = 0;
+  // Deletes one address the cluster allocated. Succeeds if it is gone.
+  virtual bool releaseElasticPrefix(const MothershipProdigyCluster& cluster, const DistributableExternalSubnet& prefix, String *failure = nullptr) = 0;
 };
 
 // `sync -f` is the portable syncfs front end. Every supplied path is a
@@ -1388,6 +1399,24 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
         return abortRemoval();
       }
     }
+    // Only the Brains know which addresses the cluster registered.
+    if (remote && cluster.provider != MothershipClusterProvider::unknown && !summary.removedWithoutBrains)
+    {
+      Vector<DistributableExternalSubnet> subnets = {};
+      String readFailure = {};
+      if (hooks.readRoutableSubnets(cluster, subnets, &readFailure))
+      {
+        cluster.removalElasticPrefixes.clear();
+        for (const DistributableExternalSubnet& subnet : subnets)
+          if (subnet.kind == RoutablePrefixKind::elastic) cluster.removalElasticPrefixes.push_back(subnet);
+      }
+      else if (brainsUnreachable) summary.elasticPrefixFailure = readFailure;
+      else
+      {
+        error.snprintf<"cannot read which elastic addresses the cluster registered, and they would stay allocated: {}"_ctv>(readFailure);
+        return abortRemoval();
+      }
+    }
     summary.dnsTeardownCompleted = completedDNSClusterUUID != nullptr ||
                                    hooks.removeDNSBindings(cluster, summary.removedDNSRecords, &error);
     if (!summary.dnsTeardownCompleted)
@@ -1422,6 +1451,29 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     }
   }
   else summary.dnsTeardownCompleted = true;
+
+  for (const DistributableExternalSubnet& prefix : cluster.removalElasticPrefixes)
+    if (!prefix.releaseOnRemove) summary.keptElasticPrefixes.push_back(prefix);
+  // Last, once no machine uses them. Releasing one twice is harmless, so a
+  // retry repeats them all.
+  auto releaseElasticPrefixes = [&]() -> bool {
+    for (const DistributableExternalSubnet& prefix : cluster.removalElasticPrefixes)
+    {
+      if (!prefix.releaseOnRemove) continue;
+      String releaseFailure = {};
+      if (!hooks.releaseElasticPrefix(cluster, prefix, &releaseFailure))
+      {
+        if (failure)
+        {
+          failure->snprintf<"elastic address {} ({}) is still allocated at the provider, retry removeCluster: {}"_ctv>(
+              prefix.name, prefix.providerAllocationID, releaseFailure);
+        }
+        return false;
+      }
+      summary.releasedElasticPrefixes += 1;
+    }
+    return true;
+  };
 
   if (cluster.deploymentMode == MothershipClusterDeploymentMode::test)
   {
@@ -1532,8 +1584,9 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
   {
     // Exact IDs only. An adopted machine may still carry the cluster tag.
     summary.sweepUnavailable = true;
-    if (createdCloudMachines.empty()) return true;
-    return hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, {}, summary.destroyedCreatedCloudMachines, failure);
+    if (!createdCloudMachines.empty() &&
+        !hooks.destroyCreatedCloudMachines(cluster, createdCloudMachines, false, {}, summary.destroyedCreatedCloudMachines, failure)) return false;
+    return releaseElasticPrefixes();
   }
 
   // A cluster whose adopted machines, if any, had their tags cleared above
@@ -1574,7 +1627,7 @@ static inline bool mothershipRemoveClusterRuntime(const MothershipProdigyCluster
     if (emptySweeps == emptySweepsToConverge)
     {
       summary.convergedBySweep = true;
-      return true;
+      return releaseElasticPrefixes();
     }
   }
 

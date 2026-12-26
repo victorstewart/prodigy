@@ -351,6 +351,32 @@ static void testVultrBootBlocksSurviveFailedCleanup(TestSuite& suite)
                  "vultr_destroy_forgets_label_after_boot_block_cleanup");
   }
 
+  // Vultr may report the block of a VM that is gone as attached for ever. The
+  // removal waits for it a bounded number of times, never deletes it while it
+  // is attached, and does not count destroys that failed for another reason.
+  {
+    VultrBootBlockAccount account = {};
+    account.label.assign("node-a"_ctv);
+    account.vm = account.block = account.blockAttached = true;
+    VultrBrainIaaS provider = {};
+    configureVultr(provider, account.http, &account.delay);
+    uint32_t refused = 0;
+    bool named = true;
+    for (uint32_t destroy = 0; destroy <= vultrBootBlockDetachMaxDestroys; ++destroy)
+    {
+      account.blockListFailures = destroy == 0 ? 30 : 0;
+      CoroutineStack stack = {};
+      String failure = {};
+      provider.destroyMachine(&stack, "vm-1"_ctv, failure);
+      account.serve(stack);
+      suite.expect(!stack.hasSuspendedCoroutines() && !account.vm && account.block, "vultr_destroy_never_deletes_an_attached_boot_block");
+      if (failure.empty()) break;
+      refused += 1;
+      named = named && (destroy == 0 || (stringContains(failure, "vm-1-block") && stringContains(failure, "vm-1)")));
+    }
+    suite.expect(refused == vultrBootBlockDetachMaxDestroys && named, "vultr_destroy_gives_up_on_a_boot_block_that_stays_attached");
+  }
+
   {
     VultrBootBlockAccount account = {};
     account.label.assign("node-a"_ctv);

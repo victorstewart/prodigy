@@ -305,6 +305,18 @@ int main(void)
                      (!accepted || reader.containerRetirementJournalVersion == uint32_t(sample.expected)),
                  "retirement_reader_capability_accepts_future_versions_within_wire_range");
   }
+  suite.expect(contract.masterAuthorityStateVersion == 0, "missing_authority_state_reader_is_an_older_release");
+  for (const ReaderCase& sample : {ReaderCase {"51", 51}, ReaderCase {"65535", 65535}, ReaderCase {"65536", -1}, ReaderCase {"-1", -1},
+                                   ReaderCase {"\"51\"", -1}, ReaderCase {"null", -1}})
+  {
+    std::string modified(reinterpret_cast<const char *>(json.data()), json.size());
+    modified.insert(modified.rfind('}'), std::string(",\"masterAuthorityStateVersion\":") + sample.jsonValue);
+    String declared = {}; declared.assign(modified.data(), modified.size());
+    MothershipUpgradeContract reader = {};
+    const bool accepted = mothershipParseUpgradeContract(declared, validEnvelope(declared), reader, &failure);
+    suite.expect(accepted == (sample.expected >= 0) && (!accepted || reader.masterAuthorityStateVersion == uint32_t(sample.expected)),
+                 "authority_state_reader_accepts_future_versions_within_wire_range");
+  }
   suite.expect(!contract.supportsRuntimeBPFHandoff(ProdigyRuntimeBPFDeltaClass::runtimeObjects),
                "missing_runtime_bpf_capability_is_unsupported");
   for (const auto& sample : readerCases)

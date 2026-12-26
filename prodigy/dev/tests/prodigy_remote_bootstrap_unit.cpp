@@ -2651,15 +2651,15 @@ int main(void)
                  "plan_install_flushes_tree_before_publication");
   }
   suite.expect(stringContains(singleSeedPlan.installCommand,
-      "mv '/opt/prodigy-root.new' '/opt/prodigy-root'; sync -f '/opt'"),
+      "mv '/opt/prodigy-root.new' '/opt/prodigy-root'; prodigy_install_files=new; sync -f '/opt'"),
       "plan_install_flushes_published_root_parent");
   suite.expect(stringContains(singleSeedPlan.installCommand,
       "systemctl enable prodigy && sync -f /var/lib/prodigy && sync -f /etc/systemd/system && sync -f /usr/lib/prodigy"),
       "plan_install_flushes_boot_material_and_enabled_unit_before_launch");
   suite.expect(stringContains(acmePlan.installCommand,
-      "sync -f /opt/prodigy && systemctl restart prodigy"),
+      "sync -f /opt/prodigy && prodigy_install_files= && systemctl restart prodigy"),
       "plan_acme_install_flushes_managed_certbot_before_launch");
-  suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl restart prodigy"), "plan_install_command_restart");
+  suite.expect(stringContains(singleSeedPlan.installCommand, " && prodigy_install_files= && systemctl restart prodigy"), "plan_install_command_restart");
   suite.expect(stringContains(singleSeedPlan.installCommand, "python3 -c"), "plan_install_command_waits_for_control_socket_with_python");
   suite.expect(stringContains(singleSeedPlan.installCommand, "/run/prodigy/control.sock"), "plan_install_command_waits_for_control_socket_path");
   suite.expect(stringContains(singleSeedPlan.installCommand, "systemctl restart prodigy && python3 -c"), "plan_install_command_restart_waits_for_socket");
@@ -2671,12 +2671,20 @@ int main(void)
     const std::string planned(singleSeedPlan.installCommand.c_str());
     const size_t from = planned.find("prodigy_install_was=");
     const size_t to = planned.find("; mkdir -p /usr/lib/prodigy", from == std::string::npos ? 0 : from);
-    suite.expect(scratchRaw != nullptr && from != std::string::npos && to != std::string::npos, "install_refusal_fixture");
-    if (scratchRaw != nullptr && from != std::string::npos && to != std::string::npos)
+    // What the holder of the install lock removes however the install ends.
+    const size_t trap = planned.rfind("; trap 'rm -f ", from);
+    const size_t trapEnd = planned.find("' EXIT; ", trap);
+    suite.expect(scratchRaw != nullptr && from != std::string::npos && to != std::string::npos && trap != std::string::npos &&
+                     trap > planned.find("flock -w ") && trap < planned.find("tar --no-same-owner") && trapEnd < from,
+                 "install_refusal_fixture");
+    if (scratchRaw != nullptr && from != std::string::npos && to != std::string::npos && trap != std::string::npos && trapEnd < from)
     {
       namespace fs = std::filesystem;
       const std::string root(scratchRaw);
-      std::string steps = "set -eu; " + planned.substr(from, to - from);
+      // Written as a function, so that its paths are quoted like the others.
+      std::string removal = planned.substr(trap + 8, trapEnd - trap - 8);
+      for (size_t at = 0; (at = removal.find("'\"'\"'", at)) != std::string::npos; ++at) removal.replace(at, 5, "'");
+      std::string steps = "set -eu; removal() { " + removal + "; }; trap removal EXIT; " + planned.substr(from, to - from);
       // Every absolute path the steps name is quoted: move each one under the
       // scratch directory, and run nothing if one is left outside it.
       std::string moved = {};
@@ -2708,12 +2716,14 @@ int main(void)
       const std::string privateKey = root + singleSeedPlan.remoteBootstrapSSHPrivateKeyPath.c_str();
       const std::string publicKey = root + singleSeedPlan.remoteBootstrapSSHPublicKeyPath.c_str();
       const bool hasKeys = singleSeedPlan.remoteBootstrapSSHPrivateKeyPath.size() > 0;
-      auto install = [&](const char *state, int accepted, int startStatus, std::string& calls) {
+      auto install = [&](const char *state, int accepted, int startStatus, std::string& calls, int syncStatus = 0,
+                         const std::string& failingMove = "nothing") {
         std::error_code error = {};
-        for (const char *entry : {"/opt", "/var", "/etc", "/calls"}) fs::remove_all(root + entry, error);
+        for (const char *entry : {"/opt", "/var", "/etc", "/calls", "/messages"}) fs::remove_all(root + entry, error);
         const std::string stub = "#!/bin/sh\necho \"${0##*/} $1\" >> '" + root + "/calls'\n";
         bool ready = put(root + "/bin/systemctl", stub + "case \"$1\" in show) echo " + state + " ;; start) exit " + std::to_string(startStatus) + " ;; esac\n", 0700) &&
-            put(root + "/bin/sync", "#!/bin/sh\nexit 0\n", 0700) &&
+            put(root + "/bin/sync", "#!/bin/sh\nexit " + std::to_string(syncStatus) + "\n", 0700) &&
+            put(root + "/bin/mv", "#!/bin/sh\n[ \"$1\" != '" + root + failingMove + "' ] || exit 1\nexec /bin/mv \"$@\"\n", 0700) &&
             put(root + "/opt/prodigy-root/prodigy", "earlier install", 0700) &&
             put(root + "/opt/prodigy-root.new/prodigy", stub + "exit " + std::to_string(accepted) + "\n", 0700) &&
             put(root + "/opt/prodigy.service.tmp", "new unit") && put(root + "/etc/systemd/system/prodigy.service", "earlier unit") &&
@@ -2725,8 +2735,8 @@ int main(void)
         if (child == 0)
         {
           ::setenv("PATH", (root + "/bin:/usr/bin:/bin").c_str(), 1);
-          const int quiet = ::open("/dev/null", O_WRONLY);
-          if (quiet >= 0) ::dup2(quiet, STDERR_FILENO);
+          const int messages = ::open((root + "/messages").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+          if (messages >= 0) ::dup2(messages, STDERR_FILENO);
           ::execl("/bin/sh", "sh", "-c", steps.c_str(), nullptr);
           _exit(127);
         }
@@ -2746,9 +2756,14 @@ int main(void)
           if (fs::exists(path)) return false;
         return true;
       };
+      // What a failure after the new state is stored says it left behind.
+      auto leftWith = [&](const char *files) {
+        return contentsOf(root + "/messages").find(std::string("Prodigy on this server is stopped: its new cluster state is stored and the ") +
+                                                   files + " program files are in place") != std::string::npos;
+      };
       std::string calls = {};
       const int refusedRunning = install("active", 1, 0, calls);
-      suite.expect(refusedRunning == 1 && earlierInstallKept() && seedRemoved() &&
+      suite.expect(refusedRunning == 1 && earlierInstallKept() && seedRemoved() && contentsOf(root + "/messages").find("is stopped") == std::string::npos &&
                        calls == "systemctl show\nsystemctl stop\nprodigy --persist-only\nsystemctl start\n",
                    "install_refused_by_the_machine_keeps_its_prodigy_and_starts_it_again");
       const int refusedLooping = install("activating", 1, 1, calls);
@@ -2757,8 +2772,17 @@ int main(void)
       const int refusedStopped = install("inactive", 1, 0, calls);
       suite.expect(refusedStopped == 1 && earlierInstallKept() && seedRemoved() && calls.find("systemctl start\n") == std::string::npos,
                    "install_refused_by_the_machine_leaves_a_stopped_prodigy_stopped");
+      const int cutShort = install("active", 0, 0, calls, 1);
+      suite.expect(cutShort != 0 && calls.find("prodigy --persist-only\n") != std::string::npos && seedRemoved(),
+                   "install_that_fails_late_leaves_no_key_or_state_behind");
+      suite.expect(leftWith("new") && calls.find("systemctl start\n") == std::string::npos,
+                   "install_that_fails_after_its_final_move_says_what_it_left");
+      const int unmoved = install("active", 0, 0, calls, 0, "/opt/prodigy-root.new");
+      suite.expect(unmoved != 0 && contentsOf(root + "/opt/prodigy-root/prodigy") == "earlier install" && leftWith("previous") &&
+                       calls.find("systemctl start\n") == std::string::npos && !fs::exists(root + "/var/lib/prodigy/boot.json"),
+                   "install_whose_final_move_fails_puts_the_program_files_back_and_says_that_prodigy_is_stopped");
       const int accepted = install("active", 0, 0, calls);
-      suite.expect(accepted == 0 && contentsOf(root + "/opt/prodigy-root/prodigy") != "earlier install" &&
+      suite.expect(accepted == 0 && seedRemoved() && contentsOf(root + "/opt/prodigy-root/prodigy") != "earlier install" &&
                        contentsOf(root + "/opt/prodigy-root.prev/prodigy") == "earlier install" &&
                        contentsOf(root + "/etc/systemd/system/prodigy.service") == "new unit" &&
                        (!hasKeys || (contentsOf(privateKey) == "new key" && contentsOf(publicKey) == "new key")) &&

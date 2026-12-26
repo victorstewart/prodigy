@@ -852,6 +852,46 @@ static void testMachinePurchaseResolutionCli(TestSuite& suite)
   suite.expect(!prodigyResolveMachinePurchaseResponseValid(request, response), "purchase_resolve_response_same_operation");
 }
 
+static void testMachineGoneCli(TestSuite& suite)
+{
+  static_assert(uint16_t(MothershipTopic::confirmMachineGone) == 90);
+  ConfirmMachineGone request = {};
+  const char *ask[] = {"cluster", "0x51"};
+  const char *confirm[] = {"cluster", "0x51", "3"};
+  suite.expect(Mothership::unitTestParseMachineGone(2, ask, request) && request.machineUUID == 0x51 && request.remainingBrains == 0,
+               "machine_gone_cli_asks_without_a_count");
+  suite.expect(Mothership::unitTestParseMachineGone(3, confirm, request) && request.machineUUID == 0x51 && request.remainingBrains == 3,
+               "machine_gone_cli_confirms_with_a_count");
+  const char *zero[] = {"cluster", "0x51", "0"};
+  const char *trailing[] = {"cluster", "0x51", "3x"};
+  const char *decimal[] = {"cluster", "51", "3"};
+  const char *extra[] = {"cluster", "0x51", "3", "4"};
+  for (auto [argc, argv, name] : {std::tuple{3, zero, "machine_gone_cli_rejects_zero"},
+                                  std::tuple{3, trailing, "machine_gone_cli_rejects_a_partial_count"},
+                                  std::tuple{3, decimal, "machine_gone_cli_requires_the_exact_machine"},
+                                  std::tuple{4, extra, "machine_gone_cli_rejects_extra_arguments"},
+                                  std::tuple{1, ask, "machine_gone_cli_requires_a_machine"}})
+    suite.expect(!Mothership::unitTestParseMachineGone(argc, argv, request), name);
+
+  const auto accepts = [](ConfirmMachineGone payload) {
+    String frame = {};
+    Message::constructSerialized(frame, payload, MothershipTopic::confirmMachineGone);
+    auto *message = reinterpret_cast<Message *>(frame.data());
+    return ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal());
+  };
+  request = {};
+  request.clusterUUID = 0x1234;
+  request.machineUUID = 0x51;
+  suite.expect(accepts(request) && operatorRoleForTopic(MothershipTopic::confirmMachineGone) == OperatorRole::none,
+               "machine_gone_wire_accepts_a_request_from_mothership_only");
+  ConfirmMachineGone response = request;
+  response.success = true;
+  suite.expect(!accepts(response) && !accepts({}) && prodigyConfirmMachineGoneResponseValid(request, response),
+               "machine_gone_wire_rejects_a_reply_as_request");
+  response.machineUUID = 0x52;
+  suite.expect(!prodigyConfirmMachineGoneResponseValid(request, response), "machine_gone_response_names_the_same_machine");
+}
+
 // A refused createCluster must leave every stored provider credential as it
 // was.  Its inline override used to be written before the name check and
 // before credential validation, replacing a credential other clusters use.
@@ -1131,6 +1171,7 @@ int main(void)
     TestSuite suite = {};
     testMachinePurchaseStatus(suite);
     testMachinePurchaseResolutionCli(suite);
+    testMachineGoneCli(suite);
     basics_log("SUMMARY: failed=%d\n", suite.failed);
     return suite.failed == 0 ? 0 : 1;
   }
@@ -1144,6 +1185,7 @@ int main(void)
   testGcpTrafficPrices(suite);
   testMachinePurchaseStatus(suite);
   testMachinePurchaseResolutionCli(suite);
+  testMachineGoneCli(suite);
   testPricingBounds(suite);
   testCreateClusterRefusalKeepsStoredCredentials(suite);
   testClusterStandUpHoldsMutationLock(suite);
@@ -1212,7 +1254,7 @@ int main(void)
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
     String json = {};
-    suite.expect(parseJSON("{\"architecture\":\"x86_64\",\"nLogicalCores\":2,\"memoryGB\":2,\"filesystemMB\":512,\"storageMB\":0,\"rootFilesystemReadOnly\":true,\"runAsID\":65534}", json, doc, parser), "pricing_application_config_gb_json");
+    suite.expect(parseJSON("{\"architecture\":\"x86_64\",\"nLogicalCores\":2,\"memoryGB\":2,\"filesystemMB\":512,\"storageMB\":0,\"rootFilesystemReadOnly\":true,\"allowNestedNamespaces\":true,\"runAsID\":65534}", json, doc, parser), "pricing_application_config_gb_json");
 
     ApplicationConfig config = {};
     String failure = {};
@@ -1225,6 +1267,7 @@ int main(void)
     suite.expect(config.filesystemMB == 512u, "pricing_application_config_filesystem_mb_preserved");
     suite.expect(config.storageMB == 0, "pricing_application_config_accepts_zero_storage");
     suite.expect(config.rootFilesystemReadOnly, "pricing_application_config_read_only_root");
+    suite.expect(config.allowNestedNamespaces, "pricing_application_config_allow_nested_namespaces");
     suite.expect(config.runAsID == 65'534, "pricing_application_config_run_as_id");
   }
 

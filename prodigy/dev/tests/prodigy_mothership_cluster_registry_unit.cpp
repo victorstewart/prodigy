@@ -2843,6 +2843,26 @@ int main(void)
                      !registry.upsertCluster(loadedRemoteAdopted, nullptr, &failure),
                  "frozen_removal_survives_registry_roundtrip_and_rejects_stale_writers");
 
+    // Only a removal that names addresses uses the newer record.
+    String plainRemoval = {}, addressRemoval = {};
+    MothershipClusterRegistry::serializeClusterRecord(committed, plainRemoval);
+    DistributableExternalSubnet& elastic = committed.removalElasticPrefixes.emplace_back();
+    elastic.name = "edge"_ctv;
+    elastic.kind = RoutablePrefixKind::elastic;
+    elastic.providerAllocationID = "edge-address"_ctv;
+    elastic.providerAssociationID = "edge-association"_ctv;
+    elastic.releaseOnRemove = true;
+    MothershipClusterRegistry::serializeClusterRecord(committed, addressRemoval);
+    MothershipProdigyCluster plainRead = {}, addressRead = {};
+    suite.expect(MothershipClusterRegistry::parseClusterRecord(plainRemoval, plainRead, &failure) && plainRead.removalCommitted &&
+                     plainRead.removalElasticPrefixes.empty() && plainRemoval.data()[35] == '1' && addressRemoval.data()[35] == '2' &&
+                     MothershipClusterRegistry::parseClusterRecord(addressRemoval, addressRead, &failure) && addressRead.removalCommitted &&
+                     addressRead.removalCloudIDs == removalIDs && addressRead.removalElasticPrefixes.size() == 1 &&
+                     addressRead.removalElasticPrefixes[0].providerAllocationID.equals("edge-address"_ctv) &&
+                     addressRead.removalElasticPrefixes[0].providerAssociationID.equals("edge-association"_ctv) &&
+                     addressRead.removalElasticPrefixes[0].releaseOnRemove,
+                 "committed_removal_keeps_its_elastic_addresses");
+
     bool removeRemoteAdopted = registry.removeCluster("adopted-gcp"_ctv, &failure);
     if (!removeRemoteAdopted)
     {

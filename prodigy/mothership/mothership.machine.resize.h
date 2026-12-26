@@ -116,6 +116,19 @@ static inline bool mothershipBuildMachineResizeGuestShutdownCommand(const Mother
   return true;
 }
 
+// What to do after a failure past the shutdown submission. The plan pins the
+// guest's old boot, so running it again cannot finish a resize whose guest has
+// stopped; only the supervisor knows how far the operation went.
+static inline void mothershipMachineResizeUnfinishedGuidance(const MothershipMachineResizePlan& plan, bool resized, String& guidance)
+{
+  if (resized) {
+    guidance.snprintf<"the supervisor completed the resize and started the guest; do not rerun this plan; watch clusterReport {} until every machine and deployment is healthy"_ctv>(plan.clusterUUID);
+    return;
+  }
+  guidance.snprintf<"the guest may be off or shutting down, and this plan is refused once it has stopped or rebooted; on hypervisor {} inspect operation {} with the supervisor and unit {}, then finish the resize there or start the unit; when clusterReport {} is healthy and the capacity did not change, resize with a new plan"_ctv>(
+      plan.hypervisorAddress, plan.operationID, plan.unit, plan.clusterUUID);
+}
+
 struct MothershipMachineResizeDeploymentWitness {
   uint16_t applicationID = 0;
   uint64_t versionID = 0;

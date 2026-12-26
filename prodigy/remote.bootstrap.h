@@ -2804,6 +2804,38 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   plan.installCommand.append(plan.mkdirCommand);
   // Staged parents such as /root, /var, and /var/lib already exist remotely;
   // their archived modes must never rewrite the host's directory modes.
+  // However this ends, the keys and state it unpacks do not stay behind. Only
+  // the holder of the install lock may remove them: their names are shared.
+  {
+    String remove = {};
+    remove.assign("rm -f "_ctv);
+    prodigyAppendShellSingleQuoted(remove, plan.remoteStagePayloadPath);
+    for (const String *path : {&plan.remoteBootJSONPath, &plan.remoteTransportTLSJSONPath, &plan.remoteUnitTempPath,
+                               &plan.installPaths.bundleTempPath, &plan.installPaths.bundleSHA256TempPath})
+    {
+      remove.append(" "_ctv);
+      prodigyAppendShellSingleQuoted(remove, *path);
+    }
+    for (const String *path : {&plan.remoteBootstrapSSHPrivateKeyPath, &plan.remoteBootstrapSSHPublicKeyPath})
+    {
+      if (path->empty()) continue;
+      String staged = {};
+      prodigyRemoteBootstrapStagedSSHKeyPath(*path, staged);
+      remove.append(" "_ctv);
+      prodigyAppendShellSingleQuoted(remove, staged);
+    }
+    // Once the new state is stored, the earlier Prodigy's own state is gone:
+    // a later failure must not start that Prodigy, so nothing runs. Leave a
+    // whole install root behind and say what the machine is left with.
+    remove.append(" || true; if [ -n \"${prodigy_install_files:-}\" ]; then { "_ctv);
+    prodigyAppendInstallRootRecoveryCommand(plan.installPaths.installRoot, remove);
+    remove.append("; } || true; [ -e "_ctv);
+    prodigyAppendShellSingleQuoted(remove, plan.installPaths.installRoot);
+    remove.append(" ] || prodigy_install_files=no; echo \"Prodigy on this server is stopped: its new cluster state is stored and the $prodigy_install_files program files are in place, but the installation did not finish; install it again\" >&2 || true; fi"_ctv);
+    plan.installCommand.append("; trap "_ctv);
+    prodigyAppendShellSingleQuoted(plan.installCommand, remove);
+    plan.installCommand.append(" EXIT"_ctv);
+  }
   plan.installCommand.append("; tar --no-same-owner --same-permissions --no-overwrite-dir -xf "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.remoteStagePayloadPath);
   plan.installCommand.append(" -C /; sync -f "_ctv);
@@ -2867,21 +2899,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   // stderr, may be gone.
   plan.installCommand.append(" || { case \"$prodigy_install_was\" in active|activating|reloading) if systemctl start prodigy; then echo 'the Prodigy already on this server was kept and runs again' >&2 || true; else echo 'the Prodigy already on this server was kept but did not start again' >&2 || true; fi ;; esac; rm -rf "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.installRootTemp);
-  for (const String *path : {&plan.remoteBootJSONPath, &plan.remoteTransportTLSJSONPath, &plan.remoteUnitTempPath,
-                             &plan.installPaths.bundleTempPath, &plan.installPaths.bundleSHA256TempPath})
-  {
-    plan.installCommand.append(" "_ctv);
-    prodigyAppendShellSingleQuoted(plan.installCommand, *path);
-  }
-  for (const String *path : {&plan.remoteBootstrapSSHPrivateKeyPath, &plan.remoteBootstrapSSHPublicKeyPath})
-  {
-    if (path->empty()) continue;
-    String staged = {};
-    prodigyRemoteBootstrapStagedSSHKeyPath(*path, staged);
-    plan.installCommand.append(" "_ctv);
-    prodigyAppendShellSingleQuoted(plan.installCommand, staged);
-  }
-  plan.installCommand.append("; exit 1; }; "_ctv);
+  plan.installCommand.append("; exit 1; }; prodigy_install_files=previous; "_ctv);
   for (const String *path : {&plan.remoteBootstrapSSHPrivateKeyPath, &plan.remoteBootstrapSSHPublicKeyPath})
   {
     if (path->empty()) continue;
@@ -2907,7 +2925,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.installRootTemp);
   plan.installCommand.append(" "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, plan.installPaths.installRoot);
-  plan.installCommand.append("; sync -f "_ctv);
+  plan.installCommand.append("; prodigy_install_files=new; sync -f "_ctv);
   prodigyAppendShellSingleQuoted(plan.installCommand, remoteRootParent);
   if (plan.acme.configured())
   {
@@ -2943,7 +2961,7 @@ static inline bool prodigyBuildRemoteBootstrapPlan(const ClusterMachine& cluster
   {
     plan.installCommand.append(" && sync -f /opt/prodigy"_ctv);
   }
-  plan.installCommand.append(" && systemctl restart prodigy"_ctv);
+  plan.installCommand.append(" && prodigy_install_files= && systemctl restart prodigy"_ctv);
   if (prodigyRemoteBootstrapShouldAwaitControlSocket(clusterMachine, bootState))
   {
     plan.installCommand.append(" && "_ctv);

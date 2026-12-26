@@ -39,6 +39,8 @@ constexpr static inline uint32_t vultrManagedVPCDeleteMaxAttempts = 30u;
 constexpr static inline uint32_t vultrManagedVPCDeleteRetryMs = 2'000u;
 constexpr static inline uint32_t vultrMachineDeleteMaxAttempts = 30u;
 constexpr static inline uint32_t vultrMachineDeleteRetryMs = 2'000u;
+// Destroys of one machine that wait for Vultr to detach its boot block.
+constexpr static inline uint32_t vultrBootBlockDetachMaxDestroys = 3u;
 
 // Vultr tags are a flat shared namespace.  This is the exact membership shape
 // written by this provider: the `0x` plus 2..32 lowercase hexadecimal digits
@@ -1176,9 +1178,14 @@ private:
   String bootstrapSSHPublicKey;
   Vault::SSHKeyPackage bootstrapSSHHostKeyPackage;
   String recoveryExpectedSeedID;
-  // Label of each VM whose destroy has not finished, by cloud ID. Vultr
-  // forgets the label with the VM, and its boot block is found only by it.
-  bytell_hash_map<String, String> destroyingVMLabels;
+  // Each VM whose destroy has not finished, by cloud ID. Vultr forgets the
+  // label with the VM, and its boot block is found only by it.
+  struct DestroyingVM {
+    String label;
+    // Destroys that ended with nothing left but a block still attached.
+    uint32_t attachedDestroys = 0;
+  };
+  bytell_hash_map<String, DestroyingVM> destroyingVMs;
   // Helpers
   static uint128_t hash_uuid(std::string_view s)
   {
@@ -2576,13 +2583,17 @@ private:
 
   // With `clusterUUID`, also the blocks an earlier cleanup left behind: their
   // machines are gone, so no label in `machineLabels` leads to them.
+  // `onlyAttachedLeft` tells a failure where every request succeeded and
+  // Vultr still reports each block left as attached: it cannot be deleted.
   ProdigyHostTask<bool> destroyBootBlocksForMachineLabels(CoroutineStack *coro,
                                                           const Vector<String>& machineLabels,
                                                           String& error,
                                                           ClusterSweepExclusions *skipped = nullptr,
-                                                          const String& clusterUUID = {})
+                                                          const String& clusterUUID = {},
+                                                          bool *onlyAttachedLeft = nullptr)
   {
     error.clear();
+    if (onlyAttachedLeft) *onlyAttachedLeft = false;
 
     if (machineLabels.empty() && clusterUUID.empty())
     {
@@ -2593,7 +2604,7 @@ private:
     // be deleted, and an attached one anywhere must still be waited for.
     Vector<String> deletableBlockIDs = {};
     Vector<String> leftoverBlockIDs = {};
-    bool hasAttachedBlocks = false;
+    String attachedBlocks = {};
     auto collectMatchingBlocks = [&](simdjson::dom::element doc) -> bool {
       simdjson::dom::array blocks = {};
       if (doc["blocks"].get(blocks) != simdjson::SUCCESS)
@@ -2620,16 +2631,17 @@ private:
           continue;
         }
 
-        std::string_view attachedInstance = {};
+        std::string_view attachedInstance = {}, blockID = {};
+        (void)block["id"].get(blockID);
         if (!block["attached_to_instance"].get(attachedInstance) && attachedInstance.size() > 0)
         {
           if (skipped && skipped->observe(attachedInstance)) continue;
-          hasAttachedBlocks = true;
+          if (attachedBlocks.empty() == false) attachedBlocks.append(", "_ctv);
+          attachedBlocks.snprintf_add<"{} (attached to {})"_ctv>(String(blockID), String(attachedInstance));
           continue;
         }
 
-        std::string_view blockID = {};
-        if (!block["id"].get(blockID) && blockID.size() > 0)
+        if (blockID.size() > 0)
         {
           (matched ? deletableBlockIDs : leftoverBlockIDs).push_back(String(blockID));
         }
@@ -2646,7 +2658,7 @@ private:
     {
       deletableBlockIDs.clear();
       leftoverBlockIDs.clear();
-      hasAttachedBlocks = false;
+      attachedBlocks.clear();
       error.reset();
       bool requestsSucceeded = co_await visitListPages(coro, "blocks"_ctv, "vultr block list failed"_ctv,
                                                        "vultr block list parse failed"_ctv, collectMatchingBlocks, error);
@@ -2658,10 +2670,11 @@ private:
         blockIDs.insert(blockIDs.end(), leftoverBlockIDs.begin(), leftoverBlockIDs.end());
       }
 
-      if (requestsSucceeded && hasAttachedBlocks == false && blockIDs.empty())
+      if (requestsSucceeded && attachedBlocks.empty() && blockIDs.empty())
       {
         co_return true;
       }
+      if (onlyAttachedLeft) *onlyAttachedLeft = requestsSucceeded && blockIDs.empty();
 
       for (const String& blockID : blockIDs)
       {
@@ -2676,10 +2689,11 @@ private:
         }
       }
 
-      if (requestsSucceeded == false || hasAttachedBlocks)
+      if (requestsSucceeded == false || attachedBlocks.empty() == false)
       {
         if (co_await client.wait(coro, std::chrono::seconds(2)) == false)
         {
+          if (onlyAttachedLeft) *onlyAttachedLeft = false;
           if (error.empty())
           {
             error.assign("vultr boot block cleanup interrupted"_ctv);
@@ -2691,7 +2705,8 @@ private:
 
     if (error.empty())
     {
-      error.assign("timed out waiting for vultr boot blocks to delete"_ctv);
+      if (attachedBlocks.empty()) error.assign("timed out waiting for vultr boot blocks to delete"_ctv);
+      else error.snprintf<"timed out waiting for vultr to detach boot blocks; detach or delete them at vultr if this repeats: {}"_ctv>(attachedBlocks);
     }
     co_return false;
   }
@@ -3596,7 +3611,7 @@ public:
           co_return;
         }
       }
-      if (!label.empty()) destroyingVMLabels.insert_or_assign(cloudID, std::move(label));
+      if (!label.empty()) destroyingVMs[cloudID].label = std::move(label);
       String url;
       url.snprintf<"https://api.vultr.com/v2/{}/{}"_ctv>(String(resourcePath(kind)), cloudID);
       MultiCurlClient::Result response = co_await client.send(
@@ -3632,12 +3647,22 @@ public:
         co_return;
       }
     }
-    if (auto destroying = destroyingVMLabels.find(cloudID); destroying != destroyingVMLabels.end())
+    if (auto destroying = destroyingVMs.find(cloudID); destroying != destroyingVMs.end())
     {
       Vector<String> vmLabels = {};
-      vmLabels.push_back(destroying->second);
-      if (!(co_await destroyBootBlocksForMachineLabels(coro, vmLabels, failure))) co_return;
-      destroyingVMLabels.erase(cloudID);
+      vmLabels.push_back(destroying->second.label);
+      bool onlyAttachedLeft = false;
+      if (!(co_await destroyBootBlocksForMachineLabels(coro, vmLabels, failure, nullptr, {}, &onlyAttachedLeft)))
+      {
+        // The machine is proven gone. A block that never detaches must not
+        // keep its removal open for ever; cluster removal still finds it.
+        destroying = destroyingVMs.find(cloudID);
+        if (!onlyAttachedLeft || destroying == destroyingVMs.end() ||
+            ++destroying->second.attachedDestroys < vultrBootBlockDetachMaxDestroys) co_return;
+        basics_log("vultr machine removal left a boot block until the cluster is removed cloudID=%s: %s\n", String(cloudID).c_str(), failure.c_str());
+        failure.clear();
+      }
+      destroyingVMs.erase(cloudID);
     }
     co_return;
   }

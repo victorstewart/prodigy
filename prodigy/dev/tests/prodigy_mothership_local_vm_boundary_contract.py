@@ -45,6 +45,29 @@ class LocalVMBoundaryOwnerContract(unittest.TestCase):
         self.assertIn('{"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6', MOTHERSHIP)
         self.assertNotIn('guest command', command.lower())
 
+    def test_local_cluster_mutations_wait_for_the_cluster_mutation_lock(self):
+        for name in ("RecoverLocalClusterAuthority", "RegisterLocalVMBoundary", "ConfigureLocalVMClusterLANIPv6",
+                     "RecoverUnreadyLocalClusterMachine", "FaultLocalClusterMachine"):
+            with self.subTest(command=name):
+                command = member_body("void run%s(int argc" % name)
+                loads = [command.find(owner) for owner in ("loadClusterForScopedMutation(", "loadLocalVMBoundaryForMutation(")]
+                locked = max(loads)
+                self.assertGreater(locked, 0)
+                # Nothing is read from the record before the lock.
+                self.assertNotIn("getClusterByIdentity", command)
+                self.assertLess(locked, command.index("cluster.deploymentMode"))
+        boundary = member_body("bool loadLocalVMBoundaryForMutation")
+        self.assertEqual(boundary.count("registry.loadLocalVMBoundary("), 2)
+        self.assertLess(boundary.index("loadClusterForScopedMutation("), boundary.rindex("registry.loadLocalVMBoundary("))
+
+    def test_rollouts_leave_fault_and_recovery_usable(self):
+        # A fault during an update is a qualification step, and recovery is for
+        # an update that hangs: neither may wait for a rollout's client.
+        for name in ("UpdateProdigy", "Deploy", "RestoreSecretStore"):
+            command = member_body("void run%s(int argc" % name)
+            for owner in ("lockClusterForMutation(", "loadClusterForScopedMutation(", "loadRemoteClusterMutationTarget("):
+                self.assertNotIn(owner, command)
+
     def test_fresh_local_vm_launch_is_a_fixed_persistent_sealed_boundary_action(self):
         begin = MOTHERSHIP.index("[[noreturn]] void runLaunchLocalVM")
         end = MOTHERSHIP.index("void runRepairRegistryStore", begin)

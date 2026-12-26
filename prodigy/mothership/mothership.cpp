@@ -7574,6 +7574,22 @@ static bool mothershipRuntimeRecoveryReadSealedSource(
   }
 }
 
+// Three healthy Brains run exactly this release and acknowledge the
+// authority the operation recorded, or a later one.
+static inline bool mothershipRemoteRuntimeRecoveryAttested(const MothershipUpgradeAdmissionReport& report, uint128_t clusterUUID,
+                                                           const String& bundleSHA256, uint64_t authorityGeneration)
+{
+  return report.observationComplete && report.master && report.clusterUUID==clusterUUID &&
+      report.masterApprovedBundleSHA256==bundleSHA256 && report.authorityGeneration>=authorityGeneration &&
+      report.healthyCommissionedBrainCount==3 && report.peers.size()==3 &&
+      report.authorityQuorumHealthy && report.authorityAcknowledged && report.recoveryWitnessAcknowledged &&
+      report.commissionedPeerTransportVerified && report.fleetBundleDigestsFresh && report.fleetInventoriesFresh &&
+      std::all_of(report.peers.begin(),report.peers.end(),[&](const auto& peer) {
+        return peer.installedBundleSHA256==bundleSHA256 && peer.stateUploadFresh && peer.localInstalledBundleVerified &&
+            peer.authorityAcknowledged && peer.recoveryWitnessAcknowledged;
+      });
+}
+
 // Local stopped-state attestation.  This command never opens the live DB and
 // never stops, installs or starts a service.  It may retain existing kernel
 // references only after the controller's exact source cgroup is frozen.
@@ -11015,6 +11031,17 @@ private:
     return true;
   }
 
+  bool releaseClusterElasticPrefix(const MothershipProdigyCluster& cluster, const DistributableExternalSubnet& prefix, String& failure)
+  {
+    MothershipProviderCredential credential = {};
+    ProdigyRuntimeEnvironmentConfig runtimeEnvironment = {};
+    return validateClusterProviderCredentialReference(cluster, failure, &credential) &&
+           mothershipBuildClusterProvisioningRuntimeEnvironment(cluster, &credential, runtimeEnvironment, &failure) &&
+           mothershipRunProviderElasticReleaseJob(
+               hostRuntime, credential, runtimeEnvironment, cluster.clusterUUID, prefix, failure,
+               MultiCurlClient::Clock::now() + std::chrono::minutes(5));
+  }
+
   bool sweepProviderClusterMachines(uint128_t clusterUUIDValue, const MothershipProviderCredential& credential,
                                     const ProdigyRuntimeEnvironmentConfig& runtimeEnvironment, const Vector<String>& skipCloudIDs,
                                     uint32_t& destroyed, String& failure)
@@ -11462,6 +11489,25 @@ private:
       {
         *failure = localFailure;
       }
+      return ok;
+    }
+
+    bool readRoutableSubnets(const MothershipProdigyCluster& cluster, Vector<DistributableExternalSubnet>& subnets, String *failure = nullptr) override
+    {
+      RoutableSubnetRegistryReport report = {};
+      String localFailure = {};
+      const bool ok = mothership->readRoutableSubnets(cluster, report, localFailure);
+      if (ok) subnets = std::move(report.subnets);
+      else if (localFailure.empty()) localFailure.assign("no Brain answered"_ctv);
+      if (failure != nullptr) *failure = localFailure;
+      return ok;
+    }
+
+    bool releaseElasticPrefix(const MothershipProdigyCluster& cluster, const DistributableExternalSubnet& prefix, String *failure = nullptr) override
+    {
+      String localFailure = {};
+      const bool ok = mothership->releaseClusterElasticPrefix(cluster, prefix, localFailure);
+      if (failure != nullptr) *failure = localFailure;
       return ok;
     }
 
@@ -15021,9 +15067,12 @@ private:
     if (!mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::preflight, command, &failure) || !mothershipRunSSHCommandCaptureOutput(session, fd, command, output, &failure, 120'000) || !mothershipValidateMachineResizeReceipt(output, plan, MothershipMachineResizePhase::preflight, failure)) { mothershipCloseSSHSession(session, fd); basics_log("resizeKvmMachine success=0 phase=provider-preflight failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
     if (!mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::prepare, command, &failure) || !mothershipRunSSHCommandCaptureOutput(session, fd, command, output, &failure, 120'000) || !mothershipValidateMachineResizeReceipt(output, plan, MothershipMachineResizePhase::prepare, failure)) { mothershipCloseSSHSession(session, fd); basics_log("resizeKvmMachine success=0 phase=provider-prepare failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
     String shutdownCommand = {}; LIBSSH2_SESSION *guestSession = nullptr; int guestFD = -1;
-    if (!mothershipBuildMachineResizeGuestShutdownCommand(plan, shutdownCommand, &failure) || !mothershipConnectSSHSession(guest, guestSession, guestFD, &failure) || !mothershipRunSSHCommandCaptureOutput(guestSession, guestFD, shutdownCommand, output, &failure, 30'000)) { mothershipCloseSSHSession(guestSession, guestFD); mothershipCloseSSHSession(session, fd); basics_log("resizeKvmMachine success=0 phase=guest-shutdown-submission failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    if (!mothershipBuildMachineResizeGuestShutdownCommand(plan, shutdownCommand, &failure) || !mothershipConnectSSHSession(guest, guestSession, guestFD, &failure)) { mothershipCloseSSHSession(guestSession, guestFD); mothershipCloseSSHSession(session, fd); basics_log("resizeKvmMachine success=0 phase=guest-shutdown-connect guestMayBeOff=0 failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    // A lost reply does not say that the guest never received the shutdown.
+    String guidance = {}; mothershipMachineResizeUnfinishedGuidance(plan, false, guidance);
+    if (!mothershipRunSSHCommandCaptureOutput(guestSession, guestFD, shutdownCommand, output, &failure, 30'000)) { mothershipCloseSSHSession(guestSession, guestFD); mothershipCloseSSHSession(session, fd); basics_log("resizeKvmMachine success=0 phase=guest-shutdown-submission guestMayBeOff=1 failure=%s; %s\n", failure.c_str(), guidance.c_str()); exit(EXIT_FAILURE); }
     mothershipCloseSSHSession(guestSession, guestFD);
-    if (!mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::resize, command, &failure) || !mothershipRunSSHCommandCaptureOutput(session, fd, command, output, &failure, 600'000) || !mothershipValidateMachineResizeReceipt(output, plan, MothershipMachineResizePhase::resize, failure)) { mothershipCloseSSHSession(session, fd); basics_log("resizeKvmMachine success=0 phase=provider-resize failure=%s\n", failure.c_str()); exit(EXIT_FAILURE); }
+    if (!mothershipBuildMachineResizeCommand(plan, MothershipMachineResizePhase::resize, command, &failure) || !mothershipRunSSHCommandCaptureOutput(session, fd, command, output, &failure, 600'000) || !mothershipValidateMachineResizeReceipt(output, plan, MothershipMachineResizePhase::resize, failure)) { mothershipCloseSSHSession(session, fd); basics_log("resizeKvmMachine success=0 phase=provider-resize guestMayBeOff=1 failure=%s; %s\n", failure.c_str(), guidance.c_str()); exit(EXIT_FAILURE); }
     mothershipCloseSSHSession(session, fd);
     MothershipMachineResizeHealthWitness postflightWitness = {}; bool ready = false; const int64_t deadline = Time::now<TimeResolution::ms>() + 180'000;
     while (Time::now<TimeResolution::ms>() < deadline) {
@@ -15034,7 +15083,7 @@ private:
           mothershipMachineResizeHealthWitnessMatches(preflightWitness, postflightWitness, attemptFailure)) { observedBootID = candidateBootID; ready = true; break; }
       failure = attemptFailure; ::usleep(1'000'000);
     }
-    if (!ready) { basics_log("resizeKvmMachine success=0 phase=postflight failure=%s\n", failure.size() ? failure.c_str() : "timed out waiting for guest and cluster recovery"); exit(EXIT_FAILURE); }
+    if (!ready) { mothershipMachineResizeUnfinishedGuidance(plan, true, guidance); basics_log("resizeKvmMachine success=0 phase=postflight resized=1 failure=%s; %s\n", failure.size() ? failure.c_str() : "timed out waiting for guest and cluster recovery", guidance.c_str()); exit(EXIT_FAILURE); }
     basics_log("resizeKvmMachine success=1 operationID=%s targetMachineUUID=%s guestBootID=%s targetCPUs=%u targetMemoryMiB=%u\n", plan.operationID.c_str(), plan.targetMachineUUID.c_str(), observedBootID.c_str(), plan.targetCPUs, plan.targetMemoryMiB);
   }
 
@@ -16036,6 +16085,32 @@ REMOTE_RUNTIME
     std::printf("%s\n",output.c_str());
   }
 
+  // The one exit of a successor that can neither be withdrawn nor aborted.
+  static void appendRemoteRuntimeRecoverySuccessorResume(const String& cluster, const String& operation,
+                                                         uint128_t parentOperationID, String& failure)
+  {
+    String parent={}; parent.assignItoh(parentOperationID);
+    if(!failure.empty()) failure.append("; "_ctv);
+    failure.append("resume with: recoverRemoteClusterRuntime "_ctv); failure.append(cluster);
+    failure.append(" ORIGINAL_APPROVED_TARGET_BUNDLE "_ctv); failure.append(operation);
+    failure.append(" --accept-cohort-interruption --successor-after-activation "_ctv); failure.append(parent);
+  }
+
+  bool awaitRemoteRuntimeRecoveryAttestation(const ProdigyUpgradeAdmissionReportRequest& observation, uint128_t clusterUUID,
+                                             const String& bundleSHA256, uint64_t authorityGeneration, String& failure)
+  {
+    for(unsigned attempt=0;attempt<30;++attempt) {
+      // The first report starts the existing asynchronous peer probes. Only
+      // one fresh complete report for this exact operation is accepted; a
+      // partial report never closes an operation.
+      MothershipUpgradeAdmissionReport report={};
+      if(requestUpgradeAdmissionReport(observation,report,failure) &&
+         mothershipRemoteRuntimeRecoveryAttested(report,clusterUUID,bundleSHA256,authorityGeneration)) return true;
+      ::usleep(500'000);
+    }
+    return false;
+  }
+
   // A cohort replacement is a separate, explicit recovery operation. It uses
   // ordinary upgrade admission before fencing and adds durable stopped-store,
   // application and kernel witnesses. No member may start until all members
@@ -16206,7 +16281,7 @@ REMOTE_RUNTIME
       }
       require(!handedOff || (parentOperation==handoff.parentOperationID &&
               activationSuccessor==(handoff.version>=3 && handoff.kind==MothershipRemoteRuntimeRecoveryHandoffRecord::Kind::activationStarted) &&
-              MothershipClusterRegistry::remoteRuntimeRecoveryParentToDeclaredTopologyValid(handoff.declaredTopology,cluster.topology)),
+              MothershipClusterRegistry::remoteRuntimeRecoveryHandoffRegistrationValid(handoff,cluster.topology)),
               "recovery child registered configuration differs from its declared handoff");
       require(!parentOperation || parentOperation!=operation,"recovery cannot hand off to itself");
       require(driverInput.empty() || recorded,"a separate recovery controller may only resume an existing immutable operation");
@@ -16244,7 +16319,8 @@ REMOTE_RUNTIME
         // Process recovery applies to registered adopted machines as well as
         // created machines. Validate the durable authorization projection;
         // provider hard-reboot authority is neither needed nor exercised.
-        require(hooks.fetchSeedTopology(cluster,observed,&failure) && observed==currentTopology &&
+        require(hooks.fetchSeedTopology(cluster,observed,&failure) &&
+                prodigyClusterTopologyDiffersAtMostInObservations(currentTopology,observed) &&
                 mothershipValidateObservedMachineAuthorizationProjection(cluster.topology,observed,&failure),
                 "recovery authenticated topology or machine authorization differs");
         if (activationSuccessor) {
@@ -16273,7 +16349,7 @@ REMOTE_RUNTIME
         // recovery record or writer fence is admitted.
         ClusterStatusReport workloads = {};
         require(readManagedClusterStatus(cluster,workloads,failure) && workloads.hasTopology &&
-                    workloads.topology == currentTopology,
+                    prodigyClusterTopologyDiffersAtMostInObservations(currentTopology, workloads.topology),
                 "recovery current workload topology observation is unavailable");
         for (const ApplicationStatusReport& application : workloads.applicationReports)
           for (const DeploymentStatusReport& deployment : application.deploymentReports)
@@ -16736,23 +16812,8 @@ REMOTE_RUNTIME
       ProdigyUpgradeAdmissionReportRequest observation={}; observation.operationID=operationText;
       observation.targetBundleSHA256=approved.bundleSHA256; observation.targetContractSHA256=approved.contract.contractSHA256;
       observation.requiredStagingBytes=approved.contract.requiredFreeBytes;
-      MothershipUpgradeAdmissionReport report={};
-      bool attested=false;
-      for(unsigned attempt=0;attempt<30;++attempt) {
-        // The first report starts the existing asynchronous peer probes.
-        // Completion still requires one fresh complete report for this exact
-        // operation and target; a partial report never seals the cohort.
-        attested=requestUpgradeAdmissionReport(observation,report,failure) && report.observationComplete && report.master &&
-            report.clusterUUID==cluster.clusterUUID && report.masterApprovedBundleSHA256==record.targetBundleSHA256 &&
-            report.authorityGeneration>=record.authorityGeneration && report.healthyCommissionedBrainCount==3 && report.peers.size()==3 &&
-            report.authorityQuorumHealthy && report.authorityAcknowledged && report.recoveryWitnessAcknowledged &&
-            report.commissionedPeerTransportVerified && report.fleetBundleDigestsFresh && report.fleetInventoriesFresh;
-        if(attested) for(const auto& peer:report.peers) attested=attested && peer.installedBundleSHA256==record.targetBundleSHA256 &&
-            peer.stateUploadFresh && peer.localInstalledBundleVerified && peer.authorityAcknowledged && peer.recoveryWitnessAcknowledged;
-        if(attested) break;
-        ::usleep(500'000);
-      }
-      require(attested,"recovery awaits fresh authenticated target inventory and authority acknowledgements");
+      require(awaitRemoteRuntimeRecoveryAttestation(observation,cluster.clusterUUID,record.targetBundleSHA256,record.authorityGeneration,failure),
+              "recovery awaits fresh authenticated target inventory and authority acknowledgements");
       for(const auto& member:record.members) run(member,active(member));
       if(record.phase!=Phase::completed) sealPhase(Phase::completed);
       basics_log("recoverRemoteClusterRuntime success=1 completed=1 operationID=%s members=3 bootIdentitiesPreserved=1 prodigySHA256=%s mothershipSHA256=%s\n",
@@ -16785,25 +16846,29 @@ REMOTE_RUNTIME
       String registryPath={}; {auto registry=openClusterRegistry();registryPath=registry.path();}
       MothershipRemoteRuntimeRecoveryExecutionLock lock;
       require(lock.acquire(registryPath),"another runtime recovery executor is active");
-      MothershipRemoteRuntimeRecoveryCohortRecord record={}; MothershipUpgradeAdmissionRecord admission={};
+      MothershipRemoteRuntimeRecoveryCohortRecord record={};
+      MothershipClusterRegistry::RemoteRuntimeRecoveryAuthority authority={};
       ClusterTopology recoveryTopology=cluster.topology;
       {auto registry=openClusterRegistry();require(registry.loadRemoteRuntimeRecoveryCohort(cluster.clusterUUID,operation,record,&failure) &&
-          registry.loadUpgradeAdmission(cluster.clusterUUID,operation,admission,&failure),"abort recovery authority unavailable");
+          registry.loadRemoteRuntimeRecoveryAuthority(record,authority,&failure),"abort recovery authority unavailable");
         if(record.phase==Phase::frozen) {bool superseded=false;
           require(registry.remoteRuntimeRecoveryParentSuperseded(record,superseded,&failure) && !superseded,
                   "abort refuses a parent already handed off to a fresh recovery operation");}
-        MothershipRemoteRuntimeRecoveryHandoffRecord handoff={};
-        const bool linked=registry.loadRemoteRuntimeRecoveryHandoffForChild(cluster.clusterUUID,operation,handoff,&failure);
-        require(linked || failure=="record not found"_ctv,"abort recovery handoff is unreadable");failure.clear();
-        if(linked) {
-          MothershipRemoteRuntimeRecoveryCohortRecord parent={};bool superseded=false;
-          require(MothershipClusterRegistry::remoteRuntimeRecoveryParentToDeclaredTopologyValid(handoff.declaredTopology,cluster.topology) &&
-                  registry.loadRemoteRuntimeRecoveryCohort(cluster.clusterUUID,handoff.parentOperationID,parent,&failure) &&
-                  registry.remoteRuntimeRecoveryParentSuperseded(parent,superseded,&failure) && superseded,"abort child handoff binding changed");
-          recoveryTopology=handoff.observedTopology;
+        if(authority.handedOff) {
+          require(MothershipClusterRegistry::remoteRuntimeRecoveryHandoffRegistrationValid(authority.handoff,cluster.topology),
+                  "abort child registered configuration differs from its recorded handoff");
+          recoveryTopology=authority.handoff.observedTopology;
         }}
       require(record.phase==Phase::frozen || record.phase==Phase::abortedBeforeInstallation,
               "abort is restricted to a frozen, never-installed cohort");
+      if(authority.activationSuccessor) {
+        // A thaw would return the release the parent installed. Nothing proved
+        // that release healthy before the freeze, and once it runs again this
+        // operation can neither finish its abort without health nor resume.
+        appendRemoteRuntimeRecoverySuccessorResume(identity,operationText,authority.handoff.parentOperationID,failure);
+        require(false,"abort is not available for a frozen post-activation successor; resume the same operation");
+      }
+      const MothershipUpgradeAdmissionRecord& admission=authority.admission;
       auto frozen=record; frozen.phase=Phase::frozen;
       for(auto& member:frozen.members) if(member.phaseReceipts.size()==4) member.phaseReceipts.resize(3);
       require(MothershipClusterRegistry::remoteRuntimeRecoveryCohortValid(frozen) &&
@@ -16841,10 +16906,6 @@ REMOTE_RUNTIME
       String bytes={},digest={};auto topology=recoveryTopology;BitseryEngine::serialize(bytes,topology);
       require(prodigyComputeSHA256Hex(bytes,digest,&failure) && digest==record.topologySHA256 &&
               record.runtimeRoot==cluster.remoteProdigyPath,"abort original topology or runtime root differs");
-      BitseryEngine::serialize(bytes,admission);
-      require(admission.eligible && admission.targetBundleSHA256==record.targetBundleSHA256 &&
-              prodigyComputeSHA256Hex(bytes,digest,&failure) && digest==record.admissionRecordSHA256,
-              "abort immutable upgrade admission differs");
       String frozenBytes={},frozenSHA={};BitseryEngine::serialize(frozenBytes,frozen);
       require(prodigyComputeSHA256Hex(frozenBytes,frozenSHA,&failure),"abort frozen cohort digest unavailable");
       const auto sourceGuard=[&](const auto& member) {
@@ -16969,7 +17030,9 @@ REMOTE_RUNTIME
 
   // Retire only an operation that never crossed the fencing boundary. This
   // preserves its evidence while allowing a corrected, separately admitted
-  // release. A source restart, partial fence, or later phase fails closed.
+  // release. A partial fence or later phase fails closed. A restarted source
+  // can never resume, so withdrawal is its exit: every member must be the
+  // recorded machine running the recorded source release, unfenced and healthy.
   void runWithdrawRemoteRuntimeRecovery(int argc,char *argv[])
   {
     using namespace MothershipTidesMigration;
@@ -16987,10 +17050,11 @@ REMOTE_RUNTIME
       String registryPath={}; {auto registry=openClusterRegistry();registryPath=registry.path();}
       MothershipRemoteRuntimeRecoveryExecutionLock lock;
       require(lock.acquire(registryPath),"another runtime recovery executor is active or lock ownership is invalid");
-      MothershipRemoteRuntimeRecoveryCohortRecord record={}; MothershipUpgradeAdmissionRecord admission={};
+      MothershipRemoteRuntimeRecoveryCohortRecord record={};
+      MothershipClusterRegistry::RemoteRuntimeRecoveryAuthority authority={};
       {auto registry=openClusterRegistry();
         require(registry.loadRemoteRuntimeRecoveryCohort(cluster.clusterUUID,operation,record,&failure) &&
-                registry.loadUpgradeAdmission(cluster.clusterUUID,operation,admission,&failure),"withdraw recovery authority is unavailable");}
+                registry.loadRemoteRuntimeRecoveryAuthority(record,authority,&failure),"withdraw recovery authority is unavailable");}
       if(record.phase==Phase::withdrawnBeforeFence) {
         basics_log("withdrawRemoteRuntimeRecovery success=1 resumed=1 operationID=%s\n",operationText.c_str());return;
       }
@@ -17002,45 +17066,74 @@ REMOTE_RUNTIME
               prodigyApproveBundleUpgradeContract(bundlePath,approved,&failure) && approved.verifyRetainedSnapshot(&failure) &&
               approved.bundleSHA256==record.targetBundleSHA256 && approved.contract.contractSHA256==record.targetContractSHA256,
               "withdraw recovery original target artifact differs");
-      String bytes={},digest={}; auto topology=cluster.topology; BitseryEngine::serialize(bytes,topology);
-      require(prodigyComputeSHA256Hex(bytes,digest,&failure) && digest==record.topologySHA256 &&
+      String canonical={}; canonical.assignItoh(operation);
+      // The registry follows later observations. Compare against the topology
+      // this operation recorded: its handoff's, or the sealed request's.
+      require(!authority.handedOff || MothershipClusterRegistry::remoteRuntimeRecoveryHandoffRegistrationValid(authority.handoff,cluster.topology),
+              "withdraw recovery registered configuration differs from its recorded handoff");
+      auto topology=authority.handedOff?authority.handoff.observedTopology:cluster.topology;
+      const auto immutableRequest=fs::path(str(registryPath)).parent_path()/"runtime-recovery"/str(canonical)/"request.bin";
+      const bool sealed=fs::exists(immutableRequest);
+      if(sealed) {
+        MothershipRetainedRecovery::privateFile(immutableRequest);
+        MothershipRemoteRuntimeRecoveryRequest original={};
+        require(BitseryEngine::deserializeSafe(text(read(immutableRequest)),original) &&
+                (original.version==1 || original.version==2) && original.cohort.phase==Phase::admitted &&
+                MothershipClusterRegistry::remoteRuntimeRecoveryIdentityMatches(original.cohort,record) &&
+                (authority.handedOff ||
+                 MothershipClusterRegistry::remoteRuntimeRecoveryParentToDeclaredTopologyValid(original.topology,cluster.topology)),
+                "withdraw recovery immutable topology or registered configuration differs");
+        topology=original.topology;
+      } else require(record.phase==Phase::admitted,"withdraw recovery immutable request is missing after staging");
+      // Mothership can stop after the admission and before it seals the request.
+      // Only the digest of that topology is left then, and a later observation
+      // no longer matches it. Nothing was fenced from a request that was never
+      // sealed, and every member is proven below, so the digest is not needed.
+      String bytes={},digest={}; BitseryEngine::serialize(bytes,topology);
+      require(prodigyComputeSHA256Hex(bytes,digest,&failure) &&
+              (digest==record.topologySHA256 || (!sealed && !authority.handedOff)) &&
               record.runtimeRoot==cluster.remoteProdigyPath,"withdraw recovery registered topology differs");
-      BitseryEngine::serialize(bytes,admission);
-      require(prodigyComputeSHA256Hex(bytes,digest,&failure) && digest==record.admissionRecordSHA256,
-              "withdraw recovery original admission differs");
       ClusterCreateHooks hooks(this); ClusterTopology observed={};
-      require(hooks.fetchSeedTopology(cluster,observed,&failure) && observed==cluster.topology &&
+      require(hooks.fetchSeedTopology(cluster,observed,&failure) &&
+              prodigyClusterTopologyDiffersAtMostInObservations(topology,observed) &&
               mothershipValidateObservedMachineAuthorizationProjection(cluster.topology,observed,&failure),
               "withdraw recovery authenticated topology differs");
-      String canonical={}; canonical.assignItoh(operation);
-      const auto root="/var/lib/prodigy/runtime-recovery/"+str(canonical);
+      const auto guard=remoteRecoveryStrictShell(remoteRecoveryUnfencedSourceGuard(
+          "/var/lib/prodigy/runtime-recovery/"+str(canonical),"/sys/fs/cgroup/system.slice/prodigy.service"));
+      uint32_t restartedSources=0;
       for(const auto& saved:record.members) {
-        MothershipRemoteRuntimeRecoveryMember current={};
-        require(observeRemoteRuntimeRecoverySource(cluster,saved.machineUUID,record.runtimeRoot,admission,current,failure) &&
-                current.linuxMachineID==saved.linuxMachineID && current.bootID==saved.bootID &&
-                current.sourceProcessPID==saved.sourceProcessPID && current.sourceProcessStartTicks==saved.sourceProcessStartTicks,
-                "withdraw recovery source machine or process changed");
-        std::string guard="test \"$(awk '$1 == \"frozen\" { print $2 }' /sys/fs/cgroup/system.slice/prodigy.service/cgroup.events)\" = 0; ";
-        for(const auto name:{"writers-fenced","remote-recovery-fenced","remote-recovery-frozen","remote-recovery-quiesced",
-                              "remote-recovery-installed","remote-recovery-activation-ready","remote-recovery-started","stopped-proof.bin"}) {
-          const auto path=root+"/"+name;
-          guard+="test ! -e "+quote(path)+"; test ! -L "+quote(path)+"; test ! -e "+quote(path+".new")+"; test ! -L "+quote(path+".new")+"; ";
-        }
-        require(remoteRuntimeRecoveryCommand(cluster,saved.machineUUID,text(remoteRecoveryStrictShell(guard)),nullptr,failure),
-                "withdraw recovery found a partial fence or retained-state effect");
+        MothershipRemoteRuntimeRecoveryMember current={}; bool restarted=false;
+        require(observeRemoteRuntimeRecoverySource(cluster,saved.machineUUID,record.runtimeRoot,record,current,failure) &&
+                MothershipClusterRegistry::remoteRuntimeRecoveryWithdrawalSourceValid(saved,current,restarted),
+                "withdraw recovery source machine or release changed");
+        restartedSources+=restarted;
+        require(remoteRuntimeRecoveryCommand(cluster,saved.machineUUID,text(guard),nullptr,failure),
+                "withdraw recovery found a partial fence, a retained-state effect or a running recovery command");
       }
+      ClusterStatusReport status={};
+      require(productionClusterHealthy(cluster,status,failure),"withdraw recovery needs a healthy source cohort; retry once it is");
       require(configureControlTarget(identity.c_str(),&failure),"withdraw recovery control target unavailable");
       ProdigyUpgradeAdmissionReportRequest request={};request.operationID=operationText;
       request.targetBundleSHA256=approved.bundleSHA256;request.targetContractSHA256=approved.contract.contractSHA256;
       request.requiredStagingBytes=approved.contract.requiredFreeBytes;
-      MothershipUpgradeAdmissionReport report={};MothershipUpgradePlannerInput input={};
-      require(validateFreshRuntimeUpgradeAdmission(approved,admission,architecture,&cluster,request,true,report,input,failure),
-              "withdraw recovery fresh source admission failed");
+      if(authority.activationSuccessor) {
+        // No admission exists to repeat, and withdrawing also ends the parent.
+        // The release the parent installed must prove what the parent needed
+        // to complete; an ordinary upgrade can then replace it.
+        const bool attested=awaitRemoteRuntimeRecoveryAttestation(request,cluster.clusterUUID,record.sourceBundleSHA256,record.authorityGeneration,failure);
+        if(!attested) appendRemoteRuntimeRecoverySuccessorResume(identity,operationText,authority.handoff.parentOperationID,failure);
+        require(attested,"withdraw recovery needs a healthy attested cohort on the release its parent installed; otherwise resume the same operation");
+      } else {
+        MothershipUpgradeAdmissionReport report={};MothershipUpgradePlannerInput input={};
+        require(validateFreshRuntimeUpgradeAdmission(approved,authority.admission,architecture,&cluster,request,true,report,input,failure,
+                    RuntimeAdmissionValidation::restoreSourceBeforeInstallation),
+                "withdraw recovery fresh source admission failed");
+      }
       if(!check) {auto registry=openClusterRegistry();
         require(registry.withdrawRemoteRuntimeRecoveryCohort(cluster.clusterUUID,operation,record,&failure),
                 "withdraw recovery registry transition failed");}
-      basics_log("withdrawRemoteRuntimeRecovery success=1 checked=%u operationID=%s sourceProcessesUnchanged=1 evidencePreserved=1\n",
-                 unsigned(check),operationText.c_str());
+      basics_log("withdrawRemoteRuntimeRecovery success=1 checked=%u operationID=%s sourceProcessesUnchanged=%u restartedSources=%u evidencePreserved=1\n",
+                 unsigned(check),operationText.c_str(),unsigned(restartedSources==0),restartedSources);
     } catch(const std::exception& error) {
       basics_log("withdrawRemoteRuntimeRecovery success=0 preserved=1 failure=%s detail=%s\n",error.what(),failure.c_str());exit(EXIT_FAILURE);
     }
@@ -20300,11 +20393,7 @@ LOCAL_RUNTIME
       failure.assign("usage: recoverLocalClusterAuthority OPERATION_UUID CLUSTER TIMEOUT_MS [--runtime-upgrade UPGRADE_OPERATION APPROVED_BUNDLE --admitted-active-runtime|--plan-bound-active-runtime|--supersede-released-runtime=RECOVERY|--plan-bound-supersede-released-runtime=RECOVERY] (timeout must be 120000..300000)"_ctv);
 
     MothershipProdigyCluster cluster = {};
-    if (valid)
-    {
-      auto registry = openClusterRegistry();
-      valid = registry.getClusterByIdentity(String(argv[1]), cluster, &failure);
-    }
+    if (valid) valid = loadClusterForScopedMutation("recoverLocalClusterAuthority", String(argv[1]), cluster, failure);
     if (valid && (cluster.deploymentMode != MothershipClusterDeploymentMode::local || cluster.nBrains != 3 ||
                   cluster.topology.version == 0 || cluster.topology.machines.size() != 3))
     { failure.assign("local authority recovery requires one exact three-Brain deploymentMode=local topology"_ctv); valid = false; }
@@ -20618,7 +20707,7 @@ LOCAL_RUNTIME
       // registry supplies either the original timestamp or the one new
       // registration timestamp below.
       requested.registeredAtMs = 1;
-      if (valid) { auto registry = openClusterRegistry(); valid = registry.getClusterByIdentity(String(argv[0]), cluster, &failure); }
+      if (valid) valid = loadClusterForScopedMutation("registerLocalVMBoundary", String(argv[0]), cluster, failure);
     }
     uint32_t selected = 0;
     if (valid)
@@ -20780,12 +20869,12 @@ LOCAL_RUNTIME
     Vector<MothershipLocalVMBoundaryDescriptor> boundaries = {};
     bool valid = argc == 1;
     if (!valid) failure.assign("usage: configureLocalVMClusterLANIPv6 CLUSTER"_ctv);
+    if (valid) valid = loadClusterForScopedMutation("configureLocalVMClusterLANIPv6", String(argv[0]), cluster, failure);
     if (valid)
     {
       MothershipClusterRegistry registry = openClusterRegistry();
-      valid = registry.getClusterByIdentity(String(argv[0]), cluster, &failure);
-      if (valid && (cluster.deploymentMode != MothershipClusterDeploymentMode::local || cluster.nBrains != 3 ||
-                    cluster.topology.version == 0 || cluster.topology.machines.size() != 3))
+      if (cluster.deploymentMode != MothershipClusterDeploymentMode::local || cluster.nBrains != 3 ||
+          cluster.topology.version == 0 || cluster.topology.machines.size() != 3)
       { failure.assign("cluster LAN IPv6 configuration requires one exact three-Brain deploymentMode=local topology"_ctv); valid = false; }
       if (valid)
       {
@@ -20917,6 +21006,21 @@ LOCAL_RUNTIME
     if (!valid) exit(EXIT_FAILURE);
   }
 
+  // The boundary names the cluster to lock, so it is read again under the lock.
+  bool loadLocalVMBoundaryForMutation(const char *operationName, uint128_t boundaryUUID,
+                                      MothershipLocalVMBoundaryDescriptor& boundary, MothershipProdigyCluster& cluster, String& failure)
+  {
+    { auto registry = openClusterRegistry(); if (!registry.loadLocalVMBoundary(boundaryUUID, boundary, &failure)) return false; }
+    const uint128_t clusterUUID = boundary.clusterUUID;
+    String identity = {}; identity.assignItoh(clusterUUID);
+    if (!loadClusterForScopedMutation(operationName, identity, cluster, failure)) return false;
+    auto registry = openClusterRegistry();
+    if (!registry.loadLocalVMBoundary(boundaryUUID, boundary, &failure)) return false;
+    if (boundary.clusterUUID == clusterUUID) return true;
+    failure.assign("local VM boundary changed cluster while the command waited for its mutation lock"_ctv);
+    return false;
+  }
+
   void runRecoverUnreadyLocalClusterMachine(int argc, char *argv[])
   {
     String failure = {};
@@ -20934,15 +21038,8 @@ LOCAL_RUNTIME
     String targetBundlePath = {}, upgradeAdmissionSHA256 = {}, clusterIdentity = {};
     if (valid)
     {
-      {
-        auto registry = openClusterRegistry();
-        valid = registry.loadLocalVMBoundary(boundaryUUID, boundary, &failure);
-        if (valid)
-        {
-          clusterIdentity.assignItoh(boundary.clusterUUID);
-          valid = registry.getClusterByIdentity(clusterIdentity, cluster, &failure);
-        }
-      }
+      valid = loadLocalVMBoundaryForMutation("recoverUnreadyLocalClusterMachine", boundaryUUID, boundary, cluster, failure);
+      clusterIdentity.assignItoh(boundary.clusterUUID);
       if (valid && (boundary.retired || cluster.deploymentMode != MothershipClusterDeploymentMode::local ||
                     cluster.nBrains != 3 || cluster.topology.machines.size() != 3))
       { failure.assign("unready local VM recovery requires an active three-Brain deploymentMode=local boundary"_ctv); valid = false; }
@@ -21143,17 +21240,7 @@ LOCAL_RUNTIME
     MothershipProdigyCluster cluster = {};
     MothershipLocalVMMachineFaultRecord record = {};
     bool resumed = false;
-    if (valid)
-    {
-      auto registry = openClusterRegistry();
-      String clusterIdentity = {};
-      valid = registry.loadLocalVMBoundary(boundaryUUID, boundary, &failure);
-      if (valid)
-      {
-        clusterIdentity.assignItoh(boundary.clusterUUID);
-        valid = registry.getClusterByIdentity(clusterIdentity, cluster, &failure);
-      }
-    }
+    if (valid) valid = loadLocalVMBoundaryForMutation("faultLocalClusterMachine", boundaryUUID, boundary, cluster, failure);
     if (valid && (boundary.retired || cluster.deploymentMode != MothershipClusterDeploymentMode::local ||
                   cluster.nBrains != 3 || cluster.topology.machines.size() != 3))
     { failure.assign("local VM fault requires an active three-Brain deploymentMode=local boundary"_ctv); valid = false; }
@@ -22362,6 +22449,40 @@ LOCAL_RUNTIME
     exit(EXIT_FAILURE);
   }
 
+  // Restarts the OS-update rollout after a failed update stopped it. The
+  // failed machine is asked again with the rest.
+  void runResumeOSUpdates(int argc, char *argv[])
+  {
+    if (argc != 1)
+    {
+      basics_log("ex: resumeOSUpdates [name|clusterUUID]\n");
+      exit(EXIT_FAILURE);
+    }
+    String failure = {};
+    MothershipProdigyCluster cluster = {};
+    ResumeOSUpdates request = {}, response = {};
+    bool ok = loadDeviceCluster(argv[0], cluster, failure) && lockClusterForMutation(cluster, failure);
+    if (ok && cluster.osUpdatesEnabled == false)
+    {
+      failure.assign("OS updates are switched off in this cluster's configuration"_ctv);
+      ok = false;
+    }
+    request.clusterUUID = cluster.clusterUUID;
+    ok = ok && socket.configureCluster(cluster, &failure) &&
+         requestTopicRoundTrip(MothershipTopic::resumeOSUpdates, request, response, failure);
+    if (ok && response.clusterUUID != request.clusterUUID)
+    {
+      failure.assign("invalid resumeOSUpdates response"_ctv);
+      ok = false;
+    }
+    if (!ok)
+    {
+      basics_log("resumeOSUpdates success=0 failure=%s\n", failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("resumeOSUpdates success=1 cluster=%s stoppedFor=%s\n", cluster.name.c_str(), response.stoppedFor.c_str());
+  }
+
   // Reopens purchases after a removal that stopped before its durable commit
   // and could not confirm its own unfreeze. A committed removal keeps them
   // closed: the mutation target refuses it.
@@ -22440,6 +22561,50 @@ LOCAL_RUNTIME
       else if (failure.empty()) failure.assign("invalid resolveMachinePurchase response"_ctv);
     }
     basics_log("resolveMachinePurchase success=0 failure=%s\n", failure.c_str());
+    exit(EXIT_FAILURE);
+  }
+
+  static bool parseMachineGone(int argc, const char *const argv[], ConfirmMachineGone& request)
+  {
+    request = {};
+    if (argc < 2 || argc > 3 || !argv[1] || !prodigyParseCanonicalHex128(String(argv[1]), request.machineUUID)) return false;
+    if (argc == 2) return true;
+    if (!argv[2] || argv[2][0] < '1' || argv[2][0] > '9') return false;
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long remaining = std::strtoull(argv[2], &end, 10);
+    if (errno || !end || *end || remaining > UINT32_MAX) return false;
+    request.remainingBrains = uint32_t(remaining);
+    return true;
+  }
+
+  void runConfirmMachineGone(int argc, char *argv[])
+  {
+    String failure = {};
+    ConfirmMachineGone request = {}, response = {};
+    MothershipProdigyCluster cluster = {};
+    if (!parseMachineGone(argc, argv, request))
+    {
+      basics_log("ex: confirmMachineGone [name|clusterUUID] [machineUUID] [remaining voting Brains]\n");
+      exit(EXIT_FAILURE);
+    }
+    if (loadRemoteClusterReadTarget("confirmMachineGone", argv[0], cluster, failure) &&
+        lockClusterForMutation(cluster, failure) && cluster.clusterUUID && socket.configureCluster(cluster, &failure))
+    {
+      request.clusterUUID = cluster.clusterUUID;
+      if (requestTopicRoundTrip(MothershipTopic::confirmMachineGone, request, response, failure) &&
+          prodigyConfirmMachineGoneResponseValid(request, response))
+      {
+        if (response.success)
+        {
+          basics_log("confirmMachineGone success=1 machine=%s\n", argv[1]);
+          return;
+        }
+        failure = response.failure;
+      }
+      else if (failure.empty()) failure.assign("invalid confirmMachineGone response"_ctv);
+    }
+    basics_log("confirmMachineGone success=0 failure=%s\n", failure.c_str());
     exit(EXIT_FAILURE);
   }
 
@@ -22911,14 +23076,16 @@ LOCAL_RUNTIME
     return false;
   }
 
-  bool reserveDeploymentApplicationID(const String& applicationName, uint16_t& applicationID, String& failure)
+  // Without reserve the name is only looked up, and an unknown one is refused.
+  bool resolveDeploymentApplicationID(const String& applicationName, bool reserve, uint16_t& applicationID, String& failure)
   {
-    ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(applicationName);
+    ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(applicationName, reserve);
     ApplicationIDReserveResponse response = {};
     const bool exchanged = exchangeApplicationID(request, response);
     if (exchanged == false || response.success == false || response.applicationID == 0 ||
         response.applicationName.equals(applicationName) == false)
     {
+      if (exchanged && mothershipDescribeUnreservedApplication(request, response, failure)) return false;
       failure.assign("the plan name could not be resolved or reserved for application "_ctv);
       failure.append(applicationName);
       if (response.failure.size() > 0)
@@ -22989,9 +23156,10 @@ LOCAL_RUNTIME
     return true;
   }
 
-  // Reserves each referenced application that is missing, so deploy order does
-  // not matter, and replaces every placeholder with its role service.
-  bool resolveDeferredServiceReferences(DeploymentPlan& plan, const String& planName,
+  // Replaces every placeholder with its role service. A deployment reserves
+  // each referenced application that is missing, so deploy order does not
+  // matter; without reserve a missing one is refused.
+  bool resolveDeferredServiceReferences(DeploymentPlan& plan, const String& planName, bool reserve,
                                         Vector<MothershipDeferredServiceReference>& deferred, String& failure)
   {
     failure.clear();
@@ -23011,12 +23179,18 @@ LOCAL_RUNTIME
     }
     for (MothershipDeferredServiceReference& declared : deferred)
     {
-      ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(declared.applicationName);
+      ApplicationIDReserveRequest request = mothershipDeploymentApplicationIDReserveRequest(declared.applicationName, reserve);
       ApplicationIDReserveResponse response = {};
       String reason = {};
       if (exchangeApplicationID(request, response) == false)
       {
         reason.assign("the master Brain did not answer the application lookup"_ctv);
+      }
+      else if (mothershipDescribeUnreservedApplication(request, response, reason))
+      {
+        logRejectedServiceReference(declared.reference, reason);
+        failure = reason;
+        return false;
       }
       else if (response.success == false || response.applicationID == 0)
       {
@@ -23109,9 +23283,9 @@ LOCAL_RUNTIME
   }
 
   // The master Brain assigns the release's version ID and answers only once
-  // that reservation is durable on every Brain, so neither a deployment still
-  // replicating nor a master failover can hand the same ID to another
-  // release.
+  // that reservation is durable on a majority of Brains, so neither a
+  // deployment still replicating nor a master failover can hand the same ID
+  // to another release.
   bool reserveDeploymentPlanVersionID(DeploymentPlan& plan, const String& artifactPath,
                                       bool& createdVersion, String& failure, String *reservedArtifactSHA256 = nullptr)
   {
@@ -23150,10 +23324,11 @@ LOCAL_RUNTIME
   // application. The version is reserved separately, once per release.
   bool resolveDeploymentPlanIdentity(DeploymentPlan& plan,
                                      const String& applicationName,
+                                     bool reserve,
                                      String& failure)
   {
     failure.clear();
-    if (reserveDeploymentApplicationID(applicationName, plan.config.applicationID, failure) == false) return false;
+    if (resolveDeploymentApplicationID(applicationName, reserve, plan.config.applicationID, failure) == false) return false;
 
     if (plan.isStateful)
     {
@@ -23176,7 +23351,7 @@ LOCAL_RUNTIME
                              String& preparedArtifactPath,
                              bool& returnAfterInitialSpinOkay,
                              String& deploymentFailure,
-                             bool reserveVersion = true,
+                             bool reserve = true,
                              bool *createdVersion = nullptr,
                              String *reservedArtifactSHA256 = nullptr)
   {
@@ -23433,7 +23608,7 @@ LOCAL_RUNTIME
               }
             }
           }
-          else if (subkey.equal("rootFilesystemReadOnly"_ctv) || subkey.equal("runAsID"_ctv))
+          else if (subkey.equal("rootFilesystemReadOnly"_ctv) || subkey.equal("allowNestedNamespaces"_ctv) || subkey.equal("runAsID"_ctv))
           {
             String failure = {};
             if (mothershipParseApplicationIsolationField(subkey, subfield.value, plan.config, "config"_ctv, &failure) == false)
@@ -24629,13 +24804,6 @@ LOCAL_RUNTIME
           deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
         }
-
-        if (plan.canaryCount > 0 && plan.canariesMustLiveForMinutes == 0)
-        {
-          basics_log("canariesMustLiveForMinutes required if canaryCount > 0\n");
-          deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-        }
       }
       else if (key.equal("canaryCount"_ctv))
       {
@@ -24788,27 +24956,10 @@ LOCAL_RUNTIME
             }
             else if (key.equal("layer4"_ctv))
             {
-              if (item.value.type() != simdjson::dom::element_type::STRING)
+              String failure = {};
+              if (mothershipParseWormholeLayer4(item.value, wormhole, &failure) == false)
               {
-                basics_log("wormhole.layer4 requires a string\n");
-                deploymentFailure.assign("deployment request rejected"_ctv);
-      return false;
-              }
-
-              String value;
-              value.setInvariant(item.value.get_c_str());
-
-              if (value.equal("TCP"_ctv))
-              {
-                wormhole.layer4 = IPPROTO_TCP;
-              }
-              else if (value.equal("UDP"_ctv))
-              {
-                wormhole.layer4 = IPPROTO_UDP;
-              }
-              else
-              {
-                basics_log("wormhole.layer4 invalid\n");
+                basics_log("%s\n", failure.c_str());
                 deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
               }
@@ -25897,6 +26048,7 @@ LOCAL_RUNTIME
     }
 
     // An explicit canariesMustLiveForMinutes of 0 restates the default and is only valid without canaries.
+    // Checked after every key: the two fields may stand in different objects, in any order.
     if (plan.canaryCount > 0 && plan.canariesMustLiveForMinutes == 0)
     {
       basics_log("canariesMustLiveForMinutes required if canaryCount > 0\n");
@@ -25927,6 +26079,12 @@ LOCAL_RUNTIME
         deploymentFailure.assign("deployment request rejected"_ctv);
         return false;
       }
+    }
+
+    if (prodigyValidateDeploymentPlanPublicTLSNames(plan, deploymentFailure) == false)
+    {
+      basics_log("%s\n", deploymentFailure.c_str());
+      return false;
     }
 
     if (prodigyValidateDeploymentPlanPanels(plan, deploymentFailure) == false)
@@ -25976,13 +26134,13 @@ LOCAL_RUNTIME
       }
     }
 
-    if (resolveDeploymentPlanIdentity(plan, applicationName, deploymentFailure) == false)
+    if (resolveDeploymentPlanIdentity(plan, applicationName, reserve, deploymentFailure) == false)
     {
       if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
       return false;
     }
 
-    if (resolveDeferredServiceReferences(plan, applicationName, deferredServiceReferences, deploymentFailure) == false)
+    if (resolveDeferredServiceReferences(plan, applicationName, reserve, deferredServiceReferences, deploymentFailure) == false)
     {
       if (deploymentFailure.size() > 0) basics_log("%s\n", deploymentFailure.c_str());
       return false;
@@ -26010,7 +26168,7 @@ LOCAL_RUNTIME
     }
 
     // Reserve last, so a plan Mothership itself refuses never consumes an ID.
-    if (reserveVersion)
+    if (reserve)
     {
       bool created = false;
       if (reserveDeploymentPlanVersionID(plan, containerPath, created, deploymentFailure, reservedArtifactSHA256) == false)
@@ -26084,7 +26242,7 @@ LOCAL_RUNTIME
     DeploymentPlan candidate = {};
     String ignoredArtifactPath = {}, failure = {};
     bool ignoredReturnAfterInitialSpinOkay = false;
-    // Resolve application names without reserving a deployment version.
+    // Names are looked up and nothing is reserved: a comparison leaves no trace.
     if (prepareDeploymentPlan(argv[0], argv[1], "/dev/null", candidate, ignoredArtifactPath,
                               ignoredReturnAfterInitialSpinOkay, failure, false) == false)
     {
@@ -31149,12 +31307,27 @@ LOCAL_RUNTIME
     clusterTag.assignItoh(cluster.clusterUUID);
     if (summary.removedWithoutBrains)
     {
-      basics_log("removeCluster warning: no Brain answered to freeze purchases or list its machines (%s); only the machines this registry records are destroyed. Machines a Brain bought, and the cluster's provider network, may remain: check the provider for resources tagged with cluster %s\n",
+      basics_log("removeCluster warning: no Brain answered to freeze purchases or list its machines (%s); only the machines this registry records are destroyed. Machines a Brain bought, elastic addresses the cluster registered, and the cluster's provider network, may remain: check the provider for resources tagged with cluster %s\n",
                  summary.freezeFailure.c_str(), clusterTag.c_str());
     }
     if (summary.dnsTeardownFailure.empty() == false)
     {
       basics_log("removeCluster warning: DNS records of cluster %s may remain: %s\n", clusterTag.c_str(), summary.dnsTeardownFailure.c_str());
+    }
+    if (summary.elasticPrefixFailure.empty() == false)
+    {
+      basics_log("removeCluster warning: elastic addresses that cluster %s registered may stay allocated and billed; check the provider: %s\n",
+                 clusterTag.c_str(), summary.elasticPrefixFailure.c_str());
+    }
+    for (const DistributableExternalSubnet& prefix : summary.keptElasticPrefixes)
+    {
+      char address[INET6_ADDRSTRLEN + 8] = {0};
+      if (formatCIDRPrefix(prefix.subnet, address, sizeof(address)) == false) std::strcpy(address, "<invalid>");
+      String prefixName = {}, allocation = {};
+      prefixName.assign(prefix.name);
+      allocation.assign(prefix.providerAllocationID);
+      basics_log("removeCluster warning: elastic address %s name=%s provider=%s allocation=%s was not allocated by Prodigy. It stays reserved, and the provider may bill for it, until you release it there\n",
+                 address, prefixName.c_str(), mothershipClusterProviderName(cluster.provider), allocation.empty() ? "<unknown>" : allocation.c_str());
     }
     for (const String& unreported : summary.unreportedCreatedCloudIDs)
     {
@@ -31195,7 +31368,7 @@ LOCAL_RUNTIME
       if (cluster.deploymentMode != MothershipClusterDeploymentMode::test) removeSecretAfterCommand(mothershipClusterSecretKey(cluster.clusterUUID));
     }
 
-    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u\n",
+    basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u releasedElasticAddresses=%u keptElasticAddresses=%u\n",
                name.c_str(),
                unsigned(summary.removedDNSRecords),
                unsigned(summary.stoppedLocalMachine),
@@ -31206,7 +31379,9 @@ LOCAL_RUNTIME
                unsigned(summary.unconfirmedBrainStops),
                unsigned(summary.cleanupSweeps),
                unsigned(summary.convergedBySweep),
-               unsigned(summary.sweepUnavailable));
+               unsigned(summary.sweepUnavailable),
+               unsigned(summary.releasedElasticPrefixes),
+               unsigned(summary.keptElasticPrefixes.size()));
   }
 
   // Normal rollout and recovery share the same fresh typed admission owner.
@@ -33195,8 +33370,9 @@ LOCAL_RUNTIME
 
     TlsVaultFactoryUpsertRequest request;
     request.scheme = 0; // p256
-    request.mode = 0;
-    request.defaultLeafValidityDays = 15;
+    request.defaultLeafValidityDays = 0; // The vault's own, 15 for a new one.
+    bool schemeNamed = false;
+    bool dropOldAuthority = false;
 
     String json;
     json.append(argv[1]);
@@ -33236,11 +33412,15 @@ LOCAL_RUNTIME
         mode.setInvariant(field.value.get_c_str());
         if (mode.equal("generate"_ctv))
         {
-          request.mode = 0;
+          request.mode = prodigyTlsVaultGenerate;
         }
         else if (mode.equal("import"_ctv))
         {
-          request.mode = 1;
+          request.mode = prodigyTlsVaultImport;
+        }
+        else if (mode.equal("rotate"_ctv))
+        {
+          request.mode = prodigyTlsVaultRotate;
         }
         else
         {
@@ -33270,6 +33450,7 @@ LOCAL_RUNTIME
           basics_log("upsertTlsVaultFactory.scheme invalid\n");
           exit(EXIT_FAILURE);
         }
+        schemeNamed = true;
       }
       else if (key.equal("importRootCertPem"_ctv))
       {
@@ -33297,6 +33478,14 @@ LOCAL_RUNTIME
         }
         request.defaultLeafValidityDays = uint32_t(value);
       }
+      else if (key.equal("dropOldAuthority"_ctv))
+      {
+        if (field.value.get(dropOldAuthority) != simdjson::SUCCESS)
+        {
+          basics_log("upsertTlsVaultFactory.dropOldAuthority requires a bool\n");
+          exit(EXIT_FAILURE);
+        }
+      }
       else
       {
         basics_log("upsertTlsVaultFactory invalid field\n");
@@ -33307,6 +33496,11 @@ LOCAL_RUNTIME
     if (request.applicationID == 0)
     {
       basics_log("upsertTlsVaultFactory.applicationID required\n");
+      exit(EXIT_FAILURE);
+    }
+    if (String failure = {}; mothershipResolveTlsVaultMode(request, schemeNamed, dropOldAuthority, failure) == false)
+    {
+      basics_log("upsertTlsVaultFactory.%s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
 
@@ -33597,12 +33791,14 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    basics_log("upsertApiCredentialSet success=%d appID=%u setGeneration=%llu updated=%u removed=%u failure=%s\n",
+    // On success the text names credentials that still need a replacement.
+    basics_log("upsertApiCredentialSet success=%d appID=%u setGeneration=%llu updated=%u removed=%u %s=%s\n",
                int(response.success),
                unsigned(response.applicationID),
                (unsigned long long)response.setGeneration,
                unsigned(response.updatedNames.size()),
                unsigned(response.removedNames.size()),
+               response.success && response.failure.size() ? "warnings" : "failure",
                (response.failure.size() ? response.failure.c_str() : ""));
 
     if (response.success == false)
@@ -33988,6 +34184,11 @@ public:
     return parseMachinePurchaseResolution(argc, argv, request);
   }
 
+  static bool unitTestParseMachineGone(int argc, const char *const argv[], ConfirmMachineGone& request)
+  {
+    return parseMachineGone(argc, argv, request);
+  }
+
   // Stand in for Brain's reserveApplicationID and reserveDeploymentVersionID
   // answers during plan preparation.
   std::function<bool(ApplicationIDReserveRequest&, ApplicationIDReserveResponse&)> unitTestReserveApplicationID;
@@ -34013,12 +34214,12 @@ public:
   }
 
   // The deploy command's plan parser, without an artifact or dispatch.
-  bool unitTestPrepareDeploymentPlan(const char *target, const char *jsonArgument, DeploymentPlan& plan, String& failure)
+  bool unitTestPrepareDeploymentPlan(const char *target, const char *jsonArgument, DeploymentPlan& plan, String& failure, bool reserve = true)
   {
     String ignoredArtifactPath = {};
     bool ignoredReturnAfterInitialSpinOkay = false;
     return prepareDeploymentPlan(target, jsonArgument, "/dev/null", plan, ignoredArtifactPath,
-                                 ignoredReturnAfterInitialSpinOkay, failure);
+                                 ignoredReturnAfterInitialSpinOkay, failure, reserve);
   }
 
   static uint32_t unitTestLocalVMClusterLANIPv6ReceiptFailureMask(
@@ -34155,6 +34356,7 @@ public:
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },
         {"configureSecretStore",            &Mothership::runConfigureSecretStore           },
         {"configureTestClusterPublicIngressSource", &Mothership::runConfigureTestClusterPublicIngressSource},
+        {"confirmMachineGone",              &Mothership::runConfirmMachineGone             },
         {"containerLogs",                   &Mothership::runContainerLogs                  },
         {"createACMEAccount",               &Mothership::runCreateACMEAccount              },
         {"createCluster",                   &Mothership::runCreateCluster                  },
@@ -34228,6 +34430,7 @@ public:
         {"restoreTestClusterLegacyControllerSource", &Mothership::runRestoreTestClusterLegacyControllerSource},
         {"resumeBrainStateCaptureLocal",    &Mothership::runResumeBrainStateCaptureLocal   },
         {"resumeClusterCreation",           &Mothership::runResumeClusterCreation          },
+        {"resumeOSUpdates",                 &Mothership::runResumeOSUpdates                },
         {"retireAdditionalIngressLocal",    &Mothership::runRetireAdditionalIngressLocal   },
         {"revokeBGPOriginPrefix",           &Mothership::runRevokeBGPOriginPrefix          },
         {"revokeDelegatedPublicIPv6Origin", &Mothership::runRevokeDelegatedPublicIPv6Origin},
@@ -34320,7 +34523,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, unfreezeProvisioning, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -34457,8 +34660,14 @@ int main(int argc, char *argv[])
     message.append("\tand never deletes a machine; adopt records the listed provider IDs (all confirmed IDs included) and bootstraps them;\n");
     message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
     message.append("\tonly while it retains the token (about 24 hours); a Vultr retry is a new purchase, so first confirm none exists\n");
+    message.append("confirmMachineGone [name|clusterUUID] [machineUUID] [remaining voting Brains]\n");
+    message.append("\tremote and test clusters; states that a machine that is no longer in the cluster will never return, which ends its credentials\n");
+    message.append("\tand its vote. The cluster does this by itself for each retirement on record; use it only when Brain logs ask for it.\n");
+    message.append("\tWithout the last argument it only reports how many voting Brains remain. It never deletes a machine at the provider\n");
     message.append("unfreezeProvisioning [name|clusterUUID]\n");
     message.append("\tremote clusters only; reopens machine purchases that an interrupted removeCluster left frozen. Refused once the removal is committed\n");
+    message.append("resumeOSUpdates [name|clusterUUID]\n");
+    message.append("\tcontinues OS updates after a failed one stopped them. listIssues names the machine and the reason; correct the cause first\n");
     message.append("addManagementEndpoint [name|clusterUUID] [json]\n");
     message.append("\tgives an existing cluster a public IPv6 address and TCP port for direct control and for devices. Repeat it to resume an interrupted attempt\n");
     message.append("addDevice [name|clusterUUID] viewer|operator|admin [optional forwarders: address:port,...]\n");

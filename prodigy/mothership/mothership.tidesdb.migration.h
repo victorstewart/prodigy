@@ -127,6 +127,8 @@ case "$active" in inactive|failed) ;; *) echo 'prodigy service is still transiti
 class MothershipTidesDBMigrationHooks {
 public:
   virtual ~MothershipTidesDBMigrationHooks() = default;
+  // Throws unless the database's own machine answered: a lost connection does
+  // not say that a path is absent.
   virtual bool exists(const MothershipTidesDBMigrationDatabase& database, const String& path) = 0;
   virtual bool copySource(const MothershipTidesDBMigrationDatabase& database, String *failure) = 0;
   virtual bool runExport(const String& exporter, const MothershipTidesDBMigrationDatabase& database, String *failure) = 0;

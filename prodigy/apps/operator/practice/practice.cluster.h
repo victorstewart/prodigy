@@ -177,7 +177,8 @@ private:
   uint32_t budget = 6;
   int64_t raisedAtMs = 0;
 
-  static constexpr const char *names[] = {"Web", "Radar", "Pulse", "Links", "Push", "Metrics"};
+  static constexpr const char *names[] = {"Web", "Search", "Feed", "Links", "Push", "Metrics"};
+  static constexpr int metricsApplicationID = 6; // An application's ID is its place in names, from 1.
   static constexpr uint32_t versions[] = {214, 88, 41, 19, 33, 6};
   static constexpr double cores[] = {3.0, 6.0, 2.7, 0.55, 0.4, 0.1};
 
@@ -622,7 +623,7 @@ private:
         issue.openedAtMs = wall - openedMinutes * 60'000;
         issue.resolvedAtMs = resolvedMinutes < 0 ? 0 : wall - resolvedMinutes * 60'000;
       };
-      add(11, Kind::applicationDegraded, 2, "Radar", "5 of 6 containers healthy", 4320, 4317);
+      add(11, Kind::applicationDegraded, 2, "Search", "5 of 6 containers healthy", 4320, 4317);
       add(12, Kind::deploymentFailed, 4, "Links version 18", "The canary crashed three times", 2900, 2880);
       add(13, Kind::credential, 5, "Push credential apple-push", "Expires soon", 2880, -1);
       add(14, Kind::machineUnavailable, 0, "ewr-2", "Not answering, state missing", 1500, 1494);
@@ -663,13 +664,13 @@ private:
           row.deploymentID = deploymentID(application);
           row.cpuMillis = uint32_t(1000 * cores[application] * (1 + 0.18 * wave(seconds, double(node * 7 + index))));
           row.memoryBytes = uint64_t(gigabytes) << 30;
-          row.offersMetrics = application == 5;
+          row.offersMetrics = application + 1 == metricsApplicationID;
         }
       }
     }
     else
     {
-      if (monitoring.applicationID != 6) { monitoring.success = false; monitoring.failure.assign("no container offers metrics"_ctv); return; }
+      if (monitoring.applicationID != metricsApplicationID) { monitoring.success = false; monitoring.failure.assign("no container offers metrics"_ctv); return; }
       using Unit = ProdigyApplicationMetric::Unit;
       const auto add = [&](const char *group, const char *name, Unit unit, double value) -> ProdigyApplicationMetric& {
         ProdigyApplicationMetric& metric = monitoring.metrics.emplace_back();
@@ -680,14 +681,14 @@ private:
         return metric;
       };
       monitoring.metricsAgeMs = 2000;
-      auto& users = add("Nametag", "New users today", Unit::count, 186);
+      auto& users = add("Users", "New users today", Unit::count, 186);
       users.stepSeconds = 86'400;
       for (int value : {212, 198, 240, 251, 263, 190, 184, 231, 245, 262, 270, 288, 203, 195, 250, 266, 281, 290, 305, 221, 214, 276, 289, 301, 318, 330, 240, 229, 297})
         users.history.push_back(value);
-      add("Nametag", "Total users", Unit::count, 48'210);
-      add("Nametag", "Active today", Unit::count, 3'904);
-      add("Nametag", "Online now", Unit::count, std::round(1'122 + 12 * wave(seconds, 1)));
-      add("Nametag", "Invites accepted", Unit::percent, 12.4);
+      add("Users", "Total users", Unit::count, 48'210);
+      add("Users", "Active today", Unit::count, 3'904);
+      add("Users", "Online now", Unit::count, std::round(1'122 + 12 * wave(seconds, 1)));
+      add("Users", "Invites accepted", Unit::percent, 12.4);
     }
   }
 };

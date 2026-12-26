@@ -159,6 +159,39 @@ public:
     return true;
   }
 
+  Vector<DistributableExternalSubnet> subnets = {};
+  uint32_t subnetReads = 0;
+  bool failSubnetRead = false, failRelease = false;
+  bool readSubnetsBeforeAnyTeardown = false;
+  Vector<String> releasedAllocations = {};
+
+  bool readRoutableSubnets(const MothershipProdigyCluster& cluster, Vector<DistributableExternalSubnet>& result, String *failure = nullptr) override
+  {
+    (void)cluster;
+    subnetReads += 1;
+    readSubnetsBeforeAnyTeardown = callOrder.empty() && fullOrder.empty();
+    if (failSubnetRead)
+    {
+      if (failure) failure->assign("subnets unreadable"_ctv);
+      return false;
+    }
+    result = subnets;
+    return true;
+  }
+
+  bool releaseElasticPrefix(const MothershipProdigyCluster& cluster, const DistributableExternalSubnet& prefix, String *failure = nullptr) override
+  {
+    (void)cluster;
+    fullOrder.push_back("release"_ctv);
+    if (failRelease)
+    {
+      if (failure) failure->assign("address in use"_ctv);
+      return false;
+    }
+    releasedAllocations.push_back(prefix.providerAllocationID);
+    return true;
+  }
+
   // Machines each destroy call's cluster tag sweep finds beyond the named
   // ones, by call; past the end, 0, or sweepAlwaysFinds when set.
   Vector<uint32_t> sweepFindsByCall = {};
@@ -1672,6 +1705,57 @@ int main(void)
                  "remove_sweep_stops_no_brain_before_its_checkpoint");
   }
 
+  // Addresses the cluster registered outlive its machines. Those it allocated
+  // are released last; the others are named. A retry still knows them after
+  // the Brains are gone.
+  for (bool swept : {true, false})
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::gcp;
+    cluster.clusterUUID = 0x4328;
+    ClusterMachine created = makeTopologyMachine("i-created"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
+    cluster.topology.machines.push_back(created);
+    if (!swept) cluster.machines.push_back(makeAdoptedMachine("10.0.2.10"_ctv, true));
+    auto subnet = [](const String& name, RoutablePrefixKind kind, bool allocated) {
+      DistributableExternalSubnet value = {};
+      value.name = name;
+      value.kind = kind;
+      value.releaseOnRemove = allocated;
+      if (kind == RoutablePrefixKind::elastic) value.providerAllocationID = name;
+      return value;
+    };
+    FakeRemoveHooks first = {};
+    first.subnets.push_back(subnet("bgp"_ctv, RoutablePrefixKind::BGP, false));
+    first.subnets.push_back(subnet("allocated"_ctv, RoutablePrefixKind::elastic, true));
+    first.subnets.push_back(subnet("reserved"_ctv, RoutablePrefixKind::elastic, false));
+    first.failRelease = true;
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    suite.expect(!mothershipRemoveClusterRuntime(cluster, first, summary, &failure) && first.readSubnetsBeforeAnyTeardown &&
+                     first.checkpoint.removalElasticPrefixes.size() == 2 && first.fullOrder.back() == "release"_ctv &&
+                     summary.keptElasticPrefixes.size() == 1 && summary.keptElasticPrefixes[0].name == "reserved"_ctv &&
+                     stringContains(failure, "allocated") && stringContains(failure, "address in use") && stringContains(failure, "retry removeCluster"),
+                 "remove_fails_while_an_allocated_elastic_address_remains");
+    FakeRemoveHooks retry = {};
+    retry.failLiveTopologyRead = retry.failFreeze = retry.failSubnetRead = true;
+    suite.expect(mothershipRemoveClusterRuntime(first.checkpoint, retry, summary, &failure) && retry.subnetReads == 0 &&
+                     equalStrings(retry.releasedAllocations, {"allocated"}) && retry.fullOrder.back() == "release"_ctv &&
+                     summary.releasedElasticPrefixes == 1 && summary.keptElasticPrefixes.size() == 1,
+                 "remove_retry_releases_only_allocated_elastic_addresses_without_a_brain");
+
+    FakeRemoveHooks unread = {};
+    unread.failSubnetRead = true;
+    suite.expect(!mothershipRemoveClusterRuntime(cluster, unread, summary, &failure) && unread.callOrder.empty() && unread.fullOrder.empty() &&
+                     unread.thaws == unread.freezes && stringContains(failure, "subnets unreadable"),
+                 "remove_changes_nothing_while_the_elastic_addresses_are_unknown");
+    FakeRemoveHooks forced = {};
+    forced.failSubnetRead = true;
+    suite.expect(mothershipRemoveClusterRuntime(cluster, forced, summary, &failure, nullptr, true) && forced.releasedAllocations.empty() &&
+                     summary.elasticPrefixFailure == "subnets unreadable"_ctv,
+                 "remove_brains_unreachable_reports_unknown_elastic_addresses");
+  }
+
   // The Brain's budgets replace a stale registry copy.
   {
     Vector<MothershipProdigyClusterMachineSchema> schemas = {};
@@ -1987,6 +2071,12 @@ int main(void)
                  "machine_resize_builds_pinned_resize_command");
     suite.expect(mothershipBuildMachineResizeGuestShutdownCommand(plan, command, &failure) && stringContains(command, "systemd-detect-virt") && stringContains(command, "prodigy-mothership-resize-abcd0000-0000-4000-8000-000000000001") && stringContains(command, "systemctl poweroff"),
                  "machine_resize_builds_guarded_guest_shutdown_command");
+    String unfinished = {}, resized = {};
+    mothershipMachineResizeUnfinishedGuidance(plan, false, unfinished); mothershipMachineResizeUnfinishedGuidance(plan, true, resized);
+    suite.expect(stringContains(unfinished, "may be off") && stringContains(unfinished, plan.operationID.c_str()) && stringContains(unfinished, plan.unit.c_str()) &&
+                     stringContains(unfinished, plan.hypervisorAddress.c_str()) && stringContains(unfinished, "new plan") &&
+                     !stringContains(resized, "may be off") && stringContains(resized, "do not rerun") && stringContains(resized, "clusterReport 0x1"),
+                 "machine_resize_failure_after_shutdown_names_the_state_and_the_way_out");
     // The plan's fields are literal views, which an in-place assign would
     // empty. Replace them, and check each rejected value really is in place.
     plan.supervisorSHA256 = "not-a-digest"_ctv;

@@ -1270,6 +1270,51 @@ int main(void)
   }
 
   {
+    // Completing a recovery, or withdrawing a successor, needs one complete
+    // report of three healthy Brains on exactly the named release.
+    String release = {}, other = {};
+    for (uint32_t index = 0; index < 64; ++index) { release.append('a'); other.append('b'); }
+    MothershipUpgradeAdmissionReport complete = {};
+    complete.clusterUUID = 123;
+    complete.authorityGeneration = 7;
+    complete.masterApprovedBundleSHA256 = release;
+    complete.healthyCommissionedBrainCount = 3;
+    complete.observationComplete = complete.master = complete.authorityQuorumHealthy = complete.authorityAcknowledged = true;
+    complete.recoveryWitnessAcknowledged = complete.commissionedPeerTransportVerified = true;
+    complete.fleetBundleDigestsFresh = complete.fleetInventoriesFresh = true;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      ProdigyUpgradeAdmissionPeerObservation peer = {};
+      peer.installedBundleSHA256 = release;
+      peer.stateUploadFresh = peer.localInstalledBundleVerified = peer.authorityAcknowledged = peer.recoveryWitnessAcknowledged = true;
+      complete.peers.push_back(peer);
+    }
+    suite.expect(mothershipRemoteRuntimeRecoveryAttested(complete, 123, release, 7) &&
+                     mothershipRemoteRuntimeRecoveryAttested(complete, 123, release, 6),
+                 "runtime_recovery_attestation_accepts_a_complete_cohort");
+    suite.expect(!mothershipRemoteRuntimeRecoveryAttested(complete, 124, release, 7) &&
+                     !mothershipRemoteRuntimeRecoveryAttested(complete, 123, other, 7) &&
+                     !mothershipRemoteRuntimeRecoveryAttested(complete, 123, release, 8),
+                 "runtime_recovery_attestation_binds_cluster_release_and_authority");
+    auto partial = complete;
+    partial.peers[2].installedBundleSHA256 = other;
+    bool refused = !mothershipRemoteRuntimeRecoveryAttested(partial, 123, release, 7);
+    partial = complete;
+    partial.peers.pop_back();
+    refused = refused && !mothershipRemoteRuntimeRecoveryAttested(partial, 123, release, 7);
+    partial = complete;
+    partial.healthyCommissionedBrainCount = 2;
+    refused = refused && !mothershipRemoteRuntimeRecoveryAttested(partial, 123, release, 7);
+    partial = complete;
+    partial.observationComplete = false;
+    refused = refused && !mothershipRemoteRuntimeRecoveryAttested(partial, 123, release, 7);
+    partial = complete;
+    partial.peers[1].authorityAcknowledged = false;
+    refused = refused && !mothershipRemoteRuntimeRecoveryAttested(partial, 123, release, 7);
+    suite.expect(refused, "runtime_recovery_attestation_refuses_a_partial_cohort");
+  }
+
+  {
     MothershipProdigyCluster cluster = {};
     cluster.clusterUUID = 123;
     cluster.deploymentMode = MothershipClusterDeploymentMode::local;

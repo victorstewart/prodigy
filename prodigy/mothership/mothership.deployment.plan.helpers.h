@@ -453,13 +453,23 @@ static inline bool mothershipParseDeploymentPlanApiCredentials(
 // unreserved name takes Brain's next free ID, while a reserved name (a
 // MeshRegistry pre-seeded one, or one reserved with a requested ID) keeps its
 // ID and is not reserved again.
-static inline ApplicationIDReserveRequest mothershipDeploymentApplicationIDReserveRequest(const String& applicationName)
+static inline ApplicationIDReserveRequest mothershipDeploymentApplicationIDReserveRequest(const String& applicationName, bool reserve = true)
 {
   ApplicationIDReserveRequest request = {};
   request.applicationName.assign(applicationName);
   request.requestedApplicationID = 0;
-  request.createIfMissing = true;
+  request.createIfMissing = reserve;
   return request;
+}
+
+// A read-only lookup of a name nobody reserved. True only for the Brain's own
+// answer that the name is free, never for a failed exchange.
+static inline bool mothershipDescribeUnreservedApplication(const ApplicationIDReserveRequest& request,
+                                                           const ApplicationIDReserveResponse& response, String& failure)
+{
+  if (request.createIfMissing || response.success || response.failure.equal("applicationName not reserved"_ctv) == false) return false;
+  failure.snprintf<"application {} is not reserved on this cluster yet; a deployment that names it reserves it"_ctv>(request.applicationName);
+  return true;
 }
 
 // The role a ${service:App/<role>} reference names, or 0 for any other name.
@@ -944,6 +954,17 @@ static inline bool mothershipParseApplicationIsolationField(
       if (failure)
       {
         failure->snprintf<"{}.rootFilesystemReadOnly requires a bool"_ctv>(contextPrefix);
+      }
+      return false;
+    }
+  }
+  else if (key.equal("allowNestedNamespaces"_ctv))
+  {
+    if (value.type() != simdjson::dom::element_type::BOOL || value.get(config.allowNestedNamespaces) != simdjson::SUCCESS)
+    {
+      if (failure)
+      {
+        failure->snprintf<"{}.allowNestedNamespaces requires a bool"_ctv>(contextPrefix);
       }
       return false;
     }
@@ -1497,6 +1518,48 @@ static inline bool mothershipParseResourceReservationValue(
   {
     failure->snprintf<"{} must be production or smoke"_ctv>(fieldName);
   }
+  return false;
+}
+
+static inline bool mothershipParseWormholeLayer4(const simdjson::dom::element& value, Wormhole& wormhole, String *failure = nullptr)
+{
+  std::string_view name = {};
+  if (value.get(name) != simdjson::SUCCESS)
+  {
+    if (failure) failure->assign("wormhole.layer4 requires a string"_ctv);
+    return false;
+  }
+  if (name == "tcp" || name == "TCP") wormhole.layer4 = IPPROTO_TCP;
+  else if (name == "udp" || name == "UDP") wormhole.layer4 = IPPROTO_UDP;
+  else
+  {
+    if (failure) failure->assign("wormhole.layer4 must be tcp or udp"_ctv);
+    return false;
+  }
+  return true;
+}
+
+// Settles the mode of a vault request once all its fields are read.
+static inline bool mothershipResolveTlsVaultMode(TlsVaultFactoryUpsertRequest& request, bool schemeNamed, bool dropOldAuthority, String& failure)
+{
+  if (request.mode == prodigyTlsVaultRotate && schemeNamed == false)
+  {
+    failure.assign("scheme required to rotate: the key type of the new authority"_ctv);
+    return false;
+  }
+  if (dropOldAuthority == false) return true;
+  if (request.mode == prodigyTlsVaultRotate)
+  {
+    request.mode = prodigyTlsVaultRotateAtOnce;
+    return true;
+  }
+  if (request.mode == prodigyTlsVaultImport && request.importRootCertPem.size() > 0 && request.importRootKeyPem.size() > 0 &&
+      request.importIntermediateCertPem.size() > 0 && request.importIntermediateKeyPem.size() > 0)
+  {
+    request.mode = prodigyTlsVaultImportAtOnce;
+    return true;
+  }
+  failure.assign("dropOldAuthority requires mode rotate, or mode import with the new authority"_ctv);
   return false;
 }
 

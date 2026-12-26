@@ -541,6 +541,8 @@ public:
   // resumable even if every Brain has already been wiped.
   bool removalCommitted = false;
   Vector<String> removalCloudIDs;
+  // Only the cluster's Brains knew these, and they are gone on a retry.
+  Vector<DistributableExternalSubnet> removalElasticPrefixes;
   // Registry-wrapper only (V15); never part of the base cluster codec.
   MothershipManagementEndpoint managementEndpoint;
 

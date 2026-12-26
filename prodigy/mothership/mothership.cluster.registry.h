@@ -151,6 +151,19 @@ static void serialize(S&& serializer, MothershipCommittedRemoval& removal)
   });
 }
 
+// A removal that still has provider addresses to release or name has its own
+// header, so a binary that cannot read them refuses the record.
+struct MothershipCommittedAddressRemoval {
+  MothershipCommittedRemoval removal;
+};
+
+template <typename S>
+static void serialize(S&& serializer, MothershipCommittedAddressRemoval& removal)
+{
+  serializer.object(removal.removal);
+  serializer.container(removal.removal.record.cluster.removalElasticPrefixes, UINT32_MAX);
+}
+
 // A local membership change records the SHA-256 of its desired cluster in
 // MothershipLocalMembershipCleanupRecord::desiredSpecSHA256, and a retry must
 // reproduce that digest. The hashed bytes are this fixed shape: the cluster
@@ -705,6 +718,7 @@ private:
   constexpr static auto localAuthorityRecoveryCohortsColumnFamily = "local_authority_recovery_cohorts"_ctv;
   constexpr static auto localMembershipCleanupColumnFamily = "local_membership_cleanup"_ctv;
   constexpr static auto removalHeader = "PRODIGY-MOTHERSHIP-REMOVAL\nversion=1\n\n"_ctv;
+  constexpr static auto addressRemovalHeader = "PRODIGY-MOTHERSHIP-REMOVAL\nversion=2\n\n"_ctv;
   constexpr static auto clusterRecordV15Header = "PRODIGY-MOTHERSHIP-CLUSTER\nversion=15\n\n"_ctv;
 
   static void resolveDefaultDBPath(String& path)
@@ -921,14 +935,18 @@ private:
   static bool deserializeClusterValueRecord(const uint8_t *value, size_t valueSize, MothershipProdigyCluster& cluster)
   {
     cluster = {};
-    const bool removing = valueSize > removalHeader.size() && !std::memcmp(value, removalHeader.data(), removalHeader.size());
+    static_assert(addressRemovalHeader.size() == removalHeader.size());
+    const bool addresses = valueSize > addressRemovalHeader.size() && !std::memcmp(value, addressRemovalHeader.data(), addressRemovalHeader.size());
+    const bool removing = addresses || (valueSize > removalHeader.size() && !std::memcmp(value, removalHeader.data(), removalHeader.size()));
     const size_t offset = removing ? removalHeader.size() : clusterRecordV15Header.size();
     if (valueSize <= offset || (!removing && std::memcmp(value, clusterRecordV15Header.data(), offset))) return false;
     String payload = {};
     payload.append(value + offset, valueSize - offset);
-    MothershipCommittedRemoval wrapper = {};
+    MothershipCommittedAddressRemoval addressRemoval = {};
+    MothershipCommittedRemoval& wrapper = addressRemoval.removal;
     auto& record = wrapper.record;
-    const bool valid = removing ? BitseryEngine::deserializeSafe(payload, wrapper) : BitseryEngine::deserializeSafe(payload, record);
+    const bool valid = addresses ? BitseryEngine::deserializeSafe(payload, addressRemoval) :
+                       removing ? BitseryEngine::deserializeSafe(payload, wrapper) : BitseryEngine::deserializeSafe(payload, record);
     record.cluster.removalCommitted = removing;
     MothershipManagementEndpoint managementEndpoint = record.managementEndpoint;
     record.managementEndpoint.clear();
@@ -969,7 +987,8 @@ private:
 
   static void serializeClusterValue(const MothershipProdigyCluster& cluster, String& serialized)
   {
-    MothershipCommittedRemoval wrapper = {};
+    MothershipCommittedAddressRemoval addressRemoval = {};
+    MothershipCommittedRemoval& wrapper = addressRemoval.removal;
     auto& record = wrapper.record;
     record.managementEndpoint = cluster.managementEndpoint;
     record.osUpdate = cluster.test.osUpdate;
@@ -989,7 +1008,12 @@ private:
     record.acmeAccountName = cluster.acmeAccountName;
     record.publicIngressBindings = cluster.test.fakePublicIngressBindings;
     String payload = {};
-    if (cluster.removalCommitted)
+    if (cluster.removalCommitted && !cluster.removalElasticPrefixes.empty())
+    {
+      BitseryEngine::serialize(payload, addressRemoval);
+      serialized.assign(addressRemovalHeader);
+    }
+    else if (cluster.removalCommitted)
     {
       BitseryEngine::serialize(payload, wrapper);
       serialized.assign(removalHeader);
@@ -3802,7 +3826,7 @@ public:
   {
     if (declared.version == 0 || observed.version < declared.version || declared.machines.size() != 3 ||
         observed.machines.size() != declared.machines.size()) return false;
-    ClusterTopology normalized = observed;
+    ClusterTopology normalized = prodigyClusterTopologyWithRecordedObservations(declared, observed);
     normalized.version = declared.version;
     for (uint32_t index = 0; index < declared.machines.size(); ++index)
     {
@@ -3831,22 +3855,7 @@ public:
     // Brain persists hardware observations in the authoritative topology after
     // startup. They can advance without changing the admitted machine's
     // configuration or resource totals; both topology hashes remain sealed.
-    bool refreshedHardware = false;
-    for (uint32_t index = 0; index < parent.machines.size(); ++index)
-    {
-      const ClusterMachine& before = parent.machines[index];
-      const ClusterMachine& after = declared.machines[index];
-      ClusterMachine normalized = after;
-      normalized.hardware = before.hardware;
-      if (normalized != before) return false;
-      if (after.hardware != before.hardware)
-      {
-        if (after.hardware.collectedAtMs <= 0 || after.hardware.collectedAtMs <= before.hardware.collectedAtMs ||
-            !prodigyMachineHardwareInventoryReady(after.hardware)) return false;
-        refreshedHardware = true;
-      }
-    }
-    return !refreshedHardware || declared.version > parent.version;
+    return prodigyClusterTopologyDiffersAtMostInObservations(parent, declared);
   }
 
   static bool remoteRuntimeRecoveryHandoffValid(const MothershipRemoteRuntimeRecoveryHandoffRecord& handoff)
@@ -3871,6 +3880,15 @@ public:
     return prodigyIsSHA256HexDigest(handoff.parentRequestSHA256) &&
            prodigyIsSHA256HexDigest(handoff.parentStartupRequestSHA256) &&
            prodigyIsSHA256HexDigest(handoff.parentStartupWitnessesSHA256);
+  }
+
+  // A later report may have moved the registry from the topology the handoff
+  // declared to the racks the cluster already observed at the handoff.
+  static bool remoteRuntimeRecoveryHandoffRegistrationValid(
+      const MothershipRemoteRuntimeRecoveryHandoffRecord& handoff, const ClusterTopology& registered)
+  {
+    return remoteRuntimeRecoveryParentToDeclaredTopologyValid(handoff.declaredTopology, registered) ||
+        remoteRuntimeRecoveryParentToDeclaredTopologyValid(handoff.observedTopology, registered);
   }
 
   static bool remoteRuntimeRecoveryInitialCohortDigest(
@@ -4043,7 +4061,9 @@ public:
 
   // A handed-off parent stays superseded in every phase of its child, also
   // after the child is withdrawn or aborted: a frozen parent's source was
-  // proven restored before the handoff, and the child left it running.
+  // proven restored before the handoff, and the child left it running. An
+  // activated parent's child is withdrawn only once the release the parent
+  // installed has proven what the parent needed to complete.
   bool remoteRuntimeRecoveryParentSuperseded(
       const MothershipRemoteRuntimeRecoveryCohortRecord& parent, bool& superseded, String *failure = nullptr)
   {
@@ -4115,6 +4135,51 @@ public:
             parent.members[index].bootID != child.members[index].bootID)))
       { if (failure) failure->assign("remote runtime recovery child handoff source identity differs"_ctv); return false; }
     superseded = true;
+    if (failure) failure->clear();
+    return true;
+  }
+
+  // What authorized one recorded recovery. Only an upgrade admission does,
+  // except for the successor of an activated parent: that one is bound to the
+  // parent and has no admission.
+  struct RemoteRuntimeRecoveryAuthority
+  {
+    bool handedOff = false;
+    bool activationSuccessor = false;
+    MothershipRemoteRuntimeRecoveryHandoffRecord handoff;
+    MothershipUpgradeAdmissionRecord admission;
+  };
+
+  // Verifies the authority against the digest the cohort recorded.
+  bool loadRemoteRuntimeRecoveryAuthority(
+      const MothershipRemoteRuntimeRecoveryCohortRecord& record,
+      RemoteRuntimeRecoveryAuthority& authority, String *failure = nullptr)
+  {
+    authority = {};
+    String lookupFailure = {};
+    if (loadRemoteRuntimeRecoveryHandoffForChild(record.clusterUUID, record.operationID, authority.handoff, &lookupFailure))
+    {
+      // The parent's own check covers the whole binding: both cohorts, the
+      // child's authority digest, its source artifacts and observed topology.
+      MothershipRemoteRuntimeRecoveryCohortRecord parent = {};
+      bool superseded = false;
+      if (!loadRemoteRuntimeRecoveryCohort(record.clusterUUID, authority.handoff.parentOperationID, parent, failure) ||
+          !remoteRuntimeRecoveryParentSuperseded(parent, superseded, failure)) return false;
+      if (!superseded || authority.handoff.childAdmissionSHA256 != record.admissionRecordSHA256)
+      { if (failure) failure->assign("remote runtime recovery child differs from its recorded handoff"_ctv); return false; }
+      authority.handedOff = true;
+      authority.activationSuccessor = parent.phase == MothershipRemoteRuntimeRecoveryPhase::activationStarted;
+      if (authority.activationSuccessor) { if (failure) failure->clear(); return true; }
+    }
+    else if (!lookupFailure.equal("record not found"_ctv))
+    { if (failure) *failure = lookupFailure; return false; }
+    String admissionBytes = {}, admissionSHA256 = {};
+    if (!loadUpgradeAdmission(record.clusterUUID, record.operationID, authority.admission, failure)) return false;
+    auto admissionCopy = authority.admission;
+    if (!authority.admission.eligible || authority.admission.targetBundleSHA256 != record.targetBundleSHA256 ||
+        !BitseryEngine::serialize(admissionBytes, admissionCopy) ||
+        !prodigyComputeSHA256Hex(admissionBytes, admissionSHA256, failure) || admissionSHA256 != record.admissionRecordSHA256)
+    { if (failure && failure->empty()) failure->assign("remote runtime recovery differs from its recorded upgrade admission"_ctv); return false; }
     if (failure) failure->clear();
     return true;
   }
@@ -4376,6 +4441,20 @@ public:
     }
     if (failure) failure->clear();
     return true;
+  }
+
+  // Before the fence an operation holds nothing of the source process, so a
+  // restart of the process or its machine changes nothing that it recorded.
+  // The machine itself must be the recorded one; the caller proves the source
+  // release and that no fence or later effect exists.
+  static bool remoteRuntimeRecoveryWithdrawalSourceValid(
+      const MothershipRemoteRuntimeRecoveryMember& recorded,
+      const MothershipRemoteRuntimeRecoveryMember& current, bool& restarted)
+  {
+    restarted = current.bootID != recorded.bootID || current.sourceProcessPID != recorded.sourceProcessPID ||
+        current.sourceProcessStartTicks != recorded.sourceProcessStartTicks;
+    return remoteRuntimeRecoveryMemberIdentityValid(current) && current.machineUUID == recorded.machineUUID &&
+        current.linuxMachineID == recorded.linuxMachineID;
   }
 
   // This is deliberately not an ordinary phase transition: a controller may
@@ -6220,6 +6299,7 @@ public:
     }
     current.removalCommitted = true;
     current.removalCloudIDs = ids;
+    current.removalElasticPrefixes = cluster.removalElasticPrefixes;
     String bytes = {};
     serializeClusterValue(current, bytes);
     return db.write(clustersColumnFamily, current.name, bytes, failure);
