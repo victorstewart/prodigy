@@ -381,6 +381,15 @@ public:
         (fenced || activeDelegatedOperations > 0 || providerDelegate->hasActiveControlOperations() ||
          elasticAddressOperationBatchActive))
     {
+      if (requestedEnvironment == runtimeEnvironment)
+      {
+        // Every cluster change sends the whole configuration again. Replacing
+        // the provider for an unchanged one would make the result of a purchase
+        // in flight look like that of another account.
+        providerReconfigurationPending = false;
+        pendingRuntimeEnvironment = {};
+        return;
+      }
       // The newest configuration replaces one that still waits. Until it is
       // applied the inventory binding stays empty, so nothing new is bought.
       if (fenced) basics_log("provider configuration waits until machine retirements and elastic address changes in the current scope finish\n");

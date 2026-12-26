@@ -8580,6 +8580,7 @@ static void exerciseContainerIngressHasNoGatewayBypass(TestSuite& suite)
   container_tcp_authorization grant = {UINT64_MAX, 1, 0};
   suite.expect(updateProgramMapElement(ingress, "ct_tcp_flows"_ctv, key, active) &&
                runIngress(ptb, 0, output) == NETKIT_DROP, "ptb_cross_site_requires_live_grant");
+  key.port16[0] = 0; // the grant of a subscriber covers each of its own ports
   suite.expect(updateProgramMapElement(ingress, "ct_tcp_grants"_ctv, key, grant) &&
                runIngress(ptb, 0, output) == NETKIT_PASS, "ptb_allows_minimal_quote_for_granted_flow");
   icmp->icmp6_type = ICMP6_ECHO_REQUEST;

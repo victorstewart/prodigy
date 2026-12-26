@@ -12,6 +12,7 @@
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.test.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
+#include <prodigy/mothership/mothership.test.internet.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/remote.bootstrap.h>
 
@@ -251,6 +252,7 @@ static inline bool mothershipBuildClusterRuntimeEnvironment(const MothershipProd
   else if (cluster.bgp.configured())
   {
     runtimeEnvironment.bgp = cluster.bgp;
+    mothershipFillTestSiteBGP(cluster, runtimeEnvironment.bgp.config);
   }
 
   if (cluster.provider == MothershipClusterProvider::azure)

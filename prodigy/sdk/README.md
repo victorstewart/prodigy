@@ -26,7 +26,7 @@ boundary](WIRE.md#containerparameters) before choosing an integration path.
 ## Startup compatibility
 
 Build the launcher and every container with the same [wire definitions](./versioning.json).
-This tree uses `WIRE_V3`, protocol 8, fixture corpus 11 and C ABI 13.
+This tree uses `WIRE_V3`, protocol 9, fixture corpus 12 and C ABI 14.
 Public SDKs read `PRDPAR04`. The native full format is `PRDPBF04`.
 Replace older binaries together. Earlier startup records are rejected.
 
@@ -41,6 +41,8 @@ The shared lifecycle is short:
 5. Signal healthy only when the application can safely serve.
 
 A subscriber can also take part in [pairing handovers](INTERFACES.md#pairing-handover), so that Prodigy moves it to another advertiser without cutting off requests in flight. This is optional.
+
+An application that runs in several clusters learns them from the [fleet notice](INTERFACES.md#fleet-clusters), and a store reports how far its replication with each of them has got.
 
 For the precise meanings, use [INTERFACES.md](INTERFACES.md). For callback and ACK behavior, use the compact [CONTRACT.md](CONTRACT.md). For bytes, parser invariants, and versioned encodings, use [WIRE.md](WIRE.md). Paired-service Aegis behavior and vectors live in [AEGIS.md](AEGIS.md).
 

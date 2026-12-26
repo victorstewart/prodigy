@@ -161,7 +161,7 @@ def test_container_parameters_rejections() -> None:
    startup = fixture_bytes("startup.container_parameters.full.bin")
    decode = prodigy.decode_container_parameters
    assert prodigy.SDK_VERSION == "2.0.0"
-   assert prodigy.WIRE_SERIES == "WIRE_V3" and prodigy.WIRE_PROTOCOL_VERSION == 8
+   assert prodigy.WIRE_SERIES == "WIRE_V3" and prodigy.WIRE_PROTOCOL_VERSION == 9
    for magic in (b"PRDPAR01", b"PRDPAR02", b"PRDPAR03", b"PRDPBF03"):
       _expect_protocol_error(decode, magic + startup[8:], magic.decode("ascii"))
    _expect_protocol_error(decode, startup[:-4], "missing task attempt")
@@ -204,9 +204,10 @@ def test_malformed_fixtures() -> None:
       "singleHolderNotice": prodigy.decode_single_holder_notice,
       "statefulMemberRetiredNotice": prodigy.decode_stateful_member_retirement_payload,
       "pairingHandoverNotice": prodigy.decode_pairing_handover_notice,
+      "fleetClustersNotice": prodigy.decode_fleet_clusters_notice,
    }
    manifest = json.loads(fixture_bytes("manifest.json"))
-   assert manifest["manifestVersion"] == 2 and manifest["fixtureCorpusVersion"] == 11
+   assert manifest["manifestVersion"] == 2 and manifest["fixtureCorpusVersion"] == 12
    assert manifest["wireSeries"] == prodigy.WIRE_SERIES
    assert manifest["wireProtocolVersion"] == prodigy.WIRE_PROTOCOL_VERSION
    malformed = manifest["malformed"]
@@ -1203,6 +1204,91 @@ def test_pairing_handover(params: prodigy.ContainerParameters) -> None:
    assert [frame.topic for frame in hub.handle_frame(capable)] == [topic.CREDENTIAL_FAILING, topic.PAIRING_HANDOVER]
 
 
+class FleetDispatch(prodigy.DefaultDispatch):
+   def __init__(self) -> None:
+      self.notices: list[prodigy.FleetClusters] = []
+
+   def fleet_clusters(self, hub: prodigy.NeuronHub, notice: prodigy.FleetClusters) -> None:
+      assert hub.fleet_clusters() is notice
+      self.notices.append(notice)
+
+
+def _fleet_fixtures() -> tuple[prodigy.FleetClusters, prodigy.FleetClusters, prodigy.CousinProgress]:
+   state = prodigy.FleetClusterState
+   three = prodigy.decode_fleet_clusters_notice(fixture_bytes("payload.fleet_clusters.three.bin"))
+   assert (three.local_tag, three.history_percent, three.roster_generation) == (23, 40, 0x0102030405060708)
+   assert [tag for tag in range(-1, 257) if three.retired(tag)] == [1, 130, 255]
+   assert three.clusters == (
+      prodigy.FleetCluster(7, state.DRAINING, False, True),
+      prodigy.FleetCluster(23, state.SERVING, True, False),
+      prodigy.FleetCluster(200, state.JOINING, True, True),
+   )
+   removed = prodigy.decode_fleet_clusters_notice(fixture_bytes("payload.fleet_clusters.removed.bin"))
+   assert removed.local_tag == 23 and removed.retired(23)
+   assert removed.clusters == (prodigy.FleetCluster(7, state.SERVING, True, False),)
+   progress = prodigy.CousinProgress(23, 7, prodigy.CousinStreamState.STREAMING, 0x1112131415161718, 1500)
+   return three, removed, progress
+
+
+# The hub keeps the latest notice across connections, but reports progress only
+# on one that carried a notice.
+def test_fleet_clusters(params: prodigy.ContainerParameters) -> None:
+   topic = prodigy.ContainerTopic
+   three, removed, progress = _fleet_fixtures()
+   report = fixture_bytes("frame.cousin_progress.sending.bin")
+   assert prodigy.build_cousin_progress_payload(progress) == fixture_bytes("payload.cousin_progress.sending.bin")
+   assert prodigy.build_cousin_progress_frame(progress) == report
+
+   sent: list[bytes] = []
+   dispatch = FleetDispatch()
+   hub = prodigy.NeuronHub.borrowed_transport(dispatch, params, fd=0, env={})
+   hub._frame_sink = sent.append
+   assert hub.fleet_clusters() is None
+   hub.report_cousin_progress(progress)
+   assert sent == []
+   assert hub.handle_frame(prodigy.parse_message_frame(fixture_bytes("frame.fleet_clusters.three.bin"))) == []
+   assert dispatch.notices == [three]
+   hub.report_cousin_progress(progress)
+   assert sent == [report]
+   for bad in (
+      prodigy.CousinProgress(0, 7, progress.state),
+      prodigy.CousinProgress(23, 0, progress.state),
+      prodigy.CousinProgress(256, 7, progress.state),
+      prodigy.CousinProgress(23, 23, progress.state),
+      prodigy.CousinProgress(23, 7, 0),  # type: ignore[arg-type]
+      prodigy.CousinProgress(23, 7, 5),  # type: ignore[arg-type]
+      prodigy.CousinProgress(23, 7, progress.state, bytes_behind=-1),
+      prodigy.CousinProgress(23, 7, progress.state, oldest_waiting_ms=1 << 64),
+   ):
+      try:
+         hub.report_cousin_progress(bad)
+      except ValueError:
+         continue
+      raise AssertionError(f"{bad} was reported")
+   for payload in (b"", fixture_bytes("malformed/fleet_clusters.removed_listed.bin")):
+      try:
+         hub.handle_frame(prodigy.MessageFrame(topic.FLEET_CLUSTERS, payload))
+      except prodigy.ProtocolError:
+         continue
+      raise AssertionError("a malformed fleet notice was accepted")
+   assert dispatch.notices == [three] and hub.fleet_clusters() == three and sent == [report]
+
+   assert hub.adopt_neuron_fd(0) == []
+   hub.report_cousin_progress(progress)
+   assert sent == [report] and hub.fleet_clusters() == three
+   hub.handle_frame(prodigy.parse_message_frame(fixture_bytes("frame.fleet_clusters.removed.bin")))
+   assert dispatch.notices == [three, removed] and hub.fleet_clusters() == removed
+   hub.report_cousin_progress(progress)
+   assert sent == [report, report]
+   prodigy.NeuronHub.borrowed_transport(prodigy.DefaultDispatch(), params, fd=0, env={}).handle_frame(
+      prodigy.parse_message_frame(fixture_bytes("frame.fleet_clusters.three.bin")))
+   try:
+      hub.handle_frame(prodigy.parse_message_frame(report))
+      raise AssertionError("cousin progress was accepted from the Neuron")
+   except prodigy.ProtocolError:
+      pass
+
+
 # Without a listener, stop also ends run_forever without waiting for EOF.
 def test_blocking_run_forever_returns_at_stop(params: prodigy.ContainerParameters) -> None:
    hub_end, neuron_end = socket.socketpair()
@@ -1414,6 +1500,69 @@ async def test_reactor_pairing_handover(params: prodigy.ContainerParameters) -> 
          event = await asyncio.wait_for(reactor.next(), timeout=2.0)
          assert event.neuron == prodigy.NeuronEvent.SHUTDOWN, event
          assert dispatch.notices == [(RETIRING, REPLACEMENT, 30_000)]
+      finally:
+         restarted.close()
+         neuron_b.close()
+         listener.close()
+
+
+# A report sent during the accept wait was for the connection that is gone, and
+# the next one is sent only after the new Neuron's notice.
+async def test_reactor_fleet_clusters(params: prodigy.ContainerParameters) -> None:
+   loop = asyncio.get_running_loop()
+   topic = prodigy.ContainerTopic
+   three, _, progress = _fleet_fixtures()
+   notice = fixture_bytes("frame.fleet_clusters.three.bin")
+   report = prodigy.parse_message_frame(fixture_bytes("frame.cousin_progress.sending.bin"))
+   statistics = [prodigy.MetricPair(7, 9)]
+   with tempfile.TemporaryDirectory() as directory:
+      listener, path = _neuron_listener(directory)
+      reactor = prodigy.AsyncioReactor()
+      neuron_a, neuron_b = socket.socketpair()
+      restarted = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+      dispatch = FleetDispatch()
+      neuron = prodigy.AsyncioNeuron(
+         dispatch, params, fd=neuron_a.detach(), env={prodigy.NEURON_LISTENER_FD_ENV: str(listener.fileno())}
+      )
+
+      async def noticed(count: int) -> None:
+         for _ in range(500):
+            if len(dispatch.notices) == count:
+               return
+            await asyncio.sleep(0.01)
+         raise AssertionError("the fleet notice did not arrive")
+
+      try:
+         neuron_b.setblocking(False)
+         restarted.setblocking(False)
+         handle = reactor.attach_neuron(neuron)
+         neuron_b.sendall(notice)
+         await noticed(1)
+         await handle.report_cousin_progress(progress)
+         assert await _recv_frames(neuron_b, 1) == [report]
+         try:
+            await handle.report_cousin_progress(prodigy.CousinProgress(23, 23, progress.state))
+            raise AssertionError("equal tags were reported")
+         except ValueError:
+            pass
+
+         neuron_b.close()
+         await _await_reattach_wait(neuron)
+         neuron.hub.report_cousin_progress(progress)
+         neuron.hub.publish_statistics(statistics)
+         await loop.sock_connect(restarted, path)
+         assert [frame.topic for frame in await _recv_frames(restarted, 1)] == [topic.STATISTICS]
+         await handle.report_cousin_progress(progress)
+         await handle.runtime_ready()
+         assert [frame.topic for frame in await _recv_frames(restarted, 1)] == [topic.RUNTIME_READY]
+         restarted.sendall(notice)
+         await noticed(2)
+         await handle.report_cousin_progress(progress)
+         assert await _recv_frames(restarted, 1) == [report]
+         assert dispatch.notices == [three, three]
+         restarted.sendall(prodigy.build_message_frame(topic.STOP))
+         event = await asyncio.wait_for(reactor.next(), timeout=2.0)
+         assert event.neuron == prodigy.NeuronEvent.SHUTDOWN, event
       finally:
          restarted.close()
          neuron_b.close()
@@ -1752,11 +1901,13 @@ def main() -> None:
    test_blocking_reattach(params)
    test_credential_failing(params)
    test_pairing_handover(params)
+   test_fleet_clusters(params)
    test_blocking_run_forever_returns_at_stop(params)
    asyncio.run(test_reactor_reattach(params))
    asyncio.run(test_reactor_send_fails_once_the_stream_is_final(params))
    asyncio.run(test_reactor_held_frames_skip_what_the_replay_carries(params))
    asyncio.run(test_reactor_pairing_handover(params))
+   asyncio.run(test_reactor_fleet_clusters(params))
    asyncio.run(test_reactor_held_frames_are_bounded(params))
    print("python prodigy-sdk tests passed")
 

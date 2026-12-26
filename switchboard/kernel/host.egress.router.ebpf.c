@@ -238,6 +238,12 @@ int host_egress(struct __sk_buff *skb)
   {
     return TC_ACT_SHOT;
   }
+  // Container egress chose this packet's outer addresses for the site's network.
+  if (skb->mark == SWITCHBOARD_FLEET_WRAPPED_SKB_MARK)
+  {
+    skb->mark = 0;
+    return TC_ACT_OK;
+  }
   // Neighbor discovery establishes addresses on this link even when the
   // packet names an address that is also registered for hosted ingress.
   if (host_egress_is_ipv6_neighbor_discovery(eth, data_end) || host_egress_is_exact_overlay_underlay(eth, data_end))

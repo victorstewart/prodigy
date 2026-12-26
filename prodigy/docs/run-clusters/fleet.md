@@ -52,3 +52,26 @@ The tag of a removed cluster is never given to another. The cluster itself goes 
 ## Clusters that are away
 
 Every change to the fleet is stored first and then sent to each cluster. `clustersNotTold` counts those that have not confirmed it. Later Mothership commands try them again, and a cluster that comes back also gets the change from the others, so you do not have to do anything.
+
+## Try a fleet on one host
+
+Test clusters can form a fleet too. Create each with `"bgp": {"enabled": true}` and without the fake IPv4 boundary, connect them, then use the fleet commands as above:
+
+```bash
+mothership connectTestClusters 2602:fac0::/40 one two three
+mothership createFleet 2602:fac0::/40
+mothership addFleetCluster one
+```
+
+Each cluster then has a border router that speaks BGP with its machines, and a simulated internet between the routers. The routers accept only prefixes that a provider would: a cluster's own slice and the shared prefixes. Machines of different clusters reach each other only through it.
+
+`configureTestClusterInternet` changes one cluster's connection:
+
+- `up` set to `false` cuts it, and the internet drops its routes.
+- `delayMs` is added to each round trip, up to 10000.
+- `lossPermille` is the share of packets lost each way. At 1000 the connection looks up and carries nothing.
+- `preference` picks the cluster that gets clients when several announce the shared prefix. The lowest wins.
+
+A field that you leave out returns to its default. `removeCluster` takes the cluster off the simulated internet as well.
+
+`prodigy/dev/tests/prodigy_dev_fleet_qualification.py` runs three clusters through failures this way and records what it saw.

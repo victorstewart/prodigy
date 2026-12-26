@@ -3562,6 +3562,11 @@ static void serialize(S&& serializer, ProdigyACMEConfig& config)
   serializer.value1b(config.termsAgreed);
 }
 
+// The answer to a request that removes the master's own machine. Mothership
+// compares it, across versions, to repeat the request against the next master.
+static inline const String prodigyAddMachinesMasterHandoffFailure =
+    "the current master runs on a machine that this request removes and is handing its role to another Brain; nothing was changed, repeat the command in a minute"_ctv;
+
 class AddMachines {
 public:
 
@@ -5896,6 +5901,10 @@ static inline bool prodigyStatefulTopologyShouldSubscribeBridge(const StatefulTo
   }
 }
 
+// An entry in phase none is no upgrade: it records one that was given up, so
+// that a new master keeps the pause before the next try. operationID names
+// that upgrade, targetLogicalCores the resize, sourceEpoch counts how often it
+// was given up, and updatedAtMs is when. An earlier version ignores it.
 class ProdigyStatefulWorkerTopologyUpgradeOperation {
 public:
 
@@ -5936,6 +5945,13 @@ public:
     return (*this == other) == false;
   }
 };
+
+static inline bool prodigyStatefulWorkerTopologyUpgradesSettled(const Vector<ProdigyStatefulWorkerTopologyUpgradeOperation>& operations)
+{
+  return std::all_of(operations.begin(), operations.end(), [](const auto& operation) {
+    return operation.phase == StatefulWorkerTopologyUpgradePhase::none;
+  });
+}
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyStatefulWorkerTopologyUpgradeOperation& operation)

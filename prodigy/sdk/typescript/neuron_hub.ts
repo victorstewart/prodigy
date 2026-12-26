@@ -10,7 +10,7 @@ import { aegis128l } from "aegis-ts/aegis128l.js"
 
 export const SDK_VERSION = "2.0.0"
 export const WIRE_SERIES = "WIRE_V3"
-export const WIRE_PROTOCOL_VERSION = 8
+export const WIRE_PROTOCOL_VERSION = 9
 export const AEGIS_ALIGNMENT = 16
 export const AEGIS_HEADER_BYTES = 24
 export const AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -544,7 +544,11 @@ export const ContainerTopic =
    Panel: 44,
    // Move from one subscription pairing to another: the container declares that
    // it handles the notice, the Neuron sends it, the container confirms.
-   PairingHandover: 45
+   PairingHandover: 45,
+   // Neuron -> container only: the clusters of the fleet, whole each time.
+   FleetClusters: 46,
+   // Container -> Neuron only: how far one cousin stream has got.
+   CousinProgress: 47
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -606,6 +610,8 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.ApplicationMetrics:
       case ContainerTopic.Panel:
       case ContainerTopic.PairingHandover:
+      case ContainerTopic.FleetClusters:
+      case ContainerTopic.CousinProgress:
       {
          return value
       }
@@ -1533,6 +1539,160 @@ export function buildPairingHandoverConfirmFrame(retiring: U128): Buffer
    return buildMessageFrame(ContainerTopic.PairingHandover, buildPairingHandoverConfirmPayload(retiring))
 }
 
+// Joining takes no traffic at the shared client addresses yet; Draining has
+// stopped taking it. Both still replicate.
+export const FleetClusterState =
+{
+   Joining: 1,
+   Serving: 2,
+   Draining: 3
+} as const
+
+export type FleetClusterState = (typeof FleetClusterState)[keyof typeof FleetClusterState]
+
+// The fleet notice: 44 + 4n bytes, little-endian, packed: version u8 (1),
+// local_tag u8, history_percent u8 (1-100), count u8, roster_generation u64
+// (never 0), retired_tags 32 bytes, then count of { tag u8, state u8,
+// reachable u8, replicates u8 } by ascending tag.
+export const FLEET_CLUSTERS_NOTICE_VERSION = 1
+export const FLEET_CLUSTERS_NOTICE_FIXED_BYTES = 44
+
+export interface FleetCluster
+{
+   // The cluster's datacenter tag.
+   tag: number
+   state: FleetClusterState
+   // What this container's cluster sees of its link: a hint, never a vote.
+   reachable: boolean
+   // Whether this store's cousins there exchange writes with it.
+   replicates: boolean
+}
+
+// A store keeps the writes that a replicating cluster has not confirmed,
+// reachable or not, up to historyPercent of its storage, and drops them once
+// that cluster is retired. It never waits for one.
+export interface FleetClusters
+{
+   // This container's own cluster. Once that was removed from the fleet it is
+   // retired and missing from clusters, and nothing replicates.
+   localTag: number
+   historyPercent: number
+   rosterGeneration: bigint
+   // One bit for each tag whose cluster left for good; see fleetTagRetired.
+   retiredTags: Buffer
+   // Ascending by tag, with this container's own cluster among them.
+   clusters: FleetCluster[]
+}
+
+export function fleetTagRetired(notice: FleetClusters, tag: number): boolean
+{
+   return ((notice.retiredTags[tag >> 3] ?? 0) & (1 << (tag & 7))) !== 0
+}
+
+// Strict: exactly 44 + 4n bytes, version 1, and a roster in which every listed
+// tag is nonzero, ascending and not retired. The own cluster is listed without
+// replicating, or it is retired and nothing replicates.
+export function decodeFleetClustersNotice(payload: Uint8Array): FleetClusters
+{
+   if (payload.length < FLEET_CLUSTERS_NOTICE_FIXED_BYTES || payload.length !== FLEET_CLUSTERS_NOTICE_FIXED_BYTES + 4 * payload[3]!)
+   {
+      throw new ProtocolError("fleet notice must be exactly 44 + 4n bytes")
+   }
+   const buffer = Buffer.from(payload)
+   if (buffer[0] !== FLEET_CLUSTERS_NOTICE_VERSION)
+   {
+      throw new ProtocolError("unsupported fleet notice version")
+   }
+   const notice: FleetClusters = {
+      localTag: buffer[1]!,
+      historyPercent: buffer[2]!,
+      rosterGeneration: buffer.readBigUInt64LE(4),
+      retiredTags: buffer.subarray(12, FLEET_CLUSTERS_NOTICE_FIXED_BYTES),
+      clusters: []
+   }
+   if (notice.localTag === 0 || notice.historyPercent === 0 || notice.historyPercent > 100 ||
+       notice.rosterGeneration === 0n || fleetTagRetired(notice, 0))
+   {
+      throw new ProtocolError("invalid fleet notice")
+   }
+
+   const removed = fleetTagRetired(notice, notice.localTag)
+   let localListed = false
+   let previous = 0
+   for (let offset = FLEET_CLUSTERS_NOTICE_FIXED_BYTES; offset < buffer.length; offset += 4)
+   {
+      const [tag, state, reachable, replicates] = buffer.subarray(offset, offset + 4) as unknown as [number, number, number, number]
+      const local = tag === notice.localTag
+      if (tag <= previous || fleetTagRetired(notice, tag) || state < FleetClusterState.Joining || state > FleetClusterState.Draining ||
+          reachable > 1 || replicates > 1 || (replicates === 1 && (local || removed)))
+      {
+         throw new ProtocolError(`invalid fleet cluster ${tag}`)
+      }
+      localListed ||= local
+      previous = tag
+      notice.clusters.push({ tag, state: state as FleetClusterState, reachable: reachable === 1, replicates: replicates === 1 })
+   }
+   if (localListed === removed)
+   {
+      throw new ProtocolError("fleet notice does not list its own cluster")
+   }
+   return notice
+}
+
+// Waiting: no cousin of that cluster is connected. Copying: taking or giving a
+// full copy. Streaming: following writes. Behind: past its history, so the
+// cousin must take a fresh copy.
+export const CousinStreamState =
+{
+   Waiting: 1,
+   Copying: 2,
+   Streaming: 3,
+   Behind: 4
+} as const
+
+export type CousinStreamState = (typeof CousinStreamState)[keyof typeof CousinStreamState]
+
+// How far one stream of this container's shard group has got. Exactly one of
+// the two tags is this container's own cluster. Only the sending side knows
+// the two amounts; a receiving store leaves them 0.
+export interface CousinProgress
+{
+   fromTag: number
+   toTag: number
+   state: CousinStreamState
+   bytesBehind: bigint
+   oldestWaitingMs: bigint
+}
+
+export const COUSIN_PROGRESS_VERSION = 1
+export const COUSIN_PROGRESS_BYTES = 20
+
+// version u8 (1), from_tag u8, to_tag u8, state u8, bytes_behind u64,
+// oldest_waiting_ms u64.
+export function buildCousinProgressPayload(progress: CousinProgress): Buffer
+{
+   const tagValid = (tag: number): boolean => Number.isInteger(tag) && tag >= 1 && tag <= 0xFF
+   if (!tagValid(progress.fromTag) || !tagValid(progress.toTag) || progress.fromTag === progress.toTag ||
+       !(Object.values(CousinStreamState) as number[]).includes(progress.state))
+   {
+      throw new RangeError("cousin progress needs two different nonzero tags and a valid state")
+   }
+
+   const payload = Buffer.alloc(COUSIN_PROGRESS_BYTES)
+   payload[0] = COUSIN_PROGRESS_VERSION
+   payload[1] = progress.fromTag
+   payload[2] = progress.toTag
+   payload[3] = progress.state
+   payload.writeBigUInt64LE(progress.bytesBehind, 4)
+   payload.writeBigUInt64LE(progress.oldestWaitingMs, 12)
+   return payload
+}
+
+export function buildCousinProgressFrame(progress: CousinProgress): Buffer
+{
+   return buildMessageFrame(ContainerTopic.CousinProgress, buildCousinProgressPayload(progress))
+}
+
 export function aegisFrameBytesForPlaintext(plaintextBytes: number): number
 {
    return (AEGIS_HEADER_BYTES + plaintextBytes + AEGIS_TAG_BYTES + (AEGIS_ALIGNMENT - 1)) & ~(AEGIS_ALIGNMENT - 1)
@@ -1995,6 +2155,13 @@ export class NeuronHubDispatch
    pairingHandover(_hub: NeuronHub, _retiring: U128, _replacement: U128, _deadlineMs: number): void
    {
    }
+
+   // The clusters of the fleet, whole each time; only a container whose plan
+   // has a fleet section hears it, on every Neuron connection and on every
+   // change. NeuronHub.fleetClusters() already returns this notice.
+   fleetClusters(_hub: NeuronHub, _notice: FleetClusters): void
+   {
+   }
 }
 
 export class DefaultDispatch extends NeuronHubDispatch
@@ -2085,6 +2252,9 @@ export class NeuronHub
    private pairingHandoverDeclared = false
    private pairingHandoverDeclarationSent = false
    private neuronAcceptsPairingHandover = false
+   // The latest fleet notice, and whether this connection carried one.
+   private latestFleetClusters: FleetClusters | null = null
+   private fleetClustersReceived = false
 
    constructor(
       dispatch: NeuronHubDispatch,
@@ -2135,6 +2305,7 @@ export class NeuronHub
       this.neuronAcceptsCredentialFailures = false
       this.pairingHandoverDeclarationSent = false
       this.neuronAcceptsPairingHandover = false
+      this.fleetClustersReceived = false
       frames.push(...this.credentialFailureFrames(), ...this.pairingHandoverDeclarationFrames())
       return frames
    }
@@ -2408,6 +2579,26 @@ export class NeuronHub
       }
    }
 
+   // The latest fleet notice, or null before the first one. It outlives a lost
+   // Neuron connection. Treat it as read-only.
+   fleetClusters(): FleetClusters | null
+   {
+      return this.latestFleetClusters
+   }
+
+   // Tell Prodigy how far one cousin stream of this container's shard group
+   // has got: at most once a second for each stream while it changes, and
+   // every 30 seconds while it does not. Sends nothing before this connection
+   // has carried a fleet notice, so report again after the next one.
+   reportCousinProgress(progress: CousinProgress): void
+   {
+      const payload = buildCousinProgressPayload(progress)
+      if (this.fleetClustersReceived)
+      {
+         this.send(ContainerTopic.CousinProgress, payload)
+      }
+   }
+
    publishStatistic(metric: MetricPair): void
    {
       this.publishStatistics([metric])
@@ -2644,6 +2835,14 @@ export class NeuronHub
             this.dispatch.pairingHandover(this, handover.retiring, handover.replacement, handover.deadlineMs)
             break
          }
+         case ContainerTopic.FleetClusters:
+         {
+            const notice = decodeFleetClustersNotice(frame.payload)
+            this.latestFleetClusters = notice
+            this.fleetClustersReceived = true
+            this.dispatch.fleetClusters(this, notice)
+            break
+         }
          case ContainerTopic.StatefulStoreSeedAuthority:
          case ContainerTopic.StatefulStoreSourceCut:
          case ContainerTopic.StatefulStoreProofRecovery:
@@ -2877,6 +3076,11 @@ class NodeNeuronDispatch extends NeuronHubDispatch
    {
       this.inner.pairingHandover(hub, retiring, replacement, deadlineMs)
    }
+
+   override fleetClusters(hub: NeuronHub, notice: FleetClusters): void
+   {
+      this.inner.fleetClusters(hub, notice)
+   }
 }
 
 // One server per inherited listener descriptor in this process. Listening
@@ -3000,6 +3204,11 @@ export class AsyncNeuron
       // the next Neuron, which hears it after the replay (see adopt).
       if (this.reattachable())
       {
+         // A report of cousin progress was for the connection that is gone.
+         if (frame.readUInt16LE(4) === ContainerTopic.CousinProgress)
+         {
+            return
+         }
          if (this.heldBytes + frame.length > MAX_HELD_FRAME_BYTES)
          {
             throw new ProtocolError(`frames held for the next Neuron would exceed ${MAX_HELD_FRAME_BYTES} bytes`)
@@ -3389,6 +3598,18 @@ export class AsyncNeuronHandle
    confirmPairingHandover(retiring: U128): void
    {
       this.hub.confirmPairingHandover(retiring)
+   }
+
+   // See NeuronHub.fleetClusters.
+   fleetClusters(): FleetClusters | null
+   {
+      return this.hub.fleetClusters()
+   }
+
+   // See NeuronHub.reportCousinProgress.
+   reportCousinProgress(progress: CousinProgress): void
+   {
+      this.hub.reportCousinProgress(progress)
    }
 }
 
