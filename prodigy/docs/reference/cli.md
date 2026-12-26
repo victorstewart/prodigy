@@ -25,8 +25,8 @@ listIssues [name|clusterUUID]
 clusterLoad [name|clusterUUID]
 applicationMetrics [name|clusterUUID] [application name or ID]
 configureSecretStore [1Password vault] [1Password account]
-syncSecretStore [--replace cluster|clusterUUID|credential/name]
-restoreSecretStore [clusterUUID|credential/name] [--replace]
+syncSecretStore [--replace cluster|clusterUUID|credential/name|fleet/UUID]
+restoreSecretStore [clusterUUID|credential/name|fleet/UUID] [--replace]
 ```
 
 Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arguments accept inline content, `-` for standard input, or `@path`. Use `@file` in scripts to avoid shell quoting and preserve plan readability.
@@ -62,6 +62,21 @@ If the machine will never return, run `confirmMachineGone <cluster> <machineUUID
 If the cluster has a DNS provider, the first `removeCluster` already removed its DNS records. Repeat it with the cluster UUID and `--resume-after-dns-teardown`.
 
 `includeLocalMachine` cannot add the machine that runs Mothership to an existing cluster. List that machine in `machines`, with an SSH address that the cluster's Brains can reach.
+
+## Fleet commands
+
+```text
+createFleet [public IPv6 /40] [shared IPv4 prefix]
+addFleetCluster [cluster] [--hold] [--path-mtu bytes]
+serveFleetCluster [cluster]
+drainFleetCluster [cluster] [--force]
+removeFleetCluster [cluster] [--force] [--now]
+setFleetClusterPathMTU [cluster] [bytes]
+setFleetSharedIPv4 [prefix|none]
+fleetStatus
+```
+
+See [join clusters into a fleet](../run-clusters/fleet.md). In a cluster of a fleet, `reserveApplicationID` gives an application the same ID as in every other cluster.
 
 ## Other commands
 
