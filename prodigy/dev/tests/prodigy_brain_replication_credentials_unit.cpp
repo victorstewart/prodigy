@@ -36076,6 +36076,27 @@ static void testBrainRunsItsFleet(TestSuite& suite)
   brain.fleet.control.machineGone(machine.uuid);
   suite.expect(!brain.fleet.control.fleetMachineReaches(machine.uuid, 0x22), "fleet_route_ends_with_the_machine");
 
+  // Any machine may receive a packet for the link, and only the master answers.
+  Machine own = {};
+  own.uuid = brain.selfBrainUUID();
+  own.fragment = 0x4701;
+  machine.fragment = 0x4730;
+  brain.machines.insert(&own);
+  brain.machinesByUUID.insert_or_assign(own.uuid, &own);
+  auto linkRoutes = [&](Machine& receiver) {
+    SwitchboardOverlayRoutingConfig config = {};
+    uint32_t routes = 0;
+    const IPPrefix link("2602:fd00:4721:ffff::2", true, 128);
+    suite.expect(brain.buildSwitchboardOverlayRoutingConfig(&receiver, config), "fleet_overlay_is_built");
+    for (const auto& route : config.hostedIngressRoutes)
+      routes += route.prefix.equals(link) && route.machineFragment == switchboardMakeOverlayMachineIdentity(0x21, own.fragment);
+    return routes;
+  };
+  suite.expect(linkRoutes(machine) == 1 && linkRoutes(own) == 0, "fleet_link_leads_to_the_masters_machine");
+  brain.weAreMaster = false;
+  suite.expect(linkRoutes(machine) == 0, "fleet_link_route_comes_from_the_master");
+  brain.weAreMaster = true;
+
   // Another Brain that holds a newer state is believed, whoever is the master.
   roster.generation = 2;
   ProdigyFleetState newer = held;

@@ -2269,6 +2269,13 @@ public:
     owner = nullptr;
     return false;
   }
+  // The fleet link's /128 and the machine that answers there, the master's.
+  virtual bool fleetLinkHostedIngress(IPPrefix& prefix, Machine *&owner) const
+  {
+    (void)prefix;
+    owner = nullptr;
+    return false;
+  }
 
   bool buildSwitchboardOverlayRoutingConfig(Machine *machine, SwitchboardOverlayRoutingConfig& config,
                                             Machine *onlyPeer = nullptr) const;

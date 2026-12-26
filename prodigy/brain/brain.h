@@ -686,16 +686,19 @@ inline bool BrainBase::buildSwitchboardOverlayRoutingConfig(Machine *machine, Sw
     appendHostedIngressRouteIfMissing(distributableExternalSubnetSwitchboardSubnet(subnet).canonicalized(), overlayMachineIdentity(owner->fragment));
   }
 
-  // Mothership management endpoint: every machine but the master's sends the
-  // endpoint /128 to the master's machine. The /128 outranks the fleet prefix
-  // in the LPM hosted-ingress map; the master's own machine gets no route and
-  // delivers locally.
-  IPPrefix managementPrefix = {};
-  Machine *managementOwner = nullptr;
-  if (managementEndpointHostedIngress(managementPrefix, managementOwner) && managementOwner != nullptr &&
-      managementOwner->fragment != 0 && prodigyMachinesShareIdentity(*managementOwner, *machine) == false)
+  // Mothership's management endpoint and the fleet link: every machine but the
+  // master's sends the address's /128 to the master's machine. The /128
+  // outranks the fleet prefix in the LPM hosted-ingress map; the master's own
+  // machine gets no route and delivers locally.
+  for (auto hostedIngress : {&BrainBase::managementEndpointHostedIngress, &BrainBase::fleetLinkHostedIngress})
   {
-    appendHostedIngressRouteIfMissing(managementPrefix, overlayMachineIdentity(managementOwner->fragment));
+    IPPrefix prefix = {};
+    Machine *owner = nullptr;
+    if ((this->*hostedIngress)(prefix, owner) && owner != nullptr && owner->fragment != 0 &&
+        prodigyMachinesShareIdentity(*owner, *machine) == false)
+    {
+      appendHostedIngressRouteIfMissing(prefix, overlayMachineIdentity(owner->fragment));
+    }
   }
 
   return true;
@@ -1761,6 +1764,7 @@ public:
       // An exec that did not happen left it paused.
       wake.arm();
       control.reconcile();
+      publishLinkRoute();
     }
 
     bool quiesce(void) { return wake.quiesce(); }
@@ -1837,8 +1841,20 @@ public:
     Brain& brain;
     ProdigyFleetWake wake;
     int64_t lastTickMs = 0;
+    IPAddress publishedLink = {};
     // The connection of each machine on which its containers' part was sent.
     bytell_hash_map<uint128_t, uint64_t> toldContainers;
+
+    // Any machine may receive a packet for the link address, so the others
+    // hold a route to the master's (fleetLinkHostedIngress). A new master
+    // tells them itself.
+    void publishLinkRoute(void)
+    {
+      const IPAddress link = fleetMaster() ? control.linkAddress() : IPAddress {};
+      if (link.equals(publishedLink)) return;
+      publishedLink = link;
+      if (fleetMaster()) brain.sendNeuronSwitchboardOverlayRoutes();
+    }
   };
 
   Fleet fleet {*this};
@@ -40881,6 +40897,15 @@ public:
     std::memcpy(prefix.network.v6, config.address.data(), 16);
     prefix.cidr = 128;
     return true;
+  }
+
+  bool fleetLinkHostedIngress(IPPrefix& prefix, Machine *&owner) const override
+  {
+    prefix = {};
+    prefix.network = weAreMaster ? fleet.control.linkAddress() : IPAddress {};
+    prefix.cidr = 128;
+    owner = prefix.network.isNull() ? nullptr : findMachineByUUID(selfBrainUUID());
+    return owner != nullptr;
   }
 
   // Packets for the endpoint reach the cluster only inside a registered fleet

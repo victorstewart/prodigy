@@ -162,6 +162,14 @@ public:
     return reserved;
   }
 
+  // Where other clusters dial this one, or null outside a fleet.
+  IPAddress linkAddress(void) const
+  {
+    IPAddress link = {};
+    if (!member() || !prodigyFleetLinkAddress(roster.aggregate, localTag, link)) link = {};
+    return link;
+  }
+
   // MothershipTopic::configureFleet on the master. Repeating a request is
   // harmless. `done` runs once the state is durable here and the reachable
   // Brains have confirmed it or had time to.
@@ -877,7 +885,7 @@ private:
   {
     ProdigyFleetRouting own = routing;
     own.generation = routingGeneration;
-    if (localTag != 0 && machineUUID == host.fleetBrainUUID()) (void)prodigyFleetLinkAddress(roster.aggregate, localTag, own.link);
+    if (machineUUID == host.fleetBrainUUID()) own.link = linkAddress();
     machines[machineUUID].sent = routingGeneration;
     host.sendFleetRouting(machineUUID, own);
   }
