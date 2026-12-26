@@ -76,9 +76,15 @@ removeFleetCluster [cluster] [--force] [--now]
 setFleetClusterPathMTU [cluster] [bytes]
 setFleetSharedIPv4 [prefix|none]
 fleetStatus
+deploy fleet [json|-|@path] [path to container blob] [--submit-only|--wait[=seconds]] [--discard-data]
+upsertApiCredentialSet fleet [json|-|@path]
+upsertTlsVaultFactory fleet [json|-|@path]
+applicationReport fleet [application name]
+withdrawFleetApplication [application name] [--discard-data]
+fleetBudgets
 ```
 
-See [join clusters into a fleet](../run-clusters/fleet.md). In a cluster of a fleet, `reserveApplicationID` gives an application the same ID as in every other cluster.
+See [join clusters into a fleet](../run-clusters/fleet.md) and [deploy an application to several clusters](../run-clusters/fleet-applications.md). In a cluster of a fleet, `reserveApplicationID` gives an application the same ID as in every other cluster.
 
 Two commands are for clusters in `test` mode that run on one host:
 
