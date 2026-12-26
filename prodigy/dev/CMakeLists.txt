@@ -823,6 +823,7 @@ add_executable(prodigy_transport_aegis_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/pr
 add_executable(prodigy_mothership_management_endpoint_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_management_endpoint_unit.cpp)
 add_executable(prodigy_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_unit.cpp)
 add_executable(prodigy_fleet_releases_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_releases_unit.cpp)
+add_executable(prodigy_fleet_deploy_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_deploy_unit.cpp)
 add_executable(prodigy_fleet_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_state_unit.cpp)
 add_executable(prodigy_fleet_link_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_link_unit.cpp)
 add_executable(prodigy_transport_crypto_benchmark ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_crypto_benchmark.cpp)
@@ -976,6 +977,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_mothership_management_endpoint_unit
    prodigy_fleet_unit
    prodigy_fleet_releases_unit
+   prodigy_fleet_deploy_unit
    prodigy_fleet_link_unit
    prodigy_fleet_state_unit
    prodigy_transport_crypto_benchmark
@@ -3452,6 +3454,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_fleet_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_releases_unit COMMAND $<TARGET_FILE:prodigy_fleet_releases_unit>)
    set_tests_properties(prodigy_fleet_releases_unit PROPERTIES TIMEOUT 120)
+   add_test(NAME prodigy_fleet_deploy_unit COMMAND $<TARGET_FILE:prodigy_fleet_deploy_unit>)
+   set_tests_properties(prodigy_fleet_deploy_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_fleet_link_unit COMMAND $<TARGET_FILE:prodigy_fleet_link_unit>)
    set_tests_properties(prodigy_fleet_link_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_state_unit COMMAND $<TARGET_FILE:prodigy_fleet_state_unit>)
