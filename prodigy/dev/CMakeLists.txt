@@ -822,6 +822,9 @@ target_compile_options(prodigy_mothership_upgrade_admission_registry_unit PRIVAT
 add_executable(prodigy_transport_aegis_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_aegis_unit.cpp)
 add_executable(prodigy_mothership_management_endpoint_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_management_endpoint_unit.cpp)
 add_executable(prodigy_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_unit.cpp)
+add_executable(prodigy_mothership_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_unit.cpp)
+add_executable(prodigy_mothership_fleet_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_command_unit.cpp)
+target_compile_definitions(prodigy_mothership_fleet_command_unit PRIVATE PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
 add_executable(prodigy_transport_crypto_benchmark ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_crypto_benchmark.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_unit.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_command_unit.cpp)
@@ -972,6 +975,8 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_transport_aegis_unit
    prodigy_mothership_management_endpoint_unit
    prodigy_fleet_unit
+   prodigy_mothership_fleet_unit
+   prodigy_mothership_fleet_command_unit
    prodigy_transport_crypto_benchmark
    prodigy_mothership_tidesdb_migration_unit
    prodigy_mothership_tidesdb_migration_command_unit
@@ -1820,6 +1825,7 @@ foreach(_prodigy_artifact_test IN ITEMS
    add_dependencies(${_prodigy_artifact_test} prodigy_pingpong_container_artifact)
 endforeach()
 add_dependencies(prodigy_mothership_cluster_report_unit mothership prodigy_bundle prodigy_bundle_sha256)
+add_dependencies(prodigy_mothership_fleet_command_unit mothership)
 add_dependencies(prodigy_mothership_restart_persistence_unit mothership prodigy_bundle prodigy_bundle_sha256)
 # PRODIGY_TEST_UPGRADE_BUNDLE is read at runtime with its sidecar digest; a
 # stale pair makes the upgrade admission tests check the wrong release.
@@ -3444,6 +3450,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_mothership_management_endpoint_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_unit COMMAND $<TARGET_FILE:prodigy_fleet_unit>)
    set_tests_properties(prodigy_fleet_unit PROPERTIES TIMEOUT 60)
+   add_test(NAME prodigy_mothership_fleet_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_unit>)
+   set_tests_properties(prodigy_mothership_fleet_unit PROPERTIES TIMEOUT 120)
+   add_test(NAME prodigy_mothership_fleet_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_command_unit>)
+   set_tests_properties(prodigy_mothership_fleet_command_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_noise_backend_unit
       COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${PRODIGY_NOISE_TARGET_DIR}"
               "RUSTC=${PRODIGY_NOISE_RUSTC_EXECUTABLE}"

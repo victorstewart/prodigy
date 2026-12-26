@@ -13444,7 +13444,7 @@ public:
   // owns it. Reserve every machine, gateway, and wormhole address.
   static bool registeredWhiteholeAddressReserved(const IPAddress& candidate)
   {
-    if (candidate.isNull() || thisBrain == nullptr)
+    if (candidate.isNull() || thisBrain == nullptr || routableAddressReserved(&thisBrain->fleetReservedSubnet, candidate))
     {
       return true;
     }

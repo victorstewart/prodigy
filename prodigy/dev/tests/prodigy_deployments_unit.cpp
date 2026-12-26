@@ -30509,6 +30509,15 @@ int main(void)
                    "whitehole_registered_prefix_never_equals_host_or_underlay_address");
     }
 
+    brain.fleetReservedSubnet = IPPrefix("2602:fac0:0:12ab::", true, 64);
+    Whitehole inReserved = whitehole6;
+    inReserved.address = {};
+    inReserved.hasAddress = false;
+    suite.expect(ApplicationDeployment::resolveWhiteholeSourceAddressForScheduling(&worker, inReserved, nullptr, nullptr, &owner) == false &&
+                     inReserved.hasAddress == false,
+                 "whitehole_registered_prefix_leaves_the_fleets_reserved_subnet_alone");
+    brain.fleetReservedSubnet = {};
+
     // 198.18.1.0/30: .1 is the worker's private4, .2 the peer's underlay,
     // and .3 the broadcast address. Nothing remains to hand out.
     Whitehole whitehole4 = {};

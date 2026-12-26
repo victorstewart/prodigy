@@ -62,6 +62,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/ingress.validation.h>
 #include <prodigy/machine.hardware.h>
 #include <prodigy/mothership/mothership.cluster.types.h>
+#include <prodigy/fleet.applications.h>
 #include <prodigy/routable.address.helpers.h>
 #include <prodigy/remote.bootstrap.h>
 #include <prodigy/brain/timing.knobs.h>
@@ -66674,6 +66675,16 @@ public:
           if (pendingMothershipUpdateArtifact == pending) pendingMothershipUpdateArtifact.reset();
           break;
         }
+      case MothershipTopic::pullApplicationIDs:
+        {
+          // request{4}
+          ProdigyReservedApplications reply = {};
+          String serialized = {};
+          prodigyBuildReservedApplications(reservedApplicationNamesByID, reply);
+          BitseryEngine::serialize(serialized, reply);
+          Message::construct(mothership->wBuffer, MothershipTopic::pullApplicationIDs, serialized);
+          break;
+        }
       case MothershipTopic::reserveApplicationID:
         {
           // request{4}
@@ -68322,7 +68333,13 @@ public:
             {
               String resolveFailure = {};
               RoutableResourceLeaseOwner owner = deploymentRoutableResourceLeaseOwner(deployment->plan);
-              if (resolveWormholeRegisteredRoutablePrefix(brainConfig.distributableExternalSubnets, wormhole, &resolveFailure, &routableResourceLeaseRuntimeState, &owner) == false)
+              // An application that already runs keeps the address it has.
+              const bool heldAddress = std::any_of(routableResourceLeaseRuntimeState.begin(), routableResourceLeaseRuntimeState.end(), [&](const RoutableResourceLease& lease) {
+                return lease.kind == RoutableResourceLeaseKind::wormholeAddress && lease.owner.lineageID == owner.lineageID &&
+                       !wormhole.externalAddress.isNull() && lease.address.equals(wormhole.externalAddress);
+              });
+              if (resolveWormholeRegisteredRoutablePrefix(brainConfig.distributableExternalSubnets, wormhole, &resolveFailure, &routableResourceLeaseRuntimeState, &owner,
+                                                          heldAddress ? nullptr : &fleetReservedSubnet) == false)
               {
                 rejectInvalidPlanFailure(resolveFailure, "wormhole routable prefix resolution failed without detail"_ctv);
                 return;
