@@ -17,7 +17,8 @@
 // plan setting that allows it.
 // Version 77 lets a follower accept the end of a serving record: a finished
 // member repair, or a removed version.
-constexpr inline uint64_t ProdigyBinaryVersion = 77;
+// Version 78 can belong to a fleet of clusters.
+constexpr inline uint64_t ProdigyBinaryVersion = 78;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
@@ -34,6 +35,9 @@ constexpr inline uint64_t ProdigyResizeAdoptionMinimumVersion = 72;
 constexpr inline uint64_t ProdigyNestedNamespacesMinimumVersion = 76;
 // An older follower refuses every revision that lacks a serving record it holds.
 constexpr inline uint64_t ProdigyServingRecordEndMinimumVersion = 77;
+// An older Brain or Neuron refuses the fleet topics and a plan that carries a
+// fleet section.
+constexpr inline uint64_t ProdigyFleetMinimumVersion = 78;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is

@@ -5,8 +5,13 @@
 enum class ReservedPorts : uint16_t {
   neuron = 312,
   brain = 313,
-  mothership = 314
+  mothership = 314,
   // 315 was the retired cross-cluster pair-control listener. Never reuse it.
+  // TCP: the link between the master Brains of two clusters of a fleet
+  // (prodigy/fleet.link.h), served at the fleet link address of each slice.
+  fleet = 316
+  // 317 is UDP, never a listener: the wrapper of packets between clusters
+  // (switchboard/common/fleet.wrap.h).
 };
 
 enum class ApplicationLifetime : uint8_t {
@@ -186,7 +191,15 @@ enum class MothershipTopic : uint16_t {
   // The operator states that a machine that left the cluster will never
   // return, so its credentials end. One shared payload for request and reply.
   // Appended so an older Brain rejects the request.
-  confirmMachineGone
+  confirmMachineGone,
+  // Gives a cluster the fleet it belongs to (ProdigyFleetConfigure), or takes
+  // it out. One shared payload for request and reply. Appended so an older
+  // Brain rejects the request.
+  configureFleet,
+  // This cluster's view of the fleet: links, pairings and how far behind each
+  // replicated application is (ProdigyFleetStatus). One shared payload for
+  // request and reply. Appended so an older Brain rejects the request.
+  pullFleetStatus
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -281,6 +294,10 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "resolveMachinePurchase";
     case MothershipTopic::confirmMachineGone:
       return "confirmMachineGone";
+    case MothershipTopic::configureFleet:
+      return "configureFleet";
+    case MothershipTopic::pullFleetStatus:
+      return "pullFleetStatus";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:
@@ -428,7 +445,10 @@ enum class BrainTopic : uint16_t {
   retainContainerRuntimeStates,
   // Every machine with an OS update command out, from the master to a peer
   // that reconciled with it, and once from that peer to the next master.
-  replicateIssuedOSUpdates
+  replicateIssuedOSUpdates,
+  // The master's ProdigyFleetState, whole, to every peer that acknowledged
+  // ProdigyFleetCapability.
+  replicateFleetState
 };
 
 enum class NeuronTopic : uint16_t {
@@ -607,7 +627,19 @@ enum class NeuronTopic : uint16_t {
   // Neuron running the Brain's own bundle. Neuron -> Brain, only once asked on
   // this connection: containerUUID(16) reason{4}. The running container has
   // had no control connection for some time, and why; empty once it has one.
-  containerControlAbsent = 98
+  containerControlAbsent = 98,
+  // Brain -> Neuron: one ProdigyFleetRouting{4}, whole each time; only to a
+  // Neuron running the Brain's own bundle. Neuron -> Brain: generation(8) once
+  // the host programs hold it, before which no pairing with another cluster is
+  // announced to a container on that machine.
+  fleetRouting = 99,
+  // Brain -> Neuron: containerUUID(16) then the body of
+  // ContainerTopic::fleetClusters, under the same rule.
+  fleetClusters = 100,
+  // Neuron -> Brain: containerUUID(16) then the body of
+  // ContainerTopic::cousinProgress, only once this connection's Brain sent
+  // fleetRouting.
+  cousinProgress = 101
 };
 
 enum class ContainerTopic : uint16_t {
@@ -702,7 +734,15 @@ enum class ContainerTopic : uint16_t {
   // ProdigyNeuronCapabilityPairingHandover. Neuron -> Container:
   // retiring(16) replacement(16) deadlineMs(4): move from one subscription
   // pairing to the other. Container -> Neuron: retiring(16), no longer in use.
-  pairingHandover = 45
+  pairingHandover = 45,
+  // Neuron -> Container: the clusters of the fleet
+  // (prodigy/fleet.container.wire.h), whole each time. Sent only to a
+  // container whose plan has a fleet section.
+  fleetClusters = 46,
+  // Container -> Neuron: how far one of its shard group's cousin streams has
+  // got (prodigy/fleet.container.wire.h). Sent only after fleetClusters. No
+  // reply.
+  cousinProgress = 47
 };
 
 enum class PulseTopic : uint16_t {

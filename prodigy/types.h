@@ -5594,6 +5594,8 @@ static constexpr uint64_t ProdigyAuthorityElectionYieldCapability = uint64_t(1) 
 static constexpr uint64_t ProdigyIssuedOSUpdatesCapability = uint64_t(1) << 48;
 // The peer decodes a v52 authority snapshot, which names the shard groups that are being added.
 static constexpr uint64_t ProdigyShardGrowthCapability = uint64_t(1) << 49;
+// The peer decodes the fleet state and a plan that carries a fleet section.
+static constexpr uint64_t ProdigyFleetCapability = uint64_t(1) << 50;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -15544,6 +15546,8 @@ static void serialize(S&& serializer, DeploymentPanel& panel)
   serializer.text1b(panel.path, DeploymentPanel::pathLimit);
 }
 
+#include <prodigy/deployment.fleet.h>
+
 class DeploymentPlan {
 public:
 
@@ -15613,6 +15617,8 @@ public:
   VerticalScalingFloor verticalFloor;
 
   Vector<DeploymentPanel> panels;
+
+  DeploymentFleet fleet;
 
   // The most total copies (base plus surge) a stateless plan may scale to,
   // or zero for no maximum.
@@ -15718,13 +15724,18 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
   serializer.object(plan.whiteholes);
   // The top bit says that panels follow the plan: one without them keeps its
   // established bytes, and a reader that does not know them refuses the rest.
+  // The next bit says the same of the fleet section, which follows the panels.
   constexpr uint8_t hasPanels = 0x80;
+  constexpr uint8_t hasFleet = 0x40;
   uint8_t networkAccess = uint8_t(plan.networkAccess);
   if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
     if (!plan.panels.empty()) networkAccess |= hasPanels;
+    if (!plan.fleet.absent()) networkAccess |= hasFleet;
+  }
   serializer.value1b(networkAccess);
   if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
-    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~hasPanels));
+    plan.networkAccess = ContainerNetworkAccess(uint8_t(networkAccess & ~(hasPanels | hasFleet)));
 
   serializer.value1b(plan.useHostNetworkNamespace);
 
@@ -15746,6 +15757,13 @@ static void serialize(S&& serializer, DeploymentPlan& plan)
       if (plan.panels.empty()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.panels.clear();
+  if ((networkAccess & hasFleet) != 0)
+  {
+    serializer.object(plan.fleet);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+      if (plan.fleet.absent() || !plan.fleet.valid()) serializer.adapter().error(bitsery::ReaderError::InvalidData);
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value) plan.fleet = {};
 }
 
 // A plan never carries config.versionID. The master Brain assigns it per
