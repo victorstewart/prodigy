@@ -972,6 +972,137 @@ static void testReplacementDrainCoversUDPOnlySource(TestSuite& suite)
                "udp_only_drain_receipt_completes_the_stop_and_leaves_no_drain_set");
 }
 
+// A master that is lost after it planned a rollout's retirements leaves them
+// to the next one, which must plan them again. A drain under way is replicated
+// and stays one.
+static void testPlannedRetirementIsPlannedAgainByTheNextMaster(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_TCP);
+  ContainerView& source = fixture.source;
+  BrainReplicatedContainerRuntimeState planned = {}, draining = {};
+  source.state = ContainerState::aboutToDestroy;
+  fixture.brain.sendNeuronOpenSwitchboardWormholes(&source, source.wormholes);
+  const bool capturedDrain = fixture.brain.captureReplicatedContainerRuntimeState(&source, draining);
+  source.replacementTCPDrain = source.destructionWaiterDeploymentID = 0;
+  fixture.brain.pendingReplacementTCPRetirements.clear();
+  fixture.brain.sendNeuronOpenSwitchboardWormholes(&source, source.wormholes);
+  suite.require(capturedDrain && fixture.brain.captureReplicatedContainerRuntimeState(&source, planned),
+                "inherited_retirement_fixture_captures_both_rows");
+
+  fixture.brain.weAreMaster = false;
+  (void)fixture.brain.applyReplicatedContainerRuntimeStateNow(draining);
+  suite.expect(source.state == ContainerState::aboutToDestroy && source.replacementTCPDrain == fixture.member.deploymentID,
+               "inherited_drain_goes_on");
+  (void)fixture.brain.applyReplicatedContainerRuntimeStateNow(planned);
+  suite.expect(source.state == ContainerState::healthy && source.replacementTCPDrain == 0,
+               "inherited_planned_retirement_is_no_longer_marked");
+  fixture.successor.state = DeploymentState::deploying;
+  fixture.successor.scheduleRemainingPreviousStatelessDestruction("promotion");
+  suite.expect(fixture.successor.toSchedule.size() == 1 && source.plannedWork != nullptr,
+               "inherited_rollout_retires_its_predecessor");
+  fixture.successor.toSchedule.clear();
+  source.plannedWork = nullptr;
+}
+
+// A new master takes over while a scale-in or a move drains a replica. The
+// replica holds no slot, so its end leaves the counts at what still runs and
+// a later loss is replaced.
+static void testInheritedDrainHoldsNoSlot(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_TCP);
+  ApplicationDeployment& deployment = fixture.retiring;
+  ContainerView& source = fixture.source;
+  ContainerView& member = fixture.member;
+  fixture.successor.containers.erase(&member);
+  fixture.successor.previous = nullptr;
+  deployment.next = nullptr;
+  deployment.state = DeploymentState::running;
+  deployment.plan.stateless.nBase = deployment.nTargetBase = 1;
+  member.deploymentID = source.deploymentID;
+  deployment.containers.insert(&member);
+  source.lifetime = member.lifetime = ApplicationLifetime::base;
+  source.replacementTCPDrain = source.destructionWaiterDeploymentID = source.deploymentID;
+  source.state = ContainerState::aboutToDestroy;
+
+  deployment.rebuildRecoveredContainerCounts();
+  suite.expect(deployment.nDeployedBase == 1 && deployment.countPerMachine[&fixture.owner] == 1,
+               "inherited_drain_holds_no_slot");
+  fixture.brain.completeReplacementTCPRetirement(&deployment, &source);
+  suite.expect(fixture.sourceDestroyed() && deployment.nDeployedBase == 1 && deployment.nHealthyBase == 1,
+               "inherited_drain_leaves_the_counts_of_the_replica_that_stays");
+  deployment.containers.erase(&member);
+}
+
+// The second replica of a new version crashes while a predecessor's replica
+// drains behind the first. The rollout fails and the predecessor serves on with that
+// replica: it is not replaced, and no later version waits for it to leave.
+static void testFailedRolloutKeepsItsDrainingReplica(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_TCP);
+  ApplicationDeployment& serving = fixture.retiring;
+  ApplicationDeployment& failing = fixture.successor;
+  ContainerView& source = fixture.source;
+  fixture.brain.sendNeuronOpenSwitchboardWormholes(&source, source.wormholes);
+  serving.plan.stateless.nBase = serving.nTargetBase = 2;
+  serving.nDeployedBase = serving.nHealthyBase = 1;
+  failing.plan.stateless.nBase = failing.nTargetBase = failing.nDeployedBase = 2;
+  failing.nHealthyBase = 1;
+  failing.state = DeploymentState::deploying;
+  source.lifetime = fixture.member.lifetime = ApplicationLifetime::base;
+  source.state = ContainerState::aboutToDestroy;
+  ContainerView *crashing = new ContainerView();
+  crashing->uuid = uint128_t(0x5B23);
+  crashing->applicationID = fixture.member.applicationID;
+  crashing->deploymentID = fixture.member.deploymentID;
+  crashing->lifetime = ApplicationLifetime::base;
+  crashing->state = ContainerState::scheduled;
+  crashing->machine = &fixture.router;
+  failing.containers.insert(crashing);
+  fixture.brain.containers.insert_or_assign(crashing->uuid, crashing);
+  failing.waitingOnContainers.insert_or_assign(crashing, ContainerState::healthy);
+  failing.waitingOnContainers.insert_or_assign(&source, ContainerState::destroyed);
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.clearQueues();
+
+  failing.containerFailed(crashing, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  suite.expect(failing.state == DeploymentState::failed && serving.state == DeploymentState::running && source.state == ContainerState::healthy &&
+                   serving.toSchedule.empty() && serving.containers.size() == 1 && serving.nDeployedBase == 1,
+               "failed_rollout_replaces_no_replica_that_drained");
+
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.confirmEveryRouter();
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.brain.driveRestoredReplacement(&source);
+  suite.expect(source.state == ContainerState::healthy && source.replacementTCPDrain == 0 && source.replacementAwaitingSuccessor == 0 &&
+                   source.destructionWaiterDeploymentID == 0 && serving.nHealthyBase == 1 &&
+                   !fixture.queued(NeuronTopic::stopDrainedReplacement) && !fixture.queued(NeuronTopic::killContainer),
+               "failed_rollout_returns_the_draining_replica_to_service");
+  suite.expect(failing.endFailedRollout() && failing.waitingOnContainers.empty(),
+               "failed_rollout_does_not_wait_for_the_replica_it_kept");
+}
+
+// A new master finds a replica draining behind a version that has failed.
+static void testInheritedDrainOfAFailedRolloutEnds(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_TCP);
+  ApplicationDeployment& serving = fixture.retiring;
+  ContainerView& source = fixture.source;
+  serving.plan.stateless.nBase = serving.nTargetBase = 1;
+  source.lifetime = ApplicationLifetime::base;
+  source.state = ContainerState::aboutToDestroy;
+  fixture.successor.state = DeploymentState::failed;
+  serving.state = DeploymentState::running;
+  serving.rebuildRecoveredContainerCounts();
+  suite.expect(serving.nDeployedBase == 1 && serving.nHealthyBase == 1, "inherited_failed_rollout_drain_keeps_its_slot");
+  fixture.drainConfirmed();
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.confirmEveryRouter();
+  fixture.brain.driveReplacementTCPRetirement(&source);
+  fixture.brain.driveRestoredReplacement(&source);
+  suite.expect(source.state == ContainerState::healthy && source.replacementAwaitingSuccessor == 0,
+               "inherited_failed_rollout_drain_returns_to_service");
+}
+
 // Successor lost mid-drain: the source is restored, nothing is killed, and
 // it drains again once a successor covers it.
 static void testReplacementDrainRestoresOnSuccessorLoss(TestSuite& suite)

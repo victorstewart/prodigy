@@ -65,8 +65,6 @@ struct AdmittedGrowthFixture {
     const bool full = index < 3; // no room beside the earlier member
     Machine& machine = machines[index];
     racks[index].uuid = 0x7a613000 + index;
-    racks[index].machines.insert(&machine);
-    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
     machine.rack = &racks[index]; machine.rackUUID = racks[index].uuid;
     machine.uuid = 0x7a611000 + index;
     if (full) machine.slug.assign("earlier-member"_ctv);
@@ -97,6 +95,8 @@ struct AdmittedGrowthFixture {
 
   void join(uint32_t index)
   {
+    racks[index].machines.insert(&machines[index]);
+    brain.racks.insert_or_assign(racks[index].uuid, &racks[index]);
     brain.machines.insert(&machines[index]);
     brain.machinesByUUID.insert_or_assign(machines[index].uuid, &machines[index]);
     brain.neurons.insert(&machines[index].neuron);
@@ -285,4 +285,104 @@ static void testRestartedShardGrowthIsAdmitted(TestSuite& suite)
       expect(authorities.size() == (settledRecord ? 1 : 0) && (!settledRecord || authorities.front().members.size() == 3),
              "keeps_the_record_of_the_earlier_group");
     }
+}
+
+// An earlier version started a single writer's later group without a port for
+// clients. Its members are replaced one at a time, while two others serve.
+static void testMembersWithoutAClientListenerAreReplaced(TestSuite& suite)
+{
+  const auto expect = [&](bool condition, const char *name) { suite.expect(condition, (std::string("client_listener_") + name).c_str()); };
+  AdmittedGrowthFixture fx(StatefulWriterMode::localSingleWriter, true);
+  auto& brain = fx.brain;
+  auto& deployment = *fx.deployment;
+  expect(fx.sealed && deployment.admitNextStatefulShardGroup(), "fixture_grows");
+  fx.settle();
+  fx.healthy();
+  const auto repair = [&] {
+    brain.replaceMembersWithoutListener();
+    fx.settle();
+  };
+  const auto stopping = [&] {
+    std::vector<uint128_t> uuids;
+    for (const auto& [container, awaited] : deployment.waitingOnContainers)
+      if (awaited == ContainerState::destroyed) uuids.push_back(container->uuid);
+    return uuids;
+  };
+  const auto forget = [&] {
+    for (ContainerView *member : fx.newest())
+    {
+      member->advertisements.erase(fx.clientService());
+      member->clientListenerPort = 0;
+    }
+    std::erase_if(brain.singleHolderRuntimeState, [&](const auto& record) { return record.service == fx.clientService(); });
+  };
+  const auto held = [&](const char *reason) {
+    const String hold = deployment.generateReport().rolloutHold;
+    return std::string_view(reinterpret_cast<const char *>(hold.data()), hold.size()).find(reason) != std::string_view::npos;
+  };
+  repair();
+  expect(stopping().empty() && !held("without a port"), "leaves_members_with_a_port_alone");
+  forget();
+  expect(fx.heldGeneration() == 0, "fixture_has_no_holder");
+  repair();
+  expect(deployment.deployingNewShardGroup && stopping().empty() && held("its deployment is still being changed"), "waits_for_the_growth");
+  for (int round = 0; round < 3 && deployment.deployingNewShardGroup; ++round)
+  {
+    TimeoutPacket expiry = {};
+    expiry.flags = uint64_t(DeploymentTimeoutFlags::shardGroupReady);
+    deployment.dispatchTimeout(&expiry);
+    fx.settle();
+  }
+  expect(!deployment.deployingNewShardGroup && deployment.state == DeploymentState::running, "fixture_has_grown");
+  const auto first = fx.newest();
+  if (first.size() != 3 || deployment.deployingNewShardGroup) return;
+
+  first[0]->drainAwaitingCapacity = true;
+  repair();
+  expect(stopping().empty() && held("is being drained"), "waits_for_a_drain");
+  first[0]->drainAwaitingCapacity = false;
+  first[1]->state = ContainerState::crashedRestarting;
+  repair();
+  expect(stopping().empty() && held("the two others are not both serving"), "keeps_two_copies_serving");
+  first[1]->state = ContainerState::healthy;
+  ApplicationDeployment successor;
+  deployment.next = &successor;
+  repair();
+  expect(stopping().empty() && held("a new version is replacing it"), "waits_for_a_rollout");
+  deployment.next = nullptr;
+
+  std::vector<uint128_t> former;
+  for (ContainerView *member : first) former.push_back(member->uuid);
+  for (uint32_t replaced = 1; replaced <= 3; ++replaced)
+  {
+    repair();
+    const auto stopped = stopping();
+    expect(stopped.size() == 1 && std::find(former.begin(), former.end(), stopped.front()) != former.end() && fx.newest().size() == 2,
+           "stops_one_member");
+    if (stopped.size() != 1) return;
+    repair();
+    expect(stopping().size() == 1 && fx.newest().size() == 2, "stops_no_other_meanwhile");
+    brain.completeContainerDestructionAcknowledgement(stopped.front());
+    fx.settle();
+    for (Machine& machine : fx.machines) machine.neuron.wBuffer.clear();
+    brain.offerFreedMachineCapacity();
+    fx.settle();
+    repair();
+    const auto members = fx.newest();
+    const auto next = std::find_if(members.begin(), members.end(), [](ContainerView *member) { return member->state == ContainerState::scheduled; });
+    expect(members.size() == 3 && next != members.end() && stopping().empty(), "plans_the_next_member");
+    if (next == members.end()) return;
+    expect(!(*next)->initialEmptyStoreAuthorized, "never_starts_an_empty_member");
+    expect(countQueuedNeuronFrames((*next)->machine->neuron, NeuronTopic::spinContainer) == 1, "launches_the_next_member");
+    expect((*next)->clientListenerPort != 0 && (*next)->advertisements.contains(fx.clientService()), "gives_it_a_port");
+    deployment.containerIsRuntimeReady(*next);
+    deployment.containerIsHealthy(*next);
+    fx.settle();
+    expect(fx.heldGeneration() != 0, "lets_the_group_serve");
+  }
+  repair();
+  const auto members = fx.newest();
+  expect(stopping().empty() && !held("without a port") && std::all_of(members.begin(), members.end(), [&](ContainerView *member) {
+           return member->clientListenerPort != 0 && std::find(former.begin(), former.end(), member->uuid) == former.end();
+         }), "ends_with_a_port_on_every_member");
 }

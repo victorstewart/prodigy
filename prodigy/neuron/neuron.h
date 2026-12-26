@@ -10199,7 +10199,7 @@ public:
     if (maxFD < 0) maxFD = 4096;
     for (int fd = 3; fd < maxFD; ++fd)
       if (fd != workerExecCarrierFD && fd != workerExecSourceExecutable && fd != workerExecTargetExecutable &&
-          fd != install.sourceRootFD && fd != install.stageRootFD &&
+          fd != install.sourceRootFD && fd != install.stageRootFD && fd != install.installLockFD &&
           std::find(controls.begin(), controls.end(), fd) == controls.end()) ::close(fd);
 
     char **argv = workerExecArguments.data();

@@ -1264,6 +1264,7 @@ public:
   virtual const ProdigyStatefulServingAuthority *memberRelocation(uint64_t) const { return nullptr; }
   // Whether the open move of this version can be given up for its successor.
   virtual bool memberRelocationYieldsToRollout(const ApplicationDeployment *) const { return false; }
+  virtual bool staleMemberDelaysRollout(const ApplicationDeployment *) const { return false; }
   // No member can start beside the three of its group: one that may not stop
   // first leaves its machine only through a relocation.
   virtual bool statefulMembersLeaveByRelocation(const DeploymentPlan&) const { return false; }
@@ -1329,6 +1330,7 @@ public:
   // Why repairs of this deployment stay open although their replacement is gone.
   virtual String lostStatefulReseedHold(uint64_t) const { return {}; }
   virtual String staleServingMemberHold(uint64_t) const { return {}; }
+  virtual String memberWithoutListenerHold(uint64_t) const { return {}; }
   // Why shard groups of this deployment serve no clients although a serving
   // record names the member that should.
   virtual String servingClientHold(uint64_t) const { return {}; }
@@ -1394,6 +1396,13 @@ public:
       ApplicationDeployment *, ContainerView *, const ContainerPlan&, uint128_t)
   {
     return StatefulServingLaunchAdmission::ready;
+  }
+  // The same for a member updated in place that returns to `source`. A serving
+  // record of that version puts the plan back that it holds for the member.
+  virtual StatefulServingLaunchAdmission prepareStatefulServingReturn(ApplicationDeployment *source, ContainerView *member,
+                                                                      ContainerPlan& plan, uint128_t machineUUID)
+  {
+    return prepareStatefulServingLaunch(source, member, plan, machineUUID);
   }
 
 

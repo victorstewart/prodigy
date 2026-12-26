@@ -7211,7 +7211,7 @@ static bool bootstrapLocalProdigy(
     return false;
   }
 
-  if (prodigyInstallBundleToRoot(sourceBundle, installPaths.installRoot, failure) == false)
+  if (prodigyInstallBundleToRoot(sourceBundle, installPaths.installRoot, failure, true) == false)
   {
     return false;
   }
@@ -17324,7 +17324,7 @@ REMOTE_RUNTIME
     }
 
     String install = {};
-    prodigyBuildBundleInstallCommand(remoteBundle, cluster.remoteProdigyPath, install);
+    prodigyBuildBundleInstallCommand(remoteBundle, cluster.remoteProdigyPath, install, true);
     String command = emptyRuntimePredicate();
     command.append("; "_ctv); command.append(install);
     command.append("; test \"$(sha256sum "_ctv); String executable = cluster.remoteProdigyPath; executable.append("/prodigy"_ctv);

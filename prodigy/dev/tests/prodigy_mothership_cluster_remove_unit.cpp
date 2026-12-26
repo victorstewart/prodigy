@@ -768,9 +768,69 @@ static bool runRemoteRecoveryCleanupFixture(bool malformedDropin, bool stagingOn
   return okay;
 }
 
+// An update that never reached its exec leaves a whole copy of the runtime
+// beside the install root, and the removal takes it along.
+static void testInstallStagesAreRemoved(TestSuite& suite)
+{
+  std::string base = prodigyTestScratchTemplate("prodigy-remove-stages-XXXXXX");
+  if (::mkdtemp(base.data()) == nullptr) return suite.expect(false, "remove_stages_scratch");
+  // The name of the install root is no pattern.
+  const std::string root = base + "/prodigy[1]", other = base + "/prodigy1";
+  const std::vector<std::string> stages = {root + ".incoming.aB3dE6", root + ".incoming.000000"};
+  const std::vector<std::string> foreign = {root + ".incoming.short", root + ".incoming.toolong", root + ".incoming.ab_def",
+                                            other + ".incoming.aB3dE6", base + "/elsewhere"};
+  for (const auto *paths : {&stages, &foreign})
+    for (const std::string& path : *paths)
+    {
+      std::filesystem::create_directories(path + "/lib");
+      std::ofstream(path + "/lib/content") << "x";
+    }
+  const std::string link = root + ".incoming.LINK01", file = root + ".incoming.FILE01";
+  std::filesystem::create_directory_symlink(base + "/elsewhere", link);
+  std::ofstream(file) << "x";
+
+  String installRoot = {}, search = {};
+  installRoot.assign(root.c_str());
+  mothershipAppendInstallStageSearch(installRoot, search);
+  const std::string find(search.c_str());
+  auto run = [](const std::string& command) { return ::system(("/bin/sh -c " + shellQuote("set -eu; " + command)).c_str()) == 0; };
+  auto left = [&] { return !run("test -z \"$(" + find + " -print)\""); };
+  auto keptAll = [&] {
+    bool kept = std::filesystem::is_symlink(link) && std::filesystem::exists(file);
+    for (const std::string& path : foreign) kept = kept && std::filesystem::exists(path + "/lib/content");
+    return kept;
+  };
+  std::string otherOwner = find;
+  replaceAll(otherOwner, "$(id -u)", std::to_string(::geteuid() + 1));
+  suite.expect(left() && run(otherOwner + " -exec rm -rf -- {} +") && std::filesystem::exists(stages[0]) && std::filesystem::exists(stages[1]),
+               "remove_stages_of_another_owner_stay");
+  suite.expect(run(find + " -exec rm -rf -- {} +") && !std::filesystem::exists(stages[0]) && !std::filesystem::exists(stages[1]) && !left(),
+               "remove_stages_removed");
+  suite.expect(keptAll(), "remove_stages_leaves_everything_else");
+  suite.expect(run(find + " -exec rm -rf -- {} +"), "remove_stages_repeats");
+  std::filesystem::remove_all(base);
+
+  MothershipProdigyCluster cluster = {};
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  cluster.clusterUUID = 0x1234;
+  cluster.remoteProdigyPath = "/srv/prodigy/current"_ctv;
+  search.clear();
+  mothershipAppendInstallStageSearch(cluster.remoteProdigyPath, search);
+  String uninstall = {}, postcondition = {}, failure = {};
+  suite.expect(mothershipBuildRemoteProdigyUninstallCommand(cluster, uninstall, &failure) &&
+                   std::string(uninstall.c_str()).find(std::string(search.c_str()) + " -exec rm -rf -- {} +") != std::string::npos &&
+                   stringContains(uninstall, "'/srv/prodigy/current.install.lock'"),
+               "remove_remote_uninstall_removes_stages_and_lock");
+  mothershipBuildProdigyRemovalPostconditionCommand(cluster, postcondition);
+  suite.expect(std::string(postcondition.c_str()).find("$(" + std::string(search.c_str()) + " -print)") != std::string::npos && stringContains(postcondition, "'/srv/prodigy/current.install.lock'") &&
+                   ::system(("/bin/sh -n -c " + shellQuote(std::string(postcondition.c_str()))).c_str()) == 0,
+               "remove_remote_postcondition_checks_stages_and_lock");
+}
+
 int main(void)
 {
   TestSuite suite;
+  testInstallStagesAreRemoved(suite);
 
   {
     // The removal sandbox keeps everything outside the fixture root intact
