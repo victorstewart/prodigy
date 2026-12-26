@@ -1828,6 +1828,11 @@ public:
       for (const auto& [_, container] : brain.containers) brain.sendFleetClusters(container);
     }
 
+    void fleetRosterTaken(const ProdigyFleetRoster& roster, uint8_t localTag) override
+    {
+      if (!prodigyFleetReservedSubnet(roster.aggregate, localTag, brain.fleetReservedSubnet)) brain.fleetReservedSubnet = {};
+    }
+
     void startFleetWake(int fd) override { wake.start(fd); }
     void stopFleetWake(void) override { wake.stop(); }
 

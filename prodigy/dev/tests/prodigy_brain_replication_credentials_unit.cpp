@@ -1592,7 +1592,7 @@ public:
   // process, reduced to the binding the reset authority checks.
   void inheritWorkerExecCarrierForTest(const ProdigyWorkerBundleTransitionBinding& binding, const String& installed)
   {
-    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot = WorkerExecSnapshot {};
     // This fixture has no on-disk install root, so it carries no predecessor
     // stage root for retirement to re-check; the Neuron artifact unit covers
     // that check.
@@ -35550,6 +35550,7 @@ static void testBrainRunsItsFleet(TestSuite& suite)
   acknowledge(peers[1], supported);
   configure(true);
   suite.expect(brain.fleet.control.member() && replies(reply) == 0, "fleet_reply_waits_for_the_other_brains");
+  suite.expect(brain.fleetReservedSubnet.equals(IPPrefix("2602:fd00:4721:ffff::", true, 64)), "fleet_gateway_subnet_is_kept_back");
   suite.expect(states(peers[0], state) == 1 && states(peers[1], state) == 1, "fleet_state_reaches_every_brain");
   ProdigyFleetState held = {};
   suite.expect(BitseryEngine::deserializeSafe(state, held) && held.configurationGeneration == 1 && held.clusterPrivateKey == local.privateKey,
