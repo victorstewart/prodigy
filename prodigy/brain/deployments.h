@@ -23830,5 +23830,8 @@ inline void BrainBase::resumeInPlaceRolloutsHeldForNeuronVersions(void)
   }
 }
 
+// clang 18 does not instantiate it for a call from a generic lambda alone.
+template bool ApplicationDeployment::scalerActs<VerticalScaler>(const VerticalScaler&) const;
+
 #include <prodigy/brain/single.holder.h>
 #include <prodigy/brain/pairing.handover.h>
