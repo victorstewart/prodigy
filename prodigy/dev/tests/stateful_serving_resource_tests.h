@@ -1300,6 +1300,7 @@ static void testLostMemberUnderServingRecord(TestSuite& suite, StreamingTestBrai
       if (one.plan.uuid == member.containerUUID)
       {
         member.advertiseClient = member.containerUUID == 0x7a512002;
+        brain.containers.find(member.containerUUID)->second->clientListenerPort = one.plan.advertisements.at(client).port;
         if (!member.advertiseClient) one.plan.advertisements.erase(client);
         resealed &= prodigyStatefulServingRuntimeDigest(one, member.planSHA256);
       }
@@ -1325,7 +1326,7 @@ static void testLostMemberUnderServingRecord(TestSuite& suite, StreamingTestBrai
 
 // Then the member that the single writer's record names as its client is lost.
 // Only that member declares the role, so the record has to hand it on before
-// another member can serve, and may do so once nothing can still run the old one.
+// another member can serve. The lost one is replaced once nothing can still run it.
 static void testLostClientUnderServingRecord(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
                                              Machine *machines, Machine& spare)
 {
@@ -1370,10 +1371,12 @@ static void testLostClientUnderServingRecord(TestSuite& suite, StreamingTestBrai
   brain.machinesByUUID.insert_or_assign(room.uuid, &room);
   brain.neurons.insert(&room.neuron);
   room.state = MachineState::healthy;
+  for (const Machine *machine : brain.machines) brain.persistedMachineInventoryUploaded.insert(machine->uuid);
   if (!suite.require(client() == clientUUID && holder() == clientUUID && deployment.containers.size() == 3 &&
                          brain.refreshStatefulServingMachineCapacity({&machines[1], &lost, &room, &spare}),
                      "lost_client_fixture_has_a_serving_client")) return;
   for (int i = 0; i < 4; ++i) machines[i].neuron.wBuffer.clear();
+  const auto& record = brain.masterAuthorityRuntimeState.statefulServingAuthorities.front();
   auto& reported = brain.containerRetirementInventoryByMachine[lost.uuid];
   reported.authorityEpoch = brain.masterAuthorityEpoch;
   reported.ioGeneration = lost.neuron.ioGeneration++;
@@ -1386,26 +1389,467 @@ static void testLostClientUnderServingRecord(TestSuite& suite, StreamingTestBrai
     const String hold = deployment.generateReport().rolloutHold;
     return std::string_view(reinterpret_cast<const char *>(hold.data()), hold.size()).find(reason) != std::string_view::npos;
   };
-  suite.expect(held("serves no clients") && held("its machine is not connected"), "client_role_that_waits_is_reported");
-  suite.expect(!brain.containers.contains(clientUUID) && client() == clientUUID && !spins() &&
-                   std::none_of(deployment.containers.begin(), deployment.containers.end(), [&](const auto *member) {
-                     return member->advertisements.contains(service);
-                   }), "client_role_stays_while_the_lost_member_may_still_run");
-
+  const uint128_t next = client();
+  suite.expect(!brain.containers.contains(clientUUID) && next != 0 && !spins() &&
+                   std::any_of(record.members.begin(), record.members.end(), [&](const auto& member) { return member.containerUUID == clientUUID; }),
+               "lost_client_is_not_replaced_while_it_may_still_run");
   brain.machines.erase(&lost);
   brain.machinesByUUID.erase(lost.uuid);
   settle();
-  const uint128_t next = client();
   auto serving = brain.containers.find(next);
   suite.expect(next != 0 && next != clientUUID && serving != brain.containers.end() && serving->second->machine != &room &&
                    serving->second->state == ContainerState::healthy && holder() == next,
-               "client_role_moves_to_a_survivor_once_its_member_is_gone");
+               "client_role_moves_to_a_survivor");
   suite.expect(!held("serves no clients"), "client_role_that_moved_is_not_reported");
   suite.expect(serving != brain.containers.end() &&
                    countQueuedNeuronFrames(serving->second->machine->neuron, NeuronTopic::singleHolder) > 0,
                "survivor_that_takes_the_client_role_is_told");
   suite.expect(spins() == 1 && deployment.containers.size() == 3 && deployment.state == DeploymentState::running,
                "lost_client_is_replaced_after_its_role_moved");
+}
+
+// A consumer of another application. It keeps what its Neuron was told.
+class ExternalClient final : public MeshNode
+{
+public:
+  std::map<uint128_t, uint16_t> ports; // By the member's address.
+  size_t mostAtOnce = 0;
+
+  void advertisementPairing(uint128_t, uint128_t, uint64_t, uint16_t, bool) override {}
+
+  void subscriptionPairing(uint128_t, uint128_t address, uint64_t, uint16_t port, uint16_t, bool activate) override
+  {
+    if (activate) ports[address] = port;
+    else ports.erase(address);
+    mostAtOnce = std::max(mostAtOnce, ports.size());
+  }
+
+  // Paired with this member alone, on the port that its process bound.
+  bool only(const ContainerView *member) const
+  {
+    const auto port = ports.find(member->pairingAddress());
+    return ports.size() == 1 && port != ports.end() && port->second >= 1024 && port->second == member->clientListenerPort;
+  }
+};
+
+// The port for this service in the plan that starts the member, or 0.
+static uint16_t launchedPort(const String& serialized, uint128_t memberUUID, uint64_t service)
+{
+  String copy = serialized;
+  NeuronContainerBootstrap bootstrap = {};
+  if (!BitseryEngine::deserializeSafe(copy, bootstrap) || bootstrap.plan.uuid != memberUUID ||
+      bootstrap.plan.statefulMeshRoles.client != service) return 0;
+  const auto own = bootstrap.plan.advertisements.find(service);
+  return own == bootstrap.plan.advertisements.end() ? 0 : own->second.port;
+}
+
+static uint16_t launchedPort(NeuronView& neuron, uint128_t memberUUID, uint64_t service)
+{
+  uint16_t port = 0;
+  forEachMessageInBuffer(neuron.wBuffer, [&](Message *message) {
+    if (NeuronTopic(message->topic) != NeuronTopic::spinContainer) return;
+    uint128_t replaced = 0;
+    uint64_t operationID = 0;
+    String bootstrap = {};
+    if (ProdigyIngressValidation::decodeSpinContainer(message->args, message->terminal(), replaced, bootstrap, operationID))
+      port = std::max(port, launchedPort(bootstrap, memberUUID, service));
+  });
+  return port;
+}
+
+// Its Neuron's answer after a reconnect: what runs there, as it was launched.
+static void uploadMachineState(StreamingTestBrain& brain, Machine& machine, const ContainerPlan& running)
+{
+  String frame = {};
+  const uint32_t header = Message::appendHeader(frame, NeuronTopic::stateUpload);
+  local_container_subnet6 fragment = {};
+  fragment.dpfx = brain.brainConfig.datacenterFragment;
+  fragment.mpfx[0] = uint8_t(machine.fragment >> 16);
+  fragment.mpfx[1] = uint8_t(machine.fragment >> 8);
+  fragment.mpfx[2] = uint8_t(machine.fragment);
+  Message::appendAlignedBuffer<Alignment::one>(frame, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+  String plan = {};
+  BitseryEngine::serialize(plan, running);
+  Message::appendValue(frame, plan);
+  Message::finish(frame, header);
+  brain.neuronHandler(&machine.neuron, reinterpret_cast<Message *>(frame.data()));
+  // Its Switchboard confirms the (empty) routes that were replayed to it.
+  auto member = brain.containers.find(running.uuid);
+  if (member == brain.containers.end() || member->second->wormholeRuntimePendingMachines.empty()) return;
+  member->second->wormholeRuntimePendingMachines.clear();
+  brain.deployments.find(member->second->deploymentID)->second->containerIsRuntimeReady(member->second);
+}
+
+// What a member's Neuron is told about the client role, in order.
+struct ClientRoleFrames
+{
+  uint32_t withdrawnBeforeNotice = 0, pairedBeforeNotice = 0, pairedWithOthers = 0;
+  Vector<ProdigySingleHolderNotice> notices;
+
+  ClientRoleFrames(NeuronView& neuron, uint128_t memberUUID, uint64_t service, uint128_t external)
+  {
+    forEachMessageInBuffer(neuron.wBuffer, [&](Message *message) {
+      const auto topic = NeuronTopic(message->topic);
+      if (topic != NeuronTopic::singleHolder && topic != NeuronTopic::advertisementPairing &&
+          topic != NeuronTopic::subscriptionPairing) return;
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      if (uuid != memberUUID) return;
+      if (topic == NeuronTopic::singleHolder)
+      {
+        String body = {};
+        ProdigySingleHolderNotice notice = {};
+        Message::extractToStringView(args, body);
+        if (prodigyDecodeSingleHolderNotice(body.data(), body.size(), notice)) notices.push_back(notice);
+        return;
+      }
+      String body;
+      body.assign(args, uint64_t(message->terminal() - args));
+      ProdigyWire::NeuronPairingControl control = {};
+      if (!ProdigyWire::deserializeNeuronPairingControlPayload(body.data(), body.size(), control)) return;
+      const bool client = topic == NeuronTopic::advertisementPairing && control.service == service && control.address == external;
+      if (client && control.activate) ++pairedWithOthers;
+      if (!notices.empty()) return;
+      if (control.activate) ++pairedBeforeNotice;
+      else if (client) ++withdrawnBeforeNotice;
+    });
+  }
+};
+
+// Only the member that the record names declares the client role, so the
+// single-holder controller has nobody to choose when that member's machine is
+// silent. It still decides that the member loses the role, and the record
+// follows. The old process may run all the time.
+static void testServingRecordFollowsTheSingleHolder(TestSuite& suite, StreamingTestBrain& brain,
+                                                    ApplicationDeployment& deployment, Machine& room)
+{
+  const uint64_t service = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0).client;
+  auto persist = [&] { while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true); };
+  auto settle = [&] {
+    for (int i = 0; i < 6; ++i)
+    {
+      brain.resumeStatefulTopologyRetirements();
+      persist();
+    }
+  };
+  auto record = [&]() -> const ProdigyStatefulServingAuthority& { return brain.masterAuthorityRuntimeState.statefulServingAuthorities.front(); };
+  auto named = [&] {
+    for (const auto& member : record().members) if (member.advertiseClient) return member.containerUUID;
+    return uint128_t(0);
+  };
+  auto holder = [&] {
+    const auto *held = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, service);
+    return held && !brain.singleHolderUndurable.contains(service) ? held->holderUUID : uint128_t(0);
+  };
+  auto generation = [&] { return prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, service)->generation; };
+  auto hold = [&](std::string_view reason) {
+    const String text = deployment.generateReport().rolloutHold;
+    return std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(reason) != std::string_view::npos;
+  };
+  auto lose = [&](Machine& machine, int64_t forMs) {
+    machine.neuron.connected = false;
+    brain.singleHolderStreamLostAtMs.insert_or_assign(machine.uuid, brain.singleHolderNowMs() - forMs);
+    brain.reconcileAllSingleHolderServices();
+  };
+  const int64_t grace = prodigyBrainSingleHolderStreamLossGraceMs;
+  deployment.plan.minimumSubscriberCapacity = 64;
+  // The retirements of the earlier cases are over. An open one would need
+  // authenticated Neurons, which this fixture does not have.
+  brain.masterAuthorityRuntimeState.taskExecutions.erase(prodigyContainerRetirementJournalExecutionID);
+
+  for (auto *member : deployment.containers)
+    if (member->machine == &room)
+    {
+      // A process learns its ports only when it starts.
+      const uint16_t port = launchedPort(room.neuron, member->uuid, service);
+      BrainReplicatedContainerRuntimeState state;
+      suite.expect(port >= 1024 && !member->advertisements.contains(service) &&
+                       brain.captureReplicatedContainerRuntimeState(member, state) && !state.plan.advertisements.contains(service),
+                   "replacement_binds_a_client_listener_that_nothing_offers");
+      suite.expect(member->clientListenerPort == port, "brain_knows_the_listener_of_a_replacement");
+      deployment.containerIsHealthy(member);
+      deployment.containerIsRuntimeReady(member);
+    }
+  settle();
+  // What starts each member again, whether or not it has the role now.
+  auto restated = [&] {
+    std::map<uint128_t, uint16_t> ports;
+    for (auto *member : deployment.containers)
+    {
+      Vector<String> bootstraps;
+      if (!brain.collectNeuronStateUploadBootstraps(member->machine, bootstraps)) continue;
+      for (const String& bootstrap : bootstraps)
+        if (const uint16_t port = launchedPort(bootstrap, member->uuid, service)) ports[member->uuid] = port;
+    }
+    return ports;
+  };
+  const auto listeners = restated();
+  suite.expect(listeners.size() == 3 && std::all_of(deployment.containers.begin(), deployment.containers.end(), [&](const auto *member) {
+                 return listeners.contains(member->uuid) && listeners.at(member->uuid) == member->clientListenerPort;
+               }), "every_member_is_started_again_with_its_client_listener");
+  ExternalClient client = {};
+  client.applicationID = 996;
+  client.meshAddress = 0x7a51996;
+  client.remainingSubscriberCapacity = 64;
+  brain.reservedApplicationNamesByID[996].assign("ExternalClient"_ctv);
+  brain.reservedApplicationNamesByID[deployment.plan.config.applicationID].assign("SingleWriterStore"_ctv);
+  client.subscriptions.insert_or_assign(service, Subscription(service, ContainerState::scheduled, ContainerState::destroying, SubscriptionNature::all));
+  brain.mesh->subscribe(service, &client, SubscriptionNature::all, true);
+  auto found = brain.containers.find(named());
+  if (!suite.require(deployment.containers.size() == 3 && found != brain.containers.end() && holder() == found->first &&
+                         client.only(found->second) && !found->second->heldAdvertisementPairings.empty() &&
+                         std::all_of(deployment.containers.begin(), deployment.containers.end(), [](const auto *member) {
+                           return member->state == ContainerState::healthy && member->runtimeReady;
+                         }), "client_role_fixture_serves_an_external_client")) return;
+  ContainerView *old = found->second;
+  const uint128_t oldUUID = old->uuid;
+  Machine& silent = *old->machine;
+  Vector<ContainerView *> others = {};
+  for (auto *member : deployment.containers) if (member != old) others.push_back(member);
+  // Its Neuron keeps the plan of its launch, with the role and this pairing.
+  const ContainerPlan running = old->generatePlan(deployment.plan, deployment.nShardGroups);
+  const uint64_t revision = record().revision;
+
+  lose(silent, grace / 2);
+  settle();
+  suite.expect(named() == oldUUID && holder() == oldUUID && client.only(old) && record().revision == revision,
+               "short_stream_loss_keeps_the_client_role");
+  silent.neuron.connected = true;
+  brain.reconcileAllSingleHolderServices();
+
+  // It returns after it has lost the role and before the record moved.
+  lose(silent, grace + 1);
+  suite.expect(client.ports.empty() && holder() == 0, "long_stream_loss_ends_the_clients_first");
+  persist();
+  const uint64_t released = generation();
+  silent.neuron.connected = true;
+  silent.neuron.wBuffer.clear();
+  uploadMachineState(brain, silent, running);
+  {
+    ClientRoleFrames told(silent.neuron, oldUUID, service, client.pairingAddress());
+    suite.expect(told.withdrawnBeforeNotice == 1 && told.pairedBeforeNotice == 0 && told.pairedWithOthers == 0 && !told.notices.empty() &&
+                     told.notices.front().generation == released && !told.notices.front().isHolder,
+                 "member_that_returns_early_first_learns_that_it_lost_the_role");
+  }
+  settle();
+  suite.expect(named() == oldUUID && holder() == oldUUID && client.only(old) && generation() > released,
+               "member_that_returns_before_the_record_moved_takes_the_role_again");
+
+  // No survivor can serve, so the role stays, and the report says why.
+  for (auto *member : others) member->runtimeReady = false;
+  lose(silent, grace + 1);
+  settle();
+  suite.expect(named() == oldUUID && holder() == 0 && client.ports.empty() && record().revision == revision,
+               "client_role_stays_without_an_eligible_survivor");
+  suite.expect(hold("serves no clients") && hold("its machine is not connected") && hold("no other member can serve"),
+               "client_role_without_an_eligible_survivor_is_reported");
+
+  // A master does not name a member before it knows what that one listens on.
+  others.front()->runtimeReady = true;
+  brain.persistedMachineInventoryUploaded.erase(others.front()->machine->uuid);
+  settle();
+  suite.expect(named() == oldUUID && hold("no other member can serve"), "client_role_waits_for_the_inventory_of_the_next_member");
+  others.front()->runtimeReady = false;
+  brain.persistedMachineInventoryUploaded.insert(others.front()->machine->uuid);
+
+  // The master changes before the record moved. The new one knows the durable
+  // state and has not seen the old member's machine.
+  brain.loadSingleHolderRuntimeState(Vector<ProdigySingleHolderRecord>(brain.singleHolderRuntimeState));
+  old->singleHolderStreamDemoted = false;
+  brain.reconcileAllSingleHolderServices();
+  settle();
+  suite.expect(named() == oldUUID && holder() == 0 && hold("its machine is not connected"), "new_master_keeps_a_role_that_nobody_can_take");
+  old->singleHolderStreamDemoted = true;
+  others.front()->runtimeReady = true;
+  suite.expect(hold("another member is taking the role"), "client_role_that_can_move_is_reported");
+  for (auto *member : others) member->machine->neuron.wBuffer.clear();
+  brain.resumeStatefulTopologyRetirements();
+  suite.expect(record().revision > revision && named() == others.front()->uuid && client.ports.empty() && holder() == 0 &&
+                   !others.front()->advertisements.contains(service), "next_member_waits_until_the_record_is_durable");
+  persist();
+  brain.resumeStatefulTopologyRetirements();
+  suite.expect(client.ports.empty(), "next_member_waits_until_the_holder_is_durable");
+  settle();
+  ContainerView *next = others.front();
+  suite.expect(restated() == listeners, "moved_client_role_does_not_change_how_members_start");
+  suite.expect(named() == next->uuid && holder() == next->uuid && client.only(next) && !hold("serves no clients") &&
+                   deployment.containers.size() == 3 && brain.containers.contains(oldUUID),
+               "client_role_moves_after_a_long_stream_loss");
+
+  // The old member's machine returns. Its process still has its client.
+  auto returns = [&](bool newMaster, bool collecting, const char *first, const char *after) {
+    if (newMaster)
+    {
+      auto *view = brain.containers.find(oldUUID)->second;
+      brain.mesh->stopAllSubscriptions(view);
+      brain.mesh->stopAllAdvertisments(view);
+      silent.removeContainerIndexEntry(view->deploymentID, view);
+      deployment.containers.erase(view);
+      while (deployment.containersByShardGroup.eraseEntry(0, view)) {}
+      brain.containers.erase(oldUUID);
+      delete view;
+      brain.loadSingleHolderRuntimeState(Vector<ProdigySingleHolderRecord>(brain.singleHolderRuntimeState));
+    }
+    silent.neuron.connected = true;
+    silent.neuron.wBuffer.clear();
+    brain.recoveringPersistedNeuronInventory = collecting;
+    brain.recoveredNeuronPairingsUnified = false;
+    uploadMachineState(brain, silent, running);
+    if (collecting)
+    {
+      brain.recoveringPersistedNeuronInventory = false;
+      brain.reconcileAllSingleHolderServices();
+    }
+    ClientRoleFrames told(silent.neuron, oldUUID, service, client.pairingAddress());
+    suite.expect(told.withdrawnBeforeNotice == 1 && told.pairedBeforeNotice == 0 && told.pairedWithOthers == 0 && !told.notices.empty() &&
+                     told.notices.front().generation == generation() && !told.notices.front().isHolder, first);
+    settle();
+    auto view = brain.containers.find(oldUUID);
+    suite.expect(view != brain.containers.end() && !view->second->advertisements.contains(service) &&
+                     view->second->clientListenerPort == running.advertisements.at(service).port &&
+                     !view->second->heldAdvertisementPairings.contains(client.pairingAddress()) &&
+                     named() == next->uuid && holder() == next->uuid && client.only(next), after);
+    silent.neuron.connected = false;
+  };
+  returns(false, false, "member_that_returns_loses_its_clients_and_the_role", "member_that_returns_stays_without_the_role");
+  returns(true, false, "member_that_returns_to_a_new_master_loses_its_clients_and_the_role",
+          "member_that_returns_to_a_new_master_stays_without_the_role");
+  returns(true, true, "member_that_a_new_master_recovers_loses_its_clients_and_the_role",
+          "member_that_a_new_master_recovers_stays_without_the_role");
+  silent.neuron.connected = true;
+
+  // A holder that crashes loses the role as well, and does not get it back
+  // when it recovers.
+  for (auto *member : others) member->runtimeReady = true;
+  next->state = ContainerState::crashedRestarting;
+  deployment.handleContainerStateChange(next, false);
+  settle();
+  const uint128_t third = named();
+  suite.expect(third != 0 && third != next->uuid && holder() == third && client.only(brain.containers.find(third)->second),
+               "client_role_leaves_a_member_that_crashes");
+  deployment.containerIsHealthy(next);
+  settle();
+  suite.expect(named() == third && holder() == third && !next->advertisements.contains(service),
+               "member_that_recovers_does_not_take_the_role_back");
+  suite.expect(client.mostAtOnce == 1, "client_never_has_two_members");
+  brain.mesh->stopSubscription(service, &client, SubscriptionNature::all, false);
+}
+
+// A member's store is stale. Its group has a settled record, which has no room
+// for a repair beside the three members. After a change of the master the
+// deployment is not known to run while a member is not healthy.
+static void testStaleMemberUnderServingRecord(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                              bool underNewMaster)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  const uint64_t service = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0).client;
+  const bool single = deployment.plan.stateful.writerMode != StatefulWriterMode::allMasters;
+  auto settle = [&] {
+    for (int i = 0; i < 6; ++i)
+    {
+      brain.retryBrainPeerWork();
+      while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    }
+  };
+  auto record = [&]() -> const ProdigyStatefulServingAuthority& { return brain.masterAuthorityRuntimeState.statefulServingAuthorities.front(); };
+  auto names = [&](uint128_t uuid) {
+    return std::any_of(record().members.begin(), record().members.end(), [&](const auto& member) { return member.containerUUID == uuid; });
+  };
+  auto contains = [](const String& text, std::string_view part) {
+    return std::string_view(reinterpret_cast<const char *>(text.data()), text.size()).find(part) != std::string_view::npos;
+  };
+  auto held = [&](std::string_view reason) {
+    const String hold = deployment.generateReport().rolloutHold;
+    return contains(hold, "has a stale store") && contains(hold, reason);
+  };
+  brain.masterAuthorityRuntimeState.taskExecutions.erase(prodigyContainerRetirementJournalExecutionID);
+  for (Machine *machine : brain.machines)
+  {
+    machine->state = MachineState::healthy;
+    brain.persistedMachineInventoryUploaded.insert(machine->uuid);
+    auto& reported = brain.containerRetirementInventoryByMachine[machine->uuid];
+    reported = {};
+    reported.authorityEpoch = brain.masterAuthorityEpoch;
+    reported.ioGeneration = machine->neuron.ioGeneration;
+  }
+  settle();
+  for (Machine *machine : brain.machines) (void)brain.refreshStatefulServingMachineCapacity({machine});
+  ContainerView *stale = nullptr;
+  for (const auto& member : record().members)
+    if (const auto live = brain.containers.find(member.containerUUID); live != brain.containers.end() && (!stale || (single && member.advertiseClient)))
+      stale = live->second;
+  Vector<ContainerView *> others;
+  for (auto *member : deployment.containers) if (member != stale) others.push_back(member);
+  if (!suite.require(stale && others.size() == 2 && record().phase == StatefulWorkerTopologyUpgradePhase::none && record().members.size() == 3 &&
+                         stale->state == ContainerState::healthy && deployment.state == DeploymentState::running &&
+                         std::all_of(others.begin(), others.end(), [](const auto *member) {
+                           return member->state == ContainerState::healthy && member->runtimeReady;
+                         }) && !deployment.statefulGroupMajorityRefusal(others[1]).size() && !brain.statefulMemberMoveRefusal(others[1], false).size(),
+                     "stale_member_fixture_has_a_whole_group")) return;
+  const uint128_t staleUUID = stale->uuid;
+  Machine& machine = *stale->machine;
+  for (Machine *each : brain.machines) each->neuron.wBuffer.clear();
+  auto kills = [&] { return countQueuedNeuronFrames(machine.neuron, NeuronTopic::killContainer); };
+  auto spins = [&] {
+    uint32_t count = 0;
+    for (Machine *each : brain.machines) count += countQueuedNeuronFrames(each->neuron, NeuronTopic::spinContainer);
+    return count;
+  };
+  stale->statefulReseedControlGeneration = machine.neuron.ioGeneration;
+  stale->statefulReseedAuthorityEpoch = brain.masterAuthorityEpoch;
+  stale->statefulReseedCrashCount = stale->nCrashes;
+
+  suite.expect(contains(brain.statefulMemberMoveRefusal(others[1], false), "has a stale store"),
+               "no_member_leaves_a_group_whose_other_member_is_stale");
+  others[0]->runtimeReady = false;
+  settle();
+  suite.expect(!kills() && brain.containers.contains(staleUUID) && names(staleUUID) && held("the two others are not both serving"),
+               "stale_member_stays_and_is_reported_without_two_holders");
+  suite.expect(deployment.statefulGroupMajorityRefusal(others[1]).size() > 0, "stale_member_counts_for_no_majority");
+  if (single)
+  {
+    const auto *holder = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, service);
+    suite.expect(holder && holder->holderUUID == others[1]->uuid && !stale->advertisements.contains(service) &&
+                     others[1]->advertisements.contains(service), "stale_member_loses_the_client_role");
+  }
+  others[0]->runtimeReady = true;
+  brain.conditionalSlotApplications.insert(deployment.plan.config.applicationID);
+  settle();
+  suite.expect(!kills() && brain.containers.contains(staleUUID) && held("conditional store"), "stale_member_of_a_conditional_store_stays");
+  brain.conditionalSlotApplications.erase(deployment.plan.config.applicationID);
+  deployment.statefulWorkerTopologyUpgradePending = true;
+  brain.replaceStaleServingMembers();
+  suite.require(!kills() && brain.containers.contains(staleUUID) && held("still being changed"), "stale_member_stays_while_an_upgrade_starts");
+  deployment.statefulWorkerTopologyUpgradePending = false;
+
+  if (underNewMaster)
+  {
+    stale->state = ContainerState::scheduled;
+    deployment.state = DeploymentState::none;
+    deployment.recoveredCountersRebuilt = true;
+  }
+  settle();
+  suite.expect(kills() == 1 && !spins() && names(staleUUID) && std::count(deployment.containers.begin(), deployment.containers.end(), stale) == 0,
+               "stale_member_stops_before_its_replacement_starts");
+  String buffer;
+  brain.neuronHandler(&machine.neuron, buildNeuronMessage(buffer, NeuronTopic::killContainer, uint128_t(staleUUID)));
+  settle();
+  ContainerView *replacement = nullptr;
+  for (auto *member : deployment.containers) if (member != others[0] && member != others[1]) replacement = member;
+  suite.expect(!brain.containers.contains(staleUUID) && replacement && !names(staleUUID) && names(replacement->uuid) && spins() == 1 &&
+                   deployment.containers.size() == 3 && brain.masterAuthorityRuntimeState.statefulServingAuthorities.size() == 1 &&
+                   record().phase == StatefulWorkerTopologyUpgradePhase::none && record().members.size() == 3,
+               "stale_member_is_replaced_under_the_settled_record");
+  if (replacement == nullptr) return;
+  suite.expect(std::count_if(record().members.begin(), record().members.end(), [](const auto& member) { return member.advertiseClient; }) == (single ? 1 : 3) &&
+                   replacement->advertisements.contains(service) == !single, "replacement_of_a_stale_member_adds_no_client_to_a_single_writer");
+  deployment.containerIsHealthy(replacement);
+  deployment.containerIsRuntimeReady(replacement);
+  settle();
+  suite.expect(deployment.state == DeploymentState::running && brain.statefulServingDecisionExists(id) &&
+                   !deployment.statefulGroupMajorityRefusal(others[1]).size() && !held(""),
+               "group_is_whole_after_a_stale_member_was_replaced");
 }
 
 // A rollout starts while the member of a drained machine moves. Each machine
@@ -1574,7 +2018,7 @@ struct ElectedMasterOfThree
 
 // What happens to a move after its cutover, while its source has yet to stop.
 enum class AfterCutover : uint8_t { none, sourceLost, sourceLostRecorded, survivorLost, survivorAwaited, replacementLost, majorityLost,
-                                    awaitedBeforeIt, queued, brainLost, rollout, rolloutBesideIt };
+                                    awaitedBeforeIt, queued, brainLost, rollout, rolloutBesideIt, survivorStale, survivorStaleBeforeIt };
 
 static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
                                     Machine *machines, AfterCutover event)
@@ -1589,7 +2033,8 @@ static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain,
     for (int i = 0; i < 8; ++i)
     {
       (void)brain.reconcileContainerRetirements();
-      deployment.resumeStatefulTopologyRetirement();
+      if (elected) brain.resumeStatefulTopologyRetirements(); // As its heartbeat does.
+      else deployment.resumeStatefulTopologyRetirement();
       while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
       if (elected) elected->acknowledge();
     }
@@ -1644,6 +2089,35 @@ static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain,
     brain.machinesByUUID.erase(lost->machine->uuid);
     settle();
   };
+  // This survivor's store is stale. It is replaced under the settled record.
+  auto spoil = [&] {
+    ContainerView *stale = brain.containers.find(0x7a512002)->second;
+    stale->statefulReseedControlGeneration = machines[2].neuron.ioGeneration;
+    stale->statefulReseedAuthorityEpoch = brain.masterAuthorityEpoch;
+    stale->statefulReseedCrashCount = stale->nCrashes;
+    for (int i = 0; i < 4; ++i) machines[i].neuron.wBuffer.clear();
+    settle();
+  };
+  auto staleReplaced = [&](uint128_t kept, uint128_t gone) {
+    const auto& records = brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+    const auto names = [&](uint128_t uuid) {
+      return std::any_of(records.front().members.begin(), records.front().members.end(), [&](const auto& member) { return member.containerUUID == uuid; });
+    };
+    if (brain.memberRelocation(id) || records.size() != 1 || records.front().members.size() != 3 || brain.containers.contains(gone) ||
+        !names(kept) || names(gone) || !names(0x7a512002) || deployment.state != DeploymentState::running) return false;
+    machines[2].neuron.wBuffer.clear();
+    brain.replaceStaleServingMembers();
+    return countQueuedNeuronFrames(machines[2].neuron, NeuronTopic::killContainer) == 1;
+  };
+  if (event == AfterCutover::survivorStaleBeforeIt)
+  {
+    spoil();
+    if (!suite.require(countQueuedNeuronFrames(spare.neuron, NeuronTopic::killContainer) == 1, "move_is_given_up_for_a_stale_member")) return;
+    brain.completeContainerDestructionAcknowledgement(replacementUUID);
+    settle();
+    suite.expect(source->state == ContainerState::healthy && staleReplaced(sourceUUID, replacementUUID), "stale_member_is_replaced_after_a_move_was_given_up");
+    return;
+  }
   if (event == AfterCutover::awaitedBeforeIt)
   {
     spare.neuron.wBuffer.clear();
@@ -1731,13 +2205,11 @@ static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain,
   }
   if (event == AfterCutover::rolloutBesideIt)
   {
-    // The move can't end while this member's store is stale.
+    // The move can't end while this member is not ready.
     settle();
-    ContainerView *stale = brain.containers.find(0x7a512002)->second;
-    stale->statefulReseedControlGeneration = machines[2].neuron.ioGeneration = 5;
-    stale->statefulReseedAuthorityEpoch = brain.masterAuthorityEpoch;
-    stale->statefulReseedCrashCount = stale->nCrashes;
-    if (!suite.require(brain.statefulReseedRequired(stale) && brain.statefulTopologyRetirementStarted(id, move->operationID) &&
+    ContainerView *unready = brain.containers.find(0x7a512002)->second;
+    unready->runtimeReady = false;
+    if (!suite.require(brain.statefulTopologyRetirementStarted(id, move->operationID) &&
                            brain.containers.contains(sourceUUID), "cutover_fixture_has_a_move_that_can_not_end")) return;
     ApplicationDeployment *successor = succeed(true);
     suite.expect(brain.memberRelocation(id) && deployment.state == DeploymentState::decommissioning &&
@@ -1748,9 +2220,21 @@ static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain,
     suite.expect(!updated(source) && std::count_if(deployment.containers.begin(), deployment.containers.end(), updated) == 3,
                  "rollout_updates_no_source_that_a_move_has_replaced");
     suite.expect(!successor->statefulGroupMajorityRefusal(replacement).size(), "rollout_takes_a_member_down_beside_a_majority");
-    stale->state = ContainerState::crashedRestarting;
+    unready->state = ContainerState::crashedRestarting;
     suite.expect(successor->statefulGroupMajorityRefusal(replacement).size() > 0, "replaced_source_is_no_part_of_a_majority");
-    stale->state = ContainerState::healthy;
+    unready->state = ContainerState::healthy;
+    unready->runtimeReady = true;
+    return;
+  }
+  if (event == AfterCutover::survivorStale)
+  {
+    const auto operation = move->operationID;
+    spoil();
+    suite.expect(countQueuedNeuronFrames(from.neuron, NeuronTopic::killContainer) == 1 &&
+                     brain.statefulTopologyRetirementStarted(id, operation), "source_is_stopped_beside_a_stale_member");
+    (void)brain.noteContainerRetirementTerminal(sourceUUID, &from.neuron);
+    settle();
+    suite.expect(staleReplaced(replacementUUID, sourceUUID), "stale_member_is_replaced_after_a_move_has_ended");
     return;
   }
   if (event == AfterCutover::survivorAwaited)
@@ -2021,11 +2505,16 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
       testMemberRelocationAbort(suite, brain, deployment, machines, moving, open);
       testDrainedMemberUnderServingRecord(suite, brain, deployment, machines, movingUUID, open);
       if (applicationID == TestMesh::ShardedB::applicationID)
+      {
         testMemberLostDuringRelocation(suite, brain, deployment, machines);
+        for (bool underNewMaster : {false, true}) testStaleMemberUnderServingRecord(suite, brain, deployment, underNewMaster);
+      }
       else
       {
         testLostMemberUnderServingRecord(suite, brain, deployment, machines, machines[0]);
         testLostClientUnderServingRecord(suite, brain, deployment, machines, machines[0]);
+        testServingRecordFollowsTheSingleHolder(suite, brain, deployment, machines[3]);
+        for (bool underNewMaster : {false, true}) testStaleMemberUnderServingRecord(suite, brain, deployment, underNewMaster);
       }
     }
     else if (refused)
@@ -2904,6 +3393,7 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
     for (auto after : {AfterCutover::sourceLost, AfterCutover::sourceLostRecorded, AfterCutover::survivorLost,
                        AfterCutover::survivorAwaited, AfterCutover::replacementLost, AfterCutover::majorityLost,
                        AfterCutover::awaitedBeforeIt, AfterCutover::brainLost,
-                       AfterCutover::rollout, AfterCutover::rolloutBesideIt})
+                       AfterCutover::rollout, AfterCutover::rolloutBesideIt, AfterCutover::survivorStale,
+                       AfterCutover::survivorStaleBeforeIt})
       testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, false, false, after);
 }

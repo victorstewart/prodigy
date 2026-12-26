@@ -2262,7 +2262,8 @@ private:
     {
       return false;
     }
-    bootstrap.plan = updatedPlan;
+    // Only the bootstrap holds a listener for a role that is not declared.
+    bootstrap.plan.addresses = updatedPlan.addresses;
     String updatedBootstrap = {};
     if (BitseryEngine::serialize(updatedBootstrap, bootstrap) == false)
     {
@@ -4016,6 +4017,9 @@ private:
               }
               toSchedule.push_back(replacementWork);
               container->plannedWork = nullptr;
+              // It may still run on a machine that is only missing.
+              if (shardGrowthRecorded() && container->shardGroup == nShardGroups - 1 && !thisBrain->lostStatefulMemberGone(container))
+                (void)thisBrain->supersedeStatefulMembers({container});
               // The dead owner's healthy waiter can resume this scheduler.
               // Keep replacement work visible, but defer that wake until
               // old close signaling and the binding handoff are complete.
@@ -4104,6 +4108,12 @@ private:
             nSuspended += 1;
             co_await coro->suspendAtIndex(generatorSuspendIndex - 1);
             nSuspended -= 1;
+            // The members of a growing group that were to seed these can have
+            // been lost while the machine was on its way.
+            if (containersAreDead) holdGrowthReplacementsWithoutASource(containersToRedeploy, true);
+            if (groupsAreReplacements && shardGrowthRecorded() && !newestShardGroupHasHealthyMember())
+              pendingReplacementGroups.insert(pendingReplacementGroups.end(),
+                                              std::erase(spinContainerForGroups, nShardGroups - 1), nShardGroups - 1);
             continue;
           }
 
@@ -4214,7 +4224,7 @@ private:
           uint32_t shardGroup = ticket->shardGroups[index];
           uint32_t topologyEpoch = placementTopologyEpochForIndex(ticket, index);
 
-          if (spinContainerForGroups.size() > 0)
+          if (std::find(spinContainerForGroups.begin(), spinContainerForGroups.end(), shardGroup) != spinContainerForGroups.end())
           {
             nDeployedBase += 1;
             ApplicationConfig schedulingConfig = statefulPlacementConfig(topologyEpoch);
@@ -4353,7 +4363,7 @@ public:
   {
     bytell_hash_set<uint32_t> waiting;
     for (uint32_t group : pendingReplacementGroups)
-      if (group < nShardGroups && !statefulSeedSourceAvailable(group) &&
+      if (group < nShardGroups && !(shardGrowthRecorded() && group == nShardGroups - 1) && !statefulSeedSourceAvailable(group) &&
           (!previous || !previous->statefulSeedSourceAvailable(group))) waiting.insert(group);
     bytell_hash_map<uint32_t, int64_t> reported;
     for (const auto& [group, sinceMs] : seedlessPendingGroupsReported)
@@ -4410,8 +4420,8 @@ public:
                                       statefulMeshRolesForShardGroup(shardGroup).client) != nullptr;
   }
 
-  // Both members of a repair are gone. The holders of the group's data seed a
-  // new member, as for any lost one.
+  // Both members of a repair are gone, or a member with a stale store. The
+  // holders of the group's data seed a new member, as for any lost one.
   void refillLostRepairSlot(uint32_t shardGroup)
   {
     if (shardGroup >= nShardGroups) return;
@@ -4427,6 +4437,7 @@ public:
         state == DeploymentState::failed || state == DeploymentState::decommissioning ||
         !thisBrain->canControlNeurons() || thisBrain->deploymentLifecycleRecoveryPending() ||
         thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) co_return;
+    shardGrowthCapacityChanged = true; // for restartLostShardGrowth
     // The recovery planner owns promotion from none to deploying. It also
     // distinguishes a first rollout from a deployment that may have served.
     if (!previous && (state == DeploymentState::none || (containers.empty() && !recoveryNeedsSeed())))
@@ -4495,36 +4506,309 @@ private:
 
   void reportHeldGrowthReplacements(DeploymentStatusReport& report)
   {
-    const uint32_t held = uint32_t(std::count_if(heldGrowthReplacements.begin(), heldGrowthReplacements.end(),
+    if (!nShardGroups) return;
+    uint32_t held = uint32_t(std::count_if(heldGrowthReplacements.begin(), heldGrowthReplacements.end(),
         [&](ContainerView *container) { return containers.contains(container); }));
-    if (!held || !nShardGroups) return;
+    const uint32_t unfinished = uint32_t(unfinishedGrowthReplacements().size());
+    const bool recorded = shardGrowthRecorded();
+    if (recorded) held += uint32_t(std::count(pendingReplacementGroups.begin(), pendingReplacementGroups.end(), nShardGroups - 1));
+    const auto say = [&](const String& line) {
+      if (report.rolloutHold.size() + 2 + line.size() > 4096) return;
+      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+      report.rolloutHold.append(line);
+    };
+    if (recorded && thisBrain->shardGrowth(plan.config.deploymentID())->writesLost)
+    {
+      String line = {};
+      line.snprintf<"growing shard group {itoa} lost all its members and was started again from the earlier groups: any writes that only the lost members had accepted are gone"_ctv>(
+          nShardGroups - 1);
+      say(line);
+    }
     uint32_t starting = 0;
     containersByShardGroup.forEntries(nShardGroups - 1, [&](ContainerView *member) {
-      starting += member != nullptr && !member->processLost;
+      starting += member != nullptr && !member->processLost && !unfinishedGrowthReplacement(member);
     });
+    if (!held && (!recorded || !unfinished || starting)) return;
+    if (!starting && unfinished)
+    {
+      String line = {};
+      line.snprintf<"growing shard group {itoa} has {itoa} members that are still being filled and lost every member that could fill them"_ctv>(
+          nShardGroups - 1, unfinished);
+      say(line);
+    }
+    held += starting ? 0 : unfinished;
     String line = {};
     if (starting)
       line.snprintf<"growing shard group {itoa} replaces {itoa} lost members once one of its {itoa} starting members is healthy"_ctv>(
           nShardGroups - 1, held, starting);
-    else
-      line.snprintf<"growing shard group {itoa} lost all {itoa} members before one was healthy; one had been launched, so none is created empty, and the earlier groups keep their copy of its data; operator action required"_ctv>(
+    else if (!recorded)
+      line.snprintf<"growing shard group {itoa} lost all {itoa} members, and it is not known whether the earlier groups still have their copy of its data: it waits for a member to return, and none is created empty"_ctv>(
           nShardGroups - 1, held);
-    if (report.rolloutHold.size() + 2 + line.size() > 4096) return;
-    if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
-    report.rolloutHold.append(line);
+    else if (const uint32_t unproven = lostGrowthMembersThatMayReturn(); !growthMayHaveServed)
+      line.snprintf<"growing shard group {itoa} lost all {itoa} members before one was healthy: it starts again from the earlier groups"_ctv>(
+          nShardGroups - 1, held);
+    else if (unproven)
+      line.snprintf<"growing shard group {itoa} lost all {itoa} members and may have accepted writes: it starts again from the earlier groups once the machines of {itoa} of them have returned without them or are retired"_ctv>(
+          nShardGroups - 1, held, unproven);
+    else if (!growthWatched && !thisBrain->everyMachineReportedItsContainers())
+      line.snprintf<"growing shard group {itoa} has no member and may have accepted writes: it starts again from the earlier groups once every machine has reported what it runs or is retired"_ctv>(
+          nShardGroups - 1);
+    else
+      line.snprintf<"growing shard group {itoa} lost all {itoa} members: it starts again from the earlier groups"_ctv>(nShardGroups - 1, held);
+    say(line);
   }
 
-  bool newestShardGroupHasHealthyMember(void)
+  // While the record stands, the earlier groups have their copy of the newest
+  // group's data, and that group can start again from it.
+  bool shardGrowthRecorded(void) const
   {
-    if (!nShardGroups) return false;
-    bool healthy = false;
-    containersByShardGroup.forEntries(nShardGroups - 1, [&](ContainerView *member) {
-      healthy = healthy || (member != nullptr && !member->processLost && member->state == ContainerState::healthy);
-    });
-    return healthy;
+    if (thisBrain == nullptr || !plan.isStateful || !deployingNewShardGroup || nShardGroups < 2) return false;
+    const auto *growth = thisBrain->shardGrowth(plan.config.deploymentID());
+    return growth != nullptr && growth->shardGroup == nShardGroups - 1;
   }
 
-  void holdGrowthReplacementsWithoutASource(Vector<ContainerView *>& containersToRedeploy)
+  // Whether a member of the newest group may have been healthy, from when on
+  // clients are paired with it, and whether this master knows all it had.
+  bool growthMayHaveServed = true;
+  bool growthWatched = false;
+  bool restartingShardGrowth = false;
+  // A restart that found no machine tries again when capacity changes.
+  bool shardGrowthRestartTried = false;
+  bool shardGrowthCapacityChanged = false;
+
+  uint32_t lostGrowthMembersThatMayReturn(void)
+  {
+    uint32_t unproven = 0;
+    containersByShardGroup.forEntries(nShardGroups - 1, [&](ContainerView *member) {
+      unproven += member != nullptr && member->processLost && !thisBrain->lostStatefulMemberGone(member);
+    });
+    return unproven;
+  }
+
+  // A replacement copies its data from its own group alone, so without a
+  // healthy member there it never finishes. A first launch copies from the
+  // earlier groups instead: its plan subscribes to them until it is healthy,
+  // which also tells the two apart after a change of master.
+  bool unfinishedGrowthReplacement(const ContainerView *member) const
+  {
+    if (member == nullptr || member->processLost || member->shardGroup + 1 != nShardGroups || inPlaceUpdateOwnsMember(member)) return false;
+    if (member->state == ContainerState::planned)
+    {
+      const StatefulWork *work = member->plannedWork ? std::get_if<StatefulWork>(member->plannedWork) : nullptr;
+      return work != nullptr && work->data == DataStrategy::seeding && member->plannedWork != currentlyExecutingWork;
+    }
+    // Without a sharding role a first launch has no such subscription either.
+    if (statefulMeshRolesForShardGroup(0).sharding == 0) return false;
+    // One that was healthy may be the only copy of what clients wrote.
+    if (member->state == ContainerState::scheduled ? member->reportedHealthy.value_or(false)
+                                                   : member->state != ContainerState::crashedRestarting || member->reportedHealthy.value_or(true))
+      return false;
+    return std::none_of(member->subscriptions.begin(), member->subscriptions.end(),
+                        [&](const auto& entry) { return statefulPriorGroupService(member, entry.first); });
+  }
+
+  Vector<ContainerView *> unfinishedGrowthReplacements(void)
+  {
+    Vector<ContainerView *> members;
+    if (deployingNewShardGroup && nShardGroups > 1)
+      containersByShardGroup.forEntries(nShardGroups - 1, [&](ContainerView *member) {
+        if (unfinishedGrowthReplacement(member)) members.push_back(member);
+      });
+    return members;
+  }
+
+  bool growingShardGroupLost(void)
+  {
+    if (!shardGrowthRecorded()) return false;
+    bool lost = true;
+    containersByShardGroup.forEntries(nShardGroups - 1, [&](ContainerView *member) {
+      lost = lost && member != nullptr && (member->processLost || unfinishedGrowthReplacement(member));
+    });
+    return lost;
+  }
+
+  // Stops the members that nobody can fill any more. True once none of them
+  // runs, so that no new member starts beside one of them.
+  bool stoppedUnfinishedGrowthReplacements(void)
+  {
+    const Vector<ContainerView *> unfinished = unfinishedGrowthReplacements();
+    // One whose machine is silent may be healthy by now.
+    for (const ContainerView *member : unfinished)
+      if (member->state != ContainerState::planned && !thisBrain->machineReportedItsContainers(member->machine)) return false;
+    for (ContainerView *member : unfinished)
+    {
+      basics_log("stopUnfinishedGrowthReplacement deploymentID=%llu uuid=%llu shardGroup=%u state=%u\n",
+                 (unsigned long long)plan.config.deploymentID(), (unsigned long long)member->uuid, unsigned(member->shardGroup),
+                 unsigned(member->state));
+      releaseContainerPlacementCounts(member);
+      if (member->state == ContainerState::planned)
+      {
+        destructContainer(member, true, /*deferWaitersUntilDestroyed=*/true);
+        containerDestroyed(member);
+        continue;
+      }
+      racksByShardGroup[member->shardGroup].insert(member->machine->rack); // until it has stopped
+      if (eraseLateLaunchHealthGrace(member->uuid)) thisBrain->noteLateLaunchHealthGraceChanged();
+      promotionAwaitedLaunches.erase(member->uuid);
+      queueSend(member->machine, NeuronTopic::killContainer, member->uuid);
+      destructContainer(member, true, /*deferWaitersUntilDestroyed=*/true);
+      waitingOnContainers.insert_or_assign(member, ContainerState::destroyed);
+    }
+
+    Vector<ContainerView *> stopping;
+    for (const auto& [container, awaited] : waitingOnContainers)
+      if (container != nullptr && awaited == ContainerState::destroyed && container->isStateful &&
+          container->state == ContainerState::destroying && container->deploymentID == plan.config.deploymentID() &&
+          container->shardGroup + 1 == nShardGroups) stopping.push_back(container);
+    bool stopped = true;
+    for (ContainerView *container : stopping)
+    {
+      // A machine that went away meanwhile stops it when it is back.
+      if (!waitingOnContainers.contains(container)) continue;
+      if (thisBrain->machineReportedItsContainers(container->machine) || !thisBrain->supersedeStatefulMembers({container})) stopped = false;
+      else containerDestroyed(container);
+    }
+    return stopped;
+  }
+
+  // The group starts again as it first did: under its own number, because
+  // Neurons keep the largest count they were told, and from the earlier
+  // groups. Its lost members can't be asked for anything any more.
+  void startLostShardGroupAgain(void)
+  {
+    const uint32_t group = nShardGroups - 1;
+    const uint64_t deploymentID = plan.config.deploymentID();
+    Vector<ContainerView *> lost;
+    containersByShardGroup.forEntries(group, [&](ContainerView *member) { lost.push_back(member); });
+    String message = {};
+    if (growthMayHaveServed)
+      message.snprintf<"shard group {itoa} lost all its members while it was being added: it starts again from the earlier groups, and any writes that only the lost members had accepted are gone"_ctv>(group);
+    else
+      message.snprintf<"shard group {itoa} lost all its members while it was being added and before one was healthy: it starts again from the earlier groups, and no client had used it"_ctv>(group);
+    basics_log("startLostShardGroupAgain deploymentID=%llu shardGroup=%u lost=%u mayHaveServed=%d\n",
+               (unsigned long long)deploymentID, unsigned(group), unsigned(lost.size()), int(growthMayHaveServed));
+    std::fprintf(stderr, "Prodigy deployment %llu: %.*s\n", (unsigned long long)deploymentID, int(message.size()),
+                 reinterpret_cast<const char *>(message.data()));
+    if (!lost.empty() || !shardGrowthRestartTried) thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    shardGrowthRestartTried = true;
+    shardGrowthCapacityChanged = false;
+    if (growthMayHaveServed) (void)thisBrain->openShardGrowth({deploymentID, group, true});
+    growthMayHaveServed = false;
+    growthWatched = true;
+    withdrawnShardGroups = 0;
+
+    Vector<ContainerView *> none;
+    Vector<uint32_t> slots(desiredReplicaCountForShardGroup(group), group);
+    std::erase(pendingReplacementGroups, group);
+    restartingShardGrowth = true;
+    for (ContainerView *container : lost)
+    {
+      // The drain took it off the deployed count; a held one kept its place.
+      if (std::find(heldGrowthReplacements.begin(), heldGrowthReplacements.end(), container) != heldGrowthReplacements.end())
+      {
+        countPerMachine[container->machine] -= 1;
+        countPerRack[container->machine->rack] -= 1;
+      }
+      if (container->state == ContainerState::planned && container->plannedWork != nullptr)
+      {
+        // The drain returned this reservation, which the destruction credits.
+        prodigyDebitMachineScalarResources(container->machine, reservedConfigForContainer(container), 1);
+        WorkBase *work = container->plannedWork->getBase();
+        if (DeploymentWork *paired = work->prev ?: work->next) cancelDeploymentWork(paired);
+      }
+      destructContainer(container, true, /*deferWaitersUntilDestroyed=*/true);
+      containerDestroyed(container);
+    }
+    heldGrowthReplacements.clear();
+    // A member that failed for good can still be counted.
+    nDeployedBase = std::min<uint32_t>(nDeployedBase, nTargetBase - std::min<uint32_t>(nTargetBase, slots.size()));
+
+    OwnedStack *coro = new OwnedStack();
+    if (uint32_t index = coro->nextSuspendIndex(); coro->didSuspend([&] { spinStateful(coro, slots, none, false); }))
+    {
+      nSuspended += 1;
+      co_await coro->suspendAtIndex(index);
+      nSuspended -= 1;
+    }
+    coro->finish();
+    // The rest wait for a machine, or for a sibling that can seed them. The
+    // planner leaves the slots that a new machine took in its list.
+    const uint32_t missing = desiredReplicaCountForShardGroup(group) -
+        std::min<uint32_t>(desiredReplicaCountForShardGroup(group), containersByShardGroup.countEntriesFor(group));
+    pendingReplacementGroups.insert(pendingReplacementGroups.end(), missing, group);
+    restartingShardGrowth = false;
+    // After a takeover nothing else may have started this deployment yet.
+    if (state == DeploymentState::none && !toSchedule.empty())
+    {
+      state = DeploymentState::deploying;
+      stateChangedAtMs = Time::now<TimeResolution::ms>();
+    }
+    const std::weak_ptr<uint8_t> alive = lifetime;
+    schedule(nullptr);
+    if (!alive.expired()) resumeRecoveryAfterMachineWait();
+  }
+
+public:
+
+  // Each heartbeat looks at a growing group. One that lost every member
+  // starts again: at once if no client can have used it, and otherwise once
+  // none of the lost members, which may hold writes no other group has, can
+  // come back.
+  void restartLostShardGrowth(void)
+  {
+    const bool ready = state == DeploymentState::running || state == DeploymentState::deploying ||
+        (state == DeploymentState::none && !previous && nTarget() > 0);
+    if (!ready || restartingShardGrowth || lostMemberRespins > 0 || !shardGrowthRecorded() || !thisBrain->canControlNeurons() ||
+        thisBrain->deploymentLifecycleRecoveryPending() || thisBrain->deploymentLaunchFenced(plan.config.deploymentID())) return;
+    if (!growingShardGroupLost())
+    {
+      if (!shardTimer.isLive()) armShardGroupReadyWhenNewestHealthy();
+      releaseHeldGrowthReplacements();
+      if (rolloutHeldByMove && schedulingStack.execution == nullptr && queuedSuccessorAwaitsThis() && !rolloutAwaitsMoveEnd()) rollForward();
+      return;
+    }
+    // A group whose members keep failing starts again as often as any other
+    // replacement is tried.
+    if (servedReplacementTimer.isLive()) return;
+    if (shardGrowthRestartTried && !shardGrowthCapacityChanged && containersByShardGroup.countEntriesFor(nShardGroups - 1) == 0) return;
+    Vector<ContainerView *> mayReturn;
+    uint32_t known = 0;
+    containersByShardGroup.forEntries(nShardGroups - 1, [&](ContainerView *member) {
+      if (!member->processLost) return;
+      ++known;
+      if (!thisBrain->lostStatefulMemberGone(member)) mayReturn.push_back(member);
+    });
+    if (growthMayHaveServed)
+    {
+      if (!mayReturn.empty()) return;
+      if (!growthWatched && known < desiredReplicaCountForShardGroup(nShardGroups - 1) &&
+          !thisBrain->everyMachineReportedItsContainers()) return;
+    }
+    else if (!mayReturn.empty() && !thisBrain->supersedeStatefulMembers(mayReturn)) return;
+    if (!stoppedUnfinishedGrowthReplacements()) return;
+    startLostShardGroupAgain();
+  }
+
+private:
+
+  bool newestShardGroupHasHealthyMember(void) const
+  {
+    return std::any_of(containers.begin(), containers.end(), [&](const ContainerView *member) {
+      return member != nullptr && member->shardGroup + 1 == nShardGroups && !member->processLost && member->state == ContainerState::healthy;
+    });
+  }
+
+  // An open slot of a growing group is filled from its healthy members, or
+  // when the whole group starts again. An empty member would pass for a
+  // complete copy, and the earlier groups would delete theirs.
+  bool growingGroupWithoutSource(uint32_t group)
+  {
+    return deployingNewShardGroup && !previous && nShardGroups > 1 && group + 1 == nShardGroups && !newestShardGroupHasHealthyMember() &&
+        !newestShardGroupNeverLaunched();
+  }
+
+  // placementReleased: the planner took their places off the counts already.
+  void holdGrowthReplacementsWithoutASource(Vector<ContainerView *>& containersToRedeploy, bool placementReleased = false)
   {
     if (!plan.isStateful || !deployingNewShardGroup || nShardGroups < 2 || newestShardGroupHasHealthyMember() ||
         newestShardGroupNeverLaunched()) return;
@@ -4537,7 +4821,15 @@ private:
         continue;
       }
       if (std::find(heldGrowthReplacements.begin(), heldGrowthReplacements.end(), container) == heldGrowthReplacements.end())
+      {
         heldGrowthReplacements.push_back(container);
+        if (placementReleased && containers.contains(container) && container->machine != nullptr)
+        {
+          countPerMachine[container->machine] += 1;
+          countPerRack[container->machine->rack] += 1;
+          racksByShardGroup[container->shardGroup].insert(container->machine->rack);
+        }
+      }
       basics_log("spinStateful holdGrowthReplacement deploymentID=%llu uuid=%llu shardGroup=%u: no member of the growing group is healthy\n",
                  (unsigned long long)plan.config.deploymentID(), (unsigned long long)container->uuid, unsigned(container->shardGroup));
       it = containersToRedeploy.erase(it);
@@ -5926,7 +6218,7 @@ public:
       if (member == down) return;
       ++live;
       if (member->state == ContainerState::healthy && member->runtimeReady && !member->recoveryHeld &&
-          !member->processLost && prodigyMachineReadyForScheduling(member->machine)) ++serving;
+          !member->processLost && !statefulStoreStale(member) && prodigyMachineReadyForScheduling(member->machine)) ++serving;
     });
     if (serving * 2 <= statefulShardGroupReplicaCount)
     {
@@ -5994,6 +6286,12 @@ public:
     return thisBrain != nullptr && thisBrain->statefulReseedPredecessorExcluded(member);
   }
 
+  // It has told this master that its store is stale.
+  bool statefulStoreStale(const ContainerView *member) const
+  {
+    return thisBrain != nullptr && thisBrain->singleHolderReseedFenced(member);
+  }
+
   // Empty unless taking `goingDown` out of service would leave its group
   // without a healthy majority, counting every version's members.
   String statefulGroupMajorityRefusal(const ContainerView *goingDown) const
@@ -6003,7 +6301,7 @@ public:
     uint32_t healthy = 0;
     forEachStatefulGroupMember(goingDown->shardGroup, [&](const ContainerView *member) {
       if (member != goingDown && member->state == ContainerState::healthy && !member->recoveryHeld &&
-          !statefulMemberReplaced(member)) ++healthy;
+          !statefulMemberReplaced(member) && !statefulStoreStale(member)) ++healthy;
     });
     if (healthy * 2 > statefulShardGroupReplicaCount) return reason;
     reason.snprintf<"stateful version change refused: taking member {itoa} down would leave shard group {itoa} with {itoa} healthy of {itoa} members, no majority"_ctv>(
@@ -6157,6 +6455,8 @@ public:
 
   DataStrategy topologyUpgradeConstructionDataStrategy(uint32_t shardGroup) const
   {
+    // Whatever else recovery is doing, a restarted group never starts empty.
+    if (restartingShardGrowth && shardGroup + 1 == nShardGroups) return DataStrategy::sharding;
     if (plan.stateful.writerMode == StatefulWriterMode::allMasters && prodigyGraphDeploymentPlanCanonical(plan, false))
     {
       return architectedStatefulConstructionDataStrategy(shardGroup);
@@ -6191,6 +6491,9 @@ public:
     {
       return DataStrategy::seeding;
     }
+
+    if (deployingNewShardGroup && nShardGroups > 1 && shardGroup + 1 == nShardGroups)
+      return newestShardGroupHasHealthyMember() ? DataStrategy::seeding : DataStrategy::sharding;
 
     // All-masters graphs have no single holder. A missing slot in an
     // established graph must subscribe to its surviving same-deployment
@@ -7143,11 +7446,19 @@ public:
     }
     statefulWorkerTopologyUpgradePhase = previousPhase;
 
+    const bool allMasters = plan.stateful.writerMode == StatefulWriterMode::allMasters;
+    bytell_hash_map<uint128_t, uint16_t> listeners;
+    for (const ContainerView *container : containers)
+      if (container != nullptr) listeners.insert_or_assign(container->uuid, container->clientListenerPort);
     bytell_hash_map<uint32_t, uint128_t> clients;
+    bytell_hash_set<uint32_t> servingGroups;
     for (const auto& state : states)
     {
       const auto& candidate = state.plan;
       if (!prodigyStatefulTopologyServesClients(candidate.statefulTopology)) continue;
+      servingGroups.insert(candidate.shardGroup);
+      if (!allMasters && candidate.statefulMeshRoles.client != 0 && listeners[candidate.uuid] == 0 &&
+          !candidate.advertisements.contains(candidate.statefulMeshRoles.client)) continue;
       const ContainerView *holder = singleHolderForShardGroup(candidate.shardGroup);
       const bool selected = holder != nullptr && holder->uuid == candidate.uuid;
       auto choice = clients.find(candidate.shardGroup);
@@ -7158,11 +7469,15 @@ public:
         if (!preserve && candidate.uuid < choice->second) choice->second = candidate.uuid;
       }
     }
+    // Nor for a single writer: without a member that listens, blue serves on.
+    for (uint32_t group : servingGroups)
+      if (!allMasters && !clients.contains(group)) return false;
     for (auto& state : states)
     {
       ContainerPlan& candidate = state.plan;
       ContainerView detached = {};
       detached.uuid = candidate.uuid;
+      detached.clientListenerPort = listeners[candidate.uuid];
       detached.isStateful = true;
       detached.shardGroup = candidate.shardGroup;
       detached.state = candidate.state;
@@ -7173,14 +7488,13 @@ public:
       for (const auto& [service, advertisement] : detached.advertisements)
         detached.advertisingOnPorts.insert(advertisement.port);
       const bool client = prodigyStatefulTopologyServesClients(candidate.statefulTopology) &&
-                          ((plan.stateful.writerMode == StatefulWriterMode::allMasters) || clients[candidate.shardGroup] == candidate.uuid);
+                          (allMasters || clients[candidate.shardGroup] == candidate.uuid);
       reconcileLiveStatefulTopologyServices(&detached, false, client ? 1 : 0);
       candidate.advertisements = std::move(detached.advertisements);
       candidate.subscriptions = std::move(detached.subscriptions);
       // Pairings in the captured plan are historical. Revocation of live
       // routes follows publication of the new durable serving decision.
-      if (prodigyStatefulGreenClientReservation(plan.stateful.writerMode == StatefulWriterMode::allMasters,
-                                                 candidate.statefulTopology))
+      if (prodigyStatefulGreenClientReservation(allMasters, candidate.statefulTopology))
         candidate.advertisementPairings.map.erase(candidate.statefulMeshRoles.client);
       const uint64_t bridge = candidate.statefulMeshRoles.topologyBridge;
       if (bridge != 0 && !candidate.advertisements.contains(bridge))
@@ -8552,6 +8866,10 @@ public:
     // Existing members learn the new count once it is durable: with the
     // first new member's launch record (announceDurableShardGroupCount).
     shardGroupCountAnnouncementPending = true;
+    growthMayHaveServed = false;
+    growthWatched = true;
+    shardGrowthRestartTried = false;
+    (void)thisBrain->openShardGrowth({plan.config.deploymentID(), nShardGroups - 1});
     recomputeStatefulBaseTargetFromShardGroups();
     autoscaleTrace("autoscale shardGrowthAdmitted deploymentID=%llu shardGroups=%u base=%u\n",
                    (unsigned long long)plan.config.deploymentID(),
@@ -8974,12 +9292,13 @@ public:
     };
     for (uint32_t group : statefulWorkerTopologyLockedShardGroups)
     {
-      uint32_t launched = 0;
+      uint32_t launched = 0, listening = 0;
       for (const ContainerView *container : containers)
       {
         if (container == nullptr || container->shardGroup != group ||
             containerUsesStatefulWorkerTopologyUpgradeTarget(container) == false) continue;
         ++launched;
+        if (container->clientListenerPort) ++listening;
         String uuid = {};
         uuid.assignItoh(container->uuid);
         String item = {};
@@ -9002,6 +9321,12 @@ public:
       {
         String item = {};
         item.snprintf<"shard group {itoa} has {itoa} of 3 green members launched"_ctv>(group, launched);
+        append(item);
+      }
+      else if (plan.stateful.writerMode != StatefulWriterMode::allMasters && listening == 0)
+      {
+        String item = {};
+        item.snprintf<"shard group {itoa} has no green member that listens for clients: an earlier Prodigy version started them"_ctv>(group);
         append(item);
       }
     }
@@ -9146,7 +9471,8 @@ private:
       const bool declared = it == container->advertisements.end();
       if (declared)
       {
-        uint16_t port = container->getRandomAdvertisementPort();
+        const uint16_t port = service == roles.client && container->clientListenerPort
+            ? container->clientListenerPort : container->getRandomAdvertisementPort();
         it = container->advertisements.emplace(service, Advertisement(service, startAt, stopAt, port)).first;
         container->advertisingOnPorts.insert(it->second.port);
         if (publish && service == roles.client) traceStatefulClientDeclaration("reconcile-add", container);
@@ -12144,6 +12470,8 @@ public:
     if (thisBrain != nullptr && thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) &&
         !thisBrain->restoreStatefulServingDecision(this))
     {
+      // An offer of room came before the record was confirmed: take the next.
+      if (!pendingReplacementGroups.empty()) thisBrain->machineCapacityFreed = true;
       restoreLateLaunchHealthWaiters();
       return;
     }
@@ -12264,6 +12592,7 @@ public:
       }
     }
 
+    resumeRecordedShardGrowth();
     reconcileStatefulWorkerTopologyUpgradeContainers();
 
     for (ContainerView *container : containers)
@@ -14145,6 +14474,7 @@ public:
     bytell_hash_map<uint64_t, Subscription> subscriptions;
     bytell_hash_map<uint64_t, Advertisement> advertisements;
     bytell_hash_set<uint16_t> advertisingOnPorts;
+    uint16_t clientListenerPort = 0;
     Vector<Wormhole> wormholes;
     ContainerNetworkAccess networkAccess = ContainerNetworkAccess::unrestricted;
     StatefulTopology explicitStatefulTopology;
@@ -14160,6 +14490,7 @@ public:
       subscriptions = container->subscriptions;
       advertisements = container->advertisements;
       advertisingOnPorts = container->advertisingOnPorts;
+      clientListenerPort = container->clientListenerPort;
       wormholes = container->wormholes;
       networkAccess = container->networkAccess;
       explicitStatefulTopology = container->explicitStatefulTopology;
@@ -14176,6 +14507,7 @@ public:
       container->subscriptions = subscriptions;
       container->advertisements = advertisements;
       container->advertisingOnPorts = advertisingOnPorts;
+      container->clientListenerPort = clientListenerPort;
       container->wormholes = wormholes;
       container->networkAccess = networkAccess;
       container->explicitStatefulTopology = explicitStatefulTopology;
@@ -14606,9 +14938,39 @@ public:
     queueShardTimer(DeploymentTimeoutFlags::shardGroupReadyRecheck);
   }
 
-  void queueShardTimer(DeploymentTimeoutFlags flag)
+  // A record of the growth says that the earlier groups have their copy. No
+  // Brain that may lead next can still have it when they are told to delete.
+  uint64_t shardGrowthClosedAt = 0;
+  uint64_t shardGrowthClosedInTerm = 0;
+
+  bool closeShardGrowthRecord(void)
   {
-    shardTimer.setTimeoutSeconds(15);
+    const uint64_t deploymentID = plan.config.deploymentID();
+    const uint64_t term = thisBrain->authorityTerm();
+    const auto *growth = thisBrain->shardGrowth(deploymentID);
+    // A revision of an earlier term, or none if that term had none left, says
+    // nothing about what the Brains hold in this one.
+    if (growth != nullptr || (shardGrowthClosedAt != 0 && shardGrowthClosedInTerm != term))
+    {
+      if (growth != nullptr) closedShardGrowth = *growth;
+      shardGrowthClosedInTerm = term;
+      shardGrowthClosedAt = thisBrain->closeShardGrowth(deploymentID);
+    }
+    return shardGrowthClosedAt == 0 || thisBrain->authorityRevisionHeld(shardGrowthClosedAt);
+  }
+
+  // The group lost health first, so nobody was told to delete anything.
+  void reopenShardGrowthRecord(void)
+  {
+    if (shardGrowthClosedAt != 0 && shardGrowthClosedInTerm == thisBrain->authorityTerm() && thisBrain->canControlNeurons())
+      (void)thisBrain->openShardGrowth(closedShardGrowth);
+    shardGrowthClosedAt = 0;
+  }
+  ProdigyShardGrowth closedShardGrowth;
+
+  void queueShardTimer(DeploymentTimeoutFlags flag, uint32_t seconds = 15)
+  {
+    shardTimer.setTimeoutSeconds(seconds);
     shardTimer.dispatcher = this;
     shardTimer.flags = uint64_t(flag);
     Ring::queueTimeout(&shardTimer);
@@ -14655,6 +15017,7 @@ public:
                                        ContainerState restoredState, bool restoredReady)
   {
     if (!plan.isStateful || container == nullptr || !container->isStateful) return;
+    if (restoredState == ContainerState::healthy) container->reportedHealthy = true;
     const bool served = statefulMemberServed(container, restoredState, restoredReady);
     Vector<uint64_t> prior = {};
     for (const auto& [service, subscription] : container->subscriptions)
@@ -14672,12 +15035,24 @@ public:
       for (uint64_t service : prior) container->subscriptions.erase(service);
     }
     if (nShardGroups < 2 || container->shardGroup != nShardGroups - 1) return;
+    if (restoredState == ContainerState::healthy || restoredReady) growthMayHaveServed = true;
     if ((prior.empty() == false && !served) || paired)
     {
       withdrawnShardGroups = 0;
       deployingNewShardGroup = true;
       armShardGroupReadyWhenNewestHealthy();
     }
+  }
+
+  // A new master learns from the record that the newest group still grows,
+  // also when none of its members is left to say so.
+  void resumeRecordedShardGrowth(void)
+  {
+    const auto *growth = plan.isStateful && !deployingNewShardGroup ? thisBrain->shardGrowth(plan.config.deploymentID()) : nullptr;
+    if (growth == nullptr || nShardGroups < 2 || growth->shardGroup != nShardGroups - 1) return;
+    withdrawnShardGroups = 0;
+    deployingNewShardGroup = true;
+    armShardGroupReadyWhenNewestHealthy();
   }
 
   // Cache the completed count across member restarts. On Brain recovery,
@@ -14747,7 +15122,8 @@ public:
     const uint32_t want = desiredReplicaCountForShardGroup(group);
     const auto& members = containersByShardGroup[group];
     const uint32_t have = uint32_t(std::count_if(members.begin(), members.end(), [](const ContainerView *member) {
-      return member && member->state == ContainerState::healthy;
+      // A lost member keeps its last state until it is replaced.
+      return member && !member->processLost && member->state == ContainerState::healthy;
     }));
     if (healthy) *healthy = have;
     if (required) *required = want;
@@ -14895,10 +15271,17 @@ public:
           // grace period was running.
           if (newestShardGroupIsHealthy() == false)
           {
+            reopenShardGrowthRecord();
             recheckShardGroupReadyLater();
             break;
           }
+          if (closeShardGrowthRecord() == false)
+          {
+            queueShardTimer(DeploymentTimeoutFlags::shardGroupReady, 1);
+            break;
+          }
 
+          shardGrowthClosedAt = 0;
           cullShardingServices();
           break;
         }
@@ -15862,6 +16245,7 @@ public:
     // Publish the acknowledged health before callbacks can resume a scheduler
     // and evaluate the complete healthy target.
     container->state = ContainerState::healthy;
+    container->reportedHealthy = true;
     // Health is the only re-admission into other machines' new-flow rings.
     container->switchboardAdmissionWithheld = false;
     // From its first healthy report on, every launch of this member must
@@ -15973,6 +16357,7 @@ public:
     }
     if (container->shardGroup == nShardGroups - 1)
     {
+      growthMayHaveServed = true;
       armShardGroupReadyWhenNewestHealthy();
       if (withdrawnShardGroups != nShardGroups) replayShardWithdrawal();
       releaseHeldGrowthReplacements();
@@ -16369,7 +16754,18 @@ public:
   // lost. The view must still have the state it was lost in.
   void lostReplicaReturned(ContainerView *container)
   {
-    if (plan.isStateful || container->processLost == false) return;
+    if (container->processLost == false) return;
+    if (plan.isStateful)
+    {
+      // Only a held member still has its place.
+      const auto held = std::find(heldGrowthReplacements.begin(), heldGrowthReplacements.end(), container);
+      if (held == heldGrowthReplacements.end()) return;
+      heldGrowthReplacements.erase(held);
+      container->processLost = false;
+      nDeployedBase += 1;
+      nHealthyBase += container->state == ContainerState::healthy ? 1 : 0;
+      return;
+    }
     container->processLost = false;
     countPerMachine[container->machine] += 1;
     countPerRack[container->machine->rack] += 1;
@@ -17076,6 +17472,7 @@ public:
       {
         if (uint32_t& healthy = healthyCount(container->lifetime); healthy > 0) healthy -= 1;
       }
+      if (container->state == ContainerState::scheduled && !container->reportedHealthy) container->reportedHealthy = false;
       container->state = ContainerState::crashedRestarting;
       // Keep the restarting container's own pairing view warm so the next
       // process can seed current dependencies, but do not replay this dead
@@ -17336,6 +17733,7 @@ public:
               container->credentialBundle = containerPlan.credentialBundle;
               container->hasPendingCredentialBundle = false;
               container->pendingCredentialBundle = {};
+              container->clientListenerPort = prodigyBindClientListener(plan, containerPlan, container->getRandomAdvertisementPort());
               adoption.successor.capture(container);
               adoption.predecessor.apply(container);
 
@@ -17497,9 +17895,11 @@ public:
             }
             setupContainerServices(container);
             // The serving record of a single writer names the one member that
-            // declares the client role. A new member never does.
+            // declares the client role. A new member of a group in the record
+            // never does. A group added since then has only the single holder.
+            uint32_t recordedReplicas = 0;
             if (std::is_same_v<T, StatefulWork> && plan.stateful.writerMode != StatefulWriterMode::allMasters &&
-                thisBrain->statefulServingDecisionExists(container->deploymentID))
+                thisBrain->desiredStatefulReplicaCount(container->deploymentID, container->shardGroup, recordedReplicas))
               reconcileLiveStatefulTopologyServices(container, false, 0);
             if (const auto *move = thisBrain->memberRelocation(container->deploymentID);
                 move && move->replacementContainerUUID == container->uuid)
@@ -17547,6 +17947,8 @@ public:
             bootstrap.metricPolicy = metricPolicy;
             container->holdPlanPairings(bootstrap.plan);
 
+            ContainerPlan launchPlan = bootstrap.plan;
+            container->clientListenerPort = prodigyBindClientListener(plan, bootstrap.plan, container->getRandomAdvertisementPort());
             String buffer;
             BitseryEngine::serialize(buffer, bootstrap);
             queueDurableContainerSpin(
@@ -17554,7 +17956,7 @@ public:
                 container->uuid,
                 replaceContainerUUID,
                 std::move(buffer),
-                bootstrap.plan, initialOperationID);
+                std::move(launchPlan), initialOperationID);
 
             if (state == DeploymentState::failed)
             {
@@ -18867,6 +19269,9 @@ public:
       failure.assign("serving authority does not admit the predecessor's plan"_ctv);
       return false;
     }
+    const uint16_t listener = adoption.predecessor.clientListenerPort;
+    adoption.predecessor.clientListenerPort = prodigyBindClientListener(source->plan, containerPlan,
+        listener ? listener : container->getRandomAdvertisementPort());
     NeuronContainerBootstrap bootstrap;
     bootstrap.plan = std::move(containerPlan);
     bootstrap.metricPolicy = deriveNeuronMetricPolicyForDeployment(source->plan);
@@ -20327,7 +20732,8 @@ public:
           {
             // Capacity alone cannot reconstruct data after a takeover. Do
             // not let a missing serving group fall through to genesis.
-            if (recordUnplacedReplacementSlots && !previous && recoveryNeedsSeed(n) && !statefulSeedSourceAvailable(n))
+            if (growingGroupWithoutSource(n) ||
+                (recordUnplacedReplacementSlots && !previous && recoveryNeedsSeed(n) && !statefulSeedSourceAvailable(n)))
               awaitingSeed.insert(awaitingSeed.end(), desired - existing, n);
             else
               shardsForCreation.insert(shardsForCreation.end(), desired - existing, n);
@@ -20789,6 +21195,11 @@ public:
           {
             shardsForCreation.insert(shardsForCreation.end(), awaitingSeed.begin(), awaitingSeed.end());
             recordUnplacedReplacements(shardsForCreation, placedFromClaims);
+          }
+          else if (!awaitingSeed.empty())
+          {
+            std::erase(pendingReplacementGroups, nShardGroups - 1);
+            pendingReplacementGroups.insert(pendingReplacementGroups.end(), awaitingSeed.begin(), awaitingSeed.end());
           }
         }
       }
@@ -21694,37 +22105,58 @@ public:
     return true;
   }
 
-  // A move that is given up before its cutover: its replacement never served,
-  // so it stops like any other member that leaves.
-  void stopRelocationReplacement(ContainerView *replacement)
+  // A member that its group can do without: the replacement of a move that is
+  // given up before its cutover, or a member whose store is stale.
+  void stopMember(ContainerView *member)
   {
-    if (replacement == nullptr || replacement->machine == nullptr || !containers.contains(replacement) ||
-        replacement == (currentlyExecutingWork ? currentlyExecutingWork->getBase()->container : nullptr) ||
-        (replacement->state != ContainerState::scheduled && replacement->state != ContainerState::healthy &&
-         replacement->state != ContainerState::crashedRestarting)) return;
-    Machine *machine = replacement->machine;
-    const uint128_t uuid = replacement->uuid;
-    if (replacement->state == ContainerState::healthy) replacement->state = ContainerState::aboutToDestroy;
-    releaseContainerPlacementCounts(replacement);
-    destructContainer(replacement, true);
+    if (member == nullptr || member->machine == nullptr || !containers.contains(member) ||
+        member == (currentlyExecutingWork ? currentlyExecutingWork->getBase()->container : nullptr) ||
+        (member->state != ContainerState::scheduled && member->state != ContainerState::healthy &&
+         member->state != ContainerState::crashedRestarting)) return;
+    Machine *machine = member->machine;
+    const uint128_t uuid = member->uuid;
+    if (member->state == ContainerState::healthy) member->state = ContainerState::aboutToDestroy;
+    releaseContainerPlacementCounts(member);
+    destructContainer(member, true);
     queueSend(machine, NeuronTopic::killContainer, uuid);
-    waitingOnContainers.insert_or_assign(replacement, ContainerState::destroyed);
+    waitingOnContainers.insert_or_assign(member, ContainerState::destroyed);
   }
 
-  // The successor is queued until this version's open move has ended. A move
-  // that can be neither given up nor finished does not hold it.
+  // Under a new master a version with a member that is not healthy never
+  // starts to run again, nor does a rollout that waits for it.
+  bool canReplaceStaleMember(const ContainerView *stale) const
+  {
+    return (state == DeploymentState::running || (state == DeploymentState::none && recoveredCountersRebuilt)) &&
+        !previous && (!next || next->containers.empty()) && !failedVersionsHoldMembers() &&
+        !statefulWorkerTopologyUpgradePending && // It takes the group as it is now.
+        unlaunchedPlannerReservationsQuiescent() && stale->plannedWork == nullptr && !inPlaceUpdateOwnsMember(stale);
+  }
+
+  void replaceStaleMember(ContainerView *stale)
+  {
+    const uint32_t shardGroup = stale->shardGroup;
+    basics_log("stateful member with a stale store is replaced deploymentID=%llu shardGroup=%u\n",
+               (unsigned long long)plan.config.deploymentID(), unsigned(shardGroup));
+    stopMember(stale);
+    refillLostRepairSlot(shardGroup);
+  }
+
+  // The successor is queued until this version's open move has ended, or its
+  // growing group that lost every member has started again: the successor's
+  // members would find nobody to seed them. A move that can be neither given
+  // up nor finished does not hold it.
   bool rolloutHeldByMove = false;
-  bool rolloutAwaitsMoveEnd(void) const
+  bool rolloutAwaitsMoveEnd(void)
   {
     return rolloutHeldByMove && queuedSuccessorAwaitsThis() && thisBrain != nullptr &&
-        thisBrain->memberRelocationYieldsToRollout(this);
+        (thisBrain->memberRelocationYieldsToRollout(this) || growingShardGroupLost());
   }
 
   void rollForward(void)
   {
     rolloutHeldByMove = state == DeploymentState::running && next && thisBrain != nullptr &&
         (next->state == DeploymentState::none || next->state == DeploymentState::waitingToDeploy) &&
-        thisBrain->memberRelocationYieldsToRollout(this);
+        (thisBrain->memberRelocationYieldsToRollout(this) || growingShardGroupLost());
     if (rolloutHeldByMove)
     {
       next->state = DeploymentState::waitingToDeploy;
@@ -22754,6 +23186,7 @@ public:
     if (thisBrain != nullptr)
     {
       const String holds[] = {thisBrain->lostStatefulReseedHold(plan.config.deploymentID()),
+                              thisBrain->staleServingMemberHold(plan.config.deploymentID()),
                               thisBrain->servingClientHold(plan.config.deploymentID()),
                               thisBrain->memberMoveHold(plan.config.deploymentID())};
       for (const String& hold : holds)

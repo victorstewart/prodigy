@@ -183,6 +183,7 @@ struct ProdigyOperatorSession {
     std::array<uint8_t, prodigyManagementReplyBytes> reply = {};
     std::array<uint8_t, prodigyManagementConfirmationBytes> theirs = {};
     String ours = {};
+    errno = 0;
     const bool sent = prodigyManagementDevicePSK(kind, identity, secret, binding.psk) &&
                       prodigyManagementDeviceHello(session, binding, kind, identity, prodigyManagementWallMs(), hello) &&
                       prodigyManagementWriteAll(fd, hello.data(), hello.size(), deadline);
@@ -196,6 +197,8 @@ struct ProdigyOperatorSession {
              !prodigyManagementVerifyConfirmation(session, theirs.data(), theirs.size()))
       failure = "The cluster could not prove who it is";
     else return true;
+    // An unanswered device was not refused, and can try again.
+    if (errno == ETIMEDOUT) failure = "Could not reach " + address + ": " + std::strerror(ETIMEDOUT);
     return false;
   }
 

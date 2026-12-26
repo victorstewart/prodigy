@@ -25,8 +25,14 @@
 // so a failover can only ever find the durable holder or none.
 //
 // Every generation, including one with no holder, is announced to every
-// member that declares the group's `clients` role, not only the old and new
-// holders.
+// member of the shard group, not only the old and new holders.
+//
+// While a durable serving record owns the group, only the member it names
+// declares `clients`, so the group has one possible holder.  A holder that
+// loses the role then leaves a durable record with no holder, and that lets
+// the serving record name another member
+// (Brain::prepareStatefulClientChange).  That member becomes the holder as in
+// step 3 once the serving record is durable.
 //
 // Revocation before promotion.  A member that leaves the group (exit,
 // retirement, scale-down, rollout replacement, machine loss) has every
@@ -55,8 +61,8 @@
 // upload is accepted, Brain queues the revocation of every pairing the
 // upload still reports for it, then the machine's notices (the member learns
 // is_holder=0 at the generation that demoted it), and only then re-pairs it
-// as an ordinary member, provided every single-holder record it declares is
-// durable (it has then been told each one); otherwise the re-pairing waits
+// as an ordinary member, provided the single-holder record of its group is
+// durable (it has then been told); otherwise the re-pairing waits
 // for the durable receipt.  A brief blip inside the grace keeps the holder
 // and its pairings, and a crash-restart is an ordinary demotion that keeps
 // the member's own subscriptions.
@@ -101,6 +107,32 @@ inline bool BrainBase::singleHolderDeclared(const ContainerView *container, uint
   }
   const DeploymentPlan *plan = prodigySingleHolderPlanFor(this, container->deploymentID);
   return plan != nullptr && prodigyPlanAdvertisementIsSingleHolder(*plan, service);
+}
+
+// A member of the shard group whose `clients` number this is, also while a
+// durable serving record gives the declaration to another member.
+inline bool BrainBase::singleHolderMember(const ContainerView *container, uint64_t service) const
+{
+  if (singleHolderDeclared(container, service))
+  {
+    return true;
+  }
+  if (container == nullptr || container->isStateful == false || service == 0)
+  {
+    return false;
+  }
+  const DeploymentPlan *plan = prodigySingleHolderPlanFor(this, container->deploymentID);
+  return plan != nullptr && prodigyPlanHasSingleHolder(*plan) &&
+         StatefulMeshRoles::forShardGroup(plan->stateful, plan->config.applicationID, container->shardGroup).client == service;
+}
+
+// The group's last holder lost the role durably, and no member that declares
+// it can take it.
+inline bool BrainBase::singleHolderReleased(uint64_t service) const
+{
+  const ProdigySingleHolderRecord *record = prodigyFindSingleHolderRecord(singleHolderRuntimeState, service);
+  return singleHolderAuthorityActive() && record != nullptr && record->holderUUID == 0 && record->generation != 0 &&
+         singleHolderUndurable.contains(service) == false;
 }
 
 // The pairing gate.  A member of a single-holder deployment (writerMode not
@@ -228,7 +260,7 @@ inline void BrainBase::sendSingleHolderNotice(ContainerView *member, const Prodi
   member->machine->queueSend(NeuronTopic::singleHolder, member->uuid, body);
 }
 
-// The current status of every role `member` declares.  A new member is told
+// The current status of the role of `member`'s shard group.  A new member is told
 // right behind its launch, on the same ordered stream: it may need the
 // holder and generation to repair its store before it can report readiness or
 // health, so neither may be the condition for telling it.  It is told again
@@ -243,7 +275,7 @@ inline void BrainBase::sendSingleHolderStatus(ContainerView *member)
   }
   for (const ProdigySingleHolderRecord& record : singleHolderRuntimeState)
   {
-    if (singleHolderUndurable.contains(record.service) == false && singleHolderDeclared(member, record.service))
+    if (singleHolderUndurable.contains(record.service) == false && singleHolderMember(member, record.service))
     {
       sendSingleHolderNotice(member, record);
     }
@@ -294,7 +326,7 @@ inline void BrainBase::reconcileSingleHolderService(uint64_t service, ContainerV
   for (const auto& [uuid, container] : containers)
   {
     (void)uuid;
-    if (container != nullptr && singleHolderDeclared(container, service)) members.push_back(container);
+    if (container != nullptr && singleHolderMember(container, service)) members.push_back(container);
   }
 
   const ProdigySingleHolderRecord *existing = prodigyFindSingleHolderRecord(singleHolderRuntimeState, service);
@@ -324,7 +356,7 @@ inline void BrainBase::reconcileSingleHolderService(uint64_t service, ContainerV
       for (ContainerView *member : members) sendSingleHolderNotice(member, *existing);
       singleHolderAnnouncedGeneration.insert_or_assign(service, generation);
     }
-    else if (changedMember != nullptr && singleHolderDeclared(changedMember, service))
+    else if (changedMember != nullptr && singleHolderMember(changedMember, service))
     {
       sendSingleHolderNotice(changedMember, *existing);
     }
@@ -376,7 +408,7 @@ inline void BrainBase::reconcileSingleHolderService(uint64_t service, ContainerV
       for (ContainerView *member : members) sendSingleHolderNotice(member, *existing);
       singleHolderAnnouncedGeneration.insert_or_assign(service, generation);
     }
-    else if (changedMember != nullptr && singleHolderDeclared(changedMember, service))
+    else if (changedMember != nullptr && singleHolderMember(changedMember, service))
     {
       sendSingleHolderNotice(changedMember, *existing);
     }
@@ -512,10 +544,9 @@ inline void BrainBase::restoreSingleHolderStreamDemotedMembers(const Machine *ma
       continue;
     }
     bool told = true;
-    for (const auto& [service, advertisement] : container->advertisements)
+    for (uint64_t service : singleHolderUndurable)
     {
-      (void)advertisement;
-      if (singleHolderDeclared(container, service) && singleHolderUndurable.contains(service))
+      if (singleHolderMember(container, service))
       {
         told = false;
         break;

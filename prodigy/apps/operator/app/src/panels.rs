@@ -191,7 +191,7 @@ pub fn open<'a>(page: Page, chosen: Option<&(u16, String)>, panels: &'a [Panel])
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -209,21 +209,27 @@ mod tests {
         assert_eq!(mime("/a.b/data"), "application/octet-stream");
     }
 
-    struct Quiet;
+    #[derive(Default)]
+    pub(crate) struct Quiet(Mutex<std::collections::HashMap<String, String>>);
 
     impl Host for Quiet {
         fn wake(&self) {}
-        fn load(&self, _name: &str) -> Option<String> {
-            None
+        fn load(&self, name: &str) -> Option<String> {
+            self.0.lock().unwrap().get(name).cloned()
         }
-        fn save(&self, _name: &str, _text: &str) {}
-        fn store_key(&self, _name: &str, _key: &[u8]) -> Result<(), String> {
+        fn save(&self, name: &str, text: &str) {
+            self.0.lock().unwrap().insert(name.into(), text.into());
+        }
+        fn store_key(&self, name: &str, key: &[u8]) -> Result<(), String> {
+            self.save(name, &crate::worker::hex(key));
             Ok(())
         }
-        fn load_key(&self, _name: &str) -> Result<Vec<u8>, String> {
-            Err("No key".into())
+        fn load_key(&self, name: &str) -> Result<Vec<u8>, String> {
+            self.load(name).map(String::into_bytes).ok_or("No key".into())
         }
-        fn delete_key(&self, _name: &str) {}
+        fn delete_key(&self, name: &str) {
+            self.0.lock().unwrap().remove(name);
+        }
         fn device_name(&self) -> String {
             String::new()
         }
@@ -253,7 +259,7 @@ mod tests {
         let state = Arc::new(Mutex::new(State::default()));
         let panels = vec![Panel { application: 7, deployment: 1, title: "Globe".into(), path: "/globe/".into() }];
         state.lock().unwrap().live.panels = panels.clone();
-        let asks = start(Arc::new(Quiet), state.clone());
+        let asks = start(Arc::new(Quiet::default()), state.clone());
         let after = |ask: Ask| {
             asks.send(ask).unwrap();
             // The answer to a read says that the ask before it was handled.

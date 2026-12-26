@@ -532,8 +532,8 @@ impl View<'_, '_> {
                         v.p.rule(x, y, w);
                     }
                     let tall = if operation.about.is_empty() { 44.0 } else { 58.0 };
-                    v.p.press(rect(x - 8.0, y + 2.0, w + 16.0, tall - 4.0), Action::Operation(operation.name.clone()));
-                    v.p.text(x, y + 10.0, w - 30.0, &operation.name, 15.0, Medium, ink);
+                    v.p.press(rect(x - 8.0, y + 2.0, w + 16.0, tall - 4.0), Action::Operation(operation.syntax.clone()));
+                    v.p.text(x, y + 10.0, w - 30.0, &desk::called(&desk.operations, operation), 15.0, Medium, ink);
                     if let Some(about) = operation.about.lines().next() {
                         v.p.text(x, y + 31.0, w - 30.0, about, 13.0, Regular, sub);
                     }

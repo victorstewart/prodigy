@@ -1763,6 +1763,11 @@ static void testCompactedAuthorityNeedsItsReaders(TestSuite& suite)
   suite.expect(update(0, failure) && says(failure, "cannot go back to an older release") && update(50, failure) &&
                    says(failure, "cannot go back to an older release"), "transport_compacted_cluster_refuses_an_older_release");
   suite.expect(update(51, failure) && says(failure, "publication failed"), "transport_compacted_cluster_accepts_a_release_that_reads_it");
+  state.shardGrowths.push_back({0x51, 1, false});
+  suite.expect(update(50, failure) && says(failure, "cannot go back to an older release") && update(51, failure) &&
+                   says(failure, "once no shard group is being added") && update(52, failure) && says(failure, "publication failed"),
+               "growing_shard_group_ends_before_an_older_release");
+  state.shardGrowths.clear();
   state.osUpdateStop.machineUUID = B;
   state.transportCredentialsCompactedThrough = 0;
   suite.expect(update(0, failure) && says(failure, "resumeOSUpdates") && update(50, failure) && says(failure, "publication failed"),

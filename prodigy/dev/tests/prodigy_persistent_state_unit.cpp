@@ -3532,6 +3532,63 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     }
   }
 
+  // v52 appends the growing shard groups and the members they superseded, only
+  // while there are any. It carries the stop and the compaction, if any.
+  {
+    ProdigyOSUpdateStop stop = {};
+    stop.machineUUID = (uint128_t(0x71) << 64) | 0x72;
+    stop.stoppedAtMs = 1'700'000'000'000;
+    stop.reason.assign("10.0.0.7: the update command did not reboot it"_ctv);
+    for (const auto *earlier : {&v36State, &budget})
+    for (const bool stopped : {false, true})
+    for (const bool compacted : {false, true})
+    {
+      auto state = *earlier;
+      state.generation = std::max<uint64_t>(state.generation, 2);
+      if (stopped) state.osUpdateStop = stop;
+      if (compacted)
+      {
+        ProdigyTransportCredentialEnrollment entry = {};
+        entry.operationUUID = 0x71;
+        entry.nodeUUID = 0x72;
+        entry.clusterUUID = 0x73;
+        entry.authorityEpoch = entry.keyEpoch = entry.authorityGeneration = 1;
+        entry.state = ProdigyTransportCredentialEnrollmentState::active;
+        if (state.transportCredentialEnrollments.empty()) state.transportCredentialEnrollments.push_back(entry);
+        state.transportCredentialsCompactedThrough = state.generation - 1;
+      }
+      const auto before = encode(state);
+      ProdigyMasterAuthorityRuntimeState restored = {};
+      const auto roundTrips = [&](const char *name) {
+        const auto bytes = encode(state);
+        suite.expect(masterAuthorityRecordVersion(bytes) == 52 && decodes(bytes, &state) && BitseryEngine::deserializeSafe(bytes, restored) &&
+                         restored.shardGrowths == state.shardGrowths && restored.supersededMembers == state.supersededMembers &&
+                         restored.osUpdateStop == state.osUpdateStop &&
+                         restored.transportCredentialsCompactedThrough == state.transportCredentialsCompactedThrough, name);
+        suite.expect(!decodes(withVersion(bytes, 51)) && !decodes(withVersion(bytes, 50)), "shard_growth_requires_its_version");
+      };
+      state.shardGrowths = {{0x51, 1, false}, {0x52, 7, true}};
+      roundTrips("shard_growth_v52_round_trips");
+      state.supersededMembers = {{0x61, 0x71}, {0x62, 0x71}};
+      roundTrips("shard_growth_v52_round_trips_with_superseded_members");
+      state.shardGrowths.clear();
+      roundTrips("superseded_members_v52_round_trip_alone");
+      state.supersededMembers = {{0x62, 0x71}, {0x61, 0x71}};
+      suite.expect(!decodes(encode(state)), "superseded_members_reject_another_order");
+      state.supersededMembers = {{0x61, 0}};
+      suite.expect(!decodes(encode(state)), "superseded_members_need_a_machine");
+      state.supersededMembers.clear();
+      state.shardGrowths = {{0x51, 1, false}, {0x51, 2, false}};
+      suite.expect(!decodes(encode(state)), "shard_growth_rejects_a_second_group_of_a_deployment");
+      state.shardGrowths = {{0x51, 0, false}};
+      suite.expect(!decodes(encode(state)), "shard_growth_rejects_the_first_group");
+      state.shardGrowths.clear();
+      suite.expect(encode(state).equals(before), "shard_growth_ended_writes_the_prior_bytes");
+      suite.expect(BitseryEngine::deserializeSafe(before, restored) && restored.shardGrowths.empty() && restored.supersededMembers.empty(),
+                   "shard_growth_earlier_decode_clears_reused_lists");
+    }
+  }
+
   // Clearing the marks gives the exact v34 bytes back.
   ProdigyMasterAuthorityRuntimeState cleared = {};
   suite.expect(BitseryEngine::deserializeSafe(v36Bytes, cleared) && cleared.statefulMemberRetirements.size() == 1 &&

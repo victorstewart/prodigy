@@ -286,7 +286,7 @@ public:
   uint32_t statelessAutoscaleChanges = 0;
   void noteStatelessAutoscaleRuntimeStateChanged() override { ++statelessAutoscaleChanges; }
   uint32_t desiredGroups = 0;
-  uint32_t desiredStatefulShardGroupCount(uint64_t) const override { return desiredGroups; }
+  uint32_t desiredStatefulShardGroupCount(uint64_t id) const override { return std::max(desiredGroups, BrainBase::desiredStatefulShardGroupCount(id)); }
   bool statefulServingRecoveryReady() const override { return servingRecoveryReady; }
   uint32_t servingPreparationCalls = 0;
   StatefulServingLaunchAdmission servingLaunchAdmission = StatefulServingLaunchAdmission::ready;
@@ -8608,6 +8608,8 @@ static void testStatefulShardHandoffGraceSafety(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
+#include <prodigy/dev/tests/stateful_growth_recovery_tests.h>
+
 // A planned move reuses the same view, including after its machine fails.
 // Keep the failed placement excluded until the scheduler finds a destination.
 static void testPlannedContainerMoves(TestSuite& suite)
@@ -8695,7 +8697,7 @@ static void testPlannedContainerMoves(TestSuite& suite)
                  !container->runtimeReady && !deployment.statefulSeedSourceAvailable(group),
              "keeps_lost_placement_excluded");
       expect(stringContains(deployment.generateReport().rolloutHold, sibling ? "once one of its 1 starting members is healthy"
-                                                                             : "lost all 1 members before one was healthy"),
+                                                                             : "lost all 1 members, and it is not known"),
              "reports_the_held_group");
       if (sibling) deployment.containersByShardGroup.eraseEntry(group, &launching);
     }
@@ -26290,6 +26292,7 @@ int main(void)
       green[index].shardGroup = 0;
       green[index].state = ContainerState::healthy;
       green[index].runtimeReady = true;
+      green[index].clientListenerPort = uint16_t(4500 + index);
       green[index].explicitStatefulTopology.operationID = deployment.statefulWorkerTopologyUpgradeOperationID;
       green[index].explicitStatefulTopology.topologyEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
       deployment.containers.insert(&green[index]);
@@ -26818,6 +26821,14 @@ int main(void)
   testMixedCPUModesStepOnOneMachine(suite);
   testCPUDecreaseStopsAtTheDurableFloor(suite);
   testStatefulShardHandoffGraceSafety(suite);
+  testLostShardGrowthStartsAgain(suite);
+  testLostShardGrowthAfterAMasterChange(suite);
+  testLostShardGrowthWhileMachinesAreRequested(suite);
+  testLostShardGrowthWithoutCapacityAndRollout(suite);
+  testLostShardGrowthWithUnfinishedReplacements(suite);
+  testGrowthSlotIsNeverFilledEmpty(suite);
+  testShardGrowthWithoutAShardingRole(suite);
+  testShardGrowthClosesInTheCurrentTerm(suite);
   {
     ScopedFreshRing ring;
     TestBrain brain;
@@ -27598,6 +27609,7 @@ int main(void)
       source.explicitStatefulTopology.targetEpoch = 2;
       source.explicitStatefulTopology.workerCount = 2;
       source.explicitStatefulTopology.servingMode = StatefulTopologyServingMode::serve;
+      source.clientListenerPort = uint16_t(4500 + index);
       deployment.containers.insert(&source);
       deployment.containersByShardGroup.insert(0, &source);
       brain.containers.insert_or_assign(source.uuid, &source);
@@ -27830,6 +27842,7 @@ int main(void)
 
     sourceA.advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 4301));
     sourceA.advertisingOnPorts.insert(4301);
+    sourceA.clientListenerPort = 4301;
     seedTestSingleHolder(brain, roles.client, &sourceA);
 
     for (ContainerView *target : targets)
@@ -27846,6 +27859,7 @@ int main(void)
       target->explicitStatefulTopology.topologyEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
       target->explicitStatefulTopology.workerCount = deployment.statefulWorkerTopologyUpgradeTargetWorkerCount;
       target->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+      target->clientListenerPort = uint16_t(uint64_t(target->uuid) + 1000);
       target->explicitStatefulTopology.sourceEpoch = deployment.statefulWorkerTopologyUpgradeSourceEpoch;
       target->explicitStatefulTopology.targetEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
       target->explicitStatefulTopology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
@@ -28024,6 +28038,7 @@ int main(void)
 
       sourceA.advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 5301));
       sourceA.advertisingOnPorts.insert(5301);
+      sourceA.clientListenerPort = 5301;
       seedTestSingleHolder(brain, roles.client, &sourceA);
 
       for (ContainerView *target : targets)
@@ -28040,6 +28055,7 @@ int main(void)
         target->explicitStatefulTopology.topologyEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
         target->explicitStatefulTopology.workerCount = deployment.statefulWorkerTopologyUpgradeTargetWorkerCount;
         target->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+        target->clientListenerPort = uint16_t(uint64_t(target->uuid) + 1000);
         target->explicitStatefulTopology.sourceEpoch = deployment.statefulWorkerTopologyUpgradeSourceEpoch;
         target->explicitStatefulTopology.targetEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
         target->explicitStatefulTopology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
@@ -28119,6 +28135,7 @@ int main(void)
       target->explicitStatefulTopology.topologyEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
       target->explicitStatefulTopology.workerCount = deployment.statefulWorkerTopologyUpgradeTargetWorkerCount;
       target->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+      target->clientListenerPort = uint16_t(uint64_t(target->uuid) + 1000);
       target->explicitStatefulTopology.sourceEpoch = deployment.statefulWorkerTopologyUpgradeSourceEpoch;
       target->explicitStatefulTopology.targetEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
       target->explicitStatefulTopology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
@@ -28142,6 +28159,7 @@ int main(void)
 
     sourceA.advertisements.emplace(roles.client, Advertisement(roles.client, ContainerState::healthy, ContainerState::destroying, 6301));
     sourceA.advertisingOnPorts.insert(6301);
+    sourceA.clientListenerPort = 6301;
     seedTestSingleHolder(brain, roles.client, &sourceA);
 
     for (ContainerView *target : targets)
@@ -28278,6 +28296,7 @@ int main(void)
       target->explicitStatefulTopology.topologyEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
       target->explicitStatefulTopology.workerCount = deployment.statefulWorkerTopologyUpgradeTargetWorkerCount;
       target->explicitStatefulTopology.servingMode = StatefulTopologyServingMode::catchupOnly;
+      target->clientListenerPort = uint16_t(uint64_t(target->uuid) + 1000);
       target->explicitStatefulTopology.sourceEpoch = deployment.statefulWorkerTopologyUpgradeSourceEpoch;
       target->explicitStatefulTopology.targetEpoch = deployment.statefulWorkerTopologyUpgradeTargetEpoch;
       target->explicitStatefulTopology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;

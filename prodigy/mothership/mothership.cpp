@@ -34803,12 +34803,12 @@ int main(int argc, char *argv[])
     message.append("listMachinePurchases [name|clusterUUID] [--provisioning]\n");
     message.append("\tremote and test clusters; read-only list of machine reservations with schema, region, recorded launch tokens and confirmed provider IDs\n");
     message.append("\t--provisioning reads live machine schema budgets, usage and pending retirements from Brain\n");
-    message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt|abandon [cloudID...]\n");
+    message.append("resolveMachinePurchase [name|clusterUUID] [operationID] release|retry|adopt|abandon [optional cloudID...]\n");
     message.append("\tremote clusters only; settles one held purchase after you check the provider console. release forgets the reservation\n");
     message.append("\tand never deletes a machine; adopt records the listed provider IDs (all confirmed IDs included) and bootstraps them;\n");
     message.append("\tretry sends one new request. An EC2 retry replays the recorded request under its ClientToken, which EC2 deduplicates\n");
     message.append("\tonly while it retains the token (about 24 hours); a Vultr retry is a new purchase, so first confirm none exists\n");
-    message.append("confirmMachineGone [name|clusterUUID] [machineUUID] [remaining voting Brains]\n");
+    message.append("confirmMachineGone [name|clusterUUID] [machineUUID] [optional remaining voting Brains]\n");
     message.append("\tstates that a machine that is no longer in the cluster will never return. In remote and test clusters that ends its credentials\n");
     message.append("\tand its vote. The cluster does this by itself for each retirement on record; use it only when Brain logs ask for it.\n");
     message.append("\tWithout the last argument it only reports how many voting Brains remain. It never deletes a machine at the provider.\n");
@@ -34851,7 +34851,7 @@ int main(int argc, char *argv[])
     message.append("clusterReport [target: local|clusterName|clusterUUID]\n");
     message.append("\tfetches the current cluster-wide machine and application status report from the master brain\n");
     message.append("\tfor stored cluster targets, it also refreshes the cached authoritative topology and refresh metadata in the local cluster registry\n");
-    message.append("containerLogs [target: local|clusterName|clusterUUID] [application name] [maximum bytes]\n");
+    message.append("containerLogs [target: local|clusterName|clusterUUID] [application name] [optional maximum bytes]\n");
     message.append("\tfetches bounded current stdout/stderr and 24-hour retained failure logs through the master Brain and Neurons\n");
     message.append("credentialExpiryNotifications [target: clusterName|clusterUUID]\n");
     message.append("\tlists retained notices of API credentials near expiry and of credentials containers report failing, and acknowledges unacknowledged ones\n");

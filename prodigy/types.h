@@ -5592,6 +5592,8 @@ static constexpr uint64_t ProdigyRetainedContainersCapability = uint64_t(1) << 4
 static constexpr uint64_t ProdigyAuthorityElectionYieldCapability = uint64_t(1) << 47;
 // The peer takes a master's list of the machines that are out for an OS update.
 static constexpr uint64_t ProdigyIssuedOSUpdatesCapability = uint64_t(1) << 48;
+// The peer decodes a v52 authority snapshot, which names the shard groups that are being added.
+static constexpr uint64_t ProdigyShardGrowthCapability = uint64_t(1) << 49;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -12914,6 +12916,68 @@ struct ProdigyOSUpdateStop {
   bool operator!=(const ProdigyOSUpdateStop& other) const { return !(*this == other); }
 };
 
+// The newest shard group of a deployment, while the earlier groups still have
+// their copy of its data. The master removes the record durably before it lets
+// them delete that copy, so without a record nobody may rely on it.
+struct ProdigyShardGrowth {
+  uint64_t deploymentID = 0;
+  uint32_t shardGroup = 0;
+  // The group was started again without the writes that it alone had taken.
+  bool writesLost = false;
+
+  bool operator==(const ProdigyShardGrowth&) const = default;
+};
+
+// A lost member whose place was taken while its machine might still run it.
+// The machine is told to stop it, and it never joins its deployment again.
+struct ProdigySupersededMember {
+  uint128_t containerUUID = 0;
+  uint128_t machineUUID = 0;
+
+  bool operator==(const ProdigySupersededMember&) const = default;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ProdigyShardGrowth& growth)
+{
+  serializer.value8b(growth.deploymentID);
+  serializer.value4b(growth.shardGroup);
+  serializer.value1b(growth.writesLost);
+}
+
+template <typename S>
+static void serialize(S&& serializer, ProdigySupersededMember& member)
+{
+  serializer.value16b(member.containerUUID);
+  serializer.value16b(member.machineUUID);
+}
+
+constexpr inline uint32_t prodigyShardGrowthMaximumRecords = 65536;
+
+// One per deployment, in the order of their IDs. Group 0 is never added.
+static inline bool prodigyShardGrowthsValid(const Vector<ProdigyShardGrowth>& growths)
+{
+  uint64_t last = 0;
+  for (const ProdigyShardGrowth& growth : growths)
+  {
+    if (growth.deploymentID <= last || growth.shardGroup == 0 || growth.shardGroup == UINT32_MAX) return false;
+    last = growth.deploymentID;
+  }
+  return growths.size() <= prodigyShardGrowthMaximumRecords;
+}
+
+// In the order of their UUIDs.
+static inline bool prodigySupersededMembersValid(const Vector<ProdigySupersededMember>& members)
+{
+  uint128_t last = 0;
+  for (const ProdigySupersededMember& member : members)
+  {
+    if (member.containerUUID <= last || member.machineUUID == 0) return false;
+    last = member.containerUUID;
+  }
+  return members.size() <= prodigyShardGrowthMaximumRecords;
+}
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -12997,6 +13061,9 @@ public:
   // Also v49: issues shown to those devices, kept only while any is enrolled.
   Vector<OperatorIssue> operatorIssues;
   ProdigyOSUpdateStop osUpdateStop;
+  // Version-52 tail.
+  Vector<ProdigyShardGrowth> shardGrowths;
+  Vector<ProdigySupersededMember> supersededMembers;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -13017,6 +13084,8 @@ public:
         operatorDevices != other.operatorDevices ||
         operatorIssues != other.operatorIssues ||
         osUpdateStop != other.osUpdateStop ||
+        shardGrowths != other.shardGrowths ||
+        supersededMembers != other.supersededMembers ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
@@ -14504,7 +14573,11 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   // Version 51 appends the last compaction of the transport credential ledger,
   // written only after one. It also carries the stopped OS update, if any.
   constexpr uint64_t credentialCompactionVersion = 51;
-  constexpr uint64_t explicitVersion = credentialCompactionVersion;
+  // Version 52 appends the shard groups that are being added and the members
+  // they superseded, written only while there are any. It also carries the
+  // stopped OS update and the compaction, if any.
+  constexpr uint64_t shardGrowthVersion = 52;
+  constexpr uint64_t explicitVersion = shardGrowthVersion;
   static_assert(explicitVersion == prodigyMasterAuthorityStateReaderVersion, "the upgrade contract must declare the newest layout");
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
@@ -14620,14 +14693,17 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (!prodigyDeploymentVersionReservationsValid(state.deploymentVersionReservations)) return;
     const bool frozen = state.provisioningFreeze.active();
     if (!operatorDevicesValid(state.operatorDevices) || !operatorIssuesValid(state.operatorIssues) ||
-        (state.operatorDevices.empty() && !state.operatorIssues.empty()) || !state.osUpdateStop.valid()) return;
+        (state.operatorDevices.empty() && !state.operatorIssues.empty()) || !state.osUpdateStop.valid() ||
+        !prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers)) return;
+    const bool growing = !state.shardGrowths.empty() || !state.supersededMembers.empty();
     const bool hasDevices = !state.operatorDevices.empty();
     const bool osUpdateStopped = state.osUpdateStop.active();
     const bool compacted = state.transportCredentialsCompactedThrough != 0;
-    if (compacted || osUpdateStopped || hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
+    if (growing || compacted || osUpdateStopped || hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = compacted ? credentialCompactionVersion
+      version = growing ? shardGrowthVersion
+                : compacted ? credentialCompactionVersion
                 : osUpdateStopped ? osUpdateStopVersion
                 : hasDevices ? operatorDevicesVersion
                 : frozen ? provisioningFreezeVersion
@@ -15360,8 +15436,10 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   {
     serializer.value8b(state.transportCredentialsCompactedThrough);
     if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
-      if (state.transportCredentialsCompactedThrough == 0 || state.transportCredentialsCompactedThrough > state.generation ||
-          state.transportCredentialEnrollments.empty())
+      // A v51 record exists only to carry a compaction.
+      if (state.transportCredentialsCompactedThrough == 0
+              ? version == credentialCompactionVersion
+              : state.transportCredentialsCompactedThrough > state.generation || state.transportCredentialEnrollments.empty())
       {
         serializer.adapter().error(bitsery::ReaderError::InvalidData);
         return;
@@ -15369,6 +15447,26 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   }
   else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialsCompactedThrough = 0;
+  if (version >= shardGrowthVersion)
+  {
+    serializer.container(state.shardGrowths, prodigyShardGrowthMaximumRecords,
+        [](auto& nested, ProdigyShardGrowth& growth) { nested.object(growth); });
+    serializer.container(state.supersededMembers, prodigyShardGrowthMaximumRecords,
+        [](auto& nested, ProdigySupersededMember& member) { nested.object(member); });
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v52 record exists only to carry one of the two.
+      if (!prodigyShardGrowthsValid(state.shardGrowths) || !prodigySupersededMembersValid(state.supersededMembers) ||
+          (version == shardGrowthVersion && state.shardGrowths.empty() && state.supersededMembers.empty()))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+  {
+    state.shardGrowths.clear();
+    state.supersededMembers.clear();
+  }
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.

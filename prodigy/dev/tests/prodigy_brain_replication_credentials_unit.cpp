@@ -29390,6 +29390,37 @@ static void testDNSBindingTopicsReserveAddressAndApplyProvider(TestSuite& suite)
   RoutableResourceLeaseReport response6 = {};
   suite.expect(brain.upsertDNSBindingLease(binding6, response6), "dns_binding_upsert_aaaa_success");
 
+  // A request that cannot be queued gets one answer, with the reason.
+  auto refusedOnce = [&](MothershipTopic topic, const RoutableResourceLease& lease) -> bool {
+    RoutableResourceLeaseReport refusedRequest = {}, refused = {};
+    refusedRequest.leases.push_back(lease);
+    String body = {}, frame = {};
+    BitseryEngine::serialize(body, refusedRequest);
+    mothership.wBuffer.clear();
+    brain.dnsProvider = nullptr;
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, topic, body));
+    brain.dnsProvider = &dns;
+    uint32_t replies = 0;
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *reply) {
+      uint8_t *args = reply->args;
+      String bytes = {};
+      Message::extractToString(args, bytes);
+      replies += 1;
+      if (MothershipTopic(reply->topic) != topic || BitseryEngine::deserializeSafe(bytes, refused) == false) refused = {};
+    });
+    mothership.wBuffer.clear();
+    return replies == 1 && refused.success == false && refused.failure.equal("DNS provider is not configured"_ctv) && brain.pendingDNSControls.empty();
+  };
+  RoutableResourceLease refusedBinding = binding6;
+  refusedBinding.owner.name = "refused-binding"_ctv;
+  refusedBinding.dnsName = "refused.example.com."_ctv;
+  refusedBinding.address = IPAddress("2001:db8:113::78", true);
+  suite.expect(refusedOnce(MothershipTopic::upsertDNSBinding, refusedBinding), "mothership_upsert_dns_binding_refusal_is_answered_once");
+  suite.expect(refusedOnce(MothershipTopic::deleteDNSBinding, refusedBinding), "mothership_delete_dns_binding_refusal_is_answered_once");
+  suite.expect(brain.deleteDNSBindingLease(refusedBinding, response6), "dns_binding_refused_delete_can_be_repeated");
+  dns.removeCalls = 1;
+  dns.removes.resize(1);
+
   DeploymentPlan boundPlan6 = boundPlan;
   boundPlan6.config.versionID = 2;
   boundPlan6.wormholes[0] = boundWormhole;
@@ -35313,6 +35344,32 @@ static void testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay
                  "neuron_pending_launch_still_refuses_another_repair_or_shard");
   }
 
+  // A group's client role can move while a member's launch is pending, and the
+  // next master can state another port for it.
+  {
+    ContainerPlan serving = pairingOrder;
+    serving.isStateful = true;
+    serving.statefulMeshRoles.sibling = 602;
+    serving.statefulMeshRoles.client = 601;
+    serving.advertisements.insert_or_assign(601, Advertisement(601, ContainerState::healthy, ContainerState::destroying, 4101));
+    serving.advertisements.insert_or_assign(602, Advertisement(602, ContainerState::scheduled, ContainerState::destroying, 4102));
+    ContainerPlan withoutRole = serving;
+    withoutRole.statefulMeshRoles.client = 0;
+    withoutRole.advertisements.erase(601);
+    ContainerPlan otherPort = serving;
+    otherPort.advertisements.at(601).port = 4201;
+    ContainerPlan otherSibling = withoutRole;
+    otherSibling.advertisements.at(602).port = 4202;
+    TestNeuron moved = {};
+    moved.interceptContainerLaunchForTest = true;
+    moved.seedBrainStreamForTest(false);
+    (void)moved.beginPendingContainerLaunch(serving);
+    suite.expect(moved.pendingReplayMismatchForTest(withoutRole) == nullptr && moved.pendingReplayMismatchForTest(otherPort) == nullptr,
+                 "neuron_pending_launch_accepts_a_client_role_that_moved");
+    const char *named = moved.pendingReplayMismatchForTest(otherSibling);
+    suite.expect(named != nullptr && strcmp(named, "advertisements") == 0, "neuron_pending_launch_still_refuses_another_sibling_port");
+  }
+
   TestNeuron retained = {};
   retained.interceptContainerLaunchForTest = true;
   retained.seedBrainStreamForTest(false);
@@ -38855,6 +38912,8 @@ static void testBrainStatefulReseedEndsWithoutItsLostReplacement(TestSuite& suit
     reseed.settlePersistence();
   }
 }
+
+#include <prodigy/dev/tests/stateful_growth_authority_tests.h>
 
 struct DeliveredRetirement {
   uint128_t recipient = 0;
@@ -61698,6 +61757,54 @@ static void testOperatorDevices(TestSuite& suite)
   OperatorMonitoring none = monitor(device, OperatorMonitoring::Action::applicationMetrics, 0x77);
   suite.expect(!none.success && none.failure.size() > 0 && brain.applicationMetricsViews.empty(), "operator_metrics_need_a_container");
 
+  // During a rollout an older version may be all that serves.
+  Machine serving = {};
+  serving.uuid = 0x469a;
+  serving.neuron.machine = &serving;
+  serving.neuron.connected = true;
+  serving.neuron.isFixedFile = true;
+  serving.neuron.fslot = 9;
+  serving.neuron.answersMonitoring = true;
+  ApplicationDeployment versions[4] = {};
+  ContainerView members[4] = {};
+  for (uint32_t index = 0; index < 4; ++index)
+  {
+    versions[index].plan.config.applicationID = 0x77;
+    versions[index].plan.config.versionID = index + 1;
+    versions[index].plan.isStateful = true;
+    members[index].uuid = 0x4700 + index;
+    members[index].machine = &serving;
+    members[index].state = ContainerState::healthy;
+    versions[index].containers.insert(&members[index]);
+  }
+  // The third version replaces the first and takes over the failed second.
+  versions[2].previous = &versions[0];
+  versions[0].next = &versions[2];
+  versions[1].state = DeploymentState::failed;
+  versions[2].failedRemnant = &versions[1];
+  brain.deploymentsByApp.insert_or_assign(0x77, &versions[2]);
+  auto answers = [&](uint128_t avoid = 0) { return brain.applicationMetricsContainer(0x77, avoid); };
+  suite.expect(answers() == &members[2], "operator_metrics_prefer_the_newest_version");
+  suite.expect(answers(members[2].uuid) == &members[1], "operator_metrics_try_an_older_version_when_the_newest_is_silent");
+  members[2].state = ContainerState::scheduled;
+  suite.expect(answers() == &members[1], "operator_metrics_ask_a_failed_version_that_holds_members");
+  members[1].state = ContainerState::destroyed;
+  suite.expect(answers() == &members[0] && answers(members[0].uuid) == &members[0], "operator_metrics_ask_the_version_being_replaced");
+  // A failed version whose predecessor took control back.
+  versions[3].state = DeploymentState::failed;
+  versions[0].next = &versions[3];
+  brain.deploymentsByApp.insert_or_assign(0x77, &versions[0]);
+  members[0].state = ContainerState::scheduled;
+  suite.expect(answers() == &members[3], "operator_metrics_ask_a_failed_successor");
+  members[3].state = ContainerState::scheduled;
+  suite.expect(answers() == nullptr, "operator_metrics_need_a_healthy_container_of_some_version");
+  brain.deploymentsByApp.erase(0x77);
+  for (ApplicationDeployment& version : versions)
+  {
+    version.containers.clear();
+    version.previous = version.next = version.failedRemnant = nullptr;
+  }
+
   // Panels: listed from the plans, read from a container, answered once.
   auto panels = [&](Mothership *stream, uint16_t applicationID, uint32_t sequence) {
     OperatorPanelExchange request = {};
@@ -62475,6 +62582,7 @@ static void testUpgradeAdmissionIncompleteReportReplies(TestSuite& suite)
 #include <prodigy/dev/tests/stateful_serving_authority_tests.h>
 #include <prodigy/dev/tests/stateful_serving_launch_tests.h>
 #include <prodigy/dev/tests/stateful_serving_resource_tests.h>
+#include <prodigy/dev/tests/stateful_growth_admission_tests.h>
 #include <prodigy/dev/tests/deployment_identity_tests.h>
 
 static void testMachineInventoryCopyDoesNotCopyTransport(TestSuite& suite)
@@ -69496,6 +69604,11 @@ int main(void)
     testBrainStatefulReseedRetirementSurvivesALapsedProof(suite);
     testBrainSeededMemberIsOrdinaryAfterItsRepair(suite);
     testBrainStatefulReseedEndsWithoutItsLostReplacement(suite);
+    testShardGrowthRecordWithAnEarlierBrain(suite);
+    testShardGrowthRecordEndsOnEveryBrain(suite);
+    testSupersededMemberReturningIsStopped(suite);
+    testLostStatefulMemberIsProvenGone(suite);
+    testRestartedShardGrowthIsAdmitted(suite);
     testBrainStatefulMemberRetirementDurableDelivery(suite);
     if (createdRing) Ring::shutdownForExec();
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
@@ -69876,6 +69989,11 @@ int main(void)
   testBrainStatefulReseedRetirementSurvivesALapsedProof(suite);
   testBrainSeededMemberIsOrdinaryAfterItsRepair(suite);
   testBrainStatefulReseedEndsWithoutItsLostReplacement(suite);
+  testShardGrowthRecordWithAnEarlierBrain(suite);
+  testShardGrowthRecordEndsOnEveryBrain(suite);
+  testSupersededMemberReturningIsStopped(suite);
+  testLostStatefulMemberIsProvenGone(suite);
+  testRestartedShardGrowthIsAdmitted(suite);
   testBrainStatefulMemberRetirementDurableDelivery(suite);
   testBrainReplicatedContainerHealthyMarksContainerHealthyOnMaster(suite);
   testBrainContainerHealthyReplicatesRuntimeStateToFollowers(suite);

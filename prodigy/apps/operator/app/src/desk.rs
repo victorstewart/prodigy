@@ -101,6 +101,8 @@ pub struct Listing {
     pub rows: Option<Vec<Row>>,
     pub failure: String,
     pub busy: bool,
+    /// What was asked, so that one cluster's rows never stand for another's.
+    asked: Vec<String>,
 }
 
 #[derive(Default)]
@@ -182,16 +184,32 @@ pub fn parse_help(text: &str) -> Vec<Operation> {
     out
 }
 
+/// Where the bracket that opens `text` ends. Brackets nest: `[--submit|--wait[=seconds]]`.
+fn closing(text: &str) -> usize {
+    let mut depth = 0;
+    for (at, letter) in text.char_indices() {
+        match letter {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return at + 1;
+        }
+    }
+    text.len()
+}
+
 /// The arguments in an operation's syntax, in order.
 fn parts(operation: &Operation) -> Vec<Part> {
     let mut rest = operation.syntax.strip_prefix(&operation.name).unwrap_or_default().trim();
     let mut out = Vec::new();
     while !rest.is_empty() {
         let bracketed = rest.starts_with('[');
-        let end = if bracketed { rest.find(']').map_or(rest.len(), |at| at + 1) } else { rest.find(' ').unwrap_or(rest.len()) };
+        let end = if bracketed { closing(rest) } else { rest.find(' ').unwrap_or(rest.len()) };
         let (token, after) = rest.split_at(end);
         rest = after.trim_start();
-        let inner = token.trim_start_matches('[').trim_end_matches(']');
+        let inner = if bracketed { token[1..].strip_suffix(']').unwrap_or(&token[1..]) } else { token };
         if inner == "arguments..." || inner.is_empty() {
             continue;
         }
@@ -204,12 +222,31 @@ fn parts(operation: &Operation) -> Vec<Part> {
         let literal = |word: &str| word.chars().all(|letter| letter.is_ascii_lowercase() || letter == '-' || letter.is_ascii_digit());
         if words.len() > 1 && words.iter().all(named) {
             out.push(Part::Asked { choices: words.iter().map(|word| (*word).to_owned()).collect(), label, optional });
-        } else if bracketed && label.starts_with("--") && !label.contains(' ') {
+        } else if bracketed && label.starts_with("--") && !label.contains([' ', '|']) {
             out.push(Part::Asked { choices: vec![label.clone()], label, optional });
         } else if !bracketed && literal(inner) {
             out.push(Part::Fixed(label));
         } else {
             out.push(Part::Asked { label, optional, choices: Vec::new() });
+        }
+    }
+    out
+}
+
+/// The operation that is meant by its syntax, or by its name if it has one form.
+pub fn find<'o>(operations: &'o [Operation], wanted: &str) -> Option<&'o Operation> {
+    let by = |of: fn(&Operation) -> &str| operations.iter().find(move |operation| of(operation) == wanted);
+    by(|operation| &operation.syntax).or_else(|| by(|operation| &operation.name))
+}
+
+/// Its name, and the words that tell it from other forms of the same name.
+pub fn called(operations: &[Operation], operation: &Operation) -> String {
+    let mut out = operation.name.clone();
+    if operations.iter().filter(|other| other.name == operation.name).count() > 1 {
+        for part in parts(operation) {
+            if let Part::Fixed(word) = part {
+                out = format!("{out} {word}");
+            }
         }
     }
     out
@@ -306,6 +343,9 @@ pub fn arguments(operation: &Operation, answers: &[String]) -> Result<(Vec<Strin
         } else if label.starts_with("--") && label.contains(' ') && !answer.starts_with("--") {
             out.push(label.split(' ').next().unwrap_or_default().to_owned());
             out.push(answer.to_owned());
+        } else if label.starts_with("--") && label.contains(' ') {
+            // An option typed with its value, as in the syntax.
+            out.extend(split_words(answer).ok_or_else(|| format!("“{}” has an open quote.", heading(&label)))?);
         } else {
             out.push(answer.to_owned());
         }
@@ -503,7 +543,13 @@ impl Desk {
     }
 
     fn refresh(&self, arguments: Vec<String>, list: fn(&mut DeskState) -> &mut Listing) {
-        if self.change(|state| std::mem::replace(&mut list(state).busy, true)) {
+        if self.change(|state| {
+            let list = list(state);
+            if list.asked != arguments {
+                *list = Listing { asked: arguments.clone(), ..Listing::default() };
+            }
+            std::mem::replace(&mut list.busy, true)
+        }) {
             return;
         }
         let desk = self.clone();
@@ -512,6 +558,9 @@ impl Desk {
             let found = desk.quiet(&words).map(|text| rows(&text));
             desk.change(|state| {
                 let list = list(state);
+                if list.asked != arguments {
+                    return;
+                }
                 list.busy = false;
                 match found {
                     Ok(rows) => {
@@ -568,7 +617,14 @@ impl Desk {
 
     fn follow(&self, id: u64, arguments: &[String], input: Option<String>) {
         let began = Instant::now();
-        let outcome = self.stream(id, arguments, input);
+        let mut outcome = self.stream(id, arguments, input);
+        // A number belongs to one pair of bundles for good, so another plan needs another.
+        if let (Some("planUpgrade"), Ok(Some(why))) = (arguments.first().map(String::as_str), &mut outcome)
+            && (why.contains("operation identity conflicts") || why.contains("new operation ID"))
+        {
+            self.host.save("upgrade-operation", "");
+            why.push_str(". Open the form again: it then has a new number.");
+        }
         self.with_run(id, |run| {
             run.child = None;
             run.took = began.elapsed();
@@ -646,8 +702,12 @@ impl Desk {
     /// Enrolls this Mac as an admin of a cluster in its own registry.
     pub fn connect(&self, uuid: String) {
         if self.change(|state| {
-            state.notice.clear();
-            state.connecting.replace(uuid.clone()).is_some()
+            let busy = state.connecting.is_some();
+            if !busy {
+                state.notice.clear();
+                state.connecting = Some(uuid.clone());
+            }
+            busy
         }) {
             return;
         }
@@ -726,6 +786,9 @@ mod tests {
         syncSecretStore [optional --replace cluster|clusterUUID|credential/name]\n\
         faultMachine [machineUUID] hard-reboot\n\
         removeCluster [name|clusterUUID] [--resume|--offline]\n\
+        setSource [name|clusterUUID] [IPv4[,IPv4]|--keep] [--bind IPv4/32[,IPv4/32]|--bind --clear]\n\
+        faultCluster [name|clusterUUID] link|crash|flap [durationMs]\n\
+        faultCluster [name|clusterUUID] kill [machine index]\n\
         printClusters\n";
 
     fn named(name: &str) -> Operation {
@@ -739,7 +802,7 @@ mod tests {
     #[test]
     fn reads_every_operation() {
         let names: Vec<String> = parse_help(HELP).into_iter().map(|operation| operation.name).collect();
-        assert_eq!(names, ["deploy", "queryOrigin", "revokeOrigin", "addDevice", "syncSecretStore", "faultMachine", "removeCluster", "printClusters"]);
+        assert_eq!(names, ["deploy", "queryOrigin", "revokeOrigin", "addDevice", "syncSecretStore", "faultMachine", "removeCluster", "setSource", "faultCluster", "faultCluster", "printClusters"]);
         assert_eq!(named("revokeOrigin").about, "one line for two");
     }
 
@@ -755,6 +818,50 @@ mod tests {
         assert_eq!(words, ["removeCluster", "prod", "--x", "a b"]);
         let (words, _) = arguments(&named("syncSecretStore"), &answers(&["prod", ""])).unwrap_or_default();
         assert_eq!(words, ["syncSecretStore", "--replace", "prod"]);
+    }
+
+    #[test]
+    fn each_form_of_an_operation_can_be_opened() {
+        let operations = parse_help(HELP);
+        let forms: Vec<&Operation> = operations.iter().filter(|operation| operation.name == "faultCluster").collect();
+        for form in &forms {
+            assert_eq!(find(&operations, &form.syntax).map(|found| &found.syntax), Some(&form.syntax));
+        }
+        assert_eq!(forms.iter().map(|form| called(&operations, form)).collect::<Vec<_>>(), ["faultCluster", "faultCluster kill"]);
+        assert_eq!(called(&operations, &named("faultMachine")), "faultMachine");
+        assert_eq!(find(&operations, "deploy").map(|found| found.name.as_str()), Some("deploy"));
+    }
+
+    #[test]
+    fn brackets_inside_brackets_are_one_question() {
+        let run = |name: &str, words: &[&str]| arguments(&named(name), &answers(words)).unwrap_or_default().0;
+        let form = form(&named("setSource"), "Set", "prod", "");
+        assert_eq!(form.fields.iter().map(|field| field.optional).collect::<Vec<_>>(), [false, false, true, true]);
+        assert_eq!(run("setSource", &["prod", "--keep", "", ""]), ["setSource", "prod", "--keep"]);
+        assert_eq!(run("setSource", &["prod", "10.0.0.1", "10.0.0.2/32", ""]), ["setSource", "prod", "10.0.0.1", "--bind", "10.0.0.2/32"]);
+        assert_eq!(run("setSource", &["prod", "--keep", "--bind --clear", ""]), ["setSource", "prod", "--keep", "--bind", "--clear"]);
+        // Not a choice, because nothing takes the brackets themselves.
+        let deploy = super::form(&named("deploy"), "Deploy", "prod", "");
+        assert_eq!((&deploy.fields[3].kind, deploy.fields[3].label.as_str()), (&FieldKind::Line, "--submit-only|--wait[=seconds]"));
+        assert_eq!(run("deploy", &["prod", "@p", "/b", "--wait=9", ""]), ["deploy", "prod", "@p", "/b", "--wait=9"]);
+    }
+
+    #[test]
+    fn mothership_marks_what_can_be_left_out() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mothership/mothership.cpp");
+        let source = std::fs::read_to_string(source).unwrap();
+        for (name, given) in [
+            ("resolveMachinePurchase", &["prod", "7", "release", "", ""][..]),
+            ("confirmMachineGone", &["prod", "0x1", "", ""]),
+            ("containerLogs", &["prod", "app", "", ""]),
+        ] {
+            let start = format!("message.append(\"{name} [");
+            let line = source.lines().find_map(|line| line.trim().strip_prefix(&start)).unwrap();
+            let operation = parse_help(&format!("{name} [{}", line.trim_end_matches("\\n\");"))).remove(0);
+            let given = answers(given);
+            let wanted: Vec<&str> = std::iter::once(name).chain(given.iter().map(String::as_str).filter(|word| !word.is_empty())).collect();
+            assert_eq!(arguments(&operation, &given).map(|(words, _)| words), Ok(answers(&wanted)));
+        }
     }
 
     #[test]
@@ -775,6 +882,68 @@ mod tests {
         assert_eq!(plain_hex("0x00AB"), plain_hex("ab"));
         assert_eq!(failure_in("starting\nx success=0 failure=no such cluster\n"), "no such cluster");
         assert_eq!(failure_in("usage: x\n"), "usage: x");
+    }
+
+    /// A desk whose Mothership is this shell script.
+    fn desk(name: &str, script: &str) -> Desk {
+        use std::os::unix::fs::PermissionsExt;
+        let program = std::env::temp_dir().join(format!("prodigy-desk-{}-{name}", std::process::id()));
+        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let commands = std::sync::mpsc::channel().0;
+        Desk { program, host: Arc::new(crate::panels::tests::Quiet::default()), state: Arc::default(), cluster: Arc::default(), commands }
+    }
+
+    fn wait(desk: &Desk, done: impl Fn(&DeskState) -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !done(&desk.state()) {
+            assert!(Instant::now() < until, "nothing happened");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_listing_belongs_to_the_cluster_it_was_asked_for() {
+        // The first cluster answers after the second.
+        let desk = desk("listing", "[ $2 = old ] && sleep 1\necho \"  dns=$2\"");
+        desk.refresh_domains("old");
+        desk.refresh_domains("new");
+        wait(&desk, |state| !state.domains.busy);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(desk.state().domains.rows.as_ref().unwrap()[0]["dns"], "new");
+        desk.refresh_domains("old");
+        assert!(desk.state().domains.rows.is_none());
+        wait(&desk, |state| !state.domains.busy);
+        assert_eq!(desk.state().domains.rows.as_ref().unwrap()[0]["dns"], "old");
+        let _ = std::fs::remove_file(&desk.program);
+    }
+
+    #[test]
+    fn another_plan_gets_another_number() {
+        let conflict = "upgrade admission operation identity conflicts with existing immutable record";
+        let script = format!("[ $2 = same ] && echo x failure=not reachable && exit 1\necho x failure={conflict}\nexit 1");
+        let desk = desk("plan", &script);
+        let first = desk.upgrade_id();
+        assert_eq!((first.len(), desk.upgrade_id()), (32, first.clone()));
+        let plan = |target: &str| {
+            let run = desk.launch(answers(&["planUpgrade", target]), None);
+            wait(&desk, |state| state.run(run).is_some_and(|run| run.outcome != Outcome::Running));
+        };
+        plan("same");
+        assert_eq!(desk.upgrade_id(), first);
+        plan("other");
+        assert_ne!(desk.upgrade_id(), first);
+        let _ = std::fs::remove_file(&desk.program);
+    }
+
+    #[test]
+    fn a_second_cluster_waits_for_the_first_to_connect() {
+        let desk = desk("connect", "sleep 1\nexit 1");
+        desk.connect("first".into());
+        desk.connect("second".into());
+        assert_eq!(desk.state().connecting.as_deref(), Some("first"));
+        wait(&desk, |state| state.connecting.is_none());
+        let _ = std::fs::remove_file(&desk.program);
     }
 
     #[test]

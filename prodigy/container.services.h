@@ -116,6 +116,26 @@ static inline bool prodigyStatefulGreenClientReservation(bool allMasters, const 
       topology.bridgeMode == StatefulTopologyBridgeMode::sourceToTarget;
 }
 
+// A process learns its ports only when it starts. The serving record of a
+// single writer lets one member declare the client role, but the role can move
+// to any other. So each of them starts with the declaration that a member has
+// without a record, and the Brain takes it out of what the Neuron reports.
+// Returns the port of the client listener, or 0 without one.
+static inline uint16_t prodigyBindClientListener(const DeploymentPlan& deployment, ContainerPlan& launch, uint16_t port)
+{
+  if (!launch.isStateful) return 0;
+  const uint64_t client = StatefulMeshRoles::forShardGroup(
+      deployment.stateful, deployment.config.applicationID, launch.shardGroup).client;
+  if (client == 0) return 0;
+  if (auto declared = launch.advertisements.find(client); declared != launch.advertisements.end()) return declared->second.port;
+  if (port == 0 || deployment.stateful.writerMode == StatefulWriterMode::allMasters ||
+      !(prodigyStatefulTopologyServesClients(launch.statefulTopology) ||
+        prodigyStatefulGreenClientReservation(true, launch.statefulTopology))) return 0;
+  launch.advertisements.emplace(client, Advertisement(client, ContainerState::healthy, ContainerState::destroying, port));
+  launch.statefulMeshRoles.client = client;
+  return port;
+}
+
 static inline bool prodigyBuildContainerServiceDefinitions(
     const DeploymentPlan& deployment,
     const ProdigyContainerServiceDefinitionContext& context,

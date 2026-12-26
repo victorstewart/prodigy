@@ -2421,6 +2421,13 @@ protected:
     if (admitted.statefulTopology.servingMode != supplied.statefulTopology.servingMode)
       for (ContainerPlan *plan : {&admitted, &supplied})
         endSeedBootstrap(*plan);
+    // The client role can move between them, and a new master may not know yet
+    // which port the process has. The inventory names what the process holds.
+    for (ContainerPlan *plan : {&admitted, &supplied})
+    {
+      plan->advertisements.erase(plan->statefulMeshRoles.client);
+      plan->statefulMeshRoles.client = 0;
+    }
     canonicalizeContainerPlanIdentity(admitted);
     canonicalizeContainerPlanIdentity(supplied);
     String admittedIdentity = {}, suppliedIdentity = {};

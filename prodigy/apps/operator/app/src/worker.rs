@@ -21,6 +21,9 @@ const REPORT_EVERY: Duration = Duration::from_secs(4);
 /// How often a Mac whose window is closed still looks for new issues.
 const QUIET_REPORT_EVERY: Duration = Duration::from_secs(30);
 const DEVICES_EVERY: Duration = Duration::from_secs(2);
+/// How long a budget change waits for a connection. Later it would surprise.
+/// By the wall clock, which goes on while a phone sleeps.
+const RAISE_WAIT_MS: i64 = 120_000;
 
 pub fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis() as i64)
@@ -66,7 +69,7 @@ pub enum Link {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Raise {
-    Asking,
+    Asking { schema: String, by: i64 },
     Done(u32),
     Failed(String),
 }
@@ -112,6 +115,9 @@ pub struct State {
     pub selected: usize,
     pub joining: Option<Joining>,
     pub live: Live,
+    /// The person came back to a cluster whose budget change, given by schema
+    /// and number, had no outcome when they left.
+    pub returned: Option<(String, i64)>,
 }
 
 impl State {
@@ -133,7 +139,8 @@ pub enum Command {
     CancelJoin,
     /// Forgets the selected cluster on this device.
     Leave,
-    Raise { schema: String, by: i64 },
+    /// Changes the budget of `cluster`, which may no longer be the open one.
+    Raise { cluster: [u8; 16], schema: String, by: i64 },
     WatchMetrics(bool),
     WatchDevices(bool),
     Invite(i64),
@@ -169,6 +176,8 @@ impl Worker {
     }
 }
 
+const UNANSWERED: &str = "The cluster did not answer. Check the budget before you try again.";
+
 struct Enrolling {
     peer: Peer,
     name: String,
@@ -182,6 +191,13 @@ struct Raising {
     by: i64,
     operation: String,
     tries: u32,
+    until_ms: i64,
+}
+
+impl Raising {
+    fn asking(&self) -> Raise {
+        Raise::Asking { schema: self.schema.clone(), by: self.by }
+    }
 }
 
 struct Runner {
@@ -203,7 +219,8 @@ struct Runner {
     metrics: bool,
     devices: bool,
     enrolling: Option<Enrolling>,
-    raising: Option<Raising>,
+    /// Changes without an outcome, by cluster. Each waits while another is open.
+    raising: HashMap<[u8; 16], Raising>,
     seen_issues: Option<HashSet<u64>>,
 }
 
@@ -219,6 +236,18 @@ fn operation_id() -> Option<String> {
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     let text = hex(&bytes[..16]);
     Some(format!("{}-{}-{}-{}-{}", &text[..8], &text[8..12], &text[12..16], &text[16..20], &text[20..]))
+}
+
+/// A device's name as the cluster takes it: 1 to 64 bytes without control characters.
+fn claimed_name(name: &str, kind: &str) -> String {
+    let mut out = String::new();
+    for letter in name.trim().chars().filter(|letter| !letter.is_control()) {
+        if out.len() + letter.len_utf8() > 64 {
+            break;
+        }
+        out.push(letter);
+    }
+    if out.is_empty() { kind.to_owned() } else { out }
 }
 
 fn remember(history: &mut History, now: Instant, value: f32) {
@@ -248,7 +277,7 @@ impl Runner {
             metrics: false,
             devices: false,
             enrolling: None,
-            raising: None,
+            raising: HashMap::new(),
             seen_issues: None,
         }
     }
@@ -260,6 +289,11 @@ impl Runner {
 
     fn cluster(&self) -> Option<Saved> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).cluster().cloned()
+    }
+
+    /// The open cluster's last budget change has no outcome yet.
+    fn pending(&self) -> bool {
+        self.cluster().is_some_and(|saved| self.raising.contains_key(&saved.cluster))
     }
 
     fn save(&self) {
@@ -294,9 +328,12 @@ impl Runner {
         self.retries = 0;
         self.retry_at = Instant::now();
         self.seen_issues = None;
-        self.raising = None;
         let _ = self.panels.send(Ask::Cluster(None));
-        self.change(|state| state.live = Live::default());
+        let raising = self.cluster().and_then(|saved| self.raising.get(&saved.cluster));
+        self.change(|state| {
+            state.returned = raising.map(|raising| (raising.schema.clone(), raising.by));
+            state.live = Live { raise: raising.map(Raising::asking), ..Live::default() };
+        });
     }
 
     fn obey(&mut self, command: Command) {
@@ -317,12 +354,19 @@ impl Runner {
                 self.retry_at = Instant::now();
                 self.change(|state| state.live.link = Link::Connecting);
             }
+            // A change whose outcome is unknown stays, because a second one could add to it.
+            Command::ClearRaise if self.pending() => {}
             Command::ClearRaise => self.change(|state| state.live.raise = None),
             Command::Unconfirmed(why) if why.is_empty() => {}
-            Command::Unconfirmed(why) => self.change(|state| {
-                state.live.notice.clone_from(&why);
-                state.live.raise = Some(Raise::Failed(why));
-            }),
+            Command::Unconfirmed(why) => {
+                let pending = self.pending();
+                self.change(|state| {
+                    state.live.notice.clone_from(&why);
+                    if !pending {
+                        state.live.raise = Some(Raise::Failed(why));
+                    }
+                });
+            }
             Command::Select(index) => {
                 self.change(|state| state.selected = index.min(state.clusters.len().saturating_sub(1)));
                 self.save();
@@ -333,6 +377,8 @@ impl Runner {
                 self.enrolling = None;
                 self.change(|state| state.joining = None);
             }
+            // Without its key, the outcome could never be known.
+            Command::Leave if self.pending() => {}
             Command::Leave => {
                 if let Some(saved) = self.cluster() {
                     self.host.delete_key(&saved.key_name());
@@ -345,10 +391,19 @@ impl Runner {
                     self.start_over();
                 }
             }
-            Command::Raise { schema, by } => {
+            Command::Raise { cluster, schema, by } => {
+                // Two confirmations can be open at once. One sheet makes one change.
+                let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let elsewhere = state.cluster().is_none_or(|saved| saved.cluster != cluster);
+                let made = elsewhere || matches!(state.live.raise, Some(Raise::Asking { .. } | Raise::Done(_)));
+                drop(state);
+                if made {
+                    return;
+                }
                 let Some(operation) = operation_id() else { return };
-                self.raising = Some(Raising { schema, by, operation, tries: 0 });
-                self.change(|state| state.live.raise = Some(Raise::Asking));
+                let raising = Raising { schema, by, operation, tries: 0, until_ms: now_ms() + RAISE_WAIT_MS };
+                self.change(|state| state.live.raise = Some(raising.asking()));
+                self.raising.insert(cluster, raising);
             }
             Command::WatchMetrics(on) => {
                 self.metrics = on;
@@ -457,7 +512,7 @@ impl Runner {
                 }
             }
         }
-        let name = self.host.device_name();
+        let name = claimed_name(&self.host.device_name(), self.host.device_kind());
         let answer = enrolling.session.as_mut().map(|session| session.call::<Access>("claim", &name, 0, ""));
         match answer {
             Some(Ok(access)) if access.state == "approved" => {
@@ -472,13 +527,7 @@ impl Runner {
                     fail(self, &format!("The key could not be kept: {why}"));
                     return;
                 }
-                self.change(|state| {
-                    state.joining = None;
-                    state.clusters.push(saved);
-                    state.selected = state.clusters.len() - 1;
-                });
-                self.save();
-                self.start_over();
+                self.keep(saved);
             }
             Some(Ok(access)) => {
                 self.change(|state| {
@@ -495,6 +544,25 @@ impl Runner {
                 self.enrolling = Some(enrolling);
             }
         }
+    }
+
+    /// Opens a cluster that was just joined. An older entry for it, which may
+    /// have been revoked, goes with its key once the new one is written.
+    fn keep(&mut self, saved: Saved) {
+        let same = |entry: &Saved| (entry.cluster, entry.cluster_key) == (saved.cluster, saved.cluster_key);
+        let mut old = Vec::new();
+        self.change(|state| {
+            state.joining = None;
+            let at = state.clusters.iter().position(same).unwrap_or(state.clusters.len());
+            (old, state.clusters) = std::mem::take(&mut state.clusters).into_iter().partition(same);
+            state.clusters.insert(at, saved.clone());
+            state.selected = at;
+        });
+        self.save();
+        for entry in old.iter().filter(|entry| entry.device != saved.device) {
+            self.host.delete_key(&entry.key_name());
+        }
+        self.start_over();
     }
 
     fn lose(&mut self, why: &str) {
@@ -565,6 +633,10 @@ impl Runner {
                 self.connect(&saved);
             }
             if self.session.is_none() {
+                let _ = self.step_raise();
+                if let Some(raising) = self.raising.get(&saved.cluster) {
+                    wait = wait.min(Duration::from_millis((raising.until_ms - now_ms()).max(0) as u64));
+                }
                 return wait.min(self.retry_at.saturating_duration_since(Instant::now()));
             }
         }
@@ -647,9 +719,15 @@ impl Runner {
     /// The same operation repeats until its outcome is known: the cluster
     /// applies an operation once however often it arrives.
     fn step_raise(&mut self) -> Result<(), Failure> {
-        let Some(mut raising) = self.raising.take() else { return Ok(()) };
+        let Some(cluster) = self.cluster().map(|saved| saved.cluster) else { return Ok(()) };
+        let Some(mut raising) = self.raising.remove(&cluster) else { return Ok(()) };
+        if now_ms() >= raising.until_ms {
+            self.report_at = Instant::now();
+            self.change(|state| state.live.raise = Some(Raise::Failed(UNANSWERED.into())));
+            return Ok(());
+        }
         let Some(session) = self.session.as_mut() else {
-            self.raising = Some(raising);
+            self.raising.insert(cluster, raising);
             return Ok(());
         };
         #[derive(Deserialize)]
@@ -660,12 +738,10 @@ impl Runner {
             Ok(raised) => Raise::Done(raised.budget),
             Err(failure) if failure.lost && raising.tries < 5 => {
                 raising.tries += 1;
-                self.raising = Some(raising);
+                self.raising.insert(cluster, raising);
                 return Err(failure);
             }
-            Err(failure) if failure.lost => {
-                Raise::Failed("The cluster did not answer. Check the budget before you try again.".into())
-            }
+            Err(failure) if failure.lost => Raise::Failed(UNANSWERED.into()),
             Err(failure) => Raise::Failed(failure.why),
         };
         self.report_at = Instant::now();
@@ -705,5 +781,129 @@ impl Live {
         let on = |machine| report.placed(machine, self.load.as_ref()).iter().map(|row| row.application).filter(|id| ids.contains(id)).collect();
         let machines: Vec<Vec<u16>> = report.machines.iter().map(on).collect();
         self.colors.update(&ids, &machines);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::panels::tests::Quiet;
+
+    fn runner() -> Runner {
+        // The senders are gone, which nothing here waits on.
+        let runner = Runner::new(Arc::new(Quiet::default()), Arc::default(), channel().1, channel().0, true);
+        let saved = |id: u8| Saved { cluster: [id; 16], device: [id; 16], ..Saved::default() };
+        runner.change(|state| state.clusters = vec![saved(1), saved(2)]);
+        runner
+    }
+
+    fn raise(runner: &mut Runner, schema: &str) {
+        let cluster = runner.cluster().unwrap().cluster;
+        runner.obey(Command::Raise { cluster, schema: schema.into(), by: 1 });
+    }
+
+    fn shown(runner: &Runner) -> Option<Raise> {
+        runner.state.lock().unwrap().live.raise.clone()
+    }
+
+    fn operation(runner: &Runner) -> Option<String> {
+        let cluster = runner.cluster().unwrap().cluster;
+        runner.raising.get(&cluster).map(|raising| raising.operation.clone())
+    }
+
+    #[test]
+    fn any_device_name_can_be_claimed() {
+        assert_eq!(claimed_name("Study Mac", "Mac"), "Study Mac");
+        assert_eq!(claimed_name("Study\tMac\n", "Mac"), "StudyMac");
+        assert_eq!(claimed_name(" \u{7f}", "Mac"), "Mac");
+        // Three bytes each, so that 64 falls inside the 22nd.
+        assert_eq!(claimed_name(&"\u{66f8}".repeat(30), "Mac"), "\u{66f8}".repeat(21));
+    }
+
+    #[test]
+    fn a_change_that_may_have_happened_is_not_made_twice() {
+        let mut runner = runner();
+        raise(&mut runner, "large");
+        let first = operation(&runner);
+        assert!(first.is_some());
+        // The connection is gone, and the person opens the sheet again.
+        runner.obey(Command::ClearRaise);
+        runner.obey(Command::Unconfirmed("Canceled".into()));
+        assert_eq!(shown(&runner), Some(Raise::Asking { schema: "large".into(), by: 1 }));
+        raise(&mut runner, "large");
+        assert_eq!(operation(&runner), first);
+
+        // Nor does it happen long after it was asked for.
+        assert!(runner.step_raise().is_ok() && operation(&runner) == first);
+        runner.raising.get_mut(&[1; 16]).unwrap().until_ms = now_ms();
+        assert!(runner.step_raise().is_ok() && operation(&runner).is_none());
+        assert_eq!(shown(&runner), Some(Raise::Failed(UNANSWERED.into())));
+
+        // A second confirmation of the same sheet comes after the change.
+        runner.change(|state| state.live.raise = Some(Raise::Done(7)));
+        raise(&mut runner, "large");
+        assert!(operation(&runner).is_none());
+        runner.obey(Command::ClearRaise);
+        raise(&mut runner, "large");
+        assert!(operation(&runner).is_some());
+    }
+
+    #[test]
+    fn joining_again_replaces_the_old_entry() {
+        let mut runner = runner();
+        let devices = |runner: &Runner| {
+            let state = runner.state.lock().unwrap();
+            (state.clusters.iter().map(|saved| saved.device[0]).collect::<Vec<_>>(), state.selected)
+        };
+        let old = runner.cluster().unwrap();
+        runner.host.store_key(&old.key_name(), &[1; 32]).unwrap();
+        // A join that has not been approved changes nothing.
+        let (name, addresses) = (String::new(), String::new());
+        runner.join(Invitation { cluster: old.cluster, cluster_key: old.cluster_key, id: [7; 16], secret: [0; 32], expires_at_ms: 0, name, addresses });
+        runner.step_enrollment();
+        assert_eq!(devices(&runner), (vec![1, 2], 0));
+        assert!(runner.host.load_key(&old.key_name()).is_ok());
+        runner.obey(Command::Select(1));
+        runner.keep(Saved { device: [7; 16], ..old.clone() });
+        assert_eq!(devices(&runner), (vec![7, 2], 0));
+        assert!(runner.host.load_key(&old.key_name()).is_err());
+        let stored: Stored = serde_json::from_str(&runner.host.load("clusters").unwrap()).unwrap();
+        assert_eq!((stored.clusters[0].device, stored.clusters.len()), ([7; 16], 2));
+        // The same number with another key is not the same cluster.
+        runner.keep(Saved { device: [8; 16], cluster_key: [9; 32], ..old });
+        assert_eq!(devices(&runner), (vec![7, 2, 8], 2));
+    }
+
+    #[test]
+    fn a_change_without_an_outcome_stays_with_its_cluster() {
+        let mut runner = runner();
+        let returned = |runner: &Runner| runner.state.lock().unwrap().returned.is_some();
+        raise(&mut runner, "large");
+        let first = operation(&runner);
+        // Its key is needed to learn the outcome.
+        runner.obey(Command::Leave);
+        assert_eq!(runner.state.lock().unwrap().clusters.len(), 2);
+
+        // The other cluster neither shows it nor is asked for it, and can have its own.
+        runner.obey(Command::Select(1));
+        assert!(!returned(&runner) && shown(&runner).is_none() && operation(&runner).is_none());
+        // A confirmation given late does not reach another cluster.
+        runner.obey(Command::Raise { cluster: [1; 16], schema: "large".into(), by: 1 });
+        assert!(operation(&runner).is_none());
+        raise(&mut runner, "small");
+
+        runner.obey(Command::Select(0));
+        assert!(returned(&runner) && operation(&runner) == first);
+        assert_eq!(shown(&runner), Some(Raise::Asking { schema: "large".into(), by: 1 }));
+
+        // Too late to make it: the person learns that on the way back.
+        runner.obey(Command::Select(1));
+        runner.raising.get_mut(&[1; 16]).unwrap().until_ms = now_ms();
+        assert!(runner.step_raise().is_ok() && runner.raising.len() == 2);
+        runner.obey(Command::Select(0));
+        assert!(returned(&runner) && runner.step_raise().is_ok());
+        assert_eq!(shown(&runner), Some(Raise::Failed(UNANSWERED.into())));
+        runner.obey(Command::Leave);
+        assert_eq!(runner.state.lock().unwrap().clusters.len(), 1);
     }
 }

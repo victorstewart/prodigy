@@ -118,6 +118,81 @@ static void testGreenClientListenerCutover(TestSuite& suite)
   thisBrain->mesh = savedMesh;
 }
 
+// Green members of a single writer start before the cutover names the one that
+// serves clients.
+static void testSingleWriterCutoverListener(TestSuite& suite)
+{
+  using Phase = StatefulWorkerTopologyUpgradePhase;
+  ApplicationDeployment deployment = {};
+  auto& plan = deployment.plan;
+  plan = makeDeploymentPlan(TestMesh::ShardedB::applicationID, 9);
+  plan.config.type = ApplicationType::stateful;
+  plan.isStateful = true;
+  plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  prodigyDeriveStatefulServicePrefixes(plan.stateful, plan.config.applicationID);
+  deployment.nShardGroups = 1;
+  deployment.statefulWorkerTopologyUpgradePending = true;
+  deployment.statefulWorkerTopologyUpgradePhase = Phase::greenBootstrap;
+  deployment.statefulWorkerTopologyUpgradeOperationID = 77;
+  deployment.statefulWorkerTopologyUpgradeSourceEpoch = 11;
+  deployment.statefulWorkerTopologyUpgradeTargetEpoch = 22;
+  deployment.statefulWorkerTopologyUpgradeTargetWorkerCount = 4;
+  deployment.statefulWorkerTopologyLockedShardGroups.insert(0);
+  const uint64_t client = StatefulMeshRoles::forShardGroup(plan.stateful, plan.config.applicationID, 0).client;
+
+  ContainerView greens[3];
+  Vector<BrainReplicatedContainerRuntimeState> states;
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ContainerView& green = greens[index];
+    green.uuid = 0x77114000 + index;
+    green.isStateful = true;
+    green.state = ContainerState::healthy;
+    green.applicationID = plan.config.applicationID;
+    green.deploymentID = plan.config.deploymentID();
+    auto& topology = green.explicitStatefulTopology;
+    topology.operationID = 77;
+    topology.sourceEpoch = 11;
+    topology.topologyEpoch = topology.targetEpoch = 22;
+    topology.workerCount = 4;
+    topology.servingMode = StatefulTopologyServingMode::catchupOnly;
+    topology.bridgeMode = StatefulTopologyBridgeMode::sourceToTarget;
+    deployment.declareContainerServices(&green, true, DataStrategy::none, false, {});
+    states.emplace_back().plan = green.generatePlan(plan, 1);
+    ContainerPlan launch = states.back().plan;
+    green.clientListenerPort = prodigyBindClientListener(plan, launch, uint16_t(5000 + index));
+    suite.expect(!states.back().plan.advertisements.contains(client) && launch.advertisements.contains(client) &&
+                     launch.statefulMeshRoles.client == client && launch.advertisements.at(client).port == 5000 + index &&
+                     green.clientListenerPort == 5000 + index, "single_writer_green_starts_with_an_undeclared_listener");
+    deployment.containers.insert(&green);
+  }
+  auto serving = [&](Vector<BrainReplicatedContainerRuntimeState> decided) -> const ContainerView * {
+    if (!deployment.projectStatefulServingPlans(Phase::blueDraining, decided)) return nullptr;
+    const ContainerView *only = nullptr;
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      const auto declared = decided[index].plan.advertisements.find(client);
+      if (declared == decided[index].plan.advertisements.end()) continue;
+      if (only != nullptr || declared->second.port != greens[index].clientListenerPort) return nullptr;
+      only = &greens[index];
+    }
+    return only;
+  };
+  suite.expect(serving(states) == &greens[0], "single_writer_cutover_offers_the_port_that_the_process_bound");
+  greens[0].clientListenerPort = greens[1].clientListenerPort = 0;
+  suite.expect(serving(states) == &greens[2], "single_writer_cutover_names_a_member_that_listens");
+  greens[2].clientListenerPort = 0;
+  auto deaf = states;
+  suite.expect(!deployment.projectStatefulServingPlans(Phase::blueDraining, deaf), "single_writer_cutover_waits_for_a_member_that_listens");
+  for (ContainerView& green : greens) deployment.containers.erase(&green);
+
+  // A replica that no cutover promotes never serves clients.
+  ContainerPlan replica = states.front().plan;
+  replica.statefulTopology.operationID = 0;
+  suite.expect(prodigyBindClientListener(plan, replica, 5000) == 0 && !replica.advertisements.contains(client),
+               "standing_replica_starts_without_a_client_listener");
+}
+
 static void testStatefulServingLaunchAdmission(TestSuite& suite)
 {
   ScopedFreshRing ring = {};
@@ -130,6 +205,7 @@ static void testStatefulServingLaunchAdmission(TestSuite& suite)
   thisBrain = &brain;
   brain.weAreMaster = true;
   testGreenClientListenerCutover(suite);
+  testSingleWriterCutoverListener(suite);
   brain.nBrains = 1;
   brain.hasAuthoritativeTopology = true;
   ClusterMachine self = {}; self.uuid = local.uuid; self.isBrain = true;
@@ -325,6 +401,7 @@ static void testStatefulClientChangeFollowsTheSingleHolder(TestSuite& suite)
     machine.neuron.fslot = 80;
     brain.machines.insert(&machine);
     brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+    brain.persistedMachineInventoryUploaded.insert(machine.uuid);
 
     ProdigyStatefulServingAuthority authority = {};
     authority.deploymentID = deployment.plan.config.deploymentID();

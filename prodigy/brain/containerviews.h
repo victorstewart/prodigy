@@ -27,6 +27,10 @@ public:
   Vector<uint32_t> assignedGPUMemoryMBs;
   Vector<AssignedGPUDevice> assignedGPUDevices;
   uint8_t fragment;
+  // The port that this member's process bound for its group's client role when
+  // it started, or 0. A serving record can keep the member from declaring the
+  // role meanwhile. The Neuron's inventory carries it to a new master.
+  uint16_t clientListenerPort = 0;
 
   uint32_t nCrashes;
   uint64_t statefulReseedControlGeneration = 0;
@@ -208,6 +212,9 @@ public:
   // ContainerPlan::initialEmptyStoreAuthorized: set at a genesis
   // construction, cleared at the first healthy report and never set again.
   bool initialEmptyStoreAuthorized = false;
+  // Whether this member ever reported healthy; empty while this Brain can't
+  // tell. A Neuron keeps reporting `scheduled` for one that never did.
+  std::optional<bool> reportedHealthy;
 
   // Runtime resource assignments tracked on the brain
   uint16_t runtime_nLogicalCores = 0;
@@ -622,7 +629,7 @@ public:
     {
       port = Random::generateNumberWithNBits<16, uint16_t>();
 
-    } while (port < 1024 || advertisingOnPorts.contains(port));
+    } while (port < 1024 || port == clientListenerPort || advertisingOnPorts.contains(port));
 
     return port;
   }

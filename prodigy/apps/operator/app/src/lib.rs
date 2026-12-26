@@ -352,6 +352,12 @@ impl OperatorApp {
             }),
             Action::Retry => self.worker.send(Command::Retry),
             Action::Review { schema, by } => {
+                // The sheet of a change that is still being made comes back instead.
+                let made = match &self.worker.state().live.raise {
+                    Some(worker::Raise::Asking { schema, by }) => Some((schema.clone(), *by)),
+                    _ => None,
+                };
+                let (schema, by) = made.unwrap_or((schema, by));
                 self.worker.send(Command::ClearRaise);
                 self.open(Sheet::Budget { schema, by });
             }
@@ -366,7 +372,8 @@ impl OperatorApp {
             Action::Raise => {
                 if let Some(Sheet::Budget { schema, by }) = self.ui.sheet.clone() {
                     let reason = format!("Change the budget for {schema} machines");
-                    self.confirmed(&reason, Command::Raise { schema, by });
+                    let Some(cluster) = self.worker.state().cluster().map(|saved| saved.cluster) else { return };
+                    self.confirmed(&reason, Command::Raise { cluster, schema, by });
                 }
             }
             Action::Clusters => self.open(Sheet::Clusters),
@@ -454,12 +461,14 @@ impl OperatorApp {
     }
 
     /// Asks for an operation's arguments, then runs it.
-    fn operation(&self, name: &str) {
+    fn operation(&self, wanted: &str) {
         let Some(desk) = &self.desk else { return };
-        let Some(operation) = desk.state().operations.iter().find(|operation| operation.name == name).cloned() else { return };
-        let upgrade = if ["planUpgrade", "updateProdigy"].contains(&name) { desk.upgrade_id() } else { String::new() };
-        let title = desk_screens::offer_title(name).unwrap_or(name);
-        let form = desk::form(&operation, title, &self.target().unwrap_or_default(), &upgrade);
+        let state = desk.state();
+        let Some(operation) = desk::find(&state.operations, wanted).cloned() else { return };
+        let title = desk_screens::offer_title(&operation.name).map_or_else(|| desk::called(&state.operations, &operation), str::to_owned);
+        drop(state);
+        let upgrade = if ["planUpgrade", "updateProdigy"].contains(&operation.name.as_str()) { desk.upgrade_id() } else { String::new() };
+        let form = desk::form(&operation, &title, &self.target().unwrap_or_default(), &upgrade);
         let (desk, host) = (desk.clone(), Arc::clone(&self.host));
         self.host.ask(&form.clone(), Box::new(move |answers| {
             if let Some(answers) = answers {
@@ -510,6 +519,14 @@ impl OperatorApp {
         let started = self.desk.as_ref().and_then(|desk| desk.change_quietly(|state| state.show.take()));
         if let Some(id) = started {
             self.go(|ui| (ui.run, ui.sheet) = (Some(id), None));
+        }
+    }
+
+    /// Back on a cluster whose budget change had no outcome, its sheet opens again.
+    fn show_returned_raise(&mut self) {
+        let returned = self.worker.state().returned.take();
+        if let Some((schema, by)) = returned {
+            self.open(Sheet::Budget { schema, by });
         }
     }
 
@@ -842,6 +859,7 @@ impl App for OperatorApp {
             self.joined_by(&link);
         }
         self.follow_new_run();
+        self.show_returned_raise();
         if self.draw(&ctx, uploader) { FrameDemand::NextVsync } else { FrameDemand::Idle }
     }
 

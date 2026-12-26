@@ -111,6 +111,7 @@ public:
   bool provisioningFreezeCapabilityAcknowledged = false;
   bool operatorDevicesCapabilityAcknowledged = false;
   bool osUpdateStopCapabilityAcknowledged = false;
+  bool shardGrowthCapabilityAcknowledged = false;
   bool transportCredentialCompactionCapabilityAcknowledged = false;
   bool retainedContainersCapabilityAcknowledged = false;
   // It reconciled with this master and has not been told which containers exist.
@@ -241,6 +242,7 @@ public:
     provisioningFreezeCapabilityAcknowledged = false;
     operatorDevicesCapabilityAcknowledged = false;
     osUpdateStopCapabilityAcknowledged = false;
+    shardGrowthCapabilityAcknowledged = false;
     transportCredentialCompactionCapabilityAcknowledged = false;
     retainedContainersCapabilityAcknowledged = false;
     retainedContainersDue = false;
@@ -735,6 +737,47 @@ public:
   bytell_hash_map<uint64_t, DeploymentPlan> deploymentPlans;
   Vector<ProdigyStatefulWorkerTopologyUpgradeOperation> statefulWorkerTopologyUpgradeRuntimeState;
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
+  // The shard groups that are being added, by deployment ID. This master
+  // knows them also while a connected Brain can't read the durable record.
+  Vector<ProdigyShardGrowth> shardGrowthRuntimeState;
+
+  const ProdigyShardGrowth *shardGrowth(uint64_t deploymentID) const
+  {
+    for (const auto& growth : shardGrowthRuntimeState)
+      if (growth.deploymentID == deploymentID) return &growth;
+    return nullptr;
+  }
+
+  // Commits the growths and returns the revision that carries them.
+  virtual uint64_t commitShardGrowths(void) { return 0; }
+  // Whichever Brain leads next knows this revision or a later one.
+  virtual bool authorityRevisionHeld(uint64_t) const { return true; }
+  virtual uint64_t authorityTerm(void) const { return 0; }
+
+  uint64_t openShardGrowth(const ProdigyShardGrowth& growth)
+  {
+    std::erase_if(shardGrowthRuntimeState, [&](const auto& known) { return known.deploymentID == growth.deploymentID; });
+    const auto next = std::find_if(shardGrowthRuntimeState.begin(), shardGrowthRuntimeState.end(),
+                                   [&](const auto& known) { return known.deploymentID > growth.deploymentID; });
+    shardGrowthRuntimeState.insert(next, growth);
+    return commitShardGrowths();
+  }
+
+  uint64_t closeShardGrowth(uint64_t deploymentID)
+  {
+    std::erase_if(shardGrowthRuntimeState, [&](const auto& growth) { return growth.deploymentID == deploymentID; });
+    return commitShardGrowths();
+  }
+
+  // The process of this lost member can't run any more: its machine is gone
+  // for good, or is connected and has reported what it runs without it.
+  virtual bool lostStatefulMemberGone(const ContainerView *) const { return true; }
+  // The same for a member that nobody remembers.
+  virtual bool everyMachineReportedItsContainers(void) const { return true; }
+  virtual bool machineReportedItsContainers(const Machine *) const { return true; }
+  // From now on their machines are told to stop these members, and no report
+  // brings one back. True once every later master knows it too.
+  virtual bool supersedeStatefulMembers(const Vector<ContainerView *>&) { return true; }
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdateRuntimeState;
   Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
   // The wall clock minus the clock that never steps, as last seen; 0 before
@@ -838,6 +881,8 @@ public:
   }
   uint64_t singleHolderRandom(void);
   bool singleHolderDeclared(const ContainerView *container, uint64_t service) const;
+  bool singleHolderMember(const ContainerView *container, uint64_t service) const;
+  bool singleHolderReleased(uint64_t service) const;
   bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;
   bool singleHolderFit(const ContainerView *container) const;
   bool singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes = nullptr);
@@ -1283,6 +1328,7 @@ public:
   virtual const ProdigyStatefulServingAuthority *statefulReseedRepairOf(const ContainerView *) const { return nullptr; }
   // Why repairs of this deployment stay open although their replacement is gone.
   virtual String lostStatefulReseedHold(uint64_t) const { return {}; }
+  virtual String staleServingMemberHold(uint64_t) const { return {}; }
   // Why shard groups of this deployment serve no clients although a serving
   // record names the member that should.
   virtual String servingClientHold(uint64_t) const { return {}; }
@@ -1308,7 +1354,11 @@ public:
   }
   virtual void deliverStatefulMemberRetirementsTo(ContainerView *) {}
   virtual bool desiredStatefulReplicaCount(uint64_t, uint32_t, uint32_t&) const { return false; }
-  virtual uint32_t desiredStatefulShardGroupCount(uint64_t) const { return 0; }
+  virtual uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID) const
+  {
+    const auto *growth = shardGrowth(deploymentID);
+    return growth ? growth->shardGroup + 1 : 0;
+  }
   // A promoted master materializes every durable plan before its retained
   // inventory is attested; deployment lifecycles resume only after that
   // inventory recovery barrier opens.

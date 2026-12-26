@@ -4794,6 +4794,12 @@ public:
     // The storage grant itself. observedStorageMB counts its backing, which
     // is the same for every grant up to the loop minimum.
     uint32_t observedStorageGrantMB = 0;
+    // What the process still holds for a role that the serving record no
+    // longer gives it.
+    Vector<AdvertisementPairing> withdrawnPairings = {};
+    // The port that the process bound for the client role, also when the
+    // serving record names another member for it.
+    uint16_t clientListenerPort = 0;
   };
 
   bool stateUploadPlansOwnReportedMachineFragment(
@@ -4887,7 +4893,9 @@ public:
         validatedPlans.push_back(std::move(validated));
         continue;
       }
-      if (!projectStatefulServingPlan(plan, machineUUID))
+      if (auto listener = plan.advertisements.find(plan.statefulMeshRoles.client); listener != plan.advertisements.end())
+        validated.clientListenerPort = listener->second.port;
+      if (!projectStatefulServingPlan(plan, machineUUID, nullptr, &validated.withdrawnPairings))
       {
         malformedStateUpload = true;
         return false;
@@ -4929,6 +4937,9 @@ public:
 
     masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations = statefulWorkerTopologyUpgradeRuntimeState;
     masterAuthorityRuntimeState.deferredStatefulScaleIntents = deferredStatefulScaleIntentRuntimeState;
+    if (shardGrowthRecordWithheld && shardGrowthReadersCurrent()) shardGrowthRecordWithheld = false;
+    masterAuthorityRuntimeState.shardGrowths = shardGrowthRecordWithheld ? Vector<ProdigyShardGrowth>{} : shardGrowthRuntimeState;
+    masterAuthorityRuntimeState.supersededMembers = shardGrowthRecordWithheld ? Vector<ProdigySupersededMember>{} : supersededMembers;
     masterAuthorityRuntimeState.statefulInPlaceUpdates = statefulInPlaceUpdateRuntimeState;
     // A pre-v38 follower cannot decode the slot and would stop acknowledging
     // every later generation.  While one is in the topology the holds stay
@@ -8376,7 +8387,9 @@ public:
     String failure;
     if (enqueueDNSRecordLease(routableResourceLeaseRuntimeState.back(), failure, controlID) == false)
     {
-      finishDNSControl(controlID, lease, false, failure);
+      // The caller answers a rejected request, once.
+      pendingDNSControls.erase(controlID);
+      response.failure.assign(failure);
       return false;
     }
     if (auto it = pendingDNSControls.find(controlID); it != pendingDNSControls.end())
@@ -8446,7 +8459,9 @@ public:
     String failure;
     if (enqueueDNSRecordLease(dnsLease, failure, controlID) == false)
     {
-      finishDNSControl(controlID, dnsLease, false, failure);
+      // The caller answers a rejected request, once.
+      pendingDNSControls.erase(controlID);
+      response.failure.assign(failure);
       return false;
     }
     if (auto it = pendingDNSControls.find(controlID); it != pendingDNSControls.end())
@@ -14327,7 +14342,7 @@ public:
 
   uint32_t desiredStatefulShardGroupCount(uint64_t deploymentID) const override
   {
-    uint32_t observed = 0;
+    uint32_t observed = BrainBase::desiredStatefulShardGroupCount(deploymentID);
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities) {
       if (authority.deploymentID != deploymentID) continue;
       for (const auto& member : authority.members) {
@@ -14982,6 +14997,14 @@ public:
     }
   }
 
+  // Known to this master to serve from a copy of its group's data.
+  bool holdsStatefulData(ApplicationDeployment& owner, ContainerView& member) const
+  {
+    return member.state == ContainerState::healthy && member.runtimeReady && !member.processLost && !member.recoveryHeld &&
+        member.effectiveStatefulTopology(owner.plan).servingMode == StatefulTopologyServingMode::serve &&
+        neuronControlStreamActive(member.machine) && !statefulReseedRequired(&member) && !statefulReseedPredecessorExcluded(&member);
+  }
+
   // What keeps a repair open whose replacement is gone. Neither of its own two
   // members counts as a holder of the group's data.
   const char *lostStatefulReseedRefusal(const ProdigyStatefulServingAuthority& repair, ApplicationDeployment& owner,
@@ -14993,11 +15016,7 @@ public:
       return "its predecessor has not reported its stale store to this master";
     if (std::none_of(owner.containers.begin(), owner.containers.end(), [&](ContainerView *member) {
           return member && member->isStateful && member->shardGroup == repair.allMastersSeedBootstrap.shardGroup &&
-              member != predecessor && member->uuid != repair.replacementContainerUUID &&
-              member->state == ContainerState::healthy && member->runtimeReady && !member->processLost && !member->recoveryHeld &&
-              member->effectiveStatefulTopology(owner.plan).servingMode == StatefulTopologyServingMode::serve &&
-              neuronControlStreamActive(member->machine) && !statefulReseedRequired(member) &&
-              !statefulReseedPredecessorExcluded(member);
+              member != predecessor && member->uuid != repair.replacementContainerUUID && holdsStatefulData(owner, *member);
         })) return "no other member of the group is known to hold its data; bring one back";
     if (!servingRecordEndReadersCurrent()) return "a connected Brain runs an earlier version; update Prodigy on every Brain";
     return nullptr;
@@ -15089,6 +15108,75 @@ public:
       else if (!repair->members.empty())
         holdLostStatefulReseed(*repair, "its machine has not confirmed that it is gone; bring the machine back or remove it");
     }
+  }
+
+  // Why a member of a settled group stays although its store is stale. A
+  // settled record has no room for a repair beside its three members: this one
+  // stops first, and the two that hold the data seed the next one.
+  const char *staleServingMemberRefusal(const ProdigyStatefulServingAuthority& record,
+                                        const ProdigyStatefulServingAuthorityMember& stale, ContainerView& view) const
+  {
+    if (conditionalSlotApplications.contains(record.applicationID) || record.conditionalHandoff.operationID ||
+        view.explicitStatefulTopology.hasConditionalSlotExtension()) return "a position of a conditional store is not filled again";
+    if (view.recoveryHeld) return "it is held by recovery";
+    const auto owner = deployments.find(record.deploymentID);
+    if (owner == deployments.end() || !owner->second || !owner->second->containers.contains(&view)) return "its version is not running";
+    if (std::count_if(record.members.begin(), record.members.end(), [&](const auto& member) {
+          const auto other = containers.find(member.containerUUID);
+          return member.shardGroup == stale.shardGroup && member.containerUUID != stale.containerUUID && other != containers.end() &&
+              other->second && owner->second->containers.contains(other->second) && holdsStatefulData(*owner->second, *other->second);
+        }) != statefulShardGroupReplicaCount - 1) return "the two others are not both serving and known to hold the data";
+    if (!record.allMasters && stale.advertiseClient) return "it still has the client role";
+    if (!owner->second->canReplaceStaleMember(&view)) return "its deployment is still being changed";
+    if (!relocationMachineServes(view.machine, true)) return "its machine cannot confirm that it stops";
+    return nullptr;
+  }
+
+  // Each member of a settled group whose store is stale, and why it stays.
+  template <typename Visit>
+  void forEachStaleServingMember(Visit&& visit) const
+  {
+    for (const auto& record : masterAuthorityRuntimeState.statefulServingAuthorities)
+    {
+      if (record.initialCohortV1 || record.phase != StatefulWorkerTopologyUpgradePhase::none) continue;
+      for (const auto& member : record.members)
+        if (const auto live = containers.find(member.containerUUID);
+            live != containers.end() && live->second && ApplicationDeployment::statefulMemberLive(live->second) &&
+            statefulReseedRequired(live->second))
+          visit(record, member, *live->second, staleServingMemberRefusal(record, member, *live->second));
+    }
+  }
+
+  // On the heartbeat. The next member takes the place in the record as that of
+  // a lost one does, once the stale one is gone.
+  void replaceStaleServingMembers()
+  {
+    if (!isActiveMaster() || !statefulServingRecoveryReady() || !standingServingRecordPeersCapable() ||
+        !containerRetirementAuthorityAcknowledged()) return;
+    Vector<std::pair<ApplicationDeployment *, ContainerView *>> replaced;
+    forEachStaleServingMember([&](const auto& record, const auto&, ContainerView& view, const char *refusal) {
+      auto *owner = refusal ? nullptr : deployments.find(record.deploymentID)->second;
+      // One at a time in each deployment.
+      if (owner && std::none_of(replaced.begin(), replaced.end(), [&](const auto& other) { return other.first == owner; }))
+        replaced.emplace_back(owner, &view);
+    });
+    for (const auto& [owner, view] : replaced) owner->replaceStaleMember(view);
+  }
+
+  String staleServingMemberHold(uint64_t deploymentID) const override
+  {
+    String holds = {};
+    if (!isActiveMaster() || recoveringPersistedNeuronInventory) return holds;
+    forEachStaleServingMember([&](const auto& record, const auto& member, ContainerView&, const char *refusal) {
+      if (record.deploymentID != deploymentID || refusal == nullptr) return;
+      String uuidText = {}, reasonText = {};
+      uuidText.assignItoh(member.containerUUID);
+      reasonText.assign(refusal);
+      if (holds.size()) holds.append("; "_ctv);
+      holds.snprintf_add<"member {} of shard group {itoa} has a stale store, counts for no majority and is not replaced yet: {}"_ctv>(
+          uuidText, member.shardGroup, reasonText);
+    });
+    return holds;
   }
 
   // Whether the version that a record belongs to is gone, with every member.
@@ -15750,6 +15838,9 @@ public:
         kills.insert(container->uuid);
       }
     }
+    if (machine != nullptr)
+      for (const auto& member : supersededMembers)
+        if (member.machineUUID == machine->uuid) kills.insert(member.containerUUID);
     return kills;
   }
 
@@ -16770,9 +16861,9 @@ public:
     return StatefulServingLaunchAdmission::pending;
   }
 
-  // Another member may take the client role of this one: it is being stopped
-  // over the live stream that has withdrawn its pairings, or nothing can still
-  // run it. One whose view merely went with a silent machine may serve on.
+  // This member cannot serve any client: it is being stopped over the live
+  // stream that has withdrawn its pairings, or nothing can still run it. One
+  // whose view merely went with a silent machine may still run.
   bool servingClientEnded(const ProdigyStatefulServingAuthorityMember& member) const
   {
     if (servingMemberGone(member) || retirementMachineGoneForGood(member.machineUUID)) return true;
@@ -16783,11 +16874,13 @@ public:
 
   // A survivor that is known to hold the data and that the single-holder
   // controller accepts: only the member that the record names declares the
-  // role, so that controller cannot correct the choice.
+  // role, so that controller has no other choice. Its Neuron has told this
+  // master what the process listens on.
   bool servingClientCandidate(const ProdigyStatefulServingAuthorityMember& member) const
   {
     const auto live = containers.find(member.containerUUID);
     return live != containers.end() && singleHolderFit(live->second) && live->second->runtimeReady && !live->second->recoveryHeld &&
+        persistedMachineInventoryUploaded.contains(member.machineUUID) &&
         live->second->machine->uuid == member.machineUUID && neuronControlStreamActive(live->second->machine) &&
         prodigyStatefulTopologyServesClients(live->second->explicitStatefulTopology);
   }
@@ -16803,17 +16896,22 @@ public:
       {
         if (!member.advertiseClient) continue;
         const auto live = containers.find(member.containerUUID);
-        if (live != containers.end() && singleHolderFit(live->second)) continue;
-        const char *reason = !servingClientEnded(member) ? "its machine is not connected; another member takes the role once that machine returns without it or is removed"
+        const DeploymentPlan *plan = prodigySingleHolderPlanFor(this, deploymentID);
+        const bool released = plan != nullptr && singleHolderReleased(
+            StatefulMeshRoles::forShardGroup(plan->stateful, record.applicationID, member.shardGroup).client);
+        if (live != containers.end() && singleHolderFit(live->second) && !released) continue;
+        const char *reason = !servingClientEnded(member) ? "its machine is not connected"
             : live != containers.end() && live->second && ApplicationDeployment::statefulMemberLive(live->second) ? "it is not healthy"
-            : std::any_of(record.members.begin(), record.members.end(), [&](const auto& other) {
-                return other.shardGroup == member.shardGroup && other.containerUUID != member.containerUUID && servingClientCandidate(other);
-              }) ? "it is gone; another member is taking the role"
-                 : "it is gone, and no other member is known to hold the data";
-        String uuidText = {}, reasonText = {}, hold = {};
+            : "it is gone";
+        const char *next = std::any_of(record.members.begin(), record.members.end(), [&](const auto& other) {
+                             return other.shardGroup == member.shardGroup && other.containerUUID != member.containerUUID && servingClientCandidate(other);
+                           }) ? "another member is taking the role"
+                              : "no other member can serve and is known to hold the data";
+        String uuidText = {}, reasonText = {}, nextText = {}, hold = {};
         uuidText.assignItoh(member.containerUUID);
         reasonText.assign(reason);
-        hold.snprintf<"shard group {itoa} serves no clients, member {} has that role: {}"_ctv>(member.shardGroup, uuidText, reasonText);
+        nextText.assign(next);
+        hold.snprintf<"shard group {itoa} serves no clients, member {} has that role: {}, and {}"_ctv>(member.shardGroup, uuidText, reasonText, nextText);
         if (holds.size()) holds.append("; "_ctv);
         holds.append(hold);
       }
@@ -16821,8 +16919,12 @@ public:
     return holds;
   }
 
-  // This revises a standing record, which its readers decode already, so a
-  // Brain that went with the lost member's machine need not have proved more.
+  // The single-holder controller decides when the named member loses the role:
+  // its durable record without a holder ends that member's pairings before
+  // another member declares the role. A member that nothing can still run has
+  // none left. This revises a standing record, which its readers decode
+  // already, so a Brain that went with the lost member's machine need not have
+  // proved more.
   bool prepareStatefulClientChange(ApplicationDeployment *deployment, uint32_t shardGroup,
                                    uint128_t failedUUID) override
   {
@@ -16835,6 +16937,7 @@ public:
           return prodigyStatefulServingAuthorityMatchesShard(value, owner->first, shardGroup);
         });
     if (current == masterAuthorityRuntimeState.statefulServingAuthorities.end()) return false;
+    const auto client = StatefulMeshRoles::forShardGroup(deployment->plan.stateful, current->applicationID, shardGroup).client;
     ContainerView *selected = nullptr;
     Vector<ContainerView *> eligible = {};
     for (const auto& member : current->members)
@@ -16844,8 +16947,13 @@ public:
       {
         if (servingClientCandidate(member)) eligible.push_back(containers.find(member.containerUUID)->second);
       }
-      else if (!servingClientEnded(member)) return false;
+      else if (!servingClientEnded(member) && !singleHolderReleased(client)) return false;
     }
+    // An earlier version started members without a listener for the role.
+    // Clients cannot reach them, so they come last.
+    const auto deaf = [](const ContainerView *member) { return member->clientListenerPort == 0; };
+    if (!std::all_of(eligible.begin(), eligible.end(), deaf))
+      eligible.erase(std::remove_if(eligible.begin(), eligible.end(), deaf), eligible.end());
     // The durable single holder is the only chooser: keep it when it is an
     // eligible member; otherwise pick at random among the eligible members,
     // as the single-holder controller does, and the holder follows onto it.
@@ -16860,9 +16968,8 @@ public:
     {
       if (prodigyStatefulServingAuthorityMatchesShard(authority, saved.plan.config.deploymentID(), saved.plan.shardGroup)) states.push_back(saved);
     }
-    const auto client = StatefulMeshRoles::forShardGroup(deployment->plan.stateful, authority.applicationID, shardGroup).client;
     if (!prodigyStatefulServingSelectClient(authority, states, shardGroup, selected->uuid, client,
-        selected->getRandomAdvertisementPort())) return false;
+        selected->clientListenerPort ? selected->clientListenerPort : selected->getRandomAdvertisementPort())) return false;
     return commitStatefulServingDecision(std::move(authority), std::move(states));
   }
 
@@ -17373,6 +17480,15 @@ public:
         });
   }
 
+  // A member with a stale store is replaced once the record is settled again,
+  // so no move waits until it is well. In a conditional store it stays.
+  bool relocationMemberStale(const ProdigyStatefulServingAuthority& move, const ProdigyStatefulServingAuthorityMember& member) const
+  {
+    const auto live = containers.find(member.containerUUID);
+    return live != containers.end() && live->second && statefulReseedRequired(live->second) &&
+        !conditionalTransfer(masterAuthorityRuntimeState, move);
+  }
+
   // A rollout replaces every member, and would freeze an open move with the
   // room that it holds, which can be the only room for the successor. The
   // record of the abort names the original members, so all must be here still.
@@ -17516,7 +17632,8 @@ public:
     for (const auto& member : move->members)
     {
       const bool lost = servingMemberLost(member);
-      if (member.isSource ? lost : relocationGoesOnWithout(*move, member) || relocationMemberReady(*owner->second, *move, member)) continue;
+      if (member.isSource ? lost : relocationGoesOnWithout(*move, member) || relocationMemberStale(*move, member) ||
+                                       relocationMemberReady(*owner->second, *move, member)) continue;
       const Machine *machine = findMachineByUUID(member.machineUUID);
       const bool connected = machine && neuronControlStreamActive(machine);
       if (member.isSource && connected) continue;
@@ -17547,7 +17664,10 @@ public:
     const bool conditional = conditionalTransfer(masterAuthorityRuntimeState, move);
     if (conditional && (deployment->previous || deployment->next || deployment->deployingNewShardGroup ||
                         !conditionalHandoffConfirmed(move))) return false;
-    const bool yields = deployment->rolloutAwaitsMoveEnd();
+    const bool yields = deployment->rolloutAwaitsMoveEnd() ||
+        std::any_of(move.members.begin(), move.members.end(), [&](const auto& member) {
+          return member.containerUUID != move.replacementContainerUUID && relocationMemberStale(move, member);
+        });
     if (weAreMaster && statefulServingRecoveryReady() && masterAuthorityRuntimeState.generation < UINT64_MAX - 1 &&
         memberRelocationLost(move, admittedReplacement || yields))
       return abortMemberRelocation(deployment, move);
@@ -17562,7 +17682,7 @@ public:
     {
       // The abort follows once the replacement is gone too.
       if (auto replacement = containers.find(move.replacementContainerUUID); replacement != containers.end())
-        deployment->stopRelocationReplacement(replacement->second);
+        deployment->stopMember(replacement->second);
       return false;
     }
     const bool admitted = std::any_of(move.members.begin(), move.members.end(), [&](const auto& member) {
@@ -17612,7 +17732,8 @@ public:
       deployment->applyStatefulServingResourceTargets(move, statefulServingRuntimeStates);
     }
     for (const auto& member : move.members)
-      if ((preparing || !member.isSource) && !relocationGoesOnWithout(move, member) && !relocationMemberReady(*deployment, move, member))
+      if ((preparing || !member.isSource) && !relocationGoesOnWithout(move, member) &&
+          (preparing || !relocationMemberStale(move, member)) && !relocationMemberReady(*deployment, move, member))
         return false;
 
     if (conditional && preparing && move.conditionalHandoff.phase != ProdigyConditionalHandoffPhase::verifyReplacement)
@@ -17747,10 +17868,15 @@ public:
       {
         if (!member.advertiseClient) continue;
         auto live = containers.find(member.containerUUID);
-        if (live == containers.end() || live->second == nullptr ||
+        const bool gone = live == containers.end() || live->second == nullptr ||
             live->second->state == ContainerState::destroyed || live->second->state == ContainerState::destroying ||
-            live->second->state == ContainerState::aboutToDestroy || live->second->processLost)
-          return prepareStatefulClientChange(deployment, member.shardGroup, member.containerUUID);
+            live->second->state == ContainerState::aboutToDestroy || live->second->processLost;
+        // One that has just been named declares the role further below.
+        const auto client = StatefulMeshRoles::forShardGroup(deployment->plan.stateful, authority->applicationID, member.shardGroup).client;
+        if (!gone && !(live->second->advertisements.contains(client) && singleHolderReleased(client))) continue;
+        const uint64_t generation = masterAuthorityRuntimeState.generation;
+        (void)prepareStatefulClientChange(deployment, member.shardGroup, member.containerUUID);
+        if (gone || masterAuthorityRuntimeState.generation != generation) return false;
       }
     if (prodigyMemberRelocationPhase(authority->phase))
       return resumeMemberRelocation(deployment, *authority);
@@ -17803,7 +17929,8 @@ public:
   // Neuron inventory reports process/liveness facts. It cannot rewrite the
   // serving decision retained by the authority package.
   bool projectStatefulServingPlan(ContainerPlan& plan, uint128_t machineUUID,
-                                 uint32_t *sealedShardGroups = nullptr) const
+                                 uint32_t *sealedShardGroups = nullptr,
+                                 Vector<AdvertisementPairing> *withdrawn = nullptr) const
   {
     for (const auto& authority : masterAuthorityRuntimeState.statefulServingAuthorities)
     {
@@ -17834,10 +17961,18 @@ public:
       plan.statefulTopology = desired->plan.statefulTopology;
       plan.advertisements = desired->plan.advertisements;
       plan.subscriptions = desired->plan.subscriptions;
+      const bool clientReserved = prodigyStatefulGreenClientReservation(authority.allMasters, plan.statefulTopology);
       for (auto it = plan.advertisementPairings.map.begin(); it != plan.advertisementPairings.map.end();)
-        if (!plan.advertisements.contains(it->first)) it = plan.advertisementPairings.map.erase(it); else ++it;
-      if (prodigyStatefulGreenClientReservation(authority.allMasters, plan.statefulTopology))
-        plan.advertisementPairings.map.erase(plan.statefulMeshRoles.client);
+      {
+        if (plan.advertisements.contains(it->first) && !(clientReserved && it->first == plan.statefulMeshRoles.client))
+        {
+          ++it;
+          continue;
+        }
+        if (withdrawn != nullptr)
+          for (const AdvertisementPairing& pairing : it->second) withdrawn->push_back(pairing);
+        it = plan.advertisementPairings.map.erase(it);
+      }
       for (auto it = plan.subscriptionPairings.map.begin(); it != plan.subscriptionPairings.map.end();)
         if (!plan.subscriptions.contains(it->first)) it = plan.subscriptionPairings.map.erase(it); else ++it;
       return true;
@@ -17973,7 +18108,7 @@ public:
                                     uint128_t containerUUID) const
   {
     ProdigyContainerRetirementJournal journal = {};
-    return !decodeContainerRetirementJournal(state, journal) ||
+    return memberSuperseded(containerUUID) || !decodeContainerRetirementJournal(state, journal) ||
            prodigyFindContainerRetirementIntentInValidatedJournal(journal, containerUUID) != nullptr;
   }
 
@@ -17988,8 +18123,9 @@ public:
   // the state still has a layout from before releases declared their reader.
   uint32_t requiredMasterAuthorityStateReaderVersion() const
   {
-    return masterAuthorityRuntimeState.transportCredentialsCompactedThrough != 0 ? 51
-           : masterAuthorityRuntimeState.osUpdateStop.active()                   ? 50
+    return shardGrowthRecorded()                                               ? 52
+         : masterAuthorityRuntimeState.transportCredentialsCompactedThrough != 0 ? 51
+         : masterAuthorityRuntimeState.osUpdateStop.active()                     ? 50
                                                                                  : 0;
   }
 
@@ -18361,7 +18497,10 @@ public:
     // Paired stateless source retirements share this durable owner but do not
     // require a stateful topology activation. Their own authority/capability
     // predicates remain inside reconcileContainerRetirements.
-    if (!statefulTopologyRetirementActivationEnabled())
+    // Standing records go on without a proof from a Brain that is gone. What
+    // starts a new kind of record asks for every proof itself.
+    if (pendingMothershipUpdateArtifact != nullptr || updateSelfState != UpdateSelfState::idle ||
+        !standingServingRecordPeersCapable())
     {
       (void)reconcileContainerRetirements();
       // A cold-restored stateless planner reservation can be the only pending
@@ -18753,6 +18892,8 @@ public:
     hasCompletedInitialMasterElection = masterAuthorityRuntimeState.hasCompletedInitialMasterElection;
     statefulWorkerTopologyUpgradeRuntimeState = masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations;
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
+    shardGrowthRuntimeState = masterAuthorityRuntimeState.shardGrowths;
+    restoreSupersededMembers();
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     // The restored deadlines are of the wall clock as it is now.
     lateLaunchHealthGraces.clear();
@@ -19428,6 +19569,8 @@ public:
 
     statefulWorkerTopologyUpgradeRuntimeState = masterAuthorityRuntimeState.statefulWorkerTopologyUpgradeOperations;
     deferredStatefulScaleIntentRuntimeState = masterAuthorityRuntimeState.deferredStatefulScaleIntents;
+    shardGrowthRuntimeState = masterAuthorityRuntimeState.shardGrowths;
+    restoreSupersededMembers();
     statefulInPlaceUpdateRuntimeState = masterAuthorityRuntimeState.statefulInPlaceUpdates;
     // The restored deadlines are of the wall clock as it is now.
     lateLaunchHealthGraces.clear();
@@ -20196,6 +20339,183 @@ public:
     return peer && peer->registrationFresh && peer->osUpdateStopCapabilityAcknowledged;
   }
 
+  bool shardGrowthReaderCurrent(const BrainView *peer) const
+  {
+    return peer && peer->registrationFresh && peer->shardGrowthCapabilityAcknowledged;
+  }
+
+  bool shardGrowthReadersCurrent(void) const
+  {
+    return std::all_of(brains.begin(), brains.end(), [&](const BrainView *peer) {
+      return peer == nullptr || !peer->registrationFresh || shardGrowthReaderCurrent(peer);
+    });
+  }
+
+  // A connected Brain that can't read the record would refuse every revision
+  // with it. Meanwhile only this master knows it, and a later one relies on
+  // no earlier copy.
+  bool shardGrowthRecordWithheld = false;
+
+  bool shardGrowthRecorded(void) const
+  {
+    return !masterAuthorityRuntimeState.shardGrowths.empty() || !masterAuthorityRuntimeState.supersededMembers.empty();
+  }
+
+  // The connected Brains changed: record the growths, or take the record back.
+  void settleShardGrowthRecords(void)
+  {
+    shardGrowthRecordWithheld = !shardGrowthReadersCurrent();
+    if (weAreMaster && (!shardGrowthRuntimeState.empty() || !supersededMembers.empty()) &&
+        shardGrowthRecorded() == shardGrowthRecordWithheld) (void)commitShardGrowths();
+  }
+
+  uint64_t commitShardGrowths(void) override
+  {
+    const uint64_t before = masterAuthorityRuntimeState.generation;
+    shardGrowthRecordWithheld = !shardGrowthReadersCurrent();
+    commitMasterAuthorityStateChangeAsync({});
+    // A term without revisions left commits nothing.
+    return masterAuthorityRuntimeState.generation > before ? masterAuthorityRuntimeState.generation : UINT64_MAX;
+  }
+
+  uint64_t authorityTerm(void) const override { return masterAuthorityEpoch; }
+
+  // Under the election by authority state a later master comes from a majority
+  // and has its newest revision. Without it any Brain may lead.
+  bool authorityRevisionHeld(uint64_t generation) const override
+  {
+    if (!isActiveMaster() || !masterAuthorityRuntimeStateDurable || durableMasterAuthorityRuntimeStateGeneration < generation)
+      return false;
+    if (nBrains <= 1) return true;
+    ClusterTopology topology = {};
+    if (!loadAuthoritativeClusterTopology(topology)) return false;
+    uint32_t others = 0, holding = 0;
+    for (const ClusterMachine& member : topology.machines)
+    {
+      if (!member.isBrain || clusterMachineMatchesThisBrain(member)) continue;
+      ++others;
+      holding += peerHoldsAuthorityGeneration(brainPeerForTopologyMember(member), generation) ? 1 : 0;
+    }
+    return authorityElectionRequired() ? holding + 1 > (others + 1) / 2 : holding == others;
+  }
+
+  // This machine's current report of what it runs, if it is back in service.
+  const ContainerRetirementInventory *currentMachineInventory(const Machine *machine) const
+  {
+    if (machine == nullptr || machine->state != MachineState::healthy || !machine->runtimeReady ||
+        !neuronControlStreamActive(machine)) return nullptr;
+    const auto inventory = containerRetirementInventoryByMachine.find(machine->uuid);
+    return inventory != containerRetirementInventoryByMachine.end() && inventory->second.authorityEpoch == masterAuthorityEpoch &&
+                   inventory->second.ioGeneration == machine->neuron.ioGeneration
+               ? &inventory->second : nullptr;
+  }
+
+  bool lostStatefulMemberGone(const ContainerView *container) const override
+  {
+    const Machine *machine = container ? container->machine : nullptr;
+    if (machine == nullptr || !container->processLost) return false;
+    // Only a planned member was never sent to its machine.
+    if (container->state == ContainerState::planned || retirementMachineGoneForGood(machine->uuid)) return true;
+    const auto *inventory = currentMachineInventory(machine);
+    return inventory != nullptr && !inventory->present.contains(container->uuid);
+  }
+
+  bool everyMachineReportedItsContainers(void) const override
+  {
+    return std::all_of(machines.begin(), machines.end(), [&](const Machine *machine) {
+      return currentMachineInventory(machine) != nullptr || retirementMachineGoneForGood(machine->uuid);
+    });
+  }
+
+  bool machineReportedItsContainers(const Machine *machine) const override { return currentMachineInventory(machine) != nullptr; }
+
+  // Lost members whose place was taken, in the order of their UUIDs, and the
+  // revision that recorded each.
+  Vector<ProdigySupersededMember> supersededMembers;
+  bytell_hash_map<uint128_t, uint64_t> supersededMemberRevisions;
+
+  void restoreSupersededMembers(void)
+  {
+    supersededMembers = masterAuthorityRuntimeState.supersededMembers;
+    supersededMemberRevisions.clear();
+    for (const auto& member : supersededMembers)
+      supersededMemberRevisions.insert_or_assign(member.containerUUID, masterAuthorityRuntimeState.generation);
+  }
+
+  bool memberSuperseded(uint128_t containerUUID) const
+  {
+    return std::any_of(supersededMembers.begin(), supersededMembers.end(),
+                       [&](const auto& member) { return member.containerUUID == containerUUID; });
+  }
+
+  bool supersedeStatefulMembers(const Vector<ContainerView *>& members) override
+  {
+    Vector<uint128_t> added;
+    for (const ContainerView *container : members)
+    {
+      if (container == nullptr || container->machine == nullptr || container->machine->uuid == 0 ||
+          supersededMembers.size() >= prodigyShardGrowthMaximumRecords) return false;
+      if (memberSuperseded(container->uuid)) continue;
+      const auto next = std::find_if(supersededMembers.begin(), supersededMembers.end(),
+                                     [&](const auto& member) { return member.containerUUID > container->uuid; });
+      supersededMembers.insert(next, ProdigySupersededMember{container->uuid, container->machine->uuid});
+      added.push_back(container->uuid);
+    }
+    if (!added.empty())
+    {
+      const uint64_t revision = commitShardGrowths();
+      for (uint128_t uuid : added) supersededMemberRevisions.insert_or_assign(uuid, revision);
+    }
+    return !shardGrowthRecordWithheld && std::all_of(members.begin(), members.end(), [&](const ContainerView *container) {
+      const auto revision = supersededMemberRevisions.find(container->uuid);
+      return revision != supersededMemberRevisions.end() && authorityRevisionHeld(revision->second);
+    });
+  }
+
+  void forgetSupersededMember(uint128_t containerUUID)
+  {
+    std::erase_if(supersededMembers, [&](const auto& member) { return member.containerUUID == containerUUID; });
+    supersededMemberRevisions.erase(containerUUID);
+  }
+
+  // Its machine has stopped it, or no longer had it.
+  void noteSupersededMemberStopped(const NeuronView *neuron, uint128_t containerUUID)
+  {
+    if (!weAreMaster || neuron == nullptr || neuron->machine == nullptr) return;
+    const uint128_t machineUUID = neuron->machine->uuid;
+    if (std::none_of(supersededMembers.begin(), supersededMembers.end(), [&](const auto& member) {
+          return member.containerUUID == containerUUID && member.machineUUID == machineUUID; })) return;
+    if (auto inventory = containerRetirementInventoryByMachine.find(machineUUID); inventory != containerRetirementInventoryByMachine.end())
+      inventory->second.present.erase(containerUUID);
+    forgetSupersededMember(containerUUID);
+    (void)commitShardGrowths();
+  }
+
+  // A lost growing group starts again once the last of its members is proven
+  // gone, which can be long after its machine was lost.
+  void retryLostShardGrowths(void)
+  {
+    if (!isActiveMaster() || recoveringPersistedNeuronInventory) return;
+    Vector<uint128_t> stopped;
+    for (const auto& member : supersededMembers)
+    {
+      const auto *inventory = currentMachineInventory(findMachineByUUID(member.machineUUID));
+      if (retirementMachineGoneForGood(member.machineUUID) || (inventory && !inventory->present.contains(member.containerUUID)))
+        stopped.push_back(member.containerUUID);
+    }
+    for (uint128_t uuid : stopped) forgetSupersededMember(uuid);
+    Vector<uint64_t> growing;
+    const size_t open = shardGrowthRuntimeState.size();
+    std::erase_if(shardGrowthRuntimeState, [&](const auto& growth) {
+      const bool kept = deployments.contains(growth.deploymentID) || deploymentPlans.contains(growth.deploymentID);
+      if (kept) growing.push_back(growth.deploymentID);
+      return !kept;
+    });
+    if (!stopped.empty() || open != growing.size()) (void)commitShardGrowths();
+    for (uint64_t id : growing)
+      if (const auto it = deployments.find(id); it != deployments.end() && it->second) it->second->restartLostShardGrowth();
+  }
+
   bool transportCredentialCompactionReaderCurrent(BrainView *peer) const
   {
     return peer && peer->registrationFresh && peer->transportCredentialCompactionCapabilityAcknowledged;
@@ -20252,6 +20572,7 @@ public:
            (!provisioningFrozen() || provisioningFreezeReaderCurrent(peer)) &&
            (masterAuthorityRuntimeState.operatorDevices.empty() || operatorDevicesReaderCurrent(peer)) &&
            (!masterAuthorityRuntimeState.osUpdateStop.active() || osUpdateStopReaderCurrent(peer)) &&
+           (!shardGrowthRecorded() || shardGrowthReaderCurrent(peer)) &&
            (masterAuthorityRuntimeState.transportCredentialsCompactedThrough == 0 || transportCredentialCompactionReaderCurrent(peer)) &&
            (!transportCredentialLifecycleOperationsPresent() || transportCredentialLifecyclePeerCapabilityCurrent(peer, true)) &&
            (!prodigyHasConditionalGenesisReservations(masterAuthorityRuntimeState.deploymentVersionReservations) ||
@@ -31750,6 +32071,7 @@ public:
     // is retired, and no registration follows.
     if (weAreMaster) resumeInPlaceRolloutsHeldForNeuronVersions();
     offerFreedMachineCapacity();
+    retryLostShardGrowths();
     retryDeferredMachineFragmentAssignments();
     retryDeferredRecoveryPersistence();
     redriveOwedDeploymentRecovery();
@@ -31772,6 +32094,7 @@ public:
     resumeStatefulTopologyRetirements();
     endServingRecordsOfRemovedVersions();
     resumeStatefulReseedRepairs();
+    replaceStaleServingMembers();
     // Registration can establish the conflicting claims before the first
     // authority-frontier replies arrive. Revisit the same qualified recovery
     // owner on the heartbeat so those replies complete a live split rather
@@ -32850,6 +33173,9 @@ public:
           prodigyPopulateDefaultStatefulTopology(planToReplay.statefulTopology, planToReplay.shardGroup, planToReplay.config);
         }
         applyCredentialsToReplayedPlan(deployment->plan, *container, planToReplay);
+        // The Neuron reports the port back if it has to start this member.
+        (void)prodigyBindClientListener(deployment->plan, planToReplay, container->clientListenerPort
+            ? container->clientListenerPort : container->getRandomAdvertisementPort());
 
         NeuronContainerBootstrap bootstrap = {};
         bootstrap.plan = std::move(planToReplay);
@@ -39269,20 +39595,38 @@ public:
     view.hasLatest = true;
   }
 
-  // A healthy container of the application, and another one than the last if
-  // that did not answer.
-  ContainerView *applicationMetricsContainer(uint16_t applicationID, uint128_t avoid)
+  // A healthy container of this version that can answer a device, or `avoid`
+  // if there is no other.
+  ContainerView *monitoredContainer(const ApplicationDeployment& deployment, uint128_t avoid = 0) const
   {
-    const auto it = deploymentsByApp.find(applicationID);
-    if (it == deploymentsByApp.end() || it->second == nullptr) return nullptr;
     ContainerView *chosen = nullptr;
-    for (ContainerView *container : it->second->containers)
+    for (ContainerView *container : deployment.containers)
     {
       if (container == nullptr || container->state != ContainerState::healthy || !machineAnswersMonitoring(container->machine)) continue;
       if (container->uuid != avoid) return container;
       chosen = container;
     }
     return chosen;
+  }
+
+  // One container answers for the application, and another one than the last if
+  // that did not answer. It is of the newest version that has one: during a
+  // rollout, or after a failed one, an older version may be all that serves.
+  ContainerView *applicationMetricsContainer(uint16_t applicationID, uint128_t avoid) const
+  {
+    const auto it = deploymentsByApp.find(applicationID);
+    ContainerView *chosen = nullptr, *unanswered = nullptr;
+    auto consider = [&](const ApplicationDeployment *deployment) {
+      ContainerView *container = chosen ? nullptr : monitoredContainer(*deployment, avoid);
+      if (container) (container->uuid == avoid ? unanswered : chosen) = container;
+    };
+    const ApplicationDeployment *deployment = it == deploymentsByApp.end() ? nullptr : it->second;
+    for (uint32_t depth = 0; deployment != nullptr && depth < 64; ++depth, deployment = deployment->previous)
+    {
+      consider(deployment);
+      deployment->forEachFailedVersionHoldingMembers(consider);
+    }
+    return chosen ? chosen : unanswered;
   }
 
   bool answerApplicationMetrics(OperatorMonitoring& monitoring, int64_t nowMs, String& failure)
@@ -39380,7 +39724,8 @@ public:
       failure.assign("too many panel reads at once"_ctv);
       return false;
     }
-    ContainerView *container = applicationMetricsContainer(request.applicationID, 0);
+    // Only this version: an older one may not have the panel, or a newer part of it.
+    ContainerView *container = monitoredContainer(*deployment);
     ProdigyPanelRequest read = {};
     read.offset = request.offset;
     read.target = request.target;
@@ -43498,6 +43843,7 @@ public:
         if (other->state != ContainerState::planned && !ApplicationDeployment::statefulMemberLive(other)) return;
         const char *weak = other->state != ContainerState::healthy || other->processLost ? "is not healthy"
             : other->recoveryHeld ? "is held by recovery"
+            : statefulReseedRequired(other) ? "has a stale store"
             : other->inPlaceUpdateReceiptPending || other->statefulInPlaceUpdateOpen ? "is being updated"
             : !other->runtimeReady ? "is not runtime-ready"
             : starting && (other->machine == nullptr || other->machine->state != MachineState::healthy) ? "is on a machine that is not in service"
@@ -56660,7 +57006,7 @@ public:
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability |
         ProdigyOperatorDevicesCapability | ProdigyPanelsCapability | ProdigyOSUpdateStopCapability |
         ProdigyGrowthMaximumCapability | ProdigyTransportCredentialCompactionCapability |
-        ProdigyRetainedContainersCapability | ProdigyIssuedOSUpdatesCapability;
+        ProdigyRetainedContainersCapability | ProdigyIssuedOSUpdatesCapability | ProdigyShardGrowthCapability;
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     // During enrollment both peers can already decode the active schema.
     // Advertise reader support even when one peer finishes a round first.
@@ -57534,6 +57880,7 @@ public:
           bv->provisioningFreezeCapabilityAcknowledged = false;
           bv->operatorDevicesCapabilityAcknowledged = false;
           bv->osUpdateStopCapabilityAcknowledged = false;
+          bv->shardGrowthCapabilityAcknowledged = false;
           bv->transportCredentialCompactionCapabilityAcknowledged = false;
           bv->retainedContainersCapabilityAcknowledged = false;
           bv->issuedOSUpdatesCapabilityAcknowledged = false;
@@ -58362,6 +58709,8 @@ public:
           bv->operatorDevicesCapabilityAcknowledged = (capabilities & ProdigyOperatorDevicesCapability) != 0;
           bv->osUpdateStopCapabilityAcknowledged = (capabilities & ProdigyOSUpdateStopCapability) != 0;
           settleOSUpdateStopRecord();
+          bv->shardGrowthCapabilityAcknowledged = (capabilities & ProdigyShardGrowthCapability) != 0;
+          settleShardGrowthRecords();
           bv->transportCredentialCompactionCapabilityAcknowledged = (capabilities & ProdigyTransportCredentialCompactionCapability) != 0;
           bv->retainedContainersCapabilityAcknowledged = (capabilities & ProdigyRetainedContainersCapability) != 0;
           bv->issuedOSUpdatesCapabilityAcknowledged = (capabilities & ProdigyIssuedOSUpdatesCapability) != 0;
@@ -65891,7 +66240,10 @@ public:
             String failure = {};
             failure.snprintf<"target release reads cluster state up to version {itoa}, but this cluster's state needs {itoa}{}"_ctv>(
                 pending->targetMasterAuthorityStateVersion, required,
-                required == 50 ? String("; run resumeOSUpdates first"_ctv) : String("; it cannot go back to an older release"_ctv));
+                masterAuthorityRuntimeState.transportCredentialsCompactedThrough != 0 && pending->targetMasterAuthorityStateVersion < 51
+                    ? String("; it cannot go back to an older release"_ctv)
+                : required == 52 ? String("; try again once no shard group is being added and the machines of its replaced members have returned or are retired"_ctv)
+                                 : String("; run resumeOSUpdates first"_ctv));
             rejectPendingMothershipUpdateArtifact(pending, failure);
             break;
           }
@@ -70377,7 +70729,9 @@ public:
             const uint32_t observedMemoryMB = validated.observedMemoryMB;
             const uint32_t observedStorageMB = validated.observedStorageMB;
             String acceptedPlan = {};
-            BitseryEngine::serialize(acceptedPlan, plan);
+            ContainerPlan startable = plan;
+            (void)prodigyBindClientListener(deploymentIt->second->plan, startable, validated.clientListenerPort);
+            BitseryEngine::serialize(acceptedPlan, startable);
             acceptedStateUploadPlans.push_back(std::move(acceptedPlan));
             // A same-container update whose outcome was lost with the old
             // stream: the successor's plan means applied; the predecessor's
@@ -70534,6 +70888,7 @@ public:
             container->explicitStatefulTopology = plan.statefulTopology;
             container->subscriptions = plan.subscriptions;
             container->advertisements = plan.advertisements;
+            container->clientListenerPort = validated.clientListenerPort;
             // An inventory replaces this process's previous recovery report.
             const bool collectingPairings = collectingRecoveredPairingHalves();
             if (collectingPairings)
@@ -70558,6 +70913,17 @@ public:
             // A new pairing made during registration must first retire the
             // exact tuple reported by this process.
             container->holdPlanPairings(plan);
+            if (canPair && !validated.withdrawnPairings.empty())
+            {
+              // Its role moved while it was out of reach, so it did not get
+              // the revocations. They reach it before anything pairs it.
+              for (const AdvertisementPairing& pairing : validated.withdrawnPairings)
+              {
+                ContainerView::holdPairing(container->heldAdvertisementPairings, pairing);
+                container->advertisementPairing(pairing.secret, pairing.address, pairing.service, 0, false);
+              }
+              sendSingleHolderStatus(container);
+            }
             noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
             deploymentIt->second->restoreShardGrowthSubscriptions(container, plan, uploadedState, container->runtimeReady);
             if (previousState == ContainerState::healthy &&
@@ -71636,6 +72002,11 @@ public:
 
           if (auto current = containers.find(containerUUID); current != containers.end() &&
               current->second && (current->second->replacementTCPDrain || current->second->launchConfirmationExpired)) break;
+          if (memberSuperseded(containerUUID))
+          {
+            noteSupersededMemberStopped(neuron, containerUUID);
+            break;
+          }
           if (containerRuntimeStateRetired(masterAuthorityRuntimeState, containerUUID))
           {
             // Journaled sources complete only from the durable authority

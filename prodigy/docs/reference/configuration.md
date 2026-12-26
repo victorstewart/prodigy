@@ -50,6 +50,20 @@ Prodigy raises a growth alert when an application:
 
 An alert never changes scaling. Each one is written once to the Brain log and the deployment's Mothership progress when it starts, and stays in the deployment report's `rolloutHold` as `growth alert: ...` while it lasts. Prodigy sends no push notification or email for it. The one-hour and three-step histories belong to the master Brain and start again after a failover.
 
+### A new shard group that loses every member
+
+A new shard group copies its share of the data from the earlier groups, which keep their copy until every new member is healthy and the group takes over. If all its members are lost before that, Prodigy starts the group again from the earlier groups. No command is needed.
+
+- If no member was ever healthy, no client had used the group. It starts again at once.
+- If a member was healthy, it may have accepted writes that no other group has. Prodigy waits until no lost member can return: each one's machine is back and no longer runs it, or is retired. Then it starts the group again. **Writes that only the lost members had accepted are gone**, and the deployment's progress and report say so.
+- A replacement that was still being filled from the lost members can't finish without them, so it counts as lost too. Prodigy stops it before it starts the group again.
+- A member that returns while Prodigy waits is kept, and the others are replaced from it. One that returns after its place was taken is stopped and never joins the group.
+- Once the earlier groups may have deleted their copy, the group is never started again this way. It is held like any other group that lost every member.
+
+The deployment report's `rolloutHold` says what the group waits for. The next version waits until the new members are healthy, and autoscaling until the group has taken over. After a change of master the new one follows the same rules. If it cannot tell whether a member had been healthy, it assumes so.
+
+All connected Brains must run a Prodigy version that supports this. Until they do, the group stays held after a change of master. The earlier groups delete their copy only after the end of the growth is recorded: by a majority of Brains where the cluster elects its master by authority state, and by every Brain elsewhere, so there a Brain that is down delays it.
+
 ## Panels
 
 An application can add pages to the Prodigy apps. Each one appears while the application is deployed and goes when it is destroyed.
@@ -138,7 +152,7 @@ Prodigy forgets a `declaredOnly` container's TCP connection after 5 minutes with
   2. It bumps the group's generation and persists it with the master authority.
   3. It pairs the new holder.
 
-  After a vertical resize has changed the group's worker count, a durable record names the one member that has the role. Prodigy then moves the role only once the old member can no longer run: it is being stopped, its machine reports without it, or its machine was removed. Until then the group serves no clients, and the deployment report says why.
+  After a vertical resize has changed the group's worker count, a durable record names the one member that has the role, and the role moves in the same way. Prodigy first persists that the old member has lost it, then persists the record with a healthy, runtime-ready member that is known to hold the data, and pairs that member last. The old member stays in the group; if it has to be replaced, its replacement starts only once nothing can still run it. While no other member can take the role, the group serves no clients, and the deployment report says why.
 - **What members see.** Each member receives a `singleHolder` notice for its group's `clients` role with its own status and the generation (see the [SDK wire](../../sdk/WIRE.md)). A new member of a group that already has a generation receives it with its launch, before it reports readiness or health, so it can use the notice to repair its store.
 - **Versions.** A successor must keep `allMasters` (or not) like every live version of its application.
 
