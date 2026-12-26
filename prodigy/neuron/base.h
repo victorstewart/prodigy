@@ -679,6 +679,11 @@ public:
   // refuses this exec attempt.
   enum class BundleExecCarrierSeal : uint8_t { unbound, sealed, refused };
 
+  // Ahead of a planned exec, a machine of a fleet withdraws the shared client
+  // addresses while it still forwards. Returns the milliseconds to wait.
+  virtual uint32_t withdrawFleetSharedForRestart(void) { return 0; }
+  virtual void announceFleetSharedAgain(void) {}
+
   virtual BundleExecCarrierSeal sealBrainMachineBundleExecCarrier(const class ProdigyPreparedBundleInstall&)
   {
     return BundleExecCarrierSeal::unbound;

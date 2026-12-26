@@ -50,7 +50,7 @@
 #include <prodigy/debug.h>
 #include <prodigy/brain/base.h>
 #include <prodigy/brain/timing.knobs.h>
-#include <prodigy/neuron/bgp.runtime.h>
+#include <prodigy/neuron/fleet.announce.h>
 #include <prodigy/neuron/containers.h>
 #include <prodigy/neuron/primary.balancer.handoff.h>
 #include <prodigy/neuron/runtime.bpf.upgrade.h>
@@ -280,6 +280,9 @@ protected:
   IPAddress installedFleetLink = {};
   IPAddress absentFleetLink = {}; // the address lo is known not to hold
   uint64_t unconfirmedFleetRouting = 0;
+  // What the BGP runtime was last told: whether the gateway's programs hold
+  // the present routing. Empty when a routing arrived since.
+  std::optional<bool> announcedFleetForwarding;
   ProdigyOverlayEgressDeviceMirror installedIngressOverlayEgressDevices;
   ProdigyOverlayEgressDeviceMirror installedEgressOverlayEgressDevices;
   ProdigyOverlayEgressDeviceMirror installedBalancerOverlayEgressDevices;
@@ -401,6 +404,13 @@ protected:
   };
   std::unique_ptr<BGPConfigurationRefreshOperation> bgpConfigurationRefresh;
   uint64_t runtimeEnvironmentGeneration = 0;
+  NeuronFleetAnnouncer fleetAnnouncer;
+  TimeoutPacket fleetAnnounceTick;
+  bool fleetAnnounceTickQueued = false;
+  static constexpr uint32_t bgpAddressTickMs = 5'000;
+  TimeoutPacket bgpAddressTick;
+  bool bgpAddressTickQueued = false;
+  bool bgpFollowsOwnAddresses = false;
   TimeoutPacket bgpIPv6ReadinessRetryTick;
   bool bgpIPv6ReadinessRetryQueued = false;
   uint32_t bgpIPv6ReadinessRetryAttempts = 0;
@@ -1904,6 +1914,11 @@ protected:
     if (!fleetDatapath.received()) return false;
     fleetDatapath.refresh(Time::now<TimeResolution::ms>());
     const bool host = fleetDatapath.syncHost(tcx_ingress_program, switchboard ? switchboard->boundaryRouterProgram() : nullptr);
+    if (announcedFleetForwarding != host)
+    {
+      announcedFleetForwarding = host;
+      applyFleetRoutingToBGP(fleetDatapath.routing(), host);
+    }
     const bool link = syncFleetLinkAddress();
     const bool delivery = syncManagementEndpointDelivery();
     bool converged = host && link && delivery;
@@ -1935,6 +1950,7 @@ protected:
       return;
     }
     unconfirmedFleetRouting = routing.generation;
+    announcedFleetForwarding.reset();
     basics_log("neuron fleet routing generation=%llu tag=%u clusters=%u link=%d\n", (unsigned long long)routing.generation,
                unsigned(routing.tag), unsigned(routing.routes.size()), int(!routing.link.isNull()));
     (void)syncFleetRouting();
@@ -2748,6 +2764,7 @@ protected:
       // coroutines verify their generation before they can publish.
       resetContainerLaunchControlForBrainReplacement();
       brain = nullptr;
+      fleetAnnouncer.controlLost();
     }
 
     // Keep replaced brain-control stream objects alive until their own close CQE
@@ -5626,6 +5643,19 @@ protected:
     switchboard->syncContainerProgramRuntimeState(container->peer_program, container->primary_program);
   }
 
+  // Keeps a BGP configuration that uses this machine's own addresses in step
+  // with them. Applying an unchanged one does nothing.
+  void followBGPAddresses(NeuronBGPConfigurationRetry retry)
+  {
+    bgpFollowsOwnAddresses = retry == NeuronBGPConfigurationRetry::followOwnAddresses;
+    if (!bgpFollowsOwnAddresses || bgpAddressTickQueued) return;
+    bgpAddressTick.clear();
+    bgpAddressTick.originator = this;
+    bgpAddressTick.setTimeoutMs(bgpAddressTickMs);
+    bgpAddressTickQueued = true;
+    Ring::queueTimeout(&bgpAddressTick);
+  }
+
   NeuronBGPRuntime *ensureBGP(void)
   {
     if (!bgp)
@@ -5633,8 +5663,9 @@ protected:
       bgp = std::make_unique<NeuronBGPRuntime>();
 
       NeuronBGPConfig config = {};
-      (void)iaas->gatherBGPConfig(config, eth, private4);
+      const NeuronBGPConfigurationRetry retry = iaas->gatherBGPConfig(config, eth, private4);
       bgp->configure(config);
+      followBGPAddresses(retry);
     }
 
     return bgp.get();
@@ -6236,6 +6267,51 @@ protected:
     Vector<IPPrefix> confirmed;
     if (switchboard) switchboard->confirmedOrdinaryRoutableSubnets(confirmed);
     bgp->setOrdinaryPublicForwardingPrefixes(confirmed);
+  }
+
+  void armFleetAnnounceTick(void)
+  {
+    if (fleetAnnounceTickQueued || !fleetAnnouncer.active(bgp.get())) return;
+    fleetAnnounceTick.clear();
+    fleetAnnounceTick.originator = this;
+    fleetAnnounceTick.setTimeoutMs(NeuronFleetAnnouncer::tickMs);
+    fleetAnnounceTickQueued = true;
+    Ring::queueTimeout(&fleetAnnounceTick);
+  }
+
+  // Tells the master what this machine announces once that changed.
+  void reportFleetAnnouncing(void)
+  {
+    ProdigyFleetAnnouncing announcing = {};
+    if (brain == nullptr || !streamIsActive(brain) || !fleetAnnouncer.report(bgp.get(), announcing)) return;
+    String serialized = {};
+    BitseryEngine::serialize(serialized, announcing);
+    Message::construct(brain->wBuffer, NeuronTopic::fleetAnnouncing, serialized);
+    Ring::queueSend(brain);
+  }
+
+  // The master's fleet state, once the gateway programs follow it.
+  // `gatewayForwarding`: they do, and unwrap for the cluster's own slice.
+  void applyFleetRoutingToBGP(const ProdigyFleetRouting& routing, bool gatewayForwarding)
+  {
+    ensureBGP()->setFleetRouting(routing, gatewayForwarding);
+    fleetAnnouncer.routingReceived();
+    reportFleetAnnouncing();
+    armFleetAnnounceTick();
+  }
+
+  uint32_t withdrawFleetSharedForRestart(void) override
+  {
+    const uint32_t waitMs = fleetAnnouncer.prepareRestart(bgp.get(), int64_t(monotonicNowNs() / 1'000'000ULL));
+    reportFleetAnnouncing();
+    armFleetAnnounceTick();
+    return waitMs;
+  }
+
+  void announceFleetSharedAgain(void) override
+  {
+    fleetAnnouncer.restartCancelled(bgp.get());
+    reportFleetAnnouncing();
   }
 
   bool ensurePrivateOverlayHostRoutingReady(String *failureReport = nullptr)
@@ -9536,7 +9612,7 @@ public:
     return true;
   }
 
-  void queueBundleExecRetry(void)
+  void queueBundleExecRetry(uint32_t delayMs = 10)
   {
     if (bundleExecRetryTickQueued)
     {
@@ -9544,7 +9620,7 @@ public:
     }
     bundleExecRetryTick.clear();
     bundleExecRetryTick.originator = this;
-    bundleExecRetryTick.setTimeoutMs(10);
+    bundleExecRetryTick.setTimeoutMs(delayMs);
     Ring::queueTimeout(&bundleExecRetryTick);
     bundleExecRetryTickQueued = true;
   }
@@ -9896,6 +9972,7 @@ public:
     {
       privateOverlayHostRoutingReady = false;
       if (bgp) bgp->resetPublicRoutablePrefixes();
+      armFleetAnnounceTick();
       // The overlay config is not part of the reset. Only the master's next
       // configureSwitchboardOverlayRoutes replaces it: a promoted master
       // withholds that until it has accounted for every machine, and serving
@@ -10233,6 +10310,7 @@ public:
     acceptedWorkerBundleTransitionOperationID = 0;
     validatedWorkerBundleTransition = {};
     validatedWorkerBundleTransitionIOGeneration = 0;
+    announceFleetSharedAgain();
     std::fprintf(stderr, "neuron protected bundle exec refused before quiescence: %s\n", reason);
   }
 
@@ -10462,6 +10540,11 @@ public:
       }
       if (!workerExecInstall)
       {
+        if (const uint32_t waitMs = withdrawFleetSharedForRestart(); waitMs > 0)
+        {
+          queueBundleExecRetry(waitMs);
+          return;
+        }
         prepareProtectedWorkerExec();
         return;
       }
@@ -11998,6 +12081,7 @@ protected:
         bgp = std::make_unique<NeuronBGPRuntime>();
       }
       bgp->configure(bgpConfig);
+      followBGPAddresses(configurationRetry);
 
       if (bgpConfig.enabled)
       {
@@ -13267,6 +13351,9 @@ public:
                 {
                   osUpdateProcess.requestStream = requestStream;
                   osUpdateProcess.requestGeneration = requestGeneration;
+                  fleetAnnouncer.updateStarted(bgp.get(), int64_t(monotonicNowNs() / 1'000'000ULL));
+                  reportFleetAnnouncing();
+                  armFleetAnnounceTick();
                   return;
                 }
                 if (failure.empty()) failure.assign("OS update persistence failed"_ctv);
@@ -14978,6 +15065,7 @@ public:
       if (infop.si_code == CLD_EXITED && infop.si_status == osUpdateLauncherForkFailedStatus)
       {
         operatingSystemUpdateLaunchFailed();
+        announceFleetSharedAgain();
         reportOSUpdateNotStarted(requestStream, requestGeneration, "OS update command could not be forked"_ctv);
       }
       return;
@@ -15451,6 +15539,29 @@ public:
       {
         transitionToNewBundle();
       }
+      return;
+    }
+
+    if (packet == &fleetAnnounceTick)
+    {
+      fleetAnnounceTickQueued = false;
+      if (result == -ECANCELED) return;
+      const int64_t nowMs = int64_t(monotonicNowNs() / 1'000'000ULL);
+      if (fleetAnnouncer.awaitsUpdate() && operatingSystemUpdateRunning()) fleetAnnouncer.updateRunning(nowMs);
+      fleetAnnouncer.tick(bgp.get(), nowMs);
+      reportFleetAnnouncing();
+      armFleetAnnounceTick();
+      return;
+    }
+
+    if (packet == &bgpAddressTick)
+    {
+      bgpAddressTickQueued = false;
+      if (result == -ECANCELED || !bgpFollowsOwnAddresses || !bgp) return;
+      NeuronBGPConfig bgpConfig = {};
+      const NeuronBGPConfigurationRetry retry = iaas->gatherBGPConfig(bgpConfig, eth, private4);
+      bgp->configure(bgpConfig);
+      followBGPAddresses(retry);
       return;
     }
 

@@ -2136,15 +2136,6 @@ private:
       return false;
     }
 
-    if (config.nextHop4.isNull() && config.nextHop6.isNull())
-    {
-      if (failure)
-      {
-        failure->assign("bgp.enabled requires nextHop4 or nextHop6");
-      }
-      return false;
-    }
-
     for (const NeuronBGPPeerConfig& peer : config.peers)
     {
       if (!neuronBGPPeerScopeValid(peer.scope))
@@ -2174,16 +2165,8 @@ private:
         return false;
       }
 
-      if (peer.sourceAddress.isNull())
-      {
-        if (failure)
-        {
-          failure->assign("bgp.peers require sourceAddress");
-        }
-        return false;
-      }
-
-      if (peer.peerAddress.is6 != peer.sourceAddress.is6)
+      // Without one, and without next hops, each machine uses its own address.
+      if (!peer.sourceAddress.isNull() && peer.peerAddress.is6 != peer.sourceAddress.is6)
       {
         if (failure)
         {
@@ -2796,18 +2779,6 @@ private:
     }
     else
     {
-      if (cluster.bgp.configured())
-      {
-        if (mothershipClusterProviderSupportsManagedBGP(cluster.provider) == false)
-        {
-          if (failure)
-          {
-            failure->assign("remote cluster provider does not support bgp");
-          }
-          return false;
-        }
-      }
-
       if (cluster.provider == MothershipClusterProvider::unknown)
       {
         if (failure)

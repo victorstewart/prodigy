@@ -611,6 +611,8 @@ static const char *externalSubnetUsageName(ExternalSubnetUsage usage)
       }
     case ExternalSubnetUsage::interCluster:
       return "interCluster";
+    case ExternalSubnetUsage::fleetShared:
+      return "fleetShared";
     case ExternalSubnetUsage::both:
       {
         return "both";
@@ -25045,6 +25047,7 @@ LOCAL_RUNTIME
           bool routablePrefixUUIDWasSet = false;
           bool sourceWasSet = false;
           bool quicCidKeyRotationHoursWasSet = false;
+          bool fleetAddressWasSet = false;
           WormholePublicTLSConfig publicTLS = {};
           bool publicTLSEnabled = false;
 
@@ -25230,6 +25233,16 @@ LOCAL_RUNTIME
 
               routablePrefixUUIDWasSet = true;
             }
+            else if (key.equal("fleetAddress"_ctv))
+            {
+              if (String failure = {}; mothershipParseWormholeFleetAddress(item.value, wormhole, &failure) == false)
+              {
+                basics_log("%s\n", failure.c_str());
+                deploymentFailure.assign("deployment request rejected"_ctv);
+                return false;
+              }
+              fleetAddressWasSet = true;
+            }
             else if (key.equal("tlsResumption"_ctv))
             {
               String failure = {};
@@ -25272,6 +25285,16 @@ LOCAL_RUNTIME
             }
           }
 
+          if (fleetAddressWasSet)
+          {
+            if (String failure = {}; mothershipFinishWormholeFleetAddress(wormhole, addressWasSet, sourceWasSet, routablePrefixUUIDWasSet, &failure) == false)
+            {
+              basics_log("%s\n", failure.c_str());
+              deploymentFailure.assign("deployment request rejected"_ctv);
+              return false;
+            }
+            sourceWasSet = routablePrefixUUIDWasSet = true;
+          }
           const bool dnsBinding = wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0;
           if (dnsBinding && sourceWasSet == false)
           {

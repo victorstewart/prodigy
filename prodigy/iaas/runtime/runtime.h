@@ -5,6 +5,7 @@
 #include <functional>
 #include <services/debug.h>
 
+#include <prodigy/bgp.own.addresses.h>
 #include <prodigy/bootstrap.config.h>
 #include <prodigy/iaas/aws/aws.h>
 #include <prodigy/iaas/azure/azure.h>
@@ -787,6 +788,7 @@ private:
   uint128_t persistentLocalNodeUUID = 0;
   BootstrapNeuronIaaS bootstrapDelegate;
   std::unique_ptr<NeuronIaaS> providerDelegate;
+  NeuronBGPConfig bgpWithOwnAddresses; // the last that had any
 
   NeuronIaaS *activeDelegate(void)
   {
@@ -927,7 +929,10 @@ public:
   {
     if (prodigyResolveRuntimeEnvironmentBGPOverride(runtimeEnvironment, private4, config))
     {
-      return NeuronBGPConfigurationRetry::none;
+      if (!prodigyBGPUsesOwnAddresses(runtimeEnvironment.bgp.config)) return NeuronBGPConfigurationRetry::none;
+      prodigyFillBGPOwnAddresses(config, bgpWithOwnAddresses, private4, prodigyAddressTowards);
+      if (config.enabled) bgpWithOwnAddresses = config;
+      return NeuronBGPConfigurationRetry::followOwnAddresses;
     }
 
     return activeDelegate()->gatherBGPConfig(config, eth, private4);
