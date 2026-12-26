@@ -839,6 +839,7 @@ public:
   uint64_t singleHolderRandom(void);
   bool singleHolderDeclared(const ContainerView *container, uint64_t service) const;
   bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;
+  bool singleHolderFit(const ContainerView *container) const;
   bool singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes = nullptr);
   void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);
   void sendSingleHolderStatus(ContainerView *member);
@@ -1216,6 +1217,11 @@ public:
     return !statefulServingDecisionExists(live.deploymentID());
   }
   virtual const ProdigyStatefulServingAuthority *memberRelocation(uint64_t) const { return nullptr; }
+  // Whether the open move of this version can be given up for its successor.
+  virtual bool memberRelocationYieldsToRollout(const ApplicationDeployment *) const { return false; }
+  // No member can start beside the three of its group: one that may not stop
+  // first leaves its machine only through a relocation.
+  virtual bool statefulMembersLeaveByRelocation(const DeploymentPlan&) const { return false; }
   virtual bool prepareMemberRelocation(ApplicationDeployment *, ContainerView *, Machine *, const ApplicationConfig&)
   {
     return false;
@@ -1277,6 +1283,11 @@ public:
   virtual const ProdigyStatefulServingAuthority *statefulReseedRepairOf(const ContainerView *) const { return nullptr; }
   // Why repairs of this deployment stay open although their replacement is gone.
   virtual String lostStatefulReseedHold(uint64_t) const { return {}; }
+  // Why shard groups of this deployment serve no clients although a serving
+  // record names the member that should.
+  virtual String servingClientHold(uint64_t) const { return {}; }
+  // Why a member that has been replaced does not stop yet.
+  virtual String memberMoveHold(uint64_t) const { return {}; }
   // Ends the seed-bootstrap mode of a healthy member that no repair names.
   virtual void settleStatefulSeededMember(ContainerView *) {}
   // A member whose stale store the master has recorded never holds a

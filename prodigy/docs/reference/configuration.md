@@ -137,6 +137,8 @@ Prodigy forgets a `declaredOnly` container's TCP connection after 5 minutes with
   1. It revokes every pairing between the old holder and other applications.
   2. It bumps the group's generation and persists it with the master authority.
   3. It pairs the new holder.
+
+  After a vertical resize has changed the group's worker count, a durable record names the one member that has the role. Prodigy then moves the role only once the old member can no longer run: it is being stopped, its machine reports without it, or its machine was removed. Until then the group serves no clients, and the deployment report says why.
 - **What members see.** Each member receives a `singleHolder` notice for its group's `clients` role with its own status and the generation (see the [SDK wire](../../sdk/WIRE.md)). A new member of a group that already has a generation receives it with its launch, before it reports readiness or health, so it can use the notice to repair its store.
 - **Versions.** A successor must keep `allMasters` (or not) like every live version of its application.
 

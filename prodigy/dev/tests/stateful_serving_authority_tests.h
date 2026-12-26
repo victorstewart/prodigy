@@ -309,6 +309,28 @@ static void testStatefulServingAuthorityTransitionFences(TestSuite& suite)
   ++wrongDeployment.config.versionID;
   suite.expect(!receiver.projectStatefulServingPlan(wrongDeployment, valid.servingRuntimeStates[0].machineUUID),
                "serving_authority_uuid_cannot_move_to_uncovered_deployment");
+  // Only a known successor that updates its members in place keeps their UUIDs.
+  DeploymentPlan successor = {};
+  successor.config = wrongDeployment.config;
+  successor.isStateful = true;
+  auto takes = [&](const ContainerPlan& reported, uint128_t machineUUID) {
+    receiver.deploymentPlans.insert_or_assign(successor.config.deploymentID(), successor);
+    ContainerPlan plan = reported;
+    const bool taken = receiver.projectStatefulServingPlan(plan, machineUUID) &&
+        plan.config.deploymentID() == reported.config.deploymentID();
+    receiver.deploymentPlans.erase(successor.config.deploymentID());
+    return taken;
+  };
+  const uint128_t memberMachine = valid.servingRuntimeStates[0].machineUUID;
+  successor.stateful.allowUpdateInPlace = false;
+  suite.expect(!takes(wrongDeployment, memberMachine), "serving_authority_uuid_stays_with_a_version_that_is_replaced_by_new_members");
+  successor.stateful.allowUpdateInPlace = true;
+  suite.expect(takes(wrongDeployment, memberMachine), "serving_authority_member_updated_in_place_belongs_to_the_successor");
+  suite.expect(!takes(wrongDeployment, 999), "serving_authority_member_updated_in_place_stays_on_its_machine");
+  auto earlier = valid.servingRuntimeStates[0].plan;
+  --earlier.config.versionID;
+  successor.config = earlier.config;
+  suite.expect(!takes(earlier, memberMachine), "serving_authority_uuid_cannot_return_to_an_earlier_version");
   auto next = valid;
   next.runtimeState.generation = 11;
   next.runtimeState.statefulServingAuthorities[0].revision = 11;
@@ -379,6 +401,118 @@ static void testMemberRepairRecordEndsOnFollowers(TestSuite& suite)
   auto older = another;
   older.statefulServingAuthorities.front().revision = repair.revision;
   suite.expect(!accepts(older), "member_repair_record_does_not_yield_to_its_own_revision");
+}
+
+// The records of a version end once it is removed. A follower takes that from
+// the master that wrote them, and only with a sign that the version is gone.
+static void testServingRecordEndsWithItsVersionOnFollowers(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  Cluster cluster({Cluster::A, Cluster::B, Cluster::C});
+  const auto source = servingAuthorityTestTransition();
+  auto held = cluster.brain.masterAuthorityRuntimeState;
+  auto record = source.runtimeState.statefulServingAuthorities.front();
+  const uint64_t deploymentID = record.deploymentID;
+  const uint64_t firstTerm = held.generation + 1;
+  held.generation = firstTerm + (uint64_t(1) << prodigyMasterAuthorityTermShift);
+  record.revision = held.generation;
+  held.statefulServingAuthorities.push_back(record);
+  held.servedDeployments.push_back(deploymentID);
+  held.servedDeploymentHistoryKnown = true;
+  bool planHeld = true;
+  auto payload = source.servingRuntimeStates;
+  auto accepts = [&](const ProdigyMasterAuthorityRuntimeState& after, bool elected = true) {
+    TestBrain follower;
+    follower.brainConfig.clusterUUID = Cluster::clusterUUID;
+    follower.masterAuthorityRuntimeState = held;
+    follower.statefulServingRuntimeStates = source.servingRuntimeStates;
+    if (planHeld) follower.deploymentPlans.insert_or_assign(deploymentID, makeDeploymentPlan(7, 9));
+    follower.hasCompletedInitialMasterElection = elected;
+    follower.nBrains = 3;
+    ProdigyMasterAuthorityStateTransition next = {};
+    next.version = 5;
+    next.runtimeState = after;
+    if (!after.statefulServingAuthorities.empty()) next.servingRuntimeStates = payload;
+    next.brainConfig = follower.brainConfig;
+    Brain::PreparedMasterAuthorityTransition prepared = {};
+    return follower.prepareReplicatedMasterAuthorityTransition(next, prepared);
+  };
+
+  auto kept = held; ++kept.generation;
+  suite.expect(accepts(kept), "serving_record_is_kept_by_later_revisions");
+  auto replaced = kept;
+  auto& place = replaced.statefulServingAuthorities.front();
+  place.revision = replaced.generation;
+  payload.back().plan.uuid += 1; // The last member's machine was lost.
+  payload.back().machineUUID += 1;
+  for (auto& member : place.members)
+    if (member.containerUUID + 1 == payload.back().plan.uuid)
+    {
+      member.containerUUID = payload.back().plan.uuid;
+      member.machineUUID = payload.back().machineUUID;
+      suite.expect(prodigyStatefulServingRuntimeDigest(payload.back(), member.planSHA256), "serving_record_seals_the_replacement");
+    }
+  suite.expect(accepts(replaced), "serving_record_gives_the_place_of_a_lost_member_to_its_replacement");
+  payload = source.servingRuntimeStates;
+  auto ended = kept; ended.statefulServingAuthorities.clear();
+  suite.expect(!accepts(ended), "serving_record_of_a_served_version_cannot_go_missing");
+  planHeld = false;
+  suite.expect(accepts(ended), "serving_record_ends_after_the_order_to_drop_the_plan");
+  suite.expect(!accepts(ended, false), "serving_record_stays_without_an_elected_master");
+  planHeld = true;
+  ended.servedDeployments.clear();
+  suite.expect(accepts(ended), "serving_record_ends_once_its_version_is_no_longer_listed");
+  suite.expect(!accepts(ended, false), "serving_record_stays_listed_without_an_elected_master");
+  ended.servedDeploymentHistoryKnown = false;
+  suite.expect(!accepts(ended), "serving_record_stays_while_the_history_is_unknown");
+
+  // The first election of a new cluster has no majority. Another Brain can have
+  // written this record in the same term.
+  held.generation = held.statefulServingAuthorities.front().revision = firstTerm;
+  kept = held; ++kept.generation;
+  suite.expect(accepts(kept), "serving_record_is_kept_in_the_first_term");
+  ended = kept;
+  ended.statefulServingAuthorities.clear();
+  ended.servedDeployments.clear();
+  suite.expect(!accepts(ended), "serving_record_stays_in_the_first_term");
+  planHeld = false;
+  suite.expect(!accepts(ended), "serving_record_without_a_plan_stays_in_the_first_term");
+}
+
+// A new master may lack the plan of a version that only a serving record names.
+// That version is not gone, unless the list of served versions says so.
+static void testPromotionAwaitsTheVersionOfAServingRecord(TestSuite& suite)
+{
+  for (const bool historyKnown : {false, true})
+  {
+    ScopedRing scopedRing = {};
+    ScopedTempDir directory = {};
+    TestBrain brain = {};
+    NoopBrainIaaS iaas = {};
+    TestNeuron self = {};
+    self.uuid = 0x761050;
+    NeuronBase *savedNeuron = std::exchange(thisNeuron, &self);
+    BrainBase *savedBrain = std::exchange(thisBrain, &brain);
+    brain.iaas = &iaas;
+    const char *oldSocketPath = std::getenv("PRODIGY_MOTHERSHIP_SOCKET");
+    const std::string savedSocketPath = oldSocketPath ? oldSocketPath : "";
+    ::setenv("PRODIGY_MOTHERSHIP_SOCKET", (std::string(directory.path.c_str()) + "/s").c_str(), 1);
+    const auto held = servingAuthorityTestTransition();
+    const uint64_t deploymentID = held.runtimeState.statefulServingAuthorities.front().deploymentID;
+    brain.masterAuthorityRuntimeState.generation = held.runtimeState.generation;
+    brain.masterAuthorityRuntimeState.statefulServingAuthorities = held.runtimeState.statefulServingAuthorities;
+    brain.statefulServingRuntimeStates = held.servingRuntimeStates;
+    brain.servedDeploymentHistoryKnown = historyKnown;
+    suite.require(brain.selfElectAsMasterForTest("serving-record"), "serving_record_fixture_promotes");
+    suite.expect(brain.copiesLackedAtPromotion.contains(deploymentID) == !historyKnown,
+                 historyKnown ? "promotion_knows_that_the_version_of_a_serving_record_is_gone"
+                              : "promotion_awaits_the_version_of_a_serving_record");
+    brain.forfeitMasterStatus();
+    thisBrain = savedBrain;
+    thisNeuron = savedNeuron;
+    if (oldSocketPath) ::setenv("PRODIGY_MOTHERSHIP_SOCKET", savedSocketPath.c_str(), 1);
+    else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
+  }
 }
 
 static void testStatefulServingAuthorityAsyncReceipt(TestSuite& suite)

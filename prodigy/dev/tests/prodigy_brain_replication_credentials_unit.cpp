@@ -38566,10 +38566,10 @@ static void testBrainStatefulReseedRetirementSurvivesALapsedProof(TestSuite& sui
   // A Brain of an earlier version refuses the revisions that follow the end.
   BrainView follower = {};
   follower.registrationFresh = true;
-  follower.version = ProdigyMemberRepairEndMinimumVersion - 1;
+  follower.version = ProdigyServingRecordEndMinimumVersion - 1;
   brain.brains.insert(&follower);
   suite.expect(!reseed.confirmRetirement() && reseed.repairHeld(), "brain_reseed_retirement_waits_for_every_connected_brain_to_accept_it");
-  follower.version = ProdigyMemberRepairEndMinimumVersion;
+  follower.version = ProdigyServingRecordEndMinimumVersion;
   suite.expect(!reseed.confirmRetirement() && !reseed.repairHeld(), "brain_reseed_retirement_ends_the_repair_after_a_renewed_proof");
   brain.brains.clear();
 }
@@ -44509,6 +44509,8 @@ struct ProdigyDeploymentTargetTestAccess {
     deployment.verticalResizeUnobservedMembers.insert(uuid);
   }
   static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
+  static void beginDecommissioning(ApplicationDeployment& deployment) { deployment.beginDecommissioningForRollForward(); }
+  static bool finishRollout(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
 };
 
 // An uncovered stateful resize sends every member its grant in the same
@@ -58338,7 +58340,13 @@ static void testBoundedOperatorDeploymentCancellation(TestSuite& suite)
                    recoveringSuccessor->state == DeploymentState::waitingToDeploy,
                "operator_cancellation_transferred_resume_requires_successor_credentials");
   installCancellationCredentials(recovering);
-  recovering.resumeOperatorCancellations();
+  recovering.ignited = true;
+  recovering.deploymentRecoveryOwed = true;
+  recovering.retryBrainPeerWork();
+  suite.expect(recovering.failedDeployments[activeDeploymentID].cancellationPhase == CancelDeploymentPhase::successorStarted,
+               "operator_cancellation_heartbeat_waits_for_deployment_recovery");
+  recovering.deploymentRecoveryOwed = false;
+  recovering.retryBrainPeerWork();
   suite.expect(recovering.failedDeployments[activeDeploymentID].cancellationPhase == CancelDeploymentPhase::completed &&
                    recoveringSuccessor->state != DeploymentState::waitingToDeploy &&
                    recovering.routableResourceLeaseRuntimeState.size() == 2 &&
@@ -68361,6 +68369,8 @@ int main(void)
     testAllMastersSeedBootstrapSchema(suite);
     testStatefulServingAuthorityTransitionFences(suite);
     testMemberRepairRecordEndsOnFollowers(suite);
+    testServingRecordEndsWithItsVersionOnFollowers(suite);
+    testPromotionAwaitsTheVersionOfAServingRecord(suite);
     testStatefulServingAuthorityAsyncReceipt(suite);
     testStatefulServingAuthorityFanoutCapability(suite);
     testRestoredRuntimeRequiresFreshInventory(suite);

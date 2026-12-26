@@ -5987,6 +5987,13 @@ public:
     forEachFailedVersionHoldingMembers([&](const ApplicationDeployment *holder) { from(holder); });
   }
 
+  // The source of a move that has cut over, or the predecessor of a repair.
+  // Another member has its place in the group, and it gets no more writes.
+  bool statefulMemberReplaced(const ContainerView *member) const
+  {
+    return thisBrain != nullptr && thisBrain->statefulReseedPredecessorExcluded(member);
+  }
+
   // Empty unless taking `goingDown` out of service would leave its group
   // without a healthy majority, counting every version's members.
   String statefulGroupMajorityRefusal(const ContainerView *goingDown) const
@@ -5995,7 +6002,8 @@ public:
     if (goingDown == nullptr || goingDown->state != ContainerState::healthy) return reason;
     uint32_t healthy = 0;
     forEachStatefulGroupMember(goingDown->shardGroup, [&](const ContainerView *member) {
-      if (member != goingDown && member->state == ContainerState::healthy && !member->recoveryHeld) ++healthy;
+      if (member != goingDown && member->state == ContainerState::healthy && !member->recoveryHeld &&
+          !statefulMemberReplaced(member)) ++healthy;
     });
     if (healthy * 2 > statefulShardGroupReplicaCount) return reason;
     reason.snprintf<"stateful version change refused: taking member {itoa} down would leave shard group {itoa} with {itoa} healthy of {itoa} members, no majority"_ctv>(
@@ -7464,6 +7472,38 @@ public:
     if (verticalResizeUnobservedMembers.empty()) finishVerticalResizeObservation(observedAtMs);
   }
 
+  // The first machine where this member fits at the plan's grant.
+  Machine *relocationDestination(ContainerView *source)
+  {
+    Vector<Machine *> machines;
+    for (Machine *machine : thisBrain->machines)
+      if (machine && machine != source->machine) machines.push_back(machine);
+    std::sort(machines.begin(), machines.end(), [](auto a, auto b) { return a->uuid < b->uuid; });
+    for (Machine *machine : machines)
+      if (memberRelocationFits(source, machine, plan.config)) return machine;
+    return nullptr;
+  }
+
+  // One member at a time leaves a drained machine. It serves on until its
+  // replacement has taken over, and the next drain check moves the next one.
+  void relocateDrainedMembers(const Vector<ContainerView *>& members)
+  {
+    for (ContainerView *member : members)
+    {
+      if (!statefulRefusalMovesMember() || thisBrain->memberRelocation(plan.config.deploymentID()) ||
+          state != DeploymentState::running || previous || next || failedVersionsHoldMembers())
+      {
+        member->drainAwaitingCapacity = false;
+        continue;
+      }
+      Machine *destination = relocationDestination(member);
+      if (destination == nullptr && !member->drainAwaitingCapacity)
+        thisBrain->requestStatefulScaleCapacity(this, plan.config, 1);
+      member->drainAwaitingCapacity = destination == nullptr;
+      if (destination != nullptr) (void)thisBrain->prepareMemberRelocations(this, member, destination, plan.config, {});
+    }
+  }
+
   // Move one member whose in-place step was refused to a machine where the
   // plan's grant fits, through the constructive member relocation: its
   // replacement seeds before it retires. One member at a time and one move
@@ -7497,13 +7537,8 @@ public:
       if (member && member->uuid == next->containerUUID) source = member;
     if (source == nullptr || !verticalResizeUnobservedMembers.empty()) return true;
 
-    Vector<Machine *> machines;
-    for (Machine *machine : thisBrain->machines)
-      if (machine && machine != source->machine) machines.push_back(machine);
-    std::sort(machines.begin(), machines.end(), [](auto a, auto b) { return a->uuid < b->uuid; });
-    for (Machine *destination : machines)
+    if (Machine *destination = relocationDestination(source); destination != nullptr)
     {
-      if (!memberRelocationFits(source, destination, plan.config)) continue;
       if (thisBrain->prepareMemberRelocations(this, source, destination, plan.config, {}))
       {
         next->relocationPrepared = true;
@@ -7753,6 +7788,11 @@ public:
   void resumeStatefulTopologyRetirement(void)
   {
     if (thisBrain != nullptr && !thisBrain->statefulServingRecoveryReady()) return;
+    if (rolloutHeldByMove && schedulingStack.execution == nullptr && queuedSuccessorAwaitsThis() && !rolloutAwaitsMoveEnd())
+    {
+      rollForward();
+      return;
+    }
     if (thisBrain != nullptr && thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) &&
         !thisBrain->restoreStatefulServingDecision(this)) return;
     if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap)
@@ -15010,6 +15050,11 @@ public:
   // member too many.
   bool repairKeepsOtherMember(const ContainerView *lost, const Vector<ContainerView *>& drained) const
   {
+    // Before the cutover of a move the original members are the whole group.
+    // After it the source is the surplus one.
+    if (const auto *move = thisBrain->memberRelocation(plan.config.deploymentID());
+        move != nullptr && lost->uuid == (move->phase == StatefulWorkerTopologyUpgradePhase::relocatingMember
+                                              ? move->replacementContainerUUID : move->relocationSourceUUID)) return true;
     const auto *repair = thisBrain->statefulReseedRepairOf(lost);
     if (repair == nullptr) return false;
     const bool replacementLost = repair->replacementContainerUUID == lost->uuid;
@@ -15028,6 +15073,7 @@ public:
   {
     Vector<ContainerView *> containersToRedeploy;
     Vector<ContainerView *> skippedScheduledContainers;
+    Vector<ContainerView *> leaveByRelocation;
     Vector<ContainerView *> drainedContainers;
     bytell_hash_set<ContainerView *> seenContainers;
     String unproven = {};
@@ -15166,6 +15212,14 @@ public:
             if (failed == false && container->state != ContainerState::planned && isDecommissioning() == false && holdForCredentials())
             {
               container->drainAwaitingCapacity = true;
+              skippedScheduledContainers.push_back(container);
+              break;
+            }
+
+            if (failed == false && plan.isStateful && container->state != ContainerState::planned && isDecommissioning() == false &&
+                thisBrain->statefulMembersLeaveByRelocation(plan))
+            {
+              leaveByRelocation.push_back(container);
               skippedScheduledContainers.push_back(container);
               break;
             }
@@ -15417,6 +15471,7 @@ public:
         machine->upsertContainerIndexEntry(plan.config.deploymentID(), container);
       }
     }
+    relocateDrainedMembers(leaveByRelocation);
 
     if (failed)
     {
@@ -16224,6 +16279,9 @@ public:
     if (container->machine != nullptr) thisBrain->machineCapacityFreed = true;
 
     container->state = ContainerState::destroyed;
+    // A member that moved away leaves its rack to the rest of its group.
+    if (plan.isStateful && container->machine != nullptr && container->deploymentID == plan.config.deploymentID())
+      releaseShardGroupRack(container->shardGroup, container->machine->rack);
     handleContainerStateChange(container, false);
     // The member's own pairing withdrawals are queued above; its permanent
     // retirement, if this is one, follows them.
@@ -17438,6 +17496,11 @@ public:
                   prodigyStatefulConstructionAuthorizesEmptyStore(work.lifecycle, work.data);
             }
             setupContainerServices(container);
+            // The serving record of a single writer names the one member that
+            // declares the client role. A new member never does.
+            if (std::is_same_v<T, StatefulWork> && plan.stateful.writerMode != StatefulWriterMode::allMasters &&
+                thisBrain->statefulServingDecisionExists(container->deploymentID))
+              reconcileLiveStatefulTopologyServices(container, false, 0);
             if (const auto *move = thisBrain->memberRelocation(container->deploymentID);
                 move && move->replacementContainerUUID == container->uuid)
             {
@@ -18274,7 +18337,8 @@ public:
   bool statefulMemberCanUpdateInPlace(const ContainerView *container) const
   {
     if (previous == nullptr || container == nullptr || container->machine == nullptr ||
-        inPlaceMemberStateEligible(container) == false || container->fragment == 0 || container->isStateful == false)
+        inPlaceMemberStateEligible(container) == false || container->fragment == 0 || container->isStateful == false ||
+        statefulMemberReplaced(container))
     {
       return false;
     }
@@ -20144,7 +20208,7 @@ public:
       for (ContainerView *container : previous->containers)
       {
         if (container == nullptr || container->plannedWork != nullptr || routineStatefulMemberRetiring(container) ||
-            replacedFailedMembers.contains(container->uuid)) continue;
+            replacedFailedMembers.contains(container->uuid) || statefulMemberReplaced(container)) continue;
         MachineResourcesDelta credited;
         if (container->machine == nullptr ||
             BrainBase::neuronControlStreamActive(container->machine) == false ||
@@ -21630,8 +21694,42 @@ public:
     return true;
   }
 
+  // A move that is given up before its cutover: its replacement never served,
+  // so it stops like any other member that leaves.
+  void stopRelocationReplacement(ContainerView *replacement)
+  {
+    if (replacement == nullptr || replacement->machine == nullptr || !containers.contains(replacement) ||
+        replacement == (currentlyExecutingWork ? currentlyExecutingWork->getBase()->container : nullptr) ||
+        (replacement->state != ContainerState::scheduled && replacement->state != ContainerState::healthy &&
+         replacement->state != ContainerState::crashedRestarting)) return;
+    Machine *machine = replacement->machine;
+    const uint128_t uuid = replacement->uuid;
+    if (replacement->state == ContainerState::healthy) replacement->state = ContainerState::aboutToDestroy;
+    releaseContainerPlacementCounts(replacement);
+    destructContainer(replacement, true);
+    queueSend(machine, NeuronTopic::killContainer, uuid);
+    waitingOnContainers.insert_or_assign(replacement, ContainerState::destroyed);
+  }
+
+  // The successor is queued until this version's open move has ended. A move
+  // that can be neither given up nor finished does not hold it.
+  bool rolloutHeldByMove = false;
+  bool rolloutAwaitsMoveEnd(void) const
+  {
+    return rolloutHeldByMove && queuedSuccessorAwaitsThis() && thisBrain != nullptr &&
+        thisBrain->memberRelocationYieldsToRollout(this);
+  }
+
   void rollForward(void)
   {
+    rolloutHeldByMove = state == DeploymentState::running && next && thisBrain != nullptr &&
+        (next->state == DeploymentState::none || next->state == DeploymentState::waitingToDeploy) &&
+        thisBrain->memberRelocationYieldsToRollout(this);
+    if (rolloutHeldByMove)
+    {
+      next->state = DeploymentState::waitingToDeploy;
+      return; // resumeStatefulTopologyRetirement goes on.
+    }
     if (next && next->plan.canaryCount == 0)
     {
       beginDecommissioningForRollForward();
@@ -22653,11 +22751,17 @@ public:
     reportStatefulWorkerTopologyUpgrade(report, wallNowMs());
     reportSeedlessPendingGroups(report, Time::now<TimeResolution::ms>());
     reportHeldGrowthReplacements(report);
-    if (const String hold = thisBrain != nullptr ? thisBrain->lostStatefulReseedHold(plan.config.deploymentID()) : String();
-        hold.size() > 0 && report.rolloutHold.size() + 2 + hold.size() <= 4096)
+    if (thisBrain != nullptr)
     {
-      if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
-      report.rolloutHold.append(hold);
+      const String holds[] = {thisBrain->lostStatefulReseedHold(plan.config.deploymentID()),
+                              thisBrain->servingClientHold(plan.config.deploymentID()),
+                              thisBrain->memberMoveHold(plan.config.deploymentID())};
+      for (const String& hold : holds)
+      {
+        if (hold.size() == 0 || report.rolloutHold.size() + 2 + hold.size() > 4096) continue;
+        if (report.rolloutHold.size()) report.rolloutHold.append("; "_ctv);
+        report.rolloutHold.append(hold);
+      }
     }
     reportGrowthAlerts(report);
 

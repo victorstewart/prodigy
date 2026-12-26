@@ -151,20 +151,25 @@ static inline void prodigyOfferSingleHolderAdvertisements(Mesh *mesh, ContainerV
   }
 }
 
+// Whether this member may hold the role at all, whoever declares it.
+inline bool BrainBase::singleHolderFit(const ContainerView *container) const
+{
+  return container != nullptr && container->machine != nullptr &&
+         container->state == ContainerState::healthy &&
+         container->inPlaceUpdateReceiptPending == false &&
+         container->statefulInPlaceUpdateOpen == false &&
+         container->processLost == false &&
+         container->singleHolderStreamDemoted == false &&
+         statefulReseedPredecessorExcluded(container) == false &&
+         singleHolderReseedFenced(container) == false;
+}
+
 // A holder keeps the role through a control-stream loss shorter than the
 // grace; a new holder needs a live stream.
 inline bool BrainBase::singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes)
 {
   if (streamLossDemotes != nullptr) *streamLossDemotes = false;
-  if (container == nullptr || container->machine == nullptr ||
-      container->state != ContainerState::healthy ||
-      container->inPlaceUpdateReceiptPending ||
-      container->statefulInPlaceUpdateOpen ||
-      container->processLost ||
-      container->singleHolderStreamDemoted ||
-      statefulReseedPredecessorExcluded(container) ||
-      singleHolderReseedFenced(container) ||
-      singleHolderDeclared(container, service) == false)
+  if (singleHolderFit(container) == false || singleHolderDeclared(container, service) == false)
   {
     return false;
   }

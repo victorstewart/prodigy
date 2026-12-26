@@ -170,8 +170,52 @@ static auto servingResourceReplySender(TestSuite& suite, StreamingTestBrain& bra
   };
 }
 
+// What a Brain holds that last heard from this master at this point.
+struct FollowedAuthority
+{
+  ProdigyMasterAuthorityRuntimeState runtime;
+  Vector<BrainReplicatedContainerRuntimeState> serving;
+};
+
+static FollowedAuthority followedAuthority(StreamingTestBrain& brain)
+{
+  return {brain.masterAuthorityRuntimeState, brain.statefulServingRuntimeStates.get()};
+}
+
+// Whether that Brain takes this master's current revision.
+static bool followerTakesCurrentRevision(StreamingTestBrain& brain, const FollowedAuthority& held, bool elected = true)
+{
+  using Cluster = CredentialRetirementCluster;
+  const auto credentials = [] {
+    Cluster cluster({Cluster::A, Cluster::B, Cluster::C});
+    return cluster.brain.masterAuthorityRuntimeState;
+  }();
+  // The fixture's master has no transport credentials and is in the first term.
+  auto inElectedTerm = [&](const ProdigyMasterAuthorityRuntimeState& state) {
+    auto value = state;
+    value.generation += credentials.generation + (uint64_t(1) << prodigyMasterAuthorityTermShift);
+    value.transportCredentialAuthorityRoot = credentials.transportCredentialAuthorityRoot;
+    value.transportCredentialEnrollments = credentials.transportCredentialEnrollments;
+    return value;
+  };
+  TestBrain follower;
+  follower.brainConfig = brain.brainConfig;
+  follower.brainConfig.clusterUUID = Cluster::clusterUUID;
+  follower.masterAuthorityRuntimeState = inElectedTerm(held.runtime);
+  follower.statefulServingRuntimeStates = held.serving;
+  follower.hasCompletedInitialMasterElection = elected;
+  follower.nBrains = 3;
+  ProdigyMasterAuthorityStateTransition next = {};
+  next.version = 5;
+  next.runtimeState = inElectedTerm(brain.masterAuthorityRuntimeState);
+  next.servingRuntimeStates = brain.statefulServingRuntimeStates.get();
+  next.brainConfig = follower.brainConfig;
+  Brain::PreparedMasterAuthorityTransition prepared = {};
+  return follower.prepareReplicatedMasterAuthorityTransition(next, prepared);
+}
+
 static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
-                                            Machine *machines)
+                                            Machine *machines, bool secondGivenUp)
 {
   const auto id = deployment.plan.config.deploymentID();
   const uint128_t first = 0x7a512000, second = first + 3;
@@ -246,6 +290,7 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
     for (auto source : {first, second}) reply(i, source + i, 1, 768, 1024, true);
   durableResizeRequests(brain);
 
+  FollowedAuthority cutOver;
   for (unsigned step = 0; step < 2; ++step)
   {
     const auto uuid = step ? second : first;
@@ -256,6 +301,19 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
                    move->operationID == move->revision && brain.containers.contains(initial.replacementContainerUUID))) &&
         std::all_of(move->members.begin(), move->members.end(), [](const auto& m) { return m.isSource && m.advertiseClient; }),
         "sequential_move_preserves_serving_roster_and_rotates_operation")) return;
+    if (step && secondGivenUp)
+    {
+      suite.expect(followerTakesCurrentRevision(brain, cutOver), "follower_that_missed_a_receipt_takes_the_next_queued_move");
+      spare.state = MachineState::decommissioning;
+      for (int i = 0; i < 4; ++i)
+      {
+        advance();
+        while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+      }
+      suite.expect(!brain.memberRelocation(id) && brain.containers.contains(second), "sequential_move_gives_up_its_second_step");
+      suite.expect(followerTakesCurrentRevision(brain, cutOver), "follower_that_missed_a_queued_move_takes_its_end");
+      return;
+    }
     const auto operation = move->operationID;
     const auto replacement = move->replacementContainerUUID;
     ProdigyPersistentMasterAuthorityPackage package, restored;
@@ -299,6 +357,7 @@ static void testSequentialMemberRelocations(TestSuite& suite, StreamingTestBrain
                        !frames(0, NeuronTopic::adjustContainerResources) && charged(2 - step),
                        "sequential_move_holds_grants_during_cutover")) return;
     brain.finishRuntimePersistence(true);
+    if (!step) cutOver = followedAuthority(brain);
     host.neuron.wBuffer.clear();
     (void)brain.reconcileContainerRetirements();
     if (!suite.require(frames(0, NeuronTopic::killContainer) == 1 &&
@@ -685,6 +744,9 @@ static void testSingleMemberRelocation(TestSuite& suite, StreamingTestBrain& pre
   suite.expect(brain.refreshStatefulServingMachineCapacity({&machines[0], &spare}) &&
                    !machines[0].storageReserved.artifactMB && !machines[0].storageReserved.dataMB && chargedOnce(spare),
                "relocation_retirement_releases_only_predecessor_pools");
+  suite.expect(deployment.canPlaceReplicaForShardGroupOnRack(0, machines[0].rack) &&
+                   !deployment.canPlaceReplicaForShardGroupOnRack(0, spare.rack),
+               "relocation_retirement_opens_the_rack_of_the_predecessor");
 }
 
 // Included after TestBrain/StreamingTestBrain/TestSuite and the serving
@@ -783,11 +845,11 @@ static void testRefusedMemberStaysWithoutConstructiveMoves(TestSuite& suite, Str
   deployment.plan.moveConstructively = true;
 }
 
-static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
-                                      Machine *machines, ContainerView *source)
+// A member that needs more memory than its machine has reserves a move to the spare.
+static const ProdigyStatefulServingAuthority *reserveMemberRelocation(StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                                                      Machine *machines, uint128_t sourceUUID)
 {
   const uint64_t id = deployment.plan.config.deploymentID();
-  const auto sourceUUID = source->uuid;
   deployment.state = DeploymentState::running;
   deployment.recomputeStatefulBaseTargetFromShardGroups();
   deployment.nDeployedBase = deployment.nHealthyBase = 3;
@@ -816,13 +878,111 @@ static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brai
   brain.metrics.record(id, sourceUUID, ProdigyMetrics::runtimeContainerMemoryUtilPctKey(), now, 95.);
   ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, now);
   const auto *move = brain.memberRelocation(id);
-  if (!suite.require(move && move->relocationMachineUUID == spare.uuid && move->members.size() == 3,
-                     "relocation_abort_fixture_reserves_a_move")) return;
+  return move && move->relocationMachineUUID == spare.uuid && move->members.size() == 3 ? move : nullptr;
+}
+
+// The successor has replaced every member. Its predecessor is retired as at the
+// end of a rollout, with the move that it had open.
+static void testServingRecordsEndWithTheirVersion(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                                  Machine *machines, ContainerView *source)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  Machine& spare = machines[3];
+  if (!suite.require(reserveMemberRelocation(brain, deployment, machines, source->uuid) != nullptr,
+                     "removed_version_fixture_reserves_a_move")) return;
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  auto freeMemory = [&] { return brain.refreshStatefulServingMachineCapacity({&spare}) ? spare.memoryMB_available : -1; };
+  suite.expect(freeMemory() == 16'384 - 768, "removed_version_fixture_holds_room_on_the_spare");
+
+  auto *successor = new ApplicationDeployment();
+  successor->plan = deployment.plan;
+  ++successor->plan.config.versionID;
+  successor->nShardGroups = 1;
+  successor->previous = &deployment;
+  deployment.next = successor;
+  brain.deployments.insert_or_assign(successor->plan.config.deploymentID(), successor);
+  brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+  ProdigyDeploymentTargetTestAccess::beginDecommissioning(deployment);
+  Vector<ContainerView *> members;
+  for (auto *member : deployment.containers) members.push_back(member);
+  ContainerView *last = nullptr;
+  for (auto *member : members)
+  {
+    member->machine->removeContainerIndexEntry(member->deploymentID, member);
+    brain.containers.erase(member->uuid);
+    if (member == source) last = member;
+  }
+  deployment.containers.clear();
+  deployment.containersByShardGroup.clear();
+  auto held = [&] {
+    return !brain.masterAuthorityRuntimeState.statefulServingAuthorities.empty() && brain.statefulServingRuntimeStates.size() == 3;
+  };
+  brain.endServingRecordsOfRemovedVersions();
+  suite.expect(held(), "serving_records_stay_while_their_version_is_replaced");
+  suite.require(ProdigyDeploymentTargetTestAccess::finishRollout(*successor) && !brain.deployments.contains(id) && successor->previous == nullptr,
+                "removed_version_fixture_retires_the_predecessor");
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  suite.expect(held() && freeMemory() == 16'384 - 768, "serving_records_outlive_their_version");
+
+  // Whatever may still run or name a member keeps them.
+  auto stays = [&](const char *name) {
+    brain.endServingRecordsOfRemovedVersions();
+    suite.expect(held() && brain.pendingRuntimePersistence.empty(), name);
+  };
+  stays("serving_records_stay_in_the_first_term");
+  brain.masterAuthorityRuntimeState.generation += uint64_t(1) << prodigyMasterAuthorityTermShift;
+  brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+  brain.containers.insert_or_assign(last->uuid, last);
+  stays("serving_records_stay_while_a_member_is_left");
+  brain.containers.erase(last->uuid);
+  successor->waitingOnContainers.insert_or_assign(last, ContainerState::destroyed);
+  stays("serving_records_stay_while_a_member_is_being_stopped");
+  successor->waitingOnContainers.clear();
+  brain.copiesLackedAtPromotion.insert(id);
+  stays("serving_records_stay_while_another_brain_may_hold_the_version");
+  brain.copiesLackedAtPromotion.clear();
+  brain.recoveringPersistedNeuronInventory = true;
+  stays("serving_records_stay_during_recovery");
+  brain.recoveringPersistedNeuronInventory = false;
+  BrainView follower = {};
+  follower.registrationFresh = true;
+  follower.version = ProdigyServingRecordEndMinimumVersion - 1;
+  brain.brains.insert(&follower);
+  stays("serving_records_stay_while_a_connected_brain_would_refuse_it");
+  brain.brains.clear();
+  brain.nBrains = 3;
+  stays("serving_records_stay_when_followers_accept_no_election");
+  brain.nBrains = 1;
+
+  const uint64_t generation = brain.masterAuthorityRuntimeState.generation;
+  brain.machineCapacityFreed = false;
+  brain.retryBrainPeerWork();
+  suite.expect(brain.masterAuthorityRuntimeState.statefulServingAuthorities.empty() && brain.statefulServingRuntimeStates.empty(),
+               "serving_records_end_with_their_removed_version");
+  suite.expect(brain.masterAuthorityRuntimeState.generation == generation + 1 && brain.pendingRuntimePersistence.size() == 1,
+               "serving_records_end_in_one_durable_commit");
+  suite.expect(spare.memoryMB_available == 16'384 && !spare.storageReserved.dataMB && brain.machineCapacityFreed,
+               "serving_records_return_the_room_of_the_open_move");
+  brain.finishRuntimePersistence(true);
+  brain.endServingRecordsOfRemovedVersions();
+  suite.expect(brain.pendingRuntimePersistence.empty(), "serving_records_end_once");
+  delete successor;
+}
+
+static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                      Machine *machines, ContainerView *source, FollowedAuthority& open)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  const auto sourceUUID = source->uuid;
+  const auto *move = reserveMemberRelocation(brain, deployment, machines, sourceUUID);
+  if (!suite.require(move != nullptr, "relocation_abort_fixture_reserves_a_move")) return;
+  Machine& spare = machines[3];
   const auto operation = move->operationID;
   const auto sourceEpoch = move->sourceEpoch;
   brain.finishRuntimePersistence(true);
   suite.expect(!brain.restoreStatefulServingDecision(&deployment) && brain.memberRelocation(id),
                "relocation_waits_while_the_destination_remains");
+  open = followedAuthority(brain);
   durableResizeRequests(brain);
 
   // The destination leaves the fleet before any replacement launched.
@@ -851,9 +1011,835 @@ static void testMemberRelocationAbort(TestSuite& suite, StreamingTestBrain& brai
   brain.machinesByUUID.insert_or_assign(spare.uuid, &spare);
 }
 
+// An OS update drains a machine whose member a serving record names. The
+// member moves through a relocation of its own and serves until that is done.
+static void testDrainedMemberUnderServingRecord(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                                Machine *machines, uint128_t memberUUID, const FollowedAuthority& open)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  Machine& drained = machines[0], & spare = machines[3];
+  auto settle = [&] {
+    for (int i = 0; i < 6; ++i)
+    {
+      (void)brain.reconcileContainerRetirements();
+      deployment.resumeStatefulTopologyRetirement();
+      while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    }
+  };
+  settle();
+  if (!suite.require(brain.statefulServingDecisionExists(id) && !brain.memberRelocation(id) &&
+                         brain.refreshStatefulServingMachineCapacity({&drained, &machines[1], &machines[2], &spare}),
+                     "drained_member_fixture_has_a_settled_record")) return;
+  for (int i = 0; i < 4; ++i) machines[i].neuron.wBuffer.clear();
+  for (auto *each : deployment.containers) each->reconcileMeshAgainstState(false); // They offer a seed.
+  drained.state = MachineState::updatingOS;
+  ContainerView *member = brain.containers.find(memberUUID)->second;
+
+  spare.memoryMB_available = 0;
+  deployment.drainMachine(&drained, false);
+  suite.expect(deployment.state == DeploymentState::running && deployment.containers.size() == 3 && !brain.memberRelocation(id) &&
+                   member->state == ContainerState::healthy && member->drainAwaitingCapacity && drained.indexedContainerCount() == 1,
+               "drained_member_serves_on_while_no_machine_has_room");
+  (void)brain.refreshStatefulServingMachineCapacity({&spare});
+  deployment.drainMachine(&drained, false);
+  const auto *move = brain.memberRelocation(id);
+  if (!suite.require(move && move->relocationSourceUUID == memberUUID && move->relocationMachineUUID == spare.uuid &&
+                         prodigyStatefulServingApplicationConfigEqual(move->targetConfig, deployment.plan.config) &&
+                         member->state == ContainerState::healthy && !member->drainAwaitingCapacity,
+                     "drained_member_moves_through_a_relocation")) return;
+  suite.expect(followerTakesCurrentRevision(brain, open), "follower_that_missed_the_end_of_a_move_takes_the_next_move");
+  suite.expect(!followerTakesCurrentRevision(brain, open, false), "follower_without_an_elected_master_needs_every_receipt");
+  const uint128_t replacementUUID = move->replacementContainerUUID;
+  settle();
+  auto replacement = brain.containers.find(replacementUUID);
+  if (!suite.require(replacement != brain.containers.end() &&
+                         countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 1 &&
+                         member->state == ContainerState::healthy, "drained_member_serves_while_its_replacement_starts")) return;
+  deployment.containerIsHealthy(replacement->second);
+  deployment.containerIsRuntimeReady(replacement->second);
+  drained.neuron.wBuffer.clear();
+  deployment.resumeStatefulTopologyRetirement();
+  brain.finishRuntimePersistence(true);
+  suite.expect(followerTakesCurrentRevision(brain, open), "follower_that_missed_the_end_of_a_move_takes_the_next_cutover");
+  const FollowedAuthority cutOver = followedAuthority(brain);
+  drained.neuron.wBuffer.clear(); // The withdrawn pairings were sent.
+  settle();
+  drained.neuron.wBuffer.clear();
+  (void)brain.reconcileContainerRetirements();
+  suite.expect(countQueuedNeuronFrames(drained.neuron, NeuronTopic::killContainer) > 0,
+               "drained_member_stops_after_its_replacement_has_taken_over");
+  const FollowedAuthority unproven = followedAuthority(brain);
+  (void)brain.noteContainerRetirementTerminal(memberUUID, &drained.neuron);
+  settle();
+  suite.expect(!brain.memberRelocation(id) && !brain.containers.contains(memberUUID) && drained.indexedContainerCount() == 0 &&
+                   deployment.state == DeploymentState::running && deployment.containers.size() == 3,
+               "drained_machine_empties_and_the_group_stays_whole");
+  suite.expect(followerTakesCurrentRevision(brain, open) && followerTakesCurrentRevision(brain, cutOver),
+               "follower_that_missed_the_end_of_a_move_takes_the_end_of_the_next");
+  auto& journal = brain.masterAuthorityRuntimeState.taskExecutions;
+  const auto witnessed = journal;
+  journal = unproven.runtime.taskExecutions;
+  suite.expect(!followerTakesCurrentRevision(brain, cutOver), "follower_refuses_the_end_of_a_cutover_without_its_receipt");
+  journal = witnessed;
+  drained.state = MachineState::healthy;
+}
+
+// A machine is lost while a member of its group moves. The move is given up
+// before its cutover, and the lost member is then replaced.
+static void testMemberLostDuringRelocation(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                           Machine *machines)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  const uint128_t lostUUID = 0x7a512001;
+  Machine& destination = machines[0], & lost = machines[1], & drained = machines[3];
+  auto settle = [&] {
+    for (int i = 0; i < 6; ++i)
+    {
+      deployment.resumeStatefulTopologyRetirement();
+      while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    }
+  };
+  auto& authorities = brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+  auto names = [&](uint128_t uuid) {
+    return std::any_of(authorities.front().members.begin(), authorities.front().members.end(),
+                       [&](const auto& member) { return member.containerUUID == uuid; });
+  };
+  for (auto *each : deployment.containers) each->reconcileMeshAgainstState(false); // They offer a seed.
+  (void)brain.refreshStatefulServingMachineCapacity({&destination, &lost, &machines[2], &drained});
+  drained.state = MachineState::updatingOS;
+  destination.neuron.wBuffer.clear();
+  deployment.drainMachine(&drained, false);
+  settle();
+  const auto *move = brain.memberRelocation(id);
+  if (!suite.require(move && move->relocationMachineUUID == destination.uuid && deployment.containers.size() == 4 &&
+                         countQueuedNeuronFrames(destination.neuron, NeuronTopic::spinContainer) == 1,
+                     "move_fixture_has_launched_the_replacement")) return;
+  const uint128_t replacementUUID = move->replacementContainerUUID;
+  const FollowedAuthority open = followedAuthority(brain);
+  destination.neuron.wBuffer.clear();
+
+  // Any other new member of the group is refused while its three members live.
+  using Admission = BrainBase::StatefulServingLaunchAdmission;
+  ContainerView other;
+  other.uuid = 0x7a51f001;
+  other.deploymentID = id;
+  other.machine = &machines[2];
+  other.state = ContainerState::scheduled;
+  ContainerPlan launch = brain.statefulServingRuntimeStates.begin()->plan;
+  launch.uuid = other.uuid;
+  auto admission = [&] {
+    brain.containers.insert_or_assign(other.uuid, &other);
+    const auto result = brain.prepareStatefulServingLaunch(&deployment, &other, launch, machines[2].uuid);
+    brain.containers.erase(other.uuid);
+    return result;
+  };
+  suite.expect(admission() == Admission::rejected, "move_refuses_another_new_member");
+  brain.machines.erase(&lost);
+  brain.machinesByUUID.erase(lost.uuid);
+  lost.state = MachineState::missing;
+  deployment.drainMachine(&lost, true);
+  suite.expect(admission() == Admission::pending, "replacement_of_a_lost_member_waits_for_the_move");
+  settle();
+  suite.expect(deployment.state == DeploymentState::running && brain.memberRelocation(id) &&
+                   countQueuedNeuronFrames(destination.neuron, NeuronTopic::killContainer) == 1,
+               "move_stops_its_replacement_after_another_member_is_lost");
+  brain.completeContainerDestructionAcknowledgement(replacementUUID);
+  settle();
+  suite.expect(!brain.memberRelocation(id) && !brain.containers.contains(replacementUUID) && authorities.size() == 1 &&
+                   authorities.front().phase == StatefulWorkerTopologyUpgradePhase::none && authorities.front().members.size() == 3 &&
+                   !names(replacementUUID) && deployment.state == DeploymentState::running,
+               "move_is_given_up_after_another_member_is_lost");
+  drained.state = MachineState::healthy;
+  destination.neuron.wBuffer.clear();
+  (void)brain.refreshStatefulServingMachineCapacity({&destination});
+  brain.placePendingReplacements();
+  settle();
+  ContainerView *member = nullptr;
+  for (auto *each : deployment.containers) if (each->machine == &destination) member = each;
+  suite.expect(member && names(member->uuid) && !names(lostUUID) && deployment.containers.size() == 3 &&
+                   countQueuedNeuronFrames(destination.neuron, NeuronTopic::spinContainer) == 1 &&
+                   deployment.state == DeploymentState::running,
+               "member_lost_during_a_move_is_replaced_after_it");
+  suite.expect(followerTakesCurrentRevision(brain, open), "follower_that_missed_the_end_of_a_move_takes_a_later_replacement");
+  if (member == nullptr) return;
+
+  // The machine that a replacement starts on is lost: the group is whole.
+  deployment.containerIsHealthy(member);
+  deployment.containerIsRuntimeReady(member);
+  settle();
+  lost.uuid += 0x100; // Another machine takes the lost one's room.
+  brain.machines.insert(&lost);
+  brain.machinesByUUID.insert_or_assign(lost.uuid, &lost);
+  brain.neurons.insert(&lost.neuron);
+  lost.state = MachineState::healthy;
+  lost.neuron.wBuffer.clear();
+  (void)brain.refreshStatefulServingMachineCapacity({&lost});
+  for (auto *each : deployment.containers) each->reconcileMeshAgainstState(false);
+  drained.state = MachineState::updatingOS;
+  deployment.drainMachine(&drained, false);
+  settle();
+  move = brain.memberRelocation(id);
+  if (!suite.require(move && move->relocationMachineUUID == lost.uuid && deployment.containers.size() == 4 &&
+                         countQueuedNeuronFrames(lost.neuron, NeuronTopic::spinContainer) == 1,
+                     "move_fixture_has_launched_another_replacement")) return;
+  // Another machine has room for a further member. None is due.
+  Machine free = {};
+  Rack freeRack = {};
+  freeRack.uuid = 0x7a513004;
+  freeRack.machines.insert(&free);
+  brain.racks.insert_or_assign(freeRack.uuid, &freeRack);
+  free.rack = &freeRack;
+  free.rackUUID = freeRack.uuid;
+  free.uuid = 0x7a511004;
+  free.slug.assign(lost.slug);
+  free.lifetime = MachineLifetime::owned;
+  free.hardware.cpu.architecture = lost.hardware.cpu.architecture;
+  free.private4 = 0x0a7a5104;
+  free.state = MachineState::healthy;
+  free.runtimeReady = true;
+  free.fragment = free.reportedFragment = 104;
+  free.reportedDatacenterFragment = lost.reportedDatacenterFragment;
+  free.totalLogicalCores = free.ownedLogicalCores = free.nLogicalCores_available = 8;
+  free.totalMemoryMB = free.ownedMemoryMB = free.memoryMB_available = 16'384;
+  free.totalStorageMB = free.ownedStorageMB = free.storageMB_available = 65'536;
+  seedPlacementInventory(free, 8192, 57'344);
+  free.neuron.machine = &free;
+  free.neuron.isFixedFile = true;
+  free.neuron.fslot = 104;
+  free.neuron.connected = free.neuron.pendingSend = true;
+  brain.machines.insert(&free);
+  brain.machinesByUUID.insert_or_assign(free.uuid, &free);
+  suite.expect(prodigyMachineReadyForScheduling(&free) && ApplicationDeployment::nFitOnMachine(&deployment, &free, 1) == 1 &&
+                   deployment.canPlaceReplicaForShardGroupOnRack(0, &freeRack), "move_fixture_has_a_free_machine");
+  brain.machines.erase(&lost);
+  brain.machinesByUUID.erase(lost.uuid);
+  lost.state = MachineState::missing;
+  deployment.drainMachine(&lost, true);
+  settle();
+  suite.expect(!brain.memberRelocation(id) && deployment.containers.size() == 3 && deployment.nDeployedBase == 3 &&
+                   deployment.state == DeploymentState::running && authorities.front().members.size() == 3 &&
+                   std::all_of(deployment.containers.begin(), deployment.containers.end(),
+                               [](const auto *each) { return each->state == ContainerState::healthy; }),
+               "move_is_given_up_after_its_replacement_is_lost");
+  brain.machines.erase(&free);
+  brain.machinesByUUID.erase(free.uuid);
+  brain.racks.erase(freeRack.uuid);
+}
+
+// The record that a finished or aborted move leaves names all three members.
+// One whose machine is lost is replaced under that record, and only once
+// nothing can still run it.
+static void testLostMemberUnderServingRecord(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                             Machine *machines, Machine& spare)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  const uint128_t lostUUID = 0x7a512001;
+  Machine& lost = machines[1];
+  auto settle = [&] {
+    for (int i = 0; i < 6; ++i)
+    {
+      deployment.resumeStatefulTopologyRetirement();
+      while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    }
+  };
+  auto spins = [&] { return countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer); };
+  auto names = [&](uint128_t uuid) {
+    const auto& authorities = brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+    return authorities.size() == 1 && authorities.front().members.size() == 3 &&
+        std::any_of(authorities.front().members.begin(), authorities.front().members.end(),
+                    [&](const auto& member) { return member.containerUUID == uuid; });
+  };
+  settle();
+  if (!suite.require(brain.statefulServingDecisionExists(id) && !brain.memberRelocation(id) && names(lostUUID) &&
+                         brain.refreshStatefulServingMachineCapacity({&lost, &machines[2], &machines[3], &spare}),
+                     "lost_member_fixture_has_a_settled_record")) return;
+  for (int i = 0; i < 4; ++i) machines[i].neuron.wBuffer.clear();
+  // It reported in this term, before its connection was lost.
+  auto& reported = brain.containerRetirementInventoryByMachine[lost.uuid];
+  reported.authorityEpoch = brain.masterAuthorityEpoch;
+  reported.ioGeneration = lost.neuron.ioGeneration++;
+  lost.state = MachineState::missing;
+  deployment.drainMachine(&lost, true);
+  settle();
+  ContainerView *replacement = nullptr;
+  for (auto *member : deployment.containers) if (member->machine == &spare) replacement = member;
+  suite.expect(deployment.state == DeploymentState::running && deployment.containers.size() == 3 && replacement &&
+                   names(lostUUID) && !spins(),
+               "lost_member_replacement_waits_while_its_machine_may_still_run_it");
+  if (replacement == nullptr) return;
+
+  brain.machines.erase(&lost);
+  brain.machinesByUUID.erase(lost.uuid);
+  const uint64_t generation = brain.masterAuthorityRuntimeState.generation;
+  deployment.resumeStatefulTopologyRetirement();
+  suite.expect(!spins() && names(replacement->uuid) && !names(lostUUID) &&
+                   brain.masterAuthorityRuntimeState.generation == generation + 1,
+               "lost_member_place_is_taken_durably_before_the_launch");
+  settle();
+  suite.expect(spins() == 1 && deployment.state == DeploymentState::running && brain.masterAuthorityRuntimeState.statefulServingAuthorities.front().phase ==
+                       StatefulWorkerTopologyUpgradePhase::none,
+               "lost_member_is_replaced_under_the_settled_record");
+  BrainReplicatedContainerRuntimeState state;
+  ContainerPlan returned;
+  suite.expect(brain.captureReplicatedContainerRuntimeState(replacement, state) && brain.projectStatefulServingPlan(state.plan, spare.uuid) &&
+                   (returned = state.plan, returned.uuid = lostUUID, !brain.projectStatefulServingPlan(returned, lost.uuid)),
+               "lost_member_that_returns_is_not_served_beside_its_replacement");
+
+  // The record of a single writer lets one member declare the client role.
+  deployment.containerIsHealthy(replacement);
+  deployment.containerIsRuntimeReady(replacement);
+  settle();
+  const uint64_t client = replacement->explicitStatefulMeshRoles.client;
+  auto& record = brain.masterAuthorityRuntimeState.statefulServingAuthorities.front();
+  auto sealed = brain.statefulServingRuntimeStates.get();
+  deployment.plan.stateful.writerMode = StatefulWriterMode::localSingleWriter;
+  record.allMasters = false;
+  bool resealed = true;
+  for (auto& member : record.members)
+    for (auto& one : sealed)
+      if (one.plan.uuid == member.containerUUID)
+      {
+        member.advertiseClient = member.containerUUID == 0x7a512002;
+        if (!member.advertiseClient) one.plan.advertisements.erase(client);
+        resealed &= prodigyStatefulServingRuntimeDigest(one, member.planSHA256);
+      }
+  brain.statefulServingRuntimeStates = sealed;
+  lost.uuid += 0x100; // Another machine takes the lost one's room.
+  brain.machines.insert(&lost);
+  brain.machinesByUUID.insert_or_assign(lost.uuid, &lost);
+  brain.neurons.insert(&lost.neuron);
+  lost.state = MachineState::healthy;
+  if (!suite.require(resealed && prodigyValidateStatefulServingAuthority(record, sealed, record.revision) &&
+                         brain.refreshStatefulServingMachineCapacity({&lost, &machines[2], &machines[3], &spare}),
+                     "lost_member_fixture_has_a_single_writer_record")) return;
+  brain.machines.erase(&machines[3]);
+  brain.machinesByUUID.erase(machines[3].uuid);
+  lost.neuron.wBuffer.clear();
+  deployment.drainMachine(&machines[3], true);
+  settle();
+  suite.expect(deployment.state == DeploymentState::running && deployment.containers.size() == 3 &&
+                   countQueuedNeuronFrames(lost.neuron, NeuronTopic::spinContainer) == 1 &&
+                   std::count_if(record.members.begin(), record.members.end(), [](const auto& member) { return member.advertiseClient; }) == 1,
+               "lost_member_of_a_single_writer_is_replaced_without_a_second_client");
+}
+
+// Then the member that the single writer's record names as its client is lost.
+// Only that member declares the role, so the record has to hand it on before
+// another member can serve, and may do so once nothing can still run the old one.
+static void testLostClientUnderServingRecord(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                             Machine *machines, Machine& spare)
+{
+  const uint128_t clientUUID = 0x7a512002;
+  Machine& lost = machines[2], & room = machines[3];
+  auto settle = [&] {
+    for (int i = 0; i < 6; ++i)
+    {
+      deployment.resumeStatefulTopologyRetirement();
+      while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    }
+  };
+  // The one member that the record names and that declares the role, or 0.
+  auto client = [&] {
+    const auto& authorities = brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+    uint128_t named = 0;
+    if (authorities.size() != 1 || authorities.front().members.size() != 3) return named;
+    for (const auto& member : authorities.front().members)
+    {
+      if (!member.advertiseClient) continue;
+      if (named != 0) return uint128_t(0);
+      named = member.containerUUID;
+    }
+    for (const auto *member : deployment.containers)
+      if (member->advertisements.contains(member->explicitStatefulMeshRoles.client) != (member->uuid == named)) return uint128_t(0);
+    return named;
+  };
+  for (auto *member : deployment.containers)
+  {
+    if (member->machine == &lost) continue;
+    deployment.containerIsHealthy(member);
+    deployment.containerIsRuntimeReady(member);
+  }
+  settle();
+  const uint64_t service = StatefulMeshRoles::forShardGroup(deployment.plan.stateful, deployment.plan.config.applicationID, 0).client;
+  auto holder = [&] {
+    const auto *record = prodigyFindSingleHolderRecord(brain.singleHolderRuntimeState, service);
+    return record && !brain.singleHolderUndurable.contains(service) ? record->holderUUID : uint128_t(0);
+  };
+  room.uuid += 0x100; // Another machine takes its room.
+  brain.machines.insert(&room);
+  brain.machinesByUUID.insert_or_assign(room.uuid, &room);
+  brain.neurons.insert(&room.neuron);
+  room.state = MachineState::healthy;
+  if (!suite.require(client() == clientUUID && holder() == clientUUID && deployment.containers.size() == 3 &&
+                         brain.refreshStatefulServingMachineCapacity({&machines[1], &lost, &room, &spare}),
+                     "lost_client_fixture_has_a_serving_client")) return;
+  for (int i = 0; i < 4; ++i) machines[i].neuron.wBuffer.clear();
+  auto& reported = brain.containerRetirementInventoryByMachine[lost.uuid];
+  reported.authorityEpoch = brain.masterAuthorityEpoch;
+  reported.ioGeneration = lost.neuron.ioGeneration++;
+  lost.neuron.connected = false;
+  lost.state = MachineState::missing;
+  deployment.drainMachine(&lost, true);
+  settle();
+  const auto spins = [&] { return countQueuedNeuronFrames(room.neuron, NeuronTopic::spinContainer); };
+  const auto held = [&](std::string_view reason) {
+    const String hold = deployment.generateReport().rolloutHold;
+    return std::string_view(reinterpret_cast<const char *>(hold.data()), hold.size()).find(reason) != std::string_view::npos;
+  };
+  suite.expect(held("serves no clients") && held("its machine is not connected"), "client_role_that_waits_is_reported");
+  suite.expect(!brain.containers.contains(clientUUID) && client() == clientUUID && !spins() &&
+                   std::none_of(deployment.containers.begin(), deployment.containers.end(), [&](const auto *member) {
+                     return member->advertisements.contains(service);
+                   }), "client_role_stays_while_the_lost_member_may_still_run");
+
+  brain.machines.erase(&lost);
+  brain.machinesByUUID.erase(lost.uuid);
+  settle();
+  const uint128_t next = client();
+  auto serving = brain.containers.find(next);
+  suite.expect(next != 0 && next != clientUUID && serving != brain.containers.end() && serving->second->machine != &room &&
+                   serving->second->state == ContainerState::healthy && holder() == next,
+               "client_role_moves_to_a_survivor_once_its_member_is_gone");
+  suite.expect(!held("serves no clients"), "client_role_that_moved_is_not_reported");
+  suite.expect(serving != brain.containers.end() &&
+                   countQueuedNeuronFrames(serving->second->machine->neuron, NeuronTopic::singleHolder) > 0,
+               "survivor_that_takes_the_client_role_is_told");
+  suite.expect(spins() == 1 && deployment.containers.size() == 3 && deployment.state == DeploymentState::running,
+               "lost_client_is_replaced_after_its_role_moved");
+}
+
+// A rollout starts while the member of a drained machine moves. Each machine
+// holds one member, so only the spare that the move took can start the rollout.
+static void testRolloutGivesUpAnOpenMove(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                         Machine *machines, ContainerView *source)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  Machine& drained = machines[0], & spare = machines[3];
+  auto settle = [&] {
+    for (int i = 0; i < 6; ++i)
+    {
+      deployment.resumeStatefulTopologyRetirement();
+      while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    }
+  };
+  deployment.state = DeploymentState::running;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  brain.deploymentPlans.insert_or_assign(id, deployment.plan);
+  const uint32_t memberMB = deployment.plan.config.totalMemoryMB();
+  for (int i = 1; i < 4; ++i) machines[i].totalMemoryMB = machines[i].ownedMemoryMB = memberMB + memberMB / 2;
+  for (auto *each : deployment.containers) each->reconcileMeshAgainstState(false); // They offer a seed.
+  (void)brain.refreshStatefulServingMachineCapacity({&drained, &machines[1], &machines[2], &spare});
+  drained.state = MachineState::updatingOS;
+  (void)brain.prepareMemberRelocations(&deployment, source, &spare, deployment.plan.config, {});
+  settle();
+  const auto *move = brain.memberRelocation(id);
+  if (!suite.require(move && move->relocationMachineUUID == spare.uuid && deployment.containers.size() == 4 &&
+                         countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 1 &&
+                         spare.memoryMB_available < int32_t(memberMB), "rollout_fixture_has_an_open_move")) return;
+  const uint128_t replacementUUID = move->replacementContainerUUID;
+  for (int i = 0; i < 4; ++i) machines[i].neuron.wBuffer.clear();
+
+  auto *successor = new ApplicationDeployment();
+  successor->plan = deployment.plan;
+  ++successor->plan.config.versionID;
+  successor->plan.canaryCount = 0;
+  successor->previous = &deployment;
+  deployment.next = successor;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  brain.deploymentPlans.insert_or_assign(successorID, successor->plan);
+  brain.deployments.insert_or_assign(successorID, successor);
+  brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+  suite.expect(brain.memberRelocationYieldsToRollout(&deployment), "open_move_yields_to_a_rollout");
+  brain.containers.erase(source->uuid);
+  suite.expect(!brain.memberRelocationYieldsToRollout(&deployment), "move_that_cannot_be_given_up_holds_no_rollout");
+  brain.containers.insert_or_assign(source->uuid, source);
+
+  // Admission queues it while the replacement starts. That one's health ends
+  // the wait, and the rollout is due.
+  suite.require(deployment.nSuspended > 0, "rollout_fixture_waits_for_the_replacement");
+  successor->state = DeploymentState::waitingToDeploy;
+  ContainerView *replacement = brain.containers.find(replacementUUID)->second;
+  deployment.containerIsHealthy(replacement);
+  deployment.containerIsRuntimeReady(replacement);
+  suite.expect(deployment.nSuspended == 0 && successor->state == DeploymentState::waitingToDeploy &&
+                   successor->containers.empty() && deployment.state == DeploymentState::running,
+               "rollout_waits_until_the_move_is_given_up");
+  settle();
+  suite.expect(countQueuedNeuronFrames(spare.neuron, NeuronTopic::killContainer) == 1 && successor->containers.empty(),
+               "rollout_stops_the_replacement_of_the_move");
+  brain.completeContainerDestructionAcknowledgement(replacementUUID);
+  suite.require(!brain.pendingRuntimePersistence.empty(), "rollout_fixture_records_the_retirement");
+  deployment.resumeStatefulTopologyRetirement();
+  suite.expect(brain.memberRelocation(id) && successor->containers.empty(), "rollout_waits_while_a_revision_is_not_durable");
+  settle();
+  suite.expect(!brain.memberRelocation(id) && deployment.state == DeploymentState::decommissioning &&
+                   source->state == ContainerState::healthy, "rollout_starts_after_the_move");
+  suite.expect(successor->containers.size() == 1 && (*successor->containers.begin())->machine == &spare &&
+                   countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 1,
+               "rollout_takes_the_room_of_the_move");
+  drained.state = MachineState::healthy;
+}
+
+// Turns the fixture's only Brain into the elected master of three. One of the
+// others is connected. The third was gone before this master took over, so it
+// has proved nothing to it.
+struct ElectedMasterOfThree
+{
+  StreamingTestBrain& brain;
+  Machine machine = {};
+  BrainView peer = {};
+  ProdigyTransportTLSStream transport = {};
+  bool connected = false;
+
+  explicit ElectedMasterOfThree(StreamingTestBrain& master) : brain(master)
+  {
+    const uint128_t selfUUID = thisNeuron->uuid;
+    brain.nBrains = 3;
+    brain.brainConfig.clusterUUID = 0x7a514200;
+    brain.boottimens = 751'142'000;
+    brain.transportCredentialBootstrapRequired = brain.hasCompletedInitialMasterElection = true;
+    brain.masterAuthorityRuntimeState.hasCompletedInitialMasterElection = true;
+    auto& root = brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
+    root.authorityEpoch = 71;
+    root.keyEpoch = 72;
+    root.authorityGeneration = 1;
+    std::fill_n(root.root, sizeof(root.root), uint8_t(0x7a));
+    ProdigyTransportCredentialEnrollment enrolled = {};
+    enrolled.operationUUID = 0x7a514300;
+    enrolled.nodeUUID = selfUUID;
+    enrolled.clusterUUID = brain.brainConfig.clusterUUID;
+    enrolled.authorityEpoch = root.authorityEpoch;
+    enrolled.keyEpoch = root.keyEpoch;
+    enrolled.authorityGeneration = 1;
+    enrolled.role = ProdigyTransportCredentialNodeRole::brain;
+    enrolled.state = ProdigyTransportCredentialEnrollmentState::active;
+    brain.masterAuthorityRuntimeState.transportCredentialEnrollments.push_back(enrolled);
+    for (uint128_t uuid : {uint128_t(0x7a514102), uint128_t(0x7a514103)})
+    {
+      ClusterMachine member = {};
+      member.uuid = uuid;
+      member.isBrain = true;
+      brain.authoritativeTopology.machines.push_back(member);
+    }
+    machine.uuid = peer.uuid = 0x7a514102;
+    machine.isBrain = true;
+    peer.machine = &machine;
+    peer.boottimens = 751'142'001;
+    peer.ioGeneration = peer.transportEpoch = 1;
+    peer.version = ProdigyBinaryVersion;
+    peer.connected = peer.isFixedFile = peer.registrationFresh = true;
+    peer.fslot = 62;
+    peer.existingMasterUUID = selfUUID;
+    std::array<uint8_t, 32> psk = {};
+    psk.fill(0x7a);
+    reserveTransportStream(peer);
+    reserveTransportStream(transport);
+    connected = peer.beginTransportAEGIS(false, psk.data(), "relocation-peer"_ctv, selfUUID, peer.uuid) &&
+        transport.beginTransportAEGIS(true, psk.data(), "relocation-peer"_ctv, peer.uuid, selfUUID) &&
+        completeTransportHandshake(peer, transport);
+    peer.containerRetirementCapabilityAcknowledged = peer.statefulServingAuthorityCapabilityAcknowledged = true;
+    peer.memberRelocationCapabilityAcknowledged = peer.sequentialRelocationCapabilityAcknowledged = true;
+    peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
+    peer.containerRetirementCapabilityUUID = peer.uuid;
+    peer.containerRetirementCapabilityBootNs = peer.boottimens;
+    peer.containerRetirementCapabilityIOGeneration = peer.ioGeneration;
+    brain.brains.insert(&peer);
+    brain.noteProvenBrainCapabilities(&peer);
+  }
+
+  ~ElectedMasterOfThree()
+  {
+    brain.brains.erase(&peer);
+    peer.machine = nullptr;
+    brain.authoritativeTopology.machines.resize(1);
+    brain.transportCredentialBootstrapRequired = false;
+    brain.nBrains = 1;
+  }
+
+  void acknowledge()
+  {
+    String serialized = {}, digest = {};
+    connected = connected && brain.serializeCurrentMasterAuthorityTransition(serialized, digest);
+    brain.noteMasterAuthorityTransitionSentToPeer(&peer, brain.masterAuthorityRuntimeState, digest);
+    ProdigyMasterAuthorityStateTransitionAck ack = {};
+    ack.generation = brain.masterAuthorityRuntimeState.generation;
+    ack.peerUUID = peer.uuid;
+    ack.peerBootNs = peer.boottimens;
+    ack.transitionDigest.assign(digest);
+    brain.acknowledgeMasterAuthorityTransition(&peer, ack);
+    connected = connected && brain.containerRetirementAuthorityAcknowledged();
+  }
+};
+
+// What happens to a move after its cutover, while its source has yet to stop.
+enum class AfterCutover : uint8_t { none, sourceLost, sourceLostRecorded, survivorLost, survivorAwaited, replacementLost, majorityLost,
+                                    awaitedBeforeIt, queued, brainLost, rollout, rolloutBesideIt };
+
+static void testMoveAfterItsCutover(TestSuite& suite, StreamingTestBrain& brain, ApplicationDeployment& deployment,
+                                    Machine *machines, AfterCutover event)
+{
+  const uint64_t id = deployment.plan.config.deploymentID();
+  // Only the machine of this Brain answers a kill here, and it cannot be lost.
+  const bool sourceLost = event == AfterCutover::sourceLost || event == AfterCutover::sourceLostRecorded;
+  const uint128_t sourceUUID = sourceLost ? 0x7a512001 : 0x7a512000;
+  Machine& from = machines[sourceLost ? 1 : 0], & spare = machines[3];
+  std::unique_ptr<ElectedMasterOfThree> elected;
+  auto settle = [&] {
+    for (int i = 0; i < 8; ++i)
+    {
+      (void)brain.reconcileContainerRetirements();
+      deployment.resumeStatefulTopologyRetirement();
+      while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+      if (elected) elected->acknowledge();
+    }
+  };
+  deployment.state = DeploymentState::running;
+  deployment.recomputeStatefulBaseTargetFromShardGroups();
+  deployment.nDeployedBase = deployment.nHealthyBase = 3;
+  brain.deploymentPlans.insert_or_assign(id, deployment.plan);
+  if (event == AfterCutover::rollout) // Each machine has room for one member.
+    for (int i = 0; i < 4; ++i) machines[i].totalMemoryMB = machines[i].ownedMemoryMB = deployment.plan.config.totalMemoryMB() * 3 / 2;
+  for (auto *each : deployment.containers) each->reconcileMeshAgainstState(false); // They offer a seed.
+  (void)brain.refreshStatefulServingMachineCapacity({&machines[0], &machines[1], &machines[2], &spare});
+  ContainerView *source = brain.containers.find(sourceUUID)->second;
+  (void)brain.prepareMemberRelocations(&deployment, source, &spare, deployment.plan.config, {});
+  if (event == AfterCutover::brainLost)
+  {
+    brain.finishRuntimePersistence(true);
+    elected = std::make_unique<ElectedMasterOfThree>(brain);
+    elected->acknowledge();
+    suite.expect(elected->connected && !brain.statefulServingPeersCapable(), "cutover_fixture_has_a_brain_that_is_gone_without_a_proof");
+  }
+  settle();
+  const auto *move = brain.memberRelocation(id);
+  if (event == AfterCutover::brainLost)
+  {
+    if (!suite.require(move && brain.containers.contains(move->replacementContainerUUID) &&
+                           countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 1,
+                       "move_starts_its_replacement_without_a_proof_from_a_brain_that_is_gone")) return;
+    ContainerView *started = brain.containers.find(move->replacementContainerUUID)->second;
+    deployment.containerIsHealthy(started);
+    deployment.containerIsRuntimeReady(started);
+    settle();
+    from.neuron.wBuffer.clear(); // The withdrawn pairings were sent.
+    settle();
+    suite.expect(countQueuedNeuronFrames(from.neuron, NeuronTopic::killContainer) > 0 &&
+                     brain.noteContainerRetirementTerminal(sourceUUID, &from.neuron), "move_stops_its_source_without_a_proof_from_a_brain_that_is_gone");
+    settle();
+    suite.expect(!brain.memberRelocation(id) && !brain.containers.contains(sourceUUID) && deployment.containers.size() == 3 &&
+                     deployment.state == DeploymentState::running, "move_ends_without_a_proof_from_a_brain_that_is_gone");
+    return;
+  }
+  if (!suite.require(move && move->relocationSourceUUID == sourceUUID && deployment.containers.size() == 4 &&
+                         countQueuedNeuronFrames(spare.neuron, NeuronTopic::spinContainer) == 1, "cutover_fixture_has_an_open_move")) return;
+  const uint128_t replacementUUID = move->replacementContainerUUID;
+  ContainerView *replacement = brain.containers.find(replacementUUID)->second;
+  // A machine has been requested for the replacement of this lost member.
+  auto await = [&](ContainerView *lost) {
+    lost->processLost = true;
+    lost->runtimeReady = false;
+    lost->machine->state = MachineState::hardwareFailure;
+    brain.machines.erase(lost->machine);
+    brain.machinesByUUID.erase(lost->machine->uuid);
+    settle();
+  };
+  if (event == AfterCutover::awaitedBeforeIt)
+  {
+    spare.neuron.wBuffer.clear();
+    await(brain.containers.find(0x7a512002)->second);
+    if (!suite.require(countQueuedNeuronFrames(spare.neuron, NeuronTopic::killContainer) == 1,
+                       "move_is_given_up_while_a_lost_member_awaits_a_machine")) return;
+    brain.completeContainerDestructionAcknowledgement(replacementUUID);
+    settle();
+    const auto& kept = brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+    suite.expect(!brain.memberRelocation(id) && kept.size() == 1 && kept.front().members.size() == 3 &&
+                     source->state == ContainerState::healthy && deployment.state == DeploymentState::running,
+                 "record_keeps_the_place_of_a_member_that_awaits_a_machine");
+    return;
+  }
+  deployment.containerIsHealthy(replacement);
+  deployment.containerIsRuntimeReady(replacement);
+  deployment.resumeStatefulTopologyRetirement();
+  brain.finishRuntimePersistence(true);
+  move = brain.memberRelocation(id);
+  if (!suite.require(move && move->phase == StatefulWorkerTopologyUpgradePhase::retiringMember &&
+                         !brain.statefulTopologyRetirementStarted(id, move->operationID) && brain.pendingRuntimePersistence.empty() &&
+                         deployment.nDeployedBase == 4, "cutover_fixture_has_cut_over")) return;
+  const auto& authorities = brain.masterAuthorityRuntimeState.statefulServingAuthorities;
+  auto names = [&](uint128_t uuid) {
+    return authorities.size() == 1 && std::any_of(authorities.front().members.begin(), authorities.front().members.end(),
+                                                  [&](const auto& member) { return member.containerUUID == uuid; });
+  };
+  auto lose = [&](Machine& machine) {
+    machine.state = MachineState::missing;
+    machine.neuron.connected = false;
+    deployment.drainMachine(&machine, true);
+    settle();
+  };
+  auto forget = [&](Machine& machine) {
+    // A replacement may have been planned for the machine's return.
+    machine.state = MachineState::hardwareFailure;
+    deployment.drainMachine(&machine, true);
+    brain.machines.erase(&machine);
+    brain.machinesByUUID.erase(machine.uuid);
+    settle();
+  };
+
+  const auto held = [&](std::string_view reason) {
+    const String hold = deployment.generateReport().rolloutHold;
+    return std::string_view(reinterpret_cast<const char *>(hold.data()), hold.size()).find(reason) != std::string_view::npos;
+  };
+  auto succeed = [&](bool inPlace) -> ApplicationDeployment * {
+    auto *successor = new ApplicationDeployment();
+    successor->plan = deployment.plan;
+    ++successor->plan.config.versionID;
+    successor->plan.canaryCount = 0;
+    successor->plan.moveConstructively = true;
+    successor->plan.stateful.allowUpdateInPlace = inPlace;
+    successor->previous = &deployment;
+    deployment.next = successor;
+    const uint64_t successorID = successor->plan.config.deploymentID();
+    brain.deploymentPlans.insert_or_assign(successorID, successor->plan);
+    brain.deployments.insert_or_assign(successorID, successor);
+    brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+    deployment.rollForward();
+    return successor;
+  };
+  if (event == AfterCutover::rollout)
+  {
+    for (int i = 0; i < 4; ++i) machines[i].neuron.wBuffer.clear();
+    ApplicationDeployment *successor = succeed(false);
+    suite.expect(brain.memberRelocation(id) && successor->state == DeploymentState::waitingToDeploy && successor->containers.empty() &&
+                     deployment.state == DeploymentState::running, "rollout_waits_for_the_end_of_a_move_that_cut_over");
+    machines[1].neuron.connected = false;
+    const bool waits = brain.memberRelocationYieldsToRollout(&deployment);
+    machines[1].state = MachineState::missing;
+    suite.expect(waits && !brain.memberRelocationYieldsToRollout(&deployment), "rollout_waits_for_a_connection_but_not_for_a_missing_machine");
+    machines[1].state = MachineState::healthy;
+    machines[1].neuron.connected = true;
+    settle();
+    suite.expect(countQueuedNeuronFrames(from.neuron, NeuronTopic::killContainer) == 1 && successor->containers.empty(),
+                 "move_that_cut_over_ends_before_a_rollout");
+    from.neuron.wBuffer.clear();
+    (void)brain.noteContainerRetirementTerminal(sourceUUID, &from.neuron);
+    settle();
+    suite.expect(!brain.memberRelocation(id) && deployment.state == DeploymentState::decommissioning && !brain.containers.contains(sourceUUID) &&
+                     successor->containers.size() == 1 && (*successor->containers.begin())->machine == &from &&
+                     countQueuedNeuronFrames(from.neuron, NeuronTopic::spinContainer) == 1, "rollout_takes_the_room_of_the_retired_source");
+    return;
+  }
+  if (event == AfterCutover::rolloutBesideIt)
+  {
+    // The move can't end while this member's store is stale.
+    settle();
+    ContainerView *stale = brain.containers.find(0x7a512002)->second;
+    stale->statefulReseedControlGeneration = machines[2].neuron.ioGeneration = 5;
+    stale->statefulReseedAuthorityEpoch = brain.masterAuthorityEpoch;
+    stale->statefulReseedCrashCount = stale->nCrashes;
+    if (!suite.require(brain.statefulReseedRequired(stale) && brain.statefulTopologyRetirementStarted(id, move->operationID) &&
+                           brain.containers.contains(sourceUUID), "cutover_fixture_has_a_move_that_can_not_end")) return;
+    ApplicationDeployment *successor = succeed(true);
+    suite.expect(brain.memberRelocation(id) && deployment.state == DeploymentState::decommissioning &&
+                     successor->state == DeploymentState::deploying, "rollout_does_not_wait_for_a_move_that_can_not_end");
+    const auto updated = [](const ContainerView *member) {
+      return member->plannedWork && member->plannedWork->getBase()->lifecycle == LifecycleOp::updateInPlace;
+    };
+    suite.expect(!updated(source) && std::count_if(deployment.containers.begin(), deployment.containers.end(), updated) == 3,
+                 "rollout_updates_no_source_that_a_move_has_replaced");
+    suite.expect(!successor->statefulGroupMajorityRefusal(replacement).size(), "rollout_takes_a_member_down_beside_a_majority");
+    stale->state = ContainerState::crashedRestarting;
+    suite.expect(successor->statefulGroupMajorityRefusal(replacement).size() > 0, "replaced_source_is_no_part_of_a_majority");
+    stale->state = ContainerState::healthy;
+    return;
+  }
+  if (event == AfterCutover::survivorAwaited)
+  {
+    const auto operation = move->operationID;
+    from.neuron.wBuffer.clear();
+    await(brain.containers.find(0x7a512002)->second);
+    suite.expect(countQueuedNeuronFrames(from.neuron, NeuronTopic::killContainer) == 1 &&
+                     brain.statefulTopologyRetirementStarted(id, operation), "source_is_stopped_while_a_lost_member_awaits_a_machine");
+    (void)brain.noteContainerRetirementTerminal(sourceUUID, &from.neuron);
+    settle();
+    suite.expect(!brain.memberRelocation(id) && names(0x7a512002) && !names(sourceUUID) && authorities.front().members.size() == 3 &&
+                     deployment.state == DeploymentState::running, "move_ends_while_a_lost_member_awaits_a_machine");
+    return;
+  }
+  if (event == AfterCutover::survivorLost || event == AfterCutover::replacementLost || event == AfterCutover::majorityLost)
+  {
+    Machine& lost = event == AfterCutover::replacementLost ? spare : machines[2];
+    const uint128_t lostUUID = event == AfterCutover::replacementLost ? replacementUUID : uint128_t(0x7a512002);
+    const auto operation = move->operationID;
+    const auto kills = [&] { return countQueuedNeuronFrames(from.neuron, NeuronTopic::killContainer); };
+    for (int i = 0; i < 4; ++i) machines[i].neuron.wBuffer.clear();
+    lose(lost);
+    suite.expect(brain.memberRelocation(id) && !brain.statefulTopologyRetirementStarted(id, operation) && !kills() &&
+                     source->state == ContainerState::healthy && names(lostUUID) && held("a machine that is not connected"),
+                 "source_stays_while_a_missing_member_may_return");
+    if (event == AfterCutover::majorityLost)
+    {
+      lose(spare);
+      forget(lost);
+      forget(spare);
+      suite.expect(brain.memberRelocation(id) && !brain.statefulTopologyRetirementStarted(id, operation) && !kills() &&
+                       source->state == ContainerState::healthy && deployment.containers.contains(source) &&
+                       held("fewer than two others"), "source_stays_while_no_majority_has_its_data");
+      return;
+    }
+    from.neuron.wBuffer.clear();
+    forget(lost);
+    suite.expect(brain.statefulTopologyRetirementStarted(id, operation) && kills() == 1 && brain.memberRelocation(id) &&
+                     !brain.statefulTopologyRetirementSettled(id, operation) && brain.containers.contains(sourceUUID) && names(sourceUUID),
+                 "source_is_stopped_once_a_lost_member_is_gone_for_good");
+    from.neuron.wBuffer.clear();
+    suite.expect(brain.noteContainerRetirementTerminal(sourceUUID, &from.neuron), "source_reports_that_it_stopped");
+    settle();
+    suite.expect(!brain.memberRelocation(id) && !brain.containers.contains(sourceUUID) && !names(sourceUUID) &&
+                     authorities.front().phase == StatefulWorkerTopologyUpgradePhase::none && authorities.front().members.size() == 3,
+                 "move_ends_although_a_member_was_lost_after_its_cutover");
+    (void)brain.refreshStatefulServingMachineCapacity({&from});
+    brain.placePendingReplacements();
+    settle();
+    ContainerView *member = nullptr;
+    for (auto *each : deployment.containers) if (each->machine == &from) member = each;
+    suite.expect(member && names(member->uuid) && !names(lostUUID) && deployment.containers.size() == 3 && deployment.nDeployedBase == 3 &&
+                     countQueuedNeuronFrames(from.neuron, NeuronTopic::spinContainer) == 1 && deployment.state == DeploymentState::running,
+                 "member_lost_after_the_cutover_is_replaced_after_the_move");
+    return;
+  }
+
+  if (event == AfterCutover::sourceLostRecorded)
+  {
+    deployment.resumeStatefulTopologyRetirement();
+    brain.finishRuntimePersistence(true);
+    deployment.resumeStatefulTopologyRetirement();
+    brain.finishRuntimePersistence(true);
+    move = brain.memberRelocation(id);
+    if (!suite.require(move && brain.statefulTopologyRetirementStarted(id, move->operationID) &&
+                           !brain.statefulTopologyRetirementSettled(id, move->operationID) && brain.containers.contains(sourceUUID),
+                       "cutover_fixture_has_recorded_the_retirement")) return;
+  }
+  lose(from);
+  move = brain.memberRelocation(id);
+  suite.expect(move && move->phase == StatefulWorkerTopologyUpgradePhase::retiringMember &&
+                   !brain.statefulTopologyRetirementSettled(id, move->operationID) && names(sourceUUID),
+               "move_waits_while_its_missing_source_may_return");
+  suite.expect(deployment.state == DeploymentState::running && deployment.containers.size() == 3 && deployment.nDeployedBase == 3 &&
+                   !deployment.containers.contains(source), "lost_source_of_a_finished_cutover_is_not_replaced");
+  forget(from);
+  suite.expect(!brain.memberRelocation(id) && authorities.size() == 1 && authorities.front().members.size() == 3 &&
+                   authorities.front().phase == StatefulWorkerTopologyUpgradePhase::none && !names(sourceUUID) &&
+                   names(replacementUUID) && !brain.containers.contains(sourceUUID),
+               "move_ends_once_its_lost_source_is_gone_for_good");
+  suite.expect(deployment.state == DeploymentState::running && deployment.containers.size() == 3 && deployment.nDeployedBase == 3 &&
+                   deployment.nHealthyBase == 3, "group_stays_whole_after_its_source_is_lost");
+}
+
 static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t applicationID,
                                                       bool neverShard, bool relocate, bool sequential,
-                                                      bool abort = false, bool refused = false)
+                                                      bool abort = false, bool refused = false, bool removed = false,
+                                                      AfterCutover after = AfterCutover::none)
 {
   ScopedFreshRing ring = {};
   TestNeuron local = {};
@@ -879,7 +1865,8 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   brain.durableMasterAuthorityRuntimeStateGeneration = 70;
   brain.holdRuntimePersistence = true;
 
-  ApplicationDeployment deployment = {};
+  auto owned = std::make_unique<ApplicationDeployment>();
+  ApplicationDeployment& deployment = *owned;
   deployment.plan = makeDeploymentPlan(applicationID, 1);
   deployment.plan.isStateful = true;
   deployment.plan.config.type = ApplicationType::stateful;
@@ -967,7 +1954,8 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
     const auto i = index % 3, shard = index / 3;
     Machine& machine = machines[i];
     if (relocate && index == 0) moving = new ContainerView();
-    ContainerView& container = shard ? *new ContainerView() : (relocate && !i ? *moving : containers[i]);
+    // A lost member's view is freed.
+    ContainerView& container = shard || ((abort || after != AfterCutover::none) && i) ? *new ContainerView() : (relocate && !i ? *moving : containers[i]);
     container.uuid = 0x7a512000 + index;
     container.deploymentID = deployment.plan.config.deploymentID();
     container.applicationID = deployment.plan.config.applicationID;
@@ -1011,8 +1999,35 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
 
   if (relocate)
   {
-    if (sequential) testSequentialMemberRelocations(suite, brain, deployment, machines);
-    else if (abort) testMemberRelocationAbort(suite, brain, deployment, machines, moving);
+    if (sequential) testSequentialMemberRelocations(suite, brain, deployment, machines, after == AfterCutover::queued);
+    else if (after != AfterCutover::none) testMoveAfterItsCutover(suite, brain, deployment, machines, after);
+    else if (removed)
+    {
+      if (applicationID == TestMesh::ShardedB::applicationID)
+        testRolloutGivesUpAnOpenMove(suite, brain, deployment, machines, moving);
+      else
+        testServingRecordsEndWithTheirVersion(suite, brain, deployment, machines, moving);
+      if (!brain.deployments.contains(base.deploymentID())) (void)owned.release(); // Its successor retired it.
+      delete moving;
+      brain.deploymentsByApp.erase(applicationID);
+      thisBrain = previousBrain;
+      thisNeuron = previousNeuron;
+      return;
+    }
+    else if (abort)
+    {
+      const uint128_t movingUUID = moving->uuid;
+      FollowedAuthority open;
+      testMemberRelocationAbort(suite, brain, deployment, machines, moving, open);
+      testDrainedMemberUnderServingRecord(suite, brain, deployment, machines, movingUUID, open);
+      if (applicationID == TestMesh::ShardedB::applicationID)
+        testMemberLostDuringRelocation(suite, brain, deployment, machines);
+      else
+      {
+        testLostMemberUnderServingRecord(suite, brain, deployment, machines, machines[0]);
+        testLostClientUnderServingRecord(suite, brain, deployment, machines, machines[0]);
+      }
+    }
     else if (refused)
     {
       testRefusedMemberStaysWithoutConstructiveMoves(suite, brain, deployment, moving);
@@ -1098,6 +2113,25 @@ static void testStatefulServingResourceAdjustmentCase(TestSuite& suite, uint16_t
   brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
   suite.require(brain.containerRetirementAuthorityAcknowledged(),
                 "serving_resource_fixture_has_commissioned_authority_ack");
+
+  // The members were updated in place: the successor cannot seal them while
+  // the predecessor's record does.
+  auto successorAuthority = authority;
+  auto successorStates = brain.statefulServingRuntimeStates.get();
+  ++successorAuthority.targetConfig.versionID;
+  successorAuthority.deploymentID = successorAuthority.targetConfig.deploymentID();
+  for (uint32_t i = 0; i < 3; ++i)
+  {
+    successorStates[i].plan.config = successorAuthority.targetConfig;
+    suite.require(prodigyStatefulServingRuntimeDigest(successorStates[i], successorAuthority.members[i].planSHA256),
+                  "serving_resource_fixture_hashes_successor_member");
+  }
+  suite.require(prodigyValidateStatefulServingAuthority(successorAuthority, successorStates, successorAuthority.revision),
+                "serving_resource_fixture_validates_successor_authority");
+  (void)brain.commitStatefulServingDecision(successorAuthority, successorStates);
+  suite.expect(brain.masterAuthorityRuntimeState.statefulServingAuthorities.size() == 1 &&
+                   brain.statefulServingRuntimeStates.size() == 3 && brain.pendingRuntimePersistence.empty(),
+               "serving_resource_member_updated_in_place_is_sealed_by_one_record");
 
   using Admission = BrainBase::StatefulServingResourceAdjustmentAdmission;
   ApplicationConfig desired = base;
@@ -1864,4 +2898,12 @@ static void testStatefulServingResourceAdjustment(TestSuite& suite, uint16_t app
   if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, true);
   if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, true);
   if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, true);
+  if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, false, true);
+  if (relocate) testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, true, false, false, false, AfterCutover::queued);
+  if (relocate)
+    for (auto after : {AfterCutover::sourceLost, AfterCutover::sourceLostRecorded, AfterCutover::survivorLost,
+                       AfterCutover::survivorAwaited, AfterCutover::replacementLost, AfterCutover::majorityLost,
+                       AfterCutover::awaitedBeforeIt, AfterCutover::brainLost,
+                       AfterCutover::rollout, AfterCutover::rolloutBesideIt})
+      testStatefulServingResourceAdjustmentCase(suite, applicationID, neverShard, true, false, false, false, false, after);
 }
