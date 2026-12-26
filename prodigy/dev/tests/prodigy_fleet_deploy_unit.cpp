@@ -380,6 +380,7 @@ static void sharesAnAddress(void)
   World world(3);
   Station station(world);
   const String blob = image('s', 5'000);
+  world.mothership.roster.aggregate = IPPrefix("2602:fac0::", true, 40);
   auto reachedAt = [&](const char *fleet, auto&& address) {
     MothershipFleetDeploy::Request value = request(blob, fleet);
     Wormhole& wormhole = value.plan.wormholes.emplace_back();
@@ -393,7 +394,7 @@ static void sharesAnAddress(void)
   };
   auto literal = [&](Wormhole& wormhole) {
     IPPrefix slice = {};
-    (void)prodigyFleetSlice(world.mothership.roster.aggregate, 0, slice);
+    expect(prodigyFleetSlice(world.mothership.roster.aggregate, 0, slice), "the_fleet_has_a_shared_slice");
     wormhole.source = ExternalAddressSource::distributableSubnet;
     wormhole.externalAddress = slice.network;
   };
