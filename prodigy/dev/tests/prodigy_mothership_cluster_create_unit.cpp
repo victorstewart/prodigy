@@ -958,6 +958,65 @@ static void testNewCloudBrainSchema(TestSuite& suite)
   }
 }
 
+// A cluster of machines that the operator owns stands up without a provider:
+// the first listed Brain is the seed and nothing is bought or prepared.
+static void testClusterWithoutProvider(TestSuite& suite)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.name = "homelab"_ctv;
+  cluster.clusterUUID = 0x6001;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  cluster.nBrains = 3;
+  cluster.architecture = prodigyCurrentBuildMachineArchitecture();
+  cluster.controls.push_back(makeUnixControl("/run/prodigy/homelab.sock"_ctv));
+  cluster.bootstrapSshUser = "root"_ctv;
+  cluster.bootstrapSshPrivateKeyPath = prodigyTestBootstrapSeedSSHPrivateKeyPath();
+  cluster.remoteProdigyPath = "/root/prodigy"_ctv;
+  cluster.desiredEnvironment = ProdigyEnvironmentKind::owned;
+  cluster.bgp.specified = cluster.bgp.config.enabled = true;
+  NeuronBGPPeerConfig router = {};
+  router.peerASN = 64'512;
+  router.peerAddress = IPAddress("10.0.0.1", false);
+  cluster.bgp.config.peers.push_back(router);
+  // Names and certificates have a provider and a credential of their own.
+  cluster.dnsProvider = MothershipClusterProvider::gcpCloudDNS;
+  cluster.dnsProviderCredentialName = "names"_ctv;
+  MothershipProviderCredential dnsCredential = {};
+  dnsCredential.name = "names"_ctv;
+  dnsCredential.provider = MothershipClusterProvider::gcpCloudDNS;
+  dnsCredential.material = "bearer"_ctv;
+  dnsCredential.allowPropagateToProdigy = true;
+  dnsCredential.metadata["project"_ctv] = "homelab"_ctv;
+  FakeClusterCreateHooks hooks = {};
+  for (const char *address : {"10.0.0.11", "10.0.0.12", "10.0.0.13"})
+  {
+    cluster.machines.push_back(makeAdoptedMachine({}, String(address), true));
+    hooks.finalTopology.machines.push_back(makeTopologyMachine({}, String(address), true, ClusterMachineSource::adopted));
+  }
+  hooks.finalTopology.version = 2;
+  hooks.fetchedTopology.version = 1;
+  hooks.fetchedTopology.machines.push_back(hooks.finalTopology.machines[0]);
+
+  String failure = {};
+  const bool ok = mothershipStandUpCluster(cluster, nullptr, hooks, nullptr, &failure, &dnsCredential);
+  if (!ok) std::fprintf(stderr, "create_without_provider: %s\n", failure.c_str());
+  suite.expect(ok && failure.empty(), "create_without_provider_ok");
+  suite.expect(hooks.createSeedCalls == 0 && hooks.prepareProviderBootstrapArtifactsCalls == 0 && hooks.upsertMachineSchemasCalls == 0 &&
+                   hooks.destroyCreatedClusterMachinesCalls == 0,
+               "create_without_provider_asks_no_provider");
+  suite.expect(hooks.remoteBootstrapCalls == 1 && hooks.lastRemoteSeedMachine.ssh.address.equals("10.0.0.11"_ctv) &&
+                   hooks.lastAddMachinesRequest.adoptedMachines.size() == 2 && hooks.lastAddMachinesRequest.readyMachines.empty(),
+               "create_without_provider_adopts_the_listed_machines");
+  for (const ProdigyRuntimeEnvironmentConfig *environment : {&hooks.lastRemoteRuntimeEnvironment, &hooks.lastConfig.runtimeEnvironment})
+  {
+    suite.expect(environment->kind == ProdigyEnvironmentKind::owned && environment->providerScope.empty() &&
+                     environment->providerCredentialMaterial.empty() && environment->bgp == cluster.bgp,
+                 "create_without_provider_tells_the_brain_and_keeps_bgp");
+  }
+  suite.expect(hooks.lastConfig.dnsProvider.equal("gcp-cloud-dns"_ctv) && hooks.lastConfig.dnsCredential.material.equal("bearer"_ctv),
+               "create_without_provider_keeps_dns");
+}
+
 int main(void)
 {
   {
@@ -1092,6 +1151,7 @@ int main(void)
   }
 
   TestSuite suite;
+  testClusterWithoutProvider(suite);
   testNewCloudBrainSchema(suite);
 
   testDeployableMachineSchema(suite);

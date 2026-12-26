@@ -425,6 +425,49 @@ static void testRuntimeAwareInventoryUsesConfiguredProviderInsteadOfSharedNatBoo
   thisNeuron = previousNeuron;
 }
 
+// A cluster of owned machines: the adapter knows that there is no provider, says
+// so when asked to buy, and has a complete, empty inventory.
+static void testRuntimeWithoutProvider(TestSuite& suite)
+{
+  TestNeuron neuron = {};
+  neuron.uuid = 0x2302;
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  ProdigyEnvironmentKind kind = ProdigyEnvironmentKind::unknown;
+  suite.expect(parseProdigyEnvironmentKind("owned"_ctv, kind) && kind == ProdigyEnvironmentKind::owned &&
+                   std::strcmp(prodigyEnvironmentKindName(kind), "owned") == 0 && uint8_t(kind) == 6,
+               "owned_environment_has_a_name");
+  ProdigyPersistentBootState boot = {};
+  boot.bootstrapConfig.nodeRole = ProdigyBootstrapNodeRole::brain;
+  boot.runtimeEnvironment.kind = kind;
+  RuntimeAwareBrainIaaS iaas(nullptr, boot.bootstrapConfig, boot, {}, 0x99);
+  CoroutineStack coro;
+  bytell_hash_set<Machine *> machines;
+  String failure = {}, metro = {};
+  failure.assign("stale"_ctv);
+  iaas.getMachines(&coro, metro, machines, failure);
+  suite.expect(iaas.hasNoProvider() && !iaas.supportsAutoProvision() && machines.empty() && failure.empty(), "owned_inventory_is_complete_and_empty");
+  iaas.spinMachines(&coro, MachineLifetime::ondemand, MachineConfig {}, 1, machines, failure);
+  if (!failure.equals(prodigyNoProviderToBuyFrom)) std::fprintf(stderr, "owned_growth: %s\n", failure.c_str());
+  suite.expect(machines.empty() && failure.equals(prodigyNoProviderToBuyFrom), "owned_growth_is_refused_by_name");
+  for (int act = 0; act < 3; ++act)
+  {
+    uint32_t destroyed = 0;
+    failure.clear();
+    if (act == 0) iaas.hardRebootMachine(&coro, "i-1"_ctv, failure);
+    if (act == 1) iaas.destroyMachine(&coro, "i-1"_ctv, failure);
+    if (act == 2) iaas.destroyClusterMachines(&coro, "1"_ctv, destroyed, failure);
+    if (failure.empty()) std::fprintf(stderr, "owned act %d did not fail\n", act);
+    suite.expect(!failure.empty() && destroyed == 0, "owned_provider_acts_fail");
+  }
+
+  boot.runtimeEnvironment.kind = ProdigyEnvironmentKind::dev;
+  RuntimeAwareBrainIaaS dev(nullptr, boot.bootstrapConfig, boot, {}, 0x99);
+  suite.expect(!dev.hasNoProvider(), "other_environments_have_one");
+  thisNeuron = previousNeuron;
+}
+
 static NeuronBGPPeerConfig makeBGPPeer(const String& peerAddress, const String& sourceAddress, uint16_t peerASN, const String& md5Password, uint8_t hopLimit)
 {
   NeuronBGPPeerConfig peer = {};
@@ -741,6 +784,12 @@ static void testBGPUsesEachMachinesOwnAddresses(TestSuite& suite)
   suite.expect(neuron.gatherBGPConfig(config, eth, own4) == NeuronBGPConfigurationRetry::followOwnAddresses && config.enabled &&
                    config.peers[0].sourceAddress.equals(loopback) && config.nextHop4.equals(loopback),
                "a_neuron_gathers_and_goes_on_following_them");
+  bootState.runtimeEnvironment.kind = ProdigyEnvironmentKind::owned;
+  RuntimeAwareNeuronIaaS withoutProvider(nullptr, bootstrap, bootState, {});
+  config = {};
+  suite.expect(withoutProvider.gatherBGPConfig(config, eth, own4) == NeuronBGPConfigurationRetry::followOwnAddresses && config.enabled &&
+                   config.peers[0].sourceAddress.equals(loopback) && config.nextHop4.equals(loopback),
+               "a_neuron_without_a_provider_gathers_the_same");
 }
 
 static void testFleetAnnouncingIsWhatAPeerWasTold(TestSuite& suite)
@@ -859,6 +908,7 @@ int main(void)
 #endif
 
   testRuntimeAwareInventoryUsesConfiguredProviderInsteadOfSharedNatBootstrapSnapshots(suite);
+  testRuntimeWithoutProvider(suite);
   testGlobalIPv6DiscoveryUsesInterfaceAddress(suite);
   testBGPEndOfRibEncoding(suite);
   testBGPIPv6WithdrawalEncoding(suite);

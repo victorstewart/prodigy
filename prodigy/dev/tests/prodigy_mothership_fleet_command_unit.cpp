@@ -1,24 +1,17 @@
 // The fleet commands through the real Mothership binary. Two stand-in master
 // Brains answer on Unix sockets as a Prodigy that supports fleets does.
 
+#include <prodigy/dev/tests/prodigy_test_stand_in_brain.h>
 #include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/mothership/mothership.fleet.h>
-#include <prodigy/ingress.validation.h>
 #include <services/debug.h>
 
-#include <atomic>
 #include <cstdio>
 #include <filesystem>
-#include <map>
-#include <mutex>
 #include <string>
-#include <thread>
 
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 static int failures = 0;
@@ -29,208 +22,6 @@ static void expect(bool ok, const char *name, const std::string& detail = {})
   ++failures;
   if (!detail.empty()) std::fprintf(stderr, "%s\n", detail.c_str());
 }
-
-class StandInBrain {
-public:
-
-  std::string path;
-  uint128_t clusterUUID = 0;
-  std::mutex mutex; // guards everything below
-  std::array<uint8_t, 32> fleetPublicKey = {};
-  std::array<uint8_t, 32> privateKey = {};
-  ProdigyFleetRoster roster;
-  std::map<uint16_t, String> applications;
-  RoutableSubnetRegistryReport subnets;
-  RoutableResourceLeaseReport leases;
-  uint32_t looks = 0;
-  bool peerLinkUp = true;
-  std::string trouble;
-
-  explicit StandInBrain(const std::string& path)
-      : path(path)
-  {
-    prodigyTestRequireSocketPathFits(path);
-    subnets.success = leases.success = true;
-    start();
-  }
-
-  ~StandInBrain() { stop(); }
-
-  void start(void)
-  {
-    struct sockaddr_un address = {};
-    address.sun_family = AF_UNIX;
-    std::memcpy(address.sun_path, path.c_str(), path.size());
-    (void)::unlink(path.c_str());
-    listener = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (::bind(listener, reinterpret_cast<struct sockaddr *>(&address), sizeof(address)) != 0 || ::listen(listener, 16) != 0) std::abort();
-    stopping = false;
-    thread = std::thread([this]() {
-      while (!stopping)
-      {
-        struct pollfd ready = {listener, POLLIN, 0};
-        if (::poll(&ready, 1, 50) <= 0) continue;
-        const int fd = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
-        if (fd < 0) continue;
-        while (!stopping && serve(fd)) {}
-        ::close(fd);
-      }
-    });
-  }
-
-  void stop(void)
-  {
-    if (!thread.joinable()) return;
-    stopping = true;
-    thread.join();
-    ::close(listener);
-    (void)::unlink(path.c_str());
-  }
-
-private:
-
-  int listener = -1;
-  std::atomic<bool> stopping = false;
-  std::thread thread;
-
-  bool receive(int fd, uint8_t *data, size_t size)
-  {
-    while (size > 0)
-    {
-      struct pollfd ready = {fd, POLLIN, 0};
-      if (stopping) return false;
-      if (::poll(&ready, 1, 50) == 0) continue;
-      const ssize_t got = ::recv(fd, data, size, 0);
-      if (got <= 0) return false;
-      data += got;
-      size -= size_t(got);
-    }
-    return true;
-  }
-
-  template <typename Payload>
-  static bool read(Message *message, Payload& payload)
-  {
-    uint8_t *args = message->args;
-    String serialized = {};
-    return ProdigyIngressValidation::extractVariableStringView(args, message->terminal(), serialized) && args == message->terminal() &&
-           BitseryEngine::deserializeSafe(serialized, payload);
-  }
-
-  template <typename Payload>
-  static bool answer(int fd, uint16_t topic, Payload& payload)
-  {
-    String serialized = {}, frame = {};
-    BitseryEngine::serialize(serialized, payload);
-    Message::construct(frame, MothershipTopic(topic), serialized);
-    return ::send(fd, frame.data(), frame.size(), MSG_NOSIGNAL) == ssize_t(frame.size());
-  }
-
-  bool serve(int fd)
-  {
-    uint32_t size = 0;
-    if (!receive(fd, reinterpret_cast<uint8_t *>(&size), sizeof(size)) || size < sizeof(Message) || size > (1u << 20)) return false;
-    std::vector<uint8_t> frame(size);
-    std::memcpy(frame.data(), &size, sizeof(size));
-    if (!receive(fd, frame.data() + sizeof(size), size - sizeof(size))) return false;
-    Message *message = reinterpret_cast<Message *>(frame.data());
-    std::lock_guard guard(mutex);
-    switch (MothershipTopic(message->topic))
-    {
-      case MothershipTopic::credentialExpiryNotices:
-        {
-          ApiCredentialExpiryNoticePayload notices = {};
-          notices.clusterUUID = clusterUUID;
-          notices.snapshotComplete = true;
-          return answer(fd, message->topic, notices);
-        }
-      case MothershipTopic::configureFleet:
-        {
-          ProdigyFleetConfigure request = {}, reply = {};
-          if (!read(message, request)) break;
-          configure(request, reply);
-          return answer(fd, message->topic, reply);
-        }
-      case MothershipTopic::pullFleetStatus:
-        {
-          ProdigyFleetStatus request = {}, reply = {};
-          if (!read(message, request)) break;
-          ++looks;
-          if (const ProdigyFleetCluster *own = roster.findUUID(clusterUUID); own != nullptr)
-          {
-            reply.tag = own->tag;
-            reply.state = own->state;
-            reply.rosterGeneration = roster.generation;
-            reply.advertisingSlice = true;
-            reply.advertisingShared = own->state == ProdigyFleetClusterState::serving;
-            for (const ProdigyFleetCluster& other : roster.clusters)
-              if (other.tag != own->tag)
-              {
-                ProdigyFleetPeerStatus& peer = reply.peers.emplace_back();
-                peer.tag = other.tag;
-                peer.linkUp = peerLinkUp;
-                peer.lastHeardMs = peerLinkUp ? 20 : 90'000;
-                ProdigyFleetReplicationProgress progress = {7, 0, own->tag, other.tag, ProdigyCousinStreamState::streaming, 4096, 15};
-                reply.progress.push_back(progress);
-              }
-          }
-          return answer(fd, message->topic, reply);
-        }
-      case MothershipTopic::pullApplicationIDs:
-        {
-          ProdigyReservedApplications request = {}, reply = {};
-          if (!read(message, request)) break;
-          prodigyBuildReservedApplications(applications, reply);
-          return answer(fd, message->topic, reply);
-        }
-      case MothershipTopic::reserveApplicationID:
-        {
-          ApplicationIDReserveRequest request = {};
-          ApplicationIDReserveResponse reply = {};
-          if (!read(message, request)) break;
-          uint16_t id = request.requestedApplicationID;
-          if (id == 0) id = uint16_t(applications.empty() ? 1 : applications.rbegin()->first + 1);
-          applications[id].assign(request.applicationName);
-          reply.success = reply.created = true;
-          reply.applicationName.assign(request.applicationName);
-          reply.applicationID = id;
-          return answer(fd, message->topic, reply);
-        }
-      case MothershipTopic::pullRoutableSubnets: return answer(fd, message->topic, subnets);
-      case MothershipTopic::pullRoutableResourceLeases: return answer(fd, message->topic, leases);
-      default: break;
-    }
-    trouble += "unexpected request " + std::to_string(message->topic) + "\n";
-    return false;
-  }
-
-  void configure(const ProdigyFleetConfigure& request, ProdigyFleetConfigure& reply)
-  {
-    if (request.roster.bytes.empty())
-    {
-      roster = {};
-      reply.success = true;
-      return;
-    }
-    if (prodigyManagementNonZero(request.clusterPrivateKey.data(), 32))
-    {
-      fleetPublicKey = request.fleetPublicKey;
-      privateKey = request.clusterPrivateKey;
-    }
-    ProdigyFleetRoster next = {};
-    std::array<uint8_t, 32> publicKey = {};
-    if (!prodigyVerifyFleetRoster(request.roster, fleetPublicKey, next, &reply.failure)) return;
-    const ProdigyFleetCluster *own = next.findUUID(clusterUUID);
-    if (own == nullptr || !prodigyManagementPublicFromPrivate(privateKey.data(), publicKey.data()) || own->publicKey != publicKey)
-    {
-      reply.failure.assign("the key is not this cluster's"_ctv);
-      return;
-    }
-    roster = next;
-    reply.success = true;
-    reply.appliedGeneration = next.generation;
-  }
-};
 
 static std::string scratch;
 static int exitCode = 0;

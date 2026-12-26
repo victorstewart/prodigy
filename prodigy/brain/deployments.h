@@ -23361,6 +23361,9 @@ public:
     uint32_t storageMB = 0;
     uint32_t minGPUs = 0;
     uint32_t gpuMemoryGB = 0;
+    // The cluster lists its own machines and has no provider. No approval can
+    // help, only another machine. machinesNeeded is then a lower bound.
+    bool noProvider = false;
 
     bool operator==(const MachineCapacityDemand&) const = default;
     uint32_t shortfall() const { return machinesNeeded - machinesAvailable; }
@@ -23380,8 +23383,16 @@ public:
                    c == '-' || c == '_' || c == '.';
           })) label.assign(schema);
       else label.assign("(unspecified)"_ctv);
-      text.snprintf<"Machine budget exhausted. Administrator approval required. additionalMachines={itoa} deploymentID={itoa} lifetime={} schema={} needed={itoa} available={itoa}"_ctv>(
-          shortfall(), deploymentID, phase, label, machinesNeeded, machinesAvailable);
+      if (noProvider)
+      {
+        text.snprintf<"No ready machine has room, and this cluster has no provider to buy machines from. Add a machine that you own with setClusterMachines. additionalMachines>={itoa} deploymentID={itoa} lifetime={}"_ctv>(
+            machinesNeeded, deploymentID, phase);
+      }
+      else
+      {
+        text.snprintf<"Machine budget exhausted. Administrator approval required. additionalMachines={itoa} deploymentID={itoa} lifetime={} schema={} needed={itoa} available={itoa}"_ctv>(
+            shortfall(), deploymentID, phase, label, machinesNeeded, machinesAvailable);
+      }
       if (operationID) text.snprintf_add<" operationID={itoa}"_ctv>(operationID);
       if (purpose == Purpose::shard) text.append(" purpose=shard"_ctv);
       if (purpose == Purpose::resize) text.append(" purpose=resize"_ctv);
@@ -23408,7 +23419,8 @@ public:
         return message(includeResources);
 
       String text = {};
-      text.snprintf<"Machine budget refresh pending. deploymentID={itoa} purpose=shard"_ctv>(deploymentID);
+      if (noProvider) text.snprintf<"Machine demand refresh pending. deploymentID={itoa} purpose=shard"_ctv>(deploymentID);
+      else text.snprintf<"Machine budget refresh pending. deploymentID={itoa} purpose=shard"_ctv>(deploymentID);
       return text;
     }
   };
@@ -23484,7 +23496,8 @@ public:
   // fit and exhausting that schema's budget. Neither count is a replica count.
   bool setMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID, const String& schema,
                                 uint32_t needed, uint32_t available, const ApplicationConfig& request,
-                                MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch)
+                                MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch,
+                                bool noProvider = false)
   {
     const size_t index = machineDemandIndex(lifetime, purpose);
     if (index == machineCapacityDemands.size() || needed <= available ||
@@ -23508,12 +23521,21 @@ public:
     nextDemand.minGPUs = request.minGPUs;
     nextDemand.gpuMemoryGB = request.gpuMemoryGB;
     nextDemand.schema.assign(schema);
+    nextDemand.noProvider = noProvider;
 
     auto& current = machineCapacityDemands[index];
     if (current == nextDemand) return false;
     current = std::move(nextDemand);
     thisBrain->pushSpinApplicationProgressToMothership(this, current.message());
     return true;
+  }
+
+  // The same demand in a cluster that has no provider: only a machine that the
+  // operator adds can meet it, so it names neither a schema nor a budget.
+  bool setOwnedMachineDemand(ApplicationLifetime lifetime, uint32_t needed, const ApplicationConfig& request,
+                             MachineCapacityDemand::Purpose purpose = MachineCapacityDemand::Purpose::launch)
+  {
+    return setMachineCapacityDemand(lifetime, 0, {}, needed, 0, request, purpose, true);
   }
 
   bool clearMachineCapacityDemand(ApplicationLifetime lifetime, uint64_t operationID,

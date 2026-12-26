@@ -2085,7 +2085,11 @@ private:
     if (cluster.providerManagedBGP)
     {
       if (mothershipClusterUsesProviderManagedBGP(cluster)) return true;
-      if (failure) failure->assign("invalid provider-managed bgp intent"_ctv);
+      if (failure)
+      {
+        if (mothershipClusterHasNoProvider(cluster)) failure->assign("remote clusters without a provider must not include providerManagedBGP; describe the router in bgp"_ctv);
+        else failure->assign("invalid provider-managed bgp intent"_ctv);
+      }
       return false;
     }
     if (bgp.configured() == false)
@@ -2256,6 +2260,29 @@ private:
       }
     }
     return false;
+  }
+
+  // Every machine of such a cluster is declared, reachable over SSH and owned
+  // by somebody. Anything that only a provider could honour is refused here,
+  // by name, instead of being stored and ignored.
+  static bool validateClusterWithoutProvider(const MothershipProdigyCluster& cluster, String *failure)
+  {
+    auto refuse = [&](const char *reason) -> bool {
+      if (failure) failure->assign(reason);
+      return false;
+    };
+
+    if (cluster.providerCredentialName.size() > 0) return refuse("remote clusters without a provider must not include providerCredentialName");
+    if (cluster.providerScope.size() > 0) return refuse("remote clusters without a provider must not include providerScope");
+    if (cluster.propagateProviderCredentialToProdigy) return refuse("remote clusters without a provider must not include propagateProviderCredentialToProdigy");
+    if (cluster.machineSchemas.empty() == false) return refuse("remote clusters without a provider must not include machineSchemas: there is no provider to buy machines from; list the machines that you own in machines, or name a provider");
+    if (cluster.desiredEnvironment != ProdigyEnvironmentKind::unknown && cluster.desiredEnvironment != ProdigyEnvironmentKind::owned)
+      return refuse("remote clusters without a provider must not include a desiredEnvironment other than owned");
+    if (cluster.machines.empty()) return refuse("remote clusters require a provider, or at least one machine that you own in machines");
+    for (const MothershipProdigyClusterMachine& machine : cluster.machines)
+      if (machine.backing != ClusterMachineBacking::owned || machine.lifetime != MachineLifetime::owned)
+        return refuse("remote clusters without a provider accept only machines with backing=owned and lifetime=owned");
+    return true;
   }
 
   static bool normalizeClusterForStorage(MothershipProdigyCluster& cluster, String *failure)
@@ -2779,16 +2806,13 @@ private:
     }
     else
     {
-      if (cluster.provider == MothershipClusterProvider::unknown)
+      const bool noProvider = mothershipClusterHasNoProvider(cluster);
+      if (noProvider && validateClusterWithoutProvider(cluster, failure) == false)
       {
-        if (failure)
-        {
-          failure->assign("remote clusters require provider");
-        }
         return false;
       }
 
-      if (mothershipClusterProviderIsIaaS(cluster.provider) == false)
+      if (noProvider == false && mothershipClusterProviderIsIaaS(cluster.provider) == false)
       {
         if (failure)
         {
@@ -2806,7 +2830,7 @@ private:
         return false;
       }
 
-      if (cluster.providerCredentialName.size() == 0)
+      if (noProvider == false && cluster.providerCredentialName.size() == 0)
       {
         if (failure)
         {
@@ -2992,6 +3016,18 @@ private:
     if (cluster.desiredEnvironment == ProdigyEnvironmentKind::unknown && (cluster.deploymentMode == MothershipClusterDeploymentMode::local || cluster.deploymentMode == MothershipClusterDeploymentMode::test))
     {
       cluster.desiredEnvironment = ProdigyEnvironmentKind::dev;
+    }
+    if (mothershipClusterHasNoProvider(cluster))
+    {
+      cluster.desiredEnvironment = ProdigyEnvironmentKind::owned;
+    }
+    else if (cluster.desiredEnvironment == ProdigyEnvironmentKind::owned)
+    {
+      if (failure)
+      {
+        failure->assign("desiredEnvironment owned is only for a remote cluster without a provider"_ctv);
+      }
+      return false;
     }
 
     if (cluster.environmentConfigured && cluster.desiredEnvironment == ProdigyEnvironmentKind::unknown)

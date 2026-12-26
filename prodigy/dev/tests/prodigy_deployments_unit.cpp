@@ -1581,7 +1581,7 @@ static void testStoragePoolPlacement(TestSuite& suite)
       const bool quietHold = deployment.generateReport().rolloutHold.empty();
       brain.recordLimit = 0;
       const uint32_t noRecord = fit(2);
-      const String hold = deployment.generateReport().rolloutHold;
+      String hold = deployment.generateReport().rolloutHold;
       thisBrain = savedBrain;
       suite.expect(lastRecord == 1 && noRecord == 0, "pool_placement_stops_at_the_container_record_limit");
       suite.expect(quietHold && std::string_view(reinterpret_cast<const char *>(hold.data()), hold.size())
@@ -6419,6 +6419,20 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
     return held && deployment.machineCapacityDemand(base) == held &&
            deployment.generateReport().rolloutHold.equal(held->message());
   };
+
+  // Without a provider only another machine helps: no schema, no approval.
+  {
+    const bool said = deployment.setOwnedMachineDemand(base, 2, config);
+    const auto *held = deployment.machineCapacityDemand(base);
+    String hold = deployment.generateReport().rolloutHold;
+    suite.expect(said && held && held->noProvider && std::strstr(hold.c_str(), "no provider to buy machines from") &&
+                     std::strstr(hold.c_str(), "setClusterMachines") && std::strstr(hold.c_str(), "additionalMachines>=2 ") &&
+                     !std::strstr(hold.c_str(), "Administrator") && !std::strstr(hold.c_str(), "schema="),
+                 "a_cluster_without_a_provider_asks_for_a_machine");
+    suite.expect(!deployment.setOwnedMachineDemand(base, 2, config) && brain.progressCount == 1, "it_says_so_once");
+    suite.expect(deployment.clearMachineCapacityDemand(base, 0) && deployment.generateReport().rolloutHold.empty(), "it_stops_once_there_is_room");
+    brain.progressCount = 0;
+  }
 
   const bool recorded = shard() && resize();
   const auto *growth = deployment.machineCapacityDemand(base, Purpose::shard);
