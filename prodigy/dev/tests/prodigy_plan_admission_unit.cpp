@@ -931,6 +931,54 @@ static void testRetiredServiceReservationTopic(TestSuite& suite)
 
 // With one argument, a directory of rendered plans, the unit checks only that
 // those plans resolve (testPlanDirectoryResolves).
+static void testFleetSection(TestSuite& suite, Mothership& mothership, FakeBrainIdentity& brainIdentity)
+{
+  uint32_t versions = 0;
+  auto reserve = mothership.unitTestReserveDeploymentVersionID;
+  mothership.unitTestReserveDeploymentVersionID = [&](DeploymentVersionReserveRequest& request, DeploymentVersionReserveResponse& response) {
+    ++versions;
+    return reserve(request, response);
+  };
+  auto prepare = [&](const char *section, MothershipFleetScopeRequest *scope, DeploymentPlan& plan, String& failure) {
+    std::string json = roleReferencePlan("FleetClient", {});
+    if (section != nullptr) replaceOnce(json, "\"advertisements\": [],", std::string("\"advertisements\": [], ") + section + ",");
+    return mothership.unitTestPrepareDeploymentPlan("local", json.c_str(), plan, failure, true, scope);
+  };
+  MothershipFleetScopeRequest scope = {};
+  DeploymentPlan plan = {};
+  String failure = {};
+  suite.expect(prepare("\"fleet\": {\"clusters\": [\"home\", \"east\"]}", &scope, plan, failure) && scope.present && scope.names.size() == 2 &&
+                   plan.config.applicationID != 0 && versions == 0 && plan.fleet.absent(),
+               "a_fleet_plan_resolves_names_and_leaves_the_version_to_each_cluster");
+  failure.clear();
+  suite.expect(!prepare("\"fleet\": {\"clusters\": \"every\"}", nullptr, plan, failure) && failure.size() > 0 && versions == 0,
+               "one_cluster_refuses_a_plan_for_the_fleet");
+  failure.clear();
+  suite.expect(!prepare(nullptr, &scope, plan, failure) && failure.size() > 0, "the_fleet_refuses_a_plan_without_a_fleet_section");
+  failure.clear();
+  suite.expect(!prepare("\"fleet\": {\"clusters\": \"every\", \"replicate\": true}", &scope, plan, failure) && failure.size() > 0,
+               "a_stateless_plan_does_not_replicate");
+  suite.expect(!prepare("\"fleet\": {\"clusters\": \"every\"}, \"fleet\": {\"clusters\": \"every\"}", &scope, plan, failure),
+               "a_second_fleet_section_is_refused");
+  suite.expect(prepare(nullptr, nullptr, plan, failure) && versions == 1 && plan.fleet.absent(), "a_plan_without_the_section_is_unchanged");
+  mothership.unitTestReserveDeploymentVersionID = reserve;
+
+  DeploymentPlan admitted = {};
+  admitted.config.applicationID = 40'003;
+  admitted.config.type = ApplicationType::stateless;
+  suite.expect(prodigyValidateDeploymentPlanFleet(admitted, failure), "brain_admits_a_plan_without_a_fleet_section");
+  admitted.fleet.scope = DeploymentFleetScope::every;
+  suite.expect(prodigyValidateDeploymentPlanFleet(admitted, failure), "brain_admits_a_fleet_section");
+  admitted.fleet.replicate = true;
+  const bool stateless = prodigyValidateDeploymentPlanFleet(admitted, failure);
+  admitted.fleet.replicate = false;
+  admitted.config.type = ApplicationType::task;
+  const bool task = prodigyValidateDeploymentPlanFleet(admitted, failure);
+  admitted.config.type = ApplicationType::stateless;
+  admitted.fleet.tags.push_back(3);
+  suite.expect(!stateless && !task && !prodigyValidateDeploymentPlanFleet(admitted, failure), "brain_refuses_a_fleet_section_that_cannot_hold");
+}
+
 int main(int argc, char **argv)
 {
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
@@ -974,6 +1022,7 @@ int main(int argc, char **argv)
     testDeploymentSelector(suite, mothership, brainIdentity);
     testDeploymentReleaseDigests(suite, mothership, brainIdentity, directory);
     testRetiredServiceReservationTopic(suite);
+    testFleetSection(suite, mothership, brainIdentity);
   }
 
   ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");

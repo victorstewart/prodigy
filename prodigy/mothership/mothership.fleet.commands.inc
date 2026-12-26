@@ -129,6 +129,7 @@
     {
       FleetHooks hooks(this);
       MothershipFleet(hooks).resume();
+      fleetReleasesFollowRoster(); // a removal may have ended here
       std::fflush(stdout);
       (void)::dup2(output, STDOUT_FILENO);
     }
@@ -174,6 +175,7 @@
     String failure = {}, name = {};
     name.assign(cluster.name);
     if (!openClusterRegistry().loadFleet(record, &failure)) failFleet(operation, failure);
+    fleetReleasesFollowRoster();
     uint32_t waiting = 0;
     for (const MothershipFleetMember& member : record.members) waiting += member.heldGeneration < record.roster.generation;
     const ProdigyFleetCluster *current = record.roster.findUUID(cluster.clusterUUID);

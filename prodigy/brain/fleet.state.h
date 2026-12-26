@@ -150,6 +150,8 @@ public:
 
   const ProdigyFleetState& held(void) const { return state; }
   bool member(void) const { return localTag != 0; }
+  // What the held state says of the fleet, on every Brain.
+  const ProdigyFleetRoster& known(void) const { return roster; }
   // Whether this cluster was removed from its fleet and has not been told so
   // by Mothership yet.
   bool removed(void) const { return !roster.clusters.empty() && localTag == 0; }
