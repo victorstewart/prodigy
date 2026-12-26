@@ -120,6 +120,7 @@ private:
 
   ProdigyFleetReleasesHost& host;
   ProdigyFleetLinks& links;
+  uint128_t catalogueFleet = 0; // whose entries the catalogue holds
   uint8_t localTag = 0; // 0 unless this Brain is the master of a cluster in a fleet
   std::map<uint8_t, Peer> peers;
   std::map<uint32_t, Retry> retries; // by entry key
@@ -681,6 +682,7 @@ private:
       if (failure != nullptr) failure->assign("this cluster is in no fleet"_ctv);
       return false;
     }
+    catalogueFleet = fleetUUID;
     bool took = false;
     String first = {};
     // Releases first: they say whether this cluster may hold the secrets.
@@ -736,6 +738,19 @@ public:
 
   void fleetChanged(void) override
   {
+    // The catalogue is one fleet's. A cluster that left keeps its applications,
+    // which are its own from then on.
+    uint128_t fleetUUID = 0;
+    std::array<uint8_t, 32> fleetPublicKey = {};
+    if (!host.fleetIdentity(fleetUUID, fleetPublicKey)) fleetUUID = 0;
+    if (fleetUUID != catalogueFleet)
+    {
+      dirty = dirty || !catalogue.entries.empty() || !progress.empty();
+      catalogue.entries.clear();
+      progress.clear();
+      catalogueFleet = fleetUUID;
+      while (!clientsRefusedAtMs.empty()) serveClientsAgain(clientsRefusedAtMs.begin()->first);
+    }
     const ProdigyFleetRoster *roster = links.fleetRoster();
     const uint8_t tag = roster == nullptr ? 0 : links.fleetTag();
     if (tag != localTag)
@@ -748,12 +763,17 @@ public:
       finish();
     }
     localTag = tag;
-    if (tag == 0) return;
+    if (tag == 0)
+    {
+      settle();
+      return;
+    }
     const int64_t nowMs = host.nowMs();
     for (const ProdigyFleetCluster& cluster : roster->clusters)
       if (cluster.tag != tag && !peers.contains(cluster.tag)) peers[cluster.tag].sinceMs = nowMs;
     // A cluster that was removed holds up nothing and is told nothing.
     for (auto it = peers.begin(); it != peers.end();) it = roster->find(it->first) == nullptr ? peers.erase(it) : std::next(it);
+    settle();
   }
 
   void fleetPeerUp(uint8_t tag) override
@@ -938,7 +958,17 @@ public:
       progress = std::move(next);
     }
     dirty = false;
+    if (changed) offerCatalogue(0);
     return changed;
+  }
+
+  // The secrets of applications that have left this cluster, as its master says.
+  bool forgetWithMaster(const Vector<uint32_t>& keys)
+  {
+    bool forgot = false;
+    for (uint32_t key : keys)
+      if (key >> 16 != uint32_t(ProdigyFleetEntryKind::release)) forgot = catalogue.entries.erase(key) != 0 || forgot;
+    return forgot;
   }
 
   // The body of the Brain's answer to the request in flight; empty when it was
