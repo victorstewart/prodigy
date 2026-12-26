@@ -112,6 +112,7 @@ struct World {
   std::vector<std::unique_ptr<Brain>> brains; // [cluster 1..3][0..2]
   struct Mail { uint128_t from, to; String body; };
   std::deque<Mail> mail;
+  bool mailIsLost = false;
 
   World()
   {
@@ -230,6 +231,7 @@ void Brain::sendFleetState(uint128_t brainUUID, const String& body)
 {
   String copy = {};
   copy.assign(body);
+  if (world.mailIsLost) return;
   world.mail.push_back({fleetBrainUUID(), brainUUID, std::move(copy)});
 }
 
@@ -342,15 +344,22 @@ static void failover(World& world)
   expect(status.tag == 1 && status.rosterGeneration == 2 && status.state == ProdigyFleetClusterState::serving && status.peers.size() == 2 &&
          status.peers[0].linkUp && status.peers[0].rosterGeneration == 2, "the_status_shows_it");
 
+  // A state that never arrived is sent again.
+  world.mailIsLost = true;
+  world.roster.generation = 3;
+  expect(world.configure(1, false, reply) && reply.success && reply.appliedGeneration == 0, "lost_mail_is_reported");
+  world.mailIsLost = false;
+  expect(world.until([&] { return world.lead(1).confirmedRosterGeneration() == 3; }), "a_lost_state_is_sent_again");
+
   // The Brain that missed a change leads next: the followers know better.
   world.stop(1, 2);
-  world.roster.generation = 3;
+  world.roster.generation = 4;
   expect(world.configure(1, false, reply) && reply.success, "another_change");
   for (uint32_t index = 0; index < 2; ++index) world.brain(1, index).capable = false;
   world.masters[1] = 2;
   world.brain(1, 0).capable = world.brain(1, 1).capable = true;
   world.start(1, 2);
-  expect(world.until([&] { return world.lead(1).confirmedRosterGeneration() == 3; }), "a_master_that_was_away_learns_from_its_followers");
+  expect(world.until([&] { return world.lead(1).confirmedRosterGeneration() == 4; }), "a_master_that_was_away_learns_from_its_followers");
   world.masters[1] = 0;
   expect(world.until([&] { return world.lead(1).fleetPeerConnected(2) && !world.brain(1, 2).control->fleetPeerConnected(2); }), "a_former_master_lets_go");
 }
@@ -380,7 +389,7 @@ static void leaving(World& world)
   ProdigyFleetConfigure reply = {};
   for (uint32_t index = 0; index < 3; ++index) world.stop(3, index);
   expect(world.until([&] { return !world.lead(1).fleetPeerConnected(3) && !world.lead(2).fleetPeerConnected(3); }), "a_lost_cluster_is_noticed");
-  world.roster.generation = 4;
+  world.roster.generation = 5;
   world.roster.clusters.erase(world.roster.clusters.begin() + 2);
   world.roster.retire(3);
   expect(world.configure(1, false, reply) && reply.success && world.until([&] { return world.lead(2).held().roster.bytes.equals(world.sign().bytes); }),
