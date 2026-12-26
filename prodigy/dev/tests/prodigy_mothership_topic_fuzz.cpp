@@ -54,6 +54,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       MothershipTopic::transferPublicTlsCertificates,
       MothershipTopic::reserved27,
       MothershipTopic::pullContainerLogs,
+      MothershipTopic::configureFleet,
+      MothershipTopic::pullFleetStatus,
   };
 
   std::vector<uint8_t> bytes(data, data + size);

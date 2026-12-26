@@ -863,6 +863,53 @@ protected:
     container->singleHolderMissed = false;
     if (queued && streamIsActive(container)) Ring::queueSend(container);
   }
+
+  // The body of the last fleetClusters for each container, kept and dropped
+  // by the same rules.
+  bytell_hash_map<uint128_t, String> fleetClustersNotices;
+  // The Brain connection that sent one, which therefore reads cousinProgress.
+  const void *fleetBrain = nullptr;
+  uint64_t fleetBrainIOGeneration = 0;
+
+  void recordFleetClusters(uint128_t containerUUID, const String& body)
+  {
+    String& kept = fleetClustersNotices[containerUUID];
+    kept.clear();
+    kept.append(body.data(), body.size());
+  }
+
+  void keepFleetClustersForLaunch(uint128_t containerUUID, const String& body)
+  {
+    if (isContainerLaunchRetired(containerUUID)) return;
+    if (framesBehindRestart.empty())
+    {
+      for (auto it = fleetClustersNotices.begin(); it != fleetClustersNotices.end();)
+      {
+        if (containers.contains(it->first) || isPendingContainerLaunch(it->first)) ++it;
+        else it = fleetClustersNotices.erase(it);
+      }
+      if (!isPendingContainerLaunch(containerUUID)) return;
+    }
+    recordFleetClusters(containerUUID, body);
+  }
+
+  void replayFleetClusters(Container *container)
+  {
+    if (container == nullptr) return;
+    container->fleetClustersMissed = false;
+    const auto it = fleetClustersNotices.find(container->plan.uuid);
+    if (it == fleetClustersNotices.end()) return;
+    if (ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::fleetClusters, it->second) && streamIsActive(container))
+      Ring::queueSend(container);
+  }
+
+  void queueCousinProgressToBrain(uint128_t containerUUID, const String& body)
+  {
+    if (brain == nullptr || !streamIsActive(brain) || fleetBrain != brain || fleetBrainIOGeneration != brain->ioGeneration) return;
+    Message::construct(brain->wBuffer, NeuronTopic::cousinProgress, containerUUID, body);
+    Ring::queueSend(brain);
+  }
+
   bytell_hash_map<uint128_t, TaskAttemptJournalRecord> taskAttemptJournal;
   // Each direction's queue must hold every pairing the plan may hold
   // (seedDynamicData defers all of them until forwarding is ready) plus one
@@ -4977,6 +5024,7 @@ protected:
   void deliverMissedContainerState(Container *container)
   {
     if (container->singleHolderMissed) replaySingleHolderNotices(container);
+    if (container->fleetClustersMissed) replayFleetClusters(container);
     applyPendingPairings(container);
     applyPendingCredentialRefreshes(container);
     for (const String& notice : container->statefulShardGroupsMissed)
@@ -4996,11 +5044,17 @@ protected:
       if (!knowsSingleHolderNotice(container->plan.uuid, notice)) recordSingleHolderNotice(container->plan.uuid, notice);
       container->singleHolderMissed = true;
     }
+    if (left.fleetClusters.size() > 0)
+    {
+      if (!fleetClustersNotices.contains(container->plan.uuid)) recordFleetClusters(container->plan.uuid, left.fleetClusters);
+      container->fleetClustersMissed = true;
+    }
     Vector<String> since = std::move(container->statefulShardGroupsMissed);
     container->statefulShardGroupsMissed = std::move(left.shardGroups);
     for (String& notice : since) prodigyKeepStatefulShardGroupsNotice(container->statefulShardGroupsMissed, std::move(notice));
 
     if (container->singleHolderMissed) replaySingleHolderNotices(container);
+    if (container->fleetClustersMissed) replayFleetClusters(container);
     container->wBuffer.append(left.changes);
     if (left.resize.size() > 0 && containerHoldsResizeGrant(container, left.resizeRequest)) container->wBuffer.append(left.resize);
     if (container->wormholesMissed == false) container->wBuffer.append(left.wormholes);
@@ -8735,6 +8789,14 @@ public:
           // Validated above: empty, or the retiring secret.
           if (args == terminal) container->takesPairingHandovers = true;
           else queuePairingHandoverAnswerToBrain(container->plan.uuid, prodigyReadPairingHandoverField<uint128_t>(args), true);
+          break;
+        }
+      case ContainerTopic::cousinProgress:
+        {
+          // Validated above. The container repeats it, so nothing is kept.
+          String body = {};
+          body.setInvariant(args, uint64_t(terminal - args));
+          queueCousinProgressToBrain(container->plan.uuid, body);
           break;
         }
       case ContainerTopic::panel:
@@ -13582,6 +13644,29 @@ public:
           else if (sendSingleHolderNotice(container, notice)) Ring::queueSend(container);
           break;
         }
+      case NeuronTopic::fleetClusters:
+        {
+          // containerUUID(16) body{4}: relayed unchanged to that container.
+          if (!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, args, terminal)) break;
+          uint128_t containerUUID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          String body;
+          Message::extractToStringView(args, body);
+          fleetBrain = brain;
+          fleetBrainIOGeneration = brain == nullptr ? 0 : brain->ioGeneration;
+          auto live = containers.find(containerUUID);
+          if (live == containers.end())
+          {
+            keepFleetClustersForLaunch(containerUUID, body);
+            break;
+          }
+          Container *container = live->second;
+          if (container == nullptr || container->pendingDestroy) break;
+          recordFleetClusters(containerUUID, body);
+          if (streamIsActive(container)) replayFleetClusters(container);
+          else container->fleetClustersMissed = true;
+          break;
+        }
       case NeuronTopic::updateContainerInPlace:
         {
           // containerUUID(16) bootstrap{4}
@@ -15798,6 +15883,7 @@ public:
     adoptContainerControl(container);
 
     replaySingleHolderNotices(container);
+    replayFleetClusters(container);
     applyPendingPairings(container);
     applyPendingCredentialRefreshes(container);
     ensureMetricsTickQueued();
@@ -15812,6 +15898,7 @@ public:
     refreshLocalIngressAdmission(container);
     forgetContainerProcessIDs(container);
     singleHolderNotices.erase(container->plan.uuid);
+    fleetClustersNotices.erase(container->plan.uuid);
     dropPendingContainerPayloads(container->plan.uuid);
     metricSampleStateByContainer.erase(container->plan.uuid);
     if (storageTelemetryCursorSet && storageTelemetryCursor == container->plan.uuid)

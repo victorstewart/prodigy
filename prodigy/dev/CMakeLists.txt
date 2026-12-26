@@ -825,6 +825,8 @@ add_executable(prodigy_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_flee
 add_executable(prodigy_fleet_datapath_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_datapath_unit.cpp)
 add_executable(prodigy_fleet_neuron_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_neuron_unit.cpp)
 add_executable(prodigy_fleet_netns_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_netns_unit.cpp)
+add_executable(prodigy_fleet_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_state_unit.cpp)
+add_executable(prodigy_fleet_link_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_link_unit.cpp)
 add_executable(prodigy_transport_crypto_benchmark ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_crypto_benchmark.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_unit.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_command_unit.cpp)
@@ -978,6 +980,8 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_fleet_datapath_unit
    prodigy_fleet_neuron_unit
    prodigy_fleet_netns_unit
+   prodigy_fleet_link_unit
+   prodigy_fleet_state_unit
    prodigy_transport_crypto_benchmark
    prodigy_mothership_tidesdb_migration_unit
    prodigy_mothership_tidesdb_migration_command_unit
@@ -3479,6 +3483,10 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_fleet_neuron_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
    add_test(NAME prodigy_fleet_netns_unit COMMAND $<TARGET_FILE:prodigy_fleet_netns_unit>)
    set_tests_properties(prodigy_fleet_netns_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+   add_test(NAME prodigy_fleet_link_unit COMMAND $<TARGET_FILE:prodigy_fleet_link_unit>)
+   set_tests_properties(prodigy_fleet_link_unit PROPERTIES TIMEOUT 60)
+   add_test(NAME prodigy_fleet_state_unit COMMAND $<TARGET_FILE:prodigy_fleet_state_unit>)
+   set_tests_properties(prodigy_fleet_state_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_noise_backend_unit
       COMMAND ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${PRODIGY_NOISE_TARGET_DIR}"
               "RUSTC=${PRODIGY_NOISE_RUSTC_EXECUTABLE}"
