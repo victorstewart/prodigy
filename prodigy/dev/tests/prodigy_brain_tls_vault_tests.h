@@ -422,6 +422,98 @@ static void testTlsVaultReachesFollowersFirst(TestSuite& suite)
   thisNeuron = previousNeuron;
 }
 
+// A Brain that connects can acknowledge the authority state, and be chosen as
+// the next master by it, before it has asked for a snapshot. Its receipt has to
+// mean that it holds the vaults and the API credential sets too.
+static void testAuthorityReceiptCoversTlsVaults(TestSuite& suite)
+{
+  ScopedSocketPair sockets;
+  if (!sockets.create(suite, "tls_vault_receipt_socket")) return;
+  TestNeuron self;
+  self.uuid = 0x7751;
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &self;
+  {
+    TlsVaultFixture app(suite);
+    app.brain.nBrains = 3;
+    suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.factory().factoryGeneration == 1, "tls_vault_receipt_fixture");
+    BrainView peer;
+    peer.uuid = 0x7752;
+    peer.boottimens = 7752;
+    peer.connected = true;
+    peer.registrationFresh = true;
+    peer.isFixedFile = true;
+    peer.isMasterBrain = false;
+    peer.fslot = sockets.adoptLeftIntoFixedFileSlot();
+    peer.existingMasterUUID = self.uuid;
+    peer.lateLaunchHealthGraceCapabilityAcknowledged = true;
+    app.brain.brains.insert(&peer);
+
+    // The vault generation sent ahead of the last authority state, or 0.
+    auto replicate = [&] {
+      uint64_t vault = 0, ahead = 0;
+      bool state = false;
+      peer.wBuffer.clear();
+      app.brain.queueMasterAuthorityRuntimeStateReplication();
+      forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+        if (BrainTopic(message->topic) == BrainTopic::replicateMasterAuthorityState)
+        {
+          state = true;
+          ahead = vault;
+        }
+        if (BrainTopic(message->topic) != BrainTopic::replicateTlsVaultFactory) return;
+        uint8_t *args = message->args;
+        String view = {};
+        Message::extractToStringView(args, view);
+        ApplicationTlsVaultFactory sent = {};
+        if (BitseryEngine::deserializeSafe(view, sent)) vault = sent.factoryGeneration;
+      });
+      suite.expect(state, "tls_vault_receipt_state_is_sent");
+      return ahead;
+    };
+    auto receipt = [&] {
+      String serialized = {};
+      ProdigyMasterAuthorityStateTransitionAck ack = {};
+      serializeMasterAuthorityTransition(serialized, app.brain.masterAuthorityRuntimeState, app.brain.brainConfig);
+      suite.require(prodigyComputeSHA256Hex(serialized, ack.transitionDigest), "tls_vault_receipt_digest");
+      ack.generation = app.brain.masterAuthorityRuntimeState.generation;
+      ack.peerUUID = peer.uuid;
+      ack.peerBootNs = peer.boottimens;
+      app.brain.acknowledgeMasterAuthorityTransition(&peer, ack);
+    };
+    suite.expect(replicate() == 1, "tls_vault_goes_ahead_of_the_first_authority_state");
+    suite.expect(replicate() == 1, "tls_vault_is_repeated_until_it_is_covered");
+    receipt();
+    suite.expect(replicate() == 0, "tls_vault_is_not_repeated_once_it_is_covered");
+    // One that changes under a revision that was acknowledged before.
+    app.factory().factoryGeneration = 2;
+    suite.expect(replicate() == 2, "tls_vault_that_changed_is_sent");
+    receipt();
+    suite.expect(replicate() == 2, "tls_vault_is_not_covered_by_a_receipt_for_an_older_revision");
+    app.brain.noteMasterAuthorityRuntimeStateChanged();
+    receipt();
+    suite.expect(replicate() == 0, "tls_vault_is_covered_by_the_next_revision");
+
+    ApplicationApiCredentialSet credentials = {};
+    credentials.applicationID = TlsVaultFixture::applicationID;
+    credentials.setGeneration = 1;
+    app.brain.apiCredentialSetsByApp.insert_or_assign(credentials.applicationID, credentials);
+    app.brain.noteMasterAuthorityRuntimeStateChanged();
+    auto sets = [&] {
+      (void)replicate();
+      uint32_t sent = 0;
+      forEachMessageInBuffer(peer.wBuffer, [&](Message *message) { sent += BrainTopic(message->topic) == BrainTopic::replicateApiCredentialSet; });
+      return sent;
+    };
+    (void)sets();
+    suite.expect(sets() == 1, "api_credential_set_is_repeated_until_it_is_covered");
+    receipt();
+    suite.expect(sets() == 0, "api_credential_set_is_not_repeated_once_it_is_covered");
+    app.brain.brains.erase(&peer);
+  }
+  thisNeuron = previousNeuron;
+}
+
 // Like an operator's change, a renewal is used only once it is stored.
 static void testTlsVaultRenewalWaitsForStorage(TestSuite& suite)
 {
@@ -455,6 +547,97 @@ static void testTlsVaultRenewalWaitsForStorage(TestSuite& suite)
                    check("is_tried_again_later"));
     }
   }
+}
+
+// Leaves that were issued while the clock was ahead are not valid once it is
+// set back. They are renewed then, and not when the clock has caught up.
+static void testTlsVaultRenewsLeavesIssuedAhead(TestSuite& suite)
+{
+  constexpr int64_t aheadMs = int64_t(30) * 24 * 60 * 60 * 1000;
+  for (const bool vault : {true, false})
+  {
+    auto check = [&](const char *text) { return std::string(vault ? "tls_vault_issued_ahead_" : "tls_container_issued_ahead_") + text; };
+    TlsVaultFixture app(suite);
+    suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.acknowledge() == 2, check("fixture"));
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    suite.expect(app.brain.advancePrivateTlsVaultLifecycles(nowMs - 1000) == 0, check("small_step_changes_nothing"));
+    if (vault) suite.require(app.brain.upsertPrivateTlsVaultLifecycleState(app.factory(), nowMs + aheadMs), check("schedule"));
+    app.copies[1].credentialBundle.tlsIdentities[0].notBeforeMs = nowMs + aheadMs;
+    suite.expect(app.brain.advancePrivateTlsVaultLifecycles(nowMs) == 1 && app.factory().factoryGeneration == 2 && app.lifecycle().leafNotBeforeMs == nowMs, check("is_renewed"));
+    suite.expect(app.brain.advancePrivateTlsVaultLifecycles(nowMs + 1) == 0, check("is_renewed_once_before_it_is_acknowledged"));
+    suite.expect(app.acknowledge() == 2 && app.copies[1].credentialBundle.tlsIdentities[0].notBeforeMs <= Time::now<TimeResolution::ms>(), check("reaches_containers"));
+    suite.expect(app.brain.advancePrivateTlsVaultLifecycles(nowMs + 2) == 0 && app.factory().factoryGeneration == 2, check("is_renewed_once"));
+  }
+}
+
+// Signs the root and the intermediate of a vault again, with another start.
+static bool moveTlsAuthorityStart(ApplicationTlsVaultFactory& factory, int64_t startMs)
+{
+  X509 *root = VaultPem::x509FromPem(factory.rootCertPem), *intermediate = VaultPem::x509FromPem(factory.intermediateCertPem);
+  EVP_PKEY *rootKey = VaultPem::privateKeyFromPem(factory.rootKeyPem);
+  const EVP_MD *digest = EVP_PKEY_id(rootKey) == EVP_PKEY_ED25519 ? nullptr : EVP_sha256();
+  bool moved = true;
+  for (X509 *certificate : {root, intermediate})
+    moved = moved && ASN1_TIME_set(X509_getm_notBefore(certificate), time_t(startMs / 1000)) != nullptr && X509_sign(certificate, rootKey, digest) > 0;
+  moved = moved && VaultPem::x509ToPem(root, factory.rootCertPem) && VaultPem::x509ToPem(intermediate, factory.intermediateCertPem);
+  X509_free(root);
+  X509_free(intermediate);
+  EVP_PKEY_free(rootKey);
+  return moved;
+}
+
+// A peer whose clock is behind accepts new certificates too, but none starts
+// before the authority that signed it. What is reported is what they say.
+static void testTlsVaultLeavesStartEarly(TestSuite& suite)
+{
+  constexpr int64_t minuteMs = 60 * 1000, dayMs = 24 * 60 * minuteMs;
+  auto periodOf = [](const String& pem) {
+    std::pair<int64_t, int64_t> period = {};
+    X509 *certificate = VaultPem::x509FromPem(pem);
+    if (certificate != nullptr) (void)(TestBrain::x509TimeToEpochMs(X509_get0_notBefore(certificate), period.first) && TestBrain::x509TimeToEpochMs(X509_get0_notAfter(certificate), period.second));
+    X509_free(certificate);
+    return period;
+  };
+  ApplicationTlsVaultFactory material = {};
+  String failure = {};
+  for (const int64_t authorityAgeMs : {dayMs, 2 * minuteMs, -dayMs})
+  {
+    auto check = [&](const char *text) { return std::string("tls_leaf_under_") + (authorityAgeMs == dayMs ? "an_older" : authorityAgeMs > 0 ? "a_new" : "a_future") + "_authority_" + text; };
+    TlsVaultFixture app(suite);
+    const int64_t nowMs = Time::now<TimeResolution::ms>(), authorityMs = (nowMs - authorityAgeMs) / 1000 * 1000;
+    suite.require(generateApplicationTlsFactory(material, failure) && moveTlsAuthorityStart(material, authorityMs) &&
+                      app.upsert(TlsVaultFixture::importing(material, CryptoScheme::ed25519)).success && app.acknowledge() == 2, check("fixture"));
+    const TlsIdentity leaf = app.issued();
+    const ClientTlsMintResponse client = app.mint();
+    const int64_t laterMs = Time::now<TimeResolution::ms>();
+    auto starts = [&](int64_t notBeforeMs) {
+      return authorityAgeMs == dayMs ? notBeforeMs >= nowMs - 5 * minuteMs - 1000 && notBeforeMs <= laterMs - 5 * minuteMs : notBeforeMs == authorityMs;
+    };
+    suite.expect(periodOf(leaf.certPem) == std::pair(leaf.notBeforeMs, leaf.notAfterMs) && periodOf(client.certPem) == std::pair(client.notBeforeMs, client.notAfterMs),
+                 check("is_reported_as_it_is"));
+    suite.expect(starts(leaf.notBeforeMs) && starts(client.notBeforeMs), check("starts_when_it_should"));
+    suite.expect(leaf.notAfterMs >= nowMs - 1000 + 15 * dayMs && leaf.notAfterMs <= laterMs + 15 * dayMs, check("lasts_as_long_as_before"));
+    if (authorityAgeMs == dayMs) suite.expect(TlsVaultFixture::accepts(leaf, leaf, nowMs - 4 * minuteMs), check("is_accepted_by_a_peer_that_is_behind"));
+    // Renewed leaves would start no earlier.
+    suite.expect(app.brain.advancePrivateTlsVaultLifecycles(laterMs) == 0 && app.factory().factoryGeneration == 1, check("is_not_renewed"));
+  }
+}
+
+// The managed authority was made while the clock was ahead. No leaf that it
+// signs is valid, so another takes over, and without the steps of a rotation.
+static void testTlsVaultReplacesAuthorityMadeAhead(TestSuite& suite)
+{
+  TlsVaultFixture app(suite);
+  suite.require(app.upsert(TlsVaultFactoryUpsertRequest {}).success && app.acknowledge() == 2, "tls_authority_ahead_fixture");
+  const int64_t nowMs = Time::now<TimeResolution::ms>(), aheadMs = nowMs + int64_t(30) * 24 * 60 * 60 * 1000;
+  ApplicationTlsVaultFactory& factory = app.factory();
+  suite.require(moveTlsAuthorityStart(factory, aheadMs) && app.brain.upsertPrivateTlsVaultLifecycleState(factory, aheadMs), "tls_authority_ahead_is_made");
+  const TlsIdentity before = app.issued();
+  suite.require(TlsVaultFixture::accepts(before, before) == false, "tls_authority_ahead_signs_nothing_valid");
+  suite.expect(app.tick(nowMs) == TestBrain::TlsAuthorityStep::none && app.factory().factoryGeneration == 2 && app.acknowledge() == 2, "tls_authority_ahead_is_replaced_at_once");
+  suite.expect(TlsVaultFixture::allAcceptEachOther(app.inUse()), "tls_authority_ahead_leaves_are_valid");
+  (void)app.tick(nowMs + 1);
+  suite.expect(app.factory().factoryGeneration == 2, "tls_authority_ahead_is_replaced_once");
 }
 
 // Only what replaces the authority on purpose does.
