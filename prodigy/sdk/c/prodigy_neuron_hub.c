@@ -69,6 +69,10 @@ struct prodigy_neuron_hub {
   uint8_t pairing_handover_declared;
   uint8_t pairing_handover_declaration_sent;
   uint8_t neuron_accepts_pairing_handover;
+  /* The latest fleet notice (local_tag 0 before the first), and whether this
+   * connection carried one. */
+  prodigy_fleet_clusters fleet_clusters;
+  uint8_t fleet_clusters_received;
   /* Set when a read or write on fd found the Neuron stream gone. */
   uint8_t connection_lost;
 };
@@ -157,6 +161,11 @@ static void prodigy_write_u64_le(uint8_t *data, uint64_t value)
 static uint32_t prodigy_read_u32_le(const uint8_t *data)
 {
   return (uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
+}
+
+static uint64_t prodigy_read_u64_le(const uint8_t *data)
+{
+  return (uint64_t)prodigy_read_u32_le(data) | ((uint64_t)prodigy_read_u32_le(data + 4) << 32);
 }
 
 static size_t prodigy_aegis_round_up_to_alignment(size_t size)
@@ -2123,7 +2132,9 @@ static int prodigy_valid_topic(uint16_t topic)
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_CREDENTIAL_FAILING ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_APPLICATION_METRICS ||
          topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_PANEL ||
-         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER;
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_FLEET_CLUSTERS ||
+         topic == (uint16_t)PRODIGY_CONTAINER_TOPIC_COUSIN_PROGRESS;
 }
 
 prodigy_result prodigy_decode_single_holder_notice(
@@ -2202,6 +2213,75 @@ prodigy_result prodigy_decode_pairing_handover_notice(
       prodigy_u128_is_zero(&decoded.replacement) ||
       prodigy_u128_equal(&decoded.retiring, &decoded.replacement) ||
       decoded.deadline_ms == 0u || decoded.deadline_ms > PRODIGY_PAIRING_HANDOVER_MAX_DEADLINE_MS)
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+  *notice = decoded;
+  return PRODIGY_RESULT_OK;
+}
+
+int prodigy_fleet_tag_retired(const prodigy_fleet_clusters *notice, uint8_t tag)
+{
+  return notice != NULL && (notice->retired_tags[tag >> 3] & (1u << (tag & 7u))) != 0u;
+}
+
+prodigy_result prodigy_decode_fleet_clusters_notice(
+    const uint8_t *data,
+    size_t size,
+    prodigy_fleet_clusters *notice)
+{
+  prodigy_fleet_clusters decoded;
+  const uint8_t *entry = NULL;
+  size_t index = 0;
+  uint8_t previous = 0;
+  int removed = 0;
+  int local_listed = 0;
+
+  if (notice == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  memset(notice, 0, sizeof(*notice));
+  if (data == NULL || size < PRODIGY_FLEET_CLUSTERS_NOTICE_FIXED_BYTES ||
+      data[0] != PRODIGY_FLEET_CLUSTERS_NOTICE_VERSION ||
+      size != PRODIGY_FLEET_CLUSTERS_NOTICE_FIXED_BYTES + 4u * (size_t)data[3])
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+  memset(&decoded, 0, sizeof(decoded));
+  decoded.local_tag = data[1];
+  decoded.history_percent = data[2];
+  decoded.cluster_count = data[3];
+  decoded.roster_generation = prodigy_read_u64_le(data + 4);
+  memcpy(decoded.retired_tags, data + 12, sizeof(decoded.retired_tags));
+  if (decoded.local_tag == 0u || decoded.history_percent == 0u || decoded.history_percent > 100u ||
+      decoded.roster_generation == 0u || prodigy_fleet_tag_retired(&decoded, 0u))
+  {
+    return PRODIGY_RESULT_PROTOCOL;
+  }
+
+  removed = prodigy_fleet_tag_retired(&decoded, decoded.local_tag);
+  entry = data + PRODIGY_FLEET_CLUSTERS_NOTICE_FIXED_BYTES;
+  for (index = 0; index < decoded.cluster_count; ++index, entry += 4)
+  {
+    prodigy_fleet_cluster *cluster = &decoded.clusters[index];
+    const int local = entry[0] == decoded.local_tag;
+
+    if (entry[0] <= previous || prodigy_fleet_tag_retired(&decoded, entry[0]) ||
+        entry[1] < (uint8_t)PRODIGY_FLEET_CLUSTER_JOINING ||
+        entry[1] > (uint8_t)PRODIGY_FLEET_CLUSTER_DRAINING ||
+        entry[2] > 1u || entry[3] > 1u || (entry[3] == 1u && (local || removed)))
+    {
+      return PRODIGY_RESULT_PROTOCOL;
+    }
+    cluster->tag = entry[0];
+    cluster->state = (prodigy_fleet_cluster_state)entry[1];
+    cluster->reachable = entry[2];
+    cluster->replicates = entry[3];
+    local_listed |= local;
+    previous = entry[0];
+  }
+  if (local_listed == removed)
   {
     return PRODIGY_RESULT_PROTOCOL;
   }
@@ -2797,6 +2877,31 @@ prodigy_result prodigy_build_pairing_handover_confirm_frame(
       frame);
 }
 
+prodigy_result prodigy_build_cousin_progress_frame(
+    const prodigy_cousin_progress *progress,
+    prodigy_bytes *frame)
+{
+  uint8_t payload[PRODIGY_COUSIN_PROGRESS_BYTES];
+
+  if (progress == NULL || progress->from_tag == 0u || progress->to_tag == 0u ||
+      progress->from_tag == progress->to_tag ||
+      progress->state < PRODIGY_COUSIN_STREAM_WAITING || progress->state > PRODIGY_COUSIN_STREAM_BEHIND)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  payload[0] = PRODIGY_COUSIN_PROGRESS_VERSION;
+  payload[1] = progress->from_tag;
+  payload[2] = progress->to_tag;
+  payload[3] = (uint8_t)progress->state;
+  prodigy_write_u64_le(payload + 4, progress->bytes_behind);
+  prodigy_write_u64_le(payload + 12, progress->oldest_waiting_ms);
+  return prodigy_build_message_frame(
+      PRODIGY_CONTAINER_TOPIC_COUSIN_PROGRESS,
+      payload,
+      sizeof(payload),
+      frame);
+}
+
 prodigy_result prodigy_build_stateful_member_retired_ack_frame(
     const prodigy_stateful_member_retirement *retirement,
     prodigy_bytes *frame)
@@ -3387,6 +3492,23 @@ prodigy_result prodigy_neuron_hub_handle_message_frame(
         }
         return PRODIGY_RESULT_OK;
       }
+    case PRODIGY_CONTAINER_TOPIC_FLEET_CLUSTERS:
+      {
+        prodigy_fleet_clusters notice;
+
+        result = prodigy_decode_fleet_clusters_notice(payload, payload_size, &notice);
+        if (result != PRODIGY_RESULT_OK)
+        {
+          return result;
+        }
+        hub->fleet_clusters = notice;
+        hub->fleet_clusters_received = 1u;
+        if (hub->callbacks.fleet_clusters != NULL)
+        {
+          hub->callbacks.fleet_clusters(hub->context, hub, &hub->fleet_clusters);
+        }
+        return PRODIGY_RESULT_OK;
+      }
     default:
       {
         return PRODIGY_RESULT_PROTOCOL;
@@ -3573,6 +3695,12 @@ prodigy_single_holder_state prodigy_neuron_hub_single_holder_state(
     state = hub->single_holder_states[index];
   }
   return state;
+}
+
+const prodigy_fleet_clusters *prodigy_neuron_hub_fleet_clusters(
+    const prodigy_neuron_hub *hub)
+{
+  return (hub != NULL && hub->fleet_clusters.local_tag != 0u) ? &hub->fleet_clusters : NULL;
 }
 
 prodigy_result prodigy_neuron_hub_latch_credential_failure(
@@ -3795,6 +3923,32 @@ prodigy_result prodigy_neuron_hub_build_pairing_handover_confirm_frames(
              : PRODIGY_RESULT_OK;
 }
 
+prodigy_result prodigy_neuron_hub_build_cousin_progress_frames(
+    const prodigy_neuron_hub *hub,
+    const prodigy_cousin_progress *progress,
+    prodigy_bytes *frames)
+{
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (frames == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  frames->data = NULL;
+  frames->size = 0;
+  if (hub == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  /* Built either way, so that a malformed report is always refused. */
+  result = prodigy_build_cousin_progress_frame(progress, frames);
+  if (result == PRODIGY_RESULT_OK && hub->fleet_clusters_received == 0u)
+  {
+    prodigy_bytes_free(frames);
+  }
+  return result;
+}
+
 /* Writes `frames` unless building them failed, and frees them. */
 static prodigy_result prodigy_neuron_hub_write_frames(
     prodigy_neuron_hub *hub,
@@ -3841,6 +3995,16 @@ prodigy_result prodigy_neuron_hub_confirm_pairing_handover(
 {
   prodigy_bytes frames;
   prodigy_result result = prodigy_neuron_hub_build_pairing_handover_confirm_frames(hub, retiring, &frames);
+
+  return prodigy_neuron_hub_write_frames(hub, result, &frames);
+}
+
+prodigy_result prodigy_neuron_hub_report_cousin_progress(
+    prodigy_neuron_hub *hub,
+    const prodigy_cousin_progress *progress)
+{
+  prodigy_bytes frames;
+  prodigy_result result = prodigy_neuron_hub_build_cousin_progress_frames(hub, progress, &frames);
 
   return prodigy_neuron_hub_write_frames(hub, result, &frames);
 }
@@ -4050,6 +4214,7 @@ prodigy_result prodigy_neuron_hub_build_reattach_frames(
   hub->neuron_accepts_credential_failures = 0u;
   hub->pairing_handover_declaration_sent = 0u;
   hub->neuron_accepts_pairing_handover = 0u;
+  hub->fleet_clusters_received = 0u;
   if (result == PRODIGY_RESULT_OK)
   {
     result = prodigy_neuron_hub_take_credential_failure_frames(hub, &tail);

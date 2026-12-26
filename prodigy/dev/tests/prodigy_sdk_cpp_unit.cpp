@@ -896,6 +896,92 @@ static void testPairingHandover(TestSuite& suite)
                "pairing handover is declared to a new neuron again");
 }
 
+// Cousin progress is sent only once this connection has carried a fleet notice,
+// and a malformed notice changes nothing.
+static void testFleetClusters(TestSuite& suite)
+{
+  using namespace ProdigySDK;
+  struct Store : Dispatch {
+    std::vector<FleetClusters> notices;
+    bool kept = true;
+    void fleetClusters(NeuronHub& hub, const FleetClusters& notice) override
+    {
+      kept = kept && hub.fleetClusters() == notice;
+      notices.push_back(notice);
+    }
+  } store;
+  FleetClusters three;
+  three.localTag = 23;
+  three.historyPercent = 40;
+  three.rosterGeneration = 0x0102030405060708;
+  for (unsigned tag : {1u, 130u, 255u})
+  {
+    three.retiredTags[tag / 8] |= std::uint8_t(1u << (tag % 8));
+  }
+  three.clusters = {{7, FleetClusterState::draining, false, true},
+                    {23, FleetClusterState::serving, true, false},
+                    {200, FleetClusterState::joining, true, true}};
+  FleetClusters removed = three;
+  removed.rosterGeneration += 1;
+  removed.retiredTags[23 / 8] |= std::uint8_t(1u << (23 % 8));
+  removed.clusters = {{7, FleetClusterState::serving, true, false}};
+  const MessageFrame threeFrame = parseFixtureFrame("frame.fleet_clusters.three.bin");
+  const MessageFrame removedFrame = parseFixtureFrame("frame.fleet_clusters.removed.bin");
+  const CousinProgress progress {23, 7, CousinStreamState::streaming, 0x1112131415161718, 1500};
+  const Bytes progressBytes = readFixture("frame.cousin_progress.sending.bin");
+  FleetClusters decoded;
+  Bytes payload;
+  suite.expect(threeFrame.topic == ContainerTopic::fleetClusters && removedFrame.topic == ContainerTopic::fleetClusters &&
+                   decodeFleetClustersNotice(readFixture("payload.fleet_clusters.three.bin"), decoded) == Result::ok && decoded == three,
+               "fleet notice matches fixture");
+  suite.expect(decodeFleetClustersNotice(removedFrame.payload, decoded) == Result::ok && decoded == removed && decoded.retired(23),
+               "the last fleet notice of a removed cluster matches fixture");
+  bool retired = true;
+  for (unsigned tag = 0; tag < 256; ++tag)
+  {
+    retired = retired && three.retired(std::uint8_t(tag)) == (tag == 1 || tag == 130 || tag == 255);
+  }
+  suite.expect(retired, "retired tags are read bit by bit");
+  suite.expect(buildCousinProgressPayload(payload, progress) == Result::ok && equalBytes(payload, readFixture("payload.cousin_progress.sending.bin")),
+               "cousin progress matches fixture");
+
+  NeuronHub hub(&store, ContainerParameters {});
+  std::vector<MessageFrame> automatic;
+  auto drained = [&] {
+    std::vector<Bytes> frames;
+    (void)hub.drainQueuedResponseBytes(frames);
+    return frames;
+  };
+  MessageFrame malformed = threeFrame;
+  malformed.payload.pop_back();
+  suite.expect(hub.fleetClusters() == FleetClusters {} && hub.reportCousinProgress(progress) == Result::ok &&
+                   hub.handleFrame(malformed, automatic) == Result::protocol && hub.reportCousinProgress(progress) == Result::ok &&
+                   drained().empty() && store.notices.empty(),
+               "cousin progress waits for a valid fleet notice");
+  suite.expect(hub.handleFrame(threeFrame, automatic) == Result::ok && hub.reportCousinProgress(progress) == Result::ok, "cousin progress reported");
+  std::vector<Bytes> frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], progressBytes), "cousin progress frame matches fixture");
+  suite.expect(hub.handleFrame(removedFrame, automatic) == Result::ok && hub.handleFrame(malformed, automatic) == Result::protocol &&
+                   automatic.empty() && hub.fleetClusters() == removed && store.kept && store.notices == std::vector<FleetClusters> {three, removed},
+               "fleet notices reach the application and the latest is kept");
+
+  bool refused = true;
+  for (const CousinProgress& bad : {CousinProgress {0, 7}, CousinProgress {23, 0}, CousinProgress {23, 23},
+                                    CousinProgress {23, 7, CousinStreamState(0)}, CousinProgress {23, 7, CousinStreamState(5)}})
+  {
+    refused = refused && hub.reportCousinProgress(bad) == Result::argument;
+  }
+  suite.expect(refused && drained().empty(), "malformed cousin progress is refused");
+  suite.expect(hub.handleFrame(MessageFrame {ContainerTopic::cousinProgress, payload}, automatic) == Result::protocol, "cousin progress goes only to the neuron");
+
+  (void)hub.reportCousinProgress(progress);
+  hub.queueReplayForNewConnection();
+  suite.expect(hub.fleetClusters() == removed && hub.reportCousinProgress(progress) == Result::ok && drained().empty(),
+               "a new neuron hears no cousin progress before its fleet notice");
+  suite.expect(hub.handleFrame(threeFrame, automatic) == Result::ok && hub.reportCousinProgress(progress) == Result::ok && drained().size() == 1,
+               "cousin progress follows a new neuron's fleet notice");
+}
+
 // The canonical fixture pairing: activate, role clients, serviceShardGroup 2,
 // port 3210, secret starting at 0x00 and address starting at 0x20.
 static bool expectCanonicalPairing(const ProdigySDK::Pairing& pairing, std::uint32_t peerShardGroup, const char *peerName)
@@ -1048,6 +1134,7 @@ int main(void)
   testCredentialFailing(suite);
   testApplicationMetrics(suite);
   testPairingHandover(suite);
+  testFleetClusters(suite);
   testCollectionLimits(suite);
   testFrameSizeLimit(suite);
 

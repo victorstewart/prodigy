@@ -498,6 +498,7 @@ struct ProdigyFleetStatus {
   ProdigyFleetClusterState state = ProdigyFleetClusterState::joining;
   bool advertisingSlice = false;
   bool advertisingShared = false;
+  String sharedReason; // why the shared prefixes are advertised or not
   Vector<ProdigyFleetPeerStatus> peers;
   Vector<ProdigyFleetReplicationProgress> progress;
 };
@@ -510,6 +511,7 @@ static void serialize(S&& serializer, ProdigyFleetStatus& status)
   serializer.value1b(status.state);
   serializer.value1b(status.advertisingSlice);
   serializer.value1b(status.advertisingShared);
+  serializer.text1b(status.sharedReason, 1024);
   serializer.container(status.peers, UINT8_MAX, [](auto& nested, ProdigyFleetPeerStatus& peer) { nested.object(peer); });
   serializer.container(status.progress, ProdigyFleetStatus::progressLimit,
                        [](auto& nested, ProdigyFleetReplicationProgress& progress) { nested.object(progress); });

@@ -3,6 +3,7 @@
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
+#include <prodigy/mothership/mothership.test.internet.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <cerrno>
@@ -2191,6 +2192,63 @@ static void testContainerKillFaultRequest(TestSuite& suite)
                "container_kill_builds_exact_provider_request");
 }
 
+// connectTestClusters and configureTestClusterInternet: what Mothership admits
+// and the exact provider requests. The provider's half runs in
+// prodigy_virtual_datacenter_internet_unit.py.
+static void testInternetRequests(TestSuite& suite)
+{
+  MothershipProdigyCluster cluster = {};
+  cluster.name = "east"_ctv;
+  cluster.clusterUUID = 0xa2;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::test;
+  cluster.datacenterFragment = 2;
+  mothershipDeriveTestClusterWorkspaceRoot(cluster.clusterUUID, cluster.test.workspaceRoot);
+  Vector<String> arguments = {};
+  String failure = {};
+  suite.expect(!mothershipBuildTestInternetJoin(cluster, "2602:fac0::/40"_ctv, arguments, failure) && failure == "east cannot join: it was created without BGP"_ctv,
+               "test_internet_requires_bgp");
+
+  cluster.bgp.specified = cluster.bgp.config.enabled = true;
+  NeuronBGPConfig bgp = cluster.bgp.config;
+  mothershipFillTestSiteBGP(cluster, bgp);
+  IPAddress gateway6 = {}, gateway4 = {};
+  suite.expect(ClusterMachine::parseIPAddressLiteral("fd00:10:1::1"_ctv, gateway6) && ClusterMachine::parseIPAddressLiteral("10.0.1.1"_ctv, gateway4) &&
+                   bgp.peers.size() == 2 && bgp.peers[0].peerAddress.equals(gateway6) && bgp.peers[1].peerAddress.equals(gateway4) &&
+                   bgp.peers[0].peerASN == mothershipTestSiteRouterASN && bgp.peers[0].sourceAddress.isNull(),
+               "test_cluster_peers_with_its_sites_router");
+  mothershipFillTestSiteBGP(cluster, bgp);
+  suite.expect(bgp.peers.size() == 2, "test_cluster_keeps_the_peers_it_has");
+
+  suite.expect(mothershipBuildTestInternetJoin(cluster, "2602:fac0::/40"_ctv, arguments, failure) && arguments.size() == 4 &&
+                   arguments[0] == "--internet-join"_ctv && arguments[1] == "/var/lib/prodigy-test-clusters/prodigy-vdc-0xa2"_ctv &&
+                   arguments[2] == "/tmp/prodigy-vdc-0xa2-d2/mothership.sock"_ctv && arguments[3] == "2602:fac0::/40"_ctv,
+               "test_internet_join_builds_exact_provider_request");
+  for (const char *aggregate : {"", "/40", "2602:fac0::", "2602:fac0::/48", "fd00::/40", "2602:fac0:1::/40", "10.0.0.0/40", "2602:fac0::/40 x"})
+    suite.expect(!mothershipBuildTestInternetJoin(cluster, String(aggregate), arguments, failure), "test_internet_refuses_other_prefixes");
+
+  MothershipTestSiteConnection connection = {};
+  suite.expect(mothershipParseTestSiteConnection("{}"_ctv, connection, failure) && connection.up && connection.delayMs == 0 &&
+                   connection.lossPermille == 0 && connection.preference == 100,
+               "test_site_connection_defaults");
+  suite.expect(mothershipParseTestSiteConnection("{\"up\":false,\"delayMs\":70,\"lossPermille\":15,\"preference\":3}"_ctv, connection, failure) &&
+                   mothershipBuildTestInternetSet(cluster, connection, arguments, failure) && arguments.size() == 7 &&
+                   arguments[0] == "--internet-set"_ctv && arguments[3] == "0"_ctv && arguments[4] == "70"_ctv && arguments[5] == "15"_ctv &&
+                   arguments[6] == "3"_ctv,
+               "test_site_connection_builds_exact_provider_request");
+  for (const char *json : {"", "[]", "{\"up\":1}", "{\"delayMs\":10001}", "{\"delayMs\":-1}", "{\"lossPermille\":1001}", "{\"preference\":\"1\"}", "{\"other\":1}"})
+    suite.expect(!mothershipParseTestSiteConnection(String(json), connection, failure), "test_site_connection_rejects_malformed_request");
+
+  cluster.test.enableFakeIpv4Boundary = true;
+  suite.expect(!mothershipBuildTestInternetJoin(cluster, "2602:fac0::/40"_ctv, arguments, failure), "test_internet_refuses_the_single_cluster_boundary");
+  cluster.test.enableFakeIpv4Boundary = false;
+  cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+  suite.expect(!mothershipBuildTestInternetJoin(cluster, "2602:fac0::/40"_ctv, arguments, failure), "test_internet_refuses_real_clusters");
+
+  String private4 = {}, private6 = {}, public6 = {};
+  mothershipVirtualDatacenterMachineAddresses(1, 2, false, private4, private6, public6);
+  suite.expect(public6 == "2001:db8:100:1::a"_ctv, "each_site_has_global_addresses_of_its_own");
+}
+
 // The provider's container-kill entry rejects every malformed request before
 // touching any process: run it for real with argument errors only.
 static void testProviderContainerKillRejectsMalformedRequests(TestSuite& suite)
@@ -2287,6 +2345,7 @@ int main(void)
   testUnexpectedRuntimeExitPreservesLiveApplicationCgroup(suite);
   testFaultDatacenterBindsResetTicketToKilledPID(suite);
   testContainerKillFaultRequest(suite);
+  testInternetRequests(suite);
   testProviderContainerKillRejectsMalformedRequests(suite);
   testFaultLinkRebindsPublishedProvider(suite);
   testFreshProviderOwnsPrivateNetnsHandleDirectory(suite);

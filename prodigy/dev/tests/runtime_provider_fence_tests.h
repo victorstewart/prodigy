@@ -112,6 +112,26 @@ static void testRuntimeProviderFences(TestSuite& suite)
                  "provider_fence_rotated_credential_waits_only_for_the_operation_in_flight");
   }
   {
+    // A purchase in flight stays bound to its provider when the same
+    // environment is sent again, also after a change that is taken back.
+    Fixture f;
+    bool destroyed = false, entered = false, resumed = false;
+    f.iaas->installProviderDelegateForTest(std::make_unique<SuspendedRuntimeBrainIaaS>(destroyed, entered, resumed));
+    const auto bound = f.iaas->machineInventoryBinding();
+    CoroutineStack stack;
+    bytell_hash_set<Machine *> machines;
+    String error;
+    f.iaas->spinMachines(&stack, MachineLifetime::ondemand, {}, 1, machines, error);
+    f.iaas->configureRuntimeEnvironment(Fixture::environment("ewr"_ctv, "old-key"_ctv));
+    const bool kept = entered && f.ready() && f.iaas->machineInventoryBinding() == bound;
+    f.iaas->configureRuntimeEnvironment(Fixture::environment("ewr"_ctv, "new-key"_ctv));
+    const bool waited = !f.ready();
+    f.iaas->configureRuntimeEnvironment(Fixture::environment("ewr"_ctv, "old-key"_ctv));
+    stack.co_consume();
+    suite.expect(kept && waited && resumed && !destroyed && f.iaas->machineInventoryBinding() == bound,
+                 "provider_fence_unchanged_configuration_keeps_a_purchase_bound");
+  }
+  {
     Fixture f;
     f.iaas->setProviderReconfigurationFenceActive(true);
     f.iaas->configureRuntimeEnvironment(Fixture::environment("lax"_ctv, "other-key"_ctv));

@@ -115,6 +115,13 @@ prodigy_result prodigy_io_uring_neuron_confirm_pairing_handover(
     prodigy_io_uring_neuron_handle *handle,
     const prodigy_u128 *retiring);
 
+/* prodigy_neuron_hub_report_cousin_progress, queued on this reactor. Not sent
+ * while it waits for a restarted Neuron: that connection has carried no fleet
+ * notice. */
+prodigy_result prodigy_io_uring_neuron_report_cousin_progress(
+    prodigy_io_uring_neuron_handle *handle,
+    const prodigy_cousin_progress *progress);
+
 prodigy_result prodigy_io_uring_parse_ipv6_socket_address(
     const char *address_text,
     uint16_t port,

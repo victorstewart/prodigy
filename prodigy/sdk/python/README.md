@@ -4,7 +4,7 @@ Transport-neutral Python SDK for the Prodigy neuron/container control protocol.
 
 - SDK version: `2.0.0`
 - Wire series: `WIRE_V3`
-- Wire protocol version: `8`
+- Wire protocol version: `9`
 
 The package is intentionally runtime-neutral. Applications keep ownership of the socket and feed bytes into the decoder from their own `asyncio`, selector, thread, or process model.
 
@@ -13,6 +13,8 @@ Both pairing callbacks carry one `Pairing` record: `activate`, `role` (`ServiceR
 The eight-byte Aegis pairing hash uses only the 16 secret bytes. Live pairings use version 2 and reject version 1. Startup parameters (`PRDPAR04`) expose the container's own `application_name`, `own_roles`, `shard_group`, `shard_groups` and `own_services`. `single_holder_state(role, shard_group)` reads the latest single-holder notice.
 
 An application can take part in [pairing handovers](../INTERFACES.md#pairing-handover), which let Prodigy move it to another advertiser without cutting off requests in flight. Call `declare_pairing_handover()` once on the hub or on the `AsyncioNeuronHandle`. When `pairing_handover(hub, retiring, replacement, deadline_ms)` arrives, send new work on the replacement, finish what is in flight on the retiring pairing, close that connection, then call `confirm_pairing_handover(retiring)`. This is optional.
+
+An application whose plan has a `fleet` section learns the clusters it runs in from the [fleet notice](../INTERFACES.md#fleet-clusters). `fleet_clusters(hub, notice)` on the dispatch reports every change, and `NeuronHub.fleet_clusters()` returns the latest one, or `None` before the first. A store reports how far each stream to or from another cluster has got with `report_cousin_progress(progress)` on the hub or on the `AsyncioNeuronHandle`. Nothing is sent until the connection has carried a notice.
 
 For ergonomic `asyncio` integration, the package now also includes:
 

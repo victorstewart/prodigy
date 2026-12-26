@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include <prodigy/fleet.client.h>
 #include <prodigy/types.h>
 
 static inline const DistributableExternalSubnet *findRegisteredRoutablePrefix(const Vector<DistributableExternalSubnet>& prefixes, uint128_t uuid)
@@ -11,6 +12,19 @@ static inline const DistributableExternalSubnet *findRegisteredRoutablePrefix(co
     if (uuid != 0 && prefix.uuid == uuid)
     {
       return &prefix;
+    }
+  }
+
+  // A shared client prefix has one name in every cluster of a fleet, also
+  // where the prefix was registered before the fleet and keeps its own UUID.
+  if (prodigyFleetSharedPrefixUUID(uuid))
+  {
+    for (const DistributableExternalSubnet& prefix : prefixes)
+    {
+      if (prefix.usage == ExternalSubnetUsage::fleetShared && prefix.subnet.network.is6 == (uuid == prodigyFleetSharedIPv6UUID))
+      {
+        return &prefix;
+      }
     }
   }
 
@@ -77,6 +91,22 @@ static inline bool routablePrefixAddressAtOffset(const IPPrefix& source, uint64_
   return prefix.containsAddress(address);
 }
 
+// The address of an application in a shared client prefix, the same in every
+// cluster because it depends on nothing but the application's ID. Two
+// applications can only meet in a small IPv4 prefix; the second one is then
+// refused, in every cluster alike, until its plan names a free address.
+static inline bool prodigyFleetSharedAddress(const IPPrefix& shared, uint16_t applicationID, IPAddress& address)
+{
+  const uint8_t hostBits = shared.hostBits();
+  if (applicationID == 0 || hostBits < 2)
+  {
+    return false;
+  }
+  // Neither the network's own address nor its broadcast address.
+  const uint64_t usable = hostBits >= 32 ? UINT32_MAX : (uint64_t(1) << hostBits) - 2;
+  return routablePrefixAddressAtOffset(shared, 1 + (uint64_t(applicationID) - 1) % usable, address);
+}
+
 static inline bool wormholeAddressLeaseConflicts(const Vector<RoutableResourceLease> *leases, const RoutableResourceLeaseOwner *owner, uint128_t prefixUUID, const IPAddress& address)
 {
   if (leases == nullptr || owner == nullptr)
@@ -121,11 +151,20 @@ static inline bool resolveWormholeDeliveryAddress(const DistributableExternalSub
   return false;
 }
 
+// Whether an address lies in a subnet that is kept back; one with cidr 0 keeps
+// back nothing.
+static inline bool routableAddressReserved(const IPPrefix *reserved, const IPAddress& address)
+{
+  return reserved != nullptr && reserved->cidr != 0 && reserved->network.is6 == address.is6 && reserved->containsAddress(address);
+}
+
+// With `reserved`, for a new claim, no address inside that subnet is accepted.
 static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<DistributableExternalSubnet>& prefixes,
                                                            Wormhole& wormhole,
                                                            String *failure = nullptr,
                                                            const Vector<RoutableResourceLease> *leases = nullptr,
-                                                           const RoutableResourceLeaseOwner *owner = nullptr)
+                                                           const RoutableResourceLeaseOwner *owner = nullptr,
+                                                           const IPPrefix *reserved = nullptr)
 {
   if (failure)
   {
@@ -162,6 +201,7 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
 
     return false;
   }
+  wormhole.routablePrefixUUID = prefix->uuid;
 
   if (distributableExternalSubnetAllowsWormholes(*prefix) == false)
   {
@@ -176,6 +216,14 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
   IPPrefix registered = prefix->subnet.canonicalized();
   if (wormhole.externalAddress.isNull() == false)
   {
+    if (routableAddressReserved(reserved, wormhole.externalAddress))
+    {
+      if (failure)
+      {
+        failure->assign("wormhole externalAddress is in the subnet reserved for the fleet's gateway and link"_ctv);
+      }
+      return false;
+    }
     if (registered.containsAddress(wormhole.externalAddress))
     {
       return resolveWormholeDeliveryAddress(*prefix, wormhole, failure);
@@ -189,6 +237,29 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
     return false;
   }
 
+  if (prefix->usage == ExternalSubnetUsage::fleetShared)
+  {
+    IPAddress candidate = {};
+    if (owner == nullptr || prodigyFleetSharedAddress(registered, owner->applicationID, candidate) == false)
+    {
+      if (failure)
+      {
+        failure->assign("a wormhole at a shared fleet address requires an application ID"_ctv);
+      }
+      return false;
+    }
+    if (wormholeAddressLeaseConflicts(leases, owner, prefix->uuid, candidate))
+    {
+      if (failure)
+      {
+        failure->assign("the application's shared fleet address is taken by another application; set wormhole.externalAddress to a free address of the shared prefix"_ctv);
+      }
+      return false;
+    }
+    wormhole.externalAddress = candidate;
+    return resolveWormholeDeliveryAddress(*prefix, wormhole, failure);
+  }
+
   uint64_t firstOffset = distributableExternalSubnetIsHostPrefix(*prefix) ? 0 : 1;
   for (uint64_t offset = firstOffset; offset < firstOffset + 65'536u; ++offset)
   {
@@ -197,7 +268,8 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
     {
       break;
     }
-    if (candidate.isNull() == false && wormholeAddressLeaseConflicts(leases, owner, prefix->uuid, candidate) == false)
+    if (candidate.isNull() == false && routableAddressReserved(reserved, candidate) == false &&
+        wormholeAddressLeaseConflicts(leases, owner, prefix->uuid, candidate) == false)
     {
       wormhole.externalAddress = candidate;
       return resolveWormholeDeliveryAddress(*prefix, wormhole, failure);

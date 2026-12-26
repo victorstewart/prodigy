@@ -4,6 +4,7 @@
 #include <prodigy/wire.h>
 #include <prodigy/sha256.digest.h>
 #include <prodigy/container.inplace.update.h>
+#include <prodigy/fleet.client.h>
 #include <prodigy/single.holder.wire.h>
 #include <prodigy/pairing.handover.wire.h>
 #include <prodigy/fleet.container.wire.h>
@@ -350,6 +351,9 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
+    case MothershipTopic::pullApplicationIDs:
+      // The request is an empty ProdigyReservedApplications.
+      return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::statefulStoreSeedPairingPreflight:
       return consumeVariableBounded(cursor, terminal, 16384) && cursor == terminal;
     case MothershipTopic::applyStatefulStoreSeedAuthority:
@@ -1180,6 +1184,14 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         uint128_t containerUUID = 0;
         ProdigyCredentialFailure failure = {};
         return ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure);
+      }
+    case NeuronTopic::fleetAnnouncing:
+      {
+        String encoded;
+        ProdigyFleetAnnouncing announcing = {};
+        return extractVariableStringView(cursor, terminal, encoded) && cursor == terminal &&
+            encoded.size() <= prodigyFleetAnnouncingMaxBytes && BitseryEngine::deserializeSafe(encoded, announcing) &&
+            announcing.valid();
       }
     case NeuronTopic::containerControlAbsent:
       {

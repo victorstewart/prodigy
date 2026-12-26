@@ -822,11 +822,16 @@ target_compile_options(prodigy_mothership_upgrade_admission_registry_unit PRIVAT
 add_executable(prodigy_transport_aegis_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_aegis_unit.cpp)
 add_executable(prodigy_mothership_management_endpoint_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_management_endpoint_unit.cpp)
 add_executable(prodigy_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_unit.cpp)
+add_executable(prodigy_mothership_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_unit.cpp)
+add_executable(prodigy_mothership_fleet_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_command_unit.cpp)
+target_compile_definitions(prodigy_mothership_fleet_command_unit PRIVATE PRODIGY_TEST_BINARY_DIR="${CMAKE_BINARY_DIR}")
+add_executable(prodigy_fleet_client_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_client_unit.cpp)
+add_executable(prodigy_fleet_client_brain_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_client_brain_unit.cpp)
+add_executable(prodigy_fleet_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_state_unit.cpp)
+add_executable(prodigy_fleet_link_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_link_unit.cpp)
 add_executable(prodigy_fleet_datapath_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_datapath_unit.cpp)
 add_executable(prodigy_fleet_neuron_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_neuron_unit.cpp)
 add_executable(prodigy_fleet_netns_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_netns_unit.cpp)
-add_executable(prodigy_fleet_state_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_state_unit.cpp)
-add_executable(prodigy_fleet_link_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_link_unit.cpp)
 add_executable(prodigy_transport_crypto_benchmark ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_transport_crypto_benchmark.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_unit.cpp)
 add_executable(prodigy_mothership_tidesdb_migration_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_tidesdb_migration_command_unit.cpp)
@@ -977,11 +982,15 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_transport_aegis_unit
    prodigy_mothership_management_endpoint_unit
    prodigy_fleet_unit
+   prodigy_mothership_fleet_unit
+   prodigy_mothership_fleet_command_unit
+   prodigy_fleet_client_unit
+   prodigy_fleet_client_brain_unit
+   prodigy_fleet_link_unit
+   prodigy_fleet_state_unit
    prodigy_fleet_datapath_unit
    prodigy_fleet_neuron_unit
    prodigy_fleet_netns_unit
-   prodigy_fleet_link_unit
-   prodigy_fleet_state_unit
    prodigy_transport_crypto_benchmark
    prodigy_mothership_tidesdb_migration_unit
    prodigy_mothership_tidesdb_migration_command_unit
@@ -1254,6 +1263,7 @@ target_compile_options(prodigy_persistent_state_unit PUBLIC -O2)
 target_compile_options(prodigy_async_persistence_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_async_authority_unit PUBLIC -O2)
 target_compile_options(prodigy_brain_retirement_authority_ack_unit PUBLIC -O2)
+target_compile_options(prodigy_fleet_client_brain_unit PUBLIC -O2)
 target_compile_options(prodigy_runtime_environment_bgp_unit PUBLIC -O2)
 target_compile_options(prodigy_bgp_session_unit PUBLIC -O2)
 target_compile_options(prodigy_runtime_persistence_unit PUBLIC -O2)
@@ -1853,6 +1863,7 @@ foreach(_prodigy_artifact_test IN ITEMS
    add_dependencies(${_prodigy_artifact_test} prodigy_pingpong_container_artifact)
 endforeach()
 add_dependencies(prodigy_mothership_cluster_report_unit mothership prodigy_bundle prodigy_bundle_sha256)
+add_dependencies(prodigy_mothership_fleet_command_unit mothership)
 add_dependencies(prodigy_mothership_restart_persistence_unit mothership prodigy_bundle prodigy_bundle_sha256)
 # PRODIGY_TEST_UPGRADE_BUNDLE is read at runtime with its sidecar digest; a
 # stale pair makes the upgrade admission tests check the wrong release.
@@ -2790,6 +2801,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_virtual_datacenter_boundary_contention_unit PROPERTIES TIMEOUT 15)
    add_test(
+      NAME prodigy_virtual_datacenter_internet_unit
+      COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_internet_unit.py ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
+   )
+   set_tests_properties(prodigy_virtual_datacenter_internet_unit PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
       NAME prodigy_virtual_datacenter_bounded_log_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_bounded_log_unit.sh ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
    )
@@ -3477,12 +3493,20 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_mothership_management_endpoint_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_unit COMMAND $<TARGET_FILE:prodigy_fleet_unit>)
    set_tests_properties(prodigy_fleet_unit PROPERTIES TIMEOUT 60)
+   add_test(NAME prodigy_mothership_fleet_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_unit>)
+   set_tests_properties(prodigy_mothership_fleet_unit PROPERTIES TIMEOUT 120)
+   add_test(NAME prodigy_mothership_fleet_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_command_unit>)
+   set_tests_properties(prodigy_mothership_fleet_command_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_fleet_datapath_unit COMMAND $<TARGET_FILE:prodigy_fleet_datapath_unit>)
    set_tests_properties(prodigy_fleet_datapath_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
    add_test(NAME prodigy_fleet_neuron_unit COMMAND $<TARGET_FILE:prodigy_fleet_neuron_unit>)
    set_tests_properties(prodigy_fleet_neuron_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
    add_test(NAME prodigy_fleet_netns_unit COMMAND $<TARGET_FILE:prodigy_fleet_netns_unit>)
    set_tests_properties(prodigy_fleet_netns_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+   add_test(NAME prodigy_fleet_client_unit COMMAND $<TARGET_FILE:prodigy_fleet_client_unit>)
+   set_tests_properties(prodigy_fleet_client_unit PROPERTIES TIMEOUT 60)
+   add_test(NAME prodigy_fleet_client_brain_unit COMMAND $<TARGET_FILE:prodigy_fleet_client_brain_unit>)
+   set_tests_properties(prodigy_fleet_client_brain_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_link_unit COMMAND $<TARGET_FILE:prodigy_fleet_link_unit>)
    set_tests_properties(prodigy_fleet_link_unit PROPERTIES TIMEOUT 60)
    add_test(NAME prodigy_fleet_state_unit COMMAND $<TARGET_FILE:prodigy_fleet_state_unit>)

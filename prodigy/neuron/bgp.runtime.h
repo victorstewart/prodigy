@@ -3,6 +3,7 @@
 #include <cstdio>
 
 #include <networking/bgp.h>
+#include <prodigy/fleet.client.h>
 #include <prodigy/iaas/iaas.h>
 #include <prodigy/netdev.detect.h>
 #include <prodigy/types.h>
@@ -115,6 +116,19 @@ private:
   Vector<IPPrefix> interClusterPublicPrefixes;
   Vector<IPPrefix> ordinaryForwardingPrefixes;
 
+  // A cluster in a fleet (setFleetRouting). Outside one, all of it stays empty.
+  bool inFleet = false;
+  bool fleetGatewayForwarding = false;
+  IPPrefix fleetSlice = {};
+  // What the master last decided to announce of the fleet's shared prefixes.
+  Vector<IPPrefix> fleetSharedAllowed;
+  // Every registered shared prefix. Kept over a new master's reset, so that a
+  // held one is still known to be shared.
+  Vector<IPPrefix> fleetSharedKnown;
+  bool fleetSharedPaused = false;
+  // Announced before a new master's reset and not yet restored by it.
+  Vector<IPPrefix> heldPublicPrefixes;
+
 #if defined(PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS) && PRODIGY_R142_PUBLIC_BGP_EXPORT_DIAGNOSTICS
   bool publicExportDiagnosticPublished = false;
   uint64_t publicExportDiagnosticFingerprint = 0;
@@ -217,12 +231,29 @@ private:
     for (const IPPrefix& prefix : publicPrefixes) if (!prefixPresent(previous, prefix)) announcePublicPrefixIfPossible(prefix);
   }
 
+  // A shared prefix leaves this machine only while its master says so.
+  bool fleetSharedWithheld(const IPPrefix& prefix) const
+  {
+    return prefixPresent(fleetSharedKnown, prefix) &&
+           (!inFleet || fleetSharedPaused || !prefixPresent(fleetSharedAllowed, prefix));
+  }
+
   void reconcileAdvertisedPublicPrefixes()
   {
     Vector<IPPrefix> desired;
     for (const IPPrefix& prefix : ordinaryPublicPrefixes)
-      if (prefixPresent(ordinaryForwardingPrefixes, prefix) && !prefixPresent(interClusterPublicPrefixes, prefix))
+      if (prefixPresent(ordinaryForwardingPrefixes, prefix) && !prefixPresent(interClusterPublicPrefixes, prefix) &&
+          !fleetSharedWithheld(prefix))
         desired.push_back(prefix);
+    Vector<IPPrefix> held;
+    for (const IPPrefix& prefix : heldPublicPrefixes)
+    {
+      if (prefixPresent(desired, prefix) || fleetSharedWithheld(prefix)) continue;
+      held.push_back(prefix);
+      desired.push_back(prefix);
+    }
+    heldPublicPrefixes = std::move(held);
+    if (inFleet && fleetGatewayForwarding && !prefixPresent(desired, fleetSlice)) desired.push_back(fleetSlice);
     reconcilePublicPrefixes(desired);
     reportPublicExportDecision();
   }
@@ -296,13 +327,97 @@ public:
     }
   }
 
+  // A new master starts from nothing and sends the prefixes again. In a fleet,
+  // what this machine announced stays announced until then or until
+  // releaseHeldPublicPrefixes: a withdrawal of a few milliseconds would move
+  // every client of the shared addresses to another cluster and back.
   void resetPublicRoutablePrefixes(void)
   {
     ordinaryForwardingPrefixes.clear();
     interClusterPublicPrefixes.clear();
     ordinaryPublicPrefixes.clear();
-    Vector<IPPrefix> noPrefixes;
-    reconcilePublicPrefixes(noPrefixes);
+    if (inFleet)
+    {
+      heldPublicPrefixes.clear();
+      for (const IPPrefix& prefix : publicPrefixes)
+        if (!prefix.equals(fleetSlice)) heldPublicPrefixes.push_back(prefix);
+    }
+    reconcileAdvertisedPublicPrefixes();
+  }
+
+  bool holdsPublicPrefixes(void) const
+  {
+    return heldPublicPrefixes.empty() == false;
+  }
+
+  void releaseHeldPublicPrefixes(void)
+  {
+    if (heldPublicPrefixes.empty()) return;
+    heldPublicPrefixes.clear();
+    reconcileAdvertisedPublicPrefixes();
+  }
+
+  // The master's fleet state. `gatewayForwarding`: this machine unwraps what
+  // other clusters send to the cluster's slice. A routing without a tag means
+  // the cluster is in no fleet.
+  void setFleetRouting(const ProdigyFleetRouting& routing, bool gatewayForwarding)
+  {
+    inFleet = routing.tag != 0 && routing.gateway.is6;
+    fleetGatewayForwarding = inFleet && gatewayForwarding;
+    fleetSlice = {};
+    if (inFleet)
+    {
+      fleetSlice.network = routing.gateway;
+      fleetSlice.cidr = 48;
+      fleetSlice = fleetSlice.canonicalized();
+      if (routing.sharedDecided) fleetSharedAllowed = routing.sharedPrefixes;
+    }
+    else
+    {
+      fleetSharedAllowed.clear();
+      heldPublicPrefixes.clear();
+    }
+    reconcileAdvertisedPublicPrefixes();
+  }
+
+  bool belongsToFleet(void) const
+  {
+    return inFleet;
+  }
+
+  // Before a planned restart of this machine or its Prodigy: its routes go
+  // elsewhere first, while it still forwards. The cluster's own slice stays,
+  // since no other cluster can take its packets.
+  void pauseFleetShared(bool paused)
+  {
+    if (fleetSharedPaused == paused) return;
+    fleetSharedPaused = paused;
+    reconcileAdvertisedPublicPrefixes();
+  }
+
+  bool announcesFleetShared(void) const
+  {
+    for (const IPPrefix& prefix : publicPrefixes) if (prefixPresent(fleetSharedKnown, prefix)) return true;
+    return false;
+  }
+
+  // What an upstream router has been told, by an open session of the family.
+  void fleetAnnouncing(ProdigyFleetAnnouncing& announcing) const
+  {
+    fleetAnnouncing(announcing, upstreamHub.hasEstablishedPeer(false), upstreamHub.hasEstablishedPeer(true));
+  }
+
+  void fleetAnnouncing(ProdigyFleetAnnouncing& announcing, bool session4, bool session6) const
+  {
+    announcing = {};
+    if (!inFleet || !configured) return;
+    for (const IPPrefix& prefix : publicPrefixes)
+    {
+      const bool is6 = prefix.network.is6;
+      if ((is6 ? config.nextHop6 : config.nextHop4).isNull() || !(is6 ? session6 : session4)) continue;
+      if (prefix.equals(fleetSlice)) announcing.slice = true;
+      else if (prefixPresent(fleetSharedKnown, prefix)) announcing.sharedPrefixes.push_back(prefix);
+    }
   }
 
   void setMachinePrefixes(const Vector<IPPrefix>& requested)
@@ -319,6 +434,7 @@ public:
   {
     Vector<IPPrefix> desired;
     Vector<IPPrefix> interCluster;
+    Vector<IPPrefix> fleetShared;
     for (const DistributableExternalSubnet& subnet : subnets)
     {
       if (subnet.kind != RoutablePrefixKind::BGP || subnet.routing != ExternalSubnetRouting::switchboardBGP ||
@@ -330,8 +446,16 @@ public:
           interCluster.push_back(subnet.subnet);
       }
       else if (externalSubnetUsageIsValid(subnet.usage) && !prefixPresent(desired, subnet.subnet))
+      {
         desired.push_back(subnet.subnet);
+        if (subnet.usage == ExternalSubnetUsage::fleetShared) fleetShared.push_back(subnet.subnet);
+      }
     }
+    fleetSharedKnown = std::move(fleetShared);
+    // Nothing is held against the registry of the new master.
+    Vector<IPPrefix> held;
+    for (const IPPrefix& prefix : heldPublicPrefixes) if (prefixPresent(desired, prefix)) held.push_back(prefix);
+    heldPublicPrefixes = std::move(held);
     ordinaryPublicPrefixes = std::move(desired);
     interClusterPublicPrefixes = std::move(interCluster);
     reconcileAdvertisedPublicPrefixes();

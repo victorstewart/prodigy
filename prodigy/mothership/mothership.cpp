@@ -1,5 +1,6 @@
 #include <prodigy/child.process.signal.h>
 #include <arpa/inet.h>
+#include <charconv>
 #include <chrono>
 #include <prodigy/container.retirement.h>
 #include <prodigy/version.gates.h>
@@ -64,10 +65,12 @@
 #include <prodigy/mothership/mothership.addmachines.progress.h>
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
+#include <prodigy/mothership/mothership.fleet.h>
 #include <prodigy/mothership/mothership.daemon.h>
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
+#include <prodigy/mothership/mothership.test.internet.h>
 #include <prodigy/mothership/mothership.deployment.selector.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.neuron.checkpoint.h>
@@ -608,6 +611,8 @@ static const char *externalSubnetUsageName(ExternalSubnetUsage usage)
       }
     case ExternalSubnetUsage::interCluster:
       return "interCluster";
+    case ExternalSubnetUsage::fleetShared:
+      return "fleetShared";
     case ExternalSubnetUsage::both:
       {
         return "both";
@@ -9916,6 +9921,29 @@ public:
     return connect() == 0;
   }
 
+  // Every application name and ID the connected cluster has reserved.
+  bool requestReservedApplications(ProdigyReservedApplications& response, String& failure)
+  {
+    ProdigyReservedApplications request = {};
+    Message *message = nullptr;
+    if (ensureConnected())
+    {
+      uint32_t headerOffset = Message::appendHeader(wBuffer, MothershipTopic::pullApplicationIDs);
+      Message::serializeAndAppendObject(wBuffer, request);
+      Message::finish(wBuffer, headerOffset);
+      if (send()) message = recvExpectedTopic(MothershipTopic::pullApplicationIDs, 1024);
+    }
+    String serialized = {};
+    if (message != nullptr)
+    {
+      uint8_t *args = message->args;
+      if (ProdigyIngressValidation::extractVariableStringView(args, message->terminal(), serialized) && args == message->terminal() &&
+          BitseryEngine::deserializeSafe(serialized, response)) return true;
+    }
+    failure.assign("the cluster's application IDs cannot be read"_ctv);
+    return false;
+  }
+
   bool requestApplicationID(ApplicationIDReserveRequest& request, ApplicationIDReserveResponse& response)
   {
     const bool debugDeploy = (std::getenv("PRODIGY_MOTHERSHIP_DEBUG_DEPLOY") != nullptr);
@@ -10265,7 +10293,12 @@ private:
       if (cluster.deploymentMode == MothershipClusterDeploymentMode::test || cluster.removalCommitted) continue;
       if (mothershipClusterSecretRecord(cluster, records.emplace_back()) == false) return false;
     }
-    return true;
+    MothershipFleetRecord fleet = {};
+    String fleetFailure = {};
+    if (clusterRegistry.loadFleet(fleet, &fleetFailure)) return mothershipFleetSecretRecord(fleet, records.emplace_back());
+    if (fleetFailure.equal("record not found"_ctv)) return true;
+    failure = fleetFailure;
+    return false;
   }
 
   static void printSecretOutcomes(const char *operation, const std::vector<MothershipSecretStore::Outcome>& outcomes)
@@ -10277,9 +10310,12 @@ private:
     }
   }
 
+#include "mothership.fleet.commands.inc"
+
   // Copies what a command changed. The command already succeeded, so trouble
-  // here is only a warning, and the next command after a pause tries again.
-  static void copySecretsAfterCommand(void)
+  // here is only a warning, and the next command tries again, by default after
+  // a pause.
+  static void copySecretsAfterCommand(bool pause = true)
   {
     std::string failure;
     MothershipSecretStore store;
@@ -10287,7 +10323,7 @@ private:
     std::vector<MothershipSecretRecord> records;
     std::vector<MothershipSecretStore::Outcome> outcomes;
     String registryFailure = {};
-    if (store.open(failure) && store.retryAfterMs <= Time::now<TimeResolution::ms>())
+    if (store.open(failure) && (pause == false || store.retryAfterMs <= Time::now<TimeResolution::ms>()))
     {
       if (collectSecretRecords(records, registryFailure) == false) failure = "cannot read the registry";
       else if (store.push(records, {}, outcomes, failure)) return;
@@ -10301,18 +10337,34 @@ private:
     if (failure.size() > 0) std::fprintf(stderr, "warning: 1Password is not up to date (%s); run syncSecretStore\n", failure.c_str());
   }
 
-  static void removeSecretAfterCommand(const std::string& key)
+  // Runs `removeRecord`, which takes a record out of the registry, and deletes
+  // the record's 1Password item. Exits if the record was not removed.
+  static void removeRecordAndSecret(const std::string& key, const std::function<bool()>& removeRecord)
   {
     std::string failure;
-    MothershipSecretStore store;
-    if (store.configured() == false) return;
-    bool kept = false;
-    if (store.open(failure) && store.remove(key, kept, failure))
+    bool removed = false, kept = false, deleted = false;
+    const auto run = [&]() -> bool { return removed = removeRecord(); };
     {
-      if (kept) std::fprintf(stderr, "warning: 1Password still holds %s: another Mothership stored a different copy\n", key.c_str());
-      return;
+      MothershipSecretStore store;
+      if (store.configured() == false) deleted = run();
+      else if (store.open(failure) == false) (void)run();
+      else deleted = store.remove(key, run, kept, failure);
     }
-    std::fprintf(stderr, "warning: %s is still in 1Password (%s); run syncSecretStore to delete it\n", key.c_str(), failure.c_str());
+    if (removed == false)
+    {
+      // An earlier removal can have stopped with only the item left.
+      copySecretsAfterCommand(false);
+      exit(EXIT_FAILURE);
+    }
+    if (kept) std::fprintf(stderr, "warning: 1Password still holds %s: another Mothership stored a different copy\n", key.c_str());
+    else if (deleted == false) std::fprintf(stderr, "warning: %s is still in 1Password (%s); run syncSecretStore to delete it\n", key.c_str(), failure.c_str());
+  }
+
+  static void removeClusterRecordAndSecret(const MothershipProdigyCluster& cluster, const std::function<bool()>& removeRecord)
+  {
+    // Test clusters are never copied.
+    if (cluster.deploymentMode != MothershipClusterDeploymentMode::test) removeRecordAndSecret(mothershipClusterSecretKey(cluster.clusterUUID), removeRecord);
+    else if (removeRecord() == false) exit(EXIT_FAILURE);
   }
 
   // Resolves a request's acmeAccountName into the cluster's stored contact.
@@ -12230,10 +12282,29 @@ private:
     return true;
   }
 
+  static constexpr int64_t masterHandoffWaitMs = 60'000;
+
   bool requestAddMachines(const AddMachines& request, AddMachines& response, String& failure)
   {
+    int64_t deadlineMs = 0;
+    return mothershipRepeatAddMachinesAfterMasterHandoff(
+        [&](bool& sent) -> bool { return requestAddMachinesOnce(request, response, sent, failure); },
+        [&]() -> bool {
+          const int64_t nowMs = Time::now<TimeResolution::ms>();
+          if (deadlineMs == 0) deadlineMs = nowMs + masterHandoffWaitMs;
+          if (nowMs >= deadlineMs) return false;
+          basics_log("mothership control request-addMachines waits for the next master\n");
+          ::sleep(2);
+          return true;
+        },
+        response, failure);
+  }
+
+  bool requestAddMachinesOnce(const AddMachines& request, AddMachines& response, bool& sent, String& failure)
+  {
     response = {};
-    if (!sendAddMachinesRequest(request, failure)) return false;
+    sent = sendAddMachinesRequest(request, failure);
+    if (!sent) return false;
     bool ok = mothershipAwaitAddMachinesResponse(
         [&](String& serializedResponse, String& receiveFailure) -> bool {
           Message *responseMessage = socket.recvExpectedTopic(MothershipTopic::addMachines, 512);
@@ -12315,6 +12386,11 @@ private:
     Request requestCopy = request;
     BitseryEngine::serialize(serializedRequest, requestCopy);
     Message::construct(socket.wBuffer, topic, serializedRequest);
+    if constexpr (std::is_same_v<Request, ProdigyFleetConfigure>)
+    {
+      OPENSSL_cleanse(requestCopy.clusterPrivateKey.data(), requestCopy.clusterPrivateKey.size());
+      OPENSSL_cleanse(serializedRequest.data(), serializedRequest.size());
+    }
 
     if (socket.send() == false)
     {
@@ -12325,7 +12401,8 @@ private:
 
     Message *responseMessage = nullptr;
     if constexpr (std::is_same_v<Response, ListMachinePurchases> || std::is_same_v<Response, FreezeProvisioning> ||
-                  std::is_same_v<Response, OperatorMonitoring>)
+                  std::is_same_v<Response, OperatorMonitoring> || std::is_same_v<Response, ProdigyFleetStatus> ||
+                  std::is_same_v<Response, ProdigyReservedApplications>)
       // As with clusterReport, a valid large report can exceed the default
       // number of receive calls. The payload bound is checked separately.
       responseMessage = socket.recvExpectedTopic(topic, 1024);
@@ -15262,6 +15339,11 @@ private:
     {
       basics_log("removeCluster kept its mutation lock file: %s\n", lockFailure.c_str());
     }
+    // The cluster is gone, so nobody has to tell it any more that it left.
+    if (clusterRegistry.forgetFleetLeaver(clusterUUID, &lockFailure) == false)
+    {
+      basics_log("removeCluster kept its fleet record: %s\n", lockFailure.c_str());
+    }
   }
 
   // Loads a cluster for a command that only reads it and the cluster's
@@ -17774,6 +17856,52 @@ REMOTE_RUNTIME
     }
     basics_log("faultTestCluster success=1 identity=%s mode=management-endpoint endpoint=[%s]:%u\n",
                identity.c_str(), address, unsigned(cluster.managementEndpoint.port));
+  }
+
+  // Loads the cluster, runs one operation of its provider and exits on failure.
+  template <typename Build>
+  void runTestInternetOperation(const char *operation, const char *name, Build&& build)
+  {
+    String identity(name), failure = {};
+    MothershipProdigyCluster cluster = {};
+    Vector<String> arguments = {};
+    if (!loadClusterForScopedMutation(operation, identity, cluster, failure) || !build(cluster, arguments, failure) ||
+        !mothershipRunVirtualDatacenterProvider(std::move(arguments), &failure))
+    {
+      basics_log("%s success=0 identity=%s failure=%s\n", operation, identity.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("%s success=1 identity=%s datacenterTag=%u\n", operation, identity.c_str(), unsigned(cluster.datacenterFragment));
+  }
+
+  void runConnectTestClusters(int argc, char *argv[])
+  {
+    if (argc < 2)
+    {
+      basics_log("usage: connectTestClusters [fleet IPv6 /40] [name|clusterUUID]...\n");
+      exit(EXIT_FAILURE);
+    }
+    const String aggregate(argv[0]);
+    for (int index = 1; index < argc; ++index)
+      runTestInternetOperation("connectTestClusters", argv[index],
+                               [&](const MothershipProdigyCluster& cluster, Vector<String>& arguments, String& failure) {
+                                 return mothershipBuildTestInternetJoin(cluster, aggregate, arguments, failure);
+                               });
+  }
+
+  void runConfigureTestClusterInternet(int argc, char *argv[])
+  {
+    if (argc != 2)
+    {
+      basics_log("usage: configureTestClusterInternet [name|clusterUUID] '{\"up\":true,\"delayMs\":0,\"lossPermille\":0,\"preference\":100}'\n");
+      exit(EXIT_FAILURE);
+    }
+    runTestInternetOperation("configureTestClusterInternet", argv[0],
+                             [&](const MothershipProdigyCluster& cluster, Vector<String>& arguments, String& failure) {
+                               MothershipTestSiteConnection connection = {};
+                               return mothershipParseTestSiteConnection(String(argv[1]), connection, failure) &&
+                                   mothershipBuildTestInternetSet(cluster, connection, arguments, failure);
+                             });
   }
 
   void runFaultTestCluster(int argc, char *argv[])
@@ -23154,6 +23282,9 @@ LOCAL_RUNTIME
 #ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
     if (unitTestReserveApplicationID) return unitTestReserveApplicationID(request, response);
 #endif
+    bool fleetReserved = false;
+    if (!exchangeFleetApplicationID(request, response, fleetReserved)) return false;
+    if (fleetReserved) return true;
     return socket.requestApplicationID(request, response);
   }
 
@@ -24916,6 +25047,7 @@ LOCAL_RUNTIME
           bool routablePrefixUUIDWasSet = false;
           bool sourceWasSet = false;
           bool quicCidKeyRotationHoursWasSet = false;
+          bool fleetAddressWasSet = false;
           WormholePublicTLSConfig publicTLS = {};
           bool publicTLSEnabled = false;
 
@@ -25101,6 +25233,16 @@ LOCAL_RUNTIME
 
               routablePrefixUUIDWasSet = true;
             }
+            else if (key.equal("fleetAddress"_ctv))
+            {
+              if (String failure = {}; mothershipParseWormholeFleetAddress(item.value, wormhole, &failure) == false)
+              {
+                basics_log("%s\n", failure.c_str());
+                deploymentFailure.assign("deployment request rejected"_ctv);
+                return false;
+              }
+              fleetAddressWasSet = true;
+            }
             else if (key.equal("tlsResumption"_ctv))
             {
               String failure = {};
@@ -25143,6 +25285,16 @@ LOCAL_RUNTIME
             }
           }
 
+          if (fleetAddressWasSet)
+          {
+            if (String failure = {}; mothershipFinishWormholeFleetAddress(wormhole, addressWasSet, sourceWasSet, routablePrefixUUIDWasSet, &failure) == false)
+            {
+              basics_log("%s\n", failure.c_str());
+              deploymentFailure.assign("deployment request rejected"_ctv);
+              return false;
+            }
+            sourceWasSet = routablePrefixUUIDWasSet = true;
+          }
           const bool dnsBinding = wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0;
           if (dnsBinding && sourceWasSet == false)
           {
@@ -27552,15 +27704,16 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
-    if (providerCredentialRegistry.removeCredential(name, &failure) == false)
-    {
-      basics_log("removeProviderCredential success=0 removed=0 name=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
-      exit(EXIT_FAILURE);
-    }
-
-    basics_log("removeProviderCredential success=1 removed=1 name=%s\n", name.c_str());
-    removeSecretAfterCommand("credential/" + mothershipSecretText(name));
+    removeRecordAndSecret("credential/" + mothershipSecretText(name), [&]() -> bool {
+      MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
+      if (providerCredentialRegistry.removeCredential(name, &failure) == false)
+      {
+        basics_log("removeProviderCredential success=0 removed=0 name=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
+        return false;
+      }
+      basics_log("removeProviderCredential success=1 removed=1 name=%s\n", name.c_str());
+      return true;
+    });
   }
 
   void runConfigureSecretStore(int argc, char *argv[])
@@ -27587,7 +27740,8 @@ LOCAL_RUNTIME
   // A cluster by name or UUID, or credential/<name>, as a record key.
   static bool resolveSecretKey(const char *argument, std::string& key)
   {
-    if (std::string_view(argument).starts_with("credential/") || std::string_view(argument).starts_with("cluster/"))
+    if (std::string_view(argument).starts_with("credential/") || std::string_view(argument).starts_with("cluster/") ||
+        std::string_view(argument).starts_with("fleet/"))
     {
       key = argument;
       return true;
@@ -27609,7 +27763,7 @@ LOCAL_RUNTIME
     std::string replaceKey;
     if ((argc != 0 && replace == false) || (replace && resolveSecretKey(argv[1], replaceKey) == false))
     {
-      basics_log("usage: syncSecretStore [optional --replace cluster|clusterUUID|credential/name]\n");
+      basics_log("usage: syncSecretStore [optional --replace cluster|clusterUUID|credential/name|fleet/UUID]\n");
       exit(EXIT_FAILURE);
     }
     std::string failure;
@@ -27647,7 +27801,7 @@ LOCAL_RUNTIME
     }
     if (usable == false || (replace && onlyKey.empty()))
     {
-      basics_log("usage: restoreSecretStore [optional clusterUUID|credential/name] [optional --replace]\n");
+      basics_log("usage: restoreSecretStore [optional clusterUUID|credential/name|fleet/UUID] [optional --replace]\n");
       exit(EXIT_FAILURE);
     }
     std::string failure;
@@ -27676,6 +27830,17 @@ LOCAL_RUNTIME
           ok = false;
         }
         ok = ok && registry.restoreClusterRecord(cluster, &storeFailure);
+      }
+      else if (key.starts_with("fleet/"))
+      {
+        MothershipFleetRecord fleet = {};
+        ok = mothershipDecodeFleetRecord(bytes, fleet, &storeFailure);
+        if (ok && mothershipFleetSecretKey(fleet.roster.fleetUUID) != key)
+        {
+          storeFailure.assign("the item holds another fleet's record"_ctv);
+          ok = false;
+        }
+        ok = ok && openClusterRegistry().restoreFleet(fleet, &storeFailure);
       }
       else
       {
@@ -31301,6 +31466,8 @@ LOCAL_RUNTIME
       if (clusterRegistry.getClusterByIdentity(name, cluster, &failure) == false)
       {
         basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
+        // An earlier removal can have stopped with only the item left.
+        copySecretsAfterCommand(false);
         exit(EXIT_FAILURE);
       }
     }
@@ -31308,6 +31475,11 @@ LOCAL_RUNTIME
     // running on this cluster and holds its lock to the end, so no mutation
     // reads the record before removal and writes it back after.
     if (!lockClusterForMutation(cluster, failure, true))
+    {
+      basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    if (!openClusterRegistry().requireOutsideFleet(cluster, &failure))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -31409,14 +31581,16 @@ LOCAL_RUNTIME
                    name.c_str(), failure.c_str());
         exit(EXIT_FAILURE);
       }
-      MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-      if (clusterRegistry.removeClusterByIdentity(name, &failure) == false)
-      {
-        basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 failure=%s\n", name.c_str(), failure.c_str());
-        exit(EXIT_FAILURE);
-      }
-      removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
-      if (cluster.deploymentMode != MothershipClusterDeploymentMode::test) removeSecretAfterCommand(mothershipClusterSecretKey(cluster.clusterUUID));
+      removeClusterRecordAndSecret(cluster, [&]() -> bool {
+        MothershipClusterRegistry clusterRegistry = openClusterRegistry();
+        if (clusterRegistry.removeClusterByIdentity(name, &failure) == false)
+        {
+          basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 failure=%s\n", name.c_str(), failure.c_str());
+          return false;
+        }
+        removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
+        return true;
+      });
       basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedAdoptedMachines=%u offlineDNSRecovery=1\n", name.c_str(), unsigned(summary.removedDNSRecords), unsigned(summary.wipedAdoptedMachines));
       return;
     }
@@ -31501,16 +31675,16 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    {
+    removeClusterRecordAndSecret(cluster, [&]() -> bool {
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
       if (clusterRegistry.removeClusterByIdentity(name, &failure) == false)
       {
         basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
-        exit(EXIT_FAILURE);
+        return false;
       }
       removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
-      if (cluster.deploymentMode != MothershipClusterDeploymentMode::test) removeSecretAfterCommand(mothershipClusterSecretKey(cluster.clusterUUID));
-    }
+      return true;
+    });
 
     basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u releasedElasticAddresses=%u keptElasticAddresses=%u\n",
                name.c_str(),
@@ -32371,7 +32545,7 @@ LOCAL_RUNTIME
     }
 
     ApplicationIDReserveResponse response;
-    if (socket.requestApplicationID(request, response) == false)
+    if (exchangeApplicationID(request, response) == false)
     {
       exit(EXIT_FAILURE);
     }
@@ -32958,6 +33132,7 @@ LOCAL_RUNTIME
     {
       String failure = {};
       if (!configureControlTarget(argv[0], &failure) ||
+          !openClusterRegistry().requireOutsideFleetAddresses(request.subnet.subnet, &failure) ||
           !lockConfiguredRoutableSubnetMutation(originPolicyLock, request.subnet.name, &request.subnet, failure))
       {
         basics_log("registerRoutableSubnet refused: %s\n", failure.c_str());
@@ -34485,6 +34660,7 @@ public:
         {"acme-import-lineage",             &Mothership::runACMELineageImportHook          },
         {"acme-present-dns-01",             &Mothership::runACMEPresentDNS01ChallengeHook  },
         {"addDevice",                       &Mothership::runAddDevice                      },
+        {"addFleetCluster",                 &Mothership::runAddFleetCluster                },
         {"addManagementEndpoint",           &Mothership::runAddManagementEndpoint          },
         {"adoptTestClusterSpare",            &Mothership::runAdoptTestClusterSpare           },
         {"applicationMetrics",              &Mothership::runApplicationMetrics             },
@@ -34502,11 +34678,14 @@ public:
         {"compareDeploymentPlan",           &Mothership::runCompareDeploymentPlan          },
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },
         {"configureSecretStore",            &Mothership::runConfigureSecretStore           },
+        {"configureTestClusterInternet",    &Mothership::runConfigureTestClusterInternet   },
         {"configureTestClusterPublicIngressSource", &Mothership::runConfigureTestClusterPublicIngressSource},
         {"confirmMachineGone",              &Mothership::runConfirmMachineGone             },
+        {"connectTestClusters",             &Mothership::runConnectTestClusters            },
         {"containerLogs",                   &Mothership::runContainerLogs                  },
         {"createACMEAccount",               &Mothership::runCreateACMEAccount              },
         {"createCluster",                   &Mothership::runCreateCluster                  },
+        {"createFleet",                     &Mothership::runCreateFleet                    },
         {"createProviderCredential",        &Mothership::runCreateProviderCredential       },
         {"credentialExpiryNotifications",   &Mothership::runCredentialExpiryNotifications },
         {"deleteDNSBinding",                &Mothership::runDeleteDNSBinding               },
@@ -34516,12 +34695,14 @@ public:
         {"deploymentIdentity",              &Mothership::runDeploymentIdentity             },
         {"destroyProviderClusterMachines",  &Mothership::runDestroyProviderClusterMachines },
         {"destroyProviderMachines",         &Mothership::runDestroyProviderMachines        },
+        {"drainFleetCluster",               &Mothership::runDrainFleetCluster              },
         {"enableClusterDNSACME",            &Mothership::runEnableClusterDNSACME           },
         {"estimateClusterHourlyCost",       &Mothership::runEstimateClusterHourlyCost      },
         {"faultLocalClusterMachine",       &Mothership::runFaultLocalClusterMachine      },
         {"faultRemoteCloudMachine",         &Mothership::runFaultRemoteCloudMachine        },
         {"faultTestCluster",                &Mothership::runFaultTestCluster               },
         {"faultTestClusterMemberStorage",   &Mothership::runFaultTestClusterMemberStorage },
+        {"fleetStatus",                     &Mothership::runFleetStatus                    },
         {"inspectLocalVMBoundaries",        &Mothership::runInspectLocalVMBoundaries       },
         {"inspectUpgradeBundle",            &Mothership::runInspectUpgradeBundle           },
         {"launchLocalVM",                   &Mothership::runLaunchLocalVM                  },
@@ -34562,6 +34743,7 @@ public:
         {"remoteRuntimeRecoveryLocal", &Mothership::runRemoteRuntimeRecoveryLocal},
         {"removeACMEAccount",               &Mothership::runRemoveACMEAccount              },
         {"removeCluster",                   &Mothership::runRemoveCluster                  },
+        {"removeFleetCluster",              &Mothership::runRemoveFleetCluster             },
         {"removeLocalVM",                   &Mothership::runRemoveLocalVM                  },
         {"removeProviderCredential",        &Mothership::runRemoveProviderCredential       },
         {"repairLocalBundleRecoveryWitness", &Mothership::runRepairLocalBundleRecoveryWitness},
@@ -34584,6 +34766,9 @@ public:
         {"revokeDevice",                    &Mothership::runRevokeDevice                   },
         {"rotateClusterDNSCredential",      &Mothership::runRotateClusterDNSCredential     },
         {"sealUpgradeQualification",        &Mothership::runSealUpgradeQualification        },
+        {"serveFleetCluster",               &Mothership::runServeFleetCluster              },
+        {"setFleetClusterPathMTU",          &Mothership::runSetFleetClusterPathMTU         },
+        {"setFleetSharedIPv4",              &Mothership::runSetFleetSharedIPv4             },
         {"setLocalClusterMembership",       &Mothership::runSetLocalClusterMembership      },
         {"setTestClusterMachineCount",      &Mothership::runSetTestClusterMachineCount     },
         {"stageStatefulReseedReplacement",  &Mothership::runStageStatefulReseedReplacement },
@@ -34642,6 +34827,7 @@ public:
       }
 #endif
       (this->*commands[lower].handler)(argc, argv);
+      resumeFleetAfterCommand();
       if (std::string_view(operationText).ends_with("SecretStore") == false) copySecretsAfterCommand();
       return;
     }
@@ -34670,7 +34856,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -34704,9 +34890,9 @@ int main(int argc, char *argv[])
     message.append("\tremoves one provider credential if no managed cluster still references it\n");
     message.append("configureSecretStore [1Password vault] [optional 1Password account]\n");
     message.append("\tkeeps a copy of every cluster's keys and provider credential in 1Password, creating the vault if needed; needs the 1Password CLI (op)\n");
-    message.append("syncSecretStore [optional --replace cluster|clusterUUID|credential/name]\n");
+    message.append("syncSecretStore [optional --replace cluster|clusterUUID|credential/name|fleet/UUID]\n");
     message.append("\tcopies changed records to 1Password now and finishes deletions; --replace overwrites a copy another Mothership stored\n");
-    message.append("restoreSecretStore [optional clusterUUID|credential/name] [optional --replace]\n");
+    message.append("restoreSecretStore [optional clusterUUID|credential/name|fleet/UUID] [optional --replace]\n");
     message.append("\tbrings clusters and credentials from 1Password into this Mothership\n");
     message.append("createACMEAccount [json|-|@path]\n");
     message.append("\tcreates a named ACME account {name, accountEmail, termsAgreed}; rerunning with the identical contact succeeds\n");
@@ -34882,6 +35068,19 @@ int main(int argc, char *argv[])
     message.append("queryDelegatedPublicIPv6Origin [site cluster] | revokeDelegatedPublicIPv6Origin [site cluster]\n");
     message.append("registerPublicIPv6FleetPool [canonical public IPv6 /40] | queryPublicIPv6FleetPool [clusterName|clusterUUID]\n");
     message.append("\tpersists the fleet-owned aggregate and converges each BGP-enabled site to its durable-tag-derived /48; query may read any site's assigned slice\n");
+    message.append("createFleet [canonical public IPv6 /40] [optional canonical shared IPv4 prefix, /24 or larger]\n");
+    message.append("\tcreates the fleet that independent clusters join, with the key that signs its changes; registers the /40 as registerPublicIPv6FleetPool does\n");
+    message.append("addFleetCluster [clusterName|clusterUUID] [optional --hold] [optional --path-mtu bytes]\n");
+    message.append("\tadds a running cluster with the datacenter tag it has; it takes clients at the shared addresses by itself once it has copied everything, or with --hold only after serveFleetCluster\n");
+    message.append("serveFleetCluster [clusterName|clusterUUID]\n");
+    message.append("\tlets the cluster take clients at the shared addresses; also takes back a drain or an unfinished removal\n");
+    message.append("drainFleetCluster [clusterName|clusterUUID] [optional --force]\n");
+    message.append("\tmoves clients to the other clusters while the cluster goes on copying data; refuses for the last one that takes clients without --force\n");
+    message.append("removeFleetCluster [clusterName|clusterUUID] [optional --force] [optional --now]\n");
+    message.append("\tdrains a cluster that is up and removes it once the others have its writes; removes one that is gone at once; retires its datacenter tag for good; --now does not look at the cluster and can lose its last writes\n");
+    message.append("setFleetClusterPathMTU [clusterName|clusterUUID] [bytes] | setFleetSharedIPv4 [canonical IPv4 prefix|none]\n");
+    message.append("fleetStatus\n");
+    message.append("\tshows every cluster of the fleet: state, slice, links and how far behind each copy is\n");
     message.append("authorizeBGPOriginPrefix [clusterName|clusterUUID] [canonical CIDR]\n");
     message.append("\tpersists one exact Mothership-owned prefix that the cluster may originate through fleet BGP\n");
     message.append("revokeBGPOriginPrefix [clusterName|clusterUUID] [canonical CIDR]\n");

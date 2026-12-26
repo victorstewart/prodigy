@@ -590,15 +590,30 @@ public:
     return complete;
   }
 
-  // The cluster or credential is gone. Its item goes too, now or at the next
-  // sync if 1Password cannot be reached. `kept` answers that the item is
-  // another Mothership's copy, which stays.
-  bool remove(const std::string& key, bool& kept, std::string& failure)
+  // Removes a cluster or credential, which `removeRecord` does, and then its
+  // item, now or at the next sync if 1Password cannot be reached. `kept`
+  // answers that the item is another Mothership's copy, which stays.
+  bool remove(const std::string& key, const std::function<bool()>& removeRecord, bool& kept, std::string& failure)
   {
     kept = false;
     std::map<std::string, Remote> remotes;
-    entries[key].deleting = true; // durable first, so a failure below is retried
-    if (!save(failure) || !list(remotes, failure)) return false;
+    // Durable first, so that the next command deletes the item if this one
+    // stops at any point below. If the record is still there then, that
+    // command stores it again.
+    const auto known = entries.find(key);
+    const bool existed = known != entries.end(), deletingBefore = existed && known->second.deleting;
+    entries[key].deleting = true;
+    const bool marked = save(failure);
+    if (removeRecord() == false)
+    {
+      if (existed) entries[key].deleting = deletingBefore;
+      else entries.erase(key);
+      failure = "the record was not removed";
+      std::string ignored;
+      (void)save(ignored);
+      return false;
+    }
+    if (!marked || !list(remotes, failure)) return false;
     return erase(key, remotes, kept, failure);
   }
 
@@ -744,6 +759,38 @@ static inline bool mothershipClusterSecretRecord(const MothershipProdigyCluster&
     record.plain.push_back({"SSH public key", mothershipSecretText(cluster.bootstrapSshKeyPackage.publicKeyOpenSSH)});
   if (cluster.bootstrapSshKeyPackage.privateKeyOpenSSH.size())
     record.concealed.push_back({"SSH private key", mothershipSecretText(cluster.bootstrapSshKeyPackage.privateKeyOpenSSH)});
+  return ok;
+}
+
+static inline std::string mothershipFleetSecretKey(uint128_t fleetUUID)
+{
+  String text;
+  text.assignItoh(fleetUUID);
+  return "fleet/" + mothershipSecretText(text);
+}
+
+// The signing key, the roster and the application IDs. What each cluster has
+// been told changes often and is learned again by asking.
+static inline bool mothershipFleetSecretRecord(const MothershipFleetRecord& fleet, MothershipSecretRecord& record)
+{
+  record = {};
+  record.key = mothershipFleetSecretKey(fleet.roster.fleetUUID);
+  record.title = "Prodigy fleet";
+  String bytes, stable;
+  MothershipFleetRecord identity = fleet;
+  for (MothershipFleetMember& member : identity.members)
+  {
+    const uint128_t clusterUUID = member.clusterUUID;
+    OPENSSL_cleanse(member.pendingPrivateKey.data(), member.pendingPrivateKey.size());
+    member = {};
+    member.clusterUUID = clusterUUID;
+  }
+  identity.leavers.clear();
+  const bool ok = mothershipEncodeFleetRecord(fleet, bytes) && mothershipEncodeFleetRecord(identity, stable) && mothershipSecretDigest(stable, record.digest);
+  record.bytes = mothershipSecretText(bytes);
+  OPENSSL_cleanse(bytes.data(), bytes.size());
+  OPENSSL_cleanse(stable.data(), stable.size());
+  record.plain.push_back({"clusters", std::to_string(fleet.roster.clusters.size())});
   return ok;
 }
 

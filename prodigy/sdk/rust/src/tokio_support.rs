@@ -11,6 +11,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
+   build_cousin_progress_payload,
    build_credential_failing_payload,
    build_pairing_handover_confirm_payload,
    encode_message_frames,
@@ -19,6 +20,7 @@ use crate::{
    ContainerParameters,
    ContainerTopic,
    ControlPolicy,
+   CousinProgress,
    CredentialKind,
    Dispatch,
    FrameDecoder,
@@ -79,6 +81,7 @@ enum Command
    CredentialFailing(CredentialKind, String, u64, String),
    DeclarePairingHandover,
    ConfirmPairingHandover(U128),
+   ReportCousinProgress(CousinProgress),
    Resize(ResizeAnswer, oneshot::Sender<io::Result<ContainerParameters>>),
 }
 
@@ -332,6 +335,11 @@ where
             hub.queue_pairing_handover_confirmation(retiring)?;
             Ok(None)
          }
+         Command::ReportCousinProgress(progress) =>
+         {
+            hub.queue_cousin_progress(&progress)?;
+            Ok(None)
+         }
          Command::Resize(answer, done) =>
          {
             let result = match answer
@@ -469,11 +477,17 @@ where
                      Some(command) =>
                      {
                         let completion = Self::apply_command(&mut hub, command)?;
-                        // The replay carries ready and runtimeReady.
+                        // The replay carries ready and runtimeReady; cousin
+                        // progress was for the connection that is gone.
                         let frames: Vec<MessageFrame> = hub
                            .drain_outbound()
                            .into_iter()
-                           .filter(|frame| !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady))
+                           .filter(|frame| {
+                              !matches!(
+                                 frame.topic,
+                                 ContainerTopic::Healthy | ContainerTopic::RuntimeReady | ContainerTopic::CousinProgress
+                              )
+                           })
                            .collect();
                         match hold_frames(&mut held_frames, &mut held_bytes, frames)
                         {
@@ -510,7 +524,7 @@ where
          // runtimeReady; frames queued while disconnected follow it, minus
          // the ones the replay already holds. Credential failures and the
          // pairing handover declaration wait for the new Neuron's pong; a
-         // handover confirmation was for the lost one.
+         // handover confirmation and cousin progress were for the lost one.
          let mut frames = hub.reattach_frames()?;
          let ready_replayed = frames.iter().any(|frame| frame.topic == ContainerTopic::Healthy);
          held_bytes = 0;
@@ -521,6 +535,7 @@ where
                   | ContainerTopic::RuntimeReady
                   | ContainerTopic::CredentialFailing
                   | ContainerTopic::PairingHandover
+                  | ContainerTopic::CousinProgress
             )
                && !(ready_replayed && frame.topic == ContainerTopic::ResourceDelta)
          }));
@@ -641,6 +656,18 @@ impl TokioNeuronHandle
       build_pairing_handover_confirm_payload(retiring)?;
       self.command_tx
          .send(Command::ConfirmPairingHandover(retiring))
+         .await
+         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))
+   }
+
+   /// See `NeuronHub::report_cousin_progress`. The fleet notices reach the
+   /// hub's `Dispatch`, like every other frame.
+   pub async fn report_cousin_progress(&mut self, progress: CousinProgress) -> io::Result<()>
+   {
+      // A malformed report fails here, not in the reactor.
+      build_cousin_progress_payload(&progress)?;
+      self.command_tx
+         .send(Command::ReportCousinProgress(progress))
          .await
          .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))
    }
@@ -856,6 +883,80 @@ mod tests
             ReactorEvent::Neuron(NeuronEvent::Reattached)
          ));
       }).await.expect("the handover did not go through the reactor");
+      std::fs::remove_file(&path).unwrap();
+   }
+
+   #[tokio::test(flavor = "current_thread")]
+   async fn cousin_progress_goes_through_the_reactor_only_after_this_connections_fleet_notice()
+   {
+      use crate::{CousinStreamState, FleetClusters};
+      use tokio::time::{timeout, Duration};
+
+      struct Fleet(mpsc::UnboundedSender<FleetClusters>);
+      impl Dispatch for Fleet
+      {
+         fn begin_shutdown(&mut self, _: &mut NeuronHub<Self>) {}
+         fn fleet_clusters(&mut self, _: &mut NeuronHub<Self>, notice: FleetClusters)
+         {
+            self.0.send(notice).unwrap();
+         }
+      }
+
+      let notice = include_bytes!("../../fixtures/frame.fleet_clusters.three.bin");
+      let sending = include_bytes!("../../fixtures/frame.cousin_progress.sending.bin");
+      let progress = CousinProgress {
+         from_tag: 23,
+         to_tag: 7,
+         state: CousinStreamState::Streaming,
+         bytes_behind: 0x1112_1314_1516_1718,
+         oldest_waiting_ms: 1500,
+      };
+      // Sent only if a report slips through where none may.
+      let stray = CousinProgress { state: CousinStreamState::Waiting, ..progress };
+
+      let nanos = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap()
+         .as_nanos();
+      let path = std::env::temp_dir().join(format!("prodigy-sdk-fleet-{}-{nanos}.sock", std::process::id()));
+      let listener = StdUnixListener::bind(&path).unwrap();
+      let (notices, mut noticed) = mpsc::unbounded_channel();
+      let hub = NeuronHub::new_without_transport(ContainerParameters::default(), Fleet(notices)).unwrap();
+      let (transport, mut peer) = tokio::io::duplex(1024);
+      let (reader, writer) = tokio::io::split(transport);
+      let mut reactor = TokioReactor::<()>::new();
+      let mut handle = TokioNeuron::attach_io(hub, reader, writer, Some(listener), reactor.sink());
+
+      timeout(Duration::from_secs(5), async {
+         assert!(handle.report_cousin_progress(CousinProgress { to_tag: 23, ..progress }).await.is_err());
+         handle.report_cousin_progress(stray).await.unwrap();
+         tokio::time::sleep(Duration::from_millis(20)).await;
+         let mut bytes = vec![0u8; sending.len()];
+         peer.write_all(notice).await.unwrap();
+         assert_eq!(noticed.recv().await.unwrap().local_tag, 23);
+         handle.report_cousin_progress(progress).await.unwrap();
+         peer.read_exact(&mut bytes).await.unwrap();
+         assert_eq!(bytes, sending);
+
+         // A report given while no Neuron is connected is dropped, and so is
+         // one before the new connection's notice.
+         drop(peer);
+         tokio::time::sleep(Duration::from_millis(20)).await;
+         handle.report_cousin_progress(stray).await.unwrap();
+         tokio::time::sleep(Duration::from_millis(20)).await;
+         let mut restarted = UnixStream::connect(&path).await.unwrap();
+         assert!(matches!(
+            reactor.next().await.unwrap().unwrap(),
+            ReactorEvent::Neuron(NeuronEvent::Reattached)
+         ));
+         handle.report_cousin_progress(stray).await.unwrap();
+         tokio::time::sleep(Duration::from_millis(20)).await;
+         restarted.write_all(notice).await.unwrap();
+         noticed.recv().await.unwrap();
+         handle.report_cousin_progress(progress).await.unwrap();
+         restarted.read_exact(&mut bytes).await.unwrap();
+         assert_eq!(bytes, sending);
+      }).await.expect("cousin progress did not go through the reactor");
       std::fs::remove_file(&path).unwrap();
    }
 

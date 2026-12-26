@@ -8,6 +8,7 @@ from RattleIntegers.Integer use ℤ
 from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.core.specs.Numbers.Int use unsigned
 from Rattle.prodigy_wire.types use
+    control-CousinProgress as CousinProgress, control-CousinStreamState as CousinStreamState,
     control-CpuMode as CpuMode, control-CredentialKind as CredentialKind, control-MetricPair as MetricPair,
     control-Pairing as Pairing, control-PairingHandover as PairingHandover, control-ReasonCode as ReasonCode,
     control-ResizeAdoptionDeclaration as ResizeAdoptionDeclaration, control-ResourceDelta as ResourceDelta,
@@ -76,6 +77,8 @@ topic ContainerTopic.StatefulShardGroups = 39
 topic ContainerTopic.ConditionalHandoff = 41
 topic ContainerTopic.CredentialFailing = 42
 topic ContainerTopic.PairingHandover = 45
+topic ContainerTopic.FleetClusters = 46
+topic ContainerTopic.CousinProgress = 47
 
 abbrev pub header : ContainerTopic → (size padding : ℕ) → List ℕ
 header it size padding = little_endian 4 size ++ little_endian 2 (topic it) ++ [ padding, 8 ]
@@ -161,6 +164,17 @@ single_holder it =
 
 abbrev pub pairing_handover : PairingHandover → List ℕ
 pairing_handover it = it.retiring ++ it.replacement ++ little_endian 4 it.deadline_ms
+
+abbrev pub cousin_stream_state : CousinStreamState → ℕ
+cousin_stream_state CousinStreamState.Waiting = 1
+cousin_stream_state CousinStreamState.Copying = 2
+cousin_stream_state CousinStreamState.Streaming = 3
+cousin_stream_state CousinStreamState.Behind = 4
+
+abbrev pub cousin_progress : CousinProgress → List ℕ
+cousin_progress it =
+    [ 1, it.from_tag, it.to_tag, cousin_stream_state it.state ] ++ little_endian 8 it.bytes_behind
+    ++ little_endian 8 it.oldest_waiting_ms
 
 abbrev pub credential_kind : CredentialKind → ℕ
 credential_kind CredentialKind.Api = 1

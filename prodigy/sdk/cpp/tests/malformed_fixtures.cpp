@@ -97,6 +97,11 @@ ProdigySDK::Result decodeWith(const std::string& decoder, const ProdigySDK::Byte
     ProdigySDK::PairingHandover notice;
     return ProdigySDK::decodePairingHandoverNotice(bytes, notice);
   }
+  if (decoder == "fleetClustersNotice")
+  {
+    ProdigySDK::FleetClusters notice;
+    return ProdigySDK::decodeFleetClustersNotice(bytes, notice);
+  }
 
   known = false;
   return ProdigySDK::Result::ok;

@@ -166,6 +166,23 @@ static void testMothershipAsyncRequestDurability(TestSuite& suite)
                  "async_application_authority_change_does_not_stale_rollback");
   }
   {
+    // Mothership reads every pair before a cluster joins a fleet.
+    TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
+    brain.initializeApplicationIDReservationState();
+    const uint64_t seeded = brain.reservedApplicationNamesByID.size();
+    suite.expect(brain.reserveApplicationIDMapping("AsyncZulu"_ctv, 54'101) && brain.reserveApplicationIDMapping("AsyncAlpha"_ctv, 54'102), "application_ids_fixture");
+    String serialized, frame;
+    BitseryEngine::serialize(serialized, ProdigyReservedApplications {});
+    Message *message = buildMothershipMessage(frame, MothershipTopic::pullApplicationIDs, serialized);
+    suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()), "application_ids_request_is_admitted");
+    brain.mothershipHandler(&mothership, message);
+    ProdigyReservedApplications reply = {};
+    suite.expect(extractAsyncRequestResponse(mothership.wBuffer, MothershipTopic::pullApplicationIDs, reply) && reply.success && reply.valid() &&
+                     reply.applications.size() == seeded + 2 && reply.applications.back().name.equals("AsyncAlpha"_ctv) &&
+                     reply.applications.back().applicationID == 54'102,
+                 "application_ids_are_all_reported_in_order");
+  }
+  {
     // Deploy resolves config.applicationID by name with exactly the request
     // Mothership's deploy parser sends: reserve-if-missing.
     TestBrain brain; Mothership mothership; configureAsyncRequestBrain(suite, brain, mothership);
