@@ -42,6 +42,7 @@ struct Cluster final : FleetPairingHost, ProdigyFleetLinks {
   ProdigyFleetLinkUser *user = nullptr;
   std::unique_ptr<FleetPairing> pairing;
   uint32_t withdrawnSubscriptions = 0, withdrawnAdvertisements = 0, madeSubscriptions = 0, refusedDials = 0;
+  uint32_t blindNotices = 0; // that a member was given before its machine had the route
 
   Cluster(World& _world, uint8_t _tag) : world(_world), tag(_tag) { newMaster(); }
   Cluster(const Cluster&) = delete;
@@ -144,6 +145,7 @@ struct Cluster final : FleetPairingHost, ProdigyFleetLinks {
   {
     if (cutOff.contains(member.machineUUID)) return false;
     if (!activate) ++withdrawnAdvertisements;
+    else blindNotices += unrouted.contains(member.machineUUID);
     return change(containers.at(member.uuid).member.advertisements, pairing, activate);
   }
 
@@ -338,6 +340,13 @@ struct World {
     return count;
   }
 
+  uint32_t blindNotices(void)
+  {
+    uint32_t count = 0;
+    for (auto& [tag, cluster] : clusters) count += cluster->blindNotices;
+    return count;
+  }
+
   uint32_t refusedDials(void)
   {
     uint32_t count = 0;
@@ -372,6 +381,7 @@ bool Cluster::subscription(const FleetPairingMember& member, const FleetHeldPair
   if (activate)
   {
     ++madeSubscriptions;
+    blindNotices += unrouted.contains(member.machineUUID);
     StoreMember *advertiser = world.clusters.at(prodigyFleetAddressTag(pairing.address))->at(pairing.address);
     const bool admitted = advertiser && std::any_of(advertiser->member.advertisements.begin(), advertiser->member.advertisements.end(),
                                                     [&](const FleetHeldPairing& half) { return half.secret == pairing.secret; });
@@ -640,7 +650,7 @@ static void forwardingAndNeurons(void)
   world[1].user->fleetMachineRouted(1000);
   world.pump();
   world.run(1);
-  expect(world.settledExactly() && world.refusedDials() == 0, "pairings_follow_the_route");
+  expect(world.settledExactly() && world.refusedDials() == 0 && world.blindNotices() == 0, "pairings_follow_the_route");
 
   // A withdrawal that cannot reach the Neuron is kept until it can, and the
   // other cluster hears of it only then.
@@ -886,7 +896,7 @@ static void random(uint64_t seed)
   }
   const uint32_t withdrawn = world.withdrawn(), refused = world.refusedDials();
   world.run(60, &random);
-  if (!world.settledExactly() || world.withdrawn() != withdrawn || world.refusedDials() != refused || world.protocolErrors != 0)
+  if (!world.settledExactly() || world.withdrawn() != withdrawn || world.refusedDials() != refused || world.protocolErrors != 0 || world.blindNotices() != 0)
   {
     std::fprintf(stderr, "seed %llu: exact=%d errors=%u\n", (unsigned long long)seed, int(world.settledExactly()), world.protocolErrors);
     expect(false, "random_losses_leave_exactly_the_due_pairings");

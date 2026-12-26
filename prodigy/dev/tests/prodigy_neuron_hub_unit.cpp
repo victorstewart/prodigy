@@ -202,7 +202,7 @@ public:
 
   void testAwaitInventoryAfterBundleExec()
   {
-    inheritedWorkerExecSnapshot.emplace();
+    inheritedWorkerExecSnapshot = WorkerExecSnapshot {};
   }
 
   bool testRetireContainerControlBeforeRestart(Container *container)
