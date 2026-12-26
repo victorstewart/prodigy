@@ -44,6 +44,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
       NeuronTopic::configureSwitchboardHostedIngressPrefixes,
       NeuronTopic::configureSwitchboardOverlayRoutes,
       NeuronTopic::configureManagementEndpointDelivery,
+      NeuronTopic::fleetRouting,
       NeuronTopic::openSwitchboardWormholes,
       NeuronTopic::closeSwitchboardWormholesToContainer,
       NeuronTopic::openSwitchboardWhiteholes,
