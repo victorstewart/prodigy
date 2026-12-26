@@ -1,6 +1,7 @@
 #pragma once
 
 #include <prodigy/debug.h>
+#include <prodigy/fleet.address.h>
 
 class DeploymentWork;
 
@@ -541,8 +542,12 @@ public:
     };
 
     Vector<SubscriptionPairing> subscriptionsHeld = {};
+    // The mesh knows nothing of a pairing with another cluster; its owner
+    // checks what is held by itself (prodigy/brain/fleet.pairing.h).
+    const uint8_t localTag = thisBrain->brainConfig.datacenterFragment;
     for (const auto& [address, pairings] : heldSubscriptionPairings)
     {
+      if (prodigyFleetRemoteAddress(address, localTag)) continue;
       for (const SubscriptionPairing& pairing : pairings) subscriptionsHeld.push_back(pairing);
     }
     for (const SubscriptionPairing& held : subscriptionsHeld)
@@ -560,6 +565,7 @@ public:
     Vector<AdvertisementPairing> advertisementsHeld = {};
     for (const auto& [address, pairings] : heldAdvertisementPairings)
     {
+      if (prodigyFleetRemoteAddress(address, localTag)) continue;
       for (const AdvertisementPairing& pairing : pairings) advertisementsHeld.push_back(pairing);
     }
     for (const AdvertisementPairing& held : advertisementsHeld)

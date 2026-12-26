@@ -121,6 +121,8 @@ public:
   // Whether this cluster can place one more shard group now. Where machines
   // are missing it orders those that its budget pays for.
   virtual FleetGrowthPlacement placeShardGroup(uint16_t applicationID) = 0;
+  // No shard group is wanted any more: what was ordered need not be.
+  virtual void forgetShardGroup(uint16_t applicationID) { (void)applicationID; }
   // Adds the next shard group. False when the store isn't ready for one yet;
   // it is asked again.
   virtual bool addShardGroup(uint16_t applicationID) = 0;
@@ -268,6 +270,14 @@ public:
       return text;
     }
     String text = {};
+    auto it = stores.find(applicationID);
+    for (const auto& [tag, peer] : peers)
+      if (const ProdigyFleetGrowth *said = it != stores.end() && it->second.sharedWith(tag) ? peer.find(applicationID) : nullptr;
+          said != nullptr && said->room == ProdigyFleetGrowthRoom::ordered)
+      {
+        text.snprintf<"{} has ordered the machines that it needs for it"_ctv>(clusterName(tag));
+        return text;
+      }
     text.assign("the clusters that copy the store are getting ready to add it together"_ctv);
     return text;
   }
@@ -382,6 +392,7 @@ private:
     }
     if (store.target <= store.shardGroups)
     {
+      if (store.lookedAtMs != 0) host.forgetShardGroup(local.applicationID);
       store.placement = {};
       store.lookedAtMs = 0;
       store.silent.clear();

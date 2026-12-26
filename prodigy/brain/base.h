@@ -33,6 +33,8 @@ class ApplicationDeployment;
 class MachineTicket;
 class Mesh;
 class MeshNode;
+class FleetPairing;
+class FleetGrowth;
 class Wormhole;
 class TlsResumptionApplyAck;
 class CredentialApplyAck;
@@ -991,6 +993,12 @@ public:
 
   // only master also
   Mesh *mesh;
+  // A store's pairings and shard groups across clusters, in a Brain that has
+  // them (prodigy/brain/fleet.stores.h).
+  FleetPairing *fleetPairing = nullptr;
+  FleetGrowth *fleetGrowth = nullptr;
+  // Whether a new master still gathers from the Neurons which pairings exist.
+  virtual bool collectingRecoveredPairingHalves(void) const { return false; }
   MetricsStore metrics;
 
   constexpr static int64_t metricRetentionMs = prodigyBrainMetricRetentionMs; // 6h
@@ -1893,7 +1901,8 @@ public:
     PRODIGY_DEBUG_FLUSH();
   }
 
-  virtual void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) {}
+  // True when the budget pays for the machines and they are on their way.
+  virtual bool requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig&, uint32_t) { return false; }
   virtual void requestMachines(MachineTicket *ticket, ApplicationDeployment *deployment, ApplicationLifetime lifetime, uint32_t nMore) = 0;
 
   constexpr static uint64_t brainPeerReplicationBufferedBytesLimit = 512_MB;

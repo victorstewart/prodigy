@@ -40,8 +40,8 @@
 #include <tuple>
 
 #include <prodigy/brain/fleet.links.h>
+#include <prodigy/fleet.address.h>
 #include <services/prodigy.h>
-#include <switchboard/common/local_container_subnet.h>
 
 // How long both pairings of a handover are kept once the new one is told.
 static constexpr int64_t prodigyFleetPairingOverlapMs = 10 * 1000;
@@ -61,22 +61,6 @@ static constexpr int64_t prodigyFleetPairingReportDelayMs = 5 * 1000;
 static inline bool prodigyCousinGroupsPair(uint32_t group, uint32_t settledGroups, uint32_t otherGroup, uint32_t otherSettledGroups)
 {
   return group == otherGroup || otherGroup >= settledGroups || group >= otherSettledGroups;
-}
-
-// The tag of the cluster that a container address belongs to, or 0 when it is
-// not a container's.
-static inline uint8_t prodigyFleetAddressTag(uint128_t address)
-{
-  uint8_t bytes[16];
-  std::memcpy(bytes, &address, sizeof(bytes));
-  return switchboardContainerNetworkPrefixMatchesIPv6(bytes) ? bytes[11] : 0;
-}
-
-// Whether a pairing address belongs to another cluster than `localTag`.
-static inline bool prodigyFleetRemoteAddress(uint128_t address, uint8_t localTag)
-{
-  const uint8_t tag = prodigyFleetAddressTag(address);
-  return localTag != 0 && tag != 0 && tag != localTag;
 }
 
 // One half of a pairing with another cluster, as a process holds it.

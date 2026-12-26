@@ -187,11 +187,13 @@ public:
 
   uint32_t scaleRequests = 0, minimumMachines = 0;
   ApplicationConfig requestedScale;
-  void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
+  bool scaleFunded = false;
+  bool requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
   {
     ++scaleRequests;
     minimumMachines = minimum;
     requestedScale = target;
+    return scaleFunded;
   }
   Vector<ProdigyManagedMachineSchema> approved;
   const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const override { return &approved; }
@@ -4061,7 +4063,106 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
-static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
+// The link to one other cluster, whose words this test speaks.
+struct GrowthLink final : ProdigyFleetLinks {
+  ProdigyFleetRoster roster;
+  ProdigyFleetLinkUser *growth = nullptr;
+  ProdigyFleetGrowthReport last;
+  bool up = false;
+
+  GrowthLink()
+  {
+    for (uint8_t tag : {1, 2})
+    {
+      ProdigyFleetCluster cluster = {};
+      cluster.tag = tag;
+      cluster.name.assign(std::string_view(tag == 1 ? "home" : "denver"));
+      roster.clusters.push_back(cluster);
+    }
+  }
+
+  const ProdigyFleetRoster *fleetRoster(void) const override { return &roster; }
+  uint8_t fleetTag(void) const override { return 1; }
+  bool fleetPeerConnected(uint8_t) const override { return up; }
+  bool fleetPeersTried(void) const override { return true; }
+  bool fleetMachineReaches(uint128_t, uint8_t) const override { return false; }
+  const ProdigyFleetReportedProgress *fleetProgress(uint16_t, uint32_t, uint8_t, uint8_t) const override { return nullptr; }
+  void useFleetTopic(ProdigyFleetTopic topic, ProdigyFleetLinkUser *user) override { if (topic == ProdigyFleetTopic::growth) growth = user; }
+  bool sendFleetBody(uint8_t, ProdigyFleetTopic topic, const String& body) override
+  {
+    if (topic == ProdigyFleetTopic::growth) readFleet(body, last);
+    return up;
+  }
+
+  bool says(uint16_t applicationID, uint32_t groups, uint32_t wanted, ProdigyFleetGrowthRoom room, uint32_t missing = 0)
+  {
+    ProdigyFleetGrowthReport report = {};
+    report.applications.push_back({applicationID, groups, wanted, room, missing});
+    String body = {};
+    BitseryEngine::serialize(body, report);
+    return growth->fleetMessage(2, ProdigyFleetTopic::growth, body);
+  }
+
+  const ProdigyFleetGrowth *said(void) const { return last.applications.size() == 1 ? &last.applications[0] : nullptr; }
+};
+
+// The rule of a store that is copied to another cluster fires. No group is
+// added before the other cluster has room, and then the ordinary one is.
+template <typename Unchanged>
+static void growWithFleet(TestSuite& suite, TestBrain& brain, ApplicationDeployment& deployment, TimeoutPacket& autoscale, Machine& machine,
+                          Unchanged&& unchanged)
+{
+  using Room = ProdigyFleetGrowthRoom;
+  const uint16_t applicationID = deployment.plan.config.applicationID;
+  brain.brainConfig.datacenterFragment = 1;
+  for (Machine *each : brain.machines) each->reportedDatacenterFragment = 1;
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  deployment.plan.fleet.scope = DeploymentFleetScope::every;
+  deployment.plan.fleet.replicate = true;
+  GrowthLink link;
+  {
+    FleetStores stores(brain);
+    stores.use(&link);
+    link.up = true;
+    link.growth->fleetPeerUp(2);
+    suite.expect(link.says(applicationID, 1, 1, Room::unknown) && unchanged(), "fleet_growth_waits_for_a_rule");
+
+    // The other cluster asks while this one has too little memory.
+    const auto memory = machine.memoryMB_available;
+    machine.memoryMB_available = 0;
+    brain.scaleRequests = 0;
+    suite.expect(link.says(applicationID, 1, 2, Room::fits) && unchanged() && link.said() && link.said()->room == Room::machines &&
+                     link.said()->machinesMissing == 1 && link.said()->wanted == 1 && brain.scaleRequests == 1,
+                 "fleet_growth_orders_and_states_the_machines_it_lacks");
+    Vector<FleetGrowthShortage> shortages = {};
+    brain.fleetGrowth->shortages(shortages);
+    suite.expect(shortages.size() == 1 && shortages[0].tag == 1 && shortages[0].machinesMissing == 1, "fleet_growth_reports_its_own_shortage");
+    suite.expect(link.says(applicationID, 1, 1, Room::unknown) && link.said()->room == Room::unknown, "fleet_growth_forgets_a_withdrawn_wish");
+    brain.scaleFunded = true;
+    suite.expect(link.says(applicationID, 1, 2, Room::fits) && link.said()->room == Room::ordered && unchanged(),
+                 "fleet_growth_says_that_machines_are_ordered");
+    (void)link.says(applicationID, 1, 1, Room::unknown);
+    brain.scaleFunded = false;
+    machine.memoryMB_available = memory;
+
+    deployment.dispatchTimeout(&autoscale);
+    suite.expect(unchanged() && deployment.wantsShardGroupWithFleet() && brain.progressContaining("getting ready to add it together") == 1,
+                 "fleet_growth_asks_before_it_adds");
+    link.growth->fleetTick(Time::msSinceBoot());
+    suite.expect(unchanged() && link.said() && link.said()->wanted == 2 && link.said()->room == Room::fits, "fleet_growth_states_its_wish_and_room");
+    suite.expect(link.says(applicationID, 1, 1, Room::machines, 2) && unchanged(), "fleet_growth_waits_for_a_cluster_without_machines");
+    const String reason = brain.fleetGrowth->waitsFor(applicationID);
+    suite.expect(std::string_view(reinterpret_cast<const char *>(reason.data()), reason.size()).starts_with("denver needs 2 more machines"),
+                 "fleet_growth_names_the_cluster_that_it_waits_for");
+    suite.expect(link.says(applicationID, 1, 1, Room::fits) && deployment.nShardGroups == 2 && !deployment.wantsShardGroupWithFleet(),
+                 "fleet_growth_adds_the_group_once_all_have_room");
+    link.growth->fleetTick(Time::msSinceBoot());
+    suite.expect(link.said() && link.said()->shardGroups == 2 && deployment.nShardGroups == 2, "fleet_growth_states_the_new_count_and_adds_one");
+  }
+  brain.deploymentsByApp.erase(applicationID);
+}
+
+static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite, bool fleet)
 {
     ScopedFreshRing ring;
     TestBrain brain;
@@ -4164,7 +4265,8 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
     brain.metrics.record(deployment.plan.config.deploymentID(), 0x19604300,
         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
     TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    deployment.dispatchTimeout(&autoscalePacket);
+    if (fleet) growWithFleet(suite, brain, deployment, autoscalePacket, machines[2], unchanged);
+    else deployment.dispatchTimeout(&autoscalePacket);
     uint32_t queuedSpins = 0;
     for (auto& machine : machines) if (machine.neuron.pendingSend && machine.neuron.wBuffer.size() > 0) ++queuedSpins;
     suite.expect(std::all_of(std::begin(machines), std::end(machines), [&](Machine& machine) {
@@ -21483,7 +21585,8 @@ int main(void)
   }
   if (std::getenv("PRODIGY_TEST_STATEFUL_HORIZONTAL_DISPATCH_ONLY") != nullptr)
   {
-    testStatefulHorizontalAutoscaleDispatch(suite);
+    testStatefulHorizontalAutoscaleDispatch(suite, false);
+    testStatefulHorizontalAutoscaleDispatch(suite, true);
     testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
     testAllSubscriberFollowsEveryAllMastersMember(suite);
     testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
@@ -27181,7 +27284,8 @@ int main(void)
   }
 
   testFixedContainerUUIDCollisionFailsClosed(suite);
-  testStatefulHorizontalAutoscaleDispatch(suite);
+  testStatefulHorizontalAutoscaleDispatch(suite, false);
+  testStatefulHorizontalAutoscaleDispatch(suite, true);
   testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
   testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
   testStatefulShardGrowthFollowsTheCurrentMetric(suite);
