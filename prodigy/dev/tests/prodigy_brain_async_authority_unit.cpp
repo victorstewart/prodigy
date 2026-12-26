@@ -1078,6 +1078,15 @@ static void testApplicationIDTopologyReceipts(Suite& suite)
   suite.expect(voters(modern, current).empty(), "application_id_prior_approval_cannot_confirm_new_snapshot");
   second = current;
   suite.expect(voters(modern, current).empty(), "application_id_majority_cannot_replace_last_digest");
+  auto majority = [&](const String& digest) {
+    return Brain::applicationIDVoters(topology, 1, 3, modern, digest, [&](const ClusterMachine& member, const String& required) {
+      return member.uuid == 2 ? second.equals(required) : third.equals(required);
+    }, true);
+  };
+  suite.expect(majority(current) == approved, "application_id_majority_confirms_the_configured_voters");
+  second = prior;
+  suite.expect(majority(current).empty(), "application_id_one_vote_of_three_is_no_majority");
+  second = current;
   third = current;
   suite.expect(voters(modern, current) == approved, "application_id_all_new_digests_confirm_same_membership");
   std::swap(topology.machines[0].uuid, topology.machines[1].uuid);

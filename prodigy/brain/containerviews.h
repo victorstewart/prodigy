@@ -152,6 +152,8 @@ public:
   bytell_hash_map<uint32_t, ReplacementTCPRouterRenewal> replacementTCPRouterRenewals;
   uint64_t replacementTCPStopGeneration = 0;
   int64_t replacementTCPStopSentAtMs = 0;
+  // Since when the owner's Neuron has not answered, on one stream.
+  int64_t replacementTCPStopUnansweredSinceMs = 0;
   bool replacementTCPStopSent = false;
   // The successor was lost before the stop: the restore marker is out and
   // the source returns to the rings once every router confirms it. Restored

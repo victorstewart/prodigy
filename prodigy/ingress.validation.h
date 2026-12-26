@@ -258,6 +258,14 @@ static bool extractResolveMachinePurchaseRequest(uint8_t *cursor, uint8_t *termi
          BitseryEngine::deserializeSafe(bytes, request) && prodigyResolveMachinePurchaseRequestValid(request);
 }
 
+static bool extractConfirmMachineGoneRequest(uint8_t *cursor, uint8_t *terminal, ConfirmMachineGone& request)
+{
+  String bytes = {};
+  return cursor && terminal && cursor <= terminal && extractVariableStringView(cursor, terminal, bytes) &&
+         cursor == terminal && bytes.size() <= ConfirmMachineGone::maximumRequestBytes &&
+         BitseryEngine::deserializeSafe(bytes, request) && prodigyConfirmMachineGoneRequestValid(request);
+}
+
 // A request carries only its identity and an empty report. Read the identity
 // and compare the rest with the one valid encoding: decoding the report first
 // would let a few bytes name a container size that exhausts memory.
@@ -314,6 +322,11 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
         ResolveMachinePurchase request = {};
         return extractResolveMachinePurchaseRequest(cursor, terminal, request);
       }
+    case MothershipTopic::confirmMachineGone:
+      {
+        ConfirmMachineGone request = {};
+        return extractConfirmMachineGoneRequest(cursor, terminal, request);
+      }
     case MothershipTopic::freezeProvisioning:
       {
         FreezeProvisioning request = {};
@@ -324,6 +337,7 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
     case MothershipTopic::deviceAccess:
       return consumeVariableBounded(cursor, terminal, OperatorDeviceAccess::maximumRequestBytes) && cursor == terminal;
     case MothershipTopic::monitorCluster:
+    case MothershipTopic::resumeOSUpdates:
       return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::panel:
       return consumeVariableBounded(cursor, terminal, OperatorPanelExchange::maximumRequestBytes) && cursor == terminal;
@@ -554,6 +568,7 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         return (cursor == terminal);
       }
     case BrainTopic::replicateContainerRuntimeState:
+    case BrainTopic::retainContainerRuntimeStates:
       {
         if (consumeVariable(cursor, terminal) == false)
         {
@@ -680,13 +695,14 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
         String digest;
         // 0 requests a frontier, 1 answers with one, 2 abstains: the
         // responder's authority storage cannot vouch for a durable revision.
+        // 3 is a frontier whose responder lacks a plan or image it names.
         // An abstention still names the generation the responder holds in
         // memory, or 0 when it holds none, so a successor opens a later term.
-        if (!extractFixed(cursor, terminal, response) || response > 2 ||
+        if (!extractFixed(cursor, terminal, response) || response > 3 ||
             !extractFixed(cursor, terminal, nonce) || nonce == 0 ||
             !extractFixed(cursor, terminal, generation) ||
             !extractVariableStringView(cursor, terminal, digest) || cursor != terminal) return false;
-        return response == 1 ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
+        return response == 1 || response == 3 ? generation != 0 && prodigyIsSHA256HexDigest(digest) :
                                (response == 2 || generation == 0) && digest.empty();
       }
     case BrainTopic::peerHeartbeat:

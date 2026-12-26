@@ -82,9 +82,11 @@ public:
   NeuronBase *previousNeuron = thisNeuron;
   std::map<uint128_t, std::unique_ptr<BrainView>> peers;
   std::set<uint128_t> silent;
+  std::vector<std::unique_ptr<Machine>> closing;
   ProdigyMasterAuthorityRuntimeState followed;
   uint128_t nextCredential = 0x9e00;
   bool followersAccept = true;
+  uint64_t capabilities = uint64_t(2 | 2048 | 4096) | ProdigyTransportCredentialCompactionCapability;
 
   explicit CredentialRetirementCluster(std::initializer_list<uint128_t> seedBrains,
                                        std::initializer_list<uint128_t> seedWorkers = {})
@@ -174,6 +176,8 @@ public:
     ++brain.authoritativeTopology.version;
     if (isBrain) ++brain.nBrains;
     Machine *machine = new Machine();
+    // This ring never completes a close, so the address of a lost machine stays closing.
+    while (Ring::socketIsClosing(&machine->neuron)) { closing.emplace_back(machine); machine = new Machine(); }
     machine->uuid = node;
     machine->isBrain = isBrain;
     machine->cloudID.assign(brain.authoritativeTopology.machines.back().cloud.cloudID);
@@ -197,7 +201,7 @@ public:
     peer->machine = brain.findMachineByUUIDForTest(node);
     if (peer->machine) peer->machine->brain = peer.get();
     String frame = {};
-    brain.brainHandler(peer.get(), buildBrainMessage(frame, BrainTopic::acknowledgeCapabilities, uint64_t(2 | 2048 | 4096)));
+    brain.brainHandler(peer.get(), buildBrainMessage(frame, BrainTopic::acknowledgeCapabilities, capabilities));
     return true;
   }
 
@@ -304,11 +308,14 @@ public:
     TestBrain follower;
     follower.brainConfig.clusterUUID = clusterUUID;
     follower.masterAuthorityRuntimeState = before;
+    follower.hasCompletedInitialMasterElection = true;
+    follower.nBrains = 3;
     return follower.transportCredentialLifecycleHistoryMatches(after) &&
         prodigyValidatePersistentTransportCredentialEnrollments(after.transportCredentialEnrollments,
             &after.transportCredentialAuthorityRoot, clusterUUID, after.generation) &&
         prodigyValidatePersistentTransportCredentialEnrollmentOperations(
-            after.transportCredentialEnrollmentOperations, after.transportCredentialEnrollments, after.generation);
+            after.transportCredentialEnrollmentOperations, after.transportCredentialEnrollments, after.generation, nullptr,
+            after.transportCredentialsCompactedThrough);
   }
 
   void acknowledge()
@@ -398,7 +405,6 @@ public:
     ProdigyPendingAddMachinesOperation operation = {};
     operation.operationID = brain.masterAuthorityRuntimeState.nextPendingAddMachinesOperationID++;
     operation.plannedTopology = brain.authoritativeTopology;
-    ++operation.plannedTopology.version;
     operation.plannedTopology.machines.push_back(member(node, isBrain));
     operation.machinesToBootstrap.push_back(member(node, isBrain));
     const uint64_t operationID = operation.operationID;
@@ -407,6 +413,18 @@ public:
     acknowledge();
     (void)brain.ensurePendingAddMachinesTransportCohort(operationID);
     return operationID;
+  }
+
+  // The members with which the operation would end now, or none if it cannot.
+  std::set<uint128_t> mergedMembers(uint64_t operationID)
+  {
+    std::set<uint128_t> members;
+    const auto *operation = brain.findPendingAddMachinesOperation(operationID);
+    ClusterTopology merged = {};
+    String failure = {};
+    if (operation == nullptr || !brain.mergePendingAddMachinesTopology(*operation, merged, failure)) return members;
+    for (const auto& machine : merged.machines) members.insert(machine.uuid);
+    return members;
   }
 
   // An operator ends an operation whose machines never joined.
@@ -601,7 +619,7 @@ static void testRepeatedBrainReplacementKeepsTheCredentialQuorum(TestSuite& suit
                      cluster.brain.retiredMachineIdentities.empty() && cluster.followersAccept,
                  "transport_repeated_brain_replacement_leaves_only_the_live_electorate");
   }
-  for (const bool enrollment : {false, true})
+  for (const auto& [enrollment, abandoned] : {std::pair {false, false}, std::pair {true, false}, std::pair {true, true}})
   {
     // Three of the five frozen voters are lost while an operation is unfinished.
     Cluster cluster({A, B, C, D, E}, {W});
@@ -617,14 +635,19 @@ static void testRepeatedBrainReplacementKeepsTheCredentialQuorum(TestSuite& suit
                      }),
                  enrollment ? "transport_unfinished_enrollment_keeps_its_frozen_electorate"
                             : "transport_unfinished_rotation_keeps_its_frozen_electorate");
-    // The rotation finishes without them. An enrollment whose plan still names
-    // a lost member never finishes, but its operator can end it.
-    if (enrollment) suite.expect(cluster.abandonAdd(operationID), "transport_unfinished_enrollment_can_be_abandoned_without_its_voters");
+    // Both finish without them, though the plan of the enrollment still names
+    // them. Its operator can also end it.
+    if (abandoned) suite.expect(cluster.abandonAdd(operationID), "transport_unfinished_enrollment_can_be_abandoned_without_its_voters");
+    else if (enrollment)
+      suite.expect(cluster.mergedMembers(operationID) == std::set<uint128_t> {A, E, F, W} && cluster.finishAdd(operationID, F, true),
+                   "transport_unfinished_enrollment_completes_without_its_retired_voters");
     for (uint32_t round = 0; round < 16; ++round) { cluster.acknowledgeRosters(); cluster.settle(2); }
     suite.expect(!cluster.unfinished() && cluster.active(W) && cluster.brain.retiredMachineIdentities.empty() &&
-                     cluster.brain.transportCredentialCurrentElectorate() == Vector<uint128_t> {A, E} && cluster.followersAccept,
-                 enrollment ? "transport_abandoned_enrollment_releases_its_retired_voters"
-                            : "transport_unfinished_rotation_completes_and_releases_its_retired_voters");
+                     cluster.brain.transportCredentialCurrentElectorate() ==
+                         (enrollment && !abandoned ? Vector<uint128_t> {A, E, F} : Vector<uint128_t> {A, E}) && cluster.followersAccept,
+                 abandoned    ? "transport_abandoned_enrollment_releases_its_retired_voters"
+                 : enrollment ? "transport_completed_enrollment_releases_its_retired_voters"
+                              : "transport_unfinished_rotation_completes_and_releases_its_retired_voters");
   }
 }
 
@@ -746,6 +769,19 @@ static void testRetiredCredentialRevocationSurvivesACrash(TestSuite& suite)
     suite.expect(Cluster::accepts(alone, successor.brain.masterAuthorityRuntimeState),
                  history ? "transport_retirement_with_history_lets_the_former_master_follow"
                          : "transport_retirement_lets_the_former_master_follow");
+    // An older version can win that election. It keeps the credential, so the
+    // former master must take the state without its own revocation.
+    TestBrain former;
+    former.brainConfig.clusterUUID = Cluster::clusterUUID;
+    former.masterAuthorityRuntimeState = alone;
+    former.hasCompletedInitialMasterElection = true;
+    former.nBrains = 3;
+    auto older = held;
+    older.generation = ((prodigyMasterAuthorityTerm(alone.generation) + 1) << prodigyMasterAuthorityTermShift) + 1;
+    const bool elected = former.transportCredentialLifecycleHistoryMatches(older);
+    older.generation = alone.generation + 1;
+    suite.expect(elected && (!history || !former.transportCredentialLifecycleHistoryMatches(older)),
+                 history ? "transport_retirement_with_history_follows_an_older_master" : "transport_retirement_follows_an_older_master");
   }
 }
 
@@ -865,6 +901,21 @@ static void testRetiredCredentialsWithLifecycleHistory(TestSuite& suite)
     suite.expect(Cluster::accepts(alone, next) && !Cluster::accepts(alone, sameTerm) && !Cluster::accepts(released, next),
                  "transport_uncommitted_lifecycle_yields_only_to_a_later_term");
   }
+  {
+    // One Brain alone enrolled a machine before it lost its mastership.
+    Cluster cluster({A, B, C}, {W});
+    cluster.addLifecycleHistory();
+    const auto held = cluster.brain.masterAuthorityRuntimeState;
+    auto alone = held;
+    ++alone.generation;
+    alone.transportCredentialEnrollments.push_back(cluster.record(0x9dc4, Cluster::Role::neuron, Cluster::State::active, held.generation));
+    auto next = held;
+    next.generation = (uint64_t(1) << prodigyMasterAuthorityTermShift) + 1;
+    auto sameTerm = held;
+    sameTerm.generation = alone.generation + 1;
+    suite.expect(Cluster::accepts(held, alone) && Cluster::accepts(alone, next) && !Cluster::accepts(alone, sameTerm),
+                 "transport_uncommitted_enrollment_yields_only_to_a_later_term");
+  }
 }
 
 static void testRetiredBrainCannotReturn(TestSuite& suite)
@@ -931,6 +982,1203 @@ static void testRetiredBrainCannotReturn(TestSuite& suite)
                "transport_retired_identity_joins_again_with_new_credentials");
 }
 
+// The stream to a Brain that no longer answers is closed.
+static void closeBrainStream(CredentialRetirementCluster& cluster, uint128_t node)
+{
+  BrainView& peer = *cluster.peers[node];
+  peer.isFixedFile = false;
+  peer.fslot = -1;
+  peer.connected = peer.registrationFresh = false;
+  peer.quarantined = true;
+}
+
+static bool bundleExecWaitsForAuthority(TestBrain& brain)
+{
+  brain.updateSelfWorkerFailure.clear();
+  brain.prepareLocalBundleExecRecoveryAsync([](bool) {});
+  return textContains(brain.updateSelfWorkerFailure, "acknowledged by every registered peer");
+}
+
+static bool concurrentUpdateSupported(TestBrain& brain)
+{
+  ProdigyAdmittedUpdateRequest request = {};
+  request.version = 2;
+  request.brainConcurrency = ProdigyUpdateSelfMinimumConcurrency;
+  return brain.admittedUpdateConcurrencySupported(request);
+}
+
+// A retired Brain never answers again, so nothing may wait for it, count it or
+// dial it. A Brain that is only absent keeps its seat, and blocks.
+static void testRetiredBrainLeavesThePeerSet(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C;
+  ScopedFreshRing ring = {};
+  Cluster cluster({A, B, C});
+  ResumableAddMachinesBrain& brain = cluster.brain;
+  BrainView *lost = cluster.peers[B].get();
+  suite.expect(brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers() && !bundleExecWaitsForAuthority(brain) &&
+                   concurrentUpdateSupported(brain),
+               "retired_brain_fixture_upgrades_with_every_peer");
+
+  lost->version = ProdigyLargeContainerSnapshotMinimumVersion - 1;
+  closeBrainStream(cluster, B);
+  cluster.silent.insert(B);
+  cluster.settle(2);
+  brain.runBrainPeerHeartbeatTick();
+  suite.expect(brain.brains.contains(lost) && !brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers() &&
+                   bundleExecWaitsForAuthority(brain) && !concurrentUpdateSupported(brain) &&
+                   brain.containerRecordLimit() == prodigyContainerRecordsLegacyMaximum,
+               "absent_brain_still_blocks_an_upgrade");
+
+  // Its machine failed. The retirement is journaled first, while the topology
+  // still names the Brain.
+  brain.findMachineByUUIDForTest(B)->state = MachineState::hardwareFailure;
+  brain.holdRuntimePersistence = true;
+  cluster.lose(B);
+  bool named = true, blocked = true;
+  for (uint32_t step = 0; step < 32 && lost->retired == false; ++step)
+  {
+    brain.runBrainPeerHeartbeatTick();
+    blocked &= brain.brains.contains(lost) && !brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers();
+    named &= std::any_of(brain.authoritativeTopology.machines.begin(), brain.authoritativeTopology.machines.end(),
+                         [&](const auto& member) { return member.uuid == B; });
+    if (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    else cluster.settle(1);
+  }
+  suite.expect(named && blocked && lost->retired && lost->quarantined, "retiring_brain_blocks_until_the_topology_drops_it");
+  brain.holdRuntimePersistence = false;
+  while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+  cluster.settle();
+  suite.expect(brain.retiredMachineIdentities.empty() && brain.nBrains == 2, "retired_brain_fixture_settles");
+
+  // A worker phase that is done waits for receipts, and no more will arrive.
+  brain.updateSelfWorkerMachineUUIDs.insert(Cluster::W);
+  brain.updateSelfWorkerStateUploadedMachineUUIDs.insert(Cluster::W);
+  brain.updateSelfWorkerClientGoneEpoch = brain.masterAuthorityEpoch;
+  brain.completeWorkerBundleUpgradeIfReady();
+  const bool waited = brain.updateSelfWorkerAwaitingAuthorityAck;
+  brain.runBrainPeerHeartbeatTick();
+  suite.expect(waited && !brain.updateSelfWorkerAwaitingAuthorityAck, "retired_brain_releases_a_finished_worker_phase");
+  brain.updateSelfWorkerMachineUUIDs.clear();
+  brain.updateSelfWorkerStateUploadedMachineUUIDs.clear();
+  brain.updateSelfWorkerClientGoneEpoch.reset();
+  cluster.acknowledge();
+  suite.expect(!brain.brains.contains(lost) && brain.brains.size() == 1 && !brain.masterAuthorityReplicationByPeer.contains(lost),
+               "retired_brain_leaves_the_peer_set");
+  suite.expect(brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers() && !bundleExecWaitsForAuthority(brain) &&
+                   concurrentUpdateSupported(brain),
+               "retired_brain_does_not_block_an_upgrade");
+  suite.expect(brain.containerRecordLimit() != prodigyContainerRecordsLegacyMaximum, "retired_brain_does_not_limit_the_snapshot");
+  MothershipUpgradeAdmissionReport report = {};
+  brain.collectUpgradeAdmissionReport(report);
+  suite.expect(report.commissionedBrainCount == 2 && brain.upgradeAdmissionObservation.requiredPeerCount == 1,
+               "retired_brain_is_not_observed_for_an_upgrade");
+  // The survivor is still needed.
+  closeBrainStream(cluster, C);
+  brain.runBrainPeerHeartbeatTick();
+  suite.expect(brain.brains.size() == 1 && !brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers() &&
+                   bundleExecWaitsForAuthority(brain),
+               "absent_survivor_still_blocks_an_upgrade");
+}
+
+// A stream that is still open closes first. Whatever arrives late for the view
+// finds it in no set.
+static void testRetiredBrainViewOutlivesItsPendingWork(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C;
+  const auto retire = [&](Cluster& cluster) {
+    BrainView& lost = *cluster.peers[B];
+    lost.peerAddressText.assign("10.6.0.12"_ctv);
+    (void)ClusterMachine::parseIPAddressLiteral(lost.peerAddressText, lost.peerAddress);
+    cluster.brain.findMachineByUUIDForTest(B)->state = MachineState::hardwareFailure;
+    cluster.lose(B);
+    cluster.settle();
+    return lost.retired && cluster.brain.retiredMachineIdentities.empty() && cluster.brain.brains.contains(&lost);
+  };
+  {
+    ScopedFreshRing ring = {};
+    Cluster cluster({A, B, C});
+    BrainView& lost = *cluster.peers[B];
+    lost.isFixedFile = true;
+    lost.fslot = 9;
+    lost.weConnectToIt = true;
+    const bool retired = retire(cluster);
+    for (uint32_t tick = 0; tick < 2; ++tick) cluster.brain.dropRetiredBrainPeers();
+    suite.expect(retired && Ring::socketIsClosing(&lost) && cluster.brain.brains.contains(&lost) &&
+                     !cluster.brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers(),
+                 "retired_brain_stream_closes_before_its_view_leaves");
+  }
+  ScopedFreshRing ring = {};
+  Cluster cluster({A, B, C});
+  ResumableAddMachinesBrain& brain = cluster.brain;
+  BrainView& lost = *cluster.peers[B];
+  closeBrainStream(cluster, B);
+  lost.weConnectToIt = true;
+  lost.connectTimeoutMs = 1000;
+  brain.armBrainReconnectWaiterIfAbsent(&lost, 1000, true, "test");
+  const bool retired = retire(cluster);
+  brain.brainFound(&lost);
+  if (lost.fd >= 0) ::close(lost.fd);
+  lost.fd = lost.fslot = -1;
+  suite.expect(retired && lost.quarantined, "retired_brain_is_never_found_again");
+
+  auto *caller = reinterpret_cast<struct sockaddr_in *>(&brain.brain_saddr);
+  memset(&brain.brain_saddr, 0, sizeof(brain.brain_saddr));
+  caller->sin_family = AF_INET;
+  (void)::inet_pton(AF_INET, "10.6.0.12", &caller->sin_addr);
+  brain.brain_saddrlen = sizeof(struct sockaddr_in);
+  const uint32_t epoch = lost.transportEpoch;
+  brain.brainSocket.isFixedFile = true;
+  brain.brainSocket.fslot = 12;
+  brain.acceptHandler(&brain.brainSocket, 11);
+  brain.brainSocket.isFixedFile = false;
+  brain.brainSocket.fslot = -1;
+  suite.expect(!lost.connected && lost.fslot < 0 && lost.transportEpoch == epoch && brain.unlistedBrainSeenMs != 0,
+               "retired_brain_cannot_connect");
+  brain.attemptBrainPeerReconnectNow(&lost, true, "test");
+  suite.expect(!lost.connectAttemptPending() && lost.fslot < 0, "retired_brain_is_not_dialed");
+
+  for (bool *pending : {&lost.pendingSend, &lost.pendingRecv, &lost.pendingConnect})
+  {
+    *pending = true;
+    brain.dropRetiredBrainPeers();
+    suite.expect(brain.brains.contains(&lost), "retired_brain_view_waits_for_its_operations");
+    *pending = false;
+  }
+  brain.armBrainMissingWaiterIfAbsent(&lost, 1000, "test");
+  Vector<TimeoutPacket *> timers = {};
+  timers.push_back(brain.brainReconnectWaiters[&lost]);
+  timers.push_back(brain.brainWaiters[&lost]);
+  brain.dropRetiredBrainPeers();
+  suite.expect(!brain.brains.contains(&lost) && brain.brainReconnectWaiters.empty() && brain.brainWaiters.empty() &&
+                   brain.findBrainViewByUUID(B) == nullptr && lost.machine == nullptr,
+               "retired_brain_view_leaves_with_its_timers");
+  for (TimeoutPacket *timer : timers) brain.dispatchTimeout(timer);
+  lost.pendingSend = lost.pendingRecv = true;
+  brain.sendHandler(&lost, 8);
+  brain.recvHandler(&lost, 8);
+  brain.connectHandler(&lost, 0);
+  brain.closeHandler(&lost);
+  brain.attemptBrainPeerReconnectNow(&lost, true, "test");
+  suite.expect(brain.brains.size() == 1 && brain.brainReconnectWaiters.empty() && brain.brainWaiters.empty() &&
+                   brain.brainHandshakeWaiters.empty() && !lost.connected && lost.transportEpoch == epoch,
+               "late_work_for_a_retired_brain_does_nothing");
+}
+
+// A follower keeps the view until it has the removal itself, and drops it
+// whether it hears of the removal or completes the retirement as next master.
+static void testNextMasterDropsARetiredBrain(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C;
+  ProdigyMasterAuthorityRuntimeState journaled = {}, removed = {};
+  {
+    ScopedFreshRing ring = {};
+    Cluster cluster({A, B, C});
+    closeBrainStream(cluster, B);
+    cluster.brain.findMachineByUUIDForTest(B)->state = MachineState::hardwareFailure;
+    cluster.brain.holdRuntimePersistence = true;
+    cluster.lose(B);
+    for (uint32_t step = 0; step < 32 && removed.generation == 0; ++step)
+    {
+      if (!cluster.brain.pendingRuntimePersistence.empty()) cluster.brain.finishRuntimePersistence(true);
+      else cluster.settle(1);
+      ProdigyMachineRetirementJournal journal = {};
+      (void)cluster.brain.decodeMachineRetirementJournal(cluster.brain.masterAuthorityRuntimeState, journal);
+      if (journal.retirements.size() != 1) continue;
+      (journal.retirements.front().topologyVersion == 0 ? journaled : removed) = cluster.brain.masterAuthorityRuntimeState;
+    }
+    cluster.brain.holdRuntimePersistence = false;
+    while (!cluster.brain.pendingRuntimePersistence.empty()) cluster.brain.finishRuntimePersistence(true);
+  }
+  suite.expect(journaled.generation != 0 && removed.generation > journaled.generation, "next_master_fixture_records_each_phase");
+
+  for (const bool heardOfRemoval : {false, true})
+  {
+    ScopedFreshRing ring = {};
+    Cluster next({C, A, B});
+    ResumableAddMachinesBrain& brain = next.brain;
+    BrainView& lost = *next.peers[B];
+    closeBrainStream(next, B);
+    next.silent.insert(B);
+    brain.findMachineByUUIDForTest(B)->state = MachineState::hardwareFailure;
+    brain.weAreMaster = false;
+    next.peers[A]->isMasterBrain = true;
+    brain.masterAuthorityRuntimeState = heardOfRemoval ? removed : journaled;
+    brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+    const bool restored = brain.restoreRetiredMachineIdentitiesFromRuntimeState();
+    // Without its topology this Brain cannot tell who left.
+    brain.topologyUnreadable = true;
+    const bool refused = !brain.applyReplicatedMachineRetirementTopology(brain.masterAuthorityRuntimeState) || !heardOfRemoval;
+    brain.dropRetiredBrainPeers();
+    suite.expect(restored && refused && !lost.retired && brain.brains.contains(&lost), "follower_without_its_topology_keeps_the_view");
+    brain.topologyUnreadable = false;
+    const bool applied = brain.applyReplicatedMachineRetirementTopology(brain.masterAuthorityRuntimeState);
+    brain.dropRetiredBrainPeers();
+    suite.expect(applied && brain.brains.contains(&lost) != heardOfRemoval && brain.nBrains == (heardOfRemoval ? 2 : 3),
+                 heardOfRemoval ? "follower_drops_a_retired_brain" : "follower_keeps_a_brain_that_the_topology_names");
+
+    next.peers[A]->isMasterBrain = false;
+    brain.weAreMaster = true;
+    ++brain.masterAuthorityEpoch;
+    next.acknowledge();
+    suite.expect(brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers() == heardOfRemoval,
+                 heardOfRemoval ? "next_master_is_not_blocked_by_a_dropped_brain" : "next_master_is_blocked_by_a_retiring_brain");
+    next.settle();
+    brain.dropRetiredBrainPeers();
+    next.acknowledge();
+    suite.expect(brain.retiredMachineIdentities.empty() && !brain.brains.contains(&lost) && brain.nBrains == 2 &&
+                     brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers(),
+                 heardOfRemoval ? "next_master_settles_a_dropped_brain" : "next_master_finishes_and_drops_a_retiring_brain");
+  }
+}
+
+// The same Brain can also be admitted again before its retirement record is
+// settled. The topology names it, so it keeps its view and blocks.
+static void testReadmittedBrainIsNotRetired(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C;
+  ScopedFreshRing ring = {};
+  Cluster cluster({A, B, C});
+  ResumableAddMachinesBrain& brain = cluster.brain;
+  BrainView& lost = *cluster.peers[B];
+  closeBrainStream(cluster, B);
+  brain.findMachineByUUIDForTest(B)->state = MachineState::hardwareFailure;
+  brain.holdRuntimePersistence = true;
+  cluster.lose(B);
+  for (uint32_t step = 0; step < 32 && lost.retired == false; ++step)
+    if (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+    else cluster.settle(1);
+  const bool open = lost.retired && brain.retiredMachineIdentities.size() == 1 &&
+      !brain.retiredMachineIdentities.begin()->second.authoritySettled;
+  brain.authoritativeTopology.machines.push_back(Cluster::member(B, true));
+  ++brain.authoritativeTopology.version;
+  const bool applied = brain.applyPostRetirementBrainMembership(brain.authoritativeTopology);
+  brain.dropRetiredBrainPeers();
+  suite.expect(open && applied && !lost.retired && brain.brains.contains(&lost) && brain.nBrains == 3 &&
+                   !brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers(),
+               "readmitted_brain_keeps_its_view_and_blocks");
+}
+
+// The same machine can join again under a new UUID, before or after the old
+// view left. The new member blocks like any other Brain.
+static void testRetiredBrainMachineJoinsAgain(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C, D = Cluster::D;
+  for (const bool dropped : {false, true})
+  {
+    ScopedFreshRing ring = {};
+    Cluster cluster({A, B, C});
+    ResumableAddMachinesBrain& brain = cluster.brain;
+    BrainView& lost = *cluster.peers[B];
+    closeBrainStream(cluster, B);
+    lost.peerAddressText.assign("10.6.0.12"_ctv);
+    (void)ClusterMachine::parseIPAddressLiteral(lost.peerAddressText, lost.peerAddress);
+    brain.findMachineByUUIDForTest(B)->state = MachineState::hardwareFailure;
+    cluster.lose(B);
+    cluster.settle();
+    const bool retired = lost.retired && brain.retiredMachineIdentities.empty();
+    // The view also leaves where peer heartbeats are off.
+    brain.brainPeerHeartbeatIntervalMs = 0;
+    if (dropped) brain.runBrainPeerHeartbeatTick();
+    suite.expect(brain.brains.contains(&lost) == !dropped, "retired_brain_leaves_without_peer_heartbeats");
+    ClusterMachine again = Cluster::member(D, true);
+    prodigyAppendUniqueClusterMachineAddress(again.addresses.privateAddresses, "10.6.0.12"_ctv, 24, "10.6.0.1"_ctv);
+    brain.authoritativeTopology.machines.push_back(again);
+    ++brain.authoritativeTopology.version;
+    brain.restoreBrainsFromClusterTopology(brain.authoritativeTopology);
+    brain.nBrains = clusterTopologyBrainCount(brain.authoritativeTopology);
+    brain.dropRetiredBrainPeers();
+    BrainView *joined = brain.findBrainViewByUUID(D);
+    cluster.acknowledge();
+    cluster.settle(2);
+    suite.expect(retired && joined != nullptr && !joined->retired && brain.brains.contains(joined) && brain.brains.size() == 2 &&
+                     (joined == &lost) == !dropped && brain.findBrainViewByUUID(B) == nullptr && brain.nBrains == 3,
+                 dropped ? "readopted_brain_gets_a_new_view" : "readopted_brain_takes_the_old_view");
+    suite.expect(!brain.masterAuthorityRuntimeStateAcknowledgedByRegisteredPeers() && bundleExecWaitsForAuthority(brain),
+                 dropped ? "readopted_brain_blocks_until_it_answers" : "readopted_brain_on_the_old_view_blocks_until_it_answers");
+    if (joined != nullptr) brain.brains.erase(joined);
+    if (joined != &lost) delete joined;
+  }
+}
+
+static void testAbandonedBrainDoesNotStopASurvivorFromRestarting(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C, D = Cluster::D;
+  const auto saved = [](Cluster& cluster, uint128_t node, ProdigyPersistentLocalBrainState& local) {
+    const auto& state = cluster.brain.masterAuthorityRuntimeState;
+    local = {};
+    return prodigyBuildLocalTransportCredentialState(state.transportCredentialAuthorityRoot, state.transportCredentialEnrollments,
+                                                     node, Cluster::Role::brain, local, state.generation);
+  };
+  const auto restarts = [](Cluster& cluster, ProdigyPersistentLocalBrainState local) {
+    const auto& state = cluster.brain.masterAuthorityRuntimeState;
+    return prodigyRestoreLocalTransportCredentialsFromAuthority(state, Cluster::Role::brain, local) &&
+        local.transportCredentials.committedAuthorityGeneration == state.generation &&
+        std::all_of(local.transportCredentials.authorizedPeers.begin(), local.transportCredentials.authorizedPeers.end(),
+                    [&](const auto& peer) {
+                      return std::find(state.transportCredentialEnrollments.begin(), state.transportCredentialEnrollments.end(), peer) !=
+                          state.transportCredentialEnrollments.end();
+                    }) &&
+        std::none_of(local.transportCredentials.authorizedPeers.begin(), local.transportCredentials.authorizedPeers.end(),
+                     [](const auto& peer) { return peer.nodeUUID == D; });
+  };
+  for (const bool history : {false, true})
+  {
+    Cluster cluster({A, B, C});
+    if (history) cluster.addLifecycleHistory();
+    for (uint128_t node : {A, B, C}) suite.require(cluster.connectNeuron(node), "transport_abandoned_brain_authenticates_each_neuron");
+    const uint64_t operationID = cluster.beginAdd(D, true);
+    cluster.settle(4);
+    // The survivor saved the roster that names the new Brain.
+    ProdigyPersistentLocalBrainState survivor = {}, candidate = {};
+    suite.require(cluster.brainActive(D) && saved(cluster, C, survivor) && saved(cluster, D, candidate) &&
+                      survivor.transportCredentials.currentlyAuthorizes(D, Cluster::Role::brain),
+                  "transport_abandoned_brain_reached_the_survivors_roster");
+    suite.expect(cluster.abandonAdd(operationID) && !cluster.active(D) && cluster.followersAccept,
+                 "transport_abandoned_brain_loses_its_credentials");
+    suite.expect(restarts(cluster, survivor),
+                 history ? "transport_abandoned_brain_with_history_does_not_stop_a_survivor_from_restarting"
+                         : "transport_abandoned_brain_does_not_stop_a_survivor_from_restarting");
+    suite.expect(!prodigyRestoreLocalTransportCredentialsFromAuthority(cluster.brain.masterAuthorityRuntimeState,
+                     Cluster::Role::brain, candidate),
+                 "transport_abandoned_brain_itself_does_not_start_again");
+  }
+  {
+    // The survivor also took a staged revocation, before or after the abandoned one.
+    Cluster cluster({A, B, C});
+    for (uint128_t node : {A, B, C}) suite.require(cluster.connectNeuron(node), "transport_abandoned_brain_authenticates_each_neuron");
+    ProdigyPersistentLocalBrainState survivor = {};
+    suite.require(cluster.rotate(B, 0x9dc6, Cluster::Role::brain), "transport_abandoned_brain_fixture_rotates_a_brain");
+    const auto stage = [&] {
+      ProdigyTransportCredentialLifecycleProjection projection = {};
+      projection.protocolVersion = 1;
+      projection.operation = cluster.operations().front();
+      projection.committedAuthorityGeneration = cluster.brain.masterAuthorityRuntimeState.generation;
+      const auto local = std::find_if(cluster.ledger().begin(), cluster.ledger().end(), [](const auto& entry) {
+        return entry.nodeUUID == C && entry.role == Cluster::Role::neuron;
+      });
+      auto roster = cluster.ledger();
+      for (auto& entry : roster)
+        if (entry.operationUUID == projection.operation.predecessor.operationUUID) entry = projection.operation.successor;
+      for (auto& entry : roster)
+        if (entry.operationUUID == projection.operation.successor.operationUUID) entry.state = Cluster::State::active;
+      ProdigyTransportCredentialBootstrap neuron = {};
+      bool revoked = false;
+      return prodigyBuildTransportCredentialBootstrap(cluster.brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot,
+                 *local, roster, true, projection.target, projection.committedAuthorityGeneration) &&
+          prodigyApplyLocalTransportCredentialLifecycleProjection(survivor, projection, neuron, revoked);
+    };
+    suite.require(saved(cluster, C, survivor) && stage(), "transport_abandoned_brain_fixture_stages_the_rotation");
+    for (uint32_t round = 0; round < 8; ++round)
+    {
+      cluster.acknowledgeRosters();
+      cluster.settle(1);
+      if (!cluster.brain.internalControlStreamCredentialCurrent(cluster.peers[B].get(), Cluster::Role::brain)) cluster.connect(B);
+    }
+    suite.require(!cluster.unfinished() && restarts(cluster, survivor), "transport_abandoned_brain_fixture_finishes_the_rotation");
+    const auto staged = survivor;
+    const uint64_t operationID = cluster.beginAdd(D, true);
+    cluster.settle(4);
+    suite.require(prodigyRestoreLocalTransportCredentialsFromAuthority(cluster.brain.masterAuthorityRuntimeState,
+                      Cluster::Role::brain, survivor) && survivor.transportCredentials.currentlyAuthorizes(D, Cluster::Role::brain),
+                  "transport_abandoned_brain_joins_a_roster_with_an_earlier_lifecycle");
+    suite.require(cluster.abandonAdd(operationID), "transport_abandoned_brain_ends_with_an_earlier_lifecycle");
+    suite.expect(restarts(cluster, survivor) && restarts(cluster, staged),
+                 "transport_abandoned_brain_after_a_staged_rotation_does_not_stop_a_survivor");
+  }
+}
+
+// Fills the ledger with the finished history of machines that came and left.
+// Each one got its two credentials in an operation and lost them again.
+static void addFinishedTransportHistory(CredentialRetirementCluster& cluster, uint32_t machines, bool receipts)
+{
+  using Cluster = CredentialRetirementCluster;
+  auto& state = cluster.brain.masterAuthorityRuntimeState;
+  Vector<uint128_t> voters = cluster.brain.transportCredentialCurrentElectorate();
+  cluster.brain.transportCredentialLedgerLimit = 512;
+  for (uint32_t index = 0; index < machines; ++index)
+  {
+    const uint64_t enrolled = ++state.generation, revoked = ++state.generation;
+    for (const auto role : {Cluster::Role::neuron, Cluster::Role::brain})
+    {
+      const auto record = cluster.record(0xa0000 + index, role, Cluster::State::revoked, enrolled);
+      cluster.ledger().push_back(record);
+      ProdigyTransportCredentialEnrollmentOperation operation = {};
+      operation.enrollment = record;
+      operation.electorate = voters;
+      operation.pinnedMasterAuthorityEpoch = 1;
+      operation.transitionGeneration = revoked;
+      operation.phase = ProdigyTransportCredentialEnrollmentOperationPhase::revoked;
+      if (!receipts) { cluster.operations().push_back(operation); continue; }
+      ProdigyTransportCredentialEnrollmentOperation receipt = {};
+      if (prodigyBuildTransportCredentialRevocationReceipt(record, cluster.ledger(), 1, revoked, receipt)) cluster.operations().push_back(receipt);
+    }
+  }
+  cluster.brain.durableMasterAuthorityRuntimeStateGeneration = state.generation;
+  cluster.followed = state;
+  cluster.acknowledge();
+}
+
+static void testTransportCredentialLedgerCompaction(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  using State = Cluster::State;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C, D = Cluster::D, W = Cluster::W, X = Cluster::X;
+  const auto stateOf = [](Cluster& cluster) -> ProdigyMasterAuthorityRuntimeState& { return cluster.brain.masterAuthorityRuntimeState; };
+  const auto fresh = [](ProdigyMasterAuthorityRuntimeState state, uint64_t terms = 0) {
+    state.generation = ((prodigyMasterAuthorityTerm(state.generation) + terms) << prodigyMasterAuthorityTermShift) +
+        (terms ? 1 : (state.generation & ((uint64_t(1) << prodigyMasterAuthorityTermShift) - 1)) + 1);
+    return state;
+  };
+  for (const bool history : {false, true})
+  {
+    Cluster cluster({A, B, C}, {W});
+    if (history) cluster.addLifecycleHistory();
+    const auto original = stateOf(cluster);
+    addFinishedTransportHistory(cluster, 120, history);
+    cluster.settle(2);
+    suite.expect(cluster.ledger().size() > 240 && stateOf(cluster).transportCredentialsCompactedThrough == 0,
+                 "transport_compaction_leaves_a_half_empty_ledger");
+    addFinishedTransportHistory(cluster, 30, history);
+    const auto full = stateOf(cluster);
+
+    // One Brain does not hold the last revocation yet.
+    auto& unread = *cluster.peers[C];
+    cluster.silent.insert(C);
+    cluster.brain.masterAuthorityReplicationByPeer.erase(&unread);
+    cluster.settle(2);
+    const bool waitsForAll = stateOf(cluster).transportCredentialsCompactedThrough == 0;
+    cluster.silent.erase(C);
+    // Another one cannot read a compacted state.
+    unread.transportCredentialCompactionCapabilityAcknowledged = false;
+    cluster.settle(2);
+    const bool waitsForReaders = stateOf(cluster).transportCredentialsCompactedThrough == 0;
+    unread.transportCredentialCompactionCapabilityAcknowledged = true;
+    // An operation can still name what a compaction would drop.
+    auto& pending = stateOf(cluster).pendingAddMachinesOperations;
+    ProdigyPendingAddMachinesOperation waiting = {};
+    waiting.operationID = 77;
+    waiting.plannedTopology = cluster.brain.authoritativeTopology;
+    pending.push_back(waiting);
+    cluster.settle(2);
+    const bool waitsForOperations = stateOf(cluster).transportCredentialsCompactedThrough == 0;
+    pending.clear();
+    // The release of a running update was checked against the state as it is.
+    cluster.brain.pendingMothershipUpdateArtifact = std::make_shared<Brain::PendingMothershipUpdateArtifact>();
+    cluster.settle(2);
+    const bool waitsForUpdate = stateOf(cluster).transportCredentialsCompactedThrough == 0;
+    cluster.brain.pendingMothershipUpdateArtifact.reset();
+    suite.expect(waitsForAll && waitsForReaders && waitsForOperations && waitsForUpdate,
+                 "transport_compaction_waits_for_every_brain_and_for_pending_operations");
+    cluster.settle(4);
+    const auto compacted = stateOf(cluster);
+    suite.expect(compacted.transportCredentialsCompactedThrough == full.generation && cluster.followersAccept &&
+                     compacted.transportCredentialEnrollments.size() < 80 && compacted.transportCredentialEnrollmentOperations.size() <= 65 &&
+                     std::all_of(full.transportCredentialEnrollments.begin(), full.transportCredentialEnrollments.end(), [&](const auto& entry) {
+                       return entry.state == State::revoked || compacted.transportCredentialEnrollments.contains(entry);
+                     }),
+                 history ? "transport_compaction_with_history_keeps_every_live_credential" : "transport_compaction_keeps_every_live_credential");
+    unread.transportCredentialCompactionCapabilityAcknowledged = false;
+    suite.expect(!cluster.brain.peerCanReceiveMasterAuthorityState(&unread), "transport_compacted_state_is_not_sent_to_an_old_reader");
+    unread.transportCredentialCompactionCapabilityAcknowledged = true;
+
+    // A Brain returns with the ledger from before, in which dropped credentials were usable.
+    auto usable = full;
+    for (auto& entry : usable.transportCredentialEnrollments) entry.state = State::active;
+    usable.transportCredentialEnrollmentOperations.clear();
+    suite.expect(Cluster::accepts(original, compacted) && Cluster::accepts(full, compacted) && Cluster::accepts(usable, compacted),
+                 "transport_compacted_state_is_accepted_by_a_returning_brain");
+    // Its old ledger never replaces the compacted one, not even with a new term.
+    const auto dropped = std::find_if(full.transportCredentialEnrollments.begin(), full.transportCredentialEnrollments.end(),
+        [&](const auto& entry) { return !compacted.transportCredentialEnrollments.contains(entry); });
+    suite.require(dropped != full.transportCredentialEnrollments.end(), "transport_compaction_drops_a_credential");
+    auto resurrected = fresh(compacted);
+    resurrected.transportCredentialEnrollments.push_back(*dropped);
+    resurrected.transportCredentialEnrollments.back().state = State::active;
+    suite.expect(!Cluster::accepts(compacted, fresh(full)) && !Cluster::accepts(compacted, fresh(usable, 1)) &&
+                     !Cluster::accepts(compacted, resurrected),
+                 "transport_compaction_never_lets_a_dropped_credential_return");
+    // Only this Brain saved the compaction. The next master does not have it.
+    suite.expect(Cluster::accepts(compacted, fresh(full, 1)), "transport_uncommitted_compaction_lets_the_former_master_follow");
+    // Only this Brain saved an enrollment, and the next master has compacted.
+    // A row below its floor may be one that it dropped, one above may not.
+    const auto withLocalRow = [&](ProdigyMasterAuthorityRuntimeState state) {
+      ++state.generation;
+      state.transportCredentialEnrollments.push_back(cluster.record(0x9dc5, Cluster::Role::neuron, State::active, state.generation - 1));
+      return state;
+    };
+    const auto below = withLocalRow(original), above = withLocalRow(compacted);
+    suite.expect(Cluster::accepts(original, below) && Cluster::accepts(compacted, above) &&
+                     Cluster::accepts(below, fresh(compacted, 1)) && Cluster::accepts(above, fresh(compacted, 1)) &&
+                     Cluster::accepts(above, fresh(full, 1)) &&
+                     (!history || !Cluster::accepts(above, fresh(fresh(compacted)))) &&
+                     !Cluster::accepts(above, fresh(usable, 1)),
+                 "transport_uncommitted_enrollment_yields_to_a_later_term_that_has_compacted");
+
+    // The persisted form of a compacted state, and of one that never was.
+    String bytes = {}, before = {};
+    ProdigyMasterAuthorityRuntimeState restored = {}, cleared = compacted;
+    BitseryEngine::serialize(bytes, compacted);
+    BitseryEngine::serialize(before, original);
+    suite.expect(BitseryEngine::deserializeSafe(bytes, restored) &&
+                     restored.transportCredentialsCompactedThrough == compacted.transportCredentialsCompactedThrough &&
+                     restored.transportCredentialEnrollments == compacted.transportCredentialEnrollments &&
+                     BitseryEngine::deserializeSafe(before, cleared) && cleared.transportCredentialsCompactedThrough == 0,
+                 "transport_compaction_generation_is_persisted");
+
+    // Machines still join, leave and return, and their credentials end as before.
+    cluster.lose(W);
+    cluster.settle();
+    suite.expect(!cluster.active(W) && cluster.brain.retiredMachineIdentities.empty(), "transport_compacted_ledger_revokes_a_retired_machine");
+    const uint64_t operationID = cluster.beginAdd(D, true);
+    suite.expect(cluster.finishAdd(operationID, D, true) && cluster.followersAccept && cluster.brainActive(D),
+                 "transport_compacted_ledger_enrolls_a_new_brain");
+    if (!history) { cluster.lose(B); cluster.settle(); }
+    suite.expect(cluster.followersAccept && (history || (!cluster.active(B) && cluster.brain.retiredMachineIdentities.empty())) &&
+                     Cluster::accepts(full, stateOf(cluster)) && Cluster::accepts(compacted, stateOf(cluster)),
+                 "transport_compacted_ledger_keeps_working_after_a_replacement");
+  }
+  {
+    // The generations no longer show who joined first, so an absent machine
+    // is judged only by its retirement record. One that is held blocks it.
+    Cluster cluster({A, B, C}, {W, X});
+    cluster.forget(W);
+    addFinishedTransportHistory(cluster, 150, false);
+    cluster.settle(3);
+    const bool held = stateOf(cluster).transportCredentialsCompactedThrough == 0 && cluster.active(W);
+    stateOf(cluster).transportCredentialsCompactedThrough = stateOf(cluster).generation;
+    cluster.commit();
+    cluster.acknowledge();
+    const uint64_t operationID = cluster.beginAdd(D, true);
+    const bool joined = cluster.finishAdd(operationID, D, true);
+    cluster.settle();
+    suite.expect(held && joined && cluster.active(W), "transport_compaction_waits_for_an_unproven_machine");
+  }
+}
+
+static void testTransportCredentialCompactionKeepsWhatNeuronsHold(TestSuite& suite)
+{
+  using Kind = ProdigyTransportCredentialLifecycleKind;
+  using Role = ProdigyTransportCredentialNodeRole;
+  using State = ProdigyTransportCredentialEnrollmentState;
+  Vector<ProdigyTransportCredentialEnrollment> ledger = {};
+  Vector<ProdigyTransportCredentialEnrollmentOperation> operations = {};
+  const auto enroll = [&](uint128_t node, Role role, uint64_t generation, State state) {
+    ProdigyTransportCredentialEnrollment entry = {};
+    entry.operationUUID = 0x1000 + ledger.size();
+    entry.nodeUUID = node;
+    entry.clusterUUID = 9;
+    entry.authorityEpoch = entry.keyEpoch = 1;
+    entry.authorityGeneration = generation;
+    entry.role = role;
+    entry.state = state;
+    ledger.push_back(entry);
+    return entry;
+  };
+  const auto finished = [&](const auto& predecessor, Kind kind, uint64_t frozen, uint64_t transition) {
+    ProdigyTransportCredentialEnrollmentOperation operation = {};
+    operation.protocolVersion = 2;
+    operation.lifecycleOperationUUID = 0x9000 + operations.size();
+    operation.lifecycleKind = kind;
+    operation.lifecyclePhase = ProdigyTransportCredentialLifecyclePhase::complete;
+    operation.predecessor = predecessor;
+    operation.predecessor.state = State::revoked;
+    for (auto& entry : ledger) if (entry.operationUUID == predecessor.operationUUID) entry.state = State::revoked;
+    operation.electorate = {1, 2, 3};
+    operation.pinnedMasterAuthorityEpoch = 1;
+    operation.frozenAuthorityGeneration = frozen;
+    operation.activationGeneration = operation.transitionGeneration = transition;
+    if (kind == Kind::rotate) operation.successor = enroll(predecessor.nodeUUID, predecessor.role, frozen + 1, State::active);
+    operations.push_back(operation);
+    return operation;
+  };
+  for (uint128_t node : {1, 2, 3, 4, 5})
+    for (Role role : {Role::neuron, Role::brain}) enroll(node, role, 10, State::active);
+  const auto brainOf = [&](uint128_t node) {
+    return *std::find_if(ledger.begin(), ledger.end(), [&](const auto& entry) {
+      return entry.nodeUUID == node && entry.role == Role::brain && entry.state == State::active; });
+  };
+  // Node 4 lost only its Brain role. Node 5 was revoked before the last staged change.
+  const auto lostRole = finished(brainOf(4), Kind::revoke, 11, 12);
+  const auto replaced = finished(brainOf(5), Kind::revoke, 13, 14);
+  for (auto& entry : ledger) if (entry.nodeUUID == 5) entry.state = State::revoked;
+  const auto held = finished(brainOf(1), Kind::rotate, 15, 17);
+  uint64_t generation = 20;
+  for (uint32_t index = 0; index < 100; ++index, generation += 4)
+  {
+    const auto neuron = *std::find_if(ledger.begin(), ledger.end(), [&](const auto& entry) {
+      return entry.nodeUUID == 2 && entry.role == Role::neuron && entry.state == State::active; });
+    finished(neuron, Kind::rotate, generation, generation + 3);
+  }
+  const auto names = [&](const auto& operation) { return operations.contains(operation); };
+  suite.require(prodigyValidatePersistentTransportCredentialEnrollmentOperations(operations, ledger, generation),
+                "transport_compaction_fixture_is_valid");
+  const uint64_t live = std::count_if(ledger.begin(), ledger.end(), [](const auto& entry) { return entry.state == State::active; });
+  prodigyCompactTransportCredentialLedger(ledger, operations);
+  suite.expect(names(held) && names(lostRole) && !names(replaced),
+               "transport_compaction_keeps_the_brain_change_that_neurons_hold");
+  suite.expect(operations.size() == ProdigyTransportCredentialCompactionKeptReceipts + 2 &&
+                   uint64_t(std::count_if(ledger.begin(), ledger.end(), [](const auto& entry) { return entry.state == State::active; })) == live &&
+                   std::none_of(ledger.begin(), ledger.end(), [](const auto& entry) { return entry.nodeUUID == 5; }),
+               "transport_compaction_keeps_recent_receipts_and_live_credentials");
+  suite.expect(prodigyValidatePersistentTransportCredentialEnrollmentOperations(operations, ledger, generation + 1, nullptr, generation),
+               "transport_compacted_ledger_is_valid");
+}
+
+static void testCompactedAuthorityRestartsEveryBrain(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C, D = Cluster::D;
+  // The local record of C keeps a finished rotation of B, whose receipt the
+  // authority drops. The Brains changed after C saved it.
+  Cluster cluster({A, B, C});
+  auto& state = cluster.brain.masterAuthorityRuntimeState;
+  ProdigyPersistentLocalBrainState local = {};
+  suite.require(prodigyBuildLocalTransportCredentialState(state.transportCredentialAuthorityRoot, cluster.ledger(), C,
+                    Cluster::Role::brain, local, state.generation), "transport_compacted_restart_fixture_saves_the_brain");
+  const auto brainB = std::find_if(cluster.ledger().begin(), cluster.ledger().end(), [](const auto& entry) {
+    return entry.nodeUUID == B && entry.role == Cluster::Role::brain; });
+  ProdigyTransportCredentialLifecycleProjection projection = {};
+  projection.protocolVersion = 1;
+  auto& operation = projection.operation;
+  operation.protocolVersion = 2;
+  operation.lifecycleOperationUUID = 0x9dd1;
+  operation.lifecycleKind = ProdigyTransportCredentialLifecycleKind::rotate;
+  operation.predecessor = *brainB;
+  operation.successor = cluster.record(B, Cluster::Role::brain, Cluster::State::pending, state.generation + 1);
+  operation.electorate = {A, B, C};
+  operation.pinnedMasterAuthorityEpoch = 51;
+  operation.frozenAuthorityGeneration = state.generation;
+  for (const auto phase : {ProdigyTransportCredentialLifecyclePhase::prepared, ProdigyTransportCredentialLifecyclePhase::active})
+  {
+    ++state.generation;
+    if (phase == ProdigyTransportCredentialLifecyclePhase::active)
+    {
+      brainB->state = operation.predecessor.state = Cluster::State::revoked;
+      operation.successor.state = Cluster::State::active;
+      operation.activationGeneration = state.generation;
+      cluster.ledger().push_back(operation.successor);
+    }
+    operation.lifecyclePhase = phase;
+    operation.transitionGeneration = projection.committedAuthorityGeneration = state.generation;
+    auto roster = cluster.ledger();
+    if (phase == ProdigyTransportCredentialLifecyclePhase::prepared)
+      for (auto& entry : roster)
+        if (entry.operationUUID == operation.predecessor.operationUUID)
+        { entry = operation.successor; entry.state = Cluster::State::active; }
+    const auto neuronC = std::find_if(roster.begin(), roster.end(), [](const auto& entry) {
+      return entry.nodeUUID == C && entry.role == Cluster::Role::neuron; });
+    ProdigyTransportCredentialBootstrap neuron = {};
+    bool revoked = false;
+    suite.require(prodigyBuildTransportCredentialBootstrap(state.transportCredentialAuthorityRoot, *neuronC, roster, true,
+                      projection.target, state.generation) &&
+                      prodigyApplyLocalTransportCredentialLifecycleProjection(local, projection, neuron, revoked),
+                  "transport_compacted_restart_fixture_stages_the_rotation");
+  }
+  cluster.enroll(D, true, ++state.generation);
+  auto compacted = state;
+  compacted.transportCredentialsCompactedThrough = compacted.generation++;
+  compacted.transportCredentialEnrollments.erase(std::find_if(compacted.transportCredentialEnrollments.begin(),
+      compacted.transportCredentialEnrollments.end(), [](const auto& entry) { return entry.state == Cluster::State::revoked; }));
+  auto survivor = local;
+  suite.expect(prodigyRestoreLocalTransportCredentialsFromAuthority(compacted, Cluster::Role::brain, survivor) &&
+                   survivor.transportCredentials.currentlyAuthorizes(D, Cluster::Role::brain) &&
+                   survivor.transportCredentials.currentlyAuthorizes(B, Cluster::Role::brain) &&
+                   survivor.transportCredentialLifecycleProjection.protocolVersion == 0,
+               "transport_compacted_authority_restarts_a_brain_that_kept_an_old_receipt");
+  // A Brain that was revoked and dropped does not start with its old record.
+  std::erase_if(compacted.transportCredentialEnrollments, [](const auto& entry) { return entry.nodeUUID == C; });
+  suite.expect(!prodigyRestoreLocalTransportCredentialsFromAuthority(compacted, Cluster::Role::brain, local),
+               "transport_compacted_authority_does_not_restart_a_dropped_brain");
+}
+
+// The gates of a stopped OS update and of a compacted ledger do not imply each
+// other, and a release that cannot read the state is refused before a machine changes.
+static void testCompactedAuthorityNeedsItsReaders(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C;
+  Cluster cluster({A, B, C}, {});
+  auto& brain = cluster.brain;
+  auto& state = brain.masterAuthorityRuntimeState;
+  auto& peer = *cluster.peers[C];
+  const uint64_t through = state.generation;
+  bool gates = true;
+  for (const bool stopped : {false, true})
+    for (const bool compacted : {false, true})
+      for (const bool readsStop : {false, true})
+        for (const bool readsCompaction : {false, true})
+        {
+          state.osUpdateStop.machineUUID = stopped ? B : 0;
+          state.transportCredentialsCompactedThrough = compacted ? through : 0;
+          peer.osUpdateStopCapabilityAcknowledged = readsStop;
+          peer.transportCredentialCompactionCapabilityAcknowledged = readsCompaction;
+          gates = gates && brain.peerCanReceiveMasterAuthorityState(&peer) == ((!stopped || readsStop) && (!compacted || readsCompaction));
+        }
+  suite.expect(gates, "transport_compaction_and_os_update_stop_gates_are_independent");
+  peer.osUpdateStopCapabilityAcknowledged = peer.transportCredentialCompactionCapabilityAcknowledged = true;
+
+  const auto update = [&](uint32_t reads, String& failure) {
+    Mothership stream;
+    stream.fslot = 31;
+    stream.isFixedFile = true;
+    brain.activeMotherships.insert(&stream);
+    String frame = {};
+    Message *message = buildMothershipMessage(frame, MothershipTopic::updateProdigy, "older-release"_ctv);
+    auto pending = std::make_shared<Brain::PendingMothershipUpdateArtifact>();
+    pending->stream = &stream;
+    pending->streamIncarnation = stream.connectionIncarnation;
+    pending->authorityEpoch = brain.masterAuthorityEpoch;
+    pending->requestFrame = String(reinterpret_cast<uint8_t *>(message), message->size, Copy::yes, message->size);
+    pending->phase = Brain::PendingMothershipUpdateArtifact::Phase::prepared;
+    pending->targetMasterAuthorityStateVersion = reads;
+    brain.pendingMothershipUpdateArtifact = pending;
+    brain.admittedUpdateDispatch = true;
+    brain.mothershipHandler(&stream, message);
+    brain.admittedUpdateDispatch = false;
+    failure.clear();
+    forEachMessageInBuffer(stream.wBuffer, [&](Message *reply) {
+      String bytes = {};
+      uint8_t *args = reply->args;
+      Message::extractToStringView(args, bytes);
+      MothershipResponse response = {};
+      if (BitseryEngine::deserializeSafe(bytes, response)) failure.assign(response.failure);
+    });
+    brain.activeMotherships.erase(&stream);
+    return brain.pendingMothershipUpdateArtifact == nullptr && brain.updateSelfState == Brain::UpdateSelfState::idle;
+  };
+  // The fixture has no bundle to publish, so an accepted release ends there.
+  const auto says = [](const String& failure, std::string_view text) {
+    return std::string_view(reinterpret_cast<const char *>(failure.data()), failure.size()).contains(text);
+  };
+  String failure = {};
+  state.osUpdateStop = {};
+  state.transportCredentialsCompactedThrough = through;
+  suite.expect(update(0, failure) && says(failure, "cannot go back to an older release") && update(50, failure) &&
+                   says(failure, "cannot go back to an older release"), "transport_compacted_cluster_refuses_an_older_release");
+  suite.expect(update(51, failure) && says(failure, "publication failed"), "transport_compacted_cluster_accepts_a_release_that_reads_it");
+  state.osUpdateStop.machineUUID = B;
+  state.transportCredentialsCompactedThrough = 0;
+  suite.expect(update(0, failure) && says(failure, "resumeOSUpdates") && update(50, failure) && says(failure, "publication failed"),
+               "stopped_os_update_is_resumed_before_an_older_release");
+  state.osUpdateStop = {};
+  suite.expect(update(0, failure) && says(failure, "publication failed"), "authority_state_reader_is_not_needed_before_a_compaction");
+}
+
+// Sends the operator's statement through the cluster's own command handler.
+static bool confirmMachineGone(CredentialRetirementCluster& cluster, uint128_t node, uint32_t remaining,
+                               ConfirmMachineGone& reply, uint128_t clusterUUID = CredentialRetirementCluster::clusterUUID)
+{
+  Mothership stream;
+  stream.fslot = 31;
+  stream.isFixedFile = true;
+  cluster.brain.activeMotherships.insert(&stream);
+  ConfirmMachineGone request = {};
+  request.clusterUUID = clusterUUID;
+  request.machineUUID = node;
+  request.remainingBrains = remaining;
+  String body = {}, frame = {};
+  BitseryEngine::serialize(body, request);
+  cluster.brain.mothershipHandler(&stream, buildMothershipMessage(frame, MothershipTopic::confirmMachineGone, body));
+  cluster.acknowledge();
+  cluster.brain.flushCommittedAuthorityReplies();
+  bool replied = false;
+  forEachMessageInBuffer(stream.wBuffer, [&](Message *message) {
+    String bytes = {};
+    uint8_t *args = message->args;
+    Message::extractToStringView(args, bytes);
+    replied = MothershipTopic(message->topic) == MothershipTopic::confirmMachineGone &&
+        BitseryEngine::deserializeSafe(bytes, reply) && prodigyConfirmMachineGoneResponseValid(request, reply);
+  });
+  cluster.brain.activeMotherships.erase(&stream);
+  cluster.brain.pendingMachineGoneReplies.clear();
+  return replied;
+}
+
+// A member can leave while machines are being added. The plan still names it.
+static void testAddMachinesGoesOnWithoutARetiredMember(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  using Members = std::set<uint128_t>;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C, D = Cluster::D, E = Cluster::E, W = Cluster::W, X = Cluster::X;
+  for (const bool history : {false, true})
+    for (const uint128_t lost : {C, W})
+    {
+      Cluster cluster({A, B, C}, {W, X});
+      if (history) cluster.addLifecycleHistory();
+      for (uint128_t node : {A, B, C, W, X}) cluster.connectNeuron(node);
+      const uint64_t operationID = cluster.beginAdd(D, true);
+      suite.expect(cluster.mergedMembers(operationID) == Members {A, B, C, D, W, X}, "transport_add_machines_plan_names_every_member");
+      cluster.lose(lost);
+      cluster.settle();
+      Members expected {A, B, C, D, W, X};
+      expected.erase(lost);
+      suite.expect(cluster.mergedMembers(operationID) == expected && cluster.finishAdd(operationID, D, true),
+                   "transport_add_machines_goes_on_without_a_retired_member");
+      cluster.connectNeuron(D);
+      for (uint32_t round = 0; round < 8; ++round) { cluster.acknowledgeRosters(); cluster.settle(2); }
+      suite.expect(!cluster.active(lost) && cluster.brainActive(D) && cluster.brain.retiredMachineIdentities.empty() &&
+                       cluster.followersAccept, "transport_add_machines_releases_the_retired_member");
+    }
+  {
+    // The retirement settles, so only the revoked credentials still show it.
+    Cluster cluster({A, B, C}, {W, X});
+    const uint64_t operationID = cluster.beginAdd(D, true);
+    cluster.lose(W);
+    cluster.settle();
+    const auto saved = cluster.brain.masterAuthorityRuntimeState;
+    std::erase_if(cluster.ledger(), [](const auto& entry) { return entry.nodeUUID == W; });
+    const bool unproven = cluster.mergedMembers(operationID).empty();
+    cluster.brain.masterAuthorityRuntimeState = saved;
+    suite.expect(!cluster.active(W) && cluster.brain.retiredMachineIdentities.empty() && unproven &&
+                     cluster.mergedMembers(operationID) == Members {A, B, C, D, X},
+                 "transport_add_machines_goes_on_after_the_retirement_settled");
+    // Not even a plan from the current topology brings the machine back.
+    auto& plan = cluster.brain.masterAuthorityRuntimeState.pendingAddMachinesOperations.front().plannedTopology;
+    const uint64_t planned = plan.version;
+    plan.version = cluster.brain.authoritativeTopology.version;
+    suite.expect(planned != plan.version && cluster.mergedMembers(operationID) == Members {A, B, C, D, X},
+                 "transport_add_machines_never_adds_a_retired_member_again");
+    plan.version = planned;
+    // A missing machine without proof can be one that was bought.
+    plan.machines.push_back(Cluster::member(E, true));
+    suite.expect(cluster.mergedMembers(operationID).empty() && !cluster.brain.addMachinesTransportCohortQualified(operationID),
+                 "transport_add_machines_keeps_an_unknown_missing_machine");
+  }
+  {
+    // Without a record the operator's statement settles it.
+    Cluster cluster({A, B, C}, {W, X});
+    const uint64_t operationID = cluster.beginAdd(D, true);
+    cluster.forget(X);
+    cluster.settle();
+    const bool held = cluster.active(X) && cluster.mergedMembers(operationID).empty();
+    ConfirmMachineGone reply = {};
+    suite.expect(held && confirmMachineGone(cluster, X, 3, reply) && reply.success &&
+                     cluster.mergedMembers(operationID) == Members {A, B, C, D, W} && cluster.finishAdd(operationID, D, true) &&
+                     !cluster.active(X) && cluster.followersAccept,
+                 "transport_add_machines_goes_on_after_the_operators_statement");
+  }
+}
+
+static void testOperatorConfirmsGoneMachine(TestSuite& suite)
+{
+  using Cluster = CredentialRetirementCluster;
+  constexpr auto A = Cluster::A, B = Cluster::B, C = Cluster::C, D = Cluster::D, W = Cluster::W, X = Cluster::X;
+  const auto says = [](const ConfirmMachineGone& reply, std::string_view text) {
+    return !reply.success && std::string_view(reinterpret_cast<const char *>(reply.failure.data()), reply.failure.size()).contains(text);
+  };
+  for (const bool history : {false, true})
+  {
+    // Two of four seeds are gone, and nothing shows which machine came first.
+    Cluster cluster({A, B, C, D}, {W, X});
+    if (history) cluster.addLifecycleHistory();
+    for (uint128_t node : {C, D, X}) cluster.forget(node);
+    if (history) for (uint128_t node : {A, B, W}) suite.require(cluster.connectNeuron(node), "transport_gone_fixture_authenticates_each_neuron");
+    const auto settle = [&]() { for (uint32_t round = 0; round < 12; ++round) { cluster.settle(1); cluster.acknowledgeRosters(); } };
+    settle();
+    suite.expect(cluster.brainActive(C) && cluster.brainActive(D) && cluster.active(X) &&
+                     cluster.brain.transportCredentialCurrentElectorate().size() == 4, "transport_gone_seeds_are_held");
+
+    ConfirmMachineGone reply = {};
+    const auto before = cluster.brain.masterAuthorityRuntimeState.generation;
+    suite.expect(confirmMachineGone(cluster, C, 0, reply) && says(reply, "leaves 3 of 4 voting Brains, and 2 instead of 3 must agree"),
+                 "transport_gone_statement_first_reports_the_majority");
+    suite.expect(confirmMachineGone(cluster, C, 2, reply) && says(reply, "repeat the command with 3") &&
+                     cluster.brain.masterAuthorityRuntimeState.generation == before && cluster.brain.retiredMachineIdentities.empty(),
+                 "transport_gone_statement_needs_the_exact_majority");
+    suite.expect(confirmMachineGone(cluster, C, 3, reply) && reply.success, "transport_gone_statement_is_recorded");
+    settle();
+    // With history every machine must save the smaller roster first. The gone
+    // ones cannot, so C stays on record until each is stated. It has no vote.
+    suite.expect(cluster.brainActive(C) == history && cluster.brain.retiredMachineIdentities.size() == size_t(history) &&
+                     cluster.brainActive(D) && cluster.active(X), "transport_gone_statement_ends_only_that_machine");
+    suite.expect(confirmMachineGone(cluster, D, 3, reply) && says(reply, "leaves 2 of 3") &&
+                     confirmMachineGone(cluster, D, 2, reply) && reply.success, "transport_second_gone_statement_counts_again");
+    // A worker has no vote.
+    suite.expect(confirmMachineGone(cluster, X, 2, reply) && reply.success, "transport_gone_statement_ends_a_worker");
+    settle();
+    suite.expect(!cluster.active(D) && !cluster.active(X) && cluster.active(W) && cluster.brain.retiredMachineIdentities.empty() &&
+                     cluster.brain.transportCredentialCurrentElectorate() == Vector<uint128_t> {A, B} && cluster.followersAccept,
+                 history ? "transport_gone_statements_with_history_restore_the_majority" : "transport_gone_statements_restore_the_majority");
+    const auto after = cluster.brain.masterAuthorityRuntimeState.generation;
+    suite.expect(confirmMachineGone(cluster, C, 3, reply) && reply.success && confirmMachineGone(cluster, D, 0, reply) && reply.success &&
+                     cluster.brain.masterAuthorityRuntimeState.generation == after,
+                 "transport_repeated_gone_statement_changes_nothing");
+    if (history) continue;
+    const uint64_t operationID = cluster.beginAdd(Cluster::E, true);
+    suite.expect(cluster.finishAdd(operationID, Cluster::E, true) && cluster.brainActive(Cluster::E),
+                 "transport_gone_statements_let_a_new_brain_join");
+    // The newest machine of the cluster is gone.
+    cluster.forget(Cluster::E);
+    cluster.settle();
+    suite.expect(cluster.brainActive(Cluster::E) && confirmMachineGone(cluster, Cluster::E, 2, reply) && reply.success,
+                 "transport_newest_gone_brain_is_held_until_the_statement");
+    cluster.settle();
+    suite.expect(!cluster.active(Cluster::E) && cluster.followersAccept, "transport_newest_gone_brain_is_revoked");
+  }
+  {
+    // The next master finishes a statement that its predecessor only recorded.
+    Cluster cluster({A, B, C, D});
+    cluster.forget(C);
+    cluster.forget(D);
+    cluster.settle();
+    ConfirmMachineGone request = {};
+    request.clusterUUID = Cluster::clusterUUID;
+    request.machineUUID = C;
+    request.remainingBrains = 3;
+    bool commit = false;
+    String failure = {};
+    suite.require(cluster.brain.applyMachineGone(request, commit, failure) && commit && cluster.active(C) &&
+                      cluster.brain.retiredMachineIdentities.size() == 1, "transport_gone_fixture_records_the_statement");
+    suite.expect(cluster.brain.applyMachineGone(request, commit, failure) && !commit, "transport_recorded_gone_statement_is_idempotent");
+    Cluster next({B, A, C, D});
+    next.succeed(cluster, cluster.brain.masterAuthorityRuntimeState);
+    next.settle();
+    suite.expect(!next.active(C) && next.brainActive(D) && next.brain.retiredMachineIdentities.empty() && next.followersAccept,
+                 "transport_gone_statement_survives_its_master");
+  }
+  {
+    Cluster cluster({A, B, C, D}, {W, X});
+    cluster.forget(D);
+    cluster.forget(X);
+    cluster.settle();
+    ConfirmMachineGone reply = {};
+    suite.expect(confirmMachineGone(cluster, C, 3, reply) && says(reply, "still in the cluster") &&
+                     confirmMachineGone(cluster, A, 3, reply) && says(reply, "still in the cluster"),
+                 "transport_gone_statement_refuses_a_member");
+    suite.expect(confirmMachineGone(cluster, 0x9dff, 3, reply) && says(reply, "no credential of this cluster names"),
+                 "transport_gone_statement_refuses_an_unknown_machine");
+    suite.expect(confirmMachineGone(cluster, D, 3, reply, 0x7777) && says(reply, "authority unavailable"),
+                 "transport_gone_statement_refuses_another_cluster");
+    cluster.brain.masterAuthorityReplicationByPeer.erase(cluster.peers[C].get());
+    cluster.silent.insert(C);
+    suite.expect(confirmMachineGone(cluster, D, 3, reply) && says(reply, "every Brain of the cluster must be connected") &&
+                     says(reply, ". Missing: Brain "),
+                 "transport_gone_statement_waits_for_every_brain");
+    cluster.silent.erase(C);
+    cluster.acknowledge();
+    BrainView alive = {};
+    suite.require(authenticateTransportCredentialPeer(cluster.brain, alive, D), "transport_gone_fixture_connects_the_machine");
+    suite.expect(confirmMachineGone(cluster, D, 3, reply) && says(reply, "still answers"), "transport_gone_statement_refuses_a_live_machine");
+    cluster.brain.brains.erase(&alive);
+    cluster.brain.unlistedBrainAddress.assign("192.0.2.7"_ctv);
+    cluster.brain.unlistedBrainSeenMs = Time::msSinceBoot();
+    suite.expect(confirmMachineGone(cluster, D, 3, reply) && says(reply, "192.0.2.7"), "transport_gone_statement_refuses_while_a_stranger_calls");
+    cluster.brain.unlistedBrainSeenMs = Time::msSinceBoot() - 61'000;
+    const uint64_t operationID = cluster.beginAdd(D, true);
+    suite.expect(confirmMachineGone(cluster, D, 3, reply) && says(reply, "pending addMachines"),
+                 "transport_gone_statement_refuses_a_machine_that_joins");
+    suite.require(cluster.abandonAdd(operationID), "transport_gone_fixture_ends_the_operation");
+    cluster.settle();
+    suite.expect(cluster.active(X) && cluster.brain.retiredMachineIdentities.empty(), "transport_gone_refusals_change_nothing");
+  }
+  {
+    Cluster cluster({A, B, C}, {X});
+    const uint64_t operationID = cluster.beginAdd(Cluster::E, false);
+    suite.require(cluster.finishAdd(operationID, Cluster::E, false), "transport_gone_fixture_adds_a_newer_machine");
+    // The cluster proves this one itself; only its sweep has not run yet.
+    cluster.forget(X);
+    ConfirmMachineGone request = {};
+    request.clusterUUID = Cluster::clusterUUID;
+    request.machineUUID = X;
+    request.remainingBrains = 3;
+    bool commit = false;
+    String failure = {};
+    suite.expect(!cluster.brain.applyMachineGone(request, commit, failure) && !commit &&
+                     failure.equals("the cluster already knows that this machine is gone and ends its credentials by itself"_ctv),
+                 "transport_gone_statement_refuses_what_the_cluster_settles");
+    cluster.settle();
+    suite.expect(!cluster.active(X), "transport_gone_machine_with_proof_needs_no_statement");
+  }
+}
+
+// Three Brains of which one is gone. What only a master uses goes on once the
+// other peer holds it. What a former master or every Brain acts on waits for
+// all three, and its answer names the one that is missing.
+static void testOperationsWhileABrainIsGone(TestSuite& suite, bool bounded)
+{
+  using Cluster = CredentialRetirementCluster;
+  Cluster cluster({Cluster::A, Cluster::B, Cluster::C});
+  auto& brain = cluster.brain;
+  auto& state = brain.masterAuthorityRuntimeState;
+  brain.ignited = true;
+  brain.hasCompletedInitialMasterElection = state.hasCompletedInitialMasterElection = true;
+  brain.recoveringPersistedNeuronInventory = false;
+  brain.authorityCommitTimeoutMs = bounded ? 30'000 : 0;
+  BrainView& other = *cluster.peers[Cluster::B];
+  BrainView& gone = *cluster.peers[Cluster::C];
+  gone.connected = gone.registrationFresh = false;
+  cluster.silent.insert(gone.uuid);
+  brain.masterAuthorityReplicationByPeer.erase(&gone);
+  String otherName = {}, goneName = {};
+  Cluster::member(other.uuid, true).renderIdentityLabel(otherName);
+  Cluster::member(gone.uuid, true).renderIdentityLabel(goneName);
+  Mothership mothership;
+  mothership.isFixedFile = mothership.pendingSend = true;
+  mothership.fslot = 12;
+  auto expect = [&](bool condition, const char *name) { suite.expect(condition, std::string(name) + (bounded ? "_bounded" : "_unbounded")); };
+  if (!suite.require(brain.activateMothershipConnection(&mothership) && brain.isActiveMaster() && brain.authorityElectionRequired() &&
+                     brain.boundedAuthorityEffects() == bounded, "absent_brain_fixture_mode")) return;
+  auto acknowledge = [&] {
+    cluster.acknowledge();
+    brain.observeAuthorityCommits();
+    brain.flushCommittedAuthorityReplies();
+  };
+  auto says = [](const String& text, const String& name, const char *why) {
+    return textContains(text, ("Brain " + std::string(reinterpret_cast<const char *>(name.data()), name.size()) + why).c_str());
+  };
+  auto send = [&](MothershipTopic topic, auto request) {
+    String body, frame;
+    BitseryEngine::serialize(body, request);
+    mothership.wBuffer.clear();
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, topic, body));
+  };
+  auto reply = [&](MothershipTopic topic, auto& response) {
+    bool found = false;
+    forEachMessageInBuffer(mothership.wBuffer, [&](Message *message) {
+      if (MothershipTopic(message->topic) != topic) return;
+      String bytes;
+      uint8_t *args = message->args;
+      Message::extractToStringView(args, bytes);
+      response = {};
+      found = BitseryEngine::deserializeSafe(bytes, response);
+    });
+    mothership.wBuffer.clear();
+    return found;
+  };
+  auto expire = [&](auto& replies) {
+    if (bounded) return brain.observeAuthorityCommits(Time::msSinceBoot() + brain.authorityCommitTimeoutMs);
+    if (!suite.require(replies.size() == 1 && replies.front().deadlineMs > Time::msSinceBoot(), "absent_brain_reply_has_a_deadline")) return;
+    replies.front().deadlineMs = 1;
+    brain.runBrainMaintenanceTick();
+  };
+  auto namesTheAbsentBrain = [&](const String& failure) {
+    return says(failure, goneName, " (not connected)") && !says(failure, otherName, "");
+  };
+
+  brain.commitMasterAuthorityStateChangeAsync({});
+  acknowledge();
+  if (bounded)
+  {
+    ApplicationIDReserveRequest request = {};
+    request.applicationName.assign("LateApp"_ctv);
+    request.createIfMissing = true;
+    ApplicationIDReserveResponse response = {};
+    send(MothershipTopic::reserveApplicationID, request);
+    expect(!reply(MothershipTopic::reserveApplicationID, response), "application_id_waits_for_a_majority");
+    acknowledge();
+    expect(reply(MothershipTopic::reserveApplicationID, response) && response.success && response.created && response.applicationID != 0,
+           "application_id_is_confirmed_by_a_majority");
+    other.registrationFresh = false;
+    request.applicationName.assign("LaterApp"_ctv);
+    const uint64_t generation = state.generation;
+    send(MothershipTopic::reserveApplicationID, request);
+    expect(reply(MothershipTopic::reserveApplicationID, response) && !response.success && state.generation == generation &&
+               textContains(response.failure, "a majority of the Brains") && says(response.failure, otherName, "") &&
+               says(response.failure, goneName, " (not connected)"),
+           "application_id_without_a_majority_names_the_missing_brains");
+    other.registrationFresh = true;
+  }
+
+  // A purchase and its settlement.
+  auto& operation = state.pendingAddMachinesOperations.emplace_back();
+  operation.operationID = 1;
+  operation.request.clusterUUID = brain.brainConfig.clusterUUID;
+  auto& intent = state.pendingAddMachinesProvisioningIntents.emplace_back();
+  intent.operationID = 1;
+  auto& instruction = intent.instructions.emplace_back();
+  instruction.backing = ClusterMachineBacking::cloud;
+  instruction.lifetime = MachineLifetime::ondemand;
+  instruction.cloud.schema.assign("small"_ctv);
+  instruction.count = 1;
+  auto& legacy = state.pendingAutonomousProvisioningOperations.emplace_back();
+  legacy.operationID = 2;
+  legacy.deploymentID = 71;
+  legacy.machineSchema.assign("small"_ctv);
+  legacy.count = 1;
+  state.nextPendingAddMachinesOperationID = 3;
+  brain.commitMasterAuthorityStateChangeAsync({});
+  expect(!brain.provisioningReservationReady(1, state.generation), "purchase_waits_for_a_majority");
+  acknowledge();
+  expect(brain.provisioningReservationReady(1, state.generation), "purchase_goes_out_once_a_majority_holds_it");
+  ListMachinePurchases report = {};
+  report.clusterUUID = brain.brainConfig.clusterUUID;
+  expect(brain.describeMachinePurchases(report) && report.rows.size() == 2, "purchases_are_listed_from_a_majority");
+
+  ResolveMachinePurchase resolve = {}, resolved = {};
+  resolve.clusterUUID = brain.brainConfig.clusterUUID;
+  resolve.operationID = 2;
+  resolve.action = ResolveMachinePurchase::release;
+  send(MothershipTopic::resolveMachinePurchase, resolve);
+  expect(!reply(MothershipTopic::resolveMachinePurchase, resolved), "purchase_resolution_waits_for_a_majority");
+  acknowledge();
+  expect(reply(MothershipTopic::resolveMachinePurchase, resolved) && resolved.success, "purchase_resolution_is_confirmed_by_a_majority");
+
+  // A freeze must stop a former master too.
+  FreezeProvisioning freeze = {}, frozen = {};
+  freeze.clusterUUID = freeze.removalID = brain.brainConfig.clusterUUID;
+  freeze.action = FreezeProvisioning::freeze;
+  send(MothershipTopic::freezeProvisioning, freeze);
+  expect(reply(MothershipTopic::freezeProvisioning, frozen) && !frozen.success && !brain.provisioningFrozen() && namesTheAbsentBrain(frozen.failure),
+         "freeze_refusal_names_the_absent_brain");
+  state.provisioningFreeze.removalID = freeze.removalID;
+  state.provisioningFreeze.frozenAtMs = 1;
+  freeze.action = FreezeProvisioning::unfreeze;
+  send(MothershipTopic::freezeProvisioning, freeze);
+  expect(!reply(MothershipTopic::freezeProvisioning, frozen), "unfreeze_waits_for_a_majority");
+  acknowledge();
+  expect(reply(MothershipTopic::freezeProvisioning, frozen) && frozen.success && !brain.provisioningFrozen(), "unfreeze_is_confirmed_by_a_majority");
+
+  // Every Brain admits devices by itself.
+  auto& device = state.operatorDevices.emplace_back();
+  device.deviceID = 0x36D0;
+  device.publicKey.fill(7);
+  device.role = OperatorRole::viewer;
+  device.name.assign("phone"_ctv);
+  device.enrolledAtMs = 1;
+  OperatorDeviceAccess revoke = {}, revoked = {};
+  revoke.action = OperatorDeviceAccess::Action::revoke;
+  revoke.id = device.deviceID;
+  send(MothershipTopic::deviceAccess, revoke);
+  acknowledge();
+  expect(state.operatorDevices.empty() && !reply(MothershipTopic::deviceAccess, revoked), "device_change_waits_for_every_brain");
+  expire(brain.pendingOperatorDeviceReplies);
+  expect(reply(MothershipTopic::deviceAccess, revoked) && !revoked.success && namesTheAbsentBrain(revoked.failure),
+         "device_change_answer_names_the_absent_brain");
+
+  // Without a majority a settlement still gets its answer.
+  auto& last = state.pendingAutonomousProvisioningOperations.emplace_back();
+  last.operationID = resolve.operationID = 4;
+  last.deploymentID = 71;
+  last.machineSchema.assign("small"_ctv);
+  last.count = 1;
+  state.nextPendingAddMachinesOperationID = 5;
+  send(MothershipTopic::resolveMachinePurchase, resolve);
+  expect(!reply(MothershipTopic::resolveMachinePurchase, resolved), "purchase_resolution_waits_again");
+  expire(brain.pendingMachinePurchaseResolutionReplies);
+  expect(reply(MothershipTopic::resolveMachinePurchase, resolved) && !resolved.success &&
+             says(resolved.failure, otherName, " (connected, has not confirmed yet)") && says(resolved.failure, goneName, " (not connected)"),
+         "purchase_resolution_answer_names_the_missing_brains");
+
+  // A new conditional store needs every Brain's proof that it can read it.
+  constexpr uint16_t conditional = 36'203;
+  brain.conditionalSlotApplications.insert(conditional);
+  suite.require(brain.reserveApplicationIDMapping("ConditionalApp"_ctv, conditional), "absent_brain_fixture_conditional_application");
+  acknowledge();
+  sendDeploymentVersionReservation(brain, mothership, conditional, 'a', 'b');
+  const auto versions = takeDeploymentVersionReplies(mothership);
+  expect(versions.size() == 1 && !versions[0].success && says(versions[0].failure, goneName, " (not connected)"),
+         "conditional_store_refusal_names_the_absent_brain");
+
+  brain.activeMotherships.erase(&mothership);
+}
+
 static void testTransportCredentialRetirement(TestSuite& suite)
 {
   testRetiredMachineCredentialsAreRevoked(suite);
@@ -942,4 +2190,18 @@ static void testTransportCredentialRetirement(TestSuite& suite)
   testRotationOfARetiredBrainFinishes(suite);
   testRetiredCredentialsWithLifecycleHistory(suite);
   testRetiredBrainCannotReturn(suite);
+  testRetiredBrainLeavesThePeerSet(suite);
+  testRetiredBrainViewOutlivesItsPendingWork(suite);
+  testNextMasterDropsARetiredBrain(suite);
+  testReadmittedBrainIsNotRetired(suite);
+  testRetiredBrainMachineJoinsAgain(suite);
+  testAbandonedBrainDoesNotStopASurvivorFromRestarting(suite);
+  testTransportCredentialLedgerCompaction(suite);
+  testTransportCredentialCompactionKeepsWhatNeuronsHold(suite);
+  testCompactedAuthorityRestartsEveryBrain(suite);
+  testCompactedAuthorityNeedsItsReaders(suite);
+  testOperatorConfirmsGoneMachine(suite);
+  testAddMachinesGoesOnWithoutARetiredMember(suite);
+  testOperationsWhileABrainIsGone(suite, false);
+  testOperationsWhileABrainIsGone(suite, true);
 }

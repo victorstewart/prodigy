@@ -890,4 +890,26 @@ inline bool prepare(const std::string& path, const std::vector<std::string>& dec
   return true;
 }
 
+// A reader can lose its source to a compaction, or find every reader
+// descriptor taken, for a moment. The engine calls that locked, and asking
+// again is the remedy. The wrapper's listing does so itself. Its single read
+// does not, and names the code only in its failure.
+template <typename Read>
+inline bool readPastContention(Read&& read, String *failure)
+{
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  for (;;)
+  {
+    String why = {};
+    if (read(&why)) return true;
+    if (text(why).find(std::string(": ") + describe(TDB_ERR_LOCKED) + " (") == std::string::npos ||
+        std::chrono::steady_clock::now() >= deadline)
+    {
+      if (failure) failure->assign(why);
+      return false;
+    }
+    ::usleep(10'000);
+  }
+}
+
 } // namespace ProdigyInlineTidesDBStore

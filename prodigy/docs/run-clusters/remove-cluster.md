@@ -25,15 +25,21 @@ Any other remote cluster is swept by its provider tag. Mothership first reads th
 
 Mothership tags an adopted machine only after its registry records that machine's provider ID.
 
+### Elastic addresses
+
+Before it removes anything, Mothership reads the elastic addresses that the cluster registered. If it cannot read them, removal fails and removes nothing. Addresses that Prodigy allocated are released after the machines are gone. If a release fails, removal fails and names the address, so retry `removeCluster`.
+
+An address that you had already reserved, and only registered with the cluster, stays reserved. The provider may keep billing for it. Mothership prints a warning with its name, provider and allocation. Release it at the provider if nothing else uses it.
+
 ## The Brains cannot answer
 
-The freeze needs a master and every current Brain, and a tag sweep needs one Brain to report the live topology. If they cannot be restored, use the exact cluster UUID:
+The freeze needs a master and every current Brain, and a tag sweep needs one Brain to report the live topology. If the freeze is refused, the answer names the Brain that is missing. An unfreeze needs only a majority. If they cannot be restored, use the exact cluster UUID:
 
 ```bash
 mothership removeCluster "$CLUSTER_UUID" --brains-unreachable
 ```
 
-Mothership still asks the Brains first. If they do not answer, Mothership stops Prodigy on every machine it can reach, wipes the adopted machines and destroys exactly the created machines in its registry. Every adopted machine must be reachable over SSH, because a Brain left running there could buy more machines. Removal fails before wiping anything otherwise. It never sweeps the tag. Machines that a Brain bought after the registry's last update may remain, and so may the provider network and the cluster's DNS records. The command prints these warnings. Search the provider for resources tagged with the cluster UUID. If every machine listed there is disposable, `mothership destroyProviderClusterMachines` sweeps the tag. It destroys every tagged machine except adopted machines of a cluster that is still registered.
+Mothership still asks the Brains first. If they do not answer, Mothership stops Prodigy on every machine it can reach, wipes the adopted machines and destroys exactly the created machines in its registry. Every adopted machine must be reachable over SSH, because a Brain left running there could buy more machines. Removal fails before wiping anything otherwise. It never sweeps the tag. Machines that a Brain bought after the registry's last update may remain, and so may elastic addresses, the provider network and the cluster's DNS records. The command prints these warnings. Search the provider for resources tagged with the cluster UUID. If every machine listed there is disposable, `mothership destroyProviderClusterMachines` sweeps the tag. It destroys every tagged machine except adopted machines of a cluster that is still registered.
 
 To finish a removal whose DNS teardown completed before it was interrupted, use `--resume-after-dns-teardown` with the exact cluster UUID. If no Brain answers because they were already wiped, it finishes from the registry in the same way and prints the same machine warning.
 

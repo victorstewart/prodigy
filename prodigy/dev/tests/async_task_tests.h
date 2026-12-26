@@ -831,12 +831,7 @@ static void testPromotionNeverRunsAnEndedTask(TestSuite& suite)
     suite.expect(brain.deployments.contains(running), "promotion_keeps_a_task_whose_execution_is_open");
     brain.forfeitMasterStatus();
   }
-  for (auto& [deploymentID, deployment] : brain.deployments)
-  {
-    (void)deploymentID;
-    delete deployment;
-  }
-  brain.deployments.clear();
+  deleteDeploymentsForTest(brain);
   thisBrain = savedBrain;
   thisNeuron = savedNeuron;
   ::unlink(socketPath.c_str());

@@ -1114,6 +1114,104 @@ static void testReplacementDrainSurvivesTakeover(TestSuite& suite)
   }
 }
 
+// The source's machine rebooted during the drain: its Neuron has neither the
+// container nor the exit receipt, so it leaves every stop unanswered. Only an
+// inventory of this authority and stream, received after the stop, says so.
+static void testReplacementDrainEndsWhenTheMachineLostTheSource(TestSuite& suite)
+{
+  ReplacementDrainFixture fixture(IPPROTO_UDP);
+  Brain& brain = fixture.brain;
+  Machine& owner = fixture.owner;
+  for (ContainerView *container : {&fixture.source, &fixture.member})
+  {
+    container->setMeshAddress(container_network_subnet6, brain.brainConfig.datacenterFragment, owner.fragment, container->fragment);
+    container->addresses.emplace_back(container->meshAddress, uint8_t(128));
+    owner.upsertContainerIndexEntry(container->deploymentID, container);
+  }
+  fixture.drainConfirmed();
+  brain.driveReplacementTCPRetirement(&fixture.source);
+  suite.require(fixture.queued(NeuronTopic::stopDrainedReplacement), "lost_source_fixture_sent_the_stop");
+  const auto drive = [&](int64_t elapsedMs) {
+    fixture.clearQueues();
+    fixture.source.replacementTCPStopSentAtMs -= elapsedMs;
+    fixture.source.replacementTCPStopUnansweredSinceMs -= elapsedMs;
+    if (auto last = brain.containerRetirementInventoryByMachine.find(owner.uuid);
+        last != brain.containerRetirementInventoryByMachine.end()) last->second.receivedAtMs -= elapsedMs;
+    brain.driveReplacementTCPRetirement(&fixture.source);
+  };
+  const auto inventory = [&](uint64_t epoch, uint64_t ioGeneration, int64_t receivedAtMs) {
+    Brain::ContainerRetirementInventory reported = {};
+    reported.authorityEpoch = epoch;
+    reported.ioGeneration = ioGeneration;
+    reported.receivedAtMs = receivedAtMs;
+    reported.present.insert(fixture.member.uuid);
+    brain.containerRetirementInventoryByMachine.insert_or_assign(owner.uuid, std::move(reported));
+  };
+  // The Neuron's own reply, with or without the source.
+  const auto deliverInventory = [&](bool withSource) {
+    String upload = {};
+    const uint32_t headerOffset = Message::appendHeader(upload, NeuronTopic::stateUpload);
+    local_container_subnet6 fragment = {};
+    fragment.dpfx = brain.brainConfig.datacenterFragment;
+    fragment.mpfx[0] = uint8_t(owner.fragment >> 16);
+    fragment.mpfx[1] = uint8_t(owner.fragment >> 8);
+    fragment.mpfx[2] = uint8_t(owner.fragment);
+    Message::appendAlignedBuffer<Alignment::one>(upload, reinterpret_cast<const uint8_t *>(&fragment), sizeof(fragment));
+    const auto append = [&](ContainerView& container, ApplicationDeployment& deployment) {
+      String serialized = {};
+      BitseryEngine::serialize(serialized, container.generatePlan(deployment.plan));
+      Message::appendValue(upload, serialized);
+    };
+    append(fixture.member, fixture.successor);
+    if (withSource) append(fixture.source, fixture.retiring);
+    Message::finish(upload, headerOffset);
+    brain.neuronHandler(&owner.neuron, reinterpret_cast<Message *>(upload.data()));
+  };
+
+  drive(5'000);
+  suite.expect(fixture.queued(NeuronTopic::stopDrainedReplacement) && !owner.stateUploadRequestPending,
+               "unanswered_stop_is_sent_again_and_asks_for_no_inventory_yet");
+
+  const int64_t limitMs = 2 * 1000 * int64_t(prodigyStatelessStopTimeoutSeconds);
+  drive(limitMs);
+  suite.expect(!fixture.sourceDestroyed() && owner.stateUploadRequestPending &&
+                   fixture.queued(NeuronTopic::stopDrainedReplacement),
+               "stop_unanswered_for_long_asks_for_an_inventory");
+  if (fixture.sourceDestroyed()) return;
+
+  const int64_t now = Time::msSinceBoot();
+  inventory(brain.masterAuthorityEpoch, owner.neuron.ioGeneration, fixture.source.replacementTCPStopUnansweredSinceMs - 1);
+  drive(5'000);
+  suite.expect(!fixture.sourceDestroyed(), "inventory_from_before_the_stop_settles_no_drain");
+  if (fixture.sourceDestroyed()) return;
+  inventory(brain.masterAuthorityEpoch + 1, owner.neuron.ioGeneration, now);
+  drive(5'000);
+  suite.expect(!fixture.sourceDestroyed(), "inventory_of_another_authority_epoch_settles_no_drain");
+  if (fixture.sourceDestroyed()) return;
+  inventory(brain.masterAuthorityEpoch, owner.neuron.ioGeneration - 1, now);
+  drive(5'000);
+  suite.expect(!fixture.sourceDestroyed(), "inventory_of_an_earlier_stream_settles_no_drain");
+  if (fixture.sourceDestroyed()) return;
+
+  deliverInventory(true);
+  suite.expect(!owner.stateUploadRequestPending && owner.runtimeReady, "lost_source_inventory_reply_is_accepted");
+  drive(5'000);
+  suite.expect(!fixture.sourceDestroyed() && fixture.queued(NeuronTopic::stopDrainedReplacement) &&
+                   !owner.stateUploadRequestPending,
+               "source_still_on_its_machine_is_only_told_to_stop_again");
+  if (fixture.sourceDestroyed()) return;
+
+  drive(limitMs);
+  suite.expect(owner.stateUploadRequestPending, "source_that_does_not_stop_is_looked_for_again");
+  deliverInventory(false);
+  suite.expect(!fixture.sourceDestroyed(), "an_inventory_alone_ends_no_drain");
+  if (fixture.sourceDestroyed()) return;
+  drive(5'000);
+  suite.expect(fixture.sourceDestroyed() && !brain.pendingReplacementTCPRetirements.contains(fixture.sourceUUID) &&
+                   !fixture.queued(NeuronTopic::killContainer) && !fixture.retiring.containers.contains(fixture.sourceView),
+               "source_absent_from_the_inventory_after_the_stop_ends_its_drain");
+}
+
 // (d) Every planned stop drains behind a member of the same endpoints: for
 // scale-in, compaction relocation, a planned machine drain or a canary
 // rollback that member belongs to the source's own deployment. A planned

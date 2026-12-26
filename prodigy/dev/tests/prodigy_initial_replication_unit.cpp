@@ -155,6 +155,114 @@ int main()
   recover(105, Case::exhausted);
   recover(106, Case::served);
   recover(107, Case::unknownHistory);
+
+  // A version that an earlier master accepted and may have run. Brain 2 holds
+  // its image unless both others are gone.
+  brain.servedDeploymentHistoryKnown = true;
+  // Credentials that make this Brain one that a majority elects.
+  brain.hasCompletedInitialMasterElection = true;
+  auto& root = brain.masterAuthorityRuntimeState.transportCredentialAuthorityRoot;
+  root.authorityEpoch = root.keyEpoch = root.authorityGeneration = root.root[0] = 1;
+  ProdigyTransportCredentialEnrollment enrollment;
+  enrollment.nodeUUID = self.uuid;
+  enrollment.clusterUUID = brain.brainConfig.clusterUUID;
+  enrollment.authorityEpoch = enrollment.keyEpoch = enrollment.authorityGeneration = 1;
+  enrollment.role = ProdigyTransportCredentialNodeRole::brain;
+  enrollment.state = ProdigyTransportCredentialEnrollmentState::active;
+  brain.masterAuthorityRuntimeState.transportCredentialEnrollments.push_back(enrollment);
+  expect(brain.authorityElectionRequired() && brain.isActiveMaster(), "a_majority_elects_this_master");
+  enum class Others { gone, oneGone, oneLeaves, oneSilent };
+  auto recoverWithoutEveryBrain = [&](uint16_t app, Others others) {
+    BrainView third;
+    third.uuid = 3;
+    third.connected = third.isFixedFile = others == Others::oneLeaves || others == Others::oneSilent;
+    third.fslot = 12;
+    brain.brains.insert(&third);
+    ApplicationDeployment head;
+    head.plan.config.applicationID = app;
+    head.plan.config.versionID = 1;
+    head.plan.config.type = ApplicationType::stateless;
+    head.plan.stateless.nBase = 1;
+    head.recoveredFromEarlierMaster = true;
+    const uint64_t id = head.plan.config.deploymentID();
+    brain.deployments.insert_or_assign(id, &head);
+    brain.deploymentsByApp.insert_or_assign(app, &head);
+    const uint32_t failures = brain.failures;
+    if (others != Others::gone) head.brainBlobEchoPeerKeys.insert(2);
+    head.recoverAfterReboot();
+    const auto start = head.brainReplicationWaitStartedMs;
+    const auto attempt = brain.deploymentReplicationAttemptTimeoutMs(&head);
+    if (others == Others::oneGone)
+    {
+      expect(!start && head.nTargetBase == 1, "recovered_head_starts_without_a_dead_brain");
+    }
+    else
+    {
+      expect(start > 0 && !head.nTargetBase, "recovered_head_waits_for_a_majority_and_for_connected_brains");
+      int64_t now = start;
+      if (others == Others::oneLeaves) third.connected = false;
+      else
+      {
+        for (uint32_t n = 0; n < brain.deploymentReplicationMaxAttempts; ++n)
+          brain.driveDeploymentReplicationDeadlines(now += attempt);
+        expect(!head.nTargetBase, "recovered_head_gives_a_silent_brain_every_attempt");
+      }
+      if (others == Others::gone) head.brainBlobEchoPeerKeys.insert(3);
+      expect(brain.failures == failures && head.state == DeploymentState::none && head.brainReplicationWaitStartedMs == start,
+             "missing_brains_do_not_fail_a_recovered_head");
+      // The heartbeat owes it a recovery pass, but not while a connected
+      // Brain blocks that pass: tasks wait for an owed one.
+      Machine thirdMachine;
+      third.machine = &thirdMachine;
+      third.registrationFresh = true;
+      const bool blocked = third.connected;
+      brain.driveDeploymentReplicationDeadlines(now + 1);
+      expect(brain.deploymentRecoveryOwed == !blocked && (head.brainReplicationWaitStartedMs == start) == blocked,
+             "heartbeat_owes_a_recovery_pass_that_can_run");
+      third.connected = false;
+      brain.driveDeploymentReplicationDeadlines(now + 2);
+      expect(brain.deploymentRecoveryOwed && !head.brainReplicationWaitStartedMs, "a_majority_of_copies_owes_a_recovery_pass");
+      head.recoverAfterReboot();
+      expect(head.nTargetBase == 1 && brain.failures == failures, "recovery_pass_starts_a_recovered_head_with_a_majority");
+      brain.deploymentRecoveryOwed = false;
+      third.machine = nullptr;
+    }
+    brain.deploymentsByApp.erase(app);
+    brain.deployments.erase(id);
+    brain.brains.erase(&third);
+  };
+  recoverWithoutEveryBrain(108, Others::gone);
+  recoverWithoutEveryBrain(109, Others::oneGone);
+  recoverWithoutEveryBrain(110, Others::oneLeaves);
+  recoverWithoutEveryBrain(111, Others::oneSilent);
+
+  // A new version starts without a Brain that is gone, if that Brain is known
+  // to yield an election until it has its copies. An older one would cull them.
+  auto admitWithoutThird = [&](uint16_t app, bool yields, bool connected) {
+    BrainView third;
+    third.uuid = 3;
+    third.connected = third.isFixedFile = third.registrationFresh = connected;
+    third.fslot = 12;
+    brain.brains.insert(&third);
+    brain.provenBrainCapabilities.clear();
+    brain.provenBrainCapabilities[3] = {2 | (yields ? ProdigyAuthorityElectionYieldCapability : 0), ProdigyBinaryVersion};
+    ApplicationDeployment version;
+    version.plan.config.applicationID = app;
+    version.plan.config.versionID = 1;
+    const bool alone = brain.deploymentReplicationSuffices(&version);
+    version.brainBlobEchoPeerKeys.insert(2);
+    const bool withMajority = brain.deploymentReplicationSuffices(&version);
+    brain.transportCredentialBootstrapRequired = false;
+    brain.hasCompletedInitialMasterElection = false;
+    const bool withoutElection = brain.deploymentReplicationSuffices(&version);
+    brain.hasCompletedInitialMasterElection = true;
+    brain.brains.erase(&third);
+    expect(!alone && !withoutElection && withMajority == (yields && !connected),
+           withMajority ? "new_version_starts_without_a_dead_brain_that_yields" : "new_version_waits_for_every_other_brain");
+  };
+  admitWithoutThird(112, true, false);
+  admitWithoutThird(113, false, false);
+  admitWithoutThird(114, true, true);
   thisBrain = nullptr;
   thisNeuron = nullptr;
   return failed ? 1 : 0;

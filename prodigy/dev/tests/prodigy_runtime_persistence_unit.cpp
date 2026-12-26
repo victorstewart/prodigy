@@ -3452,8 +3452,29 @@ static void testLegacyReplicatedCandidateFencesOrdinarySnapshots(TestSuite& suit
     suite.expect(brain.snapshotProjectionAdmission(snapshot) == BrainBase::UpdateSelfPersistenceAdmission::admitted,
                  "legacy_snapshot_admitted_after_candidate_receipt");
     brain.retryDeferredPersistenceBackpressureContinuations();
+    // The elected master's topology replaces a later version that only this
+    // Brain saved. The caller repeats one that the store refuses, so it is
+    // never held back and put over a newer one afterwards.
+    const ClusterTopology elected = runtimePersistenceTopology(5, 0x7b02);
+    bool olderRefused = false, heldRefused = false, electedReceipt = false, electedDurable = false, laterSnapshotHasIt = false;
+    ClusterTopology saved = {};
     ring.tickAction = [&] {
-      if (topologyReceipt) { Ring::exit = true; return; }
+      if (electedReceipt) { Ring::exit = true; return; }
+      if (topologyReceipt && saved.version == 0)
+      {
+        (void)brain.loadAuthoritativeClusterTopology(saved);
+        brain.persistAuthoritativeClusterTopologyAsync(elected, [&](bool durable) { olderRefused = !durable; });
+        brain.pendingReplicatedMasterAuthorityTransition = std::make_shared<Brain::PendingReplicatedMasterAuthorityTransition>();
+        brain.replaceAuthoritativeClusterTopologyAsync(elected, [&](bool durable) { heldRefused = !durable; });
+        brain.pendingReplicatedMasterAuthorityTransition.reset();
+        brain.replaceAuthoritativeClusterTopologyAsync(elected, [&](bool durable) {
+          electedReceipt = true;
+          electedDurable = durable;
+        });
+        ClusterTopology newest = {};
+        laterSnapshotHasIt = brain.loadAuthoritativeClusterTopologyForMutation(newest) && newest == elected &&
+            brain.buildPersistentBrainSnapshot().topology == elected;
+      }
       ring.armTick(1);
     };
     ring.armTick(1);
@@ -3461,9 +3482,11 @@ static void testLegacyReplicatedCandidateFencesOrdinarySnapshots(TestSuite& suit
     Ring::start();
     ProdigyPersistentBrainSnapshot stored = {};
     String failure;
-    suite.expect(!ring.timedOut && topologyReceipt && topologyDurable &&
-                     store.loadBrainSnapshot(stored, &failure) && stored.topology == topology,
+    suite.expect(!ring.timedOut && topologyReceipt && topologyDurable && saved == topology,
                  "legacy_topology_held_behind_candidate_lands_after_receipt");
+    suite.expect(olderRefused && heldRefused && laterSnapshotHasIt && electedDurable &&
+                     store.loadBrainSnapshot(stored, &failure) && stored.topology == elected,
+                 "elected_topology_replaces_a_later_version");
   }
   writer.reset();
   io->stop();
@@ -4078,6 +4101,12 @@ static void testApplicationIDCandidateProjection(TestSuite& suite)
   ordinary.reservedApplicationIDsByName.insert_or_assign("Archive"_ctv, 92);
   suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false) == Admission::rejected,
                "v12_newer_snapshot_retains_forward_index");
+  // The live apply decides when a later term replaces what this Brain saved alone.
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false, true) == Admission::admitted,
+               "v12_candidate_of_a_later_term_replaces_the_saved_history");
+  ordinary.runtimeState.generation = package.runtimeState.generation - 1;
+  suite.expect(ProdigyBrain::applicationIDSnapshotAdmission(ordinary, &package, false, true) == Admission::rejected,
+               "v12_candidate_of_a_later_term_retains_generation");
 
   // A durable follower snapshot can precede live apply. A newer ordinary
   // projection must retain the receipt at every subsequent generation.

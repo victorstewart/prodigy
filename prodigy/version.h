@@ -13,7 +13,9 @@
 // Version 73 can forward a completed shard withdrawal to a restarted member.
 // Version 74 reads authority snapshots of more than 4096 container records.
 // Version 75 can give a conditional handoff up and reopen the predecessor.
-constexpr inline uint64_t ProdigyBinaryVersion = 75;
+// Version 76 stops containers from creating Linux namespaces, and reads the
+// plan setting that allows it.
+constexpr inline uint64_t ProdigyBinaryVersion = 76;
 
 // Version 70 already confirms ordinary container launches. Only an identified
 // initial cohort needs the operation ID in the launch receipt.
@@ -25,6 +27,9 @@ constexpr inline uint64_t ProdigyLargeContainerSnapshotMinimumVersion = 74;
 // Version 72 is the first number reserved after the v45 authority snapshot,
 // which records resize adoptions. An older Brain rejects that snapshot.
 constexpr inline uint64_t ProdigyResizeAdoptionMinimumVersion = 72;
+// An older Brain or Neuron reads config.allowNestedNamespaces as a capability
+// that it does not approve, and refuses the plan or the container.
+constexpr inline uint64_t ProdigyNestedNamespacesMinimumVersion = 76;
 
 // Versions 19 and 20 reject unknown Brain topics. This floor chooses the wire
 // vocabulary only; an authenticated, current-connection acknowledgement is

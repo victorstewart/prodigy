@@ -130,12 +130,13 @@ run_successful_reimage_case()
 
 run_dead_command_case()
 {
-   # The command never reboots its machine, so the Brain's 2 s reboot deadline
-   # must fail the update closed.
+   # The command never reboots its machine. The Brain's 2 s reboot deadline
+   # must end the rollout and leave every machine in service.
    run_os_update_harness portablelinux deadline true \
       --duration=70 \
       --test-os-update-command-reboot-deadline-ms=2000 \
-      --require-cluster-report-substring="hardwareFailure=1" \
+      --expect-peer-recovery=1 \
+      --expect-full-brain-registration=1 \
       --expect-os-update-reboots=0
 }
 
@@ -161,7 +162,7 @@ run_case "successful_reimage_with_master_crash" run_successful_reimage_case "suc
    --expect-master-change=1 \
    --expect-peer-recovery=1
 
-run_case "dead_update_command_deadline_fail_closed" run_dead_command_case
+run_case "dead_update_command_keeps_every_machine" run_dead_command_case
 run_case "missing_distro_policy_disables_all_updates" run_missing_policy_case
 
 echo "OS_UPDATE_REIMAGE_RUNTIME_SUMMARY total=${total_cases} failed=${failed_cases}"

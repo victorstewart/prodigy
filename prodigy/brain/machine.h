@@ -446,6 +446,10 @@ public:
   // Why the Neuron could not begin the last OS update it was sent. It is
   // asked again; empty once it is.
   String osUpdateRefusal = {};
+  // The version it ran when it was sent its update, and how often it has
+  // returned to service on that version since.
+  String osUpdateFromVersionID = {};
+  uint8_t osUpdateUnchangedReturns = 0;
   // Compaction has planned every move. Keep the donor healthy until all
   // placements and processes are gone. Placing new work here clears the
   // flag: the machine is in use again. A new master can safely forget
@@ -457,6 +461,9 @@ public:
   TimeoutPacket *hardRebootWatchdog = nullptr;
   TimeoutPacket *osUpdateCommandWatchdog = nullptr;
   bool inBinaryUpdate = false;
+  // Its Neuron answers, but reported a container without an owner here, so
+  // its inventory was refused. Its containers run.
+  bool inventoryQuarantined = false;
   String kernel;
 
   bool isBrain = false; // iaas will flip this, and then we need to match the brain

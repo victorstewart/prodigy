@@ -3397,6 +3397,35 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
                  "provisioning_freeze_legacy_decode_clears_reused_freeze");
   }
 
+  // v51 appends the last compaction of the transport credential ledger.
+  {
+    auto compacted = v36State;
+    const auto before = encode(compacted);
+    ProdigyTransportCredentialEnrollment entry = {};
+    entry.operationUUID = 0x71;
+    entry.nodeUUID = 0x72;
+    entry.clusterUUID = 0x73;
+    entry.authorityEpoch = entry.keyEpoch = entry.authorityGeneration = 1;
+    entry.state = ProdigyTransportCredentialEnrollmentState::active;
+    if (compacted.transportCredentialEnrollments.empty()) compacted.transportCredentialEnrollments.push_back(entry);
+    compacted.generation = std::max<uint64_t>(compacted.generation, 2);
+    const auto uncompacted = encode(compacted);
+    compacted.transportCredentialsCompactedThrough = compacted.generation - 1;
+    const auto bytes = encode(compacted);
+    ProdigyMasterAuthorityRuntimeState restored = {};
+    suite.expect(masterAuthorityRecordVersion(bytes) == 51 && decodes(bytes, &compacted) &&
+                     BitseryEngine::deserializeSafe(bytes, restored) &&
+                     restored.transportCredentialsCompactedThrough == compacted.generation - 1,
+                 "credential_compaction_v51_round_trips");
+    suite.expect(!decodes(withVersion(bytes, 50)) && !decodes(withVersion(bytes, 49)), "credential_compaction_requires_its_version");
+    suite.expect(BitseryEngine::deserializeSafe(before, restored) && restored.transportCredentialsCompactedThrough == 0,
+                 "credential_compaction_earlier_decode_clears_the_generation");
+    compacted.transportCredentialsCompactedThrough = compacted.generation + 1;
+    const auto future = encode(compacted);
+    compacted.transportCredentialsCompactedThrough = 0;
+    suite.expect(!decodes(future) && encode(compacted).equals(uncompacted), "credential_compaction_absent_writes_the_prior_bytes");
+  }
+
   // v49 appends operator devices after the freeze, which may then be absent.
   {
     OperatorDevice device = {};
@@ -3447,6 +3476,60 @@ static void testDeploymentVersionReservationRuntimeStateCodec(TestSuite& suite)
     suite.expect(operatorDevicesValid(list), "operator_devices_accept_sorted_unique_devices");
     list[1].name.assign("a\nb"_ctv);
     suite.expect(!operatorDevicesValid(list), "operator_devices_reject_a_control_byte_in_a_name");
+  }
+
+  // v50 appends the failed OS update that ended the rollout, only while it holds.
+  {
+    ProdigyOSUpdateStop stop = {};
+    stop.machineUUID = (uint128_t(0x71) << 64) | 0x72;
+    stop.stoppedAtMs = 1'700'000'000'000;
+    stop.reason.assign("10.0.0.7: the update command did not reboot it"_ctv);
+    for (const auto *earlier : {&v36State, &budget})
+    {
+      auto stopped = *earlier;
+      const auto before = encode(stopped);
+      stopped.osUpdateStop = stop;
+      const auto bytes = encode(stopped);
+      ProdigyMasterAuthorityRuntimeState restored = {};
+      suite.expect(masterAuthorityRecordVersion(bytes) == 50 && decodes(bytes, &stopped) && BitseryEngine::deserializeSafe(bytes, restored) &&
+                       restored.osUpdateStop == stop, "os_update_stop_v50_round_trips");
+      suite.expect(!decodes(withVersion(bytes, 49)) && !decodes(withVersion(bytes, 51)), "os_update_stop_requires_its_version");
+      suite.expect(BitseryEngine::deserializeSafe(before, restored) && !restored.osUpdateStop.active(),
+                   "os_update_stop_earlier_decode_clears_reused_stop");
+      stopped.osUpdateStop.reason.clear();
+      suite.expect(!decodes(encode(stopped)), "os_update_stop_needs_a_reason");
+      stopped.osUpdateStop = {};
+      suite.expect(encode(stopped).equals(before), "os_update_stop_lifted_writes_the_prior_bytes");
+    }
+    // A stop and a compacted ledger are independent, and v51 carries both.
+    for (const auto *earlier : {&v36State, &budget})
+    {
+      auto plain = *earlier;
+      ProdigyTransportCredentialEnrollment entry = {};
+      entry.operationUUID = 0x71;
+      entry.nodeUUID = 0x72;
+      entry.clusterUUID = 0x73;
+      entry.authorityEpoch = entry.keyEpoch = entry.authorityGeneration = 1;
+      entry.state = ProdigyTransportCredentialEnrollmentState::active;
+      if (plain.transportCredentialEnrollments.empty()) plain.transportCredentialEnrollments.push_back(entry);
+      plain.generation = std::max<uint64_t>(plain.generation, 2);
+      const auto before = encode(plain);
+      ProdigyMasterAuthorityRuntimeState reused = {};
+      for (const auto& [stopped, compacted, version] : {std::tuple {true, true, uint64_t(51)}, std::tuple {false, false, uint64_t(0)},
+                                                        std::tuple {false, true, uint64_t(51)}, std::tuple {true, false, uint64_t(50)}})
+      {
+        auto state = plain;
+        if (stopped) state.osUpdateStop = stop;
+        if (compacted) state.transportCredentialsCompactedThrough = state.generation - 1;
+        const auto bytes = encode(state);
+        suite.expect(decodes(bytes, &state) && BitseryEngine::deserializeSafe(bytes, reused) && reused.osUpdateStop == state.osUpdateStop &&
+                         reused.transportCredentialsCompactedThrough == state.transportCredentialsCompactedThrough &&
+                         (version != 0 ? masterAuthorityRecordVersion(bytes) == version : bytes.equals(before) &&
+                                         masterAuthorityRecordVersion(bytes) < 50),
+                     "os_update_stop_and_credential_compaction_round_trip_together");
+        if (version == 51) suite.expect(!decodes(withVersion(bytes, 50)), "credential_compaction_never_reads_as_a_stop");
+      }
+    }
   }
 
   // Clearing the marks gives the exact v34 bytes back.

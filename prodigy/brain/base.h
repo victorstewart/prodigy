@@ -95,8 +95,12 @@ public:
   int64_t creationTimeMs = 0;
   uint64_t version = 0;
   bool isMasterMissing = false;
+  // This peer has heard from us that the master is missing. Never cleared:
+  // the answer that takes it back can be lost with its stream.
+  bool toldMasterMissing = false;
   bool isMasterBrain = false;
   bool quarantined = false;
+  bool retired = false; // the durable topology dropped this Brain; it never returns on this view
   bool weConnectToIt = false;
   bool forceConnectorOwnershipUntilMasterAck = false;
   bool connected = false;
@@ -106,6 +110,11 @@ public:
   bool placementPolicyCapabilityAcknowledged = false;
   bool provisioningFreezeCapabilityAcknowledged = false;
   bool operatorDevicesCapabilityAcknowledged = false;
+  bool osUpdateStopCapabilityAcknowledged = false;
+  bool transportCredentialCompactionCapabilityAcknowledged = false;
+  bool retainedContainersCapabilityAcknowledged = false;
+  // It reconciled with this master and has not been told which containers exist.
+  bool retainedContainersDue = false;
   bool growthMaximumCapabilityAcknowledged = false;
   bool panelsCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
@@ -122,6 +131,7 @@ public:
   bool transportCredentialLifecycleCapabilityAcknowledged = false;
   bool authorityElectionCapabilityAcknowledged = false;
   bool authorityElectionAbstentionAcknowledged = false;
+  bool authorityElectionYieldAcknowledged = false;
   bool applicationIDEnrollmentAcknowledged = false;
   bool apiCredentialCollectionAcknowledged = false;
   uint64_t authorityElectionRequestNonce = 0;
@@ -138,6 +148,7 @@ public:
   // for a durable revision, so it is neither a voter nor a candidate. Its
   // authorityElectionGeneration then only raises the term a successor opens.
   bool authorityElectionAbstained = false;
+  bool authorityElectionLacksCopies = false;
   uint128_t containerRetirementCapabilityUUID = 0;
   int64_t containerRetirementCapabilityBootNs = 0;
   uint64_t containerRetirementCapabilityIOGeneration = 0;
@@ -159,6 +170,9 @@ public:
   // next reconciliation request clears the marker if it still lacks the blob;
   // a stale completion cannot suppress a fresh peer generation.
   bytell_hash_map<uint64_t, uint32_t> queuedStoreArtifactTransportEpochs = {};
+  // The versions whose plan and image this Brain, as master, asked the peer
+  // for, with the transport that carried the request.
+  bytell_hash_map<uint64_t, uint32_t> requestedCopyTransportEpochs = {};
   uint8_t datacenterFragment = 0;
   String kernel;
   String osID;
@@ -172,6 +186,7 @@ public:
   uint32_t peerAddressIndex = 0;
 
   uint128_t existingMasterUUID = 0; // that master's persistent brain UUID
+  int64_t masterClaimMs = 0; // when the peer last registered with that claim
 
   BrainView()
   {
@@ -207,6 +222,7 @@ public:
     authorityElectionGeneration = 0;
     authorityElectionDigest.clear();
     authorityElectionAbstained = false;
+    authorityElectionLacksCopies = false;
   }
 
   void reset() override
@@ -220,6 +236,10 @@ public:
     placementPolicyCapabilityAcknowledged = false;
     provisioningFreezeCapabilityAcknowledged = false;
     operatorDevicesCapabilityAcknowledged = false;
+    osUpdateStopCapabilityAcknowledged = false;
+    transportCredentialCompactionCapabilityAcknowledged = false;
+    retainedContainersCapabilityAcknowledged = false;
+    retainedContainersDue = false;
     growthMaximumCapabilityAcknowledged = false;
     panelsCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
@@ -236,6 +256,7 @@ public:
     transportCredentialLifecycleCapabilityAcknowledged = false;
     authorityElectionCapabilityAcknowledged = false;
     authorityElectionAbstentionAcknowledged = false;
+    authorityElectionYieldAcknowledged = false;
     applicationIDEnrollmentAcknowledged = false;
     apiCredentialCollectionAcknowledged = false;
     clearAuthorityElectionObservation();
@@ -363,6 +384,7 @@ public:
       return;
     }
 
+    toldMasterMissing = true;
     Message::appendEcho(wBuffer, static_cast<uint16_t>(BrainTopic::masterMissing));
     Ring::queueSend(this);
   }
@@ -374,6 +396,7 @@ public:
       return;
     }
 
+    toldMasterMissing |= status;
     Message::construct(wBuffer, static_cast<uint16_t>(BrainTopic::masterMissing), status);
     Ring::queueSend(this);
   }
@@ -708,6 +731,10 @@ public:
   Vector<ProdigyDeferredStatefulScaleIntent> deferredStatefulScaleIntentRuntimeState;
   Vector<ProdigyStatefulInPlaceUpdateOperation> statefulInPlaceUpdateRuntimeState;
   Vector<ProdigyLateLaunchHealthGrace> lateLaunchHealthGraces;
+  // The wall clock minus the clock that never steps, as last seen; 0 before
+  // the first look.
+  int64_t wallClockOffsetMs = 0;
+  void followWallClock(int64_t nowMs, int64_t sinceBootMs);
   virtual void noteLateLaunchHealthGraceChanged(ApplicationDeployment * = nullptr, uint128_t = 0)
   {
     persistLocalRuntimeStateAsync();
@@ -720,12 +747,19 @@ public:
     if (!canControlNeurons() || deploymentLifecycleRecoveryPending() || lateLaunchHealthGraces.empty()) return false;
     const auto before = lateLaunchHealthGraces.size();
     lateLaunchHealthGraces.erase(std::remove_if(lateLaunchHealthGraces.begin(), lateLaunchHealthGraces.end(),
-        [&](const ProdigyLateLaunchHealthGrace& grace) { return !deployments.contains(grace.deploymentID); }),
+        [&](const ProdigyLateLaunchHealthGrace& grace) {
+          return !deployments.contains(grace.deploymentID) && !copiesLackedAtPromotion.contains(grace.deploymentID);
+        }),
         lateLaunchHealthGraces.end());
     if (lateLaunchHealthGraces.size() == before) return false;
     noteLateLaunchHealthGraceChanged();
     return true;
   }
+  // Versions that this master's own state named when it took over without
+  // their plan. They are not gone while another Brain can still send it.
+  bytell_hash_set<uint64_t> copiesLackedAtPromotion;
+  // Live versions whose image is not in this master's store.
+  bytell_hash_set<uint64_t> imagesLacked;
   // Every deployment that has completed a rollout.  Deployment state is not
   // replicated, so this is how a promoted master tells a deployment that
   // has served from an interrupted first rollout.  While the history is not
@@ -891,6 +925,15 @@ public:
   BrainFailedDeploymentCleanerDispatcher failedDeploymentCleanerDispatcher;
   bool failedDeploymentCleanerArmed = false;
   bytell_hash_map<uint64_t, FailedDeploymentRecord> failedDeployments;
+
+  // Rollouts that failed after the operator cancelled them. The cancellation
+  // record stands instead, unless this master cannot make it durable.
+  struct RolloutFailure {
+    String reason;
+    DeploymentStatusReport report;
+    bool preserveRoutableResourceLeases = false;
+  };
+  bytell_hash_map<uint64_t, RolloutFailure> failuresBehindCancellation;
 
   bytell_hash_set<uint32_t> usedMachineFragments;
 
@@ -1434,6 +1477,10 @@ public:
 
   uint32_t expireFailedDeployments(int64_t nowMs);
 
+  // Whether a member of this version, which just failed, may still have a
+  // process.
+  static bool failedVersionMayServe(const ApplicationDeployment *deployment);
+
   void armFailedDeploymentCleaner(int64_t nowMs = Time::now<TimeResolution::ms>())
   {
     if (failedDeployments.empty())
@@ -1522,6 +1569,19 @@ public:
     armFailedDeploymentCleaner();
   }
 
+  // The cancellation was refused, so its record is gone and a failure that
+  // it hid is this version's outcome after all.
+  void recordFailureBehindRefusedCancellation(ApplicationDeployment *deployment, uint64_t deploymentID)
+  {
+    auto hidden = failuresBehindCancellation.find(deploymentID);
+    if (hidden == failuresBehindCancellation.end()) return;
+    RolloutFailure failure = std::move(hidden->second);
+    failuresBehindCancellation.erase(hidden);
+    if (deployment == nullptr) return;
+    deploymentFailed(deployment, uint16_t(deploymentID >> 48), deploymentID, failure.reason, std::move(failure.report),
+                     failure.preserveRoutableResourceLeases);
+  }
+
   void deploymentFailed(
       ApplicationDeployment *deployment,
       uint16_t applicationID,
@@ -1530,6 +1590,23 @@ public:
       DeploymentStatusReport terminalReport,
       bool preserveRoutableResourceLeases = false)
   {
+    if (auto cancelled = failedDeployments.find(deploymentID);
+        cancelled != failedDeployments.end() && cancelled->second.hasOperatorCancellation)
+    {
+      // The operator's cancellation decides this version's outcome: its
+      // record names the successor that runs next, and its owner releases the
+      // leases once the containers are gone.
+      RolloutFailure& failure = failuresBehindCancellation[deploymentID];
+      failure.reason.assign(reason);
+      failure.report = std::move(terminalReport);
+      failure.preserveRoutableResourceLeases = preserveRoutableResourceLeases;
+      String message = {};
+      message.snprintf<"the rollout failed while it was being cancelled: {}"_ctv>(failure.reason);
+      pushSpinApplicationProgressToMothership(deployment, message);
+      operatorCancellationContainersTerminated(deployment);
+      return;
+    }
+
     spinApplicationFailed(deployment, reason);
 
     FailedDeploymentRecord failed = {};
@@ -1543,7 +1620,11 @@ public:
     // can rebuild a takeover of it (relinkRecoveredFailedVersionTakeover).
     replicateOrdinaryFailedDeployment(failed);
     failedDeployments.insert_or_assign(deploymentID, std::move(failed));
-    if (preserveRoutableResourceLeases == false)
+    // A member that serves on keeps its address, source ports, name and
+    // certificate: released, they could be given to another application under
+    // it. Whoever retires this version releases them, the failed-deployment
+    // cleaner once its last member is gone.
+    if (preserveRoutableResourceLeases == false && failedVersionMayServe(deployment) == false)
     {
       releaseRoutableResourceLeasesForDeployment(deploymentID);
     }
@@ -1876,6 +1957,7 @@ public:
     if (brain == nullptr || brain->canQueueSend() == false ||
         !BitseryEngine::deserializeSafe(serializedPlan, deploymentPlan) ||
         deploymentPlan.config.deploymentID() != deploymentID) return false;
+    if (imagesLacked.contains(deploymentID)) return false; // a failed read closes the stream
     const uint32_t transportEpoch = brain->transportEpoch;
     auto queued = brain->queuedStoreArtifactTransportEpochs.find(deploymentID);
     if (queued != brain->queuedStoreArtifactTransportEpochs.end())

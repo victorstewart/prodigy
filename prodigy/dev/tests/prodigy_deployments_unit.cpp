@@ -205,6 +205,8 @@ public:
   }
   uint32_t progressCount = 0;
   uint64_t launchEpoch = 1;
+  bool holdsAuthority = true;
+  bool canControlNeurons() const override { return holdsAuthority; }
   uint64_t containerLaunchAuthorityEpoch() const override { return canControlNeurons() ? launchEpoch : 0; }
   std::vector<std::string> progressLog;
 
@@ -222,6 +224,7 @@ public:
   const Machine *pendingBundleTransitionMachine = nullptr;
   bool credentialLaunchAvailable = true;
   bool credentialBundleAvailable = true;
+  uint64_t credentialsMissingFor = 0; // one deployment
   UpdateSelfPersistenceAdmission persistenceAdmission = UpdateSelfPersistenceAdmission::admitted;
   UpdateSelfPersistenceAdmission updateSelfPersistenceAdmission() override { return persistenceAdmission; }
   bool holdRuntimePersistence = false;
@@ -388,13 +391,14 @@ public:
     return retirementSettled;
   }
 
-  bool deploymentApiCredentialsAvailableForLaunch(const DeploymentPlan&, String *failure = nullptr) const override
+  bool deploymentApiCredentialsAvailableForLaunch(const DeploymentPlan& deploymentPlan, String *failure = nullptr) const override
   {
-    if (credentialLaunchAvailable == false && failure)
+    const bool available = credentialLaunchAvailable && deploymentPlan.config.deploymentID() != credentialsMissingFor;
+    if (available == false && failure)
     {
       failure->assign("credential expired"_ctv);
     }
-    return credentialLaunchAvailable;
+    return available;
   }
 
   bool applyCredentialsToContainerPlan(const DeploymentPlan& deploymentPlan, const ContainerView& container, ContainerPlan& containerPlan) override
@@ -442,6 +446,7 @@ public:
   ApplicationLifetime lastRequestedLifetime = ApplicationLifetime::base;
   uint32_t lastRequestedMachines = 0;
 
+  bool refusesMachines = false;
   void requestMachines(MachineTicket *ticket, ApplicationDeployment *deployment, ApplicationLifetime lifetime, uint32_t nMore) override
   {
     requestMachinesCount += 1;
@@ -449,6 +454,14 @@ public:
     lastMachineTicket = ticket;
     lastRequestedLifetime = lifetime;
     lastRequestedMachines = nMore;
+    if (refusesMachines == false) return;
+    ticket->nMore = 0; // as Brain::failMachineTicket
+    if (ticket->awaitingMachine && ticket->coro != nullptr)
+    {
+      ticket->nNow = 0;
+      ticket->machineNow = nullptr;
+      ticket->coro->co_consume();
+    }
   }
 
   bool persistLocalRuntimeState(void) override
@@ -2541,6 +2554,7 @@ struct ProdigyDeploymentTargetTestAccess {
   static void growShardGroupsAt(ApplicationDeployment& deployment, int64_t nowMs) { deployment.growStatefulShardGroups(nowMs); }
   static bool autoscaleArmed(const ApplicationDeployment& deployment) { return deployment.autoscaleTimerArmed; }
   static void fireAutoscale(ApplicationDeployment& deployment) { deployment.dispatchTimeout(&deployment.autoscaleTimer); }
+  static TimeoutPacket& autoscaleTimer(ApplicationDeployment& deployment) { return deployment.autoscaleTimer; }
   static TimeoutPacket& shardTimer(ApplicationDeployment& deployment) { return deployment.shardTimer; }
   static bool admitShardGroup(ApplicationDeployment& deployment) { return deployment.admitNextStatefulShardGroup(); }
   static void rollbackCanaries(ApplicationDeployment& deployment) { deployment.rollbackFailedCanaries(); }
@@ -2562,6 +2576,15 @@ struct ProdigyDeploymentTargetTestAccess {
   static ApplicationDeployment *failedRemnant(const ApplicationDeployment& deployment) { return deployment.failedRemnant; }
   static bool cpuStepRefusalReported(const ApplicationDeployment& deployment) { return deployment.statefulCPUStepRefusalReported; }
   static int64_t shardGrowthObservation(const ApplicationDeployment& deployment) { return deployment.lastShardGrowthObservationMs; }
+  static void forgetScalerEvaluations(ApplicationDeployment& deployment) { deployment.lastHorizontalScalerEvaluationsMs.clear(); }
+  static void setScalingFloors(ApplicationDeployment& deployment, int64_t atMs)
+  {
+    deployment.verticalLastEffectiveResizeMs = deployment.lastShardGrowthObservationMs = atMs;
+  }
+  static std::pair<int64_t, int64_t> scalingFloors(const ApplicationDeployment& deployment)
+  {
+    return {deployment.verticalLastEffectiveResizeMs, deployment.lastShardGrowthObservationMs};
+  }
   static bool complete(ApplicationDeployment& deployment) { return deployment.setDeploymentRunning(); }
   static bool shardHandoffTimerInitialized(const ApplicationDeployment& deployment)
   {
@@ -3447,6 +3470,7 @@ static void testStatefulHorizontalScalerGrowsWholeGroups(TestSuite& suite)
 // of clamping or wrapping the target.
 static void testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(TestSuite& suite)
 {
+  ScopedFreshRing ring;
   TestBrain brain;
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
@@ -3484,11 +3508,82 @@ static void testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(TestSuite& suit
   thisBrain = savedBrain;
 }
 
+// A version refused for its shard groups says why, once. Recovery's refusal
+// keeps the version, whose members may still serve unreported; a rollout's
+// leaves its predecessor serving; a measurement records nothing.
+static void testShardGroupRefusalIsRecorded(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  TestBrain brain;
+  BrainBase *savedBrain = thisBrain;
+  thisBrain = &brain;
+  const DeploymentPlan plan = storeRecoveryPlan(storeClientPrefixes[0], true);
+  const uint64_t deploymentID = plan.config.deploymentID();
+  const auto recorded = [&](uint64_t id) {
+    auto found = brain.failedDeployments.find(id);
+    return found != brain.failedDeployments.end() && found->second.hasTerminalReport &&
+        stringContains(found->second.reason, "holds 3 shard groups") && stringContains(found->second.reason, "neverShard");
+  };
+
+  brain.desiredGroups = 3;
+  {
+    ApplicationDeployment recovered = {};
+    recovered.plan = plan;
+    brain.deployments.insert_or_assign(deploymentID, &recovered);
+    brain.deploymentsByApp.insert_or_assign(plan.config.applicationID, &recovered);
+    recovered.recoverAfterReboot();
+    recovered.recoverAfterReboot();
+    suite.expect(recovered.state == DeploymentState::failed && recovered.stateChangedAtMs > 0 && recorded(deploymentID) && brain.failureCount == 1,
+                 "shard_group_refusal_at_recovery_is_recorded_once");
+    const int64_t later = Time::now<TimeResolution::ms>() + 86'400'000LL;
+    (void)brain.expireFailedDeployments(later);
+    (void)brain.expireFailedDeployments(later + 86'400'000LL);
+    suite.expect(brain.deployments.contains(deploymentID) && brain.failedDeployments.contains(deploymentID),
+                 "shard_group_refusal_at_recovery_keeps_the_version");
+    brain.deployments.erase(deploymentID);
+    brain.deploymentsByApp.erase(plan.config.applicationID);
+    brain.failedDeployments.clear();
+  }
+  {
+    ApplicationDeployment measured = {};
+    measured.plan = plan;
+    (void)measured.measure();
+    suite.expect(brain.failedDeployments.empty() && brain.failureCount == 1, "shard_group_refusal_of_a_measurement_records_nothing");
+  }
+  brain.desiredGroups = 0;
+  {
+    ApplicationDeployment serving = {}, rollout = {};
+    serving.plan = rollout.plan = plan;
+    serving.plan.stateful.neverShard = false;
+    rollout.plan.config.versionID += 1;
+    rollout.plan.canaryCount = 0;
+    serving.nShardGroups = 3;
+    serving.state = DeploymentState::running;
+    rollout.state = DeploymentState::waitingToDeploy;
+    serving.next = &rollout;
+    rollout.previous = &serving;
+    const uint64_t rolloutID = rollout.plan.config.deploymentID();
+    brain.deployments.insert_or_assign(deploymentID, &serving);
+    brain.deployments.insert_or_assign(rolloutID, &rollout);
+    brain.deploymentsByApp.insert_or_assign(plan.config.applicationID, &rollout);
+    serving.rollForward();
+    suite.expect(rollout.state == DeploymentState::failed && recorded(rolloutID) && brain.failureCount == 2 && rollout.toSchedule.empty() &&
+                     rollout.nSuspended == 0,
+                 "shard_group_refusal_of_a_rollout_is_recorded");
+    suite.expect(serving.state == DeploymentState::running && serving.nShardGroups == 3,
+                 "shard_group_refusal_of_a_rollout_returns_to_its_predecessor");
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+  }
+  thisBrain = savedBrain;
+}
+
 // Recovery, inheritance and deferred scaling follow neverShard alone: a
 // sharded store keeps and grows whole groups, a neverShard store fails closed
 // on a second group, and either one persists an in-place resize.
 static void testStatefulRecoveryFollowsThePlanNotTheApplication(TestSuite& suite)
 {
+  ScopedFreshRing ring;
   TestBrain brain;
   BrainBase *savedBrain = thisBrain;
   thisBrain = &brain;
@@ -5852,6 +5947,29 @@ static void testStatefulVerticalGrowthRule(TestSuite& suite)
                      f.deployment.plan.config.memoryMB == 512 && f.brain.servingResourceCalls == 0,
                  storageRuleFirst ? "saturated_storage_adds_a_group_despite_a_storage_triggered_memory_rule"
                                   : "saturated_storage_adds_a_group_whatever_the_rule_order");
+  }
+
+  {
+    // A group whose members could not start is not begun, and the report says
+    // why. The scaler adds it once the credential is there.
+    Fixture f(suite);
+    f.deployment.plan.verticalScalers.push_back(f.rule(storage, D::storage));
+    for (Machine& machine : f.machines) machine.storageCapacity.dataMB = f.deployment.plan.config.storageMB;
+    f.brain.credentialsMissingFor = f.deployment.plan.config.deploymentID();
+    for (uint32_t round = 0; round < 3; ++round)
+    {
+      f.high(storage);
+      f.tick();
+    }
+    suite.expect(f.ready && f.deployment.nShardGroups == 1 && !f.deployment.deployingNewShardGroup &&
+                     f.deployment.state == DeploymentState::running && f.brain.failureCount == 0 && f.deployment.containers.size() == 3 &&
+                     stringContains(f.deployment.generateReport().rolloutHold, "no member can start"),
+                 "missing_credential_holds_a_new_shard_group");
+    f.brain.credentialsMissingFor = 0;
+    f.high(storage);
+    f.tick();
+    suite.expect(f.deployment.nShardGroups == 2 && f.deployment.deployingNewShardGroup && f.deployment.credentialHold.empty(),
+                 "renewed_credential_adds_the_shard_group");
   }
 
   {
@@ -11553,6 +11671,138 @@ static void testLateHealthRecoveryGaps(TestSuite& suite)
 // fails an interrupted first rollout by name, but replaces a member of a
 // deployment that has served (or may have: history unknown) and never fails
 // that deployment for it.
+// The wall clock can be set back or forward under a running Brain. A step
+// must neither pause scaling nor fail a launch that is still in time.
+static void testWallClockStepMovesEveryDeadline(TestSuite& suite)
+{
+  constexpr int64_t hourMs = 3'600'000;
+  // As if the clock had shown aheadMs more than it does now until this moment.
+  auto wasAhead = [](TestBrain& brain, int64_t aheadMs) {
+    brain.wallClockOffsetMs = Time::now<TimeResolution::ms>() - Time::msSinceBoot() + aheadMs;
+  };
+  for (int64_t aheadMs : {hourMs, -hourMs})
+  {
+    const std::string name = std::string("wall_clock_step_") + (aheadMs > 0 ? "back_" : "forward_");
+    ScopedFreshRing ring;
+    {
+      TestBrain brain;
+      BrainBase *savedBrain = thisBrain;
+      thisBrain = &brain;
+      ApplicationDeployment deployment = {};
+      seedCommonPlan(deployment, false);
+      deployment.plan.stateless.nBase = 1;
+      deployment.state = DeploymentState::running;
+      deployment.nTargetBase = 1;
+      const uint64_t deploymentID = deployment.plan.config.deploymentID();
+      brain.deployments.insert_or_assign(deploymentID, &deployment);
+      const int64_t nowMs = Time::now<TimeResolution::ms>();
+      HorizontalScaler rule = {};
+      rule.name.assign(ProdigyMetrics::runtimeContainerCpuUtilPctName);
+      rule.lookbackSeconds = 300;
+      rule.minEvaluationIntervalSeconds = 60;
+      rule.percentile = 90.;
+      rule.threshold = 80.;
+      rule.lifetime = ApplicationLifetime::base;
+      deployment.plan.horizontalScalers.push_back(rule);
+      auto read = [&](int64_t agoMs) {
+        // The rule was read this long ago, by the clock of that time.
+        const int64_t readAtMs = nowMs + aheadMs - agoMs;
+        ProdigyDeploymentTargetTestAccess::clearScalerStates(deployment);
+        brain.metrics.record(deploymentID, 17, ProdigyMetrics::runtimeContainerCpuUtilPctKey(), readAtMs, 70.);
+        ProdigyDeploymentTargetTestAccess::evaluateAt(deployment, readAtMs);
+        wasAhead(brain, aheadMs);
+        brain.metrics.record(deploymentID, 17, ProdigyMetrics::runtimeContainerCpuUtilPctKey(), nowMs, 71.);
+        ProdigyDeploymentTargetTestAccess::fireAutoscale(deployment);
+        const auto& states = ProdigyDeploymentTargetTestAccess::lastScalerStates(deployment);
+        return states.size() == 1 ? states[0].queryTimeMs - nowMs : INT64_MIN;
+      };
+      const int64_t due = read(61'000);
+      suite.expect(due >= 0 && due < 10'000, (name + "keeps_a_scaling_rule_on_its_interval").c_str());
+      ProdigyDeploymentTargetTestAccess::forgetScalerEvaluations(deployment);
+      const int64_t cooling = read(20'000);
+      suite.expect(cooling >= -20'100 && cooling <= -19'900, (name + "keeps_the_rest_of_a_cooldown").c_str());
+
+      ProdigyDeploymentTargetTestAccess::setScalingFloors(deployment, nowMs + aheadMs - 30'000);
+      wasAhead(brain, aheadMs);
+      ProdigyDeploymentTargetTestAccess::fireAutoscale(deployment);
+      const auto [resizedAtMs, grownAtMs] = ProdigyDeploymentTargetTestAccess::scalingFloors(deployment);
+      suite.expect(std::abs(resizedAtMs - (nowMs - 30'000)) < 100 && std::abs(grownAtMs - (nowMs - 30'000)) < 100,
+                   (name + "moves_the_floors_of_the_next_vertical_step").c_str());
+      ProdigyDeploymentTargetTestAccess::cancelAutoscaleTimeout(deployment);
+      brain.deployments.erase(deploymentID);
+      thisBrain = savedBrain;
+    }
+    {
+      LateHealthHarness h(suite, false, 2, aheadMs > 0 ? 19'706'000 : 19'706'100);
+      if (!h.machineReady) continue;
+      ContainerView *held = h.member(0), *awaited = h.member(1);
+      const uint128_t uuid = held->uuid;
+      h.deployment.containerFailed(held, Time::now<TimeResolution::ms>(), prodigyContainerHealthDeadlineSignal,
+                                   "container did not report healthy within 2000 ms of starting deployment 1"_ctv, false);
+      auto *grace = h.deployment.lateLaunchHealthGrace(uuid);
+      if (grace == nullptr)
+      {
+        suite.expect(false, (name + "late_launch_is_held").c_str());
+        continue;
+      }
+      const int64_t dueAtMs = grace->dueAtMs;
+      grace->dueAtMs += aheadMs;
+      h.deployment.promotionAwaitedLaunches[awaited->uuid] = dueAtMs + aheadMs;
+      auto& rollback = h.deployment.inPlaceRollbacks[awaited->uuid];
+      rollback.healthDueMs = dueAtMs + aheadMs;
+      wasAhead(h.brain, aheadMs);
+      h.deployment.lateLaunchHealthDeadlineExpired();
+      grace = h.deployment.lateLaunchHealthGrace(uuid);
+      suite.expect(h.deployment.state == DeploymentState::deploying && h.brain.failureCount == 0 && grace != nullptr &&
+                       std::abs(grace->dueAtMs - dueAtMs) < 100 &&
+                       std::abs(h.deployment.promotionAwaitedLaunches[awaited->uuid] - dueAtMs) < 100 &&
+                       std::abs(h.deployment.inPlaceRollbacks[awaited->uuid].healthDueMs - dueAtMs) < 100,
+                   (name + "leaves_every_launch_the_time_it_had").c_str());
+      h.deployment.inPlaceRollbacks.clear();
+      h.deployment.promotionAwaitedLaunches.clear();
+
+      // A hold whose time was over before the step is still over.
+      if (grace != nullptr) grace->dueAtMs = Time::now<TimeResolution::ms>() + aheadMs - 1'000;
+      wasAhead(h.brain, aheadMs);
+      h.deployment.lateLaunchHealthDeadlineExpired();
+      suite.expect(h.deployment.state == DeploymentState::failed && h.brain.failureCount == 1,
+                   (name + "still_ends_a_launch_that_is_out_of_time").c_str());
+    }
+  }
+
+  {
+    // A failure recorded while the clock was ahead is kept for one interval.
+    TestBrain brain;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    brain.failedDeployments[1].failedAtMs = nowMs + hourMs;
+    (void)brain.expireFailedDeployments(nowMs);
+    const bool kept = brain.failedDeployments.contains(1);
+    (void)brain.expireFailedDeployments(nowMs + int64_t(prodigyBrainFailedDeploymentCleanerIntervalMs));
+    suite.expect(kept && !brain.failedDeployments.contains(1), "wall_clock_step_back_keeps_a_failure_for_one_interval");
+    thisBrain = savedBrain;
+  }
+
+  // The machine of a recovering member can be behind this Brain's clock. An
+  // advance that has just arrived is recent all the same.
+  LateHealthHarness h(suite, true, 1, 19'706'200);
+  if (!h.machineReady) return;
+  ContainerView *member = h.member(0);
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  ProdigyRecoveryProgress frame = {};
+  frame.phase = RecoveryPhase::seeding;
+  frame.total = 10;
+  for (frame.value = 1; frame.value <= 2; ++frame.value) h.deployment.noteRecoveryProgress(member, frame, nowMs - hourMs);
+  const int64_t behind = h.deployment.recoveryAdjustedDueMs(member->uuid, nowMs);
+  frame.value = 3;
+  h.deployment.noteRecoveryProgress(member, frame, nowMs + hourMs);
+  const int64_t ahead = h.deployment.recoveryAdjustedDueMs(member->uuid, nowMs);
+  const int64_t boundMs = prodigyRecoveryStallMs(h.deployment.plan.config);
+  suite.expect(behind >= nowMs + boundMs && ahead >= behind && ahead < nowMs + boundMs + 10'000,
+               "recovery_progress_is_timed_by_the_brain_that_judges_it");
+}
+
 static void testLateHealthTakeoverOfServedDeployment(TestSuite& suite)
 {
   enum class History { firstRollout, served, unknown };
@@ -14383,6 +14633,25 @@ void ContainerManagerStorageTestAccess::destroyDuringRestart(TestSuite& suite)
                  "destroy_releases_held_isolated_cores");
   }
 
+  // A kill that found the process of an in-place update still starting only
+  // asked it to stop. The start then ended it, so no exit wait follows: the
+  // end of the update destroys the member and answers the kill, once.
+  {
+    Container *killed = makeContainer(0xD504, "pg2-killed-during-update-start");
+    killed->lcores[0] = 6;
+    killed->lcores[1] = 7;
+    killed->isolatedCoresHeld = true;
+    neuron.lcores[6] = neuron.lcores[7] = 2;
+    killed->inPlaceUpdateInProgress = true;
+    killed->pendingKillAckToBrain = true;
+    killed->killedOnPurpose = true;
+    const std::weak_ptr<uint8_t> killedLifetime = killed->storageLifetime;
+    ContainerManager::endAbandonedInPlaceUpdate(killed);
+    suite.expect(killedLifetime.expired() && neuron.lcores[6] == 0 && neuron.lcores[7] == 0,
+                 "kill_during_update_start_destroys_the_member");
+    suite.expect(neuron.killAckCount == 1 && neuron.lastKillAck == uint128_t(0xD504), "kill_during_update_start_is_acknowledged");
+  }
+
   // A cold restart that has not allocated yet names no cores: its lcores are
   // stale here (another container now holds 2 and 3) and must stay so.
   neuron.lcores[2] = neuron.lcores[3] = 2;
@@ -15978,18 +16247,8 @@ static void testShardGroupSeparationConstructiveUpdate(TestSuite& suite)
   suite.expect(placed == 1 && onSpare &&
                    shardGroupMachinesSeparated(fixture.machines, fixture.nMachines, {fixture.source, successor}),
                "shard_separation_constructive_successor_never_joins_a_live_predecessor");
-  // The other two members asked for new machines. The provider has none:
-  // the ticket fails as Brain::failMachineTicket fails it, and they wait.
-  MachineTicket *ticket = fixture.brain.lastMachineTicket;
-  suite.expect(ticket != nullptr && fixture.brain.lastRequestedMachines == 2,
-               "shard_separation_constructive_asks_for_a_machine_per_waiting_member");
-  if (ticket != nullptr)
-  {
-    ticket->nMore = 0;
-    ticket->nNow = 0;
-    ticket->machineNow = nullptr;
-    if (ticket->awaitingMachine && ticket->coro != nullptr) ticket->coro->co_consume();
-  }
+  // The other two wait for the machines the rollout frees, not for new ones.
+  suite.expect(fixture.brain.requestMachinesCount == 0, "shard_separation_constructive_asks_for_no_machine_that_it_frees_itself");
 
   bool separated = true;
   bool rolled = true;
@@ -16023,6 +16282,96 @@ static void testShardGroupSeparationConstructiveUpdate(TestSuite& suite)
                    successor->nHealthy() == 3,
                "shard_separation_constructive_rollout_waits_for_each_freed_machine_and_completes");
   fixture.source = nullptr;
+}
+
+// The provider has no machine: the ticket fails as Brain::failMachineTicket
+// fails it, and the members it was for wait.
+static void refuseMachines(TestBrain& brain)
+{
+  MachineTicket *ticket = std::exchange(brain.lastMachineTicket, nullptr);
+  if (ticket == nullptr) return;
+  ticket->nMore = ticket->nNow = 0;
+  ticket->machineNow = nullptr;
+  if (ticket->awaitingMachine && ticket->coro != nullptr) ticket->coro->co_consume();
+}
+
+// A constructive change asks only for the machines that it will not free
+// itself, and asks again when one that it freed does not take a member.
+static void testConstructiveUpdateRequestsOnlyMissingMachines(TestSuite& suite)
+{
+  enum class Shortage { noSpare, successorTooLarge, freedMachineTaken };
+  for (Shortage shortage : {Shortage::noSpare, Shortage::successorTooLarge, Shortage::freedMachineTaken})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, true, 1);
+    ApplicationDeployment *successor = fixture.successor;
+    suite.expect(fixture.ready, "constructive_supply_fixture_ready");
+    if (!fixture.ready) return;
+    TestBrain& brain = fixture.brain;
+    if (shortage == Shortage::noSpare) fixture.machines[3].state = MachineState::missing;
+    if (shortage == Shortage::successorTooLarge)
+    {
+      for (uint32_t index = 0; index < 3; ++index) fixture.machines[index].memoryMB_available = 0;
+      ++successor->plan.config.memoryMB;
+    }
+    const int32_t memoryAvailable = fixture.machines[0].memoryMB_available;
+    successor->deploy();
+    const size_t ticketGroups = brain.lastMachineTicket ? brain.lastMachineTicket->shardGroups.size() : 0;
+    if (shortage == Shortage::successorTooLarge)
+    {
+      suite.expect(brain.requestMachinesCount == 1 && brain.lastRequestedMachines == 2 && ticketGroups == 2 &&
+                       successor->containers.size() == 1 && fixture.machines[0].memoryMB_available == memoryAvailable,
+                   "constructive_update_asks_for_each_member_that_no_freed_machine_takes");
+      refuseMachines(brain);
+      continue;
+    }
+    if (shortage == Shortage::noSpare)
+    {
+      suite.expect(brain.requestMachinesCount == 1 && brain.lastRequestedMachines == 1 && ticketGroups == 1 &&
+                       successor->containers.empty() && fixture.allPredecessorsHealthy() &&
+                       fixture.machines[0].memoryMB_available == memoryAvailable && successor->nDeployed() == 0,
+                   "constructive_update_without_a_spare_machine_asks_for_one");
+      refuseMachines(brain);
+      fixture.machines[3].state = MachineState::healthy;
+      successor->waitingForManagedSupply = true;
+      successor->retryManagedPlacement();
+    }
+
+    ContainerView *launched[3] = {};
+    bool rolled = true;
+    uint32_t fewestHealthy = 3;
+    for (uint32_t round = 0; round < 3; ++round)
+    {
+      launched[round] = fixture.launchedSuccessor(round > 0 ? launched[round - 1] : nullptr, round > 1 ? launched[round - 2] : nullptr);
+      ContainerView *held = fixture.heldRetirement();
+      rolled = rolled && launched[round] != nullptr && held != nullptr;
+      if (!rolled) break;
+      fewestHealthy = std::min(fewestHealthy, fixture.healthyMembers());
+      successor->containerIsHealthy(launched[round]);
+      successor->containerIsRuntimeReady(launched[round]);
+      if (shortage != Shortage::freedMachineTaken || round != 0)
+      {
+        fixture.acknowledgeRetired(held);
+        continue;
+      }
+      // Another deployment took what the first retirement freed.
+      Machine *freed = held->machine;
+      const int32_t taken = freed->memoryMB_available;
+      freed->memoryMB_available = 0;
+      fixture.acknowledgeRetired(held);
+      suite.expect(brain.requestMachinesCount == 1 && brain.lastRequestedMachines == 1 && successor->containers.size() == 1 &&
+                       successor->state == DeploymentState::deploying,
+                   "constructive_update_asks_for_a_machine_when_the_freed_one_is_taken");
+      refuseMachines(brain);
+      freed->memoryMB_available = taken;
+      successor->waitingForManagedSupply = true;
+      successor->retryManagedPlacement();
+    }
+    suite.expect(rolled && fewestHealthy >= 3 && brain.requestMachinesCount == 1 && successor->state == DeploymentState::running &&
+                     successor->previous == nullptr && successor->nHealthy() == 3,
+                 "constructive_update_completes_on_one_more_machine_with_three_live_copies");
+    fixture.source = nullptr;
+  }
 }
 
 // Gap 2: two members update in place; the third cannot (its machine is full)
@@ -16277,30 +16626,23 @@ static void testShardGroupSeparationReportsBlockedUpdate(TestSuite& suite)
   constexpr const char *reason = "no machine without a member of shard group 0";
   ScopedStderrCapture log;
   successor->deploy();
-  MachineTicket *ticket = fixture.brain.lastMachineTicket;
-  if (ticket != nullptr)
-  {
-    ticket->nMore = 0;
-    ticket->nNow = 0;
-    ticket->machineNow = nullptr;
-    if (ticket->awaitingMachine && ticket->coro != nullptr) ticket->coro->co_consume();
-  }
 
   DeploymentStatusReport report = successor->generateReport();
   String text = {};
   report.stringify(text, 0);
   log.pause();
-  suite.expect(report.separationBlockedShardGroup == 0 && report.separationMachinesNeeded == 2 &&
+  suite.expect(report.separationBlockedShardGroup == 0 && report.separationMachinesNeeded == 0 &&
                    routineStatefulTextContains(report.rolloutHold, reason) &&
-                   routineStatefulTextContains(text, "separationBlocked: shardGroup=0 machinesNeeded=2") &&
+                   routineStatefulTextContains(report.rolloutHold, "members waiting for the machines it frees: 2") &&
+                   routineStatefulTextContains(text, "separationBlocked: shardGroup=0 machinesNeeded=0") &&
                    fixture.brain.progressContaining(reason) == 1 &&
                    successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0,
-               "shard_separation_blocked_update_reports_group_and_machines_needed");
+               "shard_separation_blocked_update_reports_what_it_waits_for");
   DeploymentStatusReport decoded = {};
   String wire = {};
   BitseryEngine::serialize(wire, report);
   suite.expect(BitseryEngine::deserializeSafe(wire, decoded) && decoded.separationBlockedShardGroup == 0 &&
-                   decoded.separationMachinesNeeded == 2 && decoded.rolloutHold.equal(report.rolloutHold),
+                   decoded.separationMachinesNeeded == 0 && decoded.rolloutHold.equal(report.rolloutHold),
                "shard_separation_blocked_report_survives_the_wire");
   log.resume();
 
@@ -16308,7 +16650,7 @@ static void testShardGroupSeparationReportsBlockedUpdate(TestSuite& suite)
   for (uint32_t pass = 0; pass < 3; ++pass) successor->architect(nullptr, false, false, false);
   log.pause();
   suite.expect(log.count(reason) == 1 && fixture.brain.progressContaining(reason) == 1 &&
-                   successor->generateReport().separationMachinesNeeded == 2,
+                   successor->generateReport().separationMachinesNeeded == 0,
                "shard_separation_blocked_update_logs_once_across_passes");
   log.resume();
 
@@ -16332,7 +16674,8 @@ static void testShardGroupSeparationReportsBlockedUpdate(TestSuite& suite)
     if (round == 0)
     {
       DeploymentStatusReport afterOne = successor->generateReport();
-      shrank = afterOne.separationBlockedShardGroup == 0 && afterOne.separationMachinesNeeded == 1;
+      shrank = afterOne.separationBlockedShardGroup == 0 && afterOne.separationMachinesNeeded == 0 &&
+          routineStatefulTextContains(afterOne.rolloutHold, "members waiting for the machines it frees: 1");
     }
   }
   report = successor->generateReport();
@@ -16341,6 +16684,25 @@ static void testShardGroupSeparationReportsBlockedUpdate(TestSuite& suite)
                    report.separationBlockedShardGroup == UINT32_MAX && report.separationMachinesNeeded == 0 && routineStatefulTextContains(report.rolloutHold, reason) == false &&
                    successor->state == DeploymentState::running,
                "shard_separation_blocked_update_clears_once_every_member_is_placed");
+  fixture.source = nullptr;
+}
+
+// With no machine free of the group, the first successor needs one and the
+// others follow on what the rollout frees.
+static void testShardGroupSeparationCountsTheMachinesMissing(TestSuite& suite)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, true, 0);
+  ApplicationDeployment *successor = fixture.successor;
+  suite.expect(fixture.ready, "shard_separation_missing_fixture_ready");
+  if (!fixture.ready) return;
+  ProdigyDeploymentTargetTestAccess::calculate(*successor);
+  successor->state = DeploymentState::deploying;
+  successor->architect(nullptr, false, false, false);
+  const DeploymentStatusReport report = successor->generateReport();
+  suite.expect(report.separationBlockedShardGroup == 0 && report.separationMachinesNeeded == 1 && successor->toSchedule.empty() &&
+                   routineStatefulTextContains(report.rolloutHold, "1 more machines free of it needed") && fixture.allPredecessorsHealthy(),
+               "shard_separation_missing_counts_only_what_the_rollout_cannot_free");
   fixture.source = nullptr;
 }
 
@@ -16422,10 +16784,12 @@ static void testShardGroupMachineSeparation(TestSuite& suite)
 {
   testShardGroupSeparationHelperCountsEveryLiveMember(suite);
   testShardGroupSeparationConstructiveUpdate(suite);
+  testConstructiveUpdateRequestsOnlyMissingMachines(suite);
   testShardGroupSeparationInPlaceWithRelocation(suite);
   testShardGroupSeparationLossDuringRollingUpdate(suite);
   testShardGroupSeparationGreenBootstrap(suite);
   testShardGroupSeparationReportsBlockedUpdate(suite);
+  testShardGroupSeparationCountsTheMachinesMissing(suite);
   testShardGroupSeparationDestroyFirstPairing(suite);
 }
 
@@ -17099,6 +17463,48 @@ static void testCanaryLifetimeRestartsAfterAnIgnoredExpiry(TestSuite& suite)
   becomeHealthy();
   run([&] { return canaryStack.consumed > 0; }, 5'000);
   suite.expect(canaryStack.consumed == 1, "canary_lifetime_restarts_after_an_ignored_expiry");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// Windows that expire on a Brain without the authority stay due: nothing is
+// decided there, and nothing starts over once it holds the authority again.
+static void testExpiredWindowsWaitForTheAuthority(TestSuite& suite)
+{
+  class CountingStack final : public CoroutineStack {
+  public:
+    uint32_t consumed = 0;
+    void co_consume(void) override { ++consumed; }
+  } canaryStack;
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  StatelessAutoscaleHarness h(suite, 31'117);
+  Machine *machine = h.addMachine(MachineLifetime::owned, 4);
+  auto run = [&](std::function<bool()> done, int64_t maximumMs) -> void {
+    RingRunUntil until(std::move(done), maximumMs);
+    Ring::exit = false;
+    Ring::start();
+  };
+  h.deployment.state = DeploymentState::canaries;
+  h.deployment.canaryStack = &canaryStack;
+  h.deployment.plan.canariesMustLiveForMinutes = 0;
+  h.deployment.nTargetCanary = 1;
+  h.brain.holdsAuthority = false;
+  ContainerView *canary = h.seedHealthy(machine, ApplicationLifetime::canary);
+  canary->state = ContainerState::scheduled;
+  h.deployment.containerIsHealthy(canary);
+  ProdigyDeploymentTargetTestAccess::fireAutoscale(h.deployment);
+  run([&] { return canaryStack.consumed > 0; }, 300);
+  suite.expect(h.ready && canaryStack.consumed == 0, "canary_lifetime_ends_no_stage_without_authority");
+  suite.expect(!ProdigyDeploymentTargetTestAccess::autoscaleArmed(h.deployment) && h.brain.statelessAutoscaleRuntimeState.empty() &&
+                   ProdigyDeploymentTargetTestAccess::autoscaleTimer(h.deployment).isLive(),
+               "autoscale_tick_waits_for_the_authority");
+  // A restarted lifetime would now last its whole length again.
+  h.deployment.plan.canariesMustLiveForMinutes = 60;
+  h.brain.holdsAuthority = true;
+  run([&] { return canaryStack.consumed > 0; }, 5'000);
+  suite.expect(canaryStack.consumed == 1, "canary_lifetime_is_judged_once_the_authority_is_back");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -18040,6 +18446,560 @@ static void testRefusedRolloutReturnsItsCapacity(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+enum class RolloutStop { refused, refusedAtLaunch, refusedWhileWaiting, crashedWhileWaiting };
+
+// A rollout stopped before any of its replicas served leaves everything to its
+// predecessor at once: it runs, autoscales and repairs itself again, and keeps
+// each replica whose retirement was only planned.
+static void testStoppedRolloutReturnsToItsPredecessor(TestSuite& suite, RolloutStop stop)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'166 + uint32_t(stop)));
+  h.deployment.plan.moveConstructively = true;
+  h.deployment.plan.stateless.nBase = h.deployment.nTargetBase = 2;
+  Vector<ContainerView *> serving;
+  for (uint32_t index = 0; index < 2; ++index)
+    serving.push_back(h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base));
+  for (uint32_t index = 0; index < 4; ++index) h.addMachine(MachineLifetime::owned, 1);
+
+  ApplicationDeployment *successor = new ApplicationDeployment();
+  successor->plan = h.deployment.plan;
+  successor->plan.config.versionID = 2;
+  successor->state = DeploymentState::waitingToDeploy;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  h.deployment.next = successor;
+  successor->previous = &h.deployment;
+  h.brain.deployments.insert_or_assign(successorID, successor);
+  h.brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+  if (stop == RolloutStop::refused) h.brain.credentialsMissingFor = successorID;
+  h.brain.credentialBundleAvailable = stop != RolloutStop::refusedAtLaunch;
+  h.deployment.rollForward();
+
+  if (stop == RolloutStop::refusedWhileWaiting || stop == RolloutStop::crashedWhileWaiting)
+  {
+    uint32_t launched = 0;
+    for (ContainerView *container : successor->containers) launched += container->state == ContainerState::scheduled;
+    suite.expect(h.ready && launched == 1 && successor->toSchedule.size() == 3 && successor->nSuspended == 1 &&
+                     h.deployment.state == DeploymentState::decommissioning,
+                 "stopped_rollout_waits_for_its_first_launch");
+    if (launched != 1) return;
+    if (stop == RolloutStop::refusedWhileWaiting)
+    {
+      h.brain.credentialsMissingFor = successorID;
+      successor->schedule(nullptr);
+    }
+    else
+    {
+      ContainerView *crashed = nullptr;
+      for (ContainerView *container : successor->containers)
+        if (container->state == ContainerState::scheduled) crashed = container;
+      successor->containerFailed(crashed, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+    }
+  }
+  h.brain.credentialBundleAvailable = true;
+
+  suite.expect(h.ready && successor->state == DeploymentState::failed && successor->stateChangedAtMs > 0 && h.brain.failureCount == 1 &&
+                   h.brain.failedDeployments.contains(successorID) && successor->toSchedule.empty(),
+               "stopped_rollout_is_reported_failed_once");
+  suite.expect(h.deployment.state == DeploymentState::running && ProdigyDeploymentTargetTestAccess::autoscaleArmed(h.deployment),
+               "stopped_rollout_returns_its_predecessor_to_running");
+  const auto servesUntouched = [&] {
+    bool untouched = h.deployment.containers.size() == 2 && h.deployment.nDeployedBase == 2 && h.deployment.nHealthyBase == 2;
+    for (ContainerView *container : serving)
+      untouched &= h.deployment.containers.contains(container) && container->state == ContainerState::healthy && container->plannedWork == nullptr;
+    return untouched;
+  };
+  suite.expect(servesUntouched(), "stopped_rollout_leaves_its_predecessors_replicas");
+
+  // A launch that was already on its way may still report healthy.
+  Vector<ContainerView *> launched;
+  for (ContainerView *container : successor->containers)
+    if (container->state == ContainerState::scheduled) launched.push_back(container);
+  for (ContainerView *container : launched)
+  {
+    successor->containerIsRuntimeReady(container);
+    successor->containerIsHealthy(container);
+  }
+  suite.expect(successor->state == DeploymentState::failed && successor->nSuspended == 0 && successor->schedulingStack.execution == nullptr &&
+                   servesUntouched(),
+               "stopped_rollout_stays_stopped");
+
+  h.deployment.containerFailed(serving[0], Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  // A replica of the stopped rollout that serves after all takes the slot.
+  const uint32_t replaced = stop == RolloutStop::refusedWhileWaiting ? 0 : 1;
+  uint32_t replacements = 0;
+  for (ContainerView *container : h.deployment.containers) replacements += container->state == ContainerState::scheduled;
+  suite.expect(h.deployment.containers.size() == 1 + replaced && h.deployment.nDeployedBase == 1 + replaced && replacements == replaced,
+               "stopped_rollout_leaves_a_predecessor_that_repairs_itself");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class PartialRolloutStop { crashed, launchRefused, launchRecordLost, routeWait };
+
+// A rollout that fails after some of its replicas serve hands back to its
+// predecessor all the same. Those that serve keep doing so and hold their
+// slots, and the predecessor fills the others, now and whenever one is lost.
+static void testPartialRolloutReturnsToItsPredecessor(TestSuite& suite, PartialRolloutStop stop, bool replicaLost)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'220 + 2 * uint32_t(stop) + replicaLost));
+  ApplicationDeployment& serving = h.deployment;
+  serving.plan.moveConstructively = true;
+  serving.plan.stateless.nBase = serving.nTargetBase = 2;
+  for (uint32_t index = 0; index < 2; ++index) h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  for (uint32_t index = 0; index < 4; ++index) h.addMachine(MachineLifetime::owned, 1);
+
+  ApplicationDeployment *successor = new ApplicationDeployment();
+  successor->plan = serving.plan;
+  successor->plan.config.versionID = 2;
+  successor->state = DeploymentState::waitingToDeploy;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  serving.next = successor;
+  successor->previous = &serving;
+  h.brain.deployments.insert_or_assign(successorID, successor);
+  h.brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+  serving.rollForward();
+
+  const auto need = [&](bool holds, const char *name) {
+    suite.expect(holds, name);
+    std::fflush(stdout);
+    if (holds == false) _exit(1);
+  };
+  const auto inState = [](ApplicationDeployment& deployment, ContainerState state) {
+    ContainerView *found = nullptr;
+    for (ContainerView *container : deployment.containers)
+      if (container->state == state) found = container;
+    return found;
+  };
+  const auto becomeHealthy = [&](ContainerView *container) {
+    successor->containerIsRuntimeReady(container);
+    successor->containerIsHealthy(container);
+  };
+  // The first replica serves in place of one of the predecessor's.
+  ContainerView *taken = inState(*successor, ContainerState::scheduled);
+  need(h.ready && taken != nullptr, "partial_rollout_launches_its_first_replica");
+  becomeHealthy(taken);
+  ContainerView *retired = nullptr;
+  for (const auto& [container, awaited] : successor->waitingOnContainers)
+    if (awaited == ContainerState::destroyed) retired = container;
+  need(retired != nullptr, "partial_rollout_retires_the_replica_it_replaced");
+  if (stop == PartialRolloutStop::launchRefused) h.brain.persistenceAdmission = BrainBase::UpdateSelfPersistenceAdmission::rejected;
+  h.brain.holdRuntimePersistence = stop == PartialRolloutStop::launchRecordLost;
+  ContainerView *remaining = nullptr;
+  for (ContainerView *container : serving.containers)
+    if (container != retired) remaining = container;
+  if (replicaLost)
+  {
+    serving.containerFailed(remaining, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+    remaining = nullptr;
+  }
+  retired->destructionWaiterDeploymentID = 0;
+  successor->containerDestroyed(retired);
+  if (stop == PartialRolloutStop::launchRefused)
+  {
+    // While no launch can be recorded, the predecessor starts none either.
+    const uint32_t launched = h.queuedTopic(NeuronTopic::spinContainer);
+    serving.replaceReplicasLostByFailedSuccessor();
+    suite.expect(serving.state == DeploymentState::running && h.brain.failureCount == 1 && serving.launchRecordHold.empty() != replicaLost &&
+                     h.queuedTopic(NeuronTopic::spinContainer) == launched,
+                 "partial_rollout_does_not_fail_its_predecessor_with_it");
+    h.brain.persistenceAdmission = BrainBase::UpdateSelfPersistenceAdmission::admitted;
+    serving.launchRecordRetryAtMs = 0;
+    serving.retryUnrecordedLaunches();
+    suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == launched + replicaLost && serving.launchRecordHold.empty(),
+                 "partial_rollout_predecessor_starts_what_it_could_not_record");
+  }
+  ContainerView *second = inState(*successor, ContainerState::scheduled);
+  uint32_t held = 1;
+  switch (stop)
+  {
+    case PartialRolloutStop::crashed:
+      need(second != nullptr && serving.state == DeploymentState::decommissioning, "partial_rollout_launches_its_second_replica");
+      successor->containerFailed(second, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+      break;
+    case PartialRolloutStop::launchRefused:
+      break;
+    case PartialRolloutStop::launchRecordLost:
+      need(second != nullptr && h.brain.pendingRuntimePersistence.size() == 1 && serving.state == DeploymentState::decommissioning,
+                    "partial_rollout_launches_its_second_replica");
+      {
+        auto completion = std::move(h.brain.pendingRuntimePersistence.front());
+        h.brain.pendingRuntimePersistence.pop_front();
+        h.brain.holdRuntimePersistence = false;
+        completion(false);
+      }
+      break;
+    case PartialRolloutStop::routeWait:
+      need(second != nullptr && serving.state == DeploymentState::decommissioning, "partial_rollout_launches_its_second_replica");
+      second->wormholes.emplace_back();
+      becomeHealthy(second);
+      second->wormholeRuntimeAwaitingSinceMs = 1'000;
+      need(second->state == ContainerState::healthy && successor->state == DeploymentState::deploying,
+                    "partial_rollout_waits_for_the_routes");
+      successor->expireRolloutRouteWait(2'000, 1'000);
+      held = 2;
+      break;
+  }
+
+  const auto live = [](ApplicationDeployment& deployment) {
+    uint32_t count = 0;
+    for (ContainerView *container : deployment.containers)
+      count += container->state == ContainerState::healthy || container->state == ContainerState::scheduled;
+    return count;
+  };
+  suite.expect(successor->state == DeploymentState::failed && h.brain.failureCount == 1 && h.brain.failedDeployments.contains(successorID) &&
+                   successor->toSchedule.empty() && live(*successor) == held && taken->state == ContainerState::healthy,
+               "partial_rollout_fails_and_keeps_what_serves");
+  suite.expect(serving.state == DeploymentState::running && ProdigyDeploymentTargetTestAccess::autoscaleArmed(serving),
+               "partial_rollout_returns_its_predecessor_to_running");
+  suite.expect(replicaLost || (serving.containers.contains(remaining) && remaining->state == ContainerState::healthy && remaining->plannedWork == nullptr),
+               "partial_rollout_stops_no_replica_that_serves");
+  suite.expect(live(serving) == (replicaLost ? 2 - held : 1) && serving.nTarget() == 2 && serving.nWanted() == 2 - held,
+               "partial_rollout_fills_only_the_slots_left_open");
+  const DeploymentStatusReport report = serving.generateReport();
+  suite.expect(stringContains(report.rolloutHold, "still serves"), "partial_rollout_reports_the_slots_the_failed_version_holds");
+
+  // Nothing is scaled in to make up for what the failed version holds.
+  h.addSurgeScalers();
+  h.feedNeutralQueueWait();
+  const uint32_t killsBefore = h.queuedTopic(NeuronTopic::killContainer);
+  h.tick();
+  serving.replaceReplicasLostByFailedSuccessor();
+  h.markScheduledHealthy();
+  serving.replaceReplicasLostByFailedSuccessor();
+  suite.expect(h.queuedTopic(NeuronTopic::killContainer) == killsBefore && live(serving) == (replicaLost ? 2 - held : 1) &&
+                   serving.state == DeploymentState::running,
+               "partial_rollout_settles_beside_the_failed_version");
+
+  // The failed version replaces nothing: each slot it loses is filled here.
+  successor->containerFailed(taken, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  serving.replaceReplicasLostByFailedSuccessor();
+  h.markScheduledHealthy();
+  suite.expect(live(*successor) == held - 1 && live(serving) == 3 - held && serving.nHealthy() == 3 - held &&
+                   serving.nUnplaced() == 0 && successor->state == DeploymentState::failed,
+               "partial_rollout_predecessor_replaces_what_the_failed_version_lost");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class HeldLaunch { autoscale, repair, stop, newerVersion, newMaster, newMasterNewerVersion, move, moveNewerVersion };
+
+// A version that serves is not failed because a new member's credential is
+// missing or expired. It keeps its replicas, names the credential, and starts
+// the member once the credential is there or hands over to a newer version.
+static void testServingVersionOutlivesAMissingCredential(TestSuite& suite, HeldLaunch held)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'190 + uint32_t(held)));
+  ApplicationDeployment& serving = h.deployment;
+  const uint64_t servingID = serving.plan.config.deploymentID();
+  serving.plan.moveConstructively = true;
+  const bool newerVersion = held == HeldLaunch::newerVersion || held == HeldLaunch::newMasterNewerVersion || held == HeldLaunch::moveNewerVersion;
+  const bool newMaster = held == HeldLaunch::newMaster || held == HeldLaunch::newMasterNewerVersion;
+  const bool move = held == HeldLaunch::move || held == HeldLaunch::moveNewerVersion;
+  serving.plan.stateless.nBase = serving.nTargetBase = held == HeldLaunch::autoscale || held == HeldLaunch::move ? 1 : 2;
+  Machine *first = h.addMachine(MachineLifetime::owned, held == HeldLaunch::moveNewerVersion ? 2 : 1);
+  Machine *second = h.addMachine(MachineLifetime::owned, 1);
+  Machine *third = h.addMachine(MachineLifetime::owned, 1);
+  Machine *fourth = h.addMachine(MachineLifetime::owned, 1);
+  ContainerView *stays = h.seedHealthy(first, ApplicationLifetime::base);
+  ContainerView *lost = held == HeldLaunch::repair || held == HeldLaunch::stop || held == HeldLaunch::newerVersion
+      ? h.seedHealthy(second, ApplicationLifetime::base) : nullptr;
+  if (held == HeldLaunch::moveNewerVersion) h.seedHealthy(first, ApplicationLifetime::base);
+  ContainerView *surplus[2] = {};
+  if (held == HeldLaunch::stop)
+  {
+    for (uint32_t index = 0; index < 2; ++index)
+      surplus[index] = h.seedHealthy(index ? fourth : third, ApplicationLifetime::surge);
+    serving.nTargetSurge = 2;
+  }
+  h.addSurgeScalers();
+  h.brain.deploymentsByApp.insert_or_assign(serving.plan.config.applicationID, &serving);
+  h.brain.servedDeploymentIDs.insert(servingID);
+  h.brain.credentialsMissingFor = servingID;
+  const uint32_t killsBefore = h.queuedTopic(NeuronTopic::killContainer);
+
+  switch (held)
+  {
+    case HeldLaunch::autoscale:
+      h.feedHighQueueWait();
+      for (uint32_t round = 0; round < 3; ++round) h.tick();
+      // Nothing is reserved for a replica that cannot start, and the target
+      // does not climb while the first step is still short.
+      suite.expect(serving.nTargetSurge == 1 && serving.nDeployedSurge == 0 && serving.containers.size() == 1 &&
+                       second->indexedContainerCount() == 0 && h.brain.requestMachinesCount == 0,
+                   "held_launch_reserves_nothing_for_an_autoscale_step");
+      break;
+    case HeldLaunch::repair:
+    case HeldLaunch::stop:
+    case HeldLaunch::newerVersion:
+      serving.containerFailed(lost, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+      break;
+    case HeldLaunch::newMaster:
+    case HeldLaunch::newMasterNewerVersion:
+      serving.state = DeploymentState::none;
+      serving.recoverAfterReboot();
+      break;
+    case HeldLaunch::move:
+      first->state = MachineState::updatingOS;
+      serving.drainMachine(first, false);
+      suite.expect(stays->drainAwaitingCapacity && stays->state == ContainerState::healthy && first->indexedContainerCount() == 1 &&
+                       serving.containers.size() == 1,
+                   "held_launch_leaves_a_drained_replica_in_place");
+      break;
+    case HeldLaunch::moveNewerVersion:
+      // The credential expires between two moves.
+      h.brain.credentialsMissingFor = 0;
+      first->state = MachineState::updatingOS;
+      serving.drainMachine(first, false);
+      h.brain.credentialsMissingFor = servingID;
+      suite.expect(h.queuedTopic(NeuronTopic::spinContainer) == 1 && h.markScheduledHealthy() == 1 && h.acknowledgeKills() == 1 &&
+                       serving.launchesHeld && serving.toSchedule.size() == 2 && serving.containers.size() == 3,
+                   "held_launch_waits_between_two_moves");
+      stays = nullptr;
+      for (ContainerView *container : serving.containers)
+        if (container->machine == first) stays = container;
+      if (stays == nullptr) return;
+      break;
+  }
+  const uint32_t launchedBefore = h.queuedTopic(NeuronTopic::spinContainer);
+  const DeploymentState heldState = newMaster ? DeploymentState::deploying : DeploymentState::running;
+  suite.expect(h.ready && serving.state == heldState && h.brain.failureCount == 0 && h.brain.failedDeployments.empty() &&
+                   serving.containers.contains(stays) && serving.nHealthyBase == launchedBefore + 1 &&
+                   launchedBefore == (held == HeldLaunch::moveNewerVersion ? 1u : 0u) &&
+                   serving.statelessCompactionDonorIsQuiescent() == false,
+               "held_launch_leaves_the_version_serving");
+  suite.expect(h.brain.progressContaining("credential expired") == 1 &&
+                   stringContains(serving.generateReport().rolloutHold, "no member can start") &&
+                   stringContains(serving.generateReport().rolloutHold, "credential expired"),
+               "held_launch_names_the_credential_once_and_in_the_report");
+  // The retry finds it still missing and goes on waiting, less often.
+  const auto retry = [&] { serving.dispatchTimeout(&serving.credentialHoldTimer); };
+  const uint32_t step = serving.credentialHoldStep;
+  retry();
+  suite.expect(serving.credentialHoldTimer.isLive() && serving.credentialHoldStep == step + 1 && serving.state == heldState &&
+                   h.queuedTopic(NeuronTopic::spinContainer) == launchedBefore && h.brain.progressContaining("credential expired") == 1,
+               "held_launch_retry_waits_on");
+
+  if (held == HeldLaunch::stop)
+  {
+    // Load that falls still retires replicas, past the launch that waits.
+    h.feedLowQueueWait();
+    h.tick();
+    h.tick();
+    ContainerView *stopped = h.draining();
+    suite.expect(serving.nTargetSurge == 0 && (stopped == surplus[0] || stopped == surplus[1]) && serving.nDeployedSurge == 1 &&
+                     h.queuedTopic(NeuronTopic::spinContainer) == 0 && serving.state == DeploymentState::running,
+                 "held_launch_does_not_hold_a_stop");
+    suite.expect(h.acknowledgeKills() == 1 && serving.launchesHeld && h.brain.failureCount == 0, "held_launch_waits_on_after_a_stop");
+  }
+
+  if (newerVersion)
+  {
+    ApplicationDeployment *successor = new ApplicationDeployment();
+    successor->plan = serving.plan;
+    successor->plan.config.versionID = 2;
+    successor->state = DeploymentState::waitingToDeploy;
+    successor->previous = &serving;
+    serving.next = successor;
+    const uint64_t successorID = successor->plan.config.deploymentID();
+    h.brain.deployments.insert_or_assign(successorID, successor);
+    h.brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+    serving.retryHeldLaunches();
+    uint32_t launched = 0;
+    for (ContainerView *container : successor->containers) launched += container->state == ContainerState::scheduled;
+    suite.expect(serving.state == DeploymentState::decommissioning && successor->state == DeploymentState::deploying && launched == 1 &&
+                     serving.containers.size() == launchedBefore + 1 && serving.containers.contains(stays) &&
+                     stays->state != ContainerState::destroying && serving.toSchedule.empty() &&
+                     serving.nDeployedBase == launchedBefore + 1 && serving.nSuspended == 0 && h.brain.failureCount == 0,
+                 "held_launch_gives_way_to_a_newer_version");
+    // Every machine that no container holds is free again.
+    bool exact = true;
+    for (Machine *machine : {second, third, fourth})
+      exact &= (machine->indexedContainerCount() == 0) == (machine->nLogicalCores_available == int32_t(serving.plan.config.nLogicalCores));
+    suite.expect(exact && serving.countPerMachine[first] == 1 && first->containersByDeploymentID.hasEntryFor(servingID, stays),
+                 "held_launch_returns_its_reservation");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+
+  h.brain.credentialsMissingFor = 0;
+  if (held == HeldLaunch::repair) retry();
+  else serving.retryHeldLaunches();
+  if (held == HeldLaunch::move) serving.drainMachine(first, false);
+  suite.expect(serving.credentialHold.empty() && serving.credentialHoldTimer.isLive() == false &&
+                   h.queuedTopic(NeuronTopic::spinContainer) == 1 && serving.generateReport().rolloutHold.empty(),
+               "held_launch_starts_with_its_credential");
+  suite.expect(h.queuedTopic(NeuronTopic::killContainer) == killsBefore + (lost ? 1 : 0) + (held == HeldLaunch::stop ? 1 : 0),
+               "held_launch_stops_nothing_before_its_replacement_serves");
+  suite.expect(h.markScheduledHealthy() == 1 && h.acknowledgeKills() == (move ? 1u : 0u) && serving.state == DeploymentState::running &&
+                   serving.nSuspended == 0 && serving.toSchedule.empty() && serving.nHealthy() == serving.nDeployed() &&
+                   serving.nDeployedBase == serving.nTargetBase && h.brain.failureCount == 0,
+               "held_launch_completes");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// Nor is it failed because the launch of a member cannot be recorded. The
+// launch keeps its slot, is tried again after a while, and nothing is launched
+// twice or stopped for it in the meantime.
+static void expectUnrecordedLaunchIsHeld(TestSuite& suite, TestBrain& brain, ApplicationDeployment& serving, uint32_t healthy,
+                                         const std::function<uint32_t(NeuronTopic)>& queued)
+{
+  const auto launching = [&] {
+    ContainerView *found = nullptr;
+    uint32_t count = 0;
+    for (ContainerView *container : serving.containers)
+      if (container->state == ContainerState::scheduled) found = container, count += 1;
+    return count == 1 ? found : nullptr;
+  };
+  const DeploymentState state = serving.state;
+  const uint32_t deployed = serving.nDeployed(), containers = uint32_t(serving.containers.size());
+  const uint32_t kills = queued(NeuronTopic::killContainer);
+  ContainerView *held = launching();
+  const auto waits = [&] {
+    uint32_t serve = 0; // also one whose stop waits for its replacement
+    for (ContainerView *container : serving.containers)
+      serve += container->state == ContainerState::healthy || container->state == ContainerState::aboutToDestroy;
+    return held != nullptr && launching() == held && serve == healthy && serving.containers.size() == containers && serving.state == state &&
+        serving.nDeployed() == deployed && queued(NeuronTopic::spinContainer) == 0 && queued(NeuronTopic::killContainer) == kills &&
+        brain.failureCount == 0 && brain.failedDeployments.empty() && brain.progressContaining("no member can start") == 1;
+  };
+  suite.expect(state != DeploymentState::failed && waits() && stringContains(serving.generateReport().rolloutHold, "not durably persisted"),
+               "unrecorded_launch_leaves_the_version_serving");
+  if (held == nullptr) return;
+  // Not before its time, and then less often.
+  const uint32_t step = serving.launchRecordHoldStep;
+  const int64_t due = serving.launchRecordRetryAtMs;
+  for (uint32_t beat = 0; beat < 3; ++beat) serving.retryUnrecordedLaunches();
+  suite.expect(waits() && step == 1 && serving.launchRecordHoldStep == step && serving.launchRecordRetryAtMs == due && due > Time::msSinceBoot(),
+               "unrecorded_launch_is_not_retried_in_a_loop");
+  serving.launchRecordRetryAtMs = 0;
+  serving.retryUnrecordedLaunches();
+  suite.expect(waits() && serving.launchRecordHoldStep == step + 1 && serving.launchRecordRetryAtMs > due, "unrecorded_launch_waits_on");
+
+  brain.persistenceAdmission = BrainBase::UpdateSelfPersistenceAdmission::admitted;
+  brain.persistSucceeds = true;
+  serving.launchRecordRetryAtMs = 0;
+  serving.retryUnrecordedLaunches();
+  suite.expect(launching() == held && queued(NeuronTopic::spinContainer) == 1 && brain.progressContaining("members start") == 1 &&
+                   serving.launchRecordHold.empty() && serving.launchRecordHoldStep == 0 && serving.generateReport().rolloutHold.empty(),
+               "unrecorded_launch_starts_once_it_is_recorded");
+}
+
+enum class UnrecordedLaunch { repair, newerVersion, move, newMaster, statefulMove };
+
+static void testServingVersionOutlivesAnUnrecordedLaunch(TestSuite& suite, UnrecordedLaunch launch, bool lost)
+{
+  const auto breakStore = [&](TestBrain& brain) {
+    if (lost) brain.persistSucceeds = false;
+    else brain.persistenceAdmission = BrainBase::UpdateSelfPersistenceAdmission::rejected;
+  };
+  if (launch == UnrecordedLaunch::statefulMove)
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, false, true, 1);
+    ApplicationDeployment& serving = *fixture.source;
+    fixture.brain.deployments.erase(fixture.successor->plan.config.deploymentID());
+    fixture.brain.deploymentsByApp.insert_or_assign(serving.plan.config.applicationID, &serving);
+    serving.next = nullptr;
+    breakStore(fixture.brain);
+    fixture.machines[0].state = MachineState::updatingOS;
+    serving.drainMachine(&fixture.machines[0], false);
+    const auto queued = [&](NeuronTopic topic) {
+      uint32_t count = 0;
+      for (uint32_t index = 0; index < fixture.nMachines; ++index) count += countQueuedNeuronTopic(fixture.machines[index], topic);
+      return count;
+    };
+    // The member that moves keeps its data where it is until the other has it.
+    expectUnrecordedLaunchIsHeld(suite, fixture.brain, serving, 3, queued);
+    ContainerView *replacement = nullptr;
+    for (ContainerView *container : serving.containers)
+      if (container->state == ContainerState::scheduled) replacement = container;
+    suite.expect(fixture.ready && replacement != nullptr && replacement->machine == &fixture.machines[3] &&
+                     serving.containers.contains(fixture.members[0]) &&
+                     (fixture.members[0]->state == ContainerState::healthy || fixture.members[0]->state == ContainerState::aboutToDestroy),
+                 "unrecorded_launch_keeps_the_member_that_moves");
+    if (replacement)
+    {
+      serving.containerIsHealthy(replacement);
+      serving.containerIsRuntimeReady(replacement);
+    }
+    suite.expect(queued(NeuronTopic::killContainer) == 1 && serving.state != DeploymentState::failed,
+                 "unrecorded_launch_goes_on_with_the_move");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+
+  StatelessAutoscaleHarness h(suite, uint16_t(31'240 + 2 * uint32_t(launch) + lost));
+  ApplicationDeployment& serving = h.deployment;
+  serving.plan.moveConstructively = true;
+  serving.plan.stateless.nBase = serving.nTargetBase = 2;
+  Machine *first = h.addMachine(MachineLifetime::owned, 1);
+  h.addMachine(MachineLifetime::owned, 1);
+  h.addMachine(MachineLifetime::owned, 1);
+  h.seedHealthy(first, ApplicationLifetime::base);
+  ContainerView *second = launch == UnrecordedLaunch::newMaster ? nullptr : h.seedHealthy(&h.machines[1], ApplicationLifetime::base);
+  h.brain.deploymentsByApp.insert_or_assign(serving.plan.config.applicationID, &serving);
+  h.brain.servedDeploymentIDs.insert(serving.plan.config.deploymentID());
+  breakStore(h.brain);
+  const bool move = launch == UnrecordedLaunch::move;
+  if (launch == UnrecordedLaunch::newMaster)
+  {
+    serving.state = DeploymentState::none;
+    serving.recoverAfterReboot();
+  }
+  else if (move)
+  {
+    first->state = MachineState::updatingOS;
+    serving.drainMachine(first, false);
+  }
+  else serving.containerFailed(second, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  expectUnrecordedLaunchIsHeld(suite, h.brain, serving, move ? 2 : 1, [&](NeuronTopic topic) { return h.queuedTopic(topic); });
+  if (launch == UnrecordedLaunch::newerVersion)
+  {
+    // It could not be recorded either, so it waits for the launch, not for its
+    // delay.
+    ApplicationDeployment *successor = new ApplicationDeployment();
+    successor->plan = serving.plan;
+    successor->plan.config.versionID = 2;
+    successor->state = DeploymentState::waitingToDeploy;
+    successor->previous = &serving;
+    serving.next = successor;
+    h.brain.deployments.insert_or_assign(successor->plan.config.deploymentID(), successor);
+    h.brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+    serving.launchRecordRetryAtMs = INT64_MAX;
+    serving.retryHeldLaunches();
+    suite.expect(serving.launchRecordRetryAtMs == 0 && h.markScheduledHealthy() == 1 && successor->state == DeploymentState::deploying &&
+                     serving.state == DeploymentState::decommissioning && h.brain.failureCount == 0,
+                 "unrecorded_launch_gives_way_to_a_newer_version");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+  suite.expect(h.ready && h.markScheduledHealthy() == 1 && h.acknowledgeKills() == (move ? 1u : 0u) && serving.state == DeploymentState::running &&
+                   serving.nSuspended == 0 && serving.toSchedule.empty() && serving.nHealthyBase == 2 && serving.nDeployedBase == 2 &&
+                   h.brain.failureCount == 0,
+               "unrecorded_launch_completes");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// The same for a stateful version, refused before its first member launches.
+static void testRefusedStatefulRolloutReturnsToItsPredecessor(TestSuite& suite, bool inPlace)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, inPlace, true, 3);
+  ApplicationDeployment *successor = fixture.successor;
+  fixture.brain.credentialsMissingFor = successor->plan.config.deploymentID();
+  fixture.source->rollForward();
+  suite.expect(fixture.ready && successor->state == DeploymentState::failed && successor->toSchedule.empty() &&
+                   fixture.brain.failureCount == 1 && fixture.launchedSuccessor() == nullptr,
+               "refused_stateful_rollout_is_reported_failed");
+  suite.expect(fixture.source->state == DeploymentState::running && ProdigyDeploymentTargetTestAccess::autoscaleArmed(*fixture.source) &&
+                   fixture.allPredecessorsHealthy() && fixture.source->nDeployedBase == 3,
+               "refused_stateful_rollout_returns_its_predecessor_to_running");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A successor's member stalls in recovery while its predecessors serve the
 // group. They hold the data, so it is judged like any late launch. Once all of
 // them are lost it may be the last holder, and it is held.
@@ -18609,6 +19569,736 @@ static void testAbandonedCompactionReleasesItsOrchestrator(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// A new version can arrive while the running one waits for a machine. It
+// starts when that wait ends, also when the machine never comes.
+static void testVersionQueuedDuringAMachineWaitStarts(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'170);
+  ContainerView *serving = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  h.deployment.nTargetBase = 2;
+  h.deployment.spinStatelessForAutoscale();
+  suite.expect(h.ready && h.brain.requestMachinesCount == 1 && h.deployment.nSuspended > 0, "queued_version_finds_a_machine_wait");
+
+  ApplicationDeployment *successor = new ApplicationDeployment();
+  successor->plan = h.deployment.plan;
+  successor->plan.config.versionID = 2;
+  successor->state = DeploymentState::waitingToDeploy; // as Brain::spinApplication leaves it
+  successor->previous = &h.deployment;
+  h.deployment.next = successor;
+  h.brain.deployments.insert_or_assign(successor->plan.config.deploymentID(), successor);
+  h.brain.deploymentsByApp.insert_or_assign(successor->plan.config.applicationID, successor);
+  suite.expect(failLastMachineTicket(h.brain) != nullptr && h.deployment.containers.size() <= 1 &&
+                   successor->state == DeploymentState::deploying && h.deployment.state == DeploymentState::decommissioning,
+               "queued_version_starts_once_the_machine_wait_ends");
+  (void)serving;
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A cancelled rollout can fail while its scheduler waits for another
+// application to move away. That wait ends with the rollout, and the other
+// application finishes its move without it.
+static void testCancelledRolloutLeavesACompaction(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'171);
+  Machine *host = h.addMachine(MachineLifetime::owned, 4);
+  h.deployment.state = DeploymentState::deploying;
+  h.deployment.nTargetBase = 2;
+  ApplicationDeployment successor, donor;
+  successor.plan = donor.plan = h.deployment.plan;
+  successor.plan.config.versionID = 2;
+  donor.plan.config.applicationID = 31'172;
+  successor.state = DeploymentState::waitingToDeploy;
+  donor.state = DeploymentState::running;
+  successor.previous = &h.deployment;
+  h.deployment.next = &successor;
+  for (ApplicationDeployment *deployment : {&successor, &donor})
+    h.brain.deployments.insert_or_assign(deployment->plan.config.deploymentID(), deployment);
+
+  CompactionTicket *ticket = new CompactionTicket();
+  ticket->orchestrator = &h.deployment;
+  ticket->pendingCompactions[&donor] = 1;
+  DeploymentWork *move = donor.planStatelessConstruction(host, ApplicationLifetime::base);
+  std::get<StatelessWork>(*move).ticket = ticket;
+  donor.toSchedule.push_back(move);
+  h.deployment.toSchedule.push_back(h.deployment.planStatelessConstruction(host, ApplicationLifetime::base));
+  h.deployment.scheduleCompactionWait(ticket);
+  h.deployment.toSchedule.push_back(h.deployment.planStatelessConstruction(host, ApplicationLifetime::base));
+  h.deployment.schedule(nullptr);
+  ContainerView *launched = nullptr;
+  for (ContainerView *container : h.deployment.containers)
+    if (container->state == ContainerState::scheduled) launched = container;
+  suite.expect(h.ready && launched != nullptr && h.deployment.waitingOnCompactions, "cancelled_rollout_waits_for_a_compaction");
+  if (launched == nullptr) return;
+  h.deployment.containerFailed(launched, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  suite.expect(h.deployment.state == DeploymentState::failed && h.deployment.failedRolloutAwaitsCancellation(),
+               "cancelled_rollout_fails_during_the_compaction");
+
+  h.brain.machinesWithoutIt.insert(host);
+  h.deployment.cancelUnhealthyStatelessForSuccessor();
+  suite.expect(h.deployment.operatorCancellationOwnsTransition && h.deployment.operatorCancellationFinalizationIsQuiescent() &&
+                   ticket->orchestrator == nullptr && successor.state == DeploymentState::waitingToDeploy && countQueuedNeuronTopic(*host, NeuronTopic::spinContainer) == 1,
+               "cancelled_rollout_does_not_wait_for_the_compaction");
+  donor.cancelDeploymentWork(move); // the last one frees the ticket
+  suite.expect(h.deployment.operatorCancellationFinalizationIsQuiescent(), "cancelled_rollout_leaves_the_compaction_to_its_donor");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A master change in the middle of a stateless rollout: the new master finds
+// replicas of both versions. It completes the new one and retires every old
+// replica, also when the new version was already complete. Those serve until
+// each new one is reachable.
+enum class FoundRollout { partial, complete, unreachable };
+
+static void testNewMasterRetiresTheOldVersion(TestSuite& suite, FoundRollout found)
+{
+  StatelessAutoscaleHarness h(suite, 31'174);
+  h.deployment.plan.stateless.nBase = 2;
+  h.deployment.plan.moveConstructively = true;
+  ApplicationDeployment *versions[2] = {};
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    ApplicationDeployment *version = versions[index] = new ApplicationDeployment();
+    version->plan = h.deployment.plan;
+    version->plan.config.versionID = index + 2;
+    h.brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+  }
+  auto [old, current] = versions;
+  old->next = current;
+  current->previous = old;
+  h.brain.deploymentsByApp.insert_or_assign(current->plan.config.applicationID, current);
+  auto restore = [&](ApplicationDeployment *version) {
+    Machine *machine = h.addMachine(MachineLifetime::owned, 1);
+    ContainerView *container = h.seedHealthy(machine, ApplicationLifetime::base);
+    h.deployment.containers.erase(container);
+    machine->removeContainerIndexEntry(container->deploymentID, container);
+    container->deploymentID = version->plan.config.deploymentID();
+    machine->upsertContainerIndexEntry(container->deploymentID, container);
+    version->containers.insert(container);
+    return container;
+  };
+  ContainerView *remaining[2] = {restore(old), restore(old)};
+  ContainerView *unreachable = restore(current);
+  if (found != FoundRollout::partial) restore(current);
+  else h.addMachine(MachineLifetime::owned, 1);
+  unreachable->switchboardAdmissionWithheld = found == FoundRollout::unreachable;
+
+  current->recoverAfterReboot();
+  if (found == FoundRollout::unreachable)
+  {
+    suite.expect(h.queuedTopic(NeuronTopic::killContainer) == 0 && current->state == DeploymentState::deploying,
+                 "new_master_keeps_the_old_version_until_the_new_one_is_reachable");
+    unreachable->switchboardAdmissionWithheld = false;
+    current->containerWormholeRoutesSettled(unreachable);
+  }
+  Vector<ContainerView *> launched;
+  for (ContainerView *container : current->containers)
+    if (container->state == ContainerState::scheduled) launched.push_back(container);
+  for (ContainerView *container : launched)
+  {
+    current->containerIsRuntimeReady(container);
+    current->containerIsHealthy(container);
+  }
+  suite.expect(h.ready && launched.size() == (found == FoundRollout::partial ? 1 : 0) && h.brain.deployments.contains(old->plan.config.deploymentID()) &&
+                   h.queuedTopic(NeuronTopic::killContainer) > 0 && current->state == DeploymentState::deploying,
+               "new_master_goes_on_with_the_rollout");
+  for (uint32_t round = 0; round < 2; ++round)
+    for (ContainerView *& container : remaining)
+      if (container != nullptr && current->waitingOnContainers.contains(container)) current->containerDestroyed(std::exchange(container, nullptr));
+  suite.expect(remaining[0] == nullptr && remaining[1] == nullptr && h.queuedTopic(NeuronTopic::killContainer) == 2,
+               "new_master_retires_every_replica_of_the_old_version");
+  suite.expect(current->state == DeploymentState::running && current->previous == nullptr && current->nHealthy() == 2,
+               "new_master_completes_the_rollout");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A rollout completes once its last replica is reachable, and then the version
+// queued meanwhile starts.
+static void testVersionQueuedDuringARouteWaitStarts(TestSuite& suite)
+{
+  StatelessAutoscaleHarness h(suite, 31'175);
+  ContainerView *replica = h.seedHealthy(h.addMachine(MachineLifetime::owned, 1), ApplicationLifetime::base);
+  replica->switchboardAdmissionWithheld = true;
+  h.deployment.state = DeploymentState::deploying;
+  h.deployment.schedule(nullptr);
+  ApplicationDeployment *queued = new ApplicationDeployment();
+  queued->plan = h.deployment.plan;
+  queued->plan.config.versionID = 2;
+  queued->state = DeploymentState::waitingToDeploy;
+  queued->previous = &h.deployment;
+  h.deployment.next = queued;
+  h.brain.deployments.insert_or_assign(queued->plan.config.deploymentID(), queued);
+  h.brain.deploymentsByApp.insert_or_assign(queued->plan.config.applicationID, queued);
+  suite.expect(h.ready && h.deployment.state == DeploymentState::deploying, "queued_version_finds_a_route_wait");
+  replica->switchboardAdmissionWithheld = false;
+  h.deployment.containerWormholeRoutesSettled(replica);
+  suite.expect(h.brain.finCount == 1 && h.deployment.state == DeploymentState::decommissioning && queued->state == DeploymentState::deploying,
+               "queued_version_starts_once_the_routes_are_applied");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// A version queued behind one that failed with members takes over from it
+// once the failure's retention ends: at the first version, which a new master
+// can find in this state, and beside an older one that serves.
+static void testQueuedVersionTakesOverAFailedOne(TestSuite& suite, bool olderServes)
+{
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+  auto settle = [&](ApplicationDeployment *owner, ContainerView *member) {
+    owner->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    owner->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+    owner->containerIsHealthy(member);
+    owner->containerIsRuntimeReady(member);
+  };
+  ApplicationDeployment *failed = olderServes ? fixture.successor : fixture.source;
+  ApplicationDeployment *queued = fixture.successor;
+  const uint64_t failedID = failed->plan.config.deploymentID();
+  if (olderServes)
+  {
+    queued = new ApplicationDeployment();
+    queued->plan = failed->plan;
+    queued->plan.config.versionID = 3;
+    fixture.brain.deployments.insert_or_assign(queued->plan.config.deploymentID(), queued);
+    fixture.brain.deploymentsByApp.insert_or_assign(queued->plan.config.applicationID, queued);
+    fixture.source->rollForward();
+    failed->next = queued;
+    queued->previous = failed;
+    if (ContainerView *updated = routineStatefulPendingInPlaceMember(failed)) settle(failed, updated);
+    if (ContainerView *refused = routineStatefulPendingInPlaceMember(failed))
+      failed->containerInPlaceUpdateReceipt(refused, ContainerInPlaceUpdateResult::refused, "neuron refused"_ctv);
+  }
+  else
+  {
+    FailedDeploymentRecord record = {};
+    record.applicationID = failed->plan.config.applicationID;
+    record.deploymentID = failedID;
+    record.reason.assign("neuron refused"_ctv);
+    record.failedAtMs = Time::now<TimeResolution::ms>();
+    fixture.brain.failedDeployments.insert_or_assign(failedID, std::move(record));
+    // As a new master rebuilds it.
+    failed->state = DeploymentState::none;
+    failed->next = queued;
+    queued->previous = failed;
+  }
+  queued->state = DeploymentState::waitingToDeploy;
+  ApplicationDeployment::relinkRecoveredFailedVersionTakeover(olderServes ? nullptr : queued);
+  suite.expect(fixture.ready && failed->state == DeploymentState::failed && fixture.brain.failedDeployments.contains(failedID) &&
+                   failed->containers.size() == (olderServes ? 1 : 3) && queued->state == DeploymentState::waitingToDeploy,
+               "queued_version_waits_behind_a_failed_one_with_members");
+
+  (void)fixture.brain.expireFailedDeployments(Time::now<TimeResolution::ms>() + 86'400'000LL);
+  suite.expect(queued->state == DeploymentState::deploying && fixture.brain.progressContaining("taking over from failed version") == 1,
+               "queued_version_starts_once_the_retention_ends");
+  for (uint32_t round = 0; round < 3; ++round)
+  {
+    if (routineStatefulPendingInPlaceMember(queued) == nullptr) ProdigyDeploymentTargetTestAccess::fireFailedVersionTakeover(*queued);
+    ContainerView *member = routineStatefulPendingInPlaceMember(queued);
+    suite.expect(member != nullptr, "queued_version_updates_every_member");
+    if (member == nullptr) return;
+    settle(queued, member);
+  }
+  suite.expect(queued->state == DeploymentState::running && queued->containers.size() == 3 && queued->previous == nullptr &&
+                   fixture.brain.deployments.size() == 1 && fixture.brain.statefulRetirements.empty(),
+               "queued_version_replaces_the_failed_one");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// The same for a stateless version whose rollout failed with one replica
+// serving and one that never turns healthy. Every replica of the versions
+// before it, also of an older one that still serves, stays until the queued
+// version is healthy, also when a new master goes on with it. If its canaries
+// fail, the versions it was replacing are left as they were.
+enum class QueuedTakeover { fromAFirstVersion, withTheOlderVersion, acrossAMasterChange, canariesFail };
+
+static void testQueuedStatelessVersionTakesOverAFailedOne(TestSuite& suite, QueuedTakeover takeover)
+{
+  StatelessAutoscaleHarness h(suite, uint16_t(31'176 + uint32_t(takeover) * 3));
+  Machine *host = h.addMachine(MachineLifetime::owned, 12);
+  h.deployment.plan.moveConstructively = true;
+  h.deployment.plan.stateless.nBase = 3;
+  const uint16_t applicationID = h.deployment.plan.config.applicationID;
+  ApplicationDeployment *versions[3] = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    ApplicationDeployment *version = versions[index] = new ApplicationDeployment();
+    version->plan = h.deployment.plan;
+    version->plan.config.versionID = index + 2;
+    version->nTargetBase = 3;
+    h.brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+  }
+  auto [older, failed, queued] = versions;
+  const uint64_t ids[3] = {older->plan.config.deploymentID(), failed->plan.config.deploymentID(), queued->plan.config.deploymentID()};
+  auto serve = [&](ApplicationDeployment *version) {
+    ContainerView *container = h.seedHealthy(host, ApplicationLifetime::base);
+    h.deployment.containers.erase(container);
+    host->removeContainerIndexEntry(container->deploymentID, container);
+    container->deploymentID = version->plan.config.deploymentID();
+    host->upsertContainerIndexEntry(container->deploymentID, container);
+    version->containers.insert(container);
+    version->nDeployedBase += 1;
+    version->nHealthyBase += 1;
+    version->countPerMachine[host] += 1;
+    version->countPerRack[host->rack] += 1;
+  };
+  serve(failed);
+  const bool olderServes = takeover != QueuedTakeover::fromAFirstVersion;
+  if (olderServes)
+  {
+    serve(older);
+    serve(older);
+    older->state = DeploymentState::decommissioning;
+    older->next = failed;
+    failed->previous = older;
+  }
+  if (takeover == QueuedTakeover::canariesFail)
+  {
+    queued->plan.canaryCount = 1;
+    queued->plan.canariesMustLiveForMinutes = 5;
+  }
+  failed->state = DeploymentState::deploying;
+  for (uint32_t index = 0; index < 2; ++index) failed->toSchedule.push_back(failed->planStatelessConstruction(host, ApplicationLifetime::base));
+  failed->nDeployedBase = 3;
+  failed->next = queued;
+  queued->previous = failed;
+  queued->state = DeploymentState::waitingToDeploy;
+  h.brain.deploymentsByApp.insert_or_assign(applicationID, queued);
+  failed->schedule(nullptr);
+  ContainerView *crashed = nullptr;
+  for (ContainerView *container : failed->containers)
+    if (container->state == ContainerState::scheduled) crashed = container;
+  if (crashed) failed->containerFailed(crashed, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+  suite.expect(h.ready && crashed != nullptr && failed->state == DeploymentState::failed && failed->containers.size() == 2 &&
+                   failed->schedulingStack.execution != nullptr && queued->state == DeploymentState::waitingToDeploy,
+               "queued_stateless_version_waits_behind_a_failed_one");
+
+  // The kill of the launch that crashed.
+  const uint32_t killsBefore = h.queuedTopic(NeuronTopic::killContainer);
+  (void)h.brain.expireFailedDeployments(Time::now<TimeResolution::ms>() + 86'400'000LL);
+  auto launched = [&] {
+    for (ContainerView *container : queued->containers)
+      if (container->state == ContainerState::scheduled) return container;
+    return static_cast<ContainerView *>(nullptr);
+  };
+  suite.expect(queued->state == (takeover == QueuedTakeover::canariesFail ? DeploymentState::canaries : DeploymentState::deploying) &&
+                   launched() != nullptr && failed->state == DeploymentState::failed && failed->containers.size() == 2 &&
+                   killsBefore == 1 && h.queuedTopic(NeuronTopic::killContainer) == killsBefore,
+               "queued_stateless_version_starts_beside_the_serving_replicas");
+  if (takeover == QueuedTakeover::canariesFail)
+  {
+    if (ContainerView *canary = launched()) queued->containerFailed(canary, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+    suite.expect(h.brain.deployments.contains(ids[2]) == false && h.brain.deploymentsByApp[applicationID] == failed &&
+                     failed->previous == older && older->next == failed && failed->next == nullptr &&
+                     older->containers.size() == 2 && failed->containers.size() == 2,
+                 "queued_stateless_version_leaves_what_it_was_replacing");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+  if (takeover == QueuedTakeover::acrossAMasterChange)
+  {
+    // As a new master rebuilds it: in version order, and in no state.
+    if (ContainerView *first = launched())
+    {
+      queued->containerIsRuntimeReady(first);
+      queued->containerIsHealthy(first);
+    }
+    ApplicationDeployment *promoted = new ApplicationDeployment();
+    promoted->plan = queued->plan;
+    for (ContainerView *container : Vector<ContainerView *>(queued->containers.begin(), queued->containers.end()))
+    {
+      queued->containers.erase(container);
+      container->plannedWork = nullptr;
+      if (container->state == ContainerState::healthy) promoted->containers.insert(container);
+      else host->removeContainerIndexEntry(ids[2], container);
+    }
+    for (ApplicationDeployment *version : {older, failed})
+    {
+      version->state = DeploymentState::none;
+      for (ContainerView *container : version->containers)
+      {
+        container->state = container->state == ContainerState::scheduled ? ContainerState::scheduled : ContainerState::healthy;
+        container->plannedWork = nullptr;
+      }
+    }
+    queued = promoted;
+    older->next = failed;
+    failed->previous = older;
+    failed->next = queued;
+    queued->previous = failed;
+    h.brain.deployments.insert_or_assign(ids[2], queued);
+    h.brain.deploymentsByApp.insert_or_assign(applicationID, queued);
+    ApplicationDeployment::relinkRecoveredFailedVersionTakeover(queued);
+    queued->recoverAfterReboot();
+  }
+  for (uint32_t step = 0; step < 24 && queued->state == DeploymentState::deploying; ++step)
+  {
+    if (ContainerView *container = launched())
+    {
+      queued->containerIsRuntimeReady(container);
+      queued->containerIsHealthy(container);
+    }
+    if (queued->state != DeploymentState::deploying) break;
+    ContainerView *retired = nullptr;
+    for (const auto& [container, awaited] : queued->waitingOnContainers)
+      if (awaited == ContainerState::destroyed) retired = container;
+    if (retired) queued->containerDestroyed(retired);
+  }
+  suite.expect(queued->state == DeploymentState::running && queued->previous == nullptr && queued->nHealthy() == 3 &&
+                   h.brain.deployments.contains(ids[1]) == false && h.brain.deployments.contains(ids[0]) == (olderServes == false) &&
+                   h.brain.deploymentsByApp[applicationID] == queued &&
+                   h.queuedTopic(NeuronTopic::killContainer) == killsBefore + (olderServes ? 4 : 2) && host->indexedContainerCount() == 3,
+               "queued_stateless_version_retires_every_replica_before_it");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+// No machine takes a member of the new version, and none can be had. What it
+// replaces, be it the serving version or a failed one, serves on until room
+// comes, and is retired then.
+static void testStatelessRolloutWithoutRoomKeepsWhatServes(TestSuite& suite, bool replacesFailed)
+{
+  constexpr uint32_t target = 4;
+  StatelessAutoscaleHarness h(suite, uint16_t(31'260 + replacesFailed));
+  Machine *full = h.addMachine(MachineLifetime::owned, target);
+  h.brain.refusesMachines = true;
+  h.brain.machinesWithoutIt.insert(full);
+  h.deployment.plan.moveConstructively = true;
+  h.deployment.plan.stateless.nBase = h.deployment.nTargetBase = target;
+  const uint16_t applicationID = h.deployment.plan.config.applicationID;
+  for (uint32_t i = 0; i < target; ++i) h.seedHealthy(full, ApplicationLifetime::base);
+  ApplicationDeployment *replaced = &h.deployment;
+  const uint64_t replacedID = replaced->plan.config.deploymentID();
+  ApplicationDeployment *version = new ApplicationDeployment();
+  version->plan = replaced->plan;
+  version->plan.config.versionID += 1;
+  h.brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+  h.brain.deploymentsByApp.insert_or_assign(applicationID, version);
+  h.brain.deploymentPlans.insert_or_assign(replacedID, replaced->plan);
+  replaced->next = version;
+  version->previous = replaced;
+  const uint32_t killsBefore = h.queuedTopic(NeuronTopic::killContainer);
+  if (replacesFailed)
+  {
+    FailedDeploymentRecord record = {};
+    record.applicationID = applicationID;
+    record.deploymentID = replacedID;
+    record.failedAtMs = 1;
+    h.brain.failedDeployments.insert_or_assign(replacedID, record);
+    replaced->state = DeploymentState::failed;
+    version->state = DeploymentState::waitingToDeploy;
+    replaced->startSuccessorQueuedBehindFailure();
+  }
+  else version->deploy();
+  suite.expect(h.ready && h.brain.requestMachinesCount > 0 && version->state == DeploymentState::deploying && version->containers.empty() &&
+                   replaced->containers.size() == target && replaced->nHealthy() == target && version->toSchedule.empty() &&
+                   h.queuedTopic(NeuronTopic::killContainer) == killsBefore,
+               "stateless_rollout_without_room_keeps_what_serves");
+
+  Machine *room = h.addMachine(MachineLifetime::owned, target);
+  h.brain.machinesWithoutIt.insert(room);
+  version->waitingForManagedSupply = true; // as Brain::requestMachines marks it
+  version->retryManagedPlacement();
+  suite.expect(version->nDeployed() == target && version->containers.size() == target,
+               "stateless_rollout_without_room_resumes_with_room");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
+enum class CorrectedTakeover { firstVersion, restoredPredecessor, firstVersionFailsAgain, restoredPredecessorFailsAgain, firstVersionNewMaster,
+                               restoredPredecessorNewMaster, firstVersionCanaryFails, unsettledRollout };
+
+// A corrected version is deployed over a failed one that still serves. The
+// replicas that serve keep doing so until their replacements do, those that
+// do not serve leave first, and the failed version ends without members. If
+// the corrected version fails as well, what serves stays and the next takes
+// all of it over.
+static void testCorrectedStatelessVersionTakesOverAFailedOne(TestSuite& suite, CorrectedTakeover takeover)
+{
+  constexpr uint32_t target = 4;
+  StatelessAutoscaleHarness h(suite, uint16_t(31'240 + uint32_t(takeover)));
+  Machine *host = h.addMachine(MachineLifetime::owned, 16);
+  h.deployment.plan.moveConstructively = true;
+  h.brain.machinesWithoutIt.insert(host); // it never got a launch that was only planned
+  h.deployment.plan.stateless.nBase = target;
+  const uint16_t applicationID = h.deployment.plan.config.applicationID;
+  const bool restored = takeover == CorrectedTakeover::restoredPredecessor || takeover == CorrectedTakeover::restoredPredecessorFailsAgain ||
+      takeover == CorrectedTakeover::restoredPredecessorNewMaster;
+  const bool failsAgain = takeover == CorrectedTakeover::firstVersionFailsAgain || takeover == CorrectedTakeover::restoredPredecessorFailsAgain;
+  const bool newMaster = takeover == CorrectedTakeover::firstVersionNewMaster || takeover == CorrectedTakeover::restoredPredecessorNewMaster;
+  const auto need = [&](bool holds, const char *name) {
+    suite.expect(holds, name);
+    std::fflush(stdout);
+    if (holds == false) _exit(1);
+  };
+  const auto addVersion = [&](uint32_t versionID) {
+    ApplicationDeployment *version = new ApplicationDeployment();
+    version->plan = h.deployment.plan;
+    version->plan.config.versionID = versionID;
+    h.brain.deployments.insert_or_assign(version->plan.config.deploymentID(), version);
+    h.brain.deploymentsByApp.insert_or_assign(applicationID, version);
+    return version;
+  };
+  const auto addMember = [&](ApplicationDeployment *version, ContainerState state) {
+    ContainerView *container = h.seedHealthy(host, ApplicationLifetime::base);
+    h.deployment.containers.erase(container);
+    host->removeContainerIndexEntry(container->deploymentID, container);
+    container->deploymentID = version->plan.config.deploymentID();
+    container->state = state;
+    container->runtimeReady = state == ContainerState::healthy;
+    host->upsertContainerIndexEntry(container->deploymentID, container);
+    version->containers.insert(container);
+    version->nTargetBase = target;
+    version->nDeployedBase += 1;
+    version->nHealthyBase += state == ContainerState::healthy;
+    version->countPerMachine[host] += 1;
+    version->countPerRack[host->rack] += 1;
+    return container;
+  };
+  // As Brain::spinApplication queues it behind the failed head.
+  const auto deployOver = [&](ApplicationDeployment *failed, uint32_t versionID) {
+    ApplicationDeployment *corrected = addVersion(versionID);
+    if (takeover == CorrectedTakeover::firstVersionCanaryFails && versionID == 3)
+    {
+      corrected->plan.canaryCount = 1;
+      corrected->plan.canariesMustLiveForMinutes = 5;
+    }
+    need(failed->failedStatelessVersionTakeoverRefusal(corrected->plan).empty(), "corrected_stateless_version_is_admitted");
+    failed->next = corrected;
+    corrected->previous = failed;
+    corrected->state = DeploymentState::waitingToDeploy;
+    failed->startSuccessorQueuedBehindFailure();
+    return corrected;
+  };
+  const auto forEachMember = [&](auto&& visit) {
+    for (const auto& [uuid, container] : h.brain.containers)
+      if (container->applicationID == applicationID) visit(container);
+  };
+  // What serves: a member whose retirement is only planned still does.
+  const auto serving = [&] {
+    uint32_t count = 0;
+    forEachMember([&](const ContainerView *container) {
+      count += container->state == ContainerState::healthy ||
+          (container->state == ContainerState::aboutToDestroy && container->stateBeforeRetirement == ContainerState::healthy &&
+           container->plannedWork != nullptr);
+    });
+    return count;
+  };
+
+  ApplicationDeployment *older = restored ? addVersion(1) : nullptr;
+  ApplicationDeployment *failed = addVersion(2);
+  const uint64_t olderID = restored ? older->plan.config.deploymentID() : 0, failedID = failed->plan.config.deploymentID();
+  // Three serve. One replica restarts, and never served.
+  ContainerView *restarting = addMember(failed, ContainerState::crashedRestarting);
+  addMember(failed, ContainerState::healthy);
+  addMember(failed, ContainerState::healthy);
+  addMember(restored ? older : failed, ContainerState::healthy);
+  failed->state = DeploymentState::failed;
+  if (restored)
+  {
+    addMember(older, ContainerState::healthy);
+    older->state = DeploymentState::running;
+    older->next = failed;
+    failed->previous = older;
+  }
+  const uint32_t servedAtFirst = restored ? 4 : 3;
+  FailedDeploymentRecord record = {};
+  record.applicationID = applicationID;
+  record.deploymentID = failedID;
+  record.failedAtMs = 1;
+  h.brain.failedDeployments.insert_or_assign(failedID, record);
+  h.brain.deploymentPlans.insert_or_assign(failedID, failed->plan);
+  need(h.ready && serving() == servedAtFirst && failed->failedStatelessVersionTakeoverRefusal(failed->plan).empty(),
+       "corrected_stateless_version_fixture_ready");
+
+  // All that it replaces counts for the capacity it has.
+  {
+    ApplicationDeployment measured = {};
+    measured.plan = failed->plan;
+    measured.plan.config.versionID = 3;
+    suite.expect(measured.measureOver(failed) == 16 && serving() == servedAtFirst && failed->next == nullptr &&
+                     restarting->state == ContainerState::crashedRestarting && restarting->plannedWork == nullptr,
+                 "corrected_stateless_version_measures_what_it_replaces");
+  }
+
+  ContainerView *stopping = nullptr;
+  if (takeover == CorrectedTakeover::unsettledRollout)
+  {
+    // Its kill is sent, so it left the version and its machine already.
+    stopping = addMember(failed, ContainerState::destroying);
+    failed->containers.erase(stopping);
+    failed->nDeployedBase -= 1;
+    host->removeContainerIndexEntry(failedID, stopping);
+    failed->waitingOnContainers.insert_or_assign(stopping, ContainerState::destroyed);
+  }
+  ApplicationDeployment *corrected = deployOver(failed, 3);
+  const uint64_t correctedID = corrected->plan.config.deploymentID();
+  if (stopping != nullptr)
+  {
+    suite.expect(corrected->state == DeploymentState::waitingToDeploy && corrected->containers.empty() && serving() == servedAtFirst,
+                 "corrected_stateless_version_waits_for_the_halted_rollout");
+    failed->containerDestroyed(stopping);
+    (void)h.brain.expireFailedDeployments(Time::now<TimeResolution::ms>());
+  }
+
+  const auto processesNow = [&] {
+    uint32_t processes = 0;
+    forEachMember([&](const ContainerView *container) {
+      processes += (container->state == ContainerState::aboutToDestroy ? container->stateBeforeRetirement : container->state) != ContainerState::planned &&
+          container->state != ContainerState::destroying;
+    });
+    return processes;
+  };
+  bool restartingWentFirst = false;
+  uint32_t retired = 0;
+  // Reports each launch healthy and each kill done, until the version serves
+  // alone or `stop` says so.
+  const auto advance = [&](ApplicationDeployment *version, auto&& stop) {
+    // One launch is under way, and no more than one at a time.
+    const uint32_t started = processesNow() - 1;
+    for (uint32_t step = 0; step < 64 && version->state == DeploymentState::deploying && stop() == false; ++step)
+    {
+      need(serving() >= servedAtFirst && processesNow() <= started + 1,
+           "corrected_stateless_version_keeps_the_replicas_that_serve");
+      ContainerView *launched = nullptr, *killed = nullptr;
+      for (ContainerView *container : version->containers)
+        if (container->state == ContainerState::scheduled) launched = container;
+      for (const auto& [container, awaited] : version->waitingOnContainers)
+        if (awaited == ContainerState::destroyed) killed = container;
+      if (killed != nullptr)
+      {
+        if (retired++ == 0) restartingWentFirst = killed == restarting;
+        killed->destructionWaiterDeploymentID = 0;
+        version->containerDestroyed(killed);
+      }
+      else if (launched != nullptr)
+      {
+        version->containerIsRuntimeReady(launched);
+        version->containerIsHealthy(launched);
+      }
+    }
+  };
+  const auto servesAlone = [&](ApplicationDeployment *version) {
+    uint32_t members = 0;
+    forEachMember([&](const ContainerView *) { members += 1; });
+    return version->state == DeploymentState::running && version->previous == nullptr && version->failedRemnant == nullptr &&
+        version->nHealthy() == target && members == target && host->indexedContainerCount() == target &&
+        h.brain.deploymentsByApp[applicationID] == version && h.brain.deployments.contains(failedID) == false &&
+        (restored == false || h.brain.deployments.contains(olderID) == false);
+  };
+
+  if (takeover == CorrectedTakeover::firstVersionCanaryFails)
+  {
+    ContainerView *canary = nullptr;
+    for (ContainerView *container : corrected->containers)
+      if (container->state == ContainerState::scheduled) canary = container;
+    need(corrected->state == DeploymentState::canaries && canary != nullptr, "corrected_stateless_version_starts_its_canary");
+    corrected->containerFailed(canary, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+    suite.expect(h.brain.deployments.contains(correctedID) == false && h.brain.deploymentsByApp[applicationID] == failed &&
+                     failed->state == DeploymentState::failed && failed->next == nullptr && serving() == servedAtFirst,
+                 "corrected_stateless_version_without_canaries_leaves_the_failed_one_as_it_was");
+    corrected = deployOver(failed, 4);
+  }
+  need(corrected->state == DeploymentState::deploying && serving() == servedAtFirst &&
+           (restored ? corrected->previous == older && corrected->failedRemnant == failed : corrected->previous == failed),
+       "corrected_stateless_version_starts_at_once");
+  if (failsAgain == false && newMaster == false)
+  {
+    advance(corrected, [] { return false; });
+    suite.expect(servesAlone(corrected), "corrected_stateless_version_replaces_every_member_before_it");
+    suite.expect(restartingWentFirst, "corrected_stateless_version_first_retires_what_does_not_serve");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+
+  // One replica serves and one before it is gone. The next is launched.
+  advance(corrected, [&] {
+    return retired == 2 && std::any_of(corrected->containers.begin(), corrected->containers.end(), [](const ContainerView *container) {
+             return container->state == ContainerState::scheduled;
+           });
+  });
+  need(corrected->state == DeploymentState::deploying && retired == 2 && corrected->nHealthy() == 2 && restartingWentFirst,
+       "corrected_stateless_version_is_half_way");
+  if (newMaster)
+  {
+    // As a new master rebuilds it: in version order, and in no state.
+    ApplicationDeployment *promoted = new ApplicationDeployment();
+    promoted->plan = corrected->plan;
+    for (ContainerView *container : Vector<ContainerView *>(corrected->containers.begin(), corrected->containers.end()))
+    {
+      corrected->containers.erase(container);
+      container->plannedWork = nullptr;
+      if (container->state == ContainerState::healthy) promoted->containers.insert(container);
+      else
+      {
+        host->removeContainerIndexEntry(correctedID, container);
+        h.brain.containers.erase(container->uuid);
+      }
+    }
+    for (ApplicationDeployment *version : {older, failed})
+    {
+      if (version == nullptr) continue;
+      version->state = DeploymentState::none;
+      for (ContainerView *container : version->containers)
+      {
+        if (container->state == ContainerState::aboutToDestroy) container->state = container->stateBeforeRetirement;
+        container->plannedWork = nullptr;
+      }
+    }
+    corrected = promoted;
+    if (older != nullptr) older->next = failed;
+    failed->previous = older;
+    failed->next = corrected;
+    corrected->previous = failed;
+    h.brain.deployments.insert_or_assign(correctedID, corrected);
+    h.brain.deploymentsByApp.insert_or_assign(applicationID, corrected);
+    ApplicationDeployment::relinkRecoveredFailedVersionTakeover(corrected);
+    suite.expect(failed->state == DeploymentState::failed && (restored ? corrected->previous == older && corrected->failedRemnant == failed
+                                                                       : corrected->previous == failed && failed->next == corrected),
+                 "corrected_stateless_version_new_master_knows_the_failed_one");
+    corrected->recoverAfterReboot();
+    advance(corrected, [] { return false; });
+    suite.expect(servesAlone(corrected), "corrected_stateless_version_completes_under_a_new_master");
+    std::fflush(stdout);
+    _exit(suite.failed == 0 ? 0 : 1);
+  }
+
+  const uint32_t servedBefore = serving();
+  for (ContainerView *container : Vector<ContainerView *>(corrected->containers.begin(), corrected->containers.end()))
+    if (container->state == ContainerState::scheduled)
+    {
+      corrected->containerFailed(container, Time::now<TimeResolution::ms>(), SIGSEGV, "exited"_ctv, false);
+      break;
+    }
+  if (older != nullptr) older->replaceReplicasLostByFailedSuccessor();
+  const auto healthyMembers = [](const ApplicationDeployment *version) {
+    return uint32_t(std::count_if(version->containers.begin(), version->containers.end(), [](const ContainerView *container) {
+      return container->state == ContainerState::healthy && container->plannedWork == nullptr;
+    }));
+  };
+  suite.expect(corrected->state == DeploymentState::failed && corrected->toSchedule.empty() && serving() == servedBefore &&
+                   healthyMembers(corrected) == 2 && failed->state == DeploymentState::failed &&
+                   healthyMembers(corrected) + healthyMembers(failed) + (older ? healthyMembers(older) : 0) == servedBefore,
+               "corrected_stateless_version_that_fails_leaves_what_serves");
+  if (older != nullptr)
+    suite.expect(older->state == DeploymentState::running && older->nWanted() == target - healthyMembers(corrected) - healthyMembers(failed) &&
+                     older->nDeployed() == older->nWanted() + 1,
+                 "corrected_stateless_version_that_fails_returns_to_the_older_one");
+  // Neither failed version ends while a member of it serves.
+  (void)h.brain.expireFailedDeployments(Time::now<TimeResolution::ms>() + 86'400'000LL);
+  suite.expect(h.brain.deployments.contains(failedID) && h.brain.deployments.contains(correctedID) && serving() == servedBefore,
+               "corrected_stateless_version_that_fails_is_kept_with_its_members");
+  ApplicationDeployment *third = deployOver(corrected, 4);
+  need(third->state == DeploymentState::deploying, "corrected_stateless_version_can_be_corrected_again");
+  advance(third, [] { return false; });
+  suite.expect(servesAlone(third) && h.brain.deployments.contains(correctedID) == false,
+               "corrected_stateless_version_after_two_failures_replaces_every_member");
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 static void testDeploymentAuditFixes(TestSuite& suite)
 {
   testGrownShardGroupCountWaitsForDurability(suite);
@@ -18653,6 +20343,7 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "exit_crossing_a_kill", testExitCrossingAKill);
   expectChildScenario(suite, "replacement_outlives_its_predecessor", testReplacementOutlivesItsPredecessor);
   expectChildScenario(suite, "canary_lifetime_restarts", testCanaryLifetimeRestartsAfterAnIgnoredExpiry);
+  expectChildScenario(suite, "expired_windows_wait_for_the_authority", testExpiredWindowsWaitForTheAuthority);
   expectChildScenario(suite, "abandoned_compaction", testAbandonedCompactionReleasesItsOrchestrator);
   expectChildScenario(suite, "restarting_instance_is_replaced", testRestartingInstanceIsReplacedWithItsMachine);
   expectChildScenario(suite, "replacements_charge_only_what_they_place", testReplacementsChargeOnlyWhatTheyPlace);
@@ -18693,6 +20384,26 @@ static void testDeploymentAuditFixes(TestSuite& suite)
   expectChildScenario(suite, "drain_waits_for_the_proof_of_a_restored_member", testDrainWaitsForTheProofOfARestoredMember);
   expectChildScenario(suite, "refused_launch_leaves_with_its_machine", testRefusedLaunchLeavesWithItsMachine);
   expectChildScenario(suite, "refused_rollout_returns_its_capacity", testRefusedRolloutReturnsItsCapacity);
+  for (RolloutStop stop : {RolloutStop::refused, RolloutStop::refusedAtLaunch, RolloutStop::refusedWhileWaiting, RolloutStop::crashedWhileWaiting})
+    expectChildScenario(suite, "stopped_rollout_returns_to_its_predecessor",
+                        [=](TestSuite& local) { testStoppedRolloutReturnsToItsPredecessor(local, stop); });
+  for (PartialRolloutStop stop : {PartialRolloutStop::crashed, PartialRolloutStop::launchRefused, PartialRolloutStop::launchRecordLost,
+                                  PartialRolloutStop::routeWait})
+    for (bool replicaLost : {false, true})
+      expectChildScenario(suite, "partial_rollout_returns_to_its_predecessor",
+                          [=](TestSuite& local) { testPartialRolloutReturnsToItsPredecessor(local, stop, replicaLost); });
+  for (HeldLaunch held : {HeldLaunch::autoscale, HeldLaunch::repair, HeldLaunch::stop, HeldLaunch::newerVersion, HeldLaunch::newMaster,
+                          HeldLaunch::newMasterNewerVersion, HeldLaunch::move, HeldLaunch::moveNewerVersion})
+    expectChildScenario(suite, "serving_version_outlives_a_missing_credential",
+                        [=](TestSuite& local) { testServingVersionOutlivesAMissingCredential(local, held); });
+  for (UnrecordedLaunch launch : {UnrecordedLaunch::repair, UnrecordedLaunch::newerVersion, UnrecordedLaunch::move, UnrecordedLaunch::newMaster,
+                                 UnrecordedLaunch::statefulMove})
+    for (bool lost : {false, true})
+      expectChildScenario(suite, "serving_version_outlives_an_unrecorded_launch",
+                          [=](TestSuite& local) { testServingVersionOutlivesAnUnrecordedLaunch(local, launch, lost); });
+  for (bool inPlace : {false, true})
+    expectChildScenario(suite, "refused_stateful_rollout_returns_to_its_predecessor",
+                        [=](TestSuite& local) { testRefusedStatefulRolloutReturnsToItsPredecessor(local, inPlace); });
   expectChildScenario(suite, "down_member_is_retired_uncounted", testDownMemberIsRetiredUncounted);
   expectChildScenario(suite, "stalled_successor_is_not_the_last_data_holder", testStalledSuccessorIsNotTheLastDataHolder);
   expectChildScenario(suite, "rollout_reuses_the_machines_it_frees", testRolloutReusesTheMachinesItFrees);
@@ -18700,6 +20411,28 @@ static void testDeploymentAuditFixes(TestSuite& suite)
                       [](TestSuite& local) { testDestroyedHeldMemberReleasesTheRollout(local, false); });
   expectChildScenario(suite, "held_member_lost_with_its_machine_releases_the_rollout",
                       [](TestSuite& local) { testDestroyedHeldMemberReleasesTheRollout(local, true); });
+  for (FoundRollout found : {FoundRollout::partial, FoundRollout::complete, FoundRollout::unreachable})
+    expectChildScenario(suite, "new_master_retires_the_old_version",
+                        [=](TestSuite& local) { testNewMasterRetiresTheOldVersion(local, found); });
+  expectChildScenario(suite, "version_queued_during_a_route_wait_starts", testVersionQueuedDuringARouteWaitStarts);
+  for (bool olderServes : {false, true})
+    expectChildScenario(suite, "queued_version_takes_over_a_failed_one",
+                        [=](TestSuite& local) { testQueuedVersionTakesOverAFailedOne(local, olderServes); });
+  for (QueuedTakeover takeover : {QueuedTakeover::fromAFirstVersion, QueuedTakeover::withTheOlderVersion,
+                                  QueuedTakeover::acrossAMasterChange, QueuedTakeover::canariesFail})
+    expectChildScenario(suite, "queued_stateless_version_takes_over_a_failed_one",
+                        [=](TestSuite& local) { testQueuedStatelessVersionTakesOverAFailedOne(local, takeover); });
+  for (CorrectedTakeover takeover : {CorrectedTakeover::firstVersion, CorrectedTakeover::restoredPredecessor,
+                                     CorrectedTakeover::firstVersionFailsAgain, CorrectedTakeover::restoredPredecessorFailsAgain,
+                                     CorrectedTakeover::firstVersionNewMaster, CorrectedTakeover::restoredPredecessorNewMaster,
+                                     CorrectedTakeover::firstVersionCanaryFails, CorrectedTakeover::unsettledRollout})
+    expectChildScenario(suite, "corrected_stateless_version_takes_over_a_failed_one",
+                        [=](TestSuite& local) { testCorrectedStatelessVersionTakesOverAFailedOne(local, takeover); });
+  for (bool replacesFailed : {false, true})
+    expectChildScenario(suite, "stateless_rollout_without_room_keeps_what_serves",
+                        [=](TestSuite& local) { testStatelessRolloutWithoutRoomKeepsWhatServes(local, replacesFailed); });
+  expectChildScenario(suite, "version_queued_during_a_machine_wait_starts", testVersionQueuedDuringAMachineWaitStarts);
+  expectChildScenario(suite, "cancelled_rollout_leaves_a_compaction", testCancelledRolloutLeavesACompaction);
 }
 
 // DeploymentApiCredentialPolicy as Brains before previous-generation support
@@ -18887,6 +20620,7 @@ int main(void)
       testRecoveredStatefulSuccessorTarget(suite, false);
       testRecoveredStatefulHeadShardTarget(suite);
       testStatefulRecoveryFollowsThePlanNotTheApplication(suite);
+      testShardGroupRefusalIsRecorded(suite);
       testStatefulHorizontalScalerGrowsWholeGroups(suite);
       testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
       testRecoveredStatefulQuorumDataStrategy(suite);
@@ -18899,6 +20633,7 @@ int main(void)
   {
     testLateHealthGraceSurvivesPromotion(suite);
     testLateHealthRecoveryGaps(suite);
+    testWallClockStepMovesEveryDeadline(suite);
     testLateHealthDeadSurplusRetirement(suite);
     testLateHealthTakeoverOfServedDeployment(suite);
     testDeploymentCompletionRequiresEveryMemberHealthy(suite);
@@ -18929,6 +20664,7 @@ int main(void)
     testLateHealthAfterDeadline(suite);
     testLateHealthGraceSurvivesPromotion(suite);
     testLateHealthRecoveryGaps(suite);
+    testWallClockStepMovesEveryDeadline(suite);
     testLateHealthDeadSurplusRetirement(suite);
     testLateHealthTakeoverOfServedDeployment(suite);
     testDeploymentCompletionRequiresEveryMemberHealthy(suite);
@@ -19128,6 +20864,7 @@ int main(void)
     testConfirmedAbsentRecoveredContainerReleasesStatefulRack(suite);
     testRecoveredStatefulHeadShardTarget(suite);
     testStatefulRecoveryFollowsThePlanNotTheApplication(suite);
+    testShardGroupRefusalIsRecorded(suite);
     testStatefulHorizontalScalerGrowsWholeGroups(suite);
     testStatefulDeferredShardGrowthStopsAtTheMeshCeiling(suite);
     testRecoveredStatefulQuorumDataStrategy(suite);
@@ -22457,6 +24194,55 @@ int main(void)
               logs.entries[0].standardOutput.equal("stdout-line\n"_ctv) &&
               logs.entries[0].standardError.equal("stderr-line\n"_ctv),
           "failed_container_retention_logs_are_retrievable");
+
+      // A crash loop leaves a bundle at each restart; the oldest ones go
+      // once a log request could no longer return them.
+      const std::filesystem::path loopPath = retainedPath.parent_path();
+      bool looped = true;
+      for (uint32_t index = 1; index <= containerLogsMaximumEntries + 5; index += 1)
+      {
+        looped = looped && ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
+            retentionRoot.path, &container, info, failureTimeMs + index, SIGSEGV, &retainedBundlePath, &failure);
+      }
+      uint32_t kept = 0;
+      for (const auto& bundle : std::filesystem::directory_iterator(loopPath)) kept += bundle.is_directory() ? 1 : 0;
+      suite.expect(looped && kept == containerLogsMaximumEntries, "failed_container_retention_bounds_a_crash_loop");
+      suite.expect(std::filesystem::exists(retainedPath) == false &&
+                       std::filesystem::exists(loopPath / std::to_string(failureTimeMs + 5)) == false &&
+                       std::filesystem::exists(loopPath / std::to_string(failureTimeMs + 6) / "complete") &&
+                       std::filesystem::exists(filesystemPathFromString(retainedBundlePath) / "complete"),
+                   "failed_container_retention_keeps_the_newest_bundles");
+
+      // One unreadable log says so in its own entry; the others are returned.
+      auto linkOutputOf = [&](const std::filesystem::path& bundle) -> bool {
+        std::error_code error = {};
+        std::filesystem::remove(bundle / "logs" / "stdout.log", error);
+        return createSymlinkFixture(rootfsPath / "bootstage.txt", bundle / "logs" / "stdout.log");
+      };
+      ContainerLogsOperation mixed = {};
+      mixed.applicationID = container.plan.config.applicationID;
+      mixed.maximumBytes = 64 * 1024;
+      mixed.includeRunning = false;
+      const bool linked = linkOutputOf(filesystemPathFromString(retainedBundlePath));
+      thisNeuron = &logNeuron;
+      const bool mixedCollected = ContainerManager::debugCollectContainerLogsAtPath(mixed, retentionRoot.path);
+      thisNeuron = previousNeuron;
+      uint32_t readable = 0, unreadable = 0;
+      for (const ContainerLogEntry& entry : mixed.entries)
+      {
+        const std::string text(reinterpret_cast<const char *>(entry.standardError.data()), entry.standardError.size());
+        readable += entry.standardOutput.equal("stdout-line\n"_ctv) && text == "stderr-line\n";
+        unreadable += entry.standardOutput.empty() && text.starts_with("prodigy: this log cannot be read: ");
+      }
+      suite.expect(linked && mixedCollected && mixed.success && mixed.failure.empty() &&
+                       readable == containerLogsMaximumEntries - 1 && unreadable == 1,
+                   "container_logs_one_unreadable_log_leaves_the_others_readable");
+      for (const auto& bundle : std::filesystem::directory_iterator(loopPath)) (void)linkOutputOf(bundle.path());
+      thisNeuron = &logNeuron;
+      const bool noneCollected = ContainerManager::debugCollectContainerLogsAtPath(mixed, retentionRoot.path);
+      thisNeuron = previousNeuron;
+      suite.expect(noneCollected == false && mixed.success == false && mixed.entries.empty() && mixed.failure.size() > 0,
+                   "container_logs_request_fails_when_no_log_is_readable");
     }
   }
 
@@ -22522,7 +24308,13 @@ int main(void)
       std::filesystem::create_symlink(artifactRootPath / "host-file", rootfsPath / "crashreport.txt");
       failure.clear();
       suite.expect(ContainerManager::debugPreserveFailedContainerArtifactsAtPath(
-                       retentionRoot.path, &container, info, Time::now<TimeResolution::ms>() + 1, SIGSEGV, &retainedBundlePath, &failure) == false,
+                       retentionRoot.path, &container, info, Time::now<TimeResolution::ms>() + 1, SIGSEGV, &retainedBundlePath, &failure) &&
+                       failure.empty(),
+                   "failed_container_retention_bound_keeps_the_rest_beside_a_linked_report");
+      std::error_code linkError = {};
+      const std::filesystem::path linkedBundle = filesystemPathFromString(retainedBundlePath);
+      suite.expect(std::filesystem::symlink_status(linkedBundle / "crashreport.txt", linkError).type() == std::filesystem::file_type::not_found &&
+                       std::filesystem::exists(linkedBundle / "logs" / "stdout.log") && std::filesystem::exists(linkedBundle / "complete"),
                    "failed_container_retention_bound_refuses_a_linked_report");
     }
   }
@@ -26647,6 +28439,24 @@ int main(void)
     suite.expect(config.memoryMB == 2u * 1024u, "mothership_parse_application_size_fields_memory_gb_to_mb");
     suite.expect(config.filesystemMB == 512u, "mothership_parse_application_size_fields_filesystem_mb_preserved");
     suite.expect(config.storageMB == 10u * 1024u, "mothership_parse_application_size_fields_storage_gb_to_mb");
+  }
+
+  {
+    ApplicationConfig config = {};
+    String failure = {};
+    simdjson::dom::parser parser;
+    auto parse = [&](std::string_view json) {
+      simdjson::dom::element value;
+      failure.clear();
+      return parser.parse(json.data(), json.size()).get(value) == simdjson::SUCCESS &&
+             mothershipParseApplicationIsolationField("allowNestedNamespaces"_ctv, value, config, "config"_ctv, &failure);
+    };
+    suite.expect(!config.allowNestedNamespaces && parse("true") && config.allowNestedNamespaces && config.capabilities.empty() &&
+                     parse("false") && !config.allowNestedNamespaces,
+                 "mothership_parse_allow_nested_namespaces");
+    suite.expect(!parse("1") && failure.equal("config.allowNestedNamespaces requires a bool"_ctv) && !parse("\"true\"") &&
+                     !config.allowNestedNamespaces,
+                 "mothership_parse_allow_nested_namespaces_requires_a_bool");
   }
 
   {
@@ -31111,6 +32921,7 @@ int main(void)
   testLateHealthAfterDeadline(suite);
   testLateHealthGraceSurvivesPromotion(suite);
   testLateHealthRecoveryGaps(suite);
+  testWallClockStepMovesEveryDeadline(suite);
   testLateHealthDeadSurplusRetirement(suite);
   testLateHealthTakeoverOfServedDeployment(suite);
   testDeploymentCompletionRequiresEveryMemberHealthy(suite);

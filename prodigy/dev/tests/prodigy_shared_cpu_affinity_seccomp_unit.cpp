@@ -12,9 +12,11 @@ static_assert(std::is_same_v<
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <grp.h>
 #include <pthread.h>
 #include <sched.h>
 #include <linux/magic.h>
+#include <linux/sched.h>
 #include <sys/capability.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -600,6 +602,226 @@ static int runContainerEnvironmentSanitizationProbe(void)
   return WEXITSTATUS(status);
 }
 
+// Each attempt returns 0 when the new process ran, else the errno it got.
+static int ranToCompletion(long pid)
+{
+  int status = 0;
+  return waitpid(pid_t(pid), &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : ECHILD;
+}
+
+static int tryClone(uint64_t flags)
+{
+  // With every pointer null the argument order of the architecture is moot.
+  const long pid = syscall(SYS_clone, flags | SIGCHLD, 0, 0, 0, 0);
+  if (pid == 0) _exit(0);
+  return pid < 0 ? errno : ranToCompletion(pid);
+}
+
+static int tryClone3(uint64_t flags, int cgroupFD = -1)
+{
+  struct clone_args args = {};
+  args.flags = flags;
+  args.exit_signal = SIGCHLD;
+  if (cgroupFD >= 0) args.cgroup = uint64_t(cgroupFD);
+  const long pid = syscall(SYS_clone3, &args, sizeof(args));
+  if (pid == 0) _exit(0);
+  return pid < 0 ? errno : ranToCompletion(pid);
+}
+
+static int tryUnshare(int flags)
+{
+  const pid_t pid = fork();
+  if (pid == 0) _exit(unshare(flags) == 0 ? 0 : errno);
+  return pid < 0 ? errno : ranToCompletion(pid);
+}
+
+static int tryThread()
+{
+  const pid_t pid = fork();
+  if (pid == 0)
+  {
+    pthread_t thread {};
+    int result = pthread_create(&thread, nullptr, [](void *argument) -> void * { return argument; }, nullptr);
+    if (result == 0) result = pthread_join(thread, nullptr);
+    _exit(result);
+  }
+  return pid < 0 ? errno : ranToCompletion(pid);
+}
+
+static bool writeProcFile(const char *path, const char *text)
+{
+  const int fd = open(path, O_WRONLY | O_CLOEXEC);
+  const ssize_t length = ssize_t(std::strlen(text));
+  const bool written = fd >= 0 && write(fd, text, size_t(length)) == length;
+  if (fd >= 0) close(fd);
+  return written;
+}
+
+// The user a sandboxing application runs as. Linux lets a process map the
+// root of its parent namespace only when that parent held CAP_SETFCAP, which
+// a container does not, so a container's root cannot sandbox itself.
+static constexpr uint32_t sandboxedApplicationID = 1000;
+
+// What Chromium's zygote does: a process in new user, PID and network
+// namespaces maps itself, enters one more user namespace with unshare, and
+// gives its children PID namespaces of their own.
+static int tryApplicationSandbox()
+{
+  const long pid = syscall(SYS_clone, uint64_t(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | SIGCHLD), 0, 0, 0, 0);
+  if (pid == 0)
+  {
+    char map[32] = {};
+    std::snprintf(map, sizeof(map), "%u %u 1\n", sandboxedApplicationID, sandboxedApplicationID);
+    if (writeProcFile("/proc/self/uid_map", map) == false || writeProcFile("/proc/self/setgroups", "deny") == false ||
+        writeProcFile("/proc/self/gid_map", map) == false) _exit(1);
+    if (unshare(CLONE_NEWUSER) != 0) _exit(errno);
+    _exit(tryClone(CLONE_NEWPID));
+  }
+  return pid < 0 ? errno : ranToCompletion(pid);
+}
+
+// The filter alone, in a process that holds every capability, so that only
+// the filter can refuse. clone3 is out of its reach by design.
+static int runNamespaceFilterProbe(bool installFilter, bool allowed)
+{
+  const pid_t pid = fork();
+  if (pid == 0)
+  {
+    Container container {};
+    container.plan.uuid = 0xA11F19EULL;
+    container.plan.config.allowNestedNamespaces = allowed;
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(101);
+    if (installFilter && ContainerManager::restrictContainerSyscalls(&container) == false) _exit(102);
+    const int expected = installFilter && !allowed ? EPERM : 0;
+    for (uint64_t flags : {uint64_t(CLONE_NEWNS), uint64_t(CLONE_NEWCGROUP), uint64_t(CLONE_NEWUTS), uint64_t(CLONE_NEWIPC),
+                           uint64_t(CLONE_NEWUSER), uint64_t(CLONE_NEWPID), uint64_t(CLONE_NEWNET),
+                           uint64_t(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)})
+    {
+      if (const int result = tryClone(flags); result != expected)
+      {
+        std::fprintf(stderr, "clone flags=%llx result=%d expected=%d\n", (unsigned long long)flags, result, expected);
+        _exit(103);
+      }
+    }
+    if (tryUnshare(CLONE_NEWUSER) != expected) _exit(104);
+    if (tryClone(0) != 0 || tryClone3(0) != 0 || tryThread() != 0) _exit(105);
+    _exit(0);
+  }
+  return pid < 0 ? 200 : ranToCompletion(pid);
+}
+
+static constexpr const char *userNamespaceLimitPath = "/proc/sys/user/max_user_namespaces";
+
+static bool userNamespaceLimitIsZero()
+{
+  char text[32] = {};
+  const int fd = open(userNamespaceLimitPath, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  const ssize_t length = read(fd, text, sizeof(text) - 1);
+  close(fd);
+  return length > 0 && std::strcmp(text, "0\n") == 0;
+}
+
+// Runs as the first process of namespaces like a container's own, in the
+// order in which a container starts.
+static int containerNamespaceProbe(bool allowed, int cgroupFD, int mappedFD)
+{
+  char mapped = 0;
+  if (read(mappedFD, &mapped, 1) != 1) return 10;
+  if (syscall(SYS_setresgid, 0, 0, 0) != 0 || syscall(SYS_setresuid, 0, 0, 0) != 0) return 11;
+  if (mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+      mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, nullptr) != 0) return 12;
+  // Without Prodigy's restrictions every attempt succeeds here, so a refusal
+  // below is theirs.
+  if (tryClone(CLONE_NEWUSER) != 0 || tryClone3(CLONE_NEWUSER) != 0 || tryUnshare(CLONE_NEWUSER) != 0 ||
+      tryClone3(CLONE_INTO_CGROUP, cgroupFD) != 0) return 13;
+
+  Container container {};
+  container.plan.uuid = 0xA11F1AEULL;
+  container.plan.config.allowNestedNamespaces = allowed;
+  if (allowed)
+  {
+    container.plan.config.runAsID = sandboxedApplicationID;
+    if (setgroups(0, nullptr) != 0) return 29;
+  }
+  String failure = {};
+  if (!allowed)
+  {
+    if (denyContainerUserNamespaces(container.plan.uuid, &failure) == false) return 14;
+    // The limit alone refuses even a process that still has every capability.
+    if (tryClone(CLONE_NEWUSER) != ENOSPC || tryClone3(CLONE_NEWUSER) != ENOSPC || tryUnshare(CLONE_NEWUSER) != ENOSPC) return 15;
+  }
+  if (ContainerManager::debugSetContainerNoNewPrivileges(&container, &failure) == false ||
+      ContainerManager::debugApplyContainerPostMountExecutionSecurityPolicy(&container, &failure) == false) return 16;
+  // The exec that starts an application restores this after the identity
+  // change; without it root owns the process's own /proc files.
+  if (prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) != 0) return 30;
+
+  if (tryClone(0) != 0 || tryClone3(0) != 0 || tryThread() != 0) return 17;
+  // The cgroup belongs to root, which the allowed application is not.
+  if (!allowed && tryClone3(CLONE_INTO_CGROUP, cgroupFD) != 0) return 18;
+  // Unfiltered, these two would fail with EBADF and EFAULT.
+  if (setns(-1, 0) == 0 || errno != EPERM) return 19;
+  if (syscall(SYS_mount, nullptr, nullptr, nullptr, 0, nullptr) == 0 || errno != EPERM) return 20;
+  constexpr long openTreeAttr = 467;
+  if (syscall(openTreeAttr, -1, "", 0, nullptr, 0) == 0 || errno != EPERM) return 28;
+  if (allowed)
+  {
+    if (tryClone(CLONE_NEWUSER) != 0 || tryClone3(CLONE_NEWUSER) != 0 || tryUnshare(CLONE_NEWUSER) != 0) return 21;
+    return tryApplicationSandbox() == 0 ? 0 : 22;
+  }
+  if (tryClone(CLONE_NEWUSER) != EPERM || tryUnshare(CLONE_NEWUSER) != EPERM) return 23;
+  if (tryClone3(CLONE_NEWUSER) != ENOSPC || tryClone3(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET) != ENOSPC) return 24;
+  if (tryClone3(CLONE_NEWNS) != EPERM || tryClone3(CLONE_NEWPID) != EPERM || tryClone3(CLONE_NEWNET) != EPERM) return 25;
+  if (userNamespaceLimitIsZero() == false) return 26;
+  const int raise = open(userNamespaceLimitPath, O_WRONLY | O_CLOEXEC);
+  return raise < 0 && errno == EACCES ? 0 : 27;
+}
+
+static int openOwnCgroup()
+{
+  char text[4096] = {};
+  const int fd = open("/proc/self/cgroup", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  const ssize_t length = read(fd, text, sizeof(text) - 1);
+  close(fd);
+  const char *unified = length > 0 ? std::strstr(text, "0::/") : nullptr;
+  if (unified == nullptr) return -1;
+  std::string path("/sys/fs/cgroup");
+  path.append(unified + 3, std::strcspn(unified + 3, "\n"));
+  return open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+
+static int runContainerNamespaceProbe(bool allowed)
+{
+  const int cgroupFD = openOwnCgroup();
+  int mapped[2] = {-1, -1};
+  if (cgroupFD < 0 || pipe2(mapped, O_CLOEXEC) != 0) return 200;
+  struct clone_args args = {};
+  args.flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET;
+  args.exit_signal = SIGCHLD;
+  const pid_t child = pid_t(syscall(SYS_clone3, &args, sizeof(args)));
+  if (child == 0)
+  {
+    close(mapped[1]);
+    _exit(containerNamespaceProbe(allowed, cgroupFD, mapped[0]));
+  }
+  close(mapped[0]);
+  close(cgroupFD);
+  auto writeMap = [&](const char *name, uint32_t id) {
+    char path[64] = {}, map[64] = {};
+    std::snprintf(path, sizeof(path), "/proc/%d/%s", int(child), name);
+    if (allowed) std::snprintf(map, sizeof(map), "0 %u 1\n%u %u 1\n", id, sandboxedApplicationID, sandboxedApplicationID);
+    else std::snprintf(map, sizeof(map), "0 %u 1\n", id);
+    return writeProcFile(path, map);
+  };
+  if (child > 0 && writeMap("uid_map", getuid()) && writeMap("gid_map", getgid())) (void)!write(mapped[1], "m", 1);
+  close(mapped[1]);
+  const int result = child > 0 ? ranToCompletion(child) : 201;
+  if (result != 0) std::fprintf(stderr, "container namespace probe allowed=%d step=%d\n", int(allowed), result);
+  return result;
+}
+
 class RootCgroupProbeNeuron final : public NeuronBase {
 public:
   void pushContainer(Container *) override {}
@@ -847,6 +1069,12 @@ int main(int argc, char **argv)
   suite.expect(runSeccompProbe(true, false, ProbeKind::ptraceTraceMe) == 0, "default_filter_blocks_ptrace_traceme");
   suite.expect(runSeccompProbe(false, false, ProbeKind::unshareFiles) == 0, "unfiltered_unshare_files_succeeds");
   suite.expect(runSeccompProbe(true, false, ProbeKind::unshareFiles) == 0, "default_filter_blocks_unshare_files");
+  suite.expect(runNamespaceFilterProbe(false, false) == 0, "unfiltered_clone_creates_every_namespace");
+  suite.expect(runNamespaceFilterProbe(true, false) == 0, "default_filter_blocks_clone_with_any_namespace_flag_only");
+  suite.expect(runNamespaceFilterProbe(true, true) == 0, "allowed_filter_leaves_clone_and_unshare_namespaces_open");
+  suite.expect(runContainerNamespaceProbe(false) == 0,
+               "container_cannot_create_namespaces_or_raise_its_limit_and_still_forks_threads_and_uses_the_background_cgroup");
+  suite.expect(runContainerNamespaceProbe(true) == 0, "container_allowed_nested_namespaces_can_sandbox_itself_and_nothing_more");
   suite.expect(runSeccompProbe(false, false, ProbeKind::pidfdOpenSelf) == 0, "unfiltered_pidfd_open_succeeds");
   suite.expect(runSeccompProbe(true, false, ProbeKind::pidfdOpenSelf) == 0, "default_filter_blocks_pidfd_open");
   suite.expect(runSeccompProbe(false, true, ProbeKind::schedSetAffinity) == 0, "unfiltered_sched_setaffinity_succeeds");

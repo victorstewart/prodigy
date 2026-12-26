@@ -403,8 +403,10 @@ static void testManagementEndpointReplication(TestSuite& suite, StreamingTestBra
 }
 
 // Three Brains: the reply waits for every peer's receipt of the generation
-// that holds the reservation, so a promoted master already knows it.
-static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
+// that holds the reservation, so a promoted master already knows it. Under the
+// election rule a majority proves the same, and a Brain that is gone cannot
+// stop every deployment.
+static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite, bool frontierElection = false)
 {
   ScopedFreshRing ring = {};
   StreamingTestBrain brain = {};
@@ -422,6 +424,12 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
   Mothership mothership;
   constexpr uint16_t applicationID = 36'201;
   configureDeploymentVersionBrain(suite, brain, mothership, self, uint128_t(0x3611), applicationID);
+  if (frontierElection)
+  {
+    brain.hasCompletedInitialMasterElection = true;
+    brain.transportCredentialBootstrapRequired = true;
+  }
+  suite.require(brain.authorityElectionRequired() == frontierElection, "deployment_version_failover_selects_election_mode");
 
   const uint128_t peerUUIDs[2] = {uint128_t(0x3612), uint128_t(0x3613)};
   for (uint128_t uuid : peerUUIDs)
@@ -498,13 +506,18 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
     acknowledgement.transitionDigest.assign(authorityDigest);
     brain.acknowledgeMasterAuthorityTransition(&peer, acknowledgement);
   };
+  if (frontierElection) peers[1].registrationFresh = false;
   acknowledge(peers[0]);
-  suite.expect(takeDeploymentVersionReplies(mothership).empty(),
-               "deployment_version_reply_waits_for_every_peer_receipt");
-  acknowledge(peers[1]);
   Vector<DeploymentVersionReserveResponse> replies = takeDeploymentVersionReplies(mothership);
+  if (!frontierElection)
+  {
+    suite.expect(replies.empty(), "deployment_version_reply_waits_for_every_peer_receipt");
+    acknowledge(peers[1]);
+    replies = takeDeploymentVersionReplies(mothership);
+  }
   suite.expect(replies.size() == 1 && replies[0].success && replies[0].versionID == 2,
-               "deployment_version_reply_follows_the_final_peer_receipt");
+               frontierElection ? "deployment_version_reply_follows_a_majority_of_receipts"
+                                : "deployment_version_reply_follows_the_final_peer_receipt");
 
   // The master fails before its admitted deployments replicate. A peer is
   // promoted holding only the authority state it acknowledged: no
@@ -543,8 +556,8 @@ static void testDeploymentVersionReservationSurvivesFailover(TestSuite& suite)
 
   brain.deployments.clear();
   delete inFlight;
-  if (fixtureReady) testLateLaunchHealthGraceReplication(suite, brain, peers);
-  if (fixtureReady) testManagementEndpointReplication(suite, brain, peers);
+  if (fixtureReady && !frontierElection) testLateLaunchHealthGraceReplication(suite, brain, peers);
+  if (fixtureReady && !frontierElection) testManagementEndpointReplication(suite, brain, peers);
   for (BrainView& peer : peers) brain.brains.erase(&peer);
   thisBrain = savedBrain;
   thisNeuron = savedNeuron;
@@ -554,4 +567,5 @@ static void testDeploymentVersionReservation(TestSuite& suite)
 {
   testDeploymentVersionReservationSingleBrain(suite);
   testDeploymentVersionReservationSurvivesFailover(suite);
+  testDeploymentVersionReservationSurvivesFailover(suite, true);
 }

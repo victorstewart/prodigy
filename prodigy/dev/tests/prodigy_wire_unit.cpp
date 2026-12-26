@@ -856,6 +856,72 @@ static void testPlanPanelsWire(TestSuite& suite)
   suite.expect(!BitseryEngine::deserializeSafe(empty, restored), "plan_panels_lost_in_transit_fail_closed");
 }
 
+// The setting travels as one more capability, which a reader that predates it
+// decodes and does not approve.
+static void testNestedNamespacesWire(TestSuite& suite)
+{
+  constexpr size_t capabilitiesAt = 16; // after config_version and type
+  ApplicationConfig config = {};
+  config.runAsID = 1000;
+  config.memoryMB = 512;
+  config.msRecoveryStall = 9;
+  String without = {}, with = {};
+  BitseryEngine::serialize(without, config);
+  suite.expect(without[capabilitiesAt] == 0, "nested_namespaces_absent_keeps_the_established_bytes");
+  config.allowNestedNamespaces = true;
+  BitseryEngine::serialize(with, config);
+  int tag = 0;
+  std::memcpy(&tag, with.data() + capabilitiesAt + 1, sizeof(tag));
+  suite.expect(with.size() == without.size() + sizeof(int) && with[capabilitiesAt] == 1 && tag == prodigyNestedNamespacesCapability &&
+                   std::memcmp(with.data(), without.data(), capabilitiesAt) == 0 &&
+                   std::memcmp(with.data() + capabilitiesAt + 1 + sizeof(int), without.data() + capabilitiesAt + 1,
+                               without.size() - capabilitiesAt - 1) == 0,
+               "nested_namespaces_add_one_capability_and_move_nothing_else");
+
+  ApplicationConfig restored = {};
+  suite.expect(BitseryEngine::deserializeSafe(with, restored) && restored.allowNestedNamespaces && restored.capabilities.empty() &&
+                   restored.runAsID == 1000 && restored.memoryMB == 512 && restored.msRecoveryStall == 9,
+               "nested_namespaces_round_trip_without_leaving_a_capability");
+  suite.expect(BitseryEngine::deserializeSafe(without, restored) && !restored.allowNestedNamespaces,
+               "a_config_stored_before_the_setting_reads_as_off");
+
+  config.capabilities.insert(CAP_NET_BIND_SERVICE);
+  config.capabilities.insert(CAP_IPC_LOCK);
+  String first = {}, second = {};
+  BitseryEngine::serialize(first, config);
+  suite.expect(BitseryEngine::deserializeSafe(first, restored) && restored.allowNestedNamespaces && restored.capabilities.size() == 2 &&
+                   restored.capabilities.contains(CAP_NET_BIND_SERVICE) && restored.capabilities.contains(CAP_IPC_LOCK),
+               "nested_namespaces_keep_the_real_capabilities");
+  ApplicationConfig off = config;
+  off.allowNestedNamespaces = false;
+  suite.expect(!prodigyStatefulServingApplicationConfigEqual(config, off) && prodigyStatefulServingApplicationConfigEqual(config, restored),
+               "nested_namespaces_take_part_in_config_equality");
+
+  // What an older reader holds after decoding: its admission refuses it.
+  ApplicationConfig older = {};
+  older.capabilities.insert(prodigyNestedNamespacesCapability);
+  suite.expect(!prodigyApplicationContainerPrivilegesAllowed(false, older) && prodigyApplicationContainerPrivilegesAllowed(false, config),
+               "nested_namespaces_are_not_approved_by_an_older_reader");
+
+  DeploymentPlan plan = {};
+  plan.config.applicationID = 7;
+  String plain = {}, allowed = {};
+  suite.expect(mothershipDeploymentPlanReleaseSHA256(plan, plain), "nested_namespaces_plain_release_digest");
+  plan.config.allowNestedNamespaces = true;
+  suite.expect(mothershipDeploymentPlanReleaseSHA256(plan, allowed) && !allowed.equals(plain),
+               "nested_namespaces_make_a_new_release");
+  ContainerPlan container = {}, received = {};
+  container.config.allowNestedNamespaces = true;
+  container.config.type = ApplicationType::stateless;
+  container.config.capabilities.insert(CAP_NET_BIND_SERVICE);
+  BitseryEngine::serialize(first, container);
+  suite.expect(BitseryEngine::deserializeSafe(first, received) && received.config.allowNestedNamespaces &&
+                   received.config.capabilities.size() == 1,
+               "nested_namespaces_reach_the_neuron");
+  BitseryEngine::serialize(second, received);
+  suite.expect(first.equals(second), "nested_namespaces_reencode_to_the_same_bytes");
+}
+
 // Independent pre-queue layout for the two constructive relocation phases.
 struct LegacyMemberMove {
   ProdigyStatefulServingAuthority value;
@@ -1540,6 +1606,10 @@ static void testContainerInPlaceUpdateWireAndSequencing(TestSuite& suite)
                    refused([](ContainerPlan& plan) { plan.assignedGPUMemoryMBs.push_back(1); }) &&
                    refused([](ContainerPlan& plan) { plan.config.containerBlobBytes = 0; }),
                "inplace_update_refuses_any_change_to_the_containers_identity_ownership_or_devices");
+  // The update starts a new process in namespaces of its own, so the setting
+  // takes effect with it, either way round.
+  suite.expect(!refused([](ContainerPlan& plan) { plan.config.allowNestedNamespaces = true; }),
+               "inplace_update_may_change_nested_namespaces");
 
   {
     InPlaceFakeSteps steps;
@@ -2195,6 +2265,25 @@ static void testResizeAdoptionDecisions(TestSuite& suite)
                      queue.admit(request(22, 6, 2048, false), 2) == ProdigyResizeAdoptionQueue::Admission::finished &&
                      queue.finishedReply.outcome == ProdigyResizeOutcome::adopted && !queue.active,
                  "resize_queue_answers_a_resend_of_a_finished_delta_id_without_reapplying");
+  }
+
+  {
+    // An in-place update ends the replaced deployment's resizes: the new
+    // process is asked nothing, and a repeat is answered without applying.
+    ProdigyResizeAdoptionQueue queue;
+    (void)queue.admit(request(30, 1, 512, true), 2);
+    (void)queue.current.begin(request(30, 1, 512, true), previous, declared);
+    (void)queue.current.answer(answer(request(30, 1, 512, true), Phase::deferred, "draining"));
+    (void)queue.admit(request(31, 1, 256, true), 2);
+    queue.dropForUpdate();
+    const auto asked = queue.current.containerReady(declared);
+    const auto late = queue.current.answer(answer(request(30, 1, 512, true), Phase::adopted));
+    suite.expect(!queue.active && !queue.hasNext && !asked.send && !asked.apply && !late.apply,
+                 "resize_of_a_replaced_deployment_never_reaches_the_new_process");
+    suite.expect(queue.admit(request(30, 1, 512, true), 2) == ProdigyResizeAdoptionQueue::Admission::finished &&
+                     queue.finishedReply.outcome == Outcome::failed && !queue.finishedReply.granted &&
+                     queue.admit(request(32, 1, 512, true), 2) == ProdigyResizeAdoptionQueue::Admission::start,
+                 "resize_of_a_replaced_deployment_is_answered_and_the_next_one_starts");
   }
 }
 
@@ -3168,6 +3257,7 @@ int main(int argc, char **argv)
   testRetiredScalerBoundsKeepTheLayout(suite);
   testGrowthMaximumWire(suite);
   testPlanPanelsWire(suite);
+  testNestedNamespacesWire(suite);
   testSequentialRelocationWire(suite);
   testVerticalMaximumWire(suite);
 
@@ -4669,12 +4759,13 @@ int main(int argc, char **argv)
     frame.clear(); Message::construct(frame, BrainTopic::advertiseCapabilities, uint64_t(1)); message = reinterpret_cast<Message *>(frame.data());
     suite.expect(ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal()), "upgrade_capability_ingress_valid");
     suite.expect(!ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal() - 1), "upgrade_capability_ingress_truncated");
-    for (uint8_t response : {uint8_t(0), uint8_t(1), uint8_t(2)})
+    for (uint8_t response : {uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(3)})
     {
+      const bool frontier = response == 1 || response == 3;
       String digest;
-      if (response == 1) digest.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
+      if (frontier) digest.assign("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_ctv);
       frame.clear(); Message::construct(frame, BrainTopic::observeAuthorityElection, response, uint64_t(7),
-          response == 1 ? uint64_t(14) : uint64_t(0), digest);
+          frontier ? uint64_t(14) : uint64_t(0), digest);
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal()),
           response == 2 ? "authority_election_abstention_ingress_valid" : "authority_election_frontier_ingress_valid");
@@ -4683,7 +4774,7 @@ int main(int argc, char **argv)
       suite.expect(!ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal() + 1),
           "authority_election_frontier_ingress_trailing");
       frame.clear(); Message::construct(frame, BrainTopic::observeAuthorityElection, response, uint64_t(0),
-          response == 1 ? uint64_t(14) : uint64_t(0), digest);
+          frontier ? uint64_t(14) : uint64_t(0), digest);
       message = reinterpret_cast<Message *>(frame.data());
       suite.expect(!ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal()),
           "authority_election_frontier_ingress_zero_nonce_rejected");
@@ -4702,7 +4793,8 @@ int main(int argc, char **argv)
       suite.expect(valid(2, 14, String{}) && valid(2, 0, String{}) && !valid(2, 0, digest) && !valid(2, 14, digest),
           "authority_election_abstention_carries_a_generation_but_no_digest");
       suite.expect(!valid(0, 14, String{}), "authority_election_request_carries_no_generation");
-      suite.expect(!valid(3, 0, String{}), "authority_election_unknown_response_rejected");
+      suite.expect(!valid(3, 0, digest) && !valid(3, 14, String{}), "authority_election_yielding_frontier_is_a_whole_frontier");
+      suite.expect(!valid(4, 0, String{}) && !valid(4, 14, digest), "authority_election_unknown_response_rejected");
     }
     ProdigyDeploymentPlacementPolicy placement = {}; placement.applicationID=1; placement.versionID=2;
     placement.operationID.assign("00000000-0000-4000-8000-000000000001"_ctv); placement.eligibleMachineUUIDs.push_back(3);

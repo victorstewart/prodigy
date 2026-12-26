@@ -8,7 +8,7 @@ static constexpr uint64_t meshPairingTestService = (uint64_t(62'401) << 48) | (u
 static constexpr uint16_t meshPairingTestPort = 7111;
 
 struct MeshPairingTestCluster {
-  TestBrain brain = {};
+  StreamingTestBrain brain = {};
   NoopBrainIaaS iaas = {};
   Rack rack = {};
   Machine machine = {};
@@ -306,13 +306,7 @@ static void testFollowerPairingsDoNotSurvivePromotion(TestSuite& suite)
     brain.mesh->stopAllSubscriptions(&subscriber);
     brain.mesh->stopAllAdvertisments(&advertiser);
     brain.forfeitMasterStatus();
-    for (auto& [deploymentID, deployment] : brain.deployments)
-    {
-      (void)deploymentID;
-      delete deployment;
-    }
-    brain.deployments.clear();
-    brain.deploymentsByApp.clear();
+    deleteDeploymentsForTest(brain);
     thisBrain = savedBrain;
     thisNeuron = savedNeuron;
     ::unlink(socketPath);
@@ -1184,6 +1178,43 @@ static void testPairingHandover(TestSuite& suite)
   }
 }
 
+// The Neuron streams close with the role, but a frame can already be read. A
+// kill receipt, for one, would resume the rollout that waits for it.
+static void testNeuronFramesAreDroppedWithoutTheRole(TestSuite& suite)
+{
+  ScopedRing scopedRing = {};
+  MeshPairingTestCluster cluster(true);
+  TestBrain& brain = cluster.brain;
+  const uint128_t uuid = 0x62481;
+  auto *stopping = new ContainerView();
+  cluster.seed(*stopping, uuid, 81);
+  stopping->subscriptions.clear();
+  stopping->advertisements.clear();
+  stopping->state = ContainerState::destroying;
+  brain.containers.insert_or_assign(uuid, stopping);
+  cluster.machine.upsertContainerIndexEntry(stopping->deploymentID, stopping);
+  cluster.deployment.waitingOnContainers.insert_or_assign(stopping, ContainerState::destroyed);
+
+  NeuronView& neuron = cluster.machine.neuron;
+  neuron.rBuffer.reserve(8_KB);
+  auto receive = [&] {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::killContainer, uuid);
+    std::memcpy(neuron.rBuffer.pTail(), frame.data(), frame.size());
+    neuron.pendingRecv = true;
+    brain.recvHandler(&neuron, int(frame.size()));
+  };
+  brain.weAreMaster = false;
+  receive();
+  suite.expect(brain.containers.contains(uuid) && cluster.deployment.waitingOnContainers.size() == 1 &&
+                   neuron.rBuffer.outstandingBytes() == 0,
+               "neuron_frame_after_the_role_is_dropped");
+  brain.weAreMaster = true;
+  receive();
+  suite.expect(!brain.containers.contains(uuid) && cluster.deployment.waitingOnContainers.empty(),
+               "neuron_frame_with_the_role_is_handled");
+}
+
 // A serving master can also restart its own inventory recovery. The pairings it
 // holds are charged already, so they go before the inventories restore them,
 // and the barrier waits for those inventories, not for earlier ones.
@@ -1243,9 +1274,437 @@ static void testRestartedInventoryRecoveryChargesPairingsOnce(TestSuite& suite)
   cluster.forget(&subscriber, false);
 }
 
+// A Brain can come back as master with views of members that another master
+// retired since: work it planned itself, or the last state replicated to it.
+// The inventories prove them gone, and recovery must be able to forget them.
+struct RetiredElsewhereFixture {
+  ScopedRing ring = {};
+  MeshPairingTestCluster cluster;
+  ScopedSoleBrainTopology topology;
+  ApplicationDeployment& deployment = cluster.deployment;
+
+  RetiredElsewhereFixture() : cluster(true), topology(cluster.brain, cluster.machine.uuid)
+  {
+    deployment.state = DeploymentState::running;
+  }
+
+  ContainerView *add(ApplicationDeployment& owner, uint128_t uuid, uint8_t fragment)
+  {
+    auto *member = new ContainerView();
+    cluster.seed(*member, uuid, fragment);
+    member->subscriptions.clear();
+    member->advertisements.clear();
+    member->deploymentID = owner.plan.config.deploymentID();
+    owner.containers.insert(member);
+    cluster.brain.containers.insert_or_assign(uuid, member);
+    cluster.machine.upsertContainerIndexEntry(member->deploymentID, member);
+    owner.nTargetBase += 1;
+    owner.nDeployedBase += 1;
+    owner.nHealthyBase += 1;
+    owner.countPerMachine[&cluster.machine] += 1;
+    owner.countPerRack[&cluster.rack] += 1;
+    return member;
+  }
+
+  // Leaves the scheduler of owner waiting for retiring to drain.
+  void suspendOnDrain(ApplicationDeployment& owner, ContainerView *retiring, ContainerView *staying)
+  {
+    Wormhole endpoint = {};
+    endpoint.layer4 = IPPROTO_TCP;
+    endpoint.externalPort = 443;
+    endpoint.externalAddress = IPAddress("198.18.0.2", false);
+    for (ContainerView *member : {retiring, staying})
+    {
+      member->wormholes.push_back(endpoint);
+      member->wormholeRuntimeRevision.assign("5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b"_ctv);
+    }
+    owner.toSchedule.push_back(owner.planStatelessDestruction(retiring, "test"));
+    owner.schedule(nullptr);
+  }
+
+  // Every inventory of this machine from here on lists only these members.
+  bool recover(const Vector<ContainerPlan>& present)
+  {
+    TestBrain& brain = cluster.brain;
+    brain.ignited = false; // drive the finalizer directly
+    brain.masterAuthorityRuntimeStateDurable = true;
+    brain.persistedMachineInventoryEnumerated = true;
+    brain.recoveringPersistedNeuronInventory = true;
+    bool recovered = false;
+    for (uint32_t round = 0; round < 4 && recovered == false; ++round)
+    {
+      brain.durableMasterAuthorityRuntimeStateGeneration = brain.masterAuthorityRuntimeState.generation;
+      cluster.upload(present);
+      recovered = brain.finalizePersistedNeuronInventoryRecovery();
+    }
+    return recovered;
+  }
+
+  static uint32_t frames(NeuronView& neuron, NeuronTopic topic)
+  {
+    uint32_t count = 0;
+    forEachMessageInBuffer(neuron.wBuffer, [&](Message *message) { count += NeuronTopic(message->topic) == topic; });
+    return count;
+  }
+
+  uint32_t kills(void)
+  {
+    return frames(cluster.machine.neuron, NeuronTopic::killContainer);
+  }
+
+  ~RetiredElsewhereFixture()
+  {
+    Vector<ContainerView *> left = {};
+    for (ContainerView *member : deployment.containers) left.push_back(member);
+    for (ContainerView *member : left) cluster.forget(member, true);
+  }
+};
+
+static void testRecoveryForgetsMembersRetiredElsewhere(TestSuite& suite)
+{
+  enum class Last { planned, retiring, destroying };
+  for (Last last : {Last::planned, Last::retiring, Last::destroying})
+  {
+    RetiredElsewhereFixture fixture;
+    ApplicationDeployment& deployment = fixture.deployment;
+    const uint128_t uuid = 0x62611;
+    ContainerView *member = fixture.add(deployment, uuid, 111);
+    if (last == Last::destroying)
+    {
+      // The state of a replicated view: still charged, no longer counted.
+      member->state = ContainerState::destroying;
+      deployment.nDeployedBase = deployment.nHealthyBase = 0;
+      deployment.countPerMachine.clear();
+      deployment.countPerRack.clear();
+    }
+    else if (last == Last::retiring)
+    {
+      member->stateBeforeRetirement = ContainerState::healthy;
+      member->state = ContainerState::aboutToDestroy;
+    }
+    else deployment.toSchedule.push_back(deployment.planStatelessDestruction(member, "test"));
+    const uint32_t memoryMB = fixture.cluster.machine.memoryMB_available;
+    const std::string name = std::to_string(int(last));
+    suite.expect(fixture.recover({}), "recovery_completes_without_a_member_retired_elsewhere_" + name);
+    suite.expect(!fixture.cluster.brain.containers.contains(uuid) && deployment.containers.empty() &&
+                     deployment.toSchedule.empty() && deployment.nDeployedBase == 0 && deployment.nHealthyBase == 0 &&
+                     deployment.countPerMachine[&fixture.cluster.machine] == 0 &&
+                     fixture.cluster.machine.memoryMB_available == memoryMB + deployment.plan.config.totalMemoryMB(),
+                 "recovery_forgets_a_member_retired_elsewhere_" + name);
+  }
+}
+
+// The scheduler that waited for such a member gets no report about it.
+static void testRecoveryResumesASchedulerWithNothingLeftToAwait(TestSuite& suite)
+{
+  RetiredElsewhereFixture fixture;
+  ApplicationDeployment& deployment = fixture.deployment;
+  ContainerView *retiring = fixture.add(deployment, 0x62621, 121);
+  ContainerView *staying = fixture.add(deployment, 0x62622, 122);
+  fixture.suspendOnDrain(deployment, retiring, staying);
+  suite.require(deployment.schedulingStack.execution != nullptr && deployment.nSuspended == 1 &&
+                    deployment.waitingOnContainers.size() == 1,
+                "recovery_resume_fixture_waits_for_a_drain");
+  // Another master ended the drain and stopped the member at once.
+  retiring->replacementTCPDrain = 0;
+  suite.expect(fixture.recover({staying->generatePlan(deployment.plan)}) && deployment.containers.size() == 1 &&
+                   deployment.waitingOnContainers.empty() && deployment.nSuspended == 1,
+               "recovery_forgets_the_awaited_member");
+  deployment.recoverAfterReboot();
+  suite.require(deployment.compactionsReleasedTimerArmed, "recovery_resumes_the_idle_scheduler_from_the_ring");
+  deployment.dispatchTimeout(&deployment.compactionsReleasedTimer);
+  suite.expect(deployment.schedulingStack.execution == nullptr && deployment.nSuspended == 0 && fixture.kills() == 0,
+               "recovery_ends_the_idle_scheduler");
+}
+
+// A former master keeps its versions as live objects. The master names the
+// ones it no longer has, and they go with their plans. A planner suspended in
+// one of them is never resumed.
+static void testCullDropsAFormerMastersDeployment(TestSuite& suite)
+{
+  enum class Held { idle, draining, machineRequest, canaryLaunch, canaryStage, compaction };
+  for (Held held : {Held::idle, Held::draining, Held::machineRequest, Held::canaryLaunch, Held::canaryStage, Held::compaction})
+  {
+    RetiredElsewhereFixture fixture;
+    TestBrain& brain = fixture.cluster.brain;
+    const std::string name = std::to_string(int(held));
+    const bool canaries = held == Held::machineRequest || held == Held::canaryLaunch || held == Held::canaryStage;
+    const bool planning = canaries || held == Held::compaction;
+    // The only machine with room for a canary.
+    Rack rack = {};
+    rack.uuid = 62'402;
+    Machine roomy = {};
+    roomy.uuid = uint128_t(0x62635);
+    roomy.private4 = 0x0A000062;
+    roomy.fragment = roomy.reportedFragment = 0x1262;
+    roomy.reportedDatacenterFragment = brain.brainConfig.datacenterFragment;
+    roomy.rack = &rack;
+    roomy.rackUUID = rack.uuid;
+    roomy.lifetime = MachineLifetime::owned;
+    roomy.state = held == Held::machineRequest ? MachineState::deploying : MachineState::healthy;
+    roomy.runtimeReady = true;
+    roomy.hardware.cpu.architecture = prodigyCurrentBuildMachineArchitecture();
+    roomy.ownedLogicalCores = roomy.totalLogicalCores = roomy.nLogicalCores_available = 4;
+    roomy.ownedMemoryMB = roomy.totalMemoryMB = roomy.memoryMB_available = 8192;
+    roomy.ownedStorageMB = roomy.totalStorageMB = roomy.storageMB_available = 8192;
+    seedPlacementInventory(roomy, 4096, 4096);
+    roomy.neuron.machine = &roomy;
+    roomy.neuron.isFixedFile = true;
+    roomy.neuron.fslot = 62;
+    roomy.neuron.connected = true;
+    if (canaries)
+    {
+      rack.machines.insert(&roomy);
+      brain.machines.insert(&roomy);
+      brain.machinesByUUID.insert_or_assign(roomy.uuid, &roomy);
+      brain.neurons.insert(&roomy.neuron);
+      brain.racks.insert_or_assign(rack.uuid, &rack);
+    }
+    const uint32_t roomyMemoryMB = roomy.memoryMB_available;
+    const uint32_t roomyStorageMB = roomy.storageMB_available;
+    auto *stale = new ApplicationDeployment();
+    stale->plan = makeDeploymentPlan(62'401, 2);
+    stale->state = DeploymentState::running;
+    stale->previous = &fixture.deployment;
+    fixture.deployment.next = stale;
+    const uint64_t staleID = stale->plan.config.deploymentID();
+    const uint64_t keptID = fixture.deployment.plan.config.deploymentID();
+    brain.deployments.insert_or_assign(staleID, stale);
+    brain.deploymentsByApp.insert_or_assign(stale->plan.config.applicationID, stale);
+    ContainerView *kept = fixture.add(fixture.deployment, 0x62631, 131);
+    ContainerView *retiring = fixture.add(*stale, 0x62632, 132);
+    ContainerView *staying = fixture.add(*stale, 0x62633, 133);
+    DeploymentWork *donation = nullptr;
+    if (held == Held::draining) fixture.suspendOnDrain(*stale, retiring, staying);
+    if (held == Held::idle) stale->toSchedule.push_back(stale->planStatelessDestruction(retiring, "test"));
+    if (held == Held::compaction)
+    {
+      // The kept version makes room for this one.
+      auto *compaction = new CompactionTicket();
+      compaction->orchestrator = stale;
+      compaction->pendingCompactions[&fixture.deployment] = 1;
+      donation = fixture.deployment.planStatelessDestruction(kept, "test");
+      std::get<StatelessWork>(*donation).ticket = compaction;
+      fixture.deployment.toSchedule.push_back(donation);
+      stale->scheduleCompactionWait(compaction);
+      stale->schedule(nullptr);
+      suite.require(stale->waitingOnCompactions && stale->nSuspended == 1, "cull_fixture_waits_for_a_compaction");
+    }
+    if (canaries)
+    {
+      stale->state = DeploymentState::none;
+      stale->plan.config.architecture = prodigyCurrentBuildMachineArchitecture();
+      stale->plan.canaryCount = 1;
+      stale->plan.canariesMustLiveForMinutes = 5;
+      stale->plan.stateless.maxPerRackRatio = stale->plan.stateless.maxPerMachineRatio = 1.0f;
+      stale->deploy();
+      ContainerView *canary = nullptr;
+      for (ContainerView *container : stale->containers)
+        if (container->machine == &roomy) canary = container;
+      suite.require(stale->state == DeploymentState::canaries && stale->nSuspended > 0 &&
+                        roomy.claims.size() == (held == Held::machineRequest ? 1u : 0u) &&
+                        (canary != nullptr) == (held != Held::machineRequest),
+                    "cull_fixture_suspends_the_canary_stage_" + name);
+      if (held == Held::canaryStage && canary != nullptr)
+      {
+        String ready = {}, healthy = {};
+        brain.neuronHandler(&roomy.neuron, buildNeuronMessage(ready, NeuronTopic::containerRuntimeReady, canary->uuid));
+        brain.neuronHandler(&roomy.neuron, buildNeuronMessage(healthy, NeuronTopic::containerHealthy, canary->uuid));
+        suite.require(stale->canaryStack != nullptr, "cull_fixture_watches_a_healthy_canary");
+      }
+    }
+
+    BrainView master = {};
+    brain.weAreMaster = false;
+    authorizeMasterPeerForTest(brain, master, 45, uint128_t(0x62634), 62'634);
+    brain.brains.insert(&master);
+    // Its plan of the kept version is here already.
+    brain.deploymentPlans.insert_or_assign(keptID, fixture.deployment.plan);
+    suite.require(brain.queueSelectedMasterStateReconciliation(&master), "cull_fixture_reconciles");
+    Vector<Vector<uint64_t>> requests = {};
+    forEachMessageInBuffer(master.wBuffer, [&](Message *frame) {
+      if (BrainTopic(frame->topic) != BrainTopic::reconcileState) return;
+      uint8_t *args = frame->args;
+      String serialized = {};
+      Message::extractToStringView(args, serialized);
+      BrainReconcileStateRequest request = {};
+      if (BitseryEngine::deserializeSafe(serialized, request)) requests.push_back(request.deploymentIDs);
+    });
+    // First the plans, so that the master sends the others, then every ID.
+    suite.expect(requests.size() == 2 && requests[0].size() == 1 && requests[0][0] == keptID && requests[1].size() == 2 &&
+                     std::find(requests[1].begin(), requests[1].end(), staleID) != requests[1].end(),
+                 "former_master_names_its_live_deployments_" + name);
+
+    String frame = {};
+    fixture.cluster.machine.neuron.wBuffer.clear();
+    roomy.neuron.wBuffer.clear();
+    const uint32_t suspended = stale->nSuspended;
+    brain.brainHandler(&master, buildBrainMessage(frame, BrainTopic::cullDeployment, staleID));
+    suite.expect(!brain.deployments.contains(staleID) && fixture.deployment.next == nullptr &&
+                     brain.deploymentsByApp[fixture.deployment.plan.config.applicationID] == &fixture.deployment &&
+                     brain.containers.size() == 1 && brain.containers.contains(uint128_t(0x62631)) &&
+                     fixture.cluster.machine.neuron.wBuffer.empty() && roomy.neuron.wBuffer.empty(),
+                 "cull_drops_a_former_masters_deployment_silently_" + name);
+    suite.expect(brain.deploymentsCulledWhilePlanning.size() == (planning ? 1u : 0u) && roomy.claims.empty() &&
+                     roomy.memoryMB_available == int32_t(roomyMemoryMB) && roomy.storageMB_available == int32_t(roomyStorageMB) &&
+                     roomy.indexedContainerCount() == 0,
+                 "cull_returns_what_the_deployment_held_" + name);
+    brain.brains.erase(&master);
+    brain.weAreMaster = true;
+    if (held == Held::machineRequest) brain.handleMachineStateChange(&roomy, MachineState::healthy);
+    // The donor finishes after the version it made room for is gone.
+    if (donation != nullptr) fixture.deployment.cancelDeploymentWork(donation);
+    if (planning)
+    {
+      ApplicationDeployment *parked = brain.deploymentsCulledWhilePlanning.empty() ? stale : brain.deploymentsCulledWhilePlanning[0];
+      suite.expect(parked->nSuspended == suspended && parked->containers.empty() && parked->toSchedule.empty() &&
+                       !brain.deployments.contains(staleID) &&
+                       std::none_of(brain.containers.begin(), brain.containers.end(),
+                                    [&](const auto& entry) { return entry.second->deploymentID == staleID; }) &&
+                       fixture.frames(roomy.neuron, NeuronTopic::spinContainer) == 0,
+                   "cull_never_resumes_the_planner_" + name);
+    }
+    if (canaries)
+    {
+      brain.neurons.erase(&roomy.neuron);
+      brain.machinesByUUID.erase(roomy.uuid);
+      brain.machines.erase(&roomy);
+      brain.racks.erase(rack.uuid);
+    }
+  }
+}
+
+static Vector<uint128_t> retainedContainersNamed(String& frames, uint32_t& lists)
+{
+  Vector<uint128_t> named = {};
+  lists = 0;
+  forEachMessageInBuffer(frames, [&](Message *frame) {
+    if (BrainTopic(frame->topic) != BrainTopic::retainContainerRuntimeStates) return;
+    uint8_t *args = frame->args;
+    String serialized = {};
+    Message::extractToStringView(args, serialized);
+    lists += 1;
+    for (uint64_t offset = 0; offset < serialized.size(); offset += sizeof(uint128_t))
+    {
+      uint128_t uuid = 0;
+      std::memcpy(&uuid, serialized.data() + offset, sizeof(uuid));
+      named.push_back(uuid);
+    }
+  });
+  return named;
+}
+
+// A launch that this Brain still holds as scheduled is replayed after its
+// promotion, and a Neuron that restarted meanwhile starts it again. The master
+// names the containers that exist, so one retired since is not replayed.
+static void testFollowerForgetsContainersItsMasterNoLongerHas(TestSuite& suite)
+{
+  RetiredElsewhereFixture fixture;
+  TestBrain& brain = fixture.cluster.brain;
+  Machine& machine = fixture.cluster.machine;
+  const uint128_t retired = 0x62641, alive = 0x62642, retiredRow = 0x62643, aliveRow = 0x62644, reserved = 0x62645;
+  ContainerView *launched = fixture.add(fixture.deployment, retired, 141);
+  launched->state = ContainerState::scheduled;
+  launched->runtimeReady = false;
+  fixture.deployment.nHealthyBase -= 1;
+  fixture.add(fixture.deployment, alive, 142);
+  ContainerView *unsent = fixture.add(fixture.deployment, reserved, 145);
+  unsent->state = ContainerState::planned;
+  fixture.deployment.nHealthyBase -= 1;
+  for (uint128_t uuid : {retiredRow, aliveRow})
+  {
+    ContainerView view = {};
+    fixture.cluster.seed(view, uuid, uint8_t(uuid));
+    BrainReplicatedContainerRuntimeState row = fixture.cluster.replicated(view);
+    row.plan.config.applicationID = 62'402; // its plan has not arrived yet
+    brain.deferContainerRuntimeState(row);
+  }
+  const auto rowHeld = [&](uint128_t uuid) {
+    for (const auto& [deploymentID, rows] : brain.pendingReplicatedContainerRuntimeStates)
+      for (const auto& row : rows)
+        if (row.plan.uuid == uuid) return true;
+    return false;
+  };
+
+  BrainView master = {}, other = {};
+  brain.weAreMaster = false;
+  authorizeMasterPeerForTest(brain, master, 45, uint128_t(0x62646), 62'646);
+  authorizeMasterPeerForTest(brain, other, 46, uint128_t(0x62647), 62'647);
+  other.isMasterBrain = false;
+  other.existingMasterUUID = master.uuid;
+  brain.brains.insert(&master);
+  brain.brains.insert(&other);
+  String named = {}, frame = {};
+  for (uint128_t uuid : {alive, aliveRow}) named.append(reinterpret_cast<const uint8_t *>(&uuid), sizeof(uuid));
+  const uint32_t memoryMB = machine.memoryMB_available;
+  machine.neuron.wBuffer.clear();
+
+  brain.brainHandler(&other, buildBrainMessage(frame, BrainTopic::retainContainerRuntimeStates, named));
+  suite.expect(brain.containers.size() == 3 && rowHeld(retiredRow), "retained_containers_only_the_master_names_them");
+  frame.clear();
+  brain.brainHandler(&master, buildBrainMessage(frame, BrainTopic::retainContainerRuntimeStates, named));
+  suite.expect(!brain.containers.contains(retired) && brain.containers.contains(alive) &&
+                   fixture.deployment.containers.size() == 2 && !rowHeld(retiredRow) && rowHeld(aliveRow),
+               "retained_containers_drop_the_ones_retired_since");
+  suite.expect(brain.containers.contains(reserved), "retained_containers_leave_a_reservation_to_its_planner");
+  suite.expect(machine.memoryMB_available == memoryMB + fixture.deployment.plan.config.totalMemoryMB() &&
+                   machine.neuron.wBuffer.empty(),
+               "retained_containers_return_the_resources_silently");
+
+  brain.weAreMaster = true;
+  Vector<String> bootstraps = {};
+  const bool collected = brain.collectNeuronStateUploadBootstraps(&machine, bootstraps);
+  suite.expect(collected && bootstraps.size() == 1, "retained_containers_keep_a_retired_launch_out_of_the_replay");
+
+  brain.brains.erase(&master);
+  brain.brains.erase(&other);
+}
+
+static void testMasterNamesItsContainersToAReconciledPeer(TestSuite& suite)
+{
+  RetiredElsewhereFixture fixture;
+  TestBrain& brain = fixture.cluster.brain;
+  fixture.add(fixture.deployment, 0x62651, 151);
+  fixture.add(fixture.deployment, 0x62652, 152);
+  BrainView peer = {};
+  authorizeMasterPeerForTest(brain, peer, 45, uint128_t(0x62653), 62'653);
+  peer.isMasterBrain = false;
+  peer.existingMasterUUID = 0;
+  brain.brains.insert(&peer);
+  const auto listed = [&]() {
+    uint32_t lists = 0;
+    peer.wBuffer.clear();
+    brain.sendRetainedContainersWhereDue();
+    const Vector<uint128_t> named = retainedContainersNamed(peer.wBuffer, lists);
+    return lists == 0 ? -1 : int(named.size());
+  };
+  const auto reconcile = [&]() {
+    BrainReconcileStateRequest request = {};
+    request.deploymentIDs.push_back(fixture.deployment.plan.config.deploymentID());
+    String serialized = {}, frame = {};
+    BitseryEngine::serialize(serialized, request);
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::reconcileState, serialized));
+  };
+  peer.retainedContainersCapabilityAcknowledged = true;
+  suite.expect(listed() == -1, "retained_containers_wait_for_a_reconciliation");
+  reconcile();
+  peer.retainedContainersCapabilityAcknowledged = false;
+  suite.expect(listed() == -1, "retained_containers_need_a_peer_that_reads_them");
+  peer.retainedContainersCapabilityAcknowledged = true;
+  brain.recoveringPersistedNeuronInventory = true;
+  suite.expect(listed() == -1, "retained_containers_wait_for_a_complete_inventory");
+  brain.recoveringPersistedNeuronInventory = false;
+  suite.expect(listed() == 2, "retained_containers_name_every_container");
+  suite.expect(listed() == -1, "retained_containers_are_named_once");
+  suite.expect((brain.prodigyBrainSupportedCapabilities(&peer) & ProdigyRetainedContainersCapability) != 0,
+               "retained_containers_capability_is_offered");
+  brain.brains.erase(&peer);
+}
+
 static void runMeshPairingAuthorityTests(TestSuite& suite)
 {
   testRestartedInventoryRecoveryChargesPairingsOnce(suite);
+  testNeuronFramesAreDroppedWithoutTheRole(suite);
   testPairingHandover(suite);
   for (MeshReelection cause : {MeshReelection::nonDurableSingleBrain, MeshReelection::quorumLoss,
                                MeshReelection::recoveryBeforeUnification, MeshReelection::recoveryAfterUnification})
@@ -1258,4 +1717,9 @@ static void runMeshPairingAuthorityTests(TestSuite& suite)
   testMeshPairingHalvesAreGatheredOnlyDuringRecovery(suite);
   testFollowerPairingsDoNotSurvivePromotion(suite);
   testMissedPairingWithdrawalIsRetriedOnTheNextInventory(suite);
+  testRecoveryForgetsMembersRetiredElsewhere(suite);
+  testRecoveryResumesASchedulerWithNothingLeftToAwait(suite);
+  testCullDropsAFormerMastersDeployment(suite);
+  testFollowerForgetsContainersItsMasterNoLongerHas(suite);
+  testMasterNamesItsContainersToAReconciledPeer(suite);
 }

@@ -20,6 +20,7 @@
 #include <prodigy/persistent.codec.h>
 #include <prodigy/operator.devices.h>
 #include <prodigy/operator.issues.h>
+#include <prodigy/authority.state.version.h>
 #include <prodigy/transport.credentials.h>
 #include <prodigy/biphasal.key.h>
 #include <prodigy/server.state.h>
@@ -3642,6 +3643,12 @@ public:
   String targetVersionID;
   String command;
   bool includeVMs = false;
+
+  bool operator==(const OperatingSystemUpdatePolicy& other) const
+  {
+    return osID.equals(other.osID) && targetVersionID.equals(other.targetVersionID) && command.equals(other.command) &&
+           includeVMs == other.includeVMs;
+  }
 };
 
 template <typename S>
@@ -3989,7 +3996,7 @@ static inline bool prodigyMachinePurchaseReportValid(const ListMachinePurchases&
 }
 
 // One topic and one payload: Mothership sends the resolution and the Brain
-// returns the same payload with success or failure once every current Brain
+// returns the same payload with success or failure once any later master
 // holds the result.
 struct ResolveMachinePurchase {
   // abandon ends an addMachines operation whose purchases are settled. Its
@@ -4045,12 +4052,53 @@ static inline bool prodigyResolveMachinePurchaseResponseValid(const ResolveMachi
   return true;
 }
 
+// One topic and one payload: Mothership names a machine that left the cluster
+// and will never return, and the Brain returns the same payload with success
+// or failure once every current Brain holds the statement. The machine's
+// credentials then end, so a gone Brain loses its vote. remainingBrains is the
+// number of voting Brains that this leaves. Zero only asks for that number.
+struct ConfirmMachineGone {
+  static constexpr uint32_t currentVersion = 1;
+  static constexpr uint32_t failureLimit = 1024;
+  static constexpr uint32_t maximumRequestBytes = 64;
+  uint32_t version = currentVersion;
+  uint128_t clusterUUID = 0;
+  uint128_t machineUUID = 0;
+  uint32_t remainingBrains = 0;
+  bool success = false;
+  String failure;
+};
+
+template <typename S>
+static void serialize(S&& serializer, ConfirmMachineGone& payload)
+{
+  serializer.value4b(payload.version);
+  serializer.value16b(payload.clusterUUID);
+  serializer.value16b(payload.machineUUID);
+  serializer.value4b(payload.remainingBrains);
+  serializer.value1b(payload.success);
+  serializer.text1b(payload.failure, ConfirmMachineGone::failureLimit);
+}
+
+static inline bool prodigyConfirmMachineGoneRequestValid(const ConfirmMachineGone& request)
+{
+  return request.version == ConfirmMachineGone::currentVersion && request.clusterUUID && request.machineUUID &&
+         !request.success && request.failure.empty();
+}
+
+static inline bool prodigyConfirmMachineGoneResponseValid(const ConfirmMachineGone& request, const ConfirmMachineGone& response)
+{
+  return response.version == request.version && response.clusterUUID == request.clusterUUID &&
+         response.machineUUID == request.machineUUID && response.remainingBrains == request.remainingBrains &&
+         response.success == response.failure.empty();
+}
+
 // One topic and one payload for a cluster removal's provisioning freeze.
 // Mothership sends freeze (or unfreeze) with its removal ID and the master
-// returns the same payload once every current Brain holds the result. The
-// freeze is durable master-authority state: it survives master changes and
-// restarts, and every purchase path refuses to reserve or dispatch while it
-// holds. A successful freeze reply also reports what the removal must still
+// returns the same payload once every current Brain holds the freeze, or any
+// later master the unfreeze. The freeze is durable master-authority state: it
+// survives master changes and restarts, and every purchase path refuses to
+// reserve or dispatch while it holds. A successful freeze reply also reports what the removal must still
 // account for. Inspect reads the same inventory without changing the freeze.
 // An unfreeze carries no report.
 struct FreezeProvisioning {
@@ -4163,6 +4211,28 @@ static inline bool prodigyFreezeProvisioningResponseValid(const FreezeProvisioni
   for (const auto& machine : response.pendingMachines)
     if (machine.cloudID.empty()) return false;
   return true;
+}
+
+// Restarts an OS-update rollout that a failed update stopped. One payload for
+// request and reply; the reply says what had stopped it, if known.
+struct ResumeOSUpdates {
+  static constexpr uint32_t textLimit = 512;
+
+  uint128_t clusterUUID = 0;
+  bool success = false;
+  String failure;
+  String stoppedFor;
+
+  bool requestValid(void) const { return clusterUUID != 0 && !success && failure.empty() && stoppedFor.empty(); }
+};
+
+template <typename S>
+static void serialize(S&& serializer, ResumeOSUpdates& payload)
+{
+  serializer.value16b(payload.clusterUUID);
+  serializer.value1b(payload.success);
+  serializer.text1b(payload.failure, ResumeOSUpdates::textLimit);
+  serializer.text1b(payload.stoppedFor, ResumeOSUpdates::textLimit);
 }
 
 class DeltaMachineBudget {
@@ -4395,6 +4465,9 @@ public:
   bytell_hash_set<int> capabilities;
   bool rootFilesystemReadOnly = false;
   uint16_t runAsID = 0;
+  // Its processes may create Linux namespaces of their own, as a program that
+  // sandboxes itself does. Everything else a container is denied stays denied.
+  bool allowNestedNamespaces = false;
 
   static uint16_t extractApplicationID(uint64_t deploymentID)
   {
@@ -4567,12 +4640,38 @@ static inline bool prodigyStatefulCPUStepRequiresTopologyUpgrade(const Applicati
   return live.nLogicalCores != targetLogicalCores && !allowUpdateInPlace;
 }
 
+// allowNestedNamespaces travels as a capability number that Linux does not
+// have. A config without it keeps its established bytes. A reader that predates
+// it decodes the rest as always, and neither admits the plan nor starts the
+// container, because it approves only the capabilities it knows.
+constexpr static int prodigyNestedNamespacesCapability = 1 << 16;
+
+template <typename S>
+static void prodigySerializeApplicationCapabilities(S& serializer, ApplicationConfig& config)
+{
+  if constexpr (ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+  {
+    if (config.allowNestedNamespaces)
+    {
+      // In last place, so that equal configs have equal bytes.
+      Vector<int> capabilities;
+      for (int capability : config.capabilities) capabilities.push_back(capability);
+      capabilities.push_back(prodigyNestedNamespacesCapability);
+      serializer.container4b(capabilities, UINT32_MAX);
+      return;
+    }
+  }
+  serializer.object(config.capabilities);
+  if constexpr (!ProdigyPersistentSerializerIsWriter<std::remove_cvref_t<S>>::value)
+    config.allowNestedNamespaces = config.capabilities.erase(prodigyNestedNamespacesCapability) != 0;
+}
+
 template <typename S>
 static void serialize(S&& serializer, ApplicationConfig& config)
 {
   serializer.value8b(config.config_version);
   serializer.value8b(config.type);
-  serializer.object(config.capabilities);
+  prodigySerializeApplicationCapabilities(serializer, config);
   serializer.value1b(config.rootFilesystemReadOnly);
   serializer.value2b(config.runAsID);
   serializer.value2b(config.applicationID);
@@ -5448,6 +5547,15 @@ static constexpr uint64_t ProdigyGrowthMaximumCapability = uint64_t(1) << 41;
 static constexpr uint64_t ProdigyOperatorDevicesCapability = uint64_t(1) << 42;
 // The peer decodes a plan that carries panels.
 static constexpr uint64_t ProdigyPanelsCapability = uint64_t(1) << 43;
+// The peer decodes a v50 authority snapshot, which carries a stopped OS update.
+static constexpr uint64_t ProdigyOSUpdateStopCapability = uint64_t(1) << 44;
+// The peer decodes a v51 authority snapshot, whose transport credential ledger was compacted.
+static constexpr uint64_t ProdigyTransportCredentialCompactionCapability = uint64_t(1) << 45;
+// The peer takes a master's list of the containers that exist and forgets the others.
+static constexpr uint64_t ProdigyRetainedContainersCapability = uint64_t(1) << 46;
+// The peer reads election response 3: a frontier whose sender lacks the plan
+// or image of a version that its state names, and so yields a tie.
+static constexpr uint64_t ProdigyAuthorityElectionYieldCapability = uint64_t(1) << 47;
 // Bit 26 was a retired single-holder seed bootstrap capability; never reuse
 // it. Mixed builds must never count that receipt as relocation support.
 static_assert((ProdigyMemberRelocationCapability & ((uint64_t(1) << 26) |
@@ -9969,7 +10077,7 @@ static void serialize(S&& serializer, ApplicationIDReserveResponse& response)
 
 // Mothership asks the master Brain for the version ID of one release: the
 // artifact it will submit and its plan, serialized with config.versionID zero.
-// The master answers only once the reservation is durable on every Brain.
+// The master answers only once any later master holds the reservation.
 class DeploymentVersionReserveRequest {
 public:
 
@@ -10629,11 +10737,21 @@ static void serialize(S&& serializer, ApplicationTlsVaultFactory& factory)
   serializer.value8b(factory.updatedAtMs);
 }
 
+// Generate keeps an authority that was generated before, and import without one
+// keeps an imported one. Rotate replaces either with a generated authority.
+// The last two are rotate and import without an overlap: nothing trusts the
+// authority before it any more. A Brain that does not know a mode refuses it.
+inline constexpr uint8_t prodigyTlsVaultGenerate = 0;
+inline constexpr uint8_t prodigyTlsVaultImport = 1;
+inline constexpr uint8_t prodigyTlsVaultRotate = 2;
+inline constexpr uint8_t prodigyTlsVaultRotateAtOnce = 3;
+inline constexpr uint8_t prodigyTlsVaultImportAtOnce = 4;
+
 class TlsVaultFactoryUpsertRequest {
 public:
 
   uint16_t applicationID = 0;
-  uint8_t mode = 0; // 0=generate, 1=import
+  uint8_t mode = prodigyTlsVaultGenerate;
   uint8_t scheme = 0; // CryptoScheme
   String importRootCertPem;
   String importRootKeyPem;
@@ -12729,6 +12847,29 @@ struct ProdigyProvisioningFreeze {
   bool operator!=(const ProdigyProvisioningFreeze& other) const { return !(*this == other); }
 };
 
+// Version-50 tail: the machine whose failed OS update ended the rollout, and
+// why. BrainConfig::osUpdatesEnabled is what stops the rollout, on every
+// version; this only lets a later master tell the operator.
+struct ProdigyOSUpdateStop {
+  static constexpr uint32_t reasonLimit = 384;
+
+  uint128_t machineUUID = 0;
+  int64_t stoppedAtMs = 0;
+  String reason;
+
+  bool active(void) const { return machineUUID != 0; }
+  bool valid(void) const
+  {
+    return active() ? stoppedAtMs > 0 && reason.size() > 0 && reason.size() <= reasonLimit
+                    : stoppedAtMs == 0 && reason.size() == 0;
+  }
+  bool operator==(const ProdigyOSUpdateStop& other) const
+  {
+    return machineUUID == other.machineUUID && stoppedAtMs == other.stoppedAtMs && reason.equals(other.reason);
+  }
+  bool operator!=(const ProdigyOSUpdateStop& other) const { return !(*this == other); }
+};
+
 class ProdigyMasterAuthorityRuntimeState {
 public:
 
@@ -12793,6 +12934,9 @@ public:
   // Public enrollment ledger; its one authority root is in the snapshot sidecar.
   Vector<ProdigyTransportCredentialEnrollment> transportCredentialEnrollments;
   Vector<ProdigyTransportCredentialEnrollmentOperation> transportCredentialEnrollmentOperations;
+  // Version-51 tail: the authority generation of the last ledger compaction,
+  // or zero. A credential enrolled up to here that the ledger lacks is revoked.
+  uint64_t transportCredentialsCompactedThrough = 0;
   // Version-33 tail: durable permanent-retirement notices for stateful
   // members and the next cluster-wide notice sequence.
   uint64_t nextStatefulMemberRetirementSequence = 1;
@@ -12808,6 +12952,7 @@ public:
   Vector<OperatorDevice> operatorDevices;
   // Also v49: issues shown to those devices, kept only while any is enrolled.
   Vector<OperatorIssue> operatorIssues;
+  ProdigyOSUpdateStop osUpdateStop;
   // Never serialized in this public runtime record. Persistence extracts it to
   // ProdigyPersistentBrainSnapshotSecrets before writing the snapshot.
   ProdigyTransportCredentialAuthorityRoot transportCredentialAuthorityRoot;
@@ -12827,11 +12972,13 @@ public:
         provisioningFreeze != other.provisioningFreeze ||
         operatorDevices != other.operatorDevices ||
         operatorIssues != other.operatorIssues ||
+        osUpdateStop != other.osUpdateStop ||
         (mothershipManagementEndpoint == other.mothershipManagementEndpoint) == false ||
         lateLaunchHealthGraces != other.lateLaunchHealthGraces ||
         servedDeployments != other.servedDeployments ||
         servedDeploymentHistoryKnown != other.servedDeploymentHistoryKnown ||
         transportCredentialEnrollments != other.transportCredentialEnrollments ||
+        transportCredentialsCompactedThrough != other.transportCredentialsCompactedThrough ||
         transportCredentialEnrollmentOperations.size() != other.transportCredentialEnrollmentOperations.size() ||
         transportCredentialAuthorityRoot.authorityEpoch != other.transportCredentialAuthorityRoot.authorityEpoch ||
         transportCredentialAuthorityRoot.keyEpoch != other.transportCredentialAuthorityRoot.keyEpoch ||
@@ -14308,7 +14455,13 @@ static void prodigySerializeMasterAuthorityRuntimeState(
   constexpr uint64_t provisioningFreezeVersion = 48;
   // Version 49 appends the operator devices, written only while any is enrolled.
   constexpr uint64_t operatorDevicesVersion = 49;
-  constexpr uint64_t explicitVersion = operatorDevicesVersion;
+  // Version 50 appends a stopped OS update, written only until it is resumed.
+  constexpr uint64_t osUpdateStopVersion = 50;
+  // Version 51 appends the last compaction of the transport credential ledger,
+  // written only after one. It also carries the stopped OS update, if any.
+  constexpr uint64_t credentialCompactionVersion = 51;
+  constexpr uint64_t explicitVersion = credentialCompactionVersion;
+  static_assert(explicitVersion == prodigyMasterAuthorityStateReaderVersion, "the upgrade contract must declare the newest layout");
   using Serializer = std::remove_cv_t<std::remove_reference_t<S>>;
   if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
     state.transportCredentialAuthorityRoot = {};
@@ -14423,12 +14576,16 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     if (!prodigyDeploymentVersionReservationsValid(state.deploymentVersionReservations)) return;
     const bool frozen = state.provisioningFreeze.active();
     if (!operatorDevicesValid(state.operatorDevices) || !operatorIssuesValid(state.operatorIssues) ||
-        (state.operatorDevices.empty() && !state.operatorIssues.empty())) return;
+        (state.operatorDevices.empty() && !state.operatorIssues.empty()) || !state.osUpdateStop.valid()) return;
     const bool hasDevices = !state.operatorDevices.empty();
-    if (hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
+    const bool osUpdateStopped = state.osUpdateStop.active();
+    const bool compacted = state.transportCredentialsCompactedThrough != 0;
+    if (compacted || osUpdateStopped || hasDevices || frozen || conditionalGenesis || !state.machineBudgetReceipts.empty())
     {
       if (!prodigyMachineBudgetReceiptsValid(state.machineBudgetReceipts, state.generation)) return;
-      version = hasDevices ? operatorDevicesVersion
+      version = compacted ? credentialCompactionVersion
+                : osUpdateStopped ? osUpdateStopVersion
+                : hasDevices ? operatorDevicesVersion
                 : frozen ? provisioningFreezeVersion
                        : conditionalGenesis ? conditionalGenesisVersion : machineBudgetReceiptVersion;
       applyVersionLayout(version);
@@ -15140,6 +15297,34 @@ static void prodigySerializeMasterAuthorityRuntimeState(
     state.operatorDevices.clear();
     state.operatorIssues.clear();
   }
+  if (version >= osUpdateStopVersion)
+  {
+    serializer.value16b(state.osUpdateStop.machineUUID);
+    serializer.value8b(state.osUpdateStop.stoppedAtMs);
+    serializer.text1b(state.osUpdateStop.reason, ProdigyOSUpdateStop::reasonLimit);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      // A v50 record exists only to carry a stop.
+      if (!state.osUpdateStop.valid() || (version == osUpdateStopVersion && !state.osUpdateStop.active()))
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.osUpdateStop = {};
+  if (version >= credentialCompactionVersion)
+  {
+    serializer.value8b(state.transportCredentialsCompactedThrough);
+    if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+      if (state.transportCredentialsCompactedThrough == 0 || state.transportCredentialsCompactedThrough > state.generation ||
+          state.transportCredentialEnrollments.empty())
+      {
+        serializer.adapter().error(bitsery::ReaderError::InvalidData);
+        return;
+      }
+  }
+  else if constexpr (!ProdigyPersistentSerializerIsWriter<Serializer>::value)
+    state.transportCredentialsCompactedThrough = 0;
   if constexpr (ProdigyPersistentSerializerIsWriter<Serializer>::value == false)
   {
     // v45 and later carry purchase attempts and confirmations only when present.

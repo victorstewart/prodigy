@@ -1,0 +1,163 @@
+#pragma once
+
+// Included after transport_credential_retirement_tests.h. A cluster topology
+// belongs to the authority revision that a master sends after it.
+
+static Vector<BrainTopic> replicatedTopologyFrames(BrainView& peer)
+{
+  Vector<BrainTopic> topics = {};
+  forEachMessageInBuffer(peer.wBuffer, [&](Message *frame) {
+    const BrainTopic topic = BrainTopic(frame->topic);
+    if (topic == BrainTopic::replicateClusterTopology || topic == BrainTopic::replicateMasterAuthorityState) topics.push_back(topic);
+  });
+  peer.wBuffer.clear();
+  return topics;
+}
+
+// A was the master and alone saved its last topology, with a new Brain in it.
+// B, which has removed a machine since, is the master of the next term.
+class FormerMasterTopology : public CredentialRetirementCluster {
+public:
+  ClusterTopology shared, alone, elected;
+  ProdigyMasterAuthorityRuntimeState held;
+
+  explicit FormerMasterTopology(uint64_t electedVersions) : CredentialRetirementCluster({A, B, C}, {W})
+  {
+    shared = brain.authoritativeTopology;
+    alone = elected = shared;
+    alone.machines.push_back(member(D, true));
+    ++alone.version;
+    elected.machines.pop_back();
+    elected.version += electedVersions;
+    brain.authoritativeTopology = alone;
+    brain.nBrains = 4;
+    brain.weAreMaster = false;
+    brain.boottimens = 1;
+    brain.hasCompletedInitialMasterElection = brain.masterAuthorityRuntimeState.hasCompletedInitialMasterElection = true;
+    for (auto& [node, peer] : peers)
+    {
+      peer->existingMasterUUID = B;
+      peer->isMasterBrain = node == B;
+      (void)replicatedTopologyFrames(*peer);
+    }
+    held = brain.masterAuthorityRuntimeState;
+  }
+
+  void sendTopology(uint128_t from)
+  {
+    String payload = {}, frame = {};
+    BitseryEngine::serialize(payload, elected);
+    brain.brainHandler(peers[from].get(), buildBrainMessage(frame, BrainTopic::replicateClusterTopology, payload));
+  }
+
+  // Whether the Brain acknowledges the revision.
+  bool sendRevision(uint128_t from, uint64_t generation)
+  {
+    ProdigyMasterAuthorityStateTransition revision = {};
+    revision.version = 5;
+    revision.brainConfig = brain.brainConfig;
+    revision.runtimeState = held;
+    revision.runtimeState.generation = generation;
+    String payload = {}, frame = {};
+    BitseryEngine::serialize(payload, revision);
+    brain.brainHandler(peers[from].get(), buildBrainMessage(frame, BrainTopic::replicateMasterAuthorityState, payload));
+    return !replicatedTopologyFrames(*peers[from]).empty();
+  }
+
+  bool holds(const ClusterTopology& topology, uint8_t brains) const
+  {
+    return brain.authoritativeTopology == topology && brain.nBrains == brains;
+  }
+};
+
+static void testReplicatedTopologyBelongsToItsRevision(TestSuite& suite)
+{
+  using Former = FormerMasterTopology;
+  constexpr auto B = Former::B, C = Former::C;
+  constexpr uint64_t nextTerm = (uint64_t(1) << prodigyMasterAuthorityTermShift) + 1;
+  for (const uint64_t versions : {0, 1})
+  {
+    {
+      Former former(versions);
+      former.sendTopology(B);
+      suite.expect(former.holds(former.alone, 4), "former_master_keeps_its_topology_until_it_accepts_a_revision");
+      const bool stale = former.sendRevision(B, former.held.generation - 1);
+      suite.expect(!stale && former.holds(former.alone, 4), "former_master_keeps_its_topology_from_a_stale_master");
+      suite.expect(former.sendRevision(B, nextTerm) && former.holds(former.elected, 3),
+                   "former_master_takes_the_topology_of_the_elected_master");
+      suite.expect(former.sendRevision(B, nextTerm + 1) && former.holds(former.elected, 3) && !former.brain.offeredClusterTopology,
+                   "former_master_follows_after_it_took_the_topology");
+    }
+    {
+      Former former(versions);
+      former.brain.topologyStoreOpen = false;
+      former.sendTopology(B);
+      const bool refused = !former.sendRevision(B, nextTerm) &&
+          former.brain.masterAuthorityRuntimeState.generation == former.held.generation && former.holds(former.alone, 4);
+      former.brain.topologyStoreOpen = true;
+      suite.expect(refused && former.sendRevision(B, nextTerm) && former.holds(former.elected, 3),
+                   "revision_waits_until_its_topology_is_stored");
+    }
+    {
+      // B is lost before its revision arrives. What it sent does not belong
+      // to a revision of the next master.
+      Former former(versions);
+      former.sendTopology(B);
+      former.peers[B]->isMasterBrain = false;
+      former.peers[C]->isMasterBrain = true;
+      for (auto& [node, peer] : former.peers) peer->existingMasterUUID = C;
+      suite.expect(former.sendRevision(C, nextTerm) && former.holds(former.alone, 4),
+                   "revision_of_another_master_does_not_vouch_for_the_topology");
+    }
+    {
+      // Without a majority election, nothing shows that the sender has the
+      // newer membership.
+      Former former(versions);
+      former.brain.hasCompletedInitialMasterElection = false;
+      former.sendTopology(B);
+      suite.expect(former.holds(former.alone, 4) && !former.brain.offeredClusterTopology,
+                   "conflicting_topology_needs_a_majority_election");
+    }
+  }
+  {
+    // A newer one is stored at once, as before. A store that refuses it once
+    // gets it again with the next revision.
+    Former former(2);
+    former.brain.topologyStoreOpen = false;
+    former.sendTopology(B);
+    const bool refused = former.holds(former.alone, 4);
+    former.brain.topologyStoreOpen = true;
+    suite.expect(refused && former.sendRevision(B, nextTerm) && former.holds(former.elected, 3),
+                 "refused_newer_topology_is_stored_before_the_next_revision");
+    Former direct(2);
+    direct.sendTopology(B);
+    suite.expect(direct.holds(direct.elected, 3), "newer_topology_is_stored_without_a_revision");
+  }
+  {
+    using Topics = Vector<BrainTopic>;
+    const Topics both = {BrainTopic::replicateClusterTopology, BrainTopic::replicateMasterAuthorityState};
+    const Topics revision = {BrainTopic::replicateMasterAuthorityState};
+    CredentialRetirementCluster cluster({CredentialRetirementCluster::A, B, C}, {CredentialRetirementCluster::W});
+    auto& brain = cluster.brain;
+    auto& peer = *cluster.peers[B];
+    const auto send = [&] {
+      (void)replicatedTopologyFrames(peer);
+      brain.queueMasterAuthorityRuntimeStateReplication();
+      return replicatedTopologyFrames(peer);
+    };
+    const auto receipt = [&] {
+      auto& tracking = brain.masterAuthorityReplicationByPeer[&peer];
+      tracking.acknowledgedGeneration = brain.masterAuthorityRuntimeState.generation;
+      tracking.acknowledgedTransitionDigest = tracking.sentTransitionDigestsByGeneration[tracking.acknowledgedGeneration];
+    };
+    brain.masterAuthorityReplicationByPeer.erase(&peer);
+    // A peer that does not follow this master yet drops both frames.
+    const bool first = send() == both, unacknowledged = send() == both;
+    receipt();
+    suite.expect(first && unacknowledged && send() == revision, "topology_precedes_each_revision_until_a_receipt_covers_it");
+    ++brain.authoritativeTopology.version;
+    suite.expect(send() == both, "changed_topology_precedes_the_next_revision");
+    brain.masterAuthorityReplicationByPeer.erase(&peer);
+    suite.expect(send() == both, "topology_precedes_the_first_revision_on_a_new_transport");
+  }
+}

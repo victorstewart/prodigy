@@ -45,10 +45,19 @@ static void testAsyncTopologyCallers(TestSuite& suite)
   for (int result = 0; result < 3; ++result)
   {
     ScopedRing ring;
-    AsyncTopologyBrain brain; BrainView sender;
+    AsyncTopologyBrain brain; BrainView sender, formerMaster;
+    brain.nBrains = 3;
+    brain.brains.insert(&sender);
+    brain.brains.insert(&formerMaster);
+    authorizeMasterPeerForTest(brain, sender, 41, 0x5a10, 1);
+    authorizeMasterPeerForTest(brain, formerMaster, 42, 0x5a11, 1);
+    formerMaster.isMasterBrain = false;
+    formerMaster.existingMasterUUID = sender.uuid;
     ClusterTopology candidate; candidate.version = 5;
     candidate.machines.push_back(makeRackUpdateMachine(0x5a03, 2));
     String payload, frame; BitseryEngine::serialize(payload, candidate);
+    brain.brainHandler(&formerMaster, buildBrainMessage(frame, BrainTopic::replicateClusterTopology, payload));
+    suite.expect(!brain.heldCompletion, "replicated_topology_ignores_a_peer_that_is_not_the_master");
     brain.brainHandler(&sender, buildBrainMessage(frame, BrainTopic::replicateClusterTopology, payload));
     suite.expect(brain.machines.empty() && bool(brain.heldCompletion),
                  "replicated_topology_does_not_expose_membership_before_receipt");
@@ -56,6 +65,8 @@ static void testAsyncTopologyCallers(TestSuite& suite)
     brain.finishTopologyReceipt(result != 0);
     suite.expect(brain.machines.empty() == (result != 1),
                  "replicated_topology_publishes_only_durable_current_membership");
+    brain.brains.erase(&sender);
+    brain.brains.erase(&formerMaster);
   }
   for (MothershipTopic topic : {MothershipTopic::upsertMachineSchemas, MothershipTopic::deltaMachineBudget,
                                 MothershipTopic::deleteMachineSchema})

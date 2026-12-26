@@ -127,6 +127,55 @@ inline void Brain::sendRoutableSubnetUnregistrationResponse(const PendingElastic
   }
 }
 
+// Until a majority holds the change, a successor can lack it. The reply then
+// says so. `unknown` is empty once the change stands.
+inline void Brain::replyOnceRoutableSubnetChangeStands(uint64_t epoch, uint64_t generation,
+                                                       std::function<void(const String& unknown)> reply)
+{
+  if (nBrains <= 1)
+  {
+    reply({});
+    return;
+  }
+  awaitAuthorityCommit(epoch, generation, authorityCommitTimeoutMs ? authorityCommitTimeoutMs : apiCredentialCommitTimeoutMs,
+      [reply = std::move(reply)](AuthorityCommitOutcome outcome, const String& failure) {
+        String unknown = {};
+        if (outcome == AuthorityCommitOutcome::indeterminate)
+          unknown.snprintf<"the outcome is not known yet; list the routable prefixes before you repeat it: {}"_ctv>(failure);
+        reply(unknown);
+      });
+}
+
+inline void Brain::replyToRoutableSubnetRegistration(PendingElasticAddressControlOperation&& operation,
+                                                     RoutableSubnetRegistration&& response,
+                                                     uint64_t epoch, uint64_t generation)
+{
+  replyOnceRoutableSubnetChangeStands(epoch, generation,
+      [this, operation = std::move(operation), response = std::move(response)](const String& unknown) mutable {
+        if (!unknown.empty())
+        {
+          response.success = response.created = false;
+          response.failure = unknown;
+        }
+        sendRoutableSubnetRegistrationResponse(operation, response);
+      });
+}
+
+inline void Brain::replyToRoutableSubnetUnregistration(PendingElasticAddressControlOperation&& operation,
+                                                       RoutableSubnetUnregistration&& response,
+                                                       uint64_t epoch, uint64_t generation)
+{
+  replyOnceRoutableSubnetChangeStands(epoch, generation,
+      [this, operation = std::move(operation), response = std::move(response)](const String& unknown) mutable {
+        if (!unknown.empty())
+        {
+          response.success = response.removed = false;
+          response.failure = unknown;
+        }
+        sendRoutableSubnetUnregistrationResponse(operation, response);
+      });
+}
+
 inline void Brain::undoRoutableSubnetRegistration(const BrainConfig& previousConfig,
                                                   const DistributableExternalSubnet& registered,
                                                   bool replaced)
@@ -1130,6 +1179,16 @@ inline void Brain::enqueueElasticAddressReleaseAsync(
       });
 }
 
+// The rollback is a new decision, not part of the assignment that a majority
+// agreed to: a successor that has not heard of it runs the assignment again and
+// registers the prefix. So it needs its own majority before the provider or the
+// operator is told.
+inline void Brain::beginElasticAddressCompensation(ProdigyPendingElasticAddressAssignment& assignment)
+{
+  assignment.compensating = true;
+  assignment.transitionGeneration = masterAuthorityRuntimeState.generation + 1;
+}
+
 inline void Brain::completeElasticAddressAssignment(
     PendingElasticAddressControlOperation& operation,
     ProviderElasticAddressPlan&& plan,
@@ -1231,7 +1290,7 @@ inline void Brain::completeElasticAddressAssignment(
                                                             std::move(operation));
   };
   auto compensate = [&](const String& reason) {
-    durable->compensating = true;
+    beginElasticAddressCompensation(*durable);
     durable->lastFailure.assign(reason);
     durable->nextAttemptMs = Time::now<TimeResolution::ms>();
     retainReplyForRetry();
@@ -1370,7 +1429,9 @@ inline void Brain::completeElasticAddressAssignment(
         response.success = true;
         response.created = true;
         response.failure.clear();
-        sendRoutableSubnetRegistrationResponse(operation, response);
+        // A successor without this revision repeats the assignment, and that
+        // can still end in a rollback.
+        replyToRoutableSubnetRegistration(std::move(operation), std::move(response), authorityEpoch, operationGeneration);
       });
 }
 
@@ -1531,7 +1592,7 @@ inline void Brain::reconcilePendingElasticAddressAssignments(void)
          prodigyMachinePrivateAddressHostPrefix(*machine, assignment->registration.family, delivery) == false ||
          delivery.equals(assignment->expectedDeliveryPrefix) == false))
     {
-      assignment->compensating = true;
+      beginElasticAddressCompensation(*assignment);
       assignment->lastFailure.assign("elastic assignment target identity changed before apply"_ctv);
       assignment->nextAttemptMs = nowMs;
       const uint64_t authorityEpoch = masterAuthorityEpoch;
@@ -2023,8 +2084,13 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
         if ((request.subnet.uuid != 0 && existing.uuid == request.subnet.uuid) ||
             existing.name.equals(request.subnet.name))
         {
+          // A repeated request is answered with the prefix it created. One that
+          // names another machine, usage or family is not that request.
           if (existing.kind != RoutablePrefixKind::elastic ||
-              (request.subnet.uuid != 0 && existing.uuid != request.subnet.uuid))
+              (request.subnet.uuid != 0 && existing.uuid != request.subnet.uuid) ||
+              (request.subnet.machineUUID != 0 && existing.machineUUID != request.subnet.machineUUID) ||
+              existing.usage != request.subnet.usage ||
+              existing.subnet.network.is6 != (request.family == ExternalAddressFamily::ipv6))
           {
             response.failure.assign("routable prefix already exists with different configuration; unregister it first"_ctv);
           }
@@ -2256,10 +2322,12 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
                   undoRoutableSubnetRegistration(previousConfig, response.subnet, replaced);
                 }
                 response.failure.assign("failed to persist routable prefix registry transition"_ctv);
+                sendRoutableSubnetRegistrationResponse(reply, response);
+                return;
               }
-              sendRoutableSubnetRegistrationResponse(reply, response);
-              if (response.success && distributableExternalSubnetAllowsWhiteholes(response.subnet))
-                placeContainersAwaitingWhiteholePrefix();
+              const bool whiteholes = distributableExternalSubnetAllowsWhiteholes(response.subnet);
+              replyToRoutableSubnetRegistration(std::move(reply), std::move(response), authorityEpoch, operationGeneration);
+              if (whiteholes) placeContainersAwaitingWhiteholePrefix();
             });
         return;
       }
@@ -2308,7 +2376,14 @@ inline void Brain::handleUnregisterRoutableSubnet(Mothership *stream, uint8_t *a
 
     if (match == brainConfig.distributableExternalSubnets.end())
     {
+      // An earlier removal can still be on its way to the other Brains.
       response.success = true;
+      PendingElasticAddressControlOperation reply;
+      reply.mothership = stream;
+      reply.mothershipIncarnation = stream->connectionIncarnation;
+      replyToRoutableSubnetUnregistration(std::move(reply), std::move(response), masterAuthorityEpoch,
+                                          masterAuthorityRuntimeState.generation);
+      return;
     }
     else if (routablePrefixHasOwnedResourceLease(match->uuid))
     {
@@ -2375,6 +2450,8 @@ inline void Brain::handleUnregisterRoutableSubnet(Mothership *stream, uint8_t *a
             {
               response.success = true;
               response.removed = true;
+              replyToRoutableSubnetUnregistration(std::move(reply), std::move(response), authorityEpoch, operationGeneration);
+              return;
             }
             else
             {

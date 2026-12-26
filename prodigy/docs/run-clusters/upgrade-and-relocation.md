@@ -60,6 +60,14 @@ peer's installed source digest, target bytes, and the extracted embedded target
 contract before publication. It repeats the authority/source check after
 asynchronous artifact proof. Legacy `updateProdigy` is rejected as an admission
 bypass; admitted success and failure replies use `updateProdigyAdmitted`.
+
+The generated contract also declares the newest cluster state layout that the
+release reads (`masterAuthorityStateVersion`). A cluster refuses a target that
+declares less than its state needs, before it publishes the bundle. Two things
+need layout 50 or newer: an OS update that a failure stopped, until
+`resumeOSUpdates`, and a transport credential ledger that was compacted. The
+second is permanent, so after a compaction the cluster cannot go back to a
+release that does not read it.
 Registration of an older peer also cannot trigger an automatic bundle push or
 restart. That previous version-based path bypassed both admission and serial
 follower coordination and has been removed.

@@ -30,6 +30,10 @@ Each case asserts one or more of:
 - leadership change during fault window
 - peer-mesh recovery after healing a transient partition
 
+`master_permanent_crash_requires_failover` also gives the new master work while
+the old one stays down: a task completes, and a stateful application is deployed
+and then updated by replacing its members.
+
 ## Upgrade handover
 
 The serial upgrade gate covers the rolling Prodigy upgrade with real bundles:

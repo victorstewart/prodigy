@@ -3817,7 +3817,7 @@ static bool prodigyValidatePersistentTransportCredentialEnrollmentOperations(
     const Vector<ProdigyTransportCredentialEnrollmentOperation>& operations,
     const Vector<ProdigyTransportCredentialEnrollment>& enrollments,
     uint64_t runtimeAuthorityGeneration,
-    String *failure = nullptr)
+    String *failure = nullptr, uint64_t compactedThrough = 0)
 {
   if (operations.size() > ProdigyTransportCredentialEnrollmentMaximumRecords) return false;
   const ProdigyTransportCredentialEnrollmentOperation *unfinishedCohort = nullptr;
@@ -3861,7 +3861,8 @@ static bool prodigyValidatePersistentTransportCredentialEnrollmentOperations(
               (enrollment.state == ProdigyTransportCredentialEnrollmentState::active || enrollment.state == ProdigyTransportCredentialEnrollmentState::revoked);
         }
         for (uint128_t voter : operation.electorate)
-          if (std::none_of(enrollments.begin(), enrollments.end(), [&](const auto& entry) {
+          // A compaction can have dropped the credential of an old voter.
+          if (operation.frozenAuthorityGeneration > compactedThrough && std::none_of(enrollments.begin(), enrollments.end(), [&](const auto& entry) {
             return entry.nodeUUID == voter && entry.role == ProdigyTransportCredentialNodeRole::brain &&
                 entry.clusterUUID == operation.predecessor.clusterUUID && entry.authorityEpoch == operation.predecessor.authorityEpoch &&
                 entry.keyEpoch == operation.predecessor.keyEpoch && entry.authorityGeneration <= operation.frozenAuthorityGeneration &&
@@ -4026,7 +4027,7 @@ static inline bool prodigyRestoreLocalTransportCredentialsFromAuthority(
       !prodigyValidatePersistentTransportCredentialEnrollments(authority.transportCredentialEnrollments,
           &authority.transportCredentialAuthorityRoot, state.ownerClusterUUID, authority.generation) ||
       !prodigyValidatePersistentTransportCredentialEnrollmentOperations(authority.transportCredentialEnrollmentOperations,
-          authority.transportCredentialEnrollments, authority.generation)) return false;
+          authority.transportCredentialEnrollments, authority.generation, nullptr, authority.transportCredentialsCompactedThrough)) return false;
   const auto& root = authority.transportCredentialAuthorityRoot;
   if (state.transportCredentials.enabled)
   {
@@ -4045,12 +4046,26 @@ static inline bool prodigyRestoreLocalTransportCredentialsFromAuthority(
           uint8_t(state.transportCredentialLifecycleProjection.operation.lifecyclePhase) >= uint8_t(ProdigyTransportCredentialLifecyclePhase::active)));
   }
   auto candidate = state;
+  // The local record keeps the last change that it staged, but a compacted
+  // authority may have dropped that receipt. The ledger already has the result
+  // of the change. Only the end of an own credential must stay on record.
+  if (const auto& kept = candidate.transportCredentialLifecycleProjection.operation;
+      candidate.transportCredentialLifecycleProjection.protocolVersion != 0 &&
+      kept.transitionGeneration <= authority.transportCredentialsCompactedThrough &&
+      !(kept.lifecycleKind == ProdigyTransportCredentialLifecycleKind::revoke && kept.predecessor.nodeUUID == state.uuid) &&
+      std::none_of(authority.transportCredentialEnrollmentOperations.begin(), authority.transportCredentialEnrollmentOperations.end(),
+                   [&](const auto& operation) { return operation.lifecycleOperationUUID == kept.lifecycleOperationUUID; }))
+    candidate.transportCredentialLifecycleProjection = {};
   const ProdigyTransportCredentialEnrollmentOperation *selected = nullptr;
   for (const auto& operation : authority.transportCredentialEnrollmentOperations)
   {
     if (!operation.lifecycle() ||
         (operation.predecessor.role == ProdigyTransportCredentialNodeRole::neuron && operation.predecessor.nodeUUID != state.uuid) ||
-        uint8_t(operation.lifecyclePhase) < uint8_t(ProdigyTransportCredentialLifecyclePhase::active)) continue;
+        uint8_t(operation.lifecyclePhase) < uint8_t(ProdigyTransportCredentialLifecyclePhase::active) ||
+        // Nobody staged this revocation of another Brain, for example of one
+        // that never joined. The ledger alone removes it from the roster below.
+        (operation.predecessor.role == ProdigyTransportCredentialNodeRole::brain && operation.predecessor.nodeUUID != state.uuid &&
+         operation.lifecycleOperationUUID == prodigyTransportCredentialRevocationReceiptUUID(operation.predecessor.operationUUID))) continue;
     const bool same = candidate.transportCredentialLifecycleProjection.protocolVersion != 0 &&
         candidate.transportCredentialLifecycleProjection.operation.lifecycleOperationUUID == operation.lifecycleOperationUUID;
     ProdigyTransportCredentialBootstrap current;
@@ -4125,7 +4140,8 @@ static inline bool prodigyExtractPersistentBrainSnapshotSecrets(
   if (!prodigyValidatePersistentTransportCredentialEnrollmentOperations(
           snapshot.masterAuthority.runtimeState.transportCredentialEnrollmentOperations,
           snapshot.masterAuthority.runtimeState.transportCredentialEnrollments,
-          snapshot.masterAuthority.runtimeState.generation, failure)) return false;
+          snapshot.masterAuthority.runtimeState.generation, failure,
+          snapshot.masterAuthority.runtimeState.transportCredentialsCompactedThrough)) return false;
   if (!prodigyValidateStatefulServingAuthorities(snapshot.masterAuthority.runtimeState.statefulServingAuthorities,
         snapshot.masterAuthority.servingRuntimeStates, snapshot.masterAuthority.runtimeState.generation) ||
       !prodigyStatefulRetirementTombstonesWitnessed(snapshot.masterAuthority.runtimeState))
@@ -4412,7 +4428,8 @@ static inline bool prodigyApplyPersistentBrainSnapshotSecrets(
   if (!prodigyValidatePersistentTransportCredentialEnrollmentOperations(
           snapshot.masterAuthority.runtimeState.transportCredentialEnrollmentOperations,
           snapshot.masterAuthority.runtimeState.transportCredentialEnrollments,
-          snapshot.masterAuthority.runtimeState.generation, failure)) return false;
+          snapshot.masterAuthority.runtimeState.generation, failure,
+          snapshot.masterAuthority.runtimeState.transportCredentialsCompactedThrough)) return false;
 
   if (transportAuthorityRoot != nullptr)
     snapshot.masterAuthority.runtimeState.transportCredentialAuthorityRoot = *transportAuthorityRoot;

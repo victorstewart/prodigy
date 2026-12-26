@@ -1425,7 +1425,7 @@ public:
 
   static UpdateSelfPersistenceAdmission applicationIDSnapshotAdmission(
       const ProdigyPersistentMasterAuthorityPackage& next,
-      const ProdigyPersistentMasterAuthorityPackage *durable, bool competing)
+      const ProdigyPersistentMasterAuthorityPackage *durable, bool competing, bool replacesHistory = false)
   {
     // Worker commits are FIFO, but live indexes change only on the Ring
     // receipt. A later detached snapshot must not carry the old projection.
@@ -1436,8 +1436,11 @@ public:
 
     // A confirmed candidate can lose its peer or epoch before live apply.
     // Keep the cached receipt as the floor until a projection reconciles it.
-    if (next.runtimeState.generation < durable->runtimeState.generation ||
-        next.nextReservableApplicationID < durable->nextReservableApplicationID ||
+    if (next.runtimeState.generation < durable->runtimeState.generation)
+      return UpdateSelfPersistenceAdmission::rejected;
+    // The master of a later term defines the history, as in the live apply.
+    if (replacesHistory) return UpdateSelfPersistenceAdmission::admitted;
+    if (next.nextReservableApplicationID < durable->nextReservableApplicationID ||
         !machineBudgetReceiptsPreserved(durable->runtimeState, next.runtimeState) ||
         !prodigyDeploymentVersionReservationsPreserved(durable->runtimeState.deploymentVersionReservations,
                                                       next.runtimeState.deploymentVersionReservations))
@@ -1488,7 +1491,8 @@ public:
     }
     return applicationIDSnapshotAdmission(snapshot.masterAuthority,
         havePersistedBrainSnapshot ? &persistedBrainSnapshot.masterAuthority : nullptr,
-        !applicationIDCandidate && applicationIDCandidatePending());
+        !applicationIDCandidate && applicationIDCandidatePending(),
+        authorityCandidate && laterTermReplacesLocalHistory(snapshot.masterAuthority.runtimeState.generation));
   }
 
   UpdateSelfPersistenceAdmission submitPersistentBrainSnapshotCandidate(
@@ -1543,7 +1547,8 @@ public:
     if (candidate.version == 12)
     {
       if (!authorityCommitTimeoutMs || !candidate.applicationIDs.cursor ||
-          !canInstallApplicationIDFrontier(candidate.applicationIDs)) return false;
+          !canInstallApplicationIDFrontier(candidate.applicationIDs,
+              laterTermReplacesLocalHistory(candidate.runtimeState.generation))) return false;
     }
     else if (candidate.applicationIDs.cursor || !candidate.applicationIDs.entries.empty()) return false;
 
@@ -2165,10 +2170,18 @@ public:
     persistAuthoritativeClusterTopologyWaitingForCapacity(std::move(topology), std::move(completion), 0);
   }
 
+  void replaceAuthoritativeClusterTopologyAsync(ClusterTopology topology, PersistenceCompletion completion) override
+  {
+    persistAuthoritativeClusterTopologyWaitingForCapacity(std::move(topology), std::move(completion), 0, true);
+  }
+
   // firstRefusalMs is when the snapshot projection first held this topology
-  // back (0 before any refusal); see the capacity wait below.
+  // back (0 before any refusal); see the capacity wait below. With replaces,
+  // the topology need not be newer, and it is not held for a later retry,
+  // which could then put it over a newer one.
   void persistAuthoritativeClusterTopologyWaitingForCapacity(ClusterTopology topology,
-                                                             PersistenceCompletion completion, int64_t firstRefusalMs)
+                                                             PersistenceCompletion completion, int64_t firstRefusalMs,
+                                                             bool replaces = false)
   {
     prodigyNormalizeClusterTopologyPeerAddresses(topology);
     prodigyStripMachineHardwareCapturesFromClusterTopology(topology);
@@ -2179,8 +2192,9 @@ public:
     }
     if (haveAdmittedAuthoritativeTopology)
     {
-      if (topology.version < admittedAuthoritativeTopology.version ||
-          (topology.version == admittedAuthoritativeTopology.version && topology != admittedAuthoritativeTopology))
+      if (!replaces &&
+          (topology.version < admittedAuthoritativeTopology.version ||
+           (topology.version == admittedAuthoritativeTopology.version && topology != admittedAuthoritativeTopology)))
       {
         std::fprintf(stderr, "Prodigy topology persistence rejected conflicting snapshot candidateVersion=%llu admittedVersion=%llu\n",
                      static_cast<unsigned long long>(topology.version),
@@ -2188,7 +2202,7 @@ public:
         if (completion) completion(false);
         return;
       }
-      if (topology.version == admittedAuthoritativeTopology.version)
+      if (topology == admittedAuthoritativeTopology)
       {
         // The existing submission owns the only durable receipt for this
         // version.  Replays must wait for that receipt rather than claiming
@@ -2213,7 +2227,7 @@ public:
           : (persistentBootState.initialTopology.machines.empty() == false
                  ? &persistentBootState.initialTopology
                  : nullptr);
-      if (durableTopology &&
+      if (durableTopology && !replaces &&
           (topology.version < durableTopology->version ||
            (topology.version == durableTopology->version && topology != *durableTopology)))
       {
@@ -2227,7 +2241,7 @@ public:
 
     ProdigyPersistentBrainSnapshot snapshot = buildPersistentBrainSnapshot(&topology);
     const auto projection = snapshotProjectionAdmission(snapshot);
-    if (projection == UpdateSelfPersistenceAdmission::backpressured)
+    if (projection == UpdateSelfPersistenceAdmission::backpressured && !replaces)
     {
       // A pending authority or application-ID candidate holds every other
       // snapshot until its receipt. That is a wait, not a failure: the

@@ -710,6 +710,16 @@ static inline void prodigyTransportCredentialAppendU128(String& bytes, uint128_t
   for (int shift = 120; shift >= 0; shift -= 8) bytes.append(char((value >> shift) & 0xff));
 }
 
+// Identifies the finished receipt below. A staged lifecycle never has it.
+static inline uint128_t prodigyTransportCredentialRevocationReceiptUUID(uint128_t revokedOperationUUID)
+{
+  String identity = {}, digest = {};
+  constexpr char label[] = "prodigy/internal-aegis128l/revocation-receipt/v1";
+  identity.append(label, sizeof(label) - 1);
+  prodigyTransportCredentialAppendU128(identity, revokedOperationUUID);
+  return prodigyComputeSHA256Hex(identity, digest) ? String::numberFromHexString<uint128_t>(digest.substr(0, 32, Copy::no)) : 0;
+}
+
 // The finished receipt of a revocation that no other node has to stage first.
 // Everything that a later receipt must repeat depends only on the credential
 // and on records at least as old. A master that saved a revocation alone and
@@ -719,16 +729,14 @@ static inline bool prodigyBuildTransportCredentialRevocationReceipt(
     const ProdigyTransportCredentialEnrollment& revoked,
     const Vector<ProdigyTransportCredentialEnrollment>& ledger,
     uint64_t masterAuthorityEpoch, uint64_t transitionGeneration,
-    ProdigyTransportCredentialEnrollmentOperation& receipt)
+    ProdigyTransportCredentialEnrollmentOperation& receipt, uint64_t compactedThrough = 0)
 {
   receipt = {};
-  String identity = {}, digest = {};
-  constexpr char label[] = "prodigy/internal-aegis128l/revocation-receipt/v1";
-  identity.append(label, sizeof(label) - 1);
-  prodigyTransportCredentialAppendU128(identity, revoked.operationUUID);
-  if (!prodigyComputeSHA256Hex(identity, digest)) return false;
+  // A compacted ledger may have lost every Brain that is as old as the
+  // credential. It still names all that were active at the compaction.
+  const uint64_t newestVoter = std::max(revoked.authorityGeneration, compactedThrough);
   receipt.protocolVersion = 2;
-  receipt.lifecycleOperationUUID = String::numberFromHexString<uint128_t>(digest.substr(0, 32, Copy::no));
+  receipt.lifecycleOperationUUID = prodigyTransportCredentialRevocationReceiptUUID(revoked.operationUUID);
   receipt.lifecycleKind = ProdigyTransportCredentialLifecycleKind::revoke;
   receipt.lifecyclePhase = ProdigyTransportCredentialLifecyclePhase::complete;
   receipt.predecessor = revoked;
@@ -739,11 +747,80 @@ static inline bool prodigyBuildTransportCredentialRevocationReceipt(
   for (const auto& member : ledger)
     if (member.role == ProdigyTransportCredentialNodeRole::brain &&
         member.state != ProdigyTransportCredentialEnrollmentState::pending &&
-        member.authorityGeneration <= revoked.authorityGeneration &&
+        member.authorityGeneration <= newestVoter &&
         std::find(receipt.electorate.begin(), receipt.electorate.end(), member.nodeUUID) == receipt.electorate.end())
       receipt.electorate.push_back(member.nodeUUID);
   std::sort(receipt.electorate.begin(), receipt.electorate.end());
   return receipt.valid();
+}
+
+// The recent lifecycle receipts that a compaction keeps for operators to query.
+constexpr inline uint32_t ProdigyTransportCredentialCompactionKeptReceipts = 64;
+
+// Drops revoked credentials and finished operations. The caller records the
+// authority generation that still had them. A credential that is absent and
+// not newer than that generation then counts as revoked, so nothing dropped
+// here is needed as a proof again. No operation may be unfinished.
+static inline void prodigyCompactTransportCredentialLedger(
+    Vector<ProdigyTransportCredentialEnrollment>& enrollments,
+    Vector<ProdigyTransportCredentialEnrollmentOperation>& operations)
+{
+  using Role = ProdigyTransportCredentialNodeRole;
+  const auto live = [&](uint128_t node, Role role) {
+    return std::any_of(enrollments.begin(), enrollments.end(), [&](const auto& entry) {
+      return entry.nodeUUID == node && entry.role == role && entry.state != ProdigyTransportCredentialEnrollmentState::revoked;
+    });
+  };
+  Vector<uint32_t> newest = {};
+  for (uint32_t index = 0; index < operations.size(); ++index)
+    if (operations[index].lifecycle()) newest.push_back(index);
+  std::sort(newest.begin(), newest.end(), [&](uint32_t lhs, uint32_t rhs) {
+    const auto& left = operations[lhs];
+    const auto& right = operations[rhs];
+    return left.transitionGeneration != right.transitionGeneration ? left.transitionGeneration > right.transitionGeneration :
+        left.lifecycleOperationUUID < right.lifecycleOperationUUID;
+  });
+  bytell_hash_set<uint128_t> keptReceipts, keptCredentials;
+  bool neuronsHoldNewer = false;
+  for (uint32_t position = 0; position < newest.size(); ++position)
+  {
+    const auto& operation = operations[newest[position]];
+    const auto& predecessor = operation.predecessor;
+    const bool brain = predecessor.role == Role::brain;
+    const bool revoke = operation.lifecycleKind == ProdigyTransportCredentialLifecycleKind::revoke;
+    const bool staged = operation.lifecycleOperationUUID != prodigyTransportCredentialRevocationReceiptUUID(predecessor.operationUUID);
+    // Every Neuron still holds the last Brain change that it staged, and
+    // refuses to admit a Brain again that this change revoked. A machine
+    // that lost one of its two roles for good keeps the reason.
+    const bool held = brain && staged && !neuronsHoldNewer;
+    const bool lostRole = revoke && staged && !live(predecessor.nodeUUID, predecessor.role) &&
+        live(predecessor.nodeUUID, brain ? Role::neuron : Role::brain);
+    // Newest first, so the receipt that revoked a kept successor is kept too.
+    if (position >= ProdigyTransportCredentialCompactionKeptReceipts && !held && !lostRole) continue;
+    neuronsHoldNewer |= held;
+    keptReceipts.insert(operation.lifecycleOperationUUID);
+    keptCredentials.insert(predecessor.operationUUID);
+    if (!revoke) keptCredentials.insert(operation.successor.operationUUID);
+  }
+  // An older receipt kept above can name a successor that a dropped one revoked.
+  for (uint32_t position = newest.size(); position-- > 0;)
+  {
+    const auto& operation = operations[newest[position]];
+    if (!keptCredentials.contains(operation.predecessor.operationUUID) ||
+        keptReceipts.contains(operation.lifecycleOperationUUID)) continue;
+    keptReceipts.insert(operation.lifecycleOperationUUID);
+    if (operation.lifecycleKind == ProdigyTransportCredentialLifecycleKind::rotate)
+      keptCredentials.insert(operation.successor.operationUUID);
+  }
+  Vector<ProdigyTransportCredentialEnrollmentOperation> receipts = {};
+  for (auto& operation : operations)
+    if (operation.lifecycle() && keptReceipts.contains(operation.lifecycleOperationUUID)) receipts.push_back(std::move(operation));
+  Vector<ProdigyTransportCredentialEnrollment> credentials = {};
+  for (const auto& entry : enrollments)
+    if (entry.state != ProdigyTransportCredentialEnrollmentState::revoked || keptCredentials.contains(entry.operationUUID))
+      credentials.push_back(entry);
+  operations = std::move(receipts);
+  enrollments = std::move(credentials);
 }
 
 static inline bool prodigyDeriveTransportCredentialHKDF(const uint8_t input[32], const String& info, uint8_t output[32])

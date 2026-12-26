@@ -14,3 +14,11 @@ QEMU or systemd on the hypervisor itself.
 Run it from a controller other than the target guest. A resize restarts that
 guest; it has no drain or zero-downtime guarantee. Use one invocation at a
 time and observe the successful postflight report before the next guest.
+
+A failure with `guestMayBeOff=1` came after the poweroff was submitted, or may
+have been. The plan pins the guest's old boot, so it is refused once the guest
+has stopped. Inspect the operation ID with the supervisor and the unit on the
+hypervisor, then finish the resize there or start the unit. When the cluster is
+healthy and the capacity did not change, resize with a new plan. A `postflight`
+failure with `resized=1` came after the supervisor completed the resize: wait
+for a healthy `clusterReport` and do not run the plan again.

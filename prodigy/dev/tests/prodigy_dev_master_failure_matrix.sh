@@ -92,6 +92,19 @@ run_case()
 {
    local name="$1"
    shift
+   run_case_command "${name}" "${HARNESS}" \
+      "${PRODIGY_BIN}" \
+      --brains=3 \
+      --duration="${duration_s}" \
+      --mothership-bin="${MOTHERSHIP_BIN}" \
+      --post-fault-window="${post_fault_window_s}" \
+      "$@"
+}
+
+run_case_command()
+{
+   local name="$1"
+   shift
 
    if [[ -n "${case_filter}" && "${name}" != "${case_filter}" ]]
    then
@@ -105,13 +118,7 @@ run_case()
    local attempt=1
    while [[ "${attempt}" -le "${case_max_attempts}" ]]
    do
-      if "${HARNESS}" \
-         "${PRODIGY_BIN}" \
-         --brains=3 \
-         --duration="${duration_s}" \
-         --mothership-bin="${MOTHERSHIP_BIN}" \
-         --post-fault-window="${post_fault_window_s}" \
-         "$@"
+      if "$@"
       then
          if [[ "${attempt}" -gt 1 ]]
          then
@@ -219,14 +226,17 @@ then
       --expect-master-change-during-fault=0 \
       --expect-peer-recovery=1
 
-   run_case "master_permanent_crash_requires_failover" \
-      --fault-mode=crash \
-      --fault-targets=master \
-      --fault-start=2 \
-      --fault-duration=0 \
-      --expect-master-available=1 \
-      --expect-master-change-during-fault=1 \
-      --expect-master-change=1
+   # This case also gives the new master work while the old one stays down. The
+   # deployments matrix builds those workloads and holds the case itself.
+   binary_dir="$(dirname "${PRODIGY_BIN}")"
+   run_case_command "master_permanent_crash_requires_failover" \
+      env -u PRODIGY_DEV_DEPLOYMENTS_MATRIX_CASES \
+      bash "${SCRIPT_DIR}/prodigy_dev_deployments_matrix.sh" \
+      "${PRODIGY_BIN}" \
+      "${MOTHERSHIP_BIN}" \
+      "${binary_dir}/prodigy_pingpong_container" \
+      "${binary_dir}/prodigy_pingpong_container_alt" \
+      --only-case=master_permanent_crash_requires_failover
 
    run_case "no_majority_partition_1_3" \
       --fault-targets=1,3 \

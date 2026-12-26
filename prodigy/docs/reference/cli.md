@@ -12,7 +12,9 @@ containerLogs [target] [application] [maximum bytes]
 updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
 listMachinePurchases [name|clusterUUID] [--provisioning]
+confirmMachineGone [name|clusterUUID] [machineUUID] [remaining voting Brains]
 unfreezeProvisioning [name|clusterUUID]
+resumeOSUpdates [name|clusterUUID]
 addManagementEndpoint [name|clusterUUID] [json]
 addDevice [name|clusterUUID] viewer|operator|admin [optional forwarders: address:port,...]
 approveDevice [name|clusterUUID] [device] [code]
@@ -31,7 +33,7 @@ Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arg
 
 ## Plan comparison and placement
 
-`compareDeploymentPlan` compares a JSON plan with an accepted Bitsery plan and exits nonzero on a mismatch. It resolves application names and can reserve application IDs. It skips version reservation and does not check placement or compare container blobs.
+`compareDeploymentPlan` compares a JSON plan with an accepted Bitsery plan and exits nonzero on a mismatch. It only looks up the application names in the plan and reserves nothing: a name that the cluster has not reserved yet is reported and the comparison fails. It does not check placement or compare container blobs.
 
 Before sending the blob, `deploy` asks Brain to estimate capacity. If fewer than the requested base and surge instances fit in total, the command fails. The estimate uses an inflated base target, so machine and rack limits can still prevent placement at the requested size. This check runs after version assignment. There is no standalone placement preview.
 
@@ -44,6 +46,12 @@ A compressed container blob may be at most 256 MiB. It travels to the cluster in
 - `--wait` waits for an outcome for up to 1,800 seconds after acceptance. Use `--wait=<seconds>` for a limit of 1 to 86,400 seconds. A rejected deployment fails the command with Brain’s reason. A timeout reports the deployment ID and last progress. A timeout or an early stream closure fails the command without cancelling the deployment.
 
 An already accepted duplicate can return `duplicate=1 ready=unverified` even with `--wait`. Check `applicationReport` for the current state.
+
+## Machines that left without a record
+
+A retired machine loses its internal credentials, and a retired Brain its vote on credential changes. The cluster does this by itself as long as the retirement is on record. A cluster that ran an older version can have lost that record. The Brain log then names the machine and asks for `confirmMachineGone`.
+
+Run it only when the machine will never return. Without the last argument the command changes nothing and reports how many voting Brains would remain. Repeat it with that number to confirm. The Brain refuses while the machine is still in the cluster, while it or another unlisted machine still tries to connect, while a Brain of the cluster is missing, and when the cluster can end the credentials by itself. Repeating a confirmed statement changes nothing. The command never deletes a machine at the provider.
 
 ## Other commands
 

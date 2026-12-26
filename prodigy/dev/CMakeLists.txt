@@ -1718,6 +1718,7 @@ add_custom_command(
            mothership
            "${CMAKE_CURRENT_SOURCE_DIR}/write_upgrade_compatibility_contract.cmake"
            "${CMAKE_CURRENT_SOURCE_DIR}/../container.retirement.version.h"
+           "${CMAKE_CURRENT_SOURCE_DIR}/../authority.state.version.h"
            ${PRODIGY_UPGRADE_COMPATIBILITY_POLICY_DEPENDS}
    COMMENT "Generating release upgrade compatibility contract"
    VERBATIM
@@ -2063,7 +2064,7 @@ if (PROJECT_ENABLE_TESTS)
       NAME prodigy_dev_master_failure_matrix_full
       COMMAND ${_prodigy_harness_launcher} bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_dev_master_failure_matrix.sh ${CMAKE_BINARY_DIR}/prodigy ${CMAKE_BINARY_DIR}/mothership --mode=full
    )
-   set_tests_properties(prodigy_dev_master_failure_matrix_full PROPERTIES TIMEOUT 3600)
+   set_tests_properties(prodigy_dev_master_failure_matrix_full PROPERTIES TIMEOUT 4800)
 
    add_test(
       NAME prodigy_dev_test_cluster_create_failure_cleanup
