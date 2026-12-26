@@ -1890,9 +1890,13 @@ public:
     finish,
   };
   NetworkRestoreStep networkRestoreFailedStep = NetworkRestoreStep::none;
+  // A grant of a pairing with another cluster still has to be written, or
+  // removed once its connections had time to close.
+  bool fleetGrantsUnsettled = false;
   bool syncDeclaredNetworkPairingPolicy(bool invalidateAuthorizedFlows,
                                         uint128_t address, uint16_t port, bool advertisement)
   {
+    syncFleetPairing(address, port, advertisement);
     if (plan.networkAccess != ContainerNetworkAccess::declaredOnly) return true;
 
     // The plan already includes this transition. Only removal can leave the
@@ -2145,6 +2149,67 @@ private:
 
 public:
 
+  // Pairings with containers of other clusters. Each needs a route to that
+  // cluster in the container's sending program, and a grant for this one
+  // connection in both programs.
+  static bool addressInOtherCluster(uint128_t address)
+  {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(&address);
+    return thisNeuron != nullptr && thisNeuron->haveFragments() && switchboardContainerNetworkPrefixMatchesIPv6(bytes) &&
+           bytes[11] != thisNeuron->lcsubnet6.dpfx;
+  }
+
+  flow_key fleetGrant(uint128_t address, uint16_t port, bool advertisement) const
+  {
+    return ProdigyFleetGrants::key(thisNeuron->generateAddress(container_network_subnet6, plan.fragment, 128).network.v6,
+                                   address, port, advertisement);
+  }
+
+  // The plan already includes the change. A grant that could not be written is
+  // written by the Neuron's next fleet check.
+  void syncFleetPairing(uint128_t address, uint16_t port, bool advertisement)
+  {
+    if (!addressInOtherCluster(address) || port == 0) return;
+    if (!declaredNetworkReferencesEndpoint(plan, address, port, advertisement))
+    {
+      (void)syncFleetGrants();
+      return;
+    }
+    const flow_key grant = fleetGrant(address, port, advertisement);
+    const bool sends = ProdigyFleetGrants::install(peer_program, grant);
+    const bool receives = ProdigyFleetGrants::install(primary_program, grant);
+    if (!sends || !receives) fleetGrantsUnsettled = true;
+  }
+
+  // Makes both programs hold the grants of the plan's pairings, and no others.
+  bool syncFleetGrants(void)
+  {
+    Vector<flow_key> wanted;
+    for (const auto& [service, pairings] : plan.subscriptionPairings)
+      for (const SubscriptionPairing& pairing : pairings)
+        if (addressInOtherCluster(pairing.address) && pairing.port != 0) wanted.push_back(fleetGrant(pairing.address, pairing.port, false));
+    for (const auto& [service, pairings] : plan.advertisementPairings)
+      for (const AdvertisementPairing& pairing : pairings)
+        if (const uint16_t port = prodigyContainerAdvertisedPort(plan, service); addressInOtherCluster(pairing.address) && port != 0)
+          wanted.push_back(fleetGrant(pairing.address, port, true));
+    struct timespec now = {};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint32_t closing = 0;
+    bool synced = true;
+    for (BPFProgram *program : {peer_program, primary_program})
+    {
+      for (const flow_key& grant : wanted) synced = ProdigyFleetGrants::install(program, grant) && synced;
+      synced = ProdigyFleetGrants::retire(program, wanted, uint64_t(now.tv_sec) * 1'000'000'000ULL + uint64_t(now.tv_nsec), closing) && synced;
+    }
+    fleetGrantsUnsettled = !synced || closing != 0;
+    return synced;
+  }
+
+  bool syncFleetRoutes(void) const
+  {
+    return thisNeuron != nullptr && thisNeuron->fleetDatapath.syncContainer(peer_program);
+  }
+
   bool syncPeerOverlayRoutingProgram(const uint8_t *activatingPeer = nullptr)
   {
     if (thisNeuron == nullptr)
@@ -2262,6 +2327,12 @@ public:
         });
       return ready;
     }
+    if (addressInOtherCluster(address))
+    {
+      const int64_t unixMs = Time::now<TimeResolution::ms>();
+      return ProdigyFleetDatapath::containerReaches(peer_program, peer[11], unixMs) ||
+             (syncFleetRoutes() && ProdigyFleetDatapath::containerReaches(peer_program, peer[11], unixMs));
+    }
 
     if (!syncPeerOverlayRoutingProgram(peer)) return false;
     bool enabled = false;
@@ -2289,22 +2360,9 @@ public:
       matched = (!status && switchboardOverlayMachineRouteEquals(observed, expected->second)) ||
           bpf_map_update_elem(fd, &key, &expected->second, BPF_ANY) == 0;
     });
-    if (!matched || exact) return matched && privateHandoffReady(machine);
-    if (peer[11] == thisNeuron->lcsubnet6.dpfx) return false;
-    key = switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayDatacenterRouteKey(peer[11]));
-    auto site = std::find_if(installedPeerOverlaySiteRouteSets.entries.begin(), installedPeerOverlaySiteRouteSets.entries.end(),
-        [&](const auto& row) { return row.first.fragment == key.fragment; });
-    if (site == installedPeerOverlaySiteRouteSets.entries.end() || !switchboardOverlaySiteRouteSetValid(site->second)) return false;
-    for (uint32_t i = 0; i < site->second.count; ++i)
-      if (site->second.candidates[i].family != SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6) return false;
-    bool ready = false;
-    peer_program->openMap("ovl_site_rts_v2"_ctv, [&](int fd) {
-      if (fd < 0) return;
-      switchboard_overlay_site_route_set observed = {};
-      ready = (!bpf_map_lookup_elem(fd, &key, &observed) && switchboardOverlaySiteRouteSetEquals(observed, site->second)) ||
-          bpf_map_update_elem(fd, &key, &site->second, BPF_ANY) == 0;
-    });
-    return ready;
+    // Without an exact route there is no way to the machine: only another
+    // cluster lies behind a route to a whole datacenter.
+    return matched && exact && privateHandoffReady(machine);
   }
 
 
@@ -3329,6 +3387,8 @@ public:
     if (!synced) return abandonRepairedPrimary();
     if (primaryRepaired) primary_program->setArrayElement("ct_net_policy"_ctv, 0, networkPolicy);
     syncPeerOverlayRoutingProgram();
+    (void)syncFleetRoutes();
+    (void)syncFleetGrants();
     thisNeuron->syncContainerSwitchboardRuntime(this);
     return true;
   }
@@ -3975,6 +4035,8 @@ public:
     }
 
     syncPeerOverlayRoutingProgram();
+    (void)syncFleetRoutes();
+    (void)syncFleetGrants();
     thisNeuron->syncContainerSwitchboardRuntime(this);
 
     if (peernetnsfd >= 0)

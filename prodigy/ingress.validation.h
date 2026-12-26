@@ -1159,6 +1159,12 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         ProdigyCredentialFailure failure = {};
         return ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure);
       }
+    case NeuronTopic::fleetRouting:
+      {
+        // The generation whose routes the machine's programs hold.
+        uint64_t generation = 0;
+        return extractFixed(cursor, terminal, generation) && generation != 0 && cursor == terminal;
+      }
     case NeuronTopic::containerControlAbsent:
       {
         // containerUUID(16) reason{4}
@@ -1731,6 +1737,11 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
     case NeuronTopic::configureManagementEndpointDelivery:
       {
         return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
+      }
+    case NeuronTopic::fleetRouting:
+      {
+        // At most 255 clusters, each with a tag, an address, a size and two secrets.
+        return consumeVariableBounded(cursor, terminal, 64 * 1024) && cursor == terminal;
       }
     case NeuronTopic::openSwitchboardWormholes:
       {
