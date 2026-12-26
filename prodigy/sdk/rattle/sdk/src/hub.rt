@@ -10,14 +10,14 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use crate::failures::CredentialFailures;
+use crate::failures::{ask_capabilities, CredentialFailures};
 use crate::listener::listener_from_environment;
 use crate::process::{invalid, invalid_text, parameters_from_process};
 use prodigy_wire::{
-   build_frame, decode_retirement, parse_header, retirement_ack_payload, statistics_payload, ContainerParameters,
-   ContainerTopic, CpuMode, CredentialDelta, CredentialKind, FrameDecoder, MessageFrame, MetricPair, Pairing,
-   ReasonCode, ResizeAdoptionDeclaration, ResourceDelta, ResourceDeltaPhase, ServiceRole, SingleHolderNotice,
-   StatefulMemberRetirement, WireError,
+   build_frame, decode_retirement, pairing_handover_confirm_payload, parse_header, retirement_ack_payload,
+   statistics_payload, ContainerParameters, ContainerTopic, CpuMode, CredentialDelta, CredentialKind, FrameDecoder,
+   MessageFrame, MetricPair, Pairing, PairingHandover, ReasonCode, ResizeAdoptionDeclaration, ResourceDelta,
+   ResourceDeltaPhase, ServiceRole, SingleHolderNotice, StatefulMemberRetirement, WireError,
 };
 
 /// This member's latest status for one of its single-holder services. Before the first notice it isn't known.
@@ -59,6 +59,13 @@ pub trait Dispatch: Sized
    }
 
    fn single_holder(&mut self, _hub: &mut NeuronHub<Self>, _notice: SingleHolderNotice) {}
+
+   /// Move from the retiring subscription pairing to its replacement, which was activated before. Only a hub that
+   /// declared pairing handover gets this. Send new work on the replacement, finish what is in flight on the retiring
+   /// one, close that connection and confirm. Prodigy then revokes it, and does so anyway after the deadline. If the
+   /// replacement is revoked first, the retiring one is in normal use again. Ignore a pairing that isn't held. A notice
+   /// may come again.
+   fn pairing_handover(&mut self, _hub: &mut NeuronHub<Self>, _handover: PairingHandover) {}
 }
 
 pub struct DefaultDispatch;
@@ -85,7 +92,13 @@ pub struct NeuronHub<D: Dispatch>
    resize_answer: Option<Vec<u8>>,
    is_ready: bool,
    is_runtime_ready: bool,
+   /// Whether this connection was asked what its Neuron accepts.
+   has_asked: bool,
    failures: CredentialFailures,
+   /// The application declared pairing handover. Each new connection hears it again.
+   handles_handovers: bool,
+   has_declared_handovers: bool,
+   accepts_handovers: bool,
 }
 
 impl<D: Dispatch> NeuronHub<D>
@@ -129,7 +142,11 @@ impl<D: Dispatch> NeuronHub<D>
          resize_answer: None,
          is_ready: false,
          is_runtime_ready: false,
+         has_asked: false,
          failures: CredentialFailures::default(),
+         handles_handovers: false,
+         has_declared_handovers: false,
+         accepts_handovers: false,
       }
    }
 
@@ -249,7 +266,7 @@ impl<D: Dispatch> NeuronHub<D>
    }
 
    /// What a new connection has to hear first, once per connection: readiness with the latest resize answer, then
-   /// runtime readiness, then a ping if a credential was reported failing.
+   /// runtime readiness, then one ping if a credential was reported failing or pairing handover was declared.
    pub fn reattach_frames(&mut self) -> io::Result<Vec<MessageFrame>>
    {
       let mut frames = if self.is_ready { self.ready_frames()? } else { Vec::new() };
@@ -257,8 +274,12 @@ impl<D: Dispatch> NeuronHub<D>
       {
          frames.push(empty(ContainerTopic::RuntimeReady));
       }
+      self.has_asked = false;
       self.failures.forget_neuron();
-      frames.extend(self.failures.take_frames());
+      self.has_declared_handovers = false;
+      self.accepts_handovers = false;
+      frames.extend(self.failures.take_frames(&mut self.has_asked));
+      frames.extend(self.handover_declaration());
       Ok(frames)
    }
 
@@ -282,11 +303,16 @@ impl<D: Dispatch> NeuronHub<D>
          ContainerTopic::None => self.with_dispatch(|it, hub| it.end_of_dynamic_args(hub)),
          ContainerTopic::Ping => self.queued.push(empty(ContainerTopic::Ping)),
          ContainerTopic::Pong => {
-            // Bit 0 of the 8 bytes says that the Neuron takes credential failures.
+            // The 8 bytes name what the Neuron takes: bit 0 credential failures, and bit 2 pairing handovers.
             if payload.len() == 8 && payload[0] & 1 != 0
             {
                self.failures.accept();
-               self.queued.extend(self.failures.take_frames());
+               self.queued.extend(self.failures.take_frames(&mut self.has_asked));
+            }
+            if payload.len() == 8 && payload[0] & 4 != 0
+            {
+               self.accepts_handovers = true;
+               self.queue_handover_declaration();
             }
          }
          ContainerTopic::Stop => {
@@ -338,6 +364,10 @@ impl<D: Dispatch> NeuronHub<D>
             let state = SingleHolderState { known: true, generation: notice.generation, is_holder: notice.is_holder };
             self.holders.insert((notice.role.code(), notice.shard_group), state);
             self.with_dispatch(|it, hub| it.single_holder(hub, notice));
+         }
+         ContainerTopic::PairingHandover => {
+            let handover = PairingHandover::decode_payload(payload).map_err(invalid)?;
+            self.with_dispatch(|it, hub| it.pairing_handover(hub, handover));
          }
          ContainerTopic::Healthy
          | ContainerTopic::RuntimeReady
@@ -568,7 +598,7 @@ impl<D: Dispatch> NeuronHub<D>
    ) -> io::Result<()>
    {
       self.failures.report(kind, name, generation, reason).map_err(invalid)?;
-      for frame in self.failures.take_frames()
+      for frame in self.failures.take_frames(&mut self.has_asked)
       {
          self.send_frame(&frame)?;
       }
@@ -584,7 +614,70 @@ impl<D: Dispatch> NeuronHub<D>
    ) -> io::Result<()>
    {
       self.failures.report(kind, name, generation, reason).map_err(invalid)?;
-      self.queued.extend(self.failures.take_frames());
+      self.queued.extend(self.failures.take_frames(&mut self.has_asked));
+      Ok(())
+   }
+
+   /// Tells Prodigy that this container handles pairing handovers. Call it once: every later connection hears it again,
+   /// and an older Neuron never does.
+   #[unconfined]
+   pub fn declare_pairing_handover(&mut self) -> io::Result<()>
+   {
+      self.handles_handovers = true;
+      for frame in self.handover_declaration()
+      {
+         self.send_frame(&frame)?;
+      }
+      Ok(())
+   }
+
+   pub fn queue_pairing_handover_declaration(&mut self)
+   {
+      self.handles_handovers = true;
+      self.queue_handover_declaration();
+   }
+
+   fn queue_handover_declaration(&mut self)
+   {
+      let frames = self.handover_declaration();
+      self.queued.extend(frames);
+   }
+
+   /// The declaration, if there is one that this connection has yet to carry. The first call may only ask.
+   fn handover_declaration(&mut self) -> Vec<MessageFrame>
+   {
+      if !self.handles_handovers || self.has_declared_handovers
+      {
+         return Vec::new();
+      }
+      if !self.accepts_handovers
+      {
+         return ask_capabilities(&mut self.has_asked);
+      }
+      self.has_declared_handovers = true;
+      vec![empty(ContainerTopic::PairingHandover)]
+   }
+
+   /// Tells Prodigy that this container no longer uses the retiring pairing. A connection that hasn't carried the
+   /// declaration sends nothing, and Prodigy revokes at the deadline.
+   #[unconfined]
+   pub fn confirm_pairing_handover(&mut self, retiring: &[u8; 16]) -> io::Result<()>
+   {
+      let payload = pairing_handover_confirm_payload(retiring).map_err(invalid)?;
+      if self.has_declared_handovers
+      {
+         self.send_frame(&MessageFrame { topic: ContainerTopic::PairingHandover, payload })?;
+      }
+      Ok(())
+   }
+
+   pub fn queue_pairing_handover_confirmation(&mut self, retiring: &[u8; 16]) -> io::Result<()>
+   {
+      let payload = pairing_handover_confirm_payload(retiring).map_err(invalid)?;
+      if self.has_declared_handovers
+      {
+         self.queued.push(MessageFrame { topic: ContainerTopic::PairingHandover, payload });
+      }
       Ok(())
    }
 

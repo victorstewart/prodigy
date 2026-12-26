@@ -1,8 +1,8 @@
 {
    "manifestVersion": 2,
    "wireSeries": "WIRE_V3",
-   "wireProtocolVersion": 7,
-   "fixtureCorpusVersion": 10,
+   "wireProtocolVersion": 8,
+   "fixtureCorpusVersion": 11,
    "containerParametersMagic": "PRDPAR04",
    "credentialBundleMagic": "PRDBUN01",
    "credentialDeltaMagic": "PRDDEL01",
@@ -86,6 +86,33 @@
          "topic": "message"
       },
       {
+         "description": "Pairing handover confirmation frame for the notice fixture",
+         "file": "frame.pairing_handover.confirm.bin",
+         "kind": "frame",
+         "name": "frame.pairing_handover.confirm",
+         "sha256": "da32eb51bfd96c80992b3f713c1bc1326344843f0f6d4bc0829a251c11090996",
+         "size": 32,
+         "topic": "pairingHandover"
+      },
+      {
+         "description": "Empty pairing handover frame: this container handles the notice",
+         "file": "frame.pairing_handover.declare.bin",
+         "kind": "frame",
+         "name": "frame.pairing_handover.declare",
+         "sha256": "b841f146c22d72ad891f513ae46e1c1e2c00389c34dd4b890652a5ad82d6258c",
+         "size": 16,
+         "topic": "pairingHandover"
+      },
+      {
+         "description": "Pairing handover notice frame with a 30 s deadline",
+         "file": "frame.pairing_handover.notice.bin",
+         "kind": "frame",
+         "name": "frame.pairing_handover.notice",
+         "sha256": "53636c730e41b5f6bcf6bb2518fb045b7f321a947fe29eede8d0712e0753571f",
+         "size": 48,
+         "topic": "pairingHandover"
+      },
+      {
          "description": "Empty ping frame",
          "file": "frame.ping.empty.bin",
          "kind": "frame",
@@ -100,6 +127,15 @@
          "kind": "frame",
          "name": "frame.pong.capabilities",
          "sha256": "ae977052ed4e0282769a6cc4ce78bb85654d22d45a603ed04a1960c5b0cf0470",
+         "size": 16,
+         "topic": "pong"
+      },
+      {
+         "description": "Neuron pong naming credential failures, application metrics and pairing handover",
+         "file": "frame.pong.capabilities_handover.bin",
+         "kind": "frame",
+         "name": "frame.pong.capabilities_handover",
+         "sha256": "d9289e5f8b76d1fa97ebdcad81bfd85cf1b7d873ed0935be69078544096b3b13",
          "size": 16,
          "topic": "pong"
       },
@@ -248,6 +284,24 @@
          "topic": "healthy"
       },
       {
+         "description": "Packed pairing handover confirmation payload for the notice fixture",
+         "file": "payload.pairing_handover.confirm.bin",
+         "kind": "payload",
+         "name": "payload.pairing_handover.confirm",
+         "sha256": "5dfbabeedf318bf33c0927c43d7630f51b82f351740301354fa3d7fc51f0132e",
+         "size": 16,
+         "topic": "pairingHandover"
+      },
+      {
+         "description": "Packed pairing handover notice payload with a 30 s deadline",
+         "file": "payload.pairing_handover.notice.bin",
+         "kind": "payload",
+         "name": "payload.pairing_handover.notice",
+         "sha256": "f3ad97fe840eaa5f017af693c618d383b8a430c3d4e686ebcef89a83c3ecdd0c",
+         "size": 36,
+         "topic": "pairingHandover"
+      },
+      {
          "description": "Partial adoption of the dedicated request",
          "file": "payload.resource_delta.adopted.bin",
          "kind": "payload",
@@ -381,6 +435,62 @@
       }
    ],
    "malformed": [
+      {
+         "decoder": "pairingHandoverNotice",
+         "file": "malformed/pairing_handover.deadline_0.bin",
+         "name": "pairing_handover.deadline_0",
+         "reason": "deadline_ms is 0",
+         "sha256": "a01cbdb97fb71ca9f479708dfe8f8157c1817e1214222a83a127e5b3961b20e8",
+         "size": 36
+      },
+      {
+         "decoder": "pairingHandoverNotice",
+         "file": "malformed/pairing_handover.deadline_600001.bin",
+         "name": "pairing_handover.deadline_600001",
+         "reason": "deadline_ms is 600001, above 600000",
+         "sha256": "2061afe0a73c781aa8c23e83aee652d7ea40714f9924106903f67110191aaaa6",
+         "size": 36
+      },
+      {
+         "decoder": "pairingHandoverNotice",
+         "file": "malformed/pairing_handover.equal_secrets.bin",
+         "name": "pairing_handover.equal_secrets",
+         "reason": "both secrets are the same",
+         "sha256": "4d57fb4b3600e3fee09b4da39b78ca8f9805b30136a1e83f72f07e13e44cabe7",
+         "size": 36
+      },
+      {
+         "decoder": "pairingHandoverNotice",
+         "file": "malformed/pairing_handover.length_35.bin",
+         "name": "pairing_handover.length_35",
+         "reason": "35 bytes, not 36",
+         "sha256": "4ea30bad118785c30808e6279962d91996d4f666a3b008059ff81b11e5d94e64",
+         "size": 35
+      },
+      {
+         "decoder": "pairingHandoverNotice",
+         "file": "malformed/pairing_handover.length_37.bin",
+         "name": "pairing_handover.length_37",
+         "reason": "37 bytes, not 36",
+         "sha256": "377ad6cf419984343484668dfa299b42c5af87136827b7438b24f3215fe66f63",
+         "size": 37
+      },
+      {
+         "decoder": "pairingHandoverNotice",
+         "file": "malformed/pairing_handover.replacement_zero.bin",
+         "name": "pairing_handover.replacement_zero",
+         "reason": "the replacement secret is zero",
+         "sha256": "856679fad26a17ec42e3896a85d28c0c3a4a34ba17074ba4096ade1b5ce1491f",
+         "size": 36
+      },
+      {
+         "decoder": "pairingHandoverNotice",
+         "file": "malformed/pairing_handover.retiring_zero.bin",
+         "name": "pairing_handover.retiring_zero",
+         "reason": "the retiring secret is zero",
+         "sha256": "582e38b082821633c9a164f5097f694c7054f215634b6cad2603cfe394aa6ee2",
+         "size": 36
+      },
       {
          "decoder": "pairingPayload",
          "file": "malformed/pairing.activate_2.bin",

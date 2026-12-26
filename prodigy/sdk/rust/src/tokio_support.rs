@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
    build_credential_failing_payload,
+   build_pairing_handover_confirm_payload,
    encode_message_frames,
    neuron_connection_lost,
    neuron_listener_from_environment,
@@ -25,6 +26,7 @@ use crate::{
    NeuronHub,
    MAX_HELD_FRAME_BYTES,
    ResourceDeltaReasonCode,
+   U128,
 };
 
 const READ_BUFFER_BYTES: usize = 4096;
@@ -75,6 +77,8 @@ enum Command
    Ready,
    RuntimeReady,
    CredentialFailing(CredentialKind, String, u64, String),
+   DeclarePairingHandover,
+   ConfirmPairingHandover(U128),
    Resize(ResizeAnswer, oneshot::Sender<io::Result<ContainerParameters>>),
 }
 
@@ -318,6 +322,16 @@ where
             }
             Ok(None)
          }
+         Command::DeclarePairingHandover =>
+         {
+            hub.queue_pairing_handover_declaration();
+            Ok(None)
+         }
+         Command::ConfirmPairingHandover(retiring) =>
+         {
+            hub.queue_pairing_handover_confirmation(retiring)?;
+            Ok(None)
+         }
          Command::Resize(answer, done) =>
          {
             let result = match answer
@@ -494,13 +508,20 @@ where
 
          // The replay carries the latest ready frames, resize answer and
          // runtimeReady; frames queued while disconnected follow it, minus
-         // the ones the replay already holds. Credential failures wait for the
-         // new Neuron's pong.
+         // the ones the replay already holds. Credential failures and the
+         // pairing handover declaration wait for the new Neuron's pong; a
+         // handover confirmation was for the lost one.
          let mut frames = hub.reattach_frames()?;
          let ready_replayed = frames.iter().any(|frame| frame.topic == ContainerTopic::Healthy);
          held_bytes = 0;
          frames.extend(held_frames.drain(..).chain(hub.drain_outbound()).filter(|frame| {
-            !matches!(frame.topic, ContainerTopic::Healthy | ContainerTopic::RuntimeReady | ContainerTopic::CredentialFailing)
+            !matches!(
+               frame.topic,
+               ContainerTopic::Healthy
+                  | ContainerTopic::RuntimeReady
+                  | ContainerTopic::CredentialFailing
+                  | ContainerTopic::PairingHandover
+            )
                && !(ready_replayed && frame.topic == ContainerTopic::ResourceDelta)
          }));
          if let Err(error) = write_frames(&mut writer, encode_message_frames(&frames)?).await
@@ -599,6 +620,27 @@ impl TokioNeuronHandle
       build_credential_failing_payload(kind, name, generation, reason)?;
       self.command_tx
          .send(Command::CredentialFailing(kind, name.to_owned(), generation, reason.to_owned()))
+         .await
+         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))
+   }
+
+   /// See `NeuronHub::declare_pairing_handover`. The notices reach the hub's
+   /// `Dispatch`, like every other frame.
+   pub async fn declare_pairing_handover(&mut self) -> io::Result<()>
+   {
+      self.command_tx
+         .send(Command::DeclarePairingHandover)
+         .await
+         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))
+   }
+
+   /// See `NeuronHub::confirm_pairing_handover`.
+   pub async fn confirm_pairing_handover(&mut self, retiring: U128) -> io::Result<()>
+   {
+      // A zero secret fails here, not in the reactor.
+      build_pairing_handover_confirm_payload(retiring)?;
+      self.command_tx
+         .send(Command::ConfirmPairingHandover(retiring))
          .await
          .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "neuron reactor closed"))
    }
@@ -747,6 +789,74 @@ mod tests
          peer.read_exact(&mut bytes).await.unwrap();
          assert_eq!(bytes, expected);
       }).await.expect("the reactor stopped at the refused report");
+   }
+
+   #[tokio::test(flavor = "current_thread")]
+   async fn pairing_handover_goes_through_the_reactor_and_is_declared_again_after_reattach()
+   {
+      use tokio::time::{timeout, Duration};
+
+      struct Handover(mpsc::UnboundedSender<U128>);
+      impl Dispatch for Handover
+      {
+         fn begin_shutdown(&mut self, _: &mut NeuronHub<Self>) {}
+         fn pairing_handover(&mut self, _: &mut NeuronHub<Self>, retiring: U128, _: U128, _: u32)
+         {
+            self.0.send(retiring).unwrap();
+         }
+      }
+      async fn expect_bytes(peer: &mut (impl AsyncRead + Unpin), expected: &[u8])
+      {
+         let mut bytes = vec![0u8; expected.len()];
+         peer.read_exact(&mut bytes).await.unwrap();
+         assert_eq!(bytes, expected);
+      }
+
+      let ping = build_message_frame(crate::ContainerTopic::Ping, &[]).unwrap();
+      let capable = include_bytes!("../../fixtures/frame.pong.capabilities_handover.bin");
+      let declare = include_bytes!("../../fixtures/frame.pairing_handover.declare.bin");
+      let notice = include_bytes!("../../fixtures/frame.pairing_handover.notice.bin");
+      let confirm = include_bytes!("../../fixtures/frame.pairing_handover.confirm.bin");
+
+      let nanos = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap()
+         .as_nanos();
+      let path = std::env::temp_dir().join(format!("prodigy-sdk-handover-{}-{nanos}.sock", std::process::id()));
+      let listener = StdUnixListener::bind(&path).unwrap();
+      let (notices, mut noticed) = mpsc::unbounded_channel();
+      let hub = NeuronHub::new_without_transport(ContainerParameters::default(), Handover(notices)).unwrap();
+      let (transport, mut peer) = tokio::io::duplex(1024);
+      let (reader, writer) = tokio::io::split(transport);
+      let mut reactor = TokioReactor::<()>::new();
+      let mut handle = TokioNeuron::attach_io(hub, reader, writer, Some(listener), reactor.sink());
+
+      timeout(Duration::from_secs(5), async {
+         assert!(handle.confirm_pairing_handover(U128::default()).await.is_err());
+         handle.declare_pairing_handover().await.unwrap();
+         expect_bytes(&mut peer, &ping).await;
+         peer.write_all(capable).await.unwrap();
+         expect_bytes(&mut peer, declare).await;
+         peer.write_all(notice).await.unwrap();
+         let retiring = noticed.recv().await.unwrap();
+         handle.confirm_pairing_handover(retiring).await.unwrap();
+         expect_bytes(&mut peer, confirm).await;
+
+         // A confirmation given while no Neuron is connected is dropped.
+         drop(peer);
+         tokio::task::yield_now().await;
+         handle.confirm_pairing_handover(retiring).await.unwrap();
+         tokio::time::sleep(Duration::from_millis(20)).await;
+         let mut restarted = UnixStream::connect(&path).await.unwrap();
+         expect_bytes(&mut restarted, &ping).await;
+         restarted.write_all(capable).await.unwrap();
+         expect_bytes(&mut restarted, declare).await;
+         assert!(matches!(
+            reactor.next().await.unwrap().unwrap(),
+            ReactorEvent::Neuron(NeuronEvent::Reattached)
+         ));
+      }).await.expect("the handover did not go through the reactor");
+      std::fs::remove_file(&path).unwrap();
    }
 
    #[tokio::test(flavor = "current_thread")]

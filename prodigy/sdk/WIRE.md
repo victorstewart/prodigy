@@ -56,7 +56,7 @@ Magic: `PRDPAR04`
 Public SDKs accept only `PRDPAR04`. The native full serializer uses `PRDPBF04`.
 Both forms include the signed background child descriptor before the Neuron
 descriptor. Readers reject every other tag. Build each launcher and its
-consumers from the same wire definitions; C consumers use ABI 12.
+consumers from the same wire definitions; C consumers use ABI 13.
 
 `low_cpu` and `high_cpu` are the cores a dedicated-CPU container launched on, or -1 for a shared-CPU container. The Neuron may move a dedicated container's cores while it runs: a defrag shifts them, and an in-place step extends them. The Neuron moves each pinned thread to the same index in the new range. A container that pins a thread later reads its current cores from the kernel at that moment, never from these launch values. It does this with a short-lived thread that asks for every CPU and reads back the affinity the kernel grants, which is the container's cpuset. It then pins, reads the range again, and pins again if the range changed. Prodigy's C++ hub exposes this as `NeuronHub::currentCPURange` and `NeuronHub::pinThisThreadToCPUIndex` (`prodigy/container.cpu.range.h`). The SDKs expose the same pair on Linux: C `prodigy_container_current_cpu_range` and `prodigy_pin_this_thread_to_container_cpu_index`; C++ `ProdigySDK::NeuronHub::currentCPURange` and `pinThisThreadToCPUIndex`; Rust `container_current_cpu_range` and `pin_this_thread_to_container_cpu_index`; Go `CurrentContainerCPURange` and `PinThisThreadToContainerCPUIndex` (after `runtime.LockOSThread`); Python `current_container_cpu_range` and `pin_this_thread_to_container_cpu_index`. Node.js has no thread-affinity interface, so the TypeScript SDK offers neither.
 
@@ -248,7 +248,7 @@ Payload: empty
 
 #### `pong`
 
-The answer to a container's `ping`. Payload: empty from an older Neuron, otherwise `capabilities: u64`. Bit 0 says the Neuron accepts `credentialFailing`; readers ignore unknown bits.
+The answer to a container's `ping`. Payload: empty from an older Neuron, otherwise `capabilities: u64`. Bit 0 says the Neuron accepts `credentialFailing`, bit 1 `applicationMetrics` and bit 2 `pairingHandover`; readers ignore unknown bits.
 
 #### `stop`
 
@@ -511,6 +511,26 @@ Several requests may be open at once. The container answers each within about te
 
 `offset` plus the bytes never exceeds `total_bytes`. The Neuron closes the stream on a malformed answer and drops one that nobody asked for.
 
+#### `pairingHandover`
+
+Topic value: `45`. Prodigy moves a subscriber from one advertiser to another without a gap. Taking part is optional.
+
+The container declares that it handles the notice with an empty payload, once per Neuron connection, and only after a `pong` on that connection carried 8 bytes with bit 2 set. An older Neuron closes the stream on this topic.
+
+The Neuron sends the notice only to a container that declared, and always after the replacement's activate. Payload, packed, exactly 36 bytes:
+
+1. `retiring: u128`, the secret of the subscription pairing that Prodigy will revoke
+2. `replacement: u128`, the secret of the subscription pairing that takes its place
+3. `deadline_ms: u32`, 1 through 600000: Prodigy revokes the retiring pairing this long after the notice even without a confirmation
+
+Decode is strict. A reader rejects the whole frame, with no event, when the payload is not exactly 36 bytes, a secret is zero, both secrets are the same, or `deadline_ms` is `0` or above `600000`.
+
+The container confirms that it no longer uses the retiring pairing. Payload, exactly 16 bytes:
+
+1. `retiring: u128`, copied from the notice
+
+Fixtures: `frame.pairing_handover.declare.bin`, `payload.pairing_handover.notice.bin`, `frame.pairing_handover.notice.bin`, `payload.pairing_handover.confirm.bin`, `frame.pairing_handover.confirm.bin` and `frame.pong.capabilities_handover.bin`.
+
 ## Validation Requirements
 
 These checks should be enforced even in high-performance implementations.
@@ -540,6 +560,8 @@ These checks should be enforced even in high-performance implementations.
   or `2^64 - 1` and a zero `container_uuid`
 - `credentialFailing` payloads must be exactly 14 + name + reason bytes with `version == 1`, a `kind` of
   `1`-`3`, a non-zero `generation`, a name of 1-256 bytes and a reason of at most 128 bytes
+- `pairingHandover` notices must be exactly 36 bytes with two different non-zero secrets and a `deadline_ms`
+  of `1`-`600000`; confirmations are exactly 16 bytes, and builders reject a zero secret
 - `statistics` payload length must be a multiple of 16 bytes
 - `credentialsRefresh` payload is either:
   - from neuron to container: a full `PRDDEL01` blob

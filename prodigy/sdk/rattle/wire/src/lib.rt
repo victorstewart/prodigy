@@ -16,10 +16,11 @@ mod parameters;
 
 pub use codec::{Decode, Encode, Reader, Writer, MAX_WIRE_COLLECTION_ELEMENTS};
 pub use control::{
-   application_name_valid, credential_failing_payload, decode_retirement, retirement_ack_payload, statistics_payload,
-   CpuMode, CredentialKind, MetricPair, Pairing, ReasonCode, ResizeAdoptionDeclaration, ResourceDelta,
-   ResourceDeltaPhase, ServiceRole, SingleHolderNotice, StatefulMemberRetirement,
-   CREDENTIAL_FAILURE_MAX_REASON_BYTES, NO_SHARD_GROUP, RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS,
+   application_name_valid, credential_failing_payload, decode_retirement, pairing_handover_confirm_payload,
+   retirement_ack_payload, statistics_payload, CpuMode, CredentialKind, MetricPair, Pairing, PairingHandover,
+   ReasonCode, ResizeAdoptionDeclaration, ResourceDelta, ResourceDeltaPhase, ServiceRole, SingleHolderNotice,
+   StatefulMemberRetirement, CREDENTIAL_FAILURE_MAX_REASON_BYTES, NO_SHARD_GROUP, PAIRING_HANDOVER_MAX_DEADLINE_MS,
+   RESIZE_ADOPTION_MAX_TIMEOUT_SECONDS,
 };
 pub use credentials::{
    ApiCredential, CredentialBundle, CredentialDelta, IpAddress, IpPrefix, TlsIdentity, TlsResumptionKeyEpoch,
@@ -34,4 +35,4 @@ pub use parameters::{ContainerParameters, OwnService};
 
 pub const SDK_VERSION: &str = "2.0.0";
 pub const WIRE_SERIES: &str = "WIRE_V3";
-pub const WIRE_PROTOCOL_VERSION: u32 = 7;
+pub const WIRE_PROTOCOL_VERSION: u32 = 8;

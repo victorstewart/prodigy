@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url"
 import {
    buildCredentialFailingPayload,
    buildMessageFrame,
+   buildPairingHandoverConfirmPayload,
    buildStatefulMemberRetiredAckPayload,
    ContainerTopic,
    CredentialKind,
@@ -22,12 +23,14 @@ import {
    decodeCredentialBundle,
    decodeCredentialDelta,
    decodeMetricPairs,
+   decodePairingHandoverNotice,
    decodePairingPayload,
    decodeStatefulMemberRetirementPayload,
    decodeSingleHolderNotice,
    NO_SHARD_GROUP,
    parseMessageFrame,
-   ServiceRole
+   ServiceRole,
+   U128
 } from "../typescript/neuron_hub.ts"
 
 const FIXTURE_DIR = path.dirname(fileURLToPath(import.meta.url))
@@ -108,7 +111,7 @@ interface FixtureEntry
 
 // The strict decoder each malformed fixture targets; every SDK maps these
 // names onto its own decoder and must reject the bytes.
-type MalformedDecoder = "pairingPayload" | "containerParameters" | "singleHolderNotice" | "statefulMemberRetiredNotice"
+type MalformedDecoder = "pairingPayload" | "containerParameters" | "singleHolderNotice" | "statefulMemberRetiredNotice" | "pairingHandoverNotice"
 
 interface MalformedEntry
 {
@@ -566,6 +569,19 @@ function encodeSingleHolderPayload(): Buffer
    return writer.finish()
 }
 
+const PAIRING_HANDOVER_RETIRING = byteRange(0x01)
+const PAIRING_HANDOVER_REPLACEMENT = byteRange(0x11)
+
+// retiring u128, replacement u128, deadline_ms u32.
+function encodePairingHandoverPayload(retiring: Uint8Array, replacement: Uint8Array, deadlineMs: number): Buffer
+{
+   const writer = new Writer()
+   writeU128(writer, retiring)
+   writeU128(writer, replacement)
+   writer.u32(deadlineMs)
+   return writer.finish()
+}
+
 function encodeStatisticsPayload(): Buffer
 {
    const writer = new Writer()
@@ -681,7 +697,8 @@ function writeMalformedFixtures(
    subscriptionPairingPayload: Buffer,
    containerParametersBytes: Buffer,
    singleHolderPayload: Buffer,
-   statefulMemberRetirementPayload: Buffer): void
+   statefulMemberRetirementPayload: Buffer,
+   pairingHandoverPayload: Buffer): void
 {
    const startupTailOffset = containerParametersBytes.indexOf(encodePairingTail(SUBSCRIPTION_PAIRING_FIXTURE))
    assert.ok(startupTailOffset > 0)
@@ -743,7 +760,14 @@ function writeMalformedFixtures(
       ["startup.trailing_byte", "containerParameters", "one byte follows task_attempt_number", Buffer.concat([containerParametersBytes, Buffer.from([0])])],
       ["single_holder.version_1", "singleHolderNotice", "version is 1, not 2", withByte(singleHolderPayload, 0, 1)],
       ["single_holder.length_15", "singleHolderNotice", "15 bytes, not 16", singleHolderPayload.subarray(0, 15)],
-      ["stateful_member_retired.length_76", "statefulMemberRetiredNotice", "76 bytes, not 77", statefulMemberRetirementPayload.subarray(0, 76)]
+      ["stateful_member_retired.length_76", "statefulMemberRetiredNotice", "76 bytes, not 77", statefulMemberRetirementPayload.subarray(0, 76)],
+      ["pairing_handover.length_35", "pairingHandoverNotice", "35 bytes, not 36", pairingHandoverPayload.subarray(0, 35)],
+      ["pairing_handover.length_37", "pairingHandoverNotice", "37 bytes, not 36", Buffer.concat([pairingHandoverPayload, Buffer.from([0])])],
+      ["pairing_handover.retiring_zero", "pairingHandoverNotice", "the retiring secret is zero", encodePairingHandoverPayload(new Uint8Array(16), PAIRING_HANDOVER_REPLACEMENT, 30000)],
+      ["pairing_handover.replacement_zero", "pairingHandoverNotice", "the replacement secret is zero", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, new Uint8Array(16), 30000)],
+      ["pairing_handover.equal_secrets", "pairingHandoverNotice", "both secrets are the same", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_RETIRING, 30000)],
+      ["pairing_handover.deadline_0", "pairingHandoverNotice", "deadline_ms is 0", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_REPLACEMENT, 0)],
+      ["pairing_handover.deadline_600001", "pairingHandoverNotice", "deadline_ms is 600001, above 600000", encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_REPLACEMENT, 600001)]
    ]
 
    fs.rmSync(MALFORMED_DIR, { recursive: true, force: true })
@@ -764,6 +788,7 @@ function decodeMalformed(decoder: MalformedDecoder, bytes: Buffer): unknown
       case "containerParameters": return decodeContainerParameters(bytes)
       case "singleHolderNotice": return decodeSingleHolderNotice(bytes)
       case "statefulMemberRetiredNotice": return decodeStatefulMemberRetirementPayload(bytes)
+      case "pairingHandoverNotice": return decodePairingHandoverNotice(bytes)
    }
 }
 
@@ -797,6 +822,8 @@ function main(): void
    const statefulMemberRetiredAckPayload = encodeStatefulMemberRetiredAckPayload()
    const credentialFailingPayload = encodeCredentialFailingPayload()
    const singleHolderPayload = encodeSingleHolderPayload()
+   const pairingHandoverPayload = encodePairingHandoverPayload(PAIRING_HANDOVER_RETIRING, PAIRING_HANDOVER_REPLACEMENT, 30000)
+   const pairingHandoverConfirmPayload = Buffer.from(PAIRING_HANDOVER_RETIRING)
 
    const frames = [
       {
@@ -938,6 +965,34 @@ function main(): void
          kind: "frame" as const,
          name: "frame.pong.capabilities",
          topic: "pong"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.Pong, Buffer.from([7, 0, 0, 0, 0, 0, 0, 0])),
+         description: "Neuron pong naming credential failures, application metrics and pairing handover",
+         kind: "frame" as const,
+         name: "frame.pong.capabilities_handover",
+         topic: "pong"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.PairingHandover),
+         description: "Empty pairing handover frame: this container handles the notice",
+         kind: "frame" as const,
+         name: "frame.pairing_handover.declare",
+         topic: "pairingHandover"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.PairingHandover, pairingHandoverPayload),
+         description: "Pairing handover notice frame with a 30 s deadline",
+         kind: "frame" as const,
+         name: "frame.pairing_handover.notice",
+         topic: "pairingHandover"
+      },
+      {
+         bytes: buildMessageFrame(ContainerTopic.PairingHandover, pairingHandoverConfirmPayload),
+         description: "Pairing handover confirmation frame for the notice fixture",
+         kind: "frame" as const,
+         name: "frame.pairing_handover.confirm",
+         topic: "pairingHandover"
       }
    ]
 
@@ -958,6 +1013,8 @@ function main(): void
    writeFixture(entries, "payload.stateful_member_retired_ack.notice", "payload", "Packed stateful member retirement ack payload for the notice fixture", statefulMemberRetiredAckPayload, "statefulMemberRetired")
    writeFixture(entries, "payload.single_holder.holder", "payload", "Packed single-holder notice payload: this member holds the role", singleHolderPayload, "singleHolder")
    writeFixture(entries, "payload.credential_failing.api", "payload", "Packed credential failure report: an API credential", credentialFailingPayload, "credentialFailing")
+   writeFixture(entries, "payload.pairing_handover.notice", "payload", "Packed pairing handover notice payload with a 30 s deadline", pairingHandoverPayload, "pairingHandover")
+   writeFixture(entries, "payload.pairing_handover.confirm", "payload", "Packed pairing handover confirmation payload for the notice fixture", pairingHandoverConfirmPayload, "pairingHandover")
    writeFixture(entries, "payload.credentials_refresh.full", "payload", "Credential refresh payload using CredentialDelta bytes", credentialDeltaBytes, "credentialsRefresh")
 
    for (const frame of frames)
@@ -1046,6 +1103,13 @@ function main(): void
       generation: 7n,
       isHolder: true
    })
+   assert.equal(pairingHandoverPayload.length, 36)
+   assert.deepEqual(decodePairingHandoverNotice(pairingHandoverPayload), {
+      retiring: new U128(PAIRING_HANDOVER_RETIRING),
+      replacement: new U128(PAIRING_HANDOVER_REPLACEMENT),
+      deadlineMs: 30000
+   })
+   assert.deepEqual(buildPairingHandoverConfirmPayload(new U128(PAIRING_HANDOVER_RETIRING)), pairingHandoverConfirmPayload)
 
    for (const frame of frames)
    {
@@ -1058,7 +1122,7 @@ function main(): void
    }
 
    const malformed: MalformedEntry[] = []
-   writeMalformedFixtures(malformed, subscriptionPairingPayload, containerParametersBytes, singleHolderPayload, statefulMemberRetirementPayload)
+   writeMalformedFixtures(malformed, subscriptionPairingPayload, containerParametersBytes, singleHolderPayload, statefulMemberRetirementPayload, pairingHandoverPayload)
    for (const entry of malformed)
    {
       const bytes = fs.readFileSync(path.join(FIXTURE_DIR, entry.file))

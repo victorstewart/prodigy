@@ -821,6 +821,81 @@ static void testApplicationMetrics(TestSuite& suite)
   suite.expect(frames.size() == 1 && equalBytes(frames[0], ping) && drained().size() == 1, "application metrics are offered to a new neuron again");
 }
 
+// The declaration is sent once per connection, only after the Neuron's pong
+// named the capability; a confirmation needs the declaration.
+static void testPairingHandover(TestSuite& suite)
+{
+  using namespace ProdigySDK;
+  struct Subscriber : Dispatch {
+    std::vector<PairingHandover> notices;
+    void pairingHandover(NeuronHub&, U128 retiring, U128 replacement, std::uint32_t deadlineMs) override
+    {
+      notices.push_back({retiring, replacement, deadlineMs});
+    }
+  } subscriber;
+  const U128 retiring = u128Sequence(0x01);
+  const PairingHandover expected {retiring, u128Sequence(0x11), 30'000};
+  const MessageFrame notice = parseFixtureFrame("frame.pairing_handover.notice.bin");
+  const MessageFrame older = parseFixtureFrame("frame.pong.capabilities.bin");
+  const MessageFrame capable = parseFixtureFrame("frame.pong.capabilities_handover.bin");
+  const Bytes declaration = readFixture("frame.pairing_handover.declare.bin");
+  PairingHandover decoded;
+  Bytes payload;
+  suite.expect(notice.topic == ContainerTopic::pairingHandover &&
+                   decodePairingHandoverNotice(readFixture("payload.pairing_handover.notice.bin"), decoded) == Result::ok && decoded == expected,
+               "pairing handover notice matches fixture");
+  suite.expect(buildPairingHandoverConfirmPayload(payload, retiring) == Result::ok &&
+                   equalBytes(payload, readFixture("payload.pairing_handover.confirm.bin")),
+               "pairing handover confirmation matches fixture");
+
+  NeuronHub hub(&subscriber, ContainerParameters {});
+  std::vector<MessageFrame> automatic;
+  auto drained = [&] {
+    std::vector<Bytes> frames;
+    (void)hub.drainQueuedResponseBytes(frames);
+    return frames;
+  };
+  Bytes ping;
+  (void)buildMessageFrame(ping, ContainerTopic::ping, nullptr, 0);
+  (void)hub.handleFrame(capable, automatic);
+  suite.expect(drained().empty(), "an undeclared pairing handover is not sent");
+  hub.queueReplayForNewConnection();
+  hub.declarePairingHandover();
+  hub.declarePairingHandover();
+  suite.expect(hub.confirmPairingHandover(retiring) == Result::ok, "a confirmation before the declaration is no error");
+  std::vector<Bytes> frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], ping), "pairing handover asks the neuron first");
+  (void)hub.handleFrame(older, automatic);
+  suite.expect(drained().empty(), "pairing handover is never declared to an older neuron");
+  (void)hub.handleFrame(capable, automatic);
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], declaration), "pairing handover declaration follows the capability");
+  (void)hub.handleFrame(capable, automatic);
+  hub.declarePairingHandover();
+  suite.expect(drained().empty(), "pairing handover is declared once");
+
+  suite.expect(hub.handleFrame(notice, automatic) == Result::ok && hub.handleFrame(notice, automatic) == Result::ok && automatic.empty() &&
+                   subscriber.notices == std::vector<PairingHandover> {expected, expected},
+               "pairing handover notice reaches the application");
+  suite.expect(hub.handleFrame(MessageFrame {ContainerTopic::pairingHandover, {}}, automatic) == Result::protocol && subscriber.notices.size() == 2,
+               "an empty pairing handover notice is refused");
+  suite.expect(hub.confirmPairingHandover(retiring) == Result::ok, "pairing handover confirmed");
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], readFixture("frame.pairing_handover.confirm.bin")), "pairing handover confirmation frame matches fixture");
+  suite.expect(hub.confirmPairingHandover(U128 {}) == Result::argument && drained().empty(), "a zero secret is never confirmed");
+
+  (void)hub.reportCredentialFailing(CredentialKind::api, "telnyx_bearer", 7, "HTTP 401");
+  (void)hub.confirmPairingHandover(retiring);
+  hub.queueReplayForNewConnection();
+  (void)hub.confirmPairingHandover(retiring);
+  frames = drained();
+  suite.expect(frames.size() == 1 && equalBytes(frames[0], ping), "a new neuron is asked once and hears no old confirmation");
+  (void)hub.handleFrame(capable, automatic);
+  frames = drained();
+  suite.expect(frames.size() == 2 && equalBytes(frames[0], readFixture("frame.credential_failing.api.bin")) && equalBytes(frames[1], declaration),
+               "pairing handover is declared to a new neuron again");
+}
+
 // The canonical fixture pairing: activate, role clients, serviceShardGroup 2,
 // port 3210, secret starting at 0x00 and address starting at 0x20.
 static bool expectCanonicalPairing(const ProdigySDK::Pairing& pairing, std::uint32_t peerShardGroup, const char *peerName)
@@ -972,6 +1047,7 @@ int main(void)
   testStatefulMemberRetired(suite);
   testCredentialFailing(suite);
   testApplicationMetrics(suite);
+  testPairingHandover(suite);
   testCollectionLimits(suite);
   testFrameSizeLimit(suite);
 

@@ -61,6 +61,9 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
 - `singleHolder` (topic 38, Neuron -> container only)
   - callback: `singleHolder(role, shardGroup, generation, isHolder)`, no-op by default
   - note: store the latest state per `(role, shardGroup)` before the callback and expose it through a `singleHolderState(role, shardGroup)` getter; reject a malformed 16-byte body with no callback and no state change
+- `pairingHandover` (topic 45)
+  - callback: `pairingHandover(retiring, replacement, deadlineMs)`, no-op by default; both pairings by secret
+  - note: only a container that declared it hears it; reject a malformed 36-byte body with no callback
 
 No callback is required for:
 
@@ -80,7 +83,7 @@ The shared frame handler should behave like this:
 - `ping`
   - return one empty outbound `ping` frame; any inbound payload is ignored
 - `pong`
-  - an 8-byte payload names what the Neuron accepts; with bit 0 set, return every `credentialFailing` report this connection has not carried
+  - an 8-byte payload names what the Neuron accepts; with bit 0 set, return every `credentialFailing` report this connection has not carried; with bit 2 set, return the pairing handover declaration if the application made it and this connection has not carried it
   - any other payload is ignored
 - `runtimeReady` and `healthy`
   - Neither triggers a callback or reply. The C handler rejects nonempty inbound payloads on either topic with `PRODIGY_RESULT_PROTOCOL`. The other five SDK handlers ignore both topics.
@@ -110,6 +113,14 @@ Credential failure reports:
 - a new Neuron connection replays that `ping` after `healthy` and `runtimeReady`
 - a `credentialsRefresh` that delivers a reported generation clears its report, so it can be reported again. The C hub, which does not decode the delta, clears every report
 - Prodigy answers, when it holds a usable generation the container has not reported, with an ordinary `credentialsRefresh`. Its generation may be lower than the failing one: apply what is delivered without comparing generations
+
+Pairing handover (optional; [`INTERFACES.md`](./INTERFACES.md#pairing-handover) says what the application does):
+
+- `declarePairingHandover()` tells Prodigy that this container handles handover notices. The hub latches it, asks with an empty `ping` if this connection has not asked yet, and sends the empty `pairingHandover` frame once per Neuron connection after a `pong` that names the capability. It never sends it to a Neuron that does not
+- a new Neuron connection replays that `ping` after `healthy` and `runtimeReady`; one `ping` serves the declaration and the credential failure reports
+- `confirmPairingHandover(retiring)` tells Prodigy that the container no longer uses that pairing. If this connection has not carried the declaration, nothing is sent and that is not an error: Prodigy revokes at the deadline. A zero secret is refused
+- a reactor does not carry a confirmation over to another connection
+- an application that never declares gets no notice: Prodigy activates the replacement, waits a fixed overlap, then revokes the old pairing
 
 Ack behavior is policy-driven:
 
@@ -156,7 +167,7 @@ The Neuron reconnects to a live container through `PRODIGY_NEURON_LISTENER_FD` a
 - A reactor holds a frame the application or the hub produces while no stream is open only when a re-attach can follow: there is a listener and `stop` has not been handled. Otherwise the send fails as it did before re-attach existed. Held frames are bounded at 16 MiB (16777216 bytes) of encoded frames, not counting the replay: C `PRODIGY_HELD_FRAME_BYTES_MAX`, C++ `maxHeldFrameBytes`, Rust `MAX_HELD_FRAME_BYTES`, Python `MAX_HELD_FRAME_BYTES`, TypeScript `MAX_HELD_FRAME_BYTES`. A send that would pass the bound fails and nothing of it is held (C `PRODIGY_RESULT_IO` with `ENOBUFS`, C++ `Result::io`, Rust an `OutOfMemory` error, Python `OSError(ENOBUFS)`, TypeScript `ProtocolError`). On the new stream every SDK reactor writes the replay first, then the held frames in order, leaving out held `healthy` and `runtimeReady` frames and, when ready is latched, a held resize answer, since the replay carries the latest one. The native hub differs: it keeps such frames in its write buffer ahead of the replay and sends a held `healthy` and a held resize answer as well as the replay's. The SDKs write the replay first because the Neuron reads the resize adoption declaration from `healthy` and only then asks a pending resize again on the new connection ([`../neuron/neuron.h`](../neuron/neuron.h) `containerHandler`, `ContainerTopic::healthy` and `ContainerTopic::resourceDelta`): the declaration arrives before any answer, and the only answer is the latest one. The blocking hubs, and the Go reactor, which sends through its hub, hold nothing: a frame sent while no stream is open is never delivered (the Go hub drops it without an error; the others report the write error).
 - Blocking SDKs also expose an explicit re-attach operation for callers that drive single reads themselves: C `prodigy_neuron_hub_reattach`, Rust `NeuronHub::reattach`, Go `NeuronHub.Reattach`, Python `NeuronHub.reattach`, Rattle `NeuronHub::reattach`. C++ has no blocking loop: its io_uring reactor accepts and reports `NeuronEvent::reattached`, and `AttachedNeuron::reattach()` is the blocking form. Node has no blocking accept: TypeScript `AsyncNeuron` re-attaches itself, and a caller driving `runOnce` accepts on its own and passes the stream to `adoptNeuronFD`.
 - The new Neuron replays the current pairings as live frames. An activate for a pairing the application already holds, with the same secret, address and port, needs no new connection.
-- The address is part of a pairing's identity. When the Brain re-attests a container's address it sends a revoke for the old address, then an activate for the new one, under the same secret. A pairing table must therefore ignore a revoke whose address differs from the entry it holds for that secret; the C++ and Rust `PairingBook` do this, and return no action for an activate identical to the held entry.
+- The address is part of a pairing's identity. When the Brain re-attests a container's address it sends a revoke for the old address, then an activate for the new one, under the same secret. A pairing table must therefore ignore a revoke whose address differs from the entry it holds for that secret; the C++, Rust and Rattle `PairingBook` do this, and return no action for an activate identical to the held entry.
 
 ## Transport Model
 

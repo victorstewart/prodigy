@@ -21,7 +21,7 @@ import (
 const (
 	SDKVersion          = "2.0.0"
 	WireSeries          = "WIRE_V3"
-	WireProtocolVersion = uint32(7)
+	WireProtocolVersion = uint32(8)
 	frameHeaderSize     = 8
 	frameAlignment      = 16
 )
@@ -419,6 +419,11 @@ const ContainerTopicApplicationMetrics ContainerTopic = 43
 // SDK does not answer it yet; it accepts the topic and ignores the body.
 const ContainerTopicPanel ContainerTopic = 44
 
+// ContainerTopicPairingHandover goes both ways. Container -> Neuron it is empty
+// (this container takes part) or the retiring secret (it no longer uses that
+// pairing); Neuron -> container it is a PairingHandover.
+const ContainerTopicPairingHandover ContainerTopic = 45
+
 // CredentialKind says which delivered credential a failure report names. The
 // name is, in order: ApiCredential.Name, TlsIdentity.Name and
 // TlsResumptionSnapshot.WormholeName.
@@ -430,10 +435,12 @@ const (
 	CredentialKindTLSResumption CredentialKind = 3
 )
 
-// NeuronCapabilityCredentialFailing is a bit of the 8 little-endian bytes in
-// the Neuron's pong, which name what it accepts. An older Neuron's pong is
-// empty.
-const NeuronCapabilityCredentialFailing = uint64(1) << 0
+// The bits of the 8 little-endian bytes in the Neuron's pong, which name what
+// it accepts. An older Neuron's pong is empty.
+const (
+	NeuronCapabilityCredentialFailing = uint64(1) << 0
+	NeuronCapabilityPairingHandover   = uint64(1) << 2
+)
 
 const (
 	credentialFailureVersion        = 1
@@ -518,6 +525,52 @@ func EncodeSingleHolderNotice(notice SingleHolderNotice) []byte {
 	return payload
 }
 
+// The pairing handover notice body: exactly 36 bytes, packed: retiring secret,
+// replacement secret, deadline_ms u32 little-endian.
+const (
+	PairingHandoverNoticeBytes   = 36
+	PairingHandoverMaxDeadlineMs = 600000
+)
+
+// PairingHandover names, by their secrets, the subscription pairing Prodigy is
+// about to revoke and the one that takes over from it. Prodigy waits at most
+// DeadlineMs for the confirmation.
+type PairingHandover struct {
+	Retiring    U128
+	Replacement U128
+	DeadlineMs  uint32
+}
+
+// DecodePairingHandoverNotice is strict: exactly 36 bytes, two different
+// nonzero secrets and a deadline of 1..600000 ms.
+func DecodePairingHandoverNotice(payload []byte) (PairingHandover, error) {
+	if len(payload) != PairingHandoverNoticeBytes {
+		return PairingHandover{}, fmt.Errorf("prodigy: pairing handover length %d", len(payload))
+	}
+	handover := PairingHandover{DeadlineMs: binary.LittleEndian.Uint32(payload[32:36])}
+	copy(handover.Retiring[:], payload[0:16])
+	copy(handover.Replacement[:], payload[16:32])
+	var zero U128
+	if handover.Retiring == zero || handover.Replacement == zero || handover.Retiring == handover.Replacement {
+		return PairingHandover{}, errors.New("prodigy: a pairing handover needs two different nonzero secrets")
+	}
+	if handover.DeadlineMs == 0 || handover.DeadlineMs > PairingHandoverMaxDeadlineMs {
+		return PairingHandover{}, fmt.Errorf("prodigy: pairing handover deadline %d outside 1..%d ms", handover.DeadlineMs, PairingHandoverMaxDeadlineMs)
+	}
+	return handover, nil
+}
+
+// PairingHandoverDispatch is an optional Dispatch extension for a hub that
+// called DeclarePairingHandover. Prodigy moves this container from the
+// subscription pairing retiring to replacement, which it activated before.
+// Send new work on the replacement, finish what is in flight on the retiring
+// pairing, close that connection and call ConfirmPairingHandover; Prodigy then
+// revokes it, and after deadlineMs without a confirmation it does so anyway.
+// If the replacement is revoked first, use the retiring pairing as before.
+type PairingHandoverDispatch interface {
+	PairingHandover(hub *NeuronHub, retiring U128, replacement U128, deadlineMs uint32)
+}
+
 // SingleHolderDispatch is an optional Dispatch extension. When the hub's
 // Dispatch implements it, SingleHolder receives this member's status for its
 // single-holder service (role, shardGroup). Prodigy pairs subscribers of other
@@ -564,6 +617,7 @@ func (DispatchBase) CredentialsRefresh(*NeuronHub, CredentialDelta)             
 func (DispatchBase) WormholesRefresh(*NeuronHub, []byte)                        {}
 func (DispatchBase) MessageFromProdigy(*NeuronHub, []byte)                      {}
 func (DispatchBase) SingleHolder(*NeuronHub, ServiceRole, uint32, uint64, bool) {}
+func (DispatchBase) PairingHandover(*NeuronHub, U128, U128, uint32)             {}
 
 // StatefulMemberRetired defaults to not acknowledging the retirement.
 func (DispatchBase) StatefulMemberRetired(*NeuronHub, StatefulMemberRetirement) bool { return false }
@@ -598,13 +652,17 @@ type NeuronHub struct {
 	// end that wait.
 	reattaching  bool
 	reattachWake int
-	// Every credential reported failing, oldest first, guarded by connection.
-	// A new Neuron connection hears all of them again; the first
+	// Every credential reported failing, oldest first, guarded by connection
+	// like the rest. A new Neuron connection hears all of them again; the first
 	// credentialFailuresSent went out on this one.
 	credentialFailures              []credentialFailure
 	credentialFailuresSent          int
 	neuronCapabilitiesAsked         bool
 	neuronAcceptsCredentialFailures bool
+	// Set by DeclarePairingHandover; every new connection hears it again.
+	pairingHandoverDeclared      bool
+	pairingHandoverDeclaredHere  bool
+	neuronAcceptsPairingHandover bool
 }
 
 type singleHolderKey struct {
@@ -862,11 +920,18 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 	case ContainerTopicPing:
 		return []MessageFrame{{Topic: ContainerTopicPing}}, nil
 	case ContainerTopicPong:
-		if len(frame.Payload) == 8 && binary.LittleEndian.Uint64(frame.Payload)&NeuronCapabilityCredentialFailing != 0 {
+		if len(frame.Payload) == 8 {
+			capabilities := binary.LittleEndian.Uint64(frame.Payload)
 			hub.connection.Lock()
 			defer hub.connection.Unlock()
-			hub.neuronAcceptsCredentialFailures = true
-			outbound = hub.credentialFailureFramesLocked()
+			if capabilities&NeuronCapabilityCredentialFailing != 0 {
+				hub.neuronAcceptsCredentialFailures = true
+				outbound = hub.credentialFailureFramesLocked()
+			}
+			if capabilities&NeuronCapabilityPairingHandover != 0 {
+				hub.neuronAcceptsPairingHandover = true
+				outbound = append(outbound, hub.pairingHandoverDeclarationFramesLocked()...)
+			}
 		}
 		return outbound, nil
 	case ContainerTopicRuntimeReady:
@@ -984,6 +1049,15 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 			target.SingleHolder(hub, notice.Role, notice.ShardGroup, notice.Generation, notice.IsHolder)
 		}
 		return outbound, nil
+	case ContainerTopicPairingHandover:
+		handover, err := DecodePairingHandoverNotice(frame.Payload)
+		if err != nil {
+			return nil, err
+		}
+		if target, ok := hub.Dispatch.(PairingHandoverDispatch); ok {
+			target.PairingHandover(hub, handover.Retiring, handover.Replacement, handover.DeadlineMs)
+		}
+		return outbound, nil
 	default:
 		return nil, fmt.Errorf("prodigy: unsupported topic %d", frame.Topic)
 	}
@@ -1084,20 +1158,25 @@ func (hub *NeuronHub) ReportCredentialFailing(kind CredentialKind, name string, 
 	return hub.writeFramesLocked(hub.credentialFailureFramesLocked())
 }
 
+// neuronCapabilitiesFramesLocked asks, once per connection, what the Neuron
+// accepts: an older one closes the stream on an unknown topic, so whatever
+// needs a capability follows the pong that names it.
+func (hub *NeuronHub) neuronCapabilitiesFramesLocked() []MessageFrame {
+	if hub.neuronCapabilitiesAsked {
+		return nil
+	}
+	hub.neuronCapabilitiesAsked = true
+	return []MessageFrame{{Topic: ContainerTopicPing}}
+}
+
 // credentialFailureFramesLocked returns the reports this connection has not
-// carried. An older Neuron closes the stream on an unknown topic, so the first
-// report asks with a ping; the reports follow a pong that names the
-// capability.
+// carried.
 func (hub *NeuronHub) credentialFailureFramesLocked() []MessageFrame {
 	if hub.credentialFailuresSent == len(hub.credentialFailures) {
 		return nil
 	}
 	if !hub.neuronAcceptsCredentialFailures {
-		if hub.neuronCapabilitiesAsked {
-			return nil
-		}
-		hub.neuronCapabilitiesAsked = true
-		return []MessageFrame{{Topic: ContainerTopicPing}}
+		return hub.neuronCapabilitiesFramesLocked()
 	}
 	var frames []MessageFrame
 	for _, failure := range hub.credentialFailures[hub.credentialFailuresSent:] {
@@ -1150,6 +1229,45 @@ func (hub *NeuronHub) forgetRedeliveredCredentialFailures(delta CredentialDelta)
 	hub.credentialFailuresSent = sent
 }
 
+// DeclarePairingHandover tells Prodigy that this container handles pairing
+// handover notices; see PairingHandoverDispatch. Call it once: every later
+// Neuron connection hears it again, and an older Neuron never does.
+func (hub *NeuronHub) DeclarePairingHandover() error {
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	hub.pairingHandoverDeclared = true
+	return hub.writeFramesLocked(hub.pairingHandoverDeclarationFramesLocked())
+}
+
+// pairingHandoverDeclarationFramesLocked returns the declaration if this
+// connection has not carried it.
+func (hub *NeuronHub) pairingHandoverDeclarationFramesLocked() []MessageFrame {
+	if !hub.pairingHandoverDeclared || hub.pairingHandoverDeclaredHere {
+		return nil
+	}
+	if !hub.neuronAcceptsPairingHandover {
+		return hub.neuronCapabilitiesFramesLocked()
+	}
+	hub.pairingHandoverDeclaredHere = true
+	return []MessageFrame{{Topic: ContainerTopicPairingHandover}}
+}
+
+// ConfirmPairingHandover tells Prodigy that this container no longer uses the
+// pairing retiring. A connection that has not carried the declaration sends
+// nothing, and Prodigy revokes at the deadline.
+func (hub *NeuronHub) ConfirmPairingHandover(retiring U128) error {
+	payload, err := BuildPairingHandoverConfirmPayload(retiring)
+	if err != nil {
+		return err
+	}
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	if !hub.pairingHandoverDeclaredHere {
+		return nil
+	}
+	return hub.writeFramesLocked([]MessageFrame{{Topic: ContainerTopicPairingHandover, Payload: payload}})
+}
+
 // NeuronListenerFD returns the listener from PRODIGY_NEURON_LISTENER_FD, or -1.
 func (hub *NeuronHub) NeuronListenerFD() int {
 	if hub == nil || !hub.hasListener {
@@ -1175,8 +1293,9 @@ func (hub *NeuronHub) canReattachAfter(err error) bool {
 // does after a Neuron restart: the old stream is closed, a partially read
 // frame is dropped, and the new stream first receives the ready frames (with
 // the latest pending resize answer) if SignalReady was called, then
-// runtimeReady if SignalRuntimeReady was called, then a ping if a credential
-// was reported failing (the reports follow its pong). Run and the Reactor call it
+// runtimeReady if SignalRuntimeReady was called, then one ping if a credential
+// was reported failing or DeclarePairingHandover was called (the reports and the
+// declaration follow its pong). Run and the Reactor call it
 // on connection loss; callers driving RunOnce themselves call it when RunOnce
 // returns an end-of-stream error before a stop frame.
 func (hub *NeuronHub) Reattach() error {
@@ -1247,7 +1366,10 @@ func (hub *NeuronHub) Reattach() error {
 	hub.credentialFailuresSent = 0
 	hub.neuronCapabilitiesAsked = false
 	hub.neuronAcceptsCredentialFailures = false
+	hub.pairingHandoverDeclaredHere = false
+	hub.neuronAcceptsPairingHandover = false
 	replay = append(replay, hub.credentialFailureFramesLocked()...)
+	replay = append(replay, hub.pairingHandoverDeclarationFramesLocked()...)
 	for _, frame := range replay {
 		encoded := BuildMessageFrame(frame.Topic, frame.Payload)
 		if encoded == nil {
@@ -1898,6 +2020,23 @@ func BuildCredentialFailingFrame(kind CredentialKind, name string, generation ui
 		return nil, err
 	}
 	return BuildMessageFrame(ContainerTopicCredentialFailing, payload), nil
+}
+
+// BuildPairingHandoverConfirmPayload builds the 16 bytes of the retiring
+// pairing's secret.
+func BuildPairingHandoverConfirmPayload(retiring U128) ([]byte, error) {
+	if retiring == (U128{}) {
+		return nil, errors.New("prodigy: a pairing handover confirmation needs a nonzero secret")
+	}
+	return cloneBytes(retiring[:]), nil
+}
+
+func BuildPairingHandoverConfirmFrame(retiring U128) ([]byte, error) {
+	payload, err := BuildPairingHandoverConfirmPayload(retiring)
+	if err != nil {
+		return nil, err
+	}
+	return BuildMessageFrame(ContainerTopicPairingHandover, payload), nil
 }
 
 // DecodePairingPayload is strict: version 2, activate 0 or 1, a role of 1-5,

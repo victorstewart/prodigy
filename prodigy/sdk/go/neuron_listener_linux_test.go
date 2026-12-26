@@ -211,6 +211,9 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 	if err := hub.ReportCredentialFailing(CredentialKindAPI, "key", 1, ""); err != nil {
 		t.Fatalf("credential failing while disconnected: %v", err)
 	}
+	if err := hub.DeclarePairingHandover(); err != nil {
+		t.Fatalf("declare pairing handover while disconnected: %v", err)
+	}
 
 	done := make(chan error, 1)
 	go func() { done <- hub.Reattach() }()
@@ -223,7 +226,7 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("reattach: %v", err)
 	}
-	readExactly(t, neuron, append(latchedReplay(t, hub), BuildMessageFrame(ContainerTopicPing, nil)...), "replay, then the capability ping")
+	readExactly(t, neuron, append(latchedReplay(t, hub), BuildMessageFrame(ContainerTopicPing, nil)...), "replay, then the one capability ping")
 
 	if _, err := neuron.Write(BuildMessageFrame(ContainerTopicPing, nil)); err != nil {
 		t.Fatalf("write ping: %v", err)
@@ -232,6 +235,15 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 		t.Fatalf("run once after reattach: %v", err)
 	}
 	readExactly(t, neuron, BuildMessageFrame(ContainerTopicPing, nil), "ping reply")
+
+	if _, err := neuron.Write(fixtureBytes(t, "frame.pong.capabilities_handover.bin")); err != nil {
+		t.Fatalf("write pong: %v", err)
+	}
+	if err := hub.RunOnce(); err != nil {
+		t.Fatalf("run once on the pong: %v", err)
+	}
+	report, _ := BuildCredentialFailingFrame(CredentialKindAPI, "key", 1, "")
+	readExactly(t, neuron, append(report, fixtureBytes(t, "frame.pairing_handover.declare.bin")...), "credential report, then the declaration")
 }
 
 // The Reactor's reader re-attaches the same way and keeps delivering frames;

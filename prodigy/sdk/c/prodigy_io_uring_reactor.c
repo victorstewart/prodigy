@@ -530,6 +530,27 @@ static prodigy_result prodigy_io_uring_queue_credential_failures(
   return prodigy_io_uring_queue_send_bytes(reactor, neuron_index, &frames, 0u);
 }
 
+static prodigy_result prodigy_io_uring_queue_pairing_handover(
+    prodigy_io_uring_reactor *reactor,
+    size_t neuron_index)
+{
+  prodigy_io_uring_neuron_source *source = reactor->neurons[neuron_index];
+  prodigy_bytes frames;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (source->accepting)
+  {
+    /* The replay on the next connection asks for it. */
+    return PRODIGY_RESULT_OK;
+  }
+  result = prodigy_neuron_hub_take_pairing_handover_frames(source->hub, &frames);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+  return prodigy_io_uring_queue_send_bytes(reactor, neuron_index, &frames, 0u);
+}
+
 static prodigy_result prodigy_io_uring_queue_credentials_refresh_ack(
     prodigy_io_uring_reactor *reactor,
     size_t neuron_index)
@@ -682,6 +703,10 @@ static prodigy_result prodigy_io_uring_handle_frame(
   }
 
   result = prodigy_io_uring_queue_credential_failures(reactor, neuron_index);
+  if (result == PRODIGY_RESULT_OK)
+  {
+    result = prodigy_io_uring_queue_pairing_handover(reactor, neuron_index);
+  }
   if (result != PRODIGY_RESULT_OK)
   {
     return result;
@@ -1315,4 +1340,42 @@ prodigy_result prodigy_io_uring_neuron_report_credential_failing(
     return result;
   }
   return prodigy_io_uring_queue_credential_failures(handle->reactor, handle->index);
+}
+
+prodigy_result prodigy_io_uring_neuron_declare_pairing_handover(
+    prodigy_io_uring_neuron_handle *handle)
+{
+  prodigy_io_uring_neuron_source *source = prodigy_io_uring_handle_source(handle);
+
+  if (source == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  prodigy_neuron_hub_latch_pairing_handover(source->hub);
+  return prodigy_io_uring_queue_pairing_handover(handle->reactor, handle->index);
+}
+
+prodigy_result prodigy_io_uring_neuron_confirm_pairing_handover(
+    prodigy_io_uring_neuron_handle *handle,
+    const prodigy_u128 *retiring)
+{
+  prodigy_io_uring_neuron_source *source = prodigy_io_uring_handle_source(handle);
+  prodigy_bytes frames;
+  prodigy_result result = PRODIGY_RESULT_OK;
+
+  if (source == NULL)
+  {
+    return PRODIGY_RESULT_ARGUMENT;
+  }
+  result = prodigy_neuron_hub_build_pairing_handover_confirm_frames(source->hub, retiring, &frames);
+  if (result != PRODIGY_RESULT_OK)
+  {
+    return result;
+  }
+  if (source->accepting)
+  {
+    prodigy_bytes_free(&frames);
+    return PRODIGY_RESULT_OK;
+  }
+  return prodigy_io_uring_queue_send_bytes(handle->reactor, handle->index, &frames, 0u);
 }

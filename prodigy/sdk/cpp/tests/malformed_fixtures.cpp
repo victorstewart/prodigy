@@ -92,6 +92,11 @@ ProdigySDK::Result decodeWith(const std::string& decoder, const ProdigySDK::Byte
     ProdigySDK::StatefulMemberRetirement retirement;
     return ProdigySDK::decodeStatefulMemberRetirementPayload(bytes, retirement);
   }
+  if (decoder == "pairingHandoverNotice")
+  {
+    ProdigySDK::PairingHandover notice;
+    return ProdigySDK::decodePairingHandoverNotice(bytes, notice);
+  }
 
   known = false;
   return ProdigySDK::Result::ok;

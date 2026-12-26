@@ -293,6 +293,7 @@ Topic values:
 - `42`: `credentialFailing` (container -> Neuron only)
 - `43`: `applicationMetrics` (offered and answered by the C++ SDK only so far; no other SDK offers it, so its Neuron never asks)
 - `44`: `panel` (asked only of an application whose plan declares `panels`; answered by the C++ SDK only so far)
+- `45`: `pairingHandover` (sent only to a container that declared it; every SDK)
 
 Inbound semantics for the shared frame handler:
 
@@ -305,9 +306,9 @@ Inbound semantics for the shared frame handler:
   - meaning: keepalive
   - handler behavior: return exactly one empty `ping` response frame and do not surface a callback by default
 - `pong`
-  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`, bit 1: `applicationMetrics`)
+  - payload: empty from an older Neuron, otherwise 8 bytes, a little-endian bit set of what the Neuron accepts (bit 0: `credentialFailing`, bit 1: `applicationMetrics`, bit 2: `pairingHandover`)
   - meaning: the answer to a container's `ping`
-  - handler behavior: with bit 0 set, send the unsent credential failure reports; otherwise no-op
+  - handler behavior: with bit 0 set, send the unsent credential failure reports; with bit 2 set, send the pairing handover declaration if the application made it and this connection has not carried it; otherwise no-op
 - `stop`
   - payload: empty (every SDK ignores any payload)
   - meaning: begin shutdown; for a stateless container whose TCP wormholes are being withdrawn behind a successor, also the drain signal, sent after every router has stopped admitting new flows
@@ -365,6 +366,12 @@ Inbound semantics for the shared frame handler:
   - a malformed payload (wrong size, `version != 2`, a role outside `1`-`5`, `is_holder > 1`, `reserved != 0`, or `generation == 0`) rejects the frame with no callback and no state change
   - no ack is sent
 
+- `pairingHandover`
+  - payload: exactly 36 bytes, `{ retiring: u128, replacement: u128, deadline_ms: u32 }`, both pairings by secret
+  - handler behavior: decode strictly and notify the pairing-handover callback with `(retiring, replacement, deadline_ms)`
+  - a malformed payload (wrong size, a zero secret, equal secrets, or a `deadline_ms` outside `1`-`600000`) rejects the frame with no callback
+  - no automatic answer: the application confirms when it is done; see [Pairing Handover](#pairing-handover)
+
 ## Single-Holder Advertisements
 
 A stateful deployment whose `stateful.writerMode` is not `allMasters` (for example `localSingleWriter`) has one holder per shard group. Every member still declares its group's `clients` service with its own port at launch, but Prodigy pairs subscribers of other applications with only one member per shard group, the holder; subscribers of the same application (siblings, cousins, seeding) are paired with every member. Prodigy picks the holder at random among healthy members and moves the role when the holder dies, fails health checks, is updated, or fails over.
@@ -393,7 +400,39 @@ Each SDK exposes the notice as a no-op-by-default event plus a getter keyed by `
 
 Each SDK also exports a strict decoder for the 16-byte body (`prodigy_decode_single_holder_notice`, `decodeSingleHolderNotice`, `SingleHolderNotice::decode_payload`, `DecodeSingleHolderNotice`, `decode_single_holder_notice`).
 
-The C pairing record changed layout. `PRODIGY_NEURON_HUB_ABI_VERSION` is `12`. The hub rejects binaries built against an older ABI at `prodigy_neuron_hub_create`.
+## Pairing Handover
+
+Prodigy keeps a subscriber of an `any` subscription on one advertiser, and sometimes moves it to another, for example when a rolling upgrade left an instance without subscribers. It activates the new pairing first and revokes the old one last, so both are valid in between.
+
+Taking part is optional. An application that does nothing gets the new pairing, a fixed overlap, then the revoke of the old one, as before. An application that takes part finishes its requests on the old pairing before Prodigy revokes it:
+
+1. Call `declarePairingHandover()` once. The hub remembers it for every later Neuron connection.
+2. On `pairingHandover(retiring, replacement, deadlineMs)`, send new work on the replacement; connect to it first if there is no connection yet.
+3. Finish what is in flight on the retiring pairing, then close that connection.
+4. Call `confirmPairingHandover(retiring)`. Prodigy then revokes the retiring pairing.
+5. Keep the retiring pairing in the pairing table until that revoke arrives. Its connection is already closed, so the revoke has nothing left to close.
+
+Rules:
+
+- if no confirmation comes within `deadlineMs`, Prodigy revokes the retiring pairing anyway
+- if the replacement is revoked first, the handover is off: the retiring pairing is in normal use again, so reconnect to it if its connection is closed
+- ignore a notice for a pairing that the application does not hold
+- a notice may be repeated; handle it once
+- the advertiser takes no part: it sees an ordinary activate for its new subscriber and later the revoke of the old one
+
+| SDK | Declare | Event | Confirm | Under the reactor |
+| --- | --- | --- | --- | --- |
+| C | `prodigy_neuron_hub_declare_pairing_handover` | `prodigy_neuron_hub_callbacks.pairing_handover(context, hub, retiring, replacement, deadline_ms)` | `prodigy_neuron_hub_confirm_pairing_handover` | `prodigy_io_uring_neuron_declare_pairing_handover`, `prodigy_io_uring_neuron_confirm_pairing_handover` |
+| C++ | `NeuronHub::declarePairingHandover` (queued) | `virtual void Dispatch::pairingHandover(NeuronHub&, U128 retiring, U128 replacement, std::uint32_t deadlineMs)` | `NeuronHub::confirmPairingHandover` (queued) | `Reactor::NeuronHandle::declarePairingHandover`, `confirmPairingHandover` |
+| Rust | `NeuronHub::declare_pairing_handover` (inside a callback, `queue_pairing_handover_declaration`) | `Dispatch::pairing_handover(&mut self, hub, retiring: U128, replacement: U128, deadline_ms: u32)` (default no-op) | `NeuronHub::confirm_pairing_handover` (inside a callback, `queue_pairing_handover_confirmation`) | `TokioNeuronHandle::declare_pairing_handover`, `confirm_pairing_handover` |
+| Go | `NeuronHub.DeclarePairingHandover` | optional `PairingHandoverDispatch` interface: `PairingHandover(hub *NeuronHub, retiring U128, replacement U128, deadlineMs uint32)` (no-op on `DispatchBase`) | `NeuronHub.ConfirmPairingHandover` | `NeuronHandle.DeclarePairingHandover`, `ConfirmPairingHandover` |
+| Python | `NeuronHub.declare_pairing_handover` | `NeuronHubDispatch.pairing_handover(self, hub, retiring, replacement, deadline_ms)` | `NeuronHub.confirm_pairing_handover` | `AsyncioNeuronHandle.declare_pairing_handover`, `confirm_pairing_handover` |
+| TypeScript | `NeuronHub.declarePairingHandover` | `NeuronHubDispatch.pairingHandover(hub, retiring: U128, replacement: U128, deadlineMs: number)` | `NeuronHub.confirmPairingHandover` | `AsyncNeuronHandle.declarePairingHandover`, `confirmPairingHandover` |
+| Rattle | `NeuronHub::declare_pairing_handover` (inside a callback, `queue_pairing_handover_declaration`) | `Dispatch::pairing_handover(&mut self, hub, handover: PairingHandover)` (default no-op) | `NeuronHub::confirm_pairing_handover` (inside a callback, `queue_pairing_handover_confirmation`) | none |
+
+The C++, Rust and Rattle `PairingBook` record a handover with `applyPairingHandover(retiring, replacement)` (`apply_pairing_handover`), which returns false if the book does not hold both pairings. While the book holds the replacement, `isRetiring` (`is_retiring`) is true for the retiring pairing, and the C++ `subscriptionsTo` leaves it out. The Rust and Rattle books have no `subscriptionsTo`: check `is_retiring` when choosing a pairing for new work. A revoke of either pairing ends the handover.
+
+The C callback table changed layout. `PRODIGY_NEURON_HUB_ABI_VERSION` is `13`. The hub rejects binaries built against an older ABI at `prodigy_neuron_hub_create`.
 
 ## Control Payloads
 
@@ -567,6 +606,16 @@ SDK surface ([`CONTRACT.md`](./CONTRACT.md#default-frame-handler-semantics) has 
 | TypeScript | `CredentialKind` | `NeuronHub.reportCredentialFailing` | `AsyncNeuronHandle.reportCredentialFailing` | `buildCredentialFailingPayload` / `Frame` |
 | Rattle | `CredentialKind` | `NeuronHub::report_credential_failing` (inside a callback, `queue_credential_failing`) | none | `credential_failing_payload` |
 
+### `pairingHandover`
+
+Neuron -> container field order, exactly 36 bytes:
+
+1. `retiring: u128`
+2. `replacement: u128`
+3. `deadline_ms: u32` (`1`-`600000`)
+
+Container -> neuron: an empty payload declares that the container handles the notice; `retiring: u128`, exactly 16 bytes, confirms that it no longer uses that pairing. See [Pairing Handover](#pairing-handover).
+
 ### `singleHolder`
 
 Field order, exactly 16 bytes:
@@ -600,6 +649,7 @@ This is the intended order for a clean-room SDK implementation.
    - empty `credentialsRefresh` ack
    - `statefulMemberRetired` ack
    - `credentialFailing` reports, once the Neuron's `pong` names the capability
+   - the `pairingHandover` declaration, once the Neuron's `pong` names that capability, and its confirmations
 9. Seed local pairing state from startup pairings before processing live pairing updates. Key it by `secret`, never by a service number; `(peer_application_name, role, service_shard_group)` selects the pairings to one peer service but is not unique per peer.
 10. Treat automatic responses as a separate output stream from the parser:
    - `ping` echo
@@ -713,6 +763,7 @@ An SDK implementation is conformant when it can:
 - maintain cached `datacenter_unique_tag` state from bootstrap and live updates
 - decode pairing bodies and startup pairing tails strictly into one record with `peer_application_name`, `role` and both shard groups
 - decode `singleHolder` strictly, keep the latest state per `(role, shard_group)`, and expose the event and getter described under Single-Holder Advertisements
+- decode `pairingHandover` strictly, and declare and confirm as described under Pairing Handover
 - signal pairing readiness with an empty `runtimeReady` frame and serving readiness with a four-byte `healthy` declaration
 - publish `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, and typed `CredentialApplyAck` frames when needed
 - decode packed pairing, resource, credential, and `statefulMemberRetired` payloads, and acknowledge retirements automatically or explicitly

@@ -105,6 +105,16 @@ prodigy_result prodigy_io_uring_neuron_report_credential_failing(
     const uint8_t *reason,
     size_t reason_length);
 
+/* prodigy_neuron_hub_declare_pairing_handover and
+ * prodigy_neuron_hub_confirm_pairing_handover, queued on this reactor. While it
+ * waits for a restarted Neuron, a declaration goes out with the replay and a
+ * confirmation is not sent: it was for the connection that is gone. */
+prodigy_result prodigy_io_uring_neuron_declare_pairing_handover(
+    prodigy_io_uring_neuron_handle *handle);
+prodigy_result prodigy_io_uring_neuron_confirm_pairing_handover(
+    prodigy_io_uring_neuron_handle *handle,
+    const prodigy_u128 *retiring);
+
 prodigy_result prodigy_io_uring_parse_ipv6_socket_address(
     const char *address_text,
     uint16_t port,

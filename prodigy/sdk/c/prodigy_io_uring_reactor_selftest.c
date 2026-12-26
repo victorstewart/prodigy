@@ -69,6 +69,36 @@ static void expect_frame(int fd, prodigy_container_topic topic, const char *mess
   read_all(fd, body, frame_size - 8u);
 }
 
+static size_t read_fixture(const char *name, uint8_t *bytes, size_t capacity)
+{
+  char path[1024];
+  size_t size = 0;
+  FILE *file = NULL;
+
+  snprintf(path, sizeof(path), "%s/%s", PRODIGY_SDK_FIXTURES_DIR, name);
+  file = fopen(path, "rb");
+  expect_true(file != NULL, "open fixture failed");
+  size = fread(bytes, 1, capacity, file);
+  expect_true(size > 0 && size < capacity && fclose(file) == 0, "read fixture failed");
+  return size;
+}
+
+static void write_fixture(int fd, const char *name)
+{
+  uint8_t bytes[128];
+  write_all(fd, bytes, read_fixture(name, bytes, sizeof(bytes)));
+}
+
+static void expect_fixture(int fd, const char *name, const char *message)
+{
+  uint8_t expected[128];
+  uint8_t received[128];
+  const size_t size = read_fixture(name, expected, sizeof(expected));
+
+  read_all(fd, received, size);
+  expect_true(memcmp(received, expected, size) == 0, message);
+}
+
 static void append_frame(prodigy_bytes *stream, prodigy_container_topic topic)
 {
   prodigy_bytes frame;
@@ -628,6 +658,106 @@ static void test_signals_while_disconnected_are_not_duplicated(void)
   expect_true(unlink(address.sun_path) == 0 && rmdir(directory) == 0, "path cleanup failed");
 }
 
+/* The pairing handover declaration goes out after each Neuron's pong. A
+ * confirmation while the reactor waits for a restarted Neuron is not sent. */
+static void test_pairing_handover(void)
+{
+  const prodigy_u128 retiring = {{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}};
+  const prodigy_u128 zero = {{0}};
+  reactor_thread_state state;
+  prodigy_io_uring_neuron_handle handle;
+  prodigy_io_uring_reactor_event event;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_bytes stream;
+  struct sockaddr_un address;
+  char directory[] = "/tmp/prodigy-c-reactor-handover-XXXXXX";
+  char fd_text[32];
+  pthread_t thread;
+  uint8_t byte = 1u;
+  int sockets[2] = {-1, -1};
+  int pipe_fds[2] = {-1, -1};
+  int listener = -1;
+  int neuron = -1;
+  int round = 0;
+
+  memset(&state, 0, sizeof(state));
+  memset(&stream, 0, sizeof(stream));
+  expect_true(mkdtemp(directory) != NULL, "mkdtemp failed");
+  memset(&address, 0, sizeof(address));
+  address.sun_family = AF_UNIX;
+  snprintf(address.sun_path, sizeof(address.sun_path), "%s/neuron.sock", directory);
+  listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(listener >= 0 && bind(listener, (const struct sockaddr *)&address, sizeof(address)) == 0 && listen(listener, 4) == 0, "listener failed");
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+  expect_true(pipe(pipe_fds) == 0, "pipe failed");
+  write_all(pipe_fds[1], &byte, 1u);
+
+  snprintf(fd_text, sizeof(fd_text), "%d", listener);
+  expect_true(setenv("PRODIGY_NEURON_LISTENER_FD", fd_text, 1) == 0, "listener setenv failed");
+  hub = create_hub(sockets[0]);
+  expect_true(unsetenv("PRODIGY_NEURON_LISTENER_FD") == 0, "listener unsetenv failed");
+  state.reactor = prodigy_io_uring_reactor_create();
+  expect_true(state.reactor != NULL, "reactor creation failed");
+  expect_true(prodigy_io_uring_reactor_attach_neuron(state.reactor, hub, 0u, &handle) == PRODIGY_RESULT_OK, "attach failed");
+
+  expect_true(prodigy_io_uring_neuron_confirm_pairing_handover(&handle, &zero) == PRODIGY_RESULT_ARGUMENT, "a zero secret was confirmed");
+  expect_true(
+      prodigy_io_uring_neuron_confirm_pairing_handover(&handle, &retiring) == PRODIGY_RESULT_OK &&
+          prodigy_io_uring_neuron_declare_pairing_handover(&handle) == PRODIGY_RESULT_OK,
+      "declare failed");
+  write_fixture(sockets[1], "frame.pong.capabilities_handover.bin");
+  for (round = 0; round < 5; round += 1)
+  {
+    usleep(20000);
+    expect_true(prodigy_io_uring_reactor_once_readable(state.reactor, pipe_fds[0], 5u) == PRODIGY_RESULT_OK, "watch failed");
+    expect_true(prodigy_io_uring_reactor_next(state.reactor, &event) == PRODIGY_RESULT_OK, "next while declaring failed");
+  }
+  expect_fixture(sockets[1], "frame.ping.empty.bin", "the neuron was not asked first");
+  expect_fixture(sockets[1], "frame.pairing_handover.declare.bin", "declaration mismatch");
+  expect_true(prodigy_io_uring_neuron_confirm_pairing_handover(&handle, &retiring) == PRODIGY_RESULT_OK, "confirm failed");
+  for (round = 0; round < 5; round += 1)
+  {
+    usleep(20000);
+    expect_true(prodigy_io_uring_reactor_once_readable(state.reactor, pipe_fds[0], 5u) == PRODIGY_RESULT_OK, "watch failed");
+    expect_true(prodigy_io_uring_reactor_next(state.reactor, &event) == PRODIGY_RESULT_OK, "next while confirming failed");
+  }
+  expect_fixture(sockets[1], "frame.pairing_handover.confirm.bin", "confirmation mismatch");
+
+  expect_true(close(sockets[1]) == 0, "close neuron stream failed");
+  sockets[1] = -1;
+  for (round = 0; round < 20 && state.reactor->neurons[0]->accepting == 0u; round += 1)
+  {
+    usleep(20000);
+    expect_true(prodigy_io_uring_reactor_once_readable(state.reactor, pipe_fds[0], 5u) == PRODIGY_RESULT_OK, "watch failed");
+    expect_true(prodigy_io_uring_reactor_next(state.reactor, &event) == PRODIGY_RESULT_OK, "next while disconnecting failed");
+  }
+  expect_true(state.reactor->neurons[0]->accepting == 1u, "reactor did not wait on the listener");
+  expect_true(
+      prodigy_io_uring_neuron_declare_pairing_handover(&handle) == PRODIGY_RESULT_OK &&
+          prodigy_io_uring_neuron_confirm_pairing_handover(&handle, &retiring) == PRODIGY_RESULT_OK,
+      "handover calls while disconnected failed");
+
+  expect_true(pthread_create(&thread, NULL, run_reactor, &state) == 0, "reactor thread failed");
+  neuron = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(neuron >= 0 && connect(neuron, (const struct sockaddr *)&address, sizeof(address)) == 0, "reconnect failed");
+  expect_fixture(neuron, "frame.ping.empty.bin", "the restarted neuron was not asked first");
+  write_fixture(neuron, "frame.pong.capabilities_handover.bin");
+  expect_fixture(neuron, "frame.pairing_handover.declare.bin", "declaration not sent again");
+  append_frame(&stream, PRODIGY_CONTAINER_TOPIC_STOP);
+  write_all(neuron, stream.data, stream.size);
+  prodigy_bytes_free(&stream);
+  expect_true(pthread_join(thread, NULL) == 0, "reactor thread join failed");
+  expect_true(state.result == PRODIGY_RESULT_OK && state.shutdown_events == 1, "stop not reported");
+  usleep(100000);
+  expect_true(recv(neuron, &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN, "a confirmation reached another connection");
+
+  prodigy_io_uring_reactor_destroy(state.reactor);
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(neuron) == 0 && close(sockets[0]) == 0 && close(listener) == 0, "close failed");
+  expect_true(close(pipe_fds[0]) == 0 && close(pipe_fds[1]) == 0, "pipe close failed");
+  expect_true(unlink(address.sun_path) == 0 && rmdir(directory) == 0, "path cleanup failed");
+}
+
 int main(void)
 {
   test_watch_slots();
@@ -636,6 +766,7 @@ int main(void)
   test_lost_stream_without_listener_is_an_error();
   test_held_frames_are_bounded();
   test_signals_while_disconnected_are_not_duplicated();
+  test_pairing_handover();
   puts("c io_uring reactor self-test passed");
   return 0;
 }

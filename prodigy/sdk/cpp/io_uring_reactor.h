@@ -439,14 +439,15 @@ private:
       }
 
       // No stream yet: keep the frames for the next Neuron, as the native
-      // hub does. Healthy, runtimeReady and credential failures are latched
-      // and replayed instead.
+      // hub does. Healthy, runtimeReady, credential failures and the pairing
+      // handover declaration are latched and replayed instead; a handover
+      // confirmation was for the connection that is gone.
       // Past maxHeldFrameBytes the send fails and holds none of them.
       auto held = [](const Bytes& frame) {
         const ContainerTopic topic = Detail::frameTopic(frame);
         return frame.empty() == false && topic != ContainerTopic::healthy && topic != ContainerTopic::runtimeReady &&
                topic != ContainerTopic::credentialFailing && topic != ContainerTopic::applicationMetrics &&
-               topic != ContainerTopic::panel;
+               topic != ContainerTopic::panel && topic != ContainerTopic::pairingHandover;
       };
       std::size_t adding = 0;
       for (const Bytes& frame : frames)
@@ -751,6 +752,30 @@ public:
       Result result = reactor->neurons[index]->neuron->hub.reportCredentialFailing(kind, name, generation, reason);
       return result == Result::ok ? reactor->drainQueuedResponses(index) : result;
     }
+
+    // See NeuronHub::declarePairingHandover.
+    Result declarePairingHandover(void)
+    {
+      if (reactor == nullptr || index >= reactor->neurons.size() || reactor->neurons[index]->neuron == nullptr)
+      {
+        return Result::argument;
+      }
+
+      reactor->neurons[index]->neuron->hub.declarePairingHandover();
+      return reactor->drainQueuedResponses(index);
+    }
+
+    // See NeuronHub::confirmPairingHandover.
+    Result confirmPairingHandover(const U128& retiring)
+    {
+      if (reactor == nullptr || index >= reactor->neurons.size() || reactor->neurons[index]->neuron == nullptr)
+      {
+        return Result::argument;
+      }
+
+      Result result = reactor->neurons[index]->neuron->hub.confirmPairingHandover(retiring);
+      return result == Result::ok ? reactor->drainQueuedResponses(index) : result;
+    }
   };
 
   Reactor(void)
@@ -890,13 +915,22 @@ public:
         return Result::ok;
       }
 
-      if (io_uring_submit(&ring) < 0)
+      // -EINTR is no failure: a signal the application handles ends the wait
+      // with it, and so does the freeze while the Neuron moves this
+      // container's cores.
+      const int waited = io_uring_submit_and_wait(&ring, 1);
+      if (waited < 0 && waited != -EINTR && waited != -EAGAIN && waited != -EBUSY)
       {
         return Result::io;
       }
 
       io_uring_cqe *cqe = nullptr;
-      if (io_uring_wait_cqe(&ring, &cqe) < 0 || cqe == nullptr)
+      const int peeked = io_uring_peek_cqe(&ring, &cqe);
+      if (peeked == -EAGAIN || peeked == -EINTR)
+      {
+        continue;
+      }
+      if (peeked < 0 || cqe == nullptr)
       {
         return Result::io;
       }

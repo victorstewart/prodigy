@@ -38,6 +38,7 @@ pub enum ContainerTopic
    StatefulShardGroups,
    ConditionalHandoff,
    CredentialFailing,
+   PairingHandover,
 }
 
 impl ContainerTopic
@@ -71,6 +72,7 @@ impl ContainerTopic
          ContainerTopic::StatefulShardGroups => 39,
          ContainerTopic::ConditionalHandoff => 41,
          ContainerTopic::CredentialFailing => 42,
+         ContainerTopic::PairingHandover => 45,
       }
    }
 
@@ -104,6 +106,7 @@ impl ContainerTopic
          39 => Ok(ContainerTopic::StatefulShardGroups),
          41 => Ok(ContainerTopic::ConditionalHandoff),
          42 => Ok(ContainerTopic::CredentialFailing),
+         45 => Ok(ContainerTopic::PairingHandover),
          _ => Err(WireError::UnknownTopic),
       }
    }

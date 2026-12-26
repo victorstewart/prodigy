@@ -12,7 +12,7 @@ use std::os::unix::net::UnixListener;
 
 pub const SDK_VERSION: &str = "2.0.0";
 pub const WIRE_SERIES: &str = "WIRE_V3";
-pub const WIRE_PROTOCOL_VERSION: u32 = 7;
+pub const WIRE_PROTOCOL_VERSION: u32 = 8;
 
 const CONTAINER_PARAMETERS_MAGIC: &[u8; 8] = b"PRDPAR04";
 const CREDENTIAL_BUNDLE_MAGIC: &[u8; 8] = b"PRDBUN01";
@@ -979,9 +979,23 @@ pub enum CredentialKind
    TlsResumption = 3,
 }
 
-/// A bit of the 8 little-endian bytes in the Neuron's pong, which name what it
-/// accepts. An older Neuron's pong is empty.
+/// The bits of the 8 little-endian bytes in the Neuron's pong, which name what
+/// it accepts. An older Neuron's pong is empty.
 pub const NEURON_CAPABILITY_CREDENTIAL_FAILING: u64 = 1 << 0;
+pub const NEURON_CAPABILITY_PAIRING_HANDOVER: u64 = 1 << 2;
+
+// Asks, once per connection, what the Neuron accepts: an older one closes the
+// stream on an unknown topic, so whatever needs a capability follows the pong
+// that names it.
+fn ask_neuron_capabilities(asked: &mut bool) -> Vec<MessageFrame>
+{
+   if std::mem::replace(asked, true)
+   {
+      return Vec::new();
+   }
+   vec![MessageFrame { topic: ContainerTopic::Ping, payload: Vec::new() }]
+}
+
 const CREDENTIAL_FAILURE_VERSION: u8 = 1;
 const CREDENTIAL_FAILURE_MAX_NAME_BYTES: usize = 256;
 pub const CREDENTIAL_FAILURE_MAX_REASON_BYTES: usize = 128;
@@ -1033,7 +1047,6 @@ struct CredentialFailures
 {
    reports: Vec<CredentialFailure>,
    sent: usize,
-   asked: bool,
    accepted: bool,
    refusal_logged: bool,
 }
@@ -1051,14 +1064,11 @@ impl CredentialFailures
    fn forget_neuron(&mut self)
    {
       self.sent = 0;
-      self.asked = false;
       self.accepted = false;
    }
 
-   // The reports this connection has not carried. An older Neuron closes the
-   // stream on an unknown topic, so the first report asks with a ping; the
-   // reports follow a pong that names the capability.
-   fn take_frames(&mut self) -> Vec<MessageFrame>
+   // The reports this connection has not carried.
+   fn take_frames(&mut self, asked: &mut bool) -> Vec<MessageFrame>
    {
       if self.sent == self.reports.len()
       {
@@ -1066,12 +1076,7 @@ impl CredentialFailures
       }
       if !self.accepted
       {
-         if self.asked
-         {
-            return Vec::new();
-         }
-         self.asked = true;
-         return vec![MessageFrame { topic: ContainerTopic::Ping, payload: Vec::new() }];
+         return ask_neuron_capabilities(asked);
       }
       let frames = self.reports[self.sent..]
          .iter()
@@ -1126,6 +1131,106 @@ impl CredentialFailures
       };
       self.sent = self.reports[..self.sent].iter().filter(|report| kept(report)).count();
       self.reports.retain(|report| kept(report));
+   }
+}
+
+/// The pairing handover notice body: exactly 36 bytes, packed: retiring secret,
+/// replacement secret, deadline_ms u32 little-endian (1..=600000).
+pub const PAIRING_HANDOVER_NOTICE_BYTES: usize = 36;
+pub const PAIRING_HANDOVER_MAX_DEADLINE_MS: u32 = 600_000;
+
+/// The subscription pairing Prodigy is about to revoke and the one that takes
+/// over from it, by secret. See `Dispatch::pairing_handover`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PairingHandover
+{
+   pub retiring: U128,
+   pub replacement: U128,
+   pub deadline_ms: u32,
+}
+
+impl PairingHandover
+{
+   /// Strict: exactly 36 bytes, two different nonzero secrets and a deadline of
+   /// 1..=600000 ms.
+   pub fn decode_payload(payload: &[u8]) -> io::Result<Self>
+   {
+      if payload.len() != PAIRING_HANDOVER_NOTICE_BYTES
+      {
+         return Err(invalid_data("pairing handover notice must be exactly 36 bytes"));
+      }
+
+      let mut reader = Reader::new(payload);
+      let handover = Self {
+         retiring: U128::decode(&mut reader)?,
+         replacement: U128::decode(&mut reader)?,
+         deadline_ms: reader.u32()?,
+      };
+      let zero = U128::default();
+      if handover.retiring == zero
+         || handover.replacement == zero
+         || handover.retiring == handover.replacement
+         || !(1..=PAIRING_HANDOVER_MAX_DEADLINE_MS).contains(&handover.deadline_ms)
+      {
+         return Err(invalid_data("invalid pairing handover"));
+      }
+
+      Ok(handover)
+   }
+}
+
+/// Builds the confirmation payload: the retiring pairing's secret(16).
+pub fn build_pairing_handover_confirm_payload(retiring: U128) -> io::Result<Vec<u8>>
+{
+   if retiring == U128::default()
+   {
+      return Err(io::Error::new(
+         io::ErrorKind::InvalidInput,
+         "pairing handover confirmation needs a nonzero secret",
+      ));
+   }
+
+   Ok(retiring.bytes.to_vec())
+}
+
+pub fn build_pairing_handover_confirm_frame(retiring: U128) -> io::Result<Vec<u8>>
+{
+   build_message_frame(
+      ContainerTopic::PairingHandover,
+      &build_pairing_handover_confirm_payload(retiring)?,
+   )
+}
+
+// Whether the application declared pairing handover, which a new Neuron
+// connection hears again, and whether this connection carried it.
+#[derive(Default)]
+struct PairingHandoverDeclaration
+{
+   declared: bool,
+   sent: bool,
+   accepted: bool,
+}
+
+impl PairingHandoverDeclaration
+{
+   fn forget_neuron(&mut self)
+   {
+      self.sent = false;
+      self.accepted = false;
+   }
+
+   fn take_frames(&mut self, asked: &mut bool) -> Vec<MessageFrame>
+   {
+      if !self.declared || self.sent
+      {
+         return Vec::new();
+      }
+      if !self.accepted
+      {
+         return ask_neuron_capabilities(asked);
+      }
+      self.sent = true;
+      vec![MessageFrame { topic: ContainerTopic::PairingHandover, payload: Vec::new() }]
    }
 }
 
@@ -1457,6 +1562,10 @@ pub enum ContainerTopic
    // A read of a panel the deployment plan declares. This SDK does not answer
    // it yet; it accepts the topic and ignores the body.
    Panel = 44,
+   // Container -> Neuron: empty (this container handles handover notices) or
+   // the retiring secret (it no longer uses that pairing). Neuron -> container:
+   // a PairingHandover.
+   PairingHandover = 45,
 }
 
 impl ContainerTopic
@@ -1491,6 +1600,7 @@ impl ContainerTopic
          42 => Ok(Self::CredentialFailing),
          43 => Ok(Self::ApplicationMetrics),
          44 => Ok(Self::Panel),
+         45 => Ok(Self::PairingHandover),
          _ => Err(invalid_data(format!("unknown container topic {value}"))),
       }
    }
@@ -1652,6 +1762,25 @@ pub trait Dispatch: Sized
    )
    {
    }
+
+   /// Move from the subscription pairing `retiring` to `replacement`, which was
+   /// activated before; only after `NeuronHub::declare_pairing_handover`. Send
+   /// new work on the replacement, finish what is in flight on the retiring
+   /// pairing, close that connection and confirm with
+   /// `NeuronHub::queue_pairing_handover_confirmation` or
+   /// `NeuronHub::confirm_pairing_handover`; Prodigy then revokes it, and does
+   /// so anyway after `deadline_ms`. If the replacement is revoked first, the
+   /// retiring pairing is in normal use again. Ignore a pairing not held; a
+   /// notice may be repeated.
+   fn pairing_handover(
+      &mut self,
+      _hub: &mut NeuronHub<Self>,
+      _retiring: U128,
+      _replacement: U128,
+      _deadline_ms: u32,
+   )
+   {
+   }
 }
 
 impl Dispatch for DefaultDispatch
@@ -1682,7 +1811,9 @@ pub struct NeuronHub<D: Dispatch>
    listener: Option<UnixListener>,
    ready_latched: bool,
    runtime_ready_latched: bool,
+   neuron_capabilities_asked: bool,
    credential_failures: CredentialFailures,
+   pairing_handover_declaration: PairingHandoverDeclaration,
    pub parameters: ContainerParameters,
 }
 
@@ -1709,7 +1840,9 @@ impl<D: Dispatch> NeuronHub<D> {
          listener,
          ready_latched: false,
          runtime_ready_latched: false,
+         neuron_capabilities_asked: false,
          credential_failures: CredentialFailures::default(),
+         pairing_handover_declaration: PairingHandoverDeclaration::default(),
          parameters,
       })
    }
@@ -1737,7 +1870,9 @@ impl<D: Dispatch> NeuronHub<D> {
          listener: None,
          ready_latched: false,
          runtime_ready_latched: false,
+         neuron_capabilities_asked: false,
          credential_failures: CredentialFailures::default(),
+         pairing_handover_declaration: PairingHandoverDeclaration::default(),
          parameters,
       })
    }
@@ -1840,9 +1975,9 @@ impl<D: Dispatch> NeuronHub<D> {
 
    /// What a new Neuron connection must receive first: the ready frames
    /// (with the latest resize answer) once ready was signalled, then
-   /// runtimeReady once that was signalled, then a ping once a credential was
-   /// reported failing: the reports follow the pong of a Neuron that accepts
-   /// them. Call it once per new connection.
+   /// runtimeReady once that was signalled, then one ping once a credential was
+   /// reported failing or pairing handover was declared: those follow the pong
+   /// of a Neuron that accepts them. Call it once per new connection.
    pub fn reattach_frames(&mut self) -> io::Result<Vec<MessageFrame>>
    {
       let mut frames = Vec::new();
@@ -1857,8 +1992,11 @@ impl<D: Dispatch> NeuronHub<D> {
             payload: Vec::new(),
          });
       }
+      self.neuron_capabilities_asked = false;
       self.credential_failures.forget_neuron();
-      frames.extend(self.credential_failures.take_frames());
+      self.pairing_handover_declaration.forget_neuron();
+      frames.extend(self.credential_failures.take_frames(&mut self.neuron_capabilities_asked));
+      frames.extend(self.pairing_handover_declaration.take_frames(&mut self.neuron_capabilities_asked));
       Ok(frames)
    }
 
@@ -2164,7 +2302,7 @@ impl<D: Dispatch> NeuronHub<D> {
    ) -> io::Result<()>
    {
       self.credential_failures.report(kind, name, generation, reason)?;
-      for frame in self.credential_failures.take_frames()
+      for frame in self.credential_failures.take_frames(&mut self.neuron_capabilities_asked)
       {
          self.send_message_frame(&frame)?;
       }
@@ -2193,8 +2331,58 @@ impl<D: Dispatch> NeuronHub<D> {
    ) -> io::Result<()>
    {
       self.credential_failures.report(kind, name, generation, reason)?;
-      let frames = self.credential_failures.take_frames();
+      let frames = self.credential_failures.take_frames(&mut self.neuron_capabilities_asked);
       self.queued_outbound.extend(frames);
+      Ok(())
+   }
+
+   /// Tell Prodigy that this container handles pairing handover notices; see
+   /// `Dispatch::pairing_handover`. Call it once: every later Neuron connection
+   /// hears it again, and an older Neuron never does.
+   pub fn declare_pairing_handover(&mut self) -> io::Result<()>
+   {
+      self.pairing_handover_declaration.declared = true;
+      for frame in self.pairing_handover_declaration.take_frames(&mut self.neuron_capabilities_asked)
+      {
+         self.send_message_frame(&frame)?;
+      }
+      Ok(())
+   }
+
+   /// `declare_pairing_handover`, queued instead of sent: for dispatch callbacks
+   /// and transports the caller drives.
+   pub fn queue_pairing_handover_declaration(&mut self)
+   {
+      self.pairing_handover_declaration.declared = true;
+      let frames = self.pairing_handover_declaration.take_frames(&mut self.neuron_capabilities_asked);
+      self.queued_outbound.extend(frames);
+   }
+
+   /// Tell Prodigy that this container no longer uses the pairing `retiring`.
+   /// A connection that has not carried the declaration sends nothing, and
+   /// Prodigy revokes at the deadline.
+   pub fn confirm_pairing_handover(&mut self, retiring: U128) -> io::Result<()>
+   {
+      let payload = build_pairing_handover_confirm_payload(retiring)?;
+      if self.pairing_handover_declaration.sent
+      {
+         self.send_frame(ContainerTopic::PairingHandover, &payload)?;
+      }
+      Ok(())
+   }
+
+   /// `confirm_pairing_handover`, queued instead of sent: for dispatch callbacks
+   /// and transports the caller drives.
+   pub fn queue_pairing_handover_confirmation(&mut self, retiring: U128) -> io::Result<()>
+   {
+      let payload = build_pairing_handover_confirm_payload(retiring)?;
+      if self.pairing_handover_declaration.sent
+      {
+         self.queue_message_frame(MessageFrame {
+            topic: ContainerTopic::PairingHandover,
+            payload,
+         });
+      }
       Ok(())
    }
 
@@ -2262,10 +2450,17 @@ impl<D: Dispatch> NeuronHub<D> {
          ContainerTopic::Pong => {
             if let Ok(capabilities) = <[u8; 8]>::try_from(frame.payload.as_slice())
             {
-               if u64::from_le_bytes(capabilities) & NEURON_CAPABILITY_CREDENTIAL_FAILING != 0
+               let capabilities = u64::from_le_bytes(capabilities);
+               if capabilities & NEURON_CAPABILITY_CREDENTIAL_FAILING != 0
                {
                   self.credential_failures.accepted = true;
-                  let frames = self.credential_failures.take_frames();
+                  let frames = self.credential_failures.take_frames(&mut self.neuron_capabilities_asked);
+                  self.queued_outbound.extend(frames);
+               }
+               if capabilities & NEURON_CAPABILITY_PAIRING_HANDOVER != 0
+               {
+                  self.pairing_handover_declaration.accepted = true;
+                  let frames = self.pairing_handover_declaration.take_frames(&mut self.neuron_capabilities_asked);
                   self.queued_outbound.extend(frames);
                }
             }
@@ -2374,6 +2569,17 @@ impl<D: Dispatch> NeuronHub<D> {
                   notice.shard_group,
                   notice.generation,
                   notice.is_holder,
+               )
+            });
+         }
+         ContainerTopic::PairingHandover => {
+            let handover = PairingHandover::decode_payload(&frame.payload)?;
+            self.with_dispatch(|dispatch, hub| {
+               dispatch.pairing_handover(
+                  hub,
+                  handover.retiring,
+                  handover.replacement,
+                  handover.deadline_ms,
                )
             });
          }
@@ -3403,6 +3609,7 @@ mod tests {
             "containerParameters" => ContainerParameters::decode(&bytes).is_err(),
             "singleHolderNotice" => SingleHolderNotice::decode_payload(&bytes).is_err(),
             "statefulMemberRetiredNotice" => decode_stateful_member_retirement_payload(&bytes).is_err(),
+            "pairingHandoverNotice" => PairingHandover::decode_payload(&bytes).is_err(),
             other => panic!("unknown malformed decoder {other}"),
          };
          assert!(rejected, "{file} was accepted");
@@ -3767,6 +3974,89 @@ mod tests {
       assert!((0..CREDENTIAL_FAILURE_MAX_REPORTS).any(|index| hub.queue_credential_failing(api, &format!("full-{index}"), 1, "").is_err()));
    }
 
+   #[derive(Default)]
+   struct HandoverDispatch
+   {
+      handovers: Rc<RefCell<Vec<PairingHandover>>>,
+   }
+
+   impl Dispatch for HandoverDispatch
+   {
+      fn begin_shutdown(&mut self, _hub: &mut NeuronHub<Self>) {}
+
+      fn pairing_handover(&mut self, hub: &mut NeuronHub<Self>, retiring: U128, replacement: U128, deadline_ms: u32)
+      {
+         self.handovers.borrow_mut().push(PairingHandover { retiring, replacement, deadline_ms });
+         hub.queue_pairing_handover_confirmation(retiring).unwrap();
+      }
+   }
+
+   // The declaration follows the pong that names the capability, once per
+   // connection and after one ping shared with the credential reports. A
+   // confirmation is sent only where the declaration was.
+   #[test]
+   fn pairing_handover_is_declared_noticed_and_confirmed()
+   {
+      let payload: &[u8] = include_bytes!("../fixtures/payload.pairing_handover.notice.bin");
+      let handover = PairingHandover {
+         retiring: U128 { bytes: ascending(0x01) },
+         replacement: U128 { bytes: ascending(0x11) },
+         deadline_ms: 30_000,
+      };
+      assert_eq!(PairingHandover::decode_payload(payload).unwrap(), handover);
+      assert_eq!(
+         build_pairing_handover_confirm_payload(handover.retiring).unwrap(),
+         include_bytes!("../fixtures/payload.pairing_handover.confirm.bin"),
+      );
+      let confirm: &[u8] = include_bytes!("../fixtures/frame.pairing_handover.confirm.bin");
+      assert_eq!(build_pairing_handover_confirm_frame(handover.retiring).unwrap(), confirm);
+      let declare: &[u8] = include_bytes!("../fixtures/frame.pairing_handover.declare.bin");
+      assert_eq!(build_message_frame(ContainerTopic::PairingHandover, &[]).unwrap(), declare);
+
+      let confirm = parse_message_frame(confirm).unwrap();
+      let declare = parse_message_frame(declare).unwrap();
+      let notice = parse_message_frame(include_bytes!("../fixtures/frame.pairing_handover.notice.bin")).unwrap();
+      let capable = parse_message_frame(include_bytes!("../fixtures/frame.pong.capabilities_handover.bin")).unwrap();
+      let failures_only = parse_message_frame(include_bytes!("../fixtures/frame.pong.capabilities.bin")).unwrap();
+      let failing = parse_message_frame(include_bytes!("../fixtures/frame.credential_failing.api.bin")).unwrap();
+      let ping = MessageFrame { topic: ContainerTopic::Ping, payload: Vec::new() };
+
+      let dispatch = HandoverDispatch::default();
+      let handovers = dispatch.handovers.clone();
+      let mut hub = NeuronHub::new_borrowed_transport(canonical_container_parameters(), dispatch).unwrap();
+      hub.queue_pairing_handover_confirmation(handover.retiring).unwrap();
+      assert!(hub.drain_outbound().is_empty());
+      hub.queue_pairing_handover_declaration();
+      hub.queue_pairing_handover_declaration();
+      hub.queue_credential_failing(CredentialKind::Api, "telnyx_bearer", 7, "HTTP 401").unwrap();
+      assert_eq!(hub.drain_outbound(), vec![ping.clone()]);
+
+      // A Neuron that does not name the bit never hears of handovers.
+      assert_eq!(hub.handle_message_frame(&failures_only).unwrap(), vec![failing.clone()]);
+      hub.queue_pairing_handover_confirmation(handover.retiring).unwrap();
+      assert!(hub.drain_outbound().is_empty());
+
+      assert_eq!(hub.reattach_frames().unwrap(), vec![ping.clone()]);
+      assert_eq!(hub.handle_message_frame(&capable).unwrap(), vec![failing.clone(), declare.clone()]);
+      assert!(hub.handle_message_frame(&capable).unwrap().is_empty());
+      hub.queue_pairing_handover_declaration();
+      assert!(hub.drain_outbound().is_empty());
+
+      assert_eq!(hub.handle_message_frame(&notice).unwrap(), vec![confirm]);
+      assert_eq!(*handovers.borrow(), vec![handover]);
+      assert!(hub.queue_pairing_handover_confirmation(U128::default()).is_err());
+      let short = MessageFrame { topic: ContainerTopic::PairingHandover, payload: payload[..35].to_vec() };
+      assert!(hub.handle_message_frame(&short).is_err());
+      assert_eq!(handovers.borrow().len(), 1);
+
+      // A new connection asks and declares again; a confirmation before that
+      // has nobody to go to.
+      assert_eq!(hub.reattach_frames().unwrap(), vec![ping]);
+      hub.queue_pairing_handover_confirmation(handover.retiring).unwrap();
+      assert!(hub.drain_outbound().is_empty());
+      assert_eq!(hub.handle_message_frame(&capable).unwrap(), vec![failing, declare]);
+   }
+
    #[test]
    fn stateful_member_retired_fixture_decodes_and_acks()
    {
@@ -4105,7 +4395,7 @@ mod tests {
    {
       assert_eq!(SDK_VERSION, "2.0.0");
       assert_eq!(WIRE_SERIES, "WIRE_V3");
-      assert_eq!(WIRE_PROTOCOL_VERSION, 7);
+      assert_eq!(WIRE_PROTOCOL_VERSION, 8);
       let params = ContainerParameters {
          application_name: "Inventory".into(),
          shard_group: NO_SHARD_GROUP,

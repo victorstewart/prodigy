@@ -162,7 +162,9 @@ class MeshPingPong
    private readonly listenPort: number
    private server: net.Server | null = null
    private ready = false
+   private closed = false
    private connectInFlight = false
+   private readonly sockets = new Set<net.Socket>()
 
    constructor(
       parameters: ContainerParameters,
@@ -218,8 +220,15 @@ class MeshPingPong
       this.server = server
    }
 
+   // Leaves nothing open that would keep the process running after stop.
    async close(): Promise<void>
    {
+      this.closed = true
+      for (const socket of this.sockets)
+      {
+         socket.destroy()
+      }
+
       const server = this.server
       this.server = null
       if (server === null)
@@ -234,7 +243,7 @@ class MeshPingPong
 
    refresh(): void
    {
-      if (this.ready || this.role !== "subscriber" || this.connectInFlight)
+      if (this.closed || this.ready || this.role !== "subscriber" || this.connectInFlight)
       {
          return
       }
@@ -250,15 +259,24 @@ class MeshPingPong
       void this.runSubscriber(pairing)
    }
 
-   private async handleInbound(socket: net.Socket): Promise<void>
+   private track(socket: net.Socket): void
    {
-      if (!this.acceptsRemote(socket.remoteAddress))
+      if (this.closed)
       {
          socket.destroy()
          return
       }
 
-      const pairing = this.dispatch.advertisementPairings[0]
+      this.sockets.add(socket)
+      socket.once("close", () => {
+         this.sockets.delete(socket)
+      })
+   }
+
+   private async handleInbound(socket: net.Socket): Promise<void>
+   {
+      this.track(socket)
+      const pairing = this.advertisementFor(socket.remoteAddress)
       if (pairing === undefined)
       {
          socket.destroy()
@@ -279,19 +297,16 @@ class MeshPingPong
       }
    }
 
-   private acceptsRemote(remoteAddress: string | undefined): boolean
+   // Each subscriber has its own pairing, and so its own secret. A rolling
+   // update of the subscribers holds several at once.
+   private advertisementFor(remoteAddress: string | undefined): AdvertisementPairing | undefined
    {
       if (remoteAddress === undefined)
       {
-         return false
+         return undefined
       }
 
-      if (this.dispatch.advertisementPairings.length === 0)
-      {
-         return true
-      }
-
-      return this.dispatch.advertisementPairings.some((pairing) =>
+      return this.dispatch.advertisementPairings.find((pairing) =>
          sameIPv6Address(remoteAddress, formatIPv6Address(pairing.address.bytes)),
       )
    }
@@ -309,12 +324,13 @@ class MeshPingPong
             this.localPrivate6Address,
             CONNECT_TIMEOUT_MS,
          )
+         this.track(socket)
          await drivePingPong(socket, session)
          this.signalMeshReady()
       }
       catch
       {
-         if (!this.ready)
+         if (!this.ready && !this.closed)
          {
             setTimeout(() => {
                this.sink.app(Event.PairingsChanged)
@@ -537,6 +553,9 @@ class FrameReader
    constructor(socket: net.Socket)
    {
       this.socket = socket
+      // Reads and writes report the error themselves. Node ends the process
+      // when it finds no listener at all, as between two of them.
+      socket.on("error", () => {})
    }
 
    async next(): Promise<Buffer>

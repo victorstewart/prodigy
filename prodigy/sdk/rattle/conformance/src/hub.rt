@@ -4,7 +4,7 @@
 //! The hub with no transport.
 
 use crate::Checks;
-use crate::wire::{advertisement, retirement, subscription};
+use crate::wire::{advertisement, handover, retirement, subscription};
 use prodigy_sdk::*;
 
 #[derive(Default)]
@@ -60,6 +60,12 @@ impl Dispatch for Recorder
    {
       self.events.push(format!("holder {} {}", it.generation, it.is_holder));
    }
+
+   fn pairing_handover(&mut self, hub: &mut NeuronHub<Recorder>, it: PairingHandover)
+   {
+      self.events.push(format!("handover {}", it.deadline_ms));
+      let _ = hub.queue_pairing_handover_confirmation(&it.retiring);
+   }
 }
 
 pub fn parameters(checks: &mut Checks) -> ContainerParameters
@@ -95,6 +101,7 @@ pub fn check(checks: &mut Checks)
    dispatches(checks);
    resizes(checks);
    failures(checks);
+   handovers(checks);
    book(checks);
 }
 
@@ -140,6 +147,7 @@ fn dispatches(checks: &mut Checks)
       (ContainerTopic::CredentialsRefresh, vec![0; 9]),
       (ContainerTopic::DatacenterUniqueTag, vec![1, 2]),
       (ContainerTopic::StatefulMemberRetired, vec![2]),
+      (ContainerTopic::PairingHandover, Vec::new()),
    ]
    {
       checks.that("malformed payload is refused", later.handle_frame(&message(topic, &payload)).is_err());
@@ -232,6 +240,36 @@ fn failures(checks: &mut Checks)
    checks.that("256 reports in all", accepted == 256);
 }
 
+fn handovers(checks: &mut Checks)
+{
+   let mut hub = new_hub(checks, Recorder::default());
+   let ping = message(ContainerTopic::Ping, &[]);
+   let declaration = message(ContainerTopic::PairingHandover, &[]);
+   let failures_only = message(ContainerTopic::Pong, &[1, 0, 0, 0, 0, 0, 0, 0]);
+   let capable = message(ContainerTopic::Pong, &[7, 0, 0, 0, 0, 0, 0, 0]);
+   let payload = checks.fixture("payload.credential_failing.api.bin");
+   let failing = message(ContainerTopic::CredentialFailing, &payload);
+   let retiring = handover().retiring;
+
+   checks.that("undeclared: no confirmation", hub.queue_pairing_handover_confirmation(&retiring).is_ok() && hub.drain_outbound().is_empty());
+   hub.queue_pairing_handover_declaration();
+   hub.queue_pairing_handover_declaration();
+   checks.that("a report shares the ping", hub.queue_credential_failing(CredentialKind::Api, "telnyx_bearer", 7, "HTTP 401").is_ok());
+   checks.that("the declaration asks once", hub.drain_outbound() == [ping.clone()]);
+   checks.that("no bit, no declaration", hub.handle_frame(&failures_only).ok() == Some(vec![failing.clone()]));
+   checks.that("nor a confirmation", hub.queue_pairing_handover_confirmation(&retiring).is_ok() && hub.drain_outbound().is_empty());
+
+   checks.that("a new connection is asked once", hub.reattach_frames().ok() == Some(vec![ping]));
+   checks.that("the declaration follows", hub.handle_frame(&capable).ok() == Some(vec![failing, declaration]));
+   checks.that("only once", hub.handle_frame(&capable).ok() == Some(Vec::new()));
+   let confirmation = checks.fixture("frame.pairing_handover.confirm.bin");
+   give(checks, &mut hub, "frame.pairing_handover.notice.bin", &[&confirmation]);
+   checks.that("the notice", events(&hub) == ["handover 30000"]);
+   checks.that("confirmation of nothing", hub.queue_pairing_handover_confirmation(&[0; 16]).is_err());
+   checks.that("a lost connection", hub.reattach_frames().is_ok());
+   checks.that("no confirmation before the declaration", hub.queue_pairing_handover_confirmation(&retiring).is_ok() && hub.drain_outbound().is_empty());
+}
+
 fn book(checks: &mut Checks)
 {
    let mut book = PairingBook::default();
@@ -245,4 +283,26 @@ fn book(checks: &mut Checks)
    let revoke = Pairing { activate: false, ..moved.clone() };
    checks.that("a revoke", book.apply_subscription(revoke.clone()) == Some(Activation::DeactivateSubscriber(moved.secret)));
    checks.that("a second revoke", book.apply_subscription(revoke).is_none() && book.subscription(&moved.secret).is_none());
+
+   let retiring = subscription();
+   let replacement = Pairing { secret: [8; 16], address: [7; 16], ..subscription() };
+   let mut book = PairingBook::default();
+   book.apply_subscription(retiring.clone());
+   checks.that("a handover to nobody", !book.apply_pairing_handover(&retiring.secret, &replacement.secret) && !book.is_retiring(&retiring.secret));
+   book.apply_subscription(replacement.clone());
+   for _ in 0..2
+   {
+      checks.that("a handover", book.apply_pairing_handover(&retiring.secret, &replacement.secret));
+   }
+   checks.that("one retires", book.is_retiring(&retiring.secret) && !book.is_retiring(&replacement.secret));
+   checks.that("a replay leaves it", book.apply_subscription(retiring.clone()).is_none() && book.is_retiring(&retiring.secret));
+   let stale = Pairing { activate: false, address: [6; 16], ..replacement.clone() };
+   checks.that("so does a late revoke", book.apply_subscription(stale).is_none() && book.is_retiring(&retiring.secret));
+   book.apply_subscription(Pairing { activate: false, ..replacement.clone() });
+   checks.that("no replacement, no handover", !book.is_retiring(&retiring.secret));
+   book.apply_subscription(replacement.clone());
+   checks.that("nor when it returns", !book.is_retiring(&retiring.secret));
+   checks.that("another handover", book.apply_pairing_handover(&retiring.secret, &replacement.secret));
+   book.apply_subscription(Pairing { activate: false, ..retiring.clone() });
+   checks.that("it ends with the retiring pairing", !book.is_retiring(&retiring.secret));
 }

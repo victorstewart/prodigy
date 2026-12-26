@@ -161,7 +161,7 @@ def test_container_parameters_rejections() -> None:
    startup = fixture_bytes("startup.container_parameters.full.bin")
    decode = prodigy.decode_container_parameters
    assert prodigy.SDK_VERSION == "2.0.0"
-   assert prodigy.WIRE_SERIES == "WIRE_V3" and prodigy.WIRE_PROTOCOL_VERSION == 7
+   assert prodigy.WIRE_SERIES == "WIRE_V3" and prodigy.WIRE_PROTOCOL_VERSION == 8
    for magic in (b"PRDPAR01", b"PRDPAR02", b"PRDPAR03", b"PRDPBF03"):
       _expect_protocol_error(decode, magic + startup[8:], magic.decode("ascii"))
    _expect_protocol_error(decode, startup[:-4], "missing task attempt")
@@ -203,9 +203,10 @@ def test_malformed_fixtures() -> None:
       "containerParameters": prodigy.decode_container_parameters,
       "singleHolderNotice": prodigy.decode_single_holder_notice,
       "statefulMemberRetiredNotice": prodigy.decode_stateful_member_retirement_payload,
+      "pairingHandoverNotice": prodigy.decode_pairing_handover_notice,
    }
    manifest = json.loads(fixture_bytes("manifest.json"))
-   assert manifest["manifestVersion"] == 2 and manifest["fixtureCorpusVersion"] == 10
+   assert manifest["manifestVersion"] == 2 and manifest["fixtureCorpusVersion"] == 11
    assert manifest["wireSeries"] == prodigy.WIRE_SERIES
    assert manifest["wireProtocolVersion"] == prodigy.WIRE_PROTOCOL_VERSION
    malformed = manifest["malformed"]
@@ -1036,6 +1037,9 @@ def test_blocking_reattach(params: prodigy.ContainerParameters) -> None:
 
       thread = threading.Thread(target=serve, daemon=True)
       thread.start()
+      # One Neuron connects and is gone before the replay; the next stays.
+      with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as short_lived:
+         short_lived.connect(path)
       neuron_end.close()
       restarted = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
       try:
@@ -1122,6 +1126,81 @@ def test_credential_failing(params: prodigy.ContainerParameters) -> None:
    except ValueError:
       pass
    assert len(hub._credential_failures) == prodigy.CREDENTIAL_FAILURE_MAX_REPORTS
+
+
+RETIRING = prodigy.U128(bytes(range(0x01, 0x11)))
+REPLACEMENT = prodigy.U128(bytes(range(0x11, 0x21)))
+
+
+class HandoverDispatch(prodigy.DefaultDispatch):
+   def __init__(self) -> None:
+      self.notices: list[tuple[prodigy.U128, prodigy.U128, int]] = []
+
+   def pairing_handover(
+      self, hub: prodigy.NeuronHub, retiring: prodigy.U128, replacement: prodigy.U128, deadline_ms: int
+   ) -> None:
+      self.notices.append((retiring, replacement, deadline_ms))
+
+
+# The declaration is sent once per connection, only after the Neuron's pong
+# named the capability; a confirmation needs the declaration.
+def test_pairing_handover(params: prodigy.ContainerParameters) -> None:
+   topic = prodigy.ContainerTopic
+   notice = prodigy.parse_message_frame(fixture_bytes("frame.pairing_handover.notice.bin"))
+   confirm = fixture_bytes("frame.pairing_handover.confirm.bin")
+   declare = fixture_bytes("frame.pairing_handover.declare.bin")
+   assert notice == prodigy.MessageFrame(topic.PAIRING_HANDOVER, fixture_bytes("payload.pairing_handover.notice.bin"))
+   assert prodigy.decode_pairing_handover_notice(notice.payload) == prodigy.PairingHandover(RETIRING, REPLACEMENT, 30_000)
+   assert prodigy.build_pairing_handover_confirm_payload(RETIRING) == fixture_bytes("payload.pairing_handover.confirm.bin")
+   assert prodigy.build_pairing_handover_confirm_frame(RETIRING) == confirm
+   assert prodigy.build_message_frame(topic.PAIRING_HANDOVER) == declare
+
+   sent: list[bytes] = []
+   dispatch = HandoverDispatch()
+   hub = prodigy.NeuronHub.borrowed_transport(dispatch, params, fd=0, env={})
+   hub._frame_sink = sent.append
+   ping = prodigy.build_message_frame(topic.PING)
+   older = prodigy.parse_message_frame(fixture_bytes("frame.pong.capabilities.bin"))
+   capable = prodigy.parse_message_frame(fixture_bytes("frame.pong.capabilities_handover.bin"))
+   declaration = prodigy.parse_message_frame(declare)
+   # Undeclared: a capable Neuron hears nothing.
+   assert hub.handle_frame(capable) == []
+   assert hub.adopt_neuron_fd(0) == []
+
+   hub.declare_pairing_handover()
+   hub.declare_pairing_handover()
+   hub.confirm_pairing_handover(RETIRING)
+   assert sent == [ping]
+   assert hub.handle_frame(prodigy.MessageFrame(topic.PONG, b"")) == []
+   assert hub.handle_frame(older) == []
+   assert hub.handle_frame(capable) == [declaration]
+   assert hub.handle_frame(capable) == []
+   hub.declare_pairing_handover()
+   assert sent == [ping]
+   hub.confirm_pairing_handover(RETIRING)
+   assert sent == [ping, confirm]
+   try:
+      hub.confirm_pairing_handover(prodigy.U128(bytes(16)))
+      raise AssertionError("a zero secret was confirmed")
+   except ValueError:
+      pass
+
+   assert hub.handle_frame(notice) == [] and hub.handle_frame(notice) == []
+   assert dispatch.notices == [(RETIRING, REPLACEMENT, 30_000)] * 2
+   try:
+      hub.handle_frame(declaration)
+      raise AssertionError("an empty notice was accepted")
+   except prodigy.ProtocolError:
+      pass
+   assert len(dispatch.notices) == 2
+
+   # A new Neuron is asked again, once for both, and then hears both.
+   hub.report_credential_failing(prodigy.CredentialKind.API, "telnyx_bearer", 7)
+   assert len(sent) == 3
+   assert hub.adopt_neuron_fd(0) == [prodigy.MessageFrame(topic.PING, b"")]
+   hub.confirm_pairing_handover(RETIRING)
+   assert len(sent) == 3
+   assert [frame.topic for frame in hub.handle_frame(capable)] == [topic.CREDENTIAL_FAILING, topic.PAIRING_HANDOVER]
 
 
 # Without a listener, stop also ends run_forever without waiting for EOF.
@@ -1282,6 +1361,59 @@ async def test_reactor_held_frames_skip_what_the_replay_carries(params: prodigy.
             prodigy.ContainerTopic.PING,
          ], [frame.topic for frame in frames]
          assert prodigy.decode_resource_delta_payload(frames[1].payload).phase == prodigy.ResourceDeltaPhase.ADOPTED
+      finally:
+         restarted.close()
+         neuron_b.close()
+         listener.close()
+
+
+# A new Neuron hears the declaration again after its pong. A confirmation sent
+# during the accept wait was for the connection that is gone.
+async def test_reactor_pairing_handover(params: prodigy.ContainerParameters) -> None:
+   loop = asyncio.get_running_loop()
+   topic = prodigy.ContainerTopic
+   capable = fixture_bytes("frame.pong.capabilities_handover.bin")
+   with tempfile.TemporaryDirectory() as directory:
+      listener, path = _neuron_listener(directory)
+      reactor = prodigy.AsyncioReactor()
+      neuron_a, neuron_b = socket.socketpair()
+      restarted = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+      dispatch = HandoverDispatch()
+      neuron = prodigy.AsyncioNeuron(
+         dispatch, params, fd=neuron_a.detach(), env={prodigy.NEURON_LISTENER_FD_ENV: str(listener.fileno())}
+      )
+      try:
+         neuron_b.setblocking(False)
+         restarted.setblocking(False)
+         handle = reactor.attach_neuron(neuron)
+         await handle.declare_pairing_handover()
+         assert [frame.topic for frame in await _recv_frames(neuron_b, 1)] == [topic.PING]
+         neuron_b.sendall(capable)
+         [declaration] = await _recv_frames(neuron_b, 1)
+         assert declaration == prodigy.MessageFrame(topic.PAIRING_HANDOVER, b"")
+         neuron_b.sendall(fixture_bytes("frame.pairing_handover.notice.bin"))
+         await handle.confirm_pairing_handover(RETIRING)
+         [confirm] = await _recv_frames(neuron_b, 1)
+         assert confirm == prodigy.MessageFrame(topic.PAIRING_HANDOVER, RETIRING.bytes)
+         try:
+            await handle.confirm_pairing_handover(prodigy.U128(bytes(16)))
+            raise AssertionError("a zero secret was confirmed")
+         except ValueError:
+            pass
+
+         neuron_b.close()
+         await _await_reattach_wait(neuron)
+         neuron.hub.confirm_pairing_handover(RETIRING)
+         neuron.hub.publish_statistics([prodigy.MetricPair(7, 9)])
+         await loop.sock_connect(restarted, path)
+         frames = await _recv_frames(restarted, 2)
+         assert [frame.topic for frame in frames] == [topic.PING, topic.STATISTICS]
+         restarted.sendall(capable)
+         assert await _recv_frames(restarted, 1) == [declaration]
+         restarted.sendall(prodigy.build_message_frame(topic.STOP))
+         event = await asyncio.wait_for(reactor.next(), timeout=2.0)
+         assert event.neuron == prodigy.NeuronEvent.SHUTDOWN, event
+         assert dispatch.notices == [(RETIRING, REPLACEMENT, 30_000)]
       finally:
          restarted.close()
          neuron_b.close()
@@ -1619,10 +1751,12 @@ def main() -> None:
    test_neuron_listener_discovery(params)
    test_blocking_reattach(params)
    test_credential_failing(params)
+   test_pairing_handover(params)
    test_blocking_run_forever_returns_at_stop(params)
    asyncio.run(test_reactor_reattach(params))
    asyncio.run(test_reactor_send_fails_once_the_stream_is_final(params))
    asyncio.run(test_reactor_held_frames_skip_what_the_replay_carries(params))
+   asyncio.run(test_reactor_pairing_handover(params))
    asyncio.run(test_reactor_held_frames_are_bounded(params))
    print("python prodigy-sdk tests passed")
 

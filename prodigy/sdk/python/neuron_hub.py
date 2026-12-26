@@ -23,7 +23,7 @@ from pyaegis import Aegis128L
 
 SDK_VERSION = "2.0.0"
 WIRE_SERIES = "WIRE_V3"
-WIRE_PROTOCOL_VERSION = 7
+WIRE_PROTOCOL_VERSION = 8
 AEGIS_ALIGNMENT = 16
 AEGIS_HEADER_BYTES = 24
 AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -473,6 +473,9 @@ class ContainerTopic(IntEnum):
    # A read of a panel the deployment plan declares. This SDK does not answer
    # it yet; it accepts the topic and ignores the body.
    PANEL = 44
+   # Move from one subscription pairing to another: the container declares that
+   # it handles the notice, the Neuron sends it, the container confirms.
+   PAIRING_HANDOVER = 45
 
 
 class CredentialKind(IntEnum):
@@ -486,6 +489,7 @@ class CredentialKind(IntEnum):
 # The Neuron's pong names what it accepts in 8 little-endian bytes. An older
 # Neuron's pong is empty.
 NEURON_CAPABILITY_CREDENTIAL_FAILING = 1 << 0
+NEURON_CAPABILITY_PAIRING_HANDOVER = 1 << 2
 _CREDENTIAL_FAILURE_VERSION = 1
 _CREDENTIAL_FAILURE_MAX_NAME_BYTES = 256
 CREDENTIAL_FAILURE_MAX_REASON_BYTES = 128
@@ -1195,6 +1199,17 @@ def build_credential_failing_frame(kind: CredentialKind, name: str, generation: 
    )
 
 
+def build_pairing_handover_confirm_payload(retiring: U128) -> bytes:
+   """The 16 bytes of the retiring pairing's secret."""
+   if not any(retiring.bytes):
+      raise ValueError("a pairing handover confirmation needs a nonzero secret")
+   return retiring.bytes
+
+
+def build_pairing_handover_confirm_frame(retiring: U128) -> bytes:
+   return build_message_frame(ContainerTopic.PAIRING_HANDOVER, build_pairing_handover_confirm_payload(retiring))
+
+
 def aegis_frame_bytes_for_plaintext(plaintext_bytes: int) -> int:
    return (AEGIS_HEADER_BYTES + plaintext_bytes + AEGIS_TAG_BYTES + (AEGIS_ALIGNMENT - 1)) & ~(AEGIS_ALIGNMENT - 1)
 
@@ -1411,6 +1426,35 @@ def decode_single_holder_notice(payload: bytes) -> SingleHolderNotice:
    )
 
 
+# The pairing handover notice: exactly 36 bytes, little-endian, packed:
+# retiring u128, replacement u128, deadline_ms u32.
+PAIRING_HANDOVER_NOTICE_BYTES = 36
+PAIRING_HANDOVER_MAX_DEADLINE_MS = 600_000
+
+
+@dataclass(frozen=True)
+class PairingHandover:
+   """Move from one subscription pairing to another, both named by secret."""
+
+   retiring: U128
+   replacement: U128
+   deadline_ms: int
+
+
+def decode_pairing_handover_notice(payload: bytes) -> PairingHandover:
+   """Strict: exactly 36 bytes, two different nonzero secrets and a deadline of
+   1..600000 ms."""
+   if len(payload) != PAIRING_HANDOVER_NOTICE_BYTES:
+      raise ProtocolError("pairing handover notice must be exactly 36 bytes")
+   retiring, replacement = bytes(payload[:16]), bytes(payload[16:32])
+   deadline_ms = int.from_bytes(payload[32:], "little")
+   if not any(retiring) or not any(replacement) or retiring == replacement:
+      raise ProtocolError("invalid pairing handover secrets")
+   if not 0 < deadline_ms <= PAIRING_HANDOVER_MAX_DEADLINE_MS:
+      raise ProtocolError("invalid pairing handover deadline")
+   return PairingHandover(U128(retiring), U128(replacement), deadline_ms)
+
+
 def encode_single_holder_notice(notice: SingleHolderNotice) -> bytes:
    return _SINGLE_HOLDER_NOTICE.pack(
       SINGLE_HOLDER_NOTICE_VERSION,
@@ -1556,6 +1600,18 @@ class NeuronHubDispatch(abc.ABC):
       """
       del hub, role, shard_group, generation, is_holder
 
+   def pairing_handover(self, hub: "NeuronHub", retiring: U128, replacement: U128, deadline_ms: int) -> None:
+      """Move from one subscription pairing to another, both named by secret;
+      only after NeuronHub.declare_pairing_handover. Send new work on the
+      replacement (connect first if needed), finish what is in flight on the
+      retiring pairing, close that connection and call
+      NeuronHub.confirm_pairing_handover; Prodigy then revokes it, and does so
+      anyway after deadline_ms. Keep the retiring pairing in your table until
+      that revoke. If the replacement is revoked first, the retiring pairing is
+      in normal use again: reconnect if you closed it. Ignore a pairing you do
+      not hold; a notice may be repeated."""
+      del hub, retiring, replacement, deadline_ms
+
 
 class DefaultDispatch(NeuronHubDispatch):
    def begin_shutdown(self, hub: "NeuronHub") -> None:
@@ -1596,6 +1652,8 @@ class NeuronHub:
       # generation) and its payload. A new Neuron connection hears all of them
       # again; the first _credential_failures_sent went out on this one.
       self._credential_failures: list[tuple[tuple[int, str, int], bytes]] = []
+      # Latched by declare_pairing_handover and sent once per Neuron connection.
+      self._pairing_handover_declared = False
       self._forget_neuron_capabilities()
       # Set by an event-loop owner of a non-blocking transport: every encoded
       # frame goes to it, in call order, instead of a blocking write.
@@ -1719,12 +1777,13 @@ class NeuronHub:
    def replay_frames(self) -> list[MessageFrame]:
       """What a new Neuron connection hears first: the ready frames if
       signal_ready was called, then runtimeReady if signal_runtime_ready was,
-      then a ping if a credential was reported failing."""
+      then a ping if a credential was reported failing or pairing handover was
+      declared."""
       frames = self.ready_frames() if self._ready_latched else []
       if self._runtime_ready_latched:
          frames.append(MessageFrame(ContainerTopic.RUNTIME_READY, b""))
-      # Ask the new Neuron whether it accepts the reports it has not heard.
-      if self._credential_failures:
+      # Ask the new Neuron whether it accepts what it has not heard.
+      if self._credential_failures or self._pairing_handover_declared:
          frames.append(MessageFrame(ContainerTopic.PING, b""))
       return frames
 
@@ -1755,7 +1814,7 @@ class NeuronHub:
       previous = self.fd
       self.fd = fd
       self._forget_neuron_capabilities()
-      self._neuron_capabilities_asked = bool(self._credential_failures)
+      self._neuron_capabilities_asked = bool(self._credential_failures) or self._pairing_handover_declared
       if self._owns_transport and previous >= 0 and previous != fd:
          try:
             os.close(previous)
@@ -1767,13 +1826,31 @@ class NeuronHub:
       """Accept the next Neuron connection on the listener and replay the
       latched ready and runtimeReady frames on it. For callers driving
       run_once themselves; run_forever does this on its own."""
-      for frame in self.adopt_neuron_fd(self.accept_neuron()):
-         self.send_frame(frame)
+      while True:
+         frames = self.adopt_neuron_fd(self.accept_neuron())
+         try:
+            for frame in frames:
+               self.send_frame(frame)
+            return
+         except OSError as error:
+            # This Neuron went away before it heard the replay: wait for the
+            # next one.
+            if not _is_neuron_connection_loss(error):
+               raise
 
    def _forget_neuron_capabilities(self) -> None:
       self._credential_failures_sent = 0
       self._neuron_capabilities_asked = False
       self._neuron_accepts_credential_failures = False
+      self._neuron_accepts_pairing_handover = False
+      self._pairing_handover_declaration_sent = False
+
+   def _neuron_capabilities_frames(self) -> list[MessageFrame]:
+      """The ping that asks this connection's Neuron what it accepts, once."""
+      if self._neuron_capabilities_asked:
+         return []
+      self._neuron_capabilities_asked = True
+      return [MessageFrame(ContainerTopic.PING, b"")]
 
    def _credential_failure_frames(self) -> list[MessageFrame]:
       """The reports this connection has not carried. An older Neuron closes
@@ -1782,10 +1859,7 @@ class NeuronHub:
       if self._credential_failures_sent == len(self._credential_failures):
          return []
       if not self._neuron_accepts_credential_failures:
-         if self._neuron_capabilities_asked:
-            return []
-         self._neuron_capabilities_asked = True
-         return [MessageFrame(ContainerTopic.PING, b"")]
+         return self._neuron_capabilities_frames()
       unsent = self._credential_failures[self._credential_failures_sent:]
       self._credential_failures_sent = len(self._credential_failures)
       return [MessageFrame(ContainerTopic.CREDENTIAL_FAILING, payload) for _, payload in unsent]
@@ -1812,6 +1886,33 @@ class NeuronHub:
       self._credential_failures.append((key, payload))
       for frame in self._credential_failure_frames():
          self.send_frame(frame)
+
+   def _pairing_handover_declaration_frames(self) -> list[MessageFrame]:
+      """The declaration if this connection has not carried it, asked for like
+      the credential failure reports."""
+      if not self._pairing_handover_declared or self._pairing_handover_declaration_sent:
+         return []
+      if not self._neuron_accepts_pairing_handover:
+         return self._neuron_capabilities_frames()
+      self._pairing_handover_declaration_sent = True
+      return [MessageFrame(ContainerTopic.PAIRING_HANDOVER, b"")]
+
+   def declare_pairing_handover(self) -> None:
+      """Tell Prodigy that this container handles pairing handover notices; see
+      NeuronHubDispatch.pairing_handover. Call it once: every later Neuron
+      connection hears it again. Without it Prodigy activates the new pairing,
+      waits a fixed overlap and revokes the old one."""
+      self._pairing_handover_declared = True
+      for frame in self._pairing_handover_declaration_frames():
+         self.send_frame(frame)
+
+   def confirm_pairing_handover(self, retiring: U128) -> None:
+      """Tell Prodigy that this container no longer uses the retiring pairing of
+      a notice. Sends nothing if this connection has not carried the
+      declaration: Prodigy then revokes the pairing at the deadline."""
+      payload = build_pairing_handover_confirm_payload(retiring)
+      if self._pairing_handover_declaration_sent:
+         self._send(ContainerTopic.PAIRING_HANDOVER, payload)
 
    def _forget_redelivered_credential_failures(self, delta: CredentialDelta) -> None:
       """A credential delivered again may fail again."""
@@ -1924,9 +2025,13 @@ class NeuronHub:
       elif topic == ContainerTopic.PING:
          outbound.append(MessageFrame(ContainerTopic.PING, b""))
       elif topic == ContainerTopic.PONG:
-         if len(payload) == 8 and int.from_bytes(payload, "little") & NEURON_CAPABILITY_CREDENTIAL_FAILING:
+         capabilities = int.from_bytes(payload, "little") if len(payload) == 8 else 0
+         if capabilities & NEURON_CAPABILITY_CREDENTIAL_FAILING:
             self._neuron_accepts_credential_failures = True
             outbound.extend(self._credential_failure_frames())
+         if capabilities & NEURON_CAPABILITY_PAIRING_HANDOVER:
+            self._neuron_accepts_pairing_handover = True
+            outbound.extend(self._pairing_handover_declaration_frames())
       elif topic == ContainerTopic.STOP:
          self._stop_received = True
          self.dispatch.begin_shutdown(self)
@@ -1987,6 +2092,9 @@ class NeuronHub:
             notice.generation,
             notice.is_holder,
          )
+      elif topic == ContainerTopic.PAIRING_HANDOVER:
+         handover = decode_pairing_handover_notice(payload)
+         self.dispatch.pairing_handover(self, handover.retiring, handover.replacement, handover.deadline_ms)
       elif topic in (ContainerTopic.PONG, ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.STATISTICS):
          pass
       elif topic in (
@@ -2129,10 +2237,14 @@ class _AsyncioDispatchAdapter(NeuronHubDispatch):
    ) -> None:
       self._inner.single_holder(hub, role, shard_group, generation, is_holder)
 
+   def pairing_handover(self, hub: NeuronHub, retiring: U128, replacement: U128, deadline_ms: int) -> None:
+      self._inner.pairing_handover(hub, retiring, replacement, deadline_ms)
 
-# "ready", "runtime_ready", or a credential failure's kind, name, generation
-# and reason.
-_NeuronCommand = str | tuple[CredentialKind, str, int, str]
+
+# "ready", "runtime_ready", "declare_pairing_handover", a credential failure's
+# kind, name, generation and reason, or the secret of the retiring pairing to
+# confirm.
+_NeuronCommand = str | tuple[CredentialKind, str, int, str] | U128
 
 
 class AsyncioNeuron:
@@ -2269,12 +2381,19 @@ class AsyncioNeuron:
       ready_replayed = any(frame.topic == ContainerTopic.HEALTHY for frame in replay_frames)
       # Held frames follow the replay, minus what it already carries: healthy
       # and runtimeReady, and the resize answer when ready is replayed (the
-      # replay holds the latest answer). Credential failures wait for the new
-      # Neuron's pong.
+      # replay holds the latest answer). Credential failures and the pairing
+      # handover declaration wait for the new Neuron's pong; a handover
+      # confirmation was for the old connection.
       held = [
          frame
          for frame in self._outbound
-         if _frame_topic(frame) not in (ContainerTopic.HEALTHY, ContainerTopic.RUNTIME_READY, ContainerTopic.CREDENTIAL_FAILING)
+         if _frame_topic(frame)
+         not in (
+            ContainerTopic.HEALTHY,
+            ContainerTopic.RUNTIME_READY,
+            ContainerTopic.CREDENTIAL_FAILING,
+            ContainerTopic.PAIRING_HANDOVER,
+         )
          and not (ready_replayed and _frame_topic(frame) == ContainerTopic.RESOURCE_DELTA)
       ]
       self._outbound.clear()
@@ -2319,6 +2438,10 @@ class AsyncioNeuron:
                   self.hub.signal_ready()
                elif command == "runtime_ready":
                   self.hub.signal_runtime_ready()
+               elif command == "declare_pairing_handover":
+                  self.hub.declare_pairing_handover()
+               elif isinstance(command, U128):
+                  self.hub.confirm_pairing_handover(command)
                elif isinstance(command, tuple):
                   try:
                      self.hub.report_credential_failing(*command)
@@ -2406,3 +2529,13 @@ class AsyncioNeuronHandle:
       # A malformed report fails here, not in the reactor.
       build_credential_failing_payload(kind, name, generation, reason)
       await self._commands.put((kind, name, generation, reason))
+
+   async def declare_pairing_handover(self) -> None:
+      """See NeuronHub.declare_pairing_handover."""
+      await self._commands.put("declare_pairing_handover")
+
+   async def confirm_pairing_handover(self, retiring: U128) -> None:
+      """See NeuronHub.confirm_pairing_handover."""
+      # A zero secret fails here, not in the reactor.
+      build_pairing_handover_confirm_payload(retiring)
+      await self._commands.put(retiring)

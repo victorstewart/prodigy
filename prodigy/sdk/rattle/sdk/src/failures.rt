@@ -46,8 +46,20 @@ pub struct CredentialFailures
 {
    reports: Vec<Report>,
    sent: usize,
-   has_asked: bool,
    is_accepted: bool,
+}
+
+/// Asks a connection once, with a ping, what its Neuron accepts. An older one closes the stream on an unknown topic, so
+/// whatever needs a capability follows the pong that names it.
+pub fn ask_capabilities(has_asked: &mut bool) -> Vec<MessageFrame>
+{
+   let mut frames = Vec::new();
+   if !*has_asked
+   {
+      *has_asked = true;
+      frames.push(MessageFrame { topic: ContainerTopic::Ping, payload: Vec::new() });
+   }
+   frames
 }
 
 impl CredentialFailures
@@ -55,7 +67,6 @@ impl CredentialFailures
    pub fn forget_neuron(&mut self)
    {
       self.sent = 0;
-      self.has_asked = false;
       self.is_accepted = false;
    }
 
@@ -64,9 +75,8 @@ impl CredentialFailures
       self.is_accepted = true;
    }
 
-   /// What this connection has yet to carry. An older Neuron closes the stream on an unknown topic, so the first report
-   /// only asks, with a ping. The reports follow a pong that names the capability.
-   pub fn take_frames(&mut self) -> Vec<MessageFrame>
+   /// What this connection has yet to carry. The first report only asks.
+   pub fn take_frames(&mut self, has_asked: &mut bool) -> Vec<MessageFrame>
    {
       let mut frames = Vec::new();
       if self.sent == self.reports.len()
@@ -75,12 +85,7 @@ impl CredentialFailures
       }
       if !self.is_accepted
       {
-         if !self.has_asked
-         {
-            self.has_asked = true;
-            frames.push(MessageFrame { topic: ContainerTopic::Ping, payload: Vec::new() });
-         }
-         return frames;
+         return ask_capabilities(has_asked);
       }
       for report in &self.reports[self.sent..]
       {

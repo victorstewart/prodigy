@@ -483,6 +483,69 @@ function testCredentialFailing(parameters: sdk.ContainerParameters): void
    }, RangeError)
 }
 
+// The declaration goes out once per connection and only after the pong named
+// the capability; a confirmation only on a connection that declared.
+function testPairingHandover(parameters: sdk.ContainerParameters): void
+{
+   const retiring = new sdk.U128(byteRange(0x01))
+   const replacement = new sdk.U128(byteRange(0x11))
+   const declare = sdk.parseMessageFrame(fixtureBytes("frame.pairing_handover.declare.bin"))
+   const notice = sdk.parseMessageFrame(fixtureBytes("frame.pairing_handover.notice.bin"))
+   const confirm = fixtureBytes("frame.pairing_handover.confirm.bin")
+   assert.equal(notice.topic, 45)
+   assert.deepEqual(notice.payload, fixtureBytes("payload.pairing_handover.notice.bin"))
+   assert.deepEqual(sdk.decodePairingHandoverNotice(notice.payload), { retiring, replacement, deadlineMs: 30000 })
+   assert.deepEqual(sdk.buildPairingHandoverConfirmPayload(retiring), fixtureBytes("payload.pairing_handover.confirm.bin"))
+   assert.deepEqual(sdk.buildPairingHandoverConfirmFrame(retiring), confirm)
+
+   class Dispatch extends sdk.NeuronHubDispatch
+   {
+      events: sdk.PairingHandover[] = []
+
+      override pairingHandover(_hub: sdk.NeuronHub, retiring: sdk.U128, replacement: sdk.U128, deadlineMs: number): void
+      {
+         this.events.push({ retiring, replacement, deadlineMs })
+      }
+   }
+
+   const sent: Buffer[] = []
+   const dispatch = new Dispatch()
+   const hub = new sdk.NeuronHub(dispatch, parameters, 0, false, { listenerFD: null, write: (bytes) => { sent.push(bytes) } })
+   const ping = sdk.buildMessageFrame(sdk.ContainerTopic.Ping)
+   const capable = sdk.parseMessageFrame(fixtureBytes("frame.pong.capabilities_handover.bin"))
+   const incapable = sdk.parseMessageFrame(fixtureBytes("frame.pong.capabilities.bin"))
+   assert.deepEqual(hub.handleFrame(capable), [])
+   assert.deepEqual(hub.reattachFrames(), [])
+   hub.declarePairingHandover()
+   hub.declarePairingHandover()
+   assert.deepEqual(sent, [ping])
+   assert.deepEqual(hub.handleFrame({ topic: sdk.ContainerTopic.Pong, payload: Buffer.alloc(0) }), [])
+   assert.deepEqual(hub.handleFrame(incapable), [])
+   hub.confirmPairingHandover(retiring)
+   assert.equal(sent.length, 1)
+   assert.deepEqual(hub.handleFrame(capable), [declare])
+   assert.deepEqual(hub.handleFrame(capable), [])
+   hub.declarePairingHandover()
+   assert.equal(sent.length, 1)
+
+   assert.deepEqual(hub.handleFrame(notice), [])
+   assert.deepEqual(dispatch.events, [{ retiring, replacement, deadlineMs: 30000 }])
+   hub.confirmPairingHandover(retiring)
+   assert.deepEqual(sent.slice(1), [confirm])
+   assert.throws(() => hub.confirmPairingHandover(new sdk.U128(Buffer.alloc(16))), RangeError)
+   assert.throws(() => hub.handleFrame({ topic: sdk.ContainerTopic.PairingHandover, payload: notice.payload.subarray(0, 35) }), sdk.ProtocolError)
+   assert.equal(dispatch.events.length, 1)
+
+   // A new Neuron is asked once for both, and hears no confirmation before
+   // the declaration.
+   hub.reportCredentialFailing(sdk.CredentialKind.Api, "telnyx_bearer", 7n, "HTTP 401")
+   assert.deepEqual(hub.reattachFrames().map((value) => value.topic), [sdk.ContainerTopic.Ping])
+   const count = sent.length
+   hub.confirmPairingHandover(retiring)
+   assert.equal(sent.length, count)
+   assert.deepEqual(hub.handleFrame(capable).map((value) => value.topic), [sdk.ContainerTopic.CredentialFailing, sdk.ContainerTopic.PairingHandover])
+}
+
 function testStatefulMemberRetired(parameters: sdk.ContainerParameters): void
 {
    const payload = fixtureBytes("payload.stateful_member_retired.notice.bin")
@@ -862,7 +925,7 @@ function testContainerParametersRejections(): void
    const startup = fixtureBytes("startup.container_parameters.full.bin")
    assert.equal(sdk.SDK_VERSION, "2.0.0")
    assert.equal(sdk.WIRE_SERIES, "WIRE_V3")
-   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 7)
+   assert.equal(sdk.WIRE_PROTOCOL_VERSION, 8)
    for (const magic of ["PRDPAR01", "PRDPAR02", "PRDPAR03", "PRDPBF03"])
    {
       const unsupported = Buffer.from(startup)
@@ -912,9 +975,10 @@ function testMalformedFixtures(): void
       containerParameters: sdk.decodeContainerParameters,
       singleHolderNotice: sdk.decodeSingleHolderNotice,
       statefulMemberRetiredNotice: sdk.decodeStatefulMemberRetirementPayload,
+      pairingHandoverNotice: sdk.decodePairingHandoverNotice,
    }
    assert.equal(manifest.manifestVersion, 2)
-   assert.equal(manifest.fixtureCorpusVersion, 10)
+   assert.equal(manifest.fixtureCorpusVersion, 11)
    assert.equal(manifest.wireSeries, sdk.WIRE_SERIES)
    assert.equal(manifest.wireProtocolVersion, sdk.WIRE_PROTOCOL_VERSION)
    assert.ok(manifest.malformed.length > 0)
@@ -1125,6 +1189,29 @@ async function testAsyncNeuronShutdownReset(dir: string): Promise<void>
    assert.equal(await run.exit, 0)
 }
 
+// The Neuron ends the stream only after the container has exited, so the
+// container must exit by itself, and not before its last frames are sent.
+async function testAsyncNeuronShutdownExit(dir: string): Promise<void>
+{
+   const run = await startContainerChild(dir, "shutdown-exit")
+   run.neuron.socket.pause()
+   run.neuron.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   assert.deepEqual(await run.lines.next(), { queued: 128 })
+   await new Promise((resolve) => setTimeout(resolve, 200))
+   assert.equal(run.child.exitCode, null)
+   run.neuron.socket.resume()
+   for (let frame = 0; frame < 128; frame += 1)
+   {
+      const received = await run.neuron.next()
+      assert.equal(received.topic, sdk.ContainerTopic.Statistics)
+      assert.deepEqual(sdk.decodeMetricPairs(received.payload)[1023], { key: 1023n, value: 3069n })
+   }
+   const timer = setTimeout(() => { run.child.kill("SIGKILL") }, 10_000)
+   assert.equal(await run.exit, 0)
+   clearTimeout(timer)
+}
+
 async function testAsyncNeuronClosedWrite(dir: string): Promise<void>
 {
    const run = await startContainerChild(dir, "closed-write", null, [dir])
@@ -1228,6 +1315,48 @@ async function testAsyncNeuronReattachQueued(dir: string): Promise<void>
    assert.deepEqual(sdk.decodeMetricPairs(statistics.payload), [{ key: 9n, value: 10n }])
    restarted.send(sdk.ContainerTopic.Ping)
    assert.deepEqual(await restarted.next(), { topic: sdk.ContainerTopic.Ping, payload: Buffer.alloc(0) })
+
+   restarted.send(sdk.ContainerTopic.Stop)
+   assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
+   restarted.socket.end()
+   assert.equal(await run.exit, 0)
+}
+
+// The next Neuron is asked and hears the declaration again, but not a
+// confirmation made while no Neuron stream was open.
+async function testAsyncNeuronPairingHandover(dir: string): Promise<void>
+{
+   const listenerPath = path.join(dir, "handover.sock")
+   const listener = await listenUnix(listenerPath)
+   const run = await startContainerChild(dir, "pairing-handover", listener, [dir])
+   const reachablePath = `${listenerPath}.reachable`
+   fs.renameSync(listenerPath, reachablePath)
+   listener.close()
+
+   const ping = { topic: sdk.ContainerTopic.Ping, payload: Buffer.alloc(0) }
+   const capabilities = Buffer.from([7, 0, 0, 0, 0, 0, 0, 0])
+   const declare = { topic: sdk.ContainerTopic.PairingHandover, payload: Buffer.alloc(0) }
+   const notice = fixtureBytes("payload.pairing_handover.notice.bin")
+   const noticed = { retiring: "0102030405060708090a0b0c0d0e0f10", replacement: "1112131415161718191a1b1c1d1e1f20", deadlineMs: 30000 }
+   assert.deepEqual(await run.neuron.next(), ping)
+   run.neuron.send(sdk.ContainerTopic.Pong, capabilities)
+   assert.deepEqual(await run.neuron.next(), declare)
+   run.neuron.send(sdk.ContainerTopic.PairingHandover, notice)
+   assert.deepEqual(await run.lines.next(), noticed)
+
+   run.neuron.socket.end()
+   await new Promise((resolve) => setTimeout(resolve, 100))
+   fs.writeFileSync(path.join(dir, "handover-stream-lost"), "")
+   assert.deepEqual(await run.lines.next(), { queued: true })
+
+   const restarted = new NeuronEnd(await connectUnix(reachablePath))
+   assert.deepEqual(await restarted.next(), ping)
+   assert.equal((await restarted.next()).topic, sdk.ContainerTopic.Statistics)
+   restarted.send(sdk.ContainerTopic.Pong, capabilities)
+   assert.deepEqual(await restarted.next(), declare)
+   restarted.send(sdk.ContainerTopic.PairingHandover, notice)
+   assert.deepEqual(await run.lines.next(), noticed)
+   assert.deepEqual(await restarted.next(), sdk.parseMessageFrame(fixtureBytes("frame.pairing_handover.confirm.bin")))
 
    restarted.send(sdk.ContainerTopic.Stop)
    assert.deepEqual(await run.lines.next(), { event: sdk.NeuronEvent.Shutdown })
@@ -1420,12 +1549,14 @@ async function testAsyncNeuron(): Promise<void>
    {
       await testAsyncNeuronBackpressure(dir)
       await testAsyncNeuronShutdownReset(dir)
+      await testAsyncNeuronShutdownExit(dir)
       await testAsyncNeuronClosedWrite(dir)
       await testAsyncNeuronCredentialsAckOrder(dir)
       await testAsyncNeuronRuntimeReady(dir)
       await testNeuronListenerDiscovery(dir, sdk.decodeContainerParameters(fixtureBytes("startup.container_parameters.full.bin")))
       await testAsyncNeuronReattach(dir)
       await testAsyncNeuronReattachQueued(dir)
+      await testAsyncNeuronPairingHandover(dir)
       await testAsyncNeuronListenerValidation(dir)
       await testAsyncNeuronClusterWorker(dir)
       await testAsyncNeuronSequentialListener(dir)
@@ -1532,6 +1663,7 @@ async function main(): Promise<void>
    testPairings(parameters)
    testStatefulMemberRetired(parameters)
    testCredentialFailing(parameters)
+   testPairingHandover(parameters)
    testSingleHolder(parameters)
    testResourceDelta(parameters)
    class Dispatch extends sdk.NeuronHubDispatch

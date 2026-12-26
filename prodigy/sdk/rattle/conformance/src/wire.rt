@@ -35,6 +35,11 @@ pub fn advertisement() -> Pairing
    Pairing { peer_shard_group: NO_SHARD_GROUP, peer_application_name: "Gateway".to_string(), ..subscription() }
 }
 
+pub fn handover() -> PairingHandover
+{
+   PairingHandover { retiring: ascending(0x01), replacement: ascending(0x11), deadline_ms: 30000 }
+}
+
 pub fn check(checks: &mut Checks)
 {
    frames(checks);
@@ -47,7 +52,7 @@ pub fn check(checks: &mut Checks)
    names(checks);
 }
 
-const FRAMES: [(&str, ContainerTopic, u16, &str); 20] = [
+const FRAMES: [(&str, ContainerTopic, u16, &str); 24] = [
    ("frame.advertisement_pairing.activate.bin", ContainerTopic::AdvertisementPairing, 4, "payload.advertisement_pairing.activate.bin"),
    ("frame.credential_failing.api.bin", ContainerTopic::CredentialFailing, 42, "payload.credential_failing.api.bin"),
    ("frame.credentials_refresh.full.bin", ContainerTopic::CredentialsRefresh, 12, "payload.credentials_refresh.full.bin"),
@@ -56,8 +61,12 @@ const FRAMES: [(&str, ContainerTopic, u16, &str); 20] = [
    ("frame.healthy.declared.bin", ContainerTopic::Healthy, 6, "payload.healthy.declared.bin"),
    ("frame.healthy.undeclared.bin", ContainerTopic::Healthy, 6, "payload.healthy.undeclared.bin"),
    ("frame.message.demo.bin", ContainerTopic::Message, 7, "-"),
+   ("frame.pairing_handover.confirm.bin", ContainerTopic::PairingHandover, 45, "payload.pairing_handover.confirm.bin"),
+   ("frame.pairing_handover.declare.bin", ContainerTopic::PairingHandover, 45, ""),
+   ("frame.pairing_handover.notice.bin", ContainerTopic::PairingHandover, 45, "payload.pairing_handover.notice.bin"),
    ("frame.ping.empty.bin", ContainerTopic::Ping, 1, ""),
    ("frame.pong.capabilities.bin", ContainerTopic::Pong, 2, "-"),
+   ("frame.pong.capabilities_handover.bin", ContainerTopic::Pong, 2, "-"),
    ("frame.resource_delta.adopted.bin", ContainerTopic::ResourceDelta, 8, "payload.resource_delta.adopted.bin"),
    ("frame.resource_delta.deferred.bin", ContainerTopic::ResourceDelta, 8, "payload.resource_delta.deferred.bin"),
    ("frame.resource_delta.rejected_below_allocated.bin", ContainerTopic::ResourceDelta, 8, "payload.resource_delta.rejected_below_allocated.bin"),
@@ -259,6 +268,12 @@ fn members(checks: &mut Checks)
    checks.that("failure of generation 0", credential_failing_payload(api, "a", 0, "").is_err());
    checks.that("failure with a long name", credential_failing_payload(api, &"a".repeat(257), 1, "").is_err());
 
+   let bytes = checks.fixture("payload.pairing_handover.notice.bin");
+   checks.that("pairing handover", PairingHandover::decode_payload(&bytes) == Ok(handover()));
+   let bytes = checks.fixture("payload.pairing_handover.confirm.bin");
+   checks.that("handover confirmation", pairing_handover_confirm_payload(&handover().retiring) == Ok(bytes));
+   checks.that("confirmation of nothing", pairing_handover_confirm_payload(&[0; 16]).is_err());
+
    let bytes = checks.fixture("payload.statistics.demo.bin");
    let metrics = [MetricPair { key: 1, value: 2 }, MetricPair { key: 3, value: 4 }];
    checks.that("statistics", statistics_payload(&metrics) == bytes);
@@ -311,7 +326,7 @@ fn startup(checks: &mut Checks)
    checks.that("parameters: the rest", !it.just_crashed && it.datacenter_unique_tag == 23 && it.flags == [44, 55, 66]);
    checks.that("parameters: deployment", it.deployment_id == 0x0005000000000009 && it.task_attempt_number == 1);
    checks.that("parameters: bundle", it.credential_bundle == bundle.ok());
-   checks.that("versions", SDK_VERSION == "2.0.0" && WIRE_SERIES == "WIRE_V3" && WIRE_PROTOCOL_VERSION == 7);
+   checks.that("versions", SDK_VERSION == "2.0.0" && WIRE_SERIES == "WIRE_V3" && WIRE_PROTOCOL_VERSION == 8);
 }
 
 /// A decoder that the manifest names.
@@ -323,6 +338,7 @@ fn is_rejected(decoder: &str, bytes: &[u8]) -> Option<bool>
       "containerParameters" => Some(ContainerParameters::decode(bytes).is_err()),
       "singleHolderNotice" => Some(SingleHolderNotice::decode_payload(bytes).is_err()),
       "statefulMemberRetiredNotice" => Some(decode_retirement(bytes).is_err()),
+      "pairingHandoverNotice" => Some(PairingHandover::decode_payload(bytes).is_err()),
       _ => None,
    }
 }

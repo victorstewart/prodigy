@@ -48,6 +48,8 @@ typedef struct callback_state {
   uint32_t last_single_holder_shard_group;
   uint64_t last_single_holder_generation;
   uint8_t last_single_holder_is_holder;
+  int pairing_handover_count;
+  prodigy_pairing_handover last_pairing_handover;
   int advertisement_pairing_count;
   int subscription_pairing_count;
   prodigy_pairing last_advertisement_pairing;
@@ -336,6 +338,21 @@ static void single_holder(
   state->last_single_holder_shard_group = shard_group;
   state->last_single_holder_generation = generation;
   state->last_single_holder_is_holder = is_holder;
+}
+
+static void pairing_handover(
+    void *context,
+    prodigy_neuron_hub *hub,
+    const prodigy_u128 *retiring,
+    const prodigy_u128 *replacement,
+    uint32_t deadline_ms)
+{
+  callback_state *state = (callback_state *)context;
+  (void)hub;
+  state->pairing_handover_count += 1;
+  state->last_pairing_handover.retiring = *retiring;
+  state->last_pairing_handover.replacement = *replacement;
+  state->last_pairing_handover.deadline_ms = deadline_ms;
 }
 
 static void advertisement_pairing(
@@ -973,6 +990,11 @@ static void test_malformed_fixtures(void)
       prodigy_stateful_member_retirement retirement;
       result = prodigy_decode_stateful_member_retirement_payload(bytes, size, &retirement);
     }
+    else if (strcmp(decoder, "pairingHandoverNotice") == 0)
+    {
+      prodigy_pairing_handover notice;
+      result = prodigy_decode_pairing_handover_notice(bytes, size, &notice);
+    }
     else
     {
       fail_message("unknown malformed fixture decoder");
@@ -1292,6 +1314,122 @@ static void test_credential_failing(void)
   expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "credential failing cleanup failed");
 }
 
+static void write_fixture(int fd, const char *fixture_name)
+{
+  size_t size = 0;
+  uint8_t *fixture = read_fixture_named(fixture_name, &size);
+  write_all(fd, fixture, size);
+  free(fixture);
+}
+
+static void expect_fixture_bytes(const prodigy_bytes *bytes, const char *fixture_name, const char *message)
+{
+  size_t size = 0;
+  uint8_t *fixture = read_fixture_named(fixture_name, &size);
+  expect_bytes_equal(bytes->data, bytes->size, fixture, size, message);
+  free(fixture);
+}
+
+/* The pairing handover declaration is sent once per connection, only after the
+ * Neuron's pong named the capability; a confirmation needs the declaration. */
+static void test_pairing_handover(void)
+{
+  static const uint8_t name[] = "telnyx_bearer";
+  const prodigy_u128 retiring = {{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}};
+  const prodigy_u128 replacement = {{17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}};
+  const prodigy_u128 zero = {{0}};
+  callback_state state;
+  prodigy_neuron_hub_callbacks callbacks;
+  prodigy_neuron_hub *hub = NULL;
+  prodigy_pairing_handover notice;
+  prodigy_bytes frames;
+  uint8_t *payload = NULL;
+  size_t payload_size = 0;
+  int sockets[2] = {-1, -1};
+
+  payload = read_fixture_named("payload.pairing_handover.notice.bin", &payload_size);
+  expect_true(
+      prodigy_decode_pairing_handover_notice(payload, payload_size, &notice) == PRODIGY_RESULT_OK &&
+          memcmp(&notice.retiring, &retiring, sizeof(retiring)) == 0 &&
+          memcmp(&notice.replacement, &replacement, sizeof(replacement)) == 0 && notice.deadline_ms == 30000u,
+      "pairing handover notice decode mismatch");
+  free(payload);
+
+  memset(&state, 0, sizeof(state));
+  memset(&callbacks, 0, sizeof(callbacks));
+  callbacks.pairing_handover = pairing_handover;
+  expect_true(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "pairing handover socketpair failed");
+  hub = create_parameters_hub(&state, sockets[0], &callbacks);
+  expect_true(hub != NULL, "pairing handover hub creation failed");
+
+  /* Undeclared: a capable Neuron hears nothing. */
+  write_fixture(sockets[1], "frame.pong.capabilities_handover.bin");
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "capable pong failed");
+  expect_true(prodigy_neuron_hub_build_reattach_frames(hub, &frames) == PRODIGY_RESULT_OK && frames.size == 0u, "undeclared handover replayed");
+  expect_no_frame(sockets[1], "undeclared handover sent");
+
+  expect_true(
+      prodigy_neuron_hub_declare_pairing_handover(hub) == PRODIGY_RESULT_OK &&
+          prodigy_neuron_hub_declare_pairing_handover(hub) == PRODIGY_RESULT_OK &&
+          prodigy_neuron_hub_confirm_pairing_handover(hub, &retiring) == PRODIGY_RESULT_OK,
+      "pairing handover declaration failed");
+  expect_frame_fixture(sockets[1], "frame.ping.empty.bin", "pairing handover did not ask the neuron first");
+  expect_no_frame(sockets[1], "pairing handover asked twice, or confirmed undeclared");
+  write_fixture(sockets[1], "frame.pong.capabilities.bin");
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "older pong failed");
+  expect_no_frame(sockets[1], "pairing handover declared to an older neuron");
+  write_fixture(sockets[1], "frame.pong.capabilities_handover.bin");
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "capable pong failed");
+  expect_frame_fixture(sockets[1], "frame.pairing_handover.declare.bin", "pairing handover declaration mismatch");
+  write_fixture(sockets[1], "frame.pong.capabilities_handover.bin");
+  expect_true(
+      prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK && prodigy_neuron_hub_declare_pairing_handover(hub) == PRODIGY_RESULT_OK,
+      "repeated declaration failed");
+  expect_no_frame(sockets[1], "pairing handover declared twice");
+
+  write_fixture(sockets[1], "frame.pairing_handover.notice.bin");
+  write_fixture(sockets[1], "frame.pairing_handover.notice.bin");
+  expect_true(
+      prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK && prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK,
+      "pairing handover notice rejected");
+  expect_true(
+      state.pairing_handover_count == 2 &&
+          memcmp(&state.last_pairing_handover.retiring, &retiring, sizeof(retiring)) == 0 &&
+          memcmp(&state.last_pairing_handover.replacement, &replacement, sizeof(replacement)) == 0 &&
+          state.last_pairing_handover.deadline_ms == 30000u,
+      "pairing handover callback mismatch");
+  expect_true(prodigy_neuron_hub_confirm_pairing_handover(hub, &retiring) == PRODIGY_RESULT_OK, "pairing handover confirmation failed");
+  expect_frame_fixture(sockets[1], "frame.pairing_handover.confirm.bin", "pairing handover confirmation mismatch");
+  expect_true(
+      prodigy_neuron_hub_confirm_pairing_handover(hub, &zero) == PRODIGY_RESULT_ARGUMENT &&
+          prodigy_neuron_hub_confirm_pairing_handover(hub, NULL) == PRODIGY_RESULT_ARGUMENT,
+      "a zero secret was confirmed");
+  expect_no_frame(sockets[1], "a zero secret was confirmed");
+
+  /* A new Neuron is asked again, once for both, and then hears both. */
+  expect_true(
+      prodigy_neuron_hub_latch_credential_failure(
+          hub, PRODIGY_CREDENTIAL_KIND_API, name, sizeof(name) - 1u, 7u, (const uint8_t *)"HTTP 401", 8u) == PRODIGY_RESULT_OK &&
+          prodigy_neuron_hub_build_reattach_frames(hub, &frames) == PRODIGY_RESULT_OK,
+      "reattach frames failed");
+  expect_fixture_bytes(&frames, "frame.ping.empty.bin", "reattach did not ask the neuron once");
+  prodigy_bytes_free(&frames);
+  expect_true(prodigy_neuron_hub_confirm_pairing_handover(hub, &retiring) == PRODIGY_RESULT_OK, "early confirmation failed");
+  expect_no_frame(sockets[1], "confirmed before the new declaration");
+  write_fixture(sockets[1], "frame.pong.capabilities_handover.bin");
+  expect_true(prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_OK, "capable pong failed");
+  expect_frame_fixture(sockets[1], "frame.credential_failing.api.bin", "credential failing not replayed");
+  expect_frame_fixture(sockets[1], "frame.pairing_handover.declare.bin", "pairing handover not declared again");
+
+  /* An empty body is only the container's own declaration. */
+  write_fixture(sockets[1], "frame.pairing_handover.declare.bin");
+  expect_true(
+      prodigy_neuron_hub_run_once(hub) == PRODIGY_RESULT_PROTOCOL && state.pairing_handover_count == 2,
+      "an empty pairing handover notice was accepted");
+  prodigy_neuron_hub_destroy(hub);
+  expect_true(close(sockets[0]) == 0 && close(sockets[1]) == 0, "pairing handover cleanup failed");
+}
+
 /* A restarted Neuron connects to the listener named by
  * PRODIGY_NEURON_LISTENER_FD. run_forever must accept it, replay ready and
  * runtimeReady on it, and keep reading until `stop`, where it returns OK
@@ -1377,9 +1515,14 @@ static void test_reattach(void)
 
   /* The Neuron restarts: its old stream closes and the new Neuron connects
    * to the listener, then sends ping, stop, ping and keeps the stream
-   * open: run_forever returns at stop and leaves the last ping unread. */
+   * open: run_forever returns at stop and leaves the last ping unread. A
+   * Neuron before it connected and was gone before the replay. */
   expect_true(close(sockets[1]) == 0, "reattach close peer failed");
   sockets[1] = -1;
+  neuron = socket(AF_UNIX, SOCK_STREAM, 0);
+  expect_true(neuron >= 0, "reattach short-lived neuron socket failed");
+  expect_true(connect(neuron, (const struct sockaddr *)&address, sizeof(address)) == 0, "reattach short-lived connect failed");
+  expect_true(close(neuron) == 0, "reattach short-lived close failed");
   neuron = socket(AF_UNIX, SOCK_STREAM, 0);
   expect_true(neuron >= 0, "reattach neuron socket failed");
   expect_true(connect(neuron, (const struct sockaddr *)&address, sizeof(address)) == 0, "reattach connect failed");
@@ -2664,6 +2807,7 @@ int main(void)
   test_application_name_rule();
   test_malformed_fixtures();
   test_credential_failing();
+  test_pairing_handover();
   test_reattach();
   test_control_payload_tolerance();
   test_utf8_reasons();

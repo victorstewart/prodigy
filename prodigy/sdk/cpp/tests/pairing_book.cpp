@@ -109,6 +109,48 @@ int main(void)
            "a second revoke changes nothing");
   }
 
+  {
+    // New work goes to the replacement until either side is revoked.
+    const ProdigySDK::Pairing retiring = makePairing(0x01, 0x20);
+    const ProdigySDK::Pairing replacement = makePairing(0x11, 0x30);
+    const auto keyOf = [](const ProdigySDK::Pairing& pairing) {
+      return ProdigySDK::Opinionated::PairingKey::fromSubscription(pairing);
+    };
+    PairingBook book;
+    const auto usable = [&] {
+      std::string secrets;
+      for (const ProdigySDK::Pairing& pairing : book.subscriptionsTo("Inventory", ProdigySDK::ServiceRole::clients, 2))
+      {
+        secrets += pairing.secret == retiring.secret ? 'a' : 'b';
+      }
+      return secrets;
+    };
+    (void)book.applySubscriptionPairing(retiring);
+    expect(book.applyPairingHandover(retiring.secret, replacement.secret) == false &&
+               book.applyPairingHandover(replacement.secret, retiring.secret) == false && usable() == "a",
+           "a handover with a pairing the book does not hold is ignored");
+    (void)book.applySubscriptionPairing(replacement);
+    expect(usable() == "ab", "both pairings are in use before the notice");
+    expect(book.applyPairingHandover(retiring.secret, replacement.secret) &&
+               book.applyPairingHandover(retiring.secret, replacement.secret) && book.isRetiring(keyOf(retiring)) &&
+               book.isRetiring(keyOf(replacement)) == false && usable() == "b" && book.subscriptions().size() == 2,
+           "a retiring pairing gets no new work and stays held");
+    expect(book.applySubscriptionPairing(retiring).has_value() == false &&
+               book.applySubscriptionPairing(revoked(makePairing(0x11, 0x40))).has_value() == false && usable() == "b",
+           "a replayed activate and a stale revoke leave the handover alone");
+
+    (void)book.applySubscriptionPairing(revoked(replacement));
+    expect(book.isRetiring(keyOf(retiring)) == false && usable() == "a",
+           "without its replacement the retiring pairing is in normal use again");
+    (void)book.applySubscriptionPairing(replacement);
+    expect(usable() == "ab", "a replacement that returns does not bring the handover back");
+
+    (void)book.applyPairingHandover(retiring.secret, replacement.secret);
+    (void)book.applySubscriptionPairing(revoked(retiring));
+    (void)book.applySubscriptionPairing(retiring);
+    expect(book.isRetiring(keyOf(retiring)) == false && usable() == "ab", "revoking the retiring pairing ends the handover");
+  }
+
   if (failures != 0)
   {
     return 1;

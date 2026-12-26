@@ -9,7 +9,7 @@ from Rattle.core.specs.Numbers.Bits use little_endian
 from Rattle.core.specs.Numbers.Int use unsigned
 from Rattle.prodigy_wire.types use
     control-CpuMode as CpuMode, control-CredentialKind as CredentialKind, control-MetricPair as MetricPair,
-    control-Pairing as Pairing, control-ReasonCode as ReasonCode,
+    control-Pairing as Pairing, control-PairingHandover as PairingHandover, control-ReasonCode as ReasonCode,
     control-ResizeAdoptionDeclaration as ResizeAdoptionDeclaration, control-ResourceDelta as ResourceDelta,
     control-ResourceDeltaPhase as ResourceDeltaPhase, control-ServiceRole as ServiceRole,
     control-SingleHolderNotice as SingleHolderNotice, control-StatefulMemberRetirement as StatefulMemberRetirement,
@@ -75,6 +75,7 @@ topic ContainerTopic.SingleHolder = 38
 topic ContainerTopic.StatefulShardGroups = 39
 topic ContainerTopic.ConditionalHandoff = 41
 topic ContainerTopic.CredentialFailing = 42
+topic ContainerTopic.PairingHandover = 45
 
 abbrev pub header : ContainerTopic → (size padding : ℕ) → List ℕ
 header it size padding = little_endian 4 size ++ little_endian 2 (topic it) ++ [ padding, 8 ]
@@ -157,6 +158,9 @@ retirement_ack it = [ 1 ] ++ little_endian 8 it.sequence ++ it.container_uuid
 abbrev pub single_holder : SingleHolderNotice → List ℕ
 single_holder it =
     [ 2, role it.role, flag it.is_holder, 0 ] ++ little_endian 4 it.shard_group ++ little_endian 8 it.generation
+
+abbrev pub pairing_handover : PairingHandover → List ℕ
+pairing_handover it = it.retiring ++ it.replacement ++ little_endian 4 it.deadline_ms
 
 abbrev pub credential_kind : CredentialKind → ℕ
 credential_kind CredentialKind.Api = 1

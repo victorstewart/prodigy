@@ -10,7 +10,7 @@ import { aegis128l } from "aegis-ts/aegis128l.js"
 
 export const SDK_VERSION = "2.0.0"
 export const WIRE_SERIES = "WIRE_V3"
-export const WIRE_PROTOCOL_VERSION = 7
+export const WIRE_PROTOCOL_VERSION = 8
 export const AEGIS_ALIGNMENT = 16
 export const AEGIS_HEADER_BYTES = 24
 export const AEGIS_MAX_FRAME_BYTES = 2 * 1024 * 1024
@@ -541,7 +541,10 @@ export const ContainerTopic =
    ApplicationMetrics: 43,
    // A read of a panel the deployment plan declares. This SDK does not answer
    // it yet; it accepts the topic and ignores the body.
-   Panel: 44
+   Panel: 44,
+   // Move from one subscription pairing to another: the container declares that
+   // it handles the notice, the Neuron sends it, the container confirms.
+   PairingHandover: 45
 } as const
 
 export type ContainerTopic = (typeof ContainerTopic)[keyof typeof ContainerTopic]
@@ -560,6 +563,7 @@ export type CredentialKind = (typeof CredentialKind)[keyof typeof CredentialKind
 // The Neuron's pong names what it accepts in 8 little-endian bytes. An older
 // Neuron's pong is empty.
 export const NEURON_CAPABILITY_CREDENTIAL_FAILING = 1n << 0n
+export const NEURON_CAPABILITY_PAIRING_HANDOVER = 1n << 2n
 const CREDENTIAL_FAILURE_VERSION = 1
 const CREDENTIAL_FAILURE_MAX_NAME_BYTES = 256
 export const CREDENTIAL_FAILURE_MAX_REASON_BYTES = 128
@@ -601,6 +605,7 @@ function parseTopic(value: number): ContainerTopic
       case ContainerTopic.CredentialFailing:
       case ContainerTopic.ApplicationMetrics:
       case ContainerTopic.Panel:
+      case ContainerTopic.PairingHandover:
       {
          return value
       }
@@ -1472,6 +1477,62 @@ export function buildCredentialFailingFrame(kind: CredentialKind, name: string, 
    return buildMessageFrame(ContainerTopic.CredentialFailing, buildCredentialFailingPayload(kind, name, generation, reason))
 }
 
+// The pairing handover notice: exactly 36 bytes, little-endian, packed:
+// retiring u128, replacement u128, deadline_ms u32.
+export const PAIRING_HANDOVER_NOTICE_BYTES = 36
+export const PAIRING_HANDOVER_MAX_DEADLINE_MS = 600_000
+
+// Both pairings by secret.
+export interface PairingHandover
+{
+   retiring: U128
+   replacement: U128
+   deadlineMs: number
+}
+
+// Strict: exactly 36 bytes, two different nonzero secrets and a deadline of
+// 1..600000 ms.
+export function decodePairingHandoverNotice(payload: Uint8Array): PairingHandover
+{
+   if (payload.length !== PAIRING_HANDOVER_NOTICE_BYTES)
+   {
+      throw new ProtocolError("pairing handover notice must be exactly 36 bytes")
+   }
+
+   const reader = new Reader(payload)
+   const handover: PairingHandover = {
+      retiring: reader.u128(),
+      replacement: reader.u128(),
+      deadlineMs: reader.u32()
+   }
+   if (isZeroU128(handover.retiring)
+      || isZeroU128(handover.replacement)
+      || sameU128(handover.retiring, handover.replacement)
+      || handover.deadlineMs === 0
+      || handover.deadlineMs > PAIRING_HANDOVER_MAX_DEADLINE_MS)
+   {
+      throw new ProtocolError("invalid pairing handover")
+   }
+
+   return handover
+}
+
+// The 16 bytes of the retiring pairing's secret.
+export function buildPairingHandoverConfirmPayload(retiring: U128): Buffer
+{
+   if (isZeroU128(retiring))
+   {
+      throw new RangeError("pairing handover confirmation needs a nonzero secret")
+   }
+
+   return Buffer.from(retiring.bytes)
+}
+
+export function buildPairingHandoverConfirmFrame(retiring: U128): Buffer
+{
+   return buildMessageFrame(ContainerTopic.PairingHandover, buildPairingHandoverConfirmPayload(retiring))
+}
+
 export function aegisFrameBytesForPlaintext(plaintextBytes: number): number
 {
    return (AEGIS_HEADER_BYTES + plaintextBytes + AEGIS_TAG_BYTES + (AEGIS_ALIGNMENT - 1)) & ~(AEGIS_ALIGNMENT - 1)
@@ -1923,6 +1984,17 @@ export class NeuronHubDispatch
    singleHolder(_hub: NeuronHub, _role: ServiceRole, _shardGroup: number, _generation: bigint, _isHolder: boolean): void
    {
    }
+
+   // Move from one subscription pairing to another, both named by secret; only
+   // after NeuronHub.declarePairingHandover. Send new work on the replacement,
+   // finish what is in flight on the retiring pairing, close that connection
+   // and call NeuronHub.confirmPairingHandover; Prodigy then revokes it, and
+   // does so anyway after deadlineMs. If the replacement is revoked first, the
+   // retiring pairing is in normal use again. Ignore a pairing not held; a
+   // notice may be repeated.
+   pairingHandover(_hub: NeuronHub, _retiring: U128, _replacement: U128, _deadlineMs: number): void
+   {
+   }
 }
 
 export class DefaultDispatch extends NeuronHubDispatch
@@ -2009,6 +2081,10 @@ export class NeuronHub
    private credentialFailuresSent = 0
    private neuronCapabilitiesAsked = false
    private neuronAcceptsCredentialFailures = false
+   // Latched by declarePairingHandover and sent once per Neuron connection.
+   private pairingHandoverDeclared = false
+   private pairingHandoverDeclarationSent = false
+   private neuronAcceptsPairingHandover = false
 
    constructor(
       dispatch: NeuronHubDispatch,
@@ -2045,8 +2121,8 @@ export class NeuronHub
    // What a new Neuron connection must hear first: the ready frames if
    // signalReady was called (healthy, then the pending resize answer), then
    // runtimeReady if signalRuntimeReady was called, then a ping if a
-   // credential was reported failing: the reports follow the pong of a Neuron
-   // that accepts them.
+   // credential was reported failing or pairing handover was declared: those
+   // follow the pong of a Neuron that accepts them.
    reattachFrames(): MessageFrame[]
    {
       const frames = this.readyLatched ? this.readyFrames() : []
@@ -2057,7 +2133,9 @@ export class NeuronHub
       this.credentialFailuresSent = 0
       this.neuronCapabilitiesAsked = false
       this.neuronAcceptsCredentialFailures = false
-      frames.push(...this.credentialFailureFrames())
+      this.pairingHandoverDeclarationSent = false
+      this.neuronAcceptsPairingHandover = false
+      frames.push(...this.credentialFailureFrames(), ...this.pairingHandoverDeclarationFrames())
       return frames
    }
 
@@ -2211,6 +2289,17 @@ export class NeuronHub
       this.sendEncoded(buildRuntimeReadyFrame())
    }
 
+   // The ping that asks this connection's Neuron what it accepts, once.
+   private neuronCapabilitiesFrames(): MessageFrame[]
+   {
+      if (this.neuronCapabilitiesAsked)
+      {
+         return []
+      }
+      this.neuronCapabilitiesAsked = true
+      return [{ topic: ContainerTopic.Ping, payload: Buffer.alloc(0) }]
+   }
+
    // The reports this connection has not carried. An older Neuron closes the
    // stream on an unknown topic, so the first report asks with a ping; the
    // reports follow a pong that names the capability.
@@ -2222,12 +2311,7 @@ export class NeuronHub
       }
       if (!this.neuronAcceptsCredentialFailures)
       {
-         if (this.neuronCapabilitiesAsked)
-         {
-            return []
-         }
-         this.neuronCapabilitiesAsked = true
-         return [{ topic: ContainerTopic.Ping, payload: Buffer.alloc(0) }]
+         return this.neuronCapabilitiesFrames()
       }
       const unsent = this.credentialFailures.slice(this.credentialFailuresSent)
       this.credentialFailuresSent = this.credentialFailures.length
@@ -2281,6 +2365,47 @@ export class NeuronHub
                : delta.updatedResumptionSnapshots.some((value) => value.wormholeName === failure.name && value.generation === failure.generation)))
       this.credentialFailuresSent = kept.slice(0, this.credentialFailuresSent).filter((keep) => keep).length
       this.credentialFailures = this.credentialFailures.filter((_, index) => kept[index])
+   }
+
+   // The declaration if this connection has not carried it, asked for like the
+   // credential failure reports.
+   private pairingHandoverDeclarationFrames(): MessageFrame[]
+   {
+      if (!this.pairingHandoverDeclared || this.pairingHandoverDeclarationSent)
+      {
+         return []
+      }
+      if (!this.neuronAcceptsPairingHandover)
+      {
+         return this.neuronCapabilitiesFrames()
+      }
+      this.pairingHandoverDeclarationSent = true
+      return [{ topic: ContainerTopic.PairingHandover, payload: Buffer.alloc(0) }]
+   }
+
+   // Tell Prodigy that this container handles pairing handover notices; see
+   // NeuronHubDispatch.pairingHandover. Call it once: every later Neuron
+   // connection hears it again. Without it Prodigy activates the new pairing,
+   // waits a fixed overlap and revokes the old one.
+   declarePairingHandover(): void
+   {
+      this.pairingHandoverDeclared = true
+      for (const frame of this.pairingHandoverDeclarationFrames())
+      {
+         this.sendFrame(frame)
+      }
+   }
+
+   // Tell Prodigy that this container no longer uses the retiring pairing of a
+   // notice. Sends nothing if this connection has not carried the declaration:
+   // Prodigy then revokes the pairing at the deadline.
+   confirmPairingHandover(retiring: U128): void
+   {
+      const payload = buildPairingHandoverConfirmPayload(retiring)
+      if (this.pairingHandoverDeclarationSent)
+      {
+         this.send(ContainerTopic.PairingHandover, payload)
+      }
    }
 
    publishStatistic(metric: MetricPair): void
@@ -2402,10 +2527,16 @@ export class NeuronHub
          }
          case ContainerTopic.Pong:
          {
-            if (frame.payload.length === 8 && (frame.payload.readBigUInt64LE(0) & NEURON_CAPABILITY_CREDENTIAL_FAILING) !== 0n)
+            const capabilities = frame.payload.length === 8 ? frame.payload.readBigUInt64LE(0) : 0n
+            if ((capabilities & NEURON_CAPABILITY_CREDENTIAL_FAILING) !== 0n)
             {
                this.neuronAcceptsCredentialFailures = true
                outbound.push(...this.credentialFailureFrames())
+            }
+            if ((capabilities & NEURON_CAPABILITY_PAIRING_HANDOVER) !== 0n)
+            {
+               this.neuronAcceptsPairingHandover = true
+               outbound.push(...this.pairingHandoverDeclarationFrames())
             }
             break
          }
@@ -2505,6 +2636,12 @@ export class NeuronHub
             const notice = decodeSingleHolderNotice(frame.payload)
             this.singleHolderStates.set(singleHolderKey(notice.role, notice.shardGroup), { known: true, generation: notice.generation, isHolder: notice.isHolder })
             this.dispatch.singleHolder(this, notice.role, notice.shardGroup, notice.generation, notice.isHolder)
+            break
+         }
+         case ContainerTopic.PairingHandover:
+         {
+            const handover = decodePairingHandoverNotice(frame.payload)
+            this.dispatch.pairingHandover(this, handover.retiring, handover.replacement, handover.deadlineMs)
             break
          }
          case ContainerTopic.StatefulStoreSeedAuthority:
@@ -2735,6 +2872,11 @@ class NodeNeuronDispatch extends NeuronHubDispatch
    {
       this.inner.singleHolder(hub, role, shardGroup, generation, isHolder)
    }
+
+   override pairingHandover(hub: NeuronHub, retiring: U128, replacement: U128, deadlineMs: number): void
+   {
+      this.inner.pairingHandover(hub, retiring, replacement, deadlineMs)
+   }
 }
 
 // One server per inherited listener descriptor in this process. Listening
@@ -2930,6 +3072,10 @@ export class AsyncNeuron
             }
             if (this.shutdownRequested)
             {
+               // The Neuron ends the stream only once this process has
+               // exited, so an idle stream must not keep it running. Node
+               // still finishes the writes already queued on it.
+               socket.unref()
                this.finish(() => sink.neuron(NeuronEvent.Shutdown))
             }
          }
@@ -3015,8 +3161,9 @@ export class AsyncNeuron
       }
       // Then what was written while disconnected, minus what the replay
       // already carries: ready and runtimeReady, and the latest resize
-      // answer when ready was replayed. Credential failures wait for the new
-      // Neuron's pong.
+      // answer when ready was replayed. Credential failures and the pairing
+      // handover declaration wait for the new Neuron's pong; a handover
+      // confirmation was for the old connection.
       const readyReplayed = replay.some((frame) => frame.topic === ContainerTopic.Healthy)
       const held = this.heldFrames
       this.heldFrames = []
@@ -3025,7 +3172,7 @@ export class AsyncNeuron
       {
          const topic = frame.readUInt16LE(4)
          if (topic === ContainerTopic.Healthy || topic === ContainerTopic.RuntimeReady ||
-             topic === ContainerTopic.CredentialFailing ||
+             topic === ContainerTopic.CredentialFailing || topic === ContainerTopic.PairingHandover ||
              (readyReplayed && topic === ContainerTopic.ResourceDelta))
          {
             continue
@@ -3230,6 +3377,18 @@ export class AsyncNeuronHandle
    reportCredentialFailing(kind: CredentialKind, name: string, generation: bigint, reason = ""): void
    {
       this.hub.reportCredentialFailing(kind, name, generation, reason)
+   }
+
+   // See NeuronHub.declarePairingHandover.
+   declarePairingHandover(): void
+   {
+      this.hub.declarePairingHandover()
+   }
+
+   // See NeuronHub.confirmPairingHandover.
+   confirmPairingHandover(retiring: U128): void
+   {
+      this.hub.confirmPairingHandover(retiring)
    }
 }
 

@@ -421,6 +421,8 @@ func TestMalformedFixturesAreRejected(t *testing.T) {
 			_, err = DecodeSingleHolderNotice(data)
 		case "statefulMemberRetiredNotice":
 			_, err = DecodeStatefulMemberRetirementPayload(data)
+		case "pairingHandoverNotice":
+			_, err = DecodePairingHandoverNotice(data)
 		default:
 			t.Fatalf("unknown malformed decoder %s", entry.Decoder)
 		}
@@ -497,7 +499,7 @@ func TestPairingFramesRejectMalformedBodies(t *testing.T) {
 }
 
 func TestCompactStartupMagic(t *testing.T) {
-	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 7 {
+	if SDKVersion != "2.0.0" || WireSeries != "WIRE_V3" || WireProtocolVersion != 8 {
 		t.Fatal("unexpected startup version")
 	}
 	spec := specContainerParameters(nil)
@@ -840,6 +842,132 @@ func TestCredentialFailing(t *testing.T) {
 	}
 	if err := hub.ReportCredentialFailing(CredentialKindAPI, "one too many", 1, ""); err == nil {
 		t.Fatalf("an unbounded number of credential failures was kept")
+	}
+}
+
+type pairingHandoverRecorder struct {
+	DispatchBase
+	handovers []PairingHandover
+}
+
+func (recorder *pairingHandoverRecorder) PairingHandover(hub *NeuronHub, retiring U128, replacement U128, deadlineMs uint32) {
+	recorder.handovers = append(recorder.handovers, PairingHandover{Retiring: retiring, Replacement: replacement, DeadlineMs: deadlineMs})
+	_ = hub.ConfirmPairingHandover(retiring)
+}
+
+// The declaration follows the pong that names the capability, once per
+// connection and after one ping shared with the credential reports. A
+// confirmation is sent only where the declaration was.
+func TestPairingHandover(t *testing.T) {
+	declare := fixtureBytes(t, "frame.pairing_handover.declare.bin")
+	confirm := fixtureBytes(t, "frame.pairing_handover.confirm.bin")
+	payload := fixtureBytes(t, "payload.pairing_handover.notice.bin")
+	handover, err := DecodePairingHandoverNotice(payload)
+	if err != nil {
+		t.Fatalf("DecodePairingHandoverNotice: %v", err)
+	}
+	spec := append(append(append([]byte(nil), handover.Retiring[:]...), handover.Replacement[:]...), 0, 0, 0, 0)
+	binary.LittleEndian.PutUint32(spec[32:], handover.DeadlineMs)
+	if !bytes.Equal(spec, payload) || uint16(ContainerTopicPairingHandover) != 45 {
+		t.Fatalf("notice fixture %x differs from the spec %x", payload, spec)
+	}
+	if !bytes.Equal(BuildMessageFrame(ContainerTopicPairingHandover, nil), declare) {
+		t.Fatal("declaration frame fixture mismatch")
+	}
+	if got, err := BuildPairingHandoverConfirmPayload(handover.Retiring); err != nil || !bytes.Equal(got, fixtureBytes(t, "payload.pairing_handover.confirm.bin")) {
+		t.Fatalf("BuildPairingHandoverConfirmPayload = %x, %v", got, err)
+	}
+	if got, err := BuildPairingHandoverConfirmFrame(handover.Retiring); err != nil || !bytes.Equal(got, confirm) {
+		t.Fatalf("BuildPairingHandoverConfirmFrame = %x, %v", got, err)
+	}
+
+	parse := func(name string) MessageFrame {
+		t.Helper()
+		frame, err := ParseMessageFrame(fixtureBytes(t, name))
+		if err != nil {
+			t.Fatalf("ParseMessageFrame(%s): %v", name, err)
+		}
+		return frame
+	}
+	notice := parse("frame.pairing_handover.notice.bin")
+	capable := parse("frame.pong.capabilities_handover.bin")
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	peer := fds[1]
+	defer syscall.Close(peer)
+	recorder := &pairingHandoverRecorder{}
+	hub, err := NewNeuronHubFromParameters(recorder, ContainerParameters{NeuronFD: int32(fds[0])})
+	if err != nil {
+		t.Fatalf("NewNeuronHubFromParameters: %v", err)
+	}
+	defer hub.Close()
+	expectSent := func(label string, err error, expected []byte) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		received := make([]byte, 1024)
+		n, _, err := syscall.Recvfrom(peer, received, syscall.MSG_DONTWAIT)
+		if err != nil && err != syscall.EAGAIN {
+			t.Fatalf("recv: %v", err)
+		}
+		if !bytes.Equal(received[:max(n, 0)], expected) {
+			t.Fatalf("%s sent %x, want %x", label, received[:max(n, 0)], expected)
+		}
+	}
+	handle := func(frame MessageFrame) []byte {
+		t.Helper()
+		outbound, err := hub.HandleFrame(frame)
+		if err != nil {
+			t.Fatalf("HandleFrame: %v", err)
+		}
+		var encoded []byte
+		for _, response := range outbound {
+			encoded = append(encoded, BuildMessageFrame(response.Topic, response.Payload)...)
+		}
+		return encoded
+	}
+
+	expectSent("undeclared confirmation", hub.ConfirmPairingHandover(handover.Retiring), nil)
+	expectSent("declaration", hub.DeclarePairingHandover(), BuildMessageFrame(ContainerTopicPing, nil))
+	expectSent("second declaration", hub.DeclarePairingHandover(), nil)
+	expectSent("credential report", hub.ReportCredentialFailing(CredentialKindAPI, "telnyx_bearer", 7, "HTTP 401"), nil)
+	if got := handle(MessageFrame{Topic: ContainerTopicPong}); len(got) != 0 {
+		t.Fatalf("an older Neuron's pong sent %x", got)
+	}
+	expectSent("confirmation to an older Neuron", hub.ConfirmPairingHandover(handover.Retiring), nil)
+	if got := handle(capable); !bytes.Equal(got, append(fixtureBytes(t, "frame.credential_failing.api.bin"), declare...)) {
+		t.Fatalf("capable pong sent %x", got)
+	}
+	if got := handle(capable); len(got) != 0 {
+		t.Fatalf("second pong sent %x", got)
+	}
+	expectSent("declared again", hub.DeclarePairingHandover(), nil)
+
+	if got := handle(notice); len(got) != 0 {
+		t.Fatalf("notice returned %x", got)
+	}
+	if len(recorder.handovers) != 1 || recorder.handovers[0] != handover {
+		t.Fatalf("handovers = %#v, want %#v", recorder.handovers, handover)
+	}
+	expectSent("confirmation from the callback", nil, confirm)
+	if err := hub.ConfirmPairingHandover(U128{}); err == nil {
+		t.Fatal("a zero secret was confirmed")
+	}
+	if _, err := hub.HandleFrame(MessageFrame{Topic: ContainerTopicPairingHandover, Payload: payload[:35]}); err == nil || len(recorder.handovers) != 1 {
+		t.Fatalf("malformed notice: err=%v handovers=%d", err, len(recorder.handovers))
+	}
+
+	// A Dispatch without the extension still accepts the notice.
+	plain, err := NewBorrowedNeuronHubFromParameters(plainDispatch{}, ContainerParameters{})
+	if err != nil {
+		t.Fatalf("NewBorrowedNeuronHubFromParameters: %v", err)
+	}
+	if outbound, err := plain.HandleFrame(notice); err != nil || len(outbound) != 0 {
+		t.Fatalf("plain HandleFrame = %#v, %v", outbound, err)
 	}
 }
 

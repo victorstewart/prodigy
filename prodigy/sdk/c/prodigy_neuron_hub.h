@@ -16,8 +16,8 @@ extern "C" {
 #define PRODIGY_NEURON_HUB_SDK_VERSION_PATCH 0u
 #define PRODIGY_NEURON_HUB_SDK_VERSION_STRING "2.0.0"
 #define PRODIGY_NEURON_HUB_WIRE_SERIES "WIRE_V3"
-#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 7u
-#define PRODIGY_NEURON_HUB_ABI_VERSION 12u
+#define PRODIGY_NEURON_HUB_WIRE_PROTOCOL_VERSION 8u
+#define PRODIGY_NEURON_HUB_ABI_VERSION 13u
 /* Decoder limits shared by every Prodigy SDK. A frame larger than
  * PRODIGY_MAX_MESSAGE_FRAME_BYTES (the neuron's own control-frame ceiling) is
  * rejected before its body is buffered, and a collection count is rejected
@@ -30,6 +30,8 @@ extern "C" {
  * shard_group u32, generation u64 (never 0). */
 #define PRODIGY_SINGLE_HOLDER_NOTICE_VERSION 2u
 #define PRODIGY_SINGLE_HOLDER_NOTICE_BYTES 16u
+#define PRODIGY_PAIRING_HANDOVER_NOTICE_BYTES 36u
+#define PRODIGY_PAIRING_HANDOVER_MAX_DEADLINE_MS 600000u
 /* A stateless application's service, or a peer that has no shard group. */
 #define PRODIGY_NO_SHARD_GROUP 0xFFFFFFFFu
 /* Application names are 1-96 bytes of [A-Za-z0-9_.-]. */
@@ -102,7 +104,10 @@ typedef enum prodigy_container_topic {
   PRODIGY_CONTAINER_TOPIC_APPLICATION_METRICS = 43,
   /* A read of a panel the deployment plan declares. This SDK does not answer
    * it yet; it accepts the topic and ignores the body. */
-  PRODIGY_CONTAINER_TOPIC_PANEL = 44
+  PRODIGY_CONTAINER_TOPIC_PANEL = 44,
+  /* Move from one subscription pairing to another: the container declares
+   * that it handles the notice, the Neuron sends it, the container confirms. */
+  PRODIGY_CONTAINER_TOPIC_PAIRING_HANDOVER = 45
 } prodigy_container_topic;
 
 /* Which delivered credential a failure report names. The name is, in order:
@@ -117,6 +122,7 @@ typedef enum prodigy_credential_kind {
 /* A bit of the 8 little-endian bytes in the Neuron's pong, which name what it
  * accepts. An older Neuron's pong is empty. */
 #define PRODIGY_NEURON_CAPABILITY_CREDENTIAL_FAILING (UINT64_C(1) << 0)
+#define PRODIGY_NEURON_CAPABILITY_PAIRING_HANDOVER (UINT64_C(1) << 2)
 #define PRODIGY_CREDENTIAL_FAILURE_MAX_NAME_BYTES 256u
 #define PRODIGY_CREDENTIAL_FAILURE_MAX_REASON_BYTES 128u
 /* Reports a hub keeps of one credential, whose oldest makes room, and in all. */
@@ -409,6 +415,14 @@ typedef struct prodigy_single_holder_state {
   uint8_t is_holder;
 } prodigy_single_holder_state;
 
+/* One decoded pairing handover notice: move from one subscription pairing to
+ * another, both named by secret. */
+typedef struct prodigy_pairing_handover {
+  prodigy_u128 retiring;
+  prodigy_u128 replacement;
+  uint32_t deadline_ms;
+} prodigy_pairing_handover;
+
 typedef struct prodigy_neuron_hub_callbacks {
   void (*end_of_dynamic_args)(void *context, prodigy_neuron_hub *hub);
   void (*begin_shutdown)(void *context, prodigy_neuron_hub *hub);
@@ -470,6 +484,21 @@ typedef struct prodigy_neuron_hub_callbacks {
       uint32_t shard_group,
       uint64_t generation,
       uint8_t is_holder);
+  /* Move from one subscription pairing to another, both named by secret; only
+   * after prodigy_neuron_hub_declare_pairing_handover. Send new work on the
+   * replacement (connect first if needed), finish what is in flight on the
+   * retiring pairing, close that connection and call
+   * prodigy_neuron_hub_confirm_pairing_handover; Prodigy then revokes it, and
+   * does so anyway after deadline_ms. Keep the retiring pairing in your table
+   * until that revoke. If the replacement is revoked first, the retiring
+   * pairing is in normal use again: reconnect if you closed it. Ignore a
+   * pairing you do not hold; a notice may be repeated. */
+  void (*pairing_handover)(
+      void *context,
+      prodigy_neuron_hub *hub,
+      const prodigy_u128 *retiring,
+      const prodigy_u128 *replacement,
+      uint32_t deadline_ms);
 } prodigy_neuron_hub_callbacks;
 
 typedef struct prodigy_neuron_hub_options {
@@ -631,6 +660,11 @@ prodigy_result prodigy_build_credential_failing_payload(
     size_t reason_length,
     prodigy_bytes *payload);
 
+/* Builds the 16 bytes of the retiring pairing's secret. */
+prodigy_result prodigy_build_pairing_handover_confirm_frame(
+    const prodigy_u128 *retiring,
+    prodigy_bytes *frame);
+
 prodigy_result prodigy_decode_container_parameters(
     const uint8_t *data,
     size_t size,
@@ -648,6 +682,14 @@ prodigy_result prodigy_decode_single_holder_notice(
     const uint8_t *data,
     size_t size,
     prodigy_single_holder_notice *notice);
+
+/* Strict: exactly PRODIGY_PAIRING_HANDOVER_NOTICE_BYTES, two different nonzero
+ * secrets and a deadline of 1..600000 ms; otherwise PRODIGY_RESULT_PROTOCOL
+ * and `notice` is zeroed. */
+prodigy_result prodigy_decode_pairing_handover_notice(
+    const uint8_t *data,
+    size_t size,
+    prodigy_pairing_handover *notice);
 
 /* Nonzero when `role` is one of the five roles. */
 int prodigy_service_role_valid(uint32_t role);
@@ -732,7 +774,8 @@ uint8_t prodigy_neuron_hub_stop_requested(const prodigy_neuron_hub *hub);
 /* Blocks until the Neuron connects to the listener, makes that connection
  * the hub's stream (closing the previous one unless it was preserved), and
  * writes prodigy_neuron_hub_build_reattach_frames on it, as the native hub
- * does on every new Neuron connection. PRODIGY_RESULT_ARGUMENT without a
+ * does on every new Neuron connection. A Neuron that is gone again before it
+ * took them is followed by the next one. PRODIGY_RESULT_ARGUMENT without a
  * listener. */
 prodigy_result prodigy_neuron_hub_reattach(prodigy_neuron_hub *hub);
 
@@ -741,9 +784,10 @@ prodigy_result prodigy_neuron_hub_reattach(prodigy_neuron_hub *hub);
  * signal_ calls do this before sending); _build_reattach_frames returns the
  * ready frames (with the latest resize answer) when ready is latched, then an
  * empty runtimeReady frame when runtimeReady is latched, then a ping when a
- * credential was reported failing (the reports follow the pong of a Neuron
- * that accepts them), possibly nothing; call it once per new connection;
- * _adopt_neuron_fd makes `fd` the hub's stream, owned by the hub. */
+ * credential was reported failing or pairing handover was declared (those
+ * follow the pong of a Neuron that accepts them), possibly nothing; call it
+ * once per new connection; _adopt_neuron_fd makes `fd` the hub's stream, owned
+ * by the hub. */
 void prodigy_neuron_hub_latch_ready(prodigy_neuron_hub *hub);
 void prodigy_neuron_hub_latch_runtime_ready(prodigy_neuron_hub *hub);
 prodigy_result prodigy_neuron_hub_build_reattach_frames(
@@ -859,6 +903,36 @@ prodigy_result prodigy_neuron_hub_latch_credential_failure(
     size_t reason_length);
 prodigy_result prodigy_neuron_hub_take_credential_failure_frames(
     prodigy_neuron_hub *hub,
+    prodigy_bytes *frames);
+
+/* Tells Prodigy that this container handles pairing handover notices; see the
+ * pairing_handover callback. Call it once: every later Neuron connection hears
+ * it again. Without it Prodigy activates the new pairing, waits a fixed
+ * overlap and revokes the old one. Under a reactor use
+ * prodigy_io_uring_neuron_declare_pairing_handover. */
+prodigy_result prodigy_neuron_hub_declare_pairing_handover(
+    prodigy_neuron_hub *hub);
+
+/* Tells Prodigy that this container no longer uses the retiring pairing of a
+ * notice. Sends nothing, with PRODIGY_RESULT_OK, if this connection has not
+ * carried the declaration: Prodigy then revokes the pairing at the deadline.
+ * PRODIGY_RESULT_ARGUMENT for a zero secret. Under a reactor use
+ * prodigy_io_uring_neuron_confirm_pairing_handover. */
+prodigy_result prodigy_neuron_hub_confirm_pairing_handover(
+    prodigy_neuron_hub *hub,
+    const prodigy_u128 *retiring);
+
+/* For reactors and borrowed transports, like the credential failure calls:
+ * _latch_ declares without sending; _take_ returns the frames to send now,
+ * possibly none; _build_ returns the confirmation, or nothing if this
+ * connection has not carried the declaration. */
+void prodigy_neuron_hub_latch_pairing_handover(prodigy_neuron_hub *hub);
+prodigy_result prodigy_neuron_hub_take_pairing_handover_frames(
+    prodigy_neuron_hub *hub,
+    prodigy_bytes *frames);
+prodigy_result prodigy_neuron_hub_build_pairing_handover_confirm_frames(
+    const prodigy_neuron_hub *hub,
+    const prodigy_u128 *retiring,
     prodigy_bytes *frames);
 
 /* Acknowledges a retirement the application has durably applied. Needed only

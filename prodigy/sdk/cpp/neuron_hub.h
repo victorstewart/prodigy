@@ -29,7 +29,7 @@
 namespace ProdigySDK {
 constexpr inline char SDKVersion[] = "2.0.0";
 constexpr inline char WireSeries[] = "WIRE_V3";
-constexpr inline std::uint32_t WireProtocolVersion = 7;
+constexpr inline std::uint32_t WireProtocolVersion = 8;
 // Decoder limits shared by every Prodigy SDK. A frame larger than
 // MaxMessageFrameBytes (the neuron's own control-frame ceiling) is rejected
 // before its body is buffered, and a collection count is rejected before any
@@ -434,6 +434,9 @@ enum class ContainerTopic : std::uint16_t {
   // Neuron -> container: a read of a panel the deployment plan declares.
   // Container -> Neuron: its answer.
   panel = 44,
+  // Move from one subscription pairing to another: the container declares that
+  // it handles the notice, the Neuron sends it, the container confirms.
+  pairingHandover = 45,
 };
 
 // Part of a panel's file, or data the panel asked for. The application gives
@@ -484,6 +487,7 @@ enum class CredentialKind : std::uint8_t {
 // accepts. An older Neuron's pong is empty.
 constexpr inline std::uint64_t NeuronCapabilityCredentialFailing = std::uint64_t(1) << 0;
 constexpr inline std::uint64_t NeuronCapabilityApplicationMetrics = std::uint64_t(1) << 1;
+constexpr inline std::uint64_t NeuronCapabilityPairingHandover = std::uint64_t(1) << 2;
 constexpr inline std::size_t CredentialFailureMaxNameBytes = 256;
 constexpr inline std::size_t CredentialFailureMaxReasonBytes = 128;
 // Reports a hub keeps of one credential, whose oldest makes room, and in all.
@@ -551,6 +555,52 @@ inline Result decodeSingleHolderNotice(const std::uint8_t *payload, std::size_t 
 inline Result decodeSingleHolderNotice(const Bytes& payload, SingleHolderNotice& notice)
 {
   return decodeSingleHolderNotice(payload.data(), payload.size(), notice);
+}
+
+// The pairing handover notice: exactly 36 bytes, little-endian, packed:
+// retiring u128, replacement u128, deadline_ms u32.
+constexpr inline std::size_t PairingHandoverNoticeBytes = 36;
+constexpr inline std::uint32_t PairingHandoverMaxDeadlineMs = 600'000;
+
+// Move from one subscription pairing to another, both named by secret.
+struct PairingHandover {
+  U128 retiring {};
+  U128 replacement {};
+  std::uint32_t deadlineMs = 0;
+
+  bool operator==(const PairingHandover&) const = default;
+};
+
+// Strict: exactly 36 bytes, two different nonzero secrets and a deadline of
+// 1..600000 ms.
+inline Result decodePairingHandoverNotice(const std::uint8_t *payload, std::size_t payloadSize, PairingHandover& notice)
+{
+  notice = {};
+  if (payload == nullptr || payloadSize != PairingHandoverNoticeBytes)
+  {
+    return Result::protocol;
+  }
+
+  PairingHandover decoded;
+  std::copy_n(payload, decoded.retiring.size(), decoded.retiring.begin());
+  std::copy_n(payload + 16, decoded.replacement.size(), decoded.replacement.begin());
+  for (std::size_t index = 0; index < 4; ++index)
+  {
+    decoded.deadlineMs |= std::uint32_t(payload[32 + index]) << (8 * index);
+  }
+  if (decoded.retiring == U128 {} || decoded.replacement == U128 {} || decoded.retiring == decoded.replacement ||
+      decoded.deadlineMs == 0 || decoded.deadlineMs > PairingHandoverMaxDeadlineMs)
+  {
+    return Result::protocol;
+  }
+
+  notice = decoded;
+  return Result::ok;
+}
+
+inline Result decodePairingHandoverNotice(const Bytes& payload, PairingHandover& notice)
+{
+  return decodePairingHandoverNotice(payload.data(), payload.size(), notice);
 }
 
 inline void encodeSingleHolderNotice(const SingleHolderNotice& notice, Bytes& output)
@@ -676,6 +726,22 @@ public:
     (void)shardGroup;
     (void)generation;
     (void)isHolder;
+  }
+
+  // Move from one subscription pairing to another, both named by secret; only
+  // after declarePairingHandover(). Send new work on the replacement (connect
+  // first if needed), finish what is in flight on the retiring pairing, close
+  // that connection and call confirmPairingHandover(); Prodigy then revokes
+  // it, and does so anyway after deadlineMs. Keep the retiring pairing in your
+  // table until that revoke. If the replacement is revoked first, the retiring
+  // pairing is in normal use again: reconnect if you closed it. Ignore a
+  // pairing you do not hold; a notice may be repeated.
+  virtual void pairingHandover(NeuronHub& hub, U128 retiring, U128 replacement, std::uint32_t deadlineMs)
+  {
+    (void)hub;
+    (void)retiring;
+    (void)replacement;
+    (void)deadlineMs;
   }
 };
 
@@ -1559,7 +1625,8 @@ static inline bool validTopic(std::uint16_t rawTopic)
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::conditionalHandoff) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::credentialFailing) ||
          rawTopic == static_cast<std::uint16_t>(ContainerTopic::applicationMetrics) ||
-         rawTopic == static_cast<std::uint16_t>(ContainerTopic::panel);
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::panel) ||
+         rawTopic == static_cast<std::uint16_t>(ContainerTopic::pairingHandover);
 }
 } // namespace Detail
 
@@ -1988,6 +2055,18 @@ inline Result buildCredentialFailingPayload(
   output.insert(output.end(), name.begin(), name.end());
   Detail::appendU16LE(output, static_cast<std::uint16_t>(reason.size()));
   output.insert(output.end(), reason.begin(), reason.end());
+  return Result::ok;
+}
+
+// The 16 bytes of the retiring pairing's secret, which is never zero.
+inline Result buildPairingHandoverConfirmPayload(Bytes& output, const U128& retiring)
+{
+  if (retiring == U128 {})
+  {
+    return Result::argument;
+  }
+
+  output.assign(retiring.begin(), retiring.end());
   return Result::ok;
 }
 
@@ -2486,6 +2565,29 @@ private:
   bool neuronAcceptsApplicationMetrics = false;
   bool applicationMetricsOffered = false;
   bool applicationMetricsOfferQueued = false;
+  // Latched by declarePairingHandover and sent once per Neuron connection.
+  bool pairingHandoverDeclared = false;
+  bool pairingHandoverDeclarationQueued = false;
+  bool neuronAcceptsPairingHandover = false;
+
+  void queuePairingHandoverDeclaration(void)
+  {
+    if (pairingHandoverDeclared == false || pairingHandoverDeclarationQueued)
+    {
+      return;
+    }
+
+    if (neuronAcceptsPairingHandover)
+    {
+      pairingHandoverDeclarationQueued = true;
+      queuedResponses.push_back(MessageFrame {ContainerTopic::pairingHandover, {}});
+    }
+    else if (neuronCapabilitiesAsked == false)
+    {
+      neuronCapabilitiesAsked = true;
+      queuedResponses.push_back(MessageFrame {ContainerTopic::ping, {}});
+    }
+  }
 
   void queueApplicationMetricsOffer(void)
   {
@@ -2900,7 +3002,8 @@ public:
   // the lost stream are dropped; the queue then holds, in order, the ready
   // frame and the pending resize answer if ready was signaled, then
   // runtimeReady if it was signaled, then a ping if a credential was reported
-  // failing (the reports follow its pong). Write them before anything else.
+  // failing, metrics were offered or pairing handover was declared (those
+  // follow its pong). Write them before anything else.
   void queueReplayForNewConnection(void)
   {
     queuedResponses.clear();
@@ -2919,8 +3022,11 @@ public:
     neuronAcceptsCredentialFailures = false;
     neuronAcceptsApplicationMetrics = false;
     applicationMetricsOfferQueued = false;
+    pairingHandoverDeclarationQueued = false;
+    neuronAcceptsPairingHandover = false;
     queueCredentialFailures();
     queueApplicationMetricsOffer();
+    queuePairingHandoverDeclaration();
   }
 
 private:
@@ -3001,6 +3107,30 @@ public:
   {
     applicationMetricsOffered = true;
     queueApplicationMetricsOffer();
+  }
+
+  // Tell Prodigy that this container handles pairing handover notices; see
+  // Dispatch::pairingHandover. Call it once; every new Neuron connection hears
+  // it again. Without it Prodigy activates the new pairing, waits a fixed
+  // overlap and revokes the old one.
+  void declarePairingHandover(void)
+  {
+    pairingHandoverDeclared = true;
+    queuePairingHandoverDeclaration();
+  }
+
+  // Tell Prodigy that this container no longer uses the retiring pairing of a
+  // notice. Queues nothing if this connection has not carried the declaration:
+  // Prodigy then revokes the pairing at the deadline. Refuses a zero secret.
+  Result confirmPairingHandover(const U128& retiring)
+  {
+    Bytes payload;
+    Result result = buildPairingHandoverConfirmPayload(payload, retiring);
+    if (result == Result::ok && pairingHandoverDeclarationQueued)
+    {
+      queuedResponses.push_back(MessageFrame {ContainerTopic::pairingHandover, std::move(payload)});
+    }
+    return result;
   }
 
   // Queues the answer to applicationMetricsRequested. Refuses a malformed
@@ -3136,6 +3266,11 @@ public:
           {
             neuronAcceptsApplicationMetrics = true;
             queueApplicationMetricsOffer();
+          }
+          if ((capabilities & NeuronCapabilityPairingHandover) != 0)
+          {
+            neuronAcceptsPairingHandover = true;
+            queuePairingHandoverDeclaration();
           }
           return Result::ok;
         }
@@ -3360,6 +3495,22 @@ public:
           if (dispatch != nullptr)
           {
             dispatch->singleHolder(*this, notice.role, notice.shardGroup, notice.generation, notice.isHolder);
+          }
+
+          return Result::ok;
+        }
+      case ContainerTopic::pairingHandover:
+        {
+          PairingHandover notice;
+          Result result = decodePairingHandoverNotice(frame.payload, notice);
+          if (result != Result::ok)
+          {
+            return result;
+          }
+
+          if (dispatch != nullptr)
+          {
+            dispatch->pairingHandover(*this, notice.retiring, notice.replacement, notice.deadlineMs);
           }
 
           return Result::ok;

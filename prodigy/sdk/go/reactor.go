@@ -278,6 +278,17 @@ func (handle *NeuronHandle) ReportCredentialFailing(kind CredentialKind, name st
 	return handle.hub.ReportCredentialFailing(kind, name, generation, reason)
 }
 
+// DeclarePairingHandover is NeuronHub.DeclarePairingHandover. The notices reach
+// the hub's Dispatch, like every other frame.
+func (handle *NeuronHandle) DeclarePairingHandover() error {
+	return handle.hub.DeclarePairingHandover()
+}
+
+// ConfirmPairingHandover is NeuronHub.ConfirmPairingHandover.
+func (handle *NeuronHandle) ConfirmPairingHandover(retiring U128) error {
+	return handle.hub.ConfirmPairingHandover(retiring)
+}
+
 func (sink ReactorSink[T]) Emit(event T) {
 	eventCopy := event
 	sink.queue.push(ReactorResult[T]{
