@@ -1614,6 +1614,23 @@ int main(void)
                  "seed_provision_snapshot_count_mismatch_destroys_every_provider_machine");
   }
 
+  // Machines somebody owns: the operator names the site's router.
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::aws;
+    cluster.bgp.specified = true;
+    cluster.bgp.config.enabled = true;
+    NeuronBGPPeerConfig router = {};
+    router.peerASN = 64'512;
+    router.peerAddress = IPAddress("10.0.0.1", false);
+    cluster.bgp.config.peers.push_back(router);
+    ProdigyRuntimeEnvironmentConfig environment = {};
+    String failure;
+    suite.expect(mothershipBuildClusterRuntimeEnvironment(cluster, nullptr, environment, &failure) && environment.bgp == cluster.bgp,
+                 "remote_static_bgp_reaches_the_machines");
+  }
+
   // Creation interrupted after the seed was configured and before the Brain
   // acknowledged the endpoint: resume resends exactly the pinned cluster half.
   for (bool refuseOnResume : {false, true})

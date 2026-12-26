@@ -246,14 +246,6 @@ static inline bool mothershipBuildClusterRuntimeEnvironment(const MothershipProd
   }
   else if (cluster.bgp.configured())
   {
-    if (cluster.deploymentMode != MothershipClusterDeploymentMode::local && cluster.deploymentMode != MothershipClusterDeploymentMode::test && mothershipClusterProviderSupportsManagedBGP(cluster.provider) == false)
-    {
-      if (failure)
-      {
-        failure->assign("remote cluster provider does not support bgp"_ctv);
-      }
-      return false;
-    }
     runtimeEnvironment.bgp = cluster.bgp;
   }
 
