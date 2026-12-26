@@ -88,6 +88,7 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/brain/containerviews.h>
 
 #include <prodigy/brain/deployments.h>
+#include <prodigy/brain/fleet.stores.h>
 
 #include <prodigy/metro.networkmonitor.h>
 #include <prodigy/memfd.blob.h>
@@ -1894,7 +1895,7 @@ public:
   String fleetAdmissionRefusal(const DeploymentPlan& plan, const Mothership *stream) const;
   // The clusters that share the application now, which a later release than the
   // plan's may have changed.
-  DeploymentFleet currentFleet(const DeploymentPlan& plan) const;
+  DeploymentFleet currentFleet(const DeploymentPlan& plan) const override;
   bool applicationStopping(uint16_t applicationID) const;
   bool clientsRefused(uint16_t applicationID) const override;
   bool fleetAuthorityReachedPeers(uint16_t applicationID) const;
@@ -1921,10 +1922,12 @@ public:
   {
     if (container == nullptr || container->machine == nullptr || !isActiveMaster() || !neuronTakesFleet(container->machine)) return;
     const auto deployment = deployments.find(container->deploymentID);
-    if (deployment == deployments.end() || deployment->second == nullptr || deployment->second->plan.fleet.absent()) return;
+    if (deployment == deployments.end() || deployment->second == nullptr) return;
+    const DeploymentFleet shared = currentFleet(deployment->second->plan);
+    if (shared.absent()) return;
     ProdigyFleetContainerNotice notice = {};
     String body = {};
-    if (!fleet.control.containerNotice(currentFleet(deployment->second->plan), notice) || !prodigyEncodeFleetContainerNotice(notice, body)) return;
+    if (!fleet.control.containerNotice(shared, notice) || !prodigyEncodeFleetContainerNotice(notice, body)) return;
     container->machine->queueSend(NeuronTopic::fleetClusters, container->uuid, body);
   }
 
@@ -1934,6 +1937,9 @@ public:
     for (const auto& [_, container] : containers)
       if (container != nullptr && container->machine == machine) sendFleetClusters(container);
   }
+
+  // Pairs and grows stores together with other clusters.
+  FleetStores fleetStores {*this, &fleet.control};
 
   class StatefulStoreReceiptCache {
   public:
@@ -21838,7 +21844,7 @@ public:
   // Recovered pairing halves are gathered only while a master is collecting
   // Neuron inventories and has not unified them yet. unifyPairingHalves is
   // their only reader; a half logged at any other time is never unified.
-  bool collectingRecoveredPairingHalves(void) const
+  bool collectingRecoveredPairingHalves(void) const override
   {
     return weAreMaster && recoveringPersistedNeuronInventory && recoveredNeuronPairingsUnified == false;
   }
@@ -23377,6 +23383,7 @@ public:
       return;
     }
     ContainerView *container = found->second;
+    fleetStores.refused(containerUUID, service, advertisement);
     String application = pairingApplicationName(uint16_t(service >> 48));
     std::fprintf(stderr, "ProdigyBrain: a Neuron refused a pairing activation: container=%llx deployment=%llu %s %s role=%u group=%u (the peer could not be named)\n",
                  (unsigned long long)container->uuid, (unsigned long long)container->deploymentID,
@@ -32935,6 +32942,7 @@ public:
     reconcileMothershipManagementEndpoint();
     fleet.tick();
     tickFleetReleases();
+    fleetStores.tick();
     observeOperatorIssues();
     forgetUnwantedOperatorMonitoring(Time::msSinceBoot());
     expirePanelReads(Time::msSinceBoot());
@@ -40437,6 +40445,8 @@ public:
       {
         const auto *demand = deployment->machineCapacityDemand(lifetime);
         if (demand == nullptr) continue;
+        // Said below, with the clusters that wait for it.
+        if (demand->purpose == ApplicationDeployment::MachineCapacityDemand::Purpose::shard && fleetGrowth->wantsShardGroup(applicationID)) continue;
         String subject = {}, detail = {};
         if (demand->noProvider)
         {
@@ -40457,6 +40467,14 @@ public:
         detail.snprintf<"{itoa} of {itoa} containers healthy"_ctv>(healthy, wanted);
         add(Kind::applicationDegraded, applicationID, 2 * 60 * 1000, name, detail);
       }
+    }
+    Vector<FleetGrowthShortage> shortages;
+    fleetGrowth->shortages(shortages);
+    for (const FleetGrowthShortage& shortage : shortages)
+    {
+      String subject = {};
+      subject.snprintf<"{} in {}"_ctv>(operatorApplicationName(shortage.applicationID), fleetGrowth->clusterName(shortage.tag));
+      add(Kind::machineBudget, shortage.applicationID, 10 * 1000, subject, FleetGrowth::describe(shortage));
     }
     // A failure stands until the application has a later deployment.
     for (const auto& [deploymentID, failed] : failedDeployments)
@@ -42961,19 +42979,20 @@ public:
     return true;
   }
 
-  void requestStatefulScaleCapacity(ApplicationDeployment *deployment, const ApplicationConfig& target,
+  bool requestStatefulScaleCapacity(ApplicationDeployment *deployment, const ApplicationConfig& target,
                                     uint32_t minimumMachines) override
   {
     if (!deployment || !minimumMachines || !deployment->nShardGroups || !isActiveMaster() ||
         deployment->nShardGroups > maxStatefulShardGroups || !statefulTopologyRetirementActivationEnabled() ||
-        !containerRetirementAuthorityAcknowledged()) return;
+        !containerRetirementAuthorityAcknowledged()) return false;
     const auto& live = deployment->plan.config;
     const bool move = target.memoryMB != live.memoryMB || target.storageMB != live.storageMB;
     if (move && (deployment->plan.stateful.writerMode != StatefulWriterMode::allMasters ||
-                 !statefulServingPeersCapable(false, true, true))) return;
-    if (!statefulScaleTargetSettled(live)) return;
+                 !statefulServingPeersCapable(false, true, true))) return false;
+    if (!statefulScaleTargetSettled(live)) return false;
     const uint32_t upper = statefulShardGroupReplicaCount * (move ? deployment->nShardGroups : 1u);
-    (void)requestManagedSupply(*deployment, target, ApplicationLifetime::base, upper, minimumMachines, true);
+    const MachineSupply supply = requestManagedSupply(*deployment, target, ApplicationLifetime::base, upper, minimumMachines, true);
+    return supply == MachineSupply::pending || supply == MachineSupply::journaled;
   }
 
   // Dead stateful members whose host cannot return and that no machine could
@@ -72322,6 +72341,8 @@ public:
                 {
                   for (const AdvertisementPairing& pairing : pairings)
                   {
+                    // The other half is with another cluster's Neurons.
+                    if (prodigyFleetRemoteAddress(pairing.address, brainConfig.datacenterFragment)) continue;
                     mesh->logAdvertisementPairing(pairing.secret, container, pairing, true);
                   }
                 }
@@ -72330,6 +72351,7 @@ public:
                 {
                   for (const SubscriptionPairing& pairing : pairings)
                   {
+                    if (prodigyFleetRemoteAddress(pairing.address, brainConfig.datacenterFragment)) continue;
                     mesh->logSubscriptionPairing(pairing.secret, container, pairing);
                   }
                 }
