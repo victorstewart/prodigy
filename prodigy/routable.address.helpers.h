@@ -121,11 +121,20 @@ static inline bool resolveWormholeDeliveryAddress(const DistributableExternalSub
   return false;
 }
 
+// Whether an address lies in a subnet that is kept back; one with cidr 0 keeps
+// back nothing.
+static inline bool routableAddressReserved(const IPPrefix *reserved, const IPAddress& address)
+{
+  return reserved != nullptr && reserved->cidr != 0 && reserved->network.is6 == address.is6 && reserved->containsAddress(address);
+}
+
+// With `reserved`, for a new claim, no address inside that subnet is accepted.
 static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<DistributableExternalSubnet>& prefixes,
                                                            Wormhole& wormhole,
                                                            String *failure = nullptr,
                                                            const Vector<RoutableResourceLease> *leases = nullptr,
-                                                           const RoutableResourceLeaseOwner *owner = nullptr)
+                                                           const RoutableResourceLeaseOwner *owner = nullptr,
+                                                           const IPPrefix *reserved = nullptr)
 {
   if (failure)
   {
@@ -176,6 +185,14 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
   IPPrefix registered = prefix->subnet.canonicalized();
   if (wormhole.externalAddress.isNull() == false)
   {
+    if (routableAddressReserved(reserved, wormhole.externalAddress))
+    {
+      if (failure)
+      {
+        failure->assign("wormhole externalAddress is in the subnet reserved for the fleet's gateway and link"_ctv);
+      }
+      return false;
+    }
     if (registered.containsAddress(wormhole.externalAddress))
     {
       return resolveWormholeDeliveryAddress(*prefix, wormhole, failure);
@@ -197,7 +214,8 @@ static inline bool resolveWormholeRegisteredRoutablePrefix(const Vector<Distribu
     {
       break;
     }
-    if (candidate.isNull() == false && wormholeAddressLeaseConflicts(leases, owner, prefix->uuid, candidate) == false)
+    if (candidate.isNull() == false && routableAddressReserved(reserved, candidate) == false &&
+        wormholeAddressLeaseConflicts(leases, owner, prefix->uuid, candidate) == false)
     {
       wormhole.externalAddress = candidate;
       return resolveWormholeDeliveryAddress(*prefix, wormhole, failure);

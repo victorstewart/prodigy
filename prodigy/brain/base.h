@@ -713,6 +713,10 @@ public:
 
   uint64_t version = ProdigyBinaryVersion;
   BrainConfig brainConfig;
+  // The /64 that a cluster of a fleet keeps for its gateway and link
+  // (prodigyFleetReservedSubnet). cidr 0 outside a fleet. No new address is
+  // given out of it.
+  IPPrefix fleetReservedSubnet = {};
 
   BrainIaaS *iaas = nullptr;
 
