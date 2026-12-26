@@ -3814,6 +3814,8 @@ if (PROJECT_ENABLE_TESTS)
          prodigy_brain_replication_credentials_unit
          prodigy_container_overlay_sync_unit
          prodigy_deployments_unit
+         prodigy_fleet_datapath_unit
+         prodigy_fleet_netns_unit
          prodigy_mothership_daemon_unit
          prodigy_mothership_pricing_unit
          prodigy_mothership_retained_recovery_unit
