@@ -3543,7 +3543,6 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    add_test(NAME prodigy_mothership_fleet_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_command_unit>)
    add_test(NAME prodigy_mothership_fleet_release_command_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_release_command_unit>)
    set_tests_properties(prodigy_mothership_fleet_command_unit PROPERTIES TIMEOUT 120)
-   set_tests_properties(prodigy_mothership_owned_cluster_command_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_fleet_datapath_unit COMMAND $<TARGET_FILE:prodigy_fleet_datapath_unit>)
    set_tests_properties(prodigy_fleet_datapath_unit PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
    add_test(NAME prodigy_fleet_neuron_unit COMMAND $<TARGET_FILE:prodigy_fleet_neuron_unit>)
