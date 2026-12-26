@@ -42,7 +42,7 @@
 namespace {
 
 constexpr uint16_t servicePort = 5432;
-constexpr uint32_t innerMTU = 1444, containerMTU = 8900;
+constexpr uint32_t innerMTU = 1444, containerMTU = 2900;
 
 std::atomic<int> failures {0};
 
@@ -146,13 +146,21 @@ uint64_t counted(BPFProgram& program, uint32_t counter)
   return total;
 }
 
-void load(BPFProgram& program, const char *file, const char *name)
+// `flows` lends the program its map of open connections, as the two programs of
+// one container share it.
+void load(BPFProgram& program, const char *file, const char *name, BPFProgram *flows = nullptr)
 {
   String path(PRODIGY_TEST_BINARY_DIR);
   path.append("/"_ctv);
   path.append(file);
   String entry(name);
-  if (!program.load(path, entry)) broken(std::string("load ") + file);
+  const bool loaded = program.load(path, entry, [&](bpf_object *object, Vector<int>& borrowed) {
+    if (flows) flows->openMap("ct_tcp_flows"_ctv, [&](int fd) {
+      borrowed.push_back(::dup(fd));
+      if (bpf_map__reuse_fd(bpf_object__find_map_by_name(object, "ct_tcp_flows"), borrowed.back()) != 0) broken("share the flows");
+    });
+  });
+  if (!loaded) broken(std::string("load ") + file);
 }
 
 int attach(BPFProgram& program, uint32_t ifindex, bpf_attach_type type)
@@ -254,7 +262,6 @@ struct Pod {
   std::string space;
   uint8_t fragment;
   std::string self;
-  NetkitPair pair;
   BPFProgram primary = {}, peer = {};
 
   Pod(Machine& onMachine, uint8_t withFragment)
@@ -262,9 +269,10 @@ struct Pod {
   {
     shell("ip netns add " + space);
     ip(space.c_str(), "link set lo up");
-    String name(space.c_str());
-    pair.setNames(name);
     in(machine.space, [&] {
+      NetkitPair pair; // its netlink socket belongs to the namespace it is made in
+      String name(space.c_str());
+      pair.setNames(name);
       std::atomic<pid_t> holder {0};
       std::atomic<bool> made {false};
       std::thread inside([&] { enter(space.c_str()); holder = gettid(); while (!made) usleep(1000); });
@@ -275,14 +283,16 @@ struct Pod {
       inside.join();
     });
     const std::string host = space + "_netkit0", inner = space + "_netkit1";
-    ip(machine.space, "link set " + host + " mtu " + std::to_string(containerMTU) + " up");
-    ip(space.c_str(), "link set " + inner + " mtu " + std::to_string(containerMTU) + " up");
+    // As Container::applyHostMTUToNetkitPair: the stack hands over single segments.
+    const std::string size = std::to_string(containerMTU), budget = " mtu " + size + " gso_max_size " + size + " gso_max_segs 1 up";
+    ip(machine.space, "link set " + host + budget);
+    ip(space.c_str(), "link set " + inner + budget);
     ip(space.c_str(), "-6 addr add " + self + "/128 dev " + inner + " nodad");
     ip(space.c_str(), "-6 route add default dev " + inner);
     ip(machine.space, "-6 route add " + self + "/128 dev " + host);
 
-    load(primary, "container.ingress.router.declared.ebpf.o", "ct_ingress");
     load(peer, "container.egress.router.declared.ebpf.o", "ct_egress");
+    load(primary, "container.ingress.router.declared.ebpf.o", "ct_ingress", &peer);
     container_network_policy policy = {};
     policy.mode = CONTAINER_NETWORK_DECLARED_ONLY;
     policy.interContainerMTU = containerMTU;
@@ -315,10 +325,8 @@ void pairUp(Pod& subscriber, Pod& advertiser)
     std::memcpy(peer.address, address6(advertiser.self).data(), 16);
     peer.port = htons(servicePort);
     set(subscriber.peer, "ct_sub_targets", peer, uint8_t(1));
-    set(subscriber.primary, "ct_sub_targets", peer, uint8_t(1));
     std::memcpy(peer.address, address6(subscriber.self).data(), 16);
     set(advertiser.primary, "ct_adv_sources", peer, uint8_t(1));
-    set(advertiser.peer, "ct_adv_sources", peer, uint8_t(1));
     return;
   }
   for (Pod *pod : {&subscriber, &advertiser})
@@ -514,7 +522,7 @@ Transfer transfer(Pod& client, Pod& server, size_t bytes, bool echo = false, int
       tcp_info info = {};
       socklen_t length = sizeof(info);
       (void)::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length);
-      result.segment = info.tcpi_snd_mss;
+      result.segment = info.tcpi_snd_mss; std::fprintf(stderr, "TMP %.2fs ok=%d retrans=%u rtt=%u cwnd=%u\n", result.seconds, result.complete, info.tcpi_total_retrans, info.tcpi_rtt, info.tcpi_snd_cwnd);
     }
     ::close(fd);
   });
@@ -540,17 +548,17 @@ void buildNetwork(void)
     writeFile(space, "/proc/sys/net/ipv6/conf/default/accept_dad", "0");
   }
   ip("net", "link add br0 type bridge");
-  ip("net", "link set br0 mtu 9000 up");
+  ip("net", "link set br0 mtu 3000 up");
   ip("net", "-6 addr add 2001:db8:b::ff/64 dev br0 nodad");
   for (const char *machine : {"a", "b", "c"})
   {
     const std::string port = std::string("w") + machine;
     ip("net", "link add " + port + " type veth peer name eth0 netns " + machine);
     const bool lan = machine[0] != 'a';
-    ip("net", "link set " + port + (lan ? " mtu 9000 master br0 up" : " mtu 1500 up"));
-    // A driver that runs XDP: its peer has to receive what it sends back.
+    ip("net", "link set " + port + (lan ? " mtu 3000 master br0 up" : " mtu 1500 up"));
+    // veth runs XDP in its driver up to this size, if its peer has GRO on.
     if (lan) shell("ip netns exec net ethtool -K " + port + " gro on >/dev/null 2>&1");
-    ip(machine, std::string("link set eth0 mtu ") + (lan ? "9000" : "1500") + " up");
+    ip(machine, std::string("link set eth0 mtu ") + (lan ? "3000" : "1500") + " up");
   }
   ip("net", "-6 addr add 2001:db8:a::ff/64 dev wa nodad");
   ip("a", "-6 addr add 2001:db8:a::10/64 dev eth0 nodad");
@@ -638,7 +646,7 @@ void run(void)
     expect(back.complete, "and one that dials the other way");
     wire.finish();
     std::fprintf(stderr, "wire: wrapped=%lu checksummed=%lu largest=%u\n", wire.wrapped, wire.checksummed, wire.largest);
-    expect(wire.wrapped > 10'000 && wire.bare == 0 && wire.other == 0, "nothing but wrapped packets crosses between the clusters");
+    expect(wire.wrapped > 20'000 && wire.bare == 0 && wire.other == 0, "nothing but wrapped packets crosses between the clusters");
     expect(wire.largest == innerMTU + SWITCHBOARD_FLEET_WRAP_OVERHEAD, "the largest of them fills the path and no more");
     expect(wire.checksummed > 0 && wire.wrongChecksum == 0, "every outer checksum that is there is right");
     expect(wire.innerWrong == 0, "and so is every inner one");
