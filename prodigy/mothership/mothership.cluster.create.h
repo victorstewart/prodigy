@@ -12,6 +12,7 @@
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
 #include <prodigy/mothership/mothership.cluster.test.h>
 #include <prodigy/mothership/mothership.provider.credentials.h>
+#include <prodigy/mothership/mothership.test.internet.h>
 #include <prodigy/persistent.state.h>
 #include <prodigy/remote.bootstrap.h>
 
@@ -246,15 +247,8 @@ static inline bool mothershipBuildClusterRuntimeEnvironment(const MothershipProd
   }
   else if (cluster.bgp.configured())
   {
-    if (cluster.deploymentMode != MothershipClusterDeploymentMode::local && cluster.deploymentMode != MothershipClusterDeploymentMode::test && mothershipClusterProviderSupportsManagedBGP(cluster.provider) == false)
-    {
-      if (failure)
-      {
-        failure->assign("remote cluster provider does not support bgp"_ctv);
-      }
-      return false;
-    }
     runtimeEnvironment.bgp = cluster.bgp;
+    mothershipFillTestSiteBGP(cluster, runtimeEnvironment.bgp.config);
   }
 
   if (cluster.provider == MothershipClusterProvider::azure)

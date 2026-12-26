@@ -5,6 +5,7 @@
 #include <functional>
 #include <services/debug.h>
 
+#include <prodigy/bgp.own.addresses.h>
 #include <prodigy/bootstrap.config.h>
 #include <prodigy/iaas/aws/aws.h>
 #include <prodigy/iaas/azure/azure.h>
@@ -373,6 +374,15 @@ public:
         (fenced || activeDelegatedOperations > 0 || providerDelegate->hasActiveControlOperations() ||
          elasticAddressOperationBatchActive))
     {
+      if (requestedEnvironment == runtimeEnvironment)
+      {
+        // Every cluster change sends the whole configuration again. Replacing
+        // the provider for an unchanged one would make the result of a purchase
+        // in flight look like that of another account.
+        providerReconfigurationPending = false;
+        pendingRuntimeEnvironment = {};
+        return;
+      }
       // The newest configuration replaces one that still waits. Until it is
       // applied the inventory binding stays empty, so nothing new is bought.
       if (fenced) basics_log("provider configuration waits until machine retirements and elastic address changes in the current scope finish\n");
@@ -778,6 +788,7 @@ private:
   uint128_t persistentLocalNodeUUID = 0;
   BootstrapNeuronIaaS bootstrapDelegate;
   std::unique_ptr<NeuronIaaS> providerDelegate;
+  NeuronBGPConfig bgpWithOwnAddresses; // the last that had any
 
   NeuronIaaS *activeDelegate(void)
   {
@@ -918,7 +929,10 @@ public:
   {
     if (prodigyResolveRuntimeEnvironmentBGPOverride(runtimeEnvironment, private4, config))
     {
-      return NeuronBGPConfigurationRetry::none;
+      if (!prodigyBGPUsesOwnAddresses(runtimeEnvironment.bgp.config)) return NeuronBGPConfigurationRetry::none;
+      prodigyFillBGPOwnAddresses(config, bgpWithOwnAddresses, private4, prodigyAddressTowards);
+      if (config.enabled) bgpWithOwnAddresses = config;
+      return NeuronBGPConfigurationRetry::followOwnAddresses;
     }
 
     return activeDelegate()->gatherBGPConfig(config, eth, private4);

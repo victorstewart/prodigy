@@ -21,7 +21,7 @@ import (
 const (
 	SDKVersion          = "2.0.0"
 	WireSeries          = "WIRE_V3"
-	WireProtocolVersion = uint32(8)
+	WireProtocolVersion = uint32(9)
 	frameHeaderSize     = 8
 	frameAlignment      = 16
 )
@@ -424,6 +424,15 @@ const ContainerTopicPanel ContainerTopic = 44
 // pairing); Neuron -> container it is a PairingHandover.
 const ContainerTopicPairingHandover ContainerTopic = 45
 
+const (
+	// ContainerTopicFleetClusters is Neuron -> container only: a FleetClusters,
+	// whole each time.
+	ContainerTopicFleetClusters ContainerTopic = 46
+	// ContainerTopicCousinProgress is container -> Neuron only: a
+	// CousinProgress.
+	ContainerTopicCousinProgress ContainerTopic = 47
+)
+
 // CredentialKind says which delivered credential a failure report names. The
 // name is, in order: ApiCredential.Name, TlsIdentity.Name and
 // TlsResumptionSnapshot.WormholeName.
@@ -571,6 +580,145 @@ type PairingHandoverDispatch interface {
 	PairingHandover(hub *NeuronHub, retiring U128, replacement U128, deadlineMs uint32)
 }
 
+// FleetClusterState is where a cluster stands in its fleet. A joining cluster
+// takes no traffic at the shared client addresses yet, and a draining one has
+// stopped taking it. Both still replicate.
+type FleetClusterState uint8
+
+const (
+	FleetClusterJoining  FleetClusterState = 1
+	FleetClusterServing  FleetClusterState = 2
+	FleetClusterDraining FleetClusterState = 3
+)
+
+// The fleet notice body: 44 + 4n bytes, little-endian, packed: version u8 (1),
+// local_tag u8, history_percent u8 (1-100), count u8, roster_generation u64
+// (never 0), retired_tags 32 bytes, then count of { tag u8, state u8,
+// reachable u8, replicates u8 } by ascending tag.
+const (
+	FleetClustersNoticeVersion    = 1
+	FleetClustersNoticeFixedBytes = 44
+)
+
+type FleetCluster struct {
+	// Tag is the cluster's datacenter tag.
+	Tag   uint8
+	State FleetClusterState
+	// Reachable is what this container's cluster sees of its link: a hint,
+	// never a vote.
+	Reachable bool
+	// Replicates tells whether this store's cousins there exchange writes with
+	// it.
+	Replicates bool
+}
+
+// FleetClusters is the clusters of this container's fleet. A store keeps the
+// writes that a replicating cluster has not confirmed, reachable or not, up to
+// HistoryPercent of its storage, and drops them once that cluster is retired.
+// It never waits for one.
+type FleetClusters struct {
+	// LocalTag is this container's own cluster. Once that was removed from the
+	// fleet it is retired and missing from Clusters, and nothing replicates.
+	LocalTag         uint8
+	HistoryPercent   uint8
+	RosterGeneration uint64
+	// RetiredTags has one bit for each tag whose cluster left for good; see
+	// Retired.
+	RetiredTags [32]byte
+	// Clusters is ascending by tag, with this container's own among them.
+	Clusters []FleetCluster
+}
+
+// Retired tells whether the cluster of tag has left the fleet for good.
+func (notice FleetClusters) Retired(tag uint8) bool {
+	return notice.RetiredTags[tag>>3]&(1<<(tag&7)) != 0
+}
+
+// DecodeFleetClustersNotice is strict: exactly 44 + 4n bytes, version 1, and a
+// roster in which every listed tag is nonzero, ascending and not retired. The
+// own cluster is listed without replicating, or it is retired and nothing
+// replicates.
+func DecodeFleetClustersNotice(payload []byte) (FleetClusters, error) {
+	if len(payload) < FleetClustersNoticeFixedBytes || len(payload) != FleetClustersNoticeFixedBytes+4*int(payload[3]) {
+		return FleetClusters{}, fmt.Errorf("prodigy: fleet notice length %d", len(payload))
+	}
+	if payload[0] != FleetClustersNoticeVersion {
+		return FleetClusters{}, fmt.Errorf("prodigy: unsupported fleet notice version %d", payload[0])
+	}
+	notice := FleetClusters{
+		LocalTag:         payload[1],
+		HistoryPercent:   payload[2],
+		RosterGeneration: binary.LittleEndian.Uint64(payload[4:12]),
+		Clusters:         make([]FleetCluster, 0, payload[3]),
+	}
+	copy(notice.RetiredTags[:], payload[12:FleetClustersNoticeFixedBytes])
+	if notice.LocalTag == 0 || notice.HistoryPercent == 0 || notice.HistoryPercent > 100 ||
+		notice.RosterGeneration == 0 || notice.Retired(0) {
+		return FleetClusters{}, errors.New("prodigy: invalid fleet notice")
+	}
+
+	removed := notice.Retired(notice.LocalTag)
+	localListed := false
+	previous := uint8(0)
+	for entry := payload[FleetClustersNoticeFixedBytes:]; len(entry) != 0; entry = entry[4:] {
+		cluster := FleetCluster{Tag: entry[0], State: FleetClusterState(entry[1]), Reachable: entry[2] == 1, Replicates: entry[3] == 1}
+		local := cluster.Tag == notice.LocalTag
+		if cluster.Tag <= previous || notice.Retired(cluster.Tag) ||
+			cluster.State < FleetClusterJoining || cluster.State > FleetClusterDraining ||
+			entry[2] > 1 || entry[3] > 1 || (cluster.Replicates && (local || removed)) {
+			return FleetClusters{}, fmt.Errorf("prodigy: invalid fleet cluster %d", cluster.Tag)
+		}
+		localListed = localListed || local
+		previous = cluster.Tag
+		notice.Clusters = append(notice.Clusters, cluster)
+	}
+	if localListed == removed {
+		return FleetClusters{}, errors.New("prodigy: fleet notice does not list its own cluster")
+	}
+	return notice, nil
+}
+
+// FleetClustersDispatch is an optional Dispatch extension. FleetClusters gets
+// the clusters of the fleet, whole each time; only a container whose plan has a
+// fleet section hears it, on every Neuron connection and on every change.
+// NeuronHub.FleetClusters already returns this notice. Treat it as read-only.
+type FleetClustersDispatch interface {
+	FleetClusters(hub *NeuronHub, notice FleetClusters)
+}
+
+// CousinStreamState is where one stream between a shard group and its cousin
+// in another cluster stands.
+type CousinStreamState uint8
+
+const (
+	// CousinStreamWaiting: no cousin of that cluster is connected.
+	CousinStreamWaiting CousinStreamState = 1
+	// CousinStreamCopying: taking or giving a full copy.
+	CousinStreamCopying CousinStreamState = 2
+	// CousinStreamStreaming: following writes.
+	CousinStreamStreaming CousinStreamState = 3
+	// CousinStreamBehind: past its history, so the cousin must take a fresh
+	// copy.
+	CousinStreamBehind CousinStreamState = 4
+)
+
+const (
+	CousinProgressVersion = 1
+	CousinProgressBytes   = 20
+)
+
+// CousinProgress is how far one stream of this container's shard group has
+// got. Exactly one of the two tags is this container's own cluster. Only the
+// sending side knows BytesBehind and OldestWaitingMs; a receiving store leaves
+// them 0.
+type CousinProgress struct {
+	FromTag         uint8
+	ToTag           uint8
+	State           CousinStreamState
+	BytesBehind     uint64
+	OldestWaitingMs uint64
+}
+
 // SingleHolderDispatch is an optional Dispatch extension. When the hub's
 // Dispatch implements it, SingleHolder receives this member's status for its
 // single-holder service (role, shardGroup). Prodigy pairs subscribers of other
@@ -618,6 +766,7 @@ func (DispatchBase) WormholesRefresh(*NeuronHub, []byte)                        
 func (DispatchBase) MessageFromProdigy(*NeuronHub, []byte)                      {}
 func (DispatchBase) SingleHolder(*NeuronHub, ServiceRole, uint32, uint64, bool) {}
 func (DispatchBase) PairingHandover(*NeuronHub, U128, U128, uint32)             {}
+func (DispatchBase) FleetClusters(*NeuronHub, FleetClusters)                    {}
 
 // StatefulMemberRetired defaults to not acknowledging the retirement.
 func (DispatchBase) StatefulMemberRetired(*NeuronHub, StatefulMemberRetirement) bool { return false }
@@ -663,6 +812,10 @@ type NeuronHub struct {
 	pairingHandoverDeclared      bool
 	pairingHandoverDeclaredHere  bool
 	neuronAcceptsPairingHandover bool
+	// The latest fleet notice, nil before the first, and whether this
+	// connection carried one.
+	fleetClusters         *FleetClusters
+	fleetClustersReceived bool
 }
 
 type singleHolderKey struct {
@@ -1058,6 +1211,19 @@ func (hub *NeuronHub) HandleFrame(frame MessageFrame) ([]MessageFrame, error) {
 			target.PairingHandover(hub, handover.Retiring, handover.Replacement, handover.DeadlineMs)
 		}
 		return outbound, nil
+	case ContainerTopicFleetClusters:
+		notice, err := DecodeFleetClustersNotice(frame.Payload)
+		if err != nil {
+			return nil, err
+		}
+		hub.connection.Lock()
+		hub.fleetClusters = &notice
+		hub.fleetClustersReceived = true
+		hub.connection.Unlock()
+		if target, ok := hub.Dispatch.(FleetClustersDispatch); ok {
+			target.FleetClusters(hub, notice)
+		}
+		return outbound, nil
 	default:
 		return nil, fmt.Errorf("prodigy: unsupported topic %d", frame.Topic)
 	}
@@ -1268,6 +1434,35 @@ func (hub *NeuronHub) ConfirmPairingHandover(retiring U128) error {
 	return hub.writeFramesLocked([]MessageFrame{{Topic: ContainerTopicPairingHandover, Payload: payload}})
 }
 
+// FleetClusters returns the latest fleet notice, and false before the first
+// one. It outlives a lost Neuron connection. Treat it as read-only.
+func (hub *NeuronHub) FleetClusters() (FleetClusters, bool) {
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	if hub.fleetClusters == nil {
+		return FleetClusters{}, false
+	}
+	return *hub.fleetClusters, true
+}
+
+// ReportCousinProgress tells Prodigy how far one cousin stream of this
+// container's shard group has got: at most once a second for each stream while
+// it changes, and every 30 seconds while it does not. It sends nothing before
+// this connection has carried a fleet notice, so report again after the next
+// one.
+func (hub *NeuronHub) ReportCousinProgress(progress CousinProgress) error {
+	payload, err := BuildCousinProgressPayload(progress)
+	if err != nil {
+		return err
+	}
+	hub.connection.Lock()
+	defer hub.connection.Unlock()
+	if !hub.fleetClustersReceived {
+		return nil
+	}
+	return hub.writeFramesLocked([]MessageFrame{{Topic: ContainerTopicCousinProgress, Payload: payload}})
+}
+
 // NeuronListenerFD returns the listener from PRODIGY_NEURON_LISTENER_FD, or -1.
 func (hub *NeuronHub) NeuronListenerFD() int {
 	if hub == nil || !hub.hasListener {
@@ -1368,6 +1563,7 @@ func (hub *NeuronHub) Reattach() error {
 	hub.neuronAcceptsCredentialFailures = false
 	hub.pairingHandoverDeclaredHere = false
 	hub.neuronAcceptsPairingHandover = false
+	hub.fleetClustersReceived = false
 	replay = append(replay, hub.credentialFailureFramesLocked()...)
 	replay = append(replay, hub.pairingHandoverDeclarationFramesLocked()...)
 	for _, frame := range replay {
@@ -2037,6 +2233,31 @@ func BuildPairingHandoverConfirmFrame(retiring U128) ([]byte, error) {
 		return nil, err
 	}
 	return BuildMessageFrame(ContainerTopicPairingHandover, payload), nil
+}
+
+// BuildCousinProgressPayload builds version u8 (1), from_tag u8, to_tag u8,
+// state u8, bytes_behind u64, oldest_waiting_ms u64.
+func BuildCousinProgressPayload(progress CousinProgress) ([]byte, error) {
+	if progress.FromTag == 0 || progress.ToTag == 0 || progress.FromTag == progress.ToTag ||
+		progress.State < CousinStreamWaiting || progress.State > CousinStreamBehind {
+		return nil, errors.New("prodigy: cousin progress needs two different nonzero tags and a valid state")
+	}
+	payload := make([]byte, CousinProgressBytes)
+	payload[0] = CousinProgressVersion
+	payload[1] = progress.FromTag
+	payload[2] = progress.ToTag
+	payload[3] = uint8(progress.State)
+	binary.LittleEndian.PutUint64(payload[4:12], progress.BytesBehind)
+	binary.LittleEndian.PutUint64(payload[12:20], progress.OldestWaitingMs)
+	return payload, nil
+}
+
+func BuildCousinProgressFrame(progress CousinProgress) ([]byte, error) {
+	payload, err := BuildCousinProgressPayload(progress)
+	if err != nil {
+		return nil, err
+	}
+	return BuildMessageFrame(ContainerTopicCousinProgress, payload), nil
 }
 
 // DecodePairingPayload is strict: version 2, activate 0 or 1, a role of 1-5,

@@ -64,6 +64,9 @@ These are the semantic callbacks every SDK should expose, even if the exact lang
 - `pairingHandover` (topic 45)
   - callback: `pairingHandover(retiring, replacement, deadlineMs)`, no-op by default; both pairings by secret
   - note: only a container that declared it hears it; reject a malformed 36-byte body with no callback
+- `fleetClusters` (topic 46, Neuron -> container only)
+  - callback: `fleetClusters(notice)`, no-op by default
+  - note: only a container whose plan has a `fleet` section hears it. Store the notice before the callback and expose it through a `fleetClusters()` getter; reject a malformed body with no callback and no state change
 
 No callback is required for:
 
@@ -121,6 +124,13 @@ Pairing handover (optional; [`INTERFACES.md`](./INTERFACES.md#pairing-handover) 
 - `confirmPairingHandover(retiring)` tells Prodigy that the container no longer uses that pairing. If this connection has not carried the declaration, nothing is sent and that is not an error: Prodigy revokes at the deadline. A zero secret is refused
 - a reactor does not carry a confirmation over to another connection
 - an application that never declares gets no notice: Prodigy activates the replacement, waits a fixed overlap, then revokes the old pairing
+
+Fleet clusters and cousin progress ([`INTERFACES.md`](./INTERFACES.md#fleet-clusters) says what the application does):
+
+- the latest `fleetClusters` notice outlives a lost connection; whether this connection has carried one does not
+- `reportCousinProgress(progress)` tells Prodigy how far one stream to or from another cluster has got. If this connection has not carried a `fleetClusters`, nothing is sent and that is not an error. A zero tag, two equal tags or an unknown state is refused either way
+- a reactor neither holds a report for another connection nor counts it against its bound for held frames
+- `cousinProgress` goes only to the Neuron: one that arrives from it is a protocol error
 
 Ack behavior is policy-driven:
 

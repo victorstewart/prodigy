@@ -195,9 +195,21 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 		t.Fatalf("new hub: %v", err)
 	}
 	defer hub.Close()
+	// The latest fleet notice outlives the connection; the right to report
+	// cousin progress does not.
+	fleetNotice := fixtureBytes(t, "frame.fleet_clusters.three.bin")
+	if _, err := syscall.Write(peer, fleetNotice); err != nil {
+		t.Fatalf("write fleet notice: %v", err)
+	}
+	if err := hub.RunOnce(); err != nil {
+		t.Fatalf("run once on the fleet notice: %v", err)
+	}
 	_ = syscall.Close(peer)
 	if err := hub.RunOnce(); !errors.Is(err, io.EOF) {
 		t.Fatalf("run once = %v, want EOF", err)
+	}
+	if err := hub.ReportCousinProgress(sendingProgress); err != nil {
+		t.Fatalf("cousin progress while disconnected: %v", err)
 	}
 	if err := hub.PublishStatistic(MetricPair{Key: 1, Value: 2}); err != nil {
 		t.Fatalf("statistic while disconnected: %v", err)
@@ -227,6 +239,12 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 		t.Fatalf("reattach: %v", err)
 	}
 	readExactly(t, neuron, append(latchedReplay(t, hub), BuildMessageFrame(ContainerTopicPing, nil)...), "replay, then the one capability ping")
+	if latest, known := hub.FleetClusters(); !known || latest.LocalTag != 23 {
+		t.Fatalf("the fleet notice was lost with the connection: %#v", latest)
+	}
+	if err := hub.ReportCousinProgress(sendingProgress); err != nil {
+		t.Fatalf("cousin progress before the new connection's notice: %v", err)
+	}
 
 	if _, err := neuron.Write(BuildMessageFrame(ContainerTopicPing, nil)); err != nil {
 		t.Fatalf("write ping: %v", err)
@@ -244,6 +262,17 @@ func TestReattachReplaysReadinessSignalledWhileDisconnected(t *testing.T) {
 	}
 	report, _ := BuildCredentialFailingFrame(CredentialKindAPI, "key", 1, "")
 	readExactly(t, neuron, append(report, fixtureBytes(t, "frame.pairing_handover.declare.bin")...), "credential report, then the declaration")
+
+	if _, err := neuron.Write(fleetNotice); err != nil {
+		t.Fatalf("write fleet notice: %v", err)
+	}
+	if err := hub.RunOnce(); err != nil {
+		t.Fatalf("run once on the second fleet notice: %v", err)
+	}
+	if err := hub.ReportCousinProgress(sendingProgress); err != nil {
+		t.Fatalf("cousin progress: %v", err)
+	}
+	readExactly(t, neuron, fixtureBytes(t, "frame.cousin_progress.sending.bin"), "cousin progress")
 }
 
 // The Reactor's reader re-attaches the same way and keeps delivering frames;

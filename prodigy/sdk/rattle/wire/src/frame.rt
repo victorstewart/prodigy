@@ -39,6 +39,8 @@ pub enum ContainerTopic
    ConditionalHandoff,
    CredentialFailing,
    PairingHandover,
+   FleetClusters,
+   CousinProgress,
 }
 
 impl ContainerTopic
@@ -73,6 +75,8 @@ impl ContainerTopic
          ContainerTopic::ConditionalHandoff => 41,
          ContainerTopic::CredentialFailing => 42,
          ContainerTopic::PairingHandover => 45,
+         ContainerTopic::FleetClusters => 46,
+         ContainerTopic::CousinProgress => 47,
       }
    }
 
@@ -107,6 +111,8 @@ impl ContainerTopic
          41 => Ok(ContainerTopic::ConditionalHandoff),
          42 => Ok(ContainerTopic::CredentialFailing),
          45 => Ok(ContainerTopic::PairingHandover),
+         46 => Ok(ContainerTopic::FleetClusters),
+         47 => Ok(ContainerTopic::CousinProgress),
          _ => Err(WireError::UnknownTopic),
       }
    }

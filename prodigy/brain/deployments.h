@@ -5241,6 +5241,7 @@ private:
     // over: the successor's own plan and scalers decide. Drop the record
     // so no persisted intent outlives its deployment.
     replaced->clearDeferredStatefulScaleIntent();
+    replaced->forgetGivenUpStatefulWorkerTopologyUpgrades();
     const uint64_t deploymentID = replaced->plan.config.deploymentID();
     thisBrain->releaseRoutableResourceLeasesForDeployment(deploymentID);
     thisBrain->queueBrainReplication(BrainTopic::cullDeployment, deploymentID);
@@ -7006,6 +7007,8 @@ public:
       return pending(thisBrain->statefulTopologyRetirementActivationBlocker());
     if (!thisBrain->statefulServingRecoveryReady()) return pending("stateful serving recovery is not ready");
     if (!nShardGroups || nShardGroups > maxStatefulShardGroups) return pending("the shard group count is unknown or out of range");
+    if (const String pause = statefulTopologyUpgradePause(target.nLogicalCores); pause.size())
+      return pending(std::string_view(reinterpret_cast<const char *>(pause.data()), pause.size()));
     if (statefulScaleIntentOwnedBySuccessor()) return pending("a successor deployment owns the scale intent");
     String growth = {};
     if (holdForCredentials()) return pending(std::string_view(reinterpret_cast<const char *>(credentialHold.data()), credentialHold.size()));
@@ -7106,7 +7109,12 @@ public:
     Vector<StatefulPlacement> selected;
     if (selectTopologyPlacements(config, shardGroups, selected) == TopologyFit::ready &&
         stageStatefulPlacements(selected, config, statefulWorkerTopologyUpgradeTargetEpoch))
+    {
       schedule(nullptr);
+      // The new members launched before may need this one to become healthy,
+      // so its launch does not wait for them.
+      if (schedulingStack.execution != nullptr && !consumingSchedulingExecution && !toSchedule.empty()) consumeSchedulingExecution();
+    }
   }
 
 private:
@@ -7469,8 +7477,10 @@ public:
 
   // Calculate declarations on detached views. Preparing authority must not
   // publish pairings, change the live master map, or mutate runtime state.
+  // Settled plans are those of the new members or, once the upgrade is given
+  // up, of the old ones.
   bool projectStatefulServingPlans(StatefulWorkerTopologyUpgradePhase phase,
-                                  Vector<BrainReplicatedContainerRuntimeState>& states)
+                                  Vector<BrainReplicatedContainerRuntimeState>& states, bool givenUp = false)
   {
     if (!statefulWorkerTopologyUpgradePendingForAnyShardGroup() || states.empty()) return false;
     const auto previousPhase = statefulWorkerTopologyUpgradePhase;
@@ -7483,7 +7493,7 @@ public:
            !(source && phase == StatefulWorkerTopologyUpgradePhase::greenBootstrap)) ||
           (!source && candidate.statefulTopology.topologyEpoch != statefulWorkerTopologyUpgradeTargetEpoch) ||
           !statefulWorkerTopologyLockedShardGroups.contains(candidate.shardGroup) ||
-          (phase == StatefulWorkerTopologyUpgradePhase::none && source))
+          (phase == StatefulWorkerTopologyUpgradePhase::none && source != givenUp))
       {
         statefulWorkerTopologyUpgradePhase = previousPhase;
         return false;
@@ -7498,12 +7508,13 @@ public:
         return false;
       }
       auto topology = phase == StatefulWorkerTopologyUpgradePhase::none
-          ? statefulWorkerTopologyUpgradeSteadyTargetTopology(candidate.shardGroup)
+          ? statefulWorkerTopologyUpgradeSteadyTopology(candidate.shardGroup, givenUp)
           : (source ? statefulWorkerTopologyUpgradeSourceTopology(candidate.shardGroup)
                     : statefulWorkerTopologyUpgradeTargetTopology(candidate.shardGroup));
       prodigyPreserveConditionalSlot(topology, candidate.statefulTopology, true);
       candidate.statefulTopology = topology;
       if (!source) candidate.config = statefulWorkerTopologyUpgradeTargetConfig();
+      else if (givenUp) candidate.config = plan.config;
     }
     statefulWorkerTopologyUpgradePhase = previousPhase;
 
@@ -7601,6 +7612,7 @@ public:
     {
       statefulWorkerTopologyUpgradePhase = authority.phase;
       statefulWorkerTopologyUpgradePhaseChangedAtMs = wallNowMs();
+      if (authority.phase == StatefulWorkerTopologyUpgradePhase::blueDraining) forgetGivenUpStatefulWorkerTopologyUpgrades();
       restartStatefulWorkerTopologyGreenBootstrapWatch(statefulWorkerTopologyUpgradePhaseChangedAtMs);
     }
     for (const auto& desired : states)
@@ -7649,9 +7661,7 @@ public:
     }
     if (authority.phase == StatefulWorkerTopologyUpgradePhase::none && statefulWorkerTopologyUpgradePending)
     {
-      clearStatefulWorkerTopologyUpgradeOperation();
-      recomputeStatefulBaseTargetFromShardGroups();
-      recountStatefulDeploymentCountersFromLiveContainers();
+      endStatefulWorkerTopologyUpgrade();
     }
     else if (phaseChanged)
     {
@@ -7665,6 +7675,154 @@ public:
                      (unsigned long long)authority.revision,
                      unsigned(authority.sourceEpoch), unsigned(authority.targetEpoch));
     return true;
+  }
+
+  void endStatefulWorkerTopologyUpgrade(void)
+  {
+    if (plan.config.nLogicalCores == statefulWorkerTopologyUpgradeTargetLogicalCores) forgetGivenUpStatefulWorkerTopologyUpgrades();
+    clearStatefulWorkerTopologyUpgradeOperation();
+    recomputeStatefulBaseTargetFromShardGroups();
+    recountStatefulDeploymentCountersFromLiveContainers();
+    for (uint32_t group = 0; group < nShardGroups; ++group) refillLostRepairSlot(group);
+  }
+
+  bool statefulWorkerTopologyUpgradeStalled(void) const
+  {
+    return statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap &&
+        !statefulWorkerTopologyGreenBootstrapStall.empty();
+  }
+
+  static constexpr int64_t statefulTopologyGiveUpMinimumMs = 30LL * 60LL * 1000LL;
+  static constexpr int64_t statefulTopologyGiveUpUnseenMs = 24LL * 60LL * 60LL * 1000LL;
+  static constexpr int64_t statefulTopologyRetryMinimumMs = 60LL * 60LL * 1000LL;
+  static constexpr int64_t statefulTopologyRetryMaximumMs = 24LL * 60LL * 60LL * 1000LL;
+
+  // How long nothing may advance before the upgrade is given up. A copy that
+  // reports no progress may still run, so a cohort with a member like that
+  // gets a day. A member that is ready but has not caught up shows none.
+  int64_t statefulWorkerTopologyGiveUpAfterMs(void) const
+  {
+    const int64_t limitMs = std::max<int64_t>(10 * prodigyRecoveryStallMs(plan.config), statefulTopologyGiveUpMinimumMs);
+    for (const ContainerView *container : containers)
+      if (container != nullptr && statefulWorkerTopologyLockedShardGroups.contains(container->shardGroup) &&
+          containerUsesStatefulWorkerTopologyUpgradeTarget(container) && !containerHasStatefulWorkerTopologyCutoverBarrier(container) &&
+          (!container->recoveryProgressReported || container->runtimeReady))
+        return std::max<int64_t>(limitMs, statefulTopologyGiveUpUnseenMs);
+    return limitMs;
+  }
+
+  // A held member stays until an operator decides.
+  bool statefulWorkerTopologyUpgradeStalledForGood(void)
+  {
+    const int64_t nowMs = wallNowMs();
+    checkStatefulWorkerTopologyGreenBootstrapProgress(nowMs);
+    return statefulWorkerTopologyUpgradeStalled() && recoveryHeldMember() == nullptr &&
+        nowMs - statefulWorkerTopologyGreenLastAdvanceMs >= statefulWorkerTopologyGiveUpAfterMs();
+  }
+
+  const ProdigyStatefulWorkerTopologyUpgradeOperation *givenUpStatefulWorkerTopologyUpgrade(const auto& matches) const
+  {
+    if (thisBrain != nullptr)
+      for (const auto& entry : thisBrain->statefulWorkerTopologyUpgradeRuntimeState)
+        if (entry.deploymentID == plan.config.deploymentID() && entry.phase == StatefulWorkerTopologyUpgradePhase::none && matches(entry)) return &entry;
+    return nullptr;
+  }
+
+  // The running upgrade is given up: its new members stop.
+  bool statefulWorkerTopologyUpgradeGivenUp(void) const
+  {
+    return statefulWorkerTopologyUpgradePending && givenUpStatefulWorkerTopologyUpgrade([&](const auto& entry) {
+      return entry.operationID == statefulWorkerTopologyUpgradeOperationID;
+    });
+  }
+
+  static int64_t statefulTopologyRetryAtMs(const ProdigyStatefulWorkerTopologyUpgradeOperation& givenUp)
+  {
+    int64_t pauseMs = statefulTopologyRetryMinimumMs;
+    for (uint32_t i = 1; i < givenUp.sourceEpoch && pauseMs < statefulTopologyRetryMaximumMs; ++i) pauseMs *= 2;
+    return givenUp.updatedAtMs + std::min(pauseMs, statefulTopologyRetryMaximumMs);
+  }
+
+  static String utcText(int64_t atMs)
+  {
+    char text[32] = {};
+    const time_t seconds = time_t(atMs / 1000);
+    struct tm utc = {};
+    if (gmtime_r(&seconds, &utc) == nullptr || strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc) == 0) text[0] = '\0';
+    String result = {};
+    result.assign(text);
+    return result;
+  }
+
+  // Why a resize to this many cores waits, or nothing. Another number of
+  // cores and another version do not wait.
+  String statefulTopologyUpgradePause(uint32_t cores) const
+  {
+    String pause = {};
+    const auto *givenUp = givenUpStatefulWorkerTopologyUpgrade([&](const auto& entry) { return entry.targetLogicalCores == cores; });
+    if (givenUp == nullptr || wallNowMs() >= statefulTopologyRetryAtMs(*givenUp)) return pause;
+    pause.snprintf<"the worker topology upgrade to {itoa} cores was given up {itoa} time(s), last at {}, because it stalled before its cutover; if the store still needs it, it is tried again from {}"_ctv>(
+        cores, givenUp->sourceEpoch, utcText(givenUp->updatedAtMs), utcText(statefulTopologyRetryAtMs(*givenUp)));
+    return pause;
+  }
+
+  void recordStatefulWorkerTopologyUpgradeGivenUp(bool memberLost)
+  {
+    auto& operations = thisBrain->statefulWorkerTopologyUpgradeRuntimeState;
+    auto entry = std::find_if(operations.begin(), operations.end(), [&](const auto& candidate) {
+      return candidate.deploymentID == plan.config.deploymentID() && candidate.phase == StatefulWorkerTopologyUpgradePhase::none &&
+          candidate.targetLogicalCores == statefulWorkerTopologyUpgradeTargetLogicalCores;
+    });
+    if (entry == operations.end())
+    {
+      ProdigyStatefulWorkerTopologyUpgradeOperation fresh = {};
+      fresh.deploymentID = plan.config.deploymentID();
+      fresh.applicationID = plan.config.applicationID;
+      fresh.targetLogicalCores = statefulWorkerTopologyUpgradeTargetLogicalCores;
+      operations.push_back(std::move(fresh));
+      entry = std::prev(operations.end());
+    }
+    entry->operationID = statefulWorkerTopologyUpgradeOperationID;
+    entry->sourceEpoch += 1;
+    entry->updatedAtMs = wallNowMs();
+    String why = {}, message = {};
+    if (memberLost) why.assign("it stalled after a member was lost, which is replaced now"_ctv);
+    else why.snprintf<"nothing advanced for {itoa} ms; missing: {}"_ctv>(
+        uint64_t(std::max<int64_t>(entry->updatedAtMs - statefulWorkerTopologyGreenLastAdvanceMs, 0)), statefulWorkerTopologyGreenBootstrapStall);
+    message.snprintf<"the worker topology upgrade to {itoa} cores is given up: {}. The old members serve on. If the store still needs it, it is tried again from {}"_ctv>(
+        uint32_t(statefulWorkerTopologyUpgradeTargetLogicalCores), why, utcText(statefulTopologyRetryAtMs(*entry)));
+    basics_log("stateful topology upgrade given up deploymentID=%llu: %s\n", (unsigned long long)plan.config.deploymentID(), message.c_str());
+    // The next evaluation decides anew what the store needs.
+    clearDeferredStatefulScaleIntent();
+    thisBrain->noteStatefulWorkerTopologyUpgradeRuntimeStateChanged();
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+  }
+
+  void forgetGivenUpStatefulWorkerTopologyUpgrades(void)
+  {
+    if (thisBrain == nullptr) return;
+    if (std::erase_if(thisBrain->statefulWorkerTopologyUpgradeRuntimeState, [&](const auto& entry) {
+          return entry.deploymentID == plan.config.deploymentID() && entry.phase == StatefulWorkerTopologyUpgradePhase::none;
+        })) thisBrain->noteStatefulWorkerTopologyUpgradeRuntimeStateChanged();
+  }
+
+  // None is left once this returns true.
+  bool stopStatefulWorkerTopologyUpgradeTargets(void)
+  {
+    if (currentlyExecutingWork != nullptr) return false;
+    // Until its cutover the upgrade queues only the launches of its members.
+    Vector<DeploymentWork *> queued = toSchedule;
+    for (DeploymentWork *launch : queued)
+    {
+      ContainerView *planned = launch->getBase()->container;
+      cancelDeploymentWork(launch);
+      if (planned) releaseNeverLaunchedMember(planned);
+    }
+    Vector<ContainerView *> targets;
+    for (ContainerView *container : containers)
+      if (containerUsesStatefulWorkerTopologyUpgradeTarget(container)) targets.push_back(container);
+    for (ContainerView *container : targets) stopMember(container);
+    return targets.empty();
   }
 
   void observeVerticalResize(ContainerView *container, uint16_t cores, uint32_t memoryMB, uint32_t totalStorageMB,
@@ -7732,7 +7890,23 @@ public:
   {
     ApplicationConfig reserved = resourceConfigForContainer(container);
     (void)refusedResizeReservation(container, reserved);
+    if (container != nullptr) reserved.storageMB = std::max(reserved.storageMB, container->keptStorageMB);
     return reserved;
+  }
+
+  // Its machine is charged for the grant the member really holds.
+  void recordHeldStorage(ContainerView *container, uint32_t storageMB)
+  {
+    if (container == nullptr || container->isStateful == false) return;
+    const uint32_t kept = storageMB > resourceConfigForContainer(container).storageMB ? storageMB : 0;
+    if (kept == container->keptStorageMB) return;
+    const ApplicationConfig before = reservedConfigForContainer(container);
+    container->keptStorageMB = kept;
+    if (container->machine == nullptr) return;
+    const ApplicationConfig after = reservedConfigForContainer(container);
+    container->machine->storageMB_available -= int32_t(int64_t(after.totalStorageMB()) - int64_t(before.totalStorageMB()));
+    container->machine->storageReserved.adjust(before, -1);
+    container->machine->storageReserved.adjust(after, 1);
   }
 
   // A new step sends every member the next grant, a refused one included:
@@ -7808,6 +7982,7 @@ public:
     actual.storageMB = storageMB;
     if (releaseCapacity && container->machine != nullptr)
     {
+      recordHeldStorage(container, 0); // The refusal records it from here.
       Machine *machine = container->machine;
       prodigyAdjustMachineCPUCommitment(machine, plan.config, -1);
       prodigyAdjustMachineCPUCommitment(machine, actual, 1);
@@ -7815,6 +7990,7 @@ public:
       machine->storageMB_available += int32_t(int64_t(plan.config.totalStorageMB()) - int64_t(actual.totalStorageMB()));
       machine->storageReserved.adjust(plan.config, -1);
       machine->storageReserved.adjust(actual, 1);
+      if (thisBrain) thisBrain->machineCapacityFreed = true;
     }
     container->runtime_nLogicalCores = cores;
     container->runtime_memoryMB = actual.totalMemoryMB();
@@ -8169,8 +8345,11 @@ public:
       rollForward();
       return;
     }
+    const bool givingUp = statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap &&
+        thisBrain != nullptr && thisBrain->giveUpTopologyUpgrade(this);
     if (thisBrain != nullptr && thisBrain->statefulServingDecisionExists(plan.config.deploymentID()) &&
         !thisBrain->restoreStatefulServingDecision(this)) return;
+    if (givingUp) return;
     if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap)
     {
       if (thisBrain == nullptr ||
@@ -8178,6 +8357,12 @@ public:
           !thisBrain->restoreStatefulServingDecision(this)) return;
       startStatefulWorkerTopologyUpgradeTargets();
       commitStatefulWorkerTopologyUpgradeCutover();
+    }
+    if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining &&
+        thisBrain != nullptr && thisBrain->topologyUpgradeFallsBack(*this))
+    {
+      returnToGreenBootstrap();
+      return;
     }
     if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining &&
         !statefulWorkerTopologyUpgradeRollbackEligible())
@@ -8284,7 +8469,7 @@ public:
 
     for (auto it = operations.begin(); it != operations.end(); ++it)
     {
-      if (it->deploymentID != plan.config.deploymentID())
+      if (it->deploymentID != plan.config.deploymentID() || it->phase == StatefulWorkerTopologyUpgradePhase::none)
       {
         continue;
       }
@@ -9127,15 +9312,14 @@ private:
     return (topology.operationID == statefulWorkerTopologyUpgradeOperationID && topology.topologyEpoch == statefulWorkerTopologyUpgradeSourceEpoch);
   }
 
-  StatefulTopology statefulWorkerTopologyUpgradeSteadyTargetTopology(uint32_t shardGroup) const
+  StatefulTopology statefulWorkerTopologyUpgradeSteadyTopology(uint32_t shardGroup, bool source) const
   {
     StatefulTopology topology = {};
     topology.shardGroup = shardGroup;
-    topology.topologyEpoch = statefulWorkerTopologyUpgradeTargetEpoch;
-    topology.workerCount = statefulWorkerTopologyUpgradeTargetWorkerCount;
+    topology.topologyEpoch = source ? statefulWorkerTopologyUpgradeSourceEpoch : statefulWorkerTopologyUpgradeTargetEpoch;
+    topology.workerCount = source ? statefulWorkerTopologyUpgradeSourceWorkerCount : statefulWorkerTopologyUpgradeTargetWorkerCount;
     topology.servingMode = StatefulTopologyServingMode::serve;
-    topology.sourceEpoch = statefulWorkerTopologyUpgradeTargetEpoch;
-    topology.targetEpoch = statefulWorkerTopologyUpgradeTargetEpoch;
+    topology.sourceEpoch = topology.targetEpoch = topology.topologyEpoch;
     topology.bridgeMode = StatefulTopologyBridgeMode::none;
     return topology;
   }
@@ -9246,7 +9430,8 @@ private:
       }
     }
 
-    return (observedTargets == uint32_t(statefulWorkerTopologyLockedShardGroups.size() * 3));
+    // The settled record judges whether a member that is missing here is lost.
+    return observedTargets > 0;
   }
 
   void completeStatefulWorkerTopologyUpgradeIfReady(void)
@@ -9302,6 +9487,11 @@ private:
       return;
     }
 
+    returnToGreenBootstrap();
+  }
+
+  void returnToGreenBootstrap(void)
+  {
     if (thisBrain == nullptr ||
         !thisBrain->prepareStatefulServingTransition(this, StatefulWorkerTopologyUpgradePhase::greenBootstrap)) return;
     (void)thisBrain->restoreStatefulServingDecision(this);
@@ -9318,7 +9508,8 @@ private:
 
     // This call may start an asynchronous durable-authority admission.  It
     // deliberately queues no destruction until that owner re-enters here.
-    if (thisBrain == nullptr || thisBrain->statefulTopologyRetirementActivationEnabled() == false ||
+    if (thisBrain == nullptr ||
+        thisBrain->statefulTopologyUpgradeMayGoOn(plan.config.deploymentID(), statefulWorkerTopologyUpgradeOperationID) == false ||
         thisBrain->prepareStatefulTopologyRetirement(this) == false)
     {
       return;
@@ -9498,8 +9689,9 @@ public:
       if (missing.empty()) missing.assign("cutover is ready but has not committed"_ctv);
       statefulWorkerTopologyGreenBootstrapStall.assign(missing);
       String message = {};
-      message.snprintf<"worker topology upgrade failed in green bootstrap: nothing advanced for {itoa} ms ({itoa} of {itoa} green members launched, {itoa} healthy and runtime-ready, {itoa} reporting the cutover barrier); missing: {}. Blue keeps serving; operator action required"_ctv>(
-          uint64_t(nowMs - statefulWorkerTopologyGreenLastAdvanceMs), observed, expected, ready, barrier, missing);
+      message.snprintf<"worker topology upgrade failed in green bootstrap: nothing advanced for {itoa} ms ({itoa} of {itoa} green members launched, {itoa} healthy and runtime-ready, {itoa} reporting the cutover barrier); missing: {}. Blue keeps serving; the upgrade is given up at {} if nothing advances until then"_ctv>(
+          uint64_t(nowMs - statefulWorkerTopologyGreenLastAdvanceMs), observed, expected, ready, barrier, missing,
+          utcText(statefulWorkerTopologyGreenLastAdvanceMs + statefulWorkerTopologyGiveUpAfterMs()));
       std::fprintf(stderr, "stateful topology green bootstrap stalled deploymentID=%llu: %s\n",
                    (unsigned long long)plan.config.deploymentID(), message.c_str());
       if (thisBrain) thisBrain->pushSpinApplicationProgressToMothership(this, message);
@@ -9523,16 +9715,23 @@ public:
   // how far green has come, and the stall deadline or the failure.
   void reportStatefulWorkerTopologyUpgrade(DeploymentStatusReport& report, int64_t nowMs) const
   {
-    if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false) return;
     String line = {};
     const uint64_t sinceMs = uint64_t(std::max<int64_t>(nowMs - statefulWorkerTopologyUpgradePhaseChangedAtMs, 0));
-    if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap)
+    if (statefulWorkerTopologyUpgradePendingForAnyShardGroup() == false)
+    {
+      const auto *paused = givenUpStatefulWorkerTopologyUpgrade([&](const auto& entry) { return nowMs < statefulTopologyRetryAtMs(entry); });
+      if (paused == nullptr) return;
+      line = statefulTopologyUpgradePause(paused->targetLogicalCores);
+      if (line.size() == 0) return;
+    }
+    else if (statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::greenBootstrap)
     {
       uint32_t expected = 0, observed = 0, ready = 0, barrier = 0;
       statefulWorkerTopologyGreenBootstrapCounts(expected, observed, ready, barrier);
       if (statefulWorkerTopologyGreenBootstrapStall.size())
-        line.snprintf<"worker topology upgrade failed in greenBootstrap after {itoa} ms: {itoa} of {itoa} green launched, {itoa} ready, {itoa} with cutover barrier; missing: {}; operator action required"_ctv>(
-            sinceMs, observed, expected, ready, barrier, statefulWorkerTopologyGreenBootstrapStall);
+        line.snprintf<"worker topology upgrade failed in greenBootstrap after {itoa} ms: {itoa} of {itoa} green launched, {itoa} ready, {itoa} with cutover barrier; missing: {}; given up at {} if nothing advances until then, no member is held, and a majority of the old members of every shard group holds the data"_ctv>(
+            sinceMs, observed, expected, ready, barrier, statefulWorkerTopologyGreenBootstrapStall,
+            utcText(statefulWorkerTopologyGreenLastAdvanceMs + statefulWorkerTopologyGiveUpAfterMs()));
       else
         line.snprintf<"worker topology upgrade greenBootstrap for {itoa} ms: {itoa} of {itoa} green launched, {itoa} ready, {itoa} with cutover barrier; fails if nothing advances in {itoa} ms"_ctv>(
             sinceMs, observed, expected, ready, barrier,
@@ -11188,7 +11387,8 @@ private:
     }
     else if (prodigyStatefulCPUStepRequiresTopologyUpgrade(live, nextCores, plan.stateful.allowUpdateInPlace))
     {
-      if (plan.moveConstructively)
+      const String pause = statefulTopologyUpgradePause(nextCores);
+      if (plan.moveConstructively && pause.empty())
       {
         // The plan forbids changing a running member: a new cohort with the
         // larger grant is built beside the old one.
@@ -11212,8 +11412,10 @@ private:
         return;
       }
       // Neither in place nor constructive: the plan leaves no way to give the
-      // store more cores. Say so once; memory and storage still step.
-      reportStatefulCPUStepRefused(nowMs);
+      // store more cores. Say so once; memory and storage still step. They
+      // also do while an upgrade that was given up waits for its next try.
+      if (pause.size()) reportStatefulTopologyArmDeclined(pause, nextCores, nowMs);
+      else reportStatefulCPUStepRefused(nowMs);
       applicationApplyCPUCoreTarget(nextConfig, live.nLogicalCores);
       if (nextConfig.memoryMB == live.memoryMB && nextConfig.storageMB == live.storageMB) return;
     }
@@ -11410,6 +11612,26 @@ private:
       machine->storageReserved.adjust(previous, -int64_t(count));
       machine->storageReserved.adjust(nextConfig, count);
     }
+
+    // The step was charged to every member as if it held the previous grant.
+    for (ContainerView *container : containers)
+    {
+      if (container == nullptr || container->machine == nullptr || container->state == ContainerState::destroyed ||
+          container->keptStorageMB <= previous.storageMB) continue;
+      ApplicationConfig held = previous, holds = nextConfig;
+      held.storageMB = container->keptStorageMB;
+      holds.storageMB = std::max(holds.storageMB, container->keptStorageMB);
+      Machine *machine = container->machine;
+      machine->storageMB_available += int32_t(int64_t(held.totalStorageMB()) + deltaStorageMB - int64_t(holds.totalStorageMB()));
+      machine->storageReserved.adjust(held, -1);
+      machine->storageReserved.adjust(nextConfig, -1);
+      machine->storageReserved.adjust(previous, 1);
+      machine->storageReserved.adjust(holds, 1);
+    }
+
+    // What a step down leaves can hold what another deployment is short of.
+    if (thisBrain && (deltaMemoryMB < 0 || deltaStorageMB < 0 || nextConfig.nLogicalCores < previous.nLogicalCores))
+      thisBrain->machineCapacityFreed = true;
 
     pinStatefulTopologies();
     plan.config = nextConfig;
@@ -11642,6 +11864,9 @@ public:
                           &statelessSurgeObservationStartMs, &statelessDownscaleSinceMs, &statefulTopologyArmDeclinedSinceMs,
                           &statefulTopologyArmDeclinedAtMs, &statefulWorkerTopologyUpgradePhaseChangedAtMs,
                           &statefulWorkerTopologyGreenLastAdvanceMs, &failedMemberWaitSinceMs}) past(*atMs);
+    if (thisBrain != nullptr)
+      for (auto& entry : thisBrain->statefulWorkerTopologyUpgradeRuntimeState)
+        if (entry.deploymentID == plan.config.deploymentID() && entry.phase == StatefulWorkerTopologyUpgradePhase::none) past(entry.updatedAtMs);
     const int64_t bucketMs = statelessSurgeBucketWidthMs();
     for (ProdigyStatelessAutoscaleSurgeSample& sample : statelessSurgeSamples)
     {
@@ -12801,7 +13026,11 @@ public:
 
     // Recover underprovisioned deployments after master takeover when machine
     // registrations arrive after initial evaluateAfterNewMaster() planning.
-    if (nDeployed() < nWanted() || plansRestoredHandoff)
+    // After its cutover an upgrade admits no launch: what is missing then is
+    // placed when it ends.
+    const bool upgradeCutOver = statefulWorkerTopologyUpgradePending &&
+        statefulWorkerTopologyUpgradePhase == StatefulWorkerTopologyUpgradePhase::blueDraining;
+    if ((nDeployed() < nWanted() && !upgradeCutOver) || plansRestoredHandoff)
     {
 #if PRODIGY_DEBUG
       PRODIGY_DEBUG_LOG(
@@ -13534,7 +13763,9 @@ public:
   // owns it. Reserve every machine, gateway, and wormhole address.
   static bool registeredWhiteholeAddressReserved(const IPAddress& candidate)
   {
-    if (candidate.isNull() || thisBrain == nullptr)
+    if (candidate.isNull() || thisBrain == nullptr) return true;
+    const IPPrefix fleetReserved = thisBrain->fleetReservedSubnet();
+    if (routableAddressReserved(&fleetReserved, candidate))
     {
       return true;
     }
@@ -15605,6 +15836,9 @@ public:
   // member too many.
   bool repairKeepsOtherMember(const ContainerView *lost, const Vector<ContainerView *>& drained) const
   {
+    // A topology upgrade fills the new cohort itself, and its record admits no
+    // other launch. What is still missing when it ends is placed then.
+    if (statefulWorkerTopologyUpgradeLocksShardGroup(lost->shardGroup)) return true;
     // Before the cutover of a move the original members are the whole group.
     // After it the source is the surplus one.
     if (const auto *move = thisBrain->memberRelocation(plan.config.deploymentID());
@@ -18422,6 +18656,13 @@ public:
         String routineRefusal = {};
         if (state != DeploymentState::failed && routineStatefulVersionChange())
         {
+          if (ContainerView *stale = work->lifecycle == LifecycleOp::updateInPlace
+                  ? staleMemberToReplaceFirst(work->oldContainer) : nullptr)
+          {
+            currentlyExecutingWork = nullptr;
+            if (replaceStaleMemberFirst(stale)) continue;
+            currentlyExecutingWork = workAnon;
+          }
           // A member updated in place serves again only once it is healthy
           // and runtime-ready in its new binary; only then may the next one
           // go down.
@@ -18826,6 +19067,84 @@ public:
     return true;
   }
 
+  // Members whose stale store this rollout replaced, and their replacements.
+  bytell_hash_set<uint128_t> staleMembersReplaced;
+
+  // An update in place keeps the member's store. So one whose store became
+  // stale counts for no majority after its own update either, and no other
+  // member of its group could be taken down again. It is replaced before
+  // `next` is updated, if the two others both serve and hold the data.
+  ContainerView *staleMemberToReplaceFirst(const ContainerView *next) const
+  {
+    if (next == nullptr || routineStatefulSuccessorFailed) return nullptr;
+    const ContainerView *stale = nullptr;
+    uint32_t live = 0, holders = 0;
+    forEachStatefulGroupMember(next->shardGroup, [&](const ContainerView *member) {
+      ++live;
+      if (member->state != ContainerState::healthy || member->recoveryHeld || member->processLost || statefulMemberReplaced(member) ||
+          inPlaceUpdateOwnsMember(member) || !prodigyMachineReadyForScheduling(member->machine)) return;
+      if (statefulStoreStale(member)) stale = member;
+      else if (member->runtimeReady) ++holders;
+    });
+    if (stale == nullptr || live != statefulShardGroupReplicaCount || holders + 1 != live ||
+        staleMembersReplaced.contains(stale->uuid) || stale->explicitStatefulTopology.hasConditionalSlotExtension() ||
+        !BrainBase::neuronControlStreamActive(stale->machine)) return nullptr;
+    auto found = thisBrain->containers.find(stale->uuid);
+    return found != thisBrain->containers.end() && found->second == stale &&
+        (containers.contains(found->second) || previous->containers.contains(found->second)) ? found->second : nullptr;
+  }
+
+  // It stops first, and its successor gets the data from the two others on
+  // the same machine. No member goes down before that one is ready. A refusal
+  // changes nothing: the member's own update stays planned and reserved.
+  bool replaceStaleMemberFirst(ContainerView *stale)
+  {
+    Machine *machine = stale->machine;
+    DeploymentWork *planned = stale->plannedWork;
+    MachineResourcesDelta credited = {};
+    if (planned)
+    {
+      const StatefulWork *update = std::get_if<StatefulWork>(planned);
+      if (!update || update->lifecycle != LifecycleOp::updateInPlace || update->prev || update->next) return false;
+      if (update->inPlaceReservationHeld && update->machine == machine)
+        prodigyApplyPlannedMachineScalarDelta(credited, (update->owner ? update->owner : this)->plan.config, -1);
+    }
+    const uint32_t shardGroup = stale->shardGroup;
+    const ApplicationConfig config = statefulConstructionConfigForShardGroup(shardGroup);
+    ApplicationDeployment *owner = containerDeploymentOwner(stale);
+    prodigyApplyPlannedMachineScalarDelta(credited, owner->reservedConfigForContainer(stale), -1);
+    prodigyCreditLeavingContainerGPUs(credited, stale);
+    if (nFitOnMachine(this, machine, 1, credited, &config, false, false) == 0) return false;
+    if (planned) cancelDeploymentWork(planned);
+
+    if (owner == this) releaseContainerPlacementCounts(stale);
+    nDeployedBase += 1;
+    countPerMachine[machine] += 1;
+    countPerRack[machine->rack] += 1;
+    racksByShardGroup[shardGroup].insert(machine->rack);
+    prodigyDebitMachineScalarResources(machine, config, 1);
+    Vector<uint32_t> assignedGPUMemoryMBs = {};
+    Vector<AssignedGPUDevice> assignedGPUDevices = {};
+    bool assignedGPUs = prodigyTakeAssignedGPUsForScheduling(machine, nullptr, &credited, config, assignedGPUMemoryMBs, assignedGPUDevices);
+    assert(assignedGPUs && "a stale member's replacement must reserve GPUs");
+    DeploymentWork *stop = planStatefulDestruction(stale);
+    DeploymentWork *launch = planStatefulConstruction(machine, shardGroup, 0, DataStrategy::seeding, std::move(assignedGPUMemoryMBs), std::move(assignedGPUDevices));
+    stop->getBase()->next = launch;
+    launch->getBase()->prev = stop;
+    toSchedule.insert(toSchedule.begin(), launch);
+    toSchedule.insert(toSchedule.begin(), stop);
+    const uint128_t replacement = launch->getBase()->container->uuid;
+    staleMembersReplaced.insert(stale->uuid);
+    staleMembersReplaced.insert(replacement);
+    inPlaceUpdatedMembers.insert(replacement); // The next update waits until it is ready.
+    String uuid = {}, message = {};
+    uuid.assignItoh(stale->uuid);
+    message.snprintf<"member {} of shard group {itoa} has a stale store: the rollout replaces it before it takes another member down"_ctv>(
+        uuid, uint64_t(shardGroup));
+    thisBrain->pushSpinApplicationProgressToMothership(this, message);
+    return true;
+  }
+
   enum class RoutineStatefulRetirementGate : uint8_t {
     retire,
     waitForSuccessor,
@@ -18843,7 +19162,7 @@ public:
       ContainerView *predecessor, ContainerView *&successor, String& reason)
   {
     successor = nullptr;
-    if (!routineStatefulVersionChange() || predecessor == nullptr ||
+    if (!routineStatefulVersionChange() || predecessor == nullptr || staleMembersReplaced.contains(predecessor->uuid) ||
         (!previous->containers.contains(predecessor) && !replacedFailedMembers.contains(predecessor->uuid)))
       return RoutineStatefulRetirementGate::retire;
 
@@ -18936,7 +19255,7 @@ public:
         !member->machine->containersByDeploymentID.hasEntryFor(member->deploymentID, found->second)) return false;
     const auto current = previous->reservedConfigForContainer(member);
     return current.filesystemMB == previous->plan.config.filesystemMB &&
-           current.storageMB == previous->plan.config.storageMB &&
+           current.storageMB == std::max(previous->plan.config.storageMB, member->keptStorageMB) &&
            member->runtime_storageMB == current.totalStorageMB() &&
            member->machine->canFundInPlaceUpgrade(current, plan.config);
   }
@@ -18978,7 +19297,8 @@ public:
     {
       return false;
     }
-    if ((plan.config.storageMB == 0) != (current.storageMB == 0) || plan.config.storageMB < current.storageMB)
+    if ((plan.config.storageMB == 0) != (current.storageMB == 0) ||
+        plan.config.storageMB < std::max(current.storageMB, container->keptStorageMB))
     {
       return false;
     }
@@ -19257,6 +19577,14 @@ public:
     }
     prodigyCreditMachineScalarResources(machine, plan.config, 1);
     if (nDeployedBase > 0) nDeployedBase -= 1;
+    // Once the old process had stopped, the volume may have grown. It keeps
+    // that size, so the machine stays charged for it until its Neuron reports
+    // what the member holds.
+    if (!stillServing && plan.config.storageMB > record.predecessorConfig.storageMB)
+    {
+      record.predecessorConfig.storageMB = container->keptStorageMB = plan.config.storageMB;
+      record.predecessor.runtimeStorageMB = record.predecessorConfig.totalStorageMB();
+    }
     prodigyDebitMachineScalarResources(machine, record.predecessorConfig, 1);
 
     if (record.servicesSwapped && thisBrain != nullptr && thisBrain->mesh != nullptr)
@@ -21793,6 +22121,7 @@ public:
   void destroy(void)
   {
     clearStatefulWorkerTopologyUpgradeOperation();
+    forgetGivenUpStatefulWorkerTopologyUpgrades();
     state = DeploymentState::decommissioning;
     stateChangedAtMs = Time::now<TimeResolution::ms>();
 
@@ -23427,7 +23756,8 @@ public:
                               thisBrain->staleServingMemberHold(plan.config.deploymentID()),
                               thisBrain->memberWithoutListenerHold(plan.config.deploymentID()),
                               thisBrain->servingClientHold(plan.config.deploymentID()),
-                              thisBrain->memberMoveHold(plan.config.deploymentID())};
+                              thisBrain->memberMoveHold(plan.config.deploymentID()),
+                              thisBrain->topologyUpgradeHold(plan.config.deploymentID())};
       for (const String& hold : holds)
       {
         if (hold.size() == 0 || report.rolloutHold.size() + 2 + hold.size() > 4096) continue;

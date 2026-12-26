@@ -18,6 +18,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string_view>
 #include <thread>
 #include <unistd.h>
@@ -3194,9 +3195,61 @@ static void testContainerArtifactWireLimit(TestSuite& suite)
                "artifact_wire_check_never_wraps");
 }
 
+// The SDK corpus and prodigy/fleet.container.wire.h agree on every byte: the
+// same notices decode, the same malformed ones are refused.
+static void testFleetContainerWireMatchesTheSDKFixtures(TestSuite& suite)
+{
+  ProdigyFleetContainerNotice three = {};
+  three.localTag = 23;
+  three.historyPercent = 40;
+  three.rosterGeneration = 0x0102030405060708;
+  for (uint32_t tag : {1u, 130u, 255u}) three.retiredTags[tag / 8] |= uint8_t(1u << (tag % 8));
+  ProdigyFleetContainerNotice removed = three;
+  three.clusters.push_back({7, ProdigyFleetClusterState::draining, false, true});
+  three.clusters.push_back({23, ProdigyFleetClusterState::serving, true, false});
+  three.clusters.push_back({200, ProdigyFleetClusterState::joining, true, true});
+  removed.rosterGeneration += 1;
+  removed.retiredTags[23 / 8] |= uint8_t(1u << (23 % 8));
+  removed.clusters.push_back({7, ProdigyFleetClusterState::serving, true, false});
+  for (const auto& [notice, name] : {std::pair {&three, "payload.fleet_clusters.three.bin"}, std::pair {&removed, "payload.fleet_clusters.removed.bin"}})
+  {
+    const String fixture = readSDKFixture(name);
+    String encoded = {}, again = {};
+    ProdigyFleetContainerNotice decoded = {};
+    suite.expect(prodigyEncodeFleetContainerNotice(*notice, encoded) && encoded.equals(fixture) &&
+                     prodigyDecodeFleetContainerNotice(fixture.data(), fixture.size(), decoded) &&
+                     prodigyEncodeFleetContainerNotice(decoded, again) && again.equals(fixture),
+                 name);
+  }
+
+  ProdigyCousinProgress progress = {23, 7, ProdigyCousinStreamState::streaming, 0x1112131415161718, 1500}, read = {};
+  const String fixture = readSDKFixture("payload.cousin_progress.sending.bin");
+  String encoded = {};
+  suite.expect(prodigyEncodeCousinProgress(progress, encoded) && encoded.equals(fixture) &&
+                   prodigyDecodeCousinProgress(fixture.data(), fixture.size(), read) && read.bytesBehind == progress.bytesBehind,
+               "payload.cousin_progress.sending.bin");
+
+  uint32_t refused = 0;
+  for (const auto& entry : std::filesystem::directory_iterator(PRODIGY_SDK_FIXTURE_DIR "/malformed"))
+  {
+    const std::string name = "malformed/" + entry.path().filename().string();
+    if (name.starts_with("malformed/fleet_clusters.") == false) continue;
+    const String bytes = readSDKFixture(name.c_str());
+    ProdigyFleetContainerNotice decoded = {};
+    suite.expect(bytes.size() > 0 && prodigyDecodeFleetContainerNotice(bytes.data(), bytes.size(), decoded) == false, name.c_str());
+    refused += 1;
+  }
+  suite.expect(refused == 23, "every_malformed_fleet_notice_fixture_is_checked");
+}
+
 int main(int argc, char **argv)
 {
   TestSuite suite;
+  if (argc == 2 && std::strcmp(argv[1], "--fleet-container-wire") == 0)
+  {
+    testFleetContainerWireMatchesTheSDKFixtures(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--named-pairings-only") == 0)
   {
     testPairingByNameWire(suite);
@@ -3229,6 +3282,7 @@ int main(int argc, char **argv)
     testContainerInPlaceRootsOnBtrfs(suite, argv[1]);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
+  testFleetContainerWireMatchesTheSDKFixtures(suite);
   testContainerArtifactWireLimit(suite);
   testMachineBudgetReceipts(suite);
   testConditionalSlotTopology(suite);

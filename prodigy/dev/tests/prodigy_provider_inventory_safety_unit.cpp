@@ -736,6 +736,78 @@ static void testVultrPagination(TestSuite& suite)
   }
 }
 
+// A bare-metal row carries only the public address. When the lookup of the
+// private one cannot be read, neither inventory may publish the public address
+// in its place; when Vultr answers that there is none, it stands.
+static void testVultrUnreadablePrivateAddress(TestSuite& suite)
+{
+  enum class Lookup : uint8_t { recovers, unreadable, absent };
+  for (const bool discovery : {false, true})
+  {
+    for (const Lookup lookup : {Lookup::recovers, Lookup::unreadable, Lookup::absent})
+    {
+      ScriptedHttp http = {};
+      ScriptedDelay delay = {};
+      VultrBrainIaaS provider = {};
+      configureVultr(provider, http, &delay);
+      CoroutineStack stack = {};
+      String failure = {};
+      bool selfIsBrain = false;
+      bytell_hash_set<BrainView *> brains = {};
+      bytell_hash_set<Machine *> machines = {};
+      uint32_t lookups = 0;
+      if (discovery) provider.getBrains(&stack, 0, selfIsBrain, brains, failure);
+      else provider.getMachines(&stack, "ewr"_ctv, machines, failure);
+      for (uint32_t step = 0; step < 60 && stack.hasSuspendedCoroutines(); ++step)
+      {
+        if (http.pending.empty())
+        {
+          if (!delay.complete()) break;
+          continue;
+        }
+        const String& url = http.requests[http.pending[0].ticket.identifier - 1].url;
+        if (stringContains(url, "/vpcs"))
+        {
+          // Both URLs of the first lookup fail.
+          const bool failed = lookup == Lookup::unreadable || (lookup == Lookup::recovers && lookups < 2);
+          lookups += 1;
+          if (lookup == Lookup::absent) http.ok({}, 404);
+          else if (failed) http.ok({}, 429);
+          else http.ok(R"json({"vpcs":[{"ip_address":"10.214.32.5"}],"meta":{"total":1,"links":{"next":""}}})json"_ctv);
+        }
+        else if (stringContains(url, "/bare-metals?"))
+          http.ok(R"json({"bare_metals":[{"id":"bm-1","region":"ewr","plan":"vbm-4c-32gb","main_ip":"203.0.113.9","tags":["prodigy","brain"]}],"meta":{"total":1,"links":{"next":""}}})json"_ctv);
+        else if (stringContains(url, "/instances?"))
+          http.ok(R"json({"instances":[],"meta":{"total":0,"links":{"next":""}}})json"_ctv);
+        else
+          http.ok({}, 404);
+      }
+      uint32_t expected = 0;
+      (void)inet_pton(AF_INET, lookup == Lookup::absent ? "203.0.113.9" : "10.214.32.5", &expected);
+      bool address = false;
+      for (Machine *machine : machines) address = machine->private4 == expected;
+      for (BrainView *brain : brains) address = brain->private4 == expected;
+      const uint64_t published = machines.size() + brains.size();
+      const bool finished = !stack.hasSuspendedCoroutines();
+      if (lookup == Lookup::recovers)
+        suite.expect(finished && failure.empty() && published == 1 && address && lookups > 2,
+                     discovery ? "vultr_brain_discovery_retries_private_address_lookup"
+                               : "vultr_inventory_retries_private_address_lookup");
+      else if (lookup == Lookup::unreadable)
+        suite.expect(finished && !failure.empty() && published == 0 && lookups > 2,
+                     discovery ? "vultr_brain_discovery_reports_unreadable_private_address"
+                               : "vultr_inventory_reports_unreadable_private_address");
+      else
+        suite.expect(finished && failure.empty() && published == 1 && address,
+                     discovery ? "vultr_brain_discovery_keeps_public_address_without_vpc"
+                               : "vultr_inventory_keeps_public_address_without_vpc");
+      for (Machine *machine : machines) delete machine;
+      for (BrainView *brain : brains) delete brain;
+      stack.reset();
+    }
+  }
+}
+
 // ---------------------------------------------------------------- Azure
 
 // ARM calls through sendARMRaw complete synchronously from a script; anything
@@ -3131,6 +3203,7 @@ int main(void)
 {
   TestSuite suite;
   testVultrPagination(suite);
+  testVultrUnreadablePrivateAddress(suite);
   testVultrBootBlocksSurviveFailedCleanup(suite);
   testAzurePagination(suite);
   testAwsDestroyNotFound(suite);

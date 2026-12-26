@@ -735,7 +735,10 @@ public:
 // readiness retry can make the same provider inputs usable.
 enum class NeuronBGPConfigurationRetry : uint8_t {
   none,
-  waitForPublicIPv6
+  waitForPublicIPv6,
+  // This machine filled in its own addresses (prodigy/bgp.own.addresses.h).
+  // Gather again now and then: they can change, or a route may be missing.
+  followOwnAddresses
 };
 
 class NeuronIaaS {
