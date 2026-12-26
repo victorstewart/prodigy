@@ -120,6 +120,7 @@ public:
     enum class Kind : uint8_t {
       up,      // authenticated; `link` names this connection from now on
       down,    // `reason` says why
+      failed,  // no link could be made; only when the reason is a new one
       message, // one frame other than a heartbeat
       roster,  // an answer to a question: a serialized, unverified ProdigySignedFleetRoster
       tried    // the first attempt to reach this peer has ended, either way
@@ -317,6 +318,7 @@ private:
     int64_t nextQueryMs = 0;
     int64_t queryDelayMs = 0;
     int64_t upSinceMs = 0;
+    const char *failure = nullptr;
   };
 
   struct Outbound {
@@ -887,6 +889,7 @@ private:
     if (connection.dialer) state->second.dialing = false;
     state->second.link = connection.link;
     state->second.upSinceMs = nowMs;
+    state->second.failure = nullptr;
     {
       std::lock_guard<std::mutex> guard(lock);
       outbound[connection.link] = {};
@@ -1004,6 +1007,13 @@ private:
         if (const auto state = states.find(connection.tag); state != states.end())
         {
           state->second.dialing = false;
+          // A cluster that waits to be called still learns here whether the
+          // other can be reached at all.
+          if ((!connection.question || connection.stage == Stage::connecting) && state->second.failure != connection.closing)
+          {
+            state->second.failure = connection.closing;
+            emit(Event::Kind::failed, connection.tag, 0, connection.closing);
+          }
           if (!connection.question)
           {
             // Reached but refused: this roster may be the older one.
