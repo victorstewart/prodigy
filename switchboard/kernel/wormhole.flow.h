@@ -811,13 +811,15 @@ __attribute__((__always_inline__)) static inline bool switchboardWormholeFlowKey
   return true;
 }
 
-__attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(const struct packet_description *packet,
+// This function and the two below are not static: the verifier then proves each
+// once, apart from its callers, instead of once for every path that reaches it.
+__attribute__((noinline)) bool switchboardLearnPublicWormholeFlowIPv6(const struct packet_description *packet,
                                                                                              const struct container_id *containerID,
                                                                                              __be16 targetPort,
                                                                                              const struct portal_definition *portal,
                                                                                              __u32 ownerSlot)
 {
-  if (packet == NULL || portal == NULL ||
+  if (packet == NULL || containerID == NULL || portal == NULL ||
       portal->port != packet->flow.port16[1] || portal->proto != packet->flow.proto ||
       bpf_memcmp(portal->addr6, packet->flow.dstv6, sizeof(portal->addr6)) != 0)
   {
@@ -870,7 +872,7 @@ __attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv6(con
                                       SWITCHBOARD_WORMHOLE_FLOW_PUBLIC, IPPROTO_TCP, signals, ownerSlot);
 }
 
-__attribute__((noinline)) static bool switchboardLearnPublicWormholeFlowIPv4(const struct packet_description *packet,
+__attribute__((noinline)) bool switchboardLearnPublicWormholeFlowIPv4(const struct packet_description *packet,
                                                                                              const struct container_id *containerID,
                                                                                              __be16 targetPort,
                                                                                              const struct portal_definition *portal,
@@ -998,7 +1000,7 @@ __attribute__((__always_inline__)) static inline bool switchboardPublicWormholeR
   return true;
 }
 
-__attribute__((noinline)) static bool switchboardPublicWormholeFlowLiveOwnerIPv4(const struct packet_description *packet,
+__attribute__((noinline)) bool switchboardPublicWormholeFlowLiveOwnerIPv4(const struct packet_description *packet,
                                                                                  __be16 targetPort,
                                                                                  const struct container_id *selected,
                                                                                  __u32 ownerSlot,
