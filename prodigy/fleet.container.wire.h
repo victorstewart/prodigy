@@ -13,7 +13,9 @@
 //   4   rosterGeneration  u64
 //   12  retiredTags       32   one bit for each tag whose cluster left for good
 //   44  n of { tag u8, state u8, reachable u8, replicates u8 }, ascending by
-//       tag, with the container's own cluster among them.
+//       tag, with the container's own cluster among them. When that cluster
+//       has been removed from the fleet, one last notice says so: localTag is
+//       retired and absent, and no cluster replicates.
 // `state` is ProdigyFleetClusterState. `reachable` is this cluster's own view
 // of its link, a hint and never a vote. `replicates` is 1 for a cluster whose
 // cousins this store exchanges writes with. A store keeps the writes that such
@@ -61,13 +63,15 @@ struct ProdigyFleetContainerNotice {
 
   bool valid(void) const
   {
-    if (localTag == 0 || rosterGeneration == 0 || historyPercent == 0 || historyPercent > 100 || clusters.empty() ||
-        clusters.size() > UINT8_MAX || retired(0)) return false;
-    bool local = false;
+    if (localTag == 0 || rosterGeneration == 0 || historyPercent == 0 || historyPercent > 100 || clusters.size() > UINT8_MAX ||
+        retired(0)) return false;
+    const bool removed = retired(localTag);
+    bool local = removed;
     uint8_t previous = 0;
     for (const ProdigyFleetContainerCluster& cluster : clusters)
     {
       if (cluster.tag <= previous || retired(cluster.tag) || !prodigyFleetClusterStateValid(cluster.state)) return false;
+      if (removed && cluster.replicates) return false;
       if (cluster.tag == localTag)
       {
         if (cluster.replicates) return false;

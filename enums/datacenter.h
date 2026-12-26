@@ -199,7 +199,20 @@ enum class MothershipTopic : uint16_t {
   // This cluster's view of the fleet: links, pairings and how far behind each
   // replicated application is (ProdigyFleetStatus). One shared payload for
   // request and reply. Appended so an older Brain rejects the request.
-  pullFleetStatus
+  pullFleetStatus,
+  // Every application name and ID this cluster has reserved, for the fleet's
+  // own reservations. Read only; one shared payload for request and reply.
+  // Appended so an older Brain rejects the request.
+  pullApplicationIDs,
+  // Gives a cluster one signed entry of the fleet's release catalogue
+  // (prodigy/fleet.release.h); the clusters pass it on among themselves. One
+  // shared payload for request and reply. Appended so an older Brain rejects
+  // the request.
+  publishFleetRelease,
+  // The catalogue this cluster holds and how far each release has got. One
+  // shared payload for request and reply. Appended so an older Brain rejects
+  // the request.
+  pullFleetReleases
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -298,6 +311,12 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "configureFleet";
     case MothershipTopic::pullFleetStatus:
       return "pullFleetStatus";
+    case MothershipTopic::pullApplicationIDs:
+      return "pullApplicationIDs";
+    case MothershipTopic::publishFleetRelease:
+      return "publishFleetRelease";
+    case MothershipTopic::pullFleetReleases:
+      return "pullFleetReleases";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:
@@ -448,7 +467,10 @@ enum class BrainTopic : uint16_t {
   replicateIssuedOSUpdates,
   // The master's ProdigyFleetState, whole, to every peer that acknowledged
   // ProdigyFleetCapability.
-  replicateFleetState
+  replicateFleetState,
+  // Entries of the fleet's release catalogue, to every peer that acknowledged
+  // ProdigyFleetCapability (prodigy/fleet.release.h).
+  replicateFleetCatalogue
 };
 
 enum class NeuronTopic : uint16_t {
@@ -639,7 +661,10 @@ enum class NeuronTopic : uint16_t {
   // Neuron -> Brain: containerUUID(16) then the body of
   // ContainerTopic::cousinProgress, only once this connection's Brain sent
   // fleetRouting.
-  cousinProgress = 101
+  cousinProgress = 101,
+  // Neuron -> Brain, only once this connection's Brain sent fleetRouting: the
+  // prefixes this machine announces over established BGP sessions now.
+  fleetAnnouncing = 102
 };
 
 enum class ContainerTopic : uint16_t {

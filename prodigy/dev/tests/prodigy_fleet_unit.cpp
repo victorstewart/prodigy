@@ -230,6 +230,63 @@ static void mirrors(void)
   expect(mirror.apply(all) && mirror.generation == 1 && mirror.entries.contains(1) && !mirror.entries.contains(5), "a_whole_set_replaces_what_was_held");
 }
 
+static void publishers(void)
+{
+  ProdigyFleetPublisher<ProdigyFleetPairing> publisher(300);
+  ProdigyFleetMirror<ProdigyFleetPairing> mirror;
+  Vector<ProdigyFleetPairing> wanted;
+  uint32_t messages = 0, parts = 0;
+  bool applied = true;
+  auto send = [&](ProdigyFleetWanted& delta) {
+    String bytes = {};
+    ProdigyFleetWanted decoded = {};
+    BitseryEngine::serialize(bytes, delta);
+    applied = applied && BitseryEngine::deserializeSafe(bytes, decoded) && mirror.apply(decoded);
+    ++messages;
+    parts += delta.more;
+  };
+  publisher.publish(wanted, send);
+  expect(messages == 1 && applied && mirror.complete && mirror.entries.empty(), "an_empty_set_is_still_stated_once");
+  publisher.publish(wanted, send);
+  expect(messages == 1, "an_unchanged_set_sends_nothing");
+  for (uint32_t key = 1; key <= 40; ++key) wanted.push_back({.secret = key, .service = key});
+  publisher.publish(wanted, send);
+  expect(applied && mirror.complete && mirror.entries.size() == 40 && parts > 1 && messages == 2 + parts, "a_large_set_goes_out_in_parts");
+  wanted[3].service = 99;
+  wanted.erase(wanted.begin() + 10, wanted.begin() + 40);
+  messages = parts = 0;
+  publisher.publish(wanted, send);
+  expect(applied && mirror.complete && messages == 1 + parts && mirror.entries.size() == 10 && mirror.entries[4].service == 99 &&
+         mirror.generation == publisher.generation(), "a_changed_set_sends_only_the_difference");
+  ProdigyFleetPublisher<ProdigyFleetPairing> again;
+  again.publish(wanted, send);
+  expect(applied && mirror.generation == 1 && mirror.entries.size() == 10, "a_new_connection_starts_over");
+}
+
+static void domains(void)
+{
+  std::array<uint8_t, 32> privateKey = {}, publicKey = {};
+  std::array<uint8_t, 64> signature = {};
+  String bytes = {};
+  bytes.assign("release"_ctv);
+  expect(prodigyFleetGenerateSigningKey(privateKey, publicKey) && prodigyFleetSign("prodigy/fleet/a", bytes, privateKey, signature) &&
+         prodigyFleetVerify("prodigy/fleet/a", bytes, publicKey, signature), "signed_bytes_verify");
+  expect(!prodigyFleetVerify("prodigy/fleet/b", bytes, publicKey, signature), "a_signature_of_another_kind_is_refused");
+  bytes.append("s"_ctv);
+  expect(!prodigyFleetVerify("prodigy/fleet/a", bytes, publicKey, signature), "changed_bytes_are_refused");
+}
+
+static void queries(void)
+{
+  std::array<uint8_t, prodigyFleetQueryBytes> query = {};
+  uint64_t generation = 0;
+  prodigyFleetWriteQuery(3, 1, 0x0102030405060708, query);
+  expect(prodigyFleetReadQuery(query.data(), query.size(), 1, generation) == 3 && generation == 0x0102030405060708, "a_roster_query_round_trips");
+  expect(prodigyFleetReadQuery(query.data(), query.size(), 2, generation) == 0 && generation == 0, "a_query_for_another_cluster_is_ignored");
+  query[7] = 1;
+  expect(prodigyFleetReadQuery(query.data(), query.size(), 1, generation) == 0, "a_malformed_query_is_ignored");
+}
+
 static void containers(void)
 {
   ProdigyFleetContainerNotice notice = {}, decoded = {};
@@ -246,6 +303,14 @@ static void containers(void)
   expect(!prodigyDecodeFleetContainerNotice(body.data(), body.size() - 1, decoded) && decoded.localTag == 0, "a_cut_container_notice_is_refused");
   notice.retiredTags[0] |= 1u << 1;
   expect(!prodigyEncodeFleetContainerNotice(notice, body), "a_retired_cluster_is_not_listed");
+  ProdigyFleetContainerNotice last = notice;
+  last.retiredTags[0] = 1u << 2;
+  last.clusters.clear();
+  last.clusters.push_back({1, ProdigyFleetClusterState::serving, true, false});
+  expect(prodigyEncodeFleetContainerNotice(last, body) && prodigyDecodeFleetContainerNotice(body.data(), body.size(), decoded) &&
+         decoded.retired(decoded.localTag), "a_removed_cluster_tells_its_containers_once");
+  last.clusters[0].replicates = true;
+  expect(!prodigyEncodeFleetContainerNotice(last, body), "a_removed_cluster_replicates_with_none");
 
   ProdigyCousinProgress progress = {2, 1, ProdigyCousinStreamState::streaming, 4096, 250}, back = {};
   expect(prodigyEncodeCousinProgress(progress, body) && body.size() == 20 && prodigyDecodeCousinProgress(body.data(), body.size(), back) &&
@@ -301,6 +366,9 @@ int main(void)
   keys();
   links();
   mirrors();
+  publishers();
+  domains();
+  queries();
   containers();
   wrappers();
   plans();

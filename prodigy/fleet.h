@@ -291,8 +291,6 @@ static void serialize(S&& serializer, ProdigySignedFleetRoster& roster)
   for (uint8_t& byte : roster.signature) serializer.value1b(byte);
 }
 
-static constexpr char prodigyFleetRosterDomain[] = "prodigy/fleet/roster/v1";
-
 static inline bool prodigyFleetGenerateSigningKey(std::array<uint8_t, 32>& privateKey, std::array<uint8_t, 32>& publicKey)
 {
   publicKey.fill(0);
@@ -305,15 +303,52 @@ static inline bool prodigyFleetGenerateSigningKey(std::array<uint8_t, 32>& priva
   return ok;
 }
 
-static inline bool prodigyFleetRosterMessage(const String& bytes, String& message)
+// What Mothership signs with the fleet key: bytes under the label of what they
+// are, so a signature of one kind never passes for another.
+static constexpr uint32_t prodigyFleetDomainLimit = 64;
+
+static inline bool prodigyFleetSignedMessage(const char *domain, const String& bytes, String& message)
 {
   message.clear();
-  if (bytes.empty() || bytes.size() > ProdigySignedFleetRoster::maximumBytes ||
-      !message.reserve(sizeof(prodigyFleetRosterDomain) + bytes.size())) return false;
-  message.append(reinterpret_cast<const uint8_t *>(prodigyFleetRosterDomain), sizeof(prodigyFleetRosterDomain));
+  const size_t label = std::strlen(domain) + 1;
+  if (label == 1 || label > prodigyFleetDomainLimit || bytes.empty() || !message.reserve(label + bytes.size())) return false;
+  message.append(reinterpret_cast<const uint8_t *>(domain), label);
   message.append(bytes);
   return true;
 }
+
+static inline bool prodigyFleetSign(const char *domain, const String& bytes, const std::array<uint8_t, 32>& signingKey,
+                                    std::array<uint8_t, 64>& signature)
+{
+  signature.fill(0);
+  String message = {};
+  EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, signingKey.data(), 32);
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  size_t size = signature.size();
+  const bool ok = prodigyFleetSignedMessage(domain, bytes, message) && key != nullptr && ctx != nullptr &&
+                  EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, key) > 0 &&
+                  EVP_DigestSign(ctx, signature.data(), &size, message.data(), message.size()) > 0 && size == signature.size();
+  if (ctx != nullptr) EVP_MD_CTX_free(ctx);
+  if (key != nullptr) EVP_PKEY_free(key);
+  if (!ok) signature.fill(0);
+  return ok;
+}
+
+static inline bool prodigyFleetVerify(const char *domain, const String& bytes, const std::array<uint8_t, 32>& fleetPublicKey,
+                                      const std::array<uint8_t, 64>& signature)
+{
+  String message = {};
+  EVP_PKEY *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, fleetPublicKey.data(), 32);
+  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+  const bool ok = prodigyFleetSignedMessage(domain, bytes, message) && key != nullptr && ctx != nullptr &&
+                  EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, key) > 0 &&
+                  EVP_DigestVerify(ctx, signature.data(), signature.size(), message.data(), message.size()) == 1;
+  if (ctx != nullptr) EVP_MD_CTX_free(ctx);
+  if (key != nullptr) EVP_PKEY_free(key);
+  return ok;
+}
+
+static constexpr char prodigyFleetRosterDomain[] = "prodigy/fleet/roster/v1";
 
 static inline bool prodigySignFleetRoster(const ProdigyFleetRoster& roster, const std::array<uint8_t, 32>& signingKey,
                                           ProdigySignedFleetRoster& output, String *failure = nullptr)
@@ -321,38 +356,20 @@ static inline bool prodigySignFleetRoster(const ProdigyFleetRoster& roster, cons
   output = {};
   if (!prodigyFleetRosterValid(roster, failure)) return false;
   ProdigyFleetRoster copy = roster;
-  String message = {};
   BitseryEngine::serialize(output.bytes, copy);
-  EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, signingKey.data(), 32);
-  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-  size_t bytes = output.signature.size();
-  const bool ok = prodigyFleetRosterMessage(output.bytes, message) && key != nullptr && ctx != nullptr &&
-                  EVP_DigestSignInit(ctx, nullptr, nullptr, nullptr, key) > 0 &&
-                  EVP_DigestSign(ctx, output.signature.data(), &bytes, message.data(), message.size()) > 0 &&
-                  bytes == output.signature.size();
-  if (ctx != nullptr) EVP_MD_CTX_free(ctx);
-  if (key != nullptr) EVP_PKEY_free(key);
-  if (!ok)
-  {
-    output = {};
-    if (failure != nullptr) failure->assign("the fleet roster could not be signed");
-  }
-  return ok;
+  if (output.bytes.size() <= ProdigySignedFleetRoster::maximumBytes &&
+      prodigyFleetSign(prodigyFleetRosterDomain, output.bytes, signingKey, output.signature)) return true;
+  output = {};
+  if (failure != nullptr) failure->assign("the fleet roster could not be signed");
+  return false;
 }
 
 static inline bool prodigyVerifyFleetRoster(const ProdigySignedFleetRoster& input, const std::array<uint8_t, 32>& fleetPublicKey,
                                             ProdigyFleetRoster& roster, String *failure = nullptr)
 {
   roster = {};
-  String message = {};
-  EVP_PKEY *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, fleetPublicKey.data(), 32);
-  EVP_MD_CTX *ctx = EVP_MD_CTX_new();
-  const bool authentic = prodigyFleetRosterMessage(input.bytes, message) && key != nullptr && ctx != nullptr &&
-                         EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, key) > 0 &&
-                         EVP_DigestVerify(ctx, input.signature.data(), input.signature.size(), message.data(), message.size()) == 1;
-  if (ctx != nullptr) EVP_MD_CTX_free(ctx);
-  if (key != nullptr) EVP_PKEY_free(key);
-  if (!authentic)
+  if (input.bytes.size() > ProdigySignedFleetRoster::maximumBytes ||
+      !prodigyFleetVerify(prodigyFleetRosterDomain, input.bytes, fleetPublicKey, input.signature))
   {
     if (failure != nullptr) failure->assign("the fleet roster is not signed by this fleet's Mothership");
     return false;

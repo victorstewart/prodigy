@@ -3,8 +3,9 @@
 // The fleet link: one TCP connection between the master Brains of two clusters
 // of a fleet, on ReservedPorts::fleet at the fleet link address of the slice
 // (prodigy/fleet.h). The cluster with the lower tag dials. It carries control
-// only, never application data, and losing it changes nothing that works:
-// pairings, routes and replication go on, and only new pairings wait.
+// and, in small pieces, the images of releases that a cluster missed; never
+// application data. Losing it changes nothing that works: pairings, routes and
+// replication go on, and only new pairings and releases wait.
 //
 // Handshake. The record layer is ProdigyAegisSession, keyed as the Mothership
 // management channel is (prodigy/mothership.management.h):
@@ -17,6 +18,18 @@
 // binds the fleet, both tags, both keys and the timestamp, so only the two
 // clusters named in the roster can complete it. The management channel's
 // freshness and handshake limits apply.
+//
+// Asking for the roster. A cluster that was removed or given a new key while it
+// was away can complete no handshake, because its peers no longer list it. So
+// a cluster that has no link to a peer also asks it, whichever tag is lower:
+//   query  = "PFLQ" | version(1)=1 | from tag(1) | to tag(1) | reserved(1)=0 |
+//            roster generation held(8 BE)                            = 16 bytes
+//   answer = bytes(4 BE) | ProdigySignedFleetRoster, or 4 zero bytes when the
+//            answering cluster has nothing newer
+// The answer needs no secrecy but goes only to the link address of the asking
+// tag, which proves that the asker holds that slice. Mothership's signature
+// makes it trustworthy. A cluster that learns that its own tag is retired has
+// left: it stops using the shared client addresses and makes no more pairings.
 //
 // Messages. Each side first sends `hello`, then its whole `directory` and its
 // whole `wanted`, and afterwards only changes. Every message states the
@@ -45,14 +58,28 @@ enum class ProdigyFleetTopic : uint16_t {
   directory = 3, // ProdigyFleetDirectory
   wanted = 4,    // ProdigyFleetWanted
   granted = 5,   // ProdigyFleetGranted
-  heartbeat = 6  // empty, each way, every heartbeatMs without another frame
+  heartbeat = 6, // empty, each way, every heartbeatMs without another frame
+  // Releases (prodigy/fleet.release.h). An image travels in chunks of at most
+  // 1 MiB with one outstanding, so nothing else waits long behind it.
+  catalogueHave = 7,
+  catalogueEntries = 8,
+  releaseProgress = 9,
+  artifactRequest = 10,
+  artifactChunk = 11,
+  // Whether the sender serves clients, and how much its stores still owe the
+  // receiver (prodigy/fleet.client.h).
+  clients = 12
 };
+
+static constexpr uint16_t prodigyFleetTopicLast = uint16_t(ProdigyFleetTopic::clients);
 
 static constexpr int64_t prodigyFleetLinkHeartbeatMs = 5'000;
 static constexpr int64_t prodigyFleetLinkTimeoutMs = 20'000;
 static constexpr uint32_t prodigyFleetLinkMaximumFrameBytes = 16u << 20;
 
 static constexpr uint8_t prodigyFleetLinkMagic[4] = {'P', 'F', 'L', 'K'};
+static constexpr uint8_t prodigyFleetQueryMagic[4] = {'P', 'F', 'L', 'Q'};
+static constexpr uint32_t prodigyFleetQueryBytes = 16;
 static constexpr uint8_t prodigyFleetLinkVersion = 1;
 static constexpr uint32_t prodigyFleetLinkHelloBytes = 16 + PRODIGY_NOISE_HANDSHAKE_BYTES;
 
@@ -95,6 +122,9 @@ struct ProdigyFleetMember {
   uint128_t address = 0;
   uint16_t applicationID = 0;
   uint32_t shardGroup = ProdigySDK::NoShardGroup;
+  // Shard groups of its application below this number hold all their keys; a
+  // higher one is still being filled by growth, so its parent stays paired too.
+  uint32_t settledShardGroups = 0;
   uint64_t deploymentID = 0;
   bool leaving = false; // about to stop: pair with another member if there is one
   Vector<ProdigyFleetAdvertisement> advertisements;
@@ -107,6 +137,7 @@ static void serialize(S&& serializer, ProdigyFleetMember& member)
   serializer.value16b(member.address);
   serializer.value2b(member.applicationID);
   serializer.value4b(member.shardGroup);
+  serializer.value4b(member.settledShardGroups);
   serializer.value8b(member.deploymentID);
   serializer.value1b(member.leaving);
   serializer.container(member.advertisements, ProdigyFleetMember::advertisementLimit,
@@ -167,6 +198,7 @@ struct ProdigyFleetDelta {
 
   uint64_t base = 0;
   uint64_t generation = 0;
+  bool more = false; // the rest of this change follows: act on the set only then
   Vector<uint128_t> removals;
   Vector<Entry> upserts;
 };
@@ -176,6 +208,7 @@ static void serialize(S&& serializer, ProdigyFleetDelta<Entry>& delta)
 {
   serializer.value8b(delta.base);
   serializer.value8b(delta.generation);
+  serializer.value1b(delta.more);
   serializer.container(delta.removals, ProdigyFleetDelta<Entry>::limit, [](auto& nested, uint128_t& key) { nested.value16b(key); });
   serializer.container(delta.upserts, ProdigyFleetDelta<Entry>::limit, [](auto& nested, Entry& entry) { nested.object(entry); });
 }
@@ -202,6 +235,7 @@ class ProdigyFleetMirror {
 public:
 
   uint64_t generation = 0;
+  bool complete = false; // false until the last part of a change has arrived
   bytell_hash_map<uint128_t, Entry> entries;
 
   // Applies a message, or returns false on a protocol error and changes
@@ -216,8 +250,73 @@ public:
     for (uint128_t key : delta.removals) entries.erase(key);
     for (const Entry& entry : delta.upserts) entries.insert_or_assign(prodigyFleetEntryKey(entry), entry);
     generation = delta.generation;
+    complete = !delta.more;
     return true;
   }
+};
+
+// The sending side of a keyed set. The owner states the whole set it wants the
+// peer to hold whenever it changes; this keeps what the peer has been sent and
+// yields only the difference. Make a new one for each connection. A set too
+// large for one frame goes out as several deltas in order, all but the last
+// marked `more`.
+template <typename Entry>
+class ProdigyFleetPublisher {
+public:
+
+  explicit ProdigyFleetPublisher(uint64_t frameBytes = prodigyFleetLinkMaximumFrameBytes / 2) : frameBytes(frameBytes) {}
+
+  uint64_t generation(void) const { return sentGeneration; }
+
+  // Calls emit(ProdigyFleetDelta<Entry>&) for each message to send, in order:
+  // at least one for the first set, none when nothing changed. Keys must be
+  // unique and nonzero.
+  template <typename Emit>
+  void publish(const Vector<Entry>& entries, Emit&& emit)
+  {
+    ProdigyFleetDelta<Entry> delta = {};
+    uint64_t bytes = 0;
+    auto flush = [&](bool more) {
+      delta.more = more;
+      delta.base = sentGeneration;
+      delta.generation = ++sentGeneration;
+      emit(delta);
+      delta = {};
+      bytes = 0;
+    };
+    bytell_hash_set<uint128_t> kept;
+    for (const Entry& entry : entries) kept.insert(prodigyFleetEntryKey(entry));
+    Vector<uint128_t> gone;
+    for (const auto& [key, _] : held)
+      if (!kept.contains(key)) gone.push_back(key);
+    for (uint128_t key : gone)
+    {
+      if (bytes >= frameBytes) flush(true);
+      held.erase(key);
+      delta.removals.push_back(key);
+      bytes += sizeof(uint128_t);
+    }
+    for (const Entry& entry : entries)
+    {
+      Entry copy = entry;
+      String encoded = {};
+      BitseryEngine::serialize(encoded, copy);
+      const uint128_t key = prodigyFleetEntryKey(entry);
+      auto known = held.find(key);
+      if (known != held.end() && known->second.equals(encoded)) continue;
+      if (bytes != 0 && bytes + encoded.size() > frameBytes) flush(true);
+      bytes += encoded.size();
+      delta.upserts.push_back(entry);
+      held.insert_or_assign(key, std::move(encoded));
+    }
+    if (bytes != 0 || sentGeneration == 0) flush(false);
+  }
+
+private:
+
+  uint64_t frameBytes;
+  uint64_t sentGeneration = 0;
+  bytell_hash_map<uint128_t, String> held;
 };
 
 // Who is at the two ends, as the roster names them.
@@ -309,4 +408,25 @@ static inline bool prodigyFleetLinkServerAccept(ProdigyAegisSession& session, co
   if (binding.dialerTag == 0 || prodigyFleetLinkClaimedTag(hello, size, binding.listenerTag, nowMs) != binding.dialerTag) return false;
   return prodigyFleetLinkBegin(session, binding, prodigyManagementGet64(hello + 8), false) &&
          session.readHandshake(hello + 16, PRODIGY_NOISE_HANDSHAKE_BYTES) && session.writeHandshake(reply) && session.handshakeComplete();
+}
+
+static inline void prodigyFleetWriteQuery(uint8_t fromTag, uint8_t toTag, uint64_t rosterGeneration,
+                                          std::array<uint8_t, prodigyFleetQueryBytes>& query)
+{
+  query.fill(0);
+  std::memcpy(query.data(), prodigyFleetQueryMagic, 4);
+  query[4] = prodigyFleetLinkVersion;
+  query[5] = fromTag;
+  query[6] = toTag;
+  prodigyManagementPut64(query.data() + 8, rosterGeneration);
+}
+
+// The asking tag, or 0 when the query is malformed or not for this cluster.
+static inline uint8_t prodigyFleetReadQuery(const uint8_t *query, uint32_t size, uint8_t localTag, uint64_t& rosterGeneration)
+{
+  rosterGeneration = 0;
+  if (query == nullptr || size != prodigyFleetQueryBytes || std::memcmp(query, prodigyFleetQueryMagic, 4) != 0 ||
+      query[4] != prodigyFleetLinkVersion || query[6] != localTag || query[7] != 0 || query[5] == localTag) return 0;
+  rosterGeneration = prodigyManagementGet64(query + 8);
+  return query[5];
 }
