@@ -2777,6 +2777,11 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    )
    set_tests_properties(prodigy_virtual_datacenter_boundary_contention_unit PROPERTIES TIMEOUT 15)
    add_test(
+      NAME prodigy_virtual_datacenter_internet_unit
+      COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_internet_unit.py ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
+   )
+   set_tests_properties(prodigy_virtual_datacenter_internet_unit PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+   add_test(
       NAME prodigy_virtual_datacenter_bounded_log_unit
       COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_virtual_datacenter_bounded_log_unit.sh ${PRODIGY_ROOT}/prodigy/mothership/mothership.virtual.datacenter.provider.sh
    )

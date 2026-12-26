@@ -2126,7 +2126,8 @@ private:
       return false;
     }
 
-    if (config.peers.empty())
+    // A test cluster without peers gets its site's router.
+    if (config.peers.empty() && cluster.deploymentMode != MothershipClusterDeploymentMode::test)
     {
       if (failure)
       {

@@ -2003,6 +2003,10 @@ stop_datacenter_locked()
          fi
       fi
    fi
+   if [[ -e "${workspace}/virtual-datacenter.site-router.pid" ]]
+   then
+      bash "$0" --internet-leave "${workspace}" "${control_socket_path}" || return 1
+   fi
    if provider_process "${provider_pid}" "${workspace}"
    then
       if [[ -s "${workspace}/virtual-datacenter.public-ingress-source" ]]; then
@@ -3010,6 +3014,547 @@ PYKILLCONTAINER
    printf 'fault-kill runtime=%s %s\n' "${runtime_identity}" "${receipt}" >> "${workspace}/fault-events.log"
 }
 
+# ---- the simulated internet of a fleet of test clusters ----
+#
+# Joined test clusters reach one another, and the host reaches them, only
+# through one more namespace that stands for the internet. Each cluster's
+# parent namespace is its site's border router. A site router process there
+# takes the BGP sessions of the machines and carries their prefixes to the
+# internet, where the best site of a shared prefix is the one with the lowest
+# preference. The internet drops what a real one would: a source address that
+# is not the site's, a prefix that is too long or that the site may not
+# announce, and any private address.
+
+readonly test_internet_ns=pvd-internet
+readonly test_internet_lock=/run/prodigy-test-internet.lock
+readonly test_internet_aggregate=/run/prodigy-test-internet.aggregate
+
+# Sets site_domain, site_link and the addresses of a site from its fragment.
+test_internet_site()
+{
+   [[ "$1" =~ ^([1-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$ ]] || return 2
+   site_fragment="$1"
+   site_domain="$(($1 - 1))"
+   site_link="site${site_domain}"
+   site_global6=2001:db8:100
+   [[ "${site_domain}" -eq 0 ]] || site_global6+=":$(printf '%x' "${site_domain}")"
+   site_transit6="fd00:32:$(printf '%x' "${site_domain}")"
+   site_transit4="100.64.${site_domain}"
+}
+
+# Finds the running provider of a workspace. Sets site_provider, site_runtime
+# and site_parent, a path to the parent namespace.
+test_internet_provider()
+{
+   local workspace="$1"
+   [[ -r "${workspace}/virtual-datacenter.pid" ]] || return 1
+   site_provider="$(<"${workspace}/virtual-datacenter.pid")"
+   provider_process "${site_provider}" "${workspace}" || return 1
+   site_runtime="$(runtime_identity_for_workspace "${workspace}" "${site_provider}")" || return 1
+   site_parent="/proc/${site_provider}/root/run/netns/pvd-p-${site_runtime}"
+   [[ -e "${site_parent}" ]]
+}
+
+site_router_process()
+{
+   local candidate="$1" workspace="$2"
+   [[ "${candidate}" =~ ^[1-9][0-9]*$ && "${candidate}" -gt 1 && -r "/proc/${candidate}/cmdline" ]] || return 1
+   local -a arguments=()
+   mapfile -d '' -t arguments < "/proc/${candidate}/cmdline" || return 1
+   [[ "${arguments[0]:-}" == python3 && "${arguments[1]:-}" == - && "${arguments[2]:-}" == prodigy-site-router && "${arguments[3]:-}" == "${workspace}" ]]
+}
+
+# Runs in the parent namespace of a cluster until it is stopped.
+site_router()
+{
+   exec python3 - prodigy-site-router "$@" <<'SITEROUTER'
+import asyncio
+import ipaddress
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+workspace, domain, gateway6, gateway4, transit6, transit4, site_link, internet_ns, aggregate = sys.argv[2:]
+domain = int(domain)
+aggregate = ipaddress.IPv6Network(aggregate)
+MARKER = b'\xff' * 16
+PROTO = '186'
+HOLD = 9
+LOCAL_AS = 64512
+NO_EXPORT = {0xffffff01, 0xffffff02}
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def log(text):
+    with open(f'{workspace}/site-router.log', 'a') as events:
+        print(f'atMs={now_ms()} {text}', file=events)
+
+
+def ip(*arguments, internet=False, check=True):
+    command = ['nsenter', f'--net=/run/netns/{internet_ns}'] if internet else []
+    done = subprocess.run([*command, 'ip', *arguments], capture_output=True, text=True)
+    if check and done.returncode != 0:
+        log(f'error command={" ".join(arguments)!r} failure={done.stderr.strip()!r}')
+    return done
+
+
+def slice_of(tag):
+    return ipaddress.IPv6Network((int(aggregate.network_address) + (tag << 80), 48))
+
+
+def exportable(prefix, communities):
+    """What a transit provider would take from this site, or why not."""
+    if NO_EXPORT & communities:
+        return 'no-export'
+    if prefix.version == 6:
+        if prefix.prefixlen > 48:
+            return 'longer than /48'
+        return None if prefix in (slice_of(0), slice_of(domain + 1)) else 'not authorized for this site'
+    if prefix.prefixlen > 24:
+        return 'longer than /24'
+    return None if prefix.is_global else 'private'
+
+
+class Malformed(Exception):
+    pass
+
+
+def read_prefixes(data, version):
+    found = []
+    while data:
+        bits, count = data[0], (data[0] + 7) // 8
+        size = 16 if version == 6 else 4
+        if bits > size * 8 or len(data) < 1 + count:
+            raise Malformed('prefix')
+        kind = ipaddress.IPv6Network if version == 6 else ipaddress.IPv4Network
+        found.append(kind((data[1:1 + count].ljust(size, b'\0'), bits)))
+        data = data[1 + count:]
+    return found
+
+
+def read_update(body):
+    """Returns the withdrawn prefixes and {prefix: (next hop, communities)}."""
+    size, = struct.unpack_from('!H', body)
+    withdrawn = read_prefixes(body[2:2 + size], 4)
+    offset = 2 + size
+    size, = struct.unpack_from('!H', body, offset)
+    attributes = body[offset + 2:offset + 2 + size]
+    nlri = body[offset + 2 + size:]
+    next_hop4, reached, communities, path = None, [], set(), None
+    while attributes:
+        flags, kind = attributes[0], attributes[1]
+        if flags & 0x10:
+            length, start = struct.unpack_from('!H', attributes, 2)[0], 4
+        else:
+            length, start = attributes[2], 3
+        value, attributes = attributes[start:start + length], attributes[start + length:]
+        if len(value) != length:
+            raise Malformed('attribute')
+        if kind == 2:
+            path = value
+        elif kind == 3:
+            next_hop4 = ipaddress.IPv4Address(value)
+        elif kind == 8:
+            communities = {item[0] for item in struct.iter_unpack('!I', value)}
+        elif kind == 14:
+            afi, safi, hop = struct.unpack_from('!HBB', value)
+            if afi != 2 or safi != 1 or hop not in (16, 32):
+                raise Malformed('MP_REACH')
+            reached += [(prefix, ipaddress.IPv6Address(value[4:20])) for prefix in read_prefixes(value[5 + hop:], 6)]
+        elif kind == 15:
+            if struct.unpack_from('!HB', value) != (2, 1):
+                raise Malformed('MP_UNREACH')
+            withdrawn += read_prefixes(value[3:], 6)
+    reached += [(prefix, next_hop4) for prefix in read_prefixes(nlri, 4)]
+    if reached and (path is None or any(hop is None for _, hop in reached)):
+        raise Malformed('a route without its path or next hop')
+    return withdrawn, {prefix: (hop, frozenset(communities)) for prefix, hop in reached}
+
+
+class Router:
+    def __init__(self):
+        self.sessions = {}   # machine address: {prefix: (next hop, communities)}
+        self.writers = {}
+        self.local = {}      # prefix: next hops installed in this namespace
+        self.exported = {}   # prefix: metric installed in the internet
+        self.refused = {}
+        self.numbers = {}    # next hop or prefix: nexthop object
+
+    def number(self, key):
+        return self.numbers.setdefault(key, len(self.numbers) + 1)
+
+    def settings(self):
+        try:
+            with open(f'{workspace}/virtual-datacenter.site') as source:
+                held = json.load(source)
+        except FileNotFoundError:
+            held = {}
+        return bool(held.get('up', True)), int(held.get('preference', 100))
+
+    def reconcile(self, everything=False):
+        up, preference = self.settings()
+        if everything:
+            # A link that went down took its routes with it.
+            self.exported = {}
+            for family in ('-6', '-4'):
+                shown = ip('-j', family, 'route', 'show', 'dev', site_link, 'proto', PROTO, internet=True)
+                for route in json.loads(shown.stdout or '[]'):
+                    self.exported[ipaddress.ip_network(route['dst'])] = route.get('metric', 0)
+        routes, communities = {}, {}
+        for held in self.sessions.values():
+            for prefix, (hop, marks) in held.items():
+                routes.setdefault(prefix, set()).add(hop)
+                communities[prefix] = communities.get(prefix, marks) & marks
+        for prefix, hops in routes.items():
+            if self.local.get(prefix) == hops:
+                continue
+            family = f'-{prefix.version}'
+            for hop in hops:
+                ip(family, 'nexthop', 'replace', 'id', str(self.number(hop)), 'via', str(hop), 'dev', 'vdcbr0', 'protocol', PROTO)
+            group = str(self.number(prefix))
+            ip('nexthop', 'replace', 'id', group, 'group', '/'.join(str(self.number(hop)) for hop in sorted(hops)), 'protocol', PROTO)
+            ip(family, 'route', 'replace', str(prefix), 'nhid', group, 'proto', PROTO)
+            self.local[prefix] = set(hops)
+        for prefix in [prefix for prefix in self.local if prefix not in routes]:
+            ip(f'-{prefix.version}', 'route', 'del', str(prefix), 'proto', PROTO)
+            del self.local[prefix]
+        # One metric per site, so that the sites of a shared prefix coexist.
+        metric = 1 + preference * 256 + domain
+        self.refused = {}
+        wanted = {}
+        for prefix in routes:
+            reason = exportable(prefix, communities[prefix])
+            if reason is not None:
+                self.refused[str(prefix)] = reason
+            elif up:
+                wanted[prefix] = metric
+        for prefix, held in list(self.exported.items()):
+            if wanted.get(prefix) != held:
+                ip(f'-{prefix.version}', 'route', 'del', str(prefix), 'dev', site_link, 'metric', str(held), internet=True)
+                del self.exported[prefix]
+        for prefix in wanted:
+            if prefix not in self.exported:
+                via = f'{transit6}::2' if prefix.version == 6 else f'{transit4}.2'
+                ip(f'-{prefix.version}', 'route', 'replace', str(prefix), 'via', via, 'dev', site_link, 'metric', str(metric),
+                   'proto', PROTO, internet=True)
+                self.exported[prefix] = metric
+        self.publish()
+
+    def publish(self):
+        state = {
+            'domain': domain,
+            'sessions': {machine: sorted(map(str, held)) for machine, held in self.sessions.items()},
+            'routes': {str(prefix): sorted(map(str, hops)) for prefix, hops in self.local.items()},
+            'exported': {str(prefix): metric for prefix, metric in self.exported.items()},
+            'refused': self.refused,
+        }
+        path = f'{workspace}/site-router.json'
+        with open(f'{path}.tmp', 'w') as target:
+            json.dump(state, target, sort_keys=True)
+        os.replace(f'{path}.tmp', path)
+
+    async def session(self, reader, writer):
+        machine = ipaddress.ip_address(writer.get_extra_info('peername')[0].split('%')[0])
+        machine = str(getattr(machine, 'ipv4_mapped', None) or machine)
+        reason = 'closed'
+        hold = HOLD
+        keepalive = None
+
+        async def message():
+            header = await reader.readexactly(19)
+            size, kind = struct.unpack_from('!HB', header, 16)
+            if header[:16] != MARKER or not 19 <= size <= 4096:
+                raise Malformed('header')
+            return kind, await reader.readexactly(size - 19)
+
+        def send(kind, body=b''):
+            writer.write(MARKER + struct.pack('!HB', 19 + len(body), kind) + body)
+
+        async def keep():
+            while True:
+                send(4)
+                await asyncio.sleep(hold / 3)
+
+        try:
+            kind, body = await asyncio.wait_for(message(), HOLD)
+            version, peer_as, offered = struct.unpack_from('!BHH', body)
+            if kind != 1 or version != 4:
+                raise Malformed('open')
+            hold = min(HOLD, offered) if offered else HOLD
+            capabilities = bytes([1, 4, 0, 1, 0, 1, 1, 4, 0, 2, 0, 1])
+            send(1, struct.pack('!BHH4s', 4, LOCAL_AS, HOLD, ipaddress.IPv4Address(f'{transit4}.2').packed) +
+                 bytes([len(capabilities) + 2, 2, len(capabilities)]) + capabilities)
+            previous = self.writers.get(machine)
+            if previous is not None:
+                previous.close()
+            self.writers[machine] = writer
+            self.sessions[machine] = {}
+            log(f'session machine={machine} state=up as={peer_as} hold={hold}')
+            keepalive = asyncio.create_task(keep())
+            while True:
+                kind, body = await asyncio.wait_for(message(), hold)
+                if self.writers.get(machine) is not writer:
+                    reason = 'replaced'
+                    return
+                if kind == 3:
+                    reason = f'notification {body[:2].hex()}'
+                    return
+                if kind != 2:
+                    continue
+                withdrawn, reached = read_update(body)
+                held = self.sessions[machine]
+                for prefix in withdrawn:
+                    if held.pop(prefix, None) is not None:
+                        log(f'withdraw machine={machine} prefix={prefix}')
+                for prefix, route in reached.items():
+                    if held.get(prefix) != route:
+                        log(f'announce machine={machine} prefix={prefix} nextHop={route[0]} communities={sorted(route[1])}')
+                    held[prefix] = route
+                self.reconcile()
+        except asyncio.TimeoutError:
+            reason = 'hold timer expired'
+            send(3, bytes([4, 0]))
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        except (Malformed, struct.error, IndexError) as error:
+            reason = f'malformed {error}'
+            send(3, bytes([3, 0]))
+        finally:
+            if keepalive is not None:
+                keepalive.cancel()
+            if self.writers.get(machine) is writer:
+                del self.writers[machine]
+                del self.sessions[machine]
+                log(f'session machine={machine} state=down reason={reason!r}')
+                self.reconcile()
+            writer.close()
+
+
+async def main():
+    router = Router()
+    for family in ('-6', '-4'):
+        ip(family, 'route', 'flush', 'proto', PROTO, check=False)
+    ip('nexthop', 'flush', 'protocol', PROTO, check=False)
+    servers = [await asyncio.start_server(router.session, address, 179) for address in (gateway6, gateway4)]
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(signum, stop.set)
+    loop.add_signal_handler(signal.SIGHUP, router.reconcile, True)
+    router.reconcile()
+    log('router state=up')
+    await stop.wait()
+    for server in servers:
+        server.close()
+
+asyncio.run(main())
+SITEROUTER
+}
+
+# Its caller must not test its status, which would switch off errexit inside.
+test_internet_locked()
+{
+   exec {internet_lock_fd}>>"${test_internet_lock}"
+   flock -w 30 "${internet_lock_fd}"
+   "$@"
+}
+
+test_internet_exists()
+{
+   ip netns list | grep -E "^${test_internet_ns}( |\$)" >/dev/null
+}
+
+test_internet_join_locked()
+{
+   local workspace="$1" control_socket_path="$2" aggregate="$3"
+   local internet="ip -n ${test_internet_ns}" site index
+   for command in flock ip nsenter python3 setsid tc
+   do
+      command -v "${command}" >/dev/null || { echo "a simulated internet requires ${command}" >&2; return 1; }
+   done
+   valid_workspace_control_pair "${workspace}" "${control_socket_path}" || return 2
+   [[ "${aggregate}" =~ ^[23][0-9a-f]{3}(:[0-9a-f]{1,4}){0,2}::/40$ ]] || { echo "the aggregate must be a global IPv6 /40" >&2; return 2; }
+   test_internet_site "$(network_fragment_from_control_socket_path "${control_socket_path}")" || return 2
+   test_internet_provider "${workspace}" || { echo "the cluster has no running provider" >&2; return 1; }
+   site="nsenter --net=${site_parent}"
+   [[ "$(${site} cat /sys/class/net/vdcbr0/mtu)" -ge "${public_ingress_mtu}" ]] ||
+      { echo "a cluster joins the internet only with BGP enabled at its creation" >&2; return 1; }
+
+   if ! test_internet_exists
+   then
+      # Clusters behind the shared test boundary use addresses of the same
+      # range, and the host cannot send them two ways.
+      [[ -z "$(ip -6 route show root "${aggregate}")" ]] || { echo "the host already has a route inside ${aggregate}" >&2; return 1; }
+      ip netns add "${test_internet_ns}"
+      ${internet} link set lo up
+      ip netns exec "${test_internet_ns}" sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv6.conf.default.keep_addr_on_down=1
+      printf '%s\n' "${aggregate}" > "${test_internet_aggregate}"
+      ip link add vdhinternet type veth peer name host netns "${test_internet_ns}"
+      ip link set vdhinternet mtu "${public_ingress_mtu}" gso_max_size "${public_ingress_mtu}" gso_max_segs 1
+      ip -6 addr add 2001:db8:ffff::2/64 nodad dev vdhinternet
+      ip addr add 100.65.0.2/30 dev vdhinternet
+      ip link set vdhinternet up
+      ${internet} link set host mtu "${public_ingress_mtu}" gso_max_size "${public_ingress_mtu}" gso_max_segs 1
+      ${internet} -6 addr add 2001:db8:ffff::1/64 nodad dev host
+      ${internet} addr add 100.65.0.1/30 dev host
+      ${internet} link set host up
+      ip -6 route replace "${aggregate}" via 2001:db8:ffff::1 dev vdhinternet src 2001:db8:ffff::2
+   elif [[ "$(<"${test_internet_aggregate}")" != "${aggregate}" ]]
+   then
+      echo "this host's simulated internet carries $(<"${test_internet_aggregate}")" >&2
+      return 1
+   fi
+
+   # Joining again repairs whatever is missing.
+   if ! ${internet} link show dev "${site_link}" >/dev/null 2>&1
+   then
+      ${internet} link add "${site_link}" type veth peer name internet netns "${site_parent}"
+      ${internet} link set "${site_link}" alias "${workspace}" mtu "${public_ingress_mtu}" gso_max_size "${public_ingress_mtu}" gso_max_segs 1
+   fi
+   [[ "$(${internet} -o link show dev "${site_link}")" == *"alias ${workspace}"* ]] || { echo "the site link belongs to another cluster" >&2; return 1; }
+   ${internet} -6 addr replace "${site_transit6}::1/64" nodad dev "${site_link}"
+   ${internet} addr replace "${site_transit4}.1/30" dev "${site_link}"
+   ${site} ip link set internet mtu "${public_ingress_mtu}" gso_max_size "${public_ingress_mtu}" gso_max_segs 1
+   ${site} ip -6 addr replace "${site_transit6}::2/64" nodad dev internet
+   ${site} ip addr replace "${site_transit4}.2/30" dev internet
+   ${site} ip link set internet up
+   # A flow stays on one machine while its machines stay the same.
+   ${site} sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 \
+      net.ipv4.fib_multipath_hash_policy=1 net.ipv6.fib_multipath_hash_policy=1
+   ${site} ip -6 route replace default via "${site_transit6}::1" dev internet
+   ${site} ip route replace default via "${site_transit4}.1" dev internet
+
+   # The site's own addresses, and only its own sources.
+   local slice source priority="$((1000 + site_domain))"
+   while ${internet} -6 rule del priority "${priority}" 2>/dev/null; do :; done
+   while ${internet} rule del priority "${priority}" 2>/dev/null; do :; done
+   while ${internet} -6 rule del priority "$((priority + 1000))" 2>/dev/null; do :; done
+   slice="$(python3 -c 'import ipaddress, sys
+aggregate = ipaddress.IPv6Network(sys.argv[1])
+for tag in (0, int(sys.argv[2])): print(ipaddress.IPv6Network((int(aggregate.network_address) + (tag << 80), 48)))' "${aggregate}" "${site_fragment}")"
+   for source in "${site_global6}::/64" ${slice}
+   do
+      ${internet} -6 rule add priority "${priority}" iif "${site_link}" from "${source}" lookup main
+   done
+   ${internet} -6 rule add priority "$((priority + 1000))" iif "${site_link}" blackhole
+   ${internet} rule add priority "${priority}" iif "${site_link}" from 10.0.0.0/8 blackhole
+
+   if ! site_router_process "$(cat "${workspace}/virtual-datacenter.site-router.pid" 2>/dev/null)" "${workspace}"
+   then
+      # It lives in the provider's cgroup, so that it cannot outlive the cluster.
+      local gateway6=fd00:10
+      [[ "${site_domain}" -eq 0 ]] || gateway6+=":$(printf '%x' "${site_domain}")"
+      local -a router=(nsenter --net="${site_parent}" bash "$0" --site-router "${workspace}" "${site_domain}" "${gateway6}::1" "10.0.${site_domain}.1"
+         "${site_transit6}" "${site_transit4}" "${site_link}" "${test_internet_ns}" "${aggregate}")
+      setsid bash -c 'echo $$ > "$1"; echo $$ > "$2"; shift 2; exec "$@"' _ \
+         "/sys/fs/cgroup$(cut -d: -f3 "/proc/${site_provider}/cgroup")/cgroup.procs" "${workspace}/virtual-datacenter.site-router.pid" \
+         "${router[@]}" >> "${workspace}/site-router.log" 2>&1 < /dev/null {internet_lock_fd}>&- &
+      for index in $(seq 1 100)
+      do
+         [[ ! -s "${workspace}/site-router.json" ]] || break
+         sleep .1
+      done
+      site_router_process "$(cat "${workspace}/virtual-datacenter.site-router.pid" 2>/dev/null)" "${workspace}" && [[ -s "${workspace}/site-router.json" ]] ||
+         { echo "the site router did not start: $(tail -n 3 "${workspace}/site-router.log")" >&2; return 1; }
+   fi
+   test_internet_apply "${workspace}"
+}
+
+# Puts the link of a site into the state its file asks for.
+test_internet_apply()
+{
+   local workspace="$1" up=1 delay=0 loss=0 state="${1}/virtual-datacenter.site"
+   if [[ -s "${state}" ]]
+   then
+      read -r up delay loss < <(python3 -c 'import json, sys
+held = json.load(open(sys.argv[1]))
+print(int(held["up"]), held["delayMs"], held["lossPermille"])' "${state}")
+   fi
+   local internet="ip -n ${test_internet_ns}"
+   tc -n "${test_internet_ns}" qdisc del dev "${site_link}" root 2>/dev/null || true
+   nsenter --net="${site_parent}" tc qdisc del dev internet root 2>/dev/null || true
+   if [[ "${delay}" -gt 0 || "${loss}" -gt 0 ]]
+   then
+      # The delay is the round trip: half of it in each direction.
+      local -a shape=(netem limit 100000 delay "$((delay * 500))us" loss "$((loss / 10)).$((loss % 10))%")
+      tc -n "${test_internet_ns}" qdisc add dev "${site_link}" root "${shape[@]}"
+      nsenter --net="${site_parent}" tc qdisc add dev internet root "${shape[@]}"
+   fi
+   if [[ "${up}" == 1 ]]
+   then
+      ${internet} link set "${site_link}" up
+      ${internet} -6 route replace "${site_global6}::/64" via "${site_transit6}::2" dev "${site_link}"
+   else
+      ${internet} link set "${site_link}" down
+   fi
+   # A link that went down took the site's routes with it.
+   kill -HUP "$(<"${workspace}/virtual-datacenter.site-router.pid")"
+   printf 'fault-site domain=%s up=%s delayMs=%s lossPermille=%s atMs=%s monotonicMs=%s\n' "${site_domain}" "${up}" "${delay}" "${loss}" \
+      "$(date +%s%3N)" "$(fault_monotonic_ms)" >> "${workspace}/fault-events.log"
+}
+
+test_internet_set_locked()
+{
+   local workspace="$1" control_socket_path="$2" up="$3" delay="$4" loss="$5" preference="$6" value
+   valid_workspace_control_pair "${workspace}" "${control_socket_path}" || return 2
+   [[ "${up}" == 0 || "${up}" == 1 ]] || return 2
+   for value in "${delay}" "${loss}" "${preference}"
+   do
+      [[ "${value}" =~ ^(0|[1-9][0-9]{0,4})$ ]] || return 2
+   done
+   [[ "${loss}" -le 1000 && "${preference}" -le 1000 ]] || return 2
+   test_internet_site "$(network_fragment_from_control_socket_path "${control_socket_path}")" || return 2
+   test_internet_provider "${workspace}" || return 1
+   site_router_process "$(cat "${workspace}/virtual-datacenter.site-router.pid" 2>/dev/null)" "${workspace}" ||
+      { echo "the cluster has not joined the simulated internet" >&2; return 1; }
+   atomic_site_state "${workspace}/virtual-datacenter.site" \
+      "{\"up\": $([[ "${up}" == 1 ]] && echo true || echo false), \"delayMs\": ${delay}, \"lossPermille\": ${loss}, \"preference\": ${preference}}"
+   test_internet_apply "${workspace}"
+}
+
+atomic_site_state()
+{
+   printf '%s\n' "$2" > "$1.$$.tmp" && mv -f "$1.$$.tmp" "$1"
+}
+
+# Works without the provider too, whose namespace takes the other link end with
+# it. The last site to leave removes the internet.
+test_internet_leave_locked()
+{
+   local workspace="$1" control_socket_path="$2" internet="ip -n ${test_internet_ns}" router=""
+   test_internet_site "$(network_fragment_from_control_socket_path "${control_socket_path}")" || return 2
+   router="$(cat "${workspace}/virtual-datacenter.site-router.pid" 2>/dev/null)" || true
+   if site_router_process "${router}" "${workspace}"
+   then
+      kill -TERM "${router}" 2>/dev/null || true
+      for _ in $(seq 1 50)
+      do
+         site_router_process "${router}" "${workspace}" || break
+         sleep .1
+      done
+      ! site_router_process "${router}" "${workspace}" || kill -KILL "${router}" 2>/dev/null || true
+   fi
+   test_internet_exists || return 0
+   if [[ "$(${internet} -o link show dev "${site_link}" 2>/dev/null)" == *"alias ${workspace}"* ]]
+   then
+      ${internet} link del "${site_link}" || return 1
+      while ${internet} -6 rule del priority "$((1000 + site_domain))" 2>/dev/null; do :; done
+      while ${internet} -6 rule del priority "$((2000 + site_domain))" 2>/dev/null; do :; done
+      while ${internet} rule del priority "$((1000 + site_domain))" 2>/dev/null; do :; done
+   fi
+   ! ${internet} -o link show type veth | grep -E ' site[0-9]+@' >/dev/null || return 0
+   ip link del vdhinternet 2>/dev/null || true
+   ip netns del "${test_internet_ns}"
+   rm -f "${test_internet_aggregate}"
+}
+
 case "${1:-}" in
    --recover-storage-mounts) shift; recover_storage_mounts "$@"; exit ;;
    --fault-member-storage) shift; fault_member_storage "$@"; exit ;;
@@ -3066,6 +3611,28 @@ case "${1:-}" in
    --repair-transport)
       shift
       repair_transport "$@"
+      exit
+      ;;
+   --site-router)
+      shift
+      site_router "$@"
+      ;;
+   --internet-join)
+      shift
+      [[ "$#" -eq 3 && "${EUID}" -eq 0 ]] || exit 2
+      test_internet_locked test_internet_join_locked "$@"
+      exit
+      ;;
+   --internet-set)
+      shift
+      [[ "$#" -eq 6 && "${EUID}" -eq 0 ]] || exit 2
+      test_internet_locked test_internet_set_locked "$@"
+      exit
+      ;;
+   --internet-leave)
+      shift
+      [[ "$#" -eq 2 && "${EUID}" -eq 0 ]] || exit 2
+      test_internet_locked test_internet_leave_locked "$@"
       exit
       ;;
    --probe)
@@ -3129,9 +3696,11 @@ private_network_domain="$((datacenter_fragment - 1))"
 private4_prefix="10.0.${private_network_domain}"
 private4_subnet="${private4_prefix}.0/24"
 private6_prefix="fd00:10"
+global6_prefix="2001:db8:100"
 if [[ "${private_network_domain}" -gt 0 ]]
 then
    private6_prefix+=":$(printf '%x' "${private_network_domain}")"
+   global6_prefix+=":$(printf '%x' "${private_network_domain}")"
 fi
 private6_subnet="${private6_prefix}::/64"
 
@@ -3639,7 +4208,7 @@ if [[ "${fake_boundary}" == "1" ]]
 then
    ip netns exec "${parent_ns}" ip -6 addr add 2602:fac0:0:12ab:ffff::1/64 nodad dev vdcbr0
 else
-   ip netns exec "${parent_ns}" ip -6 addr add 2001:db8:100::1/64 nodad dev vdcbr0
+   ip netns exec "${parent_ns}" ip -6 addr add "${global6_prefix}::1/64" nodad dev vdcbr0
 fi
 ip netns exec "${parent_ns}" ip link set vdcbr0 up
 # The VDC parent is the owned IPv6 router for its children. Nothing may
@@ -3683,7 +4252,7 @@ do
       # router feeds instead of soliciting a neighbor nobody answers.
       ip netns exec "${child_ns}" ip -6 route replace 2602:fac0:0:12ab:34cd::/88 via "${private6_prefix}::1" dev bond0
    else
-      ip netns exec "${child_ns}" ip -6 addr add "2001:db8:100::$(printf '%x' "${host_octet}")/64" nodad dev bond0
+      ip netns exec "${child_ns}" ip -6 addr add "${global6_prefix}::$(printf '%x' "${host_octet}")/64" nodad dev bond0
    fi
    ip netns exec "${child_ns}" ip route replace default via "${private4_prefix}.1" dev bond0
    ip netns exec "${child_ns}" ip -6 route replace default via "${private6_prefix}::1" dev bond0
@@ -4102,7 +4671,7 @@ publish_runtime()
       then
          public6="2602:fac0:0:12ab:34cd::$(printf '%x' "${host_octet}")"
       else
-         public6="2001:db8:100::$(printf '%x' "${host_octet}")"
+         public6="${global6_prefix}::$(printf '%x' "${host_octet}")"
       fi
       printf '{"index":%s,"role":"%s","namespace":"%s","pid":%s,"stdoutLog":"%s/machine%s.log","ipv4":"%s.%s","private6":"%s::%x","public6":"%s"}' \
          "${index}" "${role}" "${child_names[$((index - 1))]}" "${machine_pids[$((index - 1))]}" "${workspace}" "${index}" "${private4_prefix}" "${host_octet}" "${private6_prefix}" "${host_octet}" "${public6}"

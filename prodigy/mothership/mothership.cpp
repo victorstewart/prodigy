@@ -70,6 +70,7 @@
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
+#include <prodigy/mothership/mothership.test.internet.h>
 #include <prodigy/mothership/mothership.deployment.selector.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.neuron.checkpoint.h>
@@ -17819,6 +17820,52 @@ REMOTE_RUNTIME
                identity.c_str(), address, unsigned(cluster.managementEndpoint.port));
   }
 
+  // Loads the cluster, runs one operation of its provider and exits on failure.
+  template <typename Build>
+  void runTestInternetOperation(const char *operation, const char *name, Build&& build)
+  {
+    String identity(name), failure = {};
+    MothershipProdigyCluster cluster = {};
+    Vector<String> arguments = {};
+    if (!loadClusterForScopedMutation(operation, identity, cluster, failure) || !build(cluster, arguments, failure) ||
+        !mothershipRunVirtualDatacenterProvider(std::move(arguments), &failure))
+    {
+      basics_log("%s success=0 identity=%s failure=%s\n", operation, identity.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("%s success=1 identity=%s datacenterTag=%u\n", operation, identity.c_str(), unsigned(cluster.datacenterFragment));
+  }
+
+  void runConnectTestClusters(int argc, char *argv[])
+  {
+    if (argc < 2)
+    {
+      basics_log("usage: connectTestClusters [fleet IPv6 /40] [name|clusterUUID]...\n");
+      exit(EXIT_FAILURE);
+    }
+    const String aggregate(argv[0]);
+    for (int index = 1; index < argc; ++index)
+      runTestInternetOperation("connectTestClusters", argv[index],
+                               [&](const MothershipProdigyCluster& cluster, Vector<String>& arguments, String& failure) {
+                                 return mothershipBuildTestInternetJoin(cluster, aggregate, arguments, failure);
+                               });
+  }
+
+  void runConfigureTestClusterInternet(int argc, char *argv[])
+  {
+    if (argc != 2)
+    {
+      basics_log("usage: configureTestClusterInternet [name|clusterUUID] '{\"up\":true,\"delayMs\":0,\"lossPermille\":0,\"preference\":100}'\n");
+      exit(EXIT_FAILURE);
+    }
+    runTestInternetOperation("configureTestClusterInternet", argv[0],
+                             [&](const MothershipProdigyCluster& cluster, Vector<String>& arguments, String& failure) {
+                               MothershipTestSiteConnection connection = {};
+                               return mothershipParseTestSiteConnection(String(argv[1]), connection, failure) &&
+                                   mothershipBuildTestInternetSet(cluster, connection, arguments, failure);
+                             });
+  }
+
   void runFaultTestCluster(int argc, char *argv[])
   {
     if (argc >= 2 && std::string_view(argv[1]) == "kill")
@@ -34567,8 +34614,10 @@ public:
         {"compareDeploymentPlan",           &Mothership::runCompareDeploymentPlan          },
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },
         {"configureSecretStore",            &Mothership::runConfigureSecretStore           },
+        {"configureTestClusterInternet",    &Mothership::runConfigureTestClusterInternet   },
         {"configureTestClusterPublicIngressSource", &Mothership::runConfigureTestClusterPublicIngressSource},
         {"confirmMachineGone",              &Mothership::runConfirmMachineGone             },
+        {"connectTestClusters",             &Mothership::runConnectTestClusters            },
         {"containerLogs",                   &Mothership::runContainerLogs                  },
         {"createACMEAccount",               &Mothership::runCreateACMEAccount              },
         {"createCluster",                   &Mothership::runCreateCluster                  },
