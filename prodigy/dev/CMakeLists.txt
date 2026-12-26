@@ -824,6 +824,7 @@ add_executable(prodigy_mothership_management_endpoint_unit ${CMAKE_CURRENT_SOURC
 add_executable(prodigy_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_unit.cpp)
 add_executable(prodigy_fleet_releases_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_releases_unit.cpp)
 add_executable(prodigy_fleet_deploy_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_deploy_unit.cpp)
+add_executable(prodigy_brain_fleet_releases_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_brain_fleet_releases_unit.cpp)
 add_executable(prodigy_fleet_keeper_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_fleet_keeper_unit.cpp)
 add_executable(prodigy_mothership_fleet_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_unit.cpp)
 add_executable(prodigy_mothership_fleet_command_unit ${CMAKE_CURRENT_SOURCE_DIR}/tests/prodigy_mothership_fleet_command_unit.cpp)
@@ -982,6 +983,7 @@ set(PRODIGY_ALL_BUILD_TARGETS
    prodigy_fleet_unit
    prodigy_fleet_releases_unit
    prodigy_fleet_deploy_unit
+   prodigy_brain_fleet_releases_unit
    prodigy_fleet_keeper_unit
    prodigy_mothership_fleet_unit
    prodigy_mothership_fleet_command_unit
@@ -3464,6 +3466,8 @@ set_tests_properties(prodigy_dev_stateful_topology_upgrade_matrix PROPERTIES SKI
    set_tests_properties(prodigy_fleet_releases_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_fleet_deploy_unit COMMAND $<TARGET_FILE:prodigy_fleet_deploy_unit>)
    set_tests_properties(prodigy_fleet_deploy_unit PROPERTIES TIMEOUT 120)
+   add_test(NAME prodigy_brain_fleet_releases_unit COMMAND $<TARGET_FILE:prodigy_brain_fleet_releases_unit>)
+   set_tests_properties(prodigy_brain_fleet_releases_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_fleet_keeper_unit COMMAND $<TARGET_FILE:prodigy_fleet_keeper_unit>)
    set_tests_properties(prodigy_fleet_keeper_unit PROPERTIES TIMEOUT 120)
    add_test(NAME prodigy_mothership_fleet_unit COMMAND $<TARGET_FILE:prodigy_mothership_fleet_unit>)

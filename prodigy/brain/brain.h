@@ -1722,6 +1722,8 @@ static inline bool prodigySourceCutProofFreshOrRetained(const ProdigyStatefulSto
        (prior && prodigyStatefulStoreReceiptMatchesSourceCutAuthority(*prior, authority)));
 }
 
+struct ProdigyApplicationRemoval;
+
 class Brain : public BrainBase, public TimeoutDispatcher {
 public:
 
@@ -15997,6 +15999,9 @@ public:
     if (machine != nullptr)
       for (const auto& member : supersededMembers)
         if (member.machineUUID == machine->uuid) kills.insert(member.containerUUID);
+    if (!applicationRemovals.empty())
+      for (const auto& [uuid, container] : containers)
+        if (container != nullptr && container->machine == machine && removalAwaitsKill(container)) kills.insert(uuid);
     return kills;
   }
 
@@ -18324,6 +18329,14 @@ public:
                                                                                  : 0;
   }
 
+  // prodigy/brain/application.removal.h
+  bytell_hash_map<uint16_t, std::shared_ptr<ProdigyApplicationRemoval>> applicationRemovals;
+  bool removeApplication(uint16_t applicationID);
+  bool applicationBeingRemoved(uint16_t applicationID) const;
+  bool removalAwaitsKill(const ContainerView *container) const;
+  bool stopRemovedContainer(ProdigyApplicationRemoval& removal, ContainerView *container);
+  bool noteRemovedContainerStopped(NeuronView *neuron, uint128_t containerUUID);
+
   bool deploymentAdmissionPending(uint64_t deploymentID) const
   {
     if (!authorityCommitTimeoutMs) return false;
@@ -18337,7 +18350,7 @@ public:
   // recovery and replication path from launching (fail closed).
   bool deploymentLaunchFenced(uint64_t deploymentID) const override
   {
-    if (deploymentAdmissionPending(deploymentID)) return true;
+    if (deploymentAdmissionPending(deploymentID) || applicationBeingRemoved(ApplicationConfig::extractApplicationID(deploymentID))) return true;
     ProdigyContainerRetirementJournal journal = {};
     return !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal);
   }
@@ -41313,7 +41326,13 @@ public:
   {
     auto held = deployments.find(deploymentID);
     if (weAreMaster || held == deployments.end() || held->second == nullptr) return;
-    ApplicationDeployment *deployment = held->second;
+    releaseGoneDeployment(held->second);
+  }
+
+  // Lets go of a version whose containers are gone, with all that it planned.
+  void releaseGoneDeployment(ApplicationDeployment *deployment)
+  {
+    const uint64_t deploymentID = deployment->plan.config.deploymentID();
     for (const auto& [uuid, container] : containers)
       if (container != nullptr && container->deploymentID == deploymentID) prodigyCancelWormholeRuntimeAckDeadline(container);
     // A machine that arrives resumes the planner that claimed it.
@@ -72230,6 +72249,7 @@ public:
           uint128_t containerUUID;
           Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
 
+          if (noteRemovedContainerStopped(neuron, containerUUID)) break;
           if (auto current = containers.find(containerUUID); current != containers.end() &&
               current->second && (current->second->replacementTCPDrain || current->second->launchConfirmationExpired)) break;
           if (memberSuperseded(containerUUID))
@@ -72428,4 +72448,5 @@ public:
 };
 
 #include <prodigy/brain/routable.subnet.control.h>
+#include <prodigy/brain/application.removal.h>
 #include <prodigy/brain/deployments.h>
