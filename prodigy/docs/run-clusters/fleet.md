@@ -74,4 +74,10 @@ Each cluster then has a border router that speaks BGP with its machines, and a s
 
 A field that you leave out returns to its default. `removeCluster` takes the cluster off the simulated internet as well.
 
-`prodigy/dev/tests/prodigy_dev_fleet_qualification.py` runs three clusters through failures this way and records what it saw.
+The fleet qualification runs three clusters this way and records what it saw. A fleet of one cluster gets two more, its store grows in all of them, a master and a whole site fail, and the first cluster is moved away from and removed. Clients write all the while, and at the end every copy has to hold every write that a client was told is kept:
+
+```bash
+prodigy/dev/tests/prodigy_dev_test_cluster.sh /path/to/prodigy --runtime-qualification=fleet
+```
+
+`PRODIGY_DEV_FLEET_LAST_PHASE` ends it earlier: `home`, `join`, `growth`, `master`, `site` or `move`.

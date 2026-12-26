@@ -1431,6 +1431,36 @@ int main(void)
     suite.expect(equalStrings(hooks.callOrder, {"dns", "adopted", "adopted", "destroy"}), "remove_remote_mixed_cluster_call_order");
   }
 
+  // Without a provider there is nothing to freeze, sweep or destroy, and one
+  // dead machine keeps none of the others from being wiped.
+  {
+    MothershipProdigyCluster cluster = {};
+    cluster.name = "homelab"_ctv;
+    cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    for (const char *address : {"10.0.2.10", "10.0.2.11", "10.0.2.12"})
+    {
+      cluster.machines.push_back(makeAdoptedMachine(String(address), true));
+      cluster.machines.back().uuid = cluster.machines.size();
+      cluster.topology.machines.push_back(makeTopologyMachine(String(address), ClusterMachineSource::adopted, ClusterMachineBacking::owned));
+      cluster.topology.machines.back().uuid = cluster.machines.size();
+    }
+    FakeRemoveHooks hooks = {};
+    MothershipClusterRemoveSummary summary = {};
+    String failure = {};
+    hooks.unreachableAddress = "10.0.2.10"_ctv;
+    suite.expect(!mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && hooks.stopAdoptedCalls == 3 &&
+                     summary.wipedAdoptedMachines == 2 && stringContains(failure, "confirmMachineGone homelab [machineUUID]") &&
+                     stringContains(failure, "10.0.2.10 machineUUID=") && !stringContains(failure, "10.0.2.11"),
+                 "remove_without_provider_goes_on_past_an_unreachable_machine");
+    suite.expect(hooks.freezes == 0 && hooks.destroyCreatedCalls == 0 && hooks.clearAdoptedProviderTagsCalls == 0,
+                 "remove_without_provider_asks_no_provider");
+    hooks = {};
+    failure.clear();
+    suite.expect(mothershipRemoveClusterRuntime(cluster, hooks, summary, &failure) && failure.empty() && summary.wipedAdoptedMachines == 3 &&
+                     hooks.freezes == 0 && hooks.destroyCreatedCalls == 0 && equalStrings(hooks.callOrder, {"dns", "adopted", "adopted", "adopted"}),
+                 "remove_without_provider_wipes_every_machine");
+  }
+
   // Removal reads the topology Brain holds before any teardown and destroys
   // the machines it names, including ones bought after the registry's
   // snapshot.  It never changes Brain's machine schema budgets (the hooks
@@ -1916,6 +1946,7 @@ int main(void)
   {
     MothershipProdigyCluster cluster = {};
     cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::gcp;
     cluster.dnsProvider = MothershipClusterProvider::cloudflare;
 
     ClusterMachine createdMachine = makeTopologyMachine("i-created-dns"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);
@@ -2071,6 +2102,7 @@ int main(void)
   {
     MothershipProdigyCluster cluster = {};
     cluster.deploymentMode = MothershipClusterDeploymentMode::remote;
+    cluster.provider = MothershipClusterProvider::gcp;
     cluster.machines.push_back(makeAdoptedMachine("10.0.2.10"_ctv, true));
 
     ClusterMachine createdMachine = makeTopologyMachine("i-created-3"_ctv, ClusterMachineSource::created, ClusterMachineBacking::cloud);

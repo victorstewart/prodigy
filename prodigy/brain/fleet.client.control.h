@@ -205,8 +205,8 @@ inline void BrainFleetClients::collectApplications(void)
     if (head == nullptr) continue;
     ProdigyFleetClientLocalApplication application = {};
     application.applicationID = applicationID;
-    application.fleet = head->plan.fleet;
-    if (head->plan.isStateful && head->plan.fleet.replicate) application.shardGroups = head->nShardGroups;
+    application.fleet = brain.currentFleet(head->plan);
+    if (head->plan.isStateful && application.fleet.replicate) application.shardGroups = head->nShardGroups;
     // During a rollout, the version before still answers.
     for (const ApplicationDeployment *deployment = head; deployment != nullptr; deployment = deployment->previous)
     {

@@ -3,6 +3,7 @@
 #include <limits.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/fleet_growth_link.h>
 #include <prodigy/containerstore.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/dev/tests/machine_inventory_fixture.h>
@@ -189,11 +190,13 @@ public:
 
   uint32_t scaleRequests = 0, minimumMachines = 0;
   ApplicationConfig requestedScale;
-  void requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
+  bool scaleFunded = false;
+  bool requestStatefulScaleCapacity(ApplicationDeployment *, const ApplicationConfig& target, uint32_t minimum) override
   {
     ++scaleRequests;
     minimumMachines = minimum;
     requestedScale = target;
+    return scaleFunded;
   }
   Vector<ProdigyManagedMachineSchema> approved;
   const Vector<ProdigyManagedMachineSchema> *approvedMachineSchemas() const override { return &approved; }
@@ -1581,7 +1584,7 @@ static void testStoragePoolPlacement(TestSuite& suite)
       const bool quietHold = deployment.generateReport().rolloutHold.empty();
       brain.recordLimit = 0;
       const uint32_t noRecord = fit(2);
-      const String hold = deployment.generateReport().rolloutHold;
+      String hold = deployment.generateReport().rolloutHold;
       thisBrain = savedBrain;
       suite.expect(lastRecord == 1 && noRecord == 0, "pool_placement_stops_at_the_container_record_limit");
       suite.expect(quietHold && std::string_view(reinterpret_cast<const char *>(hold.data()), hold.size())
@@ -4079,7 +4082,62 @@ static void testPartialGreenRecoveryScheduling(TestSuite& suite)
   thisBrain = savedBrain;
 }
 
-static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
+// The rule of a store that is copied to another cluster fires. No group is
+// added before the other cluster has room, and then the ordinary one is.
+template <typename Unchanged>
+static void growWithFleet(TestSuite& suite, TestBrain& brain, ApplicationDeployment& deployment, TimeoutPacket& autoscale, Machine& machine,
+                          Unchanged&& unchanged)
+{
+  using Room = ProdigyFleetGrowthRoom;
+  const uint16_t applicationID = deployment.plan.config.applicationID;
+  brain.brainConfig.datacenterFragment = 1;
+  for (Machine *each : brain.machines) each->reportedDatacenterFragment = 1;
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  deployment.plan.fleet.scope = DeploymentFleetScope::every;
+  deployment.plan.fleet.replicate = true;
+  FleetGrowthLink link;
+  {
+    FleetStores stores(brain, &link);
+    link.up = true;
+    link.growth->fleetPeerUp(2);
+    suite.expect(link.says(applicationID, 1, 1, Room::unknown) && unchanged(), "fleet_growth_waits_for_a_rule");
+
+    // The other cluster asks while this one has too little memory.
+    const auto memory = machine.memoryMB_available;
+    machine.memoryMB_available = 0;
+    brain.scaleRequests = 0;
+    suite.expect(link.says(applicationID, 1, 2, Room::fits) && unchanged() && link.said() && link.said()->room == Room::machines &&
+                     link.said()->machinesMissing == 1 && link.said()->wanted == 1 && brain.scaleRequests == 1,
+                 "fleet_growth_orders_and_states_the_machines_it_lacks");
+    Vector<FleetGrowthShortage> shortages = {};
+    brain.fleetGrowth->shortages(shortages);
+    suite.expect(shortages.size() == 1 && shortages[0].tag == 1 && shortages[0].machinesMissing == 1, "fleet_growth_reports_its_own_shortage");
+    suite.expect(link.says(applicationID, 1, 1, Room::unknown) && link.said()->room == Room::unknown, "fleet_growth_forgets_a_withdrawn_wish");
+    brain.scaleFunded = true;
+    suite.expect(link.says(applicationID, 1, 2, Room::fits) && link.said()->room == Room::ordered && unchanged(),
+                 "fleet_growth_says_that_machines_are_ordered");
+    (void)link.says(applicationID, 1, 1, Room::unknown);
+    brain.scaleFunded = false;
+    machine.memoryMB_available = memory;
+
+    deployment.dispatchTimeout(&autoscale);
+    suite.expect(unchanged() && deployment.wantsShardGroupWithFleet() && brain.progressContaining("getting ready to add it together") == 1,
+                 "fleet_growth_asks_before_it_adds");
+    link.growth->fleetTick(Time::msSinceBoot());
+    suite.expect(unchanged() && link.said() && link.said()->wanted == 2 && link.said()->room == Room::fits, "fleet_growth_states_its_wish_and_room");
+    suite.expect(link.says(applicationID, 1, 1, Room::machines, 2) && unchanged(), "fleet_growth_waits_for_a_cluster_without_machines");
+    const String reason = brain.fleetGrowth->waitsFor(applicationID);
+    suite.expect(std::string_view(reinterpret_cast<const char *>(reason.data()), reason.size()).starts_with("denver needs 2 more machines"),
+                 "fleet_growth_names_the_cluster_that_it_waits_for");
+    suite.expect(link.says(applicationID, 1, 1, Room::fits) && deployment.nShardGroups == 2 && !deployment.wantsShardGroupWithFleet(),
+                 "fleet_growth_adds_the_group_once_all_have_room");
+    link.growth->fleetTick(Time::msSinceBoot());
+    suite.expect(link.said() && link.said()->shardGroups == 2 && deployment.nShardGroups == 2, "fleet_growth_states_the_new_count_and_adds_one");
+  }
+  brain.deploymentsByApp.erase(applicationID);
+}
+
+static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite, bool fleet)
 {
     ScopedFreshRing ring;
     TestBrain brain;
@@ -4182,7 +4240,8 @@ static void testStatefulHorizontalAutoscaleDispatch(TestSuite& suite)
     brain.metrics.record(deployment.plan.config.deploymentID(), 0x19604300,
         ProdigyMetrics::runtimeContainerCpuUtilPctKey(), Time::now<TimeResolution::ms>(), .95);
     TimeoutPacket autoscalePacket = {}; autoscalePacket.flags = uint64_t(DeploymentTimeoutFlags::autoscale);
-    deployment.dispatchTimeout(&autoscalePacket);
+    if (fleet) growWithFleet(suite, brain, deployment, autoscalePacket, machines[2], unchanged);
+    else deployment.dispatchTimeout(&autoscalePacket);
     uint32_t queuedSpins = 0;
     for (auto& machine : machines) if (machine.neuron.pendingSend && machine.neuron.wBuffer.size() > 0) ++queuedSpins;
     suite.expect(std::all_of(std::begin(machines), std::end(machines), [&](Machine& machine) {
@@ -6419,6 +6478,20 @@ static void testConcurrentStatefulBudgetHolds(TestSuite& suite)
     return held && deployment.machineCapacityDemand(base) == held &&
            deployment.generateReport().rolloutHold.equal(held->message());
   };
+
+  // Without a provider only another machine helps: no schema, no approval.
+  {
+    const bool said = deployment.setOwnedMachineDemand(base, 2, config);
+    const auto *held = deployment.machineCapacityDemand(base);
+    String hold = deployment.generateReport().rolloutHold;
+    suite.expect(said && held && held->noProvider && std::strstr(hold.c_str(), "no provider to buy machines from") &&
+                     std::strstr(hold.c_str(), "setClusterMachines") && std::strstr(hold.c_str(), "additionalMachines>=2 ") &&
+                     !std::strstr(hold.c_str(), "Administrator") && !std::strstr(hold.c_str(), "schema="),
+                 "a_cluster_without_a_provider_asks_for_a_machine");
+    suite.expect(!deployment.setOwnedMachineDemand(base, 2, config) && brain.progressCount == 1, "it_says_so_once");
+    suite.expect(deployment.clearMachineCapacityDemand(base, 0) && deployment.generateReport().rolloutHold.empty(), "it_stops_once_there_is_room");
+    brain.progressCount = 0;
+  }
 
   const bool recorded = shard() && resize();
   const auto *growth = deployment.machineCapacityDemand(base, Purpose::shard);
@@ -21759,7 +21832,8 @@ int main(void)
   }
   if (std::getenv("PRODIGY_TEST_STATEFUL_HORIZONTAL_DISPATCH_ONLY") != nullptr)
   {
-    testStatefulHorizontalAutoscaleDispatch(suite);
+    testStatefulHorizontalAutoscaleDispatch(suite, false);
+    testStatefulHorizontalAutoscaleDispatch(suite, true);
     testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
     testAllSubscriberFollowsEveryAllMastersMember(suite);
     testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
@@ -27458,7 +27532,8 @@ int main(void)
   }
 
   testFixedContainerUUIDCollisionFailsClosed(suite);
-  testStatefulHorizontalAutoscaleDispatch(suite);
+  testStatefulHorizontalAutoscaleDispatch(suite, false);
+  testStatefulHorizontalAutoscaleDispatch(suite, true);
   testStatefulHorizontalAutoscaleStopsAtTheMeshCeiling(suite);
   testStatefulHorizontalAutoscaleGrowsOneGroupAtATime(suite);
   testStatefulShardGrowthFollowsTheCurrentMetric(suite);

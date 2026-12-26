@@ -10609,6 +10609,22 @@ private:
       return true;
     }
 
+    if (mothershipClusterHasNoProvider(cluster))
+    {
+      if (cluster.providerCredentialName.size() > 0)
+      {
+        failure.assign("remote clusters without a provider must not include providerCredentialName"_ctv);
+        return false;
+      }
+      if (cluster.machineSchemas.empty() == false)
+      {
+        failure.assign("remote clusters without a provider must not include machineSchemas: there is no provider to buy machines from"_ctv);
+        return false;
+      }
+      failure.clear();
+      return true;
+    }
+
     if (cluster.providerCredentialName.size() == 0)
     {
       failure.assign("remote clusters require providerCredentialName"_ctv);
@@ -11041,6 +11057,12 @@ private:
     if (cluster.deploymentMode == MothershipClusterDeploymentMode::local || cluster.deploymentMode == MothershipClusterDeploymentMode::test)
     {
       return true;
+    }
+    if (mothershipClusterHasNoProvider(cluster))
+    {
+      if (createdMachines.empty()) return true;
+      failure.assign("the cluster names machines that a provider created, but it has no provider to delete them through"_ctv);
+      return false;
     }
 
     MothershipProviderCredential credential = {};
@@ -11961,9 +11983,9 @@ private:
         cluster.clusterUUID, pending.desiredSpecSHA256, &failure);
   }
 
-  // The machines a local cluster still declares that the operator confirmed
-  // gone after an earlier removal could not wipe them. Removal skips them.
-  bool dropConfirmedGoneLocalMachines(MothershipProdigyCluster& cluster, String& failure)
+  // The machines a cluster still lists that the operator confirmed gone after
+  // an earlier removal could not wipe them. Removal skips them.
+  bool dropConfirmedGoneMachines(MothershipProdigyCluster& cluster, String& failure)
   {
     MothershipLocalMembershipCleanupRecord pending = {};
     String pendingFailure = {};
@@ -11974,12 +11996,15 @@ private:
       failure = pendingFailure;
       return false;
     }
-    std::erase_if(cluster.machines, [&](const MothershipProdigyClusterMachine& machine) {
+    const auto confirmedGone = [&](const auto& machine) {
       return std::any_of(pending.machines.begin(), pending.machines.end(), [&](const auto& entry) {
         return entry.cleaned && (machine.uuid != 0 ? machine.uuid == entry.machine.uuid
                                                    : machine.ssh.address.equals(entry.machine.ssh.address) && machine.ssh.port == entry.machine.ssh.port);
       });
-    });
+    };
+    std::erase_if(cluster.machines, confirmedGone);
+    // Removal of a remote cluster also wipes what its last topology names.
+    if (cluster.deploymentMode == MothershipClusterDeploymentMode::remote) std::erase_if(cluster.topology.machines, confirmedGone);
     return true;
   }
 
@@ -12056,7 +12081,7 @@ private:
     String desiredDigest = {};
     bool hasPendingLocalCleanup = false;
     MothershipLocalMembershipCleanupRecord pendingLocalCleanup = {};
-    if (desiredCluster.deploymentMode == MothershipClusterDeploymentMode::local)
+    if (mothershipClusterListsItsMachines(desiredCluster))
     {
       if (!localMembershipDesiredSpecDigest(desiredCluster, desiredDigest, failure)) return false;
       // An earlier request can have failed, or ended without an answer, and
@@ -12121,11 +12146,11 @@ private:
       }
     }
 
-    const bool local = desiredCluster.deploymentMode == MothershipClusterDeploymentMode::local;
+    const bool listsMachines = mothershipClusterListsItsMachines(desiredCluster);
     auto buildRequest = [&](const ClusterTopology& topology, AddMachines& built, bool& needed, String& buildFailure) -> bool {
       return mothershipBuildDesiredClusterReconcileRequest(
           controlCluster, desiredCluster, topology, built, needed, &buildFailure,
-          (local && (desiredCluster.includeLocalMachine || mothershipClusterIncludesLocalMachine(controlCluster))) ? &localMachine : nullptr,
+          (desiredCluster.includeLocalMachine || mothershipClusterIncludesLocalMachine(controlCluster)) ? &localMachine : nullptr,
           localMachineKnown);
     };
     if (buildRequest(currentState.topology, request, changed, failure) == false)
@@ -12140,7 +12165,7 @@ private:
       return true;
     }
 
-    if (local && !request.removedMachines.empty())
+    if (listsMachines && !request.removedMachines.empty())
     {
       MothershipLocalMembershipCleanupRecord admitted = {};
       admitted.clusterUUID = controlCluster.clusterUUID; admitted.desiredSpecSHA256 = desiredDigest;
@@ -12169,7 +12194,7 @@ private:
       failure.assign("cluster addMachines response missing topology"_ctv);
       applied = false;
     }
-    if (applied == false && local)
+    if (applied == false && listsMachines)
     {
       // The answer can be lost after the Brain changed its topology. Only the
       // topology tells whether that happened; the machines that left are then
@@ -15430,7 +15455,7 @@ private:
       return false;
     }
 
-    if (normalizedDesiredCluster.deploymentMode == MothershipClusterDeploymentMode::local)
+    if (mothershipClusterListsItsMachines(normalizedDesiredCluster))
     {
       MothershipLocalMembershipCleanupRecord pending = {};
       String pendingFailure = {};
@@ -15449,9 +15474,21 @@ private:
 
   void runSetLocalClusterMembership(int argc, char *argv[])
   {
-    if (argc < 2)
+    setClusterMachineList("setLocalClusterMembership", true, argc, argv);
+  }
+
+  // The same for a remote cluster that has no provider: the operator lists
+  // every machine, and this is the only way that the list changes.
+  void runSetClusterMachines(int argc, char *argv[])
+  {
+    setClusterMachineList("setClusterMachines", false, argc, argv);
+  }
+
+  void setClusterMachineList(const char *operation, bool local, int argc, char *argv[])
+  {
+    if (argc != 2)
     {
-      basics_log("too few arguments. ex: setLocalClusterMembership [name|clusterUUID] [json]\n");
+      basics_log("usage: %s [name|clusterUUID] [json|-|@path]\n", operation);
       exit(EXIT_FAILURE);
     }
 
@@ -15460,37 +15497,42 @@ private:
 
     String failure = {};
     MothershipProdigyCluster controlCluster = {};
-    if (loadClusterForScopedMutation("setLocalClusterMembership", clusterIdentity, controlCluster, failure) == false)
+    if (loadClusterForScopedMutation(operation, clusterIdentity, controlCluster, failure) == false)
     {
-      basics_log("setLocalClusterMembership success=0 identity=%s failure=%s\n", clusterIdentity.c_str(), failure.c_str());
+      basics_log("%s success=0 identity=%s failure=%s\n", operation, clusterIdentity.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
     }
 
-    if (controlCluster.deploymentMode != MothershipClusterDeploymentMode::local)
+    if (local ? controlCluster.deploymentMode != MothershipClusterDeploymentMode::local
+              : mothershipClusterHasNoProvider(controlCluster) == false)
     {
-      basics_log("setLocalClusterMembership success=0 identity=%s failure=setLocalClusterMembership requires deploymentMode=local\n", clusterIdentity.c_str());
+      basics_log("%s success=0 identity=%s failure=%s requires %s\n", operation, clusterIdentity.c_str(), operation,
+                 local ? "deploymentMode=local" : "a remote cluster without a provider");
       exit(EXIT_FAILURE);
     }
 
-    String json;
-    json.append(argv[1]);
+    String json = {};
+    if (resolveJSONArgument(operation, argv[1], json) == false) exit(EXIT_FAILURE);
     json.need(simdjson::SIMDJSON_PADDING);
 
     simdjson::dom::parser parser;
     simdjson::dom::element doc;
     if (parser.parse(json.data(), json.size()).get(doc))
     {
-      basics_log("invalid json for setLocalClusterMembership\n");
+      basics_log("invalid json for %s\n", operation);
       exit(EXIT_FAILURE);
     }
 
     if (doc.type() != simdjson::dom::element_type::OBJECT)
     {
-      basics_log("setLocalClusterMembership requires object json\n");
+      basics_log("%s requires object json\n", operation);
       exit(EXIT_FAILURE);
     }
 
     MothershipProdigyCluster desiredCluster = controlCluster;
+    String machinesContext = {};
+    machinesContext.assign(operation);
+    machinesContext.append(".machines"_ctv);
     String operatorKeyPath = {};
     bool sawIncludeLocalMachine = false;
     bool sawMachines = false;
@@ -15499,18 +15541,18 @@ private:
       String key = {};
       key.setInvariant(field.key.data(), field.key.size());
 
-      if (key.equal("includeLocalMachine"_ctv))
+      if (local && key.equal("includeLocalMachine"_ctv))
       {
         if (field.value.type() != simdjson::dom::element_type::BOOL)
         {
-          basics_log("setLocalClusterMembership.includeLocalMachine requires bool\n");
+          basics_log("%s.includeLocalMachine requires bool\n", operation);
           exit(EXIT_FAILURE);
         }
 
         bool value = false;
         if (field.value.get(value) != simdjson::SUCCESS)
         {
-          basics_log("setLocalClusterMembership.includeLocalMachine invalid\n");
+          basics_log("%s.includeLocalMachine invalid\n", operation);
           exit(EXIT_FAILURE);
         }
 
@@ -15519,7 +15561,7 @@ private:
       }
       else if (key.equal("machines"_ctv))
       {
-        if (parseMothershipClusterMachinesJSON(field.value, desiredCluster.machines, "setLocalClusterMembership.machines") == false)
+        if (parseMothershipClusterMachinesJSON(field.value, desiredCluster.machines, machinesContext.c_str()) == false)
         {
           exit(EXIT_FAILURE);
         }
@@ -15530,7 +15572,7 @@ private:
       {
         if (field.value.type() != simdjson::dom::element_type::STRING)
         {
-          basics_log("setLocalClusterMembership.bootstrapSshUser requires string\n");
+          basics_log("%s.bootstrapSshUser requires string\n", operation);
           exit(EXIT_FAILURE);
         }
 
@@ -15540,7 +15582,7 @@ private:
       {
         if (field.value.type() != simdjson::dom::element_type::STRING)
         {
-          basics_log("setLocalClusterMembership.bootstrapSshPrivateKeyPath requires string\n");
+          basics_log("%s.bootstrapSshPrivateKeyPath requires string\n", operation);
           exit(EXIT_FAILURE);
         }
 
@@ -15550,7 +15592,7 @@ private:
       }
       else if (key.equal("bootstrapSshKeyPackage"_ctv))
       {
-        basics_log("setLocalClusterMembership.bootstrapSshKeyPackage is not accepted: each cluster uses its own generated bootstrap SSH key\n");
+        basics_log("%s.bootstrapSshKeyPackage is not accepted: each cluster uses its own generated bootstrap SSH key\n", operation);
         exit(EXIT_FAILURE);
       }
       else if (key.equal("nBrains"_ctv))
@@ -15559,7 +15601,7 @@ private:
         if (field.value.type() != simdjson::dom::element_type::INT64 ||
             field.value.get(value) != simdjson::SUCCESS || value <= 0 || value > UINT8_MAX)
         {
-          basics_log("setLocalClusterMembership.nBrains requires integer in 1..255\n");
+          basics_log("%s.nBrains requires integer in 1..255\n", operation);
           exit(EXIT_FAILURE);
         }
 
@@ -15569,20 +15611,20 @@ private:
       }
       else
       {
-        basics_log("setLocalClusterMembership invalid field\n");
+        basics_log("%s invalid field\n", operation);
         exit(EXIT_FAILURE);
       }
     }
 
-    if (sawIncludeLocalMachine == false)
+    if (local && sawIncludeLocalMachine == false)
     {
-      basics_log("setLocalClusterMembership.includeLocalMachine required\n");
+      basics_log("%s.includeLocalMachine required\n", operation);
       exit(EXIT_FAILURE);
     }
 
     if (sawMachines == false)
     {
-      basics_log("setLocalClusterMembership.machines required\n");
+      basics_log("%s.machines required\n", operation);
       exit(EXIT_FAILURE);
     }
 
@@ -15590,7 +15632,7 @@ private:
     if (mothershipPrepareLocalMembershipBootstrapSSHKey(controlCluster, desiredCluster, operatorKeyPath, firstContacts, &failure) == false ||
         mothershipInstallClusterBootstrapKeys(firstContacts, desiredCluster.bootstrapSshKeyPackage, &failure) == false)
     {
-      basics_log("setLocalClusterMembership success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
+      basics_log("%s success=0 name=%s failure=%s\n", operation, controlCluster.name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
     }
 
@@ -15598,11 +15640,12 @@ private:
     bool changed = false;
     if (applyAndPersistScopedClusterMutation(controlCluster, desiredCluster, request, changed, failure) == false)
     {
-      basics_log("setLocalClusterMembership success=0 name=%s failure=%s\n", controlCluster.name.c_str(), failure.c_str());
+      basics_log("%s success=0 name=%s failure=%s\n", operation, controlCluster.name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
     }
 
-    basics_log("setLocalClusterMembership success=1 name=%s changed=%d adoptedAdded=%u readyAdded=%u removed=%u topologyVersion=%llu topologyMachines=%u\n",
+    basics_log("%s success=1 name=%s changed=%d adoptedAdded=%u readyAdded=%u removed=%u topologyVersion=%llu topologyMachines=%u\n",
+               operation,
                desiredCluster.name.c_str(),
                int(changed),
                unsigned(request.adoptedMachines.size()),
@@ -22309,6 +22352,11 @@ LOCAL_RUNTIME
   bool loadMachineSchemaMutationTarget(const char *operationName, const char *identityArg, MothershipProdigyCluster& controlCluster, String& failure)
   {
     if (loadRemoteClusterMutationTarget(operationName, identityArg, controlCluster, failure) == false) return false;
+    if (mothershipClusterHasNoProvider(controlCluster))
+    {
+      failure.assign(prodigyNoProviderToBuyFrom);
+      return false;
+    }
     FreezeProvisioning report = {};
     String readFailure = {};
     if (requestProvisioning(controlCluster, FreezeProvisioning::inspect, report, readFailure))
@@ -22716,10 +22764,20 @@ LOCAL_RUNTIME
     return true;
   }
 
-  // Ends the wait for a machine that left a local cluster and could not be
+  // Whether a machine that left a cluster still waits to be wiped.
+  bool machineAwaitsWipe(const MothershipProdigyCluster& cluster, uint128_t machineUUID)
+  {
+    MothershipLocalMembershipCleanupRecord pending = {};
+    String ignored = {};
+    return openClusterRegistry().loadLocalMembershipCleanup(cluster.clusterUUID, pending, &ignored) &&
+           std::any_of(pending.machines.begin(), pending.machines.end(),
+                       [&](const auto& entry) { return entry.machine.uuid == machineUUID; });
+  }
+
+  // Ends the wait for a machine that left the cluster and could not be
   // wiped. Only the operator can know that it is gone; Mothership never
   // concludes it from a failed connection.
-  bool confirmLocalClusterMachineGone(const MothershipProdigyCluster& cluster, uint128_t machineUUID, String& failure)
+  bool confirmListedMachineGone(const MothershipProdigyCluster& cluster, uint128_t machineUUID, String& failure)
   {
     MothershipLocalMembershipCleanupRecord pending = {};
     MothershipClusterRegistry registry = openClusterRegistry();
@@ -22763,15 +22821,18 @@ LOCAL_RUNTIME
       basics_log("ex: confirmMachineGone [name|clusterUUID] [machineUUID] [remaining voting Brains]\n");
       exit(EXIT_FAILURE);
     }
+    // A remote cluster without a provider has both kinds of machine: one that
+    // waits here to be wiped, and one whose credentials its Brain still counts.
     if (loadClusterForObservation("confirmMachineGone", String(argv[0]), cluster, failure) &&
-        cluster.deploymentMode == MothershipClusterDeploymentMode::local)
+        (cluster.deploymentMode == MothershipClusterDeploymentMode::local ||
+         (mothershipClusterHasNoProvider(cluster) && machineAwaitsWipe(cluster, request.machineUUID))))
     {
       if (argc != 2)
       {
-        basics_log("confirmMachineGone success=0 failure=a local cluster takes no number of Brains\n");
+        basics_log("confirmMachineGone success=0 failure=a machine that waits to be wiped takes no number of Brains\n");
         exit(EXIT_FAILURE);
       }
-      if (!lockClusterForMutation(cluster, failure) || !confirmLocalClusterMachineGone(cluster, request.machineUUID, failure))
+      if (!lockClusterForMutation(cluster, failure) || !confirmListedMachineGone(cluster, request.machineUUID, failure))
       {
         basics_log("confirmMachineGone success=0 failure=%s\n", failure.c_str());
         exit(EXIT_FAILURE);
@@ -31666,7 +31727,7 @@ LOCAL_RUNTIME
       }
     }
 
-    if (cluster.deploymentMode == MothershipClusterDeploymentMode::local && !dropConfirmedGoneLocalMachines(cluster, failure))
+    if (mothershipClusterListsItsMachines(cluster) && !dropConfirmedGoneMachines(cluster, failure))
     {
       basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), failure.c_str());
       exit(EXIT_FAILURE);
@@ -34831,6 +34892,7 @@ public:
         {"rotateClusterDNSCredential",      &Mothership::runRotateClusterDNSCredential     },
         {"sealUpgradeQualification",        &Mothership::runSealUpgradeQualification        },
         {"serveFleetCluster",               &Mothership::runServeFleetCluster              },
+        {"setClusterMachines",              &Mothership::runSetClusterMachines             },
         {"setFleetClusterPathMTU",          &Mothership::runSetFleetClusterPathMTU         },
         {"setFleetSharedIPv4",              &Mothership::runSetFleetSharedIPv4             },
         {"setLocalClusterMembership",       &Mothership::runSetLocalClusterMembership      },
@@ -34999,6 +35061,8 @@ int main(int argc, char *argv[])
     message.append("setLocalClusterMembership [name|clusterUUID] [json]\n");
     message.append("\trequires deploymentMode=local and atomically replaces the stored local membership spec with includeLocalMachine, machines, optional nBrains, and bootstrapSshUser/bootstrapSshPrivateKeyPath for adopted-machine bootstrap before reconciling and persisting on live success\n");
     message.append("\tincludeLocalMachine cannot add this machine to an existing cluster; list it in machines instead, with an SSH address the Brains can reach. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
+    message.append("setClusterMachines [name|clusterUUID] [json|-|@path]\n");
+    message.append("\tfor a remote cluster without a provider: replaces its list of machines with machines, and takes optional nBrains and bootstrapSshUser/bootstrapSshPrivateKeyPath to reach new ones. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
     message.append("updateAdoptedMachineRacks [remote name|clusterUUID] [json|-|@path]\n");
     message.append("\tupdates only nonzero logical rackUUID labels for exact existing adopted remote machineUUIDs through ordinary live topology reconciliation; it does not create, remove, restart, or relocate a machine\n");
     message.append("setTestClusterMachineCount [name|clusterUUID] [json]\n");

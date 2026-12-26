@@ -7,7 +7,9 @@
 #include <dirent.h>
 #include <services/debug.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/fleet_growth_link.h>
 #include <prodigy/iaas/runtime/runtime.h>
+#include <prodigy/iaas/owned/owned.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/dev/tests/prodigy_test_ssh_keys.h>
 #include <prodigy/dev/tests/acme_lineage_fixture.h>
@@ -8699,6 +8701,72 @@ static void testServingDeploymentWaitsForAnAdoptedMachine(TestSuite& suite)
   suite.expect(!deployment.waitingForManagedSupply && ticket.nMore == 0, "rollout_without_a_provider_reports_its_shortage");
 }
 
+// A cluster of owned machines has no provider. A rollout, a growing database and
+// a serving deployment that lost a replica all wait and say what they wait for;
+// the machine that the operator then adds takes the work up. Nothing is journaled,
+// and a request that could only mean buying is refused by name.
+static void testOwnedClusterWaitsForAnotherMachine(TestSuite& suite)
+{
+  OwnedBrainIaaS owned;
+  ProvisioningTicketFixture fixture(62'030);
+  auto& brain = fixture.brain;
+  auto& deployment = fixture.deployment;
+  brain.iaas = &owned;
+  brain.brainConfig.runtimeEnvironment = {};
+  brain.brainConfig.runtimeEnvironment.kind = ProdigyEnvironmentKind::owned;
+
+  const auto contains = [](String text, const char *part) { return std::strstr(text.c_str(), part) != nullptr; };
+  auto hold = [&] { return String(deployment.generateReport().rolloutHold); };
+  suite.expect(requestFixtureMachines(fixture, deployment) && deployment.waitingForManagedSupply, "owned_cluster_keeps_the_rollout_waiting");
+  const auto *demand = deployment.machineCapacityDemand(ApplicationLifetime::base);
+  suite.expect(demand && demand->noProvider && demand->machinesNeeded == 3 && contains(hold(), "additionalMachines>=3 ") &&
+                   contains(hold(), "no provider to buy machines from"),
+               "owned_cluster_names_the_missing_machines");
+  Vector<OperatorIssueTracker::Condition> conditions;
+  brain.collectOperatorIssueConditions(conditions);
+  uint32_t told = 0;
+  for (const auto& condition : conditions)
+    if (condition.kind == OperatorIssue::Kind::machineBudget && contains(condition.detail, "Machines to add: 3 or more") &&
+        contains(condition.detail, "setClusterMachines")) ++told;
+  suite.expect(told == 1, "owned_cluster_raises_one_issue");
+  using Supply = Brain::MachineSupply;
+  suite.expect(brain.requestManagedSupply(deployment, deployment.plan.config, ApplicationLifetime::base, 3, 3, true) == Supply::exhausted &&
+                   deployment.machineCapacityDemand(ApplicationLifetime::base, ApplicationDeployment::MachineCapacityDemand::Purpose::shard),
+               "owned_cluster_keeps_a_new_shard_waiting");
+  const auto& state = brain.masterAuthorityRuntimeState;
+  suite.expect(state.pendingAddMachinesOperations.empty() && state.pendingAddMachinesProvisioningIntents.empty() &&
+                   state.pendingAutonomousProvisioningOperations.empty(),
+               "owned_cluster_journals_no_purchase");
+
+  fixture.offerMachine();
+  MachineTicket ticket = {};
+  ticket.nMore = 1;
+  ticket.shardGroups.push_back(0);
+  brain.requestMachines(&ticket, &deployment, ApplicationLifetime::base, 1);
+  suite.expect(ticket.shardGroups.empty() && fixture.machine.claims.size() == 1 && fixture.machine.claims[0].nFit == 1,
+               "a_machine_that_is_added_takes_the_work");
+
+  Mothership mothership = {};
+  brain.mothership = &mothership;
+  mothership.isFixedFile = true;
+  mothership.fslot = 71;
+  UpsertMachineSchemas request = {}, response = {};
+  request.patches.emplace_back().schema = "vm"_ctv;
+  String serialized = {}, buffer = {}, answer = {};
+  BitseryEngine::serialize(serialized, request);
+  brain.mothershipHandler(&mothership, buildMothershipMessage(buffer, MothershipTopic::upsertMachineSchemas, serialized));
+  if (mothership.wBuffer.size() >= sizeof(Message))
+  {
+    uint8_t *args = reinterpret_cast<Message *>(mothership.wBuffer.data())->args;
+    Message::extractToStringView(args, answer);
+  }
+  suite.expect(BitseryEngine::deserializeSafe(answer, response) && !response.success && response.failure.equals(prodigyNoProviderToBuyFrom) &&
+                   state.machineSchemas.empty(),
+               "owned_cluster_refuses_a_machine_schema");
+  mothership.wBuffer.clear();
+  brain.mothership = nullptr;
+}
+
 // The approved machines are all too small for an application that runs on
 // larger machines the operator added. Nothing can be bought for a replica it
 // lost, and only a machine that returns or gets room again can take it.
@@ -15200,6 +15268,51 @@ static void testOSUpdateNotStartedKeepsTheMachine(TestSuite& suite)
   suite.expect(machine.state == MachineState::healthy && !machine.osUpdateCommandIssued && machine.neuron.wBuffer.empty() &&
                    machine.osUpdateRefusal.empty() && iaas.reportHardwareFailureCalls == 0,
                "os_update_not_started_returns_the_machine_when_updates_end");
+}
+
+// Which cluster keeps a store from growing, and how many machines it lacks.
+static void testFleetGrowthShortageIsAnOperatorIssue(TestSuite& suite)
+{
+  ScopedFreshRing scopedRing = {};
+  ResumableAddMachinesBrain brain = {};
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.ignited = true;
+  brain.brainConfig.datacenterFragment = 1;
+  BrainBase *previousBrain = std::exchange(thisBrain, &brain);
+  constexpr uint16_t applicationID = 4321;
+  brain.reservedApplicationNamesByID.insert_or_assign(applicationID, "Inventory"_ctv);
+  ApplicationDeployment deployment = {};
+  deployment.plan.config.type = ApplicationType::stateful;
+  deployment.plan.config.applicationID = applicationID;
+  deployment.plan.config.versionID = 1;
+  deployment.plan.isStateful = true;
+  deployment.plan.fleet.scope = DeploymentFleetScope::every;
+  deployment.plan.fleet.replicate = true;
+  deployment.state = DeploymentState::running;
+  deployment.nShardGroups = 1;
+  brain.deploymentsByApp.insert_or_assign(applicationID, &deployment);
+  const auto told = [&](uint32_t missing) {
+    String detail = {};
+    detail.snprintf<"needs {itoa} more machines for shard group 2 than its budget has, and the clusters that copy the store wait for it"_ctv>(missing);
+    Vector<OperatorIssueTracker::Condition> conditions = {};
+    brain.collectOperatorIssueConditions(conditions);
+    return std::count_if(conditions.begin(), conditions.end(), [&](const auto& condition) {
+      return condition.subject == "Inventory in denver"_ctv && condition.detail == detail;
+    });
+  };
+  {
+    FleetGrowthLink link;
+    FleetStores stores(brain, &link);
+    link.up = true;
+    link.growth->fleetPeerUp(2);
+    suite.expect(link.says(applicationID, 1, 1, ProdigyFleetGrowthRoom::machines, 2) && told(2) == 0, "fleet_growth_shortage_matters_only_to_one_that_waits");
+    deployment.wantShardGroupWithFleet();
+    suite.expect(link.says(applicationID, 1, 1, ProdigyFleetGrowthRoom::machines, 2) && told(2) == 1, "fleet_growth_shortage_names_the_cluster_and_the_machines");
+    suite.expect(link.says(applicationID, 1, 1, ProdigyFleetGrowthRoom::fits) && told(2) == 0, "fleet_growth_shortage_ends_with_the_machines");
+  }
+  brain.deploymentsByApp.erase(applicationID);
+  thisBrain = previousBrain;
 }
 
 static void testOSUpdateBrainPeerCloseMarksExpectedReboot(TestSuite& suite)
@@ -69725,6 +69838,7 @@ int main(void)
     testPurchaseRejectionSettles(suite);
     testServingDeploymentRequestsManagedMachines(suite);
     testServingDeploymentWaitsForAnAdoptedMachine(suite);
+    testOwnedClusterWaitsForAnotherMachine(suite);
     testServingDeploymentTooLargeForApprovedMachinesWaits(suite);
     testPurchaseNotRepeatedAcrossPromotion(suite);
     testMachinePurchaseResolutionMatrix(suite);
@@ -71148,6 +71262,7 @@ int main(void)
   testPurchaseRejectionSettles(suite);
   testServingDeploymentRequestsManagedMachines(suite);
   testServingDeploymentWaitsForAnAdoptedMachine(suite);
+  testOwnedClusterWaitsForAnotherMachine(suite);
   testServingDeploymentTooLargeForApprovedMachinesWaits(suite);
   testPurchaseNotRepeatedAcrossPromotion(suite);
   testMachinePurchaseResolutionMatrix(suite);
@@ -71175,6 +71290,7 @@ int main(void)
   testOSUpdateFailures(suite);
   testOSUpdateTakeover(suite);
   testOSUpdateNotStartedKeepsTheMachine(suite);
+  testFleetGrowthShortageIsAnOperatorIssue(suite);
   testOSUpdateBrainPeerCloseMarksExpectedReboot(suite);
   testOSUpdateBrainRegistrationCompletesHardRebootedPeer(suite);
   testNeuronOSUpdateParsingAndDispatch(suite);

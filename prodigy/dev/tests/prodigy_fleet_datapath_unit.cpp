@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -101,7 +102,15 @@ public:
   template <typename Key, typename Value>
   void set(const char *name, const Key& key, const Value& value) const
   {
-    if (bpf_map_update_elem(map(name), &key, &value, BPF_ANY) != 0) expect(false, std::string("write ") + name);
+    // A map that allocates as it grows answers ENOMEM until the kernel has refilled its small reserve.
+    int result = -1;
+    for (int attempt = 0; attempt < 50; ++attempt)
+    {
+      result = bpf_map_update_elem(map(name), &key, &value, BPF_ANY);
+      if (result == 0 || errno != ENOMEM) break;
+      ::usleep(2'000);
+    }
+    if (result != 0) expect(false, std::string("write ") + name + ": " + std::strerror(errno));
   }
 
   template <typename Key>

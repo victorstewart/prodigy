@@ -753,6 +753,7 @@ datacenter_fragment=1
 private4_prefix=10.0.0
 private4_subnet=10.0.0.0/24
 private6_prefix=fd00:10
+global6_prefix=2001:db8:100
 private6_subnet=fd00:10::/64
 child_names=(one two three four)
 machine_pids=(101 202 303 404)
