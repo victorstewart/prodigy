@@ -77,6 +77,7 @@
 #include <prodigy/mothership/mothership.cluster.bootstrap.key.h>
 #include <prodigy/mothership/mothership.deployment.plan.helpers.h>
 #include <prodigy/mothership/mothership.fleet.deploy.h>
+#include <prodigy/mothership/mothership.fleet.releases.h>
 #include <prodigy/mothership/mothership.gcp.managed.template.plan.h>
 #include <prodigy/mothership/mothership.pricing.command.helpers.h>
 #include <prodigy/mothership/mothership.pricing.h>
@@ -10309,6 +10310,7 @@ private:
   }
 
 #include "mothership.fleet.commands.inc"
+#include "mothership.fleet.releases.inc"
 
   // Copies what a command changed. The command already succeeded, so trouble
   // here is only a warning, and the next command after a pause tries again.
@@ -18246,6 +18248,16 @@ REMOTE_RUNTIME
       }
       print("acme_accounts", accounts.path(), report);
     }
+    if (MothershipFleetReleaseRegistry releases; releases.used())
+    {
+      MothershipInlineTidesDBReport report = {};
+      if (!releases.prepareStore(report, rewrite, &failure))
+      {
+        basics_log("repairRegistryStore store=fleet_releases success=0 failure=%s\n", failure.c_str());
+        exit(EXIT_FAILURE);
+      }
+      print("fleet_releases", releases.path(), report);
+    }
   }
 
   void runMigrateTidesDB9To10(int argc, char *argv[])
@@ -23198,6 +23210,7 @@ LOCAL_RUNTIME
 #ifdef PRODIGY_MOTHERSHIP_TEST_ACCESS
     if (unitTestReserveApplicationID) return unitTestReserveApplicationID(request, response);
 #endif
+    if (resolvesNamesInFleet) return resolveFleetApplicationID(request, response);
     bool fleetReserved = false;
     if (!exchangeFleetApplicationID(request, response, fleetReserved)) return false;
     if (fleetReserved) return true;
@@ -23354,6 +23367,7 @@ LOCAL_RUNTIME
   void warnUndeployedReferencedApplications(const DeploymentPlan& plan, const String& planName,
                                             const Vector<MothershipDeferredServiceReference>& deferred)
   {
+    if (resolvesNamesInFleet) return; // no single cluster could tell
     Vector<uint16_t> checked = {};
     for (const MothershipDeferredServiceReference& declared : deferred)
     {
@@ -23451,9 +23465,11 @@ LOCAL_RUNTIME
                              bool reserve = true,
                              bool *createdVersion = nullptr,
                              String *reservedArtifactSHA256 = nullptr,
-                             MothershipFleetScopeRequest *fleetScope = nullptr)
+                             MothershipFleetScopeRequest *fleetScope = nullptr,
+                             String *preparedApplicationName = nullptr)
   {
     deploymentFailure.clear();
+    resolvesNamesInFleet = fleetScope != nullptr && fleetTarget(target);
     if (fleetScope) *fleetScope = {};
     if (createdVersion) *createdVersion = false;
     if (reservedArtifactSHA256) reservedArtifactSHA256->clear();
@@ -23505,7 +23521,7 @@ LOCAL_RUNTIME
       }
     }
 
-    if (!configureControlTarget(target))
+    if (!resolvesNamesInFleet && !configureControlTarget(target))
     {
       deploymentFailure.assign("deployment request rejected"_ctv);
       return false;
@@ -26321,11 +26337,13 @@ LOCAL_RUNTIME
     debugLog("plan_validated");
     preparedPlan = std::move(plan);
     preparedArtifactPath = std::move(containerPath);
+    if (preparedApplicationName) preparedApplicationName->assign(applicationName);
     return true;
   }
 
   void runDeploy(int argc, char *argv[])
   {
+    if (argc > 0 && fleetTarget(argv[0])) return runDeployToFleet(argc, argv);
     MothershipDeployWait wait = MothershipDeployWait::targetDefault;
     uint32_t waitSeconds = 0;
     if (mothershipParseDeployWait(argc, argv, wait, waitSeconds) == false)
@@ -26546,6 +26564,7 @@ LOCAL_RUNTIME
 
   void runApplicationReport(int argc, char *argv[])
   {
+    if (argc > 0 && fleetTarget(argv[0])) return reportFleetApplications(argc, argv);
     if (argc < 2)
     {
       basics_log("too few arguments. ex: applicationReport [target: local|clusterName|clusterUUID] [application name]\n");
@@ -33633,7 +33652,7 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    if (!configureControlTarget(argv[0]))
+    if (!fleetTarget(argv[0]) && !configureControlTarget(argv[0]))
     {
       exit(EXIT_FAILURE);
     }
@@ -33755,6 +33774,7 @@ LOCAL_RUNTIME
       basics_log("upsertTlsVaultFactory.%s\n", failure.c_str());
       exit(EXIT_FAILURE);
     }
+    if (fleetTarget(argv[0])) return upsertFleetTlsAuthority(request, dropOldAuthority);
 
     if (socket.connect() != 0)
     {
@@ -33849,7 +33869,7 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    if (!configureControlTarget(argv[0]))
+    if (!fleetTarget(argv[0]) && !configureControlTarget(argv[0]))
     {
       exit(EXIT_FAILURE);
     }
@@ -34011,6 +34031,7 @@ LOCAL_RUNTIME
       basics_log("upsertApiCredentialSet.applicationID required\n");
       exit(EXIT_FAILURE);
     }
+    if (fleetTarget(argv[0])) return upsertFleetCredentials(request);
 
     if (socket.connect() != 0)
     {
@@ -34631,6 +34652,7 @@ public:
         {"faultRemoteCloudMachine",         &Mothership::runFaultRemoteCloudMachine        },
         {"faultTestCluster",                &Mothership::runFaultTestCluster               },
         {"faultTestClusterMemberStorage",   &Mothership::runFaultTestClusterMemberStorage },
+        {"fleetBudgets",                    &Mothership::runFleetBudgets                   },
         {"fleetStatus",                     &Mothership::runFleetStatus                    },
         {"inspectLocalVMBoundaries",        &Mothership::runInspectLocalVMBoundaries       },
         {"inspectUpgradeBundle",            &Mothership::runInspectUpgradeBundle           },
@@ -34716,6 +34738,7 @@ public:
         {"upsertDNSBinding",                &Mothership::runUpsertDNSBinding               },
         {"upsertMachineSchemas",            &Mothership::runUpsertMachineSchemas           },
         {"upsertTlsVaultFactory",           &Mothership::runUpsertTlsVaultFactory          },
+        {"withdrawFleetApplication",        &Mothership::runWithdrawFleetApplication       },
         {"withdrawRemoteRuntimeRecovery", &Mothership::runWithdrawRemoteRuntimeRecovery},
     };
 
@@ -34757,6 +34780,7 @@ public:
 #endif
       (this->*commands[lower].handler)(argc, argv);
       resumeFleetAfterCommand();
+      resumeFleetReleasesAfterCommand();
       if (std::string_view(operationText).ends_with("SecretStore") == false) copySecretsAfterCommand();
       return;
     }
@@ -34785,7 +34809,7 @@ int main(int argc, char *argv[])
   if (argc < 2)
   {
     constexpr static char usage[] =
-        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
+        "must be called like: ./mothership [operation: help, stop, bootstrapTestClusterLegacyController, restoreTestClusterLegacyControllerSource, createProviderCredential, pullProviderCredential, pullProviderCredentials, removeProviderCredential, repairLocalBundleRecoveryWitness, repairRemoteCloudMachineRuntime, destroyProviderMachines, destroyProviderClusterMachines, surveyProviderMachineOffers, estimateClusterHourlyCost, recommendClusterForApplications, checkClusterProviderPlan, createCluster, printClusters, setLocalClusterMembership, setTestClusterMachineCount, faultLocalClusterMachine, faultRemoteCloudMachine, faultTestCluster, launchLocalVM, removeLocalVM, registerLocalVMBoundary, inspectLocalVMBoundaries, probeTestCluster, upsertMachineSchemas, deltaMachineBudget, listMachinePurchases, resolveMachinePurchase, confirmMachineGone, unfreezeProvisioning, resumeOSUpdates, addManagementEndpoint, addDevice, approveDevice, listDevices, rejectDevice, revokeDevice, listIssues, clusterLoad, applicationMetrics, deleteMachineSchema, removeCluster, deploy, applicationReport, cancelDeployment, recoverLocalClusterAuthority, recoverTestClusterBundle, repairTestClusterStorageMounts, recoverTestClusterFollowerBrain, taskReport, containerLogs, credentialExpiryNotifications, clusterReport, updateProdigy, reserveApplicationID, createFleet, addFleetCluster, serveFleetCluster, drainFleetCluster, removeFleetCluster, setFleetClusterPathMTU, setFleetSharedIPv4, fleetStatus, fleetBudgets, withdrawFleetApplication, authorizeBGPOriginPrefix, revokeBGPOriginPrefix, listBGPOriginPrefixes, registerRoutableSubnet, unregisterRoutableSubnet, pullRoutableSubnets, pullRoutableResourceLeases, upsertDNSBinding, deleteDNSBinding, pullDNSBindings, upsertTlsVaultFactory, upsertApiCredentialSet, mintClientTlsIdentity, transferPublicTlsCertificates, acme-present-dns-01, acme-cleanup-dns-01, acme-import-lineage]";
     std::fwrite(usage, 1, sizeof(usage) - 1, stdout);
     exit(EXIT_FAILURE);
   }
@@ -34977,9 +35001,14 @@ int main(int argc, char *argv[])
     message.append("compareDeploymentPlan [target: local|clusterName|clusterUUID] [json|-|@path] [accepted Bitsery plan path]\n");
     message.append("\tcompares normalized plans ignoring version and artifact identity. Resolving names can reserve application IDs.\n");
     message.append("deploymentIdentity [clusterName|clusterUUID] [NAME|NAME@VERSION|deploymentID] [--seed-details]\n");
+    message.append("deploy fleet [json|-|@path] [path to container blob] [--submit-only|--wait[=seconds]] [--discard-data]\n");
+    message.append("\tdeploys a plan with a fleet section to every cluster it names, one after the other, and stops at an unhealthy one\n");
+    message.append("\ta cluster that is away gets the release by itself when it returns; see prodigy/docs/run-clusters/fleet-applications.md\n");
     message.append("applicationReport [target: local|clusterName|clusterUUID] [application name]\n");
     message.append("\tfetches the state of each deployment of the application\n");
     message.append("\tex: applicationReport local Inventory\n");
+    message.append("applicationReport fleet [optional application name]\n");
+    message.append("\tshows how far each cluster is with an application of the fleet, or with all of them\n");
     message.append("taskReport [target: local|clusterName|clusterUUID] [application name] [versionID]\n");
     message.append("\tfetches a retained task execution report\n");
     message.append("planUpgrade [target] [approved target bundle] [approved source bundle] [operationID canonical hex] [--query|--accept-active-workload-interruption]\n");
@@ -35010,6 +35039,10 @@ int main(int argc, char *argv[])
     message.append("setFleetClusterPathMTU [clusterName|clusterUUID] [bytes] | setFleetSharedIPv4 [canonical IPv4 prefix|none]\n");
     message.append("fleetStatus\n");
     message.append("\tshows every cluster of the fleet: state, slice, links and how far behind each copy is\n");
+    message.append("fleetBudgets\n");
+    message.append("\tlists every cluster's machine budgets together; each cluster keeps its own\n");
+    message.append("withdrawFleetApplication [application name] [optional --discard-data]\n");
+    message.append("\tstops an application in every cluster of the fleet; --discard-data confirms that a stateful one loses its data everywhere\n");
     message.append("authorizeBGPOriginPrefix [clusterName|clusterUUID] [canonical CIDR]\n");
     message.append("\tpersists one exact Mothership-owned prefix that the cluster may originate through fleet BGP\n");
     message.append("revokeBGPOriginPrefix [clusterName|clusterUUID] [canonical CIDR]\n");
@@ -35033,8 +35066,10 @@ int main(int argc, char *argv[])
     message.append("\tlists live DNS binding leases\n");
     message.append("upsertTlsVaultFactory [target: local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\tcreates/updates an application TLS vault factory\n");
+    message.append("\twith the target fleet, every cluster that runs the application gets the same authority\n");
     message.append("upsertApiCredentialSet [target: local|clusterName|clusterUUID] [json|-|@path]\n");
     message.append("\tcreates/updates API credential set for an application\n");
+    message.append("\twith the target fleet, every cluster that runs the application gets the same credentials\n");
     message.append("\tupsertCredentials[].refreshBeforeExpiryMs: how long before this credential's deadline running containers receive its replacement; default 5 days\n");
     message.append("\tupsertCredentials[].pushNow: true delivers this credential to every container at once and withdraws every older generation, e.g. after a leak\n");
     message.append("mintClientTlsIdentity [target: local|clusterName|clusterUUID] [json]\n");

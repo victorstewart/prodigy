@@ -822,9 +822,9 @@ public:
       peers.clear();
       waits.clear();
       retries.clear();
-      clientsRefusedAtMs.clear();
       fetch = {};
       finish();
+      while (!clientsRefusedAtMs.empty()) serveClientsAgain(clientsRefusedAtMs.begin()->first);
     }
     localTag = tag;
     if (tag == 0)

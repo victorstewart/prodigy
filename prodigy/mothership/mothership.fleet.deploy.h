@@ -149,6 +149,10 @@ public:
   // returns, before any cluster sees it.
   virtual bool stored(Vector<ProdigySignedFleetEntry>& entries, String& failure) = 0;
   virtual bool store(const Vector<ProdigySignedFleetEntry>& entries, String& failure) = 0;
+  // Whether something was signed that no cluster has yet, remembered for later
+  // commands. True before it is stored.
+  virtual bool remember(bool undelivered, String& failure) = 0;
+  virtual bool remembered(void) = 0;
   // False when the cluster cannot be reached or refuses; `failure` says why.
   virtual bool pull(uint8_t tag, const ProdigyFleetPull& request, ProdigyFleetPullReply& reply, String& failure) = 0;
   virtual bool publish(uint8_t tag, ProdigyFleetPublish& request, String& failure) = 0;
@@ -252,6 +256,7 @@ private:
   // The clusters that answered, and what they said.
   std::map<uint8_t, ProdigyFleetPullReply> answers;
   std::map<uint8_t, String> silent; // the others, and why
+  bool owed = false; // an earlier command left something undelivered
 
   static bool fail(String& failure, const char *reason)
   {
@@ -296,7 +301,7 @@ private:
     }
     Vector<ProdigySignedFleetEntry> entries;
     entries.push_back(sealed);
-    if (!host.store(entries, failure)) return false;
+    if (!host.remember(true, failure) || !host.store(entries, failure)) return false;
     catalogue = std::move(next);
     return true;
   }
@@ -436,7 +441,7 @@ private:
       last.snprintf<"cluster {}: {}"_ctv>(name(tag), reason);
       host.say(last);
     }
-    if (delivered) return true;
+    if (delivered) return owed || host.remember(false, failure);
     failure.assign(last.empty() ? String("no cluster of the fleet can be reached"_ctv) : last);
     return false;
   }
@@ -547,6 +552,8 @@ private:
 public:
 
   explicit MothershipFleetDeploy(MothershipFleetDeployHost& mothership) : host(mothership) {}
+  MothershipFleetDeploy(const MothershipFleetDeploy&) = delete;
+  ~MothershipFleetDeploy() { OPENSSL_cleanse(identity.signingKey.data(), identity.signingKey.size()); }
 
   const ProdigyFleetCatalogue& entries(void) const { return catalogue; }
   const ProdigyFleetRoster& roster(void) const { return identity.roster; }
@@ -554,6 +561,7 @@ public:
   bool open(uint16_t applicationID, String& failure)
   {
     failure.clear();
+    owed = host.remembered();
     if (!host.fleet(identity, failure))
     {
       if (failure.empty()) failure.assign("there is no fleet"_ctv);
@@ -594,6 +602,7 @@ public:
     release.artifactSHA256.assign(request.artifactSHA256);
     release.artifactBytes = request.artifactBytes;
     release.discardsData = request.discardsData;
+    if (request.scope.scope == DeploymentFleetScope::count) release.clusterCount = uint8_t(request.scope.count);
 
     // Measure first with a scope that is only good for measuring: a count is
     // chosen from the answers.
@@ -654,7 +663,7 @@ public:
         failedBefore = failedBefore || (row->state == ProdigyFleetReleaseState::unhealthy && row->generation == before->entry.generation && release.runsIn(cluster.tag));
     const bool sameContents = previous != nullptr && !failedBefore && sameContent(*previous, release);
     const bool repeated = sameContents && previous->plan.fleet == release.plan.fleet && sameList(previous->leaving, release.leaving) &&
-                          previous->discardsData == release.discardsData;
+                          previous->discardsData == release.discardsData && previous->clusterCount == release.clusterCount;
     uint64_t generation = 0;
     if (repeated) generation = before->entry.generation; // the same command again
     else
@@ -724,14 +733,19 @@ public:
   }
 
   // Gives the application one authority for its certificates in every cluster.
-  bool authority(uint16_t applicationID, ProdigyFleetAuthority& next, uint64_t& generation, String& failure)
+  // With `once`, one that it has already stays.
+  bool authority(uint16_t applicationID, ProdigyFleetAuthority& next, bool once, uint64_t& generation, String& failure)
   {
     if (applicationID == 0) return fail(failure, "applicationID required");
     if (next.rootCertPem.empty() || next.intermediateCertPem.empty() || next.intermediateKeyPem.empty())
       return fail(failure, "an authority needs its root certificate and its intermediate certificate and key");
     if (!open(applicationID, failure)) return false;
-    generation = nextGeneration(applicationID);
-    if (!write(ProdigyFleetEntryKind::authority, applicationID, generation, next, failure)) return false;
+    generation = once ? catalogue.generation(ProdigyFleetEntryKind::authority, applicationID) : 0;
+    if (generation == 0)
+    {
+      generation = nextGeneration(applicationID);
+      if (!write(ProdigyFleetEntryKind::authority, applicationID, generation, next, failure)) return false;
+    }
     return catalogue.release(applicationID) == nullptr || publish(applicationID, {}, failure);
   }
 
@@ -752,12 +766,51 @@ public:
     return publish(applicationID, {}, failure);
   }
 
-  // After the fleet changed: releases that named a cluster which has left go to
-  // the others, and one that runs in a number of clusters gets another in its
-  // place. What runs everywhere needs nothing.
-  bool fleetChanged(String& failure)
+private:
+
+  // Delivers what an earlier command signed and could give to no cluster.
+  bool deliver(String& failure)
+  {
+    std::vector<uint16_t> missing;
+    for (const auto& [key, held] : catalogue.entries)
+    {
+      const uint16_t applicationID = held->entry.applicationID;
+      const ProdigyFleetRelease *release = catalogue.release(applicationID);
+      // Without a release, its credentials wait for one.
+      if (release == nullptr || std::find(missing.begin(), missing.end(), applicationID) != missing.end()) continue;
+      bool known = false, image = release->withdrawn;
+      for (const auto& [tag, answer] : answers)
+      {
+        for (const ProdigyFleetEntryVersion& version : answer.versions)
+          known = known || (version.key == key && version.generation >= held->entry.generation);
+        const ProdigyFleetReleaseProgress *row = progress(tag, applicationID);
+        image = image || (row != nullptr && row->runningGeneration >= release->contentGeneration);
+      }
+      if (known) continue;
+      if (image) missing.push_back(applicationID);
+      else
+      {
+        String text = {};
+        text.snprintf<"no cluster has the last release of {} yet, nor its container image: repeat its deployment"_ctv>(release->applicationName);
+        host.say(text);
+      }
+    }
+    for (uint16_t applicationID : missing)
+      if (!publish(applicationID, {}, failure)) return false;
+    return true;
+  }
+
+public:
+
+  // Goes on with what earlier commands left, and follows the fleet: releases
+  // that named a cluster which has left go to the others, and one that runs in
+  // a number of clusters gets another in its place. What runs everywhere needs
+  // nothing.
+  bool resume(String& failure)
   {
     if (!open(0, failure)) return false;
+    if (answers.empty()) return fail(failure, "no cluster of the fleet can be reached");
+    if (!deliver(failure)) return false;
     std::vector<uint16_t> applications;
     for (const auto& [key, held] : catalogue.entries)
       if (held->release != nullptr && !held->release->withdrawn && held->release->plan.fleet.scope != DeploymentFleetScope::every)
@@ -769,9 +822,8 @@ public:
       Vector<uint8_t> staying;
       for (uint8_t tag : next.plan.fleet.tags)
         if (identity.roster.find(tag) != nullptr) staying.push_back(tag);
-      if (staying.size() == next.plan.fleet.tags.size()) continue;
-      const uint32_t wanted = next.plan.fleet.tags.size();
-      if (next.plan.fleet.scope == DeploymentFleetScope::count)
+      const uint32_t wanted = next.clusterCount;
+      if (next.plan.fleet.scope == DeploymentFleetScope::count && staying.size() < wanted)
       {
         std::map<uint8_t, MothershipFleetRoom> rooms;
         std::map<uint8_t, String> refusals;
@@ -794,6 +846,7 @@ public:
         continue;
       }
       std::sort(staying.begin(), staying.end());
+      if (sameList(staying, next.plan.fleet.tags)) continue;
       next.plan.fleet.tags = staying;
       next.order.clear();
       next.leaving.clear();
@@ -803,7 +856,7 @@ public:
       text.snprintf<"{} now belongs in {itoa} clusters"_ctv>(next.applicationName, uint32_t(staying.size()));
       host.say(text);
     }
-    return true;
+    return host.remember(false, failure);
   }
 
   // How one application, or with 0 every one, stands in each cluster.

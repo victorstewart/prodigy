@@ -89,6 +89,8 @@ struct Brains {
   int64_t nowMs = 1'000'000;
   uint128_t leader = 1;
   uint32_t largestFrame = 0;
+  bool lossy = false; // every frame between Brains is lost
+  uint32_t *counted = nullptr;
   std::filesystem::path root;
   std::map<uint128_t, std::unique_ptr<Brain>> all;
   std::deque<std::function<void(void)>> events;
@@ -195,6 +197,8 @@ void Brain::brains(std::vector<ProdigyFleetReleaseKeeperHost::Brain>& others)
 void Brain::sendCatalogue(uint128_t to, const String& body)
 {
   cluster.largestFrame = std::max(cluster.largestFrame, uint32_t(body.size()));
+  if (cluster.counted != nullptr) ++*cluster.counted;
+  if (cluster.lossy) return;
   cluster.events.push_back([&cluster = cluster, from = uuid, to, body] {
     if (!cluster.all.at(from)->up || !cluster.all.at(to)->up) return;
     if (!cluster.all.at(to)->keeper->receive(from, body)) expect(false, "a_brain_reads_what_another_sends");
@@ -366,6 +370,47 @@ static void forgets(void)
   expect(files(brains[1].directory + "/fleet") == 0 && brains[1].releases->catalogue.entries.empty(), "a_cluster_that_leaves_its_fleet_keeps_no_entry");
 }
 
+static void losesFrames(void)
+{
+  Brains brains(3);
+  const String blob = image('a', 100);
+  brains.lossy = true;
+  expect(brains.publish({brains.mothership.sign(ProdigyFleetEntryKind::release, 10, release(blob, {}, 10))}, 5) == -1, "a_lost_release_is_not_confirmed");
+  brains.lossy = false;
+  brains.run(4);
+  expect(brains[2].holds(ProdigyFleetEntryKind::release, 10) && brains[3].holds(ProdigyFleetEntryKind::release, 10), "a_lost_release_is_sent_again");
+
+  // The first greeting of a Brain is lost.
+  brains.stop(3);
+  (void)brains.publish({brains.secrets(11, "two")}, 1);
+  brains.lossy = true;
+  brains.start(3);
+  brains.run(4);
+  expect(brains[3].holds(ProdigyFleetEntryKind::credentials, 0), "it_hears_nothing");
+  brains.lossy = false;
+  brains.run(4);
+  expect(brains[3].holds(ProdigyFleetEntryKind::credentials, 11), "a_lost_greeting_is_repeated");
+
+  // Nothing is asked or sent once everyone has confirmed.
+  uint32_t sent = 0;
+  brains.counted = &sent;
+  brains.run(20);
+  expect(sent == 0, "a_quiet_cluster_is_quiet");
+}
+
+// A Brain that has not heard of the fleet yet confirms nothing.
+static void joinsLate(void)
+{
+  Brains brains(2);
+  const String blob = image('a', 100);
+  brains[2].fleet(false);
+  expect(brains.publish({brains.mothership.sign(ProdigyFleetEntryKind::release, 10, release(blob, {}, 10))}, 5) == -1 &&
+         brains[2].holds(ProdigyFleetEntryKind::release, 0), "a_brain_outside_the_fleet_confirms_nothing");
+  brains[2].fleet(true);
+  brains.run(4);
+  expect(brains[2].holds(ProdigyFleetEntryKind::release, 10), "it_catches_up_when_it_joins");
+}
+
 static void disks(void)
 {
   Brains brains(1);
@@ -409,6 +454,8 @@ int main(void)
   anyBrainMayBeAhead();
   images();
   forgets();
+  losesFrames();
+  joinsLate();
   disks();
   std::printf("%s\n", failures == 0 ? "all passed" : "FAILED");
   return failures == 0 ? 0 : 1;

@@ -348,6 +348,10 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, ProdigyFleetConfigure::maximumRequestBytes) && cursor == terminal;
     case MothershipTopic::pullFleetStatus:
       return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
+    case MothershipTopic::publishFleetRelease:
+      return consumeVariable(cursor, terminal) && cursor == terminal;
+    case MothershipTopic::pullFleetReleases:
+      return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
     case MothershipTopic::pullApplicationIDs:
@@ -581,6 +585,7 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
     case BrainTopic::retainContainerRuntimeStates:
     case BrainTopic::replicateIssuedOSUpdates:
     case BrainTopic::replicateFleetState:
+    case BrainTopic::replicateFleetCatalogue:
       {
         if (consumeVariable(cursor, terminal) == false)
         {

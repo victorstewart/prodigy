@@ -100,6 +100,9 @@ struct ProdigyFleetRelease {
   // least these before it starts.
   uint64_t credentialsGeneration = 0;
   uint64_t authorityGeneration = 0;
+  // How many clusters it is to run in, when the plan asks for a number. The
+  // scope has fewer while no other one has room.
+  uint8_t clusterCount = 0;
   // Its data may be lost with a cluster that leaves the scope. Without this, a
   // cluster keeps data that no other one has.
   bool discardsData = false;
@@ -156,6 +159,7 @@ static void serialize(S&& serializer, ProdigyFleetRelease& release)
   serializer.value8b(release.contentGeneration);
   serializer.value8b(release.credentialsGeneration);
   serializer.value8b(release.authorityGeneration);
+  serializer.value1b(release.clusterCount);
   serializer.value1b(release.discardsData);
   serializer.container1b(release.order, UINT8_MAX);
 }

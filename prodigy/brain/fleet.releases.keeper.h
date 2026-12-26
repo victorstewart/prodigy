@@ -23,7 +23,7 @@
 
 struct ProdigyFleetCatalogueSync {
   enum class Kind : uint8_t {
-    have = 1,         // `versions`: every entry the sender holds
+    have = 1,         // `versions`: every entry the sender holds; with `ask`, the receiver says the same
     entries = 2,      // entries the receiver lacks; the last part carries the rest
     stored = 3,       // everything up to `revision` of the receiver is durable at the sender
     imageRequest = 4, // `chunk` without bytes
@@ -32,6 +32,7 @@ struct ProdigyFleetCatalogueSync {
 
   Kind kind = Kind::have;
   Vector<ProdigyFleetEntryVersion> versions;
+  bool ask = false;
   Vector<ProdigySignedFleetEntry> entries;
   bool last = false;
   uint64_t revision = 0;
@@ -48,7 +49,10 @@ static void serialize(S&& serializer, ProdigyFleetCatalogueSync& sync)
   using Kind = ProdigyFleetCatalogueSync::Kind;
   serializer.value1b(sync.kind);
   if (sync.kind == Kind::have)
+  {
     serializer.container(sync.versions, prodigyFleetCatalogueLimit, [](auto& nested, ProdigyFleetEntryVersion& version) { nested.object(version); });
+    serializer.value1b(sync.ask);
+  }
   else if (sync.kind == Kind::entries)
   {
     serializer.container(sync.entries, prodigyFleetCatalogueLimit, [](auto& nested, ProdigySignedFleetEntry& entry) { nested.object(entry); });
@@ -97,6 +101,7 @@ public:
 
   static constexpr int64_t confirmationWaitMs = 30'000;
   static constexpr int64_t retryMs = 5'000;
+  static constexpr int64_t askAgainMs = 3'000;
 
 private:
 
@@ -108,6 +113,7 @@ private:
     // Its own revision that we are to confirm, once `after` of ours is durable.
     uint64_t owed = 0;
     uint64_t owedAfter = 0;
+    int64_t askedAtMs = 0; // when it was last asked what it holds, or told something
   };
 
   struct Waiting {
@@ -131,6 +137,7 @@ private:
 
   std::unique_ptr<ProdigyFleetReleaseStore::Contents> found; // on disk at startup, until the fleet is known
   bool restored = false;
+  bool inFleet = false;
 
   uint64_t revision = 1;
   uint64_t durable = 0;
@@ -164,9 +171,10 @@ private:
     Vault::secureClearString(body);
   }
 
-  void sendHave(uint128_t brainUUID)
+  void sendHave(uint128_t brainUUID, bool ask = false)
   {
     ProdigyFleetCatalogueSync sync = {};
+    sync.ask = ask;
     releases.catalogue.versions(sync.versions);
     send(brainUUID, sync);
   }
@@ -202,7 +210,27 @@ private:
     }
     else if (sync.entries.empty() && size == 0) return;
     peer.sent = revision;
+    peer.askedAtMs = host.nowMs();
     send(brainUUID, sync);
+  }
+
+  // A frame can be lost with its stream, or refused by a stream that is full.
+  // Who has not confirmed what it was told is asked what it holds, and then
+  // told again.
+  void askAgain(void)
+  {
+    if (!restored || !inFleet) return;
+    std::vector<ProdigyFleetReleaseKeeperHost::Brain> others;
+    host.brains(others);
+    for (const auto& brain : others)
+    {
+      auto found = peers.find(brain.uuid);
+      if (!brain.capable || found == peers.end()) continue;
+      Peer& peer = found->second;
+      if ((peer.ready && peer.stored >= peer.sent) || host.nowMs() - peer.askedAtMs < askAgainMs) continue;
+      peer.askedAtMs = host.nowMs();
+      sendHave(brain.uuid, true);
+    }
   }
 
   void broadcast(void)
@@ -448,8 +476,9 @@ public:
 
   // What was on disk when this Brain started. `inFleet` says whether the Brain
   // knows its fleet already, without which no entry can be checked.
-  void start(ProdigyFleetReleaseStore::Contents&& contents, bool inFleet)
+  void start(ProdigyFleetReleaseStore::Contents&& contents, bool member)
   {
+    inFleet = member;
     if (contents.damaged != 0) basics_log("fleet catalogue: %u stored files could not be read\n", unsigned(contents.damaged));
     images = std::move(contents.images);
     found = std::make_unique<ProdigyFleetReleaseStore::Contents>(std::move(contents));
@@ -457,8 +486,9 @@ public:
   }
 
   // The Brain learned its fleet, or that it is in none.
-  void fleetChanged(bool inFleet)
+  void fleetChanged(bool now)
   {
+    inFleet = now;
     if (!inFleet) return;
     restore();
     for (auto& [uuid, peer] : peers) sendHave(uuid);
@@ -475,7 +505,7 @@ public:
   void brainReady(uint128_t brainUUID)
   {
     peers.try_emplace(brainUUID);
-    sendHave(brainUUID);
+    if (inFleet) sendHave(brainUUID);
   }
 
   // Its connection ended.
@@ -497,10 +527,14 @@ public:
         peer.ready = true;
         peer.versions.clear();
         for (const ProdigyFleetEntryVersion& version : sync.versions) peer.versions[version.key] = version.generation;
+        if (sync.ask) sendHave(brainUUID);
         sendNews(brainUUID, peer);
         return true;
       case ProdigyFleetCatalogueSync::Kind::entries:
         {
+          // This Brain does not know of the fleet yet and could check nothing.
+          // Unconfirmed, it is told again.
+          if (!inFleet) return true;
           const bool follows = sync.last && sync.fromMaster && !host.master();
           bool changed = releases.mergeFromBrain(sync.entries, follows ? &sync.progress.rows : nullptr);
           for (const ProdigySignedFleetEntry& sealed : sync.entries)
@@ -565,6 +599,7 @@ public:
 
   void tick(void)
   {
+    askAgain();
     copyNext();
     settle();
   }

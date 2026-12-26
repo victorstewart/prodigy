@@ -48,6 +48,7 @@ static void sections(void)
 struct Station final : public MothershipFleetDeployHost {
   World& world;
   std::map<uint8_t, bool> unreachable;
+  bool refusesPublish = false;
   std::map<uint32_t, ProdigySignedFleetEntry> disk;
   std::vector<std::string> said;
   uint32_t images = 0;
@@ -78,6 +79,9 @@ struct Station final : public MothershipFleetDeployHost {
     }
     return true;
   }
+  bool owes = false;
+  bool remember(bool undelivered, String&) override { return owes = undelivered, true; }
+  bool remembered(void) override { return owes; }
   bool pull(uint8_t tag, const ProdigyFleetPull& request, ProdigyFleetPullReply& reply, String& failure) override
   {
     if (unreachable[tag]) return failure.assign("timed out"_ctv), false;
@@ -87,7 +91,7 @@ struct Station final : public MothershipFleetDeployHost {
   bool publish(uint8_t tag, ProdigyFleetPublish& request, String& failure) override
   {
     ++publishes;
-    if (unreachable[tag]) return failure.assign("timed out"_ctv), false;
+    if (unreachable[tag] || refusesPublish) return failure.assign("timed out"_ctv), false;
     if (!request.artifact.empty())
     {
       ++images;
@@ -229,8 +233,48 @@ static void counts(void)
   for (auto& [tag, cluster] : lost.clusters)
     if (tag != 1) cluster->releases->fleetChanged();
   MothershipFleetDeploy operation(office);
-  expect(operation.fleetChanged(failure) && lost.until(300, [&] { return lost[3].is(ProdigyFleetReleaseState::healthy); }) > 0 && lost[2].admissions == 1,
+  expect(operation.resume(failure) && lost.until(300, [&] { return lost[3].is(ProdigyFleetReleaseState::healthy); }) > 0 && lost[2].admissions == 1,
          "another_cluster_takes_the_place_of_one_that_left");
+
+  // Nobody can take the place until a cluster joins.
+  lost.isolate(2);
+  lost.mothership.roster.retire(2);
+  lost.mothership.roster.clusters.erase(lost.mothership.roster.clusters.begin());
+  ++lost.mothership.roster.generation;
+  lost[3].releases->fleetChanged();
+  expect(MothershipFleetDeploy(office).resume(failure) && lost[3].releases->catalogue.release(app)->plan.fleet.tags.size() == 1, "a_count_may_be_short");
+  lost.join(4);
+  expect(MothershipFleetDeploy(office).resume(failure) && lost.until(300, [&] { return lost[4].is(ProdigyFleetReleaseState::healthy); }) > 0,
+         "a_cluster_that_joins_fills_it_up");
+}
+
+// Mothership is cut off right after it signed.
+static void deliversLater(void)
+{
+  World world(2);
+  Station station(world);
+  const String blob = image('g', 5'000);
+  expect(deploy(station, request(blob, R"({"clusters":"every"})")) == Outcome::finished && !station.owes, "nothing_is_owed_after_a_release");
+  String failure = {};
+  uint64_t generation = 0;
+  Vector<ApiCredential> upserts;
+  ApiCredential& credential = upserts.emplace_back();
+  credential.name.assign("key"_ctv);
+  credential.material.assign("one"_ctv);
+  station.refusesPublish = true;
+  expect(!MothershipFleetDeploy(station).credentials(app, upserts, {}, generation, failure) && station.owes, "an_undelivered_change_is_remembered");
+  station.refusesPublish = false;
+  expect(MothershipFleetDeploy(station).resume(failure) && !station.owes &&
+         world[1].releases->catalogue.generation(ProdigyFleetEntryKind::credentials, app) == generation, "a_later_command_delivers_it");
+
+  // A release whose image reached nobody needs the same deployment again.
+  const String next = image('h', 5'000);
+  station.refusesPublish = true;
+  expect(deploy(station, request(next, R"({"clusters":"every"})")) == Outcome::timedOut && station.owes, "an_undelivered_release_is_remembered");
+  station.refusesPublish = false;
+  station.said.clear();
+  expect(MothershipFleetDeploy(station).resume(failure) && station.heard("repeat its deployment"), "its_image_is_missed");
+  expect(deploy(station, request(next, R"({"clusters":"every"})")) == Outcome::finished, "the_same_deployment_delivers_it");
 }
 
 static void keepsData(void)
@@ -303,7 +347,9 @@ static void sharesSecrets(void)
 
   ProdigyFleetAuthority authority = {};
   uint64_t generation = 0;
-  expect(mothershipGenerateFleetAuthority(1, 0, authority, failure) && operation.authority(app, authority, generation, failure), "an_authority_is_generated_once_for_all");
+  expect(mothershipGenerateFleetAuthority(1, 0, authority, failure) && operation.authority(app, authority, true, generation, failure), "an_authority_is_generated_once_for_all");
+  uint64_t again = 0;
+  expect(operation.authority(app, authority, true, again, failure) && again == generation, "one_that_exists_stays");
   world.run(10);
   expect(world[1].row().authorityGeneration == generation && world[2].row().authorityGeneration == generation && world[3].authorityUpdates == 0, "clusters_share_the_authority");
   station.said.clear();
@@ -335,6 +381,7 @@ int main(void)
   asksFirst();
   stopsAndRetries();
   counts();
+  deliversLater();
   keepsData();
   sharesSecrets();
   losesTheImage();

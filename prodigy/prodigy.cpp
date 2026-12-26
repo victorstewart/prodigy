@@ -38,6 +38,16 @@ static ProdigyPersistentLocalBrainState persistentLocalBrainState;
 static bool havePersistedBrainSnapshot = false;
 // What this machine's store holds of the fleet; a Brain starts from it.
 static ProdigyFleetState persistentFleetState;
+
+// The fleet's applications lie beside this machine's store, and the container
+// images that no deployment of this cluster has beside those that one has.
+static void fleetReleaseDirectories(String& entries, String& images)
+{
+  entries.assign(persistentStateStore.secretsPath());
+  entries.append(".fleet"_ctv);
+  images.assign(ContainerStoreRoot::app());
+  images.append("/fleet"_ctv);
+}
 static ProdigyBootstrapConfig effectiveBootstrapConfig;
 static std::weak_ptr<ProdigyPersistentStateWriter> livePersistentWriter;
 static RuntimeAwareNeuronIaaS *liveRuntimeAwareNeuronIaaS = nullptr;
@@ -2041,6 +2051,9 @@ public:
     String fleetFailure;
     if (!fleet.control.restore(persistentFleetState, &fleetFailure))
       std::fprintf(stderr, "prodigy startup refused its stored fleet state: %s\n", fleetFailure.c_str());
+    String fleetEntries, fleetImages;
+    fleetReleaseDirectories(fleetEntries, fleetImages);
+    startFleetReleases(fleetEntries, fleetImages);
 
     if (brainConfig.runtimeEnvironment.configured() == false)
     {
@@ -2754,6 +2767,14 @@ int main(int argc, char *argv[])
     if (persistentStateStore.removeBrainSnapshot(&removeFailure) == false && removeFailure != "record not found"_ctv)
     {
       std::fprintf(stderr, "failed to reset persistent brain snapshot: %s\n", removeFailure.c_str());
+      return EXIT_FAILURE;
+    }
+
+    String fleetEntries, fleetImages;
+    fleetReleaseDirectories(fleetEntries, fleetImages);
+    if (!ProdigyFleetReleaseStore(fleetEntries, fleetImages).clear(&removeFailure))
+    {
+      std::fprintf(stderr, "failed to reset the fleet's stored releases: %s\n", removeFailure.c_str());
       return EXIT_FAILURE;
     }
 

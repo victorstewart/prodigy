@@ -895,6 +895,9 @@ public:
   bool singleHolderMember(const ContainerView *container, uint64_t service) const;
   bool singleHolderReleased(uint64_t service) const;
   bool singleHolderPairingGated(const ContainerView *advertiser, const MeshNode *subscriber) const;
+  // Whether the application leaves this cluster and takes no more client work
+  // here, while its last writes reach the other clusters.
+  virtual bool clientsRefused(uint16_t) const { return false; }
   bool singleHolderFit(const ContainerView *container) const;
   bool singleHolderEligible(ContainerView *container, uint64_t service, bool asCurrentHolder, bool *streamLossDemotes = nullptr);
   void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);

@@ -1408,6 +1408,10 @@ public:
   // mothership confines this stream to what its device or invitation allows.
   ProdigyManagementPrincipalKind principalKind = ProdigyManagementPrincipalKind::mothership;
   uint128_t principalID = 0;
+  // Set when the other end is in this process (fleet.releases.brain.h). It has
+  // no socket: this is told when something is to be read, or that the stream
+  // was closed.
+  std::function<void(bool closed)> inProcess;
 
   Mothership()
   {
@@ -1725,6 +1729,7 @@ static inline bool prodigySourceCutProofFreshOrRetained(const ProdigyStatefulSto
 }
 
 struct ProdigyApplicationRemoval;
+class ProdigyFleetBrainReleases;
 
 class Brain : public BrainBase, public TimeoutDispatcher {
 public:
@@ -1732,6 +1737,7 @@ public:
   ~Brain()
   {
     stopArtifactIO();
+    fleetReleases.reset();
     // The cleaner's packet lives in this Brain. Detach it so neither its
     // expiry nor its cancellation reaches a destroyed Brain on a Ring that
     // outlives it.
@@ -1844,6 +1850,24 @@ public:
 
   Fleet fleet {*this};
 
+  // The fleet's applications (prodigy/brain/fleet.releases.brain.h). A Brain
+  // that has nowhere to store them, as in the unit tests, has none.
+  std::shared_ptr<ProdigyFleetBrainReleases> fleetReleases;
+  void startFleetReleases(const String& entriesDirectory, const String& imagesDirectory);
+  void tickFleetReleases(void);
+  void greetFleetBrains(void);
+  void receiveFleetCatalogue(BrainView *peer, const String& body);
+  void publishFleetRelease(Mothership *stream, const String& serialized);
+  void pullFleetReleases(Mothership *stream, const String& serialized);
+  // Why a plan may not be deployed by whoever sent it. Empty when it may.
+  String fleetAdmissionRefusal(const DeploymentPlan& plan, const Mothership *stream) const;
+  // The clusters that share the application now, which a later release than the
+  // plan's may have changed.
+  DeploymentFleet currentFleet(const DeploymentPlan& plan) const;
+  bool applicationStopping(uint16_t applicationID) const;
+  bool clientsRefused(uint16_t applicationID) const override;
+  bool fleetAuthorityReachedPeers(uint16_t applicationID) const;
+
   // Writes the state on this Brain's disk. A Brain without a store, as in the
   // unit tests, holds it in memory only.
   virtual void persistFleetState(const ProdigyFleetState& state, std::function<void(bool)> done)
@@ -1869,7 +1893,7 @@ public:
     if (deployment == deployments.end() || deployment->second == nullptr || deployment->second->plan.fleet.absent()) return;
     ProdigyFleetContainerNotice notice = {};
     String body = {};
-    if (!fleet.control.containerNotice(deployment->second->plan.fleet, notice) || !prodigyEncodeFleetContainerNotice(notice, body)) return;
+    if (!fleet.control.containerNotice(currentFleet(deployment->second->plan), notice) || !prodigyEncodeFleetContainerNotice(notice, body)) return;
     container->machine->queueSend(NeuronTopic::fleetClusters, container->uuid, body);
   }
 
@@ -18487,7 +18511,8 @@ public:
   // recovery and replication path from launching (fail closed).
   bool deploymentLaunchFenced(uint64_t deploymentID) const override
   {
-    if (deploymentAdmissionPending(deploymentID) || applicationBeingRemoved(ApplicationConfig::extractApplicationID(deploymentID))) return true;
+    const uint16_t applicationID = ApplicationConfig::extractApplicationID(deploymentID);
+    if (deploymentAdmissionPending(deploymentID) || applicationBeingRemoved(applicationID) || applicationStopping(applicationID)) return true;
     ProdigyContainerRetirementJournal journal = {};
     return !decodeContainerRetirementJournal(masterAuthorityRuntimeState, journal);
   }
@@ -20909,6 +20934,18 @@ public:
     return true;
   }
 
+  // An older Brain cannot read a plan's fleet section.
+  bool fleetReadersCurrent(String& failure) const
+  {
+    for (const BrainView *peer : brains)
+    {
+      if (peer == nullptr || !peer->registrationFresh || peer->version >= ProdigyFleetMinimumVersion) continue;
+      failure.assign("a connected Brain cannot read the plan's fleet section, update Prodigy on every Brain first"_ctv);
+      return false;
+    }
+    return true;
+  }
+
   bool peerCanReceiveMasterAuthorityState(BrainView *peer) const
   {
     return ownsAuthorityReplication() && peerCanExchangeMasterAuthorityState(peer) && !peer->isMasterBrain &&
@@ -22797,7 +22834,8 @@ public:
       int64_t notAfterMs = 0;
       if (crossed == nullptr || x509TimeToEpochMs(X509_get0_notAfter(crossed.get()), notAfterMs) == false || notAfterMs > nowMs) return false;
     }
-    return tlsVaultGenerationHeld(factory, nowMs);
+    // A cousin in another cluster has to trust it too.
+    return tlsVaultGenerationHeld(factory, nowMs) && fleetAuthorityReachedPeers(factory.applicationID);
   }
 
   // What a peer trusts and what it sends along with its own certificate.
@@ -22969,7 +23007,8 @@ public:
            validateDeploymentApplicationIdentity(plan, failure) &&
            (!plan.hasGrowthMaximum() || growthMaximumReadersCurrent(failure)) &&
            (plan.panels.empty() || panelReadersCurrent(failure)) &&
-           (!plan.config.allowNestedNamespaces || nestedNamespacesReadersCurrent(failure));
+           (!plan.config.allowNestedNamespaces || nestedNamespacesReadersCurrent(failure)) &&
+           (plan.fleet.absent() || fleetReadersCurrent(failure));
   }
 
   static bool validateTaskDeploymentPlan(const DeploymentPlan& plan, String& failure)
@@ -32365,6 +32404,7 @@ public:
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
     fleet.tick();
+    tickFleetReleases();
     observeOperatorIssues();
     forgetUnwantedOperatorMonitoring(Time::msSinceBoot());
     expirePanelReads(Time::msSinceBoot());
@@ -46311,6 +46351,11 @@ public:
       return false;
     }
 
+    if constexpr (std::is_same_v<T, Mothership>)
+    {
+      if (stream->inProcess != nullptr) return true;
+    }
+
     if (Ring::socketIsClosing(stream))
     {
       return false;
@@ -46724,6 +46769,7 @@ public:
     {
       return;
     }
+    if (stream->inProcess != nullptr) return stream->inProcess(true);
 
     PRODIGY_DEBUG_LOG( "prodigy mothership destroy-idle reason=%s stream=%p fd=%d fslot=%d master=%d\n",
                  (reason ? reason : "unknown"),
@@ -46795,6 +46841,7 @@ public:
     {
       return;
     }
+    if (stream->inProcess != nullptr) return stream->inProcess(true);
 
     if (stream->closeReason == nullptr && reason != nullptr)
     {
@@ -46844,6 +46891,8 @@ public:
     {
       return;
     }
+
+    if (stream->inProcess != nullptr) return stream->inProcess(true);
 
     stream->closeAfterSendDrain = true;
     closeMothershipAfterSendDrainIfNeeded(stream, "send-drain-immediate");
@@ -46991,6 +47040,12 @@ public:
                    stream->fslot);
       PRODIGY_DEBUG_FLUSH();
 #endif
+      return true;
+    }
+
+    if (stream->inProcess != nullptr)
+    {
+      stream->inProcess(false);
       return true;
     }
 
@@ -57757,6 +57812,13 @@ public:
             fleet.control.receiveState(bv->uuid, serialized);
           break;
         }
+      case BrainTopic::replicateFleetCatalogue:
+        {
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          receiveFleetCatalogue(bv, serialized);
+          break;
+        }
       case BrainTopic::replicateMetricsSnapshot:
         {
           String serialized;
@@ -59099,6 +59161,7 @@ public:
           bv->issuedOSUpdatesCapabilityAcknowledged = (capabilities & ProdigyIssuedOSUpdatesCapability) != 0;
           bv->fleetCapabilityAcknowledged = (capabilities & ProdigyFleetCapability) != 0;
           if (bv->fleetCapabilityAcknowledged) fleet.control.brainReady(bv->uuid);
+          greetFleetBrains();
           if (peerIsCurrentMasterAuthority(bv)) forgetIssuedOSUpdatesUnder(bv);
           sendIssuedOSUpdates(bv);
           bv->growthMaximumCapabilityAcknowledged = (capabilities & ProdigyGrowthMaximumCapability) != 0;
@@ -67380,6 +67443,22 @@ public:
           Message::construct(mothership->wBuffer, MothershipTopic::pullFleetStatus, serializedStatus);
           break;
         }
+      case MothershipTopic::publishFleetRelease:
+        {
+          // request{4}
+          String serializedRequest;
+          Message::extractToStringView(args, serializedRequest);
+          publishFleetRelease(mothership, serializedRequest);
+          break;
+        }
+      case MothershipTopic::pullFleetReleases:
+        {
+          // request{4}
+          String serializedRequest;
+          Message::extractToStringView(args, serializedRequest);
+          pullFleetReleases(mothership, serializedRequest);
+          break;
+        }
       case MothershipTopic::configureManagementEndpoint:
         {
           // request{4}
@@ -68339,6 +68418,11 @@ public:
           if (deployment->plan.config.applicationID != applicationID)
           {
             rejectInvalidPlan("invalid plan: config.applicationID mismatches envelope"_ctv);
+            return;
+          }
+          if (const String refusal = fleetAdmissionRefusal(deployment->plan, mothership); !refusal.empty())
+          {
+            rejectInvalidPlan(refusal);
             return;
           }
           if (placementPolicy != nullptr)
@@ -72670,4 +72754,5 @@ public:
 
 #include <prodigy/brain/routable.subnet.control.h>
 #include <prodigy/brain/application.removal.h>
+#include <prodigy/brain/fleet.releases.brain.h>
 #include <prodigy/brain/deployments.h>

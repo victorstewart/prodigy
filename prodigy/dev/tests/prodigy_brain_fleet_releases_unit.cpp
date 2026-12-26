@@ -1,11 +1,18 @@
-// What the fleet's releases do to a real Brain: removing an application.
+// What the fleet's releases do to a real Brain: taking and storing them,
+// deploying through its own admission, and removing an application.
 
 #include <prodigy/prodigy.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/brain/brain.h>
+#include <prodigy/dev/tests/machine_inventory_fixture.h>
 
 #include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <memory>
+
+// clang 18 leaves this one out, though loadStress uses it.
+template bool ApplicationDeployment::scalerActs<VerticalScaler>(const VerticalScaler&) const;
 
 static int failures = 0;
 static void expect(bool ok, const char *name)
@@ -99,6 +106,7 @@ struct Fixture {
     peer.fslot = 90;
     brain.brains.insert(&peer);
     rack.uuid = 5;
+    brain.racks.insert_or_assign(rack.uuid, &rack);
     for (uint32_t index = 0; index < 2; ++index)
     {
       Machine& machine = machines[index];
@@ -130,6 +138,7 @@ struct Fixture {
     brain.neurons.clear();
     brain.machinesByUUID.clear();
     brain.machines.clear();
+    brain.racks.clear();
     brain.brains.clear();
     thisBrain = nullptr;
   }
@@ -286,12 +295,251 @@ static void changesMaster(void)
   expect(brain.removeApplication(app) && brain.deployments.empty(), "and_ends_it");
 }
 
+// Mothership, and one cluster of a fleet that it speaks to.
+struct FleetFixture : public Fixture {
+  std::string directory;
+  ProdigyFleetRoster roster = {};
+  std::array<uint8_t, 32> signingKey = {}, publicKey = {};
+  ProdigyManagementStaticKey keys = {};
+  Mothership control;
+
+  FleetFixture()
+  {
+    char pattern[] = "/tmp/prodigy-brain-fleet-XXXXXX";
+    directory = ::mkdtemp(pattern);
+    prodigyFleetGenerateSigningKey(signingKey, publicKey);
+    expect(prodigyManagementGenerateStaticKey(keys), "a_cluster_has_a_key");
+    // This cluster has one Brain.
+    brain.brains.clear();
+    brain.nBrains = 1;
+    brain.brainConfig.clusterUUID = 0x4700;
+    brain.brainConfig.datacenterFragment = 1;
+    roster.fleetUUID = 0xf1ee7;
+    roster.generation = 1;
+    roster.aggregate = IPPrefix("2602:fd00:4700::", true, 40);
+    ProdigyFleetCluster cluster = {};
+    cluster.tag = 1;
+    cluster.clusterUUID = 0x4700;
+    cluster.name.assign("first"_ctv);
+    cluster.publicKey = keys.publicKey;
+    cluster.state = ProdigyFleetClusterState::serving;
+    roster.clusters.push_back(cluster);
+    control.isFixedFile = true;
+    control.fslot = 20;
+    control.pendingSend = true;
+    expect(brain.activateMothershipConnection(&control), "mothership_connects");
+    start();
+  }
+
+  ~FleetFixture()
+  {
+    brain.fleetReleases.reset();
+    brain.stopArtifactIO();
+    brain.activeMotherships.clear();
+    std::filesystem::remove_all(directory);
+  }
+
+  void start(void)
+  {
+    brain.fleetReleases.reset();
+    brain.startFleetReleases(String((directory + "/entries").c_str()), String((directory + "/images").c_str()));
+  }
+
+  void join(void)
+  {
+    ProdigyFleetConfigure request = {};
+    String failure = {}, body = {}, frame = {};
+    expect(prodigySignFleetRoster(roster, signingKey, request.roster, &failure), "the_roster_is_signed");
+    request.fleetPublicKey = publicKey;
+    request.clusterPrivateKey = keys.privateKey;
+    BitseryEngine::serialize(body, request);
+    Message::construct(frame, MothershipTopic::configureFleet, body);
+    brain.mothershipHandler(&control, reinterpret_cast<Message *>(frame.data()));
+    expect(brain.fleet.control.member(), "the_cluster_joins_the_fleet");
+    control.wBuffer.clear();
+  }
+
+  template <typename Payload>
+  ProdigySignedFleetEntry sign(ProdigyFleetEntryKind kind, uint64_t generation, Payload payload, uint16_t applicationID = app)
+  {
+    ProdigySignedFleetEntry output = {};
+    expect(prodigySignFleetEntry(roster.fleetUUID, kind, applicationID, generation, payload, signingKey, output), "an_entry_is_signed");
+    return output;
+  }
+
+  // Asks as Mothership does. The answer may take the Brain a while.
+  template <typename Request, typename Reply>
+  bool ask(MothershipTopic topic, Request& request, Reply& reply)
+  {
+    String body = {}, frame = {};
+    BitseryEngine::serialize(body, request);
+    Message::construct(frame, topic, body);
+    Message *message = reinterpret_cast<Message *>(frame.data());
+    expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()), "the_request_is_framed");
+    control.wBuffer.clear();
+    brain.mothershipHandler(&control, message);
+    bool answered = false;
+    until([&] {
+      eachMessage(control.wBuffer, [&](Message *found) {
+        if (MothershipTopic(found->topic) != topic) return;
+        uint8_t *args = found->args;
+        String bytes = {};
+        Message::extractToStringView(args, bytes);
+        answered = BitseryEngine::deserializeSafe(bytes, reply);
+      });
+      return answered;
+    });
+    return answered;
+  }
+
+  // Runs the Brain's Ring until `so`, for at most a few seconds.
+  bool until(const std::function<bool(void)>& so)
+  {
+    struct Watch final : public TimeoutDispatcher {
+      TimeoutPacket packet;
+      std::function<bool(void)> look;
+      int64_t deadlineMs = 0;
+      void arm(void)
+      {
+        packet.clear();
+        packet.setTimeoutMs(2);
+        Ring::queueTimeout(&packet);
+      }
+      void dispatchTimeout(TimeoutPacket *) override
+      {
+        if (look() || Time::msSinceBoot() >= deadlineMs) Ring::exit = true;
+        else arm();
+      }
+    } watch;
+    bool ok = false;
+    watch.packet.dispatcher = &watch;
+    watch.deadlineMs = Time::msSinceBoot() + 5'000;
+    watch.look = [&] {
+      brain.fleet.tick();
+      brain.tickFleetReleases();
+      return ok = so();
+    };
+    if (watch.look()) return true;
+    watch.arm();
+    Ring::exit = false;
+    Ring::start();
+    Ring::exit = false;
+    return ok;
+  }
+
+  const ProdigyFleetReleaseProgress *row(uint16_t applicationID = app)
+  {
+    auto& rows = brain.fleetReleases->releases.progress;
+    auto it = rows.find(applicationID);
+    return it == rows.end() ? nullptr : &it->second;
+  }
+};
+
+static ProdigyFleetRelease releaseOf(const DeploymentPlan& plan, const String& image, uint64_t generation)
+{
+  ProdigyFleetRelease release = {};
+  release.applicationName.assign("Store"_ctv);
+  release.plan = plan;
+  release.plan.config.versionID = 0;
+  release.plan.fleet.scope = DeploymentFleetScope::every;
+  prodigyComputeSHA256Hex(image, release.artifactSHA256);
+  release.artifactBytes = image.size();
+  release.contentGeneration = generation;
+  return release;
+}
+
+static void takesReleases(void)
+{
+  FleetFixture fx;
+  Brain& brain = fx.brain;
+  const String image = "not a container image"_ctv;
+
+  ProdigyFleetCredentials credentials = {};
+  ApiCredential& key = credentials.credentials.emplace_back();
+  key.name.assign("token"_ctv);
+  key.provider.assign("example"_ctv);
+  key.generation = 7;
+  key.material.assign("secret"_ctv);
+  DeploymentPlan plan = planOf(app, 0);
+  plan.apiCredentialPolicy.requiredCredentialNames.push_back("token"_ctv);
+  ProdigyFleetRelease release = releaseOf(plan, image, 1);
+  release.credentialsGeneration = 1;
+
+  ProdigyFleetPublish request = {};
+  request.entries.push_back(fx.sign(ProdigyFleetEntryKind::credentials, 1, credentials));
+  request.entries.push_back(fx.sign(ProdigyFleetEntryKind::release, 1, release));
+  request.artifact.assign(image);
+  ProdigyFleetPublishReply reply = {};
+  expect(fx.ask(MothershipTopic::publishFleetRelease, request, reply) && !reply.success && !reply.failure.empty(), "a_cluster_in_no_fleet_refuses_releases");
+  fx.join();
+  for (Machine& machine : fx.machines) seedPlacementInventory(machine, 4096, 4096);
+  reply = {};
+  ProdigyFleetPublish wrong = request;
+  wrong.artifact.assign("another container image"_ctv);
+  expect(fx.ask(MothershipTopic::publishFleetRelease, wrong, reply) && !reply.success && !reply.failure.empty(), "an_image_that_no_release_names_is_refused");
+  reply = {};
+  expect(fx.ask(MothershipTopic::publishFleetRelease, request, reply) && reply.success, "a_release_is_taken");
+  if (!reply.success) std::printf("  %s\n", reply.failure.c_str());
+
+  expect(fx.until([&] { return brain.apiCredentialSetsByApp.contains(app); }), "its_credentials_come_first");
+  const ApplicationApiCredentialSet& set = brain.apiCredentialSetsByApp[app];
+  expect(set.credentials.size() == 1 && set.credentials[0].material.equals("secret"_ctv) && set.credentials[0].generation == 7, "with_the_material_and_generation_of_the_fleet");
+  expect(brain.isApplicationIDReserved(app), "its_name_is_reserved");
+  // The Brain checks the image as it does for a deployment of this cluster.
+  expect(fx.until([&] {
+    return fx.row() != nullptr && fx.row()->state == ProdigyFleetReleaseState::refused && !fx.row()->detail.empty();
+  }), "an_image_that_is_none_is_refused");
+  if (fx.row() != nullptr) std::printf("  state %s: %s\n", prodigyFleetReleaseStateName(fx.row()->state), String(fx.row()->detail).c_str());
+  expect(brain.activeMotherships.size() == 1 && brain.deployments.empty(), "and_leaves_nothing_behind");
+
+  ProdigyFleetPull pull = {};
+  pull.includeEntries = true;
+  ProdigyFleetPullReply report = {};
+  expect(fx.ask(MothershipTopic::pullFleetReleases, pull, report) && report.success && report.tag == 1 && report.rosterGeneration == 1 &&
+         report.entries.size() == 2 && report.clusters.size() == 1 && report.clusters[0].applications.size() == 1 &&
+         !report.clusters[0].applications[0].detail.empty(), "mothership_reads_the_reason");
+
+  // Only the fleet deploys it now.
+  DeploymentPlan own = planOf(app, 9);
+  expect(!brain.fleetAdmissionRefusal(own, &fx.control).empty(), "a_command_for_one_cluster_does_not_replace_it");
+  own.config.applicationID = other;
+  expect(brain.fleetAdmissionRefusal(own, &fx.control).empty(), "others_are_deployed_as_before");
+  own.fleet.scope = DeploymentFleetScope::every;
+  expect(!brain.fleetAdmissionRefusal(own, &fx.control).empty(), "a_plan_for_several_clusters_needs_the_fleet");
+
+  // Another process of the same Brain.
+  fx.start();
+  expect(brain.fleetReleases->releases.catalogue.entries.size() == 2 && fx.row() != nullptr && fx.row()->credentialsGeneration == 1,
+         "a_restarted_brain_has_all_of_it");
+}
+
+static void refusesClients(void)
+{
+  FleetFixture fx;
+  Brain& brain = fx.brain;
+  fx.join();
+  ContainerView member = {}, client = {}, sibling = {};
+  member.applicationID = sibling.applicationID = app;
+  member.isStateful = sibling.isStateful = true;
+  client.applicationID = other;
+  expect(!brain.singleHolderPairingGated(&member, &client), "clients_are_paired");
+  brain.fleetReleases->serveClients(app, false);
+  expect(brain.singleHolderPairingGated(&member, &client) && !brain.singleHolderPairingGated(&member, &sibling), "a_leaving_application_takes_no_clients_but_its_own_members");
+  brain.fleetReleases->serveClients(app, true);
+  expect(!brain.singleHolderPairingGated(&member, &client), "clients_come_back");
+}
+
 int main(void)
 {
   if (!ContainerStoreTestRoot::install()) return EXIT_FAILURE;
-  Ring::createRing(8, 8, 32, 32, -1, -1, 0);
+  RingDispatcher dispatcher;
+  Ring::interfacer = &dispatcher;
+  Ring::lifecycler = &dispatcher;
+  Ring::createRing(64, 128, 32, 32, -1, -1, 8);
   removes();
   changesMaster();
+  takesReleases();
+  refusesClients();
   std::printf(failures == 0 ? "prodigy_brain_fleet_releases_unit: all passed\n" : "prodigy_brain_fleet_releases_unit: %d failed\n", failures);
   return failures == 0 ? 0 : 1;
 }

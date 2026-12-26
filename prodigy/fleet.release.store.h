@@ -252,6 +252,17 @@ public:
     }, failure);
   }
 
+  // Forgets every entry and the progress. An image without an entry is dropped
+  // by itself.
+  bool clear(String *failure = nullptr)
+  {
+    bool removed = true;
+    return eachFile(entryDirectory, [&](const char *name) {
+             if (startsWith(name, entryPrefix) || startsWith(name, temporaryPrefix) || std::strcmp(name, progressName) == 0)
+               removed = removeFile(within(entryDirectory, name), failure) && removed;
+           }, failure) && removed;
+  }
+
   // Repeating a change that failed half way completes it.
   bool save(const Change& change, String *failure = nullptr)
   {
