@@ -28,7 +28,7 @@
 // primary netkit path for that container
 // otherwise passed to the kernel
 
-__attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_binding_ipv4(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
+__attribute__((noinline)) static bool lookup_whitehole_reply_binding_ipv4(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
 {
   if (bound == NULL)
   {
@@ -63,7 +63,7 @@ __attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_bin
   return whitehole_reply_binding_lookup(&flow, &current, binding);
 }
 
-__attribute__((__always_inline__)) static inline bool lookup_whitehole_reply_binding_ipv6(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
+__attribute__((noinline)) static bool lookup_whitehole_reply_binding_ipv6(struct ethhdr *eth, void *data_end, struct switchboard_whitehole_binding *binding, bool *bound)
 {
   if (bound == NULL)
   {
