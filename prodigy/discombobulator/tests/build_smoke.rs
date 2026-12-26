@@ -1307,6 +1307,81 @@ fn stale_builder_session_and_tmp_state_are_reaped_on_next_build() {
 }
 
 #[test]
+fn a_killed_build_is_unmounted_before_it_is_removed() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let outside = project.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("kept.txt"), "kept\n").unwrap();
+
+    // As a build that was killed leaves them: its image is still mounted, and
+    // so is a directory that lives elsewhere.
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let session = project.join(".discombobulator/tmp/session-killed");
+    let image = session.join("artifact.btrfs");
+    let loop_mount = session.join("mount with space");
+    let bind_mount = loop_mount.join("bound");
+    fs::create_dir_all(&loop_mount).unwrap();
+    fs::write(
+        session.join("lease.json"),
+        format!(
+            r#"{{"pid":{},"started_at":1,"boot_id":"{}"}}"#,
+            u32::MAX,
+            boot_id.trim()
+        ),
+    )
+    .unwrap();
+    let run = |command: &mut Command| assert!(command.status().unwrap().success(), "{command:?}");
+    run(Command::new("truncate").args(["-s", "256M"]).arg(&image));
+    run(Command::new("mkfs.btrfs").arg("-q").arg(&image));
+    run(Command::new("mount")
+        .args(["-o", "loop"])
+        .arg(&image)
+        .arg(&loop_mount));
+    fs::create_dir(&bind_mount).unwrap();
+    run(Command::new("mount")
+        .arg("--bind")
+        .arg(&outside)
+        .arg(&bind_mount));
+
+    let file = project.join("Killed.DiscombobuFile");
+    fs::write(
+        &file,
+        "FROM scratch for x86_64\nCOPY {src} ./kept.txt /app/kept.txt\n",
+    )
+    .unwrap();
+    let contexts = [format!("src={}", outside.display())];
+    let build = |name: &str| {
+        build_with_contexts_and_env(project, &file, &project.join(name), "base", &contexts, &[])
+    };
+
+    // Something still uses the inner mount: the build warns and goes on.
+    let user = fs::File::open(bind_mount.join("kept.txt")).unwrap();
+    let output = build("busy.blob.zst");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    assert!(
+        error.contains("session-killed was not cleaned up"),
+        "{error}"
+    );
+    assert!(bind_mount.join("kept.txt").exists());
+
+    drop(user);
+    let output = build("free.blob.zst");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    assert!(!error.contains("was not cleaned up"), "{error}");
+    assert!(!session.exists());
+    assert!(!fs::read_to_string("/proc/self/mountinfo")
+        .unwrap()
+        .contains("session-killed"));
+    assert_eq!(
+        fs::read_to_string(outside.join("kept.txt")).unwrap(),
+        "kept\n"
+    );
+}
+
+#[test]
 fn stale_unreferenced_cached_imports_and_artifacts_are_reaped_on_startup() {
     let registry = FakeRegistry::new();
     let temp = tempfile::tempdir().unwrap();
@@ -1929,7 +2004,7 @@ fn remote_fetch_replaces_an_import_unpacked_by_an_older_build() {
     fs::write(older.join("rootfs/app/hello"), "incomplete\n").unwrap();
     open_registry(project)
         .execute(
-            "UPDATE oci_imports SET path=?1",
+            "UPDATE remote_imports SET path=?1",
             params![older.to_str().unwrap()],
         )
         .unwrap();
@@ -2649,6 +2724,66 @@ fn remote_oci_import_preserves_hardlinks_and_symlink_chains() {
 }
 
 #[test]
+fn remote_oci_import_keeps_owners_and_file_capabilities() {
+    // CAP_NET_BIND_SERVICE, permitted and effective.
+    let capability = [1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut builder = Builder::new(Vec::new());
+    let header = |entry_type: EntryType, mode: u32| {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(entry_type);
+        header.set_uid(999);
+        header.set_gid(998);
+        header.set_mode(mode);
+        header.set_size(0);
+        header
+    };
+    builder
+        .append_data(
+            &mut header(EntryType::Directory, 0o700),
+            "data",
+            std::io::empty(),
+        )
+        .unwrap();
+    builder
+        .append_link(&mut header(EntryType::Symlink, 0o777), "link", "server")
+        .unwrap();
+    builder
+        .append_pax_extensions([("SCHILY.xattr.security.capability", capability.as_slice())])
+        .unwrap();
+    builder
+        .append_data(
+            &mut header(EntryType::Regular, 0o4755),
+            "server",
+            std::io::empty(),
+        )
+        .unwrap();
+    let registry = FakeRegistry::with_versions(BTreeMap::from([(
+        1usize,
+        build_registry_image_with_layers(vec![gzip_bytes(&builder.into_inner().unwrap())], "amd64"),
+    )]));
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    add_named_remote(project, "fixture", &registry.host());
+
+    let output = remote_fetch(project, "fixture", "sample:latest", "x86_64");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let root = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    for (path, mode) in [("data", 0o700), ("link", 0o777), ("server", 0o4755)] {
+        let metadata = fs::symlink_metadata(root.join(path)).unwrap();
+        assert_eq!((metadata.uid(), metadata.gid()), (999, 998), "{path}");
+        assert_eq!(metadata.permissions().mode() & 0o7777, mode, "{path}");
+    }
+    assert_eq!(
+        read_user_xattr(&root.join("server"), "security.capability").as_deref(),
+        Some(capability.as_slice())
+    );
+}
+
+#[test]
 fn remote_oci_import_rejects_entry_path_traversal_attempts() {
     let registry = FakeRegistry::with_versions(BTreeMap::from([(
         1usize,
@@ -3186,6 +3321,7 @@ fn run_exec_form_mutates_workspace_with_env_and_workdir() {
         }
     }
     file_contents.push_str("ENV MODE=smoke\n");
+    file_contents.push_str("ENV EMPTY=\n");
     file_contents.push_str("WORKDIR /workspace\n");
     file_contents.push_str("RUN [\"/tool/runner\", \"/workspace/result.txt\"]\n");
 
@@ -5455,9 +5591,9 @@ fn query_named_artifact(
 ) -> ArtifactRow {
     connection
         .query_row(
-            "SELECT kind, arch, name, tag, path, size_bytes, created_at, updated_at, last_used_at
-             FROM artifacts
-             WHERE kind=?1 AND name=?2 AND tag=?3 AND arch=?4",
+            "SELECT n.kind, n.arch, n.name, n.tag, path, size_bytes, created_at, updated_at, last_used_at
+             FROM artifact_names n JOIN artifacts USING (digest)
+             WHERE n.kind=?1 AND n.name=?2 AND n.tag=?3 AND n.arch=?4",
             params![kind, name, tag, arch],
             |row| {
                 Ok(ArtifactRow {
@@ -5505,7 +5641,7 @@ fn query_artifacts_by_kind(connection: &Connection, kind: &str) -> Vec<ArtifactR
 
 fn query_oci_import_paths(connection: &Connection) -> Vec<PathBuf> {
     let mut statement = connection
-        .prepare("SELECT path FROM oci_imports ORDER BY path ASC")
+        .prepare("SELECT path FROM remote_imports ORDER BY path ASC")
         .unwrap();
     let rows = statement
         .query_map([], |row| row.get::<_, String>(0))
@@ -6036,10 +6172,12 @@ enum TarEntry<'a> {
 }
 
 fn gzip_tar(entries: &[TarEntry<'_>]) -> Vec<u8> {
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
-    let mut builder = Builder::new(encoder);
-    append_tar_entries(&mut builder, entries);
-    let encoder = builder.into_inner().unwrap();
+    gzip_bytes(&raw_tar(entries))
+}
+
+fn gzip_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(bytes).unwrap();
     encoder.finish().unwrap()
 }
 
@@ -6620,7 +6758,7 @@ fn republished_local_base_replaces_the_named_tag() {
 
     let named_rows: i64 = open_registry(project)
         .query_row(
-            "SELECT COUNT(*) FROM artifacts WHERE kind='base' AND name='message-base' AND tag='latest'",
+            "SELECT COUNT(*) FROM artifact_names WHERE kind='base' AND name='message-base' AND tag='latest'",
             [],
             |row| row.get(0),
         )
@@ -6999,7 +7137,7 @@ fn reproducible_literal_directory() {
     let inputs = [format!("src={}", context.path().display())];
 
     // Separate working directories force fresh caches and loopback filesystems.
-    let build = || {
+    let build = |umask: &str| {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path();
         let file = project.join("DiscombobuFile");
@@ -7009,11 +7147,25 @@ fn reproducible_literal_directory() {
             "FROM scratch for x86_64\nCOPY {src} ./run.sh /app/bin/run.sh\nSURVIVE /app\nEXECUTE [\"/app/bin/run.sh\"]\n",
         )
         .unwrap();
-        build_blob_with_contexts(project, &file, &blob, "app", &inputs);
+        let built = Command::new("sh")
+            .current_dir(project)
+            .args(["-c", "umask \"$1\"; shift; exec \"$@\"", "sh", umask])
+            .arg(env!("CARGO_BIN_EXE_discombobulator"))
+            .args(["build", "--kind", "app", "--context", &inputs[0], "--file"])
+            .arg(&file)
+            .arg("--output")
+            .arg(&blob)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
         (temp, blob)
     };
-    let (_first, first) = build();
-    let (_second, second) = build();
+    let (_first, first) = build("022");
+    let (_second, second) = build("077");
     let bytes = fs::read(&first).unwrap();
     assert!(bytes == fs::read(&second).unwrap(), "cold app builds differ");
     let mounted = MountedBlob::receive(&first);

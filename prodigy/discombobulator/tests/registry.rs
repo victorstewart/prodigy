@@ -1,3 +1,6 @@
+use discombobulator::registry::{
+    ArtifactRecord, OciImportRecord, Registry, RemoteRecord, StorageRoot,
+};
 use std::process::Command;
 
 #[test]
@@ -127,6 +130,176 @@ fn remote_add_upsert_replaces_host_and_prefix() {
     let stdout = String::from_utf8_lossy(&listed.stdout);
     assert!(stdout.contains("dockerhub\tmirror.example.test\tmirrored/library"));
     assert!(!stdout.contains("dockerhub\tdocker.io\tlibrary"));
+}
+
+fn open_registry_in(project: &std::path::Path) -> Registry {
+    let storage = StorageRoot::discover(project.to_path_buf());
+    storage.ensure_layout().unwrap();
+    Registry::open(&storage).unwrap()
+}
+
+#[test]
+fn an_import_is_found_only_through_the_host_and_prefix_it_came_from() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = open_registry_in(temp.path());
+    let remote = |host: &str, prefix: Option<&str>| RemoteRecord {
+        name: "base".to_string(),
+        registry_host: host.to_string(),
+        repository_prefix: prefix.map(str::to_string),
+    };
+    let import = |remote: &RemoteRecord, digest: &str| OciImportRecord {
+        remote: remote.clone(),
+        image: "sample:latest".to_string(),
+        arch: "x86_64".to_string(),
+        manifest_digest: digest.to_string(),
+        path: format!("/imports/{digest}"),
+    };
+    let find = |remote: &RemoteRecord| {
+        registry
+            .lookup_oci_import(remote, "sample:latest", "x86_64")
+            .unwrap()
+            .map(|record| record.manifest_digest)
+    };
+
+    let first = remote("first.example.test", None);
+    let second = remote("second.example.test", None);
+    let prefixed = remote("first.example.test", Some("library"));
+    registry.upsert_oci_import(&import(&first, "one")).unwrap();
+    assert_eq!(find(&first).as_deref(), Some("one"));
+    assert_eq!(find(&second), None);
+    assert_eq!(find(&prefixed), None);
+
+    registry.upsert_oci_import(&import(&second, "two")).unwrap();
+    registry
+        .upsert_oci_import(&import(&first, "three"))
+        .unwrap();
+    assert_eq!(find(&first).as_deref(), Some("three"));
+    assert_eq!(find(&second).as_deref(), Some("two"));
+    assert_eq!(registry.list_oci_import_paths().unwrap().len(), 2);
+}
+
+fn base_artifact(name: Option<(&str, &str)>, digest: &str) -> ArtifactRecord {
+    ArtifactRecord {
+        kind: "base".to_string(),
+        arch: "x86_64".to_string(),
+        name: name.map(|(name, _)| name.to_string()),
+        tag: name.map(|(_, tag)| tag.to_string()),
+        digest: digest.to_string(),
+        path: format!("/artifacts/{digest}.zst"),
+        size_bytes: 1,
+    }
+}
+
+fn named_base(registry: &Registry, name: &str, tag: &str) -> Option<String> {
+    registry
+        .lookup_named_base(name, tag, "x86_64")
+        .unwrap()
+        .map(|record| {
+            assert_eq!(record.name.as_deref(), Some(name));
+            assert_eq!(record.tag.as_deref(), Some(tag));
+            assert_eq!(record.path, format!("/artifacts/{}.zst", record.digest));
+            record.digest
+        })
+}
+
+#[test]
+fn publishing_one_name_of_an_artifact_leaves_its_other_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let registry = open_registry_in(temp.path());
+    let publish = |name, digest| {
+        registry
+            .upsert_artifact(&base_artifact(name, digest))
+            .unwrap()
+    };
+    let find = |name: &str, tag: &str| named_base(&registry, name, tag);
+
+    publish(Some(("tools", "1")), "one");
+    publish(Some(("tools", "latest")), "one");
+    publish(None, "one");
+    assert_eq!(find("tools", "1").as_deref(), Some("one"));
+    assert_eq!(find("tools", "latest").as_deref(), Some("one"));
+
+    publish(Some(("tools", "latest")), "two");
+    assert_eq!(find("tools", "1").as_deref(), Some("one"));
+    assert_eq!(find("tools", "latest").as_deref(), Some("two"));
+    assert_eq!(find("tools", "2"), None);
+    assert_eq!(registry.list_artifact_paths().unwrap().len(), 2);
+}
+
+#[test]
+fn names_an_older_build_published_are_kept() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp
+        .path()
+        .join(".discombobulator/registry/registry.sqlite");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let older = rusqlite::Connection::open(&database).unwrap();
+    older
+        .execute_batch(
+            "CREATE TABLE artifacts (
+                digest TEXT PRIMARY KEY, kind TEXT NOT NULL, arch TEXT NOT NULL, name TEXT, tag TEXT,
+                path TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL);
+             INSERT INTO artifacts VALUES
+                ('new', 'base', 'x86_64', 'tools', 'latest', '/artifacts/new.zst', 1, 1, 9, 9),
+                ('old', 'base', 'x86_64', 'tools', 'latest', '/artifacts/old.zst', 1, 1, 5, 5),
+                ('app', 'app', 'x86_64', NULL, NULL, '/artifacts/app.zst', 1, 1, 5, 5);",
+        )
+        .unwrap();
+    let registry = open_registry_in(temp.path());
+    let find = |registry: &Registry| named_base(registry, "tools", "latest");
+    assert_eq!(find(&registry).as_deref(), Some("new"));
+
+    registry
+        .upsert_artifact(&base_artifact(Some(("tools", "latest")), "newer"))
+        .unwrap();
+    assert_eq!(
+        find(&open_registry_in(temp.path())).as_deref(),
+        Some("newer")
+    );
+
+    // The older build publishes the name once more.
+    older
+        .execute(
+            "UPDATE artifacts SET name='tools', tag='latest', updated_at=99 WHERE digest='old'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(find(&open_registry_in(temp.path())).as_deref(), Some("old"));
+    assert_eq!(registry.list_artifact_paths().unwrap().len(), 4);
+}
+
+#[test]
+fn an_import_recorded_without_its_registry_is_not_trusted() {
+    let temp = tempfile::tempdir().unwrap();
+    let database = temp
+        .path()
+        .join(".discombobulator/registry/registry.sqlite");
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE oci_imports (
+                remote_name TEXT NOT NULL, image TEXT NOT NULL, arch TEXT NOT NULL,
+                manifest_digest TEXT NOT NULL, path TEXT NOT NULL,
+                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,
+                PRIMARY KEY (remote_name, image, arch));
+             INSERT INTO oci_imports VALUES ('base', 'sample:latest', 'x86_64', 'old', '/old', 1, 1, 1);",
+        )
+        .unwrap();
+    let registry = open_registry_in(temp.path());
+    let remote = RemoteRecord {
+        name: "base".to_string(),
+        registry_host: "first.example.test".to_string(),
+        repository_prefix: None,
+    };
+    assert_eq!(
+        registry
+            .lookup_oci_import(&remote, "sample:latest", "x86_64")
+            .unwrap(),
+        None
+    );
+    assert!(registry.list_oci_import_paths().unwrap().is_empty());
 }
 
 #[cfg(target_os = "linux")]

@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const LOCK_EXCLUSIVE: i32 = 2;
 const LOCK_UNLOCK: i32 = 8;
-// Bump when the same manifest unpacks to a different tree, so that an import an
-// older build unpacked is fetched again instead of reused.
-const OCI_IMPORT_VERSION: &str = "v2";
+// Bump when the same manifest unpacks to a different tree, or when older builds
+// checked less of what they fetched, so that their imports are fetched again
+// instead of reused.
+const OCI_IMPORT_VERSION: &str = "v3";
 const STREAMING_SHA256_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -121,6 +122,14 @@ pub struct RemoteRecord {
     pub repository_prefix: Option<String>,
 }
 
+impl RemoteRecord {
+    // NULL never equals NULL in a key, and no prefix means the same as an
+    // empty one.
+    fn import_prefix(&self) -> &str {
+        self.repository_prefix.as_deref().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ArtifactRecord {
     pub kind: String,
@@ -134,7 +143,7 @@ pub struct ArtifactRecord {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct OciImportRecord {
-    pub remote_name: String,
+    pub remote: RemoteRecord,
     pub image: String,
     pub arch: String,
     pub manifest_digest: String,
@@ -229,24 +238,12 @@ impl Registry {
     pub fn upsert_artifact(&self, record: &ArtifactRecord) -> Result<()> {
         let now = epoch_seconds();
         let transaction = self.connection.unchecked_transaction()?;
-        // A name:tag names one artifact.  Republishing it moves the name to
-        // the new digest; the previous row stays as an unnamed artifact.
-        if let (Some(name), Some(tag)) = (&record.name, &record.tag) {
-            transaction.execute(
-                "UPDATE artifacts SET name=NULL, tag=NULL
-                 WHERE kind=?1 AND arch=?2 AND name=?3 AND tag=?4 AND digest<>?5",
-                params![record.kind, record.arch, name, tag, record.digest],
-            )?;
-        }
-        // An unnamed rebuild of a published digest must not erase its name.
         transaction.execute(
-         "INSERT INTO artifacts (kind, arch, name, tag, digest, path, size_bytes, created_at, updated_at, last_used_at)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
+         "INSERT INTO artifacts (kind, arch, digest, path, size_bytes, created_at, updated_at, last_used_at)
+          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)
           ON CONFLICT(digest) DO UPDATE SET
              kind=excluded.kind,
              arch=excluded.arch,
-             name=CASE WHEN excluded.name IS NULL THEN artifacts.name ELSE excluded.name END,
-             tag=CASE WHEN excluded.name IS NULL THEN artifacts.tag ELSE excluded.tag END,
              path=excluded.path,
              size_bytes=excluded.size_bytes,
              updated_at=excluded.updated_at,
@@ -254,14 +251,21 @@ impl Registry {
          params![
             record.kind,
             record.arch,
-            record.name,
-            record.tag,
             record.digest,
             record.path,
             record.size_bytes,
             now
          ],
       )?;
+        // A name:tag names one artifact, and republishing it moves only that
+        // name. An artifact may have any number of names.
+        if let (Some(name), Some(tag)) = (&record.name, &record.tag) {
+            transaction.execute(
+                "INSERT OR REPLACE INTO artifact_names (kind, arch, name, tag, digest)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![record.kind, record.arch, name, tag, record.digest],
+            )?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -274,11 +278,9 @@ impl Registry {
     ) -> Result<Option<ArtifactRecord>> {
         self.connection
             .query_row(
-                "SELECT kind, arch, name, tag, digest, path, size_bytes
-                 FROM artifacts
-                 WHERE kind='base' AND name=?1 AND tag=?2 AND arch=?3
-                 ORDER BY updated_at DESC, rowid DESC
-                 LIMIT 1",
+                "SELECT artifacts.kind, artifacts.arch, artifact_names.name, artifact_names.tag, digest, path, size_bytes
+                 FROM artifact_names JOIN artifacts USING (digest)
+                 WHERE artifact_names.kind='base' AND artifact_names.name=?1 AND artifact_names.tag=?2 AND artifact_names.arch=?3",
                 params![name, tag, arch],
                 |row| {
                     Ok(ArtifactRecord {
@@ -308,25 +310,34 @@ impl Registry {
         Ok(results)
     }
 
+    // An import belongs to the registry host and repository prefix it was
+    // fetched through, not to the name alone: a repointed remote starts without
+    // imports, and one pointed back finds its own again.
     pub fn lookup_oci_import(
         &self,
-        remote_name: &str,
+        remote: &RemoteRecord,
         image: &str,
         arch: &str,
     ) -> Result<Option<OciImportRecord>> {
         self.connection
             .query_row(
-                "SELECT remote_name, image, arch, manifest_digest, path
-                 FROM oci_imports
-                 WHERE remote_name=?1 AND image=?2 AND arch=?3",
-                params![remote_name, image, arch],
+                "SELECT manifest_digest, path
+                 FROM remote_imports
+                 WHERE remote_name=?1 AND registry_host=?2 AND repository_prefix=?3 AND image=?4 AND arch=?5",
+                params![
+                    remote.name,
+                    remote.registry_host,
+                    remote.import_prefix(),
+                    image,
+                    arch
+                ],
                 |row| {
                     Ok(OciImportRecord {
-                        remote_name: row.get(0)?,
-                        image: row.get(1)?,
-                        arch: row.get(2)?,
-                        manifest_digest: row.get(3)?,
-                        path: row.get(4)?,
+                        remote: remote.clone(),
+                        image: image.to_string(),
+                        arch: arch.to_string(),
+                        manifest_digest: row.get(0)?,
+                        path: row.get(1)?,
                     })
                 },
             )
@@ -335,31 +346,32 @@ impl Registry {
     }
 
     pub fn upsert_oci_import(&self, record: &OciImportRecord) -> Result<()> {
-        let now = epoch_seconds();
         self.connection.execute(
-            "INSERT INTO oci_imports (remote_name, image, arch, manifest_digest, path, created_at, updated_at, last_used_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)
-             ON CONFLICT(remote_name, image, arch) DO UPDATE SET
+            "INSERT INTO remote_imports (remote_name, registry_host, repository_prefix, image, arch, manifest_digest, path, created_at, updated_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)
+             ON CONFLICT(remote_name, registry_host, repository_prefix, image, arch) DO UPDATE SET
                 manifest_digest=excluded.manifest_digest,
                 path=excluded.path,
                 updated_at=excluded.updated_at,
                 last_used_at=excluded.last_used_at",
             params![
-                record.remote_name,
+                record.remote.name,
+                record.remote.registry_host,
+                record.remote.import_prefix(),
                 record.image,
                 record.arch,
                 record.manifest_digest,
                 record.path,
-                now
+                epoch_seconds()
             ],
-      )?;
+        )?;
         Ok(())
     }
 
     pub fn list_oci_import_paths(&self) -> Result<Vec<PathBuf>> {
         let mut statement = self
             .connection
-            .prepare("SELECT path FROM oci_imports ORDER BY path ASC")?;
+            .prepare("SELECT path FROM remote_imports ORDER BY path ASC")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         let mut results = Vec::new();
         for row in rows {
@@ -370,13 +382,21 @@ impl Registry {
 
     pub fn touch_oci_import_last_used(
         &self,
-        remote_name: &str,
+        remote: &RemoteRecord,
         image: &str,
         arch: &str,
     ) -> Result<()> {
         self.connection.execute(
-            "UPDATE oci_imports SET last_used_at=?4 WHERE remote_name=?1 AND image=?2 AND arch=?3",
-            params![remote_name, image, arch, epoch_seconds()],
+            "UPDATE remote_imports SET last_used_at=?6
+             WHERE remote_name=?1 AND registry_host=?2 AND repository_prefix=?3 AND image=?4 AND arch=?5",
+            params![
+                remote.name,
+                remote.registry_host,
+                remote.import_prefix(),
+                image,
+                arch,
+                epoch_seconds()
+            ],
         )?;
         Ok(())
     }
@@ -404,8 +424,21 @@ impl Registry {
              updated_at INTEGER NOT NULL,
              last_used_at INTEGER NOT NULL
           );
-          CREATE TABLE IF NOT EXISTS oci_imports (
+          CREATE TABLE IF NOT EXISTS artifact_names (
+             kind TEXT NOT NULL,
+             arch TEXT NOT NULL,
+             name TEXT NOT NULL,
+             tag TEXT NOT NULL,
+             digest TEXT NOT NULL,
+             PRIMARY KEY (kind, arch, name, tag)
+          );
+          -- Older versions keyed their oci_imports table without the host and
+          -- the prefix. Which registry such a row came from is unknown, so
+          -- that table is left to them and its images are fetched again.
+          CREATE TABLE IF NOT EXISTS remote_imports (
              remote_name TEXT NOT NULL,
+             registry_host TEXT NOT NULL,
+             repository_prefix TEXT NOT NULL,
              image TEXT NOT NULL,
              arch TEXT NOT NULL,
              manifest_digest TEXT NOT NULL,
@@ -413,9 +446,31 @@ impl Registry {
              created_at INTEGER NOT NULL,
              updated_at INTEGER NOT NULL,
              last_used_at INTEGER NOT NULL,
-             PRIMARY KEY (remote_name, image, arch)
+             PRIMARY KEY (remote_name, registry_host, repository_prefix, image, arch)
           );",
         )?;
+        self.move_names_out_of_artifacts()
+    }
+
+    // Older versions kept the only name an artifact could have in its own row,
+    // and one that still runs on this registry does so again.
+    fn move_names_out_of_artifacts(&self) -> Result<()> {
+        let named: bool = self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM artifacts WHERE name IS NOT NULL AND tag IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        if named {
+            self.connection.execute_batch(
+                "BEGIN IMMEDIATE;
+              INSERT OR REPLACE INTO artifact_names (kind, arch, name, tag, digest)
+                 SELECT kind, arch, name, tag, digest FROM artifacts
+                 WHERE name IS NOT NULL AND tag IS NOT NULL
+                 ORDER BY updated_at ASC, rowid ASC;
+              UPDATE artifacts SET name=NULL, tag=NULL WHERE name IS NOT NULL;
+              COMMIT;",
+            )?;
+        }
         Ok(())
     }
 }
