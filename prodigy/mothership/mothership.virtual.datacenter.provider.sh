@@ -3384,7 +3384,7 @@ test_internet_join_locked()
    test_internet_site "$(network_fragment_from_control_socket_path "${control_socket_path}")" || return 2
    test_internet_provider "${workspace}" || { echo "the cluster has no running provider" >&2; return 1; }
    site="nsenter --net=${site_parent}"
-   [[ "$(${site} cat /sys/class/net/vdcbr0/mtu)" -ge "${public_ingress_mtu}" ]] ||
+   [[ "$(${site} ip -o link show dev vdcbr0)" =~ \ mtu\ ([0-9]+)\  && "${BASH_REMATCH[1]}" -ge "${public_ingress_mtu}" ]] ||
       { echo "a cluster joins the internet only with BGP enabled at its creation" >&2; return 1; }
 
    if ! test_internet_exists
