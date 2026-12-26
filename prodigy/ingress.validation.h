@@ -4,6 +4,7 @@
 #include <prodigy/wire.h>
 #include <prodigy/sha256.digest.h>
 #include <prodigy/container.inplace.update.h>
+#include <prodigy/fleet.client.h>
 #include <prodigy/single.holder.wire.h>
 #include <prodigy/pairing.handover.wire.h>
 #include <prodigy/fleet.container.wire.h>
@@ -1188,6 +1189,14 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         uint128_t containerUUID = 0;
         ProdigyCredentialFailure failure = {};
         return ProdigyWire::deserializeCredentialFailureRelayPayload(args, uint64_t(terminal - args), containerUUID, failure);
+      }
+    case NeuronTopic::fleetAnnouncing:
+      {
+        String encoded;
+        ProdigyFleetAnnouncing announcing = {};
+        return extractVariableStringView(cursor, terminal, encoded) && cursor == terminal &&
+            encoded.size() <= prodigyFleetAnnouncingMaxBytes && BitseryEngine::deserializeSafe(encoded, announcing) &&
+            announcing.valid();
       }
     case NeuronTopic::containerControlAbsent:
       {

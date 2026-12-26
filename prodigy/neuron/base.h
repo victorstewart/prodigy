@@ -9,6 +9,7 @@
 #include <ebpf/program.h>
 #endif
 #include <ebpf/common/structs.h>
+#include <prodigy/neuron/fleet.routing.h>
 
 #pragma once
 
@@ -214,6 +215,7 @@ public:
   TimeoutPacket containerNetworkCleanupTick;
   bool containerNetworkCleanupTickQueued = false;
   struct local_container_subnet6 lcsubnet6 = {};
+  ProdigyFleetDatapath fleetDatapath;
 
   String metro;
   IPAddress private4;
@@ -676,6 +678,11 @@ public:
   // binding the exec proceeds as before; a binding that cannot be sealed
   // refuses this exec attempt.
   enum class BundleExecCarrierSeal : uint8_t { unbound, sealed, refused };
+
+  // Ahead of a planned exec, a machine of a fleet withdraws the shared client
+  // addresses while it still forwards. Returns the milliseconds to wait.
+  virtual uint32_t withdrawFleetSharedForRestart(void) { return 0; }
+  virtual void announceFleetSharedAgain(void) {}
 
   virtual BundleExecCarrierSeal sealBrainMachineBundleExecCarrier(const class ProdigyPreparedBundleInstall&)
   {

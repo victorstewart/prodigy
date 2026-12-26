@@ -25,8 +25,8 @@ listIssues [name|clusterUUID]
 clusterLoad [name|clusterUUID]
 applicationMetrics [name|clusterUUID] [application name or ID]
 configureSecretStore [1Password vault] [1Password account]
-syncSecretStore [--replace cluster|clusterUUID|credential/name]
-restoreSecretStore [clusterUUID|credential/name] [--replace]
+syncSecretStore [--replace cluster|clusterUUID|credential/name|fleet/UUID]
+restoreSecretStore [clusterUUID|credential/name|fleet/UUID] [--replace]
 ```
 
 Targets are `local`, a cluster name, or a cluster UUID where supported. JSON arguments accept inline content, `-` for standard input, or `@path`. Use `@file` in scripts to avoid shell quoting and preserve plan readability.
@@ -57,11 +57,37 @@ Run it only when the machine will never return. Without the last argument the co
 
 `setLocalClusterMembership` and `removeCluster` wipe each machine that leaves a local cluster over SSH. A machine that cannot be reached keeps the cluster's keys and state. The command then wipes the others, fails, and names what is left. Make the machine reachable and repeat the command.
 
+If the current master runs on a machine that leaves, it first hands its role to a Brain that stays, and Mothership repeats the request there for up to a minute. The command fails and changes nothing if no Brain would stay, or if fewer than a majority of the ones that stay are healthy. Add a Brain with a separate command first, or wait until they are healthy, then repeat the command.
+
 If the machine will never return, run `confirmMachineGone <cluster> <machineUUID>` and repeat the command. This is your statement that the machine is gone; a failed connection never counts as one. Nothing was wiped on that machine, so it must not be started or adopted again before you wipe it. A cluster record is removed only when each of its machines was wiped or confirmed gone.
 
 If the cluster has a DNS provider, the first `removeCluster` already removed its DNS records. Repeat it with the cluster UUID and `--resume-after-dns-teardown`.
 
 `includeLocalMachine` cannot add the machine that runs Mothership to an existing cluster. List that machine in `machines`, with an SSH address that the cluster's Brains can reach.
+
+## Fleet commands
+
+```text
+createFleet [public IPv6 /40] [shared IPv4 prefix]
+addFleetCluster [cluster] [--hold] [--path-mtu bytes]
+serveFleetCluster [cluster]
+drainFleetCluster [cluster] [--force]
+removeFleetCluster [cluster] [--force] [--now]
+setFleetClusterPathMTU [cluster] [bytes]
+setFleetSharedIPv4 [prefix|none]
+fleetStatus
+```
+
+See [join clusters into a fleet](../run-clusters/fleet.md). In a cluster of a fleet, `reserveApplicationID` gives an application the same ID as in every other cluster.
+
+Two commands are for clusters in `test` mode that run on one host:
+
+```text
+connectTestClusters [fleet IPv6 /40] [cluster]...
+configureTestClusterInternet [cluster] '{"up":true,"delayMs":0,"lossPermille":0,"preference":100}'
+```
+
+See [try a fleet on one host](../run-clusters/fleet.md#try-a-fleet-on-one-host).
 
 ## Other commands
 

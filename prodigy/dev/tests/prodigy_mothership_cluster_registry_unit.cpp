@@ -12,6 +12,7 @@
 #include <cstring>
 #include <algorithm>
 #include <filesystem>
+#include <map>
 #include <sys/wait.h>
 
 class TestSuite {
@@ -882,6 +883,78 @@ static void testScopedClusterMutationWriteBack(TestSuite& suite, const String& d
   }
 }
 
+// Mothership can stop while it removes a record. What it kept in 1Password for
+// that record must not stay behind, whichever command comes next.
+static void testSecretStoreInterruptedRemoval(TestSuite& suite, const std::string& directory)
+{
+  std::map<std::string, std::string> items; // by ID, one tag "prodigy/<key>" each
+  uint32_t created = 0;
+  const auto op = [&](const std::vector<std::string>& arguments, const std::string& input, std::string& output, std::string&) {
+    const std::string verb = arguments[1] + " " + arguments[2];
+    if (verb == "vault list") output = "[{\"id\":\"v1\",\"name\":\"Prodigy\"}]";
+    else if (verb == "item create")
+    {
+      const std::string id = "i" + std::to_string(++created);
+      output = items[id] = "{\"id\":\"" + id + "\",\"version\":1," + input.substr(1);
+    }
+    else if (verb == "item get") output = items.at(arguments[3]);
+    else if (verb == "item delete") items.erase(arguments[3]);
+    else if (verb == "item list")
+    {
+      output = "[";
+      for (const auto& [id, item] : items) output += (output.size() > 1 ? "," : "") + item;
+      output += "]";
+    }
+    else return false;
+    return true;
+  };
+  std::filesystem::create_directories(directory);
+  const std::string state = directory + "/secret_store.json";
+  MothershipSecretRecord record = {};
+  record.key = "credential/first";
+  record.title = "first";
+  record.digest = "digest";
+  record.bytes = "bytes";
+  std::vector<MothershipSecretStore::Outcome> outcomes;
+  std::string failure;
+  bool createdVault = false, kept = false;
+  {
+    MothershipSecretStore store(state, op);
+    suite.expect(store.configure("Prodigy", "", createdVault, failure) && store.push({record}, {}, outcomes, failure) && items.size() == 1, "secret_store_fixture_holds_the_item");
+  }
+  for (const bool recordRemoved : {false, true})
+  {
+    const std::string check = recordRemoved ? "secret_store_stopped_after_the_record_was_removed_" : "secret_store_stopped_before_the_record_was_removed_";
+    try
+    {
+      MothershipSecretStore store(state, op);
+      if (store.open(failure)) (void)store.remove(record.key, []() -> bool { throw 1; }, kept, failure);
+      suite.expect(false, (check + "fixture_stops").c_str());
+    }
+    catch (int) {}
+    MothershipSecretStore store(state, op);
+    const std::vector<MothershipSecretRecord> records = recordRemoved ? std::vector<MothershipSecretRecord> {} : std::vector {record};
+    suite.expect(store.open(failure) && store.push(records, {}, outcomes, failure) && items.size() == records.size(), (check + "leaves_what_the_registry_holds").c_str());
+  }
+  // A record that could not be removed keeps its item.
+  {
+    MothershipSecretStore store(state, op);
+    suite.expect(store.open(failure) && store.push({record}, {}, outcomes, failure) && items.size() == 1, "secret_store_fixture_holds_the_item_again");
+    const std::string item = items.begin()->first;
+    suite.expect(!store.remove(record.key, [] { return false; }, kept, failure) && store.push({record}, {}, outcomes, failure) && items.size() == 1 && items.contains(item),
+                 "secret_store_refused_removal_keeps_the_item");
+    suite.expect(store.remove(record.key, [] { return true; }, kept, failure) && !kept && items.empty(), "secret_store_removal_deletes_the_item");
+  }
+  // Another Mothership's item is none of this one's business.
+  {
+    MothershipSecretStore other(directory + "/other.json", op);
+    suite.expect(other.configure("Prodigy", "", createdVault, failure) && other.push({record}, {}, outcomes, failure) && items.size() == 1, "secret_store_fixture_holds_anothers_item");
+  }
+  MothershipSecretStore store(state, op);
+  bool removed = false;
+  suite.expect(store.open(failure) && store.remove(record.key, [&] { return removed = true; }, kept, failure) && removed && kept && items.size() == 1, "secret_store_removal_keeps_anothers_item");
+}
+
 int main(void)
 {
   TestSuite suite;
@@ -1393,9 +1466,14 @@ int main(void)
   invalidRemoteOwnedLifetime.name = "remote-owned-lifetime"_ctv;
   invalidRemoteOwnedLifetime.machineSchemas[1].lifetime = MachineLifetime::owned;
 
-  MothershipProdigyCluster invalidRemoteBGP = remoteCreated;
-  invalidRemoteBGP.name = "remote-bgp-invalid"_ctv;
-  invalidRemoteBGP.bgp = localAdopted.bgp;
+  // One configuration for every machine: each uses its own addresses.
+  MothershipProdigyCluster remoteOwnBGP = remoteCreated;
+  remoteOwnBGP.name = "remote-own-bgp"_ctv;
+  remoteOwnBGP.bgp = localAdopted.bgp;
+  remoteOwnBGP.bgp.config.ourBGPID = 0;
+  remoteOwnBGP.bgp.config.nextHop4 = {};
+  remoteOwnBGP.bgp.config.nextHop6 = {};
+  for (NeuronBGPPeerConfig& peer : remoteOwnBGP.bgp.config.peers) peer.sourceAddress = {};
 
   MothershipProdigyCluster invalidACMENoDNS = remoteManagedGcp;
   invalidACMENoDNS.name = "remote-acme-no-dns"_ctv;
@@ -1638,6 +1716,7 @@ int main(void)
       suite.expect(!copy.restoreClusterRecord(parsed, &copyFailure), "restore_refuses_a_used_datacenter_tag");
       bytes.resize(bytes.size() / 2);
       suite.expect(!MothershipClusterRegistry::parseClusterRecord(bytes, parsed, &copyFailure), "restore_refuses_a_damaged_record");
+      testSecretStoreInterruptedRemoval(suite, std::string(dbPath.c_str()) + "/secret-store");
     }
     if (!createRemoteCreated)
     {
@@ -2353,9 +2432,16 @@ int main(void)
     suite.expect(createRemoteOwnedLifetime == false, "create_remote_owned_lifetime_rejected");
     suite.expect(failure.equals("cluster machineSchemas must not use lifetime=owned"_ctv), "create_remote_owned_lifetime_reason");
 
-    bool createRemoteBGP = registry.createCluster(invalidRemoteBGP, nullptr, &failure);
-    suite.expect(createRemoteBGP == false, "create_remote_bgp_rejected");
-    suite.expect(failure.equals("remote cluster provider does not support bgp"_ctv), "create_remote_bgp_reason");
+    MothershipProdigyCluster mixedFamilies = remoteOwnBGP;
+    mixedFamilies.bgp.config.peers[0].sourceAddress = IPAddress("2001:db8::1", true);
+    suite.expect(!registry.createCluster(mixedFamilies, nullptr, &failure) &&
+                     failure.equals("bgp.peers require matching peer and source address families"_ctv),
+                 "create_remote_bgp_source_of_another_family_rejected");
+    MothershipProdigyCluster ownBGP = {};
+    suite.expect(registry.createCluster(remoteOwnBGP, nullptr, &failure) && registry.getCluster(remoteOwnBGP.name, ownBGP, &failure) &&
+                     ownBGP.bgp == remoteOwnBGP.bgp && ownBGP.bgp.config.peers[1].sourceAddress.isNull(),
+                 "create_remote_bgp_with_each_machines_own_addresses");
+    suite.expect(registry.removeCluster(remoteOwnBGP.name, &failure), "remote_own_bgp_cluster_removed");
 
     // The stored peer record has no scope, so accepting this one would turn it
     // into an upstream peer on the next load.

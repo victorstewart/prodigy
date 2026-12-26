@@ -294,6 +294,8 @@ Topic values:
 - `43`: `applicationMetrics` (offered and answered by the C++ SDK only so far; no other SDK offers it, so its Neuron never asks)
 - `44`: `panel` (asked only of an application whose plan declares `panels`; answered by the C++ SDK only so far)
 - `45`: `pairingHandover` (sent only to a container that declared it; every SDK)
+- `46`: `fleetClusters` (Neuron -> container only, to a container whose plan has a `fleet` section; every SDK)
+- `47`: `cousinProgress` (container -> Neuron only, after a `fleetClusters` on the same connection; every SDK)
 
 Inbound semantics for the shared frame handler:
 
@@ -372,6 +374,14 @@ Inbound semantics for the shared frame handler:
   - a malformed payload (wrong size, a zero secret, equal secrets, or a `deadline_ms` outside `1`-`600000`) rejects the frame with no callback
   - no automatic answer: the application confirms when it is done; see [Pairing Handover](#pairing-handover)
 
+- `fleetClusters`
+  - payload: 44 + 4n bytes, the whole list of clusters each time; [`WIRE.md`](./WIRE.md#fleetclusters) has the layout and every rule
+  - handler behavior: decode strictly, store it as the latest notice, note that this connection carried one, then notify the fleet-clusters callback
+  - a malformed payload rejects the frame with no callback and no state change
+  - no ack is sent; see [Fleet Clusters](#fleet-clusters)
+- `cousinProgress`
+  - a container only sends it; every SDK treats one from the Neuron as a protocol error
+
 ## Single-Holder Advertisements
 
 A stateful deployment whose `stateful.writerMode` is not `allMasters` (for example `localSingleWriter`) has one holder per shard group. Every member still declares its group's `clients` service with its own port at launch, but Prodigy pairs subscribers of other applications with only one member per shard group, the holder; subscribers of the same application (siblings, cousins, seeding) are paired with every member. Prodigy picks the holder at random among healthy members and moves the role when the holder dies, fails health checks, is updated, or fails over.
@@ -432,7 +442,55 @@ Rules:
 
 The C++, Rust and Rattle `PairingBook` record a handover with `applyPairingHandover(retiring, replacement)` (`apply_pairing_handover`), which returns false if the book does not hold both pairings. While the book holds the replacement, `isRetiring` (`is_retiring`) is true for the retiring pairing, and the C++ `subscriptionsTo` leaves it out. The Rust and Rattle books have no `subscriptionsTo`: check `is_retiring` when choosing a pairing for new work. A revoke of either pairing ends the handover.
 
-The C callback table changed layout. `PRODIGY_NEURON_HUB_ABI_VERSION` is `13`. The hub rejects binaries built against an older ABI at `prodigy_neuron_hub_create`.
+## Fleet Clusters
+
+A fleet is several independent Prodigy clusters that run the same applications. Each cluster has its own datacenter tag. An application whose plan has a `fleet` section learns the clusters from the `fleetClusters` notice, on every Neuron connection and on every change:
+
+| Field | Meaning |
+| --- | --- |
+| `localTag` | the container's own cluster |
+| `historyPercent` | the most of its storage that a store may use for writes that wait for another cluster |
+| `rosterGeneration` | grows with every change to the fleet's list of clusters |
+| `retired(tag)` | whether that tag's cluster left the fleet for good |
+| `clusters` | ascending by tag, each with `tag`, `state` (joining, serving or draining), `reachable` and `replicates` |
+
+What a store does with it:
+
+- exchange writes with its cousins, the members of the same shard group, in every cluster that `replicates`
+- keep the writes that such a cluster has not confirmed, whether it is reachable or not, up to `historyPercent`; past that, the cluster needs a fresh copy
+- drop them once that cluster is retired
+- never wait for another cluster before answering a client
+
+`reachable` is only this cluster's own view of the link. Never use it to decide who may write, or that a cluster is gone: only `retired` says that. When `localTag` itself is retired, this cluster was removed from the fleet and nothing replicates any more.
+
+A store reports each of its streams to and from another cluster with `reportCousinProgress`:
+
+- `fromTag` and `toTag` name the direction of the writes; exactly one of them is `localTag`
+- `state` is waiting (no cousin there is connected), copying (a full copy is under way), streaming (following writes) or behind (past its history, so the cousin must take a fresh copy)
+- `bytesBehind` and `oldestWaitingMs` are known only to the sending side; a receiving store leaves them `0`
+- report each stream at most once a second while it changes, and every 30 seconds while it does not; the SDK does not limit the rate
+
+Rules of every SDK:
+
+- the callback does nothing by default, and the getter already returns the new notice when it runs
+- the latest notice outlives a lost Neuron connection
+- a report goes out only on a connection that has carried a notice, because an older Neuron closes the stream on this topic. Otherwise nothing is sent and that is not an error: report again after the next notice
+- a report with a zero tag, equal tags or an unknown state is an argument error, also when nothing would be sent
+- a reactor never holds a report for a later connection
+
+| SDK | Notice | Event | Latest notice | Report | Under the reactor |
+| --- | --- | --- | --- | --- | --- |
+| C | `prodigy_fleet_clusters`, `prodigy_fleet_tag_retired` | `prodigy_neuron_hub_callbacks.fleet_clusters(context, hub, notice)` | `prodigy_neuron_hub_fleet_clusters` (`NULL` before the first) | `prodigy_neuron_hub_report_cousin_progress` | `prodigy_io_uring_neuron_report_cousin_progress` |
+| C++ | `FleetClusters`, `retired(tag)` | `virtual void Dispatch::fleetClusters(NeuronHub&, const FleetClusters&)` | `NeuronHub::fleetClusters` (`localTag` is `0` before the first) | `NeuronHub::reportCousinProgress` (queued) | `Reactor::NeuronHandle::reportCousinProgress` |
+| Rust | `FleetClusters`, `retired(tag)` | `Dispatch::fleet_clusters(&mut self, hub, notice)` (default no-op) | `NeuronHub::fleet_clusters` (`None` before the first) | `NeuronHub::report_cousin_progress` (inside a callback, `queue_cousin_progress`) | `TokioNeuronHandle::report_cousin_progress` |
+| Go | `FleetClusters`, `Retired(tag)` | optional `FleetClustersDispatch` interface: `FleetClusters(hub, notice)` (no-op on `DispatchBase`) | `NeuronHub.FleetClusters` (`false` before the first) | `NeuronHub.ReportCousinProgress` | `NeuronHandle.FleetClusters`, `ReportCousinProgress` |
+| Python | `FleetClusters`, `retired(tag)` | `NeuronHubDispatch.fleet_clusters(self, hub, notice)` | `NeuronHub.fleet_clusters` (`None` before the first) | `NeuronHub.report_cousin_progress` | `AsyncioNeuronHandle.report_cousin_progress` |
+| TypeScript | `FleetClusters`, `fleetTagRetired(notice, tag)` | `NeuronHubDispatch.fleetClusters(hub, notice)` | `NeuronHub.fleetClusters` (`null` before the first) | `NeuronHub.reportCousinProgress` | `AsyncNeuronHandle.fleetClusters`, `reportCousinProgress` |
+| Rattle | `FleetClusters`, `retired(tag)` | `Dispatch::fleet_clusters(&mut self, hub, notice)` (default no-op) | `NeuronHub::fleet_clusters` (`None` before the first) | `NeuronHub::report_cousin_progress` (inside a callback, `queue_cousin_progress`) | none |
+
+Each SDK also exports the strict decoder (`prodigy_decode_fleet_clusters_notice`, `decodeFleetClustersNotice`, `FleetClusters::decode_payload`, `DecodeFleetClustersNotice`, `decode_fleet_clusters_notice`) and a builder for the report's bytes.
+
+The C callback table changed layout. `PRODIGY_NEURON_HUB_ABI_VERSION` is `14`. The hub rejects binaries built against an older ABI at `prodigy_neuron_hub_create`.
 
 ## Control Payloads
 
@@ -616,6 +674,29 @@ Neuron -> container field order, exactly 36 bytes:
 
 Container -> neuron: an empty payload declares that the container handles the notice; `retiring: u128`, exactly 16 bytes, confirms that it no longer uses that pairing. See [Pairing Handover](#pairing-handover).
 
+### `fleetClusters`
+
+Field order, exactly 44 + 4n bytes:
+
+1. `version: u8` (always `1`)
+2. `local_tag: u8` (never `0`)
+3. `history_percent: u8` (`1`-`100`)
+4. `count: u8`
+5. `roster_generation: u64` (never `0`)
+6. `retired_tags: [u8; 32]`, a bit set by tag
+7. `count` times `{ tag: u8, state: u8, reachable: u8, replicates: u8 }`, strictly ascending by tag
+
+### `cousinProgress`
+
+Field order, exactly 20 bytes:
+
+1. `version: u8` (always `1`)
+2. `from_tag: u8`
+3. `to_tag: u8`
+4. `state: u8` (`1` waiting, `2` copying, `3` streaming, `4` behind)
+5. `bytes_behind: u64`
+6. `oldest_waiting_ms: u64`
+
 ### `singleHolder`
 
 Field order, exactly 16 bytes:
@@ -650,6 +731,7 @@ This is the intended order for a clean-room SDK implementation.
    - `statefulMemberRetired` ack
    - `credentialFailing` reports, once the Neuron's `pong` names the capability
    - the `pairingHandover` declaration, once the Neuron's `pong` names that capability, and its confirmations
+   - `cousinProgress` reports, once this connection has carried a `fleetClusters`
 9. Seed local pairing state from startup pairings before processing live pairing updates. Key it by `secret`, never by a service number; `(peer_application_name, role, service_shard_group)` selects the pairings to one peer service but is not unique per peer.
 10. Treat automatic responses as a separate output stream from the parser:
    - `ping` echo
@@ -764,6 +846,7 @@ An SDK implementation is conformant when it can:
 - decode pairing bodies and startup pairing tails strictly into one record with `peer_application_name`, `role` and both shard groups
 - decode `singleHolder` strictly, keep the latest state per `(role, shard_group)`, and expose the event and getter described under Single-Holder Advertisements
 - decode `pairingHandover` strictly, and declare and confirm as described under Pairing Handover
+- decode `fleetClusters` strictly, keep the latest notice, and report `cousinProgress` as described under Fleet Clusters
 - signal pairing readiness with an empty `runtimeReady` frame and serving readiness with a four-byte `healthy` declaration
 - publish `statistics`, `resourceDeltaAck`, empty `credentialsRefresh` ack frames, and typed `CredentialApplyAck` frames when needed
 - decode packed pairing, resource, credential, and `statefulMemberRetired` payloads, and acknowledge retirements automatically or explicitly

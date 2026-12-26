@@ -998,7 +998,11 @@ enum class ExternalSubnetUsage : uint8_t {
   wormholes = 0,
   whiteholes = 1,
   both = 2,
-  interCluster = 3
+  interCluster = 3,
+  // A client prefix that every cluster of a fleet shares. Each Brain derives
+  // it from the fleet's roster (prodigy/fleet.client.h). It serves wormholes,
+  // and a machine announces it only while fleetRouting says so.
+  fleetShared = 4
 };
 
 enum class RoutableIngressScope : uint8_t {
@@ -3558,6 +3562,11 @@ static void serialize(S&& serializer, ProdigyACMEConfig& config)
   serializer.value1b(config.termsAgreed);
 }
 
+// The answer to a request that removes the master's own machine. Mothership
+// compares it, across versions, to repeat the request against the next master.
+static inline const String prodigyAddMachinesMasterHandoffFailure =
+    "the current master runs on a machine that this request removes and is handing its role to another Brain; nothing was changed, repeat the command in a minute"_ctv;
+
 class AddMachines {
 public:
 
@@ -5892,6 +5901,10 @@ static inline bool prodigyStatefulTopologyShouldSubscribeBridge(const StatefulTo
   }
 }
 
+// An entry in phase none is no upgrade: it records one that was given up, so
+// that a new master keeps the pause before the next try. operationID names
+// that upgrade, targetLogicalCores the resize, sourceEpoch counts how often it
+// was given up, and updatedAtMs is when. An earlier version ignores it.
 class ProdigyStatefulWorkerTopologyUpgradeOperation {
 public:
 
@@ -5932,6 +5945,13 @@ public:
     return (*this == other) == false;
   }
 };
+
+static inline bool prodigyStatefulWorkerTopologyUpgradesSettled(const Vector<ProdigyStatefulWorkerTopologyUpgradeOperation>& operations)
+{
+  return std::all_of(operations.begin(), operations.end(), [](const auto& operation) {
+    return operation.phase == StatefulWorkerTopologyUpgradePhase::none;
+  });
+}
 
 template <typename S>
 static void serialize(S&& serializer, ProdigyStatefulWorkerTopologyUpgradeOperation& operation)
@@ -9564,7 +9584,8 @@ static inline bool distributableExternalSubnetCanAllocateAddresses(const Distrib
 
 static inline bool distributableExternalSubnetAllowsWormholes(const DistributableExternalSubnet& subnet)
 {
-  return subnet.usage == ExternalSubnetUsage::wormholes || subnet.usage == ExternalSubnetUsage::both;
+  return subnet.usage == ExternalSubnetUsage::wormholes || subnet.usage == ExternalSubnetUsage::both ||
+      subnet.usage == ExternalSubnetUsage::fleetShared;
 }
 
 static inline bool distributableExternalSubnetAllowsWhiteholes(const DistributableExternalSubnet& subnet)
@@ -9583,7 +9604,7 @@ static inline bool interClusterRoutableSubnetValid(const DistributableExternalSu
 static inline bool externalSubnetUsageIsValid(ExternalSubnetUsage usage)
 {
   return usage == ExternalSubnetUsage::wormholes || usage == ExternalSubnetUsage::whiteholes || usage == ExternalSubnetUsage::both ||
-      usage == ExternalSubnetUsage::interCluster;
+      usage == ExternalSubnetUsage::interCluster || usage == ExternalSubnetUsage::fleetShared;
 }
 
 // Any machine of the fleet can receive the replies to a whitehole on a fleet

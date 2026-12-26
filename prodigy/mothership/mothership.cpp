@@ -70,6 +70,7 @@
 #include <prodigy/mothership/mothership.file.limits.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.h>
 #include <prodigy/mothership/mothership.test.container.kill.h>
+#include <prodigy/mothership/mothership.test.internet.h>
 #include <prodigy/mothership/mothership.deployment.selector.h>
 #include <prodigy/mothership/mothership.virtual.datacenter.recovery.h>
 #include <prodigy/mothership/mothership.neuron.checkpoint.h>
@@ -612,6 +613,8 @@ static const char *externalSubnetUsageName(ExternalSubnetUsage usage)
       }
     case ExternalSubnetUsage::interCluster:
       return "interCluster";
+    case ExternalSubnetUsage::fleetShared:
+      return "fleetShared";
     case ExternalSubnetUsage::both:
       {
         return "both";
@@ -10313,8 +10316,9 @@ private:
 #include "mothership.fleet.releases.inc"
 
   // Copies what a command changed. The command already succeeded, so trouble
-  // here is only a warning, and the next command after a pause tries again.
-  static void copySecretsAfterCommand(void)
+  // here is only a warning, and the next command tries again, by default after
+  // a pause.
+  static void copySecretsAfterCommand(bool pause = true)
   {
     std::string failure;
     MothershipSecretStore store;
@@ -10322,7 +10326,7 @@ private:
     std::vector<MothershipSecretRecord> records;
     std::vector<MothershipSecretStore::Outcome> outcomes;
     String registryFailure = {};
-    if (store.open(failure) && store.retryAfterMs <= Time::now<TimeResolution::ms>())
+    if (store.open(failure) && (pause == false || store.retryAfterMs <= Time::now<TimeResolution::ms>()))
     {
       if (collectSecretRecords(records, registryFailure) == false) failure = "cannot read the registry";
       else if (store.push(records, {}, outcomes, failure)) return;
@@ -10336,18 +10340,34 @@ private:
     if (failure.size() > 0) std::fprintf(stderr, "warning: 1Password is not up to date (%s); run syncSecretStore\n", failure.c_str());
   }
 
-  static void removeSecretAfterCommand(const std::string& key)
+  // Runs `removeRecord`, which takes a record out of the registry, and deletes
+  // the record's 1Password item. Exits if the record was not removed.
+  static void removeRecordAndSecret(const std::string& key, const std::function<bool()>& removeRecord)
   {
     std::string failure;
-    MothershipSecretStore store;
-    if (store.configured() == false) return;
-    bool kept = false;
-    if (store.open(failure) && store.remove(key, kept, failure))
+    bool removed = false, kept = false, deleted = false;
+    const auto run = [&]() -> bool { return removed = removeRecord(); };
     {
-      if (kept) std::fprintf(stderr, "warning: 1Password still holds %s: another Mothership stored a different copy\n", key.c_str());
-      return;
+      MothershipSecretStore store;
+      if (store.configured() == false) deleted = run();
+      else if (store.open(failure) == false) (void)run();
+      else deleted = store.remove(key, run, kept, failure);
     }
-    std::fprintf(stderr, "warning: %s is still in 1Password (%s); run syncSecretStore to delete it\n", key.c_str(), failure.c_str());
+    if (removed == false)
+    {
+      // An earlier removal can have stopped with only the item left.
+      copySecretsAfterCommand(false);
+      exit(EXIT_FAILURE);
+    }
+    if (kept) std::fprintf(stderr, "warning: 1Password still holds %s: another Mothership stored a different copy\n", key.c_str());
+    else if (deleted == false) std::fprintf(stderr, "warning: %s is still in 1Password (%s); run syncSecretStore to delete it\n", key.c_str(), failure.c_str());
+  }
+
+  static void removeClusterRecordAndSecret(const MothershipProdigyCluster& cluster, const std::function<bool()>& removeRecord)
+  {
+    // Test clusters are never copied.
+    if (cluster.deploymentMode != MothershipClusterDeploymentMode::test) removeRecordAndSecret(mothershipClusterSecretKey(cluster.clusterUUID), removeRecord);
+    else if (removeRecord() == false) exit(EXIT_FAILURE);
   }
 
   // Resolves a request's acmeAccountName into the cluster's stored contact.
@@ -12265,10 +12285,29 @@ private:
     return true;
   }
 
+  static constexpr int64_t masterHandoffWaitMs = 60'000;
+
   bool requestAddMachines(const AddMachines& request, AddMachines& response, String& failure)
   {
+    int64_t deadlineMs = 0;
+    return mothershipRepeatAddMachinesAfterMasterHandoff(
+        [&](bool& sent) -> bool { return requestAddMachinesOnce(request, response, sent, failure); },
+        [&]() -> bool {
+          const int64_t nowMs = Time::now<TimeResolution::ms>();
+          if (deadlineMs == 0) deadlineMs = nowMs + masterHandoffWaitMs;
+          if (nowMs >= deadlineMs) return false;
+          basics_log("mothership control request-addMachines waits for the next master\n");
+          ::sleep(2);
+          return true;
+        },
+        response, failure);
+  }
+
+  bool requestAddMachinesOnce(const AddMachines& request, AddMachines& response, bool& sent, String& failure)
+  {
     response = {};
-    if (!sendAddMachinesRequest(request, failure)) return false;
+    sent = sendAddMachinesRequest(request, failure);
+    if (!sent) return false;
     bool ok = mothershipAwaitAddMachinesResponse(
         [&](String& serializedResponse, String& receiveFailure) -> bool {
           Message *responseMessage = socket.recvExpectedTopic(MothershipTopic::addMachines, 512);
@@ -17820,6 +17859,52 @@ REMOTE_RUNTIME
     }
     basics_log("faultTestCluster success=1 identity=%s mode=management-endpoint endpoint=[%s]:%u\n",
                identity.c_str(), address, unsigned(cluster.managementEndpoint.port));
+  }
+
+  // Loads the cluster, runs one operation of its provider and exits on failure.
+  template <typename Build>
+  void runTestInternetOperation(const char *operation, const char *name, Build&& build)
+  {
+    String identity(name), failure = {};
+    MothershipProdigyCluster cluster = {};
+    Vector<String> arguments = {};
+    if (!loadClusterForScopedMutation(operation, identity, cluster, failure) || !build(cluster, arguments, failure) ||
+        !mothershipRunVirtualDatacenterProvider(std::move(arguments), &failure))
+    {
+      basics_log("%s success=0 identity=%s failure=%s\n", operation, identity.c_str(), failure.c_str());
+      exit(EXIT_FAILURE);
+    }
+    basics_log("%s success=1 identity=%s datacenterTag=%u\n", operation, identity.c_str(), unsigned(cluster.datacenterFragment));
+  }
+
+  void runConnectTestClusters(int argc, char *argv[])
+  {
+    if (argc < 2)
+    {
+      basics_log("usage: connectTestClusters [fleet IPv6 /40] [name|clusterUUID]...\n");
+      exit(EXIT_FAILURE);
+    }
+    const String aggregate(argv[0]);
+    for (int index = 1; index < argc; ++index)
+      runTestInternetOperation("connectTestClusters", argv[index],
+                               [&](const MothershipProdigyCluster& cluster, Vector<String>& arguments, String& failure) {
+                                 return mothershipBuildTestInternetJoin(cluster, aggregate, arguments, failure);
+                               });
+  }
+
+  void runConfigureTestClusterInternet(int argc, char *argv[])
+  {
+    if (argc != 2)
+    {
+      basics_log("usage: configureTestClusterInternet [name|clusterUUID] '{\"up\":true,\"delayMs\":0,\"lossPermille\":0,\"preference\":100}'\n");
+      exit(EXIT_FAILURE);
+    }
+    runTestInternetOperation("configureTestClusterInternet", argv[0],
+                             [&](const MothershipProdigyCluster& cluster, Vector<String>& arguments, String& failure) {
+                               MothershipTestSiteConnection connection = {};
+                               return mothershipParseTestSiteConnection(String(argv[1]), connection, failure) &&
+                                   mothershipBuildTestInternetSet(cluster, connection, arguments, failure);
+                             });
   }
 
   void runFaultTestCluster(int argc, char *argv[])
@@ -24982,6 +25067,7 @@ LOCAL_RUNTIME
           bool routablePrefixUUIDWasSet = false;
           bool sourceWasSet = false;
           bool quicCidKeyRotationHoursWasSet = false;
+          bool fleetAddressWasSet = false;
           WormholePublicTLSConfig publicTLS = {};
           bool publicTLSEnabled = false;
 
@@ -25167,6 +25253,16 @@ LOCAL_RUNTIME
 
               routablePrefixUUIDWasSet = true;
             }
+            else if (key.equal("fleetAddress"_ctv))
+            {
+              if (String failure = {}; mothershipParseWormholeFleetAddress(item.value, wormhole, &failure) == false)
+              {
+                basics_log("%s\n", failure.c_str());
+                deploymentFailure.assign("deployment request rejected"_ctv);
+                return false;
+              }
+              fleetAddressWasSet = true;
+            }
             else if (key.equal("tlsResumption"_ctv))
             {
               String failure = {};
@@ -25209,6 +25305,16 @@ LOCAL_RUNTIME
             }
           }
 
+          if (fleetAddressWasSet)
+          {
+            if (String failure = {}; mothershipFinishWormholeFleetAddress(wormhole, addressWasSet, sourceWasSet, routablePrefixUUIDWasSet, &failure) == false)
+            {
+              basics_log("%s\n", failure.c_str());
+              deploymentFailure.assign("deployment request rejected"_ctv);
+              return false;
+            }
+            sourceWasSet = routablePrefixUUIDWasSet = true;
+          }
           const bool dnsBinding = wormhole.hasDNSConfig && wormhole.dns.bindingName.size() > 0;
           if (dnsBinding && sourceWasSet == false)
           {
@@ -27658,15 +27764,16 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
-    if (providerCredentialRegistry.removeCredential(name, &failure) == false)
-    {
-      basics_log("removeProviderCredential success=0 removed=0 name=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
-      exit(EXIT_FAILURE);
-    }
-
-    basics_log("removeProviderCredential success=1 removed=1 name=%s\n", name.c_str());
-    removeSecretAfterCommand("credential/" + mothershipSecretText(name));
+    removeRecordAndSecret("credential/" + mothershipSecretText(name), [&]() -> bool {
+      MothershipProviderCredentialRegistry providerCredentialRegistry = openProviderCredentialRegistry();
+      if (providerCredentialRegistry.removeCredential(name, &failure) == false)
+      {
+        basics_log("removeProviderCredential success=0 removed=0 name=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
+        return false;
+      }
+      basics_log("removeProviderCredential success=1 removed=1 name=%s\n", name.c_str());
+      return true;
+    });
   }
 
   void runConfigureSecretStore(int argc, char *argv[])
@@ -27716,7 +27823,7 @@ LOCAL_RUNTIME
     std::string replaceKey;
     if ((argc != 0 && replace == false) || (replace && resolveSecretKey(argv[1], replaceKey) == false))
     {
-      basics_log("usage: syncSecretStore [optional --replace cluster|clusterUUID|credential/name]\n");
+      basics_log("usage: syncSecretStore [optional --replace cluster|clusterUUID|credential/name|fleet/UUID]\n");
       exit(EXIT_FAILURE);
     }
     std::string failure;
@@ -27754,7 +27861,7 @@ LOCAL_RUNTIME
     }
     if (usable == false || (replace && onlyKey.empty()))
     {
-      basics_log("usage: restoreSecretStore [optional clusterUUID|credential/name] [optional --replace]\n");
+      basics_log("usage: restoreSecretStore [optional clusterUUID|credential/name|fleet/UUID] [optional --replace]\n");
       exit(EXIT_FAILURE);
     }
     std::string failure;
@@ -31419,6 +31526,8 @@ LOCAL_RUNTIME
       if (clusterRegistry.getClusterByIdentity(name, cluster, &failure) == false)
       {
         basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
+        // An earlier removal can have stopped with only the item left.
+        copySecretsAfterCommand(false);
         exit(EXIT_FAILURE);
       }
     }
@@ -31532,14 +31641,16 @@ LOCAL_RUNTIME
                    name.c_str(), failure.c_str());
         exit(EXIT_FAILURE);
       }
-      MothershipClusterRegistry clusterRegistry = openClusterRegistry();
-      if (clusterRegistry.removeClusterByIdentity(name, &failure) == false)
-      {
-        basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 failure=%s\n", name.c_str(), failure.c_str());
-        exit(EXIT_FAILURE);
-      }
-      removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
-      if (cluster.deploymentMode != MothershipClusterDeploymentMode::test) removeSecretAfterCommand(mothershipClusterSecretKey(cluster.clusterUUID));
+      removeClusterRecordAndSecret(cluster, [&]() -> bool {
+        MothershipClusterRegistry clusterRegistry = openClusterRegistry();
+        if (clusterRegistry.removeClusterByIdentity(name, &failure) == false)
+        {
+          basics_log("removeCluster success=0 removed=0 identity=%s offlineDNSRecovery=1 failure=%s\n", name.c_str(), failure.c_str());
+          return false;
+        }
+        removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
+        return true;
+      });
       basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedAdoptedMachines=%u offlineDNSRecovery=1\n", name.c_str(), unsigned(summary.removedDNSRecords), unsigned(summary.wipedAdoptedMachines));
       return;
     }
@@ -31624,16 +31735,16 @@ LOCAL_RUNTIME
       exit(EXIT_FAILURE);
     }
 
-    {
+    removeClusterRecordAndSecret(cluster, [&]() -> bool {
       MothershipClusterRegistry clusterRegistry = openClusterRegistry();
       if (clusterRegistry.removeClusterByIdentity(name, &failure) == false)
       {
         basics_log("removeCluster success=0 removed=0 identity=%s failure=%s\n", name.c_str(), (failure.size() ? failure.c_str() : ""));
-        exit(EXIT_FAILURE);
+        return false;
       }
       removeClusterMutationLockFile(clusterRegistry, cluster.clusterUUID);
-      if (cluster.deploymentMode != MothershipClusterDeploymentMode::test) removeSecretAfterCommand(mothershipClusterSecretKey(cluster.clusterUUID));
-    }
+      return true;
+    });
 
     basics_log("removeCluster success=1 removed=1 identity=%s removedDNSRecords=%u wipedLocalMachine=%u wipedAdoptedMachines=%u destroyedCreatedCloudMachines=%u resumedAfterDNS=%u stoppedBrainMachines=%u unconfirmedBrainStops=%u cleanupSweeps=%u convergedBySweep=%u sweepUnavailable=%u releasedElasticAddresses=%u keptElasticAddresses=%u\n",
                name.c_str(),
@@ -34630,8 +34741,10 @@ public:
         {"compareDeploymentPlan",           &Mothership::runCompareDeploymentPlan          },
         {"configureLocalVMClusterLANIPv6",  &Mothership::runConfigureLocalVMClusterLANIPv6 },
         {"configureSecretStore",            &Mothership::runConfigureSecretStore           },
+        {"configureTestClusterInternet",    &Mothership::runConfigureTestClusterInternet   },
         {"configureTestClusterPublicIngressSource", &Mothership::runConfigureTestClusterPublicIngressSource},
         {"confirmMachineGone",              &Mothership::runConfirmMachineGone             },
+        {"connectTestClusters",             &Mothership::runConnectTestClusters            },
         {"containerLogs",                   &Mothership::runContainerLogs                  },
         {"createACMEAccount",               &Mothership::runCreateACMEAccount              },
         {"createCluster",                   &Mothership::runCreateCluster                  },
@@ -34843,9 +34956,9 @@ int main(int argc, char *argv[])
     message.append("\tremoves one provider credential if no managed cluster still references it\n");
     message.append("configureSecretStore [1Password vault] [optional 1Password account]\n");
     message.append("\tkeeps a copy of every cluster's keys and provider credential in 1Password, creating the vault if needed; needs the 1Password CLI (op)\n");
-    message.append("syncSecretStore [optional --replace cluster|clusterUUID|credential/name]\n");
+    message.append("syncSecretStore [optional --replace cluster|clusterUUID|credential/name|fleet/UUID]\n");
     message.append("\tcopies changed records to 1Password now and finishes deletions; --replace overwrites a copy another Mothership stored\n");
-    message.append("restoreSecretStore [optional clusterUUID|credential/name] [optional --replace]\n");
+    message.append("restoreSecretStore [optional clusterUUID|credential/name|fleet/UUID] [optional --replace]\n");
     message.append("\tbrings clusters and credentials from 1Password into this Mothership\n");
     message.append("createACMEAccount [json|-|@path]\n");
     message.append("\tcreates a named ACME account {name, accountEmail, termsAgreed}; rerunning with the identical contact succeeds\n");

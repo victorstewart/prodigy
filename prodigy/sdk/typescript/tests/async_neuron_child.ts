@@ -31,6 +31,7 @@ class Dispatch extends sdk.DefaultDispatch
 {
    onCredentialsRefresh: ((hub: sdk.NeuronHub) => void) | null = null
    onPairingHandover: ((retiring: sdk.U128, replacement: sdk.U128, deadlineMs: number) => void) | null = null
+   onFleetClusters: ((notice: sdk.FleetClusters) => void) | null = null
 
    override credentialsRefresh(hub: sdk.NeuronHub, _delta: sdk.CredentialDelta): void
    {
@@ -40,6 +41,11 @@ class Dispatch extends sdk.DefaultDispatch
    override pairingHandover(_hub: sdk.NeuronHub, retiring: sdk.U128, replacement: sdk.U128, deadlineMs: number): void
    {
       this.onPairingHandover?.(retiring, replacement, deadlineMs)
+   }
+
+   override fleetClusters(_hub: sdk.NeuronHub, notice: sdk.FleetClusters): void
+   {
+      this.onFleetClusters?.(notice)
    }
 }
 
@@ -264,6 +270,27 @@ async function main(): Promise<void>
             await new Promise((resolve) => setTimeout(resolve, 10))
          }
          handle.confirmPairingHandover(new sdk.U128(Buffer.alloc(16, 1)))
+         neuron.hub.publishStatistic({ key: 9n, value: 10n })
+         report({ queued: true })
+         report({ event: await nextNeuronEvent(reactor) })
+         return
+      }
+      case "fleet-clusters":
+      {
+         // Reports at every notice, and once while no Neuron stream is open,
+         // which the next Neuron must not hear.
+         const handle = reactor.attachNeuron(neuron)
+         const progress = { fromTag: 23, toTag: 7, state: sdk.CousinStreamState.Streaming, bytesBehind: 0x1112131415161718n, oldestWaitingMs: 1500n }
+         dispatch.onFleetClusters = (notice) => {
+            report({ localTag: notice.localTag, latest: handle.fleetClusters() === notice, tags: notice.clusters.map((it) => it.tag) })
+            handle.reportCousinProgress(progress)
+         }
+         const lost = path.join(process.argv[3]!, "fleet-stream-lost")
+         while (!fs.existsSync(lost))
+         {
+            await new Promise((resolve) => setTimeout(resolve, 10))
+         }
+         handle.reportCousinProgress(progress)
          neuron.hub.publishStatistic({ key: 9n, value: 10n })
          report({ queued: true })
          report({ event: await nextNeuronEvent(reactor) })

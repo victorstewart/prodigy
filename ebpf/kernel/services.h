@@ -23,21 +23,21 @@ __attribute__((__always_inline__)) static inline void bpf_memcpy(void *dest, con
   }
 }
 
+// Zero when the two ranges are equal, and only that: no caller orders them. It
+// reads every byte instead of leaving at the first difference, because each
+// early exit is one more path the verifier follows through the rest of the
+// program, and host ingress compares enough addresses to reach its limit.
 __attribute__((__always_inline__)) static inline int bpf_memcmp(const void *s1, const void *s2, __u32 n)
 {
   const __u8 *us1 = s1, *us2 = s2;
+  __u8 difference = 0;
 
-  while (n-- != 0)
+  for (__u32 i = 0; i < n; i++)
   {
-    if (*us1 != *us2)
-    {
-      return (*us1 < *us2) ? -1 : 1;
-    }
-    us1++;
-    us2++;
+    difference |= us1[i] ^ us2[i];
   }
 
-  return 0;
+  return difference;
 }
 
 __attribute__((__always_inline__)) static inline void null_mac_addresses(struct ethhdr *eth)

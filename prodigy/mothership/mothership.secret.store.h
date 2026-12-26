@@ -590,15 +590,30 @@ public:
     return complete;
   }
 
-  // The cluster or credential is gone. Its item goes too, now or at the next
-  // sync if 1Password cannot be reached. `kept` answers that the item is
-  // another Mothership's copy, which stays.
-  bool remove(const std::string& key, bool& kept, std::string& failure)
+  // Removes a cluster or credential, which `removeRecord` does, and then its
+  // item, now or at the next sync if 1Password cannot be reached. `kept`
+  // answers that the item is another Mothership's copy, which stays.
+  bool remove(const std::string& key, const std::function<bool()>& removeRecord, bool& kept, std::string& failure)
   {
     kept = false;
     std::map<std::string, Remote> remotes;
-    entries[key].deleting = true; // durable first, so a failure below is retried
-    if (!save(failure) || !list(remotes, failure)) return false;
+    // Durable first, so that the next command deletes the item if this one
+    // stops at any point below. If the record is still there then, that
+    // command stores it again.
+    const auto known = entries.find(key);
+    const bool existed = known != entries.end(), deletingBefore = existed && known->second.deleting;
+    entries[key].deleting = true;
+    const bool marked = save(failure);
+    if (removeRecord() == false)
+    {
+      if (existed) entries[key].deleting = deletingBefore;
+      else entries.erase(key);
+      failure = "the record was not removed";
+      std::string ignored;
+      (void)save(ignored);
+      return false;
+    }
+    if (!marked || !list(remotes, failure)) return false;
     return erase(key, remotes, kept, failure);
   }
 
