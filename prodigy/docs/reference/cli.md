@@ -57,6 +57,8 @@ Run it only when the machine will never return. Without the last argument the co
 
 `setLocalClusterMembership` and `removeCluster` wipe each machine that leaves a local cluster over SSH. A machine that cannot be reached keeps the cluster's keys and state. The command then wipes the others, fails, and names what is left. Make the machine reachable and repeat the command.
 
+If the current master runs on a machine that leaves, it first hands its role to a Brain that stays, and Mothership repeats the request there for up to a minute. The command fails and changes nothing if no Brain would stay, or if fewer than a majority of the ones that stay are healthy. Add a Brain with a separate command first, or wait until they are healthy, then repeat the command.
+
 If the machine will never return, run `confirmMachineGone <cluster> <machineUUID>` and repeat the command. This is your statement that the machine is gone; a failed connection never counts as one. Nothing was wiped on that machine, so it must not be started or adopted again before you wipe it. A cluster record is removed only when each of its machines was wiped or confirmed gone.
 
 If the cluster has a DNS provider, the first `removeCluster` already removed its DNS records. Repeat it with the cluster UUID and `--resume-after-dns-teardown`.

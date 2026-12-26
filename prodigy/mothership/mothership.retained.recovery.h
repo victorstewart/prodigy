@@ -67,7 +67,8 @@ static inline bool mothershipRuntimeRecoverySnapshotStructureValid(
     return reject("private Brain snapshot lacks completed durable initial election");
   if (!authority.pendingAddMachinesOperations.empty() || !authority.pendingAddMachinesProvisioningIntents.empty() ||
       !authority.pendingAutonomousProvisioningOperations.empty() || !authority.pendingElasticAddressAssignments.empty() ||
-      !authority.pendingElasticAddressReleases.empty() || !authority.statefulWorkerTopologyUpgradeOperations.empty() ||
+      !authority.pendingElasticAddressReleases.empty() ||
+      !prodigyStatefulWorkerTopologyUpgradesSettled(authority.statefulWorkerTopologyUpgradeOperations) ||
       !authority.deferredStatefulScaleIntents.empty() || !authority.taskExecutions.empty())
     return reject("private Brain snapshot contains an unsupported in-flight authority operation");
   return true;
