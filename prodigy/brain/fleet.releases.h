@@ -1042,12 +1042,22 @@ public:
     return release != nullptr && release->sharedWith(tag);
   }
 
-  // The same for an application whose shard groups replicate. Until the fleet
-  // has a release of it, its plan alone says so.
-  bool replicatesWith(const DeploymentPlan& plan, uint8_t tag) const
+  // The fleet section to act on for a plan that runs here: the clusters it
+  // shares with now, which the plan itself may state no longer or not yet. One
+  // that is leaving still replicates with the scope until it has stopped.
+  DeploymentFleet current(const DeploymentPlan& plan) const
   {
+    DeploymentFleet fleet = plan.fleet;
     const ProdigyFleetRelease *release = catalogue.release(plan.config.applicationID);
-    return release == nullptr ? plan.fleet.replicatesWith(tag) : release->replicatesWith(tag);
+    if (release == nullptr || fleet.scope == DeploymentFleetScope::cluster) return fleet;
+    fleet.replicate = fleet.replicate && release->plan.fleet.replicate;
+    if (release->withdrawn) return fleet;
+    fleet.scope = release->plan.fleet.scope;
+    fleet.tags = release->plan.fleet.tags;
+    if (fleet.scope == DeploymentFleetScope::every) return fleet;
+    for (uint8_t tag : release->leaving) fleet.tags.push_back(tag);
+    std::sort(fleet.tags.begin(), fleet.tags.end());
+    return fleet;
   }
 
   // Whether every cluster that shares the application and can be reached trusts

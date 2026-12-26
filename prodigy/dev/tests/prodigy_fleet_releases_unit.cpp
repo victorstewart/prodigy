@@ -675,6 +675,9 @@ static void scopes(void)
   moved.leaving.push_back(1);
   world[2].room = false;
   world[2].publish({world.mothership.sign(ProdigyFleetEntryKind::release, 20, moved)});
+  const DeploymentPlan before = release(blob, {1}, 10, true).plan;
+  const DeploymentFleet shared = world[2].releases->current(before);
+  expect(shared.valid() && shared.replicatesWith(1) && shared.replicatesWith(2) && !shared.includes(3), "a_leaving_cluster_replicates_with_the_new_scope");
   world.run(3 * 3600);
   expect(world[1].stops == 0 && world[1].servesClients && world[1].is(ProdigyFleetReleaseState::leaving), "the_old_cluster_serves_until_the_new_one_runs");
   world[2].room = true;
@@ -720,6 +723,13 @@ static void scopes(void)
   expect(world[3].stops == 1 && world[3].releases->progress.empty(), "a_withdrawn_application_stops_everywhere");
 }
 
+static void plansAlone(void)
+{
+  World world(1);
+  DeploymentPlan plan = release(image('n', 10), {1, 5}, 10, true).plan;
+  expect(world[1].releases->current(plan) == plan.fleet, "a_plan_speaks_for_itself_until_the_fleet_has_a_release");
+}
+
 static void reports(void)
 {
   World world(3);
@@ -762,6 +772,7 @@ int main(void)
   secrets();
   forgeries();
   scopes();
+  plansAlone();
   reports();
   std::printf("%s\n", failures == 0 ? "prodigy_fleet_releases_unit: all passed" : "prodigy_fleet_releases_unit: FAILED");
   return failures == 0 ? 0 : 1;
