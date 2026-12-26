@@ -1236,6 +1236,12 @@ public:
     return peers.size();
   }
 
+  bool hasEstablishedPeer(bool is6) const
+  {
+    for (const BGPPeer *peer : peers) if (peer->is6 == is6 && peer->state == BGPState::established) return true;
+    return false;
+  }
+
   // Applies each peer's session timers. Returns how many peers needed action.
   uint32_t serviceSessionTimers(int64_t nowMs)
   {

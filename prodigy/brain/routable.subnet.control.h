@@ -2024,6 +2024,10 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
   {
     response.failure.assign("usage invalid"_ctv);
   }
+  else if (request.subnet.usage == ExternalSubnetUsage::fleetShared || prodigyFleetSharedPrefixUUID(request.subnet.uuid))
+  {
+    response.failure.assign("the shared prefixes of a fleet follow from its roster and are not registered"_ctv);
+  }
   else if (routablePrefixKindIsValid(request.subnet.kind) == false)
   {
     response.failure.assign("kind invalid"_ctv);
@@ -2244,12 +2248,19 @@ inline void Brain::handleRegisterRoutableSubnet(Mothership *stream, uint8_t *arg
           DistributableExternalSubnet moved;
           prodigyOwnDistributableExternalSubnet(existing, moved);
           if (existing.ingressScope == RoutableIngressScope::singleMachine) moved.machineUUID = request.subnet.machineUUID;
-          if (routablePrefixHasOwnedResourceLease(existing.uuid) &&
+          if (existing.usage == ExternalSubnetUsage::fleetShared)
+          {
+            // Once out of the fleet, the cluster may take the prefix back.
+            if (fleetClients.control.inFleet())
+              response.failure.assign("the shared prefixes of a fleet follow from its roster and are not registered"_ctv);
+            moved.usage = request.subnet.usage;
+          }
+          if (response.failure.empty() && routablePrefixHasOwnedResourceLease(existing.uuid) &&
               !prodigyDistributableExternalSubnetsExactlyMatch(moved, request.subnet))
           {
             response.failure.assign("routable prefix has owned resources"_ctv);
           }
-          else if (existing.ingressScope == RoutableIngressScope::singleMachine &&
+          else if (response.failure.empty() && existing.ingressScope == RoutableIngressScope::singleMachine &&
                    existing.machineUUID != request.subnet.machineUUID &&
                    routablePrefixMoveStrandsWhiteholes(existing, request.subnet.machineUUID))
           {
@@ -2392,6 +2403,10 @@ inline void Brain::handleUnregisterRoutableSubnet(Mothership *stream, uint8_t *a
       replyToRoutableSubnetUnregistration(std::move(reply), std::move(response), masterAuthorityEpoch,
                                           masterAuthorityRuntimeState.generation);
       return;
+    }
+    else if (match->usage == ExternalSubnetUsage::fleetShared && fleetClients.control.inFleet())
+    {
+      response.failure.assign("the shared prefixes of a fleet follow from its roster; remove the cluster from the fleet first"_ctv);
     }
     else if (routablePrefixHasOwnedResourceLease(match->uuid))
     {

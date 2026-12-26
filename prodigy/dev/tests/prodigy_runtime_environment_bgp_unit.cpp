@@ -1,5 +1,5 @@
 #include <prodigy/iaas/runtime/runtime.h>
-#include <prodigy/neuron/bgp.runtime.h>
+#include <prodigy/neuron/fleet.announce.h>
 #include <networking/bgp.h>
 #include <services/debug.h>
 
@@ -500,6 +500,280 @@ static void testPublicExportTracksSwitchboard(TestSuite& suite)
                "switchboard_reset_requires_fresh_forwarding_proof");
 }
 
+// A fleet 2001:db8:100::/40 in which this cluster has tag 3.
+struct FleetFixture {
+  IPPrefix slice = IPPrefix("2001:db8:103::", true, 48);
+  IPPrefix shared6 = IPPrefix("2001:db8:100::", true, 48);
+  IPPrefix shared4 = IPPrefix("198.41.0.0", false, 24);
+  IPPrefix ordinary = IPPrefix("2001:db8:900::", true, 48);
+  Vector<DistributableExternalSubnet> registered;
+  NeuronBGPRuntime runtime;
+
+  FleetFixture()
+  {
+    DistributableExternalSubnet service;
+    service.subnet = ordinary;
+    registered = {service, prodigyFleetSharedSubnet(shared6), prodigyFleetSharedSubnet(shared4)};
+    NeuronBGPConfig config = {};
+    config.enabled = true;
+    config.ourBGPID = 1;
+    config.nextHop4 = IPAddress("198.18.0.1", false);
+    config.nextHop6 = IPAddress("2001:db8:ffff::1", true);
+    runtime.configure(config);
+    restore();
+  }
+
+  void restore(void)
+  {
+    runtime.setPublicRoutableSubnets(registered);
+    runtime.setOrdinaryPublicForwardingPrefixes({ordinary, shared6, shared4});
+  }
+
+  ProdigyFleetRouting routing(bool decided, const Vector<IPPrefix>& shared) const
+  {
+    ProdigyFleetRouting routing = {};
+    routing.tag = 3;
+    routing.gateway = IPAddress("2001:db8:103:ffff::1", true);
+    routing.sharedDecided = decided;
+    routing.sharedPrefixes = shared;
+    return routing;
+  }
+
+  bool announces(const IPPrefix& prefix) const { return runtime.selectsPublicPrefix(prefix); }
+  bool announcesShared(void) const { return announces(shared6) && announces(shared4); }
+  bool announcesNoShared(void) const { return !announces(shared6) && !announces(shared4); }
+};
+
+static void testFleetExportFollowsItsMaster(TestSuite& suite)
+{
+  FleetFixture fleet;
+  suite.expect(fleet.announces(fleet.ordinary) && fleet.announcesNoShared(), "fleet_shared_prefixes_wait_for_the_master");
+  fleet.runtime.setFleetRouting(fleet.routing(false, {fleet.shared6}), false);
+  suite.expect(fleet.announcesNoShared() && !fleet.announces(fleet.slice), "an_undecided_master_starts_nothing");
+  fleet.runtime.setFleetRouting(fleet.routing(true, {fleet.shared6, fleet.shared4}), false);
+  suite.expect(fleet.announcesShared() && !fleet.announces(fleet.slice), "the_slice_needs_a_working_gateway");
+  fleet.runtime.setFleetRouting(fleet.routing(true, {fleet.shared6, fleet.shared4}), true);
+  suite.expect(fleet.announcesShared() && fleet.announces(fleet.slice), "a_serving_cluster_announces_its_slice_and_the_shared_prefixes");
+  fleet.runtime.setFleetRouting(fleet.routing(false, {}), true);
+  suite.expect(fleet.announcesShared(), "an_undecided_master_changes_nothing");
+  fleet.runtime.setOrdinaryPublicForwardingPrefixes({fleet.ordinary, fleet.shared4});
+  suite.expect(!fleet.announces(fleet.shared6) && fleet.announces(fleet.shared4) && fleet.announces(fleet.slice),
+               "a_shared_prefix_leaves_with_its_forwarding");
+  fleet.runtime.setOrdinaryPublicForwardingPrefixes({fleet.ordinary, fleet.shared6, fleet.shared4});
+  fleet.runtime.setFleetRouting(fleet.routing(true, {}), true);
+  suite.expect(fleet.announcesNoShared() && fleet.announces(fleet.slice) && fleet.announces(fleet.ordinary),
+               "a_cluster_that_steps_back_keeps_its_own_slice");
+  fleet.runtime.setFleetRouting(fleet.routing(true, {fleet.shared6}), false);
+  suite.expect(fleet.announces(fleet.shared6) && !fleet.announces(fleet.shared4) && !fleet.announces(fleet.slice),
+               "the_slice_leaves_with_its_gateway");
+  fleet.runtime.setFleetRouting({}, true);
+  suite.expect(fleet.announcesNoShared() && !fleet.announces(fleet.slice) && fleet.announces(fleet.ordinary),
+               "leaving_the_fleet_ends_what_belongs_to_it");
+}
+
+static void testFleetExportSurvivesANewMaster(TestSuite& suite)
+{
+  FleetFixture fleet;
+  const auto serve = fleet.routing(true, {fleet.shared6, fleet.shared4});
+  fleet.runtime.setFleetRouting(serve, true);
+  fleet.runtime.resetPublicRoutablePrefixes();
+  suite.expect(fleet.announcesShared() && fleet.announces(fleet.ordinary) && fleet.announces(fleet.slice) && fleet.runtime.holdsPublicPrefixes(),
+               "a_new_masters_reset_withdraws_nothing");
+  fleet.runtime.setPublicRoutableSubnets(fleet.registered);
+  fleet.runtime.setOrdinaryPublicForwardingPrefixes({});
+  suite.expect(fleet.announcesShared(), "a_held_prefix_waits_for_its_forwarding");
+  fleet.runtime.setOrdinaryPublicForwardingPrefixes({fleet.ordinary, fleet.shared6, fleet.shared4});
+  suite.expect(fleet.announcesShared() && !fleet.runtime.holdsPublicPrefixes(), "restored_prefixes_are_no_longer_held");
+  fleet.runtime.setOrdinaryPublicForwardingPrefixes({fleet.ordinary});
+  suite.expect(fleet.announcesNoShared(), "after_the_restore_forwarding_loss_withdraws_again");
+
+  fleet.restore();
+  fleet.runtime.resetPublicRoutablePrefixes();
+  fleet.runtime.setFleetRouting(fleet.routing(true, {}), true);
+  suite.expect(fleet.announcesNoShared() && fleet.announces(fleet.ordinary), "a_held_shared_prefix_obeys_the_new_master");
+  fleet.runtime.setPublicRoutableSubnets({});
+  suite.expect(!fleet.announces(fleet.ordinary), "a_prefix_the_new_master_lacks_is_not_held");
+
+  fleet.restore();
+  fleet.runtime.setFleetRouting(serve, true);
+  fleet.runtime.resetPublicRoutablePrefixes();
+  NeuronFleetAnnouncer announcer;
+  suite.expect(announcer.active(&fleet.runtime), "a_fleet_machine_ticks");
+  announcer.tick(&fleet.runtime, 1'000);
+  announcer.tick(&fleet.runtime, 1'000 + NeuronFleetAnnouncer::holdMs - 1);
+  suite.expect(fleet.announcesShared(), "a_new_master_has_time_to_restore");
+  announcer.tick(&fleet.runtime, 1'000 + NeuronFleetAnnouncer::holdMs);
+  suite.expect(fleet.announcesNoShared() && !fleet.announces(fleet.ordinary) && fleet.announces(fleet.slice),
+               "a_master_that_restores_nothing_ends_the_hold");
+
+  FleetFixture alone;
+  alone.runtime.resetPublicRoutablePrefixes();
+  suite.expect(!alone.announces(alone.ordinary) && !alone.runtime.holdsPublicPrefixes() && !announcer.active(&alone.runtime),
+               "outside_a_fleet_a_reset_withdraws_at_once");
+}
+
+static void testFleetExportPrecedesARestart(TestSuite& suite)
+{
+  using Announcer = NeuronFleetAnnouncer;
+  FleetFixture fleet;
+  Announcer announcer;
+  suite.expect(announcer.prepareRestart(&fleet.runtime, 1'000) == 0 && !announcer.active(&fleet.runtime) &&
+                   announcer.prepareRestart(nullptr, 1'000) == 0,
+               "a_restart_outside_a_fleet_waits_for_nothing");
+  fleet.runtime.setFleetRouting(fleet.routing(true, {}), true);
+  suite.expect(announcer.prepareRestart(&fleet.runtime, 1'000) == 0, "a_machine_that_announces_nothing_shared_restarts_at_once");
+  announcer.restartCancelled(&fleet.runtime);
+
+  const auto serve = fleet.routing(true, {fleet.shared6, fleet.shared4});
+  fleet.runtime.setFleetRouting(serve, true);
+  suite.expect(announcer.prepareRestart(&fleet.runtime, 10'000) == Announcer::withdrawMs && fleet.announcesNoShared() &&
+                   fleet.announces(fleet.slice) && fleet.announces(fleet.ordinary),
+               "a_restart_first_withdraws_only_the_shared_prefixes");
+  fleet.runtime.setFleetRouting(serve, true);
+  suite.expect(fleet.announcesNoShared(), "the_master_cannot_undo_a_restarts_withdrawal");
+  suite.expect(announcer.prepareRestart(&fleet.runtime, 12'000) == 1'000 &&
+                   announcer.prepareRestart(&fleet.runtime, 13'000) == 0,
+               "a_restart_goes_on_once_routes_have_moved");
+  announcer.restartCancelled(&fleet.runtime);
+  suite.expect(fleet.announcesShared(), "a_refused_restart_announces_again");
+
+  (void)announcer.prepareRestart(&fleet.runtime, 20'000);
+  announcer.tick(&fleet.runtime, 20'000 + Announcer::restartLimitMs - 1);
+  suite.expect(fleet.announcesNoShared(), "a_restart_has_time");
+  announcer.tick(&fleet.runtime, 20'000 + Announcer::restartLimitMs);
+  suite.expect(fleet.announcesShared(), "a_restart_that_never_comes_is_given_up");
+
+  constexpr int64_t startMs = 1'000'000;
+  announcer.updateStarted(&fleet.runtime, startMs);
+  suite.expect(announcer.awaitsUpdate() && fleet.announcesNoShared(), "a_machine_update_withdraws_the_shared_prefixes");
+  int64_t nowMs = startMs;
+  for (; nowMs < startMs + 600'000; nowMs += 1'000)
+  {
+    announcer.updateRunning(nowMs);
+    announcer.tick(&fleet.runtime, nowMs);
+  }
+  suite.expect(fleet.announcesNoShared(), "a_long_machine_update_stays_withdrawn");
+  announcer.tick(&fleet.runtime, nowMs + Announcer::updateGraceMs);
+  suite.expect(fleet.announcesShared() && !announcer.awaitsUpdate(), "an_update_that_restarts_nothing_announces_again");
+  announcer.updateStarted(&fleet.runtime, startMs);
+  for (nowMs = startMs; nowMs <= startMs + Announcer::updateLimitMs; nowMs += 10'000)
+  {
+    announcer.updateRunning(nowMs);
+    announcer.tick(&fleet.runtime, nowMs);
+  }
+  suite.expect(fleet.announcesShared(), "a_hanging_update_cannot_withhold_a_machine_for_good");
+}
+
+static void testBGPUsesEachMachinesOwnAddresses(TestSuite& suite)
+{
+  const IPAddress router4("10.0.0.1", false), router6("fd00:10::1", true), own4("10.0.0.21", false), own6("fd00:10::21", true), moved4("10.0.0.99", false);
+  NeuronBGPConfig shared = {};
+  shared.enabled = true;
+  NeuronBGPPeerConfig peer = {};
+  peer.peerASN = 64'512;
+  peer.peerAddress = router4;
+  shared.peers.push_back(peer);
+  peer.peerAddress = router6;
+  shared.peers.push_back(peer);
+
+  bool route4 = true, route6 = true;
+  IPAddress current4 = own4;
+  auto towards = [&](const IPAddress& to, IPAddress& address) {
+    address = to.is6 ? own6 : current4;
+    return to.is6 ? route6 : route4;
+  };
+  NeuronBGPConfig config = shared, previous = {};
+  prodigyFillBGPOwnAddresses(config, previous, {}, towards);
+  suite.expect(config.enabled && config.peers.size() == 2 && config.peers[0].sourceAddress.equals(own4) && config.peers[1].sourceAddress.equals(own6) &&
+                   config.nextHop4.equals(own4) && config.nextHop6.equals(own6) && config.ourBGPID == own4.v4,
+               "a_machine_fills_in_its_own_addresses");
+  previous = config;
+
+  route4 = false;
+  config = shared;
+  prodigyFillBGPOwnAddresses(config, previous, {}, towards);
+  suite.expect(config == previous && !neuronBGPPlanReconfigure(previous, true, config).apply, "a_short_loss_of_the_route_ends_no_session");
+  route4 = true;
+  current4 = moved4;
+  config = shared;
+  prodigyFillBGPOwnAddresses(config, previous, own4, towards);
+  const NeuronBGPReconfigurePlan plan = neuronBGPPlanReconfigure(previous, true, config);
+  suite.expect(config.nextHop4.equals(moved4) && plan.removeCurrentPeers.size() == 1 && plan.addNextPeers.size() == 1 && plan.reannounce,
+               "a_new_address_replaces_only_its_session");
+
+  route4 = false;
+  config = shared;
+  prodigyFillBGPOwnAddresses(config, {}, {}, towards);
+  suite.expect(config.enabled && config.peers.size() == 1 && config.nextHop4.isNull() && config.nextHop6.equals(own6) && config.ourBGPID != 0,
+               "a_family_that_was_never_there_is_left_out");
+  route6 = false;
+  config = shared;
+  prodigyFillBGPOwnAddresses(config, {}, {}, towards);
+  suite.expect(!config.enabled && config.peers.empty(), "without_any_route_there_is_no_bgp_yet");
+
+  route4 = route6 = true;
+  NeuronBGPConfig fixed = shared;
+  fixed.nextHop4 = IPAddress("10.0.0.7", false);
+  fixed.peers[0].sourceAddress = IPAddress("10.0.0.8", false);
+  fixed.peers[1].sourceAddress = IPAddress("fd00:10::8", true);
+  config = fixed;
+  prodigyFillBGPOwnAddresses(config, {}, own4, towards);
+  suite.expect(config == fixed && !prodigyBGPUsesOwnAddresses(fixed), "a_complete_configuration_stays_as_it_is");
+  fixed.peers[1].sourceAddress = {};
+  config = fixed;
+  prodigyFillBGPOwnAddresses(config, {}, own4, towards);
+  suite.expect(config.peers[0].sourceAddress.equals(fixed.peers[0].sourceAddress) && config.nextHop4.equals(fixed.nextHop4) &&
+                   config.peers[1].sourceAddress.equals(own6) && config.nextHop6.equals(own6),
+               "what_is_given_is_kept");
+
+  IPAddress loopback = {};
+  suite.expect(prodigyAddressTowards(IPAddress("127.0.0.2", false), loopback) && loopback.equals(IPAddress("127.0.0.1", false)),
+               "the_kernel_knows_the_address_towards_a_peer");
+  ProdigyBootstrapConfig bootstrap = {};
+  ProdigyPersistentBootState bootState = {};
+  bootState.runtimeEnvironment.kind = ProdigyEnvironmentKind::dev;
+  bootState.runtimeEnvironment.bgp.specified = true;
+  bootState.runtimeEnvironment.bgp.config = shared;
+  bootState.runtimeEnvironment.bgp.config.peers[0].peerAddress = IPAddress("127.0.0.2", false);
+  RuntimeAwareNeuronIaaS neuron(nullptr, bootstrap, bootState, {});
+  EthDevice eth;
+  config = {};
+  suite.expect(neuron.gatherBGPConfig(config, eth, own4) == NeuronBGPConfigurationRetry::followOwnAddresses && config.enabled &&
+                   config.peers[0].sourceAddress.equals(loopback) && config.nextHop4.equals(loopback),
+               "a_neuron_gathers_and_goes_on_following_them");
+}
+
+static void testFleetAnnouncingIsWhatAPeerWasTold(TestSuite& suite)
+{
+  FleetFixture fleet;
+  ProdigyFleetAnnouncing announcing = {};
+  NeuronFleetAnnouncer announcer;
+  suite.expect(!announcer.report(&fleet.runtime, announcing), "a_master_that_sent_no_fleet_state_gets_no_report");
+  announcer.routingReceived();
+  fleet.runtime.setFleetRouting(fleet.routing(true, {fleet.shared6, fleet.shared4}), true);
+  suite.expect(announcer.report(&fleet.runtime, announcing) && !announcing.slice && announcing.sharedPrefixes.empty(),
+               "without_a_session_nothing_is_announced");
+  suite.expect(!announcer.report(&fleet.runtime, announcing), "an_unchanged_report_is_not_repeated");
+  announcer.controlLost();
+  announcer.routingReceived();
+  suite.expect(announcer.report(&fleet.runtime, announcing), "a_new_master_is_told_again");
+  announcer.routingReceived();
+  suite.expect(announcer.report(&fleet.runtime, announcing), "so_is_one_that_has_its_place_back");
+
+  fleet.runtime.fleetAnnouncing(announcing, false, true);
+  suite.expect(announcing.slice && announcing.sharedPrefixes.size() == 1 && announcing.sharedPrefixes[0].equals(fleet.shared6) && announcing.valid(),
+               "an_ipv6_session_reports_only_ipv6_prefixes");
+  fleet.runtime.fleetAnnouncing(announcing, true, true);
+  suite.expect(announcing.slice && announcing.sharedPrefixes.size() == 2, "both_sessions_report_every_fleet_prefix");
+  String serialized;
+  ProdigyFleetAnnouncing decoded = {};
+  BitseryEngine::serialize(serialized, announcing);
+  suite.expect(serialized.size() <= prodigyFleetAnnouncingMaxBytes && BitseryEngine::deserializeSafe(serialized, decoded) && decoded == announcing,
+               "a_report_survives_the_wire");
+  decoded.sharedPrefixes[0].cidr = 0;
+  suite.expect(!decoded.valid(), "a_report_of_every_address_is_refused");
+}
+
 static void testBGPPeerReconnectBackoffIsBounded(TestSuite& suite)
 {
   suite.expect(BGPHub::reconnectDelayMs(0) == 1000, "bgp_reconnect_initial_delay");
@@ -592,6 +866,11 @@ int main(void)
   testBGPPeersReconnectIndependently(suite);
   testBGPPeerHopLimitNeedsNoPassword(suite);
   testPublicExportTracksSwitchboard(suite);
+  testFleetExportFollowsItsMaster(suite);
+  testFleetExportSurvivesANewMaster(suite);
+  testFleetExportPrecedesARestart(suite);
+  testBGPUsesEachMachinesOwnAddresses(suite);
+  testFleetAnnouncingIsWhatAPeerWasTold(suite);
 
   prodigySetPrimaryNetworkDeviceOverride("lo");
   DevNeuronIaaS devNeuron;
