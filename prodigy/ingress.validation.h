@@ -6,6 +6,7 @@
 #include <prodigy/container.inplace.update.h>
 #include <prodigy/single.holder.wire.h>
 #include <prodigy/pairing.handover.wire.h>
+#include <prodigy/fleet.container.wire.h>
 #include <prodigy/stateful.shard.groups.h>
 
 // Bound on the serialized stateful-store control envelopes (receipts, proof
@@ -343,6 +344,10 @@ static bool validateMothershipPayload(uint16_t rawTopic, uint8_t *args, uint8_t 
       return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::panel:
       return consumeVariableBounded(cursor, terminal, OperatorPanelExchange::maximumRequestBytes) && cursor == terminal;
+    case MothershipTopic::configureFleet:
+      return consumeVariableBounded(cursor, terminal, ProdigyFleetConfigure::maximumRequestBytes) && cursor == terminal;
+    case MothershipTopic::pullFleetStatus:
+      return consumeVariableBounded(cursor, terminal, 64) && cursor == terminal;
     case MothershipTopic::configureManagementEndpoint:
       return consumeVariableBounded(cursor, terminal, 512) && cursor == terminal;
     case MothershipTopic::pullApplicationIDs:
@@ -575,6 +580,7 @@ static bool validateBrainPayload(uint16_t rawTopic, uint8_t *args, uint8_t *term
     case BrainTopic::replicateContainerRuntimeState:
     case BrainTopic::retainContainerRuntimeStates:
     case BrainTopic::replicateIssuedOSUpdates:
+    case BrainTopic::replicateFleetState:
       {
         if (consumeVariable(cursor, terminal) == false)
         {
@@ -1148,6 +1154,22 @@ static bool validateNeuronPayloadForBrain(uint16_t rawTopic, uint8_t *args, uint
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 && extractFixed(cursor, terminal, retiring) &&
             retiring != 0 && extractFixed(cursor, terminal, confirmed) && confirmed <= 1 && cursor == terminal;
       }
+    case NeuronTopic::fleetRouting:
+      {
+        // generation(8)
+        uint64_t generation = 0;
+        return extractFixed(cursor, terminal, generation) && generation != 0 && cursor == terminal;
+      }
+    case NeuronTopic::cousinProgress:
+      {
+        // containerUUID(16) body{4}
+        uint128_t containerUUID = 0;
+        String body = {};
+        ProdigyCousinProgress progress = {};
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               extractVariableStringView(cursor, terminal, body) && cursor == terminal &&
+               prodigyDecodeCousinProgress(body.data(), body.size(), progress);
+      }
     case NeuronTopic::panel:
       {
         // containerUUID(16) requestID(8) answer{4}
@@ -1628,6 +1650,18 @@ static bool validateNeuronPayloadForNeuron(uint16_t rawTopic, uint8_t *args, uin
         return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
                consumeVariable(cursor, terminal) && cursor == terminal;
       }
+    case NeuronTopic::fleetRouting:
+      return consumeVariable(cursor, terminal) && cursor == terminal;
+    case NeuronTopic::fleetClusters:
+      {
+        // containerUUID(16) body{4}
+        uint128_t containerUUID = 0;
+        String body = {};
+        ProdigyFleetContainerNotice notice = {};
+        return extractFixed(cursor, terminal, containerUUID) && containerUUID != 0 &&
+               extractVariableStringView(cursor, terminal, body) && cursor == terminal &&
+               prodigyDecodeFleetContainerNotice(body.data(), body.size(), notice);
+      }
     case NeuronTopic::singleHolder:
       {
         // containerUUID(16) body{4}: the exact 16-byte single-holder notice
@@ -1861,6 +1895,11 @@ static bool validateContainerPayloadForNeuron(uint16_t rawTopic, uint8_t *args, 
         ProdigyRecoveryProgress progress = {};
         return ProdigyWire::deserializeRecoveryProgressPayload(args, uint64_t(terminal - args), progress);
       }
+    case ContainerTopic::cousinProgress:
+      {
+        ProdigyCousinProgress progress = {};
+        return prodigyDecodeCousinProgress(args, uint64_t(terminal - args), progress);
+      }
     case ContainerTopic::credentialFailing:
       {
         ProdigyCredentialFailure failure = {};
@@ -2034,6 +2073,11 @@ static bool validateContainerPayloadForHub(uint16_t rawTopic, uint8_t *args, uin
       {
         // Empty, or the Neuron's 64 capability bits.
         return cursor == terminal || uint64_t(terminal - cursor) == sizeof(uint64_t);
+      }
+    case ContainerTopic::fleetClusters:
+      {
+        ProdigyFleetContainerNotice notice = {};
+        return prodigyDecodeFleetContainerNotice(args, uint64_t(terminal - args), notice);
       }
     case ContainerTopic::singleHolder:
       {

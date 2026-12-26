@@ -1507,6 +1507,8 @@ public:
   using ContainerMetricSampleState = Neuron::ContainerMetricSampleState;
   using Neuron::replaySingleHolderNotices;
   using Neuron::singleHolderNotices;
+  using Neuron::fleetClustersNotices;
+  using Neuron::replayFleetClusters;
   using Neuron::deferStartupPairing;
   using Neuron::loadTaskAttemptJournal;
   using Neuron::replayTerminalTaskAttemptJournal;
@@ -35270,6 +35272,386 @@ static void testNeuronKeepsSingleHolderNoticeForPendingLaunch(TestSuite& suite)
   notify(pending.uuid, 11);
   suite.expect(!neuron.singleHolderNotices.contains(pending.uuid), "neuron_ignores_a_notice_for_a_killed_launch");
   neuron.finishPendingContainerLaunch(pending.uuid, nextAdmission);
+}
+
+static String fleetNoticeBody(uint64_t rosterGeneration)
+{
+  ProdigyFleetContainerNotice notice = {};
+  notice.localTag = 0x21;
+  notice.historyPercent = 25;
+  notice.rosterGeneration = rosterGeneration;
+  notice.clusters.push_back({0x21, ProdigyFleetClusterState::serving, true, false});
+  notice.clusters.push_back({0x22, ProdigyFleetClusterState::serving, true, true});
+  String body = {};
+  (void)prodigyEncodeFleetContainerNotice(notice, body);
+  return body;
+}
+
+// The clusters of the fleet as the frames of this buffer tell them.
+static uint32_t fleetClustersTold(String& frames, uint64_t& rosterGeneration)
+{
+  uint32_t count = 0;
+  forEachMessageInBuffer(frames, [&](Message *frame) {
+    ProdigyFleetContainerNotice notice = {};
+    if (ContainerTopic(frame->topic) != ContainerTopic::fleetClusters ||
+        !prodigyDecodeFleetContainerNotice(frame->args, uint64_t(frame->terminal() - frame->args), notice)) return;
+    count += 1;
+    rosterGeneration = notice.rosterGeneration;
+  });
+  return count;
+}
+
+static void testNeuronRelaysFleetClustersAndProgress(TestSuite& suite)
+{
+  ScopedAsyncMothershipRing scopedRing = {};
+  TestNeuron neuron = {};
+  neuron.interceptContainerLaunchForTest = true;
+  neuron.seedBrainStreamForTest(false);
+  RingDispatcher::installMultiplexee(&neuron, &neuron);
+  NeuronBase *previousNeuron = thisNeuron;
+  thisNeuron = &neuron;
+
+  String frame = {};
+  uint64_t told = 0;
+  auto notify = [&](uint128_t uuid, uint64_t generation) {
+    neuron.dispatchBrainMessageForTest(buildNeuronMessage(frame, NeuronTopic::fleetClusters, uuid, fleetNoticeBody(generation)));
+  };
+
+  // Behind a launch, before the container exists.
+  ContainerPlan pending = {};
+  pending.uuid = uint128_t(0x51aa50);
+  pending.config.applicationID = 62'176;
+  pending.config.versionID = 1;
+  pending.config.type = ApplicationType::stateful;
+  pending.isStateful = true;
+  pending.state = ContainerState::scheduled;
+  const uint64_t admission = neuron.beginPendingContainerLaunch(pending);
+  suite.require(admission != 0, "neuron_fleet_pending_launch_starts");
+  notify(pending.uuid, 3);
+  notify(pending.uuid, 4);
+  notify(uint128_t(0x51aa51), 5);
+  suite.expect(neuron.fleetClustersNotices.size() == 1, "neuron_ignores_the_fleet_for_an_unknown_container");
+  Container launched = {};
+  launched.plan = pending;
+  neuron.replayFleetClusters(&launched);
+  suite.expect(fleetClustersTold(launched.wBuffer, told) == 1 && told == 4, "neuron_tells_a_new_container_the_latest_fleet");
+  neuron.finishPendingContainerLaunch(pending.uuid, admission);
+
+  Container *container = new Container();
+  container->plan = ContainerPlan {};
+  container->plan.uuid = uint128_t(0x5411);
+  neuron.containers.insert_or_assign(container->plan.uuid, container);
+
+  // A running container reports how far its cousins are. Only a Brain that
+  // sent the fleet on this connection reads it.
+  ProdigyCousinProgress progress = {};
+  progress.fromTag = 0x21;
+  progress.toTag = 0x22;
+  progress.state = ProdigyCousinStreamState::streaming;
+  progress.bytesBehind = 17;
+  auto report = [&]() {
+    String body = {}, message = {};
+    (void)prodigyEncodeCousinProgress(progress, body);
+    (void)ProdigyWire::constructPackedFrame(message, ContainerTopic::cousinProgress, body);
+    neuron.containerHandler(container, reinterpret_cast<Message *>(message.data()));
+  };
+  auto relayed = [&]() {
+    uint32_t count = 0;
+    forEachMessageInBuffer(neuron.brainOutboundForTest(), [&](Message *message) {
+      if (NeuronTopic(message->topic) != NeuronTopic::cousinProgress ||
+          !ProdigyIngressValidation::validateNeuronPayloadForBrain(message->topic, message->args, message->terminal())) return;
+      uint8_t *args = message->args;
+      uint128_t uuid = 0;
+      String body = {};
+      Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractToStringView(args, body);
+      ProdigyCousinProgress read = {};
+      count += uuid == container->plan.uuid && prodigyDecodeCousinProgress(body.data(), body.size(), read) && read.bytesBehind == 17;
+    });
+    return count;
+  };
+  neuron.replaceBrainControlForPendingLaunchTest();
+  neuron.seedBrainStreamForTest(false);
+  neuron.brainOutboundForTest().clear();
+  report();
+  suite.expect(relayed() == 0, "neuron_keeps_cousin_progress_from_a_brain_that_sent_no_fleet");
+
+  // Without a connection the newest notice waits for the next one.
+  notify(container->plan.uuid, 6);
+  notify(container->plan.uuid, 7);
+  suite.expect(container->fleetClustersMissed && fleetClustersTold(container->wBuffer, told) == 0, "neuron_keeps_the_fleet_for_the_next_connection");
+  report();
+  suite.expect(relayed() == 1, "neuron_relays_cousin_progress");
+  container->isFixedFile = true;
+  container->fslot = 62;
+  neuron.replayFleetClusters(container);
+  suite.expect(!container->fleetClustersMissed && fleetClustersTold(container->wBuffer, told) == 1 && told == 7, "neuron_tells_the_next_connection_the_latest_fleet");
+  notify(container->plan.uuid, 8);
+  suite.expect(fleetClustersTold(container->wBuffer, told) == 2 && told == 8, "neuron_relays_a_changed_fleet");
+  container->isFixedFile = false;
+  container->fslot = -1;
+
+  // What an ended connection left behind never replaces something newer.
+  String left = {};
+  (void)ProdigyWire::constructPackedFrame(left, ContainerTopic::fleetClusters, fleetNoticeBody(6));
+  ProdigyUndeliveredContainerControl undelivered(std::move(left));
+  suite.expect(undelivered.changes.empty() && undelivered.fleetClusters.size() > 0, "undelivered_fleet_is_state_not_a_change");
+
+  neuron.containers.erase(container->plan.uuid);
+  RingDispatcher::eraseMultiplexee(&neuron);
+  thisNeuron = previousNeuron;
+  delete container;
+}
+
+// Configuring a fleet through the master: stored, passed to the other Brains,
+// acknowledged by them, and told to the machines and their containers.
+static void testBrainRunsItsFleet(TestSuite& suite)
+{
+  ScopedRing ring;
+  StreamingTestBrain brain = {};
+  ScopedSoleBrainTopology topology(brain, 0x4701);
+  brain.weAreMaster = true;
+  brain.noMasterYet = false;
+  brain.masterAuthorityEpoch = 47;
+  brain.brainConfig.clusterUUID = 0x4700;
+  brain.brainConfig.datacenterFragment = 0x21;
+
+  BrainView peers[2] = {};
+  for (uint32_t index = 0; index < 2; ++index)
+  {
+    BrainView& peer = peers[index];
+    peer.uuid = 0x4720 + index;
+    peer.boottimens = 4720 + index;
+    peer.version = ProdigyBinaryVersion;
+    peer.connected = peer.isFixedFile = peer.registrationFresh = true;
+    peer.fslot = 13 + index;
+    brain.brains.insert(&peer);
+  }
+  auto acknowledge = [&](BrainView& peer, uint64_t capabilities) {
+    String frame = {};
+    brain.brainHandler(&peer, buildBrainMessage(frame, BrainTopic::acknowledgeCapabilities, capabilities));
+  };
+  const uint64_t supported = brain.prodigyBrainSupportedCapabilities(&peers[0]);
+  suite.expect((supported & ProdigyFleetCapability) != 0, "fleet_capability_is_offered");
+  acknowledge(peers[0], supported);
+  acknowledge(peers[1], supported & ~ProdigyFleetCapability);
+
+  Machine machine = {};
+  machine.uuid = 0x4730;
+  machine.state = MachineState::healthy;
+  auto& neuron = machine.neuron;
+  neuron.machine = &machine;
+  neuron.connected = neuron.isFixedFile = true;
+  neuron.fslot = 17;
+  neuron.ioGeneration = neuron.bootstrapRegistrationGeneration = neuron.reportedBinaryVersionIOGeneration = 5;
+  neuron.reportedBinaryVersion = ProdigyBinaryVersion;
+  neuron.artifactChunksEnabled = true;
+  neuron.verifiedInstalledBundleSHA256.assign("0000000000000000000000000000000000000000000000000000000000000000"_ctv);
+  neuron.verifiedInstalledBundleIOGeneration = 5;
+  neuron.verifiedInstalledBundleAuthorityEpoch = brain.masterAuthorityEpoch;
+  brain.machines.insert(&machine);
+  brain.machinesByUUID.insert_or_assign(machine.uuid, &machine);
+
+  ApplicationDeployment *deployment = new ApplicationDeployment();
+  seedDeployRequestPlan(deployment->plan, 0x3815);
+  deployment->plan.fleet.scope = DeploymentFleetScope::every;
+  deployment->plan.fleet.replicate = true;
+  const uint64_t deploymentID = deployment->plan.config.deploymentID();
+  brain.deployments.insert_or_assign(deploymentID, deployment);
+  ContainerView container = {};
+  container.uuid = 0x4740;
+  container.machine = &machine;
+  container.deploymentID = deploymentID;
+  container.applicationID = deployment->plan.config.applicationID;
+  container.shardGroup = 3;
+  container.state = ContainerState::healthy;
+  brain.containers.insert_or_assign(container.uuid, &container);
+
+  std::array<uint8_t, 32> fleetPrivate = {}, fleetPublic = {};
+  ProdigyManagementStaticKey local = {}, remote = {};
+  if (!suite.require(prodigyFleetGenerateSigningKey(fleetPrivate, fleetPublic) && prodigyManagementGenerateStaticKey(local) &&
+                     prodigyManagementGenerateStaticKey(remote), "fleet_keys")) return;
+  ProdigyFleetRoster roster = {};
+  roster.fleetUUID = 0x4799;
+  roster.generation = 1;
+  roster.aggregate = IPPrefix("2602:fd00:4700::", true, 40);
+  auto join = [&](uint8_t tag, uint128_t uuid, const char *name, const std::array<uint8_t, 32>& key) {
+    ProdigyFleetCluster cluster = {};
+    cluster.tag = tag;
+    cluster.clusterUUID = uuid;
+    cluster.name.assign(name);
+    cluster.publicKey = key;
+    cluster.state = ProdigyFleetClusterState::serving;
+    roster.clusters.push_back(cluster);
+  };
+  join(0x21, 0x4700, "first", local.publicKey);
+  join(0x22, 0x4800, "second", remote.publicKey);
+
+  Mothership control = {};
+  control.isFixedFile = true;
+  control.fslot = 20;
+  control.pendingSend = true;
+  if (!suite.require(brain.activateMothershipConnection(&control), "fleet_control_stream")) return;
+  auto configure = [&](bool first) {
+    ProdigyFleetConfigure request = {};
+    String failure = {}, body = {}, frame = {};
+    suite.expect(prodigySignFleetRoster(roster, fleetPrivate, request.roster, &failure), "fleet_roster_signed");
+    if (first)
+    {
+      request.fleetPublicKey = fleetPublic;
+      request.clusterPrivateKey = local.privateKey;
+    }
+    BitseryEngine::serialize(body, request);
+    Message *message = buildMothershipMessage(frame, MothershipTopic::configureFleet, body);
+    suite.expect(ProdigyIngressValidation::validateMothershipPayload(message->topic, message->args, message->terminal()), "fleet_configure_is_framed");
+    brain.mothershipHandler(&control, message);
+  };
+  auto replies = [&](ProdigyFleetConfigure& reply) {
+    uint32_t count = 0;
+    forEachMessageInBuffer(control.wBuffer, [&](Message *message) {
+      String bytes;
+      uint8_t *args = message->args;
+      Message::extractToStringView(args, bytes);
+      ProdigyFleetConfigure decoded = {};
+      if (MothershipTopic(message->topic) != MothershipTopic::configureFleet || !BitseryEngine::deserializeSafe(bytes, decoded)) return;
+      count += 1;
+      reply.success = decoded.success;
+      reply.appliedGeneration = decoded.appliedGeneration;
+      reply.failure.assign(String(decoded.failure.data(), decoded.failure.size(), Copy::yes));
+    });
+    control.wBuffer.clear();
+    return count;
+  };
+  auto states = [&](BrainView& peer, String& last) {
+    uint32_t count = 0;
+    forEachMessageInBuffer(peer.wBuffer, [&](Message *message) {
+      if (BrainTopic(message->topic) != BrainTopic::replicateFleetState ||
+          !ProdigyIngressValidation::validateBrainPayload(message->topic, message->args, message->terminal())) return;
+      uint8_t *args = message->args;
+      String bytes = {};
+      Message::extractToStringView(args, bytes);
+      last.clear();
+      last.append(bytes.data(), bytes.size());
+      count += 1;
+    });
+    peer.wBuffer.clear();
+    return count;
+  };
+  auto hear = [&](BrainView& from, const String& body) {
+    String frame = {};
+    brain.brainHandler(&from, buildBrainMessage(frame, BrainTopic::replicateFleetState, body));
+  };
+
+  ProdigyFleetConfigure reply = {};
+  String state = {};
+  configure(true);
+  suite.expect(replies(reply) == 1 && !reply.success && reply.failure.size() > 0 && !brain.fleet.control.member(),
+               "fleet_is_refused_while_a_brain_cannot_hold_it");
+  acknowledge(peers[1], supported);
+  configure(true);
+  suite.expect(brain.fleet.control.member() && replies(reply) == 0, "fleet_reply_waits_for_the_other_brains");
+  suite.expect(states(peers[0], state) == 1 && states(peers[1], state) == 1, "fleet_state_reaches_every_brain");
+  ProdigyFleetState held = {};
+  suite.expect(BitseryEngine::deserializeSafe(state, held) && held.configurationGeneration == 1 && held.clusterPrivateKey == local.privateKey,
+               "fleet_state_is_whole");
+  String acknowledgement = {};
+  acknowledgement.append(reinterpret_cast<const uint8_t *>(&held.configurationGeneration), 8);
+  hear(peers[0], acknowledgement);
+  suite.expect(replies(reply) == 0, "fleet_reply_waits_for_the_last_brain");
+  hear(peers[1], acknowledgement);
+  suite.expect(replies(reply) == 1 && reply.success && reply.appliedGeneration == 1, "fleet_reply_names_what_every_brain_holds");
+
+  // Machines and containers.
+  uint64_t routed = 0, told = 0;
+  uint32_t routings = 0, notices = 0;
+  auto readMachine = [&]() {
+    routings = notices = 0;
+    forEachMessageInBuffer(neuron.wBuffer, [&](Message *message) {
+      const NeuronTopic topic = NeuronTopic(message->topic);
+      if (topic != NeuronTopic::fleetRouting && topic != NeuronTopic::fleetClusters) return;
+      if (!ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal())) return;
+      uint8_t *args = message->args;
+      String bytes = {};
+      uint128_t uuid = 0;
+      if (topic == NeuronTopic::fleetClusters) Message::extractArg<ArgumentNature::fixed>(args, uuid);
+      Message::extractToStringView(args, bytes);
+      ProdigyFleetRouting routing = {};
+      ProdigyFleetContainerNotice notice = {};
+      if (topic == NeuronTopic::fleetRouting && BitseryEngine::deserializeSafe(bytes, routing) && routing.tag == 0x21 && routing.routes.size() == 1)
+      {
+        routings += 1;
+        routed = routing.generation;
+      }
+      if (topic == NeuronTopic::fleetClusters && uuid == container.uuid && prodigyDecodeFleetContainerNotice(bytes.data(), bytes.size(), notice) &&
+          notice.clusters.size() == 2 && notice.clusters[1].replicates)
+      {
+        notices += 1;
+        told = notice.rosterGeneration;
+      }
+    });
+    neuron.wBuffer.clear();
+  };
+  readMachine();
+  suite.expect(routings == 1 && notices > 0 && told == 1, "fleet_reaches_the_machine_and_its_container");
+  String frame = {};
+  suite.expect(!brain.fleet.control.fleetMachineReaches(machine.uuid, 0x22), "fleet_route_is_not_used_before_the_machine_has_it");
+  brain.neuronHandler(&neuron, buildNeuronMessage(frame, NeuronTopic::fleetRouting, routed));
+  suite.expect(brain.fleet.control.fleetMachineReaches(machine.uuid, 0x22), "fleet_route_is_used_once_the_machine_has_it");
+
+  ProdigyCousinProgress progress = {};
+  progress.fromTag = 0x22;
+  progress.toTag = 0x21;
+  progress.state = ProdigyCousinStreamState::copying;
+  progress.bytesBehind = 99;
+  String progressBody = {};
+  (void)prodigyEncodeCousinProgress(progress, progressBody);
+  brain.neuronHandler(&neuron, buildNeuronMessage(frame, NeuronTopic::cousinProgress, container.uuid, progressBody));
+  const auto *known = brain.fleet.control.fleetProgress(container.applicationID, 3, 0x22, 0x21);
+  suite.expect(known != nullptr && known->progress.bytesBehind == 99, "fleet_keeps_the_progress_of_a_member");
+
+  brain.mothershipHandler(&control, buildMothershipMessage(frame, MothershipTopic::pullFleetStatus, String {}));
+  bool reported = false;
+  forEachMessageInBuffer(control.wBuffer, [&](Message *message) {
+    String bytes;
+    uint8_t *args = message->args;
+    Message::extractToStringView(args, bytes);
+    ProdigyFleetStatus status = {};
+    reported = MothershipTopic(message->topic) == MothershipTopic::pullFleetStatus && BitseryEngine::deserializeSafe(bytes, status) &&
+        status.tag == 0x21 && status.rosterGeneration == 1 && status.peers.size() == 1 && !status.peers[0].linkUp && status.progress.size() == 1;
+  });
+  control.wBuffer.clear();
+  suite.expect(reported, "fleet_status_is_reported");
+
+  // The loss of the machine's connection takes its routes back.
+  brain.fleet.control.machineGone(machine.uuid);
+  suite.expect(!brain.fleet.control.fleetMachineReaches(machine.uuid, 0x22), "fleet_route_ends_with_the_machine");
+
+  // Another Brain that holds a newer state is believed, whoever is the master.
+  roster.generation = 2;
+  ProdigyFleetState newer = held;
+  newer.configurationGeneration = 2;
+  suite.expect(prodigySignFleetRoster(roster, fleetPrivate, newer.roster), "fleet_newer_roster_signed");
+  String newerBody = {};
+  BitseryEngine::serialize(newerBody, newer);
+  hear(peers[1], newerBody);
+  uint64_t acknowledged = 0;
+  String last = {};
+  (void)states(peers[1], last);
+  if (last.size() == 8) std::memcpy(&acknowledged, last.data(), 8);
+  suite.expect(brain.fleet.control.held().configurationGeneration == 2 && acknowledged == 2, "fleet_follows_a_newer_state_and_confirms_it");
+  suite.expect(states(peers[0], last) == 1, "fleet_passes_a_newer_state_on");
+
+  // Without the lead it keeps the state and runs nothing.
+  brain.weAreMaster = false;
+  brain.fleet.control.reconcile();
+  suite.expect(brain.fleet.control.member() && brain.fleet.control.fleetRoster() == nullptr, "fleet_is_kept_without_the_lead");
+
+  brain.containers.clear();
+  brain.deployments.clear();
+  delete deployment;
+  brain.machinesByUUID.clear();
+  brain.machines.clear();
+  brain.brains.clear();
 }
 
 static void testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay(TestSuite& suite)
@@ -69283,6 +69665,8 @@ int main(void)
     testNeuronPendingLaunchStateUploadRetainsCanonicalUUID(suite);
     testNeuronPendingLaunchControlReplacementReissuesAuthenticatedReplay(suite);
     testNeuronKeepsSingleHolderNoticeForPendingLaunch(suite);
+    testNeuronRelaysFleetClustersAndProgress(suite);
+    testBrainRunsItsFleet(suite);
     testNeuronFreshScheduledStateUploadResumesOrdinarySpin(suite);
     testNeuronStateUploadSkipsExistingLiveContainer(suite);
     testNeuronControlClosePreservesExactOwnersUntilFreshInventory(suite);

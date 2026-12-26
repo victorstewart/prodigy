@@ -72,6 +72,8 @@ static inline cppsort::verge_adapter<cppsort::ska_sorter> sorter;
 #include <prodigy/brain/rack.h>
 #include <prodigy/brain/machine.h>
 #include <prodigy/brain/mothership.management.runtime.h>
+#include <prodigy/brain/fleet.state.h>
+#include <prodigy/brain/fleet.wake.h>
 #include <prodigy/operator.monitoring.h>
 #include <prodigy/operator.panels.h>
 #include <switchboard/common/local_container_subnet.h>
@@ -1738,8 +1740,143 @@ public:
     }
   }
 
+  // ---- fleet ----
 
+  // What the fleet owner (prodigy/brain/fleet.state.h) needs of this Brain.
+  class Fleet final : public ProdigyFleetHost {
+  public:
 
+    static constexpr int64_t tickMs = 1'000;
+
+    explicit Fleet(Brain& brain) : control(*this), brain(brain), wake([this] { control.drain(); }) {}
+
+    ProdigyFleetControl control;
+
+    void tick(void)
+    {
+      const int64_t nowMs = fleetNowMs();
+      if (lastTickMs != 0 && nowMs - lastTickMs < tickMs) return;
+      lastTickMs = nowMs;
+      // An exec that did not happen left it paused.
+      wake.arm();
+      control.reconcile();
+    }
+
+    bool quiesce(void) { return wake.quiesce(); }
+
+    int64_t fleetNowMs(void) const override { return Time::msSinceBoot(); }
+    int64_t fleetWallMs(void) const override { return Time::now<TimeResolution::ms>(); }
+    bool fleetMaster(void) const override { return brain.isActiveMaster() && !brain.promotionPending; }
+    uint128_t fleetClusterUUID(void) const override { return brain.brainConfig.clusterUUID; }
+    uint8_t fleetDatacenterTag(void) const override { return brain.brainConfig.datacenterFragment; }
+    uint128_t fleetBrainUUID(void) const override { return brain.selfBrainUUID(); }
+
+    void fleetBrainPeers(std::vector<BrainPeer>& peers) const override
+    {
+      for (BrainView *peer : brain.brains)
+      {
+        if (peer == nullptr || peer->retired) continue;
+        const bool connected = peer->registrationFresh && brain.peerSocketActive(peer);
+        peers.push_back({peer->uuid, connected && peer->fleetCapabilityAcknowledged, connected});
+      }
+    }
+
+    void persistFleetState(const ProdigyFleetState& state, std::function<void(bool)> done) override
+    {
+      brain.persistFleetState(state, [lifetime = std::weak_ptr<uint8_t>(brain.persistenceLifetime), done = std::move(done)](bool durable) {
+        if (!lifetime.expired()) done(durable);
+      });
+    }
+
+    void sendFleetState(uint128_t brainUUID, const String& body) override
+    {
+      for (BrainView *peer : brain.brains)
+      {
+        if (peer == nullptr || peer->uuid != brainUUID || peer->retired || !peer->registrationFresh ||
+            !peer->fleetCapabilityAcknowledged || !brain.peerSocketActive(peer)) continue;
+        Message::construct(peer->wBuffer, BrainTopic::replicateFleetState, body);
+        Ring::queueSend(peer);
+        return;
+      }
+    }
+
+    void fleetMachines(std::vector<uint128_t>& machines) const override
+    {
+      for (const Machine *machine : brain.machines)
+        if (brain.neuronTakesFleet(machine)) machines.push_back(machine->uuid);
+    }
+
+    void sendFleetRouting(uint128_t machineUUID, ProdigyFleetRouting& routing) override
+    {
+      const auto found = brain.machinesByUUID.find(machineUUID);
+      if (found == brain.machinesByUUID.end() || !brain.neuronTakesFleet(found->second)) return;
+      Machine *machine = found->second;
+      String serialized = {};
+      BitseryEngine::serialize(serialized, routing);
+      Message::construct(machine->neuron.wBuffer, NeuronTopic::fleetRouting, serialized);
+      OPENSSL_cleanse(serialized.data(), serialized.size());
+      Ring::queueSend(&machine->neuron);
+      // Until now it could not be told whether it takes the containers' part.
+      uint64_t& told = toldContainers[machineUUID];
+      if (told == machine->neuron.ioGeneration) return;
+      told = machine->neuron.ioGeneration;
+      brain.sendFleetClustersToMachine(machine);
+    }
+
+    void fleetContainersOutdated(void) override
+    {
+      for (const auto& [_, container] : brain.containers) brain.sendFleetClusters(container);
+    }
+
+    void startFleetWake(int fd) override { wake.start(fd); }
+    void stopFleetWake(void) override { wake.stop(); }
+
+  private:
+
+    Brain& brain;
+    ProdigyFleetWake wake;
+    int64_t lastTickMs = 0;
+    // The connection of each machine on which its containers' part was sent.
+    bytell_hash_map<uint128_t, uint64_t> toldContainers;
+  };
+
+  Fleet fleet {*this};
+
+  // Writes the state on this Brain's disk. A Brain without a store, as in the
+  // unit tests, holds it in memory only.
+  virtual void persistFleetState(const ProdigyFleetState& state, std::function<void(bool)> done)
+  {
+    (void)state;
+    done(true);
+  }
+
+  bool quiesceFleetForBundleExec(void) override { return fleet.quiesce(); }
+
+  // Only a Neuron of the same bundle is known to have the fleet topics.
+  bool neuronTakesFleet(const Machine *machine) const
+  {
+    return neuronRunsMasterBundle(machine) && machine->neuron.bootstrapRegistrationGeneration == machine->neuron.ioGeneration &&
+           machine->neuron.reportedBinaryVersionIOGeneration == machine->neuron.ioGeneration &&
+           machine->neuron.reportedBinaryVersion >= ProdigyFleetMinimumVersion;
+  }
+
+  void sendFleetClusters(ContainerView *container) override
+  {
+    if (container == nullptr || container->machine == nullptr || !isActiveMaster() || !neuronTakesFleet(container->machine)) return;
+    const auto deployment = deployments.find(container->deploymentID);
+    if (deployment == deployments.end() || deployment->second == nullptr || deployment->second->plan.fleet.absent()) return;
+    ProdigyFleetContainerNotice notice = {};
+    String body = {};
+    if (!fleet.control.containerNotice(deployment->second->plan.fleet, notice) || !prodigyEncodeFleetContainerNotice(notice, body)) return;
+    container->machine->queueSend(NeuronTopic::fleetClusters, container->uuid, body);
+  }
+
+  void sendFleetClustersToMachine(const Machine *machine)
+  {
+    if (machine == nullptr || !neuronTakesFleet(machine)) return;
+    for (const auto& [_, container] : containers)
+      if (container != nullptr && container->machine == machine) sendFleetClusters(container);
+  }
 
   class StatefulStoreReceiptCache {
   public:
@@ -32214,6 +32351,7 @@ public:
     flushCommittedAuthorityReplies();
     flushProvisioningAcknowledgements();
     reconcileMothershipManagementEndpoint();
+    fleet.tick();
     observeOperatorIssues();
     forgetUnwantedOperatorMonitoring(Time::msSinceBoot());
     expirePanelReads(Time::msSinceBoot());
@@ -32982,6 +33120,7 @@ public:
         machine->reportedFragment = 0;
         machinesAwaitingPostCloseInventory.insert(machine->uuid);
         noteSingleHolderMachineStreamLost(machine);
+        fleet.control.machineGone(machine->uuid);
       }
 
       neuron->cancelSuspended();
@@ -40738,6 +40877,7 @@ public:
     // heartbeat acknowledgements continue after we relinquish authority.
     publishLocalMasterIdentity();
     reconcileMothershipManagementEndpoint();
+    fleet.control.reconcile();
   }
 
   // A takeover opens a term above every term this Brain can observe: its own
@@ -41024,6 +41164,7 @@ public:
 #endif
     // The unix control socket is armed above: the endpoint can now serve.
     reconcileMothershipManagementEndpoint();
+    fleet.control.reconcile();
     // Before anything can miss a machine that is only rebooting for its update.
     for (BrainView *peer : brains)
       if (peer != nullptr) peer->issuedOSUpdatesFollowed = false;
@@ -57217,7 +57358,8 @@ public:
     static constexpr uint64_t baseCapabilities = uint64_t(1 | 2 | 4) | ProdigyProvisioningFreezeCapability |
         ProdigyOperatorDevicesCapability | ProdigyPanelsCapability | ProdigyOSUpdateStopCapability |
         ProdigyGrowthMaximumCapability | ProdigyTransportCredentialCompactionCapability |
-        ProdigyRetainedContainersCapability | ProdigyIssuedOSUpdatesCapability | ProdigyShardGrowthCapability;
+        ProdigyRetainedContainersCapability | ProdigyIssuedOSUpdatesCapability | ProdigyShardGrowthCapability |
+        ProdigyFleetCapability;
     static_assert(((aegisCapabilities | baseCapabilities) & ProdigyRetiredBrainCapabilityBits) == 0);
     // During enrollment both peers can already decode the active schema.
     // Advertise reader support even when one peer finishes a round first.
@@ -57584,6 +57726,16 @@ public:
           Message::extractToStringView(args, serialized);
           BrainIssuedOSUpdates list = {};
           if (bv != nullptr && bv->registrationFresh && BitseryEngine::deserializeSafe(serialized, list)) takeIssuedOSUpdates(bv, list);
+          break;
+        }
+      case BrainTopic::replicateFleetState:
+        {
+          // Any Brain of the cluster may hold the newest state, so it does not
+          // matter whether the sender is the master.
+          String serialized;
+          Message::extractToStringView(args, serialized);
+          if (bv != nullptr && bv->registrationFresh && bv->retired == false && bv->uuid != 0)
+            fleet.control.receiveState(bv->uuid, serialized);
           break;
         }
       case BrainTopic::replicateMetricsSnapshot:
@@ -58095,6 +58247,7 @@ public:
           bv->transportCredentialCompactionCapabilityAcknowledged = false;
           bv->retainedContainersCapabilityAcknowledged = false;
           bv->issuedOSUpdatesCapabilityAcknowledged = false;
+          bv->fleetCapabilityAcknowledged = false;
           bv->growthMaximumCapabilityAcknowledged = false;
           bv->panelsCapabilityAcknowledged = false;
           bv->containerRetirementCapabilityAcknowledged = false;
@@ -58925,6 +59078,8 @@ public:
           bv->transportCredentialCompactionCapabilityAcknowledged = (capabilities & ProdigyTransportCredentialCompactionCapability) != 0;
           bv->retainedContainersCapabilityAcknowledged = (capabilities & ProdigyRetainedContainersCapability) != 0;
           bv->issuedOSUpdatesCapabilityAcknowledged = (capabilities & ProdigyIssuedOSUpdatesCapability) != 0;
+          bv->fleetCapabilityAcknowledged = (capabilities & ProdigyFleetCapability) != 0;
+          if (bv->fleetCapabilityAcknowledged) fleet.control.brainReady(bv->uuid);
           if (peerIsCurrentMasterAuthority(bv)) forgetIssuedOSUpdatesUnder(bv);
           sendIssuedOSUpdates(bv);
           bv->growthMaximumCapabilityAcknowledged = (capabilities & ProdigyGrowthMaximumCapability) != 0;
@@ -67166,6 +67321,46 @@ public:
           flushCommittedAuthorityReplies();
           break;
         }
+      case MothershipTopic::configureFleet:
+        {
+          // request{4}
+          String serializedRequest;
+          Message::extractToStringView(args, serializedRequest);
+          ProdigyFleetConfigure request = {};
+          if (BitseryEngine::deserializeSafe(serializedRequest, request) == false)
+          {
+            ProdigyFleetConfigure refusal = {};
+            refusal.failure.assign("invalid fleet configuration payload"_ctv);
+            String serializedRefusal;
+            BitseryEngine::serialize(serializedRefusal, refusal);
+            Message::construct(mothership->wBuffer, MothershipTopic::configureFleet, serializedRefusal);
+          }
+          else
+          {
+            // Answers once the fleet is durable here and the other Brains had
+            // the chance to store it too.
+            fleet.control.configure(request, [this, lifetime = std::weak_ptr<uint8_t>(persistenceLifetime), stream = mothership,
+                                              incarnation = mothership->connectionIncarnation](ProdigyFleetConfigure& reply) {
+              if (lifetime.expired() || activeMotherships.contains(stream) == false || stream->connectionIncarnation != incarnation ||
+                  streamIsActive(stream) == false || Ring::socketIsClosing(stream)) return;
+              String serializedReply;
+              BitseryEngine::serialize(serializedReply, reply);
+              Message::construct(stream->wBuffer, MothershipTopic::configureFleet, serializedReply);
+              (void)flushActiveMothershipSendBuffer(stream, "fleet-configured");
+            });
+          }
+          OPENSSL_cleanse(request.clusterPrivateKey.data(), request.clusterPrivateKey.size());
+          break;
+        }
+      case MothershipTopic::pullFleetStatus:
+        {
+          ProdigyFleetStatus status = {};
+          fleet.control.status(status);
+          String serializedStatus;
+          BitseryEngine::serialize(serializedStatus, status);
+          Message::construct(mothership->wBuffer, MothershipTopic::pullFleetStatus, serializedStatus);
+          break;
+        }
       case MothershipTopic::configureManagementEndpoint:
         {
           // request{4}
@@ -70557,6 +70752,7 @@ public:
           // stream. The durable fragment restore and inventory may complete
           // on a later turn with no second registration from this Neuron.
           neuron->bootstrapRegistrationGeneration = neuron->ioGeneration;
+          fleet.control.machineReady(machine->uuid);
           if (restorePendingLocalMachineFragment(machine) == false)
           {
             break;
@@ -71153,6 +71349,7 @@ public:
                 container->advertisementPairing(pairing.secret, pairing.address, pairing.service, 0, false);
               }
               sendSingleHolderStatus(container);
+              sendFleetClusters(container);
             }
             noteContainerCredentialBundleApplied(container, plan.hasCredentialBundle ? &plan.credentialBundle : nullptr);
             deploymentIt->second->restoreShardGrowthSubscriptions(container, plan, uploadedState, container->runtimeReady);
@@ -71479,6 +71676,7 @@ public:
           // members their single-holder status again, re-pair any member
           // demoted while it was away, then re-decide.
           noteSingleHolderMachineStateUploaded(neuron->machine);
+          sendFleetClustersToMachine(neuron->machine);
           bool replayMissingExactOwners = false;
           if (postCloseInventory)
           {
@@ -71734,6 +71932,29 @@ public:
           Message::extractArg<ArgumentNature::fixed>(args, retiring);
           Message::extractArg<ArgumentNature::fixed>(args, confirmed);
           notePairingHandoverAnswer(neuron->machine, containerUUID, retiring, confirmed == 1, Time::msSinceBoot());
+          break;
+        }
+      case NeuronTopic::fleetRouting:
+        {
+          // generation(8)
+          uint64_t generation = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, generation);
+          if (neuron->machine != nullptr) fleet.control.machineConfirmed(neuron->machine->uuid, generation);
+          break;
+        }
+      case NeuronTopic::cousinProgress:
+        {
+          // containerUUID(16) body{4}: only the machine that runs the member
+          // can report for it.
+          uint128_t containerUUID = 0;
+          String body = {};
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          Message::extractToStringView(args, body);
+          ProdigyCousinProgress progress = {};
+          const auto it = containers.find(containerUUID);
+          if (it == containers.end() || it->second == nullptr || neuron->machine == nullptr || it->second->machine != neuron->machine ||
+              prodigyDecodeCousinProgress(body.data(), body.size(), progress) == false) break;
+          fleet.control.noteProgress(containerUUID, it->second->applicationID, it->second->shardGroup, progress);
           break;
         }
       case NeuronTopic::panel:
