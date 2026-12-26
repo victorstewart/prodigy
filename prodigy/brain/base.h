@@ -723,7 +723,7 @@ public:
   // The /64 that a cluster of a fleet keeps for its gateway and link
   // (prodigyFleetReservedSubnet). cidr 0 outside a fleet. No new address is
   // given out of it.
-  IPPrefix fleetReservedSubnet = {};
+  virtual IPPrefix fleetReservedSubnet(void) const { return {}; }
 
   BrainIaaS *iaas = nullptr;
 

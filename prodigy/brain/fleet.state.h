@@ -154,6 +154,14 @@ public:
   // by Mothership yet.
   bool removed(void) const { return !roster.clusters.empty() && localTag == 0; }
 
+  // The /64 of this cluster's slice that no application may use, or cidr 0.
+  IPPrefix reservedSubnet(void) const
+  {
+    IPPrefix reserved = {};
+    if (!member() || !prodigyFleetReservedSubnet(roster.aggregate, localTag, reserved)) reserved = {};
+    return reserved;
+  }
+
   // MothershipTopic::configureFleet on the master. Repeating a request is
   // harmless. `done` runs once the state is durable here and the reachable
   // Brains have confirmed it or had time to.

@@ -395,7 +395,8 @@ static void leaving(World& world)
   expect(world.configure(1, false, reply) && reply.success && world.until([&] { return world.lead(2).held().roster.bytes.equals(world.sign().bytes); }),
          "it_is_removed_without_it");
   for (uint32_t index = 0; index < 3; ++index) world.start(3, index);
-  expect(world.until([&] { return world.lead(3).removed(); }), "on_its_return_it_learns_that_it_left");
+  expect(world.lead(3).reservedSubnet().cidr == 64 && world.until([&] { return world.lead(3).removed(); }) && world.lead(3).reservedSubnet().cidr == 0,
+         "on_its_return_it_learns_that_it_left");
   expect(world.until([&] { return !world.master(3).routings.empty() && world.master(3).routings[3001].tag == 0; }) && world.lead(3).fleetRoster() == nullptr,
          "and_takes_its_machines_off_the_fleet");
   ProdigyFleetContainerNotice notice = {};
