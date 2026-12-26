@@ -2,6 +2,7 @@
 
 #include <prodigy/dev/tests/test_scratch.h>
 #include <prodigy/ingress.validation.h>
+#include <prodigy/machine.leave.h>
 #include <prodigy/mothership/mothership.fleet.h>
 #include <services/debug.h>
 
@@ -35,6 +36,11 @@ public:
   RoutableSubnetRegistryReport subnets;
   RoutableResourceLeaseReport leases;
   ClusterTopology topology;
+  uint64_t version = ProdigyBinaryVersion;
+  std::vector<ProdigyMachinesLeave> leaves; // what drainMachines asked
+  ProdigyMachineLeaveState leaveState = ProdigyMachineLeaveState::busy;
+  uint32_t busyLooks = 0; // so often a leaving machine is not empty yet
+  std::vector<std::pair<uint32_t, uint32_t>> changes; // machines added and removed, by request
   uint32_t looks = 0;
   bool peerLinkUp = true;
   std::string trouble;
@@ -199,6 +205,30 @@ private:
           reply.topology = topology;
           return answer(fd, message->topic, reply);
         }
+      case MothershipTopic::pullClusterReport:
+        {
+          ClusterStatusReport report = {};
+          MachineStatusReport& master = report.machineReports.emplace_back();
+          master.currentMaster = true;
+          master.runningProdigyVersion.assign(std::to_string(version).c_str());
+          return answer(fd, message->topic, report);
+        }
+      case MothershipTopic::drainMachines:
+        {
+          ProdigyMachinesLeave request = {};
+          if (!read(message, request) || !prodigyMachinesLeaveRequestValid(request)) break;
+          leaves.push_back(request);
+          const bool wait = request.action == ProdigyMachineLeaveAction::drain && busyLooks > 0;
+          if (wait) --busyLooks;
+          for (ProdigyLeavingMachine& machine : request.machines)
+          {
+            machine.state = wait ? leaveState : ProdigyMachineLeaveState::empty;
+            machine.containers = wait ? 2 : 0;
+            if (wait) machine.reason.assign("stand-in reason"_ctv);
+          }
+          request.success = true;
+          return answer(fd, message->topic, request);
+        }
       case MothershipTopic::pullRoutableSubnets: return answer(fd, message->topic, subnets);
       case MothershipTopic::pullRoutableResourceLeases: return answer(fd, message->topic, leases);
       default: break;
@@ -211,6 +241,7 @@ private:
   void changeMachines(const AddMachines& request)
   {
     if (request.adoptedMachines.empty() && request.removedMachines.empty()) return;
+    changes.emplace_back(uint32_t(request.adoptedMachines.size()), uint32_t(request.removedMachines.size()));
     for (const ClusterMachine& leaving : request.removedMachines)
       std::erase_if(topology.machines, [&](const ClusterMachine& machine) { return machine.uuid == leaving.uuid; });
     for (const ClusterMachine& arriving : request.adoptedMachines)

@@ -127,7 +127,8 @@ enum class BrainTimeoutFlags : uint64_t {
   deploymentRecoveryRecheck,
   singleHolderRecheck,
   conditionalHandoffProgress,
-  removalMasterHandoff
+  removalMasterHandoff,
+  leavingMachinesRecheck
 };
 
 static inline bool brainAddCertificateSubjectAltNames(X509 *cert, const Vector<String>& dnsSans, const Vector<IPAddress>& ipSans)
@@ -2809,6 +2810,8 @@ public:
   constexpr static uint64_t machineRetirementJournalMinimumPeerVersion = 5;
   TimeoutPacket machineRetirementRecheck;
   bool machineRetirementRecheckArmed = false;
+  TimeoutPacket leavingMachinesRecheck;
+  bool leavingMachinesRecheckArmed = false;
   TimeoutPacket deploymentRecoveryRecheck;
   bool deploymentRecoveryRecheckArmed = false;
   // A retirement transition must not let the recheck advance to provider
@@ -16472,10 +16475,10 @@ public:
         });
   }
 
-  // An OS update drains the machine that the predecessor leaves.
+  // An OS update, or its removal, drains the machine that the predecessor leaves.
   static bool relocationMachineServes(const Machine *machine, bool predecessor)
   {
-    return prodigyMachineReadyForScheduling(machine) ||
+    return (predecessor ? prodigyMachineServes(machine) : prodigyMachineReadyForScheduling(machine)) ||
         (predecessor && machine != nullptr && machine->state == MachineState::updatingOS && !machine->osUpdateCommandIssued &&
          machine->runtimeReady && neuronControlStreamActive(machine));
   }
@@ -16713,7 +16716,7 @@ public:
           live->second->machine == nullptr || live->second->machine->uuid != member.machineUUID ||
           !machines.contains(live->second->machine) || !brainConfig.configBySlug.contains(live->second->machine->slug) ||
           live->second->state != ContainerState::healthy || !live->second->runtimeReady ||
-          !prodigyMachineReadyForScheduling(live->second->machine) ||
+          !prodigyMachineServes(live->second->machine) ||
           !statefulServingResourceObservationSupported(live->second->machine) ||
           live->second->runtime_nLogicalCores != applicationSharedCPUCoreHint(current->targetConfig) ||
           live->second->runtime_memoryMB != current->targetConfig.totalMemoryMB() ||
@@ -17538,7 +17541,7 @@ public:
       auto *container = live->second;
       if (!container->machine || container->machine->uuid != member.machineUUID ||
           container->shardGroup != member.shardGroup || container->state != ContainerState::healthy ||
-          !container->runtimeReady || !prodigyMachineReadyForScheduling(container->machine) ||
+          !container->runtimeReady || !prodigyMachineServes(container->machine) ||
           !statefulServingResourceObservationSupported(container->machine) || statefulReseedRequired(container) ||
           container->machine->memoryMB_available < 0 || !container->machine->storageReservationsFit() ||
           !relocationResourcesObserved(*deployment, move, *container)) return false;
@@ -17805,7 +17808,7 @@ public:
       auto *machine = live->machine;
       if (live->deploymentID != move.deploymentID || !owner->second->containers.contains(live) ||
           !machine || live->state != ContainerState::healthy || !live->runtimeReady ||
-          !prodigyMachineReadyForScheduling(machine) || !conditionalHandoffNeuronCurrent(machine) ||
+          !prodigyMachineServes(machine) || !conditionalHandoffNeuronCurrent(machine) ||
           std::none_of(statefulServingRuntimeStates.begin(), statefulServingRuntimeStates.end(), [&](const auto& sealed) {
             const auto& position = sealed.plan.statefulTopology;
             return sealed.plan.uuid == uuid && sealed.machineUUID == machine->uuid &&
@@ -39718,7 +39721,7 @@ public:
   {
     for (Machine *machine : machines)
     {
-      if (prodigyMachineReadyForScheduling(machine))
+      if (prodigyMachineServes(machine))
       {
         return true;
       }
@@ -42734,7 +42737,7 @@ public:
       if (member.source != ClusterMachineSource::created || !member.cloud.schema.equals(slug)) continue;
       if (std::none_of(machines.begin(), machines.end(), [&](Machine *machine) {
             return machine && machine->slug.equals(slug) && machine->cloudID.equals(member.cloud.cloudID) &&
-                (!member.uuid || machine->uuid == member.uuid) && prodigyMachineReadyForScheduling(machine) &&
+                (!member.uuid || machine->uuid == member.uuid) && prodigyMachineServes(machine) &&
                 ApplicationDeployment::currentPlacementInventory(machine);
           })) return true;
     }
@@ -43476,6 +43479,21 @@ public:
     deploymentRecoveryRecheck.flags = uint64_t(BrainTimeoutFlags::deploymentRecoveryRecheck);
     deploymentRecoveryRecheck.setTimeoutMs(1000);
     Ring::queueTimeout(&deploymentRecoveryRecheck);
+  }
+
+  // prodigy/brain/machine.leave.h: machines that are about to be removed.
+  void answerMachinesLeave(const ProdigyMachinesLeave& request, ProdigyMachinesLeave& reply);
+  bool recheckLeavingMachines(void);
+  String machineRemovalRefusal(const Vector<Machine *>& leaving);
+
+  void armLeavingMachinesRecheck(void)
+  {
+    if (leavingMachinesRecheckArmed || RingDispatcher::dispatcher == nullptr || Ring::getRingFD() <= 0) return;
+    leavingMachinesRecheckArmed = true;
+    leavingMachinesRecheck.dispatcher = this;
+    leavingMachinesRecheck.flags = uint64_t(BrainTimeoutFlags::leavingMachinesRecheck);
+    leavingMachinesRecheck.setTimeoutMs(1'000);
+    Ring::queueTimeout(&leavingMachinesRecheck);
   }
 
   bool terminalMachineRetirementPending(void) const
@@ -44567,7 +44585,7 @@ public:
   bool machineEligibleForOSUpdate(Machine *machine) const
   {
     const OperatingSystemUpdatePolicy *policy = osUpdatePolicyForMachine(machine);
-    if (machine == nullptr || policy == nullptr || machine->uuid == 0 || machine->state != MachineState::healthy || machine->osVersionID.size() == 0 || machine->osVersionID.equals(policy->targetVersionID) || neuronControlStreamActive(machine) == false)
+    if (machine == nullptr || policy == nullptr || machine->uuid == 0 || machine->state != MachineState::healthy || machine->leavingUntilMs != 0 || machine->osVersionID.size() == 0 || machine->osVersionID.equals(policy->targetVersionID) || neuronControlStreamActive(machine) == false)
     {
       return false;
     }
@@ -44754,7 +44772,9 @@ public:
 
   bool handoffMasterBeforeLocalOSUpdate(Machine *machine)
   {
-    BrainView *target = selectMasterHandoffPeer([this](const BrainView *peer) { return machineAtOSUpdateTargetVersion(peer->machine); });
+    BrainView *target = selectMasterHandoffPeer([this](const BrainView *peer) {
+      return machineAtOSUpdateTargetVersion(peer->machine) && peer->machine->leavingUntilMs == 0;
+    });
     if (target == nullptr)
     {
       basics_log("os update local master defer uuid=%llu private4=%u reason=no-updated-brain-handoff-target\n",
@@ -62197,6 +62217,14 @@ public:
         }
       }
 
+      if (response.failure.size() == 0 && !request.removedMachines.empty())
+      {
+        Vector<Machine *> leaving;
+        for (const ClusterMachine& removedMachine : request.removedMachines)
+          if (Machine *machine = removedMachine.uuid ? findMachineByUUID(removedMachine.uuid) : nullptr; machine != nullptr) leaving.push_back(machine);
+        response.failure = machineRemovalRefusal(leaving);
+      }
+
       if (response.failure.size() == 0)
       {
         for (const ClusterMachine& removedMachine : request.removedMachines)
@@ -65038,7 +65066,7 @@ public:
     }
     for (Machine *machine : machines)
     {
-      if (machine != nullptr && machine->state == MachineState::healthy && machine->runtimeReady && machine->storageMB_available > 0)
+      if (machine != nullptr && machine->state == MachineState::healthy && machine->runtimeReady && machine->leavingUntilMs == 0 && machine->storageMB_available > 0)
         report.readySchedulableStorageBytes += uint64_t(machine->storageMB_available) * 1024ull * 1024ull;
     }
     String serializedAuthority = {}, authorityDigest = {};
@@ -67952,6 +67980,20 @@ public:
           pending.deadlineMs = Time::msSinceBoot() + 30000;
           pendingMachineGoneReplies.push_back(std::move(pending));
           flushCommittedAuthorityReplies();
+          break;
+        }
+      case MothershipTopic::drainMachines:
+        {
+          ProdigyMachinesLeave request = {}, reply = {};
+          if (!ProdigyIngressValidation::extractMachinesLeaveRequest(args, message->terminal(), request))
+          {
+            queueCloseIfActive(mothership, "invalid-drain-machines");
+            return;
+          }
+          answerMachinesLeave(request, reply);
+          String bytes = {};
+          BitseryEngine::serialize(bytes, reply);
+          Message::construct(mothership->wBuffer, MothershipTopic::drainMachines, bytes);
           break;
         }
       case MothershipTopic::freezeProvisioning:
@@ -73484,3 +73526,4 @@ public:
 #include <prodigy/brain/routable.subnet.control.h>
 #include <prodigy/brain/deployments.h>
 #include <prodigy/brain/fleet.client.control.h>
+#include <prodigy/brain/machine.leave.h>

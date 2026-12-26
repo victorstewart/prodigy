@@ -12,8 +12,8 @@ containerLogs [target] [application] [optional maximum bytes]
 updateProdigy [target] [binary or bundle]
 removeCluster [name|clusterUUID] [--brains-unreachable|--resume-after-dns-teardown]
 listMachinePurchases [name|clusterUUID] [--provisioning]
-setClusterMachines [name|clusterUUID] [json|-|@path]
-setLocalClusterMembership [name|clusterUUID] [json|-|@path]
+setClusterMachines [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]
+setLocalClusterMembership [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]
 confirmMachineGone [name|clusterUUID] [machineUUID] [optional remaining voting Brains]
 unfreezeProvisioning [name|clusterUUID]
 resumeOSUpdates [name|clusterUUID]
@@ -57,7 +57,7 @@ Run it only when the machine will never return. Without the last argument the co
 
 ### Machines removed from a cluster that lists its machines
 
-A local cluster, and a remote one [without a cloud provider](../run-clusters/private-machines.md#a-cluster-without-a-cloud-provider), list their own machines. `setLocalClusterMembership` changes the list of the first, `setClusterMachines` that of the second. These commands and `removeCluster` wipe each machine that leaves over SSH. A machine that cannot be reached keeps the cluster's keys and state. The command then wipes the others, fails, and names what is left. Make the machine reachable and repeat the command.
+A local cluster, and a remote one [without a cloud provider](../run-clusters/private-machines.md#a-cluster-without-a-cloud-provider), list their own machines. `setLocalClusterMembership` changes the list of the first, `setClusterMachines` that of the second. Both first [empty the machines that leave](#when-a-removal-is-refused). These commands and `removeCluster` wipe each machine that leaves over SSH. A machine that cannot be reached keeps the cluster's keys and state. The command then wipes the others, fails, and names what is left. Make the machine reachable and repeat the command.
 
 If the current master runs on a machine that leaves, it first hands its role to a Brain that stays, and Mothership repeats the request there for up to a minute. The command fails and changes nothing if no Brain would stay, or if fewer than a majority of the ones that stay are healthy. Add a Brain with a separate command first, or wait until they are healthy, then repeat the command.
 
@@ -66,6 +66,23 @@ If the machine will never return, run `confirmMachineGone <cluster> <machineUUID
 If the cluster has a DNS provider, the first `removeCluster` already removed its DNS records. Repeat it with the cluster UUID and `--resume-after-dns-teardown`.
 
 In a local cluster, `includeLocalMachine` cannot add the machine that runs Mothership to an existing cluster. List that machine in `machines`, with an SSH address that the cluster's Brains can reach.
+
+### When a removal is refused
+
+`setClusterMachines` and `setLocalClusterMembership` remove a machine only when nothing runs on it any more, or when it is out of service. They wait up to 1800 seconds for that. If the time is over, they remove nothing and name what still runs there.
+
+| Option | Effect |
+| --- | --- |
+| `--wait=<seconds>` | Waits up to this long, at most 86400 seconds. |
+| `--now` | Does not wait. What runs on the machine stops with it and starts elsewhere if there is room. |
+| `--accept-data-loss` | As `--now`, and also removes machines that the next rule protects. |
+
+In every cluster, the Brain also refuses a removal after which a shard group of a stateful application would keep no healthy majority of its copies, because writes that it confirmed could be lost. The refusal names the application and the shard group. Before this rule, `setLocalClusterMembership` removed such a machine without a question.
+
+- One dead machine of three is no obstacle. The two other copies are a majority, so the removal goes ahead without an option.
+- If a shard group has already lost its majority to dead machines, repair one of them if you can. If they will never return, their copies are lost anyway: repeat the command with `--accept-data-loss`. Then use [`confirmMachineGone`](#machines-removed-from-a-cluster-that-lists-its-machines) for each machine that cannot be wiped.
+
+A cluster whose master runs a version older than 78 does none of this. The command says so and removes the machine at once.
 
 ## Fleet commands
 

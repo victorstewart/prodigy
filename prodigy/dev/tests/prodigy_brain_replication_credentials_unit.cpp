@@ -13864,6 +13864,165 @@ static void testOSUpdateSchedulerGatesTargetVMsConcurrencyAndReimages(TestSuite&
   suite.expect(vm.osUpdateCommandIssued == false, "os_update_scheduler_no_command_during_reimage");
 }
 
+// Machines that the operator is about to remove (prodigy/brain/machine.leave.h),
+// each with one member of a stateful deployment's only shard group.
+struct MachineLeaveFixture : OSUpdateStatefulGroupFixture {
+  ProdigyMachinesLeave reply = {};
+
+  explicit MachineLeaveFixture(uint32_t nMembers = 3)
+      : OSUpdateStatefulGroupFixture(false, nMembers)
+  {
+    brain.brainConfig.clusterUUID = 0x7510;
+    brain.brainConfig.osUpdatesEnabled = false;
+    for (Machine& machine : machines) machine.runtimeReady = true;
+  }
+
+  ProdigyMachinesLeave request(std::initializer_list<uint32_t> indexes, ProdigyMachineLeaveAction action = ProdigyMachineLeaveAction::drain) const
+  {
+    ProdigyMachinesLeave asked = {};
+    asked.clusterUUID = 0x7510;
+    asked.action = action;
+    for (uint32_t index : indexes) asked.machines.emplace_back().machineUUID = 0x7500 + index;
+    return asked;
+  }
+
+  // Over the wire, as Mothership asks.
+  bool ask(std::initializer_list<uint32_t> indexes, ProdigyMachineLeaveAction action = ProdigyMachineLeaveAction::drain)
+  {
+    ProdigyMachinesLeave asked = request(indexes, action);
+    String bytes = {}, frame = {}, answered = {};
+    BitseryEngine::serialize(bytes, asked);
+    Mothership mothership;
+    mothership.isFixedFile = true;
+    mothership.fslot = 1;
+    (void)brain.activateMothershipConnection(&mothership);
+    brain.mothershipHandler(&mothership, buildMothershipMessage(frame, MothershipTopic::drainMachines, bytes));
+    brain.activeMotherships.erase(&mothership);
+    reply = {};
+    if (mothership.wBuffer.size() < sizeof(Message)) return false;
+    Message *response = reinterpret_cast<Message *>(mothership.wBuffer.data());
+    uint8_t *args = response->args;
+    return MothershipTopic(response->topic) == MothershipTopic::drainMachines &&
+           ProdigyIngressValidation::extractVariableStringView(args, response->terminal(), answered) &&
+           BitseryEngine::deserializeSafe(answered, reply) && prodigyMachinesLeaveReplyValid(asked, reply) && reply.success;
+  }
+
+  bool is(uint32_t entry, ProdigyMachineLeaveState state, uint32_t containers, const char *reason = nullptr)
+  {
+    const ProdigyLeavingMachine& machine = reply.machines[entry];
+    const bool ok = machine.state == state && machine.containers == containers &&
+                    (reason == nullptr ? machine.reason.empty() : says(machine.reason, reason));
+    if (!ok) std::fprintf(stderr, "machine %u: state=%u containers=%u reason=%s\n", entry, unsigned(machine.state), machine.containers, String(machine.reason).c_str());
+    return ok;
+  }
+};
+
+static void testMachinesLeave(TestSuite& suite)
+{
+  using State = ProdigyMachineLeaveState;
+  // It gives up its member, takes nothing new, and still serves meanwhile.
+  {
+    MachineLeaveFixture fx;
+    suite.expect(fx.ask({0}) && fx.is(0, State::noRoom, 1, "no other machine has room"), "leaving_machine_names_what_it_waits_for");
+    suite.expect(fx.members[0]->drainAwaitingCapacity && prodigyMachineServes(&fx.machines[0]) && !prodigyMachineReadyForScheduling(&fx.machines[0]) &&
+                     prodigyMachineReadyForScheduling(&fx.machines[1]) && fx.machines[0].state == MachineState::healthy,
+                 "leaving_machine_serves_but_takes_nothing_new");
+    fx.brain.brainConfig.osUpdatesEnabled = true;
+    suite.expect(!fx.brain.machineEligibleForOSUpdate(&fx.machines[0]) && fx.brain.machineEligibleForOSUpdate(&fx.machines[1]), "leaving_machine_gets_no_os_update");
+    fx.brain.containers.erase(fx.members[0]->uuid);
+    fx.machines[0].containersByDeploymentID.map.clear();
+    suite.expect(fx.ask({0}) && fx.is(0, State::empty, 0), "leaving_machine_is_empty_once_its_member_is_gone");
+
+    suite.expect(fx.brain.leavingMachinesRecheckArmed && fx.brain.recheckLeavingMachines(), "leaving_machine_is_rechecked");
+    fx.machines[0].leavingUntilMs = Time::msSinceBoot() - 1;
+    suite.expect(!fx.brain.recheckLeavingMachines() && prodigyMachineReadyForScheduling(&fx.machines[0]), "machine_nobody_asks_about_returns_to_work");
+    suite.expect(fx.ask({0}) && !prodigyMachineReadyForScheduling(&fx.machines[0]) && fx.ask({0}, ProdigyMachineLeaveAction::keep) &&
+                     prodigyMachineReadyForScheduling(&fx.machines[0]), "kept_machine_returns_to_work_at_once");
+  }
+
+  // A shard group gives up one member at a time, and none while it is weak.
+  {
+    MachineLeaveFixture fx;
+    suite.expect(fx.ask({0, 1}) && fx.is(0, State::noRoom, 1, "no other machine has room") && fx.is(1, State::noRoom, 1, "moves off that one first") &&
+                     !fx.members[1]->drainAwaitingCapacity, "leaving_machines_share_a_group_in_turn");
+  }
+  {
+    MachineLeaveFixture fx;
+    fx.members[2]->runtimeReady = false;
+    suite.expect(fx.ask({0}) && fx.is(0, State::busy, 1, "is not runtime-ready") && !fx.members[0]->drainAwaitingCapacity,
+                 "leaving_machine_waits_for_a_weak_group");
+  }
+
+  // Machines with nothing to move.
+  {
+    MachineLeaveFixture fx(1);
+    fx.machines[1].state = MachineState::unresponsive;
+    suite.expect(fx.ask({1, 2, 9}) && fx.is(0, State::down, 0) && fx.is(1, State::empty, 0) && fx.is(2, State::unknown, 0),
+                 "machines_that_need_no_drain_are_told_apart");
+    fx.machines[0].runtimeReady = false;
+    suite.expect(fx.ask({0}) && fx.is(0, State::busy, 1, "no working connection"), "machine_that_reconnects_is_not_taken_for_dead");
+    fx.machines[0].state = MachineState::missing;
+    suite.expect(fx.ask({0}) && fx.is(0, State::down, 0), "machine_that_is_lost_holds_nothing_up");
+    fx.machines[0].state = MachineState::healthy;
+    fx.machines[0].runtimeReady = true;
+    fx.machines[0].leavingUntilMs = 0;
+    fx.machines[2].state = MachineState::updatingOS;
+    suite.expect(fx.ask({2}) && fx.is(0, State::busy, 0, "updating its operating system"), "machine_that_updates_is_waited_for");
+    ProdigyMachinesLeave other = fx.request({0}), answered = {};
+    fx.brain.weAreMaster = false;
+    fx.brain.answerMachinesLeave(other, answered);
+    suite.expect(!answered.success && fx.says(answered.failure, "no master") && fx.machines[0].leavingUntilMs == 0, "a_follower_answers_no_drain");
+    fx.brain.weAreMaster = true;
+    other.clusterUUID = 0x7511;
+    fx.brain.answerMachinesLeave(other, answered);
+    suite.expect(!answered.success && fx.machines[0].leavingUntilMs == 0, "another_clusters_machines_are_refused");
+  }
+
+  // Whatever the command says, a removal keeps a majority of every shard group
+  // unless its loss was accepted.
+  {
+    MachineLeaveFixture fx;
+    Vector<Machine *> one, two;
+    one.push_back(&fx.machines[0]);
+    two = one;
+    two.push_back(&fx.machines[1]);
+    suite.expect(fx.brain.machineRemovalRefusal(one).empty(), "removal_may_take_one_member_of_a_whole_group");
+    const String refusal = fx.brain.machineRemovalRefusal(two), application = fx.brain.operatorApplicationName(fx.deployment->plan.config.applicationID);
+    suite.expect(fx.says(refusal, "shard group 0 would keep 1 of 3 healthy copies") && fx.says(refusal, "--accept-data-loss") && !application.empty() &&
+                     fx.says(refusal, std::string_view(reinterpret_cast<const char *>(application.data()), application.size())),
+                 "removal_may_not_take_two");
+    fx.members[2]->runtimeReady = false;
+    suite.expect(fx.says(fx.brain.machineRemovalRefusal(one), "no majority"), "removal_counts_only_healthy_copies");
+    // A dead machine blocks nobody: its own copy is lost, and two others are whole.
+    fx.members[2]->runtimeReady = true;
+    fx.machines[0].state = MachineState::unresponsive;
+    fx.members[0]->state = ContainerState::crashedRestarting;
+    fx.members[0]->runtimeReady = false;
+    suite.expect(fx.brain.machineRemovalRefusal(one).empty(), "a_dead_machine_may_be_removed");
+    fx.members[2]->runtimeReady = false;
+    suite.expect(fx.ask({0, 1}, ProdigyMachineLeaveAction::abandon) && fx.brain.machineRemovalRefusal(two).empty() && !fx.members[0]->drainAwaitingCapacity,
+                 "removal_with_accepted_loss_is_allowed");
+    suite.expect(fx.ask({0, 1}, ProdigyMachineLeaveAction::keep) && !fx.brain.machineRemovalRefusal(two).empty(), "accepted_loss_ends_with_the_request");
+  }
+
+  // Only a complete request is read.
+  {
+    MachineLeaveFixture fx;
+    ProdigyMachinesLeave read = {};
+    auto accepted = [&](const ProdigyMachinesLeave& sent) {
+      String bytes = {}, frame = {};
+      ProdigyMachinesLeave copy = sent;
+      BitseryEngine::serialize(bytes, copy);
+      Message *message = buildMothershipMessage(frame, MothershipTopic::drainMachines, bytes);
+      return ProdigyIngressValidation::extractMachinesLeaveRequest(message->args, message->terminal(), read);
+    };
+    ProdigyMachinesLeave none = fx.request({}), twice = fx.request({1, 1}), nameless = fx.request({1}), large = fx.request({});
+    nameless.clusterUUID = 0;
+    for (uint32_t index = 0; index < ProdigyMachinesLeave::machineLimit; ++index) large.machines.emplace_back().machineUUID = 1 + index;
+    suite.expect(accepted(fx.request({0, 1})) && accepted(large) && !accepted(none) && !accepted(twice) && !accepted(nameless), "leave_request_is_validated");
+  }
+}
+
 static void testOSUpdateLocalMasterHandsOffBeforeSelfUpdate(TestSuite& suite)
 {
   ScopedFreshRing scopedRing = {};
@@ -53785,6 +53944,50 @@ static void testMasterHandsOffBeforeItsOwnRemoval(TestSuite& suite)
   }
 }
 
+// The same request, while the two machines hold two of a database's three
+// copies: nothing leaves until the loss is accepted.
+static void testRemovalKeepsAMajority(TestSuite& suite)
+{
+  using Source = ClusterMachineSource;
+  ReturningMachineFixture f;
+  Machine *hosts[3] = {f.join(0x5231, Source::adopted, "vm-other"_ctv), f.join(0x5236, Source::adopted, "vm-a"_ctv), f.join(0x5237, Source::adopted, "vm-b"_ctv)};
+  ApplicationDeployment database = {};
+  database.plan = makeDeploymentPlan(62'177, 1);
+  database.plan.isStateful = true;
+  database.nShardGroups = 1;
+  const uint64_t deploymentID = database.plan.config.deploymentID();
+  f.brain.deployments.insert_or_assign(deploymentID, &database);
+  ContainerView copies[3] = {};
+  for (uint32_t index = 0; index < 3; ++index)
+  {
+    copies[index].uuid = 0x523700 + index;
+    copies[index].deploymentID = deploymentID;
+    copies[index].applicationID = 62'177;
+    copies[index].isStateful = true;
+    copies[index].machine = hosts[index];
+    copies[index].state = ContainerState::healthy;
+    copies[index].runtimeReady = true;
+    database.containersByShardGroup.insert(0, &copies[index]);
+    f.brain.containers.insert_or_assign(copies[index].uuid, &copies[index]);
+  }
+  AddMachines request = {}, response = {};
+  request.clusterUUID = f.brain.brainConfig.clusterUUID;
+  request.removedMachines.push_back(f.member(0x5236, Source::adopted, "vm-a"_ctv));
+  request.removedMachines.push_back(f.member(0x5237, Source::adopted, "vm-b"_ctv));
+  f.brain.addMachines(nullptr, request, Brain::ManagedAddMachinesWork {}, &response);
+  suite.expect(!response.success && textContains(response.failure, "would keep 1 of 3 healthy copies") &&
+                   f.brain.authoritativeTopology.machines.size() == 3 && hosts[1]->state == MachineState::healthy && hosts[2]->state == MachineState::healthy,
+               "removal_that_costs_a_majority_changes_nothing");
+
+  for (const ContainerView& copy : copies) f.brain.containers.erase(copy.uuid);
+  database.containersByShardGroup.map.clear();
+  f.brain.deployments.erase(deploymentID);
+  response = {};
+  f.brain.addMachines(nullptr, request, Brain::ManagedAddMachinesWork {}, &response);
+  f.settle("vm-other"_ctv);
+  suite.expect(response.success && f.brain.authoritativeTopology.machines.size() == 1, "the_same_removal_works_without_the_database");
+}
+
 static void testTerminalMachineRetirementRetriesAfterJournalBusy(TestSuite& suite)
 {
   ScopedRing scopedRing = {};
@@ -69540,6 +69743,7 @@ int main(void)
         "machine-loss-remediation",
         "machine-purchase-status",
         "machine-schema-persistence",
+        "machine-leave",
         "managed-machine-demand",
         "master-machine-loss",
         "election-votes",
@@ -70123,6 +70327,14 @@ int main(void)
   {
     ScopedRing ring;
     testOSUpdateDrains(suite);
+    return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
+  if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "machine-leave") == 0)
+  {
+    ScopedRing ring;
+    testMachinesLeave(suite);
+    testRemovalKeepsAMajority(suite);
+    std::printf("MACHINE_LEAVE_RESULT passed=%d failed=%d\n", suite.passed, suite.failed);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = getenv("PRODIGY_TEST_ONLY"); only && strcmp(only, "credential-os-update-handoff") == 0)
@@ -71231,6 +71443,7 @@ int main(void)
   testManagedMachineSchemaRequestRejectsImplicitVMReplacement(suite);
   testOSUpdateSchedulerStartsFirstEligibleMachineWithoutCadenceDelay(suite);
   testOSUpdateDrains(suite);
+  testMachinesLeave(suite);
   testOSUpdateSchedulerWaitsForSettledMembership(suite);
   testOSUpdateSchedulerGatesTargetVMsConcurrencyAndReimages(suite);
   testOSUpdateLocalMasterHandsOffBeforeSelfUpdate(suite);
@@ -71550,6 +71763,7 @@ int main(void)
   testRemovedVMAdoptedAgain(suite);
   testRetiredCreatedVMKeepsItsConflict(suite);
   testOneRequestRemovesSeveralMachines(suite);
+  testRemovalKeepsAMajority(suite);
   testResumedAddMachinesRetiresRemovedMachine(suite);
   testSettlementRecordsRetirements(suite);
   testMasterHandsOffBeforeItsOwnRemoval(suite);

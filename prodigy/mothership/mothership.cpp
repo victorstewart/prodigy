@@ -64,6 +64,7 @@
 #include <prodigy/mothership/mothership.tidesdb.migration.h>
 #include <prodigy/mothership/mothership.addmachines.progress.h>
 #include <prodigy/mothership/mothership.cluster.reconcile.h>
+#include <prodigy/mothership/mothership.machine.leave.h>
 #include <prodigy/mothership/mothership.cluster.registry.h>
 #include <prodigy/mothership/mothership.fleet.h>
 #include <prodigy/mothership/mothership.daemon.h>
@@ -12164,6 +12165,7 @@ private:
 
     if (listsMachines && !request.removedMachines.empty())
     {
+      if (!emptyLeavingMachines(controlCluster.clusterUUID, currentState.topology, request, buildRequest, failure)) return false;
       MothershipLocalMembershipCleanupRecord admitted = {};
       admitted.clusterUUID = controlCluster.clusterUUID; admitted.desiredSpecSHA256 = desiredDigest;
       for (const ClusterMachine& removed : request.removedMachines)
@@ -12235,6 +12237,86 @@ private:
     }
 
     desiredCluster.topology = finalState.topology;
+    return true;
+  }
+
+  // How machines leave: set from the command's options before it reconciles.
+  MothershipMachineLeaveOptions machineLeave;
+  // Told to the master right before each request that removes them, because
+  // the next master does not know what this one was told.
+  ProdigyMachinesLeave abandonedMachines;
+
+  // Before the request that removes machines: those that join in it do so
+  // first, for the room, and then the cluster moves its work off those that
+  // leave. The request is left with what is still to do.
+  template <typename BuildRequest>
+  bool emptyLeavingMachines(uint128_t clusterUUID, const ClusterTopology& topology, AddMachines& request, BuildRequest&& buildRequest, String& failure)
+  {
+    auto ask = [&](const ProdigyMachinesLeave& question, ProdigyMachinesLeave& reply, String& askFailure) -> bool {
+      return requestTopicRoundTrip(MothershipTopic::drainMachines, question, reply, askFailure);
+    };
+    ProdigyMachinesLeave leaving = mothershipMachinesLeaving(clusterUUID, request);
+    if (leaving.machines.empty()) return true;
+    if (machineLeave.mode == MothershipMachineLeaveMode::now) return true;
+
+    bool understood = false;
+    if (!masterMovesWorkOffMachines(understood, failure)) return false;
+    if (!understood)
+    {
+      basics_log("this cluster runs an older Prodigy, which does not move work off a machine first: what runs on the machines that leave stops with them\n");
+      return true;
+    }
+    if (machineLeave.mode == MothershipMachineLeaveMode::acceptDataLoss)
+    {
+      abandonedMachines = std::move(leaving);
+      abandonedMachines.action = ProdigyMachineLeaveAction::abandon;
+      return true;
+    }
+
+    if (mothershipMachinesMayJoinFirst(topology, request))
+    {
+      AddMachines joining = request, joined = {};
+      joining.removedMachines.clear();
+      if (!requestAddMachines(joining, joined, failure)) return false;
+      if (!joined.hasTopology)
+      {
+        failure.assign("cluster addMachines response missing topology"_ctv);
+        return false;
+      }
+      bool needed = false;
+      if (!buildRequest(joined.topology, request, needed, failure)) return false;
+      leaving = mothershipMachinesLeaving(clusterUUID, request);
+      if (leaving.machines.empty()) return true;
+    }
+    return mothershipEmptyMachines(
+        leaving, machineLeave.waitSeconds, !request.adoptedMachines.empty(), ask,
+        [&](const String& line) { basics_log("%s\n", String(line).c_str()); },
+        [](void) { return int64_t(Time::now<TimeResolution::ms>()); },
+        [](int64_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }, failure);
+  }
+
+  bool masterMovesWorkOffMachines(bool& understood, String& failure)
+  {
+    understood = false;
+    if (socket.connect() != 0)
+    {
+      failure = socket.connectFailureDetail();
+      if (failure.empty()) failure.assign("failed to connect to cluster control socket"_ctv);
+      return false;
+    }
+    Message::construct(socket.wBuffer, MothershipTopic::pullClusterReport);
+    Message *response = socket.send() ? socket.recvExpectedTopic(MothershipTopic::pullClusterReport, 1024) : nullptr;
+    String serialized = {};
+    ClusterStatusReport report = {};
+    const bool read = response != nullptr && readClusterStatusReport(response, serialized, report);
+    if (!read) failure = socket.ioFailureDetail();
+    socket.close();
+    if (!read)
+    {
+      if (failure.empty()) failure.assign("the cluster sent no report"_ctv);
+      return false;
+    }
+    understood = mothershipMasterMovesWorkOffMachines(report);
     return true;
   }
 
@@ -12328,6 +12410,9 @@ private:
   bool requestAddMachinesOnce(const AddMachines& request, AddMachines& response, bool& sent, String& failure)
   {
     response = {};
+    sent = false;
+    if (ProdigyMachinesLeave reply = {}; !request.removedMachines.empty() && !abandonedMachines.machines.empty() &&
+        !requestTopicRoundTrip(MothershipTopic::drainMachines, abandonedMachines, reply, failure)) return false;
     sent = sendAddMachinesRequest(request, failure);
     if (!sent) return false;
     bool ok = mothershipAwaitAddMachinesResponse(
@@ -15483,9 +15568,9 @@ private:
 
   void setClusterMachineList(const char *operation, bool local, int argc, char *argv[])
   {
-    if (argc != 2)
+    if (argc < 2 || !mothershipParseMachineLeaveOptions(argc - 2, argv + 2, machineLeave))
     {
-      basics_log("usage: %s [name|clusterUUID] [json|-|@path]\n", operation);
+      basics_log("usage: %s [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]\n", operation);
       exit(EXIT_FAILURE);
     }
 
@@ -34992,11 +35077,11 @@ int main(int argc, char *argv[])
     message.append("resumeClusterCreation [exact 0x cluster UUID] [expected seed cloud UUID|approved test bundle.zst]\n");
     message.append("printClusters\n");
     message.append("\tlists all managed Prodigy cluster records with their clusterUUIDs\n");
-    message.append("setLocalClusterMembership [name|clusterUUID] [json]\n");
+    message.append("setLocalClusterMembership [name|clusterUUID] [json] [--wait=seconds|--now|--accept-data-loss]\n");
     message.append("\trequires deploymentMode=local and atomically replaces the stored local membership spec with includeLocalMachine, machines, optional nBrains, and bootstrapSshUser/bootstrapSshPrivateKeyPath for adopted-machine bootstrap before reconciling and persisting on live success\n");
-    message.append("\tincludeLocalMachine cannot add this machine to an existing cluster; list it in machines instead, with an SSH address the Brains can reach. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
-    message.append("setClusterMachines [name|clusterUUID] [json|-|@path]\n");
-    message.append("\tfor a remote cluster without a provider: replaces its list of machines with machines, and takes optional nBrains and bootstrapSshUser/bootstrapSshPrivateKeyPath to reach new ones. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
+    message.append("\tincludeLocalMachine cannot add this machine to an existing cluster; list it in machines instead, with an SSH address the Brains can reach. A machine that leaves is emptied first: machines that join do so before it, its containers move, and it is removed once nothing runs on it. --wait=seconds sets how long that may take (default 1800); then nothing is removed. --now removes it at once, unless a database would lose its majority; --accept-data-loss removes it even then. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
+    message.append("setClusterMachines [name|clusterUUID] [json|-|@path] [--wait=seconds|--now|--accept-data-loss]\n");
+    message.append("\tfor a remote cluster without a provider: replaces its list of machines with machines, and takes optional nBrains and bootstrapSshUser/bootstrapSshPrivateKeyPath to reach new ones. A machine that leaves is emptied first: machines that join do so before it, its containers move, and it is removed once nothing runs on it. --wait=seconds sets how long that may take (default 1800); then nothing is removed. --now removes it at once, unless a database would lose its majority; --accept-data-loss removes it even then. A removed machine is wiped over SSH; see confirmMachineGone for one that never answers\n");
     message.append("updateAdoptedMachineRacks [remote name|clusterUUID] [json|-|@path]\n");
     message.append("\tupdates only nonzero logical rackUUID labels for exact existing adopted remote machineUUIDs through ordinary live topology reconciliation; it does not create, remove, restart, or relocate a machine\n");
     message.append("setTestClusterMachineCount [name|clusterUUID] [json]\n");

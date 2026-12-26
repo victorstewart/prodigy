@@ -455,6 +455,10 @@ public:
   // flag: the machine is in use again. A new master can safely forget
   // this flag and leave the machine running.
   bool compactionDonorRetiring = false;
+  // The operator is about to remove it (prodigy/brain/machine.leave.h). Until
+  // then it takes nothing new, and what it runs moves off it. Zero otherwise.
+  int64_t leavingUntilMs = 0;
+  bool leavesWithLoss = false;
   uint32_t hardRebootAttempts = 0;
   int64_t lastHardRebootMs = 0;
   TimeoutPacket *softWatchdog = nullptr;

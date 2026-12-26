@@ -212,7 +212,11 @@ enum class MothershipTopic : uint16_t {
   // The catalogue this cluster holds and how far each release has got. One
   // shared payload for request and reply. Appended so an older Brain rejects
   // the request.
-  pullFleetReleases
+  pullFleetReleases,
+  // Machines are about to leave the cluster: move what they run elsewhere, or
+  // keep them after all (ProdigyMachinesLeave). One shared payload for request
+  // and reply. Appended so an older Brain rejects the request.
+  drainMachines
 };
 
 constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
@@ -317,6 +321,8 @@ constexpr static const char *prodigyMothershipTopicName(MothershipTopic topic)
       return "publishFleetRelease";
     case MothershipTopic::pullFleetReleases:
       return "pullFleetReleases";
+    case MothershipTopic::drainMachines:
+      return "drainMachines";
     case MothershipTopic::freezeProvisioning:
       return "freezeProvisioning";
     case MothershipTopic::transferPublicTlsCertificates:
