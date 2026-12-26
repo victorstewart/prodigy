@@ -1332,6 +1332,8 @@ public:
   virtual String servingClientHold(uint64_t) const { return {}; }
   // Why a member that has been replaced does not stop yet.
   virtual String memberMoveHold(uint64_t) const { return {}; }
+  // The same for the cutover of a topology upgrade.
+  virtual String topologyUpgradeHold(uint64_t) const { return {}; }
   // Ends the seed-bootstrap mode of a healthy member that no repair names.
   virtual void settleStatefulSeededMember(ContainerView *) {}
   // A member whose stale store the master has recorded never holds a
@@ -1399,6 +1401,18 @@ public:
   }
 
 
+  // The new cohort has lost its majority, and the old one can still serve.
+  virtual bool topologyUpgradeFallsBack(const ApplicationDeployment&) const
+  {
+    return false;
+  }
+
+  // The upgrade ends before its cutover, and the old members serve on.
+  virtual bool giveUpTopologyUpgrade(ApplicationDeployment *)
+  {
+    return false;
+  }
+
   virtual bool restoreStatefulServingDecision(ApplicationDeployment *)
   {
     return false;
@@ -1408,6 +1422,15 @@ public:
   virtual bool statefulTopologyRetirementActivationEnabled(void) const
   {
     return false;
+  }
+
+  // The same for an upgrade whose own serving record stands. A Brain that is
+  // gone no longer holds that one up.
+  virtual bool statefulTopologyUpgradeMayGoOn(uint64_t deploymentID, uint64_t operationID) const
+  {
+    (void)deploymentID;
+    (void)operationID;
+    return statefulTopologyRetirementActivationEnabled();
   }
 
   // Names why statefulTopologyRetirementActivationEnabled() is false.

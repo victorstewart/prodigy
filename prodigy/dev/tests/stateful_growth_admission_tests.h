@@ -386,3 +386,90 @@ static void testMembersWithoutAClientListenerAreReplaced(TestSuite& suite)
            return member->clientListenerPort != 0 && std::find(former.begin(), former.end(), member->uuid) == former.end();
          }), "ends_with_a_port_on_every_member");
 }
+
+// The first rollout of a second application finds room for only two members
+// of its group, or for none, because another application fills the machines.
+// No machine event follows when that application leaves.
+static void testFirstStatefulRolloutTakesFreedRoom(TestSuite& suite)
+{
+  for (const uint32_t filled : {1u, 3u})
+  {
+    const std::string name = filled == 1 ? "freed_room_for_the_last_member_" : "freed_room_for_a_whole_group_";
+    const auto expect = [&](bool condition, const char *what) { suite.expect(condition, (name + what).c_str()); };
+    AdmittedGrowthFixture fx(StatefulWriterMode::allMasters, false);
+    auto& brain = fx.brain;
+    const auto settle = [&](ApplicationDeployment *deployment) {
+      for (int round = 0; round < 6; ++round)
+      {
+        deployment->resumeDurableContainerSpinsAfterServingAuthority();
+        while (!brain.pendingRuntimePersistence.empty()) brain.finishRuntimePersistence(true);
+      }
+    };
+
+    auto *neighbour = new ApplicationDeployment();
+    neighbour->plan = makeDeploymentPlan(0x7a63, 1);
+    neighbour->plan.config.memoryMB = 16'384;
+    neighbour->state = DeploymentState::running;
+    neighbour->nTargetBase = neighbour->nDeployedBase = neighbour->nHealthyBase = filled;
+    std::vector<ContainerView *> occupants;
+    for (uint32_t index = 6 - filled; index < 6; ++index)
+    {
+      Machine& machine = fx.machines[index];
+      auto *occupant = new ContainerView();
+      occupant->uuid = 0x7a63000 + index;
+      occupant->deploymentID = neighbour->plan.config.deploymentID();
+      occupant->applicationID = neighbour->plan.config.applicationID;
+      occupant->machine = &machine;
+      occupant->state = ContainerState::healthy;
+      neighbour->containers.insert(occupant);
+      brain.containers.insert_or_assign(occupant->uuid, occupant);
+      machine.upsertContainerIndexEntry(occupant->deploymentID, occupant);
+      prodigyDebitMachineScalarResources(&machine, neighbour->plan.config, 1);
+      occupants.push_back(occupant);
+    }
+
+    auto *rollout = new ApplicationDeployment();
+    rollout->plan = fx.deployment->plan;
+    rollout->plan.canaryCount = 0;
+    rollout->plan.config.applicationID = rollout->plan.apiCredentialPolicy.applicationID = 0x7a62;
+    prodigyDeriveStatefulServicePrefixes(rollout->plan.stateful, 0x7a62);
+    rollout->state = DeploymentState::waitingToDeploy;
+    brain.deployments.insert_or_assign(rollout->plan.config.deploymentID(), rollout);
+    brain.deploymentsByApp.insert_or_assign(rollout->plan.config.applicationID, rollout);
+    const auto serve = [&] {
+      std::vector<ContainerView *> launched(rollout->containers.begin(), rollout->containers.end());
+      for (ContainerView *member : launched)
+        if (member->state == ContainerState::scheduled)
+        {
+          rollout->containerIsRuntimeReady(member);
+          rollout->containerIsHealthy(member);
+        }
+      settle(rollout);
+    };
+    rollout->deploy();
+    settle(rollout);
+    serve();
+    expect(rollout->state == DeploymentState::deploying && rollout->containers.size() == 3 - filled && rollout->nUnplaced() == filled,
+           "is_short_at_first");
+
+    brain.machineCapacityFreed = true;
+    brain.offerFreedMachineCapacity();
+    settle(rollout);
+    expect(rollout->containers.size() == 3 - filled && !brain.machineCapacityFreed, "asks_once_while_there_is_none");
+
+    for (ContainerView *occupant : occupants)
+    {
+      neighbour->destructContainer(occupant);
+      neighbour->containerDestroyed(occupant);
+    }
+    brain.offerFreedMachineCapacity();
+    settle(rollout);
+    expect(rollout->containers.size() == 3 && rollout->nUnplaced() == 0, "is_taken");
+    uint32_t empty = 0;
+    for (ContainerView *member : rollout->containers) empty += member->initialEmptyStoreAuthorized;
+    // Members that serve seed the last one; only a whole new group starts empty.
+    expect(empty == (filled == 1 ? 0 : 3), "starts_no_empty_member_beside_a_serving_one");
+    serve();
+    expect(rollout->state == DeploymentState::running, "completes_the_rollout");
+  }
+}

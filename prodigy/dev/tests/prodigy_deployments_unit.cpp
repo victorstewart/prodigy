@@ -276,6 +276,12 @@ public:
   }
   // Deployment algorithm fixtures explicitly supply the runtime owner's
   // decisions. The concrete Brain durability/TLS gates have separate tests.
+  bytell_hash_set<uint128_t> staleStores;
+  bool singleHolderReseedFenced(const ContainerView *container) const override
+  {
+    return container != nullptr && staleStores.contains(container->uuid);
+  }
+
   bool retirementActivation = false;
   bool retirementPrepared = false;
   bool retirementSettled = false;
@@ -2494,6 +2500,16 @@ static bool shardGroupColoursSeparated(const Machine *machines, uint32_t nMachin
                                        uint32_t shardGroup = 0);
 
 struct ProdigyDeploymentTargetTestAccess {
+  static void stepInPlace(ApplicationDeployment& deployment, const ApplicationConfig& next, const bytell_hash_map<Machine *, uint32_t>& perMachine)
+  {
+    deployment.commitVerticalInPlace(next, perMachine, Time::now<TimeResolution::ms>());
+  }
+
+  static bool replaceStaleMemberFirst(ApplicationDeployment& deployment, ContainerView *stale)
+  {
+    return deployment.replaceStaleMemberFirst(stale);
+  }
+
   static void testUsableStoragePressure(TestSuite& suite)
   {
     DeploymentPlan owner = {};
@@ -6886,12 +6902,14 @@ static void testStatelessStepChargesARefusedReplicaInFull(TestSuite& suite)
     };
 
     evaluate();
-    const bool raised = deployment.plan.config.memoryMB == base.memoryMB + 128 && machine.memoryMB_available == before - 256;
+    const bool raised = !brain.machineCapacityFreed && deployment.plan.config.memoryMB == base.memoryMB + 128 && machine.memoryMB_available == before - 256;
     deployment.refuseVerticalResize(members[0], uint16_t(applicationSharedCPUCoreHint(base)), base.memoryMB, base.storageMB,
                                     true, nowMs);
     deployment.observeVerticalResize(members[1], uint16_t(applicationSharedCPUCoreHint(base)),
                                      deployment.plan.config.totalMemoryMB(), base.totalStorageMB(), nowMs);
     const bool returned = machine.memoryMB_available == before - 128;
+    suite.expect(brain.machineCapacityFreed, "refused_step_offers_the_room_it_returns");
+    brain.machineCapacityFreed = false;
 
     if (step == Step::down)
     {
@@ -6900,6 +6918,7 @@ static void testStatelessStepChargesARefusedReplicaInFull(TestSuite& suite)
     }
     if (step == Step::noRoom) machine.memoryMB_available = 128;
     evaluate();
+    suite.expect(brain.machineCapacityFreed == (step == Step::down), "only_a_step_down_offers_room");
     if (step == Step::up)
       suite.expect(ready && raised && returned && deployment.plan.config.memoryMB == base.memoryMB + 256 &&
                        machine.memoryMB_available == before - 512,
@@ -10129,6 +10148,72 @@ static void testRoutineStatefulInPlaceFailureOutcomesHalt(TestSuite& suite)
   }
 }
 
+// An update in place that grows the volume leaves it grown when the update is
+// taken back. The machine stays charged for it, a smaller plan cannot take the
+// member in place, and a later step charges only what is still missing.
+static void testRoutineStatefulInPlaceRollbackKeepsTheGrownVolumeCharged(TestSuite& suite)
+{
+  enum class Outcome { refused, rolledBack, unhealthy };
+  for (Outcome outcome : {Outcome::refused, Outcome::rolledBack, Outcome::unhealthy})
+  {
+    ScopedFreshRing ring;
+    RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, true);
+    suite.expect(fixture.ready, "routine_inplace_grown_volume_fixture_ready");
+    if (!fixture.ready) return;
+    ApplicationDeployment *source = fixture.source, *successor = fixture.successor;
+    const uint32_t heldMB = source->plan.config.storageMB, grownMB = heldMB + 256;
+    successor->plan.config.storageMB = grownMB;
+    int32_t before[3] = {};
+    for (uint32_t index = 0; index < 3; ++index) before[index] = fixture.machines[index].storageMB_available;
+    successor->deploy();
+    ContainerView *member = routineStatefulPendingInPlaceMember(successor);
+    suite.expect(member != nullptr, "routine_inplace_grown_volume_adopts_a_member");
+    if (member == nullptr) return;
+    Machine *machine = member->machine;
+    const int32_t charged = before[machine - fixture.machines];
+    if (outcome != Outcome::refused)
+      successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    if (outcome == Outcome::unhealthy)
+    {
+      successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+      successor->inPlaceAdoptions[member->uuid].healthDueMs = 0;
+      successor->inPlaceHealthDeadlineExpired();
+      successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+      successor->containerInPlaceRollbackReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+    }
+    else successor->containerInPlaceUpdateReceipt(member, outcome == Outcome::refused ? ContainerInPlaceUpdateResult::refused
+                                                      : ContainerInPlaceUpdateResult::rolledBack, "neuron outcome"_ctv);
+    const uint32_t keptMB = outcome == Outcome::refused ? heldMB : grownMB;
+    suite.expect(source->containers.contains(member) && machine->storageMB_available == charged - int32_t(keptMB - heldMB) &&
+                     source->reservedConfigForContainer(member).storageMB == keptMB,
+                 "routine_inplace_taken_back_member_is_charged_for_the_volume_it_holds");
+    bool others = true;
+    for (uint32_t index = 0; index < 3; ++index)
+      others = others && (&fixture.machines[index] == machine || fixture.machines[index].storageMB_available == before[index]);
+    suite.expect(others, "routine_inplace_grown_volume_charges_no_other_machine");
+    source->containerIsHealthy(member);
+    source->containerIsRuntimeReady(member);
+
+    successor->plan.config.storageMB = grownMB - 128;
+    suite.expect(successor->statefulMemberCanUpdateInPlace(member) == (outcome == Outcome::refused),
+                 "routine_inplace_grown_volume_is_not_shrunk_by_the_next_version");
+    successor->plan.config.storageMB = grownMB;
+    suite.expect(successor->statefulMemberCanUpdateInPlace(member), "routine_inplace_grown_volume_takes_a_version_of_its_size");
+
+    ApplicationConfig next = source->plan.config;
+    next.storageMB = grownMB + 256;
+    bytell_hash_map<Machine *, uint32_t> perMachine;
+    for (uint32_t index = 0; index < 3; ++index) perMachine[&fixture.machines[index]] = 1;
+    ProdigyDeploymentTargetTestAccess::stepInPlace(*source, next, perMachine);
+    bool exact = true;
+    for (uint32_t index = 0; index < 3; ++index)
+      exact = exact && fixture.machines[index].storageMB_available == before[index] - 512;
+    suite.expect(exact && source->reservedConfigForContainer(member).storageMB == next.storageMB,
+                 "routine_inplace_grown_volume_step_charges_every_machine_the_same");
+    fixture.source = nullptr;
+  }
+}
+
 // A same-container update keeps every service the member already advertised
 // on the same port, through the update and through a rollback.  A service
 // that is new in the successor draws a fresh port that collides with none of
@@ -12862,6 +12947,145 @@ static void testRoutineStatefulServingSuccessorLostIsReplaced(TestSuite& suite, 
              successor->nHealthy() == 3 && successor->containers.size() == 3, "completes_the_version_change");
   expect(fewest >= 2, "keeps_the_majority");
   fixture.source = nullptr;
+}
+
+// A member whose store becomes stale during an update in place is replaced
+// within the rollout, before its own update or after it.
+static void testRoutineStatefulInPlaceReplacesAStaleMember(TestSuite& suite, StatefulWriterMode writerMode, bool updated)
+{
+  const std::string prefix = updated ? "routine_inplace_updated_stale_member_" : "routine_inplace_waiting_stale_member_";
+  const auto expect = [&](bool condition, const char *name) { suite.expect(condition, (prefix + name).c_str()); return condition; };
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, writerMode, true, false);
+  ApplicationDeployment *successor = fixture.successor;
+  expect(fixture.ready, "fixture_ready");
+  if (!fixture.ready) return;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  uint32_t fewest = 3;
+  const auto serve = [&](ContainerView *member) {
+    if (member->inPlaceUpdateReceiptPending)
+    {
+      successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+      fewest = std::min(fewest, fixture.healthyMembers());
+      successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+    }
+    successor->containerIsHealthy(member);
+    successor->containerIsRuntimeReady(member);
+  };
+  successor->deploy();
+  ContainerView *first = routineStatefulPendingInPlaceMember(successor);
+  if (!expect(first != nullptr, "first_update_starts")) return;
+  ContainerView *stale = first;
+  if (updated) serve(first);
+  else for (ContainerView *member : fixture.members) if (member != first) stale = member;
+  Machine& machine = *stale->machine;
+  const uint128_t staleUUID = stale->uuid;
+  fixture.brain.staleStores.insert(staleUUID);
+  ContainerView *second = updated ? routineStatefulPendingInPlaceMember(successor) : first;
+  if (!expect(second != nullptr && second != stale, "another_member_is_being_updated")) return;
+  serve(second);
+  const auto stop = routineStatefulNeuronFrames(machine, nullptr, successorID);
+  expect(successor->state == DeploymentState::deploying && fixture.brain.failureCount == 0 && stop.kills == 1 &&
+             stop.lastKilledUUID == staleUUID && stop.spins == 0 && stale->state == ContainerState::destroying &&
+             routineStatefulPendingInPlaceMember(successor) == nullptr, "stops_before_another_member_goes_down");
+  for (ContainerView *& member : fixture.members) if (member == stale) member = nullptr;
+  successor->containerDestroyed(stale);
+  fixture.brain.staleStores.clear();
+  ContainerView *replacement = fixture.launchedSuccessor();
+  if (!expect(replacement != nullptr && replacement->machine == &machine && replacement->uuid != staleUUID &&
+                         !replacement->initialEmptyStoreAuthorized && replacement->subscriptions.contains(fixture.roles.seeding) &&
+                         routineStatefulNeuronFrames(machine, nullptr, successorID).spins == 1, "is_replaced_from_the_two_others")) return;
+  successor->containerIsHealthy(replacement);
+  expect(routineStatefulPendingInPlaceMember(successor) == nullptr, "next_update_waits_until_the_replacement_is_ready");
+  successor->containerIsRuntimeReady(replacement);
+  ContainerView *last = routineStatefulPendingInPlaceMember(successor);
+  if (!expect(last != nullptr, "next_update_follows")) return;
+  serve(last);
+  expect(successor->state == DeploymentState::running && fixture.brain.failureCount == 0 && successor->previous == nullptr &&
+             successor->nDeployed() == 3 && successor->nHealthy() == 3 && successor->containers.size() == 3 && fewest >= 2 &&
+             machine.memoryMB_available == last->machine->memoryMB_available, "completes_the_version_change");
+  fixture.source = nullptr;
+}
+
+// A machine with no room for the replacement keeps the member, and the update
+// planned for it, exactly as they were. The room counts what the member and
+// its own planned update hold there, a volume above the plan included.
+enum class StaleMemberRoom : uint8_t { refusedWhenNext, refusedWhenLater, keptVolumeFits, keptVolumeRefused };
+
+static void testRoutineStatefulInPlaceStaleMemberRoom(TestSuite& suite, StaleMemberRoom room)
+{
+  static constexpr const char *names[] = {"next_", "later_", "kept_volume_fits_", "kept_volume_refused_"};
+  const std::string prefix = std::string("routine_inplace_stale_member_room_") + names[uint8_t(room)];
+  const auto expect = [&](bool condition, const char *name) { suite.expect(condition, (prefix + name).c_str()); return condition; };
+  ScopedFreshRing ring;
+  RoutineStatefulVersionFixture fixture(suite, StatefulWriterMode::allMasters, true, false);
+  ApplicationDeployment *successor = fixture.successor;
+  if (!expect(fixture.ready, "fixture_ready")) return;
+  const uint64_t successorID = successor->plan.config.deploymentID();
+  successor->deploy();
+  ContainerView *first = routineStatefulPendingInPlaceMember(successor);
+  Vector<ContainerView *> waiting = {};
+  for (DeploymentWork *work : successor->toSchedule)
+    if (WorkBase *base = work->getBase(); base->lifecycle == LifecycleOp::updateInPlace && base->oldContainer != first)
+      waiting.push_back(base->oldContainer);
+  if (!expect(first != nullptr && waiting.size() == 2, "two_updates_wait")) return;
+
+  const bool next = room == StaleMemberRoom::refusedWhenNext;
+  const bool keptVolume = room >= StaleMemberRoom::keptVolumeFits;
+  ContainerView *stale = waiting[next ? 0 : 1];
+  Machine& machine = *stale->machine;
+  const uint128_t staleUUID = stale->uuid;
+  fixture.brain.staleStores.insert(staleUUID);
+  const ApplicationConfig& config = successor->plan.config;
+  if (keptVolume) fixture.source->recordHeldStorage(stale, config.storageMB + 4'096);
+  const ApplicationConfig held = fixture.source->reservedConfigForContainer(stale);
+  expect(!keptVolume || held.totalStorageMB() >= config.totalStorageMB() + 4'096, "the_kept_volume_is_charged");
+  // One MB short of the member's own room and that of its planned update.
+  const int32_t missing = room == StaleMemberRoom::keptVolumeFits ? 0 : 1;
+  if (keptVolume) machine.storageMB_available = -int32_t(held.totalStorageMB()) - missing;
+  else machine.memoryMB_available = -int32_t(held.totalMemoryMB()) - missing;
+
+  const auto observe = [&] {
+    return std::make_tuple(successor->toSchedule.size(), stale->plannedWork, successor->nDeployedBase, successor->countPerMachine[&machine],
+        successor->countPerRack[machine.rack], machine.memoryMB_available, machine.storageMB_available, machine.nLogicalCores_available,
+        machine.sharedCPUMillis_available, stale->state, fixture.source->containers.contains(stale));
+  };
+  if (missing)
+  {
+    const auto before = observe();
+    DeploymentWork *front = successor->toSchedule.front();
+    expect(stale->plannedWork != nullptr && !ProdigyDeploymentTargetTestAccess::replaceStaleMemberFirst(*successor, stale) &&
+               observe() == before && successor->toSchedule.front() == front, "refusal_changes_nothing");
+  }
+
+  const auto serve = [&](ContainerView *member) {
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::stopping, String());
+    successor->containerInPlaceUpdateReceipt(member, ContainerInPlaceUpdateResult::applied, String());
+    successor->containerIsHealthy(member);
+    successor->containerIsRuntimeReady(member);
+  };
+  serve(first);
+  const auto frames = routineStatefulNeuronFrames(machine, nullptr, successorID);
+  if (!missing)
+  {
+    expect(successor->state == DeploymentState::deploying && frames.kills == 1 && frames.lastKilledUUID == staleUUID &&
+               routineStatefulPendingInPlaceMember(successor) == nullptr, "replaces_the_member");
+  }
+  else if (next)
+  {
+    // Its own update takes nothing from the two others, so it goes on.
+    if (!expect(successor->state == DeploymentState::deploying && frames.kills == 0 && fixture.brain.failureCount == 0 &&
+                    routineStatefulPendingInPlaceMember(successor) == stale && successor->nDeployedBase == 3, "updates_the_member_in_place")) return;
+    serve(stale);
+    expect(successor->state == DeploymentState::failed && fixture.brain.failureCount == 1 && successor->toSchedule.empty(),
+           "then_reports_that_no_other_member_can_go_down");
+  }
+  else
+  {
+    expect(successor->state == DeploymentState::failed && frames.kills == 0 && fixture.brain.failureCount == 1 &&
+               routineStatefulPendingInPlaceMember(successor) == nullptr && fixture.source->containers.contains(stale) &&
+               stale->state == ContainerState::healthy, "stops_visibly_with_every_member_serving");
+  }
 }
 
 // Neither replacement mode, an in-place-only plan that cannot update a member
@@ -18119,6 +18343,50 @@ static void testReplacementThatFitsDoesNotWait(TestSuite& suite)
   _exit(suite.failed == 0 ? 0 : 1);
 }
 
+// A drain moves a replica to another machine. Until its replacement serves,
+// or while no machine takes it, the replica still runs on the drained machine,
+// and a rebuild of that machine's capacity (a configuration change, a hardware
+// report) counts it.
+static void testCapacityRebuildCountsADrainedReplica(TestSuite& suite, bool replaced)
+{
+  StatelessAutoscaleHarness h(suite, 31'155);
+  h.deployment.plan.moveConstructively = true;
+  Machine *drained = h.addMachine(MachineLifetime::owned, 4);
+  if (drained == nullptr) return;
+  drained->ownedMemoryMB = drained->totalMemoryMB = uint32_t(drained->memoryMB_available);
+  drained->ownedStorageMB = drained->totalStorageMB = uint32_t(drained->storageMB_available);
+  AuthorityBrain rebuilder;
+  const auto rebuild = [&] {
+    rebuilder.deployments = h.brain.deployments;
+    rebuilder.applyConfiguredMachineCapacity(drained, {}, false);
+    rebuilder.deployments.clear();
+  };
+  const int32_t whole = drained->memoryMB_available;
+  h.seedHealthy(drained, ApplicationLifetime::base);
+  const int32_t charged = drained->memoryMB_available;
+  rebuild();
+  suite.expect(h.ready && charged < whole && drained->memoryMB_available == charged, "drained_replica_rebuild_before_the_drain");
+
+  Machine *other = replaced ? h.addMachine(MachineLifetime::owned, 1) : nullptr;
+  drained->state = MachineState::decommissioning;
+  h.deployment.drainMachine(drained, false);
+  suite.expect(h.deployment.containers.size() == (replaced ? 2 : 1) && drained->memoryMB_available == charged,
+               "drained_replica_still_runs");
+  rebuild();
+  suite.expect(drained->memoryMB_available == charged, "drained_replica_is_counted");
+  if (replaced)
+  {
+    h.markScheduledHealthy();
+    h.acknowledgeKills();
+    suite.expect(other != nullptr && h.deployment.containers.size() == 1 && drained->memoryMB_available == whole,
+                 "drained_replica_gives_its_room_back_once");
+    rebuild();
+    suite.expect(drained->memoryMB_available == whole, "drained_replica_that_left_is_not_counted");
+  }
+  std::fflush(stdout);
+  _exit(suite.failed == 0 ? 0 : 1);
+}
+
 // A claim reserves the size the plan had when it was made. A vertical step
 // waits until the claimed machine has taken its replica.
 static void testVerticalStepWaitsForAClaimedMachine(TestSuite& suite)
@@ -18291,9 +18559,12 @@ static void testDrainReturnsWhatATopologyMemberReserved(TestSuite& suite)
 
   host->state = MachineState::missing;
   deployment.drainMachine(host, true);
-  suite.expect(failLastMachineTicket(h.brain) != nullptr && deployment.containers.empty() && deployment.toSchedule.empty() &&
-                   deployment.pendingReplacementGroups.size() == 1 && hostIsFree(),
+  suite.expect(deployment.containers.empty() && deployment.toSchedule.empty() &&
+                   deployment.pendingReplacementGroups.empty() && hostIsFree(),
                "lost_topology_member_returns_its_target_once");
+  // The change fills its own cohort. What is missing when it ends is placed.
+  deployment.endStatefulWorkerTopologyUpgrade();
+  suite.expect(deployment.pendingReplacementGroups.size() == 1, "slot_missing_after_a_topology_change_is_refilled");
   std::fflush(stdout);
   _exit(suite.failed == 0 ? 0 : 1);
 }
@@ -21076,6 +21347,9 @@ static void testDeploymentAuditFixes(TestSuite& suite)
     expectChildScenario(suite, "stateless_rollout_without_room_keeps_what_serves",
                         [=](TestSuite& local) { testStatelessRolloutWithoutRoomKeepsWhatServes(local, replacesFailed); });
   expectChildScenario(suite, "version_queued_during_a_machine_wait_starts", testVersionQueuedDuringAMachineWaitStarts);
+  for (const bool replaced : {false, true})
+    expectChildScenario(suite, replaced ? "capacity_rebuild_counts_a_replaced_replica" : "capacity_rebuild_counts_a_waiting_replica",
+                        [=](TestSuite& local) { testCapacityRebuildCountsADrainedReplica(local, replaced); });
   expectChildScenario(suite, "cancelled_rollout_leaves_a_compaction", testCancelledRolloutLeavesACompaction);
 }
 
@@ -26699,7 +26973,8 @@ int main(void)
     suite.expect(deployment.statefulWorkerTopologyGreenBootstrapStall.equals(missing),
                  "stateful_worker_topology_green_bootstrap_stall_names_the_missing_signal");
     suite.expect(stringContains(hold(armedAtMs + 1700), "worker topology upgrade failed in greenBootstrap") &&
-                     stringContains(hold(armedAtMs + 1700), "operator action required"),
+                     stringContains(hold(armedAtMs + 1700), "given up at ") &&
+                     !stringContains(hold(armedAtMs + 1700), "operator action required"),
                  "stateful_worker_topology_report_shows_green_bootstrap_failure");
     suite.expect(deployment.statefulWorkerTopologyUpgradePhase == ApplicationDeployment::StatefulWorkerTopologyUpgradePhase::greenBootstrap &&
                      deployment.statefulWorkerTopologyUpgradePendingForAnyShardGroup(),
@@ -27203,6 +27478,14 @@ int main(void)
   testFailedStatefulMemberIsReplacedInEveryState(suite);
   testRoutineStatefulServingSuccessorLostIsReplaced(suite, false);
   testRoutineStatefulServingSuccessorLostIsReplaced(suite, true);
+  testRoutineStatefulInPlaceReplacesAStaleMember(suite, StatefulWriterMode::allMasters, false);
+  testRoutineStatefulInPlaceReplacesAStaleMember(suite, StatefulWriterMode::allMasters, true);
+  testRoutineStatefulInPlaceReplacesAStaleMember(suite, StatefulWriterMode::localSingleWriter, false);
+  testRoutineStatefulInPlaceReplacesAStaleMember(suite, StatefulWriterMode::localSingleWriter, true);
+  testRoutineStatefulInPlaceStaleMemberRoom(suite, StaleMemberRoom::refusedWhenNext);
+  testRoutineStatefulInPlaceStaleMemberRoom(suite, StaleMemberRoom::refusedWhenLater);
+  testRoutineStatefulInPlaceStaleMemberRoom(suite, StaleMemberRoom::keptVolumeFits);
+  testRoutineStatefulInPlaceStaleMemberRoom(suite, StaleMemberRoom::keptVolumeRefused);
   testShardGrowthClosesInTheCurrentTerm(suite);
   {
     ScopedFreshRing ring;
@@ -33610,6 +33893,7 @@ int main(void)
   testQueuedInPlaceReservation(suite);
   testSmallStorageGrantChargesBacking(suite);
   testRoutineStatefulInPlaceFailureOutcomesHalt(suite);
+  testRoutineStatefulInPlaceRollbackKeepsTheGrownVolumeCharged(suite);
   testRoutineStatefulInPlaceKeepsAdvertisementPorts(suite);
   testRoutineStatefulInPlaceStartsWithCurrentPairings(suite);
   testRoutineStatefulInPlaceWithdrawsTheHeldSiblingPairings(suite);

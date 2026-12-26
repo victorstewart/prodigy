@@ -872,6 +872,7 @@ static inline bool vultrListFailureIsTransient(const MultiCurlClient::Result& re
 }
 
 constexpr static inline uint32_t vultrBrainListTransientRetries = 5;
+constexpr static inline uint32_t vultrVPCLookupTransientRetries = 3;
 constexpr static inline uint64_t vultrListRetryBaseMs = 1'000;
 
 // Only a successfully decoded, explicitly empty cursor ends a listing.
@@ -2092,7 +2093,8 @@ private:
                                              const String& id,
                                              MachineConfig::MachineKind kind,
                                              String& privateAddress,
-                                             String& error)
+                                             String& error,
+                                             bool *unreadable = nullptr)
   {
     privateAddress.clear();
     error.clear();
@@ -2117,6 +2119,7 @@ private:
     VultrHttpTransport client = transport();
     MultiCurlClient::Result result = {};
     bool fetched = false;
+    bool transient = false;
     for (String& url : urls)
     {
       result = co_await client.send(
@@ -2127,8 +2130,10 @@ private:
         fetched = true;
         break;
       }
+      transient = transient || vultrListFailureIsTransient(result);
     }
 
+    if (unreadable != nullptr) *unreadable = fetched == false && transient;
     if (fetched == false)
     {
       error.assign("vultr machine vpc lookup failed"_ctv);
@@ -2139,6 +2144,7 @@ private:
     simdjson::dom::element doc = {};
     if (parser.parse(result.body.c_str(), result.body.size()).get(doc))
     {
+      if (unreadable != nullptr) *unreadable = true;
       error.assign("vultr machine vpc lookup parse failed"_ctv);
       co_return false;
     }
@@ -2148,7 +2154,8 @@ private:
 
   ProdigyHostTask<bool> populateMachineAttachedVPCIPv4(CoroutineStack *coro,
                                                        MachineConfig::MachineKind kind,
-                                                       Machine& machine)
+                                                       Machine& machine,
+                                                       bool *unreadable = nullptr)
   {
     if (vultrMachineKindUsesManagedVPC(kind) == false || machine.cloudID.size() == 0)
     {
@@ -2158,7 +2165,7 @@ private:
     String privateAddress = {};
     String failure = {};
     if (co_await fetchAttachedVPCIPv4(coro, machine.cloudID, kind,
-                                      privateAddress, failure) == false ||
+                                      privateAddress, failure, unreadable) == false ||
         privateAddress.size() == 0)
     {
       co_return false;
@@ -2173,6 +2180,34 @@ private:
     }
     prodigyConfigureMachineNeuronEndpoint(machine, thisNeuron);
     co_return true;
+  }
+
+  // The private address of a machine in an inventory. A bare-metal row does not
+  // carry it, and until the lookup answers, the public address stands in for it.
+  // Returns false when the answer could not be read and no private address is
+  // known: published, the stand-in would replace the address the cluster uses.
+  ProdigyHostTask<bool> readInventoryVPCIPv4(CoroutineStack *coro,
+                                             MachineConfig::MachineKind kind,
+                                             Machine& machine)
+  {
+    VultrHttpTransport client = transport();
+    for (uint32_t retry = 0;; ++retry)
+    {
+      bool unreadable = false;
+      if (co_await populateMachineAttachedVPCIPv4(coro, kind, machine, &unreadable) || unreadable == false)
+      {
+        co_return true;
+      }
+      if (machine.privateAddress.empty() == false && machine.privateAddress.equals(machine.publicAddress) == false)
+      {
+        co_return true;
+      }
+      if (retry >= vultrVPCLookupTransientRetries ||
+          co_await client.wait(coro, std::chrono::milliseconds(vultrListRetryBaseMs << retry)) == false)
+      {
+        co_return false;
+      }
+    }
   }
 
 protected:
@@ -3375,8 +3410,7 @@ private:
           if (region.empty() || plan.empty()) co_return;
           if (!metro.empty() && !String(region).equals(metro)) continue;
           std::unique_ptr<Machine> machine(buildMachineFromVultr(row, kind));
-          if (!machine) co_return;
-          (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+          if (!machine || !co_await readInventoryVPCIPv4(coro, kind, *machine)) co_return;
           if (!prodigyMachineProvisioningReady(*machine))
           {
             String detailResponse;
@@ -3392,8 +3426,7 @@ private:
                   detail["plan"].get(detailPlan) || detailPlan != plan || !hasTag(detail, "prodigy") ||
                   !carriesClusterMembership(detail)) co_return;
               machine.reset(buildMachineFromVultr(detail, kind));
-              if (!machine) co_return;
-              (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+              if (!machine || !co_await readInventoryVPCIPv4(coro, kind, *machine)) co_return;
             }
           }
           staged.push_back(std::move(machine));
@@ -3453,9 +3486,10 @@ public:
         failure = std::move(listFailure);
         co_return;
       }
-      for (Machine *machine : candidates)
+      for (uint32_t index = 0; index < candidates.size(); ++index)
       {
-        (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+        Machine *machine = candidates[index];
+        bool addressRead = co_await readInventoryVPCIPv4(coro, kind, *machine);
         if (machine->uuid == selfUUID)
         {
           foundSelf = true;
@@ -3465,7 +3499,8 @@ public:
 
         IPAddress peerAddress = {};
         String peerAddressText = {};
-        if (prodigyResolveMachinePeerAddress(*machine, peerAddress, &peerAddressText) == false)
+        if (addressRead &&
+            prodigyResolveMachinePeerAddress(*machine, peerAddress, &peerAddressText) == false)
         {
           String detailResponse;
           if (co_await fetchMachineDetail(coro, machine->cloudID, kind, detailResponse))
@@ -3481,7 +3516,7 @@ public:
                 machine = buildMachineFromVultr(detail, kind);
                 if (machine)
                 {
-                  (void)(co_await populateMachineAttachedVPCIPv4(coro, kind, *machine));
+                  addressRead = co_await readInventoryVPCIPv4(coro, kind, *machine);
                   (void)prodigyResolveMachinePeerAddress(*machine, peerAddress, &peerAddressText);
                 }
               }
@@ -3489,6 +3524,13 @@ public:
           }
         }
 
+        if (addressRead == false)
+        {
+          delete machine;
+          while (++index < candidates.size()) delete candidates[index];
+          failure.assign("vultr brain vpc address lookup failed"_ctv);
+          co_return;
+        }
         if (machine == nullptr)
         {
           continue;

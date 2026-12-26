@@ -220,6 +220,9 @@ public:
   uint16_t runtime_nLogicalCores = 0;
   uint32_t runtime_memoryMB = 0;
   uint32_t runtime_storageMB = 0;
+  // The storage grant it holds when that is above its plan's: a volume that an
+  // update in place grew stays grown when the update is taken back.
+  uint32_t keptStorageMB = 0;
 
   bytell_hash_set<uint16_t> advertisingOnPorts;
 

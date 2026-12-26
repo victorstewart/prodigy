@@ -1,3 +1,4 @@
+#include <utility>
 #include <prodigy/mothership/mothership.addmachines.progress.h>
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <services/debug.h>
@@ -283,6 +284,49 @@ int main(void)
     suite.expect(progressCalls == 1, "await_addmachines_final_failure_stops_progress_progress_calls");
     suite.expect(receiveCalls == 2, "await_addmachines_final_failure_stops_progress_receive_calls");
     suite.expect(nextIndex == 2, "await_addmachines_final_failure_stops_progress_stops_before_trailing_progress");
+  }
+
+  {
+    // Each step is what one attempt meets: h = the master hands its role over,
+    // c = no Brain accepts the connection, l = the answer is lost,
+    // r = refused, o = carried out.
+    auto run = [](const char *steps, uint32_t waits, uint32_t& attempts, String& failure) -> bool {
+      AddMachines response = {};
+      attempts = 0;
+      return mothershipRepeatAddMachinesAfterMasterHandoff(
+          [&](bool& sent) -> bool {
+            const char step = steps[attempts++];
+            response = {};
+            sent = step != 'c';
+            if (step == 'c') failure.assign("no control socket"_ctv);
+            if (step == 'l') failure.assign("no answer"_ctv);
+            if (step == 'c' || step == 'l') return false;
+            bool answered = false;
+            return mothershipAwaitAddMachinesResponse(
+                [&](String& serializedResponse, String&) -> bool {
+                  AddMachines answer = {};
+                  answer.success = step == 'o';
+                  if (step == 'h') answer.failure = prodigyAddMachinesMasterHandoffFailure;
+                  if (step == 'r') answer.failure = "refused"_ctv;
+                  serializedResponse = serializeAddMachines(answer);
+                  return !std::exchange(answered, true);
+                },
+                [](const Vector<MachineProvisioningProgress>&) {}, response, failure);
+          },
+          [&]() -> bool { return waits-- > 0; }, response, failure);
+    };
+    uint32_t attempts = 0;
+    String failure = {};
+    suite.expect(run("hcho", 9, attempts, failure) && attempts == 4, "addmachines_repeats_until_the_next_master_answers");
+    suite.expect(!run("c", 9, attempts, failure) && attempts == 1, "addmachines_first_connection_failure_is_not_repeated");
+    suite.expect(!run("hl", 9, attempts, failure) && attempts == 2 && failure == "no answer"_ctv,
+                 "addmachines_lost_answer_is_never_repeated");
+    suite.expect(!run("hr", 9, attempts, failure) && attempts == 2 && mothershipFailureIsNonRetryable(failure),
+                 "addmachines_next_master_may_refuse");
+    suite.expect(!run("hhh", 2, attempts, failure) && attempts == 3 && mothershipFailureIsNonRetryable(failure),
+                 "addmachines_handoff_wait_is_bounded");
+    suite.expect(!run("hc", 1, attempts, failure) && attempts == 2 && failure != "no control socket"_ctv,
+                 "addmachines_without_a_next_master_says_nothing_changed");
   }
 
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
