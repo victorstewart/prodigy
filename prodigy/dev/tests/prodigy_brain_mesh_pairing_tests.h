@@ -1017,6 +1017,173 @@ static void testReelectedMasterKeepsLivePairings(TestSuite& suite, MeshReelectio
   else ::unsetenv("PRODIGY_MOTHERSHIP_SOCKET");
 }
 
+// Clients are given a new advertiser before they leave the old one: a member
+// that appears takes its share, and one about to stop hands its clients over.
+struct PairingHandoverFixture {
+  MeshPairingTestCluster cluster;
+  ContainerView first = {}, second = {};
+  ContainerView clients[4] = {};
+
+  explicit PairingHandoverFixture(bool neuronRunsOurBundle = true) : cluster(true)
+  {
+    cluster.deployment.state = DeploymentState::running;
+    cluster.machine.neuron.answersMonitoring = neuronRunsOurBundle;
+    add(first, uint128_t(0x62511), 31, true);
+    add(second, uint128_t(0x62512), 32, true);
+    for (uint8_t index = 0; index < 4; ++index) add(clients[index], uint128_t(0x62521 + index), uint8_t(41 + index), false);
+    mesh().advertise(meshPairingTestService, &first, meshPairingTestPort, true);
+    for (ContainerView& client : clients) mesh().subscribe(meshPairingTestService, &client, SubscriptionNature::any, true);
+  }
+
+  ~PairingHandoverFixture()
+  {
+    for (ContainerView& client : clients) cluster.forget(&client, false);
+    cluster.forget(&first, false);
+    cluster.forget(&second, false);
+  }
+
+  void add(ContainerView& member, uint128_t uuid, uint8_t fragment, bool advertiser)
+  {
+    cluster.seed(member, uuid, fragment);
+    member.remainingSubscriberCapacity = 16;
+    if (advertiser) member.subscriptions.clear();
+    else member.advertisements.clear();
+    // The clients belong to another application, whose state holds nothing up.
+    if (advertiser) cluster.deployment.containers.insert(&member);
+    cluster.brain.containers.insert_or_assign(uuid, &member);
+  }
+
+  Mesh& mesh(void) { return *cluster.brain.mesh; }
+  uint32_t load(ContainerView& advertiser) { return advertiser.advertisingTo.countEntriesFor(meshPairingTestService); }
+  uint32_t pairings(ContainerView& client) { return client.subscribedTo.countEntriesFor(meshPairingTestService); }
+
+  // Every client always holds a pairing.
+  bool served(void)
+  {
+    for (ContainerView& client : clients)
+      if (pairings(client) == 0) return false;
+    return true;
+  }
+
+  uint32_t notices(void)
+  {
+    uint32_t count = 0;
+    forEachMessageInBuffer(cluster.machine.neuron.wBuffer, [&](Message *message) {
+      count += NeuronTopic(message->topic) == NeuronTopic::pairingHandover &&
+          ProdigyIngressValidation::validateNeuronPayloadForNeuron(message->topic, message->args, message->terminal());
+    });
+    return count;
+  }
+
+  void answer(const BrainBase::PairingSwap& swap, bool confirmed)
+  {
+    String frame = {};
+    const uint128_t subscriber = swap.subscriber, retiring = swap.retiring;
+    cluster.brain.neuronHandler(&cluster.machine.neuron, buildNeuronMessage(frame, NeuronTopic::pairingHandover, subscriber,
+                                                                         retiring, uint8_t(confirmed)));
+  }
+};
+
+static void testPairingHandover(TestSuite& suite)
+{
+  constexpr int64_t start = 1'000;
+  constexpr int64_t settled = start + prodigyPairingRebalanceSettleMs;
+  {
+    ScopedRing ring = {};
+    PairingHandoverFixture fixture;
+    TestBrain& brain = fixture.cluster.brain;
+    suite.require(fixture.load(fixture.first) == 4 && brain.isActiveMaster(), "handover_fixture_pairs_every_client_with_the_first_member");
+    brain.drivePairingHandovers(start);
+    suite.expect(fixture.mesh().unevenServices.empty() && brain.pairingSwaps.empty(), "handover_ignores_a_service_with_one_advertiser");
+
+    fixture.mesh().advertise(meshPairingTestService, &fixture.second, meshPairingTestPort, true);
+    fixture.second.state = ContainerState::scheduled;
+    brain.drivePairingHandovers(start - 500);
+    fixture.second.state = ContainerState::healthy;
+    brain.drivePairingHandovers(start);
+    brain.drivePairingHandovers(settled - 1);
+    suite.expect(brain.pairingSwaps.empty() && fixture.load(fixture.second) == 0, "handover_rebalances_only_once_every_member_has_served_for_a_while");
+    for (ContainerView& client : fixture.clients) client.state = ContainerState::crashedRestarting;
+    brain.drivePairingHandovers(settled);
+    suite.expect(brain.pairingSwaps.empty() && fixture.mesh().unevenServices.contains(meshPairingTestService),
+                 "handover_waits_for_a_client_that_is_restarting");
+    for (ContainerView& client : fixture.clients) client.state = ContainerState::healthy;
+    brain.drivePairingHandovers(settled);
+    brain.drivePairingHandovers(settled + 1);
+    if (!suite.require(brain.pairingSwaps.size() == 1, "handover_moves_a_small_batch_at_a_time")) return;
+    suite.expect(fixture.load(fixture.first) == 4 && fixture.load(fixture.second) == 1 && fixture.notices() == 1 && fixture.served(),
+                 "handover_pairs_the_new_member_before_the_old_pairing_goes");
+    fixture.answer(brain.pairingSwaps[0], true);
+    suite.expect(brain.pairingSwaps.empty() && fixture.load(fixture.first) == 3 && fixture.load(fixture.second) == 1 && fixture.served(),
+                 "handover_withdraws_the_old_pairing_once_the_client_confirms");
+
+    // The next client takes no part: it keeps both for the fixed overlap.
+    brain.drivePairingHandovers(settled + 2);
+    if (!suite.require(brain.pairingSwaps.size() == 1, "handover_moves_the_next_client")) return;
+    const int64_t overlapEnds = settled + 2 + prodigyPairingHandoverOverlapMs;
+    brain.notePairingHandoverAnswer(&fixture.cluster.machine, brain.pairingSwaps[0].subscriber, brain.pairingSwaps[0].retiring, false, settled + 3);
+    brain.drivePairingHandovers(overlapEnds - 1);
+    suite.expect(brain.pairingSwaps.size() == 1 && fixture.load(fixture.first) == 3, "handover_keeps_both_pairings_during_the_overlap");
+    brain.drivePairingHandovers(overlapEnds);
+    suite.expect(brain.pairingSwaps.empty() && fixture.load(fixture.first) == 2 && fixture.load(fixture.second) == 2 && fixture.served() &&
+                     fixture.mesh().unevenServices.empty() && fixture.first.remainingSubscriberCapacity == 14 &&
+                     fixture.second.remainingSubscriberCapacity == 14,
+                 "handover_stops_when_no_move_narrows_the_difference");
+  }
+  {
+    ScopedRing ring = {};
+    PairingHandoverFixture fixture;
+    TestBrain& brain = fixture.cluster.brain;
+    fixture.mesh().advertise(meshPairingTestService, &fixture.second, meshPairingTestPort, true);
+    brain.drivePairingHandovers(start);
+    brain.drivePairingHandovers(settled);
+    if (!suite.require(brain.pairingSwaps.size() == 1, "handover_cancel_fixture_moves_a_client")) return;
+    const auto swap = brain.pairingSwaps[0];
+    ContainerView *client = brain.pairingContainer(swap.subscriber);
+    fixture.mesh().stopAllAdvertisments(&fixture.second);
+    brain.drivePairingHandovers(settled + prodigyPairingHandoverDeadlineMs);
+    suite.expect(brain.pairingSwaps.empty() && fixture.served() && fixture.pairings(*client) == 1 &&
+                     fixture.mesh().pairingSecretFor(&fixture.first, client, meshPairingTestService) == swap.retiring,
+                 "handover_leaves_the_client_where_it_was_when_the_new_member_goes");
+
+    // A member that stops serving mid-move does not get the client either.
+    fixture.mesh().advertise(meshPairingTestService, &fixture.second, meshPairingTestPort, true);
+    suite.require(brain.startPairingSwap(&fixture.first, &fixture.second, client, meshPairingTestService, settled), "handover_starts_again");
+    fixture.second.state = ContainerState::crashedRestarting;
+    brain.drivePairingHandovers(settled + prodigyPairingHandoverDeadlineMs);
+    suite.expect(brain.pairingSwaps.empty() && fixture.mesh().pairingSecretFor(&fixture.first, client, meshPairingTestService) == swap.retiring &&
+                     fixture.mesh().pairingSecretFor(&fixture.second, client, meshPairingTestService) == 0,
+                 "handover_is_cancelled_when_the_new_member_is_not_serving");
+  }
+  {
+    ScopedRing ring = {};
+    PairingHandoverFixture fixture(false);
+    TestBrain& brain = fixture.cluster.brain;
+    uint32_t resumed = 0;
+    brain.drainPairings(&fixture.first, start, [&] { resumed += 1; });
+    suite.expect(resumed == 1 && fixture.load(fixture.first) == 4, "handover_drain_does_not_wait_without_another_member");
+
+    fixture.mesh().advertise(meshPairingTestService, &fixture.second, meshPairingTestPort, true);
+    fixture.first.inPlaceUpdateReceiptPending = true;
+    brain.drainPairings(&fixture.first, start, [&] { resumed += 1; });
+    suite.expect(resumed == 1 && fixture.load(fixture.first) == 4 && fixture.load(fixture.second) == 4 && fixture.notices() == 0,
+                 "handover_drain_pairs_every_client_elsewhere_first");
+    ContainerView late = {};
+    fixture.add(late, uint128_t(0x62531), 51, false);
+    fixture.second.remainingSubscriberCapacity = -4;
+    fixture.mesh().subscribe(meshPairingTestService, &late, SubscriptionNature::any, true);
+    suite.expect(fixture.mesh().pairingSecretFor(&fixture.second, &late, meshPairingTestService) != 0,
+                 "handover_gives_a_draining_member_no_new_client");
+    brain.drivePairingHandovers(start + prodigyPairingHandoverOverlapMs - 1);
+    suite.expect(resumed == 1 && fixture.load(fixture.first) == 4, "handover_drain_waits_for_its_clients");
+    brain.drivePairingHandovers(start + prodigyPairingHandoverOverlapMs);
+    suite.expect(resumed == 2 && fixture.load(fixture.first) == 0 && fixture.load(fixture.second) == 5 && fixture.served() &&
+                     brain.pairingDrains.empty(),
+                 "handover_drain_resumes_once_every_client_left");
+    fixture.cluster.forget(&late, false);
+  }
+}
+
 // A serving master can also restart its own inventory recovery. The pairings it
 // holds are charged already, so they go before the inventories restore them,
 // and the barrier waits for those inventories, not for earlier ones.
@@ -1079,6 +1246,7 @@ static void testRestartedInventoryRecoveryChargesPairingsOnce(TestSuite& suite)
 static void runMeshPairingAuthorityTests(TestSuite& suite)
 {
   testRestartedInventoryRecoveryChargesPairingsOnce(suite);
+  testPairingHandover(suite);
   for (MeshReelection cause : {MeshReelection::nonDurableSingleBrain, MeshReelection::quorumLoss,
                                MeshReelection::recoveryBeforeUnification, MeshReelection::recoveryAfterUnification})
     testReelectedMasterKeepsLivePairings(suite, cause);

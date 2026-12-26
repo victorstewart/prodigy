@@ -270,6 +270,59 @@ int main(void)
    suite.expect(waitForProcessGoneOrZombie(successfulDescendant),
                 "command_capture_success_kills_lingering_descendant_process_group");
 
+   // A descendant that starts its own session leaves the process group, so
+   // the kill misses it while it still holds the output pipes. The command
+   // waits for the descendant to have left before it goes on.
+   auto captureWithDetached = [&](const char *name, const char *detached, const char *rest,
+                                  std::chrono::milliseconds allowed, auto&& check) -> void {
+      std::string detachedPathTemplate = prodigyTestScratchTemplate("prodigy-command-capture-XXXXXX");
+      char *detachedPath = detachedPathTemplate.data();
+      const int detachedFile = ::mkstemp(detachedPath);
+      if (detachedFile < 0)
+      {
+         suite.expect(false, name);
+         return;
+      }
+      ::close(detachedFile);
+      String command = {};
+      command.snprintf<"setsid sh -c 'echo $$ > {}; exec {}' & while [ ! -s {} ]; do sleep 0.01; done; {}"_ctv>(
+          String(detachedPath), String(detached), String(detachedPath), String(rest));
+      const auto started = ProdigyCommandCapture::Clock::now();
+      const bool captured = capture.run(command, output, started + allowed, &failure);
+      const auto elapsed = ProdigyCommandCapture::Clock::now() - started;
+      const pid_t survivor = readPid(detachedPath);
+      suite.expect(survivor > 1 && elapsed < std::chrono::seconds(5) && check(captured, survivor), name);
+      if (survivor > 1) (void)prodigyTestKill(survivor, SIGKILL);
+      ::unlink(detachedPath);
+   };
+   captureWithDetached("command_capture_success_does_not_wait_for_a_detached_pipe_holder",
+                       "sleep 20", "printf token", std::chrono::seconds(10),
+                       [&](bool captured, pid_t survivor) -> bool {
+                          return captured && output == "token"_ctv && failure.empty() &&
+                                 prodigyTestKill(survivor, 0) == 0;
+                       });
+   captureWithDetached("command_capture_failure_does_not_wait_for_a_detached_pipe_holder",
+                       "sleep 20", "printf token; exit 7", std::chrono::seconds(10),
+                       [&](bool captured, pid_t) -> bool {
+                          return captured == false && output.empty() && failure == "command exited with status 7"_ctv;
+                       });
+   captureWithDetached("command_capture_deadline_does_not_wait_for_a_detached_pipe_holder",
+                       "sleep 20", "sleep 60", std::chrono::milliseconds(1500),
+                       [&](bool captured, pid_t) -> bool {
+                          return captured == false && output.empty() &&
+                                 failure == "credential command deadline exceeded"_ctv;
+                       });
+   captureWithDetached("command_capture_output_cap_stops_reading_a_detached_writer",
+                       "timeout 20 yes", "sleep 60", std::chrono::seconds(10),
+                       [&](bool captured, pid_t) -> bool {
+                          return captured == false && output.empty() &&
+                                 failure == "credential command output exceeds 1 MiB"_ctv;
+                       });
+   suite.expect(capture.run("printf after-detached"_ctv, output,
+                            ProdigyCommandCapture::Clock::now() + std::chrono::seconds(2),
+                            &failure) && output == "after-detached"_ctv,
+                "command_capture_ring_remains_usable_after_detached_pipe_holders");
+
    struct sigaction previousSigchld = {};
    struct sigaction noChildWait = {};
    sigemptyset(&noChildWait.sa_mask);

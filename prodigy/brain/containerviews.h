@@ -100,6 +100,9 @@ public:
   // A same-container binary update was sent and its Neuron receipt has not
   // arrived.  Health from the old process must not count for the new plan.
   bool inPlaceUpdateReceiptPending = false;
+  // What an aboutToDestroy member was before its retirement was planned. Only
+  // one that was healthy is still in its deployment's healthy counts.
+  ContainerState stateBeforeRetirement = ContainerState::healthy;
   // Its machine failed. Withdraw pairings and exclude this placement from
   // single-holder selection. A planned view clears this Brain-local flag
   // when it gets a new placement.
@@ -653,6 +656,8 @@ public:
   {
     return machine;
   }
+
+  bool leavingService(void) const override { return inPlaceUpdateReceiptPending; }
 
   bool advertisementGated(uint64_t service) const override
   {

@@ -551,4 +551,7 @@ public:
 
   bool hasPending(void) const { return pendingRequests != 0; }
   bool drainForExec(void) { accepting = false; return !hasPending(); }
+  // The exec or reboot this drain was for did not happen. The store itself
+  // opens again on its next use.
+  void reopenAfterDrain(void) { accepting = true; }
 };

@@ -579,7 +579,13 @@ enum class NeuronTopic : uint16_t {
   // rule and only for a container whose plan declares a panel.
   // Neuron -> Brain: containerUUID(16) requestID(8) answer{4}. Both bodies
   // pass unchanged between the Brain and the container.
-  panel = 96
+  panel = 96,
+  // Brain -> Neuron: containerUUID(16) then the 36-byte notice of
+  // ContainerTopic::pairingHandover; only to a Neuron running the Brain's own
+  // bundle. Neuron -> Brain: containerUUID(16) retiring(16) confirmed(1): 1
+  // when the container is done with that pairing, 0 at once when it does not
+  // take part in handovers.
+  pairingHandover = 97
 };
 
 enum class ContainerTopic : uint16_t {
@@ -668,7 +674,13 @@ enum class ContainerTopic : uint16_t {
   // Neuron -> Container: requestID(8) then a ProdigyPanelRequest, only if the
   // plan declares a panel. Container -> Neuron: requestID(8) then a
   // ProdigyPanelAnswer (ProdigyWire::serializePanelAnswer).
-  panel = 44
+  panel = 44,
+  // Container -> Neuron, empty: this container takes part in pairing
+  // handovers. Sent only after a pong naming
+  // ProdigyNeuronCapabilityPairingHandover. Neuron -> Container:
+  // retiring(16) replacement(16) deadlineMs(4): move from one subscription
+  // pairing to the other. Container -> Neuron: retiring(16), no longer in use.
+  pairingHandover = 45
 };
 
 enum class PulseTopic : uint16_t {

@@ -90,6 +90,10 @@ public:
     return false;
   }
 
+  // True while this advertiser is about to stop: a client that can be paired
+  // with another one is.
+  virtual bool leavingService(void) const { return false; }
+
   // True when this advertiser may not be paired with `subscriber`: a member
   // of a single-holder deployment that is not its shard group's durable
   // holder is never paired with a subscriber of another application.

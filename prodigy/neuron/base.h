@@ -58,6 +58,28 @@ static inline bool prodigyBGPProviderRefreshRetryEligible(bool providerReady, ui
   return providerReady == false && attempts < prodigyBGPIPv6ReadinessRetryMaximumAttempts;
 }
 
+// A Neuron that could not begin an OS update says so in a
+// NeuronTopic::hardwareFailure report with this prefix: no command ran and the
+// machine is as it was. A Brain older than the prefix takes it for a hardware
+// failure, as it did before.
+constexpr static char prodigyOSUpdateNotStartedPrefix[] = "OS update not started: ";
+
+static inline void prodigyOSUpdateNotStartedReport(const String& reason, String& report)
+{
+  report.assign(prodigyOSUpdateNotStartedPrefix);
+  report.append(reason);
+}
+
+// Leaves the reason alone in reason when the report is one.
+static inline bool prodigyOSUpdateNotStarted(const String& report, String& reason)
+{
+  constexpr uint64_t prefixBytes = sizeof(prodigyOSUpdateNotStartedPrefix) - 1;
+  if (report.size() < prefixBytes || memcmp(report.data(), prodigyOSUpdateNotStartedPrefix, prefixBytes) != 0) return false;
+  reason.clear();
+  reason.append(report.data() + prefixBytes, report.size() - prefixBytes);
+  return true;
+}
+
 static inline uint32_t prodigyBGPIPv6ReadinessRetryDelayMs(uint32_t attempts)
 {
   // The caller checks the attempt cap; retain the delay cap for robustness.
@@ -427,6 +449,13 @@ public:
   {
     (void)containerUUID;
     (void)unpublished;
+  }
+  // The cold restart found another storage grant than its plan asks for and
+  // starts on that one.
+  virtual void coldRestartHoldsStorageGrant(uint128_t containerUUID, uint32_t storageMB)
+  {
+    (void)containerUUID;
+    (void)storageMB;
   }
   virtual void replayFramesBehindRestart(uint128_t containerUUID)
   {

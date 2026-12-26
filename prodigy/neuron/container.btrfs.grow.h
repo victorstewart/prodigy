@@ -85,6 +85,24 @@ inline bool simpleQuotaLimitMatches(uint64_t flags, uint64_t maxReferenced, uint
   return bytes && (flags & BTRFS_QGROUP_LIMIT_MAX_RFER) && maxReferenced == bytes;
 }
 
+// The simple-quota limit this actual writable subvolume holds; 0 when it has
+// none or it cannot be proven. It asks the same of the subvolume as
+// enforceSimpleLimit below.
+inline uint64_t readSimpleLimit(int fd)
+{
+  struct stat root = {};
+  struct btrfs_ioctl_get_subvol_info_args info = {};
+  uint64_t subvolumeFlags = 0;
+  struct btrfs_qgroup_limit_item limit = {};
+  if (fstat(fd, &root) != 0 || !S_ISDIR(root.st_mode) || root.st_ino != BTRFS_FIRST_FREE_OBJECTID ||
+      ioctl(fd, BTRFS_IOC_GET_SUBVOL_INFO, &info) < 0 || info.treeid < BTRFS_FIRST_FREE_OBJECTID ||
+      ioctl(fd, BTRFS_IOC_SUBVOL_GETFLAGS, &subvolumeFlags) < 0 || (subvolumeFlags & BTRFS_SUBVOL_RDONLY) ||
+      readQuotaMode(fd) != QuotaMode::simple || readQuotaItem(fd, BTRFS_QGROUP_LIMIT_KEY, info.treeid, limit) ||
+      !(le64toh(limit.flags) & BTRFS_QGROUP_LIMIT_MAX_RFER))
+    return 0;
+  return le64toh(limit.max_rfer);
+}
+
 // Check the level-zero qgroup of this actual writable subvolume. A successful
 // limit command by itself proves neither quota mode nor the selected owner.
 // Only the dedicated managed loop opts into its top-level tree. All

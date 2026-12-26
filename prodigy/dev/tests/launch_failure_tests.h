@@ -221,6 +221,101 @@ static void testTaskAttemptJournalUncreatableIsNamedLaunchFailure(TestSuite& sui
   }
 }
 
+static void testTaskAttemptOutcomeIsKeptAndReportedAgain(TestSuite& suite)
+{
+  ScopedTempDir temp = {};
+  if (!suite.require(temp.valid(), "task_outcome_temp_root_created")) return;
+  ScopedTaskAttemptJournalRoot scopedRoot((temp.path / "task-attempts").string());
+  TestNeuron neuron = {};
+  neuron.seedBrainStreamForTest(false);
+  ScopedLaunchTestNeuron scopedNeuron(&neuron);
+
+  auto lost = []() -> TaskTermination {
+    TaskTermination termination = {};
+    termination.kind = TaskTerminationKind::lost;
+    termination.observedAtMs = Time::now<TimeResolution::ms>();
+    termination.summary.assign("task process missing during neuron restore"_ctv);
+    return termination;
+  };
+  auto finished = [](int64_t observedAtMs) -> TaskTermination {
+    TaskTermination termination = {};
+    termination.kind = TaskTerminationKind::exited;
+    termination.exitCode = 7;
+    termination.observedAtMs = observedAtMs;
+    termination.result.assign("the answer"_ctv);
+    return termination;
+  };
+  auto launches = [](TestNeuron& target, const ContainerPlan& plan) -> bool {
+    bool skipLaunch = true;
+    return static_cast<NeuronBase&>(target).prepareTaskAttemptLaunch(plan, skipLaunch) && skipLaunch == false;
+  };
+  auto acknowledge = [](TestNeuron& target, const ContainerPlan& plan) -> void {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::taskAttemptTerminalAck, plan.config.deploymentID(), plan.taskAttemptNumber);
+    target.dispatchBrainMessageForTest(reinterpret_cast<Message *>(frame.data()));
+  };
+  auto reported = [](TestNeuron& target, uint128_t uuid) -> bool {
+    ObservedLaunchFrames observed = observeLaunchFrames(target.brainOutboundForTest());
+    target.brainOutboundForTest().clear();
+    return observed.taskTerminal == 1 && observed.terminalUUID == uuid && observed.terminalAttempt == 1 &&
+           observed.termination.kind == TaskTerminationKind::exited && observed.termination.exitCode == 7 &&
+           observed.termination.result == "the answer"_ctv;
+  };
+
+  const int64_t nowMs = Time::now<TimeResolution::ms>();
+  const ContainerPlan plan = launchFailurePlan(ApplicationType::task, 62'331, uint128_t(0x62331));
+  suite.expect(launches(neuron, plan), "task_outcome_first_launch_is_admitted");
+  static_cast<NeuronBase&>(neuron).noteTaskAttemptTerminal(plan, finished(nowMs));
+  suite.expect(reported(neuron, plan.uuid), "task_outcome_reaches_brain");
+
+  // A state upload names the task, whose process is gone, before Brain has
+  // acknowledged its outcome.
+  static_cast<NeuronBase&>(neuron).noteTaskAttemptTerminal(plan, lost());
+  suite.expect(reported(neuron, plan.uuid), "task_outcome_unacknowledged_is_reported_again_not_lost");
+
+  // A Brain that never learned of that container launches the attempt again.
+  ContainerPlan again = launchFailurePlan(ApplicationType::task, 62'331, uint128_t(0x62332));
+  suite.expect(launches(neuron, again) == false && reported(neuron, again.uuid),
+               "task_outcome_answers_a_repeat_of_the_attempt_under_its_new_container");
+
+  // Its predecessor may have stopped after it acknowledged the outcome and
+  // before it replicated it, and this Neuron may have restarted since.
+  acknowledge(neuron, again);
+  TestNeuron restarted = {};
+  restarted.seedBrainStreamForTest(false);
+  restarted.loadTaskAttemptJournal();
+  thisNeuron = &restarted;
+  restarted.replayTerminalTaskAttemptJournal();
+  suite.expect(observeLaunchFrames(restarted.brainOutboundForTest()).taskTerminal == 0,
+               "task_outcome_acknowledged_is_not_repeated_unasked");
+  again.uuid = uint128_t(0x62333);
+  suite.expect(launches(restarted, again) == false && reported(restarted, again.uuid),
+               "task_outcome_acknowledged_answers_a_repeat_of_the_attempt");
+
+  // Brain drops a finished execution after the retention and then accepts the
+  // same deployment as a new one: the old outcome is not its own.
+  const int64_t expiredMs = nowMs - prodigyTaskExecutionRecordRetentionMs - 60'000;
+  ContainerPlan old = launchFailurePlan(ApplicationType::task, 62'334, uint128_t(0x62334));
+  suite.expect(launches(restarted, old), "task_outcome_old_execution_launches");
+  static_cast<NeuronBase&>(restarted).noteTaskAttemptTerminal(old, finished(expiredMs));
+  restarted.brainOutboundForTest().clear();
+  static_cast<NeuronBase&>(restarted).noteTaskAttemptTerminal(old, lost());
+  suite.expect(reported(restarted, old.uuid), "task_outcome_old_execution_keeps_its_own_outcome");
+  old.uuid = uint128_t(0x62335);
+  suite.expect(launches(restarted, old) && observeLaunchFrames(restarted.brainOutboundForTest()).taskTerminal == 0,
+               "task_outcome_new_execution_runs");
+
+  // The attempt ran here but left no outcome: it is lost, never run again,
+  // and Brain hears so under the container it asks about.
+  old.uuid = uint128_t(0x62336);
+  suite.expect(launches(restarted, old) == false, "task_outcome_unknown_attempt_never_runs_again");
+  const ObservedLaunchFrames observed = observeLaunchFrames(restarted.brainOutboundForTest());
+  suite.expect(observed.taskTerminal == 1 && observed.terminalUUID == old.uuid &&
+                   observed.termination.kind == TaskTerminationKind::lost,
+               "task_outcome_unknown_attempt_is_lost_under_its_new_container");
+  thisNeuron = &neuron;
+}
+
 static void testEveryContainerKindLaunchFailureReachesBrain(TestSuite& suite)
 {
   ScopedTempDir temp = {};
@@ -1102,6 +1197,7 @@ static void runLaunchFailureTests(TestSuite& suite)
   testIdmappedRootfsTreeReadsRootOwnedHome(suite);
   testTaskAttemptJournalCreatesMissingDirectoryTree(suite);
   testTaskAttemptJournalUncreatableIsNamedLaunchFailure(suite);
+  testTaskAttemptOutcomeIsKeptAndReportedAgain(suite);
   testEveryContainerKindLaunchFailureReachesBrain(suite);
   testNeuronAnswersLaunchConfirmationRequests(suite);
   testRunOnceTaskLaunchFailureReportsFailed(suite);

@@ -57,6 +57,7 @@
 #include <switchboard/common/public.destination.h>
 #include <prodigy/machine.hardware.h>
 #include <prodigy/wire.h>
+#include <prodigy/pairing.handover.wire.h>
 #include <prodigy/container.retirement.h>
 #include <prodigy/child.process.signal.h>
 #include <prodigy/command.capture.h>
@@ -342,34 +343,47 @@ static inline bool prodigySharedCPUQuotaText(const ApplicationConfig& config, St
   return true;
 }
 
-static inline bool prodigyResolveRestoredLogicalCores(
+// The cores a retained container really holds, and how many; 0 when its cpuset
+// cannot be read. The configured list is the grant itself, so all of it is
+// adopted even where a resize the Neuron never applied, or whose result was
+// lost, leaves the plan asking for more or fewer. The effective list may be
+// the parent's, so only the requested cores are taken from it.
+static inline uint16_t prodigyResolveRestoredLogicalCores(
     const String& configured,
     const String& effective,
     uint16_t requested,
     uint16_t *logicalCores,
     uint64_t logicalCoreCapacity)
 {
-  if (requested == 0 || logicalCores == nullptr || requested > logicalCoreCapacity)
+  if (requested == 0 || logicalCores == nullptr)
   {
-    return false;
+    return 0;
   }
 
+  uint64_t limit = logicalCoreCapacity;
   ProdigyLinuxCPUList parsed = {};
-  if ((prodigyParseLinuxCPUList(configured, parsed) == false || parsed.count < requested) &&
-      (prodigyParseLinuxCPUList(effective, parsed) == false || parsed.count < requested))
+  if (prodigyParseLinuxCPUList(configured, parsed) == false || parsed.count == 0)
   {
-    return false;
+    if (requested > logicalCoreCapacity || prodigyParseLinuxCPUList(effective, parsed) == false || parsed.count < requested)
+    {
+      return 0;
+    }
+    limit = requested;
+  }
+  else if (parsed.count > logicalCoreCapacity)
+  {
+    return 0;
   }
 
   uint16_t assigned = 0;
-  for (uint16_t cpu = 0; cpu < parsed.contains.size() && assigned < requested; ++cpu)
+  for (uint16_t cpu = 0; cpu < parsed.contains.size() && assigned < limit; ++cpu)
   {
     if (parsed.contains[cpu])
     {
       logicalCores[assigned++] = cpu;
     }
   }
-  return assigned == requested;
+  return assigned;
 }
 
 static inline bool prodigyParseFirstCgroupPID(const String& input, pid_t& pid)
@@ -1490,6 +1504,9 @@ public:
   // An adopted member's storage proof waits for the hardware inventory that
   // names its storage mounts; the inventory's arrival runs it.
   bool storageHydrationAwaitsInventory = false;
+  // A resize that changes the storage grant of such a member waits for that
+  // proof here; its storage turn goes to the proof first.
+  std::function<void()> resizeAwaitingStorageProof;
   std::deque<std::pair<std::shared_ptr<bool>, std::function<void(bool)>>> storageTurnWaiters;
 
   ~Container()
@@ -1636,6 +1653,10 @@ public:
   // The started process answers metric requests, and the one it was last
   // asked: only that answer is relayed.
   bool offersApplicationMetrics = false;
+  // The started process takes part in pairing handovers. A notice waits here
+  // while the activation of its replacement still waits for forwarding.
+  bool takesPairingHandovers = false;
+  Vector<ProdigyPairingHandover> waitingPairingHandovers;
   uint64_t applicationMetricsRequestID = 0;
   // Panel reads passed to this container and not answered, oldest first.
   static constexpr uint32_t maximumPanelRequests = 64;
@@ -2739,6 +2760,8 @@ public:
     recoveryRelayPending = false;
     credentialFailures.clear();
     offersApplicationMetrics = false;
+    takesPairingHandovers = false;
+    waitingPairingHandovers.clear();
     applicationMetricsRequestID = 0;
     panelRequestIDs.clear();
     armHealthDeadlineIn(plan.config.msTilHealthy);
@@ -9915,7 +9938,10 @@ public:
            (proof.artifactMissing || proof.abandonedCreateArtifact);
   }
 
-  static bool mountLoopBackedStorage(Container *container, bool existingBackend,
+  // `heldImage` attaches each retained image at the size it has: a grow that
+  // stopped partway leaves images shorter than the plan. The caller then
+  // proves the grant. Btrfs refuses to mount an image cut below its devices.
+  static bool mountLoopBackedStorage(Container *container, bool existingBackend, bool heldImage,
                                      std::vector<StorageLoopPins>& pins, String *failureReport)
   {
     if (container == nullptr || container->storageLoopDevices.size() == 0)
@@ -9941,8 +9967,11 @@ public:
     // failure ordinary teardown owns only the prefix created by this attempt.
     for (uint32_t index = 0; index < container->storageLoopDevices.size(); ++index)
     {
-      const auto& device = container->storageLoopDevices[index];
-      const uint64_t bytes = storageBytesForMB(device.sizeMB);
+      auto& device = container->storageLoopDevices[index];
+      uint64_t bytes = storageBytesForMB(device.sizeMB);
+      struct stat held = {};
+      if (heldImage && lstat(device.backingFilePath.c_str(), &held) == 0 && S_ISREG(held.st_mode) && held.st_size > 0)
+        bytes = std::min(bytes, uint64_t(held.st_size));
       if (!ensureSizedBackingFile(device.backingFilePath, bytes, failureReport, existingBackend ? bytes : 0,
                                   !existingBackend, &pins[index].backing))
       {
@@ -9965,7 +9994,7 @@ public:
       // A prior interrupted growth can leave a larger, fully usable image.
       if (!readStorageLoop(pin.loop, identity, loop, capacity) || !(loop.lo_flags & LO_FLAGS_AUTOCLEAR) ||
           loop.lo_device != file.st_dev || loop.lo_inode != file.st_ino ||
-          capacity != uint64_t(file.st_size) || capacity < storageBytesForMB(device.sizeMB))
+          capacity != uint64_t(file.st_size) || (!heldImage && capacity < storageBytesForMB(device.sizeMB)))
         return ProdigyStorageOwnership::fail(failureReport, "incorrect storage loop identity or capacity");
       device.loopDevice = identity.st_rdev;
       device.backingDevice = file.st_dev;
@@ -10176,6 +10205,26 @@ public:
     if (!ready && failureReport)
       failureReport->assign("failed to enforce container storage quota: expected /data subvolume and exact simple quota"_ctv);
     return ready;
+  }
+
+  // The storage grant a mounted loop backend really holds: the exact quota on
+  // its /data. 0 when there is none to read. Growth raises the quota last, so
+  // a grow the Neuron never finished leaves the old grant here while the plan
+  // already asks for the new one.
+  static uint32_t observedStorageGrantMB(const String& name)
+  {
+    String root = {}, payload = {};
+    prodigyContainerStorageRootPathForName(name, root);
+    prodigyContainerStoragePayloadPathForName(name, payload);
+    const int parent = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    const int fd = open(payload.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    uint128_t parentFS = 0, payloadFS = 0;
+    const uint64_t bytes = parent >= 0 && fd >= 0 && ProdigyStorageOwnership::filesystemID(parent, parentFS) &&
+        ProdigyStorageOwnership::filesystemID(fd, payloadFS) && parentFS == payloadFS ? ProdigyBtrfs::readSimpleLimit(fd) : 0;
+    if (fd >= 0) close(fd);
+    if (parent >= 0) close(parent);
+    const uint64_t grantMB = bytes / storageBytesForMB(1);
+    return bytes % storageBytesForMB(1) == 0 && grantMB <= UINT32_MAX ? uint32_t(grantMB) : 0;
   }
 
   static bool applyLoopBackedStorageQuota(Container *container, uint32_t targetStorageMB, String *failureReport = nullptr)
@@ -10642,6 +10691,16 @@ public:
     return thisNeuron->latestHardwareProfileIfReady() == nullptr;
   }
 
+  // Cold restarts whose storage step waits for the inventory. Its arrival
+  // resumes them.
+  static inline std::vector<std::function<void(bool)>> coldRestartsAwaitingInventory;
+
+  static void resumeColdRestartsAwaitingInventory(void)
+  {
+    if (storageMountsAwaitInventory()) return;
+    for (auto& resume : std::exchange(coldRestartsAwaitingInventory, {})) resume(true);
+  }
+
   static void hydrateObservedContainerStorageBackendAsync(Container *container)
   {
     if (container == nullptr || container->plan.config.storageMB == 0) co_return;
@@ -10655,6 +10714,8 @@ public:
     container->storageHydrationAwaitsInventory = false;
     StorageTurn turn(container);
     if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
+    // Queues behind this proof's turn.
+    if (auto resize = std::exchange(container->resizeAwaitingStorageProof, nullptr)) resize();
     // The worker proves a private copy carrying only the name and plan it
     // reads; the result is published to the container on Ring.
     auto copy = std::make_shared<Container>();
@@ -10678,8 +10739,11 @@ public:
     container->storagePayloadPath = std::move(copy->storagePayloadPath);
     container->storageUsesLoopFilesystem = copy->storageUsesLoopFilesystem;
     container->storageLoopDevices = std::move(copy->storageLoopDevices);
+    container->plan.config.storageMB = copy->plan.config.storageMB;
   }
 
+  // Proves the backend at the grant it holds and records that grant in the
+  // plan, which may ask for the size of a resize the Neuron never finished.
   static bool hydrateObservedContainerStorageBackend(Container *container, String *failureReport = nullptr)
   {
     auto fail = [&](const char *message) {
@@ -10693,6 +10757,7 @@ public:
     expectedName.assignItoa(container->plan.uuid);
     if (container->name.size() == 0 || container->name.equals(expectedName) == false)
       return fail("observed container storage name is not canonical");
+    if (const uint32_t heldMB = observedStorageGrantMB(container->name)) container->plan.config.storageMB = heldMB;
 
     String root = {};
     prodigyContainerStorageRootPathForName(container->name, root);
@@ -11020,6 +11085,10 @@ public:
 
     if (retained && !verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) return false;
     bool existingBackend = allBackingExists;
+    // A replacement carries its owner's storage to the successor's grant,
+    // which was reserved for it. Every other retained backend starts at the
+    // grant it holds.
+    const bool heldGrant = existingBackend && requireExistingBackend && retained == nullptr;
     if (existingBackend)
     {
       // A process that died while no Neuron was running leaves its storage
@@ -11034,7 +11103,8 @@ public:
       }
       if (mounts > 0)
       {
-        return verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport) &&
+        return (heldGrant ? proveHeldStorageGrant(container, failureReport)
+                          : verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport)) &&
                (!retained || verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) &&
                finishLoopBackedStorage(container, true, failureReport);
       }
@@ -11042,13 +11112,36 @@ public:
     // Keep every verified inode and configured device open through format,
     // scan, mount and final member verification. Btrfs then owns the pins.
     std::vector<StorageLoopPins> pins;
-    if (mountLoopBackedStorage(container, existingBackend, pins, failureReport) == false)
+    if (mountLoopBackedStorage(container, existingBackend, heldGrant, pins, failureReport) == false)
     {
       return false;
     }
 
     if (retained && !verifyRetainedStorage(container->storageLoopDevices, *retained, failureReport)) return false;
+    if (heldGrant && !proveHeldStorageGrant(container, failureReport)) return false;
     return finishLoopBackedStorage(container, existingBackend, failureReport);
+  }
+
+  // Growth extends the files, then the loops, then the Btrfs devices, and
+  // raises the quota last. A machine that rebooted in between holds the old
+  // grant while its plan asks for the new one, so the member starts on the
+  // grant its quota proves and the Brain sends the grow again. A larger
+  // quota than the plan is held too: the plan is older than the grow.
+  // Without a readable quota only the whole planned grant is proof. Nothing
+  // is written before the proof: a refusal must keep the old quota readable.
+  static bool proveHeldStorageGrant(Container *container, String *failureReport)
+  {
+    const uint32_t heldMB = observedStorageGrantMB(container->name);
+    if (heldMB != 0)
+    {
+      Vector<uint64_t> sizes;
+      if (prodigySplitContainerStorageBacking(heldMB, uint32_t(container->storageLoopDevices.size()), sizes) == false)
+        return ProdigyStorageOwnership::fail(failureReport, "retained storage grant does not match its devices");
+      for (uint32_t index = 0; index < sizes.size(); ++index) container->storageLoopDevices[index].sizeMB = sizes[index];
+    }
+    if (!verifyMountedStorage(container->storageRootPath, container->storageLoopDevices, failureReport)) return false;
+    if (heldMB != 0) container->plan.config.storageMB = heldMB;
+    return true;
   }
 
   // Runs after the loop filesystem is mounted. Ownership and quota are both
@@ -11312,12 +11405,124 @@ public:
   // Grants of adopted members that were destroyed before the hardware
   // inventory named their storage mounts. Its arrival resumes them.
   static inline std::vector<std::shared_ptr<Container>> unprovenStorageTeardowns;
+  static inline bytell_hash_set<uint128_t> unprovenStorageTeardownUUIDs;
+
+  // The Brain forgets a destroyed member, so a Neuron that restarts before it
+  // deleted the grant finds it only through this record.
+  static String storageTeardownRecordPath(uint128_t uuid)
+  {
+    String path;
+    path.snprintf<"{}/{itoa}"_ctv>(ContainerStoreRoot::containersPath(".storage-teardowns"), uuid);
+    return path;
+  }
+
+  static void queueUnprovenStorageTeardown(std::shared_ptr<Container> snapshot, bool record)
+  {
+    if (record && snapshot->deleteStorageOnCleanUp)
+    {
+      String payload, failure;
+      payload.snprintf<"v1 {itoa} {itoa} {itoa}\n"_ctv>(snapshot->plan.uuid, snapshot->plan.config.deploymentID(),
+                                                         uint64_t(snapshot->plan.config.storageMB));
+      if (!ContainerStore::atomicWriteRuntimeFile(storageTeardownRecordPath(snapshot->plan.uuid), payload, &failure))
+        std::fprintf(stderr, "destroyContainer could not record a waiting storage teardown uuid=%llu reason=%s\n",
+                     (unsigned long long)snapshot->plan.uuid, failure.c_str());
+    }
+    unprovenStorageTeardownUUIDs.insert(snapshot->plan.uuid);
+    unprovenStorageTeardowns.push_back(std::move(snapshot));
+  }
+
+  // The grant a record names, or null for a file that is not such a record.
+  static std::shared_ptr<Container> recordedStorageTeardown(const char *name)
+  {
+    const int fd = open((std::string(ContainerStoreRoot::containersPath(".storage-teardowns").c_str()) + "/" + name).c_str(),
+                        O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return nullptr;
+    char text[128] = {};
+    const ssize_t length = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (length <= 0) return nullptr;
+
+    auto snapshot = std::make_shared<Container>();
+    uint64_t deploymentID = 0;
+    uint32_t storageMB = 0;
+    const char *end = text + length;
+    const char *cursor = text;
+    auto literal = [&](std::string_view expected) {
+      if (std::string_view(cursor, size_t(end - cursor)).starts_with(expected) == false) return false;
+      cursor += expected.size();
+      return true;
+    };
+    auto number = [&](auto& value) {
+      const auto parsed = std::from_chars(cursor, end, value);
+      cursor = parsed.ptr;
+      return parsed.ec == std::errc();
+    };
+    if (!literal("v1 ") || !number(snapshot->plan.uuid) || !literal(" ") || !number(deploymentID) || !literal(" ") ||
+        !number(storageMB) || !literal("\n") || cursor != end) return nullptr;
+    snapshot->name.assignItoa(snapshot->plan.uuid);
+    if (snapshot->plan.uuid == 0 || storageMB == 0 || !snapshot->name.equals(String(name))) return nullptr;
+    snapshot->plan.config.applicationID = uint16_t(deploymentID >> 48);
+    snapshot->plan.config.versionID = deploymentID & ((uint64_t(1) << 48) - 1);
+    snapshot->plan.config.storageMB = storageMB;
+    return snapshot;
+  }
+
+  // A restarted Neuron takes up the teardowns its predecessor still owed,
+  // once it knows every member it owns.
+  static void recoverStorageTeardowns(const std::function<bool(uint128_t)>& mayOwn)
+  {
+    DIR *directory = opendir(ContainerStoreRoot::containersPath(".storage-teardowns").c_str());
+    if (directory == nullptr) return;
+    std::vector<std::shared_ptr<Container>> recorded;
+    while (struct dirent *entry = readdir(directory))
+    {
+      if (entry->d_name[0] == '.') continue;
+      if (auto snapshot = recordedStorageTeardown(entry->d_name)) recorded.push_back(std::move(snapshot));
+    }
+    closedir(directory);
+    for (auto& snapshot : recorded)
+    {
+      const uint128_t uuid = snapshot->plan.uuid;
+      if (thisNeuron->containers.contains(uuid)) (void)::unlink(storageTeardownRecordPath(uuid).c_str()); // in use again
+      else if (!mayOwn(uuid) && !unprovenStorageTeardownUUIDs.contains(uuid)) queueUnprovenStorageTeardown(std::move(snapshot), false);
+    }
+    resumeUnprovenStorageTeardowns();
+  }
 
   static void resumeUnprovenStorageTeardowns(void)
   {
     if (storageMountsAwaitInventory()) return;
     auto teardowns = std::exchange(unprovenStorageTeardowns, {});
     for (auto& snapshot : teardowns) teardownUnprovenStorage(std::move(snapshot));
+  }
+
+  // A reboot leaves a loop-backed grant as its image files and an empty mount
+  // point, with no mounted filesystem left to prove. Its teardown was decided
+  // before, so it deletes exactly the files that carry this member's name.
+  static bool deleteUnmountedLoopStorage(const Container *container)
+  {
+    String expectedName = {}, root = {};
+    expectedName.assignItoa(container->plan.uuid);
+    if (!container->deleteStorageOnCleanUp || !container->name.equals(expectedName) || directStorageProvenanceExists(container)) return false;
+    prodigyContainerStorageRootPathForName(container->name, root);
+    std::error_code error;
+    if (storageRootMounts(root) != 0 || !ContainerStoreRoot::removable(root, "unmounted storage removal") ||
+        !std::filesystem::is_directory(std::filesystem::symlink_status(root.c_str(), error)) ||
+        !std::filesystem::is_empty(root.c_str(), error) || error) return false;
+
+    Vector<String> mountPaths;
+    collectConfiguredContainerStorageMountPaths(mountPaths);
+    uint32_t deleted = 0;
+    for (const String& mountPath : mountPaths)
+    {
+      String backing;
+      prodigyContainerStorageBackingFilePathForMount(mountPath, container->name, backing);
+      struct stat metadata = {};
+      if (lstat(backing.c_str(), &metadata) != 0) continue;
+      if (!S_ISREG(metadata.st_mode) || ::unlink(backing.c_str()) != 0) return false;
+      ++deleted;
+    }
+    return deleted != 0 && ::rmdir(root.c_str()) == 0;
   }
 
   // Proves the grant as adoption would have, then tears down exactly what was
@@ -11327,7 +11532,7 @@ public:
     String failure;
     if (!co_await runStorageStepOnWorker(
             [snapshot](String *stepFailure) {
-              if (!hydrateObservedContainerStorageBackend(snapshot.get(), stepFailure)) return false;
+              if (!hydrateObservedContainerStorageBackend(snapshot.get(), stepFailure)) return deleteUnmountedLoopStorage(snapshot.get());
               teardownContainerStorageNow(snapshot.get());
               return true;
             }, &failure))
@@ -11335,6 +11540,12 @@ public:
       std::fprintf(stderr, "destroyContainer retained unproven storage uuid=%llu reason=%s\n",
                    (unsigned long long)snapshot->plan.uuid, failure.c_str());
     }
+    unprovenStorageTeardownUUIDs.erase(snapshot->plan.uuid);
+    String root;
+    prodigyContainerStorageRootPathForName(snapshot->name, root);
+    struct stat metadata = {};
+    if (lstat(root.c_str(), &metadata) != 0 && errno == ENOENT)
+      (void)::unlink(storageTeardownRecordPath(snapshot->plan.uuid).c_str());
   }
 
   // A member whose process was already gone when it was restored never had its
@@ -11367,7 +11578,7 @@ public:
       // names no mount or backing file, so tearing it down now would leave
       // the whole grant mounted and on disk.
       container->storageHydrationAwaitsInventory = false;
-      unprovenStorageTeardowns.push_back(std::move(snapshot));
+      queueUnprovenStorageTeardown(std::move(snapshot), true);
       resumeUnprovenStorageTeardowns();
       co_return;
     }
@@ -12583,6 +12794,10 @@ public:
 
     if (targetCores > currentCores)
     {
+      // The machine's core range is read before the first launch. A restarted
+      // Neuron may be asked to grow an adopted container before it launches
+      // anything.
+      if (ensureRootCgroupReady(failureReport) == false) return false;
       for (uint16_t index = currentCores; index < targetCores; index++)
       {
         uint16_t core = uint16_t(lowCore + index);
@@ -12653,6 +12868,13 @@ public:
         }
         return false;
       }
+    }
+    std::string narrowed;
+    if (targetCores > currentCores && prodigyWidenGrownContainerAt(sliceFD, lowCore, currentCores, targetCores, narrowed) == false)
+    {
+      // The container has its cores; only threads started on fewer keep to those.
+      std::fprintf(stderr, "prodigy neuron container %s threads not widened to its %u cores: %s\n",
+                   container->name.c_str(), unsigned(targetCores), narrowed.c_str());
     }
     close(sliceFD);
 
@@ -15467,7 +15689,7 @@ public:
   {
     String failure;
     if (container == nullptr) co_return;
-    const uint32_t oldStorageMB = container->plan.config.storageMB;
+    uint32_t oldStorageMB = container->plan.config.storageMB;
     // A container without storage keeps none; one with storage keeps some.
     // Neither refuses a CPU or memory step that leaves storage as it is.
     if (targetStorageMB != oldStorageMB && (targetStorageMB == 0 || oldStorageMB == 0))
@@ -15479,6 +15701,17 @@ public:
     }
     StorageTurn turn(container);
     if (!tryAcquireStorageTurn(turn) && !co_await acquireStorageTurn(turn)) co_return;
+    // An adoption proof that held the turn records the grant it found.
+    oldStorageMB = container->plan.config.storageMB;
+    if (targetStorageMB != oldStorageMB && container->storageHydrationAwaitsInventory)
+    {
+      // The backend cannot grow before it is proven, and the Brain would take
+      // a refusal here for a machine that cannot hold the grant.
+      container->resizeAwaitingStorageProof = [container, targetCores, targetMemoryMB, targetStorageMB, done] {
+        applyContainerResizeGrant(container, targetCores, targetMemoryMB, targetStorageMB, done);
+      };
+      co_return;
+    }
     if (targetStorageMB != oldStorageMB)
     {
       const bool grown = co_await runStorageStepOnWorker(
@@ -16835,29 +17068,11 @@ public:
 
       if (container->plan.usesIsolatedCPUs())
       {
-        // Apply an explicit affinity mask as a safety backstop even when cgroup
-        // constraints are unavailable; this keeps container CPU usage bounded to
-        // the scheduler-assigned logical cores.
-        cpu_set_t affinity;
-        CPU_ZERO(&affinity);
-
-        uint16_t nAffinityCores = uint16_t(container->plan.logicalCores());
-        for (uint16_t index = 0; index < nAffinityCores; index++)
+        // The slice's cpuset bounds the container to its cores.
+        if (prodigyFollowCpuset(container->pid) == false)
         {
-          uint16_t lcore = container->lcores[index];
-          if (lcore < CPU_SETSIZE)
-          {
-            CPU_SET(lcore, &affinity);
-          }
-        }
-
-        if (CPU_COUNT(&affinity) > 0)
-        {
-          if (sched_setaffinity(container->pid, sizeof(affinity), &affinity) != 0)
-          {
-            basics_log("startContainer sched_setaffinity failed pid=%d errno=%d(%s)\n",
-                       int(container->pid), errno, strerror(errno));
-          }
+          basics_log("startContainer sched_setaffinity failed pid=%d errno=%d(%s)\n",
+                     int(container->pid), errno, strerror(errno));
         }
       }
 
@@ -18750,6 +18965,17 @@ public:
     // must retain those pre-existing paths for the next authoritative upload.
     container->deleteStorageOnCleanUp = false;
 
+    // Brain can send the upload of a rebooted machine before its hardware
+    // inventory is complete. Every retained grant looks deviceless until then,
+    // and a refusal here loses the member.
+    while (container->plan.config.storageMB > 0 && storageMountsAwaitInventory())
+    {
+      const std::weak_ptr<uint8_t> waitingLifetime = container->storageLifetime;
+      (void)co_await ProdigyHostCompletion<bool>(
+          [](auto resume) { coldRestartsAwaitingInventory.push_back(std::move(resume)); });
+      if (waitingLifetime.expired() || container->pendingDestroy) co_return false;
+    }
+
     if (ensureRootCgroupReady(failureReport) == false)
     {
       co_return false;
@@ -18779,6 +19005,7 @@ public:
       co_return false;
     }
 
+    const uint32_t plannedStorageMB = container->plan.config.storageMB;
     String storageFailure = {};
     if (co_await runStorageStepOnWorker(
             [container](String *stepFailure) { return prepareGrantedContainerStorage(container, stepFailure, true); },
@@ -18789,6 +19016,14 @@ public:
         failureReport->assign(storageFailure.size() > 0 ? storageFailure : "retained storage preparation failed"_ctv);
       }
       co_return false;
+    }
+    // The member starts on the grant its storage holds (proveHeldStorageGrant);
+    // Brain must learn that size before it takes the planned one as applied.
+    if (container->plan.config.storageMB != plannedStorageMB && thisNeuron != nullptr)
+    {
+      std::fprintf(stderr, "cold restart holds storage grant uuid=%llu plannedMB=%u heldMB=%u\n",
+                   (unsigned long long)container->plan.uuid, plannedStorageMB, container->plan.config.storageMB);
+      thisNeuron->coldRestartHoldsStorageGrant(container->plan.uuid, container->plan.config.storageMB);
     }
 
     String artifactRootPath = {};

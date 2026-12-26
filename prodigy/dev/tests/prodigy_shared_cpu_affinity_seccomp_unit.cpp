@@ -718,6 +718,17 @@ int main(int argc, char **argv)
           restoredLogicalCores.data(),
           restoredLogicalCores.size()) == false,
       "restore_cpulist_rejects_missing_configured_and_effective_assignments");
+  // The configured list is the grant itself, whatever a pending resize asks.
+  suite.expect(
+      prodigyResolveRestoredLogicalCores(String("2-3"_ctv), String("2-3"_ctv), 4, restoredLogicalCores.data(),
+                                         restoredLogicalCores.size()) == 2 &&
+          restoredLogicalCores[0] == 2 && restoredLogicalCores[1] == 3,
+      "restore_cpulist_adopts_fewer_configured_cores_than_planned");
+  suite.expect(
+      prodigyResolveRestoredLogicalCores(String("4-7"_ctv), String("4-7"_ctv), 2, restoredLogicalCores.data(),
+                                         restoredLogicalCores.size()) == 4 &&
+          restoredLogicalCores[0] == 4 && restoredLogicalCores[3] == 7,
+      "restore_cpulist_adopts_every_configured_core_beyond_the_planned");
 
   suite.expect(
       prodigyCgroupWriteComplete(4, 4) &&

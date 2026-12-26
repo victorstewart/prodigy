@@ -9643,6 +9643,7 @@ enum class ProdigyCredentialKind : uint8_t {
 // that predate them ignore a pong's payload.
 constexpr static uint64_t ProdigyNeuronCapabilityCredentialFailing = uint64_t(1) << 0;
 constexpr static uint64_t ProdigyNeuronCapabilityApplicationMetrics = uint64_t(1) << 1;
+constexpr static uint64_t ProdigyNeuronCapabilityPairingHandover = uint64_t(1) << 2;
 
 // One number an application reports about itself, such as today's new users
 // (ContainerTopic::applicationMetrics). Prodigy passes it on without reading

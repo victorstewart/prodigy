@@ -650,6 +650,7 @@ target_link_libraries(prodigy_tidesdb9_lock_compat_unit PRIVATE tidesdb9::tidesd
 set_target_properties(prodigy_dns_resolver PROPERTIES OUTPUT_NAME prodigy-dns-resolver)
 add_executable(prodigy_ready_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/ready_container.cpp)
 add_executable(prodigy_task_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/task_probe_container.cpp)
+add_executable(prodigy_client_handover_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/client_handover_probe_container.cpp)
 add_executable(prodigy_pingpong_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_isolation ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
 add_executable(prodigy_pingpong_container_unready ${CMAKE_CURRENT_SOURCE_DIR}/tests/pingpong_container.cpp)
@@ -669,6 +670,7 @@ add_executable(prodigy_g6_byo_probe_container ${CMAKE_CURRENT_SOURCE_DIR}/tests/
 set(
    PRODIGY_RUNTIME_CONTAINER_PROBE_TARGETS
    prodigy_task_probe_container
+   prodigy_client_handover_probe_container
    prodigy_pingpong_container
    prodigy_pingpong_container_isolation
    prodigy_pingpong_container_unready
@@ -1202,6 +1204,7 @@ target_compile_options(mothership PUBLIC -O2) # -g -flto
 target_compile_options(prodigy_ready_container PUBLIC -O2)
 target_compile_options(prodigy_dns_resolver PUBLIC -O2)
 target_compile_options(prodigy_task_probe_container PUBLIC -O2)
+target_compile_options(prodigy_client_handover_probe_container PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_isolation PUBLIC -O2)
 target_compile_options(prodigy_pingpong_container_unready PUBLIC -O2)

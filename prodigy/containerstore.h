@@ -133,6 +133,10 @@ private:
     return ok;
   }
 
+  // atomicWriteFile writes under this prefix and six mkstemp characters, beside
+  // the final file, until it renames.
+  static constexpr char writeTempPrefix[] = ".containerstore.tmp.";
+
   static bool atomicWriteFile(const String& finalPath, const String& payload, String *failureReport = nullptr)
   {
     String parentPath = {};
@@ -157,7 +161,8 @@ private:
     {
       tempPath.append('/');
     }
-    tempPath.append(".containerstore.tmp.XXXXXX"_ctv);
+    tempPath.append(writeTempPrefix, sizeof(writeTempPrefix) - 1);
+    tempPath.append("XXXXXX"_ctv);
     tempPath.addNullTerminator();
 
     int fd = ::mkstemp(reinterpret_cast<char *>(tempPath.data()));
@@ -651,17 +656,21 @@ public:
     return true;
   }
 
-  // Worker-thread only. Before publication, removes only this operation's
-  // staging inode. A published immutable final path can be shared by another
-  // accepted request, so normal ContainerStore lifecycle owns its removal.
-  // Parent fsync stays off the Ring.
-  // Removes regular files named "<deploymentID>.zst<marker><6 mkstemp
-  // characters>" directly in the store directory, unless owned(deploymentID)
-  // says a live preparation may hold that deployment's stage.  Final
-  // artifacts and every other writer's temporaries never match the pattern.
-  // Returns the number of files removed.
-  template <typename Owned>
-  static uint32_t sweepOrphanedStageFiles(const char *marker, Owned&& owned)
+  static bool isMkstempSuffix(const char *text)
+  {
+    if (std::strlen(text) != 6) return false;
+    for (size_t index = 0; index < 6; ++index)
+    {
+      const char c = text[index];
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) return false;
+    }
+    return true;
+  }
+
+  // Removes the regular files directly in the store directory whose name
+  // matches. Returns the number of files removed.
+  template <typename Matches>
+  static uint32_t removeStoreFiles(Matches&& matches)
   {
     String root = {};
     root.assign(ContainerStoreRoot::app());
@@ -673,28 +682,11 @@ public:
       ::close(rootFD);
       return 0;
     }
-    const size_t markerLength = std::strlen(marker);
     uint32_t removed = 0;
     while (const struct dirent *entry = ::readdir(directory))
     {
       const char *name = entry->d_name;
-      size_t digits = 0;
-      while (name[digits] >= '0' && name[digits] <= '9') ++digits;
-      // The deployment ID is written by itoa: 1-20 digits, no leading zero.
-      if (digits == 0 || digits > 20 || (name[0] == '0' && digits > 1)) continue;
-      if (std::strncmp(name + digits, ".zst", 4) != 0) continue;
-      const char *suffix = name + digits + 4;
-      if (std::strncmp(suffix, marker, markerLength) != 0) continue;
-      const char *unique = suffix + markerLength;
-      if (std::strlen(unique) != 6) continue;
-      bool mkstempSuffix = true;
-      for (size_t index = 0; index < 6; ++index)
-      {
-        const char c = unique[index];
-        mkstempSuffix = mkstempSuffix && ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
-      }
-      uint64_t deploymentID = 0;
-      if (mkstempSuffix == false || std::from_chars(name, name + digits, deploymentID).ec != std::errc{} || owned(deploymentID)) continue;
+      if (matches(name) == false) continue;
       struct stat metadata = {};
       if (::fstatat(rootFD, name, &metadata, AT_SYMLINK_NOFOLLOW) != 0 || S_ISREG(metadata.st_mode) == false) continue;
       if (::unlinkat(rootFD, name, 0) == 0) removed += 1;
@@ -704,6 +696,50 @@ public:
     return removed;
   }
 
+  // Removes regular files named "<deploymentID>.zst<marker><6 mkstemp
+  // characters>" directly in the store directory, unless owned(deploymentID)
+  // says a live preparation may hold that deployment's stage.  Final
+  // artifacts and every other writer's temporaries never match the pattern.
+  // Returns the number of files removed.
+  template <typename Owned>
+  static uint32_t sweepOrphanedStageFiles(const char *marker, Owned&& owned)
+  {
+    const size_t markerLength = std::strlen(marker);
+    return removeStoreFiles([&](const char *name) -> bool {
+      size_t digits = 0;
+      while (name[digits] >= '0' && name[digits] <= '9') ++digits;
+      // The deployment ID is written by itoa: 1-20 digits, no leading zero.
+      if (digits == 0 || digits > 20 || (name[0] == '0' && digits > 1)) return false;
+      if (std::strncmp(name + digits, ".zst", 4) != 0) return false;
+      const char *suffix = name + digits + 4;
+      if (std::strncmp(suffix, marker, markerLength) != 0) return false;
+      if (isMkstempSuffix(suffix + markerLength) == false) return false;
+      uint64_t deploymentID = 0;
+      return std::from_chars(name, name + digits, deploymentID).ec == std::errc{} && !owned(deploymentID);
+    });
+  }
+
+  // Startup only, before this process has an artifact worker or a Brain. The
+  // state store's lock keeps a second Prodigy out, so every stage and every
+  // interrupted write belongs to a process that is gone. Each can be as large
+  // as an image. Returns the number of files removed.
+  static uint32_t removeUnfinishedFilesAtStartup(void)
+  {
+    uint32_t removed = removeStoreFiles([](const char *name) -> bool {
+      constexpr size_t prefixLength = sizeof(writeTempPrefix) - 1;
+      return std::strncmp(name, writeTempPrefix, prefixLength) == 0 && isMkstempSuffix(name + prefixLength);
+    });
+    for (const char *marker : {".neuron-incoming.", ".incoming.", ".mothership-spin.", ".hot-retained."})
+    {
+      removed += sweepOrphanedStageFiles(marker, [](uint64_t) -> bool { return false; });
+    }
+    return removed;
+  }
+
+  // Worker-thread only. Before publication, removes only this operation's
+  // staging inode. A published immutable final path can be shared by another
+  // accepted request, so normal ContainerStore lifecycle owns its removal.
+  // Parent fsync stays off the Ring.
   static void discardPreparedAppArtifact(PreparedAppArtifact& prepared)
   {
     String path = {};

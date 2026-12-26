@@ -443,6 +443,9 @@ public:
   // decided for this machine is limited to it.
   String prodigyInstance = {};
   bool osUpdateCommandIssued = false;
+  // Why the Neuron could not begin the last OS update it was sent. It is
+  // asked again; empty once it is.
+  String osUpdateRefusal = {};
   // Compaction has planned every move. Keep the donor healthy until all
   // placements and processes are gone. Placing new work here clears the
   // flag: the machine is in use again. A new master can safely forget

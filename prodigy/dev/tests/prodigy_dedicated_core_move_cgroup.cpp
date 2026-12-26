@@ -30,11 +30,17 @@
 // unpinned main thread. It is moved left by less than its width, exactly its
 // width and more than its width (moving back right in between). After every
 // move each pinned thread must be pinned to the corresponding core of the new
-// range, the unpinned thread must stay inside it, and the range the container
+// range, the unpinned thread may use all of it, and the range the container
 // reads for itself (prodigyContainerCurrentCPURange, what NeuronHub exposes)
 // must match. Then a thread that keeps pinning itself to its index with
 // prodigyPinThisThreadToContainerCPUIndex races a series of moves and must
 // end on the right core.
+//
+// The container's main thread asked for its starting cores, as every process
+// an earlier Neuron started did. The kernel narrows each later cpuset to that
+// request, so without the Neuron's help an overlapping move would leave the
+// thread on half its cores and a grow would never reach it. Last, containers
+// started with each mask grow, and a one-core container moves and grows.
 //
 // Two places to run it, both opt-in with PRODIGY_DEDICATED_CORE_MOVE_CGROUP=1
 // (otherwise it skips with 77, so ctest never runs it):
@@ -126,6 +132,39 @@ enum : char { askRange = 'r', startRace = 's', stopRace = 't', askRacer = 'q', a
 // them spinning and half blocked.
 static constexpr unsigned manyThreads = 256;
 
+static bool askForCores(uint16_t first, uint16_t count)
+{
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  for (uint16_t core = first; core < first + count; ++core) CPU_SET(core, &set);
+  return sched_setaffinity(0, sizeof(set), &set) == 0;
+}
+
+// A process on [first, first + count) with a main thread that pins nothing
+// and one thread pinned to pinnedIndex. It starts with the mask an earlier
+// Neuron gave it (its starting cores) or with today's.
+static pid_t startPlainContainer(const std::string& leaf, uint16_t first, uint16_t count, uint16_t pinnedIndex, bool earlierNeuron)
+{
+  int ready[2];
+  if (pipe(ready) != 0) return -1;
+  const pid_t pid = fork();
+  if (pid == 0)
+  {
+    if (!writeFile(leaf + "/cgroup.procs", "0") || !(earlierNeuron ? askForCores(first, count) : prodigyFollowCpuset(0))) _exit(1);
+    std::thread([&] {
+      const char ok = 1;
+      if (!askForCores(uint16_t(first + pinnedIndex), 1) || write(ready[1], &ok, 1) != 1) _exit(2);
+      for (;;) pause();
+    }).detach();
+    for (;;) pause();
+  }
+  close(ready[1]);
+  char started = 0;
+  const bool ok = pid > 0 && read(ready[0], &started, 1) == 1;
+  close(ready[0]);
+  return ok ? pid : -1;
+}
+
 static ContainerProcess startContainer(const std::string& leaf, uint16_t first)
 {
   int down[2], up[2];
@@ -136,7 +175,7 @@ static ContainerProcess startContainer(const std::string& leaf, uint16_t first)
   {
     close(down[1]);
     close(up[0]);
-    if (!writeFile(leaf + "/cgroup.procs", "0")) _exit(1);
+    if (!writeFile(leaf + "/cgroup.procs", "0") || !askForCores(first, width)) _exit(1);
     std::atomic<unsigned> pinned = 0;
     for (uint16_t index = 0; index < width; ++index)
     {
@@ -353,13 +392,11 @@ int main()
       }
       exact = exact && right;
     }
-    const std::vector<int> free = affinity(unpinned);
-    const bool inside = !free.empty() &&
-        std::all_of(free.begin(), free.end(), [&](int cpu) { return cpu >= rangeLowCPU && cpu < rangeLowCPU + width; });
+    const bool whole = affinity(unpinned) == parseCPUs(prodigyCPURangeText(rangeLowCPU, width));
     int readLow = -1, readHigh = -1;
     const bool read = askContainerRange(container, readLow, readHigh) && readLow == rangeLowCPU && readHigh == rangeLowCPU + width - 1;
     expect(exact, when + ": every pinned thread, the SQPOLL thread included, is on the corresponding core");
-    expect(inside, when + ": the unpinned thread stays inside the range");
+    expect(whole, when + ": the unpinned thread may run on the whole range and nothing else");
     expect(read, when + ": the container reads its range as " + prodigyCPURangeText(rangeLowCPU, width) + " (read " +
                      std::to_string(readLow) + "-" + std::to_string(readHigh) + ")");
   };
@@ -489,7 +526,6 @@ int main()
     std::printf("  frozen move with %zu threads: min %.3f ms, median %.3f ms, p90 %.3f ms, max %.3f ms over %zu moves\n",
                 threadsOf(leaf).size(), took.front(), took[took.size() / 2], took[took.size() * 9 / 10], took.back(), took.size());
   }
-  if (sliceFD >= 0) close(sliceFD);
 
   if (container.pid > 1)
   {
@@ -498,6 +534,57 @@ int main()
     (void)prodigyTestKill(container.pid, SIGKILL);
     waitpid(container.pid, nullptr, 0);
   }
+
+  // Then the container grows, as applyContainerCPUCoreTarget grows it: where
+  // may its main thread and its pinned one run?
+  auto holds = [&](const std::string& cpus) {
+    return writeFile(dedicated + "/cpuset.cpus", cpus) && readFile(dedicated + "/cpuset.cpus.effective") == cpus &&
+           (!partitions || readFile(dedicated + "/cpuset.cpus.partition") == "root");
+  };
+  auto pinnedThreadOf = [&](pid_t pid) {
+    for (pid_t tid : threadsOf(leaf))
+      if (tid != pid) return tid;
+    return pid_t(-1);
+  };
+  auto finish = [&](pid_t pid) {
+    if (pid <= 1) return;
+    (void)prodigyTestKill(pid, SIGKILL);
+    waitpid(pid, nullptr, 0);
+  };
+  const uint16_t first = uint16_t(home - 2);
+  for (const bool earlierNeuron : {false, true})
+  {
+    const std::string when = earlierNeuron ? "a container started on its first cores' mask" : "a container started on every CPU's mask";
+    const pid_t pid = holds(prodigyCPURangeText(first, 2)) ? startPlainContainer(leaf, first, 2, 1, earlierNeuron) : -1;
+    const pid_t pinned = pinnedThreadOf(pid);
+    expect(pid > 1 && affinity(pid) == parseCPUs(prodigyCPURangeText(first, 2)) && affinity(pinned) == std::vector<int> {first + 1},
+           when + " starts on its two cores");
+    expect(holds(prodigyCPURangeText(first, 3)), when + " gains a core");
+    const size_t reached = affinity(pid).size();
+    expect(reached == (earlierNeuron ? 2 : 3), when + ": the kernel alone lets its main thread run on " + std::to_string(reached) + " of 3 cores");
+    std::string failure;
+    expect(prodigyWidenGrownContainerAt(sliceFD, first, 2, 3, failure) && affinity(pid) == parseCPUs(prodigyCPURangeText(first, 3)) &&
+               affinity(pinned) == std::vector<int> {first + 1},
+           when + ": its main thread may use the gained core and its pinned one stays " + failure);
+    finish(pid);
+  }
+  {
+    // On one core the main thread and the pinned one have the same mask. The
+    // move must still tell them apart, or the main thread stays on one core
+    // of the two it gains.
+    const pid_t pid = holds(std::to_string(home)) ? startPlainContainer(leaf, home, 1, 0, false) : -1;
+    const pid_t pinned = pinnedThreadOf(pid);
+    std::string failure;
+    expect(pid > 1 && PRODIGY_TEST_MOVE_DEDICATED_CORES(sliceFD, home, uint16_t(home - 1), 1, partitions, failure) &&
+               affinity(pid) == std::vector<int> {home - 1} && affinity(pinned) == std::vector<int> {home - 1},
+           "a one-core container moves left by 1 " + failure);
+    expect(holds(prodigyCPURangeText(uint16_t(home - 1), 2)) && affinity(pid) == parseCPUs(prodigyCPURangeText(uint16_t(home - 1), 2)) &&
+               affinity(pinned) == std::vector<int> {home - 1},
+           "after it gains a core its main thread may use both and its pinned one stays on the first");
+    finish(pid);
+  }
+  if (sliceFD >= 0) close(sliceFD);
+
   // A cgroup's directory goes once its last task has exited; a non-root
   // cgroup takes processes only with no controllers enabled for children.
   auto remove = [](const std::string& path) {

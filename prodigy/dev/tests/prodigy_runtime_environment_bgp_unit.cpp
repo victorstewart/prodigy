@@ -530,6 +530,52 @@ static void testBGPPeersReconnectIndependently(TestSuite& suite)
                "bgp_reconnect_waits_for_the_close_completion");
 }
 
+class RecordingBGPHub {
+public:
+
+  uint32_t passwordBytes = 0;
+  uint32_t hopLimit = 0;
+
+  void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& sourceAddress)
+  {
+    (void)peerASN;
+    (void)peerAddress;
+    (void)sourceAddress;
+    passwordBytes = 0;
+    hopLimit = 0;
+  }
+
+  void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& sourceAddress, const String& md5Password)
+  {
+    addPeer(peerASN, peerAddress, sourceAddress);
+    passwordBytes = uint32_t(md5Password.size());
+  }
+
+  void addPeer(uint16_t peerASN, const IPAddress& peerAddress, const IPAddress& sourceAddress, const String& md5Password, uint8_t limit)
+  {
+    addPeer(peerASN, peerAddress, sourceAddress, md5Password);
+    hopLimit = limit;
+  }
+};
+
+static void testBGPPeerHopLimitNeedsNoPassword(TestSuite& suite)
+{
+  NeuronBGPPeerConfig peer = {};
+  peer.peerASN = 64'515;
+  RecordingBGPHub hub;
+  neuronBGPAddPeer(hub, peer);
+  suite.expect(hub.passwordBytes == 0 && hub.hopLimit == 0, "bgp_peer_without_password_or_hop_limit");
+  peer.hopLimit = 2;
+  neuronBGPAddPeer(hub, peer);
+  suite.expect(hub.passwordBytes == 0 && hub.hopLimit == 2, "bgp_peer_hop_limit_applies_without_password");
+  peer.md5Password = "secret"_ctv;
+  neuronBGPAddPeer(hub, peer);
+  suite.expect(hub.passwordBytes == 6 && hub.hopLimit == 2, "bgp_peer_hop_limit_and_password");
+  peer.hopLimit = 0;
+  neuronBGPAddPeer(hub, peer);
+  suite.expect(hub.passwordBytes == 6 && hub.hopLimit == 0, "bgp_peer_password_without_hop_limit");
+}
+
 int main(void)
 {
   TestSuite suite = {};
@@ -544,6 +590,7 @@ int main(void)
   testBGPIPv6WithdrawalEncoding(suite);
   testBGPPeerReconnectBackoffIsBounded(suite);
   testBGPPeersReconnectIndependently(suite);
+  testBGPPeerHopLimitNeedsNoPassword(suite);
   testPublicExportTracksSwitchboard(suite);
 
   prodigySetPrimaryNetworkDeviceOverride("lo");

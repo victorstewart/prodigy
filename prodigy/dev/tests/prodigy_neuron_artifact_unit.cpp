@@ -494,6 +494,43 @@ public:
     return uploads == 1;
   }
 
+  // The storage grant that each inventory queued by `action` reports for the
+  // member, in order; 0 for an inventory that leaves it out.
+  std::vector<uint32_t> inventoryGrantsQueuedBy(uint128_t member, const std::function<void()>& action)
+  {
+    std::vector<uint32_t> grants = {};
+    const auto cgroups = std::filesystem::path(ContainerStoreTestRoot::path()) / "empty-cgroups";
+    std::filesystem::create_directory(cgroups);
+    fixtureCgroupDirectory.assign(cgroups.c_str());
+    prepareBrainReplyBuffer();
+    brain->wBuffer.clear();
+    action();
+    fixtureCgroupDirectory.clear();
+    std::filesystem::remove(cgroups);
+    for (uint64_t offset = 0; offset + Message::headerBytes <= brain->wBuffer.size();)
+    {
+      Message *message = reinterpret_cast<Message *>(brain->wBuffer.data() + offset);
+      if (message->size < Message::headerBytes || message->size > brain->wBuffer.size() - offset) break;
+      if (NeuronTopic(message->topic) == NeuronTopic::stateUpload)
+      {
+        uint32_t grant = 0;
+        uint8_t *args = message->args + sizeof(lcsubnet6);
+        while (args < message->terminal())
+        {
+          String entry;
+          Message::extractToStringView(args, entry);
+          ContainerPlan reported = {};
+          if (BitseryEngine::deserializeSafe(entry, reported) && reported.uuid == member) grant = reported.config.storageMB;
+        }
+        grants.push_back(grant);
+      }
+      offset += message->size;
+    }
+    brain->wBuffer.clear();
+    return grants;
+  }
+  using Neuron::queueNeuronStateUpload;
+
   bool rejectRestoreForTest()
   {
     stateUploadRestoreReplyPending = true;
@@ -627,6 +664,7 @@ public:
   bool brainControlClosing(void) const { return brain == nullptr || Ring::socketIsClosing(brain); }
 
   bool artifactFinished(void) const { return artifactFinishes > 0; }
+  size_t imagesAwaitingAdmission(void) const { return receivedArtifactsAwaitingAdmission.size(); }
   void runFailedContainerArtifactGCForTest(void) { cleanupExpiredFailedContainerArtifacts(); }
 
   bool quiesceArtifactIOForTest()
@@ -794,6 +832,28 @@ public:
     String serialized = {};
     Message::extractToStringView(args, serialized);
     return BitseryEngine::deserializeSafe(serialized, operation);
+  }
+
+  void receiveBundleForTest(const String& bundle, const String& expectedDigest)
+  {
+    String frame = {};
+    Message::construct(frame, NeuronTopic::updateBundle, bundle, expectedDigest);
+    handleBundleUpdateMessage(reinterpret_cast<Message *>(frame.data()));
+  }
+
+  bool bundlePending(void) const { return pendingBundleArtifact != nullptr; }
+
+  bool answeredBundleExactlyOnce(const String& digest) const
+  {
+    if (brain == nullptr || brain->wBuffer.size() < Message::headerBytes) return false;
+    Message *message = reinterpret_cast<Message *>(brain->wBuffer.data());
+    if (message->size != brain->wBuffer.size() || NeuronTopic(message->topic) != NeuronTopic::updateBundle) return false;
+    uint8_t *args = message->args;
+    bool success = false;
+    String answered = {};
+    Message::extractArg<ArgumentNature::fixed>(args, success);
+    Message::extractToStringView(args, answered);
+    return success && answered.equals(digest);
   }
 
   bool replyBufferEmpty(void) const { return brain == nullptr || brain->wBuffer.size() == 0; }
@@ -1091,6 +1151,36 @@ static void testAdoptedStorageDestroyedBeforeInventory(TestSuite& suite)
   suite.expect(ring.timedOut == false && !std::filesystem::exists(grant),
                "adopted_storage_destroyed_before_inventory_is_deleted_once_proved");
 
+  // A Neuron that restarted while the teardown waited has only its record.
+  // It deletes the grant once it knows that no member it owns uses it.
+  const std::filesystem::path record(ContainerManager::storageTeardownRecordPath(adopted.plan.uuid).c_str());
+  suite.expect(!std::filesystem::exists(record), "finished_storage_teardown_drops_its_record");
+  std::filesystem::create_directories(grant);
+  std::ofstream(grant / "payload") << "member data";
+  Container interrupted = {};
+  interrupted.plan = adopted.plan;
+  interrupted.name.assign(adopted.name);
+  suite.expect(ContainerManager::writeDirectStorageProvenance(&interrupted, &failure), "interrupted_storage_test_records_the_grant");
+  ContainerManager::queueUnprovenStorageTeardown(ContainerManager::storageSnapshot(&interrupted), true);
+  ContainerManager::unprovenStorageTeardowns.clear();
+  ContainerManager::unprovenStorageTeardownUUIDs.clear();
+  std::ofstream(record.parent_path() / "7") << "v1 8 1 64\n";
+  ContainerManager::recoverStorageTeardowns([](uint128_t) { return true; });
+  suite.expect(std::filesystem::exists(record) && ContainerManager::unprovenStorageTeardownUUIDs.empty(),
+               "recorded_storage_teardown_waits_for_a_possible_owner");
+  ContainerManager::recoverStorageTeardowns([](uint128_t) { return false; });
+  suite.expect(ContainerManager::unprovenStorageTeardownUUIDs.size() == 1, "recorded_storage_teardown_ignores_a_malformed_record");
+  runRingUntil(ring, [&] { return !std::filesystem::exists(record); });
+  suite.expect(ring.timedOut == false && !std::filesystem::exists(grant), "recorded_storage_teardown_is_finished_after_a_restart");
+  ContainerManager::queueUnprovenStorageTeardown(ContainerManager::storageSnapshot(&interrupted), true);
+  ContainerManager::unprovenStorageTeardowns.clear();
+  ContainerManager::unprovenStorageTeardownUUIDs.clear();
+  neuron.containers.insert_or_assign(interrupted.plan.uuid, &interrupted);
+  ContainerManager::recoverStorageTeardowns([](uint128_t) { return false; });
+  neuron.containers.erase(interrupted.plan.uuid);
+  suite.expect(!std::filesystem::exists(record) && ContainerManager::unprovenStorageTeardownUUIDs.empty(),
+               "recorded_storage_teardown_yields_to_a_live_member");
+
   // The same member restored after its process had already exited: nothing
   // looked its storage up before the teardown.
   std::filesystem::create_directories(grant);
@@ -1107,6 +1197,34 @@ static void testAdoptedStorageDestroyedBeforeInventory(TestSuite& suite)
   exited.plan.config.type = ApplicationType::stateful;
   ContainerManager::noteUnobservedMemberStorage(&exited);
   suite.expect(exited.storageHydrationAwaitsInventory == false, "stateful_storage_gone_at_restore_is_kept");
+
+  // A reboot leaves loop-backed storage as image files and an empty mount
+  // point. Only this member's own image may go.
+  {
+    const std::filesystem::path disk = std::filesystem::absolute(store.root.c_str()) / "disk";
+    const std::filesystem::path images = disk / ".prodigy" / "container-storage";
+    const std::filesystem::path image = images / (std::string(adopted.name.c_str(), adopted.name.size()) + ".btrfs.loop");
+    ::setenv("PRODIGY_DEV_MODE", "1", 1);
+    ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", disk.c_str(), 1);
+    std::filesystem::create_directories(images);
+    std::filesystem::create_directories(grant);
+    std::ofstream(image) << "image";
+    std::ofstream(images / "77.btrfs.loop") << "another member";
+    std::ofstream(grant / "unknown") << "data";
+    exited.plan.config.type = ApplicationType::task;
+    ContainerManager::queueUnprovenStorageTeardown(ContainerManager::storageSnapshot(&exited), true);
+    ContainerManager::resumeUnprovenStorageTeardowns();
+    runRingUntil(ring, [&] { return ContainerManager::unprovenStorageTeardownUUIDs.empty(); });
+    suite.expect(std::filesystem::exists(image) && std::filesystem::exists(record), "unmounted_storage_with_unknown_data_is_kept");
+    std::filesystem::remove(grant / "unknown");
+    ContainerManager::recoverStorageTeardowns([](uint128_t) { return false; });
+    runRingUntil(ring, [&] { return !std::filesystem::exists(record); });
+    suite.expect(ring.timedOut == false && !std::filesystem::exists(image) && !std::filesystem::exists(grant) &&
+                     std::filesystem::exists(images / "77.btrfs.loop"),
+                 "unmounted_loop_storage_is_deleted_after_a_reboot");
+    ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+    ::unsetenv("PRODIGY_DEV_MODE");
+  }
 
   ring.timedOut = false;
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
@@ -1166,6 +1284,85 @@ static void testFailedContainerArtifactGCRunsOnWorker(TestSuite& suite)
   runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
   suite.expect(ring.timedOut == false, "failed_artifact_gc_test_quiesces_artifact_worker");
   prodigySetFailedContainerArtifactRootOverride(String());
+  thisNeuron = savedNeuron;
+}
+
+// Container images can hold the whole artifact worker when a Prodigy bundle
+// arrives. The bundle waits for them: closing the control stream would cost
+// the Brain every launch on this machine and send the whole bundle again.
+static void testBundleWaitsForArtifactWorker(TestSuite& suite)
+{
+  ScopedArtifactStore store = {};
+  ArtifactRing ring = {};
+  TestNeuron neuron = {};
+  NeuronBase *savedNeuron = thisNeuron;
+  thisNeuron = &neuron;
+  const bool started = store.root.size() != 0 && neuron.startForArtifactTest(store.root);
+  suite.expect(started, "bundle_full_worker_test_starts_artifact_worker");
+  if (!started)
+  {
+    thisNeuron = savedNeuron;
+    return;
+  }
+  String stagedPath = {};
+  stagedPath.assign(store.root);
+  stagedPath.append("/prodigy.bundle.new.tar.zst"_ctv);
+  const std::filesystem::path staged(stagedPath.c_str());
+  prodigySetStagedBundlePathOverride(stagedPath);
+  const String bundle = "bundle bytes that arrive while images hold the worker"_ctv;
+  String digest = {}, failure = {};
+  suite.expect(prodigyComputeSHA256Hex(bundle, digest, &failure), "bundle_full_worker_test_measures_the_bundle");
+
+  std::atomic<bool> release {false};
+  auto fillWorker = [&] {
+    release.store(false);
+    uint32_t held = 0;
+    while (neuron.containerArtifactIO()->submit(
+        0,
+        [&release] {
+          const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+          while (!release.load() && std::chrono::steady_clock::now() < cap) usleep(1'000);
+        },
+        [] {}, [](std::exception_ptr) {}))
+      ++held;
+    return held == ProdigyArtifactIO::maximumJobs;
+  };
+  auto settled = [&] {
+    return !neuron.bundlePending() && neuron.containerArtifactIO()->admissionState(0).retainedJobs == 0;
+  };
+
+  neuron.prepareBrainForArtifactTest();
+  neuron.prepareBrainReplyBuffer();
+  const bool filled = fillWorker();
+  neuron.receiveBundleForTest(bundle, digest);
+  neuron.receiveBundleForTest(bundle, digest);
+  suite.expect(filled && neuron.bundlePending() && neuron.replyBufferEmpty() && neuron.brainControlClosing() == false,
+               "bundle_full_worker_holds_one_copy_and_keeps_the_control_stream");
+  release.store(true);
+  runRingUntil(ring, settled);
+  suite.expect(ring.timedOut == false && neuron.answeredBundleExactlyOnce(digest) && std::filesystem::exists(staged) &&
+                   neuron.brainControlClosing() == false,
+               "bundle_full_worker_stages_and_answers_once_the_worker_has_room");
+
+  // The Brain sends the bundle again on the next stream, so one its stream
+  // left is dropped.
+  std::error_code error = {};
+  std::filesystem::remove(staged, error);
+  ring.timedOut = false;
+  const bool refilled = fillWorker();
+  neuron.receiveBundleForTest(bundle, digest);
+  const bool held = neuron.bundlePending();
+  neuron.replaceBrainWithoutClosing();
+  release.store(true);
+  runRingUntil(ring, settled);
+  suite.expect(ring.timedOut == false && refilled && held && neuron.replyBufferEmpty() && !std::filesystem::exists(staged) &&
+                   neuron.brainControlClosing() == false,
+               "bundle_full_worker_drops_the_held_bundle_of_a_replaced_stream");
+
+  ring.timedOut = false;
+  runRingUntil(ring, [&] { return neuron.quiesceArtifactIOForTest(); });
+  suite.expect(ring.timedOut == false, "bundle_full_worker_test_quiesces_artifact_worker");
+  prodigySetStagedBundlePathOverride(String());
   thisNeuron = savedNeuron;
 }
 
@@ -2755,6 +2952,20 @@ static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
       observed.name = live.name;
       return ContainerManager::hydrateObservedContainerStorageBackend(&observed, &stepFailure);
     });
+    // A resize the Neuron never finished, or refused, leaves the plan asking
+    // for another size than the backend holds, in either direction.
+    for (const int32_t pendingMB : {1024, -128})
+    {
+      step("adoption-hydrate-pending-resize", 1, [&](String& stepFailure) {
+        Container observed = {};
+        observed.plan = live.plan;
+        observed.plan.config.storageMB += pendingMB;
+        observed.name = live.name;
+        return ContainerManager::hydrateObservedContainerStorageBackend(&observed, &stepFailure) &&
+            observed.plan.config.storageMB == live.plan.config.storageMB &&
+            observed.storageLoopDevices.size() == live.storageLoopDevices.size();
+      });
+    }
     step("warm-restart-verify", 5, [&](String& stepFailure) { return ContainerManager::verifyWarmRestartStorage(&live, &stepFailure); });
     // spinContainer's replacement reserve blocks in this verification, and
     // in a resize when the successor grows.
@@ -2814,6 +3025,170 @@ static void measureStorageRingStalls(TestSuite& suite, ArtifactRing& ring)
   }
   ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
   ::unsetenv("PRODIGY_DEV_MODE");
+}
+
+// A machine can reboot between any two steps of a storage grow: the backing
+// files, the loops, the Btrfs devices, then the quota. The member restarts
+// on the grant its quota proves, with its data, and the repeated grow
+// finishes from there. Storage that proves no grant is refused and kept.
+// The backings live on two non-CoW subvolumes of the fixture's own mount.
+static void testColdRestartHoldsInterruptedGrow(TestSuite& suite)
+{
+  constexpr uint32_t oldMB = 256, newMB = 512;
+  constexpr uint64_t oldDeviceMB = oldMB / 2, newDeviceMB = newMB / 2;
+  const char *const volumes[] = {"grow-a", "grow-b"};
+  std::string mounts;
+  bool staged = true;
+  for (const char *name : volumes)
+  {
+    ProdigyBundleArtifactFD root, volume;
+    root = ::open(btrfsPath("").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct btrfs_ioctl_vol_args_v2 create = {};
+    std::strcpy(create.name, name);
+    staged = staged && root >= 0 && ::ioctl(root, BTRFS_IOC_SUBVOL_CREATE_V2, &create) == 0;
+    volume = ::open(btrfsPath(name).c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int flags = 0;
+    staged = staged && volume >= 0 && !::ioctl(volume, FS_IOC_GETFLAGS, &flags) &&
+        (flags |= FS_NOCOW_FL, !::ioctl(volume, FS_IOC_SETFLAGS, &flags));
+    if (!mounts.empty()) mounts += ":";
+    mounts += btrfsPath(name);
+  }
+  if (!suite.require(staged, "interrupted_grow_storage_mounts_staged")) return;
+  const bool storageAbsent = std::filesystem::exists(btrfsPath("storage")) == false;
+  ::setenv("PRODIGY_DEV_MODE", "1", 1);
+  ::setenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS", mounts.c_str(), 1);
+
+  auto seed = [](Container& member, uint128_t uuid, uint32_t storageMB) {
+    member.plan.uuid = uuid;
+    member.plan.config.applicationID = 62'992;
+    member.plan.config.versionID = 1;
+    member.plan.config.storageMB = storageMB;
+    member.name.assignItoa(uuid);
+  };
+  auto launch = [&](Container& member, uint128_t uuid, String& failure) -> bool {
+    seed(member, uuid, oldMB);
+    if (!ContainerManager::prepareGrantedContainerStorage(&member, &failure) || member.storageLoopDevices.size() != 2) return false;
+    std::ofstream(std::string(member.storagePayloadPath.c_str()) + "/kept") << "kept";
+    return true;
+  };
+  auto kept = [](Container& member) -> bool {
+    std::string text;
+    std::ifstream(std::string(member.storagePayloadPath.c_str()) + "/kept") >> text;
+    return text == "kept";
+  };
+  auto extend = [](String file) -> bool {
+    ProdigyBundleArtifactFD fd;
+    fd = ::open(file.c_str(), O_RDWR | O_CLOEXEC);
+    return fd >= 0 && !::fallocate(fd, 0, 0, off_t(newDeviceMB << 20)) && !::fsync(fd);
+  };
+  auto growFirstDevice = [&](Container& member, String& failure) -> bool {
+    ProdigyBundleArtifactFD root;
+    root = ::open(member.storageRootPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    Vector<uint64_t> sizes;
+    sizes.push_back(newDeviceMB);
+    sizes.push_back(oldDeviceMB);
+    return root >= 0 && ContainerManager::growContainerStorageDevices(root, member.storageLoopDevices, sizes, &failure);
+  };
+  // A reboot keeps the files and drops every mount and loop.
+  auto reboot = [](Container& member) -> bool { return ::umount2(member.storageRootPath.c_str(), 0) == 0; };
+  auto erase = [](Container& member) {
+    member.deleteStorageOnCleanUp = true;
+    ContainerManager::teardownContainerStorageNow(&member);
+  };
+
+  struct Stop {
+    const char *name;
+    uint32_t planMB, heldMB;
+  };
+  constexpr Stop stops[] = {{"one-file", newMB, oldMB}, {"files", newMB, oldMB}, {"one-device", newMB, oldMB},
+                            {"devices", newMB, oldMB}, {"finished", newMB, newMB}, {"finished-older-plan", oldMB, newMB}};
+  uint128_t uuid = 0x5d5a01;
+  for (size_t index = 0; index < std::size(stops); ++index, ++uuid)
+  {
+    const Stop& stop = stops[index];
+    String failure;
+    Container live = {};
+    bool stopped = launch(live, uuid, failure);
+    if (stopped && index == 0) stopped = extend(live.storageLoopDevices[0].backingFilePath);
+    if (stopped && index == 1) stopped = extend(live.storageLoopDevices[0].backingFilePath) && extend(live.storageLoopDevices[1].backingFilePath);
+    if (stopped && index == 2) stopped = extend(live.storageLoopDevices[1].backingFilePath) && growFirstDevice(live, failure);
+    if (stopped && index == 3) stopped = ContainerManager::resizeContainerStorage(&live, newMB, &failure, true);
+    if (stopped && index >= 4) stopped = ContainerManager::resizeContainerStorage(&live, newMB, &failure);
+    stopped = stopped && reboot(live);
+
+    Container observed = {};
+    seed(observed, uuid, stop.planMB);
+    const bool started = stopped && ContainerManager::prepareGrantedContainerStorage(&observed, &failure, true);
+    const uint32_t plannedMB = observed.plan.config.storageMB;
+    const uint32_t heldMB = started ? ContainerManager::observedStorageGrantMB(observed.name) : 0;
+    const bool intact = started && kept(observed) && ContainerManager::verifyWarmRestartStorage(&observed, &failure);
+    // The repeated grow stops once more before its quota, then finishes.
+    const bool repeated = intact && ContainerManager::resizeContainerStorage(&observed, newMB, &failure, true) &&
+        ContainerManager::observedStorageGrantMB(observed.name) == heldMB &&
+        ContainerManager::resizeContainerStorage(&observed, newMB, &failure) &&
+        ContainerManager::observedStorageGrantMB(observed.name) == newMB && kept(observed);
+    if (repeated) observed.plan.config.storageMB = newMB;
+    const bool whole = repeated && ContainerManager::verifyWarmRestartStorage(&observed, &failure);
+    std::fprintf(stderr, "INTERRUPTED_GROW stop=%s stopped=%d started=%d plannedMB=%u heldMB=%u intact=%d repeated=%d whole=%d failure=%s\n",
+                 stop.name, stopped, started, plannedMB, heldMB, intact, repeated, whole, failure.c_str());
+    suite.expect(stopped, "interrupted_grow_reaches_its_stop_point");
+    suite.expect(intact && plannedMB == stop.heldMB && heldMB == stop.heldMB, "interrupted_grow_cold_restart_holds_the_proven_grant");
+    suite.expect(whole, "interrupted_grow_repeats_to_the_new_grant");
+    erase(started ? observed : live);
+  }
+
+  {
+    String failure;
+    Container live = {};
+    bool ready = launch(live, uuid, failure);
+    const std::filesystem::path first = ready ? live.storageLoopDevices[0].backingFilePath.c_str() : "";
+    const std::filesystem::path second = ready ? live.storageLoopDevices[1].backingFilePath.c_str() : "";
+    auto refuses = [&](const char *reason) -> bool {
+      String refusal;
+      Container observed = {};
+      seed(observed, uuid, newMB);
+      const bool refused = ready && !ContainerManager::prepareGrantedContainerStorage(&observed, &refusal, true) &&
+          !observed.deleteStorageOnCleanUp && std::string_view(refusal.c_str()).find(reason) != std::string_view::npos;
+      std::fprintf(stderr, "INTERRUPTED_GROW refused=%d failure=%s\n", refused, refusal.c_str());
+      ContainerManager::teardownContainerStorageNow(&observed);
+      return refused;
+    };
+
+    // A quota that the devices do not carry.
+    {
+      ProdigyBundleArtifactFD data;
+      data = ready ? ::open(live.storagePayloadPath.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+      ready = data >= 0 && ProdigyBtrfs::enforceSimpleLimit(data, uint64_t(4 * oldMB) << 20, true);
+    }
+    ready = ready && reboot(live);
+    suite.expect(refuses("differs from the grant") && std::filesystem::exists(first) && std::filesystem::exists(second),
+                 "interrupted_grow_refuses_a_grant_its_devices_do_not_carry");
+
+    // A missing backing is never replaced by an empty one.
+    std::error_code error = {};
+    const std::filesystem::path away = second.string() + ".away";
+    std::filesystem::rename(second, away, error);
+    ready = ready && !error;
+    suite.expect(refuses("failed to mount storage root") && !std::filesystem::exists(second), "interrupted_grow_refuses_a_missing_backing");
+    std::filesystem::rename(away, second, error);
+
+    // Nor is a cut one extended with zeros.
+    constexpr uint64_t cutBytes = 64ull << 20;
+    ready = ready && !error && ::truncate(first.c_str(), off_t(cutBytes)) == 0;
+    suite.expect(refuses("failed to mount storage root") && std::filesystem::file_size(first, error) == cutBytes,
+                 "interrupted_grow_refuses_a_cut_backing");
+    if (live.storageLoopDevices.size()) erase(live);
+  }
+
+  ::unsetenv("PRODIGY_DEV_CONTAINER_STORAGE_MOUNTS");
+  ::unsetenv("PRODIGY_DEV_MODE");
+  std::error_code error = {};
+  for (const char *name : volumes)
+  {
+    std::filesystem::remove_all(btrfsPath(name) + "/.prodigy", error);
+    (void)destroySubvolume(btrfsString(name));
+  }
+  if (storageAbsent) std::filesystem::remove(btrfsPath("storage"), error);
 }
 
 static void testBtrfsImageInstall(TestSuite& suite)
@@ -2895,6 +3270,32 @@ static void testBtrfsImageInstall(TestSuite& suite)
                    !ContainerManager::enforceArtifactQuota(live.artifactRootPath, grantMB + 1, false, nullptr) &&
                    receiveStoreClean(),
                "btrfs_install_receives_writable_subvolume_with_exact_quota");
+
+  // A restarted Neuron reads the storage grant a member's volume really has,
+  // which a pending or refused resize leaves different from its plan. A
+  // volume without an exact quota has none to read.
+  {
+    constexpr uint32_t heldMB = 1536;
+    const std::filesystem::path root = btrfsPath("storage/6094850");
+    std::error_code error = {};
+    const bool storageAbsent = std::filesystem::exists(btrfsPath("storage")) == false;
+    std::filesystem::create_directories(root, error);
+    ProdigyBundleArtifactFD parent;
+    parent = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct btrfs_ioctl_vol_args_v2 create = {};
+    std::strcpy(create.name, "data");
+    const bool created = !error && parent >= 0 && ::ioctl(parent, BTRFS_IOC_SUBVOL_CREATE_V2, &create) == 0;
+    const uint32_t unlimited = ContainerManager::observedStorageGrantMB("6094850"_ctv);
+    ProdigyBundleArtifactFD data;
+    data = ::open((root / "data").c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const bool limited = data >= 0 && ProdigyBtrfs::enforceSimpleLimit(data, uint64_t(heldMB) << 20, true);
+    suite.expect(created && unlimited == 0 && limited && ContainerManager::observedStorageGrantMB("6094850"_ctv) == heldMB &&
+                     ProdigyBtrfs::readSimpleLimit(parent) == 0 && ContainerManager::observedStorageGrantMB("6094851"_ctv) == 0,
+                 "btrfs_install_reads_the_grant_a_storage_volume_holds");
+    (void)destroySubvolume(btrfsString("storage/6094850/data"));
+    std::filesystem::remove(root, error);
+    if (storageAbsent) std::filesystem::remove(btrfsPath("storage"), error);
+  }
 
   // The quota is enforced: the image cannot write past its grant.
   {
@@ -3199,6 +3600,7 @@ static void testBtrfsImageInstall(TestSuite& suite)
     suite.expect(prepared && worstMs < boundMs, "btrfs_storage_fiemap_measures_a_busy_backing_in_bounded_time");
   }
 
+  testColdRestartHoldsInterruptedGrow(suite);
   measureStorageRingStalls(suite, ring);
 
   ring.timedOut = false;
@@ -3409,10 +3811,33 @@ int main()
       suite.expect(untouched, "neuron_state_upload_repeat_leaves_cold_restart_alone");
       control.replayFramesBehindRestart(plan.uuid);
     }
+    {
+      // A reboot interrupted a storage grow: the restart finds the old grant.
+      // An inventory that already named the planned one is corrected once.
+      ContainerPlan grown = plan;
+      grown.config.storageMB = 512;
+      const std::vector<uint32_t> none = {};
+      TestNeuron control = {};
+      control.brain = new NeuronBrainControlStream();
+      control.deferFramesBehindRestart(grown.uuid, &grown);
+      auto report = [&] { control.queueNeuronStateUpload(); };
+      suite.expect(control.inventoryGrantsQueuedBy(grown.uuid, report) == std::vector<uint32_t> {512} &&
+                       control.inventoryGrantsQueuedBy(grown.uuid, [&] { control.coldRestartHoldsStorageGrant(grown.uuid, 256); }) ==
+                           std::vector<uint32_t> {256},
+                   "neuron_cold_restart_corrects_the_grant_it_already_reported");
+      std::unique_ptr<NeuronBrainControlStream> replaced(std::exchange(control.brain, new NeuronBrainControlStream()));
+      suite.expect(control.inventoryGrantsQueuedBy(grown.uuid, [&] { control.coldRestartHoldsStorageGrant(grown.uuid, 256); }) == none &&
+                       control.inventoryGrantsQueuedBy(grown.uuid, report) == std::vector<uint32_t> {256},
+                   "neuron_cold_restart_reports_the_held_grant_to_a_later_inventory_request");
+      control.replayFramesBehindRestart(grown.uuid);
+      suite.expect(control.inventoryGrantsQueuedBy(grown.uuid, [&] { control.coldRestartHoldsStorageGrant(grown.uuid, 256); }) == none,
+                   "neuron_held_grant_after_the_restart_settled_reports_nothing");
+    }
   }
   testNeuronDeferredHardwareInventoryRetryPacing(suite);
   testAdoptedStorageDestroyedBeforeInventory(suite);
   testFailedContainerArtifactGCRunsOnWorker(suite);
+  testBundleWaitsForArtifactWorker(suite);
   testCgroupTreeRemovalRetriesOnTheRing(suite);
   testStartupHandshakeWaitsOnTheRing(suite);
   testFailedStartChildIsReapedOnTheRing(suite);
@@ -4002,6 +4427,57 @@ int main()
       neuron.queueReplacementControl();
       suite.expect(neuron.pendingDownloadRequests(staleDeploymentID) == 1,
                    "neuron_artifact_replacement_requeues_retained_download_on_accepted_control_stream");
+
+      // Other images hold every worker job. One that arrives then waits for a
+      // free job; closing the stream would cost the Brain every launch here.
+      constexpr uint64_t waitingDeploymentID = 0xE71F04ULL;
+      constexpr uint64_t unrequestedDeploymentID = 0xE71F05ULL;
+      std::atomic<bool> release {false};
+      auto fillWorker = [&] {
+        release.store(false);
+        uint32_t held = 0;
+        while (neuron.containerArtifactIO()->submit(
+            0,
+            [&release] {
+              const auto cap = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+              while (!release.load() && std::chrono::steady_clock::now() < cap) usleep(1'000);
+            },
+            [] {}, [](std::exception_ptr) {}))
+          ++held;
+        return held == ProdigyArtifactIO::maximumJobs;
+      };
+      auto workerIdle = [&] {
+        return neuron.imagesAwaitingAdmission() == 0 && neuron.containerArtifactIO()->admissionState(0).retainedJobs == 0;
+      };
+      auto image = [&] { return fixture.substr(0, fixture.size(), Copy::yes); };
+      neuron.prepareBrainForArtifactTest();
+      ring.timedOut = false;
+      runRingUntil(ring, workerIdle); // the stale image's cleanup still holds a job
+      neuron.artifactFinishes = 0;
+      neuron.retainPendingDownload(waitingDeploymentID);
+      suite.expect(fillWorker() && neuron.submit(waitingDeploymentID, image()) && neuron.submit(waitingDeploymentID, image()) &&
+                       neuron.submit(unrequestedDeploymentID, image()) && neuron.imagesAwaitingAdmission() == 1 &&
+                       neuron.brainControlClosing() == false,
+                   "neuron_artifact_full_worker_holds_one_copy_of_a_requested_image_and_keeps_the_control_stream");
+      release.store(true);
+      runRingUntil(ring, workerIdle);
+      suite.expect(ring.timedOut == false && neuron.artifactFinishes == 1 && neuron.stored(waitingDeploymentID, fixture) &&
+                       neuron.hasPendingDownload(waitingDeploymentID) == false && neuron.imagesAwaitingAdmission() == 0 &&
+                       neuron.brainControlClosing() == false,
+                   "neuron_artifact_waiting_image_is_stored_once_the_worker_has_room");
+
+      // The next stream asks for the image again, so one its stream left is dropped.
+      constexpr uint64_t abandonedDeploymentID = 0xE71F06ULL;
+      ring.timedOut = false;
+      neuron.artifactFinishes = 0;
+      neuron.retainPendingDownload(abandonedDeploymentID);
+      const bool abandonedHeld = fillWorker() && neuron.submit(abandonedDeploymentID, image()) && neuron.imagesAwaitingAdmission() == 1;
+      neuron.replaceBrainWithoutClosing();
+      release.store(true);
+      runRingUntil(ring, workerIdle);
+      suite.expect(ring.timedOut == false && abandonedHeld && neuron.artifactFinishes == 0 &&
+                       neuron.stored(abandonedDeploymentID, fixture) == false && neuron.hasPendingDownload(abandonedDeploymentID),
+                   "neuron_artifact_waiting_image_of_a_replaced_stream_is_dropped_and_its_request_kept");
     }
 
     // The Brain answers a request for a culled deployment with no image. Its

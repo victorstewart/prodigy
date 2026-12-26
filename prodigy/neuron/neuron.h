@@ -196,6 +196,9 @@ protected:
     bool pollQueued = false;
     String targetOSID;
     String targetOSVersionID;
+    // The control stream that asked for the update.
+    NeuronBrainControlStream *requestStream = nullptr;
+    uint64_t requestGeneration = 0;
   };
 
   struct LocalWhiteholeBindingEntry {
@@ -736,6 +739,17 @@ protected:
   bytell_hash_map<uint128_t, Vector<String>> pendingAdvertisementPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingSubscriptionPairings;
   bytell_hash_map<uint128_t, Vector<String>> pendingCredentialRefreshes;
+
+  // Brain pairs a member and refreshes its credentials from the moment it is
+  // scheduled, which can be before its spin is sent, so payloads for a UUID
+  // unknown here wait for its launch. Call this once that launch cannot come.
+  void dropPendingContainerPayloads(uint128_t containerUUID)
+  {
+    pendingAdvertisementPairings.erase(containerUUID);
+    pendingSubscriptionPairings.erase(containerUUID);
+    pendingCredentialRefreshes.erase(containerUUID);
+  }
+
   struct BrainContainerResize {
     uint16_t cores = 0;
     uint32_t memoryMB = 0;
@@ -1100,6 +1114,16 @@ protected:
     }
   }
 
+  // Whether the journaled outcome is the one of the attempt that containerUUID
+  // is for. Brain keeps a finished execution for the retention time and
+  // accepts the same deployment as a new execution afterwards, whose attempts
+  // count from one again: an older outcome under another UUID is not its own.
+  static bool taskAttemptOutcomeStands(const TaskAttemptJournalRecord& record, uint128_t containerUUID, int64_t nowMs)
+  {
+    return record.hasTermination && (record.containerUUID == containerUUID ||
+                                     nowMs - record.updatedAtMs < prodigyTaskExecutionRecordRetentionMs);
+  }
+
   bool prepareTaskAttemptLaunch(const ContainerPlan& plan, bool& skipLaunch, String *failureReport = nullptr) override
   {
     skipLaunch = false;
@@ -1122,30 +1146,24 @@ protected:
     const int64_t nowMs = Time::now<TimeResolution::ms>();
     pruneExpiredTaskAttemptJournalRecords(nowMs);
     auto key = prodigyTaskAttemptJournalKey(deploymentID, attemptNumber);
-    if (auto it = taskAttemptJournal.find(key); it != taskAttemptJournal.end())
+    if (auto it = taskAttemptJournal.find(key); it != taskAttemptJournal.end() &&
+        (it->second.hasTermination == false || taskAttemptOutcomeStands(it->second, plan.uuid, nowMs)))
     {
-      TaskAttemptJournalRecord& record = it->second;
+      // This attempt already ran here and never runs again. Its container may
+      // be one this Brain never learned of (the Brain that launched it
+      // stopped before that was replicated), so its outcome is reported under
+      // the container that Brain now tracks the attempt by.
       skipLaunch = true;
-      if (record.terminalOutbox())
+      const uint128_t earlierUUID = it->second.containerUUID;
+      if (containers.contains(earlierUUID) || (earlierUUID != plan.uuid && containerCgroupOwned(earlierUUID)))
       {
-        reportTaskAttemptTerminal(record.deploymentID, record.attemptNumber, record.containerUUID, record.termination);
+        return true;
       }
-      else if (record.state != TaskAttemptJournalState::acknowledged && containers.contains(record.containerUUID) == false)
-      {
-        record.state = TaskAttemptJournalState::terminal;
-        record.updatedAtMs = nowMs;
-        record.expiresAtMs = 0;
-        record.hasTermination = true;
-        record.termination = {};
-        record.termination.kind = TaskTerminationKind::lost;
-        record.termination.observedAtMs = nowMs;
-        record.termination.summary.assign("lost before duplicate task launch"_ctv);
-        if (persistTaskAttemptJournalRecord(record, failureReport) == false)
-        {
-          return false;
-        }
-        reportTaskAttemptTerminal(record.deploymentID, record.attemptNumber, record.containerUUID, record.termination);
-      }
+      TaskTermination termination = {};
+      termination.kind = TaskTerminationKind::lost;
+      termination.observedAtMs = nowMs;
+      termination.summary.assign("lost before duplicate task launch"_ctv);
+      (void)noteTaskAttemptTerminal(plan, termination);
       return true;
     }
 
@@ -1191,14 +1209,21 @@ protected:
     }
 
     TaskAttemptJournalRecord& record = taskAttemptJournal[prodigyTaskAttemptJournalKey(plan.config.deploymentID(), plan.taskAttemptNumber)];
+    const int64_t nowMs = Time::now<TimeResolution::ms>();
+    // A process that is gone says nothing against the outcome recorded when it
+    // ended: that one is reported again.
+    const bool recorded = termination.kind == TaskTerminationKind::lost && taskAttemptOutcomeStands(record, plan.uuid, nowMs);
     record.deploymentID = plan.config.deploymentID();
     record.attemptNumber = plan.taskAttemptNumber;
     record.containerUUID = plan.uuid;
     record.state = TaskAttemptJournalState::terminal;
-    record.updatedAtMs = termination.observedAtMs ? termination.observedAtMs : Time::now<TimeResolution::ms>();
     record.expiresAtMs = 0;
-    record.hasTermination = true;
-    record.termination = termination;
+    if (recorded == false)
+    {
+      record.updatedAtMs = termination.observedAtMs ? termination.observedAtMs : nowMs;
+      record.hasTermination = true;
+      record.termination = termination;
+    }
 
     String failure = {};
     const bool durable = persistTaskAttemptJournalRecord(record, &failure);
@@ -1229,10 +1254,11 @@ protected:
     TaskAttemptJournalRecord& record = it->second;
     int64_t nowMs = Time::now<TimeResolution::ms>();
     record.state = TaskAttemptJournalState::acknowledged;
-    record.updatedAtMs = nowMs;
-    record.expiresAtMs = nowMs + prodigyTaskExecutionRecordRetentionMs;
-    record.hasTermination = false;
-    record.termination = {};
+    // The outcome stays: a Brain promoted before it was replicated asks for
+    // the attempt again. It is kept from the end of the attempt, as Brain
+    // keeps its own record, and is gone once Brain accepts a new execution.
+    if (record.hasTermination == false) record.updatedAtMs = nowMs;
+    record.expiresAtMs = record.updatedAtMs + prodigyTaskExecutionRecordRetentionMs;
     String ignored = {};
     (void)persistTaskAttemptJournalRecord(record, &ignored);
     pruneExpiredTaskAttemptJournalRecords(nowMs);
@@ -1805,8 +1831,18 @@ protected:
   // candidate that was never restored, is no longer desired by anything.
   bool retainedWhiteholeSweepPending = true;
 
+  bool storageTeardownRecoveryPending = true;
+
   void sweepRetainedWhiteholesOnceSettled(void)
   {
+    if (storageTeardownRecoveryPending && retainedRecoverySettled())
+    {
+      storageTeardownRecoveryPending = false;
+      ContainerManager::recoverStorageTeardowns([this](uint128_t uuid) {
+        return isPendingContainerLaunch(uuid) || heldWhiteholeMembers.contains(uuid) ||
+            ContainerManager::heldInPlaceRecoveries.contains(uuid);
+      });
+    }
     if (retainedWhiteholeSweepPending == false || retainedRecoverySettled() == false) return;
     retainedWhiteholeSweepPending = false;
     installedIngressWhiteholeBindingKeys.mapID = 0;
@@ -2301,9 +2337,7 @@ protected:
     copyBrainResizedLaunchFields(pending->second, plan);
     // The restated plan already reflects every change sent before it. A
     // change still queued from an earlier stream would undo a later one.
-    pendingAdvertisementPairings.erase(plan.uuid);
-    pendingSubscriptionPairings.erase(plan.uuid);
-    pendingCredentialRefreshes.erase(plan.uuid);
+    dropPendingContainerPayloads(plan.uuid);
     pendingContainerResizes.erase(plan.uuid);
     PendingContainerLaunchReplay replay = {};
     replay.plan = std::move(plan);
@@ -2886,7 +2920,9 @@ protected:
 
     prodigySanitizeInternetBenchmarkForPublication(benchmark);
     basics_log("neuron internet benchmark %s downloadMbps=%u uploadMbps=%u latencyMs=%u server=%s failure=%s\n",
-               outcome == ProdigyInternetBenchmarkOutcome::measured ? "measured" : "unknown",
+               outcome == ProdigyInternetBenchmarkOutcome::measured
+                   ? "measured"
+                   : (outcome == ProdigyInternetBenchmarkOutcome::minimum ? "stopped at its byte cap, rates are minimums," : "unknown"),
                benchmark.downloadMbps,
                benchmark.uploadMbps,
                benchmark.latencyMs,
@@ -3329,6 +3365,7 @@ protected:
           ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
       }
       ContainerManager::resumeUnprovenStorageTeardowns();
+      ContainerManager::resumeColdRestartsAwaitingInventory();
     }
 
     // Networking may start before the local hardware inventory arrives.
@@ -3688,6 +3725,7 @@ protected:
     uint64_t usageUsec = 0;
     if (readContainerCpuUsageUsec(container, usageUsec) == false)
     {
+      sampleState.hasLastCpuUsage = false;
       return false;
     }
 
@@ -3695,6 +3733,7 @@ protected:
     {
       sampleState.lastCpuUsageUs = usageUsec;
       sampleState.hasLastCpuUsage = true;
+      sampleState.hasLastCpuWait = false;
       return false;
     }
 
@@ -4035,6 +4074,13 @@ protected:
           metricCount += 1;
         }
       }
+      else
+      {
+        // lastSampleNs still moves on below. When a later in-place update
+        // brings the CPU scaler back, usage from here on must not be measured
+        // against one cadence.
+        sampleState.hasLastCpuUsage = false;
+      }
 
       if ((mask & ProdigyMetrics::maskForScalingDimension(ScalingDimension::memory)) > 0)
       {
@@ -4108,6 +4154,47 @@ protected:
     return true;
   }
 
+  // Folds a later credential delta into the one queued before it: applying
+  // `folded` leaves what applying both in order would. A delta applies its
+  // removals before its updates.
+  static bool foldCredentialPayloads(const String& queued, const String& later, String& folded)
+  {
+    CredentialDelta delta = {};
+    CredentialDelta next = {};
+    if (ProdigyWire::deserializeCredentialDelta(queued, delta) == false ||
+        ProdigyWire::deserializeCredentialDelta(later, next) == false)
+    {
+      return false;
+    }
+
+    auto fold = [](auto& updated, Vector<String>& removed, const auto& laterUpdated, const Vector<String>& laterRemoved, auto nameOf) -> void {
+      auto forget = [&](const String& name) -> void {
+        std::erase_if(updated, [&](const auto& credential) { return nameOf(credential).equals(name); });
+      };
+      for (const String& name : laterRemoved)
+      {
+        forget(name);
+        if (std::none_of(removed.begin(), removed.end(), [&](const String& known) { return known.equals(name); }))
+          removed.push_back(name);
+      }
+      for (const auto& credential : laterUpdated)
+      {
+        forget(nameOf(credential));
+        updated.push_back(credential);
+      }
+    };
+    fold(delta.updatedTls, delta.removedTlsNames, next.updatedTls, next.removedTlsNames,
+         [](const TlsIdentity& identity) -> const String& { return identity.name; });
+    fold(delta.updatedApi, delta.removedApiNames, next.updatedApi, next.removedApiNames,
+         [](const ApiCredential& credential) -> const String& { return credential.name; });
+    fold(delta.updatedResumptionSnapshots, delta.removedResumptionWormholeNames, next.updatedResumptionSnapshots,
+         next.removedResumptionWormholeNames,
+         [](const TlsResumptionSnapshot& snapshot) -> const String& { return snapshot.wormholeName; });
+    delta.bundleGeneration = next.bundleGeneration;
+    delta.reason = std::move(next.reason);
+    return ProdigyWire::serializeCredentialDelta(folded, delta);
+  }
+
   void queuePendingPayload(bytell_hash_map<uint128_t, Vector<String>>& pendingPayloads,
                            uint128_t containerUUID,
                            uint32_t limitPerContainer,
@@ -4120,16 +4207,23 @@ protected:
 
     if (auto it = pendingPayloads.find(containerUUID); it != pendingPayloads.end())
     {
-      for (const String& existing : it->second)
+      // Only a repeat of the newest delta is redundant: an older one queued
+      // again undoes those that came between.
+      if (it->second.back().equals(payload))
       {
-        if (existing.equals(payload))
-        {
-          return;
-        }
+        return;
       }
 
       if (it->second.size() >= limitPerContainer)
       {
+        // The container's acknowledgement of any delta settles everything
+        // Brain has pending for it, so one dropped here is never sent again.
+        String folded = {};
+        if (foldCredentialPayloads(it->second.back(), payload, folded))
+        {
+          it->second.back() = std::move(folded);
+          return;
+        }
         it->second.pop_back();
       }
 
@@ -4368,6 +4462,26 @@ protected:
     }
   }
 
+  bool subscriptionActivationWaits(uint128_t container, uint128_t secret) const
+  {
+    const auto waiting = pendingSubscriptionPairings.find(container);
+    if (waiting == pendingSubscriptionPairings.end()) return false;
+    for (const String& payload : waiting->second)
+    {
+      ProdigyWire::NeuronPairingControl control = {};
+      if (ProdigyWire::deserializeNeuronPairingControlPayload(payload.data(), payload.size(), control) &&
+          control.activate && control.secret == secret) return true;
+    }
+    return false;
+  }
+
+  static void sendPairingHandover(Container *container, const ProdigyPairingHandover& notice)
+  {
+    String payload = {};
+    if (prodigyEncodePairingHandover(notice, payload))
+      (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::pairingHandover, payload);
+  }
+
   void applyPendingPairings(Container *container)
   {
     if (container == nullptr)
@@ -4440,6 +4554,20 @@ protected:
 
     applyPendingForTopic(pendingAdvertisementPairings, ContainerTopic::advertisementPairing, true);
     applyPendingForTopic(pendingSubscriptionPairings, ContainerTopic::subscriptionPairing, false);
+
+    // A handover notice follows the activation of its replacement.
+    Vector<ProdigyPairingHandover> handovers = std::move(container->waitingPairingHandovers);
+    container->waitingPairingHandovers.clear();
+    for (const ProdigyPairingHandover& notice : handovers)
+    {
+      if (subscriptionActivationWaits(container->plan.uuid, notice.replacement))
+      {
+        container->waitingPairingHandovers.push_back(notice);
+        continue;
+      }
+      sendPairingHandover(container, notice);
+      queuedMessages = true;
+    }
 
     if (queuedMessages && streamIsActive(container))
     {
@@ -4703,6 +4831,23 @@ protected:
     if (errno || end == cursor || start == 0) return false;
     startTime = uint64_t(start);
     return true;
+  }
+
+  // Nothing that armed the health deadline of a member still starting up
+  // outlives its Neuron. The next one arms what is left of msTilHealthy since
+  // the process started, so no number of Neuron restarts extends it. But the
+  // process may have been healthy, or recovering, unheard: it always gets a
+  // recovery stall bound to reconnect and say so.
+  void armAdoptedHealthDeadline(Container *container)
+  {
+    if (container->plan.state != ContainerState::scheduled && container->plan.state != ContainerState::crashedRestarting) return;
+    uint64_t startTime = 0;
+    const int64_t ticksPerSecond = ::sysconf(_SC_CLK_TCK);
+    int64_t runningMs = 0;
+    if (ticksPerSecond > 0 && processStartTime(container->pid, startTime))
+      runningMs = std::max<int64_t>(Time::msSinceBoot() - int64_t(startTime) * 1000 / ticksPerSecond, 0);
+    container->armHealthDeadlineIn(std::max<int64_t>(int64_t(container->plan.config.msTilHealthy) - runningMs,
+                                                     prodigyRecoveryStallMs(container->plan.config)));
   }
 
   void clearIngressAdmissionRecord(const Container *container)
@@ -6651,6 +6796,8 @@ public:
     return true;
   }
   OSUpdateProcess osUpdateProcess;
+  // Where an update command logs and holds its lock. A unit uses its own.
+  const char *osUpdateDirectory = "/var/log/prodigy";
 
   ~Neuron()
   {
@@ -6726,15 +6873,18 @@ public:
     (void)sigaction(signal, &action, nullptr);
   }
 
+  // The update command's copy of its lock.
+  constexpr static int osUpdateChildLockFD = 3;
+
   static void closeOSUpdateChildFDs(void)
   {
 #ifdef SYS_close_range
-    if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0)
+    if (syscall(SYS_close_range, unsigned(osUpdateChildLockFD + 1), ~0u, 0u) == 0)
     {
       return;
     }
 #endif
-    for (int fd = 3; fd < 4096; ++fd)
+    for (int fd = osUpdateChildLockFD + 1; fd < 4096; ++fd)
     {
       (void)syscall(SYS_close, fd);
     }
@@ -6748,7 +6898,9 @@ public:
   static void execOSUpdateChild(
       const char *shellPath,
       char *const *argv,
-      char *const *envp)
+      char *const *envp,
+      const char *logPath,
+      int lockFD)
   {
     sigset_t emptyMask = {};
     sigemptyset(&emptyMask);
@@ -6768,7 +6920,7 @@ public:
       }
     }
 
-    int logFD = openOSUpdateChildFile("/var/log/prodigy/os-update.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    int logFD = openOSUpdateChildFile(logPath, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (logFD >= 0)
     {
       (void)::dup2(logFD, STDOUT_FILENO);
@@ -6779,16 +6931,30 @@ public:
       }
     }
 
+    // The one descriptor that stays open across the exec.
+    if (lockFD == osUpdateChildLockFD)
+    {
+      (void)::fcntl(lockFD, F_SETFD, 0);
+    }
+    else
+    {
+      (void)::dup2(lockFD, osUpdateChildLockFD);
+    }
+
     closeOSUpdateChildFDs();
     (void)syscall(SYS_execve, shellPath, argv, envp);
     (void)syscall(SYS_exit, 127);
     __builtin_unreachable();
   }
 
+  constexpr static int osUpdateLauncherForkFailedStatus = 126;
+
   static pid_t forkOSUpdateLauncher(
       const char *shellPath,
       char *const *argv,
-      char *const *envp)
+      char *const *envp,
+      const char *logPath,
+      int lockFD)
   {
     pid_t launcher = fork();
     if (launcher != 0)
@@ -6799,7 +6965,7 @@ public:
     pid_t command = fork();
     if (command < 0)
     {
-      (void)syscall(SYS_exit, 126);
+      (void)syscall(SYS_exit, osUpdateLauncherForkFailedStatus);
     }
 
     if (command > 0)
@@ -6808,8 +6974,34 @@ public:
     }
 
     (void)setsid();
-    execOSUpdateChild(shellPath, argv, envp);
+    execOSUpdateChild(shellPath, argv, envp, logPath, lockFD);
     __builtin_unreachable();
+  }
+
+  // Takes the lock that an update command holds until it and everything it
+  // started have ended. The launcher exits at once and this process can be
+  // replaced meanwhile, so neither can tell whether a command still runs.
+  int lockOSUpdate(bool& running) const
+  {
+    running = false;
+    String path = {};
+    path.snprintf<"{}/os-update.lock"_ctv>(String(osUpdateDirectory));
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0 || ::flock(fd, LOCK_EX | LOCK_NB) == 0)
+    {
+      return fd;
+    }
+    running = errno == EWOULDBLOCK;
+    (void)::close(fd);
+    return -1;
+  }
+
+  bool operatingSystemUpdateRunning(void) const
+  {
+    bool running = false;
+    const int lock = lockOSUpdate(running);
+    if (lock >= 0) (void)::close(lock);
+    return running || osUpdateProcess.active;
   }
 
   void clearOSUpdateProcess(void)
@@ -6825,6 +7017,29 @@ public:
     osUpdateProcess.pollQueued = false;
     osUpdateProcess.targetOSID.clear();
     osUpdateProcess.targetOSVersionID.clear();
+    osUpdateProcess.requestStream = nullptr;
+    osUpdateProcess.requestGeneration = 0;
+  }
+
+  // The launcher ended without starting the command.
+  virtual void operatingSystemUpdateLaunchFailed(void) {}
+
+  // No command ran, so the machine is as it was. The report belongs to the
+  // request's authenticated control stream, never to a replacement.
+  void reportOSUpdateNotStarted(NeuronBrainControlStream *requestStream, uint64_t requestGeneration, const String& reason)
+  {
+    PRODIGY_DEBUG_LOG("neuron updateOS not started reason=%.*s\n", int(reason.size()), reinterpret_cast<const char *>(reason.data()));
+    PRODIGY_DEBUG_FLUSH();
+    basics_log("neuron updateOS not started reason=%.*s\n", int(reason.size()), reinterpret_cast<const char *>(reason.data()));
+    if (brain != requestStream || requestStream == nullptr ||
+        requestStream->ioGeneration != requestGeneration || streamIsActive(requestStream) == false)
+    {
+      return;
+    }
+    String report = {};
+    prodigyOSUpdateNotStartedReport(reason, report);
+    Message::construct(requestStream->wBuffer, NeuronTopic::hardwareFailure, report);
+    Ring::queueSend(requestStream);
   }
 
   virtual void startOperatingSystemUpdateAsync(String targetOSID, String targetOSVersionID,
@@ -6877,21 +7092,34 @@ public:
     targetOSVersionIDText.assign(targetOSVersionID);
     updateCommandText.assign(updateCommand);
 
-    if (osUpdateProcess.active)
-    {
-      if (failure)
-      {
-        failure->snprintf<"OS update command already running pid={itoa}"_ctv>(int(osUpdateProcess.pid));
-      }
-      return false;
-    }
-
     String createLogDirFailure = {};
-    if (prodigyEnsureDirectoryTree(String("/var/log/prodigy"_ctv), 0755, &createLogDirFailure) == false)
+    if (prodigyEnsureDirectoryTree(String(osUpdateDirectory), 0755, &createLogDirFailure) == false)
     {
       if (failure)
       {
         failure->snprintf<"OS update log directory unavailable: {}"_ctv>(createLogDirFailure);
+      }
+      return false;
+    }
+
+    // A newly promoted Brain asks again for the update its predecessor began.
+    // Join that command: a second one would run beside it, and a refusal
+    // reports this machine as failed. Brain still waits for the machine to
+    // report the target version.
+    bool running = false;
+    ProdigyBundleArtifactFD lock = {};
+    lock = lockOSUpdate(running);
+    if (running || osUpdateProcess.active)
+    {
+      basics_log("neuron updateOS joined the running command targetOSID=%s targetOSVersionID=%s\n",
+                 targetOSIDText.c_str(), targetOSVersionIDText.c_str());
+      return true;
+    }
+    if (lock < 0)
+    {
+      if (failure)
+      {
+        failure->snprintf<"OS update lock unavailable: {}"_ctv>(String(strerror(errno)));
       }
       return false;
     }
@@ -6940,7 +7168,9 @@ public:
     }
     envp.push_back(nullptr);
 
-    pid_t pid = forkOSUpdateLauncher(shellPath, argv, envp.data());
+    String logPath = {};
+    logPath.snprintf<"{}/os-update.log"_ctv>(String(osUpdateDirectory));
+    pid_t pid = forkOSUpdateLauncher(shellPath, argv, envp.data(), logPath.c_str(), lock);
 
     if (pid < 0)
     {
@@ -6989,6 +7219,8 @@ public:
     loadTaskAttemptJournal();
     if (!ContainerManager::bootContainerStorage())
       std::fprintf(stderr, "Neuron container admission unavailable: /containers requires Btrfs with simple quotas, set by the installer\n");
+    if (const uint32_t removed = ContainerStore::removeUnfinishedFilesAtStartup(); removed > 0)
+      basics_log("neuron removed %u unfinished container store files\n", removed);
     bootTimeMs = registrationBootTimeMs();
     processInstance = currentProcessInstance();
 
@@ -7957,7 +8189,8 @@ public:
       case ContainerTopic::ping:
         {
           String capabilities = {};
-          ProdigyWire::Writer(capabilities).u64(ProdigyNeuronCapabilityCredentialFailing | ProdigyNeuronCapabilityApplicationMetrics);
+          ProdigyWire::Writer(capabilities).u64(ProdigyNeuronCapabilityCredentialFailing | ProdigyNeuronCapabilityApplicationMetrics |
+                                                     ProdigyNeuronCapabilityPairingHandover);
           (void)ProdigyWire::constructPackedFrame(container->wBuffer, ContainerTopic::pong, capabilities);
           if (streamIsActive(container))
           {
@@ -8000,6 +8233,13 @@ public:
           String metrics = {};
           metrics.setInvariant(args + sizeof(requestID), uint64_t(terminal - args) - sizeof(requestID));
           queueApplicationMetricsToBrain(container->plan.uuid, requestID, metrics);
+          break;
+        }
+      case ContainerTopic::pairingHandover:
+        {
+          // Validated above: empty, or the retiring secret.
+          if (args == terminal) container->takesPairingHandovers = true;
+          else queuePairingHandoverAnswerToBrain(container->plan.uuid, prodigyReadPairingHandoverField<uint128_t>(args), true);
           break;
         }
       case ContainerTopic::panel:
@@ -8378,6 +8618,31 @@ public:
     }
   }
 
+  // Images that arrived while other artifacts held the whole worker: at most
+  // one per deployment, and only while a launch waits for it. Each came in
+  // one control frame, so what is held never exceeds
+  // ProdigyWire::maxControlFrameBytes per image that launches wait for.
+  bytell_hash_map<uint64_t, std::shared_ptr<PendingReceivedContainerArtifact>> receivedArtifactsAwaitingAdmission;
+
+  // Closing the stream would cost the Brain every launch on this machine, and
+  // the next stream would meet the same full worker.
+  void holdReceivedArtifactUntilAdmitted(const std::shared_ptr<PendingReceivedContainerArtifact>& operation)
+  {
+    if (pendingContainerDownloads.contains(operation->deploymentID) == false) return;
+    auto held = receivedArtifactsAwaitingAdmission.find(operation->deploymentID);
+    if (held != receivedArtifactsAwaitingAdmission.end() && receivedArtifactSourceIsCurrent(*held->second)) return;
+    receivedArtifactsAwaitingAdmission.insert_or_assign(operation->deploymentID, operation);
+    artifactIO->whenAdmissionMayChange(
+        [this, lifetime = std::weak_ptr(asyncOperationLifetime), waiting = std::weak_ptr(operation)](bool available) {
+          const auto operation = waiting.lock();
+          if (lifetime.expired() || operation == nullptr) return;
+          receivedArtifactsAwaitingAdmission.erase(operation->deploymentID);
+          // The next stream asks for the image again.
+          if (receivedArtifactSourceIsCurrent(*operation) == false) return;
+          if (!available || submitReceivedContainerArtifact(operation) == false) queueCloseIfActive(operation->stream);
+        });
+  }
+
   bool queueReceivedContainerArtifact(NeuronBrainControlStream *stream, uint64_t deploymentID, String&& blob)
   {
     if (artifactIO == nullptr || stream == nullptr || streamIsActive(stream) == false ||
@@ -8392,8 +8657,18 @@ public:
     operation->peerUUID = stream->tlsPeerUUID;
     operation->deploymentID = deploymentID;
     operation->blob = std::move(blob);
+    return submitReceivedContainerArtifact(operation);
+  }
 
+  bool submitReceivedContainerArtifact(const std::shared_ptr<PendingReceivedContainerArtifact>& operation)
+  {
     const uint64_t bytes = operation->blob.size();
+    const ProdigyArtifactIO::Admission admission = artifactIO->admission(bytes);
+    if (admission == ProdigyArtifactIO::Admission::jobCapacity || admission == ProdigyArtifactIO::Admission::byteCapacity)
+    {
+      holdReceivedArtifactUntilAdmitted(operation);
+      return true;
+    }
     return artifactIO->submit(
         bytes,
         [operation] {
@@ -9586,6 +9861,10 @@ public:
     Message::extractToStringView(args, bundle);
     Message::extractToStringView(args, expectedDigest);
     if (acceptedWorkerBundleTransitionOperationID != 0) return;
+    // The Brain can send the same bundle again before this stream answered the
+    // first copy, as when the operator repeats the update. One answer covers both.
+    if (pendingBundleArtifact != nullptr && receivedBundleSourceIsCurrent(*pendingBundleArtifact) &&
+        prodigyIsSHA256HexDigest(expectedDigest) && pendingBundleArtifact->expectedDigest == expectedDigest) return;
     if (artifactIO == nullptr || brain == nullptr || streamIsActive(brain) == false ||
         pendingBundleArtifact != nullptr || bundle.size() == 0 || bundle.size() > ProdigyArtifactIO::maximumBytes)
     {
@@ -9618,7 +9897,33 @@ public:
       }
     }
     pendingBundleArtifact = operation;
+    submitReceivedBundleArtifact(operation);
+  }
+
+  void submitReceivedBundleArtifact(const std::shared_ptr<PendingReceivedBundleArtifact>& operation)
+  {
     const uint64_t bytes = operation->bundle.size();
+    const ProdigyArtifactIO::Admission admission = artifactIO->admission(bytes);
+    if (admission == ProdigyArtifactIO::Admission::jobCapacity || admission == ProdigyArtifactIO::Admission::byteCapacity)
+    {
+      // Container images hold the worker. Closing the stream would cost the
+      // Brain every launch on this machine and send the whole bundle again,
+      // so the one pending bundle waits for them instead.
+      artifactIO->whenAdmissionMayChange(
+          [this, lifetime = std::weak_ptr(asyncOperationLifetime), waiting = std::weak_ptr(operation)](bool) {
+            const auto operation = waiting.lock();
+            if (lifetime.expired() || operation == nullptr || pendingBundleArtifact != operation) return;
+            // The Brain sends the bundle again on the next stream.
+            if (receivedBundleSourceIsCurrent(*operation) == false)
+            {
+              clearPendingBundleArtifact(operation);
+              deferredBundleTransition = false;
+              return;
+            }
+            submitReceivedBundleArtifact(operation);
+          });
+      return;
+    }
     if (artifactIO->submit(
             bytes,
             [operation] {
@@ -9985,10 +10290,13 @@ protected:
   // its live cgroup withholds the state-upload reply (the inventory cannot
   // account for it) while the rest of the upload is adopted as usual. The
   // pin is retried with growing delays; once it can be taken, the Neuron
-  // asks for a fresh authoritative upload, which adopts the member.
+  // asks for a fresh authoritative upload, which adopts the member. A member
+  // whose dedicated cores could not be read back is held the same way, until
+  // they can: adopting it without them would offer its cores to others.
   struct UnpinnedStateUploadMember {
     String leafPath;
     int pinError = 0;
+    uint16_t unreadCores = 0;
   };
   bytell_hash_map<uint128_t, UnpinnedStateUploadMember> unpinnedStateUploadMembers;
   uint64_t unpinnedStateUploadRetryGeneration = 0;
@@ -10009,12 +10317,24 @@ protected:
     Ring::queueTimeout(retry);
   }
 
-  void holdUnpinnedStateUploadMember(uint128_t containerUUID, const String& leafPath, int pinError)
+  // The cores a retained member's slice really holds; 0 when unreadable.
+  static uint16_t readRestoredLogicalCores(const String& slicePath, uint16_t requested, uint16_t (&lcores)[256])
+  {
+    String configured = {}, effective = {}, path = {};
+    path.snprintf<"{}/cpuset.cpus"_ctv>(slicePath);
+    Filesystem::openReadAtClose(-1, path, configured);
+    path.snprintf<"{}/cpuset.cpus.effective"_ctv>(slicePath);
+    Filesystem::openReadAtClose(-1, path, effective);
+    return prodigyResolveRestoredLogicalCores(configured, effective, requested, lcores, std::size(lcores));
+  }
+
+  void holdUnpinnedStateUploadMember(uint128_t containerUUID, const String& leafPath, int pinError, uint16_t unreadCores = 0)
   {
     const bool first = unpinnedStateUploadMembers.empty();
     UnpinnedStateUploadMember& held = unpinnedStateUploadMembers[containerUUID];
     held.leafPath = leafPath;
     held.pinError = pinError;
+    held.unreadCores = unreadCores;
     std::fprintf(stderr,
                  "neuron stateUpload held unpinned retained member uuid=%llu errno=%d(%s); retrying its pin\n",
                  (unsigned long long)containerUUID, pinError, strerror(pinError));
@@ -10047,11 +10367,14 @@ protected:
       const bool known = pinStateUploadProcess(cgroup, lookupError, pid, pidfd, &pinError);
       if (pidfd >= 0) ::close(pidfd);
       if (cgroup >= 0) ::close(cgroup);
+      uint16_t lcores[256] = {};
+      const bool coresUnread = known && pid > 0 && held.unreadCores > 0 &&
+          readRestoredLogicalCores(held.leafPath.substr(0, held.leafPath.size() - "/leaf"_ctv.size()), held.unreadCores, lcores) == 0;
       // Pinned, or proven gone (an empty or removed leaf): only an
       // authoritative upload may decide it now. Any failure, including the
       // host's own descriptor or memory exhaustion while reopening the
       // leaf, keeps holding it; nothing here rejects the upload.
-      if (known) pinnable = true;
+      if (known && !coresUnread) pinnable = true;
       else if (pinError != 0) held.pinError = pinError;
     }
     if (!pinnable)
@@ -10180,13 +10503,15 @@ protected:
     // A cold restart rebuilds the member's cgroup, storage and artifact before
     // it is published. Left out here, Brain would take it for lost, replay the
     // upload and, after two empty answers, replace it.
-    for (const auto& [uuid, restart] : framesBehindRestart)
+    for (auto& [uuid, restart] : framesBehindRestart)
     {
       if (!restart.unpublished || containers.contains(uuid) || pendingContainerLaunchPlans.contains(uuid) ||
           isContainerLaunchRetired(uuid)) continue;
       String serializedPlan = {};
       BitseryEngine::serialize(serializedPlan, *restart.unpublished);
       Message::appendValue(brain->wBuffer, serializedPlan);
+      restart.reportedStream = brain;
+      restart.reportedGeneration = brain->ioGeneration;
     }
     Message::finish(brain->wBuffer, headerOffset);
     replayRecoveryStateToBrain();
@@ -10264,6 +10589,13 @@ protected:
   {
     if (brain == nullptr) return;
     Message::construct(brain->wBuffer, NeuronTopic::applicationMetrics, containerUUID, requestID, metrics);
+    if (streamIsActive(brain)) Ring::queueSend(brain);
+  }
+
+  void queuePairingHandoverAnswerToBrain(uint128_t containerUUID, uint128_t retiring, bool confirmed)
+  {
+    if (brain == nullptr) return;
+    Message::construct(brain->wBuffer, NeuronTopic::pairingHandover, containerUUID, retiring, uint8_t(confirmed));
     if (streamIsActive(brain)) Ring::queueSend(brain);
   }
 
@@ -10439,6 +10771,14 @@ protected:
   {
     if (operation.container == nullptr || operation.terminalRetirementPending || containers.contains(containerUUID) ||
         operation.epoch != epoch || operation.container->pendingDestroy) return false;
+    // A resize that arrived during the restore is applied once the container
+    // is published; ending the pending launch first would drop it.
+    std::optional<BrainContainerResize> resize;
+    if (auto pending = pendingContainerResizes.find(containerUUID); pending != pendingContainerResizes.end())
+    {
+      resize = pending->second;
+      pendingContainerResizes.erase(pending);
+    }
     finishPendingContainerLaunch(containerUUID, operation.launchAdmissionGeneration);
     Container *container = operation.container.release();
     if (container == nullptr) return false;
@@ -10449,7 +10789,9 @@ protected:
     // admission. `pushContainer` remains the sole publication owner.
     restoreLocalIngressAdmission(container);
     pushContainer(container); noteTaskAttemptRunning(container->plan); noteContainerLaunched(containerUUID); queueRestoredStateUploadContainerWaitid(container);
+    armAdoptedHealthDeadline(container);
     Ring::queueConnect(container);
+    if (resize) resizeContainerFromBrain(container, *resize);
     operation.settled = true;
     if (stateUploadRestoreReplyPending && !stateUploadRestoresPending() &&
         !stateUploadReplyHeldByCandidates() && epoch == stateUploadRestoreEpoch)
@@ -11405,6 +11747,26 @@ public:
           Ring::queueSend(container);
           break;
         }
+      case NeuronTopic::pairingHandover:
+        {
+          // containerUUID(16) then the notice, relayed unchanged.
+          uint128_t containerUUID = 0;
+          Message::extractArg<ArgumentNature::fixed>(args, containerUUID);
+          ProdigyPairingHandover notice = {};
+          if (prodigyDecodePairingHandover(args, uint64_t(terminal - args), notice) == false) break;
+          const auto it = containers.find(containerUUID);
+          Container *container = it == containers.end() ? nullptr : it->second;
+          if (container == nullptr || container->pendingDestroy || !container->takesPairingHandovers || !streamIsActive(container))
+            queuePairingHandoverAnswerToBrain(containerUUID, notice.retiring, false);
+          else if (subscriptionActivationWaits(containerUUID, notice.replacement))
+            container->waitingPairingHandovers.push_back(notice);
+          else
+          {
+            sendPairingHandover(container, notice);
+            Ring::queueSend(container);
+          }
+          break;
+        }
       case NeuronTopic::panel:
         {
           // containerUUID(16) requestID(8) request{4}
@@ -11742,32 +12104,34 @@ public:
             // Let the existing missing-process failure path resolve its UUID.
             if (processPresent && container->plan.usesIsolatedCPUs())
             {
-              String configuredCPUs = {};
-              String effectiveCPUs = {};
-              path.snprintf<"{}/{}.slice/cpuset.cpus"_ctv>(cgroupRoot, container->name);
-              Filesystem::openReadAtClose(-1, path, configuredCPUs);
-              path.snprintf<"{}/{}.slice/cpuset.cpus.effective"_ctv>(cgroupRoot, container->name);
-              Filesystem::openReadAtClose(-1, path, effectiveCPUs);
-              if (prodigyResolveRestoredLogicalCores(
-                      configuredCPUs,
-                      effectiveCPUs,
-                      container->plan.logicalCores(),
-                      container->lcores,
-                      std::size(container->lcores)) == false)
+              path.snprintf<"{}/{}.slice"_ctv>(cgroupRoot, container->name);
+              const uint16_t plannedCores = container->plan.logicalCores();
+              const uint16_t heldCores = readRestoredLogicalCores(path, plannedCores, container->lcores);
+              if (heldCores == 0)
               {
-                stateUploadRejection = "restored-cpuset-recovery";
-                basics_log("restoreContainer cpuset recovery failed uuid=%llu configured=%s effective=%s requested=%u\n",
-                           (unsigned long long)container->plan.uuid,
-                           configuredCPUs.c_str(),
-                           effectiveCPUs.c_str(),
-                           unsigned(container->plan.logicalCores()));
+                // Only this member is held; the rest of the upload proceeds.
+                const uint128_t heldUUID = container->plan.uuid;
+                path.append("/leaf"_ctv);
+                holdUnpinnedStateUploadMember(heldUUID, path, EIO, plannedCores);
+                keepHeldMemberWhiteholes(container->plan, path);
                 if (container->cgroup >= 0) ::close(std::exchange(container->cgroup, -1));
                 for (int fd : container->isolatedChildCgroups) ::close(fd);
                 container->isolatedChildCgroups.clear();
                 if (container->backgroundChildCgroup >= 0) ::close(std::exchange(container->backgroundChildCgroup, -1));
                 delete container;
-                malformedStateUpload = true;
-                break;
+                const String report = "retained process's dedicated cores could not be read"_ctv;
+                reportContainerFailed(heldUUID, Time::now<TimeResolution::ms>(), prodigyContainerRecoveryHeldSignal, report, false);
+                continue;
+              }
+              // The plan carries what the Brain wants, which a resize not yet
+              // applied, or refused, leaves different from what the process
+              // holds. Adopt what it holds: the inventory then tells the
+              // Brain the truth, and the resize it sends again really applies.
+              if (heldCores != plannedCores)
+              {
+                std::fprintf(stderr, "restoreContainer adopted the held dedicated cores uuid=%llu held=%u planned=%u\n",
+                             (unsigned long long)container->plan.uuid, unsigned(heldCores), unsigned(plannedCores));
+                applicationApplyCPUCoreTarget(container->plan.config, heldCores);
               }
               ContainerManager::adoptIsolatedCoreSpan(container);
             }
@@ -11800,6 +12164,11 @@ public:
               if (!container->artifactQuotaVerified)
                 std::fprintf(stderr, "restoreContainer retained rootfs simple quota unavailable uuid=%llu\n",
                              (unsigned long long)container->plan.uuid);
+              // As with the cores: the inventory names the grant the disk
+              // holds, so a storage resize that never finished is seen as such.
+              if (container->plan.config.storageMB > 0)
+                if (const uint32_t heldMB = ContainerManager::observedStorageGrantMB(container->name))
+                  container->plan.config.storageMB = heldMB;
               // Proving the retained storage waits on the member's dirty data,
               // so it runs on the artifact worker. It holds the container's
               // storage turn until done; the backend stays empty meanwhile.
@@ -11872,6 +12241,7 @@ public:
               noteTaskAttemptRunning(container->plan);
               noteContainerLaunched(container->plan.uuid);
               ContainerManager::queueContainerWaitid(container);
+              armAdoptedHealthDeadline(container);
               Ring::queueConnect(container);
             }
             else
@@ -12105,20 +12475,15 @@ public:
           startOperatingSystemUpdateAsync(std::move(targetOSIDText), std::move(targetOSVersionIDText),
                                           std::move(updateCommandText),
               [this, requestStream, requestGeneration, lifetime](bool started, String failure) mutable {
-                if (lifetime.expired() || started) return;
-                if (failure.empty()) failure.assign("OS update persistence failed"_ctv);
-                PRODIGY_DEBUG_LOG("neuron updateOS receipt failed reason=%s\n", failure.c_str());
-                PRODIGY_DEBUG_FLUSH();
-                basics_log("neuron updateOS receipt failed reason=%s\n", failure.c_str());
-                // A failure belongs to the request's authenticated control
-                // stream. Do not report it on a replacement generation.
-                if (brain != requestStream || requestStream == nullptr ||
-                    requestStream->ioGeneration != requestGeneration || streamIsActive(requestStream) == false)
+                if (lifetime.expired()) return;
+                if (started)
                 {
+                  osUpdateProcess.requestStream = requestStream;
+                  osUpdateProcess.requestGeneration = requestGeneration;
                   return;
                 }
-                Message::construct(requestStream->wBuffer, NeuronTopic::hardwareFailure, failure);
-                Ring::queueSend(requestStream);
+                if (failure.empty()) failure.assign("OS update persistence failed"_ctv);
+                reportOSUpdateNotStarted(requestStream, requestGeneration, failure);
               });
 
           break;
@@ -12531,6 +12896,7 @@ public:
             }
             break;
           }
+          if (!containers.contains(containerUUID)) dropPendingContainerPayloads(containerUUID);
 
           if (retirePendingStateUploadRestore(containerUUID))
           {
@@ -13034,7 +13400,7 @@ public:
             if (!control.activate && container->plan.networkAccess == ContainerNetworkAccess::declaredOnly && container->peer_program != nullptr)
               container->syncPeerOverlayRoutingProgram();
           }
-          else
+          else if (!isContainerLaunchRetired(containerUUID))
           {
             if (!control.activate)
               cancelPendingPairingActivation(pendingPairings, containerUUID, advertisement, control.secret, control.address,
@@ -13075,6 +13441,10 @@ public:
               break;
             }
 
+            // A delta queued while the control stream reconnected goes first:
+            // replayed at a later restart, it would undo this one.
+            if (streamIsActive(container)) applyPendingCredentialRefreshes(container);
+
             container->plan.hasCredentialBundle = true;
             applyCredentialDelta(container->plan.credentialBundle, delta);
             (void)prodigyForgetRedeliveredCredentialFailures(container->credentialFailures, delta);
@@ -13091,7 +13461,7 @@ public:
               queuePendingPayload(pendingCredentialRefreshes, containerUUID, pendingCredentialRefreshLimitPerContainer, serializedDelta);
             }
           }
-          else
+          else if (!isContainerLaunchRetired(containerUUID))
           {
             queuePendingPayload(pendingCredentialRefreshes, containerUUID, pendingCredentialRefreshLimitPerContainer, serializedDelta);
             basics_log("neuron refreshContainerCredentials missing containerUUID=%llu payloadBytes=%u\n",
@@ -13753,7 +14123,14 @@ public:
                    int(infop.si_code),
                    int(infop.si_status));
       PRODIGY_DEBUG_FLUSH();
+      NeuronBrainControlStream *requestStream = osUpdateProcess.requestStream;
+      const uint64_t requestGeneration = osUpdateProcess.requestGeneration;
       clearOSUpdateProcess();
+      if (infop.si_code == CLD_EXITED && infop.si_status == osUpdateLauncherForkFailedStatus)
+      {
+        operatingSystemUpdateLaunchFailed();
+        reportOSUpdateNotStarted(requestStream, requestGeneration, "OS update command could not be forked"_ctv);
+      }
       return;
     }
 
@@ -14255,6 +14632,9 @@ public:
     // A cold restart's plan, reported to Brain until its container is
     // published or its UUID is retired.
     std::optional<ContainerPlan> unpublished;
+    // The control stream whose inventory already named that plan.
+    const void *reportedStream = nullptr;
+    uint64_t reportedGeneration = 0;
   };
   bytell_hash_map<uint128_t, DeferredRestartFrames> framesBehindRestart;
 
@@ -14265,6 +14645,18 @@ public:
     entry.brainStream = brain;
     entry.brainGeneration = brain ? brain->ioGeneration : 0;
     if (unpublished != nullptr) entry.unpublished = *unpublished;
+  }
+
+  // Brain asks for the inventory once, usually before the storage of a
+  // rebooted machine is mounted. Correct an answer it already has.
+  void coldRestartHoldsStorageGrant(uint128_t containerUUID, uint32_t storageMB) override
+  {
+    auto restart = framesBehindRestart.find(containerUUID);
+    if (restart == framesBehindRestart.end() || !restart->second.unpublished) return;
+    restart->second.unpublished->config.storageMB = storageMB;
+    if (brain != nullptr && restart->second.reportedStream == brain &&
+        restart->second.reportedGeneration == brain->ioGeneration && !isContainerLaunchRetired(containerUUID))
+      queueNeuronStateUpload();
   }
 
   bool containerRestartInFlight(uint128_t containerUUID) const override
@@ -14397,9 +14789,7 @@ public:
     refreshLocalIngressAdmission(container);
     forgetContainerProcessIDs(container);
     singleHolderNotices.erase(container->plan.uuid);
-    pendingAdvertisementPairings.erase(container->plan.uuid);
-    pendingSubscriptionPairings.erase(container->plan.uuid);
-    pendingCredentialRefreshes.erase(container->plan.uuid);
+    dropPendingContainerPayloads(container->plan.uuid);
     metricSampleStateByContainer.erase(container->plan.uuid);
     if (storageTelemetryCursorSet && storageTelemetryCursor == container->plan.uuid)
     {
@@ -14412,6 +14802,11 @@ public:
   void reportContainerFailed(uint128_t containerUUID, int64_t failureTimeMs, int terminalSignal, const String& crashReport, bool restart) override
   {
     clearSingleHolderStatus(containerUUID);
+    // A launch that failed before it had a container is over here. A repeat of
+    // its spin restates every pairing and credential.
+    if (!restart && terminalSignal != prodigyContainerRecoveryHeldSignal && !containers.contains(containerUUID) &&
+        !pendingStateUploadRestores.contains(containerUUID))
+      dropPendingContainerPayloads(containerUUID);
     if (brain == nullptr)
     {
       return;

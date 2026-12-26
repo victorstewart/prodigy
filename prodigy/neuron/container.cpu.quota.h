@@ -335,12 +335,15 @@ inline bool prodigyReadCgroupThreadIDsAt(int cgroupFD, std::vector<pid_t>& tids,
   return true;
 }
 
-// Every thread in leafFD's cgroup.threads whose affinity is exactly one CPU.
-// A thread that exits while it is read is skipped; any other failure to read
-// a thread's affinity fails the whole read.
-inline bool prodigyReadPinnedThreadsAt(int leafFD, std::vector<ProdigyPinnedThread>& pinned, std::string& failure)
+// Every thread in leafFD's cgroup.threads whose affinity is exactly one CPU
+// (pinned), and every other one that may run on all of [first, first + count)
+// (roaming). A thread that exits while it is read is skipped; any other
+// failure to read a thread's affinity fails the whole read.
+inline bool prodigyReadThreadPlacementAt(int leafFD, uint16_t first, uint16_t count, std::vector<ProdigyPinnedThread>& pinned,
+                                         std::vector<pid_t>& roaming, std::string& failure)
 {
   pinned.clear();
+  roaming.clear();
   std::vector<pid_t> tids;
   if (prodigyReadCgroupThreadIDsAt(leafFD, tids, failure) == false) return false;
   for (pid_t tid : tids)
@@ -353,7 +356,13 @@ inline bool prodigyReadPinnedThreadsAt(int leafFD, std::vector<ProdigyPinnedThre
       failure = "cannot read affinity of thread " + std::to_string(tid) + ": " + std::strerror(errno);
       return false;
     }
-    if (CPU_COUNT(&set) != 1) continue;
+    if (CPU_COUNT(&set) != 1)
+    {
+      bool every = true;
+      for (int cpu = first; every && cpu < int(first) + count; ++cpu) every = CPU_ISSET(cpu, &set);
+      if (every) roaming.push_back(tid);
+      continue;
+    }
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
     {
       if (CPU_ISSET(cpu, &set))
@@ -381,6 +390,21 @@ inline bool prodigyPidfdThreadAlive(int pidfd)
   return syscall(SYS_pidfd_send_signal, pidfd, 0, nullptr, 0) == 0;
 }
 
+// As a pinned thread's core: every CPU, so the thread follows its cpuset.
+static constexpr uint16_t prodigyEveryCore = UINT16_MAX;
+
+// Let a thread, and all it starts, run on every core of its cpuset, now and
+// after it changes. Since Linux 6.2 a thread keeps the CPUs it last asked
+// for, or inherited (user_cpus_ptr), and every later cpuset is narrowed to
+// them: one that asked for its container's cores of the moment stays off
+// every core the container gains.
+inline bool prodigyFollowCpuset(pid_t tid)
+{
+  cpu_set_t every;
+  std::memset(&every, 0xFF, sizeof(every));
+  return sched_setaffinity(tid, sizeof(every), &every) == 0;
+}
+
 // Pin one thread to core. tid names the thread, and pidfd (PIDFD_THREAD) is
 // the thread that held tid when its membership was confirmed. A thread ID is
 // never reused while its thread lives, so a live pidfd after the call proves
@@ -400,8 +424,12 @@ inline bool prodigyPinThreadCheckedAt(pid_t tid, int pidfd, int core, bool& pinn
     return false;
   }
   cpu_set_t set;
-  CPU_ZERO(&set);
-  CPU_SET(core, &set);
+  if (core == prodigyEveryCore) std::memset(&set, 0xFF, sizeof(set));
+  else
+  {
+    CPU_ZERO(&set);
+    CPU_SET(core, &set);
+  }
   if (sched_setaffinity(tid, sizeof(set), &set) != 0)
   {
     const int error = errno;
@@ -445,7 +473,7 @@ inline bool prodigyRepinThreadsAt(int leafFD, const std::vector<ProdigyPinnedThr
       release();
       return false;
     }
-    held.push_back({thread.tid, int(thread.core) - int(from) + int(to), pidfd});
+    held.push_back({thread.tid, thread.core == prodigyEveryCore ? int(prodigyEveryCore) : int(thread.core) - int(from) + int(to), pidfd});
   }
   std::vector<pid_t> members;
   if (prodigyReadCgroupThreadIDsAt(leafFD, members, failure) == false)
@@ -466,6 +494,43 @@ inline bool prodigyRepinThreadsAt(int leafFD, const std::vector<ProdigyPinnedThr
   }
   release();
   return true;
+}
+
+// A roaming thread that asked for its container's earlier cores, as every
+// thread of a container started by an earlier Neuron did, is left on the part
+// of them the container still has (prodigyFollowCpuset). Give each one on
+// fewer than the container's count cores all of them again.
+inline bool prodigyWidenRoamingThreadsAt(int leafFD, const std::vector<pid_t>& roaming, uint16_t count, std::string& failure)
+{
+  std::vector<ProdigyPinnedThread> narrowed;
+  for (pid_t tid : roaming)
+  {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(tid, sizeof(set), &set) == 0 && CPU_COUNT(&set) < count) narrowed.push_back({tid, prodigyEveryCore});
+  }
+  return narrowed.empty() || prodigyRepinThreadsAt(leafFD, narrowed, 0, 0, failure);
+}
+
+// After the cpuset of a container on [first, first + count) grew to cores in
+// all: its roaming threads use the new cores too. On one core a pinned thread
+// cannot be told from a roaming one, so that container's threads are left to
+// the masks they asked for.
+inline bool prodigyWidenGrownContainerAt(int sliceFD, uint16_t first, uint16_t count, uint16_t cores, std::string& failure)
+{
+  if (count <= 1) return true;
+  const int leafFD = openat(sliceFD, "leaf", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (leafFD < 0)
+  {
+    failure = std::string("cannot open leaf cgroup: ") + std::strerror(errno);
+    return false;
+  }
+  std::vector<ProdigyPinnedThread> pinned;
+  std::vector<pid_t> roaming;
+  const bool widened = prodigyReadThreadPlacementAt(leafFD, first, count, pinned, roaming, failure) &&
+      prodigyWidenRoamingThreadsAt(leafFD, roaming, cores, failure);
+  close(leafFD);
+  return widened;
 }
 
 // Freeze a cgroup and wait, at most a second, for the kernel to report it
@@ -508,7 +573,8 @@ inline const char *prodigyThawCgroupAt(int cgroupFD, bool& thawed)
 
 // Move a dedicated container's cores from [from, from + count) to
 // [to, to + count) and keep each thread pinned to one of them on the
-// corresponding core of the new range. Pinned cores are read before the
+// corresponding core of the new range, and each thread that could run on all
+// of them on all of the new range. Both kinds are read before the
 // cpuset write, because the kernel rewrites every thread's affinity at that
 // write. The container is frozen for the move, so no thread can pin itself
 // between that read and the write and be left behind; a thread that pins
@@ -545,38 +611,52 @@ inline bool prodigyMoveDedicatedCoresFrozenAt(int sliceFD, uint16_t from, uint16
     failure = std::string("cannot open leaf cgroup: ") + std::strerror(errno);
     return false;
   }
-  std::vector<ProdigyPinnedThread> pinned;
-  if (prodigyReadPinnedThreadsAt(leafFD, pinned, failure) == false)
-  {
-    close(leafFD);
-    return false;
-  }
-  for (const ProdigyPinnedThread& thread : pinned)
-  {
-    if (thread.core < from || thread.core >= from + count)
-    {
-      failure = "thread " + std::to_string(thread.tid) + " is pinned to core " + std::to_string(thread.core) +
-          " outside its cores " + prodigyCPURangeText(from, count);
-      close(leafFD);
-      return false;
-    }
-  }
-
-  if (prodigyWriteCgroupFileAt(sliceFD, "cpuset.cpus", prodigyCPURangeText(to, count)) == false)
+  // On one core every thread looks pinned to it, and pinning a roaming one
+  // there would keep it off every core the container gains later. Both cores
+  // are the container's for the length of the move, so its threads are read
+  // on the two: only a pinned one stays on one.
+  if (count == 1 && prodigyWriteCgroupFileAt(sliceFD, "cpuset.cpus", std::to_string(from) + "," + std::to_string(to)) == false)
   {
     failure = std::string("cannot write cpuset.cpus: ") + std::strerror(errno);
     close(leafFD);
     return false;
   }
-  std::string partition;
-  if (requirePartition && prodigyRequireDedicatedCoresAt(sliceFD, to, count, partition) != nullptr)
+  std::vector<ProdigyPinnedThread> pinned;
+  std::vector<pid_t> roaming;
+  bool ready = prodigyReadThreadPlacementAt(leafFD, from, count, pinned, roaming, failure);
+  for (ProdigyPinnedThread& thread : pinned)
   {
-    failure = "partition for " + prodigyCPURangeText(to, count) + " is " + partition;
+    if (count == 1) thread.core = from;
+    if (ready && (thread.core < from || thread.core >= from + count))
+    {
+      failure = "thread " + std::to_string(thread.tid) + " is pinned to core " + std::to_string(thread.core) +
+          " outside its cores " + prodigyCPURangeText(from, count);
+      ready = false;
+    }
   }
-  else if (prodigyRepinThreadsAt(leafFD, pinned, from, to, failure))
+  if (ready == false && count > 1)
   {
     close(leafFD);
-    return true;
+    return false;
+  }
+
+  std::string partition;
+  if (ready)
+  {
+    if (prodigyWriteCgroupFileAt(sliceFD, "cpuset.cpus", prodigyCPURangeText(to, count)) == false)
+    {
+      failure = std::string("cannot write cpuset.cpus: ") + std::strerror(errno);
+    }
+    else if (requirePartition && prodigyRequireDedicatedCoresAt(sliceFD, to, count, partition) != nullptr)
+    {
+      failure = "partition for " + prodigyCPURangeText(to, count) + " is " + partition;
+    }
+    else if (prodigyRepinThreadsAt(leafFD, pinned, from, to, failure) &&
+             prodigyWidenRoamingThreadsAt(leafFD, roaming, count, failure))
+    {
+      close(leafFD);
+      return true;
+    }
   }
 
   // Put the container back where it was.

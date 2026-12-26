@@ -288,12 +288,12 @@ private:
     return MeshServices::isPrefix(subscriptionService);
   }
 
-  // The `any` group a complete pairing belongs to, or 0 when the subscriber
-  // does not hold this pairing through an `any` subscription to a prefix.
-  uint64_t anyShardGroupForPairing(MeshNode *subscriber, uint64_t service)
+  // The service an `any` subscriber holds exactly one pairing of (its shard
+  // group for a prefix), or 0 when this pairing has another nature.
+  uint64_t anyGroupForPairing(MeshNode *subscriber, uint64_t service)
   {
     const uint64_t subscriptionService = subscriptionServiceForPairing(subscriber, service);
-    if (!anySubscriptionPairsEachShardGroup(subscriptionService)) return 0;
+    if (subscriptionService == 0) return 0;
     auto it = subscriber->subscriptions.find(subscriptionService);
     return it != subscriber->subscriptions.end() && it->second.nature == SubscriptionNature::any ? service : 0;
   }
@@ -321,6 +321,7 @@ private:
     selectedAdvertiser = nullptr;
 
     bool found = false;
+    bool bestLeaving = false;
     int32_t bestCapacity = 0;
 
     forEachAdvertiserForSubscription(subscriptionService, subscriber, [&](uint64_t matchedService, MeshNode *candidate) -> void {
@@ -330,8 +331,15 @@ private:
       }
 
       int32_t capacity = advertiserRemainingCapacityForService(candidate, matchedService);
+      const bool leaving = candidate->leavingService();
+      if (found && leaving != bestLeaving)
+      {
+        if (leaving) return;
+        found = false;
+      }
       if (found == false || capacity > bestCapacity || (capacity == bestCapacity && candidate < selectedAdvertiser))
       {
+        bestLeaving = leaving;
         selectedService = matchedService;
         selectedAdvertiser = candidate;
         bestCapacity = capacity;
@@ -913,7 +921,52 @@ private:
     }
   }
 
+  void noteUnevenService(uint64_t service)
+  {
+    if (advertisersOf(service).size() > 1) unevenServices.insert(service);
+  }
+
 public:
+
+  // Exact services that gained an advertiser beside others: their `any`
+  // subscribers may now be spread unevenly. The Brain moves them once
+  // everything is settled and erases the entry
+  // (prodigy/brain/pairing.handover.h).
+  bytell_hash_set<uint64_t> unevenServices;
+
+  Vector<MeshNode *> advertisersOf(uint64_t service)
+  {
+    auto it = advertising.find(service);
+    return it == advertising.end() ? Vector<MeshNode *> {} : it->second;
+  }
+
+  int32_t remainingCapacity(MeshNode *advertiser, uint64_t service)
+  {
+    return advertiserRemainingCapacityForService(advertiser, service);
+  }
+
+  bool heldThroughAny(MeshNode *subscriber, uint64_t service)
+  {
+    return anyGroupForPairing(subscriber, service) != 0;
+  }
+
+  // Whether the `any` pairing `subscriber` holds with `from` could be held
+  // with `to` instead.
+  bool mayMoveAnyPairing(MeshNode *from, MeshNode *to, MeshNode *subscriber, uint64_t service)
+  {
+    return from != to && to != subscriber && anyGroupForPairing(subscriber, service) != 0 &&
+           pairingSecretFor(from, subscriber, service) != 0 && pairingSecretFor(to, subscriber, service) == 0 &&
+           advertising.hasEntryFor(service, to) && !to->advertisementGated(service) &&
+           !pairingExcludedByReplacementWaiter(to, subscriber) && subscriber->permitsSubscriptionPairing(to, service);
+  }
+
+  // Withdraws one pairing from both sides. The caller has already paired the
+  // subscriber elsewhere, so it is not subscribed again.
+  void withdrawPairing(const char *reason, MeshNode *advertiser, MeshNode *subscriber, uint64_t service)
+  {
+    destroyPairing(reason, advertiser, subscriber, service, true /* notifyAdvertiser */, true /* notifySubscriber */,
+                   true /* eraseFromAdvertiser */, true /* eraseFromSubscriber */);
+  }
 
   // Capture registration, including an unpaired subscriber. A disconnected
   // client is still a required participant. Exact group subscriptions and
@@ -1053,14 +1106,16 @@ public:
 
   void unifyPairingHalves(void) // when brain feeds on all neurons to reconstruct the mesh
   {
-    // An `any` subscription to a prefix keeps one recovered pairing per shard
-    // group: the lowest secret wins and the keeper is replayed after its
-    // duplicates are withdrawn. A group with one pairing is untouched.
+    // An `any` subscription keeps one recovered pairing (one per shard group
+    // for a prefix): a handover may have been under way. The lowest secret
+    // wins and the keeper is replayed after its duplicates are withdrawn. A
+    // group with one pairing is untouched.
     struct RecoveredGroupPairing { uint128_t secret = 0; bool replay = false; };
     bytell_hash_map<MeshNode *, bytell_hash_map<uint64_t, RecoveredGroupPairing>> anyGroups;
     for (const auto& [secret, pairing] : bootingPairings) {
-      if (!pairing.advertiser || !pairing.subscriber || pairing.conflicting || !secret) continue;
-      const uint64_t group = anyShardGroupForPairing(pairing.subscriber, pairing.service);
+      if (!pairing.advertiser || !pairing.subscriber || pairing.conflicting || !secret ||
+          !pairing.subscriber->permitsSubscriptionPairing(pairing.advertiser, pairing.service)) continue;
+      const uint64_t group = anyGroupForPairing(pairing.subscriber, pairing.service);
       if (!group) continue;
       auto& selected = anyGroups[pairing.subscriber][group];
       if (selected.secret) selected.replay = true;
@@ -1118,7 +1173,7 @@ public:
       }
       else // two halves, good to go
       {
-        const uint64_t group = pairing.conflicting ? 0 : anyShardGroupForPairing(pairing.subscriber, pairing.service);
+        const uint64_t group = pairing.conflicting ? 0 : anyGroupForPairing(pairing.subscriber, pairing.service);
         if (pairing.conflicting || !pairing.subscriber->permitsSubscriptionPairing(pairing.advertiser, pairing.service) ||
             (group && anyGroups[pairing.subscriber][group].secret != secret)) {
           pairing.advertiser->advertisementPairingFor(pairing.subscriber, secret, pairing.subscriberAddress,
@@ -1285,6 +1340,7 @@ public:
 
     advertising.insert(service, advertiser);
     noteAnyCapacity(service, advertiser);
+    noteUnevenService(service);
     if (deferPairing)
     {
       return;
@@ -1610,13 +1666,13 @@ public:
       return;
     }
 
-    // Established `any` subscriptions stay pinned until their advertiser
-    // actually goes away. A new advertiser only picks up future or currently
-    // unpaired subscribers, which avoids tearing down healthy live streams just
-    // to rebalance load.
+    // Established `any` subscriptions stay where they are here: a new
+    // advertiser picks up future or currently unpaired subscribers. The Brain
+    // later moves some to it, one overlap at a time (unevenServices).
 
     advertising.emplace(service, advertiser);
     noteAnyCapacity(service, advertiser);
+    noteUnevenService(service);
     offerAdvertisement(service, advertiser, notifyAdvertiser);
   }
 
@@ -1664,6 +1720,13 @@ public:
     advertising.eraseEntry(service, advertiser);
 
     advertiser->advertisingTo.eraseAllEntriesAfter(service, [&](MeshNode *subscriber) -> void {
+      // An `any` subscriber is given its next pairing before this one goes.
+      uint64_t matchedService = 0;
+      MeshNode *next = nullptr;
+      if (anyGroupForPairing(subscriber, service) != 0 && subscriberPairingCountForService(subscriber, service) == 1 &&
+          pickBestAnyAdvertiser(service, subscriber, matchedService, next))
+        createPairing(next, subscriber, matchedService, true /* notifyAdvertiser */, true /* notifySubscriber */);
+
       destroyPairing("stopAdvertisement", advertiser, subscriber, service, notifyAdvertiser, true /* notifySubscriber */, false /* eraseFromAdvertiser */, true /* eraseFromSubscriber */);
 
       SubscriptionNature nature = SubscriptionNature::none;

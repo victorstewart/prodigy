@@ -3353,6 +3353,27 @@ static void runCompactionDonorFixtures(TestSuite& suite)
     suite.expect(fx.donorRetirementJournaled(), "compaction_donor_retirement_is_journaled");
   }
 
+  // A refused launch leaves a planned view without work. A compaction has
+  // nothing to move and keeps it; a drain releases it, so the machine empties.
+  {
+    CompactionDonorFixture fx(62'016);
+    fx.addDonorMember(0x6201601, ContainerState::planned);
+    fx.deployment->plan.stateless.nBase = fx.deployment->nTargetBase = 1; // nothing is missing, so nothing else is placed
+    fx.deployment->nDeployedBase = 1;
+    fx.deployment->countPerMachine[&fx.donor] = 1;
+    fx.deployment->countPerRack[&fx.donorRack] = 1;
+    prodigyDebitMachineScalarResources(&fx.donor, fx.deployment->plan.config, 1);
+    fx.brain.testHandleMachineStateChange(&fx.target, MachineState::healthy);
+    suite.expect(fx.indexedOn(fx.donor) == 1 && fx.indexedOn(fx.target) == 0 && fx.donor.state == MachineState::healthy,
+                 "compaction_keeps_a_planned_member_without_work");
+
+    fx.donor.state = MachineState::updatingOS;
+    fx.brain.testIsMachineDrained(&fx.donor);
+    suite.expect(fx.indexedOn(fx.donor) == 0 && fx.indexedOn(fx.target) == 0 && fx.brain.containers.empty() &&
+                     fx.donor.nLogicalCores_available == 8 && fx.donor.memoryMB_available == 8192 && fx.donor.storageMB_available == 4096,
+                 "drain_releases_a_planned_member_without_work");
+  }
+
   // A moved member takes its GPU on the target. A planned one returns the
   // donor's; a serving one keeps it until it is destroyed.
   for (bool serving : {false, true})
@@ -3550,14 +3571,14 @@ static void runCompactionDonorFixtures(TestSuite& suite)
   // while another member of its group is not whole.
   for (bool whole : {false, true})
   {
+    Machine others[2] = {};
+    Rack otherRacks[2] = {};
     CompactionDonorFixture fx(62'013);
     ApplicationDeployment& deployment = *fx.deployment;
     deployment.plan.isStateful = true;
     deployment.plan.moveConstructively = false;
     deployment.nShardGroups = 1;
     deployment.nTargetBase = deployment.nDeployedBase = deployment.nHealthyBase = 3;
-    Machine others[2] = {};
-    Rack otherRacks[2] = {};
     ContainerView *members[3] = {};
     for (uint32_t index = 0; index < 3; ++index)
     {
@@ -11775,6 +11796,26 @@ int main(void)
                      reconstructed[0].externalAddress.equals(wormhole.externalAddress),
                  "self_elect_restart_reconstruction_rebuilds_registered_prefix_wormhole");
 
+    // A replica was lost with its machine, and its Neuron returns still
+    // running it. The first inventory gives its slot back; a repeated one
+    // adds nothing.
+    if (deployment != nullptr && restored != nullptr)
+    {
+      brain.ignited = false; // no recovery rebuilds the counts here
+      restored->processLost = true;
+      deployment->nDeployedBase = deployment->nHealthyBase = 0;
+      deployment->countPerMachine[&machine] = 0;
+      deployment->countPerRack[&rack] = 0;
+      for (uint32_t upload = 0; upload < 2; ++upload)
+      {
+        iaas.uploadPlan(replacementPlan);
+        suite.expect(brain.containers.contains(replacementSeed.uuid) && restored->processLost == false &&
+                         deployment->nDeployedBase == 1 && deployment->nHealthyBase == 1 &&
+                         deployment->countPerMachine[&machine] == 1 && deployment->countPerRack[&rack] == 1,
+                     upload == 0 ? "state_upload_counts_a_returned_replica" : "repeated_state_upload_counts_a_returned_replica_once");
+      }
+    }
+
     if (restored != nullptr)
     {
       machine.removeContainerIndexEntry(restored->deploymentID, restored);
@@ -11992,6 +12033,197 @@ int main(void)
     rack.machines.erase(&machine);
     delete successor;
     delete old;
+    thisBrain = savedBrain;
+  });
+
+  // A first rollout restored with planned members only. A former master may
+  // have sent their launches, so each slot is given back once, and only behind
+  // the inventory of its machine or the loss of that machine.
+  withUniqueMothershipSocket("recover_deployments_releases_never_launched_members_socket_dir_created", [&] {
+    ScopedRing scopedRing = {};
+    NoopBrainIaaS provider = {};
+    TestBrain brain = {};
+    brain.iaas = &provider;
+    brain.weAreMaster = true;
+    brain.ignited = true;
+    Mesh mesh = {};
+    brain.mesh = &mesh;
+    BrainBase *savedBrain = thisBrain;
+    thisBrain = &brain;
+
+    DeploymentPlan plan = makeDeploymentPlan(62'017, 1);
+    plan.config.type = ApplicationType::stateful;
+    plan.isStateful = true;
+    plan.canaryCount = 0;
+    const uint64_t deploymentID = plan.config.deploymentID();
+    ApplicationDeployment *deployment = new ApplicationDeployment();
+    deployment->plan = plan;
+    deployment->state = DeploymentState::none;
+    deployment->nShardGroups = 1;
+    deployment->nDeployedBase = 3;
+
+    Rack racks[3] = {};
+    Machine machines[3] = {};
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      Rack& rack = racks[index];
+      Machine& machine = machines[index];
+      rack.uuid = 62'170 + index;
+      CompactionDonorFixture::seedMachine(machine, rack, uint128_t(0x6201700 + index), IPAddress("10.0.0.130", false).v4 + index,
+                                          MachineState::healthy, MachineLifetime::owned);
+      machine.neuron.machine = &machine;
+      machine.neuron.isFixedFile = true;
+      machine.neuron.fslot = 40 + int(index);
+      machine.neuron.connected = true;
+      brain.racks.insert_or_assign(rack.uuid, &rack);
+      brain.machines.insert(&machine);
+
+      ContainerView *member = new ContainerView();
+      member->uuid = uint128_t(0x6201710 + index);
+      member->applicationID = plan.config.applicationID;
+      member->deploymentID = deploymentID;
+      member->machine = &machine;
+      member->lifetime = ApplicationLifetime::base;
+      member->isStateful = true;
+      member->shardGroup = 0;
+      member->state = ContainerState::planned;
+      deployment->containers.insert(member);
+      deployment->containersByShardGroup.insert(0, member);
+      deployment->racksByShardGroup[0].insert(&rack);
+      deployment->countPerMachine[&machine] = 1;
+      deployment->countPerRack[&rack] = 1;
+      machine.upsertContainerIndexEntry(deploymentID, member);
+      prodigyDebitMachineScalarResources(&machine, plan.config, 1);
+      brain.containers.insert_or_assign(member->uuid, member);
+    }
+    brain.deployments.insert_or_assign(deploymentID, deployment);
+    brain.deploymentsByApp.insert_or_assign(plan.config.applicationID, deployment);
+
+    auto holds = [&](uint32_t index) {
+      return brain.containers.contains(uint128_t(0x6201710 + index)) && deployment->countPerMachine[&machines[index]] == 1 &&
+             machines[index].containersByDeploymentID.contains(deploymentID) && machines[index].nLogicalCores_available == 7;
+    };
+    auto returned = [&](uint32_t index) {
+      return !brain.containers.contains(uint128_t(0x6201710 + index)) && deployment->countPerMachine[&machines[index]] == 0 &&
+             !machines[index].containersByDeploymentID.contains(deploymentID) && machines[index].nLogicalCores_available == 8 &&
+             machines[index].memoryMB_available == 8192 && machines[index].storageMB_available == 4096;
+    };
+
+    // What settles that no Neuron launched the first member, nor still can.
+    {
+      Machine& machine = machines[0];
+      const ContainerView *member = brain.containers.find(uint128_t(0x6201710))->second;
+      String reason = {};
+      auto refusedFor = [&](const String& expected) {
+        reason.assign("stale"_ctv);
+        return brain.plannedMemberNeverLaunched(member, reason) == false && reason.equals(expected);
+      };
+      const String unreported = "its machine has not reported to this master what it runs"_ctv;
+      suite.expect(refusedFor(unreported), "never_launched_needs_an_inventory");
+
+      auto& inventory = brain.containerRetirementInventoryByMachine[machine.uuid];
+      inventory.authorityEpoch = brain.masterAuthorityEpoch;
+      inventory.ioGeneration = machine.neuron.ioGeneration + 1;
+      suite.expect(refusedFor(unreported), "never_launched_ignores_an_inventory_of_another_stream");
+      inventory.ioGeneration = machine.neuron.ioGeneration;
+      inventory.authorityEpoch = brain.masterAuthorityEpoch + 1;
+      suite.expect(refusedFor(unreported), "never_launched_ignores_an_inventory_of_another_master");
+      inventory.authorityEpoch = brain.masterAuthorityEpoch;
+      inventory.present.insert(member->uuid);
+      suite.expect(refusedFor("its machine reports that it runs there"_ctv), "never_launched_refuses_a_reported_member");
+      inventory.present.clear();
+      suite.expect(brain.plannedMemberNeverLaunched(member, reason) && reason.empty(),
+                   "never_launched_follows_from_the_current_inventory");
+
+      machine.neuron.connected = false;
+      suite.expect(refusedFor(unreported), "never_launched_needs_the_stream_of_the_inventory");
+      machine.state = MachineState::missing;
+      suite.expect(refusedFor(unreported), "never_launched_waits_for_a_missing_machine");
+      machine.state = MachineState::hardwareFailure;
+      suite.expect(brain.plannedMemberNeverLaunched(member, reason) && reason.empty(), "never_launched_follows_from_a_machine_declared_gone");
+      machine.state = MachineState::healthy;
+      machine.neuron.connected = true;
+
+      // Recovery, another master and a serving decision each decide first.
+      const String nothing = {};
+      brain.recoveringPersistedNeuronInventory = true;
+      suite.expect(refusedFor(nothing), "never_launched_waits_for_recovery");
+      brain.recoveringPersistedNeuronInventory = false;
+      brain.weAreMaster = false;
+      suite.expect(refusedFor(nothing), "never_launched_is_for_the_master");
+      brain.weAreMaster = true;
+      ProdigyStatefulServingAuthority authority = {};
+      authority.deploymentID = deploymentID;
+      authority.replacementContainerUUID = member->uuid;
+      brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
+      suite.expect(refusedFor(nothing), "never_launched_leaves_a_repair_to_its_serving_decision");
+      brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
+      authority.replacementContainerUUID = 0;
+      ProdigyStatefulServingAuthorityMember named = {};
+      named.containerUUID = member->uuid;
+      authority.members.push_back(named);
+      brain.masterAuthorityRuntimeState.statefulServingAuthorities.push_back(authority);
+      suite.expect(refusedFor(nothing), "never_launched_leaves_a_member_to_its_serving_decision");
+      brain.masterAuthorityRuntimeState.statefulServingAuthorities.clear();
+      brain.containerRetirementInventoryByMachine.clear();
+    }
+
+    // The rollout itself waits for DNS, so that nothing is placed here.
+    RoutableResourceLease dns = {};
+    dns.kind = RoutableResourceLeaseKind::dnsRecord;
+    dns.owner.deploymentID = deploymentID;
+    dns.dnsDeletePending = true;
+    brain.routableResourceLeaseRuntimeState.push_back(dns);
+    brain.provideAuthoritativeSingleBrainTopology();
+    brain.markMasterAuthorityRuntimeStateDurable();
+    brain.testRecoverDeploymentsAfterNeuronState();
+    suite.expect(holds(0) && holds(1) && holds(2) && deployment->nDeployedBase == 3,
+                 "recover_deployments_keeps_planned_members_without_proof");
+
+    // The first machine reports without its member, the second one runs its
+    // member, and the third is lost for good.
+    for (uint32_t index = 0; index < 2; ++index)
+    {
+      auto& inventory = brain.containerRetirementInventoryByMachine[machines[index].uuid];
+      inventory.authorityEpoch = brain.masterAuthorityEpoch;
+      inventory.ioGeneration = machines[index].neuron.ioGeneration;
+      if (index == 1) inventory.present.insert(uint128_t(0x6201711));
+    }
+    machines[2].neuron.connected = false;
+    machines[2].state = MachineState::hardwareFailure;
+    const uint32_t persistCallsBefore = brain.persistCalls;
+    brain.testRecoverDeploymentsAfterNeuronState();
+    suite.expect(returned(0) && holds(1) && returned(2) && deployment->containers.size() == 1 && deployment->nDeployedBase == 1 &&
+                     brain.persistCalls > persistCallsBefore,
+                 "recover_deployments_releases_never_launched_members");
+    brain.testRecoverDeploymentsAfterNeuronState();
+    suite.expect(returned(0) && holds(1) && returned(2) && deployment->containers.size() == 1 && deployment->nDeployedBase == 1,
+                 "recover_deployments_releases_never_launched_members_once");
+
+    Vector<ContainerView *> left = {};
+    for (ContainerView *member : deployment->containers) left.push_back(member);
+    deployment->containers.clear();
+    deployment->containersByShardGroup.clear();
+    for (ContainerView *member : left)
+    {
+      member->machine->removeContainerIndexEntry(member->deploymentID, member);
+      delete member;
+    }
+    brain.containers.clear();
+    brain.containerRetirementInventoryByMachine.clear();
+    brain.routableResourceLeaseRuntimeState.clear();
+    brain.deployments.clear();
+    brain.deploymentsByApp.clear();
+    for (uint32_t index = 0; index < 3; ++index)
+    {
+      machines[index].neuron.connected = false;
+      machines[index].neuron.isFixedFile = false;
+      machines[index].neuron.fslot = -1;
+      brain.machines.erase(&machines[index]);
+      brain.racks.erase(racks[index].uuid);
+      racks[index].machines.erase(&machines[index]);
+    }
+    delete deployment;
     thisBrain = savedBrain;
   });
 

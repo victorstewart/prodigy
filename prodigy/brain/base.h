@@ -810,6 +810,38 @@ public:
   void reconcileAllSingleHolderServices(void);
   void noteSingleHolderMachineStreamLost(const Machine *machine);
   void resendSingleHolderNoticesToMachine(const Machine *machine);
+
+  // Moves `any` clients between advertisers without a gap
+  // (prodigy/brain/pairing.handover.h).
+  struct PairingSwap {
+    uint128_t subscriber = 0, from = 0, to = 0; // containers
+    uint128_t retiring = 0, replacement = 0; // pairing secrets
+    uint64_t service = 0;
+    int64_t overlapEndsMs = 0;
+    int64_t dueMs = 0; // the retiring pairing is withdrawn then
+  };
+  struct PairingDrain {
+    uint128_t member = 0;
+    int64_t dueMs = 0;
+    std::function<void()> resume;
+  };
+  Vector<PairingSwap> pairingSwaps;
+  Vector<PairingDrain> pairingDrains;
+  bytell_hash_map<uint64_t, int64_t> pairingSettledSinceMs; // by service being rebalanced
+  ContainerView *pairingContainer(uint128_t uuid) const;
+  bool pairingSwapInProgress(const ContainerView *from, const ContainerView *subscriber, uint64_t service) const;
+  bool pairingIsMovableClient(const ContainerView *advertiser, MeshNode *subscriber, uint64_t service) const;
+  bool pairingMoveAllowed(ContainerView *from, ContainerView *to, ContainerView *subscriber, uint64_t service) const;
+  bool startPairingSwap(ContainerView *from, ContainerView *to, ContainerView *subscriber, uint64_t service, int64_t nowMs);
+  bool settlePairingSwap(const PairingSwap& swap, int64_t nowMs);
+  void settlePairingSwaps(int64_t nowMs);
+  bool moveClientsFrom(ContainerView *member, int64_t nowMs);
+  void drainPairings(ContainerView *member, int64_t nowMs, std::function<void()> resume);
+  void resumeDrainedMembers(int64_t nowMs);
+  bool rebalanceOnePairing(uint64_t service, const Vector<ContainerView *>& advertisers, int64_t nowMs, bool& later);
+  bool rebalancePairings(uint64_t service, int64_t nowMs);
+  void drivePairingHandovers(int64_t nowMs);
+  void notePairingHandoverAnswer(const Machine *machine, uint128_t subscriber, uint128_t retiring, bool confirmed, int64_t nowMs);
   void demoteSingleHolderForStreamLoss(ContainerView *holder);
   void revokeSingleHolderStreamDemotedUpload(ContainerView *container);
   void restoreSingleHolderStreamDemotedMembers(const Machine *machine);
@@ -886,7 +918,8 @@ public:
     // Followers receive the same history but do not run deployment autoscaling.
     // Enforce retention here before either role captures a persistent snapshot.
     trimContainerMetrics(nowMs);
-    if (lastMetricPersistMs == 0 || (nowMs - lastMetricPersistMs) >= metricPersistMinIntervalMs)
+    // A clock stepped back makes the interval negative: due, not waited out.
+    if (lastMetricPersistMs == 0 || nowMs < lastMetricPersistMs || (nowMs - lastMetricPersistMs) >= metricPersistMinIntervalMs)
     {
       lastMetricPersistMs = nowMs;
       persistLocalRuntimeStateAsync();
@@ -895,7 +928,7 @@ public:
 
   void trimContainerMetrics(int64_t nowMs)
   {
-    if (lastMetricTrimMs > 0 && (nowMs - lastMetricTrimMs) < metricTrimMinIntervalMs)
+    if (lastMetricTrimMs > 0 && nowMs >= lastMetricTrimMs && (nowMs - lastMetricTrimMs) < metricTrimMinIntervalMs)
     {
       return;
     }
@@ -1211,6 +1244,10 @@ public:
   // inventory recovery barrier opens.
   virtual bool deploymentLifecycleRecoveryPending(void) const { return false; }
   virtual void armDeploymentRecoveryRecheck(void) {}
+  // Whether a planned stateful member without work never reached a Neuron and
+  // no longer can. When that is not proven, `unproven` says what is missing;
+  // it stays empty when another owner decides about the member.
+  virtual bool plannedMemberNeverLaunched(const ContainerView *, String&) const { return false; }
   virtual StatefulServingResourceAdjustmentAdmission prepareStatefulServingResourceAdjustment(
       ApplicationDeployment *, const ApplicationConfig&)
   {

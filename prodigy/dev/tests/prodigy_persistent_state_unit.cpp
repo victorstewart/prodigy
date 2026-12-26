@@ -6886,6 +6886,92 @@ int main(void)
                    "local_transport_peer_projection_rejects_divergent_stale_or_missing_own_brain_without_mutation");
     }
 
+    // The seed that an installer leaves for this machine, against what an
+    // earlier attempt at the same installation already stored here.
+    for (const auto role : {ProdigyTransportCredentialNodeRole::brain, ProdigyTransportCredentialNodeRole::neuron})
+    {
+      const bool isBrain = role == ProdigyTransportCredentialNodeRole::brain;
+      ProdigyPersistentLocalBrainState stored = {};
+      bool made = makePersistentLocalTransportCredentialState(stored, role);
+      if (isBrain && made)
+      {
+        auto ownNeuron = stored.transportCredentials.authorizedPeers.front();
+        ownNeuron.nodeUUID = stored.uuid;
+        ownNeuron.operationUUID = uint128_t(0xB102);
+        stored.transportCredentials.authorizedPeers.push_back(ownNeuron);
+        made = prodigyLocalTransportCredentialStateValid(stored);
+      }
+      suite.expect(made, "local_brain_seed_fixture");
+      if (!made) continue;
+
+      auto retry = stored;
+      retry.transportCredentials.committedAuthorityGeneration += 2;
+      auto added = retry.transportCredentials.authorizedPeers.front();
+      added.operationUUID += 0x660;
+      added.nodeUUID += 0x660;
+      added.authorityGeneration = retry.transportCredentials.committedAuthorityGeneration;
+      retry.transportCredentials.authorizedPeers.push_back(added);
+      auto merged = retry;
+      String refusal = {};
+      suite.expect(prodigyMergeLocalBrainStateSeed(stored, merged, &refusal) && refusal.empty() &&
+                       prodigyLocalTransportCredentialStateValid(merged) && merged.uuid == stored.uuid &&
+                       merged.ownerClusterUUID == stored.ownerClusterUUID &&
+                       merged.transportCredentials.committedAuthorityGeneration ==
+                           retry.transportCredentials.committedAuthorityGeneration &&
+                       merged.transportCredentials.authorizedPeers == retry.transportCredentials.authorizedPeers &&
+                       CRYPTO_memcmp(merged.transportCredentials.self.secret, stored.transportCredentials.self.secret,
+                                     sizeof(stored.transportCredentials.self.secret)) == 0 &&
+                       CRYPTO_memcmp(merged.transportCredentialAuthorityRoot.root, stored.transportCredentialAuthorityRoot.root,
+                                     sizeof(stored.transportCredentialAuthorityRoot.root)) == 0,
+                   "local_brain_seed_of_a_retried_installation_brings_its_newer_peers");
+
+      auto older = stored;
+      suite.expect(prodigyMergeLocalBrainStateSeed(merged, older, &refusal) &&
+                       prodigyPersistentSerializedEqual(older, merged),
+                   "local_brain_seed_older_than_the_stored_peers_changes_nothing");
+
+      const auto refused = [&](auto&& change) {
+        auto seed = retry;
+        change(seed);
+        String why = {};
+        return !prodigyMergeLocalBrainStateSeed(stored, seed, &why) &&
+               why.equal("bootstrap transport seed conflicts with durable local authority"_ctv);
+      };
+      suite.expect(refused([](auto& seed) { seed.transportCredentials.self.operationUUID += 1; }) &&
+                       refused([](auto& seed) { seed.transportCredentials.self.keyEpoch += 1; }) &&
+                       refused([](auto& seed) { seed.transportCredentials.self.authorityEpoch += 1; }) &&
+                       refused([](auto& seed) { seed.transportCredentials.self.authorityGeneration += 1; }) &&
+                       refused([](auto& seed) { seed.transportCredentials.self.secret[0] ^= 1; }) &&
+                       refused([](auto& seed) { seed.transportCredentials.enabled = false; }) &&
+                       refused([&](auto& seed) {
+                         seed.transportCredentials.committedAuthorityGeneration =
+                             stored.transportCredentials.committedAuthorityGeneration;
+                       }),
+                   "local_brain_seed_with_another_credential_is_refused");
+      suite.expect(!isBrain || (refused([](auto& seed) { seed.transportCredentialAuthorityRoot.root[0] ^= 1; }) &&
+                                refused([&](auto& seed) {
+                                  for (auto& peer : seed.transportCredentials.authorizedPeers)
+                                    if (peer.nodeUUID == stored.uuid) peer.operationUUID += 1;
+                                })),
+                   "local_brain_seed_with_another_root_or_colocated_neuron_is_refused");
+
+      auto otherMachine = retry;
+      otherMachine.uuid += 1;
+      String machineRefusal = {};
+      auto otherCluster = retry;
+      otherCluster.ownerClusterUUID += 1;
+      String clusterRefusal = {};
+      String storedUUID = {};
+      storedUUID.assignItoh(stored.uuid);
+      const auto names = [&](const String& text) {
+        return std::string_view(reinterpret_cast<const char *>(text.data()), text.size())
+                   .find(std::string_view(reinterpret_cast<const char *>(storedUUID.data()), storedUUID.size())) != std::string_view::npos;
+      };
+      suite.expect(!prodigyMergeLocalBrainStateSeed(stored, otherMachine, &machineRefusal) && names(machineRefusal) &&
+                       !prodigyMergeLocalBrainStateSeed(stored, otherCluster, &clusterRefusal) && !clusterRefusal.empty(),
+                   "local_brain_seed_for_another_machine_or_cluster_is_refused");
+    }
+
     {
       Vector<ProdigyTransportCredentialEnrollment> cohort = {};
       prodigyTransportCredentialBootstrapLedger(brainState.transportCredentials, cohort);

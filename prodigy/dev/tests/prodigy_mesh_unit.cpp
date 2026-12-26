@@ -39,6 +39,9 @@ public:
   }
 };
 
+constexpr static uint64_t meshService = 0xA11CEULL;
+constexpr static uint16_t meshPort = 19'111;
+
 class TestMeshNode final : public MeshNode {
 public:
 
@@ -47,6 +50,7 @@ public:
   uint32_t subscriptionActivateCalls = 0;
   uint32_t subscriptionDeactivateCalls = 0;
   uint32_t withdrawalsBeforeFirstActivation = 0;
+  bool pairedWhenLastWithdrawn = false;
   uint16_t lastSubscriptionActivatePort = 0;
   uint16_t lastSubscriptionDeactivatePort = 0;
   uint32_t shardGroup = UINT32_MAX;
@@ -74,13 +78,12 @@ public:
     else
     {
       subscriptionDeactivateCalls += 1;
+      pairedWhenLastWithdrawn = subscribedTo.countEntriesFor(meshService) > 0;
       lastSubscriptionDeactivatePort = port;
     }
   }
 };
 
-constexpr static uint64_t meshService = 0xA11CEULL;
-constexpr static uint16_t meshPort = 19'111;
 
 static std::vector<uint16_t> computeJumpHashBucketsForKeys(const std::vector<uint128_t>& keys, int64_t threadSeed)
 {
@@ -1215,6 +1218,38 @@ static void testInterruptedPairingRecovery(TestSuite& suite)
                "mesh_next_promotion_rebuilds_the_live_secret_without_duplicate_charge");
 }
 
+// A Brain that takes over while a client is moving finds it paired twice.
+static void testInterruptedHandoverRecovery(TestSuite& suite)
+{
+  Mesh mesh;
+  TestMeshNode first, second, client;
+  initNode(first, 97, 0x97, 4);
+  initNode(second, 97, 0x98, 4);
+  initNode(client, 98, 0x99);
+  configureSubscription(client, meshService, SubscriptionNature::any);
+  mesh.logAdvertisement(&first, meshService, true);
+  mesh.logAdvertisement(&second, meshService, true);
+  mesh.logSubscription(&client, meshService, SubscriptionNature::any, true);
+  const auto recover = [&](uint128_t secret, TestMeshNode& advertiser) {
+    mesh.logAdvertisementPairing(secret, &advertiser, AdvertisementPairing(secret, client.meshAddress, meshService), true);
+    mesh.logSubscriptionPairing(secret, &client, SubscriptionPairing(secret, advertiser.meshAddress, meshService, meshPort));
+  };
+  recover(0x72, first);
+  recover(0x71, second);
+  mesh.unifyPairingHalves();
+  suite.expect(mesh.pairingSecretFor(&second, &client, meshService) == 0x71 && mesh.pairingSecretFor(&first, &client, meshService) == 0 &&
+                   client.subscribedTo.countEntriesFor(meshService) == 1 && first.advertisementDeactivateCalls == 1 &&
+                   client.subscriptionDeactivateCalls == 1 && first.remainingSubscriberCapacity == 4 &&
+                   second.remainingSubscriberCapacity == 3,
+               "mesh_unify_keeps_one_pairing_of_an_interrupted_handover");
+  suite.expect(mesh.unevenServices.contains(meshService), "mesh_recovery_reports_a_service_with_several_advertisers");
+
+  mesh.stopAdvertisement(meshService, &second, true);
+  suite.expect(mesh.pairingSecretFor(&first, &client, meshService) != 0 && client.subscribedTo.countEntriesFor(meshService) == 1 &&
+                   client.pairedWhenLastWithdrawn,
+               "mesh_any_subscriber_is_paired_elsewhere_before_its_advertiser_goes");
+}
+
 static uint64_t nextRandom(uint64_t& state)
 {
   state = (state * 6'364'136'223'846'793'005ULL) + 1'442'695'040'888'963'407ULL;
@@ -1355,6 +1390,7 @@ int main(void)
   testUnifyWithdrawsStaleGroupsBeforeRepair(suite);
   testReplacementRecoveryInventory(suite);
   testInterruptedPairingRecovery(suite);
+  testInterruptedHandoverRecovery(suite);
   testAnyPrefixPairsOncePerShardGroup(suite);
   testAnyPrefixReplacesOneShardGroupInPlace(suite);
   testAnyPrefixRecoveryKeepsOnePairingPerShardGroup(suite);

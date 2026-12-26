@@ -48,6 +48,8 @@ public:
   {
     ContainerManager::hydrateObservedContainerStorageBackendAsync(container);
   }
+  // Whether the machine's core range counts as read; returns what it was.
+  static bool setRootCgroupSeeded(bool seeded) { return std::exchange(ContainerManager::rootCgroupSeeded, seeded); }
   static bool copyFailureArtifact(const std::filesystem::path& root, const char *relative,
                                   const std::filesystem::path& destination, String *failure)
   {
@@ -655,6 +657,150 @@ static void testAdoptedIsolatedCoresAreBooked(TestSuite& suite)
   Ring::shutdownForExec();
 }
 
+static std::string readWholeFile(const std::filesystem::path& path);
+static pid_t forkSleeper(void);
+static void reapSleeper(pid_t child);
+
+// A resize the Neuron had not applied when it restarted, or had refused,
+// leaves a member on other cores than its plan names, in either direction. It
+// is adopted on the cores it holds, so the resize the Brain sends again really
+// moves it; one member whose cores cannot be read is held alone. None of them
+// rejects the upload that carries every other member.
+static void testMemberIsAdoptedOnTheCoresItHolds(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "held cores scratch created") == false) return;
+  const uint128_t shortUUID = uint128_t(0x6212'0001u), longUUID = uint128_t(0x6212'0002u), unreadUUID = uint128_t(0x6212'0003u);
+  auto slicePath = [&](uint128_t uuid) {
+    String name = {};
+    name.assignItoa(uuid);
+    return std::filesystem::path(scratch.root) / (std::string(name.c_str()) + ".slice");
+  };
+  bool wrote = true;
+  for (uint128_t uuid : {shortUUID, longUUID, unreadUUID}) wrote = wrote && writeRetainedCgroup(scratch.root, uuid, ::getpid());
+  suite.require(wrote, "held cores cgroups written");
+  std::ofstream(slicePath(shortUUID) / "cpuset.cpus") << "2-3\n";
+  std::ofstream(slicePath(longUUID) / "cpuset.cpus") << "8-11\n";
+  auto planned = [](uint128_t uuid, uint8_t fragment, uint32_t cores) {
+    return retainedBootstrapWith(uuid, fragment, [&](ContainerPlan& plan) {
+      plan.config.cpuMode = ApplicationCPUMode::isolated;
+      plan.config.nLogicalCores = cores;
+    });
+  };
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(String(scratch.root.c_str()));
+  // Plain files have no partition to read back.
+  ::setenv("PRODIGY_DEV_MODE", "1", 1);
+  ::setenv("PRODIGY_DEV_TEST_OVERCOMMIT_CPUS", "1", 1);
+  {
+    RetainedRestoreNeuron neuron = {};
+    NeuronBase *previousNeuron = std::exchange(thisNeuron, &neuron);
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.restore = true;
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(planned(shortUUID, 1, 4));
+    bootstraps.push_back(planned(longUUID, 2, 2));
+    bootstraps.push_back(planned(unreadUUID, 3, 2));
+    neuron.receiveUpload(bootstraps);
+    suite.expect(neuron.commandsRejected() == false && neuron.unpinnedHeld(unreadUUID) && neuron.published(unreadUUID) == false,
+                 "a member whose dedicated cores cannot be read is held without rejecting the upload");
+    if (suite.require(neuron.published(shortUUID) && neuron.published(longUUID),
+                      "members on other cores than planned are adopted beside it"))
+    {
+      Container *shorter = neuron.containers.find(shortUUID)->second;
+      Container *longer = neuron.containers.find(longUUID)->second;
+      suite.expect(shorter->plan.config.nLogicalCores == 2 && shorter->lcores[0] == 2 && shorter->lcores[1] == 3 &&
+                       neuron.lcores[4] == 0,
+                   "a member whose growth was not applied is adopted on the cores it holds");
+      suite.expect(longer->plan.config.nLogicalCores == 4 && longer->lcores[3] == 11 && neuron.lcores[10] != 0 && neuron.lcores[11] != 0,
+                   "a member whose shrink was not applied keeps every core it holds booked");
+
+      // A restarted Neuron reads the machine's core range at its first launch.
+      // A resize that comes first must have it read too, which this Neuron,
+      // not the machine's owner, cannot do.
+      const bool seeded = ContainerManagerStorageTestAccess::setRootCgroupSeeded(false);
+      String failure = {};
+      const bool grownUnread = ContainerManager::applyContainerCPUCoreTarget(shorter, 2, 4, &failure);
+      suite.expect(grownUnread == false && std::strstr(failure.c_str(), "root cgroup initialization") != nullptr,
+                   "growing before the first launch reads the machine's core range");
+      (void)ContainerManagerStorageTestAccess::setRootCgroupSeeded(true);
+      neuron.lcoreCount = 16;
+      suite.expect(ContainerManager::applyContainerCPUCoreTarget(shorter, shorter->plan.logicalCores(), 4, &failure) &&
+                       readWholeFile(slicePath(shortUUID) / "cpuset.cpus") == "2-5" && neuron.lcores[5] == 4,
+                   "the growth sent again gives the member its planned cores");
+      suite.expect(ContainerManager::applyContainerCPUCoreTarget(longer, longer->plan.logicalCores(), 2, &failure) &&
+                       readWholeFile(slicePath(longUUID) / "cpuset.cpus") == "8-9" && neuron.lcores[10] == 0 && neuron.lcores[11] == 0,
+                   "the shrink sent again frees the cores the plan gave up");
+      (void)ContainerManagerStorageTestAccess::setRootCgroupSeeded(seeded);
+    }
+    neuron.forgetContainers();
+    thisNeuron = previousNeuron;
+  }
+  ::unsetenv("PRODIGY_DEV_TEST_OVERCOMMIT_CPUS");
+  ::unsetenv("PRODIGY_DEV_MODE");
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
+  Ring::shutdownForExec();
+}
+
+// The timer of a member still starting up died with its Neuron. The next one
+// arms what is left of msTilHealthy since the process started, so restarts
+// never extend it, but always leaves the process a stall bound to reconnect.
+static void testAdoptedStartingMemberKeepsItsHealthDeadline(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "health deadline scratch created") == false) return;
+  const pid_t child = forkSleeper();
+  suite.require(child > 0, "health deadline process started");
+  ::usleep(300'000);
+  constexpr uint32_t longDeadline = 3'600'000, shortDeadline = 1'000;
+  struct Case { uint128_t uuid; ContainerState state; uint32_t msTilHealthy; };
+  const Case cases[] = {{0x6213'0001u, ContainerState::scheduled, longDeadline},
+                        {0x6213'0002u, ContainerState::scheduled, shortDeadline},
+                        {0x6213'0003u, ContainerState::healthy, longDeadline},
+                        {0x6213'0004u, ContainerState::scheduled, 0}};
+  Vector<String> bootstraps = {};
+  bool wrote = true;
+  for (uint8_t index = 0; index < std::size(cases); ++index)
+  {
+    wrote = wrote && writeRetainedCgroup(scratch.root, cases[index].uuid, child);
+    bootstraps.push_back(retainedBootstrapWith(cases[index].uuid, uint8_t(index + 1), [&](ContainerPlan& plan) {
+      plan.state = cases[index].state;
+      plan.config.msTilHealthy = cases[index].msTilHealthy;
+    }));
+  }
+  suite.require(wrote, "health deadline cgroups written");
+  {
+    RetainedRestoreNeuron neuron = {};
+    NeuronBase *previousNeuron = std::exchange(thisNeuron, &neuron);
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.restore = true;
+    neuron.receiveUpload(bootstraps);
+    auto remainingMs = [&](uint8_t index) -> int64_t {
+      auto found = neuron.containers.find(cases[index].uuid);
+      if (found == neuron.containers.end()) return -1;
+      return found->second->healthTimer ? int64_t(found->second->healthTimer->timeoutMs()) : 0;
+    };
+    const int64_t remaining = remainingMs(0);
+    suite.expect(remaining > int64_t(longDeadline) - 60'000 && remaining <= int64_t(longDeadline) - 200,
+                 "an adopted starting member is judged by what is left of its deadline");
+    suite.expect(remainingMs(1) == int64_t(prodigyDefaultRecoveryStallMs),
+                 "an adopted member past its deadline first gets a stall bound to reconnect");
+    suite.expect(remainingMs(2) == 0 && remainingMs(3) == 0,
+                 "a healthy member and one without a deadline are not judged after adoption");
+    for (auto& [uuid, container] : neuron.containers)
+    {
+      (void)uuid;
+      container->cancelHealthDeadline();
+    }
+    neuron.forgetContainers();
+    thisNeuron = previousNeuron;
+  }
+  Ring::shutdownForExec();
+  reapSleeper(child);
+}
+
 // An adopted container runs on its deployment's image like a launched one. If
 // it does not count, the next launch to end deletes the image under it, and
 // its own end leaves the image behind.
@@ -1114,6 +1260,11 @@ static void testAdoptedStorageProofAwaitsInventory(TestSuite& suite)
   ContainerManagerStorageTestAccess::hydrateObservedStorage(&container);
   suite.expect(container.storageHydrationAwaitsInventory && container.storageRootPath.empty(),
                "an adopted member's storage proof waits for the hardware inventory");
+  // The Brain sends a pending resize again as soon as the member is adopted.
+  bool settled = false;
+  ContainerManager::applyContainerResizeGrant(&container, 1, 256, 2048, [&](bool, const String&) { settled = true; });
+  suite.expect(settled == false && container.resizeAwaitingStorageProof != nullptr,
+               "a storage resize waits for that proof instead of being refused");
   thisNeuron = previousNeuron;
 }
 
@@ -1296,6 +1447,53 @@ static void testInterleavedRestoreFailures(TestSuite& suite)
     reapSleeper(child);
     Ring::shutdownForExec();
   }
+}
+
+// The Brain sends a resize once per control stream. One that arrives while a
+// retained member's network is still being restored is applied when the
+// member is published, not dropped with its pending launch.
+static void testResizeDuringRestoreIsApplied(TestSuite& suite)
+{
+  createFreshTestRing();
+  ScopedScratch scratch;
+  if (suite.require(scratch.root.empty() == false, "resize during restore scratch created") == false) return;
+  const pid_t child = forkSleeper();
+  if (suite.require(child > 0, "resize during restore process forked") == false) return;
+  const uint128_t uuid = uint128_t(0x620d'0001u);
+  constexpr uint64_t deltaID = 77;
+  suite.require(writeRetainedCgroup(scratch.root, uuid, child), "resize during restore cgroup written");
+  const String savedCgroupRoot = ContainerStoreRoot::cgroupRoot();
+  ContainerStoreRoot::setCgroupRoot(String(scratch.root.c_str()));
+  {
+    RetainedRestoreNeuron neuron = {};
+    NeuronBase *previousNeuron = std::exchange(thisNeuron, &neuron);
+    neuron.seed(String(scratch.root.c_str()));
+    neuron.shortenRestoreRetries(5, 40);
+    neuron.restore = false;
+    Vector<String> bootstraps = {};
+    bootstraps.push_back(retainedBootstrapWith(uuid, 1, [](ContainerPlan& plan) { plan.config.memoryMB = 256; }));
+    neuron.receiveUpload(bootstraps);
+    (void)runRingUntil([&] { return neuron.restoreAttempts >= 1; }, 2000);
+    String frame = {};
+    Message::construct(frame, NeuronTopic::adjustContainerResources, uuid, uint16_t(1), uint32_t(512), uint32_t(0), false, uint32_t(0),
+                       uint8_t(ProdigyIngressValidation::containerResourceObservationResizeAdoptionVersion), deltaID);
+    const bool waited = neuron.published(uuid) == false && neuron.candidateRetained(uuid);
+    neuron.neuronHandler(reinterpret_cast<Message *>(frame.data()));
+    neuron.restore = true;
+    const bool published = runRingUntil([&] { return neuron.published(uuid); }, 5000);
+    if (suite.require(waited && published, "a member is published after its restore succeeds"))
+    {
+      const ProdigyResizeAdoptionQueue& resize = neuron.containers.find(uuid)->second->resize;
+      suite.expect((resize.active && resize.current.request.deltaID == deltaID && resize.current.request.memoryMB == 512) ||
+                       resize.finishedDeltaID == deltaID,
+                   "a resize received during the restore reaches the published member");
+    }
+    neuron.forgetContainers();
+    thisNeuron = previousNeuron;
+  }
+  ContainerStoreRoot::setCgroupRoot(savedCgroupRoot);
+  reapSleeper(child);
+  Ring::shutdownForExec();
 }
 
 // A member held for in-place recovery keeps its whitehole bindings while
@@ -2084,6 +2282,8 @@ int main()
   testContainerLogFifoDoesNotBlock(suite);
   testStateUploadAdoptsEveryRetainedContainer(suite);
   testAdoptedIsolatedCoresAreBooked(suite);
+  testMemberIsAdoptedOnTheCoresItHolds(suite);
+  testAdoptedStartingMemberKeepsItsHealthDeadline(suite);
   testAdoptedContainerHoldsItsImage(suite);
   testFailedBGPProviderRefreshIsRetried(suite);
   testFailedRetainedNetworkRestoreIsWatched(suite);
@@ -2107,6 +2307,7 @@ int main()
   testUnrestoredCandidateOutcomeByFailureScope(suite);
   testIsolatedContainerFailuresDoNotEnd(suite);
   testInterleavedRestoreFailures(suite);
+  testResizeDuringRestoreIsApplied(suite);
   testInPlaceHeldMemberWhiteholes(suite);
   testOverlayValueSyncDeletesOnlyItsOwnEntries(suite);
   testAdoptionPinsOnlyALiveMember(suite);

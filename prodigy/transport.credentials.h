@@ -710,6 +710,42 @@ static inline void prodigyTransportCredentialAppendU128(String& bytes, uint128_t
   for (int shift = 120; shift >= 0; shift -= 8) bytes.append(char((value >> shift) & 0xff));
 }
 
+// The finished receipt of a revocation that no other node has to stage first.
+// Everything that a later receipt must repeat depends only on the credential
+// and on records at least as old. A master that saved a revocation alone and
+// the next master therefore write the same operation, and the first one can
+// still follow the second.
+static inline bool prodigyBuildTransportCredentialRevocationReceipt(
+    const ProdigyTransportCredentialEnrollment& revoked,
+    const Vector<ProdigyTransportCredentialEnrollment>& ledger,
+    uint64_t masterAuthorityEpoch, uint64_t transitionGeneration,
+    ProdigyTransportCredentialEnrollmentOperation& receipt)
+{
+  receipt = {};
+  String identity = {}, digest = {};
+  constexpr char label[] = "prodigy/internal-aegis128l/revocation-receipt/v1";
+  identity.append(label, sizeof(label) - 1);
+  prodigyTransportCredentialAppendU128(identity, revoked.operationUUID);
+  if (!prodigyComputeSHA256Hex(identity, digest)) return false;
+  receipt.protocolVersion = 2;
+  receipt.lifecycleOperationUUID = String::numberFromHexString<uint128_t>(digest.substr(0, 32, Copy::no));
+  receipt.lifecycleKind = ProdigyTransportCredentialLifecycleKind::revoke;
+  receipt.lifecyclePhase = ProdigyTransportCredentialLifecyclePhase::complete;
+  receipt.predecessor = revoked;
+  receipt.pinnedMasterAuthorityEpoch = masterAuthorityEpoch;
+  receipt.frozenAuthorityGeneration = revoked.authorityGeneration;
+  receipt.activationGeneration = revoked.authorityGeneration + 1;
+  receipt.transitionGeneration = transitionGeneration;
+  for (const auto& member : ledger)
+    if (member.role == ProdigyTransportCredentialNodeRole::brain &&
+        member.state != ProdigyTransportCredentialEnrollmentState::pending &&
+        member.authorityGeneration <= revoked.authorityGeneration &&
+        std::find(receipt.electorate.begin(), receipt.electorate.end(), member.nodeUUID) == receipt.electorate.end())
+      receipt.electorate.push_back(member.nodeUUID);
+  std::sort(receipt.electorate.begin(), receipt.electorate.end());
+  return receipt.valid();
+}
+
 static inline bool prodigyDeriveTransportCredentialHKDF(const uint8_t input[32], const String& info, uint8_t output[32])
 {
   constexpr uint8_t salt[] = "prodigy/internal-aegis128l/hkdf-sha256/v1";

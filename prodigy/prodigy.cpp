@@ -437,11 +437,32 @@ static void prodigyDeriveBrainPeersFromSnapshot(Vector<ProdigyBootstrapConfig::B
   peers = snapshot.brainPeers;
 }
 
+// Reads an installer's identity seed and judges it against the identity this
+// machine stores. On success seed is the state to store; nothing is stored here.
+static bool readLocalBrainStateSeed(
+    const String& transportTLSJSONPath,
+    const ProdigyPersistentLocalBrainState& stored,
+    ProdigyPersistentLocalBrainState& seed,
+    String& failure)
+{
+  String json = {};
+  String readFailure = {};
+  if (prodigyReadPrivateInputFile(transportTLSJSONPath, json, readFailure) == false || json.size() == 0)
+  {
+    failure.snprintf<"failed to read transport tls json path {}: {}"_ctv>(transportTLSJSONPath, readFailure);
+    return false;
+  }
+
+  return parseProdigyPersistentLocalBrainStateJSON(json, seed, &failure) &&
+      prodigyMergeLocalBrainStateSeed(stored, seed, &failure);
+}
+
 static bool loadProdigyStartupState(
     const String& bootJSON,
     bool resetBrainSnapshot,
     String& failure,
-    ProdigyPersistentStateStore& stateStore = persistentStateStore)
+    ProdigyPersistentStateStore& stateStore = persistentStateStore,
+    const String& transportTLSJSONPath = ""_ctv)
 {
   bool explicitBootJSON = (bootJSON.size() > 0);
 
@@ -466,6 +487,23 @@ static bool loadProdigyStartupState(
     if (parseProdigyPersistentBootStateJSON(bootJSON, persistentBootState, &failure) == false)
     {
       return false;
+    }
+
+    // A machine that refuses the installer's seed keeps everything it stores,
+    // boot state included: its earlier Prodigy starts from it again.
+    if (transportTLSJSONPath.size() > 0)
+    {
+      ProdigyPersistentLocalBrainState stored = {}, seed = {};
+      String storedFailure = {};
+      if (stateStore.loadLocalBrainState(stored, &storedFailure) == false && storedFailure.size() > 0 && storedFailure != "record not found"_ctv)
+      {
+        failure = storedFailure;
+        return false;
+      }
+      if (readLocalBrainStateSeed(transportTLSJSONPath, stored, seed, failure) == false)
+      {
+        return false;
+      }
     }
 
     if (stateStore.saveBootState(persistentBootState, &failure) == false)
@@ -596,71 +634,10 @@ static bool loadOrUpdateLocalBrainState(const String& transportTLSJSONPath, Stri
 
   if (transportTLSJSONPath.size() > 0)
   {
-    String json = {};
-    String readFailure = {};
-    if (prodigyReadPrivateInputFile(transportTLSJSONPath, json, readFailure) == false || json.size() == 0)
-    {
-      failure.snprintf<"failed to read transport tls json path {}: {}"_ctv>(transportTLSJSONPath, readFailure);
-      return false;
-    }
-
     ProdigyPersistentLocalBrainState incoming = {};
-    if (parseProdigyPersistentLocalBrainStateJSON(json, incoming, &failure) == false)
+    if (readLocalBrainStateSeed(transportTLSJSONPath, state, incoming, failure) == false)
     {
       return false;
-    }
-
-    if (state.uuid != 0 && incoming.uuid != 0 && state.uuid != incoming.uuid)
-    {
-      failure.assign("transport tls uuid does not match existing local uuid"_ctv);
-      return false;
-    }
-
-    if (state.uuid != 0 && incoming.uuid == 0)
-    {
-      incoming.uuid = state.uuid;
-    }
-
-    ProdigyPersistentLocalBrainState ownershipProbe = state;
-    if (prodigyEnsureLocalBrainOwnedByCluster(ownershipProbe, incoming.ownerClusterUUID, nullptr, &failure) == false)
-    {
-      return false;
-    }
-
-    if (incoming.ownerClusterUUID == 0)
-    {
-      incoming.ownerClusterUUID = ownershipProbe.ownerClusterUUID;
-    }
-
-    // The provisioning file survives process restarts. Once a private local
-    // record exists, that old seed cannot roll back a live peer revision or
-    // silently substitute another credential authority.
-    if (state.transportCredentials.enabled)
-    {
-      const auto& current = state.transportCredentials;
-      const auto& seed = incoming.transportCredentials;
-      if (!seed.enabled || seed.self.nodeUUID != current.self.nodeUUID ||
-          seed.self.clusterUUID != current.self.clusterUUID || seed.self.role != current.self.role ||
-          seed.committedAuthorityGeneration > current.committedAuthorityGeneration ||
-          (seed.committedAuthorityGeneration == current.committedAuthorityGeneration &&
-           (!prodigyTransportCredentialBootstrapSameProjection(seed, current) ||
-            CRYPTO_memcmp(seed.self.secret, current.self.secret, sizeof(seed.self.secret)) != 0)))
-      {
-        failure.assign("bootstrap transport seed conflicts with durable local authority"_ctv);
-        return false;
-      }
-      incoming.transportCredentials = current;
-      incoming.transportCredentialAuthorityRoot = state.transportCredentialAuthorityRoot;
-      incoming.transportCredentialLifecycleProjection = state.transportCredentialLifecycleProjection;
-    }
-
-    if (incoming.transportTLS.configured() == false && state.transportTLS.configured())
-    {
-      incoming.transportTLS = state.transportTLS;
-    }
-    else if (incoming.transportTLS.clusterRootKeyPem.size() == 0 && state.transportTLS.clusterRootKeyPem.size() > 0)
-    {
-      incoming.transportTLS.clusterRootKeyPem = state.transportTLS.clusterRootKeyPem;
     }
 
     state = incoming;
@@ -2351,17 +2328,64 @@ class ProdigyNeuron : public Neuron {
     if (completion) completion(success, std::move(failure));
   }
 
+  // The update closed persistence for a reboot that did not follow.
+  void reopenPersistenceAfterOSUpdate()
+  {
+    osUpdatePersistenceStoreClosed = false;
+    auto writer = persistentWriter ? persistentWriter : livePersistentWriter.lock();
+    if (writer) writer->reopenAfterDrain();
+  }
+
+  // A failed commit latches the writer. A Brain reopens it from its
+  // maintenance tick; a machine without one does it here. One delayed attempt
+  // at a time, so a disk that stays full costs one failed commit per interval
+  // however many requests arrive meanwhile.
+protected:
+
+  int64_t persistenceRecoveryDelayMs = 10'000;
+
+private:
+
+  TimeoutPacket persistenceRecovery = {};
+  bool persistenceRecoveryQueued = false;
+  uint64_t bootStateRevision = 0;
+  uint64_t durableBootStateRevision = 0;
+
+  void queuePersistenceRecovery()
+  {
+    if (persistenceRecoveryQueued || thisBrain != nullptr) return;
+    persistenceRecoveryQueued = true;
+    persistenceRecovery.clear();
+    persistenceRecovery.originator = this;
+    persistenceRecovery.setTimeoutMs(persistenceRecoveryDelayMs);
+    Ring::queueTimeout(&persistenceRecovery);
+  }
+
+  void recoverPersistence()
+  {
+    // A Brain created since then owns the recovery, and its snapshots carry
+    // the boot state.
+    if (thisBrain != nullptr || !persistentWriter) return;
+    if (persistentWriter->failureLatched() && !persistentWriter->recoverAfterFailure())
+    {
+      queuePersistenceRecovery();
+      return;
+    }
+    // Nobody sends the boot state again. Brain repeats the credential
+    // projections and the OS update that were refused.
+    if (durableBootStateRevision != bootStateRevision) runtimeAwareIaaS->persistBootState();
+  }
+
   bool ensurePersistentWriter()
   {
-    if (persistentWriter) return true;
-    if (auto shared = livePersistentWriter.lock())
+    if (!persistentWriter) persistentWriter = livePersistentWriter.lock();
+    if (!persistentWriter)
     {
-      persistentWriter = std::move(shared);
-      return true;
+      if (!artifactIO) return false;
+      persistentWriter = std::make_shared<ProdigyPersistentStateWriter>(persistentStateStore, *artifactIO);
+      livePersistentWriter = persistentWriter;
     }
-    if (!artifactIO) return false;
-    persistentWriter = std::make_shared<ProdigyPersistentStateWriter>(persistentStateStore, *artifactIO);
-    livePersistentWriter = persistentWriter;
+    if (persistentWriter->failureLatched()) queuePersistenceRecovery();
     return true;
   }
 
@@ -2395,7 +2419,17 @@ public:
     runtimeAwareIaaS->setAsyncBootStatePersistence(
         [this](ProdigyPersistentBootState state, uint64_t retainedBytes, std::function<void(bool)> completion) {
           if (!ensurePersistentWriter()) return false;
-          return prodigySubmitLiveBootState(std::move(state), retainedBytes, std::move(completion));
+          const uint64_t revision = ++bootStateRevision;
+          const std::weak_ptr<uint8_t> lifetime = osUpdatePersistenceLifetime;
+          const bool admitted = prodigySubmitLiveBootState(std::move(state), retainedBytes,
+              [this, lifetime, revision, completion = std::move(completion)](bool durable) mutable {
+                if (completion) completion(durable);
+                if (lifetime.expired()) return;
+                if (durable) durableBootStateRevision = revision;
+                else queuePersistenceRecovery();
+              });
+          if (!admitted) queuePersistenceRecovery();
+          return admitted;
         });
   }
 
@@ -2483,16 +2517,30 @@ public:
     return false;
   }
 
+  void operatingSystemUpdateLaunchFailed(void) override
+  {
+    reopenPersistenceAfterOSUpdate();
+  }
+
   void startOperatingSystemUpdateAsync(String targetOSID, String targetOSVersionID, String updateCommand,
                                        std::function<void(bool, String)> completion) override
   {
+    // Another request, as a newly promoted Brain sends, joins the update that
+    // is already under way. A failure still to come belongs to the newest one.
+    // Once the command runs, the writer is closed and could only reject it.
     if (osUpdatePersistencePending)
     {
-      String failure = {};
-      failure.assign("os update persistence already pending"_ctv);
-      completion(false, std::move(failure));
+      osUpdateCompletion = std::move(completion);
       return;
     }
+    if (operatingSystemUpdateRunning())
+    {
+      completion(true, {});
+      return;
+    }
+    // An earlier command ended without the reboot that persistence was
+    // closed for.
+    if (osUpdatePersistenceStoreClosed) reopenPersistenceAfterOSUpdate();
     if (targetOSID.empty() || targetOSVersionID.empty() || updateCommand.empty())
     {
       String failure = {};
@@ -2547,7 +2595,14 @@ public:
       if (!osUpdatePersistenceStoreClosed) { persistentStateStore.close(); osUpdatePersistenceStoreClosed = true; }
       String failure = {};
       const bool started = Neuron::startOperatingSystemUpdate(osUpdateTargetOSID, osUpdateTargetOSVersionID, osUpdateCommand, &failure);
+      if (!started) reopenPersistenceAfterOSUpdate();
       finishOSUpdatePersistence(started, std::move(failure));
+      return;
+    }
+    if (packet == &persistenceRecovery)
+    {
+      persistenceRecoveryQueued = false;
+      if (result != -ECANCELED) recoverPersistence();
       return;
     }
     Neuron::timeoutHandler(packet, result);
@@ -2557,6 +2612,7 @@ public:
   {
     osUpdatePersistenceLifetime.reset();
     osUpdatePersistenceRetry.clear();
+    persistenceRecovery.clear();
     if (liveRuntimeAwareNeuronIaaS == runtimeAwareIaaS) liveRuntimeAwareNeuronIaaS = nullptr;
   }
 };
@@ -2628,7 +2684,7 @@ int main(int argc, char *argv[])
 
   Prodigy<ProdigyNeuron, ProdigyBrain, ProdigyHostControlNetwork>::prepareManagedSignalMask();
 
-  if (loadProdigyStartupState(bootJSON, resetBrainSnapshot, failure) == false)
+  if (loadProdigyStartupState(bootJSON, resetBrainSnapshot, failure, persistentStateStore, transportTLSJSONPath) == false)
   {
     std::fprintf(stderr, "failed to load prodigy startup state: %s\n", failure.c_str());
     return EXIT_FAILURE;
