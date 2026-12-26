@@ -655,10 +655,10 @@ enum class NeuronTopic : uint16_t {
   // the host programs hold it, before which no pairing with another cluster is
   // announced to a container on that machine.
   fleetRouting = 99,
-  // Brain -> Neuron: containerUUID(16) then the body of
+  // Brain -> Neuron: containerUUID(16) body{4}, the body of
   // ContainerTopic::fleetClusters, under the same rule.
   fleetClusters = 100,
-  // Neuron -> Brain: containerUUID(16) then the body of
+  // Neuron -> Brain: containerUUID(16) body{4}, the body of
   // ContainerTopic::cousinProgress, only once this connection's Brain sent
   // fleetRouting.
   cousinProgress = 101,

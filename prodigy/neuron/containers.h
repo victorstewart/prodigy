@@ -1730,6 +1730,7 @@ public:
   // Changes the process was not told while it had no connection. The next
   // connection delivers them; a new process starts with them.
   bool singleHolderMissed = false;
+  bool fleetClustersMissed = false;
   bool wormholesMissed = false;
   Vector<String> statefulShardGroupsMissed;
   // What an ended connection had not carried to the process.
@@ -2839,7 +2840,7 @@ public:
   {
     if (controlQueue.ended(wBuffer.pHead(), wBuffer.outstandingBytes()) == false)
     {
-      singleHolderMissed = wormholesMissed = true;
+      singleHolderMissed = wormholesMissed = fleetClustersMissed = true;
       std::fprintf(stderr, "neuron container %s does not read its control connection: dropped the changes queued for it; restart it to renew its state\n",
                    name.c_str());
     }

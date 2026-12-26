@@ -122,6 +122,7 @@ public:
   // It reconciled with this master in its current term, so it is told about
   // every OS update that begins or ends.
   bool issuedOSUpdatesFollowed = false;
+  bool fleetCapabilityAcknowledged = false;
   bool growthMaximumCapabilityAcknowledged = false;
   bool panelsCapabilityAcknowledged = false;
   bool containerRetirementCapabilityAcknowledged = false;
@@ -250,6 +251,7 @@ public:
     retainedContainersDue = false;
     issuedOSUpdatesCapabilityAcknowledged = false;
     issuedOSUpdatesFollowed = false;
+    fleetCapabilityAcknowledged = false;
     growthMaximumCapabilityAcknowledged = false;
     panelsCapabilityAcknowledged = false;
     containerRetirementCapabilityAcknowledged = false;
@@ -568,9 +570,14 @@ public:
     retireAbandonedArtifactStages();
   }
 
+  // True once the links to other clusters have no operation in the kernel.
+  virtual bool quiesceFleetForBundleExec(void) { return true; }
+
   bool quiesceArtifactIOForBundleExec(void)
   {
+    const bool fleetQuiesced = quiesceFleetForBundleExec();
     if (artifactIO && artifactIO->quiesceForExec() == false) return false;
+    if (!fleetQuiesced) return false;
     retireAbandonedArtifactStages();
     return true;
   }
@@ -891,6 +898,8 @@ public:
   void sendSingleHolderNotice(ContainerView *member, const ProdigySingleHolderRecord& record);
   void sendSingleHolderStatus(ContainerView *member);
   void noteSingleHolderMemberChanged(ContainerView *container);
+  // Tells a container whose plan has a fleet section about the clusters.
+  virtual void sendFleetClusters(ContainerView *container) { (void)container; }
   // A same-container rollout of this deployment halted: a resubmission of its
   // release is a new attempt and needs a new version ID.
   virtual void retireHaltedInPlaceVersion(uint64_t deploymentID) { (void)deploymentID; }

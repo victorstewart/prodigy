@@ -413,6 +413,8 @@ static void serialize(S&& serializer, ProdigyFleetState& state)
 // its keys; a later one carries only a newer roster and leaves them zero. An
 // empty roster takes the cluster out, once no other cluster lists it.
 struct ProdigyFleetConfigure {
+  static constexpr uint32_t maximumRequestBytes = ProdigySignedFleetRoster::maximumBytes + 1024;
+
   std::array<uint8_t, 32> fleetPublicKey = {};
   std::array<uint8_t, 32> clusterPrivateKey = {};
   ProdigySignedFleetRoster roster;

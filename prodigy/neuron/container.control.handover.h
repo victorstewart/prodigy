@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <services/bitsery.h>
+#include <prodigy/fleet.container.wire.h>
 #include <prodigy/single.holder.wire.h>
 #include <prodigy/wire.h>
 
@@ -198,8 +199,8 @@ static inline void prodigyKeepStatefulShardGroupsNotice(Vector<String>& notices,
 // What of the undelivered frames the same process still has to hear on its
 // next connection. It may have read any of them, because a connection can end
 // after the socket took a frame, so only what a repeat cannot harm is here:
-// - holder status, wormholes and the shard-group count are the whole current
-//   state, and the last one counts;
+// - holder status, wormholes, the shard-group count and the clusters of the
+//   fleet are the whole current state, and the last one counts;
 // - an identical pairing activation is a no-op by contract, and so is the
 //   revocation of a pairing the process does not hold;
 // - a handover notice is confirmed again, which the Brain ignores;
@@ -210,6 +211,8 @@ static inline void prodigyKeepStatefulShardGroupsNotice(Vector<String>& notices,
 struct ProdigyUndeliveredContainerControl {
   Vector<ProdigySingleHolderNotice> holders;
   Vector<String> shardGroups;
+  // The body of the last fleetClusters.
+  String fleetClusters;
   // Whole frames from here on. The resize is due only while its grant holds.
   String wormholes;
   String resize;
@@ -250,6 +253,14 @@ private:
           String owned = {};
           owned.append(notice.data(), notice.size());
           prodigyKeepStatefulShardGroupsNotice(shardGroups, std::move(owned));
+          break;
+        }
+      case ContainerTopic::fleetClusters:
+        {
+          ProdigyFleetContainerNotice notice = {};
+          if (!prodigyDecodeFleetContainerNotice(args, uint64_t(terminal - args), notice)) break;
+          fleetClusters.clear();
+          fleetClusters.append(args, uint64_t(terminal - args));
           break;
         }
       case ContainerTopic::wormholesRefresh:

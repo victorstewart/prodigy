@@ -121,6 +121,9 @@ public:
   // How long configureFleet waits for the other Brains before it answers.
   static constexpr int64_t confirmationWaitMs = 5'000;
   static constexpr int64_t startRetryMs = 1'000;
+  // A Brain that has not confirmed the state may have missed it, or have been
+  // unable to hold it before it knew its cluster.
+  static constexpr int64_t resendMs = 3'000;
   static constexpr int64_t progressKeptMs = 60 * 60 * 1000;
   static constexpr uint32_t progressLimit = 1u << 20;
 
@@ -337,7 +340,7 @@ public:
   void machineReady(uint128_t machineUUID)
   {
     machines.erase(machineUUID);
-    if (host.fleetMaster() && routingGeneration != 0) sendRouting(machineUUID);
+    if (leading && host.fleetMaster() && routingGeneration != 0) publishRouting();
   }
 
   void machineGone(uint128_t machineUUID)
@@ -429,6 +432,7 @@ public:
     const int64_t nowMs = host.fleetNowMs();
     if (durableGeneration != state.configurationGeneration) persist();
     settle();
+    if (!state.empty() && nowMs - lastSentMs >= resendMs) resendState(nowMs);
     const bool master = host.fleetMaster();
     const bool lead = master && localTag != 0;
     if (!lead && active) endLinks();
@@ -498,6 +502,7 @@ private:
   std::vector<uint128_t> owedConfirmations;
   std::vector<Waiting> waiting;
   bool settling = false;
+  int64_t lastSentMs = 0;
 
   bool active = false;  // this Brain runs the links
   bool leading = false; // it was the master when last reconciled
@@ -553,6 +558,16 @@ private:
     reconcile();
     if (tellContainers) host.fleetContainersOutdated();
     for (ProdigyFleetLinkUser *user : distinctUsers()) user->fleetChanged();
+  }
+
+  void resendState(int64_t nowMs)
+  {
+    lastSentMs = nowMs;
+    std::vector<ProdigyFleetHost::BrainPeer> peers;
+    host.fleetBrainPeers(peers);
+    for (const auto& peer : peers)
+      if (const auto found = confirmed.find(peer.uuid);
+          peer.capable && (found == confirmed.end() || found->second != state.configurationGeneration)) sendState(peer.uuid);
   }
 
   void sendState(uint128_t brainUUID)

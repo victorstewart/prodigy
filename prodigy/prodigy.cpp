@@ -36,6 +36,8 @@ static ProdigyPersistentBrainSnapshot persistedBrainSnapshot;
 static String persistedBrainSnapshotAuthoritySHA256;
 static ProdigyPersistentLocalBrainState persistentLocalBrainState;
 static bool havePersistedBrainSnapshot = false;
+// What this machine's store holds of the fleet; a Brain starts from it.
+static ProdigyFleetState persistentFleetState;
 static ProdigyBootstrapConfig effectiveBootstrapConfig;
 static std::weak_ptr<ProdigyPersistentStateWriter> livePersistentWriter;
 static RuntimeAwareNeuronIaaS *liveRuntimeAwareNeuronIaaS = nullptr;
@@ -564,6 +566,16 @@ static bool loadProdigyStartupState(
     // An explicit reset intentionally replaces this record below.  Do not
     // decode stale bytes that the caller has authorized us to erase.
     havePersistedBrainSnapshot = false;
+  }
+
+  persistentFleetState = {};
+  if (resetBrainSnapshot == false)
+  {
+    // The other Brains and Mothership can give a lost fleet back, so no fault
+    // of this record keeps the cluster from starting.
+    String fleetFailure;
+    if (!stateStore.loadFleetState(persistentFleetState, &fleetFailure) && fleetFailure != "record not found"_ctv)
+      std::fprintf(stderr, "prodigy startup could not load its fleet state: %s\n", fleetFailure.c_str());
   }
 
   if (havePersistedBrainSnapshot)
@@ -1702,6 +1714,18 @@ public:
     });
   }
 
+  // The fleet owner repeats a write that was refused or failed.
+  void persistFleetState(const ProdigyFleetState& state, std::function<void(bool)> done) override
+  {
+    if (!ensurePersistentWriter()) { done(false); return; }
+    auto shared = std::make_shared<std::function<void(bool)>>(std::move(done));
+    const bool admitted = persistentWriter->submitFleetState(state, [state, shared](auto&& result) {
+      if (result.durable) persistentFleetState = state;
+      (*shared)(result.durable);
+    });
+    if (!admitted) (*shared)(false);
+  }
+
   void persistLocalRuntimeStateWithResultAsync(RuntimePersistenceCompletion completion) override
   {
     if (authorityEnrollmentPending())
@@ -2013,6 +2037,10 @@ public:
     }
 
     refreshMasterAuthorityRuntimeStateFromLiveFields();
+
+    String fleetFailure;
+    if (!fleet.control.restore(persistentFleetState, &fleetFailure))
+      std::fprintf(stderr, "prodigy startup refused its stored fleet state: %s\n", fleetFailure.c_str());
 
     if (brainConfig.runtimeEnvironment.configured() == false)
     {
@@ -2730,6 +2758,7 @@ int main(int argc, char *argv[])
     }
 
     persistedBrainSnapshot = {};
+    persistentFleetState = {};
     havePersistedBrainSnapshot = false;
     std::fprintf(stderr, "prodigy startup reset persistent brain snapshot\n");
   }
