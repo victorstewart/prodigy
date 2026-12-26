@@ -1,8 +1,8 @@
 // Two clusters in network namespaces of their own, joined by a router that
 // stands for the internet. Containers of the two exchange real TCP through the
 // programs a Neuron attaches, so this covers what BPF_PROG_TEST_RUN cannot:
-// segmentation offload, checksums, forwarding, Packet Too Big, and the source
-// address the machine's own routes give. It enters namespaces of its own before
+// checksums left to the device, forwarding, delivery of Packet Too Big, and the
+// source address the machine's own routes give. It enters namespaces of its own before
 // it touches the network. It is not a test cluster: no Neuron and no Brain run.
 //
 //   machine a (cluster 1) -- net (router) -- bridge -- machine b (cluster 2, the gateway)
@@ -522,7 +522,7 @@ Transfer transfer(Pod& client, Pod& server, size_t bytes, bool echo = false, int
       tcp_info info = {};
       socklen_t length = sizeof(info);
       (void)::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &length);
-      result.segment = info.tcpi_snd_mss; std::fprintf(stderr, "TMP %.2fs ok=%d retrans=%u rtt=%u cwnd=%u\n", result.seconds, result.complete, info.tcpi_total_retrans, info.tcpi_rtt, info.tcpi_snd_cwnd);
+      result.segment = info.tcpi_snd_mss;
     }
     ::close(fd);
   });
@@ -605,6 +605,53 @@ void joinFleet(Machine& machine, std::initializer_list<Pod *> pods, uint32_t mtu
   expect(synced && unreachable == 0 && source == address6(machine.site), std::string("machine ") + machine.space + " wraps from the address its site routes");
 }
 
+// A client's packet of a QUIC connection to container `fragment` of `machine`,
+// at an address both clusters serve with one connection-ID key.
+struct SharedAddress {
+  static constexpr const char *text = "2602:fac0:0:1::443";
+  uint8_t key[16] = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01};
+
+  void open(BPFProgram& program) const
+  {
+    portal_definition portal = {};
+    std::memcpy(portal.addr6, address6(text).data(), 16);
+    portal.port = htons(443);
+    portal.proto = IPPROTO_UDP;
+    portal_meta meta = {};
+    meta.flags = F_QUIC_PORTAL;
+    meta.slot = 7;
+    set(program, "ext_portals", portal, meta);
+    struct
+    {
+      uint32_t words[44];
+    } schedule = {};
+    if (!prodigyBuildQuicCidDecryptRoundKeys(key, schedule.words)) broken("connection-ID key");
+    for (uint8_t index = 0; index < 2; ++index) set(program, "quic_cid_dec", uint32_t(quicCidPortalDecryptMapIndex(meta.slot, index)), schedule);
+  }
+
+  bool send(const Machine& machine, uint8_t fragment, uint32_t count) const
+  {
+    ProdigyQuicCidEncryptor encryptor = {};
+    if (!encryptor.setKey(key)) broken("connection-ID key");
+    const sockaddr_in6 to = endpoint(text, 443);
+    const uint8_t container[5] = {machine.tag, 0x0b, 0x0b, machine.number, fragment};
+    uint32_t nonce = 11;
+    bool sent = true;
+    in("net", [&] {
+      const int fd = ::socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+      for (uint32_t index = 0; index < count; ++index)
+      {
+        const ProdigyQuicCID cid = prodigyGenerateQuicCID(encryptor, container, &nonce, reinterpret_cast<const sockaddr *>(&to));
+        uint8_t packet[1200] = {0x40}; // a short header, then the connection ID
+        std::memcpy(packet + 1, cid.id, cid.id_len);
+        sent = ::sendto(fd, packet, sizeof(packet), 0, reinterpret_cast<const sockaddr *>(&to), sizeof(to)) == ssize_t(sizeof(packet)) && sent;
+      }
+      ::close(fd);
+    });
+    return sent;
+  }
+};
+
 void run(void)
 {
   buildNetwork();
@@ -652,10 +699,24 @@ void run(void)
     expect(wire.innerWrong == 0, "and so is every inner one");
   }
 
-  // With offload the segments stay together as far as the devices take them.
+  // With offload the devices leave the checksums unfinished.
   for (const char *machine : {"a", "b", "c"}) offload(machine, "eth0", true);
-  expect(transfer(podA, podB, bulk, true).complete, "offloaded segments cross to the gateway machine");
+  expect(transfer(podA, podB, bulk, true).complete, "packets with unfinished checksums cross too");
   offload("a", "eth0", false);
+
+  // Anycast brings a client's packets to the cluster that does not have its
+  // connection. This router prefers cluster 1 for the shared address.
+  {
+    const SharedAddress shared;
+    ip("net", "-6 route add 2602:fac0:0:1::/64 via 2001:db8:a::10");
+    for (BPFProgram *program : {&a->ingress, &b->balancer}) shared.open(*program);
+    const uint64_t unwrapped = counted(b->balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED);
+    Wire wire;
+    const bool sent = shared.send(*b, 2, 20);
+    wire.finish();
+    expect(sent && wire.client == 20 && wire.wrongChecksum == 0, "a client's packets go on to the cluster their connection ID names");
+    expect(counted(b->balancer, SWITCHBOARD_FLEET_CLIENT_UNWRAPPED) == unwrapped + 20, "and that cluster takes them");
+  }
 
   // The balancer can be absent: host ingress then relays.
   ::close(b->balancerLink);
