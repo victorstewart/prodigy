@@ -40,9 +40,7 @@ __attribute__((noinline)) static bool containerLearnOrAuthorizeInboundTCP(struct
   reverse_flow_key(&inbound, &reverse);
   if (switchboardCrossSiteContainerFlow(ip6h->saddr.s6_addr, ip6h->daddr.s6_addr))
   {
-    return containerTCPFlowHasBoundAuthorization(&reverse) &&
-        (containerTCPFlowCurrent(&reverse, tcp->fin, tcp->rst) ||
-         (tcp->rst == 0 && containerAuthorizeTCPFlow(&reverse)));
+    return containerCrossClusterTCPAllowed(&reverse, tcp->syn && tcp->ack == 0, true);
   }
   if (tcp->syn && tcp->ack == 0)
   {

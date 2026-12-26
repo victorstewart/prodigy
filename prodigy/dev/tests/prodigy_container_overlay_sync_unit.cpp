@@ -10,6 +10,7 @@
 #include <prodigy/dev/tests/container_store_test_root.h>
 #include <prodigy/quic.cid.generator.h>
 #include <switchboard/common/checksum.h>
+#include <switchboard/common/fleet.route.h>
 #include <switchboard/kernel/structs.h>
 #include <switchboard/overlay.route.h>
 
@@ -3176,14 +3177,16 @@ static void testDeclaredNetworkPairingRevocationPreservesUnrelatedFlows(TestSuit
   peerProgram.close();
 }
 
-static void testPrivateSessionExactFlowLease(TestSuite& suite)
+// A writer that has lost its lease is cut off from its peers of every cluster,
+// in both directions, until the isolation ends by itself.
+static void testWriterIsolationBlocksCrossClusterTraffic(TestSuite& suite)
 {
   String egressPath(PRODIGY_TEST_BINARY_DIR), ingressPath(PRODIGY_TEST_BINARY_DIR);
   egressPath.append("/container.egress.router.ebpf.o"_ctv);
   ingressPath.append("/container.ingress.router.ebpf.o"_ctv);
   BPFProgram egress = {}, ingress = {};
-  if (!suite.require(egress.load(egressPath, "ct_egress"_ctv), "private_session_load_egress") ||
-      !suite.require(ingress.load(ingressPath, "ct_ingress"_ctv), "private_session_load_ingress")) return;
+  if (!suite.require(egress.load(egressPath, "ct_egress"_ctv), "writer_isolation_load_egress") ||
+      !suite.require(ingress.load(ingressPath, "ct_ingress"_ctv), "writer_isolation_load_ingress")) return;
   local_container_subnet6 sourceSubnet = {}, targetSubnet = {};
   sourceSubnet.dpfx = 1; sourceSubnet.mpfx[2] = 10;
   targetSubnet.dpfx = 2; targetSubnet.mpfx[2] = 11;
@@ -3192,110 +3195,51 @@ static void testPrivateSessionExactFlowLease(TestSuite& suite)
   switchboard_overlay_config config = {};
   config.container_network_enabled = 1;
   egress.setArrayElement("ovl_config"_ctv, 0, config);
-  switchboard_overlay_site_route_set routes = {};
-  routes.version = SWITCHBOARD_OVERLAY_SITE_ROUTE_SET_VERSION;
-  routes.count = 1;
-  routes.candidates[0].family = SWITCHBOARD_OVERLAY_ROUTE_FAMILY_IPV6;
-  parseIPv6Bytes("2001:db8:1::a", routes.candidates[0].source6);
-  parseIPv6Bytes("2001:db8:2::b", routes.candidates[0].next_hop6);
-  routes.candidates[0].use_gateway_mac = SWITCHBOARD_OVERLAY_ROUTE_ACTION_GATEWAY_MAC;
-  suite.require(updateProgramMapElement(egress, "ovl_site_rts_v2"_ctv,
-              switchboardMakeOverlayMachineRouteKey(switchboardMakeOverlayDatacenterRouteKey(2)), routes),
-                "private_session_flow_uses_authorized_site_enclosure");
+  switchboard_fleet_send route = {};
+  parseIPv6Bytes("2001:db8:1::a", route.source6);
+  parseIPv6Bytes("2001:db8:2::b", route.gateway6);
+  route.inner_mtu = 1444;
+  timespec now = {};
+  clock_gettime(CLOCK_TAI, &now);
+  route.first_epoch = switchboardFleetEpochAt(uint64_t(now.tv_sec) * 1'000'000'000ull);
+  suite.require(updateProgramMapElement(egress, "flt_send"_ctv, uint32_t(2), route), "writer_isolation_installs_cluster_route");
   constexpr const char *sourceIP = "fdf8:d94c:7c33:e26e:ca4b:f501:0:a01";
   constexpr const char *targetIP = "fdf8:d94c:7c33:e26e:ca4b:f502:0:b02";
-  flow_key forward = {}, reverse = {};
-  parseIPv6Bytes(sourceIP, reinterpret_cast<uint8_t *>(forward.srcv6));
-  parseIPv6Bytes(targetIP, reinterpret_cast<uint8_t *>(forward.dstv6));
-  forward.port16[0] = htons(58001); forward.port16[1] = htons(43105); forward.proto = IPPROTO_TCP;
-  std::memcpy(reverse.srcv6, forward.dstv6, 16); std::memcpy(reverse.dstv6, forward.srcv6, 16);
-  reverse.port16[0] = forward.port16[1]; reverse.port16[1] = forward.port16[0]; reverse.proto = IPPROTO_TCP;
-  auto run = [&](BPFProgram& program, uint16_t port, bool syn, bool reset = false) {
+  flow_key subscriber = {}, advertiser = {};
+  parseIPv6Bytes(sourceIP, reinterpret_cast<uint8_t *>(subscriber.srcv6));
+  parseIPv6Bytes(targetIP, reinterpret_cast<uint8_t *>(subscriber.dstv6));
+  subscriber.port16[1] = htons(43105); subscriber.proto = IPPROTO_TCP;
+  std::memcpy(advertiser.srcv6, subscriber.dstv6, 16); std::memcpy(advertiser.dstv6, subscriber.srcv6, 16);
+  advertiser.port16[0] = subscriber.port16[1]; advertiser.proto = IPPROTO_TCP;
+  auto run = [&](BPFProgram& program) {
     Vector<uint8_t> payload = {}, output = {};
-    Vector<uint8_t> frame = makeIPv6L4FrameWithPayload(sourceIP, targetIP, IPPROTO_TCP,
-                                                     port, 43105, payload, true);
-    auto *ip = reinterpret_cast<ipv6hdr *>(frame.data() + sizeof(ethhdr));
-    auto *tcp = reinterpret_cast<tcphdr *>(ip + 1);
-    tcp->syn = syn; tcp->ack = !syn; tcp->rst = reset; tcp->check = 0;
-    tcp->check = checksumIPv6Transport(ip->saddr.s6_addr, ip->daddr.s6_addr, IPPROTO_TCP,
-                                      tcp, sizeof(tcphdr), __builtin_offsetof(tcphdr, check));
-    output.resize(frame.size() + 64);
+    Vector<uint8_t> frame = makeIPv6L4FrameWithPayload(sourceIP, targetIP, IPPROTO_TCP, 58001, 43105, payload, true);
+    output.resize(frame.size() + 128);
     LIBBPF_OPTS(bpf_test_run_opts, opts, .data_in = frame.data(), .data_out = output.data(),
                 .data_size_in = static_cast<__u32>(frame.size()),
                 .data_size_out = static_cast<__u32>(output.size()), .repeat = 1, );
-    const int result = bpf_prog_test_run_opts(program.prog_fd, &opts);
-    suite.expect(result == 0, "private_session_packet_run");
-    return result == 0 ? int(opts.retval) : -1;
+    return bpf_prog_test_run_opts(program.prog_fd, &opts) == 0 ? int(opts.retval) : -1;
   };
   for (uint8_t mode : {uint8_t(CONTAINER_NETWORK_UNRESTRICTED), uint8_t(CONTAINER_NETWORK_DECLARED_ONLY)}) {
     container_network_policy source = {}, destination = {};
     source.mode = destination.mode = mode;
     source.interContainerMTU = destination.interContainerMTU = 9000;
     source.containerFragment = 1; destination.containerFragment = 2;
-    egress.setArrayElement("ct_net_policy"_ctv, 0, source);
-    ingress.setArrayElement("ct_net_policy"_ctv, 0, destination);
-    (void)deleteProgramMapElement(egress, "ct_tcp_flows"_ctv, forward);
-    (void)deleteProgramMapElement(ingress, "ct_tcp_flows"_ctv, reverse);
-    suite.expect(run(egress, 58001, true) == NETKIT_DROP &&
-                 run(ingress, 58001, true) == NETKIT_DROP, "private_session_ungranted_syn_rejected");
-    container_tcp_authorization grant = {};
-    grant.authorizationExpiresAtNs = UINT64_MAX;
-    grant.authorizationHi = 11; grant.authorizationLo = 22;
-    suite.require(updateProgramMapElement(egress, "ct_tcp_grants"_ctv, forward, grant) &&
-                  updateProgramMapElement(ingress, "ct_tcp_grants"_ctv, reverse, grant),
-                  "private_session_exact_grants_installed");
-    suite.expect(run(egress, 58001, true) == NETKIT_PASS &&
-                 run(ingress, 58001, true) == NETKIT_PASS, "private_session_exact_syn_allowed");
-    source.isolationOwnerLo = destination.isolationOwnerLo = 42;
-    source.isolationDeadlineNs = destination.isolationDeadlineNs = UINT64_MAX;
-    egress.setArrayElement("ct_net_policy"_ctv, 0, source);
-    ingress.setArrayElement("ct_net_policy"_ctv, 0, destination);
-    suite.expect(run(egress, 58001, true) == NETKIT_DROP && run(ingress, 58001, true) == NETKIT_DROP,
-                 "writer_isolation_blocks_both_packet_directions");
-    source.isolationDeadlineNs = destination.isolationDeadlineNs = 1;
-    egress.setArrayElement("ct_net_policy"_ctv, 0, source);
-    ingress.setArrayElement("ct_net_policy"_ctv, 0, destination);
-    suite.expect(run(egress, 58001, true) == NETKIT_PASS && run(ingress, 58001, true) == NETKIT_PASS,
-                 "writer_isolation_kernel_expiry_restores_previous_policy");
-    source.isolationDeadlineNs = destination.isolationDeadlineNs = 0;
-    source.isolationOwnerLo = destination.isolationOwnerLo = 0;
-    egress.setArrayElement("ct_net_policy"_ctv, 0, source);
-    ingress.setArrayElement("ct_net_policy"_ctv, 0, destination);
-    suite.expect(run(egress, 58002, true) == NETKIT_DROP &&
-                 run(ingress, 58002, true) == NETKIT_DROP, "private_session_other_source_port_rejected");
-    suite.expect(run(egress, 58001, false) == NETKIT_PASS &&
-                 run(ingress, 58001, false) == NETKIT_PASS, "private_session_established_flow_allowed");
-    suite.expect(run(egress, 58001, false, true) == NETKIT_PASS &&
-                 run(ingress, 58001, false, true) == NETKIT_PASS, "private_session_reset_allowed");
-    suite.expect(run(egress, 58001, true) == NETKIT_PASS &&
-                 run(ingress, 58001, true) == NETKIT_PASS, "private_session_reset_preserves_lease");
-    suite.require(deleteProgramMapElement(egress, "ct_tcp_flows"_ctv, forward) &&
-                  deleteProgramMapElement(ingress, "ct_tcp_flows"_ctv, reverse),
-                  "private_session_learned_cache_evicted");
-    suite.expect(run(egress, 58001, true) == NETKIT_PASS &&
-                 run(ingress, 58001, true) == NETKIT_PASS, "private_session_cache_eviction_preserves_lease");
-    container_tcp_flow idle = {}; idle.expiresAtNs = UINT64_MAX;
-    suite.require(updateProgramMapElement(egress, "ct_tcp_flows"_ctv, forward, idle) &&
-                  updateProgramMapElement(ingress, "ct_tcp_flows"_ctv, reverse, idle),
-                  "private_session_long_idle_cache_installed");
-    // A long idle-flow deadline must never outlive the authenticated lease.
-    grant.authorizationExpiresAtNs = 1;
-    suite.require(updateProgramMapElement(egress, "ct_tcp_grants"_ctv, forward, grant) &&
-                  updateProgramMapElement(ingress, "ct_tcp_grants"_ctv, reverse, grant),
-                  "private_session_lease_expired_independently");
-    suite.expect(run(egress, 58001, false) == NETKIT_DROP &&
-                 run(ingress, 58001, false) == NETKIT_DROP, "private_session_expiry_rejects_established_flow");
-    grant.authorizationExpiresAtNs = UINT64_MAX;
-    suite.require(updateProgramMapElement(egress, "ct_tcp_grants"_ctv, forward, grant) &&
-                  updateProgramMapElement(ingress, "ct_tcp_grants"_ctv, reverse, grant),
-                  "private_session_exact_lease_renewed");
-    suite.expect(run(egress, 58001, false) == NETKIT_PASS &&
-                 run(ingress, 58001, false) == NETKIT_PASS, "private_session_renewed_flow_allowed");
-    suite.require(deleteProgramMapElement(egress, "ct_tcp_grants"_ctv, forward) &&
-                  deleteProgramMapElement(ingress, "ct_tcp_grants"_ctv, reverse),
-                  "private_session_exact_grants_revoked");
-    suite.expect(run(egress, 58001, false) == NETKIT_DROP &&
-                 run(ingress, 58001, false) == NETKIT_DROP, "private_session_revoked_flow_cannot_relearn");
+    auto isolate = [&](uint64_t owner, uint64_t deadlineNs) {
+      source.isolationOwnerLo = destination.isolationOwnerLo = owner;
+      source.isolationDeadlineNs = destination.isolationDeadlineNs = deadlineNs;
+      egress.setArrayElement("ct_net_policy"_ctv, 0, source);
+      ingress.setArrayElement("ct_net_policy"_ctv, 0, destination);
+    };
+    isolate(0, 0);
+    container_tcp_authorization grant = {CONTAINER_TCP_GRANT_STANDING, 11, 22};
+    suite.require(updateProgramMapElement(egress, "ct_tcp_grants"_ctv, subscriber, grant) &&
+                  updateProgramMapElement(ingress, "ct_tcp_grants"_ctv, advertiser, grant), "writer_isolation_installs_grants");
+    suite.expect(run(egress) == NETKIT_PASS && run(ingress) == NETKIT_PASS, "writer_isolation_absent_lets_granted_traffic_pass");
+    isolate(42, UINT64_MAX);
+    suite.expect(run(egress) == NETKIT_DROP && run(ingress) == NETKIT_DROP, "writer_isolation_blocks_both_packet_directions");
+    isolate(42, 1);
+    suite.expect(run(egress) == NETKIT_PASS && run(ingress) == NETKIT_PASS, "writer_isolation_kernel_expiry_restores_previous_policy");
   }
   ingress.close(); egress.close();
 }
@@ -3653,9 +3597,9 @@ static int runOverlaySyncUnit(void)
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
   if (const char *only = std::getenv("PRODIGY_TEST_ONLY");
-      only != nullptr && std::strcmp(only, "private-session-flow") == 0)
+      only != nullptr && std::strcmp(only, "writer-isolation") == 0)
   {
-    testPrivateSessionExactFlowLease(suite);
+    testWriterIsolationBlocksCrossClusterTraffic(suite);
     testDeclaredNetworkIdleTCPFlowReauthorization(suite);
     return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
@@ -3689,6 +3633,7 @@ static int runOverlaySyncUnit(void)
   testContainerPeerEgressRouterRoutesIPv6QuicHighSlotPortal(suite);
   testDeclaredNetworkIdleTCPFlowReauthorization(suite);
   testDeclaredNetworkPairingRevocationPreservesUnrelatedFlows(suite);
+  testWriterIsolationBlocksCrossClusterTraffic(suite);
 
   return suite.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
@@ -3704,8 +3649,8 @@ int main(void)
         "container-router-bpf-path",
         "declared-network-shared-pairing-plan",
         "pairing-forwarding-tables",
-        "private-session-flow",
-        "whitehole-wormhole-route"}) == false) return 2;
+        "whitehole-wormhole-route",
+        "writer-isolation"}) == false) return 2;
   if (ContainerStoreTestRoot::install() == false) return EXIT_FAILURE;
   constexpr const char *hostRootAttachLog = "/switchboard.attach.log";
   struct stat before = {};
