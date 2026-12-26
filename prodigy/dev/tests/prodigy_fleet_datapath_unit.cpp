@@ -1,6 +1,7 @@
 // The packet path between two clusters, run through the real eBPF objects with
 // BPF_PROG_TEST_RUN. Nothing is attached to a device. The kernel cannot make a
-// segmentation-offload packet this way; prodigy_fleet_netns covers those.
+// segmentation-offload packet this way, and a container never sends one.
+// prodigy_fleet_netns_unit runs whole connections.
 //
 // Cluster 1 sends from container 01 of machine 0a0a01. Cluster 2 has machine
 // 0b0b01, whose programs run here as the gateway, and machine 0b0b02 behind it.
@@ -464,6 +465,8 @@ void testWrap(void)
   expect(tooBig.verdict == netkitRedirect && error->nexthdr == IPPROTO_ICMPV6 && icmp[0] == 2 && ntohl(reported) == innerMTU &&
              std::memcmp(&error->daddr, address6(containerA).data(), 16) == 0,
          "one byte more is answered with Packet Too Big, naming the size that crosses");
+  expect(std::all_of(tooBig.frame.begin(), tooBig.frame.begin() + 12, [](uint8_t byte) { return byte == 0; }),
+         "the answer names no link address, so that the machine's stack accepts it from the container's device");
 
   for (const uint16_t mss : {uint16_t(8940), uint16_t(1000)})
   {

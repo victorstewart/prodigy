@@ -255,6 +255,19 @@ __attribute__((__always_inline__)) static inline int switchboardFleetWrapContain
   }
   const __u32 mtu = route->inner_mtu;
   int action = switchboardFleetFitSKB(skb, mtu, true, SWITCHBOARD_TOO_BIG_TO_LOCAL_STACK);
+  if (action == TC_ACT_REDIRECT)
+  {
+    // The answer enters this machine's stack on the container's own device,
+    // which has no address. With any other the stack takes the packet for
+    // another host's and drops it.
+    struct ethhdr *eth = (void *)(long)skb->data;
+    if ((void *)(eth + 1) > (void *)(long)skb->data_end)
+    {
+      return TC_ACT_SHOT;
+    }
+    null_mac_addresses(eth);
+    return action;
+  }
   if (action == TC_ACT_OK && switchboardFleetClampMSS(skb, mtuLimit != 0 && mtuLimit < mtu ? mtuLimit : mtu) != 0)
   {
     switchboardFleetCount(SWITCHBOARD_FLEET_SEND_FAILED);
