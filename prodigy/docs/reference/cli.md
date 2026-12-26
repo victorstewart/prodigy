@@ -80,6 +80,15 @@ fleetStatus
 
 See [join clusters into a fleet](../run-clusters/fleet.md). In a cluster of a fleet, `reserveApplicationID` gives an application the same ID as in every other cluster.
 
+Two commands are for clusters in `test` mode that run on one host:
+
+```text
+connectTestClusters [fleet IPv6 /40] [cluster]...
+configureTestClusterInternet [cluster] '{"up":true,"delayMs":0,"lossPermille":0,"preference":100}'
+```
+
+See [try a fleet on one host](../run-clusters/fleet.md#try-a-fleet-on-one-host).
+
 ## Other commands
 
 Additional commands manage provider credentials, machine schemas, budgets, application ID reservations, routable subnets, DNS bindings, TLS vault factories, and API credentials. `credentialExpiryNotifications` lists API credentials near expiry and credentials that containers report failing; see [Security](../security.md#notices-for-the-administrator). Follow the task pages before invoking those operations.
